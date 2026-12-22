@@ -15,7 +15,8 @@ const TEXT = fs.readFileSync(FILE, 'utf8');
 /** The 2x2 PNG the fixture carries. */
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGNgYPj//w4DA4QCACVmBbUcEHyUAAAAAElFTkSuQmCC';
 const PNG_URI = `data:image/png;base64,${PNG}`;
-const users = (text) => parseCopilotTranscript(text).filter((e) => e.role === 'user');
+// The prompts, and the message from another agent (SA-386), which carry images.
+const users = (text) => parseCopilotTranscript(text).filter((e) => e.role === 'user' || e.role === 'peer');
 
 /** Where line `n` (from 0) is in the file's bytes, without its `\n`, counted here from the bytes. */
 function byteRange(file, n) {
@@ -44,7 +45,7 @@ function relocated(dir) {
 
 test("a prompt's image attachments are found in order, by where their bytes are, without the bytes", () => {
   const u = users(TEXT);
-  assert.equal(u.length, 6, 'five prompts with images (one an agent-written message) and a subagent task');
+  assert.equal(u.length, 5, 'five prompts with images (one an agent-written message); a subagent task is on its card (SA-343)');
   const asset = (line, uuid) => ({ ...byteRange(FILE, line), line, uuid });
   // The probe's shape: a file attachment whose bytes are a session.binary_asset logged before the prompt.
   assert.deepEqual(u[0].images, [
@@ -71,11 +72,12 @@ test("a prompt's image attachments are found in order, by where their bytes are,
   // An asset logged after its prompt is found all the same; one the log does not hold leaves the path to read.
   assert.deepEqual(u[3].images[0], { ...asset(9, 'e5000000000010'), block: 0, mediaType: 'image/png', bytes: 75, copilot: { prompt: 8, assetId: 'sha256:bbbb000000000000000000000000000000000000000000000000000000000002', path: '/work/garden/shots/late.webp' } });
   assert.deepEqual(u[3].images[1], { line: 8, block: 1, offset: 0, length: 0, mediaType: 'image/png', bytes: 75, copilot: { prompt: 8, path: '/work/garden/shots/lost.png' } });
-  // A message the CLI wrote shows its images too; a subagent's task does not.
+  // A message from another agent shows its images too, on its own row (SA-386); a subagent's task does not.
+  assert.equal(u[4].role, 'peer');
+  assert.equal(u[4].parts[0].from, 'Another agent');
   assert.equal(u[4].images.length, 1);
   assert.equal(u[4].images[0].line, 1);
-  assert.equal(u[5].images, undefined);
-  assert.deepEqual(u[5].parts, [{ kind: 'text', text: 'Subagent task with an image' }]);
+  assert.ok(!u.some((e) => e.parts[0].text === 'Subagent task with an image'));
   assert.ok(!JSON.stringify(u).includes(PNG), 'no image data in the transcript entries');
 });
 

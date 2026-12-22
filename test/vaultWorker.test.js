@@ -1,0 +1,422 @@
+// SA-438: Start a worker on a ready agent vault item. The texts, checks and defaults (src/vaultWorker.ts), and the
+// flow (src/vaultWorkerStart.ts) driven with fakes for everything it asks, reads and starts. All items are synthetic.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const {
+  defaultAgent,
+  mainCheckoutOf,
+  mergeSettings,
+  projectEntry,
+  recentStart,
+  relativeHookCommands,
+  withProjectEntry,
+  workerName,
+  workerPrompt,
+  workerRefusal,
+  worktreeName,
+} = require('../out/vaultWorker');
+const { WorkerStarter } = require('../out/vaultWorkerStart');
+
+// ---------- texts ----------
+
+test('the prompt names the item and says to claim it, not the first ready one', () => {
+  const p = workerPrompt('DEMO-12', 'Add a "thing"', true);
+  assert.match(p, /^Work DEMO-12: "Add a \\"thing\\""\./);
+  assert.match(p, /Claim this item, not the first ready one\./);
+  assert.match(p, /already assigned to another agent when you check, stop without changing anything/);
+  assert.match(p, /Do not pick another item\./);
+  assert.match(p, /Follow your role file/);
+  assert.doesNotMatch(p, /PROTOCOL\.md/);
+});
+
+test('with no agent the prompt points at the vault protocol instead of a role file', () => {
+  const p = workerPrompt('DEMO-1', 'x', false);
+  assert.match(p, /PROTOCOL\.md/);
+  assert.doesNotMatch(p, /role file/);
+});
+
+test('the session name is the key and summary, cut to 60 characters', () => {
+  assert.equal(workerName('DEMO-1', 'Short  one'), 'DEMO-1 worker: Short one');
+  const long = workerName('DEMO-1', 'a'.repeat(100));
+  assert.equal(long.length, 60);
+  assert.ok(long.endsWith('…'));
+});
+
+// ---------- refusals ----------
+
+const todo = (more = {}) => ({ key: 'DEMO-1', type: 'task', status: 'todo', labels: [], ...more });
+
+test('a ready item is not refused', () => {
+  assert.equal(workerRefusal('DEMO-1', todo(), true), undefined);
+});
+
+test('each refusal says why', () => {
+  assert.match(workerRefusal('DEMO-9', undefined, false), /no item DEMO-9/);
+  assert.match(workerRefusal('DEMO-1', todo({ assignee: 'ext-worker@x' }), false), /assigned to ext-worker@x/);
+  assert.match(workerRefusal('DEMO-1', todo({ status: 'in_review' }), false), /is In review, not To do/);
+  assert.match(workerRefusal('DEMO-1', todo({ type: 'epic' }), false), /an epic/);
+  assert.match(workerRefusal('DEMO-1', todo({ labels: ['umbrella'] }), false), /an umbrella/);
+  assert.match(workerRefusal('DEMO-1', todo({ cadence: 'weekly' }), false), /repeats \(weekly\)/);
+  assert.match(
+    workerRefusal('DEMO-1', todo(), false, [{ key: 'DEMO-4', status: 'in_progress' }, { key: 'DEMO-12' }]),
+    /waiting on DEMO-4 \(In progress\), DEMO-12 \(no such item\)/,
+  );
+  assert.match(workerRefusal('DEMO-1', todo({ startDate: '2099-01-01' }), false, [], '2026-12-14'), /starts on 2099-01-01/);
+  assert.match(workerRefusal('DEMO-1', todo(), false), /not ready by the vault's rules/);
+});
+
+test('an assigned item is refused even when the caller thought it ready', () => {
+  assert.match(workerRefusal('DEMO-1', todo({ assignee: 'someone' }), true), /assigned to someone/);
+});
+
+// ---------- settings and defaults ----------
+
+test('a project entry keeps only non-empty strings', () => {
+  assert.deepEqual(projectEntry({ SA: { folder: ' C:/r ', agent: 'ext-worker' } }, 'SA'), { folder: 'C:/r', agent: 'ext-worker' });
+  assert.deepEqual(projectEntry({ SA: { folder: '', agent: 3 } }, 'SA'), {});
+  assert.deepEqual(projectEntry(undefined, 'SA'), {});
+  assert.deepEqual(projectEntry([], 'SA'), {});
+  assert.deepEqual(projectEntry({ SA: 'C:/r' }, 'SA'), {});
+});
+
+test('remembering a project keeps the others', () => {
+  assert.deepEqual(withProjectEntry({ TV: { folder: 'a' } }, 'SA', { folder: 'b', agent: 'w' }), { TV: { folder: 'a' }, SA: { folder: 'b', agent: 'w' } });
+  assert.deepEqual(withProjectEntry(null, 'SA', { folder: 'b' }), { SA: { folder: 'b' } });
+});
+
+test('the default agent: the setting, else the one *worker, else none', () => {
+  assert.equal(defaultAgent(['ext-worker', 'reviewer'], 'reviewer'), 'reviewer');
+  assert.equal(defaultAgent(['ext-worker', 'reviewer'], 'gone'), 'ext-worker');
+  assert.equal(defaultAgent(['ext-worker', 'core-worker']), undefined);
+  assert.equal(defaultAgent(['reviewer']), undefined);
+  assert.equal(defaultAgent([]), undefined);
+});
+
+test('a worktree folder maps back to its repo', () => {
+  const repo = path.resolve('/code/repo');
+  assert.equal(mainCheckoutOf(path.join(repo, '.claude', 'worktrees', 'worker-x', 'src')), repo);
+  assert.equal(mainCheckoutOf(path.join(repo, '.claude', 'worktrees', 'worker-x')), repo);
+  assert.equal(mainCheckoutOf(repo), repo);
+  assert.equal(mainCheckoutOf(path.join(repo, '.claude', 'worktrees')), path.join(repo, '.claude', 'worktrees'));
+});
+
+test('a worktree name is the key in lower case and the hex', () => {
+  assert.equal(worktreeName('SA-438', 'A1b2c3'), 'worker-sa-438-a1b2c3');
+  assert.equal(worktreeName('SA-1/../x', 'zz00'), 'worker-sa-1x-00');
+});
+
+test('the two settings files merge: lists joined, objects merged, local wins otherwise', () => {
+  const shared = { permissions: { allow: ['A'] }, hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'one' }] }] }, model: 'sonnet' };
+  const local = { permissions: { allow: ['B'], deny: ['C'] }, hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'two' }] }], PreToolUse: [] }, model: 'opus' };
+  assert.deepEqual(mergeSettings(shared, local), {
+    permissions: { allow: ['A', 'B'], deny: ['C'] },
+    hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'one' }] }, { hooks: [{ type: 'command', command: 'two' }] }], PreToolUse: [] },
+    model: 'opus',
+  });
+  assert.deepEqual(mergeSettings(shared, undefined), shared);
+  assert.deepEqual(mergeSettings(undefined, local), local);
+  assert.equal(mergeSettings(undefined, undefined), undefined);
+  assert.equal(mergeSettings({}, 'not an object'), undefined);
+});
+
+test('hook commands with no absolute path are found', () => {
+  const settings = {
+    hooks: {
+      SessionStart: [
+        { hooks: [{ type: 'command', command: 'node "C:/x/hook.js"' }, { type: 'command', command: 'node .claude/hooks/x.js' }] },
+      ],
+      PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/usr/bin/guard' }, { type: 'command', command: 'node ~/hooks/a.js' }] }],
+      Stop: 'not a list',
+    },
+  };
+  assert.deepEqual(relativeHookCommands(settings), ['node .claude/hooks/x.js']);
+  assert.deepEqual(relativeHookCommands(undefined), []);
+});
+
+test('a start is recent for 15 minutes', () => {
+  const starts = new Map([['DEMO-1', 1_000_000]]);
+  assert.equal(recentStart(starts, 'DEMO-1', 1_000_000 + 4 * 60_000), 4);
+  assert.equal(recentStart(starts, 'DEMO-1', 1_000_000 + 15 * 60_000), undefined);
+  assert.equal(recentStart(starts, 'DEMO-2', 1_000_000), undefined);
+});
+
+// ---------- the flow ----------
+
+const REPO = path.resolve('/code/repo');
+
+/** A WorkerStarter with fakes; `opts` changes what they answer. Returns it with what each fake was asked. */
+function harness(opts = {}) {
+  const calls = { git: [], start: [], warn: [], ask: [], inform: [], pick: [], setProjects: [], setGive: [] };
+  let item = opts.item ?? { key: 'DEMO-2', project: 'DEMO', summary: 'Synthetic ready thing', type: 'task', status: 'todo', labels: [] };
+  const files = opts.files ?? {
+    [path.join(REPO, '.claude', 'settings.json')]: JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'node "C:/abs/a.js"' }] }] } }),
+    [path.join(REPO, '.claude', 'settings.local.json')]: JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: 'node rel.js' }] }] } }),
+  };
+  let now = 1_000_000;
+  const settings = {
+    projects: { DEMO: { folder: REPO, agent: 'demo-worker' } },
+    startIn: 'chatHere',
+    worktree: true,
+    giveToSessions: true,
+    ...opts.settings,
+  };
+  const deps = {
+    fresh: async () => {
+      const it = typeof opts.fresh === 'function' ? opts.fresh(calls) : item;
+      return { item: it, ready: !!it && !it.assignee && it.status === 'todo', unmet: [] };
+    },
+    settings: () => settings,
+    setProjects: async (v) => void calls.setProjects.push(v),
+    setGiveToSessions: async (on) => void calls.setGive.push(on),
+    isDirectory: (p) => (opts.dirs ?? [REPO]).includes(p),
+    readFile: (p) => files[p],
+    folderCandidates: () => opts.candidates ?? [],
+    agents: async (folder) => ((calls.agentsFor = [...(calls.agentsFor ?? []), folder]), opts.agents) ?? [{ name: 'demo-worker', scope: 'project' }, { name: 'reviewer', scope: 'project' }],
+    git: async (args, cwd) => {
+      calls.git.push({ args, cwd });
+      if (opts.notGit && args[0] === 'rev-parse') throw new Error('not a git repository');
+      if (opts.noGit) throw Object.assign(new Error('spawn git ENOENT'), { notRun: true });
+      return args[0] === 'rev-parse' ? (opts.revParse ?? `${path.join(REPO, '.git')}\n${cwd}\n`) : '';
+    },
+    start: async (how, o) => {
+      calls.start.push({ how, ...o, settingsJson: o.settings() });
+      return opts.startOk ?? true;
+    },
+    pick: async (rows, o) => {
+      calls.pick.push({ rows, ...o });
+      return opts.pick ? opts.pick(rows, o) : rows[0];
+    },
+    chooseFolder: async () => opts.chosen,
+    ask: async (message, detail, actions) => {
+      calls.ask.push({ message, actions });
+      return opts.ask ? opts.ask(message, actions) : undefined;
+    },
+    warn: (m) => void calls.warn.push(m),
+    inform: async (m, actions) => {
+      calls.inform.push({ m, actions });
+      return opts.inform ? opts.inform(m, actions) : undefined;
+    },
+    log: (line) => void (calls.log = [...(calls.log ?? []), line]),
+    now: () => now,
+    randomHex: () => 'abc123',
+    ...(opts.usage ? { usage: async () => ((calls.usage = (calls.usage ?? 0) + 1), opts.usage()) } : {}),
+    worktreeMade: async (rec) => void (calls.made = [...(calls.made ?? []), rec]),
+    discardWorktree: async (repo, dir) => ((calls.discarded = [...(calls.discarded ?? []), { repo, dir }]), true),
+  };
+  return { starter: new WorkerStarter(deps), calls, advance: (ms) => (now += ms), setItem: (i) => (item = i) };
+}
+
+test('a ready item with a remembered folder and agent starts in a new worktree with the repo settings', async () => {
+  const { starter, calls } = harness();
+  assert.equal(await starter.start('DEMO-2'), true);
+  const wt = path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123');
+  assert.deepEqual(calls.git, [
+    { args: ['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'], cwd: REPO },
+    { args: ['worktree', 'add', '--detach', wt, 'HEAD'], cwd: REPO },
+  ]);
+  assert.equal(calls.start.length, 1);
+  const s = calls.start[0];
+  assert.equal(s.how, 'chatHere');
+  assert.equal(s.cwd, wt);
+  assert.equal(s.agent, 'demo-worker');
+  assert.match(s.prompt, /^Work DEMO-2: "Synthetic ready thing"\. Claim this item/);
+  assert.equal(s.name, 'DEMO-2 worker: Synthetic ready thing');
+  const merged = JSON.parse(s.settingsJson);
+  assert.deepEqual(Object.keys(merged.hooks).sort(), ['PreToolUse', 'SessionStart']);
+  assert.equal(calls.pick.length, 0, 'nothing was asked');
+  assert.equal(calls.inform.length, 1);
+  assert.match(calls.inform[0].m, /Started a worker on DEMO-2 as demo-worker/);
+  assert.match(calls.inform[0].m, /A hook .* with a relative command won't run there/);
+  assert.deepEqual(calls.inform[0].actions, [], 'nothing to remember');
+  assert.deepEqual(calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }], 'the worktree is recorded (SA-459)');
+  assert.equal(calls.discarded, undefined);
+});
+
+test('a start where nothing ran gives its worktree back; one whose message waits in the tab keeps it, recorded (SA-459)', async () => {
+  const wt = path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123');
+  let h = harness({ startOk: 'closed' });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.discarded, [{ repo: REPO, dir: wt }]);
+  assert.equal(h.calls.made, undefined, 'never recorded');
+  // Not given back (it holds something): recorded, so it is offered later.
+  h = harness({ startOk: 'closed' });
+  h.starter.deps.discardWorktree = async () => false;
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }]);
+  // 'unsent': the tab is open with the first message in its box, so its worktree may still be used.
+  h = harness({ startOk: false });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.equal(h.calls.discarded, undefined);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }]);
+  // In the folder itself there is no worktree to give back or record.
+  h = harness({ startOk: 'closed', settings: { worktree: false } });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.equal(h.calls.discarded, undefined);
+  h = harness({ settings: { worktree: false } });
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.equal(h.calls.made, undefined);
+});
+
+test('an item assigned when read fresh is refused, naming the holder, and nothing is made', async () => {
+  const { starter, calls } = harness({ item: { key: 'DEMO-2', project: 'DEMO', summary: 's', type: 'task', status: 'todo', assignee: 'ext-worker@b' } });
+  assert.equal(await starter.start('DEMO-2'), false);
+  assert.match(calls.warn[0], /assigned to ext-worker@b/);
+  assert.equal(calls.git.length, 0);
+  assert.equal(calls.start.length, 0);
+});
+
+test('an item claimed while the pickers were open is refused at the second read', async () => {
+  let reads = 0;
+  const base = { key: 'DEMO-2', project: 'DEMO', summary: 's', type: 'task', status: 'todo' };
+  const { starter, calls } = harness({ fresh: () => (++reads === 1 ? base : { ...base, assignee: 'ext-worker@fast', status: 'in_progress' }) });
+  assert.equal(await starter.start('DEMO-2'), false);
+  assert.equal(reads, 2);
+  assert.match(calls.warn[0], /assigned to ext-worker@fast/);
+  assert.ok(!calls.git.some((g) => g.args[0] === 'worktree'), 'no worktree for a lost race');
+  assert.equal(calls.start.length, 0);
+});
+
+test('a second start within 15 minutes asks first', async () => {
+  const { starter, calls, advance } = harness();
+  await starter.start('DEMO-2');
+  advance(4 * 60_000);
+  assert.equal(await starter.start('DEMO-2'), false);
+  assert.match(calls.ask[0].message, /started on DEMO-2 4 minutes ago and has not claimed it yet/);
+  assert.equal(calls.start.length, 1);
+});
+
+// ---------- the usage warning (SA-460) ----------
+
+const HIGH = () => ({ limits: { at: 1_000_000, windows: [{ id: 'five_hour', usedPct: 90, resetsAt: 1_000_000 + 3_600_000 }, { id: 'seven_day', usedPct: 40 }] } });
+
+test('usage over a threshold asks first, and Cancel starts nothing: no picker, no git, no worktree', async () => {
+  const { starter, calls } = harness({ usage: HIGH, settings: { projects: {} } });
+  assert.equal(await starter.start('DEMO-2'), false);
+  assert.equal(calls.ask.length, 1);
+  assert.match(calls.ask[0].message, /^Your plan's usage is high: 5-hour 90% \(resets .*in 1 h\)\. Start a worker on DEMO-2 anyway\?$/);
+  assert.deepEqual(calls.ask[0].actions, ['Start Anyway']);
+  assert.equal(calls.pick.length, 0, 'no picker was opened');
+  assert.equal(calls.git.length, 0);
+  assert.equal(calls.start.length, 0);
+  assert.ok(calls.log.some((l) => /plan usage 5-hour 90%.*cancelled/.test(l)));
+});
+
+test('Start Anyway goes on with the start', async () => {
+  const { starter, calls } = harness({ usage: HIGH, ask: (_m, actions) => actions[0] });
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.equal(calls.start.length, 1);
+  assert.ok(calls.log.some((l) => /started anyway/.test(l)));
+});
+
+test('usage under the thresholds asks nothing', async () => {
+  const { starter, calls } = harness({ usage: () => ({ limits: { at: 1_000_000, windows: [{ id: 'five_hour', usedPct: 84 }, { id: 'seven_day', usedPct: 96 }] } }) });
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.equal(calls.ask.length, 0);
+  assert.equal(calls.usage, 1);
+});
+
+test('the thresholds come from the settings, and 0 for both reads no usage at all', async () => {
+  const lower = harness({ usage: () => ({ limits: { at: 1_000_000, windows: [{ id: 'seven_day', usedPct: 64 }] } }), settings: { usageWarn: { fiveHour: 85, weekly: 60 } } });
+  assert.equal(await lower.starter.start('DEMO-2'), false);
+  assert.match(lower.calls.ask[0].message, /weekly 64%/);
+  const off = harness({ usage: HIGH, settings: { usageWarn: { fiveHour: 0, weekly: 0 } } });
+  assert.equal(await off.starter.start('DEMO-2'), true);
+  assert.equal(off.calls.usage, undefined, 'usage was read with the warning off');
+});
+
+test('usage that cannot be read never stops a start, and the log says why', async () => {
+  for (const usage of [() => ({ error: 'Claude Code did not answer within 20s.' }), () => Promise.reject(new Error('boom')), () => ({ limits: { at: 1, windows: [] } })]) {
+    const { starter, calls } = harness({ usage });
+    assert.equal(await starter.start('DEMO-2'), true);
+    assert.equal(calls.ask.length, 0);
+    assert.ok(calls.log.some((l) => /plan usage could not be read \(.+\), so the start goes ahead/.test(l)), calls.log.join('\n'));
+  }
+});
+
+test('with giveToSessions off: Cancel starts nothing, Turn It On sets it, Start Anyway leaves it', async () => {
+  const off = { settings: { giveToSessions: false } };
+  let h = harness(off);
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.ask[0].actions, ['Turn It On and Start', 'Start Anyway']);
+  assert.equal(h.calls.start.length, 0);
+  h = harness({ ...off, ask: () => 'Turn It On and Start' });
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.deepEqual(h.calls.setGive, [true]);
+  h = harness({ ...off, ask: () => 'Start Anyway' });
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.deepEqual(h.calls.setGive, []);
+});
+
+test('with no folder setting: the picker offers the repos of linked sessions, and Remember writes the setting', async () => {
+  const wtPath = path.join(REPO, '.claude', 'worktrees', 'worker-old', 'src');
+  const { starter, calls } = harness({
+    settings: { projects: { OTHER: { folder: 'x' } } },
+    candidates: [wtPath, REPO],
+    inform: () => 'Remember',
+  });
+  assert.equal(await starter.start('DEMO-2'), true);
+  const folderPick = calls.pick[0];
+  assert.match(folderPick.title, /folder$/);
+  assert.deepEqual(folderPick.rows.map((r) => r.value).slice(0, -1), [REPO], 'the worktree maps to its repo, once');
+  const agentPick = calls.pick[1];
+  assert.equal(agentPick.rows[0].value, 'demo-worker', 'the one *worker agent comes first');
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(calls.setProjects, [{ OTHER: { folder: 'x' }, DEMO: { folder: REPO, agent: 'demo-worker' } }]);
+});
+
+test('a stale folder setting is named in the picker title', async () => {
+  const { starter, calls } = harness({ settings: { projects: { DEMO: { folder: '/gone' } } }, pick: () => undefined });
+  assert.equal(await starter.start('DEMO-2'), false);
+  assert.match(calls.pick[0].title, /\/gone is not a folder/);
+});
+
+test('with no agents found the session starts with no agent', async () => {
+  const { starter, calls } = harness({ agents: [], settings: { projects: { DEMO: { folder: REPO } } } });
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.equal(calls.start[0].agent, undefined);
+  assert.match(calls.start[0].prompt, /PROTOCOL\.md/);
+});
+
+test('a folder that is not a git repo: Cancel starts nothing; Start in the Folder Itself starts there', async () => {
+  let h = harness({ notGit: true });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.equal(h.calls.start.length, 0);
+  h = harness({ notGit: true, ask: () => 'Start in the Folder Itself' });
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.equal(h.calls.start[0].cwd, REPO);
+  assert.equal(h.calls.start[0].settingsJson, undefined, 'the folder loads its own settings');
+});
+
+test('a folder that is itself a worktree: the new worktree, the agents and the settings come from the main checkout', async () => {
+  const other = path.join(REPO, '.claude', 'worktrees', 'worker-old');
+  const { starter, calls } = harness({
+    settings: { projects: { DEMO: { folder: other, agent: 'demo-worker' } } },
+    dirs: [REPO, other],
+    revParse: `${path.join(REPO, '.git')}\n${other}\n`,
+  });
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.deepEqual(calls.agentsFor, [REPO]);
+  assert.equal(calls.git[1].cwd, REPO);
+  assert.equal(calls.start[0].cwd, path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123'));
+  assert.ok(calls.start[0].settingsJson, "the main checkout's settings are passed");
+});
+
+test('git that cannot be run is told apart from a folder that is not a repo', async () => {
+  let h = harness({ noGit: true });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.match(h.calls.ask[0].message, /git could not be run \(spawn git ENOENT\)/);
+  assert.doesNotMatch(h.calls.ask[0].message, /not a git repo/);
+  h = harness({ notGit: true });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.match(h.calls.ask[0].message, /is not a git repo/);
+});
+
+test('worktrees off: the worker starts in the folder, with no git and no settings passed', async () => {
+  const { starter, calls } = harness({ settings: { worktree: false, startIn: 'terminal' } });
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.equal(calls.git.length, 0);
+  assert.equal(calls.start[0].how, 'terminal');
+  assert.equal(calls.start[0].cwd, REPO);
+  assert.equal(calls.start[0].settingsJson, undefined);
+});

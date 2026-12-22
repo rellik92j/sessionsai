@@ -32,6 +32,11 @@ A Copilot CLI session shows its tokens and an estimated cost, from the AI credit
 
 - **Open in Claude Code Chat**.
 - Keep warm.
+- Stopping one subagent, or sending a message to one, while it runs.
+
+Subagents a Copilot CLI session ran show as cards in its transcript, and under Subagents in **Session details**, as a Claude Code session's do: the prompt it was given, its reply, the model it ran on, and **Open run** for its whole run. See [Subagents](transcripts.md#subagents).
+
+A Copilot CLI session's to-do list shows in **Session details** and in its Chat here tab's to-do panel, as a Claude Code session's does, read from the session's own folder. See [The to-do list](chat-here.md#the-to-do-list).
 
 Images attached to a Copilot CLI prompt show as thumbnails in its transcript, as a Claude Code prompt's do (see [Images](transcripts.md#images)). VS Code chats show no images.
 

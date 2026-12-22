@@ -4,7 +4,7 @@
 import * as os from 'os';
 import * as path from 'path';
 import { isInside } from './format';
-import { classifyUserContent, commandSkillName, isTypedSkillLoad, records, SessionInfo, TranscriptEntry } from './sessionParser';
+import { classifyUserContent, commandSkillName, isTypedSkillLoad, records, rewoundRecords, SessionInfo, TranscriptEntry } from './sessionParser';
 import { SessionSource, SOURCES, sourceOf } from './sources';
 import { SkillCalls } from './tools';
 
@@ -202,11 +202,24 @@ export function collectHandoffFacts(text: string): HandoffFacts {
   const publishes = new Set<string>();
   // Skill tool calls, listed once their result comes back without an error.
   const skillCalls = new SkillCalls();
+  // Turns a rewind took out of the conversation, which Claude no longer knows (as in the transcript).
+  const cut = rewoundRecords(text);
   for (const r of records(text)) {
     if (!r || typeof r !== 'object' || r.isSidechain || r.isCompactSummary) {
       continue;
     }
     const content = r.message?.content;
+    if (cut && typeof r.uuid === 'string' && cut.has(r.uuid)) {
+      // Not quoted as a request or a reply. A file it changed may still be changed on disk, so it stays listed.
+      for (const p of r.type === 'assistant' && Array.isArray(content) ? content : []) {
+        const file = p?.type === 'tool_use' && MODIFY_TOOLS.has(p.name) ? (p.input?.file_path ?? p.input?.notebook_path) : undefined;
+        if (typeof file === 'string' && file) {
+          touch(modified, file);
+        }
+      }
+      command = undefined;
+      continue;
+    }
     if (r.isMeta) {
       if (command && isTypedSkillLoad(r)) {
         skills.add(commandSkillName(command));

@@ -1,6 +1,6 @@
 import { execFile, spawn, type SpawnOptions } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, statSync } from 'fs';
+import { existsSync, readFileSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -23,6 +23,7 @@ import {
   isClearCommand,
   isPermissionMode,
   isPlanApproveMode,
+  isRewindCommand,
   MAX_IMAGE_BYTES,
   MAX_IMAGES,
   MAX_MESSAGE_IMAGE_BYTES,
@@ -44,7 +45,21 @@ import {
   userSetValue,
 } from './claudeChat';
 import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
-import { REWIND_BOTH, REWIND_ELSEWHERE_REASON, REWIND_TERMINAL_REASON, REWIND_TITLE, rewindConfirm, rewindDoneNotice } from './chatRewind';
+import {
+  REWIND_BOTH,
+  REWIND_CODE,
+  REWIND_COMMAND_NOTICE,
+  REWIND_ELSEWHERE_REASON,
+  REWIND_STOP_FIRST,
+  REWIND_TERMINAL_REASON,
+  REWIND_TITLE,
+  rewindCodeNotice,
+  rewindConfirm,
+  rewindDoneNotice,
+  rewindConversationAfterStops,
+  rewoundImages,
+  stopFirstRefusal,
+} from './chatRewind';
 import { hoverDelay, hoverDelayAttr } from './tooltips';
 import { ReduceMotion, reduceMotionClass, reduceMotionSetting } from './motion';
 import { aliasResolvesTo, canonicalModel, claudeDefaults, ClaudeDefaults, effortCap, managedEffort, ModelReport, ownDefaults, ownDefaultsWanted, settingsFiles } from './claudeSettings';
@@ -55,18 +70,20 @@ import {
   COPILOT_EFFORTS,
   COPILOT_EXECUTABLE,
   CopilotChat,
+  CopilotLive,
   DEFAULT_COPILOT_MODE,
   copilotModelInputError,
   isCopilotEffort,
   isCopilotMode,
   isCopilotModel,
   unsafeCopilotModel,
+  unsafeShellPath,
 } from './copilotChat';
 import { COPILOT_MODELS_MAX_BYTES, COPILOT_MODELS_TIMEOUT_MS, CopilotModelCatalog, type CopilotModelList } from './copilotModels';
 import { shortModelName } from './modelNames';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { CommandsProber } from './commandProbe';
-import { AppliedDefaults, DefaultsProber } from './defaultsProbe';
+import { AppliedDefaults, DefaultsProber, ManagedSettings } from './defaultsProbe';
 import { lastUsedEffort, lastUsedMode, lastUsedModel } from './lastUsed';
 import { e2eEnv, e2eRecord } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
@@ -75,8 +92,11 @@ import {
   renderRunMessage,
   routeRelaysUnsent,
   RUN_ELSEWHERE_REASON,
+  COPILOT_RUN_MESSAGE_REASON,
+  COPILOT_RUN_STOP_REASON,
   RUN_FINISHED_REASON,
   RUN_NO_CHAT_REASON,
+  runEnded,
   runMessageBlock,
   RunUnsent,
   SHELL_STOP_FINISHED_REASON,
@@ -91,7 +111,8 @@ import {
   stopName,
   stopNotRunningNote,
 } from './runMessage';
-import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
+import { collectInsights, editsAsDiff, FileTouch, SessionInsights, Todo, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
+import { readCopilotTodos } from './copilotTodos';
 import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, KeptWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
 import {
   cacheExpiresWith,
@@ -110,23 +131,27 @@ import {
   toDurationId,
   usd,
 } from './keepWarmView';
-import { LiveProcess, liveProc, LiveSessions, LiveTaskProgress, liveTasks, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, SessionLive, settleWaitingFromDisk, tasksOf, trackTasks, unorphaned, whereLive } from './liveSessions';
+import { LiveProcess, liveProc, LiveSessions, LiveTaskProgress, liveTasks, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, SessionLive, settleWaitingFromDisk, tasksLaunchedFrom, tasksOf, trackTasks, unorphaned, whereLive } from './liveSessions';
 import { launchFolder } from './launchFolder';
 import { changeCounts, editChange, renderChange } from './lineDiff';
 import { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, readEditSides, readWholeChange, readWholeChanges, wholeChangeTitle } from './loggedEdits';
 import { fixImageRanges, readLoggedImages } from './loggedImages';
 import { renderLoggedAsk } from './loggedQuestions';
 import { renderLoggedPlan } from './loggedPlans';
-import { renderMarkdown } from './markdown';
+import { renderStartHooks } from './loggedHooks';
+import { renderMarkdown, renderVaultMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { PermissionDiffs } from './permissionDiff';
 import { diffFile } from './proposedEdit';
 import { AutoOnlyState, autoOnlyHolds, imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readNestedRuns, readSubagentRuns, runParent } from './sessionStore';
-import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
+import { commandsFromInitialize, copilotSlashMenu, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
+import { COPILOT_SKILLS_MAX_BYTES, COPILOT_SKILLS_TIMEOUT_MS, CopilotSkillCatalog, skillsFromSkillsLoaded } from './copilotSkills';
 import { skillFolders } from './skillFolders';
 import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts, SubagentProgress, SubagentProgressReader, type ModelEffort } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
+import { findCopilotSubagentRun, parseCopilotTranscript } from './copilotCliParser';
+import { copilotSessionDir, copilotSessionHolders } from './copilotRename';
 import { diffBlocks, logSignature } from './transcriptUpdate';
 import {
   canRename,
@@ -143,12 +168,18 @@ import {
   sourceOf,
 } from './sources';
 import { UsageSummary } from './usage';
-import { autoCheckDue, shortReason, USAGE_AUTO_LOOK_MS, UsageChecker } from './usageCheck';
+import { autoCheckDue, shortReason, USAGE_AUTO_LOOK_MS, UsageChecker, UsageCheckResult } from './usageCheck';
+import { usageFresh } from './workerUsageGate';
 import { Billing, BillingInfo, normalizeBilling, sameBilling, StoredBilling } from './loginBilling';
 import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } from './usageLimits';
 import { spendLimit, SpendView, spendView } from './apiSpend';
 import { openTextDiff } from './textDiff';
 import { filePathOf } from './tools';
+import { AGENT_VAULT_SERVER, copilotAgentVaultStatus, copilotMcpConfigArgs, embedVersionLabel, mcpConfigArgs, VaultServerRecord } from './vaultServer';
+import type { WorkerSettingsHandle } from './vaultWorkerFiles';
+import { LatestHandoff, SessionChip, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
+import { OPEN_VAULT_ITEM_COMMAND as OPEN_VAULT_ITEM } from './vaultView';
+import { SESSION_VAULT_ITEM_COMMAND } from './sidebarView';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -161,8 +192,13 @@ interface TranscriptTab {
   preview: boolean;
   /** What the session did, as last rendered; the side panel's file actions look up edits here. */
   insights?: SessionInsights;
-  /** Claude's to-do list as the log last read leaves it, which the chat's to-do panel carries on from (chatTodos). */
+  /**
+   * The to-do list the chat's to-do panel carries on from (chatTodos): Claude's as the log last read leaves it; for
+   * Copilot CLI, its to-do database's (SA-389), else the log's update_todo list.
+   */
   todos?: TodoTracker;
+  /** The chat's `session.todos_changed` count when the Copilot CLI to-do database was last read (chatTodos). */
+  todosRead?: number;
   /**
    * Set when the tab shows one of the session's subagent runs instead of the session: no resume, and nothing sent to
    * the session itself. Its own message box passes a message on to the run through the session's chat (runMessage).
@@ -180,6 +216,13 @@ interface TranscriptTab {
   runUnsent?: RunUnsent[];
   /** What the page was last drawn from, so a live update can tell whether the log changed and send only what did. */
   shown?: { file: string; sig: string; blocks: string[]; shape: string };
+  /**
+   * The agent vault items as last drawn (SA-437): the header's chips without the vault chip, the whole chips, and the
+   * keys the page's `openVaultItem` indexes name, owned first, then touched.
+   */
+  vaultDrawn?: { chipsBase: string; chips: string; keys: string[] };
+  /** A redraw of the vault items is waiting in the queue. */
+  vaultQueued?: boolean;
   /** When the page was last set (webview.html), which FOCUS_ON_LOAD_MS counts from. */
   pageSetAt?: number;
   /** TranscriptPanels.focusMoves when the tab was last opened or asked for: a change since means the keyboard went elsewhere. */
@@ -283,12 +326,22 @@ interface TranscriptTab {
   liveTimer?: NodeJS.Timeout;
   /** The background subagents and shells the log has no end for, as last read. */
   tasks?: RunningTask[];
+  /**
+   * The agents a conversation rewind ended, by agent id, as the session's log was last read (SA-439): their runs'
+   * message boxes are off whatever their own logs say. Undefined in a run's tab and before the log is read.
+   */
+  rewoundAgents?: Set<string>;
   /** The "live elsewhere" notice as the page last got it. */
   liveHtml?: string;
   /** Watches the session's subagent logs, so the details panel's subagent rows follow a running one. */
   subWatcher?: { key: string; disposable: vscode.Disposable };
   /** Reads the subagent logs incrementally, for the rows' counts and current step. */
   progress?: SubagentProgressReader;
+  /**
+   * A Copilot CLI session's (or run's) subagent runs, by agent id, from the last read of its log (SA-343): their records
+   * are in that log, so there are no logs of their own to follow.
+   */
+  copilotRuns?: Map<string, SubagentProgress>;
   /** Each running subagent's current step and tokens, by agent id, as last read, for its row in the notice. */
   runProgress?: Map<string, LiveTaskProgress>;
   /** The side panel's sections as the page last got them. */
@@ -326,6 +379,12 @@ interface TranscriptTab {
   draft?: { cwd: string; sessionId?: string; agent?: string; oneClick?: boolean; name?: string };
   /** The stand-in's key, for the first page drawn after adopt, so the page carries over what was typed in its box. */
   adoptedFrom?: string;
+  /**
+   * A worker's tab (SA-438): the `--settings <file>` each of its Claude Code processes gets, the repo's `.claude`
+   * settings (which a worktree does not load itself) written again at every start. Only the file's path goes on the
+   * command line, so the settings never reach the "Starting:" log line. Held for the tab's life, in memory only.
+   */
+  workerSettings?: WorkerSettingsHandle;
 }
 
 /** The most image ids one request from the page may name; the page asks for what has come into view. */
@@ -350,7 +409,8 @@ const drawable = (im: LoggedImage) =>
 export function promptImages(entries: readonly TranscriptEntry[]): Map<string, LoggedImage> {
   const byId = new Map<string, LoggedImage>();
   for (const e of entries) {
-    for (const im of e.role === 'user' ? e.images ?? [] : []) {
+    // A prompt's, or a Copilot CLI message from another agent's (SA-386).
+    for (const im of e.role === 'user' || e.role === 'peer' ? e.images ?? [] : []) {
       if (drawable(im)) {
         byId.set(imageId(im), im);
       }
@@ -711,7 +771,7 @@ function shownModel(tab: TranscriptTab, probed?: Probed): string | undefined {
 /**
  * The level the session's last request ran at, which the effort picker starts on and a chat passes as `--effort` while
  * none is picked (SA-312, lastUsedEffort): nothing when it is the level a chat with no --effort runs at (`defaults`, as
- * shownDefaults gives them), or managed settings fix the level.
+ * shownDefaults gives them), or managed settings give the level.
  */
 function seedEffort(tab: TranscriptTab, defaults: ReturnType<typeof shownDefaults>): string | undefined {
   if (!isClaude(tab.session) || tab.draft || tab.run) {
@@ -768,7 +828,7 @@ function shownDefaults(tab: TranscriptTab, probed?: Probed) {
     modeReported: reported || undefined,
     model: d?.model,
     effort,
-    // SA-236: managed settings fix the level, so a pick on the chip does not override it.
+    // SA-236: the level is the one managed settings give; a pick on the chip overrides it (SA-475).
     effortManaged: !!managedEffort(d, model, process.env, report),
     // SA-241: a maxEffortLevel Claude Code clamps every level above to, a pick on the chip included.
     effortCap: effortCap(d, model, process.env, report),
@@ -810,13 +870,16 @@ function effortModel(tab: TranscriptTab, probed?: Probed): { model?: string; rep
   return canonicalModel(model) === canonicalModel(id) ? { model, report: {} } : { model };
 }
 
-/** What Claude Code's settings give a chat in the session's folder (Claude Code only), read now. */
-function readDefaults(session: SessionInfo): ClaudeDefaults | undefined {
+/**
+ * What Claude Code's settings give a chat in the session's folder (Claude Code only), read now. `managed`: the managed
+ * settings Claude Code last reported it applies (SA-192, claudeDefaults); undefined reads the managed files instead.
+ */
+function readDefaults(session: SessionInfo, managed: ManagedSettings | null | undefined): ClaudeDefaults | undefined {
   if (!isClaude(session)) {
     return undefined;
   }
   const folder = projectPath(session);
-  return claudeDefaults(settingsFiles(folder ? launchFolder(folder) : undefined));
+  return claudeDefaults(settingsFiles(folder ? launchFolder(folder) : undefined), process.env, undefined, managed);
 }
 
 /** The mode the picker shows for what Claude Code's settings give: a picker mode, or the CLI's name for one it lacks. */
@@ -831,8 +894,8 @@ const settingsShownMode = (d: ClaudeDefaults | undefined): string => {
  * no longer stands, so a chat that starts in Plan from the setting approves its plan into Ask me (SA-189). The mode the
  * session last ran in wins over the setting (resetMode, SA-312).
  */
-function applyStartMode(tab: ModeFields, session: SessionInfo): void {
-  tab.chatDefaults = readDefaults(session);
+function applyStartMode(tab: ModeFields, session: SessionInfo, managed: ManagedSettings | null | undefined): void {
+  tab.chatDefaults = readDefaults(session, managed);
   resetMode(tab, session);
 }
 
@@ -865,15 +928,31 @@ function resetMode(tab: ModeFields, session: SessionInfo): void {
 }
 
 /**
- * The to-do panel's contents (Claude Code's Chat here only): the list the log leaves, carried on through the calls of
- * the running chat the log does not have yet. Empty, which hides the panel, with no chat in the tab, or no list.
+ * The to-do panel's contents (Chat here): the list the log leaves, carried on through the calls of the running chat
+ * the log does not have yet. For Copilot CLI the list is its to-do database's (SA-389), read again when the chat has
+ * had a `session.todos_changed` since the last read. Empty, which hides the panel, with no chat in the tab, or no list.
  */
 function chatTodos(tab: TranscriptTab): string {
   const chat = tab.chat ?? tab.ending;
-  if (!chat || tab.run || !isClaude(tab.session)) {
+  if (!chat || tab.run || !canChatHere(tab.session)) {
     return '';
   }
-  return renderTodos(liveTodos(tab.todos, chat.live.pieces), !!chat.status.busy);
+  if (chat.live instanceof CopilotLive && chat.live.todosChanged !== tab.todosRead) {
+    tab.todosRead = chat.live.todosChanged;
+    const fromDb = readCopilotTodos(tab.session.filePath);
+    if (fromDb) {
+      tab.todos = TodoTracker.fromList(fromDb);
+    }
+  }
+  return renderTodos(liveTodos(tab.todos, chat.live.pieces), !!chat.status.busy, chatSpeaker(sourceOf(tab.session)).name);
+}
+
+/**
+ * The to-do list of a Copilot CLI session's main view (SA-389): its to-do database's, or undefined where there is none
+ * to read (then the log's update_todo list stands). None for other sources and for a run's view.
+ */
+function copilotDbTodos(session: SessionInfo, run: unknown): Todo[] | undefined {
+  return !run && sourceOf(session) === 'copilot-cli' ? readCopilotTodos(session.filePath) : undefined;
 }
 
 /**
@@ -925,6 +1004,48 @@ export interface ChatHooks {
   windowId?: string;
   /** Where Edit, then allow keeps its editable copies of Claude's proposals (SA-123). A temp folder when not given. */
   editsFolder?: string;
+  /** The agent vault's MCP server for the Claude Code processes the chats and keep-warm start (SA-430). */
+  vaultServer?: VaultServerHooks;
+  /** The agent vault items a session and its runs worked on (SA-437), for the header chip and Session details. */
+  vaultLinks?: TranscriptVaultHooks;
+}
+
+/** What the transcript tabs need from the extension for a session's vault items (SA-437). */
+export interface TranscriptVaultHooks {
+  /** The session's items; with `run`, that run's own. Undefined while the vault is not open or the session has none. */
+  chip(session: SessionInfo, run?: string): SessionChip | undefined;
+  /** An item's latest HANDOFF. */
+  handoff(key: string): LatestHandoff | undefined;
+  /** The items, or the vault, changed. */
+  onDidChange(listener: () => void): { dispose(): void };
+}
+
+/** A tab's vault items as last drawn: the chip and the rows, and the HANDOFF of the first. */
+interface TabVault {
+  chip: SessionChip;
+  handoff?: LatestHandoff & { key: string };
+}
+
+/** What the transcript tabs need from the extension for the agent vault server (SA-430). */
+export interface VaultServerHooks {
+  /**
+   * For a Claude Code process starting now: the inline `--mcp-config` JSON and what to remember about it, or undefined
+   * when it gets none (the switch is off, or the folder is not an agent vault yet, which this says once). Asked at each
+   * start, so a changed setting applies to the next process. `quiet` (keep-warm pings) never asks or warns: it gets
+   * only what an earlier start already allowed, and logs otherwise.
+   */
+  inline(opts?: { quiet?: boolean }): { json: string; record: Omit<VaultServerRecord, 'status'> } | undefined;
+  /**
+   * For a Copilot CLI process starting now (SA-431): the same config written to a file, whose path goes in
+   * `--additional-mcp-config @<file>`, and what to remember about it; undefined as for inline.
+   */
+  fileNow?(): { path: string; record: Omit<VaultServerRecord, 'status'> } | undefined;
+  /** The config file's path has `ch`, which a shell could act on, so it is not put on a command line: said once. */
+  unsafePath?(file: string, ch: string): void;
+  /** Remembers that session `id` was started with the server, or the server's status its chat's `init` reported. */
+  record(id: string, rec: Partial<VaultServerRecord>): void;
+  /** What was remembered about session `id`, for Session details. */
+  lookup(id: string): VaultServerRecord | undefined;
 }
 
 /** A chat's permission cards still waiting, oldest first: only the first can be answered. */
@@ -998,7 +1119,7 @@ const KEEP_WARM_CLOSE_WAIT_MS = 3_000;
 let chatLog: vscode.OutputChannel | undefined;
 
 /** The chat processes' stderr, starts and exits, in an output channel made on first use. */
-function logChat(line: string): void {
+export function logChat(line: string): void {
   try {
     chatLog ??= vscode.window.createOutputChannel?.('SessionsAI Chat');
     chatLog?.appendLine(`[${new Date().toLocaleTimeString()}] ${line}`);
@@ -1087,6 +1208,23 @@ export class TranscriptPanels {
       }
     },
     (line) => logChat(line),
+  );
+  /**
+   * SA-339: the skills a Copilot CLI tab's `/` menu offers, by folder (commandsFolder), from `copilot skill list --json`
+   * run in the folder and from each turn's `session.skills_loaded`. A changed list goes to the folder's Copilot CLI tabs.
+   */
+  private readonly copilotSkills = new CopilotSkillCatalog(
+    (folder) => this.readCopilotSkills(folder),
+    (folder) => {
+      const msg = { type: 'chatCommands', commands: copilotSlashMenu(this.copilotSkills.peek(folder)) };
+      for (const t of this.tabs()) {
+        if (!t.disposed && t.shown && isCopilotTab(t) && commandsFolder(t.session) === folder) {
+          panelPost(t, msg);
+        }
+      }
+    },
+    (line) => logChat(line),
+    e2eSkillsClock(),
   );
   /** Where `copilot help config` runs (copilotModelsLaunch), worked out again at most once a minute. */
   private copilotModelsWhere?: { at: number; key?: string };
@@ -1183,6 +1321,8 @@ export class TranscriptPanels {
       }
     });
     vscode.window.onDidChangeActiveTerminal(() => this.focusMovedElsewhere());
+    // The agent vault opened, closed or changed: each tab's vault chip and items follow (SA-437).
+    hooks.vaultLinks?.onDidChange(() => this.refreshVaultItems());
     this.applyEditorContextSetting();
   }
 
@@ -1226,6 +1366,12 @@ export class TranscriptPanels {
       launch: (id) => {
         const s = this.model.find(id);
         return s ? chatLaunch(s) : { error: 'The session is no longer there.' };
+      },
+      // The same agent vault server as the session's chat gets, only while it gets one (SA-430). Quiet: a ping nobody
+      // is watching never opens the personal-vault question or a warning (SA-447).
+      startArgs: () => {
+        const inline = this.hooks.vaultServer?.inline({ quiet: true });
+        return inline ? mcpConfigArgs(inline.json) : [];
       },
       spawn: (exe, args, cwd) => {
         const child = spawnChat(exe, args, cwd);
@@ -1515,6 +1661,9 @@ export class TranscriptPanels {
    */
   private async subagentProgress(tab: TranscriptTab, insights: SessionInsights): Promise<Map<string, RowProgress> | undefined> {
     const session = tab.session;
+    if (sourceOf(session) === 'copilot-cli') {
+      return this.copilotSubagentProgress(tab, insights);
+    }
     if (!isClaude(session) || !insights.subagents.some((a) => a.agentId)) {
       tab.runProgress = undefined;
       return undefined;
@@ -1559,6 +1708,111 @@ export class TranscriptPanels {
   }
 
   /**
+   * A Copilot CLI session's subagent runs (SA-343), read from its own log with the transcript. Running takes both: the
+   * log has no end for it (no `subagent.completed` or `.failed`, and a foreground run's `task` call has no result), and
+   * a Copilot CLI process has the session open, or this window's Chat here runs it, since a process that died leaves an
+   * unfinished run behind. Nothing here can stop one, and the Live notice does not list them.
+   */
+  private async copilotSubagentProgress(tab: TranscriptTab, insights: SessionInsights): Promise<Map<string, RowProgress> | undefined> {
+    tab.runProgress = undefined;
+    const runs = tab.copilotRuns;
+    if (!runs?.size || !insights.subagents.some((a) => a.agentId)) {
+      return undefined;
+    }
+    const session = tab.session;
+    const chatTab = tab.run ? this.tabs().find((t) => !t.run && !t.disposed && sessionKey(t.session) === sessionKey(session) && (t.chat ?? t.ending)) : tab;
+    let live = !!(chatTab?.chat ?? chatTab?.ending);
+    if (!live && [...runs.values()].some((p) => !p.finished)) {
+      const dir = copilotSessionDir(session.filePath);
+      live = !!dir && (await copilotSessionHolders(dir)).length > 0;
+    }
+    const out = new Map<string, RowProgress>();
+    for (const a of insights.subagents) {
+      const p = a.agentId ? runs.get(a.agentId) : undefined;
+      if (p && !out.has(a.agentId!)) {
+        out.set(a.agentId!, { ...p, running: live && !p.finished });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The agent vault server SessionsAI last started the tab's session with (SA-430, Copilot CLI since SA-431); none for a
+   * run, a new session's tab, or a VS Code chat.
+   */
+  private vaultServerFor(tab: TranscriptTab): VaultServerRecord | undefined {
+    const cli = isClaude(tab.session) || sourceOf(tab.session) === 'copilot-cli';
+    return tab.run || tab.draft || !cli ? undefined : this.hooks.vaultServer?.lookup(tab.session.id);
+  }
+
+  /**
+   * The agent vault items the tab's session, or its run, worked on (SA-437), with the first one's latest HANDOFF; none
+   * for a new session's tab, or while the vault is not open.
+   */
+  private vaultItemsFor(tab: TranscriptTab): TabVault | undefined {
+    const links = this.hooks.vaultLinks;
+    if (!links || tab.draft) {
+      return undefined;
+    }
+    try {
+      const chip = links.chip(tab.session, tab.run?.agentId);
+      if (!chip) {
+        return undefined;
+      }
+      const first = chip.owned[0];
+      const handoff = first ? links.handoff(first.key) : undefined;
+      return { chip, ...(handoff && first ? { handoff: { ...handoff, key: first.key } } : {}) };
+    } catch (err) {
+      logChat(`Agent vault items of ${tab.session.id}: ${(err as Error).message}`);
+      return undefined;
+    }
+  }
+
+  /** The vault changed (SA-437): each tab's vault chip and Session details follow, without reading its log again. */
+  private refreshVaultItems(): void {
+    for (const tab of this.tabs()) {
+      if (tab.vaultQueued || tab.disposed || !tab.shown || !tab.vaultDrawn) {
+        continue;
+      }
+      tab.vaultQueued = true;
+      tab.queue = tab.queue
+        .then(async () => {
+          tab.vaultQueued = false;
+          const drawn = tab.vaultDrawn;
+          if (tab.disposed || !tab.shown || !tab.insights || !drawn) {
+            return;
+          }
+          const items = this.vaultItemsFor(tab);
+          const chips = drawn.chipsBase + renderVaultChip(items);
+          const progress = await this.subagentProgress(tab, tab.insights);
+          const side = renderSideSections(tab.insights, projectPath(tab.session), progress, this.vaultServerFor(tab), items);
+          tab.vaultDrawn = { chipsBase: drawn.chipsBase, chips, keys: vaultKeys(items) };
+          const update: { type: 'update'; chips?: string; side?: string } = { type: 'update' };
+          if (chips !== drawn.chips) {
+            update.chips = chips;
+          }
+          if (side !== tab.sideHtml) {
+            tab.sideHtml = side;
+            update.side = side;
+          }
+          if (update.chips !== undefined || update.side !== undefined) {
+            panelPost(tab, update);
+          }
+        })
+        .catch(() => undefined);
+    }
+  }
+
+  /** The page's vault chip or a Session details row: the item at that place in the tab's list, never a key from the page. */
+  private openVaultItem(tab: TranscriptTab, arg: unknown): void {
+    const i = typeof arg === 'string' && /^\d+$/.test(arg) ? Number(arg) : -1;
+    const key = tab.vaultDrawn?.keys[i];
+    if (key) {
+      void vscode.commands.executeCommand(OPEN_VAULT_ITEM, key);
+    }
+  }
+
+  /**
    * Brings the details panel's subagent rows (and the notice's steps) up to date after a subagent's log grew, without
    * reading the session's own log again: only what each subagent log gained is read.
    */
@@ -1574,7 +1828,7 @@ export class TranscriptPanels {
           return;
         }
         const progress = await this.subagentProgress(tab, tab.insights);
-        const side = renderSideSections(tab.insights, projectPath(tab.session), progress);
+        const side = renderSideSections(tab.insights, projectPath(tab.session), progress, this.vaultServerFor(tab), this.vaultItemsFor(tab));
         if (side !== tab.sideHtml) {
           tab.sideHtml = side;
           panelPost(tab, { type: 'update', side });
@@ -1752,7 +2006,12 @@ export class TranscriptPanels {
    * folder has no list yet, the newest list of any other folder without that folder's own names, marked provisional
    * (the page says so, and asks for the folder's own list when `/` is typed).
    */
-  private commandsMenu(session: SessionInfo): { commands: SlashCommand[]; provisional?: true } {
+  private commandsMenu(session: SessionInfo): { commands: SlashCommand[]; provisional?: true; ask?: true } {
+    if (sourceOf(session) === 'copilot-cli') {
+      // SA-339: the folder's skills as known; the `/` menu asks for them (probeCommands), and they come as chatCommands.
+      const folder = commandsFolder(session);
+      return { commands: folder ? copilotSlashMenu(this.copilotSkills.peek(folder)) : [], ask: true };
+    }
     if (!isClaude(session)) {
       return { commands: slashMenu(sourceOf(session)) };
     }
@@ -1774,6 +2033,13 @@ export class TranscriptPanels {
   private async probeCommands(tab: TranscriptTab, provisional: boolean): Promise<void> {
     const session = tab.session;
     const folder = commandsFolder(session);
+    if (isCopilotTab(tab)) {
+      // SA-339: `/` typed in a Copilot CLI tab: the folder's skills are read when due (CopilotSkillCatalog.ask).
+      if (folder) {
+        this.copilotSkills.ask(folder);
+      }
+      return;
+    }
     // A chat of the tab's own has sent a message, so its turn's `init` brings the list: no second process for it.
     if (tab.run || tab.chat || !isClaude(session) || !folder) {
       return;
@@ -1861,10 +2127,10 @@ export class TranscriptPanels {
    * that it is checking, then the new figures or why there are none; the old figures stay. A click while a check is
    * running is ignored.
    */
-  private async checkLimits(auto = false): Promise<void> {
+  private async checkLimits(auto = false): Promise<UsageCheckResult | undefined> {
     const check = this.usageChecker.check();
     if (!check) {
-      return;
+      return undefined;
     }
     this.usageTriedAt = Date.now();
     this.postLimits({ type: 'limitsCheck', checking: true });
@@ -1882,6 +2148,32 @@ export class TranscriptPanels {
     // A long reason (a stderr line, a path) is cut to fit the line; the output channel has the whole of it. A check
     // that started by itself fails quietly: the reason is only in the output channel.
     this.postLimits({ type: 'limitsCheck', checking: false, error: r.ok || auto ? undefined : shortReason(r.error) });
+    return r;
+  }
+
+  /**
+   * The plan's usage figures for Start a Worker's warning (SA-460): the stored ones when read within `maxAgeMs` and no
+   * window has reset since; otherwise the same check as Check now (no turn, no tokens), whose figures are stored and
+   * shown on every tab's Plan usage line as Check now's are. A check already running is waited on, never doubled. It
+   * settles within the checker's own timeout. `progress` wraps the wait, when there is one. `error` says why none.
+   */
+  async freshLimits(maxAgeMs: number, progress: <T>(p: Promise<T>) => Promise<T> = (p) => p): Promise<{ limits?: UsageLimits; error?: string }> {
+    const stored = this.currentLimits();
+    if (usageFresh(stored, Date.now(), maxAgeMs)) {
+      return { limits: stored };
+    }
+    const r = await progress(this.usageChecker.current ?? this.checkLimits(true));
+    if (!r) {
+      return { error: 'the usage check could not be started' };
+    }
+    if (!r.ok) {
+      return { error: r.error };
+    }
+    if (!r.limits) {
+      return { error: r.billing.billing === 'usage' ? 'this login is billed by usage, so no plan limits apply' : 'this login is billed through the API, so no plan limits apply' };
+    }
+    // The merged figures, as stored: what the Plan usage line now shows.
+    return { limits: this.currentLimits() ?? r.limits };
   }
 
   /**
@@ -1926,6 +2218,13 @@ export class TranscriptPanels {
 
   private tabs(): TranscriptTab[] {
     return [...this.pinned.values(), ...(this.preview ? [this.preview] : [])];
+  }
+
+  /** The folder of each open transcript tab's session, a new chat's included (SA-459: a worktree in use is kept). */
+  openFolders(): string[] {
+    return this.tabs()
+      .map((t) => projectPath(t.session))
+      .filter((p): p is string => !!p);
   }
 
   /**
@@ -2156,11 +2455,11 @@ export class TranscriptPanels {
       const kept = switched && !tab.chatModePicked ? undefined : tab.chatFollows && !tab.chatModePicked ? tab.chatMode : chatModeFor(session, tab.chatMode);
       if (!kept) {
         tab.chatModePicked = false;
-        applyStartMode(tab, session);
+        applyStartMode(tab, session, this.managedTier());
       } else {
         tab.chatMode = kept;
         // What Claude Code's settings give may have changed since the tab read them.
-        tab.chatDefaults = readDefaults(session);
+        tab.chatDefaults = readDefaults(session, this.managedTier());
         if (!tab.chatModePicked && !tab.chat && isClaude(session)) {
           // No mode picked: the one the session last ran in may have moved on too (SA-312).
           resetMode(tab, session);
@@ -2219,9 +2518,13 @@ export class TranscriptPanels {
     oneClick = false,
     name?: string,
     source: 'claude' | 'copilot-cli' = 'claude',
+    workerSettings?: WorkerSettingsHandle,
   ): Promise<'sent' | 'unsent' | 'closed'> {
     const tab = this.create({ ...draftSession(cwd, undefined, source), agent, ...(name ? { title: name } : {}) }, [], false);
     tab.draft = { cwd, agent, ...(oneClick ? { oneClick } : {}), ...(name ? { name } : {}) };
+    if (workerSettings) {
+      tab.workerSettings = workerSettings;
+    }
     await this.render(tab);
     if (first === undefined) {
       return 'unsent';
@@ -2273,7 +2576,12 @@ export class TranscriptPanels {
    * whose log is gone gets a message instead.
    */
   async openSubagent(session: SessionInfo, agentId: string, keepOpen = false): Promise<void> {
-    const run = isClaude(session) ? await findSubagentRun(session.filePath, session.id, agentId) : undefined;
+    const run = isClaude(session)
+      ? await findSubagentRun(session.filePath, session.id, agentId)
+      : sourceOf(session) === 'copilot-cli'
+        ? // A Copilot CLI run's records are in the session's own log (SA-343).
+          findCopilotSubagentRun(await fs.readFile(session.filePath, 'utf8').catch(() => ''), session.filePath, agentId)
+        : undefined;
     if (!run?.file) {
       vscode.window.showInformationMessage("This subagent run's log is no longer on disk, so only what the session recorded of it can be shown.");
       return;
@@ -2298,7 +2606,7 @@ export class TranscriptPanels {
       chatMode: '',
       focusMovesAtOpen: this.focusMoves,
     };
-    applyStartMode(tab, session);
+    applyStartMode(tab, session, this.managedTier());
     if (preview) {
       this.preview = tab;
     } else {
@@ -2306,6 +2614,8 @@ export class TranscriptPanels {
     }
     panel.onDidDispose(() => {
       tab.disposed = true;
+      // A worker's tab lets go of its settings file (SA-438), which a later cleanup may then remove.
+      tab.workerSettings?.dispose();
       this.setFocused(tab, false);
       tab.watcher?.disposable.dispose();
       tab.watcher = undefined;
@@ -2442,6 +2752,12 @@ export class TranscriptPanels {
             await this.openSubagent(tab.session, msg.arg);
           }
           break;
+        case 'openVaultItem':
+          this.openVaultItem(tab, msg.arg);
+          break;
+        case 'pickVaultItem':
+          void vscode.commands.executeCommand(SESSION_VAULT_ITEM_COMMAND, tab.session, 'pick');
+          break;
         case 'openParent':
           if (tab.run) {
             await this.open(tab.session);
@@ -2493,6 +2809,14 @@ export class TranscriptPanels {
           // and the tab says why and offers Continue in new session.
           if (isClaude(tab.session) && typeof msg.text === 'string' && isClearCommand(msg.text)) {
             tab.notice = tab.draft ? DRAFT_CLEAR_NOTICE : CLEAR_NOTICE;
+            this.postChat(tab);
+            panel.webview.postMessage({ type: 'sendFailed' });
+            break;
+          }
+          // `/rewind` as a turn only gets "isn't available in this environment" back (SA-330): it stays in the box, and
+          // the tab points at the Rewind button on a prompt.
+          if (isClaude(tab.session) && typeof msg.text === 'string' && isRewindCommand(msg.text)) {
+            tab.notice = REWIND_COMMAND_NOTICE;
             this.postChat(tab);
             panel.webview.postMessage({ type: 'sendFailed' });
             break;
@@ -2675,9 +2999,10 @@ export class TranscriptPanels {
           await this.backToChat(tab);
           break;
         case 'chatRewind':
-          // Rewind on a prompt (SA-324): the prompt's uuid, the latest prompt the page shows, and the prompt's text.
+          // Rewind on a prompt (SA-324): the prompt's uuid, the latest prompt the page shows, the prompt's text, and its
+          // images' thumbnail ids (SA-330), and whether it was taken into a running turn (SA-408).
           if (typeof msg.uuid === 'string' && msg.uuid) {
-            await this.chatRewind(tab, msg.uuid, typeof msg.seen === 'string' && msg.seen ? msg.seen : undefined, typeof msg.prompt === 'string' ? msg.prompt : '');
+            await this.chatRewind(tab, msg.uuid, typeof msg.seen === 'string' && msg.seen ? msg.seen : undefined, typeof msg.prompt === 'string' ? msg.prompt : '', msg.images, msg.midTurn === true);
           }
           break;
         case 'checkLimits':
@@ -2955,7 +3280,7 @@ export class TranscriptPanels {
       };
       if (tab.chatFollows) {
         // Read again as the chat starts: the picker showed what the settings said when the tab last read them.
-        tab.chatDefaults = readDefaults(session);
+        tab.chatDefaults = readDefaults(session, this.managedTier());
         tab.chatMode = settingsShownMode(tab.chatDefaults);
       }
       const mode = tab.chatMode;
@@ -2964,6 +3289,11 @@ export class TranscriptPanels {
       const effortSeed = seedEffort(tab, shownDefaults(tab, probed));
       // SA-371: how far the tab's copy of the log went when the chat's current turn started (none before its first).
       let turn: { seen?: number } | undefined;
+      // SA-430: the agent vault server the running process was started with, if any, and the status its init reported.
+      // A new session has no id until its first init, which comes before onSessionId, so both wait for it there.
+      let vaultStart: Omit<VaultServerRecord, 'status'> | undefined;
+      let vaultStatus: string | undefined;
+      const chatSessionId = () => (tab.draft ? tab.draft.sessionId : session.id);
       tab.chat =
         sourceOf(session) === 'copilot-cli'
           ? new CopilotChat({
@@ -2971,10 +3301,45 @@ export class TranscriptPanels {
               // A new session's tab starts one (no --resume), or resumes the one its earlier chat started (SA-336).
               sessionId: tab.draft ? tab.draft.sessionId : session.id,
               onSessionId: (id) => {
+                if (vaultStart) {
+                  this.hooks.vaultServer?.record(id, { ...vaultStart, status: vaultStatus });
+                }
                 if (tab.draft && !tab.draft.sessionId) {
                   tab.draft.sessionId = id;
                   // Its log is on disk by now: the model reads it, and the tab takes it (adopt).
                   void this.model.reload();
+                }
+              },
+              // SA-431: the runtime and each process per message get the agent vault server, as Claude's do (SA-430).
+              startArgs: (shell) => {
+                const file = this.hooks.vaultServer?.fileNow?.();
+                vaultStart = undefined;
+                vaultStatus = undefined;
+                if (!file) {
+                  return [];
+                }
+                // Through cmd.exe the path is one argument only in double quotes, and only if cmd.exe acts on nothing in it.
+                const unsafe = shell ? unsafeShellPath(file.path) : undefined;
+                if (unsafe !== undefined) {
+                  this.hooks.vaultServer?.unsafePath?.(file.path, unsafe);
+                  return [];
+                }
+                vaultStart = file.record;
+                const id = chatSessionId();
+                if (id) {
+                  this.hooks.vaultServer?.record(id, { ...file.record, status: undefined });
+                }
+                return copilotMcpConfigArgs(file.path, { quoted: shell });
+              },
+              onMcpStatus: (ev) => {
+                const status = copilotAgentVaultStatus(ev);
+                if (!vaultStart || !status) {
+                  return;
+                }
+                vaultStatus = status;
+                const id = chatSessionId();
+                if (id) {
+                  this.hooks.vaultServer?.record(id, { status });
                 }
               },
               mode: isCopilotMode(mode) ? mode : DEFAULT_COPILOT_MODE,
@@ -3007,18 +3372,53 @@ export class TranscriptPanels {
                 // A typed id the account does not have is not offered again (SA-355).
                 tab.chatModelsTyped = tab.chatModelsTyped?.filter((m) => m !== refused);
               },
+              // SA-339: the skills the turn loaded are the folder's `/` menu from now on.
+              onSkillsLoaded: (data) => {
+                const folder = commandsFolder(tab.session);
+                const skills = folder ? skillsFromSkillsLoaded(data) : undefined;
+                if (folder && skills) {
+                  this.copilotSkills.set(folder, skills);
+                }
+              },
               launch: () => copilotLaunch(tab.session),
               spawn: spawnCopilot,
+              // SA-395: one long-lived runtime process for the tab, or a process per message where it cannot be used.
+              runtime: true,
             })
           : new ClaudeChat({
               ...common,
               // A new session's tab starts one (no --resume), or resumes the one its earlier chat started.
               sessionId: tab.draft ? tab.draft.sessionId : session.id,
               onSessionId: (id) => {
+                if (vaultStart) {
+                  this.hooks.vaultServer?.record(id, { ...vaultStart, status: vaultStatus });
+                }
                 if (tab.draft && !tab.draft.sessionId) {
                   tab.draft.sessionId = id;
                   // Its log is on disk by now (doc section 15): the model reads it, and the tab takes it (adopt).
                   void this.model.reload();
+                }
+              },
+              // Each process gets the agent vault server again, built from the settings as they are now (SA-430).
+              startArgs: () => {
+                const inline = this.hooks.vaultServer?.inline();
+                vaultStart = inline?.record;
+                vaultStatus = undefined;
+                const id = chatSessionId();
+                if (inline && id) {
+                  this.hooks.vaultServer?.record(id, { ...inline.record, status: undefined });
+                }
+                // A worker's tab (SA-438): its repo's settings, written again for each process, as a file's path.
+                return [...(inline ? mcpConfigArgs(inline.json) : []), ...(tab.workerSettings?.args() ?? [])];
+              },
+              onInit: (init) => {
+                if (!vaultStart || !init.agentVault) {
+                  return;
+                }
+                vaultStatus = init.agentVault;
+                const id = chatSessionId();
+                if (id) {
+                  this.hooks.vaultServer?.record(id, { status: init.agentVault });
                 }
               },
               mode: isPermissionMode(mode) ? mode : 'ask',
@@ -3149,11 +3549,15 @@ export class TranscriptPanels {
    * Rewind on the prompt `uuid` (SA-324): back to before it, in the chat's own process, with the files Claude changed
    * since if the user asks. With no process up, one is started first, after the same checks as a first message. The
    * dry run of `rewind_files` lists the files for the confirm, a VS Code modal; then the conversation goes first and
-   * the files after, as tested (docs/dev/rewind-and-checkpoints.md). The cut prompt's text goes back in the box. Refused,
+   * the files after, as tested (docs/dev/rewind-and-checkpoints.md). The cut prompt's text and images go back in the
+   * box. Code Only (SA-330) sends only the files' request and leaves the conversation and the box alone. Refused,
    * with the reason in the chat, when it cannot go (rewindState), also when that changed between the confirm and the
-   * request (ClaudeChat checks again before writing).
+   * request (ClaudeChat checks again before writing). `midTurn`: a prompt taken into a running turn (SA-408), which has
+   * no file checkpoint, so no dry run is made and the confirm offers Conversation Only. With background shells started
+   * in the turns the rewind cuts, Stop Them and Rewind (SA-421) stops them first, then rewinds as the first button does;
+   * if the rewind still can't go, the chat says so and the conversation stays as it was.
    */
-  private async chatRewind(tab: TranscriptTab, uuid: string, seen: string | undefined, prompt: string): Promise<void> {
+  private async chatRewind(tab: TranscriptTab, uuid: string, seen: string | undefined, prompt: string, imageIds: unknown, midTurn = false): Promise<void> {
     const state = this.rewindState(tab);
     if (!state.offered) {
       return;
@@ -3167,6 +3571,9 @@ export class TranscriptPanels {
     this.clearNotice(tab);
     tab.rewinding = true;
     this.postChatState(tab);
+    // The session's run views hold their messages too until it ends (SA-439): one passed on meanwhile would be a turn
+    // of the main session, which the rewind then cuts.
+    this.refreshRunBoxes(tab.session);
     try {
       if (!tab.chat?.active && !(await this.mayStartChat(tab))) {
         return;
@@ -3178,7 +3585,7 @@ export class TranscriptPanels {
       if (!(chat instanceof ClaudeChat) || !(await chat.readyForRewind())) {
         return;
       }
-      const dry = await chat.rewindFiles(uuid, true);
+      const dry = midTurn ? undefined : await chat.rewindFiles(uuid, true);
       if (tab.disposed) {
         return;
       }
@@ -3188,31 +3595,88 @@ export class TranscriptPanels {
         chat.rewindNotice(`Can't rewind now: ${now}.`, 'error');
         return;
       }
-      const background = unorphaned(tab.tasks ?? [], this.holders(tab.session)).length;
-      const ask = rewindConfirm(prompt, dry, tab.session.cwd, background);
-      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'confirm', buttons: ask.buttons, files: dry.filesChanged.length, canRewind: dry.canRewind });
-      const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ...ask.buttons);
-      if (!pick || tab.disposed) {
+      // The background tasks still running, by what a conversation rewind does to them (SA-421): those launched in the
+      // turns it cuts are found on the log's branch from this prompt on.
+      const running = unorphaned(tab.tasks ?? [], this.holders(tab.session));
+      const cutIds = running.length ? tasksLaunchedFrom(await fs.readFile(tab.session.filePath, 'utf8').catch(() => ''), uuid) : new Set<string>();
+      if (tab.disposed) {
         return;
       }
-      const conversation = await chat.rewindConversation(uuid, seen);
-      if (!conversation.rewound) {
-        chat.rewindNotice(`Could not rewind: ${(conversation.error ?? '').replace(/\.?\s*$/, '.')}`, 'error');
+      const cut = running.filter((t) => cutIds.has(t.id));
+      const cutShells = cut.filter((t) => t.kind === 'shell');
+      const background = { cutAgents: cut.length - cutShells.length, cutShells: cutShells.length, kept: running.length - cut.length };
+      const ask = rewindConfirm(prompt, dry, tab.session.cwd, background);
+      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'confirm', buttons: ask.buttons, files: dry?.filesChanged.length ?? 0, canRewind: dry?.canRewind ?? false, midTurn, background });
+      const asked = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ...ask.buttons);
+      if (!asked || tab.disposed) {
+        return;
+      }
+      let pick = asked;
+      let stopped: number | undefined;
+      if (asked === REWIND_STOP_FIRST && ask.stopThen) {
+        // Stop Them and Rewind (SA-421): the shells from the cut turns are stopped as each one's own Stop does, then the
+        // rewind goes as the first button's, once Claude Code has finished any turn of its own the stops started.
+        stopped = await this.stopForRewind(tab, chat, cutShells);
+        if (tab.disposed) {
+          return;
+        }
+        const why = await chat.waitForRewind(0, STOP_THEN_REWIND_CAP_MS);
+        if (tab.disposed) {
+          return;
+        }
+        if (why) {
+          chat.rewindNotice(stopFirstRefusal(stopped, why), 'error');
+          e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'refused', pick: asked, why });
+          return;
+        }
+        pick = ask.stopThen;
+      }
+      if (pick === REWIND_CODE && dry) {
+        // Code Only (SA-330): the files alone; the transcript and the box stay as they are. Never offered mid-turn.
+        const files = await chat.rewindFiles(uuid, false);
+        const done = rewindCodeNotice(files, dry.filesChanged.length);
+        chat.rewindNotice(done.text, done.tone);
+        e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'done', pick, files: files.canRewind });
+        return;
+      }
+      // The prompt's images, read before the rewind: the transcript is drawn again without the prompt once it has gone,
+      // and the tab then no longer knows where they are in the log.
+      const shown = tab.images;
+      const images = shown ? await rewoundImages(shown.file, shown.byId, imageIds) : { images: [], missing: 0 };
+      if (tab.disposed) {
+        return;
+      }
+      // A turn Claude Code runs by itself after a stop (as for a stopped agent) refuses the rewind until it ends: once it
+      // has, the rewind is tried again, once (rewindConversationAfterStops).
+      const step = await rewindConversationAfterStops({
+        stopped,
+        rewind: () => chat.rewindConversation(uuid, seen),
+        wait: () => chat.waitForRewind(STOP_THEN_REWIND_START_MS, STOP_THEN_REWIND_CAP_MS),
+        gone: () => !!tab.disposed,
+        onRetry: (reason) => e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'retry', reason }),
+      });
+      const conversation = step.conversation;
+      if (!conversation) {
+        if (step.notice) {
+          chat.rewindNotice(step.notice, 'error');
+        }
         return;
       }
       const files = pick === REWIND_BOTH ? await chat.rewindFiles(uuid, false) : undefined;
-      const done = rewindDoneNotice(files);
+      const done = rewindDoneNotice(files, images.images.length, images.missing);
       chat.rewindNotice(done.text, done.tone);
-      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'done', pick, files: files?.canRewind });
-      if (conversation.prefillText && !tab.disposed) {
-        // The cut prompt, to edit and send again, ahead of anything already typed (as Edit on a queued message).
-        panelPost(tab, { type: 'chatRestore', text: conversation.prefillText, focus: true, here: true });
+      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'done', pick: asked, files: files?.canRewind, images: images.images.length, ...(stopped !== undefined ? { stopped } : {}) });
+      if ((conversation.prefillText || images.images.length) && !tab.disposed) {
+        // The cut prompt, to edit and send again, ahead of anything already typed (as Edit on a queued message), with
+        // its images (SA-330).
+        panelPost(tab, { ...restoreMessage([conversation.prefillText ?? ''], images.images), focus: true, here: true });
       }
     } finally {
       tab.rewinding = false;
       if (!tab.disposed) {
         this.postChat(tab);
       }
+      this.refreshRunBoxes(tab.session);
     }
   }
 
@@ -3493,10 +3957,20 @@ export class TranscriptPanels {
         if (this.defaultsProber.busy(model)) {
           continue;
         }
+        const tierText = (): string => {
+          const tier = this.managedTier();
+          return tier === undefined ? '(the files)' : JSON.stringify(tier);
+        };
+        const managedBefore = model === undefined ? tierText() : undefined;
         void this.defaultsProber.probe(model, stamp)?.then((r) => {
           if (r.ok) {
+            // SA-192: Claude Code said which managed settings it applies, and that changed what the tabs read.
+            const managedMoved = managedBefore !== undefined && tierText() !== managedBefore;
             for (const t of this.tabs()) {
               if (!t.disposed && !t.run && isClaude(t.session)) {
+                if (managedMoved) {
+                  this.rereadDefaults(t, true);
+                }
                 this.postChatState(t);
               }
             }
@@ -3505,6 +3979,34 @@ export class TranscriptPanels {
       }
     }
     return shownDefaults(tab, (model) => this.defaultsProber.answer(model));
+  }
+
+  /**
+   * The managed settings Claude Code last reported it applies (SA-192), from the probe with no model: null for none,
+   * undefined before it has answered, when it cannot say, or when its answer was given before the managed files last
+   * changed (claudeDefaults then reads the managed files, until it answers again). The sidebar's Permission Mode for New
+   * Chats… reads it too.
+   */
+  managedTier(): ManagedSettings | null | undefined {
+    return this.defaultsProber.managed(undefined, this.defaultsStamp());
+  }
+
+  /**
+   * Reads Claude Code's settings for a tab again, as a terminal's return does: picks made in the tab stay, and with no
+   * chat and no mode picked the mode follows them again. `onlyIfChanged`: a tab whose settings read the same is left
+   * as it is.
+   */
+  private rereadDefaults(t: TranscriptTab, onlyIfChanged = false): void {
+    const fresh = readDefaults(t.session, this.managedTier());
+    if (onlyIfChanged && JSON.stringify(fresh) === JSON.stringify(t.chatDefaults)) {
+      return;
+    }
+    t.chatDefaults = fresh;
+    if (!t.chatModePicked && !t.chat && isClaude(t.session)) {
+      resetMode(t, t.session);
+    } else if (t.chatFollows && !t.chat) {
+      t.chatMode = settingsShownMode(t.chatDefaults);
+    }
   }
 
   /**
@@ -3522,24 +4024,41 @@ export class TranscriptPanels {
   }
 
   /**
+   * SA-339: `copilot skill list --json` in `folder` (the copilot a turn would run there), resolving to what it printed.
+   * Rejects when there is no copilot to run, the folder is gone, or the command fails.
+   */
+  private readCopilotSkills(folder: string): Promise<string> {
+    const where = copilotModelsLaunch();
+    if ('error' in where) {
+      return Promise.reject(new Error(where.error));
+    }
+    const cwd = launchFolder(folder);
+    if (!cwd || !existsSync(cwd)) {
+      return Promise.reject(new Error('the folder does not exist'));
+    }
+    return readCopilotOutput(where, ['skill', 'list', '--json'], cwd, COPILOT_SKILLS_TIMEOUT_MS, COPILOT_SKILLS_MAX_BYTES);
+  }
+
+  /**
    * What a defaults probe's answer depends on besides the model: the executable (a Claude Code update can change a
-   * model's default) and the user's settings file, which the probe reads. Worked out again at most once a minute, since
-   * the chat bar is drawn often; a change asks every model again.
+   * model's default), the user's settings file, which the probe reads, and the managed files (SA-192). The first two are
+   * worked out again at most once a minute, since the chat bar is drawn often; the managed files every time, which is a
+   * few stats, so a managed file edited, added or removed counts at once (managedTier). A change asks every model again.
    */
   private defaultsStamp(): string {
-    const now = Date.now();
-    if (this.defaultsStampCache && now - this.defaultsStampCache.at < 60_000) {
-      return this.defaultsStampCache.value;
-    }
-    const where = usageCheckLaunch();
     const stampOf = (file: string): string => {
       const s = statSync(file, { throwIfNoEntry: false });
       return s ? `${s.size}:${s.mtimeMs}` : '-';
     };
-    const exe = 'error' in where ? '' : `${where.exe}@${stampOf(where.exe)}`;
-    const value = `${exe}|${stampOf(settingsFiles(undefined).user)}`;
-    this.defaultsStampCache = { at: now, value };
-    return value;
+    const files = settingsFiles(undefined);
+    const managed = files.managed.map((f) => `${path.basename(f)}:${stampOf(f)}`).join(',');
+    const now = Date.now();
+    if (!this.defaultsStampCache || now - this.defaultsStampCache.at >= 60_000) {
+      const where = usageCheckLaunch();
+      const exe = 'error' in where ? '' : `${where.exe}@${stampOf(where.exe)}`;
+      this.defaultsStampCache = { at: now, value: `${exe}|${stampOf(files.user)}` };
+    }
+    return `${this.defaultsStampCache.value}|${managed}`;
   }
 
   /**
@@ -3686,6 +4205,13 @@ export class TranscriptPanels {
    */
   private async runState(tab: TranscriptTab): Promise<{ send: string; stop: string; stopping: boolean; own?: SubagentProgress }> {
     const run = tab.run;
+    if (run?.agentId && sourceOf(tab.session) === 'copilot-cli') {
+      // Neither a message nor a Stop can reach a Copilot CLI subagent (SA-343); the header's chip is from the log.
+      const own = tab.copilotRuns?.get(run.agentId);
+      return own?.finished
+        ? { send: RUN_FINISHED_REASON, stop: STOP_FINISHED_REASON, stopping: false, own }
+        : { send: COPILOT_RUN_MESSAGE_REASON, stop: COPILOT_RUN_STOP_REASON, stopping: false, ...(own ? { own } : {}) };
+    }
     if (!run?.agentId || !isClaude(tab.session)) {
       return { send: RUN_FINISHED_REASON, stop: STOP_FINISHED_REASON, stopping: false };
     }
@@ -3696,14 +4222,19 @@ export class TranscriptPanels {
     const background = known ? !!known.background : run.background;
     // A background run the main session no longer lists has been reported on or stopped, whatever its own log says.
     // One a resuming process called unfinished is still listed while a process from before its launch holds the
-    // session, which may be running it (SA-306).
-    const dropped =
-      !!known?.background &&
-      !!parent?.tasks &&
-      !unorphaned(parent.tasks, this.holders(tab.session)).some((t) => t.kind === 'agent' && t.id === run.agentId);
+    // session, which may be running it (SA-306). One whose launch a rewind cut has ended too, though the re-read
+    // transcript no longer lists it and its own log may lack the interrupt row (SA-439).
+    const finished = runEnded({
+      ownFinished: !!own?.finished,
+      listedBackground: !!known?.background,
+      running: parent?.tasks ? unorphaned(parent.tasks, this.holders(tab.session)).some((t) => t.kind === 'agent' && t.id === run.agentId) : undefined,
+      cutByRewind: !!parent?.rewoundAgents?.has(run.agentId),
+    });
     // A foreground run whose call has its result in the main log has ended too.
     const returned = !!known && !known.background && !known.pending;
-    const finished = !!own?.finished || dropped;
+    // While the main session's chat rewinds, a message passed on now would be a turn the rewind cuts (SA-439).
+    const key = sessionKey(tab.session);
+    const rewinding = this.tabs().some((t) => !t.run && !t.disposed && sessionKey(t.session) === key && !!t.rewinding);
     // The same chat rule as the cards' and rows' Stop (canStopSubagents): none while another process has the session
     // open (SA-302), whose process runs the subagent. A message from here would start a second copy of it (SA-305).
     const elsewhere = this.liveElsewhere(tab.session).length > 0;
@@ -3712,7 +4243,7 @@ export class TranscriptPanels {
       this.stopping.delete(`${sessionKey(tab.session)}#${run.agentId}`);
     }
     return {
-      send: runMessageBlock({ finished, elsewhere, chat: !!parent, background }) ?? '',
+      send: runMessageBlock({ finished, rewinding, elsewhere, chat: !!parent, background }) ?? '',
       stop,
       stopping: !stop && this.stopping.has(`${sessionKey(tab.session)}#${run.agentId}`),
       // Its own log as read just now: the header's model and effort chip comes from it (SA-281).
@@ -3904,6 +4435,32 @@ export class TranscriptPanels {
       }, STOPPING_HOLD_MS).unref?.();
     }
     this.refreshStops(session);
+  }
+
+  /**
+   * Stop Them and Rewind's stops (SA-421): each of `shells` stopped by the chat as its own Stop Shell does (stopTask),
+   * all at once, its row saying "Stopping…" meanwhile. Resolves how many Claude Code said it stopped.
+   */
+  private async stopForRewind(tab: TranscriptTab, chat: ClaudeChat, shells: RunningTask[]): Promise<number> {
+    const session = tab.session;
+    const keys = shells.map((t) => `${sessionKey(session)}#${t.id}`);
+    keys.forEach((k) => this.shellStopping.add(k));
+    this.refreshStops(session);
+    e2eRecord({ event: 'rewind', session: session.id, phase: 'stop', taskIds: shells.map((t) => t.id) });
+    const results = await Promise.all(shells.map((t) => chat.stopTask(t.id)));
+    results.forEach((r, i) => {
+      if (r === 'not-running') {
+        this.shellStopping.delete(keys[i]);
+      }
+    });
+    // Stopped: "Stopping…" stays until the main log's next read drops the row, or for a few seconds at most.
+    setTimeout(() => {
+      if (keys.map((k) => this.shellStopping.delete(k)).some(Boolean)) {
+        this.refreshStops(session);
+      }
+    }, STOPPING_HOLD_MS).unref?.();
+    this.refreshStops(session);
+    return results.filter((r) => r === 'stopped').length;
   }
 
   /** Every open tab of the session draws its subagents' and shells' Stops again: one was pressed, or settled (SA-280). */
@@ -4211,13 +4768,8 @@ export class TranscriptPanels {
         continue;
       }
       // What the terminal changed in Claude Code's settings shows on the pickers' defaults; picks made here stay.
-      t.chatDefaults = readDefaults(t.session);
-      if (!t.chatModePicked && !t.chat && isClaude(t.session)) {
-        // The mode the session last ran in may be the terminal's now (SA-312).
-        resetMode(t, t.session);
-      } else if (t.chatFollows && !t.chat) {
-        t.chatMode = settingsShownMode(t.chatDefaults);
-      }
+      // The mode the session last ran in may be the terminal's now (SA-312).
+      this.rereadDefaults(t);
       if (early && t === out.tab) {
         t.notice = terminalNotices(t.session).exited(code);
       } else if (t.notice && TERMINAL_HELD_NOTICES.has(t.notice)) {
@@ -4382,7 +4934,17 @@ export class TranscriptPanels {
     const sig = draft ? '' : logSignature(await fs.stat(file).catch(() => undefined));
     if (!full) {
       // A tab whose log did not change is left alone; so is one not drawn yet, which a full draw is on its way to.
-      if (!tab.shown || tab.shown.file !== file || tab.shown.sig === sig) {
+      if (!tab.shown || tab.shown.file !== file) {
+        return;
+      }
+      if (tab.shown.sig === sig) {
+        // The log is as this tab drew it, but the model may have read it later than the tab did: a new session's
+        // name appended between the model's read and the tab's adopt draw (SA-405). The tab's title follows the model.
+        const fresh = run ? undefined : this.model.find(sessionKey(tab.session));
+        if (fresh) {
+          tab.session = fresh;
+          panel.title = fresh.title;
+        }
         return;
       }
       // The session's stats come from the model, which has re-read the log by the time it fires.
@@ -4410,6 +4972,14 @@ export class TranscriptPanels {
       if (draft) {
         entries = [];
         tab.tasks = undefined;
+        tab.copilotRuns = undefined;
+      } else if (run?.file && run.agentId && sourceOf(session) === 'copilot-cli') {
+        // A Copilot CLI run's records are in the session's own log (SA-343): its view is the records with its agent id.
+        const raw = await fs.readFile(run.file);
+        const progress = new Map<string, SubagentProgress>();
+        entries = parseCopilotTranscript(raw.toString('utf8'), { agentId: run.agentId, progress });
+        tab.copilotRuns = progress;
+        tab.tasks = undefined;
       } else if (run?.file) {
         // The run's own log, with the runs it started itself as their cards (SA-295), so a running one can be stopped
         // from here as from the session's view; and what it launched in the background with no word of ending.
@@ -4426,8 +4996,10 @@ export class TranscriptPanels {
         logText = raw.toString('utf8');
         const read = parseTranscriptAndTasks(session, logText, subagents);
         entries = read.entries;
+        tab.copilotRuns = read.copilotRuns;
         fixImageRanges(raw, entries);
         tab.tasks = read.tasks && (await settleWaitingFromDisk(read.tasks, session.filePath, session.id));
+        tab.rewoundAgents = read.cutByRewind;
       }
     } catch (err) {
       // A live update that cannot read the log (moved, mid-rewrite) keeps the page as it is.
@@ -4437,7 +5009,15 @@ export class TranscriptPanels {
       return;
     }
     const insights = collectInsights(entries);
-    tab.todos = !run && isClaude(session) ? todoTracker(entries) : undefined;
+    // A Copilot CLI session's to-dos are in its database, not its log (SA-389); an update_todo list from the log stands
+    // where there is no database to read.
+    const dbTodos = draft ? undefined : copilotDbTodos(session, run);
+    if (dbTodos) {
+      insights.todos = dbTodos;
+    }
+    tab.todos = run || !canChatHere(session) ? undefined : dbTodos ? TodoTracker.fromList(dbTodos) : todoTracker(entries);
+    const liveNow = (tab.chat ?? tab.ending)?.live;
+    tab.todosRead = liveNow instanceof CopilotLive ? liveNow.todosChanged : undefined;
     await resolveQuietCommits(session, insights);
     if (tab.disposed && !full) {
       return;
@@ -4483,6 +5063,7 @@ export class TranscriptPanels {
               todos: chatTodos(tab),
               commands: menu?.commands,
               commandsProvisional: menu?.provisional,
+              commandsAsk: menu?.ask,
             }
           : undefined,
       liveNotice: run ? undefined : this.liveHtml(tab),
@@ -4493,6 +5074,8 @@ export class TranscriptPanels {
       highlight: tab.highlight,
       preview: tab.preview,
       insights,
+      vaultServer: this.vaultServerFor(tab),
+      vaultItems: this.vaultItemsFor(tab),
       subagentProgress,
       hasClaudeCode: this.hasClaudeCode(),
       cspSource: webview.cspSource,
@@ -4531,6 +5114,7 @@ export class TranscriptPanels {
     tab.runStop = runStop;
     tab.liveHtml = options.liveNotice;
     tab.sideHtml = parts.side;
+    tab.vaultDrawn = { chipsBase: parts.chipsBase, chips: parts.chips, keys: vaultKeys(options.vaultItems) };
     tab.shown = { file, sig, blocks: parts.blocks, shape: parts.shape };
     tab.drawn = subagentProgress?.size ? { entries, showThinking, running: runningKey(entries, subagentProgress), subagent: options.subagent } : undefined;
     tab.images = { file, byId: promptImages(entries) };
@@ -4829,6 +5413,29 @@ function resolveEnv() {
 const COPILOT_STAND_IN_ENV = 'SESSIONSAI_E2E_COPILOT';
 
 /**
+ * End-to-end tests only (SA-404): a file holding a number of milliseconds that the skill catalog's clock runs ahead by,
+ * so a scenario can age the list past its ten minutes without waiting. Ignored in production mode (e2eEnv), and with no
+ * file or no number the clock is the real one.
+ */
+const SKILLS_CLOCK_ENV = 'SESSIONSAI_E2E_SKILLS_CLOCK';
+
+function e2eSkillsClock(): (() => number) | undefined {
+  const file = e2eEnv(SKILLS_CLOCK_ENV);
+  if (!file) {
+    return undefined;
+  }
+  return () => {
+    let ahead = 0;
+    try {
+      ahead = Number(readFileSync(file, 'utf8').trim()) || 0;
+    } catch {
+      // No file yet: the real clock.
+    }
+    return Date.now() + ahead;
+  };
+}
+
+/**
  * Starts one Copilot CLI turn: copilot.exe without a shell, or an npm .cmd shim through cmd.exe (its arguments are
  * fixed flags and the session id; the message goes on stdin). Stop kills the whole process tree (taskkill /T on
  * Windows, the turn's own process group on macOS and Linux), so a shim's copilot and the commands it runs go with it.
@@ -4869,17 +5476,22 @@ function copilotModelsLaunch(): { exe: string; shell?: boolean } | { error: stri
   return 'error' in found ? found : { exe: found.exe, shell: found.shell };
 }
 
-/**
- * Runs `copilot help config` and resolves to what it printed, or rejects when it fails, exits other than 0 or takes
- * longer than COPILOT_MODELS_TIMEOUT_MS (killed then, its whole tree as a turn's is). Its arguments are fixed, so an npm
- * .cmd shim runs through cmd.exe as a turn does. It reads no session and calls no model.
- */
+/** Runs `copilot help config` (readCopilotOutput), outside any folder. */
 function readCopilotHelpConfig(where: { exe: string; shell?: boolean }): Promise<string> {
+  return readCopilotOutput(where, ['help', 'config'], os.tmpdir(), COPILOT_MODELS_TIMEOUT_MS, COPILOT_MODELS_MAX_BYTES);
+}
+
+/**
+ * Runs copilot with `args` in `cwd` and resolves to what it printed, or rejects when it fails, exits other than 0 or
+ * takes longer than `timeoutMs` (killed then, its whole tree as a turn's is). Output past `maxBytes` is not kept. Its
+ * arguments are fixed ones of ours, so an npm .cmd shim runs through cmd.exe as a turn does. The commands it runs
+ * (`help config`, `skill list --json`) read no session and call no model.
+ */
+function readCopilotOutput(where: { exe: string; shell?: boolean }, args: string[], cwd: string, timeoutMs: number, maxBytes: number): Promise<string> {
   return new Promise((resolve, reject) => {
-    const args = ['help', 'config'];
     const standIn = e2eEnv(COPILOT_STAND_IN_ENV);
     // stderr is not read, so it is not piped: a chatty one could fill the pipe and stall the read until the timeout.
-    const options: SpawnOptions = { cwd: os.tmpdir(), windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] };
+    const options: SpawnOptions = { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] };
     let child: ReturnType<typeof spawn>;
     try {
       child =
@@ -4905,10 +5517,12 @@ function readCopilotHelpConfig(where: { exe: string; shell?: boolean }): Promise
     };
     const timer = setTimeout(() => {
       killTurnTree(child);
-      finish(new Error(`no answer in ${COPILOT_MODELS_TIMEOUT_MS / 1000} s`));
-    }, COPILOT_MODELS_TIMEOUT_MS);
+      finish(new Error(`no answer in ${timeoutMs / 1000} s`));
+    }, timeoutMs);
+    // Decoded as a stream, so a character split across two chunks (a skill's description) arrives whole.
+    child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (d) => {
-      if (out.length < COPILOT_MODELS_MAX_BYTES) {
+      if (out.length < maxBytes) {
         out += String(d);
       }
     });
@@ -5512,7 +6126,7 @@ interface HtmlOptions {
    * Offer "Chat here" (a Claude Code session's own tab): the permission mode, and the chat's pending part and state
    * as they stand.
    */
-  chat?: { mode: string; live: string; state: ReturnType<typeof chatStateMessage>; todos?: string; commands?: SlashCommand[]; commandsProvisional?: true };
+  chat?: { mode: string; live: string; state: ReturnType<typeof chatStateMessage>; todos?: string; commands?: SlashCommand[]; commandsProvisional?: true; commandsAsk?: true };
   /** The notice above the message box that the session is live in another process (renderLiveNotice); empty for none. */
   liveNotice?: string;
   /**
@@ -5522,6 +6136,10 @@ interface HtmlOptions {
   limits?: { view?: LimitsView; checking?: boolean; spend?: SpendView };
   /** What the session did, for the side panel; collected from `entries` when omitted. */
   insights?: SessionInsights;
+  /** The agent vault server SessionsAI last started the session with, for the side panel (SA-430). */
+  vaultServer?: VaultServerRecord;
+  /** The agent vault items the session (or the run) worked on, for the header chip and the side panel (SA-437). */
+  vaultItems?: TabVault;
   /** Search words for transcript.js to mark. */
   highlight?: string[];
   /** Shown in the shared preview tab: offer "Keep open". */
@@ -5762,6 +6380,9 @@ function renderParts(parts: TranscriptPart[], role: 'assistant' | 'user' | 'peer
       out.push(`<div class="md">${renderMarkdown(p.text, role === 'assistant' ? 'assistant' : 'user')}</div>`);
     } else if (p.kind === 'thinking' && showThinking) {
       out.push(`<details class="thinking"><summary><i class="codicon codicon-lightbulb"></i>Thinking</summary><div class="md">${renderMarkdown(p.text)}</div></details>`);
+    } else if (p.kind === 'hooks') {
+      // A start's SessionStart hooks: one collapsed row, as Chat here showed it live (SA-417).
+      out.push(renderStartHooks(p.hooks));
     } else if (p.kind === 'tool_result') {
       out.push(`<details class="tool"><summary><i class="codicon codicon-output tool-icon"></i><span class="tool-name">Tool result</span><span class="tool-hint"></span></summary><div class="tool-body"><pre>${escapeHtml(p.text)}</pre></div></details>`);
     }
@@ -5848,6 +6469,13 @@ function runningKey(entries: readonly TranscriptEntry[], progress: ReadonlyMap<s
 
 /** How long a subagent Claude Code said it stopped keeps its "Stopping…" if its logs do not say so first (SA-280). */
 const STOPPING_HOLD_MS = 10_000;
+
+/**
+ * Stop Them and Rewind (SA-421): how long to watch for a turn Claude Code starts by itself after the stops, or when it
+ * refused the rewind for queued commands, and how long at most to wait for that turn to end before giving up.
+ */
+const STOP_THEN_REWIND_START_MS = 3_000;
+const STOP_THEN_REWIND_CAP_MS = 60_000;
 
 /** What a stopped subagent's card says in place of its reply (SA-280). */
 const STOPPED_LABEL = 'Stopped before it replied.';
@@ -5984,20 +6612,31 @@ function renderEntry(
         : '';
     // Rewind (SA-324): on a Claude Code prompt with a record of its own, outside a subagent's run. The page shows it only
     // in a tab that can Chat here, and greys it out with the reason while a rewind cannot go (rewindState).
-    const rewind = e.uuid && !speakers ? `<button type="button" class="msg-rewind" data-rewind="${escapeHtml(e.uuid)}" title="${REWIND_TITLE}" aria-label="${REWIND_TITLE}"><i class="codicon codicon-discard"></i></button>` : '';
+    // A prompt taken into a running turn has one too (SA-408), marked so the confirm offers only the conversation.
+    const midTurn = e.midTurn ? ' data-mid-turn="1"' : '';
+    const rewind = e.uuid && !speakers ? `<button type="button" class="msg-rewind" data-rewind="${escapeHtml(e.uuid)}"${midTurn} title="${REWIND_TITLE}" aria-label="${REWIND_TITLE}"><i class="codicon codicon-discard"></i></button>` : '';
+    // What Claude Code knows this entry by as the latest prompt seen, which a rewind names (SA-332): a command has no
+    // Rewind button but still counts.
+    const seen = e.seen && !speakers ? ` data-seen="${escapeHtml(e.seen)}"` : '';
     return body
-      ? `<div class="msg user" id="msg-${index}"><div class="msg-meta">${rewind}${turnChip(e.turn)}${queued}${escapeHtml(speakers?.user ?? 'You')} ${time(e.timestamp)}</div><div class="bubble">${body}</div></div>`
+      ? `<div class="msg user" id="msg-${index}"${seen}><div class="msg-meta">${rewind}${turnChip(e.turn)}${queued}${escapeHtml(speakers?.user ?? 'You')} ${time(e.timestamp)}</div><div class="bubble">${body}</div></div>`
       : '';
   }
   if (e.role === 'peer') {
     const first = e.parts[0];
-    const from = first?.kind === 'text' ? first.from ?? 'Another session' : 'Another session';
+    // Copilot CLI's come from another agent (SA-386); Claude Code's from another session.
+    const agent = source.id === 'copilot-cli';
+    const fallback = agent ? 'Another agent' : 'Another session';
+    const from = first?.kind === 'text' ? first.from ?? fallback : fallback;
+    // Its images, as a prompt's: the thumbnails stand in for the placeholder text.
+    const images = e.images ?? [];
+    const parts = images.length ? e.parts.filter((p) => !(p.kind === 'text' && p.text === imagesLabel(images.length))) : e.parts;
     return `
       <div class="msg peer">
         <div class="avatar peer-avatar" title="${escapeHtml(from)}">${escapeHtml(initials(from))}</div>
         <div class="msg-main">
-          <div class="msg-meta"><strong>${escapeHtml(from)}</strong><span class="pill">session message</span>${time(e.timestamp)}</div>
-          <div class="peer-card">${renderParts(e.parts, 'peer', showThinking)}</div>
+          <div class="msg-meta"><strong>${escapeHtml(from)}</strong><span class="pill">${agent ? 'agent message' : 'session message'}</span>${time(e.timestamp)}</div>
+          <div class="peer-card">${renderParts(parts, 'peer', showThinking)}${renderPromptImages(images)}</div>
         </div>
       </div>`;
   }
@@ -6081,6 +6720,8 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       commands: o.chat.commands ?? [],
       // The rows are another folder's, shown until this folder's own come (SA-187): the menu says so, and `/` asks.
       commandsProvisional: o.chat.commandsProvisional,
+      // A Copilot CLI tab's skills are read only once `/` is typed (SA-339): an empty list still asks, once.
+      commandsAsk: o.chat.commandsAsk,
       // The `@` menu of the folder's files, named by the tool that reads the mentions: Claude Code reads a mentioned file
       // in itself (SA-124); Copilot CLI attaches it for its model to open, and cannot take a path with a space (SA-318),
       // so media/mentions.js leaves those out and never quotes.
@@ -6113,8 +6754,8 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   const modeTitle = copilot
     ? 'What Copilot may do in this chat. Copilot CLI cannot ask for approval here, so this grants tools up front; a change applies from the next message.'
     : 'Permission mode for Claude Code in this chat. Changing it restarts Claude Code between turns.';
-  // Claude's to-do list sits with the message box, pinned at the bottom, so it never fights the pinned header at the top.
-  const todos = o.chat && !copilot ? `<section class="chat-todos" id="chat-todos" aria-label="Claude's to-do list" hidden></section>\n  ` : '';
+  // The to-do list sits with the message box, pinned at the bottom, so it never fights the pinned header at the top.
+  const todos = o.chat ? `<section class="chat-todos" id="chat-todos" aria-label="${chatSpeaker(sourceOf(session)).name}'s to-do list" hidden></section>\n  ` : '';
   // The pickers are chips (SA-212): an icon, the current value's short name and a ▾, sized to that name. Each opens
   // its list in the one chat-pick-menu, which transcript.js fills; `data-role` names the picker for screen readers
   // ("Permission mode: Auto") and its tooltip, which `data-about` ends.
@@ -6360,8 +7001,8 @@ function stripItems(session: SessionInfo, keepWarm = false): string[] {
   return items;
 }
 
-const TODO_ICONS: Record<TodoStatus, string> = { done: 'pass-filled', active: 'circle-large-filled', pending: 'circle-large-outline' };
-const TODO_LABELS: Record<TodoStatus, string> = { done: 'Done', active: 'In progress', pending: 'Not started' };
+const TODO_ICONS: Record<TodoStatus, string> = { done: 'pass-filled', active: 'circle-large-filled', pending: 'circle-large-outline', blocked: 'circle-slash' };
+const TODO_LABELS: Record<TodoStatus, string> = { done: 'Done', active: 'In progress', pending: 'Not started', blocked: 'Blocked' };
 
 /** A sidebar search for a file or skill; the filters take no spaces, so such a name is searched as a phrase instead. */
 function searchValue(field: 'file' | 'skill', value: string): string {
@@ -6445,11 +7086,28 @@ const SHOW_EDITS_TITLE = "Show this session's edits: the file before the session
 /** The tooltip of the Files changed heading's Review all changes. */
 const REVIEW_ALL_TITLE = "Review all changes: every file's whole change in this session in one multi-file diff, from the session's log";
 
+/** The tooltip of Session details' Agent vault row (SA-430, SA-431). */
+export const VAULT_SERVER_TITLE =
+  `SessionsAI started this session with the agent vault MCP server bundled in the extension, as ${AGENT_VAULT_SERVER}. ` +
+  `For the Claude Code and GitHub Copilot CLI processes SessionsAI starts, it replaces any ${AGENT_VAULT_SERVER} server in your own Claude Code or Copilot CLI config. ` +
+  'Turn it off with the claudeSessions.agentVault.giveToSessions setting.';
+
+/**
+ * Session details' Agent vault row (SA-430): the bundled server's version and build, so a difference from the user's
+ * own clone of the vault can be seen, the vault folder, and when SessionsAI last started the session with it. A status
+ * other than connected, from a Chat here process (Claude Code's `init`, Copilot CLI's server status record), is said too.
+ */
+export function vaultServerRow(v: VaultServerRecord): string {
+  const status = v.status && v.status !== 'connected' ? `<span class="side-tag" title="What the session's CLI reported for the server in its last Chat here process">${escapeHtml(v.status)}</span>` : '';
+  const sub = `${escapeHtml(v.folder)} · last started by SessionsAI ${escapeHtml(formatDateTime(v.at))}`;
+  return `<li><div class="side-row static vault-server" title="${escapeHtml(VAULT_SERVER_TITLE)}"><span class="side-main">Bundled vault server ${escapeHtml(embedVersionLabel(v))}</span>${status}<span class="side-sub">${sub}</span></div></li>`;
+}
+
 /**
  * The session's side panel: what it changed and committed, what it used, and its prompts to jump between.
  * Every list comes from the transcript, so it shows what the log records, not what is on disk now.
  */
-export function renderSideSections(ins: SessionInsights, cwd: string, progress?: Map<string, RowProgress>): string {
+export function renderSideSections(ins: SessionInsights, cwd: string, progress?: Map<string, RowProgress>, vault?: VaultServerRecord, vaultItems?: TabVault): string {
   const fileRow = (f: FileTouch, changed: boolean) => {
     const rel = shortPath(f.path, cwd);
     const name = rel.split('/').pop() ?? rel;
@@ -6604,6 +7262,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
         return `<li><button class="side-row" data-cmd="openUrl" data-arg="${escapeHtml(url)}" title="${escapeHtml(url)}"><span class="side-main">${escapeHtml(m ? `${m[1]}#${m[2]}` : url)}</span></button></li>`;
       }),
     ),
+    vaultItemsSection(vaultItems),
     todosSection(),
     sideSection(
       'skills',
@@ -6617,6 +7276,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
     sideSection('commands', 'terminal', 'Slash commands', ins.commands.map(named)),
     subagentsSection(),
     sideSection('mcp', 'plug', 'MCP servers', ins.mcpServers.map(named)),
+    sideSection('vault', 'database', 'Agent vault', vault ? [vaultServerRow(vault)] : []),
     sideSection(
       'web',
       'globe',
@@ -6661,6 +7321,70 @@ function renderSide(sections: string, width: number): string {
   <div class="side-head"><span>Session details</span><button class="icon-btn" id="side-close" title="Close" aria-label="Close session details"><i class="codicon codicon-close"></i></button></div>
   <div class="side-body" id="side-body">${sections}</div>
 </aside>`;
+}
+
+/** The keys a tab's `openVaultItem` indexes name (SA-437): the owned items, then the touched ones. */
+export function vaultKeys(v: TabVault | undefined): string[] {
+  return v ? [...v.chip.owned, ...v.chip.touched].map((i) => i.key) : [];
+}
+
+/**
+ * The header's agent vault chip (SA-437): the item the session (or this run) worked on, its key and status, which
+ * opens it; "+N" when it or its runs worked on more. With items only its runs own, "N items", which opens a picker.
+ * Nothing for a session that only touched items.
+ */
+export function renderVaultChip(v: TabVault | undefined): string {
+  const chip = v?.chip;
+  if (!chip?.owned.length) {
+    return '';
+  }
+  if (chip.primary) {
+    const p = chip.primary;
+    const more = chip.owned.length - 1;
+    const word = vaultStatusWord(p.status);
+    const tip = `Agent vault item ${p.key}: ${p.summary} (${word})${more ? `. Session details lists ${more} more` : ''}. Open it`;
+    return `<button class="chip vault s-${escapeHtml(p.status)}" data-cmd="openVaultItem" data-arg="0" title="${escapeHtml(tip)}"><i class="codicon codicon-${VAULT_STATUS_ICONS[p.status] ?? 'circle-outline'}"></i>${escapeHtml(p.key)}<span class="vault-status">${escapeHtml(word)}</span>${more ? `<span class="vault-more">+${more}</span>` : ''}</button>`;
+  }
+  const n = chip.owned.length;
+  return `<button class="chip vault-runs" data-cmd="pickVaultItem" title="Its subagent runs worked on ${n} agent vault item${n === 1 ? '' : 's'}. Pick one to open"><i class="codicon codicon-tasklist"></i>${n} item${n === 1 ? '' : 's'}</button>`;
+}
+
+/** How many lines of a HANDOFF Session details shows before Show more. */
+const HANDOFF_LINES = 8;
+
+/**
+ * Session details' Vault items section (SA-437): a row per item the session (or this run) worked on, opening it, the
+ * first one's latest HANDOFF, and under Touched the items it only wrote to, behind Show more when it owns any.
+ */
+function vaultItemsSection(v: TabVault | undefined): string {
+  if (!v) {
+    return '';
+  }
+  const { chip, handoff } = v;
+  const row = (i: SessionChip['owned'][number], n: number) =>
+    `<li><button class="side-row vault-item" data-cmd="openVaultItem" data-arg="${n}" title="Open ${escapeHtml(i.key)}: ${escapeHtml(i.summary)}"><span class="side-main"><i class="codicon codicon-${VAULT_STATUS_ICONS[i.status] ?? 'circle-outline'} vault-status-icon s-${escapeHtml(i.status)}"></i>${escapeHtml(i.key)} ${escapeHtml(i.summary)}</span><span class="side-tag">${escapeHtml(vaultStatusWord(i.status))}</span></button></li>`;
+  const owned = chip.owned.map((i, n) => row(i, n));
+  if (handoff && owned.length) {
+    // Under the first item's row, in its list item, so the heading's count stays the number of items.
+    const lines = handoff.body.trim().split(/\r?\n/).length;
+    const more = lines > HANDOFF_LINES ? `<button class="side-more handoff-more" data-handoff-more>Show more</button>` : '';
+    const at = handoff.at && !Number.isNaN(Date.parse(handoff.at)) ? ` · ${escapeHtml(formatDateTime(Date.parse(handoff.at)))}` : '';
+    // A function, so a `$` in the HANDOFF's text is never read as a replacement pattern.
+    owned[0] = owned[0].replace(
+      /<\/li>$/,
+      () => `<div class="side-handoff${more ? ' clamped' : ''}" data-handoff="${escapeHtml(handoff.key)}"><div class="side-handoff-head"><i class="codicon codicon-pinned"></i><span>Latest HANDOFF</span><span class="side-handoff-by">${escapeHtml(handoff.author)}${at}</span></div><div class="md side-handoff-body">${renderVaultMarkdown(handoff.body, 'user')}</div>${more}</div></li>`,
+    );
+  }
+  const touched = chip.touched.map((i, n) => row(i, chip.owned.length + n));
+  const rows = [...owned, ...touched];
+  const groups: SideGroup[] | undefined =
+    owned.length && touched.length
+      ? [
+          { key: 'owned', label: 'Worked on', rows: owned, shown: owned.length },
+          { key: 'touched', label: 'Touched', rows: touched, shown: 0 },
+        ]
+      : undefined;
+  return sideSection('vaultItems', 'tasklist', chip.owned.length === 1 && !touched.length ? 'Vault item' : 'Vault items', rows, true, '', groups);
 }
 
 /** A new session's header chips: the folder it starts in, the agent it starts as (if any), and that it has not started yet. */
@@ -6745,6 +7469,8 @@ export interface PageParts {
   title: string;
   blocks: string[];
   chips: string;
+  /** `chips` without the agent vault chip (SA-437), which a change to the vault redraws on its own. */
+  chipsBase: string;
   /** The usage tiles and cost breakdown under the title; empty for a run or a source without usage. */
   heroStats: string;
   /** The compact stats in the sticky top bar. */
@@ -6767,15 +7493,17 @@ export function pageParts(session: SessionInfo, entries: TranscriptEntry[], o: H
   const keepWarm = !sub && !!o.keepWarm;
   const strip = stripItems(sub ? { ...session, usage: undefined, model: undefined, permissionMode: undefined } : session, keepWarm).join('');
   const composer = sub ? undefined : composerData(session, o);
+  const chipsBase = o.draft ? renderDraftChips(session) : renderChips(session, entries, sub);
   return {
     title: sub ? `${sub.name}: ${sub.description ?? 'subagent run'}` : session.title,
     blocks: renderBlocks(session, entries, o),
-    chips: o.draft ? renderDraftChips(session) : renderChips(session, entries, sub),
+    chips: chipsBase + renderVaultChip(o.vaultItems),
+    chipsBase,
     heroStats: usage ? renderStats(usage, keepWarm) : '',
     strip,
     toolCount,
     toolLabel: toolLabelText(toolCount),
-    side: renderSideSections(o.insights ?? collectInsights(entries), projectPath(session), o.subagentProgress),
+    side: renderSideSections(o.insights ?? collectInsights(entries), projectPath(session), o.subagentProgress, sub ? undefined : o.vaultServer, o.vaultItems),
     composer: composer && { context: composer.context, cacheExpires: composer.cacheExpires, contextTokens: composer.contextTokens },
     shape: JSON.stringify([!!usage, toolCount > 0, !!strip]),
   };

@@ -63,6 +63,16 @@ export interface SlashCommand {
  * internal ones (`__remote-workflow`) included.
  */
 const NAME = /^[A-Za-z0-9][\w.:-]{0,79}$/;
+/**
+ * An MCP prompt's name (SA-403; doc section 18): `mcp__<server>__<prompt>`, where Claude Code keeps the prompt name as
+ * it is, `/` included (`mcp__probe_dots__slash/name`). The same characters as NAME otherwise, and the same length.
+ */
+const MCP_NAME = /^mcp__[\w.:/-]{1,75}$/;
+
+/** Whether `n` is a name Claude Code lists after a `/`, by NAME or, for an MCP prompt, MCP_NAME. */
+function validName(n: string): boolean {
+  return NAME.test(n) || MCP_NAME.test(n);
+}
 /** At most this many names are kept from one list, so an odd `init` cannot flood the page. */
 const MAX_NAMES = 500;
 
@@ -81,7 +91,7 @@ function names(v: unknown, max = MAX_NAMES): string[] | undefined {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const n of v) {
-    if (typeof n === 'string' && NAME.test(n) && !seen.has(n.toLowerCase())) {
+    if (typeof n === 'string' && validName(n) && !seen.has(n.toLowerCase())) {
       seen.add(n.toLowerCase());
       out.push(n);
       if (out.length >= max) {
@@ -155,7 +165,7 @@ export function detailsFromInitialize(response: unknown): Record<string, Command
   let count = 0;
   for (const c of list) {
     const name = c && typeof c === 'object' ? (c as Record<string, unknown>).name : undefined;
-    if (typeof name !== 'string' || !NAME.test(name) || own(out, name)) {
+    if (typeof name !== 'string' || !validName(name) || own(out, name)) {
       continue;
     }
     const d = detail(c, name, true);
@@ -167,6 +177,76 @@ export function detailsFromInitialize(response: unknown): Record<string, Command
     }
   }
   return out;
+}
+
+/** How a `commands_changed` entry names an MCP prompt for the eye: `<server>:<prompt> (MCP)` (doc section 18, SA-399). */
+const MCP_DISPLAY = /^(.+) \(MCP\)$/;
+/** A name an MCP prompt's details are kept under: `mcp__` and no whitespace; whether init lists it decides the rest. */
+const MCP_KEY = /^mcp__\S{1,200}$/;
+
+/** A server name as Claude Code puts it in an `mcp__` name: every character but `[A-Za-z0-9_-]` becomes `_`. */
+function mcpServerPart(server: string): string {
+  return server.replace(/[^A-Za-z0-9_-]/g, '_');
+}
+
+/**
+ * The MCP prompts' details in a `system`/`commands_changed` event (SA-399; doc section 18), by the `mcp__` names `init`
+ * lists them under; undefined when the event has no `commands` array. Claude Code sends one each time an MCP server
+ * connects, each with the whole list so far: the `initialize` reply's commands, which are skipped here, and each
+ * connected server's prompts. A prompt comes as `<server>:<prompt> (MCP)`, or under its `mcp__` name when the server
+ * name has a space, sometimes with its `mcp__` name as an alias. Claude Code keeps the prompt name as it is and puts
+ * `_` for each character of the server name outside `[A-Za-z0-9_-]`; a server name may hold a colon, so a display name
+ * gives a name for each place it could split. An `mcp__` name or alias is sure, and wins over a split; a split two
+ * entries give different details for is dropped. Only names the `init` list has are ever shown (withDetails), so a
+ * wrong split costs nothing, and a row with no description is better than one with another prompt's.
+ */
+export function mcpDetailsFromCommandsChanged(ev: Record<string, unknown>): Record<string, CommandDetail> | undefined {
+  const list = ev.commands;
+  if (!Array.isArray(list)) {
+    return undefined;
+  }
+  const sure = new Map<string, CommandDetail>();
+  const guessed = new Map<string, CommandDetail | null>();
+  for (const c of list) {
+    if (!c || typeof c !== 'object' || Array.isArray(c)) {
+      continue;
+    }
+    const { name, aliases } = c as Record<string, unknown>;
+    if (typeof name !== 'string') {
+      continue;
+    }
+    const known = [name, ...(Array.isArray(aliases) ? aliases : [])].filter((n): n is string => typeof n === 'string' && MCP_KEY.test(n));
+    for (const key of known) {
+      const d = detail(c, key, true);
+      if (d && !sure.has(key)) {
+        sure.set(key, d);
+      }
+    }
+    const display = MCP_DISPLAY.exec(name)?.[1];
+    if (known.length || !display) {
+      continue;
+    }
+    // Neither part may be empty.
+    for (let i = display.indexOf(':', 1); i > 0 && i < display.length - 1; i = display.indexOf(':', i + 1)) {
+      const key = `mcp__${mcpServerPart(display.slice(0, i))}__${display.slice(i + 1)}`;
+      const d = MCP_KEY.test(key) ? detail(c, key, true) : undefined;
+      if (!d) {
+        continue;
+      }
+      const before = guessed.get(key);
+      guessed.set(key, before === undefined || JSON.stringify(before) === JSON.stringify(d) ? d : null);
+    }
+  }
+  const merged = new Map<string, CommandDetail>();
+  for (const [key, d] of guessed) {
+    if (d) {
+      merged.set(key, d);
+    }
+  }
+  for (const [key, d] of sure) {
+    merged.set(key, d);
+  }
+  return Object.fromEntries([...merged].slice(0, MAX_NAMES));
 }
 
 /** Claude Code's namespace for the skills claude.ai syncs for the account (doc section 18). */
@@ -272,13 +352,44 @@ export function withMcpPrompts(probed: ReportedCommands, kept: ReportedCommands 
 }
 
 /**
- * `reported` with the details of the names it lists, in its order (`init` and `initialize` list the same names);
- * as it is when there are none. Built the way normalizeReported reads it back, so sameReported holds after storage.
+ * The details of a name `details` has only as an alias (SA-321; doc section 18), when the entry it belongs to is not
+ * itself in `listed`: that entry's, with the entry's name first among the aliases. A skill claude.ai syncs is in the
+ * `initialize` reply as `docs` with the alias `anthropic-skills:docs` (or the other way round), and a turn's `init`
+ * lists it as `anthropic-skills:docs`. Undefined when no entry has the alias, or more than one does: no description
+ * is better than another command's.
+ */
+function aliasDetail(details: Record<string, CommandDetail> | undefined, name: string, listed: Set<string>): CommandDetail | undefined {
+  if (!details) {
+    return undefined;
+  }
+  const key = name.toLowerCase();
+  let found: [string, CommandDetail] | undefined;
+  for (const [entry, d] of Object.entries(details)) {
+    if (!d || typeof d !== 'object' || !Array.isArray(d.aliases) || !d.aliases.some((a) => typeof a === 'string' && a.toLowerCase() === key)) {
+      continue;
+    }
+    if (found) {
+      return undefined;
+    }
+    found = [entry, d];
+  }
+  if (!found || listed.has(found[0].toLowerCase())) {
+    return undefined;
+  }
+  const [entry, d] = found;
+  return { ...d, aliases: [entry, ...d.aliases!] };
+}
+
+/**
+ * `reported` with the details of the names it lists, in its order; as it is when there are none. `init` and
+ * `initialize` list the same names, but for a skill claude.ai syncs, whose `init` name may be the reply's alias
+ * (aliasDetail). Built the way normalizeReported reads it back, so sameReported holds after storage.
  */
 export function withDetails(reported: ReportedCommands, details: Record<string, CommandDetail> | undefined): ReportedCommands {
   const picked: Record<string, CommandDetail> = {};
+  const listed = new Set(reported.commands.map((n) => n.toLowerCase()));
   for (const name of reported.commands) {
-    const d = detail(own(details, name), name);
+    const d = detail(own(details, name) ?? aliasDetail(details, name, listed), name);
     if (d) {
       picked[name] = d;
     }
@@ -334,8 +445,18 @@ const CLAUDE_LOCAL: SlashCommand[] = [
 ];
 
 /**
+ * The menu for a Copilot CLI session (SA-339): its skills only, in the order given (copilotSkills.ts). Copilot CLI runs
+ * no slash command sent on stdin, and Chat here handles none itself there; a skill named anywhere in a message is one
+ * Copilot's model loads, so every row is offered mid-message too.
+ */
+export function copilotSlashMenu(skills: ReadonlyArray<{ name: string; description?: string }>): SlashCommand[] {
+  return skills.map((s) => ({ name: s.name, kind: 'skill' as const, midMessage: true as const, ...(s.description ? { description: s.description } : {}) }));
+}
+
+/**
  * The menu for a session: for Claude Code, Chat here's own commands, then what Claude Code last reported in this
- * folder, in its order. Names Chat here handles itself are not repeated. Copilot CLI reports no list and Chat here handles nothing itself there, so its menu is empty.
+ * folder, in its order. Names Chat here handles itself are not repeated. Other sources get an empty menu here; a
+ * Copilot CLI session's is copilotSlashMenu.
  */
 export function slashMenu(source: string, reported?: ReportedCommands): SlashCommand[] {
   if (source !== 'claude') {

@@ -33,7 +33,8 @@ export interface Commit {
   subject: string;
 }
 
-export type TodoStatus = 'pending' | 'active' | 'done';
+/** `blocked` comes only from Copilot CLI's to-do database (SA-389); Claude Code's tools have no such state. */
+export type TodoStatus = 'pending' | 'active' | 'done' | 'blocked';
 
 export interface Todo {
   text: string;
@@ -91,7 +92,7 @@ const byCount = <T extends { count: number }>(a: T, b: T) => b.count - a.count;
 
 function todoStatus(value: unknown): TodoStatus {
   const s = String(value ?? '').toLowerCase().replace(/[\s_-]/g, '');
-  return s === 'completed' || s === 'done' || s === 'x' ? 'done' : s === 'inprogress' || s === 'active' ? 'active' : 'pending';
+  return s === 'completed' || s === 'done' || s === 'x' ? 'done' : s === 'inprogress' || s === 'active' ? 'active' : s === 'blocked' ? 'blocked' : 'pending';
 }
 
 function parseJsonArray(text: string | undefined): any[] | undefined {
@@ -117,6 +118,13 @@ export class TodoTracker {
   private nextTask = 1;
   /** The tool_use ids of the calls added, so a call the log has already given is not added again. */
   private readonly applied = new Set<string>();
+
+  /** One that starts from a whole list read elsewhere (Copilot CLI's to-do database, SA-389). */
+  static fromList(todos: readonly Todo[]): TodoTracker {
+    const t = new TodoTracker();
+    t.list = todos.map((x) => ({ ...x }));
+    return t;
+  }
 
   /** A copy to carry on from, leaving this one as it is. */
   clone(): TodoTracker {
@@ -293,11 +301,12 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
           const skill = p.skillName ?? p.args!.skill;
           bump(skills, skill, () => ({ name: skill, count: 0 }));
         }
-      } else if ((name === 'agent' || name === 'task') && (p.args?.description || p.args?.subagent_type)) {
+      } else if ((name === 'agent' || name === 'task') && (p.args?.description || p.args?.subagent_type || p.args?.agent_type)) {
         const agentId = p.id ? runs.get(p.id) : undefined;
         const bg = (!!p.id && background.has(p.id)) || /^Async agent launched\b/.test(p.result?.text ?? '');
         subagents.push({
-          type: p.args?.subagent_type || 'general-purpose',
+          // Claude Code's Agent call names the agent `subagent_type`, Copilot CLI's `task` call `agent_type` (SA-343).
+          type: p.args?.subagent_type || p.args?.agent_type || 'general-purpose',
           description: p.args?.description ?? '',
           ...(p.id ? { callId: p.id } : {}),
           ...(agentId ? { agentId } : {}),

@@ -1,0 +1,194 @@
+# The agent vault server
+
+An agent vault is a folder where agents keep track of their work: the tasks, who has claimed which, and what each session handed on to the next. Agents reach it through its MCP server, under the name `agent-vault`, so their tools are `mcp__agent-vault__*` in Claude Code. SessionsAI comes with that server, so the Claude Code and GitHub Copilot CLI sessions it starts can reach your agent vault without an `agent-vault` entry in your own config.
+
+It is off until you turn it on.
+
+## Turning it on
+
+1. Set `claudeSessions.agentVault.folder` to your agent vault's folder: the one with `PROTOCOL.md` at its root.
+2. Turn on `claudeSessions.agentVault.giveToSessions`.
+
+The switch covers both tools: turning it on gives the server to the Claude Code sessions and the Copilot CLI sessions SessionsAI starts.
+
+From then on, every Claude Code process SessionsAI starts gets the server:
+
+- **Chat here**, for every message's process, including after a model or mode change and after a rewind. **Keep prompt cache warm** gives its refreshes the server too, so they warm the same cache as the chat.
+- **Resume**, **Continue in terminal**, **Send** to a terminal, **Continue in New Session** in a terminal, and **New Claude Code Session**.
+
+And so does every Copilot CLI process SessionsAI starts:
+
+- **Chat here**, whether the tab runs one long-lived Copilot CLI process or a process for each message.
+- **Resume**, **Continue in terminal**, **Send** to a terminal, and **Continue in New Session** in Copilot CLI.
+
+This was tested with Copilot CLI 1.0.123. SessionsAI gives Copilot CLI the server with its `--additional-mcp-config` option, and names a new session with `--session-id`, and it does not check your Copilot CLI's version first. An older Copilot CLI without those options fails to start once the switch is on: update Copilot CLI, or turn the switch off.
+
+Sessions you continue in the Claude Code extension's own chat, or in VS Code Chat, do not get it.
+
+## What it replaces
+
+For the processes SessionsAI starts, the bundled server **replaces any `agent-vault` server in your own Claude Code or Copilot CLI config**, whichever scope it is in, without a warning. Your other MCP servers stay as they are. Sessions you start yourself keep your own config, and so does a command you copy with **Copy Resume Command**: it runs with whatever your config says.
+
+The bundled server may be a different version from a copy of the vault you run yourself. **Session details** has an **Agent vault** section for a session SessionsAI started with the server, naming the server's version and build, the vault folder, and when SessionsAI last started the session with it. If Claude Code or Copilot CLI reported the server as anything but connected in a Chat here chat, the section says so.
+
+## When it is not given
+
+SessionsAI checks the folder before every start. If it is not given the server, your own `agent-vault` entry, if you have one, applies as usual, and SessionsAI says why once in each window:
+
+- The folder setting is empty, is not an absolute path, or names a folder that does not exist.
+- The folder is not a vault: it has no `items` folder.
+- The vault has no `PROTOCOL.md`, so it may be your personal vault rather than an agent vault. SessionsAI asks before it gives such a vault to sessions, and remembers **Use It** for that folder.
+- The path of the server's config file, under VS Code's storage for SessionsAI, has a character a shell could act on. The file's path goes on the command line SessionsAI types into a terminal, and on Copilot CLI's command line, so such a path is never used.
+
+**Keep prompt cache warm** never asks or warns: its refreshes get the server only when a chat start would get it without a question, and otherwise go without it. The reason is written to the **SessionsAI Chat** output channel.
+
+## Turning it off
+
+Turn off `claudeSessions.agentVault.giveToSessions`, or empty `claudeSessions.agentVault.folder`. The next process started gets no server. A Chat here chat that is already running keeps its own until its process ends; for Copilot CLI that can be when the tab closes, since one process may serve the whole tab.
+
+Both settings can be set only in your user settings, not in a workspace's `.vscode/settings.json`, so a folder you open cannot point your sessions at another vault.
+
+## The Agent Vault view
+
+The **Agent Vault** view sits in the SessionsAI side bar under **Sessions**. It starts collapsed: click its title to open it. The first time you set a vault folder, SessionsAI opens the view for you, once, without moving the keyboard from where you are; if you collapse it again, it stays collapsed. It shows the vault in `claudeSessions.agentVault.folder`, whether or not `giveToSessions` is on, and it reads the vault only while it is open.
+
+- **Ready** comes first: the items an agent could pick up next, in the order agents take them. These are the same items the vault server's `vault_ready` lists. The view's title shows how many there are, such as "3 ready".
+- Below Ready, the items are grouped by status: **In Progress**, **In Review**, **Blocked** and **To Do**. **Done** and **Disregard** start collapsed. Within a group, items are in project order, then in the order they were ranked on the board.
+- Each row shows the item's type and priority icons, its key and summary, and who it is assigned to. The assignee chip shows the role, such as `ext-worker`, and its tooltip shows the full name. An item that waits on other items that are still open shows a **waiting on N** chip, whose tooltip lists each one with its status.
+- Type in the filter box to show only the items whose key, summary, assignee, labels or category contain every word you type. **Esc** clears it. With more than one project, chips under the box show one project or several, as the source chips in **Sessions** do. Items in archived projects are not shown.
+- The view follows the vault as agents write to it, so you don't need to refresh it. An update keeps your place: the row you were on keeps the keyboard focus, even when it moves to another group, and the list doesn't jump. When you come back to the view from an item's panel, the focus is back on the row you opened.
+- Click a row, or press **Enter** on it, to open the item in its own panel (see below). The arrow keys move between rows, and **Left** and **Right** close and open a group.
+
+If no folder is set, the view offers **Pick Vault Folder…**, which opens a folder picker and saves the folder you choose in your user settings, and **Open Setting**, to type the path instead. If the folder isn't a vault, the view says why and offers **Open Setting**. If the vault could not be opened, it shows the error with **Retry**. If some files in the vault could not be read, a line at the top says how many.
+
+## The item panel
+
+Each vault item opens in an editor tab of its own, for reading and reviewing. Open one by clicking a row in the **Agent Vault** view, or run **SessionsAI: Open Agent Vault Item…** from the Command Palette and type its key, such as `SA-123` (any case). The command shows once a vault folder is set. If the item's panel is already open, its tab comes to the front.
+
+From top to bottom, the panel shows:
+
+- **The key and summary**, with the fields as chips: type, status, priority, assignee, reporter, category, labels, parent, and start and due dates. Hover over the key to see when the item was created and last changed. Click the parent chip to open the parent.
+- **The latest HANDOFF**, pinned above everything else, with its author and time. A HANDOFF is a comment whose first line is exactly `HANDOFF`, the same rule the vault server uses.
+- **Description**, rendered as Markdown. Images are shown as links, not loaded.
+- **Depends on** and **Needed by**: the items this one waits on, and the items that wait on it, each with its status. A dependency that is done or disregarded shows a check mark. A key that names no item says so.
+- **Children** and **Linked from**: the item's subtasks, and other items that link to it.
+- **Links** and **Attachments**.
+- **Comments**, oldest first, each with its author and time. Earlier HANDOFFs are marked **HANDOFF (earlier)**.
+
+Click any related item to open its panel. Click a section's title to collapse it. Links open this way:
+
+- A web link opens in your browser. Only `http`, `https` and `mailto` links open, the same ones the vault's own app opens. A link inside the description or a comment follows the same rule.
+- A file link opens the file in an editor tab, and a folder link shows the folder in your system's file manager. A path that isn't absolute, a network path, or a path with a colon anywhere but after its drive letter is refused, and so is a file the vault treats as a program (such as `.exe`, `.bat`, `.ps1` or `.js`). A refused link shows a message saying why.
+- An item link opens that item's panel.
+- A note is shown as text. An Outlook link shows its id with a copy button.
+
+The panel follows the item as agents write to it. If the item is deleted or moved to another project, the panel says it is no longer in the vault. The panel reads the vault only while its tab is showing.
+
+## Editing an item
+
+You can change an item from its panel. Each change is written to the vault straight away, the same way an agent's change is, and the item's other fields are left as they are.
+
+- **Status:** click the status chip. The list offers only the moves the vault's workflow allows from the item's current status. For example, a to-do item can't go straight to In review.
+- **Priority:** click the priority chip and pick one.
+- **Assignee:** click the assignee chip, or **Assign…** when there is none. Pick **Unassigned**, a name already used in the vault, or **Someone else…** to type one. Replacing an assignee asks first, since an agent finds its work by its own name.
+- **Labels:** click a label chip, or **Labels…** / **Add label…**. Tick the labels the item should have, and tick **New label…** to type one. A label has at most 60 characters and no comma.
+- **Summary:** double-click it, or click the pencil beside it. **Enter** saves, **Escape** cancels.
+- **Description:** click **Edit** in the Description section. You edit the Markdown text, with a preview under it. **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
+- **Comment:** type in the box at the end of the Comments section and click **Comment as user** (or press **Ctrl+Enter**). A comment can't be edited or removed afterwards, by you or by an agent.
+
+If the vault refuses a change, the panel shows the vault's reason.
+
+### When an agent changes the item at the same time
+
+The vault belongs to the agents, and they may write to an item while you edit it. The panel tries not to overwrite their changes by accident:
+
+- If the item's status changes while the status list is open, nothing is written, and the list opens again with the moves from the new status.
+- If the priority or assignee changes while you choose, the panel asks before it replaces it.
+- If the summary or description changes while you edit it, your draft stays, and the new text on disk is shown under the editor. **Save** then asks before it overwrites the new text.
+- An agent's change arriving while you type never clears what you have typed. A draft also survives switching to another tab and back.
+
+If the vault folder setting changes while one of these lists or questions is open, the edit is refused and a warning says so. Nothing is written to either vault.
+
+Writes to the vault take turns. While an agent is writing, your change waits for it to finish. If that takes more than a second, a notification says the change is still being saved. If the vault stays busy for 30 seconds, nothing is written and the panel says why, with what to do if nothing is writing. A program that stopped in the middle of a write holds your change up for 15 seconds at most.
+
+One risk remains. If an agent changes the same field at almost the same moment as you, the later change is the one kept. An agent using a vault server older than todo-vault 0.12.0 doesn't take turns, so it can also undo your change to a different field. After editing an item an agent is busy with, check that both changes are there.
+
+### Who your comments are signed as
+
+Agents read a comment's author to tell who wrote it, so the panel signs yours with the name in `claudeSessions.agentVault.commentAuthor`, which is `user` unless you change it. The button says the name it will use. The name can't be `me`, since that names nobody, and it can't be empty. With either one, the panel adds no comment and offers **Open Setting**. The setting only counts in your user settings, so a repo's own settings can't sign your comments as someone else.
+
+Comments only add to an item, so an agent writing to it at the same time can't conflict with yours. A comment whose first line is exactly `HANDOFF` counts as a HANDOFF, as it does when an agent writes one.
+
+## Starting a worker on an item
+
+A ready item can be handed to a new Claude Code session that claims it and works it, the way an orchestrator agent starts its workers. Start one from any of these:
+
+- the **▷** button on a ready item's row in the **Agent Vault** view. It shows when you hover over the row or move to it with the keyboard, then **Tab**. It is on every ready item, in **Ready** and in its status group;
+- **Start a Worker** in a ready item's panel, under its fields;
+- **SessionsAI: Start a Worker on Vault Item…** from the Command Palette, which lists the ready items to pick from. It shows once a vault folder is set.
+
+Only ready items have the button. When you start a worker, SessionsAI reads the item from the vault again first. If an agent has claimed it since, or it is no longer ready, nothing starts, and a message says why, naming whoever holds it. If you started a worker on the same item less than 15 minutes ago and nobody has claimed it yet, SessionsAI asks before it starts a second one.
+
+**Plan usage.** A worker can use a large share of your plan's usage window, so SessionsAI checks the figures from the transcript's **Plan usage** line first. If you have used 85% or more of the 5-hour window, or 97% or more of the weekly one, it asks before it goes on, showing each figure and when it resets: **Start Anyway** or **Cancel**. Cancel starts nothing. When the figures are more than five minutes old, SessionsAI checks them again first, as **Check now** does, with a progress note while it waits; that runs no prompt and uses no tokens. If they can't be read (an API key login, say, which has no plan windows), the worker starts and the SessionsAI output channel says why. The thresholds are `claudeSessions.agentVault.workerUsageWarnFiveHour` and `claudeSessions.agentVault.workerUsageWarnWeekly`; set one to `0` to never ask for that window. Per-model weekly windows aren't counted.
+
+**The folder.** The worker runs in the repo the item's project works in. SessionsAI takes that from `claudeSessions.agentVault.projects`. A project that isn't in it, or whose folder is gone, is asked for: pick one of the workspace's folders, a folder that sessions on this project's items ran in, or **Choose a folder…**. Afterwards SessionsAI offers **Remember**, which saves the folder, and the agent, for that project.
+
+**The agent.** The session starts as a Claude Code agent (`claude --agent`), picked from the agents in that folder's `.claude/agents/` and your own `~/.claude/agents/`. The list starts on the agent saved for the project, or else on the only agent whose name ends in `worker`. Pick **Default (no agent)** to start with none: the session is then told to follow the vault's `PROTOCOL.md`. A folder with no agents starts with no agent and no question.
+
+**The first message** names the item: claim this item and no other, stop without changing anything if it is already assigned, and work it through to an open pull request.
+
+**The vault server.** The worker claims the item through the agent vault MCP server. If `giveToSessions` is off, SessionsAI asks: **Turn It On and Start** turns the setting on, and **Start Anyway** leaves it off, for when your own Claude Code config has an `agent-vault` server.
+
+**A worktree of its own.** A worker usually switches to a branch of its own, which would move your checkout off the branch you are on. So SessionsAI starts each worker in a new git worktree of the repo, under `.claude/worktrees/` in the repo, on the commit you have checked out, and the worker makes its branch there. When the work is finished, SessionsAI offers to remove the worktree (see [Removing a worker's worktree](#removing-a-workers-worktree)). Turn `claudeSessions.agentVault.workerWorktree` off to start workers in the repo's folder itself. For a folder that isn't a git repo, SessionsAI asks whether to start in the folder itself.
+
+Claude Code finds the repo's agents from the worktree, but it doesn't load the repo's `.claude/settings.json` and `.claude/settings.local.json` there. SessionsAI reads both each time the worker's Claude Code starts and passes them in, so their hooks and permissions apply. It writes them, together, to a file in its own storage folder and gives Claude Code that file, so the settings never appear on a command line or in SessionsAI's logs. A file stays while its worker's tab or terminal is open, and one that nothing has used for a day is removed. If you pick a folder that is itself a worktree, SessionsAI uses the repo's main checkout. A hook whose command uses a relative path, such as `node .claude/hooks/check.js`, runs from the worktree, where that path may not exist; SessionsAI says so when it starts the worker. Use an absolute path in such a hook.
+
+**Where it runs.** In a **Chat here** tab by default. Set `claudeSessions.agentVault.startWorkerIn` to `terminal` to start it in a terminal instead.
+
+### Removing a worker's worktree
+
+Once a worker's item is **Done** or **Disregard**, SessionsAI offers to remove the worktree it made for that worker. Click **Remove** in the message to remove it, **Review…** to choose which ones to remove, or **Don't Ask Again** to stop the offers, which turns `claudeSessions.agentVault.offerWorkerWorktreeRemoval` off. Each worktree is offered once per VS Code window, and only while the Agent Vault view is open. You can also remove them at any time with **SessionsAI: Remove Finished Worker Worktrees…**, from the Command Palette or the Agent Vault view's **…** menu. It lists the worktrees that can go, all ticked. Removing one with a large `node_modules` can take a few minutes; a notification stays up until it is done.
+
+Nothing is removed until you click. SessionsAI checks each worktree again just before it removes it, and keeps any worktree that:
+
+- has uncommitted changes, or untracked files that aren't gitignored;
+- has a rebase, merge, cherry-pick, revert or bisect in progress;
+- has files marked `skip-worktree` or `assume-unchanged`, since git doesn't report changes to those, or refs of its own under `refs/worktree/`;
+- has another git worktree inside it;
+- has an open pull request. SessionsAI asks the GitHub CLI (`gh`) about its branch's name, the branch it tracks, and every remote branch that contains the commit it has checked out, as far as your repo has fetched them. Once that commit is in the remote's default branch or in `main`, `master`, `dev` or `develop`, its work is merged, and only the branches exactly at it are asked about. If `gh` isn't installed, isn't signed in, or doesn't answer within 15 seconds, the worktree is kept;
+- has commits that no remote and no other local branch has. A commit whose subject line is on a remote counts as merged, also with a pull request number such as `(#12)` added, as a squash merge does. On a detached HEAD, with no branch of its own, any commit that no branch, remote branch or tag has keeps it;
+- is locked (`git worktree lock`);
+- is open in a SessionsAI tab, a running terminal or the workspace, or holds a session that was active in the last hour. Only the tabs, terminals and folders of the VS Code window you are in count, so look in your other windows first.
+
+Two cases it can't get right. An open pull request is missed when its branch was pushed under another name and the worktree has since moved off the pushed commits, for example by amending them; the pushed commits stay on the remote. And when several commits were squashed into one and their remote branch is gone, the worktree is kept, since their subject lines are nowhere on the remote: remove it yourself with `git worktree remove`.
+
+When a worktree is kept, SessionsAI writes the reason to its **SessionsAI Chat** output. A worktree is removed with `git worktree remove`, never forced. Its branch is kept. If git can't delete the whole folder, for example because `node_modules` in it is a link to another folder, SessionsAI says so and leaves the rest for you to delete. SessionsAI only removes worktrees it made itself when it started a worker. Other worktrees, including any made before this feature, are never touched.
+
+SessionsAI doesn't look for these two things, and they go with a removed worktree, so copy or commit them first if you need them:
+
+- **Gitignored files**, such as `node_modules`, a `.env` file, or a separate clone inside an ignored folder. A repo you made with `git init` inside a tracked folder goes too.
+- **Commits you left behind on a detached HEAD.** If you commit with no branch checked out and then check out something else, reset or amend, only the worktree's own reflog still has the old commit, and that is deleted with the worktree. Commits made on a branch stay in that branch's reflog.
+
+If a worker never starts because its tab closed first, its new worktree is removed straight away, but only while it still holds nothing but the commit it was made on.
+
+## Sessions and items
+
+With a vault folder set, SessionsAI connects each item with the sessions that worked on it, and each session with its items. It goes by git branch: an agent signs its vault writes with a name such as `ext-worker@my-branch`, and an item carries its branch in its assignee or in a link labelled `branch`. Nothing new is written to the vault, and no session id goes into it.
+
+A session is connected to an item when:
+
+- one of its agents signed a vault write with the item's branch, such as claiming it or adding a comment. This counts for each subagent run on its own, since an agent working in a run usually has its own branch;
+- an agent claimed the item, even if its branch isn't on the item yet;
+- the session itself ran on the item's branch, such as a session you started by hand in that branch's worktree.
+
+A session that only wrote to an item without owning it, such as an orchestrator commenting on many items or a reviewer, is listed with those items as **touched**.
+
+**In the Sessions view**, a session's row shows the item's key as a tag, coloured by its status. Click it to open the item's panel. If the session worked on more than one item, the tag shows **+N**. A session whose subagent runs worked on items, as an orchestrator's do, shows **N items** instead, which opens a list of them. On a row with a tag, right-click and choose **Open Vault Item…** to pick from every item the session worked on or touched.
+
+**In a transcript**, the header shows the same item chip; click it to open the item. A subagent run's own tab shows the item that run worked on. **Session details** has a **Vault items** section listing the items, with the first item's latest HANDOFF under it; **Show more** shows a long HANDOFF in full. Items the session only touched are listed under **Touched**.
+
+**In an item's panel**, the **Sessions** section lists the sessions and subagent runs that worked on the item, newest first. Each row says whether it **claimed** the item, **worked on** it, or ran **on its branch**. Click a row to open its transcript, or the run's own tab. Sessions that only touched the item are behind **Show N sessions that only touched it**.
+
+**In the Sessions view's search**, type `vault:` and an item's key, such as `vault:SA-12`, to list only the sessions connected to that item. A session that only touched it shows a **touched SA-12** tag; one whose subagent runs worked on it shows **worked on SA-12**. It works with the other [search filters](sidebar-and-search.md#search), so `vault:SA-12 has:pr` finds the ones that opened a pull request. **SessionsAI: Search Sessions…** in the Command Palette takes `vault:` too, and lists the same sessions, with **worked on SA-12** or **touched SA-12** at the start of each row. It answers while the Sessions view or an item's panel has the vault open; otherwise `vault:` finds nothing there.
+
+The tags and chips follow the vault as agents write to it. While the Sessions view is open and a folder is set, SessionsAI keeps the vault open for them, after the session list has loaded, so the list never waits for the vault. With no folder set, none of this is shown. Copilot CLI sessions, and their subagent runs, are connected the same way, by their vault writes and their branch.

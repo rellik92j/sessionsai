@@ -63,7 +63,7 @@ Checked in the source of vsce 4.1.1, the version the workflow pins (`out/main.js
   stops with "Cannot use '--pre-release' flag with a package that was not packaged as pre-release". The other way
   round, a pre-release `.vsix` published without the flag, vsce does not check: it uploads the file, which carries the
   property, so it would go out as a pre-release. The workflow's `check` job refuses both before anyone approves.
-- `vsce package --pre-release` needs `engines.vscode` of 1.63 or later. This extension needs 1.90.
+- `vsce package --pre-release` needs `engines.vscode` of 1.63 or later. This extension needs 1.123.
 
 ## What a run does
 

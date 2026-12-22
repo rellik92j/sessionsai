@@ -15,6 +15,9 @@
 // session.model_change to the log. A `--reasoning-effort=` on a turn that runs on Auto (SA-338) fails the same way,
 // with Copilot CLI's plain-text refusal on stderr, noting `effort-refused`.
 //
+// `--additional-mcp-config @<file>` (SA-431, the agent vault server) is read and noted as `mcpConfig` on `start` and
+// `runtime-start`, and its agent-vault server is reported pending, then connected, as Copilot CLI reports it.
+//
 // With no `--resume=` (New Session, Chat Here, SA-336) it starts a new session, as Copilot CLI 1.0.123 does in prompt
 // mode: a new id, its session-state folder, and a `session.start` naming it (with `selectedModel`, the --model passed
 // or auto) in place of `session.resume`; the `result` line names it too. A refused --model still makes the session.
@@ -25,15 +28,25 @@
 //   "edit"      an apply_patch call: it runs when the arguments allow writes (--allow-tool=write or
 //                  --allow-all-tools), and is declined otherwise, as Copilot CLI declines what it cannot ask about;
 //                  then the slow reply
+//   "todos"        two sql calls that write the session's session.db to-do list and send session.todos_changed
+//                  (SA-389, todosScript), the second held TODOS_CALL_MS before it completes; then the slow reply
 //   anything else  a slow reply: REPLY_LINES lines, one every LINE_MS
+//
+// With "until released" in the message as well, a Chat here turn's reply (the --headless runtime) holds after
+// HELD_LINES lines until <COPILOT_HOME>/e2e-release-<session id> exists or the turn is aborted, noting `reply-held` and
+// `reply-released`, as the stand-in claude's held reply does (SA-470). A one-shot turn has no hold.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 const REPLY_LINES = 12;
 const LINE_MS = 450;
 const HOLD_MS = 30_000;
+/** With "until released", the Chat here runtime's reply holds after this many lines until the scenario releases it. */
+const HELD_LINES = 2;
+/** How long a held reply waits for its release before it goes on anyway, so a failed scenario leaves nothing held. */
+const RELEASE_MAX_MS = 90_000;
 const MODEL = 'copilot-stand-in';
 /** What `help config` lists under `model`. */
 const HELP_MODELS = ['e2e-model-one', 'e2e-model-two', 'e2e-refused'];
@@ -53,6 +66,117 @@ const sessionId = resumed || (newSession ? randomUUID() : '');
 const eventsFile = process.env.SESSIONSAI_E2E_EVENTS;
 const logFile = path.join(process.env.COPILOT_HOME ?? '', 'session-state', sessionId, 'events.jsonl');
 const writesAllowed = args.includes('--allow-all-tools') || args.includes('--allow-tool=write');
+
+/**
+ * The `--additional-mcp-config @<file>` the process was started with (SA-431): the agent vault server's entry, read
+ * from the file as Copilot CLI reads it, so the `start` and `runtime-start` notes show what arrived. Noted as
+ * `{ raw, servers, agentVault }`, or `{ raw, error }` for a value that is not `@` and a readable JSON file (a value
+ * still in quotes would be one); none without the flag. No server is started.
+ */
+const MCP_CONFIG = (() => {
+  const at = args.indexOf('--additional-mcp-config');
+  if (at < 0) return undefined;
+  const raw = args[at + 1] ?? '';
+  try {
+    if (!raw.startsWith('@')) throw new Error('not an @<file> value');
+    const config = JSON.parse(readFileSync(raw.slice(1), 'utf8'));
+    return { raw, servers: Object.keys(config.mcpServers ?? {}), agentVault: config.mcpServers?.['agent-vault'] };
+  } catch (err) {
+    return { raw, error: err.message };
+  }
+})();
+const mcpNote = MCP_CONFIG ? { mcpConfig: MCP_CONFIG } : {};
+
+/**
+ * As Copilot CLI 1.0.123 reports a server from --additional-mcp-config once the session starts it (SA-431's probe):
+ * ephemeral `session.mcp_server_status_changed` records, pending then connected, config source `user`.
+ */
+function mcpStatus(send) {
+  if (!MCP_CONFIG?.agentVault) return;
+  send('session.mcp_server_status_changed', { serverName: 'agent-vault', status: 'pending' }, { ephemeral: true });
+  send('session.mcp_server_status_changed', { serverName: 'agent-vault', status: 'connected', configSource: 'user' }, { ephemeral: true });
+}
+
+/**
+ * The skills this "Copilot CLI" knows (SA-339): two the `/` menu offers, and one each of what it leaves out (a skill
+ * the model may not load, one hidden from the user, a disabled one, a built-in one). `frontmatter` is the SKILL.md's.
+ */
+const SKILLS = [
+  { name: 'e2e-copilot-skill', source: 'project', description: 'Synthetic Copilot CLI skill for the e2e run.', frontmatter: '' },
+  { name: 'e2e-copilot-notes', source: 'personal-agents', description: 'Synthetic personal Copilot CLI skill.', frontmatter: '' },
+  { name: 'e2e-copilot-manual', source: 'project', description: 'Runs only when typed in Copilot CLI itself.', frontmatter: 'disable-model-invocation: true\n' },
+  { name: 'e2e-copilot-hidden', source: 'project', description: 'Only the model loads this one.', frontmatter: 'user-invocable: false\n' },
+  { name: 'e2e-copilot-disabled', source: 'project', description: 'Turned off.', frontmatter: '', enabled: false },
+  { name: 'e2e-copilot-builtin', source: 'builtin', description: "One of Copilot CLI's own.", frontmatter: '' },
+];
+
+/** The SKILLS as `skill list --json` lists them, each SKILL.md written first under COPILOT_HOME. */
+function skillEntries() {
+  const root = path.join(process.env.COPILOT_HOME ?? '', 'e2e-skills');
+  // A skill added while a tab stays open (SA-404): present once a scenario writes the marker file.
+  const late = existsSync(path.join(process.env.COPILOT_HOME ?? '', 'e2e-skills-late'))
+    ? [{ name: 'e2e-copilot-late', source: 'project', description: 'Added while the tab stayed open.', frontmatter: '' }]
+    : [];
+  return [...SKILLS, ...late].map((s) => {
+    const dir = path.join(root, s.name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${s.name}\ndescription: ${s.description}\n${s.frontmatter}---\nSay hello.\n`);
+    return { name: s.name, description: s.description, source: s.source, path: dir, enabled: s.enabled ?? true };
+  });
+}
+
+/** The to-do rows the "todos" script writes, as [id, title, status], before and after its second sql call. */
+const TODOS_FIRST = [
+  ['pick-topic', 'Pick a topic', 'done'],
+  ['draft-lines', 'Draft the lines', 'in_progress'],
+  ['polish', 'Polish the wording', 'blocked'],
+  ['read-aloud', 'Read it aloud', 'pending'],
+];
+const TODOS_SECOND = TODOS_FIRST.map(([id, title, status]) => [id, title, id === 'draft-lines' ? 'done' : id === 'polish' ? 'in_progress' : status]);
+/** How long the second sql call takes after it has changed the database, so the tab's update can only come from session.todos_changed. */
+const TODOS_CALL_MS = 5_000;
+
+/** Writes the session's session.db as Copilot CLI 1.0.123 has it (test/fixtures/copilot-cli-todos/schema.sql). */
+async function writeTodosDb(dir, rows) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(path.join(dir, 'session.db'));
+  try {
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS todos (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT, status TEXT DEFAULT 'pending' CHECK(status IN ('pending', 'in_progress', 'done', 'blocked')), created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now')));" +
+        'CREATE TABLE IF NOT EXISTS todo_deps (todo_id TEXT NOT NULL, depends_on TEXT NOT NULL, PRIMARY KEY (todo_id, depends_on));',
+    );
+    const put = db.prepare("INSERT INTO todos (id, title, status, created_at) VALUES (?, ?, ?, '2026-12-01 10:00:00') ON CONFLICT(id) DO UPDATE SET status = excluded.status");
+    for (const r of rows) put.run(...r);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * The "todos" script (SA-389), in either mode (`send` is emit or the runtime's event): an sql call that makes four
+ * to-dos, then a second that changes two. Each writes session.db, then sends the ephemeral, empty
+ * session.todos_changed, as Copilot CLI 1.0.123 does, before its tool.execution_complete. The second call holds its
+ * completion TODOS_CALL_MS, noting `todos` (step 2, `phase: changed`, then `phase: complete`), so a tab that shows the
+ * change before the completion read it on session.todos_changed, not on the log.
+ */
+async function todosScript(send, dir, interactionId, sid) {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const call = async (step, rows, query, hold) => {
+    const toolCallId = `call_sql_${step}_${randomUUID().slice(0, 6)}`;
+    const args = { description: 'Track the poem to-dos', query };
+    send('assistant.message', { messageId: randomUUID(), model: MODEL, providerId: 'copilot', content: '', toolRequests: [{ toolCallId, name: 'sql', arguments: args, type: 'function' }], interactionId, turnId: '0' });
+    send('tool.execution_start', { toolCallId, toolName: 'sql', arguments: args, model: MODEL, turnId: '0' });
+    if (hold) await wait(1_500);
+    await writeTodosDb(dir, rows);
+    send('session.todos_changed', {}, { ephemeral: true });
+    note('todos', { step, phase: 'changed', session: sid });
+    if (hold) await wait(hold);
+    send('tool.execution_complete', { toolCallId, success: true, model: MODEL, interactionId, turnId: '0', result: { content: `${rows.length} row(s) changed.` }, toolTelemetry: { properties: { queryType: step === 1 ? 'INSERT' : 'UPDATE' } } });
+    note('todos', { step, phase: 'complete', session: sid });
+  };
+  await call(1, TODOS_FIRST, 'INSERT INTO todos (id, title, status) VALUES (…);', 0);
+  await call(2, TODOS_SECOND, "UPDATE todos SET status = 'done' WHERE id = 'draft-lines';", TODOS_CALL_MS);
+}
 
 function note(event, extra = {}) {
   if (eventsFile) {
@@ -80,7 +204,20 @@ if (args[0] === 'help' && args[1] === 'config') {
   process.exit(0);
 }
 
-note('start', { args, ...(newSession ? { newSession: true } : {}) });
+// `copilot skill list --json` (SA-339): the `/` menu's list, as Copilot CLI 1.0.123 prints it. Each skill's folder,
+// with its SKILL.md, is made under COPILOT_HOME, so the extension can read the frontmatter as it would a real one.
+if (args[0] === 'skill' && args[1] === 'list') {
+  note('skill-list', { args, cwd: process.cwd() });
+  process.stdout.write(JSON.stringify(skillEntries(), null, 2) + '\n');
+  process.exit(0);
+}
+
+if (args.includes('--headless')) {
+  await runtimeMain();
+  await new Promise(() => undefined);
+}
+
+note('start', { args, ...mcpNote, ...(newSession ? { newSession: true } : {}) });
 if (newSession) {
   mkdirSync(path.dirname(logFile), { recursive: true });
   writeFileSync(path.join(path.dirname(logFile), 'workspace.yaml'), `id: ${sessionId}\ncwd: ${process.cwd()}\n`);
@@ -239,11 +376,32 @@ process.stdin.on('end', async () => {
   note('turn-start', { text: input });
   const interactionId = randomUUID();
   opening();
+  mcpStatus(emit);
+  // As Copilot CLI 1.0.123 does on stdout only (SA-339): the skills loaded for the folder. The built-in one and the one
+  // hidden from the user say userInvocable false; the model-only flag is in the SKILL.md alone.
+  emit(
+    'session.skills_loaded',
+    {
+      skills: skillEntries().map((s, i) => ({
+        name: s.name,
+        commandName: s.name,
+        description: s.description,
+        source: s.source,
+        userInvocable: s.source !== 'builtin' && !SKILLS[i]?.frontmatter.startsWith('user-invocable: false'),
+        enabled: s.enabled,
+        path: s.path,
+      })),
+    },
+    { ephemeral: true },
+  );
   const messageId = randomUUID();
   emit('user.message', { content: input, transformedContent: input, messageId, delivery: 'idle', interactionId, turnId: '0' });
   emit('assistant.turn_start', { turnId: '0', interactionId, agentMode: 'interactive' });
   if (/\bedit\b/i.test(input)) {
     editCall('0', interactionId, messageId);
+  }
+  if (/\btodos\b/i.test(input)) {
+    await todosScript(emit, path.dirname(logFile), interactionId, sessionId);
   }
   await slowReply('0', interactionId, messageId);
   emit('assistant.turn_end', { turnId: '0' });
@@ -254,3 +412,297 @@ process.stdin.on('end', async () => {
   note('exit');
   process.exit(0);
 });
+
+/**
+ * The long-lived mode (SA-395): `copilot --headless --no-auto-update --stdio`, Copilot CLI's SDK runtime, as Chat here
+ * drives it. JSON-RPC with Content-Length framing on stdin and stdout. It answers `connect` with protocol version 4, or
+ * the number in COPILOT_HOME/e2e-runtime-protocol.txt (a scenario writes it to make the chat fall back to a process per
+ * message); `session.resume`, `session.create`, `session.model.switchTo`, `session.send`, `session.abort`,
+ * `session.detach`, `runtime.shutdown`, and the chat's permission answers. Records go out as `session.event`
+ * notifications and to the session's events.jsonl, as in prompt mode, with the same scripts ("hold", "edit").
+ *
+ * Notes: `runtime-start` (once per process), then per message `start` with `runtime: true` and `args` written as the
+ * per-message flags the turn's requests amount to (`--resume=<id>` when the turn resumed the session, `--model=` and
+ * `--reasoning-effort=` when it set them), so the scenarios read both modes alike, and `model`, the model the turn runs
+ * on; `turn-start`, `tool` (allowed: the
+ * chat's answer to the write's permission request), `turn-end` for a turn that ran to its end, `aborted` for one
+ * session.abort ended, `model-refused`, and `exit` when the runtime is shut down. A killed runtime notes nothing more.
+ */
+async function runtimeMain() {
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const home = process.env.COPILOT_HOME ?? '';
+  const protocolFile = path.join(home, 'e2e-runtime-protocol.txt');
+  const protocolVersion = existsSync(protocolFile) ? Number(readFileSync(protocolFile, 'utf8').trim()) : 4;
+  note('runtime-start', { args, protocolVersion, ...mcpNote });
+  /** The servers connect at the session's first send, as 1.0.123's do (lazily). */
+  let mcpStarted = false;
+  let sid = '';
+  let file = '';
+  let last = null;
+  /** What the next turn's `start` note says it was set up with. */
+  let pending = [];
+  /** The model the session is on, as this process set it. */
+  let current;
+  let aborted = false;
+  let turn = null;
+  const answers = new Map();
+  const write = (msg) => {
+    const body = JSON.stringify(msg);
+    process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+  };
+  const event = (type, data, { ephemeral = false } = {}) => {
+    const id = randomUUID();
+    const rec = { type, data, ...(ephemeral ? { ephemeral: true } : {}), id, timestamp: new Date().toISOString(), parentId: last };
+    if (!ephemeral && file) {
+      appendFileSync(file, JSON.stringify(rec) + '\n');
+      last = id;
+    }
+    write({ jsonrpc: '2.0', method: 'session.event', params: { sessionId: sid, event: rec } });
+    return id;
+  };
+  const modelOfLog = () => {
+    let selected;
+    for (const line of existsSync(file) ? readFileSync(file, 'utf8').split('\n') : []) {
+      try {
+        const r = JSON.parse(line);
+        if (r.type === 'session.model_change' && r.data?.newModel) {
+          selected = r.data.newModel;
+        } else if (r.type === 'session.start' && r.data?.selectedModel) {
+          selected = r.data.selectedModel;
+        }
+      } catch {
+        // Not a record.
+      }
+    }
+    return selected ?? DEFAULT_MODEL;
+  };
+  // The runtime holds the session it resumed or made with an `inuse.<pid>.lock` in its folder until it lets go (SA-407),
+  // as Copilot CLI's does. A killed runtime leaves its lock, naming a pid that is gone.
+  let lock = '';
+  const holdSession = () => {
+    lock = path.join(path.dirname(file), `inuse.${process.pid}.lock`);
+    writeFileSync(lock, String(process.pid));
+  };
+  const letGo = () => {
+    if (lock) {
+      rmSync(lock, { force: true });
+      lock = '';
+    }
+  };
+  process.on('exit', letGo);
+  const ask = (kind, extra) =>
+    new Promise((resolve) => {
+      const requestId = randomUUID();
+      answers.set(requestId, resolve);
+      event('permission.requested', { requestId, permissionRequest: { kind, ...extra } });
+    });
+  /**
+   * Holds the reply of an "until released" turn (SA-470) until <COPILOT_HOME>/e2e-release-<session id> exists, or the
+   * turn is aborted, which ends the hold at once. Noted as `reply-held`, then `reply-released` when the file was taken
+   * (it is removed, so a later held turn waits for its own), or `hold-timed-out` after RELEASE_MAX_MS. Stop It Now kills
+   * the runtime, which ends the hold with it.
+   */
+  const holdUntilReleased = async () => {
+    note('reply-held', { session: sid });
+    const release = path.join(home, `e2e-release-${sid}`);
+    const until = Date.now() + RELEASE_MAX_MS;
+    while (!aborted) {
+      if (existsSync(release)) {
+        rmSync(release, { force: true });
+        note('reply-released', { session: sid });
+        return;
+      }
+      if (Date.now() > until) {
+        note('hold-timed-out', { session: sid });
+        return;
+      }
+      await pause(50);
+    }
+  };
+  const endAborted = (taken) => {
+    event('abort', { reason: 'user_initiated' });
+    event('session.idle', { aborted: true, mode: 'interactive' }, { ephemeral: true });
+    note('aborted', { taken, session: sid });
+  };
+
+  async function runTurn(prompt) {
+    const model = current?.model ?? modelOfLog();
+    const flags = [...pending.filter((a) => a.startsWith('--resume=')), '--output-format', 'json', '--stream', 'on', ...pending.filter((a) => !a.startsWith('--resume='))];
+    note('start', { args: flags, runtime: true, model, session: sid, ...mcpNote, ...(pending.newSession ? { newSession: true } : {}) });
+    pending = [];
+    if (!mcpStarted) {
+      mcpStarted = true;
+      mcpStatus(event);
+    }
+    aborted = false;
+    if (REFUSED_MODELS.includes(model)) {
+      event('session.error', { errorType: 'query', message: `Execution failed: Model "${model}" is not available.` });
+      note('model-refused', { model, passed: flags.some((a) => a.startsWith('--model=')), session: sid });
+      event('session.idle', { mode: 'interactive' }, { ephemeral: true });
+      return;
+    }
+    if (/\bhold\b/i.test(prompt)) {
+      note('holding', { text: prompt, session: sid });
+      for (let t = 0; t < HOLD_MS && !aborted; t += 100) {
+        await pause(100);
+      }
+    }
+    if (aborted) {
+      endAborted(false);
+      return;
+    }
+    note('turn-start', { text: prompt, session: sid });
+    const interactionId = randomUUID();
+    event(
+      'session.skills_loaded',
+      {
+        skills: skillEntries().map((s, i) => ({
+          name: s.name,
+          commandName: s.name,
+          description: s.description,
+          source: s.source,
+          userInvocable: s.source !== 'builtin' && !SKILLS[i].frontmatter.startsWith('user-invocable: false'),
+          enabled: s.enabled,
+          path: s.path,
+        })),
+      },
+      { ephemeral: true },
+    );
+    event('user.message', { content: prompt, transformedContent: prompt, messageId: randomUUID(), delivery: 'idle', interactionId, turnId: '0' });
+    event('assistant.turn_start', { turnId: '0', interactionId, agentMode: 'interactive' });
+    if (/\bedit\b/i.test(prompt)) {
+      const toolCallId = `custom_call_${randomUUID().slice(0, 8)}`;
+      const patch = '*** Begin Patch\n*** Add File: stand-in.txt\n+hi\n*** End Patch\n';
+      event('assistant.message', { messageId: randomUUID(), model: MODEL, content: '', toolRequests: [{ toolCallId, name: 'apply_patch', arguments: patch, type: 'custom' }], interactionId, turnId: '0' });
+      event('tool.execution_start', { toolCallId, toolName: 'apply_patch', arguments: patch, turnId: '0' });
+      const answer = await ask('write', { toolCallId, intention: 'Create file', fileName: path.join(process.cwd(), 'stand-in.txt'), diff: '+hi', canOfferSessionApproval: true });
+      const allowed = answer?.kind === 'approve-once';
+      event('permission.completed', { toolCallId, result: { kind: allowed ? 'approved' : 'denied-no-approval-rule-and-could-not-request-from-user' } });
+      event(
+        'tool.execution_complete',
+        allowed
+          ? { toolCallId, success: true, result: { content: 'Added 1 file(s): stand-in.txt' } }
+          : { toolCallId, success: false, error: { message: 'Permission denied and could not request permission from user.', code: 'denied' } },
+      );
+      note('tool', { name: 'apply_patch', allowed, answer: answer?.kind, session: sid });
+    }
+    if (/\btodos\b/i.test(prompt)) {
+      await todosScript(event, path.dirname(file), interactionId, sid);
+    }
+    const replyId = randomUUID();
+    event('assistant.message_start', { messageId: replyId, phase: 'final_answer' }, { ephemeral: true });
+    let text = '';
+    for (let i = 0; i < REPLY_LINES; i++) {
+      if (aborted) {
+        endAborted(true);
+        return;
+      }
+      const chunk = (text ? '\n\n' : '') + (i === REPLY_LINES - 1 ? `Line ${i + 1} of the stand-in reply. Done.` : `Line ${i + 1} of the stand-in reply.`);
+      text += chunk;
+      event('assistant.message_delta', { messageId: replyId, deltaContent: chunk }, { ephemeral: true });
+      await pause(LINE_MS);
+      if (i === HELD_LINES - 1 && /\buntil released\b/i.test(prompt)) {
+        await holdUntilReleased();
+      }
+    }
+    event('assistant.message', { messageId: replyId, model: MODEL, providerId: 'copilot', content: text, toolRequests: [], interactionId, turnId: '0', phase: 'final_answer' });
+    event('assistant.turn_end', { turnId: '0' });
+    event('assistant.idle', {}, { ephemeral: true });
+    event('session.idle', { mode: 'interactive' }, { ephemeral: true });
+    note('turn-end', { how: 'completed', session: sid });
+  }
+
+  function handle(msg) {
+    const p = msg.params ?? {};
+    const reply = (result) => write({ jsonrpc: '2.0', id: msg.id, result });
+    const fail = (message, code = -32603) => write({ jsonrpc: '2.0', id: msg.id, error: { code, message } });
+    switch (msg.method) {
+      case 'connect':
+        return reply({ ok: true, protocolVersion, version: '0.0.0-stand-in' });
+      case 'session.resume': {
+        if (!/^[\w.-]+$/.test(p.sessionId ?? '') || !existsSync(path.join(home, 'session-state', p.sessionId, 'events.jsonl'))) {
+          return fail(`Session not found for sessionId: ${p.sessionId}`);
+        }
+        sid = p.sessionId;
+        file = path.join(home, 'session-state', sid, 'events.jsonl');
+        const before = modelOfLog();
+        current = { model: before };
+        pending = [`--resume=${sid}`];
+        holdSession();
+        event('session.resume', { resumeTime: new Date().toISOString(), selectedModel: before, context: { cwd: process.cwd() }, alreadyInUse: false });
+        return reply({ sessionId: sid, modelState: { modelId: before } });
+      }
+      case 'session.create': {
+        sid = p.sessionId || randomUUID();
+        file = path.join(home, 'session-state', sid, 'events.jsonl');
+        mkdirSync(path.dirname(file), { recursive: true });
+        writeFileSync(path.join(path.dirname(file), 'workspace.yaml'), `id: ${sid}\ncwd: ${process.cwd()}\n`);
+        current = { model: p.model || DEFAULT_MODEL };
+        pending = [...(p.model ? [`--model=${p.model}`] : []), ...(p.inference?.reasoningEffort ? [`--reasoning-effort=${p.inference.reasoningEffort}`] : [])];
+        pending.newSession = true;
+        holdSession();
+        event('session.start', { sessionId: sid, version: 1, producer: 'copilot-agent', copilotVersion: '0.0.0-stand-in', startTime: new Date().toISOString(), selectedModel: current.model, context: { cwd: process.cwd() } });
+        return reply({ sessionId: sid });
+      }
+      case 'session.model.switchTo': {
+        const before = current?.model ?? modelOfLog();
+        // Auto takes no effort level: the runtime applies the switch and drops the level, as 1.0.123 did.
+        const effort = p.modelId === 'auto' ? undefined : p.reasoningEffort;
+        event('session.model_change', { previousModel: before, newModel: p.modelId, reasoningEffort: effort ?? null, source: 'sdk' });
+        current = { model: p.modelId };
+        pending.push(`--model=${p.modelId}`, ...(effort ? [`--reasoning-effort=${effort}`] : []));
+        return reply({ status: 'applied', modelId: p.modelId, modelState: { modelId: p.modelId, ...(effort ? { reasoningEffort: effort } : {}) } });
+      }
+      case 'session.send':
+        if (turn) {
+          return fail('A turn is already running.');
+        }
+        reply({ messageId: randomUUID() });
+        turn = runTurn(String(p.prompt ?? '')).finally(() => (turn = null));
+        return undefined;
+      case 'session.abort':
+        aborted = true;
+        return reply({ success: true });
+      case 'session.permissions.handlePendingPermissionRequest': {
+        const resolve = answers.get(p.requestId);
+        answers.delete(p.requestId);
+        resolve?.(p.result);
+        return reply({ success: !!resolve });
+      }
+      case 'session.detach':
+        if (file) {
+          event('session.shutdown', { shutdownType: 'routine' });
+        }
+        letGo();
+        return reply({ success: true });
+      case 'runtime.shutdown':
+        reply(null);
+        note('exit', { session: sid });
+        setTimeout(() => process.exit(0), 50);
+        return undefined;
+      default:
+        return fail(`Unhandled method ${msg.method}`, -32601);
+    }
+  }
+
+  let buf = Buffer.alloc(0);
+  process.stdin.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    for (;;) {
+      const head = buf.indexOf('\r\n\r\n');
+      if (head < 0) {
+        return;
+      }
+      const len = Number(/Content-Length:\s*(\d+)/i.exec(buf.subarray(0, head).toString())?.[1]);
+      if (buf.length < head + 4 + len) {
+        return;
+      }
+      const msg = JSON.parse(buf.subarray(head + 4, head + 4 + len).toString());
+      buf = buf.subarray(head + 4 + len);
+      if (msg.method && msg.id !== undefined) {
+        handle(msg);
+      }
+    }
+  });
+  process.stdin.on('end', () => process.exit(0));
+}

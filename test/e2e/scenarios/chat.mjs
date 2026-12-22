@@ -5,7 +5,8 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
-import { sendChecked } from '../harness.mjs';
+import { leaveWindowAndReturn, sendChecked, workbenchActive } from '../harness.mjs';
+import { assertVaultEntry, withAgentVault } from './resume.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -215,8 +216,24 @@ const newCopilotSessionTab = (ctx) => frameWith(ctx.page, 'body[data-session^="c
 // ---------- the Sessions view's … menu (SA-208) ----------
 
 const NEW_CHAT_MODE_TITLE = 'Permission Mode for New Chats';
-/** The Sessions view's … (More Actions) button, in the side bar's title. */
-const viewMenuButton = (page) => page.locator('.part.sidebar .title-actions a.action-label.codicon-toolbar-more').first();
+/**
+ * The Sessions view's header, in the side bar. With the Agent Vault view beside it, each view has a header of its own
+ * and the side bar's title "…" is the container's menu, listing the two views (SA-455).
+ */
+const sessionsHeader = (page) => page.locator('.part.sidebar .pane-header').filter({ has: page.locator('h3.title', { hasText: /^\s*Sessions\s*$/ }) }).first();
+/**
+ * The Sessions view's … (More Actions) button: in its own header, which VS Code shows only while the pointer is over
+ * the view or it has focus, so it is hovered first. If VS Code ever shows the Sessions view alone, its actions move
+ * into the side bar's title, and the button is taken from there.
+ */
+async function viewMenuButton(page) {
+  const header = sessionsHeader(page);
+  if (await header.count()) {
+    await header.hover();
+    return header.locator('.actions a.action-label.codicon-toolbar-more').first();
+  }
+  return page.locator('.part.sidebar .title-actions a.action-label.codicon-toolbar-more').first();
+}
 /** The rows of the menu showing, top to bottom: each item's label, and `---` for a separator. */
 const menuRows = (page) =>
   page.locator('.monaco-menu .actions-container').first().evaluate((ul) =>
@@ -227,7 +244,7 @@ const menuRows = (page) =>
 /** Opens the Sessions view's … menu and returns its rows (see menuRows); the menu stays open. */
 async function openViewMenu(ctx) {
   await sidebar(ctx);
-  await viewMenuButton(ctx.page).click();
+  await (await viewMenuButton(ctx.page)).click();
   await ctx.page.locator('.monaco-menu .action-item').first().waitFor({ state: 'visible', timeout: 10_000 });
   return menuRows(ctx.page);
 }
@@ -504,6 +521,25 @@ async function midReply(ctx) {
   }
 }
 
+/**
+ * A slow reply that holds after FIRST_LINE until `releaseReply` (SA-384): a scenario that acts while Claude replies
+ * sends it, so however slowly the window takes its steps, the reply is still running when they are done. A Stop needs
+ * no release: the interrupt ends the hold at once.
+ */
+const HELD_REPLY = 'Tell me twelve lines, until released.';
+
+/**
+ * Lets the session's held turn go on (a slow reply's next lines, or a long tool's result), once the scenario is in
+ * position, and waits until the stand-in has taken the release. Only a turn held since the last release counts. A
+ * Copilot CLI tab's stand-in looks for the file in its own home (`dir: ctx.s.copilot`, SA-470).
+ */
+async function releaseReply(ctx, dir = ctx.s.claudeConfig) {
+  const since = events(ctx.s, ctx.id).findLast((e) => e.event === 'reply-released')?.i ?? -1;
+  await waitEvent(ctx.s, ctx.id, 'reply-held', (e) => e.i > since, 10_000);
+  writeFileSync(path.join(dir, `e2e-release-${ctx.id}`), '');
+  await waitEvent(ctx.s, ctx.id, 'reply-released', (e) => e.i > since, 10_000);
+}
+
 
 // ---------- a message sent while an ended chat finishes its reply ----------
 
@@ -568,6 +604,19 @@ const unseenFolderLog =
   };
 /** Whether `dir` is the sandbox's work folder, the one folder a new session starts in. */
 const isWork = (ctx, dir) => path.resolve(dir).toLowerCase() === path.resolve(ctx.s.work).toLowerCase();
+
+/**
+ * File: New Untitled Text File, to put another editor in front. The palette fuzzy-matches, and lists File: Compare New
+ * Untitled Text Files above it, so Enter would open an untitled compare. The row of the typed command is clicked
+ * instead, so exactly one untitled file opens (SA-385).
+ */
+async function openUntitledFile(ctx) {
+  await openCommandPalette(ctx.page);
+  await ctx.page.keyboard.type('File: New Untitled Text File');
+  const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'File: New Untitled Text File' }).filter({ hasNotText: 'Compare' }).first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
+}
 
 /**
  * Developer: Restart Extension Host, then waits for the sidebar to be drawn again. The extension forgets what it
@@ -659,8 +708,11 @@ const sendLabel = async (ctx) => (await transcript(ctx)).$eval('#composer-send s
 /** The text of each message in the pending part marked as waiting for the ended chat. */
 const waitingShown = async (ctx) => (await transcript(ctx)).$$eval('#chat-live .chat-pending.waiting', (els) => els.map((el) => el.textContent || ''));
 
-/** Starts a slow reply in Chat here and presses End chat during it; returns once the bar says it is finishing. */
-async function endMidReply(ctx, message = 'Tell me twelve lines.') {
+/**
+ * Starts a slow reply in Chat here and presses End chat during it; returns once the bar says it is finishing. By
+ * default the reply is held (HELD_REPLY), so the scenario calls `releaseReply` when it wants the reply to finish.
+ */
+async function endMidReply(ctx, message = HELD_REPLY) {
   const frame = await openTranscript(ctx);
   await chatHere(frame);
   await send(frame, message);
@@ -737,6 +789,7 @@ function letGoWhileWaiting({ name, prompt, from, open, choice }) {
       await waitFor('the waiting message to come back to the box', async () => (await composerText(ctx)) === text, 5_000);
       assert((await waitingShown(ctx)).length === 0, 'the message still shows as waiting after going back to the box');
       if (choice === 'wait') {
+        await releaseReply(ctx);
         await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
         assert(!events(ctx.s, ctx.id).some((e) => e.event === 'interrupt'), 'Wait for the Reply interrupted it');
       } else {
@@ -782,17 +835,32 @@ const runBox = async (ctx, agentId) =>
     };
   });
 
-/** Opens the transcript's Session details panel, if it is shut. */
-async function openSide(ctx) {
-  const page = await transcript(ctx);
-  if (!(await page.$eval('body', (b) => b.classList.contains('side-open')))) await page.click('#side-toggle');
+/**
+ * Clicks the Session details toggle until the panel is `open` (or shut). A page drawn anew (a running subagent's log
+ * growing, say) can take the frame away mid-click, and Playwright then fails with "Frame was detached" (SA-470). A new
+ * page starts with the panel shut, so the state is read again on the page now in front, and the toggle is clicked
+ * only when it is not yet as wanted.
+ */
+async function setSide(ctx, open) {
+  const gone = /Frame (was|has been) detached|Execution context was destroyed|Cannot find context with specified id/;
+  const end = Date.now() + 15_000;
+  for (;;) {
+    try {
+      const page = await transcript(ctx);
+      if ((await page.$eval('body', (b) => b.classList.contains('side-open'))) === open) return;
+      await page.click('#side-toggle', { timeout: 5_000 });
+      return;
+    } catch (err) {
+      if (!gone.test(err.message) || Date.now() > end) throw err;
+    }
+  }
 }
 
+/** Opens the transcript's Session details panel, if it is shut. */
+const openSide = (ctx) => setSide(ctx, true);
+
 /** Shuts the Session details panel, if it is open: in the e2e window it lies over the conversation. */
-async function closeSide(ctx) {
-  const page = await transcript(ctx);
-  if (await page.$eval('body', (b) => b.classList.contains('side-open'))) await page.click('#side-toggle');
-}
+const closeSide = (ctx) => setSide(ctx, false);
 
 /**
  * Presses a subagent's Stop (`press`), waits for the confirm, which names it as `name`, and answers it: `Cancel` or
@@ -1727,6 +1795,14 @@ const pidGone = (pid) => {
     return err.code === 'ESRCH';
   }
 };
+/**
+ * The `/` menu's rows in a Copilot CLI tab (SA-339): the stand-in's skills that the model loads, in its order. Its
+ * model-only, hidden, disabled and built-in skills are not offered.
+ */
+const COPILOT_SKILL_ROWS = [
+  { name: '/e2e-copilot-skill', kind: 'skill' },
+  { name: '/e2e-copilot-notes', kind: 'skill' },
+];
 /** The user messages in a Copilot session's log, in order. */
 const copilotUsers = (ctx) =>
   logText(ctx.s, ctx.id, COPILOT)
@@ -1734,6 +1810,23 @@ const copilotUsers = (ctx) =>
     .filter((l) => l.includes('"type":"user.message"'))
     .map((l) => JSON.parse(l).data.content);
 const starts = (ctx) => events(ctx.s, ctx.id).filter((e) => e.event === 'start');
+/**
+ * The chat bar after a turn. The long-lived runtime (SA-395) is still up between turns, as a Claude Code chat's process
+ * is, so the bar says "Ready · Last turn …"; with a process per message it says "Last turn …".
+ */
+const LAST_TURN = /^(Ready · )?Last turn \d/;
+/** The tool modes need the runtime's permission answers to show: a message with "edit" makes the stand-in ask for a write. */
+const toolNotes = (ctx, id = ctx.id) => events(ctx.s, id).filter((e) => e.event === 'tool');
+/** Makes the stand-in's runtime report protocol `version`, so the chat falls back to a process per message, for `fn`. */
+async function withRuntimeProtocol(ctx, version, fn) {
+  const file = path.join(ctx.s.copilot, 'e2e-runtime-protocol.txt');
+  writeFileSync(file, String(version));
+  try {
+    return await fn();
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
 const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
 
 // ---------- Continue in terminal and back (SA-218) ----------
@@ -1773,12 +1866,18 @@ const copilotTerminalTab = (ctx) => ctx.page.locator('.tabs-container .tab', { h
 
 /** Opens the ⌃ menu next to Send and picks Continue in terminal, checking it is there. */
 async function openToTerminalItem(ctx) {
-  const frame = await transcript(ctx);
-  if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
-  assert(
-    (await frame.$eval('#composer-menu [data-to-terminal]', (b) => b.textContent.trim())) === 'Continue in terminal',
-    'the ⌃ menu has no Continue in terminal',
-  );
+  // The item is drawn with the menu from the chat's state, so a page drawn anew just before can open it without the
+  // item for a moment; the menu is looked at again, on the page now in front, until it has it (SA-470).
+  let frame;
+  let items = '';
+  await waitFor('Continue in terminal in the ⌃ menu', async () => {
+    frame = await transcript(ctx);
+    if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
+    items = await frame.$eval('#composer-menu', (m) => [...m.querySelectorAll('button')].map((b) => b.textContent.trim()).join(' | '));
+    return (await frame.$eval('#composer-menu [data-to-terminal]', (b) => b.textContent.trim()).catch(() => '')) === 'Continue in terminal';
+  }, 5_000).catch((err) => {
+    throw new Error(`${err.message}: the menu has ${items || 'nothing'}`);
+  });
   await frame.click('#composer-menu [data-to-terminal]');
 }
 
@@ -1854,15 +1953,18 @@ const loggedPrompts = async (ctx) =>
     prompts: [...document.querySelectorAll('.conversation .msg.user:not(.chat-pending) .bubble')].map((b) => (b.textContent || '').trim()),
     rewound: [...document.querySelectorAll('.conversation .divider.system')].some((d) => /Rewound/.test(d.textContent || '')),
   }));
-/** Presses Rewind on the logged prompt with `needle`, waits for the confirm, and returns its text and buttons. */
-async function rewindConfirmShown(ctx, needle) {
+/**
+ * Presses Rewind on the logged prompt with `needle`, waits for the confirm, and returns its text and buttons. `title`:
+ * the confirm's question (a prompt taken into a running turn asks about "this message").
+ */
+async function rewindConfirmShown(ctx, needle, title = 'Rewind to before this prompt?') {
   await waitInTranscript(ctx, rewindButton(needle), `the Rewind button on "${needle}"`, 15_000);
   let shown;
   await waitFor(`Rewind on "${needle}" to be offered`, async () => (shown = await rewindShown(ctx, needle))?.shown && !shown.disabled, 15_000).catch((e) => {
     throw new Error(`${e.message}: ${JSON.stringify(shown)}`);
   });
   await click(ctx, rewindButton(needle));
-  const box = await modal(ctx, 'Rewind to before this prompt?');
+  const box = await modal(ctx, title);
   const buttons = (await box.locator('.monaco-button').allTextContents()).map((t) => t.trim()).filter(Boolean);
   return { box, text: (await box.textContent()) || '', buttons };
 }
@@ -1908,9 +2010,63 @@ const REWIND_SCENARIOS = [
     },
   },
   {
+    // Code Only (SA-330): the edit is undone, and nothing else changes. The prompt stays in the transcript with no
+    // "Rewound" line, the box stays empty, and the chat says how many files went back. The stand-in gets the dry run
+    // and the files, never the conversation.
+    name: 'rewind-code-only',
+    prompt: 'E2E rewind only the code of the latest prompt',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const prompt = 'Edit file notes, please.';
+      await send(frame, prompt);
+      const asked = await waitEvent(ctx.s, ctx.id, 'edit-asked');
+      await click(ctx, '#chat-live .chat-permission.active button[data-perm="allow"]');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      assert(readFileSync(asked.file, 'utf8') === 'alpha\nhello world\nomega\n', 'the edit did not change the file');
+      await waitFor('the prompt in the logged conversation', () => logged(ctx, prompt), 15_000);
+      const { box, buttons } = await rewindConfirmShown(ctx, prompt);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation and Code', 'Conversation Only', 'Code Only']), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Code Only' }).first().click();
+      await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 10_000);
+      assert(readFileSync(asked.file, 'utf8') === 'alpha\nhelo world\nomega\n', `the file was not put back: ${JSON.stringify(readFileSync(asked.file, 'utf8'))}`);
+      const order = rewindEvents(ctx).map((e) => (e.event === 'rewind-files' ? `files${e.dryRun ? '-dry' : ''}` : 'conversation'));
+      assert(JSON.stringify(order) === JSON.stringify(['files-dry', 'files']), `the stand-in got: ${order.join(', ')}`);
+      await waitFor('the notice that the files went back', async () => /Files restored to before this prompt \(1 file\)\./.test(await liveText(ctx)), 5_000);
+      const l = await loggedPrompts(ctx);
+      assert(!l.rewound && l.prompts.some((p) => p.includes(prompt)), `the transcript changed: ${JSON.stringify(l)}`);
+      assert((await composerText(ctx)) === '', `the box holds "${await composerText(ctx)}"`);
+      assert(!logText(ctx.s, ctx.id).includes('"rewound":true'), 'the log was rewound');
+    },
+  },
+  {
+    // `/rewind` typed in the box (SA-330): Claude Code does not run it in Chat here's mode, so it stays in the box and
+    // the tab points at the Rewind button. Nothing is sent, with or without a chat running.
+    name: 'rewind-command-typed',
+    prompt: 'E2E /rewind typed in Chat here',
+    async run(ctx) {
+      const notice = async () => (await transcript(ctx)).$eval('#chat-live', (el) => el.querySelector('.tab-notice')?.textContent || '');
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, '/rewind');
+      await waitFor('the notice to use the Rewind button', async () => /Use the Rewind button on a prompt to rewind here\./.test(await notice()), 5_000);
+      assert((await composerText(ctx)) === '/rewind', `the box holds "${await composerText(ctx)}", not /rewind`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'start'), '/rewind started a chat process');
+      // A message goes as usual and takes the notice away; then `/rewind` with the chat running is not sent either.
+      await send(await transcript(ctx), 'Hello after the refused rewind.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      await waitFor('the notice to go', async () => !(await notice()), 5_000);
+      await send(await transcript(ctx), '/rewind to the start');
+      await waitFor('the notice again', async () => /Use the Rewind button on a prompt to rewind here\./.test(await notice()), 5_000);
+      assert((await composerText(ctx)) === '/rewind to the start', `the box holds "${await composerText(ctx)}"`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && /^\/rewind/.test(e.text)), '/rewind went to Claude as a turn');
+    },
+  },
+  {
     // An earlier prompt, conversation only, from a tab whose chat has ended: the rewind starts a process for itself,
     // names the latest prompt the page shows (Claude Code refuses an earlier process's prompt without it), and leaves
-    // the files alone. The next message goes on the new branch.
+    // the files alone. The cut prompt had an image: it comes back in the box with the text (SA-330). The next message
+    // goes on the new branch, with it.
     name: 'rewind-earlier-conversation-only',
     prompt: 'E2E rewind an earlier prompt, conversation only',
     async run(ctx) {
@@ -1920,6 +2076,10 @@ const REWIND_SCENARIOS = [
       const second = 'Remember the word banana.';
       const turnEnds = () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
       for (const [k, text] of [first, second].entries()) {
+        if (k === 0) {
+          await giveImages(await transcript(ctx), [{ name: 'a.png', type: 'image/png', data: PNG }]);
+          await waitFor('the thumbnail in the box', async () => (await thumbnails(ctx)).length === 1, 5_000);
+        }
         await send(await transcript(ctx), text);
         await waitFor(`turn ${k + 1} to end`, () => turnEnds() > k, 30_000);
         await waitFor(`"${text}" in the logged conversation`, () => logged(ctx, text), 30_000);
@@ -1944,16 +2104,115 @@ const REWIND_SCENARIOS = [
         return l.rewound && !l.prompts.some((p) => p.includes(first) || p.includes(second)) && l.prompts.some((p) => p.includes(ctx.title));
       }, 15_000);
       await waitFor('the cut prompt back in the box', async () => (await composerText(ctx)) === first, 5_000);
-      // Sent again, changed: it goes on the new branch, parented where the cut prompt was.
-      const cut = logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && r.message?.content === first);
+      await waitFor('its image back in the box', async () => (await thumbnails(ctx)).length === 1, 5_000);
+      assert((await thumbnails(ctx))[0] === `data:image/png;base64,${PNG}`, 'the thumbnail in the box is not the prompt image');
+      assert(/Its text and images are back in the message box/.test(await liveText(ctx)), `the chat says: ${await liveText(ctx)}`);
+      // Sent again, changed: it goes on the new branch, parented where the cut prompt was, with its image.
+      const promptText = (r) => (typeof r.message?.content === 'string' ? r.message.content : Array.isArray(r.message?.content) ? r.message.content.map((b) => b?.text ?? '').join('') : '');
+      const cut = logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && promptText(r) === first);
+      assert(cut, 'the cut prompt is not in the log');
       const again = 'Remember the word cherry.';
       await send(await transcript(ctx), again);
-      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === again, 15_000);
+      const restart = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === again, 15_000);
+      assert(JSON.stringify(restart.images) === JSON.stringify([{ mediaType: 'image/png', bytes: PNG_BYTES }]), `Claude got ${JSON.stringify(restart.images)}`);
       await waitFor('the new prompt in the log', () => logText(ctx.s, ctx.id).includes(again), 10_000);
-      const sent = logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && r.message?.content === again);
+      const sent = logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && promptText(r) === again);
       assert(sent.parentUuid === cut.parentUuid, `the new prompt is parented on ${sent.parentUuid}, not ${cut.parentUuid}`);
       await waitFor('the new turn to end', () => turnEnds() === 3, 30_000);
       await waitFor('the new prompt in the transcript, under the first', async () => (await loggedPrompts(ctx)).prompts.some((p) => p.includes(again)), 15_000);
+    },
+  },
+  {
+    // The latest thing sent is a slash command (SA-332): it has no Rewind button, but Claude Code refuses a rewind from
+    // a later process unless the request names the command's record as the latest prompt seen. Rewinding the prompt
+    // before it, conversation only, from a tab whose chat has ended, names that record and goes through.
+    name: 'rewind-after-slash-command',
+    prompt: 'E2E rewind after a slash command',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const first = 'Remember the word apple.';
+      const second = 'Remember the word banana.';
+      const command = '/e2e-skill';
+      const turnEnds = () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
+      for (const [k, text] of [first, second, command].entries()) {
+        await send(await transcript(ctx), text);
+        await waitFor(`turn ${k + 1} to end`, () => turnEnds() > k, 30_000);
+        await waitFor(`"${text}" in the logged conversation`, () => logged(ctx, text), 30_000);
+        await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 30_000);
+      }
+      // The `/` menu closes once the command has gone (SA-409), so it does not cover the Rewind button below it.
+      assert(!(await slashOpen(ctx)), 'the / menu is still open over the conversation after the command was sent');
+      const records = () => logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l));
+      const commandRecord = records().find((r) => r.type === 'user' && typeof r.message?.content === 'string' && r.message.content.includes(`<command-name>${command}</command-name>`));
+      assert(commandRecord, `the command is not logged as one: ${logText(ctx.s, ctx.id).slice(-600)}`);
+      const lastSeenOnPage = async () => (await transcript(ctx)).evaluate(() => [...document.querySelectorAll('.msg.user[data-seen]')].pop()?.dataset.seen ?? null);
+      await waitFor('the command to be the latest prompt the page knows', async () => (await lastSeenOnPage()) === commandRecord.uuid, 15_000);
+      assert(!(await rewindShown(ctx, command)), 'the command has a Rewind button');
+      await click(ctx, '#chat-end');
+      await waitEvent(ctx.s, ctx.id, 'exit', undefined, 15_000);
+      const { box, buttons } = await rewindConfirmShown(ctx, second);
+      assert(buttons.includes('Conversation Only'), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Conversation Only' }).first().click();
+      await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 15_000);
+      const conv = events(ctx.s, ctx.id).find((e) => e.event === 'rewind-conversation');
+      assert(conv?.rewound === true && conv.lastSeen === commandRecord.uuid, `the conversation rewind: ${JSON.stringify(conv)}, the command record: ${commandRecord.uuid}`);
+      await waitFor('the second prompt and the command to leave the transcript', async () => {
+        const l = await loggedPrompts(ctx);
+        return l.rewound && !l.prompts.some((p) => p.includes(second) || p.includes(command)) && l.prompts.some((p) => p.includes(first));
+      }, 15_000);
+      await waitFor('the cut prompt back in the box', async () => (await composerText(ctx)) === second, 5_000);
+      await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
+    // A message sent with Send now while a tool ran, taken into that turn (SA-408): it has a Rewind button. The confirm
+    // offers Conversation Only, with why the code can't go back, and no dry run is asked for. The rewind names the
+    // message's source_uuid; the stand-in cuts at its attachment, as Claude Code does. The message and the rest of the
+    // reply leave the transcript for the Rewound line, the prompt that started the turn stays, and the message is back
+    // in the box.
+    name: 'rewind-mid-turn-prompt',
+    prompt: 'E2E rewind a message taken into a running turn',
+    async run(ctx) {
+      const prompt = 'Run a long tool call, please.';
+      const now = 'Also say how long it took.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, prompt);
+      await waitEvent(ctx.s, ctx.id, 'tool-running', undefined, 15_000);
+      await send(await transcript(ctx), now);
+      await waitFor(`"${now}" to show as queued`, async () => (await queuedShown(ctx)).some((t) => t.includes(now)), 5_000);
+      await queuedAction(ctx, now, 'send');
+      await waitEvent(ctx.s, ctx.id, 'joined-turn', (e) => e.text === now, 15_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 30_000);
+      const attachment = logText(ctx.s, ctx.id)
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+        .find((r) => r.type === 'attachment' && r.attachment?.type === 'queued_command' && JSON.stringify(r.attachment.prompt).includes(now));
+      assert(attachment?.attachment.source_uuid, 'the message was not logged as taken into the turn');
+      const source = attachment.attachment.source_uuid;
+      await waitFor('the message drawn from the log', async () => (await userBubbles(ctx, now)) === 1 && !(await liveText(ctx)).includes(now), 15_000);
+      const button = await (await transcript(ctx)).evaluate((t) => {
+        const b = [...document.querySelectorAll('.conversation .msg.user:not(.chat-pending)')].find((m) => (m.textContent || '').includes(t))?.querySelector('.msg-rewind');
+        return b ? { rewind: b.dataset.rewind, midTurn: b.dataset.midTurn } : null;
+      }, now);
+      assert(button?.rewind === source && button.midTurn === '1', `the message's Rewind button: ${JSON.stringify(button)}, source_uuid ${source}`);
+      const { box, text, buttons } = await rewindConfirmShown(ctx, now, 'Rewind to before this message?');
+      assert(text.includes('Claude Code keeps file checkpoints only for the prompt that starts a turn'), `the confirm says: ${text}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only']), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Conversation Only' }).first().click();
+      await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 15_000);
+      assert(!rewindEvents(ctx).some((e) => e.event === 'rewind-files'), 'a files request was sent for a mid-turn message');
+      const conv = events(ctx.s, ctx.id).find((e) => e.event === 'rewind-conversation');
+      assert(conv?.rewound === true && conv.target === source && conv.lastSeen === source && conv.cutUuid === attachment.uuid, `the conversation rewind: ${JSON.stringify(conv)}`);
+      await waitFor('the message to leave the transcript for the Rewound line, the prompt staying', async () => {
+        const l = await loggedPrompts(ctx);
+        return l.rewound && !l.prompts.some((p) => p.includes(now)) && l.prompts.some((p) => p.includes(prompt));
+      }, 15_000);
+      await waitFor('the message back in the box', async () => (await composerText(ctx)) === now, 5_000);
+      await (await transcript(ctx)).fill('#composer-input', '');
     },
   },
   {
@@ -1983,7 +2242,7 @@ const REWIND_SCENARIOS = [
     name: 'rewind-refused-while-busy',
     prompt: 'E2E rewind while Claude is replying',
     async run(ctx) {
-      await endMidReply(ctx, 'Tell me twelve lines.');
+      await endMidReply(ctx);
       await waitFor('Rewind greyed out while the reply finishes', async () => {
         const s = await rewindShown(ctx, ctx.title);
         return s?.disabled && /Wait for/.test(s.tip);
@@ -1997,6 +2256,7 @@ const REWIND_SCENARIOS = [
       await (await transcript(ctx)).click(rewindButton(ctx.title), { force: true });
       await new Promise((r) => setTimeout(r, 500));
       assert(!(await ctx.page.locator('.monaco-dialog-box').isVisible()), 'a confirm opened while the chat was busy');
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === 'And then this.', 30_000);
       await waitFor('Rewind greyed out during the next turn', async () => {
         const s = await rewindShown(ctx, ctx.title);
@@ -2008,24 +2268,138 @@ const REWIND_SCENARIOS = [
     },
   },
   {
-    // Background shells still running while the chat is idle: Rewind is offered, and the confirm says their results
-    // land after it.
+    // Background shells started before the prompt, still running while the chat is idle: Rewind is offered, the
+    // confirm says they keep running and report to the rewound conversation (SA-421), and offers no Stop Them and
+    // Rewind, which is only for tasks from the turns the rewind cuts.
     name: 'rewind-background-tasks-warned',
     prompt: 'E2E rewind with background shells still running',
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      const prompt = 'Start two background shells to watch the notes.';
-      await send(frame, prompt);
+      await send(frame, 'Start two background shells to watch the notes.');
       await waitEvent(ctx.s, ctx.id, 'shells-running', undefined, 20_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
       await waitFor('the two shells in the Live notice', async () => (await (await transcript(ctx)).locator('#live-elsewhere:not([hidden]) .live-tasks li').count()) === 2, 15_000);
       await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
-      const { box, text } = await rewindConfirmShown(ctx, prompt);
-      assert(text.includes('2 background tasks of this session are still running: their results land after the rewind.'), `the confirm says: ${text}`);
+      const prompt = 'Remember the word apple.';
+      await send(await transcript(ctx), prompt);
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 20_000);
+      await waitFor(`"${prompt}" in the logged conversation`, () => logged(ctx, prompt), 15_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      const { box, text, buttons } = await rewindConfirmShown(ctx, prompt);
+      assert(text.includes('2 background tasks started before this prompt keep running, and their results go to the rewound conversation.'), `the confirm says: ${text}`);
+      assert(!buttons.includes('Stop Them and Rewind'), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Cancel' }).first().click();
       await waitFor('the confirm to close', async () => !(await box.isVisible()), 5_000);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'rewind-conversation'), 'Cancel rewound the conversation');
+    },
+  },
+  {
+    // SA-421: a background agent and two background shells started in the turns a rewind cuts. The confirm says Claude
+    // Code stops the agent and the shells keep running, and offers Stop Them and Rewind. Picked, it stops the two
+    // shells (stop_task each), then rewinds the conversation (no files changed, so Conversation Only); the stand-in
+    // stops the agent as Claude Code does, with nothing in the main log. The Live notice then lists nothing: the agent
+    // whose launch was cut shows as ended. The prompt is back in the box.
+    name: 'rewind-stop-background-then-rewind',
+    prompt: 'E2E stop background tasks, then rewind',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const prompt = 'Start a messageable agent to watch the notes.';
+      await send(frame, prompt);
+      const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      await send(await transcript(ctx), 'Start two background shells to watch the notes.');
+      const { taskIds } = await waitEvent(ctx.s, ctx.id, 'shells-running', undefined, 20_000);
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 20_000);
+      const listed = async () => (await transcript(ctx)).locator('#live-elsewhere:not([hidden]) .live-tasks li').count();
+      await waitFor('the agent and the two shells in the Live notice', async () => (await listed()) === 3, 15_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      const { box, text, buttons } = await rewindConfirmShown(ctx, prompt);
+      assert(text.includes('Claude Code stops the 1 background agent started since this prompt when the conversation goes back.'), `the confirm says: ${text}`);
+      assert(text.includes('2 background shells started since this prompt keep running after the rewind'), `the confirm says: ${text}`);
+      assert(text.includes('Stop Them and Rewind stops them first, then rewinds the conversation.'), `the confirm says: ${text}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only', 'Stop Them and Rewind']), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Stop Them and Rewind' }).first().click();
+      const done = await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 20_000);
+      assert(done.stopped === 2, `the rewind's record: ${JSON.stringify(done)}`);
+      // The order the stand-in got them in: both shells' stops, then the conversation, which stopped the agent.
+      const order = events(ctx.s, ctx.id)
+        .filter((e) => ['stop-task', 'rewind-conversation', 'rewind-stopped-agent', 'rewind-files'].includes(e.event))
+        .map((e) => (e.event === 'stop-task' ? `stop:${e.taskId}` : e.event === 'rewind-stopped-agent' ? `agent:${e.agentId}` : e.event === 'rewind-files' ? `files${e.dryRun ? '-dry' : ''}` : 'conversation'));
+      const want = ['files-dry', ...taskIds.map((id) => `stop:${id}`), 'conversation', `agent:${agentId}`];
+      assert(JSON.stringify([...order.slice(0, 1), ...order.slice(1, 3).sort(), ...order.slice(3)]) === JSON.stringify([...want.slice(0, 1), ...want.slice(1, 3).sort(), ...want.slice(3)]), `the stand-in got: ${order.join(', ')}`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'stopped-turn-start'), 'the agent stopped by the rewind started a turn');
+      await waitFor('the Live notice to list nothing', async () => (await listed()) === 0, 15_000);
+      await waitFor('both prompts to leave the transcript for the Rewound line', async () => {
+        const l = await loggedPrompts(ctx);
+        return l.rewound && !l.prompts.some((p) => p.includes(prompt) || p.includes('background shells'));
+      }, 15_000);
+      await waitFor('the prompt back in the box', async () => (await composerText(ctx)) === prompt, 5_000);
+      await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
+    // SA-439: Stop Them and Rewind, and a turn Claude Code queues by itself after the stops (the stand-in's "shells that
+    // report"): the first rewind_conversation is refused commands_queued, and it is tried again once that turn has
+    // ended. Meanwhile neither the main box nor the run view of an agent from a kept turn sends anything.
+    name: 'rewind-stop-then-retry',
+    prompt: 'E2E stop background shells, then retry the rewind',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a messageable agent to watch the notes.');
+      const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      // The agent's run view, open behind the session's tab: it is from a kept turn and still runs.
+      await openRun(ctx, agentId);
+      await waitFor("the run's box to take a message", async () => !(await runBox(ctx, agentId)).disabled, 15_000);
+      await (await runFrame(ctx, agentId)).click('.topbar [data-cmd="openParent"]');
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      const prompt = 'Start two background shells that report when stopped.';
+      await sendChecked(ctx, prompt);
+      const { taskIds } = await waitEvent(ctx.s, ctx.id, 'shells-running', undefined, 20_000);
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 20_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      const { box, buttons } = await rewindConfirmShown(ctx, prompt);
+      assert(buttons.includes('Stop Them and Rewind'), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Stop Them and Rewind' }).first().click();
+      const retry = await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'retry', 15_000);
+      assert(retry.reason === 'commands_queued', `the retry's record: ${JSON.stringify(retry)}`);
+      // While the rewind waits for the queued turn: the main box keeps what is typed and sends nothing.
+      const typed = 'Hold this until the rewind is done.';
+      const page = await transcript(ctx);
+      await page.fill('#composer-input', typed);
+      assert(await page.$eval('#composer-send', (b) => b.disabled), 'Send is offered while the rewind waits');
+      await page.press('#composer-input', 'Enter');
+      // And the run's box is off, saying why, with nothing passed on.
+      await waitFor("the run's box to hold while the rewind waits", async () => {
+        const b = await runBox(ctx, agentId);
+        return b.disabled && /rewind is under way/.test(b.reason);
+      }, 5_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'rewind-conversation' && e.rewound), 'the rewind went before the checks above');
+      const done = await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 30_000);
+      assert(done.stopped === 2, `the rewind's record: ${JSON.stringify(done)}`);
+      // The order the stand-in got them in: both stops, the refused conversation, the queued turn, then the retry.
+      const order = events(ctx.s, ctx.id)
+        .filter((e) => ['stop-task', 'rewind-conversation', 'shell-report-turn-start'].includes(e.event))
+        .map((e) => (e.event === 'stop-task' ? `stop:${e.taskId}` : e.event === 'shell-report-turn-start' ? 'report' : e.rewound ? 'conversation' : `refused:${e.reason}`));
+      const want = [...taskIds.map((id) => `stop:${id}`).sort(), 'refused:commands_queued', 'report', 'conversation'];
+      assert(JSON.stringify([...order.slice(0, 2).sort(), ...order.slice(2)]) === JSON.stringify(want), `the stand-in got: ${order.join(', ')}`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && e.text === typed), 'the typed message was sent');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'relay'), 'a message was passed on to the agent');
+      await waitFor('the second prompt to leave the transcript for the Rewound line', async () => {
+        const l = await loggedPrompts(ctx);
+        return l.rewound && !l.prompts.some((p) => p.includes('report when stopped'));
+      }, 15_000);
+      // The cut prompt comes back ahead of what was typed during the wait.
+      await waitFor('the prompt back in the box, with the typed text kept', async () => {
+        const t = await composerText(ctx);
+        return t.includes(prompt) && t.includes(typed) && t.indexOf(prompt) < t.indexOf(typed);
+      }, 5_000);
+      await waitFor("the run's box to take a message again", async () => !(await runBox(ctx, agentId)).disabled, 10_000);
+      await (await transcript(ctx)).fill('#composer-input', '');
     },
   },
   {
@@ -2192,7 +2566,7 @@ const COPILOT_SCENARIOS = [
       assert(!(await liveText(ctx)).includes(LAST_LINE), 'the whole reply showed at once instead of streaming in');
       assert(/Copilot is working/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
       await waitFor('the finished reply in the logged conversation', () => logged(ctx, LAST_LINE), 30_000);
-      await waitFor('the chat bar to show the last turn', async () => /^Last turn \d/.test(await chatState(ctx)));
+      await waitFor('the chat bar to show the last turn', async () => LAST_TURN.test(await chatState(ctx)));
       await waitFor('the pending part to empty', async () => !(await liveText(ctx)).includes(LAST_LINE));
     },
   },
@@ -2244,9 +2618,10 @@ const COPILOT_SCENARIOS = [
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
       await send(await transcript(ctx), 'And twelve more.');
       await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+      // SA-395: both turns go to one long-lived runtime process, which resumed the session once, for the first.
       const [a, b] = starts(ctx);
-      assert(a && b && a.pid !== b.pid, 'each message was not its own process');
-      assert(a.args[0] === `--resume=${ctx.id}` && b.args[0] === a.args[0], `the turns resumed ${a.args[0]} and ${b?.args[0]}`);
+      assert(a && b && a.runtime && a.pid === b.pid, `the turns ran in ${JSON.stringify([a, b].map((s) => s && { pid: s.pid, runtime: s.runtime }))}`);
+      assert(a.args[0] === `--resume=${ctx.id}` && !b.args.some((x) => x.startsWith('--resume')), `the turns started with ${JSON.stringify([a.args, b.args])}`);
       const users = copilotUsers(ctx);
       assert(JSON.stringify(users.slice(-2)) === JSON.stringify(['Tell me twelve lines.', 'And twelve more.']), `the session log has ${JSON.stringify(users)}`);
       await waitFor('both prompts in the logged conversation', async () => (await logged(ctx, 'Tell me twelve lines.')) && (await logged(ctx, 'And twelve more.')), 15_000);
@@ -2283,11 +2658,11 @@ const COPILOT_SCENARIOS = [
       await waitFor('the first prompt in the logged conversation', () => logged(made, first), 15_000);
       await waitFor('the tab to be titled by the first prompt', async () => (await tab(made).count()) === 1, 10_000);
       await sidebar(made);
-      // The second message resumes the session the first one started.
+      // The second message goes on in the session the first one started, in the same runtime process (SA-395).
       await send(await transcript(made), 'And a second message.');
       await waitFor('the second turn to end', () => events(ctx.s, made.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
       const turns = events(ctx.s, made.id).filter((e) => e.event === 'start');
-      assert(turns.length === 2 && turns[1].args[0] === `--resume=${made.id}`, `the turns started with ${JSON.stringify(turns.map((t) => t.args))}`);
+      assert(turns.length === 2 && turns[1].session === made.id && turns[1].pid === turns[0].pid && !turns[1].newSession, `the turns started with ${JSON.stringify(turns)}`);
       const users = copilotUsers(made);
       assert(JSON.stringify(users) === JSON.stringify([first, 'And a second message.']), `the new session's log has ${JSON.stringify(users)}`);
       await waitFor('both prompts in the logged conversation', async () => (await logged(made, first)) && (await logged(made, 'And a second message.')), 15_000);
@@ -2313,13 +2688,15 @@ const COPILOT_SCENARIOS = [
       );
       await pickChatOption(await newCopilotSessionTab(ctx), 'model', 'e2e-model-two');
       await waitFor('the model chip to show the pick', async () => (await chatPicker(await newCopilotSessionTab(ctx), 'model')).value === 'e2e-model-two', 5_000);
-      const first = 'Start a Copilot session on a picked model.';
+      // "edit" makes the stand-in ask for a write, which Allow edits lets run (SA-395: the chat answers it by the mode).
+      const first = 'Start a Copilot session on a picked model and edit a file.';
       await send(await newCopilotSessionTab(ctx), first);
       const start = await waitFor('a copilot turn with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
       assert(!start.args.some((a) => a.startsWith('--resume')), `started with ${JSON.stringify(start.args)}`);
-      assert(start.args.includes('--allow-tool=write'), `the mode did not apply: ${JSON.stringify(start.args)}`);
       assert(start.args.at(-1) === '--model=e2e-model-two', `the model did not apply: ${JSON.stringify(start.args)}`);
       const made = { ...ctx, id: start.session, title: first };
+      const tool = await waitEvent(ctx.s, made.id, 'tool', undefined, 15_000);
+      assert(tool.allowed === true, `the mode did not apply: the write was answered ${tool.answer}`);
       await waitEvent(ctx.s, made.id, 'turn-end', undefined, 30_000);
       await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="copilot-cli:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
       const p = await chatPicker(await transcript(made), 'model');
@@ -2339,12 +2716,16 @@ const COPILOT_SCENARIOS = [
       const { pid } = starts(ctx)[0];
       await click(ctx, '#chat-stop');
       await waitFor('the chat bar to say the turn stopped', async () => /Last turn stopped/.test(await chatState(ctx)), 10_000);
-      await waitFor("the turn's process to be gone", () => pidGone(pid), 10_000);
+      // SA-395: Stop asks the runtime to abort the turn; the runtime itself stays up for the next message.
+      const aborted = await waitEvent(ctx.s, ctx.id, 'aborted', undefined, 10_000);
+      assert(aborted.taken === true && aborted.pid === pid, `the abort: ${JSON.stringify(aborted)}`);
+      assert(!pidGone(pid), 'Stop ended the runtime');
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn ran to its end after Stop');
       assert(!logText(ctx.s, ctx.id, COPILOT).includes(LAST_LINE), 'the reply ran to the end after Stop');
-      // The chat goes on: the next message is a new turn.
+      // The chat goes on: the next message is a new turn, in the same process.
       await send(await transcript(ctx), 'Tell me twelve lines again.');
       await waitFor('a new turn to start', () => starts(ctx).length === 2, 10_000);
+      assert(starts(ctx)[1].pid === pid, 'the next turn started another process');
     },
   },
   {
@@ -2390,7 +2771,9 @@ const COPILOT_SCENARIOS = [
       // Both come back, the one that was running first, as they were typed.
       const both = `${held}\n\n${queued}`;
       await waitFor('both messages to come back to the box', async () => (await composerText(ctx)) === both, 10_000);
-      await waitFor("the turn's process to be gone", () => pidGone(pid), 10_000);
+      // SA-395: the runtime aborts the turn before it takes the message, and stays up.
+      const aborted = await waitEvent(ctx.s, ctx.id, 'aborted', undefined, 10_000);
+      assert(aborted.taken === false && aborted.pid === pid && !pidGone(pid), `the abort: ${JSON.stringify(aborted)}`);
       await waitFor('the chat bar to say the turn stopped', async () => /Last turn stopped/.test(await chatState(ctx)), 10_000);
       const live = await liveText(ctx);
       assert(!live.includes(held) && !live.includes(queued), `the pending part still shows a message: ${JSON.stringify(live)}`);
@@ -2451,6 +2834,145 @@ const COPILOT_SCENARIOS = [
     },
   },
   {
+    // SA-339: the / menu in a Copilot CLI tab offers the folder's skills that Copilot's model loads from a message, as
+    // `copilot skill list --json` lists them, and nothing else: no built-in commands, no Chat here commands, no skill
+    // the model may not load, hidden, disabled or built in.
+    name: 'copilot-slash-menu',
+    source: COPILOT,
+    prompt: 'E2E Copilot the / menu',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const f = await transcript(ctx);
+      // Opening the tab reads nothing: no copilot runs until `/` is typed.
+      const fresh = !events(ctx.s).some((e) => e.event === 'turn-start' || e.event === 'skill-list');
+      await f.click('#composer-input');
+      await new Promise((r) => setTimeout(r, 500));
+      if (fresh) {
+        assert(!events(ctx.s).some((e) => e.event === 'skill-list'), 'skill list ran before / was typed');
+      }
+      await ctx.page.keyboard.type('/');
+      await waitFor('the / menu to open', () => slashOpen(ctx), 10_000);
+      const rows = await slashRows(ctx);
+      assert(JSON.stringify(rows) === JSON.stringify(COPILOT_SKILL_ROWS), `the rows: ${JSON.stringify(rows)}`);
+      const row = await slashRow(f, '/e2e-copilot-skill');
+      assert(row?.note === 'Synthetic Copilot CLI skill for the e2e run.', `the row: ${JSON.stringify(row)}`);
+      // The list came from skill list, run once `/` was typed; or, when an earlier scenario ran a Copilot turn in this
+      // window, from that turn's session.skills_loaded, which counts as read.
+      if (fresh) {
+        const listed = events(ctx.s).filter((e) => e.event === 'skill-list');
+        assert(listed.length === 1 && JSON.stringify(listed[0].args) === JSON.stringify(['skill', 'list', '--json']), `skill list ran as ${JSON.stringify(listed.map((e) => e.args))}`);
+      }
+      // Typing filters; Enter puts the name in the box, ready for what follows; nothing is sent.
+      await ctx.page.keyboard.type('e2e-copilot-sk');
+      await waitFor('the list to filter', async () => JSON.stringify((await slashRows(ctx)).map((r) => r.name)) === JSON.stringify(['/e2e-copilot-skill']), 3_000);
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('Enter to pick', async () => (await composerText(ctx)) === '/e2e-copilot-skill ', 3_000);
+      assert(!(await slashOpen(ctx)), 'the menu stayed open after Enter');
+      assert(!events(ctx.s, ctx.id).some((e) => !isExtensionTrace(e)), 'picking from the menu started Copilot');
+      // Sent, the stand-in gets the skill's name as picked, on stdin.
+      await ctx.page.keyboard.type('please');
+      await f.press('#composer-input', 'Enter');
+      const got = await waitEvent(ctx.s, ctx.id, 'turn-start', undefined, 15_000);
+      assert(got.text === '/e2e-copilot-skill please', `the stand-in got ${JSON.stringify(got.text)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      // The turn's session.skills_loaded keeps the same list.
+      const after = await transcript(ctx);
+      await after.click('#composer-input');
+      await ctx.page.keyboard.type('/');
+      await waitFor('the / menu to open after the turn', () => slashOpen(ctx), 5_000);
+      assert(JSON.stringify(await slashRows(ctx)) === JSON.stringify(COPILOT_SKILL_ROWS), `the rows after the turn: ${JSON.stringify(await slashRows(ctx))}`);
+    },
+  },
+  {
+    // SA-339: a / later in the message offers the same skills (Copilot's model loads a skill named anywhere), and a
+    // click picks one, keeping the text before it.
+    name: 'copilot-slash-menu-mid-message',
+    source: COPILOT,
+    prompt: 'E2E Copilot the / menu mid-message',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const f = await transcript(ctx);
+      await f.click('#composer-input');
+      await ctx.page.keyboard.type('Please use /');
+      await waitFor('the / menu to open mid-message', () => slashOpen(ctx), 10_000);
+      const rows = await slashRows(ctx);
+      assert(JSON.stringify(rows) === JSON.stringify(COPILOT_SKILL_ROWS), `the mid-message rows: ${JSON.stringify(rows)}`);
+      await f.click('#slash-menu .slash-item:has(.slash-name:text-is("/e2e-copilot-notes"))');
+      await waitFor('the click to pick', async () => (await composerText(ctx)) === 'Please use /e2e-copilot-notes ', 3_000);
+      assert(!(await slashOpen(ctx)), 'the menu stayed open after the click');
+      assert(await f.$eval('#composer-input', (el) => document.activeElement === el), 'the box lost the keyboard to the click');
+      assert(!events(ctx.s, ctx.id).some((e) => !isExtensionTrace(e)), 'picking from the menu started Copilot');
+    },
+  },
+  {
+    // SA-404: in a Copilot CLI tab that stays open, a later `/` asks again: a skill added since, once the list is ten
+    // minutes old, shows in the menu. The extension's clock for the list runs 12 minutes ahead (the e2e-only clock file).
+    name: 'copilot-slash-menu-refresh',
+    source: COPILOT,
+    prompt: 'E2E Copilot the / menu refresh',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const f = await transcript(ctx);
+      await f.click('#composer-input');
+      await ctx.page.keyboard.type('/');
+      await waitFor('the / menu to open', () => slashOpen(ctx), 10_000);
+      assert(JSON.stringify(await slashRows(ctx)) === JSON.stringify(COPILOT_SKILL_ROWS), `the rows: ${JSON.stringify(await slashRows(ctx))}`);
+      const marker = path.join(ctx.s.copilot, 'e2e-skills-late');
+      const clock = path.join(ctx.s.copilot, 'e2e-skills-clock');
+      try {
+        // The tab stays open: the box is emptied, the list has a new skill, and its age is past ten minutes.
+        await ctx.page.keyboard.press('Control+A');
+        await ctx.page.keyboard.press('Backspace');
+        await waitFor('the menu to close', async () => !(await slashOpen(ctx)), 3_000);
+        writeFileSync(marker, 'late');
+        writeFileSync(clock, String(12 * 60_000));
+        await ctx.page.keyboard.type('/');
+        await waitFor('the new skill to show', async () => (await slashRows(ctx)).some((r) => r.name === '/e2e-copilot-late'), 10_000);
+        // Put the window's list back as the other scenarios expect it: the skill is gone, and a list that old is read again.
+        rmSync(marker, { force: true });
+        writeFileSync(clock, String(24 * 60_000));
+        await ctx.page.keyboard.press('Control+A');
+        await ctx.page.keyboard.press('Backspace');
+        await waitFor('the menu to close', async () => !(await slashOpen(ctx)), 3_000);
+        await ctx.page.keyboard.type('/');
+        await waitFor('the list to go back', async () => JSON.stringify(await slashRows(ctx)) === JSON.stringify(COPILOT_SKILL_ROWS), 10_000);
+      } finally {
+        rmSync(marker, { force: true });
+        rmSync(clock, { force: true });
+      }
+    },
+  },
+  {
+    // SA-339: a new Copilot CLI session's tab has the list before its first message, with no turn run.
+    name: 'copilot-slash-menu-new-session',
+    source: COPILOT,
+    prompt: 'E2E Copilot the / menu in a new session',
+    async run(ctx) {
+      const since = eventMark(ctx);
+      await openCommandPalette(ctx.page);
+      await ctx.page.keyboard.type(NEW_COPILOT_CHAT_TITLE);
+      const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: NEW_COPILOT_CHAT_TITLE }).first();
+      await row.waitFor({ state: 'visible', timeout: 10_000 });
+      await row.click();
+      const frame = await newCopilotSessionTab(ctx);
+      // The tab is not ctx's session, so its frame is read directly.
+      const open = () => frame.$eval('#slash-menu', (el) => !el.hidden);
+      const rowsOf = () =>
+        frame.$$eval('#slash-menu .slash-item', (els) => els.map((el) => ({ name: el.querySelector('.slash-name')?.textContent || '', kind: el.querySelector('.slash-kind')?.textContent || '' })));
+      await frame.click('#composer-input');
+      await ctx.page.keyboard.type('/');
+      await waitFor('the / menu to open', open, 10_000);
+      const rows = await rowsOf();
+      assert(JSON.stringify(rows) === JSON.stringify(COPILOT_SKILL_ROWS), `the rows: ${JSON.stringify(rows)}`);
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('Enter to pick', async () => (await frame.$eval('#composer-input', (el) => el.value)) === '/e2e-copilot-skill ', 3_000);
+      assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start'), 'copilot started a turn');
+    },
+  },
+  {
     name: 'copilot-modes',
     source: COPILOT,
     prompt: 'E2E Copilot tool modes',
@@ -2463,21 +2985,22 @@ const COPILOT_SCENARIOS = [
       assert(shown.value === 'read' && shown.name === 'Tool permissions: Read only', `read only is not the default: ${JSON.stringify(shown)}`);
       // Copilot CLI has the permission, model (SA-334) and effort (SA-338) pickers.
       assert(!!(await frame.$('#chat-model')) && !!(await frame.$('#chat-effort')), 'a Copilot CLI tab has no model or no effort picker');
-      // Allow edits: the call runs.
+      // Allow edits: the call runs. SA-395: the runtime asks the chat, which answers by the mode.
       await pickChatOption(frame, 'mode', 'edits');
       await send(frame, 'Make an edit.');
       const first = await waitEvent(ctx.s, ctx.id, 'start');
-      assert(first.args.includes('--allow-tool=write') && !first.args.includes('--allow-all-tools'), `started with ${JSON.stringify(first.args)}`);
+      assert(first.runtime, `started with ${JSON.stringify(first)}`);
       const allowed = await waitEvent(ctx.s, ctx.id, 'tool');
-      assert(allowed.allowed === true, 'the edit was declined with Allow edits');
+      assert(allowed.allowed === true, `the edit was answered ${allowed.answer} with Allow edits`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
-      // Read only: the same call is declined, and the tab says what would let it run.
+      // Read only: the same call is declined, in the same process, and the tab says what would let it run.
       await pickChatOption(await transcript(ctx), 'mode', 'read');
       await send(await transcript(ctx), 'Make an edit again.');
       await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
-      assert(!starts(ctx)[1].args.some((a) => a.startsWith('--allow')), `read only started with ${JSON.stringify(starts(ctx)[1].args)}`);
+      assert(starts(ctx)[1].pid === first.pid, 'the mode change started another process');
       await waitFor('the declined call to be noted in the tab', async () => /Declined apply_patch.*"Allow edits"/.test(await liveText(ctx)), 10_000);
-      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'tool')[1]?.allowed === false, 'the edit ran in read only');
+      const declined = toolNotes(ctx)[1];
+      assert(declined?.allowed === false && declined.answer === 'user-not-available', `the edit in read only: ${JSON.stringify(declined)}`);
     },
   },
   {
@@ -2491,8 +3014,8 @@ const COPILOT_SCENARIOS = [
       assert((await chatPicker(frame, 'mode')).value === 'read', 'read only is not the default');
       const shown = await pickModeAndSendAtOnce(frame, 'edits', 'Make an edit.');
       assert(shown === 'edits', `right after the pick the chip showed ${shown}`);
-      const first = await waitEvent(ctx.s, ctx.id, 'start');
-      assert(first.args.includes('--allow-tool=write'), `started with ${JSON.stringify(first.args)}`);
+      const tool = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 15_000);
+      assert(tool.allowed === true, `the write was answered ${tool.answer}: the turn did not run in Allow edits`);
       assert((await chatPicker(await transcript(ctx), 'mode')).value === 'edits', 'the chip left Allow edits');
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
     },
@@ -2549,10 +3072,14 @@ const COPILOT_SCENARIOS = [
         await chatHere(frame);
         await send(frame, 'Hello before the terminal.');
         await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
-        await waitFor('the turn to be over in the tab', async () => /^Last turn \d/.test(await chatState(ctx)), 10_000);
+        await waitFor('the turn to be over in the tab', async () => LAST_TURN.test(await chatState(ctx)), 10_000);
         await (await transcript(ctx)).fill('#composer-input', kept);
         const resumed = await copilotToTerminal(ctx);
         assert(!resumed.argv.includes('--model'), `a model was passed: ${JSON.stringify(resumed.argv)}`);
+        // SA-395: the tab's runtime was shut down first, so only the terminal has the session.
+        const runtime = starts(ctx)[0].pid;
+        await waitEvent(ctx.s, ctx.id, 'exit', (e) => e.pid === runtime, 10_000);
+        await waitFor('the runtime to be gone', () => pidGone(runtime), 10_000);
         assert(!(await ctx.page.locator('.monaco-dialog-box').count()), 'a modal asked between turns');
         assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}"`);
         assert((await copilotTerminalTab(ctx).count()) === 1, 'no terminal tab named for GitHub Copilot CLI');
@@ -2586,7 +3113,9 @@ const COPILOT_SCENARIOS = [
       await withTerminalStayingUp(ctx, async () => {
         const frame = await openTranscript(ctx);
         await chatHere(frame);
-        await send(frame, 'Tell me twelve lines.');
+        // Held, so the reply is still running when Stop It Now is pressed, however slow the window (SA-470). Stop It
+        // Now kills the turn, which ends the hold, so it is never released.
+        await send(frame, HELD_REPLY);
         await midReply(ctx);
         const { pid } = starts(ctx)[0];
         const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
@@ -2605,6 +3134,47 @@ const COPILOT_SCENARIOS = [
         await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
         await backInChat(ctx);
       });
+    },
+  },
+  {
+    // SA-407: the tab's runtime holds the session (inuse.<pid>.lock) between turns. Rename Session from the sidebar is
+    // refused, naming the tab, while Copilot replies; once the turn is over it ends the chat, renames, and the tab's
+    // next message starts a new runtime on the renamed session.
+    name: 'copilot-rename-with-idle-chat',
+    source: COPILOT,
+    prompt: 'E2E Copilot rename while its chat tab is open',
+    async run(ctx) {
+      const dir = path.join(ctx.s.copilot, 'session-state', ctx.id);
+      const yaml = path.join(dir, 'workspace.yaml');
+      const locks = () => readdirSync(dir).filter((n) => /^inuse\.\d+\.lock$/.test(n));
+      const NAME = 'Renamed while its tab was open';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      // Held until the refusal has been seen, so the reply is still running when Rename Session is picked (SA-470).
+      await send(frame, HELD_REPLY);
+      await midReply(ctx);
+      await sidebarMenu(ctx, 'Rename Session…');
+      await waitFor('the warning that Copilot is replying in the tab', async () => /replying in the Chat here tab/.test(await toastText(ctx)), 10_000);
+      const box = ctx.page.locator('.quick-input-widget');
+      assert(!(await box.isVisible()), 'the Rename Session box opened mid-reply');
+      await releaseReply(ctx, ctx.s.copilot);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      await waitFor('the turn to be over in the tab', async () => LAST_TURN.test(await chatState(ctx)), 10_000);
+      const runtime = starts(ctx)[0].pid;
+      assert(locks().includes(`inuse.${runtime}.lock`), `the runtime holds no lock between turns: ${locks().join(', ')}`);
+      await sidebarMenu(ctx, 'Rename Session…');
+      await waitFor('the Rename Session box', async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText()) || '').includes('Rename Session'), 10_000);
+      await box.locator('.quick-input-box input').fill(NAME);
+      await box.locator('.quick-input-box input').press('Enter');
+      await waitEvent(ctx.s, ctx.id, 'exit', (e) => e.pid === runtime, 10_000);
+      await waitFor('the new name in workspace.yaml', () => /^name: "Renamed while its tab was open"$/m.test(readFileSync(yaml, 'utf8')) && /^user_named: true$/m.test(readFileSync(yaml, 'utf8')), 10_000);
+      assert(!/has this session open/.test(await toastText(ctx)), `the rename was refused: ${await toastText(ctx)}`);
+      assert(!(await ctx.page.locator('.monaco-dialog-box').count()), 'a modal asked before renaming');
+      // The tab carries on: its next message starts a new runtime on the same session.
+      await send(await transcript(ctx), 'And twelve more.');
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+      const [, again] = starts(ctx);
+      assert(again && again.pid !== runtime && again.args[0] === `--resume=${ctx.id}`, `the next turn ran in ${JSON.stringify(again && { pid: again.pid, args: again.args })}`);
     },
   },
   {
@@ -2679,10 +3249,10 @@ const COPILOT_SCENARIOS = [
       assert(one.selected && /\(last used\)/.test(one.text) && one.detail === 'e2e-model-one', `the last model's entry: ${JSON.stringify(one)}`);
       assert(entries.every((e) => !e.disabled), `an entry cannot be picked: ${JSON.stringify(entries)}`);
       assert(events(ctx.s).some((e) => e.event === 'help'), 'help config was not read');
-      // Nothing picked: the last model goes.
+      // Nothing picked: the last model goes. SA-395: the resumed session is on it already, so the runtime is not told again.
       await send(await transcript(ctx), 'Tell me twelve lines.');
       const first = await waitEvent(ctx.s, ctx.id, 'start');
-      assert(first.args.at(-1) === '--model=e2e-model-one', `started with ${JSON.stringify(first.args)}`);
+      assert(first.model === 'e2e-model-one' && !first.args.some((a) => a.startsWith('--model')), `started with ${JSON.stringify(first)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
       // Another model, with the chat in the tab: the next message runs on it.
       await pickChatOption(await transcript(ctx), 'model', 'e2e-model-two');
@@ -2720,8 +3290,10 @@ const COPILOT_SCENARIOS = [
       await pickChatOption(await transcript(ctx), 'model', 'e2e-refused');
       await send(await transcript(ctx), text);
       await waitEvent(ctx.s, ctx.id, 'model-refused', undefined, 10_000);
-      await waitFor('the error in the tab', async () => /Copilot CLI refused the model e2e-refused on this account/.test(await liveText(ctx)), 10_000);
-      assert(/is not available/.test(await liveText(ctx)), `the tab shows: ${await liveText(ctx)}`);
+      // A log read can move the CLI's error line from the pending part into the logged conversation, so look at the whole tab.
+      const tabText = async () => (await transcript(ctx)).$eval('body', (el) => el.textContent || '');
+      await waitFor('the error in the tab', async () => /Copilot CLI refused the model e2e-refused on this account/.test(await tabText()), 10_000);
+      await waitFor('the CLI error in the tab', async () => /is not available/.test(await tabText()), 5_000);
       await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
       await waitFor('the chip back on Auto', async () => (await chatPicker(await transcript(ctx), 'model')).name === 'Model: Auto', 5_000);
       assert(/refused e2e-refused/.test((await chatPicker(await transcript(ctx), 'model')).title), 'the tooltip does not say what was refused');
@@ -2897,35 +3469,264 @@ const COPILOT_SCENARIOS = [
       const third = starts(ctx)[2].args;
       assert(third.includes('--model=auto') && effortOf(third).length === 0, `Auto started with ${JSON.stringify(third)}`);
       await waitFor('the third turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 3, 30_000);
+      // A typed AUTO (Other model…) is Auto too, in any case or spacing (SA-394): the chip greys out and no level goes.
+      await pickChatOption(await transcript(ctx), 'model', 'e2e-model-one');
+      await waitFor('the chip to wake up', async () => (await (await transcript(ctx)).$eval(chip, (b) => b.getAttribute('aria-disabled'))) === 'false', 5_000);
+      await pickChatOption(await transcript(ctx), 'model', ':other');
+      const box = ctx.page.locator('.quick-input-widget');
+      const input = box.locator('.quick-input-box input');
+      await waitFor('the Other model… box', async () => await box.isVisible(), 10_000, 150);
+      await input.fill(' AUTO ');
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('the box to close', async () => !(await box.isVisible()), 5_000);
+      await waitFor('the chip to grey out for AUTO', async () => (await (await transcript(ctx)).$eval(chip, (b) => b.getAttribute('aria-disabled'))) === 'true', 5_000);
+      const typed = await chatPicker(await transcript(ctx), 'effort');
+      assert(/Auto picks its own effort level/.test(typed.title), `the chip for a typed AUTO: ${JSON.stringify(typed)}`);
+      await send(await transcript(ctx), 'And twelve on typed AUTO.');
+      await waitFor('a fourth turn', () => starts(ctx).length === 4, 10_000);
+      assert(effortOf(starts(ctx)[3].args).length === 0, `typed AUTO started with ${JSON.stringify(starts(ctx)[3].args)}`);
+      await waitFor('the fourth turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 4, 30_000);
     },
   },
   {
     // SA-338: a level Copilot CLI refuses. With no model picked, the stand-in runs on its own default, Auto, and refuses
     // any level as Copilot CLI 1.0.123 does (plain text on stderr, exit 1, the message not taken). The tab says so, the
-    // message goes back to the box, the chip goes back to Default, and sending again passes no level and works.
+    // message goes back to the box, the chip goes back to Default, and sending again passes no level and works. Only a
+    // process per message refuses it: the runtime (SA-395) takes Auto and drops the level, so this runs in the fallback.
     name: 'copilot-effort-refused',
     source: COPILOT,
     prompt: 'E2E Copilot a refused effort',
+    run: (ctx) => withRuntimeProtocol(ctx, 5, () => effortRefused(ctx)),
+  },
+  {
+    // SA-395: the same pick on the runtime. It would take Auto and drop the level without a word, so the chat sends no
+    // level: the tab says so, the chip goes back to Default, and the message runs.
+    name: 'copilot-effort-on-auto',
+    source: COPILOT,
+    prompt: 'E2E Copilot effort on Auto in the runtime',
     async run(ctx) {
-      const text = 'Try a level Auto refuses.';
+      const text = 'Tell me twelve lines.';
       const frame = await openTranscript(ctx);
       await chatHere(frame);
       await pickChatOption(await transcript(ctx), 'effort', 'medium');
       await waitFor('the chip to show Medium', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Medium', 5_000);
       await send(await transcript(ctx), text);
-      await waitEvent(ctx.s, ctx.id, 'effort-refused', (e) => e.effort === 'medium', 10_000);
-      await waitFor('the error in the tab', async () => /Copilot CLI refused the reasoning effort medium/.test(await liveText(ctx)), 10_000);
-      await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
+      const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 15_000);
+      assert(first.runtime && !first.args.some((a) => a.startsWith('--reasoning-effort') || a.startsWith('--model')), `started with ${JSON.stringify(first)}`);
+      await waitFor('the note in the tab', async () => /runs on Auto, which takes no reasoning effort level, so the message runs without medium/.test(await liveText(ctx)), 10_000);
       await waitFor('the chip back on Default', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Default', 5_000);
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the refused turn took the message');
-      await (await transcript(ctx)).press('#composer-input', 'Enter');
-      await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
-      assert(!starts(ctx)[1].args.some((a) => a.startsWith('--reasoning-effort')), `started with ${JSON.stringify(starts(ctx)[1].args)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       assert(copilotUsers(ctx).at(-1) === text, `the log has ${JSON.stringify(copilotUsers(ctx).at(-1))}`);
     },
   },
+  {
+    // SA-395: a Copilot CLI whose runtime speaks a protocol version Chat here has not been tested with. The tab says so
+    // once, the runtime goes, and every message runs in a process of its own, as before the runtime, resuming the session.
+    name: 'copilot-runtime-fallback',
+    source: COPILOT,
+    prompt: 'E2E Copilot runtime protocol not tested',
+    async run(ctx) {
+      await withRuntimeProtocol(ctx, 5, async () => {
+        const since = eventMark(ctx);
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Tell me twelve lines.');
+        const rt = await waitFor('the runtime to start', () => events(ctx.s).find((e) => e.i >= since && e.event === 'runtime-start'), 15_000);
+        assert(rt.protocolVersion === 5 && rt.args.includes('--headless'), `the runtime: ${JSON.stringify(rt)}`);
+        const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 15_000);
+        assert(!first.runtime && first.pid !== rt.pid, `the first turn ran in ${JSON.stringify(first)}`);
+        assert(JSON.stringify(first.args) === JSON.stringify([`--resume=${ctx.id}`, '--output-format', 'json', '--stream', 'on']), `started with ${JSON.stringify(first.args)}`);
+        const FALLBACK = /speaks version 5 of its runtime protocol, which Chat here has not been tested with, so each message runs in a Copilot CLI process of its own/;
+        await waitFor('the tab to say why', async () => FALLBACK.test(await liveText(ctx)), 10_000);
+        await waitFor('the runtime to be gone', () => pidGone(rt.pid), 10_000);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        await waitFor('the chat bar to show the last turn, with no process up', async () => /^Last turn \d/.test(await chatState(ctx)), 10_000);
+        // The second message is a process of its own too, and no runtime is tried again.
+        await send(await transcript(ctx), 'And twelve more.');
+        await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+        const [a, b] = starts(ctx);
+        assert(!b.runtime && b.pid !== a.pid && b.args[0] === `--resume=${ctx.id}`, `the second turn: ${JSON.stringify(b)}`);
+        assert(events(ctx.s).filter((e) => e.i >= since && e.event === 'runtime-start').length === 1, 'the runtime was tried again');
+      });
+    },
+  },
+  {
+    // SA-389: a Copilot CLI tab's to-do panel. Copilot CLI keeps the list in the session's session.db, written through
+    // its sql tool, and says only that it changed (session.todos_changed). The panel shows the list, names Copilot,
+    // shows Blocked, and follows a change mid-turn before the sql call has completed in the log.
+    name: 'copilot-todos-panel',
+    source: COPILOT,
+    prompt: 'E2E Copilot follows its to-do list',
+    async run(ctx) {
+      const panel = async () =>
+        (await transcript(ctx)).evaluate(() => {
+          const el = document.getElementById('chat-todos');
+          return el
+            ? {
+                hidden: el.hidden || getComputedStyle(el).display === 'none',
+                label: el.getAttribute('aria-label') || '',
+                title: (() => { const h = el.querySelector('.todos-head'); return h?.getAttribute('title') || h?.getAttribute('data-tip') || ''; })(),
+                head: el.querySelector('.todos-head')?.textContent || '',
+                items: [...el.querySelectorAll('.todos-list li')].map((li) => `${li.className.replace('todo ', '')}: ${li.querySelector('.codicon')?.getAttribute('title') || li.querySelector('.codicon')?.getAttribute('data-tip')}: ${li.textContent}`),
+              }
+            : null;
+        });
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const before = await panel();
+      assert(before && before.hidden, `the to-do panel is missing or showed before there was a list: ${JSON.stringify(before)}`);
+      assert(before.label === "Copilot's to-do list", `the panel is labelled "${before.label}"`);
+      await send(frame, 'Plan the poem with todos.');
+      let p;
+      await waitFor('the first list in the panel', async () => {
+        p = await panel();
+        return !p.hidden && /1 of 4 done/.test(p.head);
+      }, 20_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(p)}`);
+      });
+      assert(p.title === "Show or hide Copilot's to-do list", `the head's tooltip reads "${p.title}"`);
+      assert(/Draft the lines/.test(p.head), `the head says "${p.head}", not what Copilot is on`);
+      const first = ['done: Done: Pick a topic', 'active: In progress: Draft the lines', 'blocked: Blocked: Polish the wording', 'pending: Not started: Read it aloud'];
+      assert(JSON.stringify(p.items) === JSON.stringify(first), `the list is ${JSON.stringify(p.items)}`);
+      // The second sql call changes the database and holds its completion: the panel follows session.todos_changed.
+      await waitEvent(ctx.s, ctx.id, 'todos', (e) => e.step === 2 && e.phase === 'changed', 20_000);
+      await waitFor('the second list', async () => /2 of 4 done/.test((p = await panel()).head), 4_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(p)}`);
+      });
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'todos' && e.step === 2 && e.phase === 'complete'), 'the panel changed only once the sql call had completed');
+      assert(/Polish the wording/.test(p.head), `the head says "${p.head}"`);
+      // Not all done: the list stays once the turn is over.
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 40_000);
+      await waitFor('the chat bar to show the last turn', async () => LAST_TURN.test(await chatState(ctx)), 15_000);
+      p = await panel();
+      assert(!p.hidden && /2 of 4 done/.test(p.head), `after the turn the panel is ${JSON.stringify(p)}`);
+    },
+  },
+  // ---------- the agent vault server for Copilot CLI (SA-431) ----------
+  {
+    // The runtime gets `--additional-mcp-config @<file>` first, the stand-in reports the server connected, and Session
+    // details names the bundled server's version and build.
+    name: 'vault-server-copilot-chat-here',
+    source: COPILOT,
+    prompt: 'E2E Copilot chat with the agent vault server',
+    run: (ctx) =>
+      withAgentVault(ctx, async (dir) => {
+        const since = eventMark(ctx);
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Say ok quickly.');
+        const rt = await waitFor('the runtime to start', () => events(ctx.s).find((e) => e.i >= since && e.event === 'runtime-start'), 15_000);
+        assert(rt.args[0] === '--additional-mcp-config' && /^@.*agent-vault-[0-9a-f]{12}\.json$/.test(rt.args[1] ?? ''), `the runtime started with ${JSON.stringify(rt.args)}`);
+        assert(JSON.stringify(rt.args.slice(2)) === JSON.stringify(['--headless', '--no-auto-update', '--stdio']), `the runtime started with ${JSON.stringify(rt.args)}`);
+        assertVaultEntry(rt.mcpConfig, dir, 'Copilot Chat here');
+        await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        const manifest = JSON.parse(readFileSync(path.join(import.meta.dirname, '..', '..', '..', 'vendor', 'vault', 'embed-manifest.json'), 'utf8'));
+        await openSide(ctx);
+        const row = async () => (await transcript(ctx)).$eval('#side-body', (b) => b.querySelector('details[data-section="vault"] .side-row')?.textContent ?? '').catch(() => '');
+        await waitFor('the Agent vault row in Session details', async () => (await row()).includes(`Bundled vault server ${manifest.version} (${manifest.sha.slice(0, 7)})`), 20_000);
+        const text = await row();
+        assert(text.includes(dir), `the row does not name the vault folder: ${text}`);
+        // The stand-in reported it connected, which the row does not tag.
+        assert(!/pending|failed/.test(text), `the row has a status: ${text}`);
+      }),
+  },
+  {
+    // A runtime this chat has not been tested with: each message's own process gets the flag too.
+    name: 'vault-server-copilot-per-message',
+    source: COPILOT,
+    prompt: 'E2E Copilot chat per message with the agent vault server',
+    run: (ctx) =>
+      withAgentVault(ctx, (dir) =>
+        withRuntimeProtocol(ctx, 5, async () => {
+          const frame = await openTranscript(ctx);
+          await chatHere(frame);
+          await send(frame, 'Say ok quickly.');
+          const first = await waitEvent(ctx.s, ctx.id, 'start', (e) => !e.runtime, 15_000);
+          assert(first.args[0] === '--additional-mcp-config' && first.args[1]?.startsWith('@') && first.args[2] === `--resume=${ctx.id}`, `the turn started with ${JSON.stringify(first.args)}`);
+          assertVaultEntry(first.mcpConfig, dir, 'Copilot Chat here, a process per message');
+          await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        }),
+      ),
+  },
+  {
+    name: 'vault-server-copilot-off',
+    source: COPILOT,
+    prompt: 'E2E Copilot chat with the agent vault server off',
+    run: (ctx) =>
+      withAgentVault(
+        ctx,
+        async () => {
+          const since = eventMark(ctx);
+          const frame = await openTranscript(ctx);
+          await chatHere(frame);
+          await send(frame, 'Say ok quickly.');
+          const rt = await waitFor('the runtime to start', () => events(ctx.s).find((e) => e.i >= since && e.event === 'runtime-start'), 15_000);
+          assert(!rt.args.includes('--additional-mcp-config') && !rt.mcpConfig, `the runtime got the server with the switch off: ${JSON.stringify(rt.args)}`);
+          await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+          // Resume from the sidebar types the plain line, once the tab's chat has ended.
+          await sidebarMenu(ctx, 'Resume Session');
+          const box = await modal(ctx, 'is being chatted with in its transcript tab');
+          await box.locator('.monaco-button', { hasText: 'End Chat and Resume' }).click();
+          const term = await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
+          assert(JSON.stringify(term.argv) === JSON.stringify(['--resume', ctx.id]), `the terminal ran ${JSON.stringify(term.argv)}`);
+        },
+        { on: false },
+      ),
+  },
+  {
+    // Resume from the sidebar types `copilot --additional-mcp-config "@<file>" --resume <id>`: the shell takes the quotes.
+    name: 'vault-server-copilot-terminal-resume',
+    source: COPILOT,
+    prompt: 'E2E Copilot resume with the agent vault server',
+    run: (ctx) =>
+      withAgentVault(ctx, async (dir) => {
+        await sidebarMenu(ctx, 'Resume Session');
+        const term = await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
+        assert(term.argv[0] === '--additional-mcp-config' && /^@.*agent-vault-[0-9a-f]{12}\.json$/.test(term.argv[1] ?? ''), `the terminal ran ${JSON.stringify(term.argv)}`);
+        assert(JSON.stringify(term.argv.slice(2)) === JSON.stringify(['--resume', ctx.id]), `the terminal ran ${JSON.stringify(term.argv)}`);
+        assertVaultEntry(term.mcpConfig, dir, 'Copilot Resume');
+      }),
+  },
+  {
+    // Continue in terminal (the ⌃ menu): Copilot CLI is the terminal's own process, with the flag first.
+    name: 'vault-server-copilot-continue-in-terminal',
+    source: COPILOT,
+    prompt: 'E2E Copilot continue in terminal with the agent vault server',
+    run: (ctx) =>
+      withAgentVault(ctx, (dir) =>
+        withTerminalStayingUp(ctx, async () => {
+          const frame = await openTranscript(ctx);
+          await chatHere(frame);
+          const resumed = await copilotToTerminal(ctx);
+          assert(resumed.argv[0] === '--additional-mcp-config' && /^@.*agent-vault-[0-9a-f]{12}\.json$/.test(resumed.argv[1] ?? ''), `the terminal ran ${JSON.stringify(resumed.argv)}`);
+          assertVaultEntry(resumed.mcpConfig, dir, 'Copilot Continue in terminal');
+          await click(ctx, BACK_BUTTON);
+          await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
+          await backInChat(ctx);
+        }),
+      ),
+  },
 ];
+
+/** copilot-effort-refused's body, run in the per-message fallback. */
+async function effortRefused(ctx) {
+  const text = 'Try a level Auto refuses.';
+  const frame = await openTranscript(ctx);
+  await chatHere(frame);
+  await pickChatOption(await transcript(ctx), 'effort', 'medium');
+  await waitFor('the chip to show Medium', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Medium', 5_000);
+  await send(await transcript(ctx), text);
+  await waitEvent(ctx.s, ctx.id, 'effort-refused', (e) => e.effort === 'medium', 10_000);
+  await waitFor('the error in the tab', async () => /Copilot CLI refused the reasoning effort medium/.test(await liveText(ctx)), 10_000);
+  await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
+  await waitFor('the chip back on Default', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Default', 5_000);
+  assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the refused turn took the message');
+  await (await transcript(ctx)).press('#composer-input', 'Enter');
+  await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
+  assert(!starts(ctx)[1].args.some((a) => a.startsWith('--reasoning-effort')), `started with ${JSON.stringify(starts(ctx)[1].args)}`);
+  await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
+  assert(copilotUsers(ctx).at(-1) === text, `the log has ${JSON.stringify(copilotUsers(ctx).at(-1))}`);
+}
 
 /**
  * A Copilot CLI session whose folder name has a `&`, which Windows allows. Its id is that name, and cmd.exe would run
@@ -3287,15 +4088,15 @@ const QUEUED_SCENARIOS = [
     async run(ctx) {
       const drop = 'Drop this one.';
       const keep = 'Keep this one.';
-      await queueBehindReply(ctx, [drop, keep], [{ name: 'a.png', type: 'image/png', data: PNG }]);
+      // The reply in front is held (SA-384), so every check below is made while it runs.
+      await queueBehindReply(ctx, [drop, keep], [{ name: 'a.png', type: 'image/png', data: PNG }], HELD_REPLY);
       await queuedAction(ctx, drop, 'remove');
       assert((await composerText(ctx)) === '' && (await thumbnails(ctx)).length === 0, 'Remove put something back in the box');
       assert((await queuedShown(ctx)).some((t) => t.includes(keep)), 'the other queued message went too');
-      // The bar counts one queued now (unless the turn has just ended and sent it).
-      await waitFor('the chat bar to count one queued', async () => /working… 1 queued|^Ready|^Last turn/.test(await chatState(ctx)), 5_000);
-      assert(!/2 queued/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
+      await waitFor('the chat bar to count one queued', async () => /working… 1 queued/.test(await chatState(ctx)), 5_000);
+      await releaseReply(ctx);
       await turnCarriedOn(ctx);
-      const next = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text !== 'Tell me twelve lines.', 30_000);
+      const next = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text !== HELD_REPLY, 30_000);
       assert(next.text === keep, `the next turn was "${next.text}"`);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && e.text === drop), 'the removed message was sent');
     },
@@ -3350,7 +4151,7 @@ const QUEUED_SCENARIOS = [
     async run(ctx) {
       const early = 'Send this one early.';
       const after = 'Then this one.';
-      await queueBehindReply(ctx, [early, after]);
+      await queueBehindReply(ctx, [early, after], undefined, HELD_REPLY);
       assert(JSON.stringify(await queuedButtons(ctx, early)) === '["send","edit","remove"]', `the queued bubble has ${JSON.stringify(await queuedButtons(ctx, early))}`);
       const tip = await (await transcript(ctx)).locator('#chat-live .chat-pending.queued', { hasText: early }).locator('button[data-queued="send"]').getAttribute('data-tip');
       assert(/If no tool call is running, it runs as its own turn once this reply ends/.test(tip ?? ''), `Send now's tooltip is "${tip}"`);
@@ -3361,10 +4162,11 @@ const QUEUED_SCENARIOS = [
       assert(JSON.stringify(await queuedButtons(ctx, after)) === '["send","edit","remove"]', `the queued one has ${JSON.stringify(await queuedButtons(ctx, after))}`);
       await waitFor('the chat bar to count one queued', async () => /working… 1 queued/.test(await chatState(ctx)), 5_000);
       // The reply carries on; the sent message is the next turn, ahead of the one still queued, in the same process.
+      await releaseReply(ctx);
       await turnCarriedOn(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === after, 40_000);
       const turns = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').map((e) => e.text);
-      assert(JSON.stringify(turns) === JSON.stringify(['Tell me twelve lines.', early, after]), `the turns were ${JSON.stringify(turns)}`);
+      assert(JSON.stringify(turns) === JSON.stringify([HELD_REPLY, early, after]), `the turns were ${JSON.stringify(turns)}`);
       assert(events(ctx.s, ctx.id).filter((e) => e.event === 'start').length === 1, 'a new chat process started');
       await waitFor('the sent message to show once', async () => (await userBubbles(ctx, early)) === 1, 10_000);
     },
@@ -3374,7 +4176,8 @@ const QUEUED_SCENARIOS = [
     name: 'send-now-during-tool-call',
     prompt: 'E2E send a queued message now during a tool call',
     async run(ctx) {
-      const prompt = 'Run a long tool call, please.';
+      // Held (SA-384): the tool runs until released, so the steps below always land while it does.
+      const prompt = 'Run a long tool call until released, please.';
       const now = 'Also say how long it took.';
       const after = 'And list the files after.';
       const frame = await openTranscript(ctx);
@@ -3387,8 +4190,8 @@ const QUEUED_SCENARIOS = [
       }
       await queuedAction(ctx, now, 'send');
       await waitEvent(ctx.s, ctx.id, 'enqueued-mid-turn', (e) => e.text === now, 5_000);
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'joined-turn'), 'the tool call had already finished: the stand-in tool is too quick for this check');
       assert((await queuedShown(ctx)).some((t) => t.includes(after)), 'the other queued message went too');
+      await releaseReply(ctx);
       // Taken in at the tool result: one reply to both, one turn.
       await waitEvent(ctx.s, ctx.id, 'joined-turn', (e) => e.text === now, 15_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
@@ -3414,8 +4217,389 @@ const queuedButtons = async (ctx, text) =>
     return m ? [...m.querySelectorAll('button[data-queued]')].map((b) => b.dataset.queued) : [];
   }, text);
 
+// ---------- the keyboard stays in the chat (SA-416) ----------
+
+/** What has the keyboard in the transcript page: its id or tag, its selection if a text field, and the page's selected text. */
+const pageKeyboard = async (ctx) =>
+  (await transcript(ctx)).evaluate(() => {
+    const a = document.activeElement;
+    const what = !a || a === document.body ? 'body' : a.id ? `#${a.id}` : a.matches('input[data-deny-text]') ? 'note' : a.tagName.toLowerCase();
+    return { what, start: a?.selectionStart ?? null, end: a?.selectionEnd ?? null, selected: window.getSelection().toString().trim() };
+  });
+
+/**
+ * Gives `selector` in the pending part the keyboard and clicks it, in one step in the page, as a mouse click on it does
+ * (a click focuses a button first); then reports what has the keyboard a frame later. Throws if it is not there or off.
+ */
+const focusAndClick = async (ctx, selector, text) =>
+  (await transcript(ctx)).evaluate(
+    async ([sel, want]) => {
+      const scope = want ? [...document.querySelectorAll('#chat-live .chat-pending.queued')].find((el) => (el.querySelector('.bubble')?.textContent || '').includes(want)) : document;
+      const b = scope?.querySelector(sel);
+      if (!b || b.disabled) return `no ${sel} to press`;
+      b.focus();
+      if (document.activeElement !== b) return `${sel} did not take the keyboard`;
+      b.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const a = document.activeElement;
+      return !a || a === document.body ? 'body' : a.id ? `#${a.id}` : a.tagName.toLowerCase();
+    },
+    [selector, text],
+  );
+
+/** Waits until the chat has no turn running and nothing queued. */
+const chatIdle = (ctx, timeout = 60_000) => waitFor('the chat to be idle', async () => /^(Ready|Last turn)/.test(await chatState(ctx)), timeout);
+
+/** The transcript page has the keyboard, the workbench's own focus is on its webview (not the menu bar), and the box has `caret`. */
+async function boxHasKeyboard(ctx, what, caret) {
+  const k = await pageKeyboard(ctx);
+  assert(k.what === '#composer-input', `${what}: the keyboard is on ${k.what}, not the box`);
+  if (caret) assert(k.start === caret[0] && k.end === caret[1], `${what}: the box's selection is ${k.start}-${k.end}, not ${caret[0]}-${caret[1]}`);
+  const active = await workbenchActive(ctx);
+  assert(/^IFRAME\.webview/.test(active ?? ''), `${what}: the workbench gave the keyboard to ${active}`);
+}
+
+/**
+ * The command the active editor group's split button runs now: "Split Editor Right", or "Split Editor Down" while VS
+ * Code thinks Alt is held (its toolbars swap in their Alt commands then).
+ */
+const splitButton = (ctx) =>
+  ctx.page.evaluate(() => {
+    for (const el of document.querySelectorAll('.editor-group-container.active .editor-actions .action-label')) {
+      const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.trim();
+      const m = /^Split Editor (Right|Down)/.exec(label);
+      if (m) return m[0];
+    }
+    return null;
+  });
+
+const KEYBOARD_SCENARIOS = [
+  {
+    // Send now, Allow on a permission card, and Deny with note's Deny each turn off the button that had the keyboard;
+    // the box takes it, so the next key typed goes there (SA-416). Deny with note's own text field keeps it while open.
+    name: 'send-now-then-type',
+    prompt: 'E2E type straight after Send now',
+    async run(ctx) {
+      const early = 'Send this one now.';
+      const after = 'Then this one.';
+      await queueBehindReply(ctx, [early, after], undefined, 'Tell me twelve lines, slowly.');
+      await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
+      const landed = await focusAndClick(ctx, 'button[data-queued="send"]', early);
+      assert(landed === '#composer-input', `after Send now the keyboard is on ${landed}, not the box`);
+      await ctx.page.keyboard.type('Typed after Send now');
+      await waitFor('the typing to land in the box', async () => (await composerText(ctx)) === 'Typed after Send now', 5_000);
+      // Away to another window and back: still in the box, at the end of what was typed.
+      await leaveWindowAndReturn(ctx, { frame: () => transcript(ctx) });
+      await boxHasKeyboard(ctx, 'after Send now and a window switch', [20, 20]);
+      await ctx.page.keyboard.type('!');
+      await waitFor('the typing after the return to land in the box', async () => (await composerText(ctx)) === 'Typed after Send now!', 5_000);
+      await (await transcript(ctx)).fill('#composer-input', '');
+      await chatIdle(ctx);
+
+      // Allow on a permission card.
+      await send(await transcript(ctx), 'Run a command that needs permission.');
+      await waitEvent(ctx.s, ctx.id, 'permission-asked');
+      await waitInTranscript(ctx, '#chat-live .chat-permission.active button[data-perm="allow"]');
+      const afterAllow = await focusAndClick(ctx, '#chat-live .chat-permission.active button[data-perm="allow"]');
+      assert(afterAllow === '#composer-input', `after Allow the keyboard is on ${afterAllow}, not the box`);
+      await waitEvent(ctx.s, ctx.id, 'permission-answered', (e) => e.behavior === 'allow', 5_000);
+      await chatIdle(ctx);
+
+      // Deny with note: its field has the keyboard while open; once its deny is sent, the box has it.
+      const asked = events(ctx.s, ctx.id).filter((e) => e.event === 'permission-asked').length;
+      await send(await transcript(ctx), 'Run a command that needs permission.');
+      await waitFor('a second permission request', () => events(ctx.s, ctx.id).filter((e) => e.event === 'permission-asked').length > asked, 20_000);
+      const card = '#chat-live .chat-permission.active';
+      await waitInTranscript(ctx, `${card} button[data-deny-note="open"]`);
+      await click(ctx, `${card} button[data-deny-note="open"]`);
+      await waitFor('the note field to have the keyboard', async () => (await pageKeyboard(ctx)).what === 'note', 5_000);
+      await ctx.page.keyboard.type('Use the scratch folder.');
+      await ctx.page.keyboard.press('Enter');
+      await waitEvent(ctx.s, ctx.id, 'permission-answered', (e) => e.behavior === 'deny', 5_000);
+      await waitFor('the box to have the keyboard after the note was sent', async () => (await pageKeyboard(ctx)).what === '#composer-input', 5_000);
+      await chatIdle(ctx);
+    },
+  },
+  {
+    // Alt held through a switch to another window and back, as alt-tab does (SA-416). Before, the Alt coming up after
+    // the return reached VS Code as a lone Alt press, and the title bar's menu took the keyboard from the box.
+    name: 'window-return-keeps-caret',
+    prompt: 'E2E keep the caret in the box across a window switch',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await frame.fill('#composer-input', 'Hello world');
+      await frame.evaluate(() => {
+        const i = document.getElementById('composer-input');
+        i.focus();
+        i.setSelectionRange(3, 5);
+      });
+      await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
+      const splitBefore = await splitButton(ctx);
+      assert(splitBefore === 'Split Editor Right', `before the switch the split button is ${splitBefore}`);
+      // Every time the title bar's menu takes the keyboard, however briefly: none is a flash of "File" on return.
+      await ctx.page.evaluate(() => {
+        window.__e2eMenubarFocus = [];
+        document.addEventListener('focusin', (e) => e.target.closest?.('.menubar') && window.__e2eMenubarFocus.push(e.target.className), true);
+      });
+      await leaveWindowAndReturn(ctx, { altHeld: true, frame: () => transcript(ctx) });
+      const flashed = await ctx.page.evaluate(() => window.__e2eMenubarFocus);
+      assert(flashed.length === 0, `the menu bar took the keyboard on return with Alt held: ${JSON.stringify(flashed)}`);
+      // VS Code saw Alt come up: no key has been pressed since, and its split button is not stuck on its Alt command.
+      const splitAfter = await splitButton(ctx);
+      assert(splitAfter === 'Split Editor Right', `after the switch with Alt held VS Code still thinks Alt is down: the split button is ${splitAfter}`);
+      await boxHasKeyboard(ctx, 'after a window switch with Alt held', [3, 5]);
+      await new Promise((r) => setTimeout(r, 1_000));
+      const splitLater = await splitButton(ctx);
+      assert(splitLater === 'Split Editor Right', `a second after the switch the split button is ${splitLater}`);
+      await ctx.page.keyboard.type('X');
+      await waitFor('the typing to replace the selection', async () => (await composerText(ctx)) === 'HelX world', 5_000);
+      // Without Alt too.
+      await leaveWindowAndReturn(ctx, { frame: () => transcript(ctx) });
+      await boxHasKeyboard(ctx, 'after a window switch', [4, 4]);
+      // An Alt chord typed in the box afterwards reaches the page as before, and leaves the keyboard there.
+      await (await transcript(ctx)).evaluate(() => {
+        window.__e2eChord = [];
+        window.addEventListener('keydown', (e) => e.altKey && e.key !== 'Alt' && window.__e2eChord.push(e.key), true);
+      });
+      await ctx.page.keyboard.press('Alt+KeyK');
+      await new Promise((r) => setTimeout(r, 300));
+      assert(JSON.stringify(await (await transcript(ctx)).evaluate(() => window.__e2eChord)) === '["k"]', 'Alt+K did not reach the page');
+      await boxHasKeyboard(ctx, 'after Alt+K');
+      // A lone Alt pressed and released in the page still gives VS Code's menu bar the keyboard; Escape gives it back.
+      await ctx.page.keyboard.press('Alt');
+      await waitFor('a lone Alt to focus the menu bar', async () => /menubar/.test((await workbenchActive(ctx)) ?? ''), 3_000).catch(async (err) => {
+        throw new Error(`${err.message}; the workbench's focus is on ${await workbenchActive(ctx)}`);
+      });
+      await ctx.page.keyboard.press('Escape');
+      await waitFor('Escape to leave the menu bar', async () => !/menubar/.test((await workbenchActive(ctx)) ?? ''), 3_000);
+    },
+  },
+  {
+    // A window switch never pulls the keyboard into the box when it was elsewhere (SA-416): a passage selected in the
+    // conversation, VS Code's find widget on the page, another editor.
+    name: 'window-return-leaves-other-focus',
+    prompt: 'E2E leave the keyboard where it was across a window switch',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await frame.fill('#composer-input', 'Draft');
+      await frame.focus('#composer-input');
+      await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
+      // A return by a click in the conversation whose press reaches the page before the window's focus: the press puts
+      // the keyboard where the user clicked (the page's body, for text), and the box does not take it back. The press is
+      // made in the page while away, since one sent by the test waits for the window's focus and comes after it.
+      await leaveWindowAndReturn(ctx, {
+        frame: () => transcript(ctx),
+        whileAway: async () =>
+          (await transcript(ctx)).evaluate(() => {
+            const p = [...document.querySelectorAll('.conversation .msg.assistant .md p')].find((el) => el.textContent.includes('Ready when you are'));
+            p.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, composed: true }));
+            document.activeElement?.blur();
+          }),
+      });
+      let k = await pageKeyboard(ctx);
+      assert(k.what === 'body', `after a return by a click in the conversation, the keyboard is on ${k.what}, not where the click put it`);
+      // A passage selected with the mouse in the conversation, for Quote in reply.
+      await (await transcript(ctx)).locator('.conversation .msg.assistant .md p', { hasText: 'Ready when you are' }).first().click({ clickCount: 3 });
+      k = await pageKeyboard(ctx);
+      assert(k.what === 'body' && /Ready when you are/.test(k.selected), `the selection was not made: ${JSON.stringify(k)}`);
+      await leaveWindowAndReturn(ctx, { altHeld: true, frame: () => transcript(ctx) });
+      k = await pageKeyboard(ctx);
+      assert(k.what === 'body', `after a window switch with a passage selected, the keyboard is on ${k.what}`);
+      assert(/Ready when you are/.test(k.selected), `the selected passage was lost: ${JSON.stringify(k.selected)}`);
+      assert(/^IFRAME\.webview/.test((await workbenchActive(ctx)) ?? ''), `the workbench gave the keyboard to ${await workbenchActive(ctx)}`);
+
+      // VS Code's find widget on the page.
+      await (await transcript(ctx)).focus('#composer-input');
+      await ctx.page.keyboard.press('Control+F');
+      const findFocused = async () => /input|textarea/i.test((await workbenchActive(ctx)) ?? '') && !!(await ctx.page.evaluate(() => document.activeElement?.closest('.simple-find-part, .find-widget')));
+      await waitFor('the find widget to have the keyboard', findFocused, 5_000).catch(async (err) => {
+        throw new Error(`${err.message}; the workbench's focus is on ${await workbenchActive(ctx)}`);
+      });
+      await leaveWindowAndReturn(ctx);
+      assert(await findFocused(), `after a window switch from the find widget, the workbench's focus is on ${await workbenchActive(ctx)}`);
+      await ctx.page.keyboard.press('Escape');
+
+      // Another editor in front.
+      await (await transcript(ctx)).focus('#composer-input');
+      await openUntitledFile(ctx);
+      const editorFocused = async () => !!(await ctx.page.evaluate(() => document.activeElement?.closest('.monaco-editor')));
+      await waitFor('the new editor to have the keyboard', editorFocused, 10_000);
+      await leaveWindowAndReturn(ctx);
+      assert(await editorFocused(), `after a window switch from another editor, the workbench's focus is on ${await workbenchActive(ctx)}`);
+      assert(!(await (await transcript(ctx)).evaluate(() => document.hasFocus())), 'the transcript page took the keyboard from the other editor');
+    },
+  },
+  {
+    // Straight after an alt-held return the user moves the keyboard in the workbench (to the activity bar here), and it
+    // stays there (SA-416): nothing in the page takes it back, with the title bar's Alt focus on (the default) or off
+    // (`window.customMenuBarAltFocus`, where the late Alt release never moves the keyboard at all).
+    name: 'window-return-then-workbench-focus',
+    prompt: 'E2E move the keyboard in the workbench straight after a window switch',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const check = async (what) => {
+        await (await transcript(ctx)).focus('#composer-input');
+        await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
+        let moved;
+        await leaveWindowAndReturn(ctx, { altHeld: true, frame: () => transcript(ctx), afterRelease: async () => (moved = await focusActivityBar(ctx)) });
+        assert(moved, `${what}: the activity bar did not take the keyboard straight after the return (${await workbenchActive(ctx)})`);
+        await new Promise((r) => setTimeout(r, 800));
+        const active = await workbenchActive(ctx);
+        assert(await ctx.page.evaluate(() => !!document.activeElement?.closest('.part.activitybar')), `${what}: the keyboard moved to the activity bar went to ${active}`);
+        assert(!(await (await transcript(ctx)).evaluate(() => document.hasFocus())), `${what}: the transcript page took the keyboard back from the activity bar`);
+        const split = await splitButton(ctx);
+        assert(split === 'Split Editor Right', `${what}: VS Code still thinks Alt is down, the split button is ${split}`);
+      };
+      await check('with the title bar taking Alt');
+      await withMenuBarAltFocus(ctx, false, () => check('with window.customMenuBarAltFocus off'));
+    },
+  },
+  {
+    // An Alt release the page never saw pressed, where VS Code does not think Alt is down (SA-416): it must not become
+    // a lone Alt press for VS Code, whose menu bar would then take the keyboard from the page. (A) after a return without
+    // Alt held, as alt-tab back looks after leaving by a taskbar click; (A2) with no window switch at all; (B) Alt
+    // pressed while the workbench had the keyboard, and the page given it while Alt is still down.
+    name: 'alt-release-without-press',
+    prompt: 'E2E an Alt release the page never saw pressed',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await frame.fill('#composer-input', 'Hello world');
+      await watchWorkbenchAlt(ctx);
+      const check = async (what, before) => {
+        const f = await transcript(ctx);
+        await f.evaluate(() => {
+          const i = document.getElementById('composer-input');
+          i.focus();
+          i.setSelectionRange(2, 2);
+        });
+        await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
+        const split = await splitButton(ctx);
+        assert(split === 'Split Editor Right', `${what}: before, the split button is ${split}`);
+        await ctx.page.evaluate(() => window.__e2eAlt.reset());
+        await before();
+        await ctx.page.keyboard.up('Alt');
+        await new Promise((r) => setTimeout(r, 500));
+        const seen = await ctx.page.evaluate(() => window.__e2eAlt.read());
+        assert(seen.menubar.length === 0, `${what}: the menu bar took the keyboard: ${JSON.stringify(seen.menubar)}`);
+        const after = await splitButton(ctx);
+        assert(after === 'Split Editor Right', `${what}: VS Code thinks Alt is down, the split button is ${after}`);
+        await boxHasKeyboard(ctx, what, [2, 2]);
+        console.log(`    ${what}: Split Editor Down showed ${seen.down.length ? seen.down.map((ms) => `${ms.toFixed(1)} ms`).join(', ') : 'never'}`);
+      };
+      // Each case is checked even when one before it failed, so one run says which of them hold.
+      const failed = [];
+      const each = async (what, before) => {
+        try {
+          await check(what, before);
+        } catch (err) {
+          failed.push(err.message);
+          if (/menubar/.test((await workbenchActive(ctx)) ?? '')) await ctx.page.keyboard.press('Escape');
+        }
+      };
+      await each('(A) after a return without Alt', () => leaveWindowAndReturn(ctx, { frame: () => transcript(ctx) }));
+      await each('(A2) with no window switch', async () => undefined);
+      await each('(B) Alt pressed in the workbench', async () => {
+        assert(await focusActivityBar(ctx), `the activity bar did not take the keyboard (${await workbenchActive(ctx)})`);
+        await ctx.page.keyboard.down('Alt');
+        await (await transcript(ctx)).focus('#composer-input');
+        await waitFor('the page to take the keyboard with Alt down', async () => (await transcript(ctx)).evaluate(() => document.hasFocus()), 5_000);
+        await new Promise((r) => setTimeout(r, 200));
+      });
+      assert(failed.length === 0, failed.join('; '));
+    },
+  },
+];
+
+/**
+ * Records in the workbench, from `window.__e2eAlt.reset()` until `read()`: each time the title bar's menu takes the
+ * keyboard, however briefly, and how long each spell of the split button showing its Alt command (Split Editor Down)
+ * lasted, in ms. A spell still running at `read()` counts up to then.
+ */
+const watchWorkbenchAlt = (ctx) =>
+  ctx.page.evaluate(() => {
+    let menubar = [];
+    let down = [];
+    let since = null;
+    const label = () => {
+      for (const el of document.querySelectorAll('.editor-group-container.active .editor-actions .action-label')) {
+        const m = /^Split Editor (Right|Down)/.exec(`${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.trim());
+        if (m) return m[1];
+      }
+      return null;
+    };
+    const look = () => {
+      const isDown = label() === 'Down';
+      if (isDown && since === null) since = performance.now();
+      else if (!isDown && since !== null) {
+        down.push(performance.now() - since);
+        since = null;
+      }
+    };
+    document.addEventListener('focusin', (e) => e.target.closest?.('.menubar') && menubar.push(e.target.className), true);
+    new MutationObserver(look).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-label', 'title', 'class'] });
+    window.__e2eAlt = {
+      reset() {
+        menubar = [];
+        down = [];
+        since = null;
+        look();
+      },
+      read() {
+        look();
+        return { menubar, down: since === null ? down : [...down, performance.now() - since] };
+      },
+    };
+  });
+
+/** Gives the keyboard to the activity bar's first item, as a click on it does; true once it has it. */
+const focusActivityBar = (ctx) =>
+  ctx.page.evaluate(() => {
+    const item = document.querySelector('.part.activitybar li.action-item');
+    item?.focus();
+    return !!item && document.activeElement === item;
+  });
+
+/**
+ * Runs `fn` with the user setting `window.customMenuBarAltFocus` at `value`, then removes it again. VS Code has read the
+ * change once a lone Alt pressed in the transcript page focuses the menu bar or not, as the value says.
+ */
+async function withMenuBarAltFocus(ctx, value, fn) {
+  const file = path.join(ctx.s.userData, 'User', 'settings.json');
+  const set = async (v) => {
+    const settings = JSON.parse(readFileSync(file, 'utf8'));
+    if (v === undefined) delete settings['window.customMenuBarAltFocus'];
+    else settings['window.customMenuBarAltFocus'] = v;
+    writeFileSync(file, JSON.stringify(settings, null, 2));
+    const want = v ?? true;
+    await waitFor(
+      `VS Code to read window.customMenuBarAltFocus = ${want}`,
+      async () => {
+        await (await transcript(ctx)).focus('#composer-input');
+        await ctx.page.keyboard.press('Alt');
+        await new Promise((r) => setTimeout(r, 200));
+        const menu = /menubar/.test((await workbenchActive(ctx)) ?? '');
+        if (menu) await ctx.page.keyboard.press('Escape');
+        return menu === want;
+      },
+      30_000,
+      500,
+    );
+  };
+  await set(value);
+  try {
+    await fn();
+  } finally {
+    await set(undefined);
+  }
+}
+
 const SCENARIOS = [
   ...QUEUED_SCENARIOS,
+  ...KEYBOARD_SCENARIOS,
   {
     name: 'paste-image',
     prompt: 'E2E paste an image into Chat here',
@@ -3536,6 +4720,92 @@ const SCENARIOS = [
       assert(!rows.some((r) => /Paste as Plain Text/.test(r.text)), `the palette lists ${JSON.stringify(rows.map((r) => r.text))}`);
     },
   },
+  // ---------- the agent vault server (SA-430) ----------
+  {
+    name: 'vault-server-chat-here',
+    prompt: 'E2E chat with the agent vault server',
+    run: (ctx) =>
+      withAgentVault(ctx, async (dir) => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Say ok quickly.');
+        const start = await waitEvent(ctx.s, ctx.id, 'start');
+        // Inline JSON, first on the line: `--mcp-config` is variadic.
+        assert(start.args[0] === '--mcp-config' && start.args[1].trim().startsWith('{'), `the chat started with ${JSON.stringify(start.args.slice(0, 3))}`);
+        assert(!start.args.includes('--strict-mcp-config'), 'the chat was started with --strict-mcp-config');
+        assertVaultEntry(start.mcpConfig, dir, 'Chat here');
+        await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        // Session details names the bundled server's version and build.
+        const manifest = JSON.parse(readFileSync(path.join(import.meta.dirname, '..', '..', '..', 'vendor', 'vault', 'embed-manifest.json'), 'utf8'));
+        await openSide(ctx);
+        const row = async () => (await transcript(ctx)).$eval('#side-body', (b) => b.querySelector('details[data-section="vault"] .side-row')?.textContent ?? '').catch(() => '');
+        await waitFor('the Agent vault row in Session details', async () => (await row()).includes(`Bundled vault server ${manifest.version} (${manifest.sha.slice(0, 7)})`), 20_000);
+        assert((await row()).includes(dir), `the row does not name the vault folder: ${await row()}`);
+      }),
+  },
+  {
+    name: 'vault-server-off',
+    prompt: 'E2E chat with the agent vault server off',
+    run: (ctx) =>
+      withAgentVault(
+        ctx,
+        async () => {
+          const frame = await openTranscript(ctx);
+          await chatHere(frame);
+          await send(frame, 'Say ok quickly.');
+          const start = await waitEvent(ctx.s, ctx.id, 'start');
+          assert(!start.args.includes('--mcp-config') && !start.mcpConfig, `the chat got --mcp-config with the switch off: ${JSON.stringify(start.args.slice(0, 3))}`);
+          await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        },
+        { on: false },
+      ),
+  },
+  {
+    name: 'vault-server-not-a-vault',
+    prompt: 'E2E chat when the agent vault folder is not a vault',
+    async run(ctx) {
+      // SessionsAI activates only when one of its views or commands is used, and the warning comes from its listener
+      // for setting changes. Run first in a window (`--only`), the switch went on before the extension was active, so
+      // nothing heard it (SA-448). Opening the sidebar activates it, as an earlier scenario in an area run already has.
+      await sidebar(ctx);
+      // VS Code takes a warning toast away after 12 s of the window having focus, so by the end of a slow chat turn the
+      // one shown may be gone (SA-466). The warnings are counted as their toasts come in, then, not as the end shows them.
+      await ctx.page.evaluate(() => {
+        const toasts = () => [...document.querySelectorAll('.notifications-toasts .notification-toast')];
+        const before = new Set(toasts());
+        const seen = new Set();
+        const look = () => {
+          for (const t of toasts()) {
+            if (!before.has(t) && /did not give its sessions the agent vault server.*is not a vault/s.test(t.textContent || '')) seen.add(t);
+          }
+        };
+        const watch = new MutationObserver(look);
+        watch.observe(document.body, { subtree: true, childList: true, characterData: true });
+        window.__e2eNotVaultToasts = { seen, watch };
+      });
+      const warned = () => ctx.page.evaluate(() => window.__e2eNotVaultToasts.seen.size);
+      try {
+        await withAgentVault(
+          ctx,
+          async (dir) => {
+            // The switch went on with the folder already set: the extension said why, once.
+            await waitFor('the warning that the folder is not a vault', async () => (await warned()) > 0, 10_000);
+            const frame = await openTranscript(ctx);
+            await chatHere(frame);
+            await send(frame, 'Say ok quickly.');
+            const start = await waitEvent(ctx.s, ctx.id, 'start');
+            assert(!start.args.includes('--mcp-config'), `the chat got --mcp-config for ${dir}, which is not a vault`);
+            await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+            const times = await warned();
+            assert(times === 1, `the warning showed ${times} times`);
+          },
+          { vault: false },
+        );
+      } finally {
+        await ctx.page.evaluate(() => window.__e2eNotVaultToasts?.watch.disconnect()).catch(() => undefined);
+      }
+    },
+  },
   {
     name: 'stream',
     prompt: 'E2E stream a reply',
@@ -3574,7 +4844,9 @@ const SCENARIOS = [
       await chatHere(frame);
       const before = await panel();
       assert(before && before.hidden, `the to-do panel showed before there was a list: ${JSON.stringify(before)}`);
-      await send(frame, 'Work through a todo list.');
+      // Held after each list, so each is still the newest when the scenario looks, however slow the window: unheld,
+      // the lists came 1.5 s apart and a slow window saw the turn end before the second (SA-470).
+      await send(frame, 'Work through a todo list, until released.');
       await waitFor('the first list in the panel', async () => {
         const p = await panel();
         return !p.hidden && /0 of 3 done/.test(p.head);
@@ -3591,6 +4863,7 @@ const SCENARIOS = [
         const q = await panel();
         return q.folded && !q.listShown && !q.hidden;
       }, 5_000);
+      await releaseReply(ctx);
       await waitFor('the second list', async () => /1 of 3 done/.test((await panel()).head), 15_000);
       p = await panel();
       assert(p.folded && !p.listShown, `the update unfolded the list: ${JSON.stringify(p)}`);
@@ -3600,7 +4873,10 @@ const SCENARIOS = [
       p = await panel();
       assert(p.items[0] === 'done: Read the notes' && p.items[1] === 'active: Write the summary', `the list is ${JSON.stringify(p.items)}`);
       // All done: shown while the turn runs, then hidden once it is over.
+      await releaseReply(ctx);
       await waitFor('every item done', async () => /3 of 3 done/.test((await panel()).head), 15_000);
+      assert((await panel())?.hidden === false, 'the finished list hid while the turn still ran');
+      await releaseReply(ctx);
       await waitFor('the finished list to hide once the turn is over', async () => (await panel()).hidden, 20_000);
       assert(/^Ready/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
       assert(events(ctx.s, ctx.id).filter((e) => e.event === 'todo-write').length === 3, 'the stand-in did not write three lists');
@@ -3698,15 +4974,20 @@ const SCENARIOS = [
       const typed = 'What did it find?';
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Start a background agent to count the notes.');
+      // The report's turn holds after its first line until released (SA-466): unheld, it ran about 2 s, and in a slow
+      // window it had ended before the message below was typed, which then went at once and never showed as queued.
+      await send(frame, 'Start a background agent to count the notes until released.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
       await waitFor('the chat to be ready after the first turn', async () => /^Ready/.test(await chatState(ctx)), 10_000);
       await waitEvent(ctx.s, ctx.id, 'handback-turn-start', undefined, 15_000);
       await waitFor('Stop to show for the turn Claude Code started', async () => (await transcript(ctx)).isVisible('#chat-stop'), 5_000);
       assert(/working…/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
-      await send(await transcript(ctx), typed);
+      // The first turn's Agent call is the log's first tool call, which changes the page's shape, so the log read after
+      // it draws the page anew, in a slow window as this message is typed; one typed then can be lost, hence sendChecked.
+      await sendChecked(ctx, typed);
       await waitFor('the message to show as queued', async () => (await queuedShown(ctx)).some((t) => t.includes(typed)), 5_000);
       assert(!(await liveText(ctx)).includes('agent-message'), 'the report shows as a message of the user');
+      await releaseReply(ctx);
       // It goes once that turn has ended, as a turn of its own.
       const start = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === typed, 30_000);
       const ends = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end' && e.i < start.i).length;
@@ -3769,8 +5050,10 @@ const SCENARIOS = [
       await send(frame, 'Start a messageable agent to watch the notes.');
       const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
-      // A main turn that holds on a permission card, so a message sent now waits in the queue.
-      await send(await transcript(ctx), 'Run a command that needs permission.');
+      // A main turn that holds on a permission card, so a message sent now waits in the queue. The first turn's Agent
+      // call is the log's first tool call, which changes the page's shape, so the log read after it draws the page anew;
+      // a message typed as that happens was lost (SA-466), so it goes with sendChecked.
+      await sendChecked(ctx, 'Run a command that needs permission.');
       await waitEvent(ctx.s, ctx.id, 'permission-asked', undefined, 15_000);
       await openRun(ctx, agentId);
       await waitFor('the run\'s box to take a message', async () => !(await runBox(ctx, agentId)).disabled, 15_000);
@@ -4086,9 +5369,35 @@ const SCENARIOS = [
         }).catch(() => undefined);
       };
       let n;
-      await waitFor('Stop on the notice line', async () => (n = await line())?.stop >= 0, 15_000);
-      assert(n.stop === n.open - 1 && (n.model < 0 || n.model < n.stop) && n.oneLine, `the notice line: ${JSON.stringify(n)}`);
-      await confirmStop(ctx, () => click(ctx, `#live-elsewhere [data-cmd="stopSubagent"][data-arg="${agentId}"]`), 'subagent "Watch the stand-in notes"', 'Stop Subagent');
+      // The row can be measured before it settles, so wait for the asserted shape and report the last measurement.
+      await waitFor('Stop on the notice line, on one line and in order', async () => {
+        n = await line();
+        return n?.stop >= 0 && n.stop === n.open - 1 && (n.model < 0 || n.model < n.stop) && n.oneLine;
+      }, 15_000).catch((e) => {
+        throw new Error(`${e.message}: the notice line: ${JSON.stringify(n)}`);
+      });
+      // The notice is back at its own width for the click. At 1000 px its Stop sat past the window's right edge (about
+      // 930 px into a 790 px wide page), so Playwright had to scroll to it, and the running agent's notice is drawn
+      // anew every 2 s or so, each time a new button: in a slow window the click could not land before the button it
+      // scrolled to was replaced, and timed out (SA-470).
+      const stopButton = `#live-elsewhere [data-cmd="stopSubagent"][data-arg="${agentId}"]`;
+      let where;
+      await waitFor('Stop on the notice line inside the window', async () => {
+        const f = await transcript(ctx);
+        await f.evaluate(() => {
+          const el = document.getElementById('live-elsewhere');
+          el.style.removeProperty('width');
+          el.style.removeProperty('box-sizing');
+        });
+        where = await f.$eval(stopButton, (b) => {
+          const r = b.getBoundingClientRect();
+          return { left: r.left, right: r.right, width: innerWidth };
+        }).catch(() => undefined);
+        return where && where.left >= 0 && where.right <= where.width;
+      }, 10_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(where)}`);
+      });
+      await confirmStop(ctx, () => click(ctx, stopButton), 'subagent "Watch the stand-in notes"', 'Stop Subagent');
       const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
       assert(stop.taskId === agentId && stop.running, `stop_task was ${JSON.stringify(stop)}`);
       await waitFor('the stopped subagent to leave the notice', async () => !(await line()), 20_000);
@@ -4349,6 +5658,125 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-417: a start's SessionStart hooks are one collapsed row at the head of the reply, live and logged alike, so
+    // neither a log read in the middle of a multi-step turn nor the turn's end moves it or changes its size.
+    name: 'session-start-hooks-stay',
+    prompt: 'E2E SessionStart hooks stay in place',
+    async run(ctx) {
+      const hooksFile = path.join(ctx.s.claudeConfig, 'e2e-session-start-hooks');
+      const protocol = ['Protocol: keep every note short.', ...Array.from({ length: 12 }, (_, i) => `Rule ${i + 1}: date each note.`)].join('\n');
+      // They finish out of the order they are listed in: the usage line first, then the failed lint, then the protocol.
+      writeFileSync(
+        hooksFile,
+        JSON.stringify([
+          { stdout: `${protocol}\n`, ms: 900 },
+          { stdout: 'Usage: 12% of the 5-hour window.\n', ms: 200 },
+          { stderr: 'lint: not found\n', exitCode: 1, ms: 550 },
+        ]),
+      );
+      try {
+        /** The row(s) on the page: where each is (live or logged), whether open, and its place and size. */
+        const rows = async () =>
+          (await transcript(ctx)).evaluate(() =>
+            [...document.querySelectorAll('details.chat-start-hooks')].map((d) => {
+              const box = d.getBoundingClientRect();
+              // From the top of the conversation, so following the newest line (which scrolls) does not count as a move.
+              const top = document.querySelector('.msg')?.getBoundingClientRect().top ?? 0;
+              return { live: !!d.closest('#chat-live'), open: d.open, label: d.querySelector('summary')?.textContent || '', y: Math.round(box.top - top), h: Math.round(box.height) };
+            }),
+          );
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        // The live row shows only until the read that logs the prompt, so the page watches for it from before the send.
+        const liveSeen = (await transcript(ctx))
+          .evaluate(
+            () =>
+              new Promise((resolve) => {
+                const look = () => document.querySelector('#chat-live details.chat-start-hooks');
+                const seen = new MutationObserver(() => {
+                  const d = look();
+                  if (d && /\(3, 1 failed\)/.test(d.textContent || '')) {
+                    seen.disconnect();
+                    resolve({ open: d.open, label: d.querySelector('summary')?.textContent || '' });
+                  }
+                });
+                seen.observe(document.body, { childList: true, subtree: true, characterData: true });
+                setTimeout(() => {
+                  seen.disconnect();
+                  resolve('never shown');
+                }, 30_000);
+              }),
+          )
+          .catch((err) => `the page was rebuilt before it showed: ${err.message}`);
+        // Held after each list, so the turn is still running when the row is measured mid-turn, however slow the
+        // window (SA-470); the three lists are released once the watch below is in place.
+        await send(frame, 'Make a todo list of the notes, until released.');
+        const started = await waitEvent(ctx.s, ctx.id, 'session-start-hooks');
+        assert(started.count === 3, `the stand-in ran ${started.count} hooks`);
+        const live = await liveSeen;
+        assert(live?.open === false && live.label === 'SessionStart hooks (3, 1 failed)', `the live row: ${JSON.stringify(live)}`);
+        // Mid-turn: the first step is logged, and so is the row, in the logged reply's head.
+        await waitEvent(ctx.s, ctx.id, 'todo-write');
+        await waitFor('the row in the logged reply', async () => {
+          const r = await rows();
+          return r.length === 1 && !r[0].live;
+        }, 15_000);
+        // The read that logged the prompt drew its bubble and the reply as new messages, which rise 4px into place over
+        // 0.3s (.msg.new, as every newly logged message does), carrying the row with them. Measured mid-rise, the row
+        // would seem to move by the end of the turn when it did not, so the place is taken once they have settled.
+        await waitFor('the newly logged messages to settle', async () =>
+          (await transcript(ctx)).evaluate(() => !document.getAnimations().some((a) => a.animationName === 'rise' && a.playState === 'running')),
+        5_000);
+        assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn ended before the row was measured mid-turn');
+        const [mid] = await rows();
+        assert(!mid.open && mid.label === 'SessionStart hooks (3, 1 failed)', `the logged row mid-turn: ${JSON.stringify(mid)}`);
+        // From here to the end, every change to the page is checked: one row, logged, collapsed, never moved or resized.
+        await (await transcript(ctx)).evaluate(() => {
+          const top = () => document.querySelector('.msg')?.getBoundingClientRect().top ?? 0;
+          window.__startHooks = [];
+          const look = () => {
+            const all = [...document.querySelectorAll('details.chat-start-hooks')];
+            const d = all[0];
+            const box = d?.getBoundingClientRect();
+            window.__startHooks.push(d ? `${all.length} ${!!d.closest('#chat-live')} ${d.open} ${Math.round(box.top - top())} ${Math.round(box.height)}` : '0');
+          };
+          window.__startHooksWatch = new MutationObserver(look);
+          window.__startHooksWatch.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
+        });
+        for (let k = 0; k < 3; k++) await releaseReply(ctx);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        const [atEnd] = await rows();
+        await waitFor('the reply in the logged conversation', () => logged(ctx, 'All three steps are done.'), 20_000);
+        await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)));
+        const [last] = await rows();
+        const seen = await (await transcript(ctx)).evaluate(() => {
+          window.__startHooksWatch.disconnect();
+          return [...new Set(window.__startHooks)];
+        });
+        const want = `1 false false ${mid.y} ${mid.h}`;
+        assert(JSON.stringify([atEnd, last]) === JSON.stringify([mid, mid]), `the row moved: mid-turn ${JSON.stringify(mid)}, at the turn end ${JSON.stringify(atEnd)}, after ${JSON.stringify(last)}`);
+        assert(seen.every((s) => s === want), `the row while the turn ended (count live open y h): ${JSON.stringify(seen)}, not only "${want}"`);
+        // Opened, it lists each hook in the order they finished, the failed one marked.
+        await (await transcript(ctx)).click('details.chat-start-hooks > summary');
+        await waitFor('the row to open', async () => (await rows())[0]?.open === true, 5_000);
+        const lines = await (await transcript(ctx)).$$eval('details.chat-start-hooks .chat-hook', (els) => els.map((e) => `${e.className} | ${e.textContent}`));
+        const name = lines[0]?.match(/\| (SessionStart:\w+) hook/)?.[1];
+        assert(name === 'SessionStart:resume' || name === 'SessionStart:startup', `the lines: ${JSON.stringify(lines)}`);
+        assert(
+          JSON.stringify(lines) ===
+            JSON.stringify([
+              `chat-hook ran | ${name} hook: Usage: 12% of the 5-hour window.`,
+              `chat-hook failed | ${name} hook failed (exit code 1): lint: not found`,
+              `chat-hook ran | ${name} hook: ${protocol}`,
+            ]),
+          `the lines, in finish order: ${JSON.stringify(lines)}`,
+        );
+      } finally {
+        rmSync(hooksFile, { force: true });
+      }
+    },
+  },
+  {
     name: 'usage-limits',
     prompt: 'E2E plan usage limits',
     async run(ctx) {
@@ -4589,7 +6017,7 @@ const SCENARIOS = [
         }
         // An Enterprise seat billed by usage whose spend Claude Code reports: "Usage spend", its kind, Claude Code's own
         // figure, limit and % (25.1% shows as 25%), labelled as Claude Code's, not this computer's.
-        const enterprise = { source: 'claude', currency: 'USD', limit: 500, limitFrom: 'claude', pct: 25.1, sessions: undefined, billing: 'usage', kind: 'Claude Enterprise, billed by usage', note: 'A synthetic note.' };
+        const enterprise = { source: 'claude', currency: 'USD', limit: 500, limitFrom: 'claude', pct: 25.1, sessions: undefined, billing: 'usage', kind: 'Claude Enterprise, billed by usage', note: 'Synthetic note. Learn more: https://example.com/synthetic' };
         await waitFor("Claude Code's figure to show", async () => (await post(125.5, enterprise)).title === 'Usage spend', 5_000);
         s = await usageLine(ctx);
         assert(
@@ -4597,7 +6025,7 @@ const SCENARIOS = [
           `Claude Code's figure: ${JSON.stringify(s)}`,
         );
         assert(
-          /Claude Code's own figure/.test(s.tip) && /"A synthetic note\."/.test(s.tip) && /limit is the one Claude Code reports/.test(s.tip) && /no 5-hour or weekly limits/.test(s.why),
+          /Claude Code's own figure/.test(s.tip) && /"Synthetic note\. Learn more: https:\/\/example\.com\/synthetic"/.test(s.tip) && !/\]\(/.test(s.tip) && /limit is the one Claude Code reports/.test(s.tip) && /no 5-hour or weekly limits/.test(s.why),
           `the tooltips: ${JSON.stringify(s)}`,
         );
         passed = true;
@@ -4637,7 +6065,7 @@ const SCENARIOS = [
           s.extra.label === 'Extra usage' && s.extra.amount === '$12.50 of $50.00' && s.extra.level === 'ok' && s.extra.bar === '25%' && s.extra.reset === (await monthResetShown(ctx)),
           `the extra usage: ${JSON.stringify(s.extra)}`,
         );
-        assert(/"A synthetic disclaimer for the e2e run\."/.test(s.extra.tip) && /\$12\.50 of \$50\.00 monthly limit \(25%\)/.test(s.extra.tip), `the tooltip reads "${s.extra.tip}"`);
+        assert(/"Synthetic note\. Learn more: https:\/\/example\.com\/synthetic"/.test(s.extra.tip) && !/\]\(/.test(s.extra.tip) && /\$12\.50 of \$50\.00 monthly limit \(25%\)/.test(s.extra.tip), `the tooltip reads "${s.extra.tip}"`);
         // The top bar stays on the first window.
         assert(s.strip?.text === '5h 23%', `the top bar item: ${JSON.stringify(s.strip)}`);
         // In a narrow editor the row wraps between its parts: nothing in it sticks out of the line.
@@ -4795,10 +6223,11 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       await click(ctx, '#chat-end');
       await waitFor('the chat bar to say the reply is finishing', async () => /Chat ended: Claude is finishing/.test(await chatState(ctx)), 5_000);
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       await waitEvent(ctx.s, ctx.id, 'exit');
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'interrupt'), 'End chat interrupted the reply');
@@ -4812,7 +6241,8 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      // Held, never released (SA-384): Stop ends the hold, so it always lands mid-reply.
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       await click(ctx, '#chat-stop');
       await waitEvent(ctx.s, ctx.id, 'interrupt', undefined, 5_000);
@@ -4878,10 +6308,7 @@ const SCENARIOS = [
       await click(ctx, '#chat-live button[data-perm="allow"]');
       await waitEvent(ctx.s, ctx.id, 'permission-answered', undefined, 5_000);
       // Another editor in front while the reply goes on.
-      await openCommandPalette(ctx.page);
-      await ctx.page.keyboard.type('File: New Untitled Text File');
-      await new Promise((r) => setTimeout(r, 400));
-      await ctx.page.keyboard.press('Enter');
+      await openUntitledFile(ctx);
       await waitFor('the transcript tab to go to the back', async () => (await ctx.page.locator('.tabs-container .tab.active', { hasText: ctx.title }).count()) === 0, 10_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
       await waitFor('the notification that the reply finished', async () => /finished replying in "E2E notify when the reply finishes"/.test(await toastText(ctx)), 10_000);
@@ -5460,9 +6887,11 @@ const SCENARIOS = [
         async () => ((await ctx.page.locator('.settings-editor .settings-header').first().textContent({ timeout: 1_000 }).catch(() => '')) || '').includes('@ext:rellik92j.sessionsai'),
         10_000,
       );
+      // The list draws only the rows in view, sorted by group, so it is checked for SessionsAI's settings, not one by
+      // name: the Agent Vault group, first, pushed Chat Permission Mode out of view (SA-455).
       await waitFor(
-        'the Settings editor to list Chat Permission Mode',
-        async () => ((await ctx.page.locator('.settings-editor .settings-body').first().textContent({ timeout: 1_000 }).catch(() => '')) || '').includes('Chat Permission Mode'),
+        "the Settings editor to list SessionsAI's settings",
+        async () => ((await ctx.page.locator('.settings-editor .settings-body').first().textContent({ timeout: 1_000 }).catch(() => '')) || '').includes('Claude Sessions ›'),
         10_000,
       );
       // Escape (twice, as the first may only leave the search box) closes it, so the sidebar can be clicked again.
@@ -5611,12 +7040,13 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       const t = tab(ctx);
       await t.hover();
       await t.locator('.tab-actions .action-label').first().click();
       await waitFor('the transcript tab to close', async () => (await t.count()) === 0, 5_000);
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       await waitEvent(ctx.s, ctx.id, 'stdin-end');
       await waitEvent(ctx.s, ctx.id, 'exit');
@@ -5631,7 +7061,8 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      // Held, never released (SA-384): the reply is still running whenever the reopened tab is ready, and Stop ends it.
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       const t = tab(ctx);
       await t.hover();
@@ -5643,7 +7074,6 @@ const SCENARIOS = [
       assert(await (await transcript(ctx)).isVisible('#chat-stop'), 'Stop is hidden in the reopened tab');
       assert((await sendLabel(ctx)) === 'Queue', `the Send button reads "${await sendLabel(ctx)}", not Queue`);
       assert((await liveText(ctx)).includes(FIRST_LINE), 'the reopened tab does not show the reply');
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn had already ended: the stand-in reply is too quick for this check');
       // Stop there interrupts the finishing reply; once the process has exited the bar is the usual one.
       await click(ctx, '#chat-stop');
       await waitEvent(ctx.s, ctx.id, 'interrupt', undefined, 5_000);
@@ -5666,7 +7096,9 @@ const SCENARIOS = [
       const toasts = () => ctx.page.locator('.notifications-toasts .notification-toast');
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      // Held (SA-384): released only once the reopened tab is at the back, so the turn never ends with it in front
+      // (a turn that ends with its tab in front counts as seen, and is never notified).
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       const t = tab(ctx);
       await t.hover();
@@ -5675,13 +7107,10 @@ const SCENARIOS = [
       const again = await openTranscript(ctx);
       await chatHere(again);
       await waitFor('the reopened tab to say the reply is finishing', async () => /Chat ended: Claude is finishing/.test(await chatState(ctx)), 5_000);
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn had already ended: the stand-in reply is too quick for this check');
       // Another editor in front while the reply finishes.
-      await openCommandPalette(ctx.page);
-      await ctx.page.keyboard.type('File: New Untitled Text File');
-      await new Promise((r) => setTimeout(r, 400));
-      await ctx.page.keyboard.press('Enter');
+      await openUntitledFile(ctx);
       await waitFor('the reopened tab to go to the back', async () => (await ctx.page.locator('.tabs-container .tab.active', { hasText: ctx.title }).count()) === 0, 10_000);
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       await waitFor('the notification that the reply finished', async () => /finished replying in "E2E notify the reopened tab"/.test(await toastText(ctx)), 10_000);
       const shown = await toasts().filter({ hasText: 'finished replying' }).count();
@@ -5697,11 +7126,12 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       await sidebarMenu(ctx, 'Resume Session');
       const box = await modal(ctx, 'Claude is still replying');
       await box.locator('.monaco-button', { hasText: 'Wait for the Reply' }).click();
+      await releaseReply(ctx);
       const end = await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       const exit = await waitEvent(ctx.s, ctx.id, 'exit');
       const term = await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
@@ -5716,7 +7146,8 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      // Held, never released (SA-384): Stop It Now always lands before the reply's last line.
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       await sidebarMenu(ctx, 'Resume Session');
       const box = await modal(ctx, 'Claude is still replying');
@@ -5749,6 +7180,7 @@ const SCENARIOS = [
       });
       assert(below.reply, 'the finishing reply is not shown');
       assert(below.below, 'the waiting messages are not below the finishing reply');
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'interrupt'), 'sending while it finished interrupted the reply');
       await newChatGets(ctx, [first, second]);
@@ -5777,6 +7209,7 @@ const SCENARIOS = [
       assert(shown.length === 1 && shown[0].includes(first), `the waiting message shows as ${JSON.stringify(shown)}`);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'remote-control'), 'Remote Control was asked for on the ended chat');
       // The wait ends as before: the message starts the new chat, and the notice goes with the wait.
+      await releaseReply(ctx);
       await newChatGets(ctx, [first]);
       await waitFor('the notice to go', async () => !(await notice()), 10_000);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && /^\/rc/.test(e.text)), '/rc went to Claude as a turn');
@@ -5792,7 +7225,6 @@ const SCENARIOS = [
       // `/rc` with nothing waiting: taken at once, so the box empties and the chat shows Remote Control turning on
       // while the ended chat still finishes its reply.
       await send(await transcript(ctx), '/rc');
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'exit'), 'the ended chat had already exited when /rc was sent: the stand-in reply is too quick for this check');
       await waitFor('the box to empty while the ended chat finishes (/rc taken at once)', async () => (await composerText(ctx)) === '', 5_000);
       assert(/Chat ended: Claude is finishing/.test(await chatState(ctx)), 'the box emptied only once the ended chat had stopped: /rc was not taken at once');
       await waitFor('the chat to show Remote Control turning on', async () => /Turning on Remote Control/.test(await infoText()), 5_000);
@@ -5800,6 +7232,7 @@ const SCENARIOS = [
       // Typed meanwhile: it stays in the box through the start.
       await (await transcript(ctx)).fill('#composer-input', typed);
       // The reply ends, the process exits, and a new chat starts with no message and takes Remote Control.
+      await releaseReply(ctx);
       const exit = await waitEvent(ctx.s, ctx.id, 'exit', undefined, 30_000);
       const rc = await waitEvent(ctx.s, ctx.id, 'remote-control', (e) => e.enabled === true, 15_000);
       assert(rc.i > exit.i, 'Remote Control was asked for before the ended chat had exited');
@@ -5825,6 +7258,7 @@ const SCENARIOS = [
       await box.locator('.monaco-button', { hasText: 'Wait for the Reply' }).click();
       await waitFor('/rc to come back to the box', async () => (await composerText(ctx)) === '/rc', 5_000);
       await waitFor('Remote Control to stop showing as turning on', async () => !/Turning on Remote Control/.test(await infoText()), 5_000);
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       const exit = await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
       const opened = await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
@@ -5856,6 +7290,7 @@ const SCENARIOS = [
       await waitFor('the box to empty after the second /rc', async () => (await composerText(ctx)) === '', 5_000);
       assert(!(await notice()), `the second /rc showed a notice: "${await notice()}"`);
       assert(/Turning on Remote Control/.test(await infoText()), 'Remote Control stopped showing as turning on after the second /rc');
+      await releaseReply(ctx);
       await newChatGets(ctx, [first]);
       const exit = events(ctx.s, ctx.id).find((e) => e.event === 'exit');
       const rc = await waitEvent(ctx.s, ctx.id, 'remote-control', (e) => e.enabled === true, 15_000);
@@ -6032,7 +7467,22 @@ const SCENARIOS = [
       await waitFor('the menu to open for /e2e-skill', () => slashOpen(ctx), 3_000);
       await f.press('#composer-input', 'Enter');
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= since && e.text === '/e2e-skill', 15_000);
+      // Once it has gone the box is empty, and the menu is closed with it, not left open over the conversation (SA-409).
+      await waitFor('the box to empty once /e2e-skill is sent', async () => (await composerText(ctx)) === '', 10_000);
+      await waitFor('the menu to close once /e2e-skill is sent', async () => !(await slashOpen(ctx)), 3_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= since && e.how === 'completed', 20_000);
+      assert(!(await slashOpen(ctx)), 'the menu opened again after /e2e-skill was sent');
+      // The same with the menu closed first (Escape): Enter sends, and the menu does not come back once the box is empty.
+      const later = eventMark(ctx);
+      await f.fill('#composer-input', '/e2e-command');
+      await waitFor('the menu to open for /e2e-command', () => slashOpen(ctx), 3_000);
+      await f.press('#composer-input', 'Escape');
+      await waitFor('Escape to close the menu', async () => !(await slashOpen(ctx)), 3_000);
+      await f.press('#composer-input', 'Enter');
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= later && e.text === '/e2e-command', 15_000);
+      await waitFor('the box to empty once /e2e-command is sent', async () => (await composerText(ctx)) === '', 10_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= later && e.how === 'completed', 20_000);
+      assert(!(await slashOpen(ctx)), 'the menu opened after /e2e-command was sent');
     },
   },
   {
@@ -6325,16 +7775,20 @@ const SCENARIOS = [
       await ctx.page.keyboard.type('/e2e');
       await waitFor('the / menu to open', () => slashOpen(ctx), 5_000);
       assert(await slashRow(f, '/e2e-skill'), 'the stored list is not shown');
-      assert(await slashRow(f, prompt), 'the stored MCP prompt is not shown');
+      // With its description, from the `commands_changed` event the first chat's process sent (SA-399).
+      const mcpNote = 'Synthetic prompt of the e2e-docs MCP server';
+      const stored = await slashRow(f, prompt);
+      assert(stored && stored.note === mcpNote, `the stored MCP prompt: ${JSON.stringify(stored)}`);
       assert(!(await slashFoot(f)), `the stored list is marked: ${await slashFoot(f)}`);
       // The probe's reply has the new skill: the open menu shows it in place, as a skill with its description.
       await waitFor('the added skill in the open menu', async () => (await slashRow(await transcript(ctx), '/e2e-skill-late'))?.note === 'Synthetic skill added after the list was stored. (project)', 10_000);
       const g = await transcript(ctx);
       assert(await slashOpen(ctx), 'the menu closed');
       assert((await slashRow(g, '/e2e-skill-late')).kind === 'skill', `the new row: ${JSON.stringify(await slashRow(g, '/e2e-skill-late'))}`);
-      // The probe's reply has no MCP prompt, and the stored one stays, as a command with its description.
+      // The probe's reply has no MCP prompt, and the stored one stays, as a command, with the description the chat's
+      // `commands_changed` gave it (SA-326, SA-399): the probe starts no MCP server, so it has none to give.
       const kept = await slashRow(g, prompt);
-      assert(kept?.note === 'Synthetic prompt of the e2e-docs MCP server' && kept.kind !== 'skill', `the MCP prompt after the probe: ${JSON.stringify(kept)}`);
+      assert(kept && kept.note === mcpNote && kept.kind !== 'skill', `the MCP prompt after the probe: ${JSON.stringify(kept)}`);
       assert((await composerText(ctx)) === '/e2e', `the box changed: ${JSON.stringify(await composerText(ctx))}`);
       // One probe, in the folder, and no chat started; no message was sent.
       const started = probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start');
@@ -6349,6 +7803,42 @@ const SCENARIOS = [
       await new Promise((r) => setTimeout(r, 1_000));
       assert(probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start').length === 1, 'a second probe started');
       await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
+    // SA-403: Claude Code keeps an MCP prompt's name as it is, `/` included (`mcp__<server>__lookup/page`); the menu
+    // lists it, typing past its `/` keeps the menu open, and picking puts the whole name in.
+    name: 'slash-menu-mcp-prompt-with-slash',
+    prompt: 'E2E an MCP prompt with a slash in its name',
+    log: unseenFolderLog('mcp-slash', 'E2E an MCP prompt with a slash in its name'),
+    async run(ctx) {
+      const dir = makeUnseenFolder(ctx, 'mcp-slash');
+      writeFileSync(path.join(dir, '.mcp.json'), JSON.stringify({ mcpServers: { 'e2e-docs': { command: 'e2e-none', e2ePrompts: ['summarize', 'lookup/page'] } } }));
+      const name = '/mcp__e2e-docs__lookup/page';
+      const note = 'Synthetic prompt lookup/page of the e2e-docs MCP server';
+      // A turn first: its init lists the folder's MCP prompts, and its commands_changed their descriptions.
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Hello before the / menu.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+      const f = await transcript(ctx);
+      await f.click('#composer-input');
+      await ctx.page.keyboard.type('/mcp__e2e-docs__look');
+      await waitFor('the MCP prompt with a / in the open menu', async () => (await slashRow(await transcript(ctx), name))?.note === note, 10_000);
+      assert((await slashRow(await transcript(ctx), '/mcp__e2e-docs__summarize')) === null, 'a prompt that does not match is shown');
+      // Typed on past its `/`, the menu stays open and still shows it.
+      await ctx.page.keyboard.type('up/pa');
+      await waitFor('the row after the / is typed', async () => (await slashOpen(ctx)) && (await slashRow(await transcript(ctx), name))?.note === note, 5_000);
+      // Tab puts the whole name in, as Claude Code lists it, and sends nothing.
+      const since = eventMark(ctx);
+      await ctx.page.keyboard.press('Tab');
+      await waitFor('Tab to pick', async () => (await composerText(ctx)) === `${name} `, 3_000);
+      assert(!(await slashOpen(ctx)), 'the menu stayed open after Tab');
+      assert(!events(ctx.s, ctx.id).some((e) => e.i >= since && e.event === 'turn-start'), 'picking sent something');
+      // Sent, the message starts with the name as typed.
+      await ctx.page.keyboard.press('Enter');
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= since && e.text.trim() === name, 10_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= since && e.how === 'completed', 20_000);
     },
   },
   {
@@ -6966,16 +8456,17 @@ const SCENARIOS = [
     },
   },
   {
-    name: 'claude-managed-effort-wins',
-    prompt: 'E2E a managed effort for the model wins over the level picked on the effort chip',
+    name: 'claude-managed-effort-pick-overrides',
+    prompt: 'E2E a level picked on the effort chip overrides a managed effort, up to its cap',
     // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
-    log: seededOn('claude-opus-5-5', 'E2E a managed effort for the model wins over the level picked on the effort chip'),
+    log: seededOn('claude-opus-5-5', 'E2E a level picked on the effort chip overrides a managed effort, up to its cap'),
     async run(ctx) {
-      // SA-236: managed settings apply above every other level, so the chip shows their level and offers no other.
+      // SA-475: a managed effortLevel is only where a chat with none picked starts, so the chip names it as theirs and
+      // offers every level up to the managed maxEffortLevel (SA-412).
       // Synthetic managed settings in the sandbox's stand-in folder; never the system's.
       mkdirSync(ctx.s.managed, { recursive: true });
       const managedFile = path.join(ctx.s.managed, 'managed-settings.json');
-      writeFileSync(managedFile, JSON.stringify({ modelSettings: { 'claude-opus-5-5': { effortLevel: 'low' } } }));
+      writeFileSync(managedFile, JSON.stringify({ modelSettings: { 'claude-opus-5-5': { effortLevel: 'low', maxEffortLevel: 'xhigh' } } }));
       try {
         await withProjectSettings(
           ctx,
@@ -6992,37 +8483,78 @@ const SCENARIOS = [
                 return e.value === value && e.text === text ? e : false;
               }, 5_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
             const levels = async () => (await chatPickerEntries(await transcript(ctx), 'effort')).filter((e) => e.value);
-            // On the settings' Opus: the managed level, saying a pick would not override it, and no level to pick.
+            // On the settings' Opus: the managed level, saying a pick overrides it, and every level up to the cap to pick.
             const managed = await expectEffort('', 'Low (managed settings)', 'the managed effort for Opus');
-            assert(/would not override it/.test(managed.title), `the effort tooltip reads: ${managed.title}`);
+            assert(/A level picked here overrides it, up to Extra high\./.test(managed.title), `the effort tooltip reads: ${managed.title}`);
             assert(/from managed settings, for claude-opus-5-5 under modelSettings/.test(managed.title), `the effort tooltip reads: ${managed.title}`);
-            const locked = await levels();
-            assert(locked.length && locked.every((e) => e.disabled), `levels can be picked under a managed effort: ${JSON.stringify(locked)}`);
+            const offered = await levels();
+            assert(offered.length === 5 && offered.every((e) => e.disabled === (e.value === 'max')), `the levels under a managed effort capped at Extra high: ${JSON.stringify(offered)}`);
+            // High picked over it: the chip shows High, and Default is still the managed level.
+            await pickChatOption(await transcript(ctx), 'effort', 'high');
+            const over = await expectEffort('high', 'High', 'the picked effort over the managed one');
+            assert(!/managed settings give|settings decide it/.test(over.title), `the effort tooltip reads: ${over.title}`);
+            const blank = (await chatPickerEntries(await transcript(ctx), 'effort'))[0];
+            assert(blank.value === '' && blank.text === 'Low (managed settings)' && !blank.disabled && !blank.selected, `the Default entry: ${JSON.stringify(blank)}`);
+            // Default picked again: back to the managed level.
+            await pickChatOption(await transcript(ctx), 'effort', '');
+            await expectEffort('', 'Low (managed settings)', 'the managed effort after Default is picked');
             // Haiku, which the managed file does not name: the project's level, and the levels can be picked as before.
             await pickChatOption(await transcript(ctx), 'model', 'haiku');
             const other = await expectEffort('', 'High (Claude Code default)', 'the project effort for Haiku');
             assert(!/managed/.test(other.title), `the effort tooltip still names managed settings: ${other.title}`);
-            assert((await levels()).every((e) => !e.disabled), 'levels cannot be picked with no managed effort');
+            assert((await levels()).every((e) => !e.disabled), 'a level cannot be picked with no managed effort or cap');
             await pickChatOption(await transcript(ctx), 'effort', 'medium');
             await expectEffort('medium', 'Medium', 'the picked effort for Haiku');
-            // Back to Opus: the managed level wins over the pick.
+            // Back to Opus: the pick stays, and the first message starts Claude Code at it.
             await pickChatOption(await transcript(ctx), 'model', 'opus');
-            await expectEffort('', 'Low (managed settings)', 'the managed effort over the pick');
-            // SA-245: Default, the entry the lock shows, is clicked: nothing changes, and the tab keeps its pick.
-            await pickChatOption(await transcript(ctx), 'effort', '');
-            await expectEffort('', 'Low (managed settings)', 'the managed effort after Default is clicked');
-            // Haiku again: the pick made for it is back, and the first message starts Claude Code at it.
-            await pickChatOption(await transcript(ctx), 'model', 'haiku');
-            await expectEffort('medium', 'Medium', 'the kept pick back on Haiku');
-            await send(await transcript(ctx), 'Say hello at the kept effort.');
+            await expectEffort('medium', 'Medium', 'the pick kept over the managed effort');
+            await send(await transcript(ctx), 'Say hello at the picked effort.');
             const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
-            assert(argAfter(start.args, '--model') === 'haiku' && argAfter(start.args, '--effort') === 'medium', `started with ${start.args.join(' ')}`);
+            assert(argAfter(start.args, '--model') === 'opus' && argAfter(start.args, '--effort') === 'medium', `started with ${start.args.join(' ')}`);
             await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
           },
           { model: 'opus', effortLevel: 'high' },
         );
       } finally {
         rmSync(managedFile, { force: true });
+      }
+    },
+  },
+  {
+    name: 'claude-managed-from-claude-code',
+    prompt: 'E2E the chips name the managed settings Claude Code reports, over the managed files',
+    // Seeded on the managed model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-sonnet-5-5', 'E2E the chips name the managed settings Claude Code reports, over the managed files'),
+    async run(ctx) {
+      // SA-192: managed settings from a source the extension cannot read itself (the registry, a plist, the server) reach
+      // the chips through Claude Code's own report, and win over the managed files as Claude Code's first-wins ranking
+      // has it. The stand-in reports <CLAUDE_CONFIG_DIR>/e2e-policy-settings.json as that source. A managed drop-in with
+      // another level is written too: the extension reads it only until Claude Code answers, and writing it makes the
+      // window ask again at once. Synthetic files in the sandbox only; never the system's.
+      const policyFile = path.join(ctx.s.claudeConfig, 'e2e-policy-settings.json');
+      const dropIns = path.join(ctx.s.managed, 'managed-settings.d');
+      const dropIn = path.join(dropIns, '00-e2e.json');
+      writeFileSync(policyFile, JSON.stringify({ model: 'sonnet', effortLevel: 'low', permissions: { deny: ['Bash(rm:*)'] } }));
+      mkdirSync(dropIns, { recursive: true });
+      writeFileSync(dropIn, JSON.stringify({ effortLevel: 'high' }));
+      const since = eventMark(ctx);
+      try {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await waitFor('a probe with no model', () => events(ctx.s).some((e) => e.i >= since && e.event === 'defaults-probe-start' && argAfter(e.args, '--model') === undefined), 15_000);
+        const effort = async () => chatPickerShown(await transcript(ctx), 'effort');
+        const shown = await waitFor("the effort chip to name Claude Code's managed level", async () => {
+          const e = await effort();
+          return e.value === '' && e.text === 'Low (managed settings)' ? e : false;
+        }, 15_000).catch(async () => assert(false, `the effort picker shows ${JSON.stringify(await effort())}`));
+        assert(/A level picked here overrides it\./.test(shown.title), `the effort tooltip reads: ${shown.title}`);
+        assert(/from managed settings/.test(shown.title), `the effort tooltip reads: ${shown.title}`);
+        // The managed model: with no settings file naming one, Default would otherwise be the account's (Claude Stand In).
+        const model = await chatPickerShown(await transcript(ctx), 'model');
+        assert(model.value === '' && model.text === 'Sonnet (Claude Code default)', `the model picker shows ${JSON.stringify(model)}`);
+      } finally {
+        rmSync(policyFile, { force: true });
+        rmSync(dropIns, { recursive: true, force: true });
       }
     },
   },
@@ -7629,6 +9161,7 @@ const SCENARIOS = [
       await waitFor('the Send button to read Queue', async () => (await sendLabel(ctx)) === 'Queue', 5_000);
       await sendWhileFinishing(ctx, text, { button: true });
       await waitFor('the chat bar to say the message starts a new chat', async () => /Your message starts a new chat after it/.test(await chatState(ctx)), 5_000);
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       await newChatGets(ctx, [text]);
     },
@@ -7647,7 +9180,7 @@ const SCENARIOS = [
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end' && e.how === 'completed'), 'the reply ran to the end after Stop');
       await newChatGets(ctx, [text]);
       // At once: the new chat gets the message within a couple of seconds of Stop (a new process takes about one to
-      // start). About 4 s of the reply are left when Stop is pressed, so waiting for it to finish would take longer.
+      // start). The reply is held and never released, so it would never finish by itself.
       const got = events(ctx.s, ctx.id).find((e) => e.event === 'turn-start' && e.text === text);
       const took = got.t - stoppedAt;
       assert(took < 2_500, `the new chat got the message ${took} ms after Stop, not at once`);
@@ -7720,6 +9253,7 @@ const SCENARIOS = [
       await t.hover();
       await t.locator('.tab-actions .action-label').first().click();
       await waitFor('the transcript tab to close', async () => (await t.count()) === 0, 5_000);
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       await waitEvent(ctx.s, ctx.id, 'exit');
       await neverSent(ctx, text);
@@ -7822,14 +9356,33 @@ const SCENARIOS = [
       await holdSent(ctx);
       await send(await transcript(ctx), second);
       await waitFor('the extension to take the second message', async () => (await heldSent(ctx)) === 1, 15_000);
+      // The seeded reply is scrolled into view first. Quote in reply is placed under the selection, `position: fixed`,
+      // and by now the replies streamed in below may have pushed the seeded one above the window: the button was then
+      // above it too, where no click can reach it (SA-466). The conversation scrolls in <body> (SA-291), and only that is
+      // scrolled, not VS Code's box around the page (see unscrollWebviews).
       const selected = await (await transcript(ctx)).evaluate(() => {
         const reply = [...document.querySelectorAll('.conversation .msg.assistant .md p')].find((p) => /Ready when you are/.test(p.textContent || ''));
         if (!reply) return '';
+        // A third of the way down the window, clear of the header pinned at the top and the message box at the bottom.
+        document.body.scrollTop += (reply.getBoundingClientRect().top - window.innerHeight / 3) / (Number(document.body.style.zoom) || 1);
         window.getSelection().selectAllChildren(reply);
         return window.getSelection().toString().trim();
       });
       assert(selected === 'Ready when you are.', `the reply to quote was not found: ${JSON.stringify(selected)}`);
-      await waitFor('Quote in reply to show', () => transcript(ctx).then((f) => f.$eval('#quote-reply', (b) => !b.hidden)), 5_000);
+      const quoteButton = () =>
+        transcript(ctx).then((f) =>
+          f.$eval('#quote-reply', (b) => {
+            const r = b.getBoundingClientRect();
+            return { hidden: b.hidden, top: Math.round(r.top), bottom: Math.round(r.bottom), height: window.innerHeight };
+          }),
+        );
+      let button;
+      await waitFor('Quote in reply to show in the window', async () => {
+        button = await quoteButton();
+        return !button.hidden && button.top >= 0 && button.bottom <= button.height;
+      }, 5_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(button)}`);
+      });
       await (await transcript(ctx)).click('#quote-reply');
       const quote = '> Ready when you are.';
       await waitFor('the quote alone in the box', async () => (await composerText(ctx)).trim() === quote, 5_000);

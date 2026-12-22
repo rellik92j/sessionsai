@@ -36,6 +36,27 @@
     scroller.scrollBy({ top: dy / zoomFactor(), behavior });
   }
 
+  // A start's SessionStart hooks row (SA-417) the user opened stays open in this tab: when the live reply is drawn
+  // again, and when the logged reply's row, with the same key, takes the live one's place.
+  const hooksOpen = new Set();
+  document.addEventListener(
+    'toggle',
+    (e) => {
+      const d = e.target;
+      if (!(d instanceof HTMLDetailsElement) || !d.matches('.chat-start-hooks') || !d.dataset.hooksKey) return;
+      if (d.open) hooksOpen.add(d.dataset.hooksKey);
+      else hooksOpen.delete(d.dataset.hooksKey);
+    },
+    true,
+  );
+  /** Opens again the rows the user had open, in what was just drawn. */
+  function keepHooksOpen(root) {
+    if (!hooksOpen.size || !root) return;
+    root.querySelectorAll('details.chat-start-hooks[data-hooks-key]').forEach((d) => {
+      if (hooksOpen.has(d.dataset.hooksKey)) d.open = true;
+    });
+  }
+
   /** Where the header ends when the pin button has pinned it, in the window's pixels; 0 when it isn't pinned. */
   function pinnedBottom() {
     if (!document.body.classList.contains('header-pinned')) return 0;
@@ -504,7 +525,7 @@
 
     /** What the pickers add to the entry that shows what Claude Code's own settings give (SA-86). */
     const CLAUDE_DEFAULT = '(Claude Code default)';
-    /** What the effort picker adds to the level managed settings fix (SA-236). */
+    /** What the effort picker adds to the level managed settings give (SA-236). */
     const MANAGED = '(managed settings)';
     /** What the pickers add to what the session last ran with, from its log (SA-312). */
     const LAST_USED = '(last used)';
@@ -733,10 +754,9 @@
         return;
       }
       const used = s.usedEffort || '';
-      // Managed settings fix the level for this model (SA-236): they apply above every other level, a pick here
-      // included, so the chip shows theirs and the other levels cannot be picked.
+      // Managed settings give the level for this model (SA-236). It is only where a chat with none picked starts: a
+      // level picked here overrides it, up to any maxEffortLevel (SA-475), so it is named as theirs and locks nothing.
       const managed = !!s.effortManaged && !!s.defaultEffort;
-      const fixed = managed ? `Managed settings set the effort to ${effortName(s.defaultEffort)} for this model, so a level picked here would not override it` : '';
       // A maxEffortLevel caps the level for this model (SA-241): Claude Code runs any level above it at the cap, a level
       // picked here included, so those levels cannot be picked and the one shown says what it runs at.
       const cap = s.effortCap || '';
@@ -787,25 +807,24 @@
         } else {
           const last = e.value === used;
           e.note = [last ? '(last used)' : '', above(e.value) ? runsAt : ''].filter(Boolean).join(' ');
-          e.disabled = managed || above(e.value);
-          e.title = [effortAbout(e.value), last ? "The level this session's last request ran at" : '', fixed, above(e.value) ? capped : ''].filter(Boolean).join('. ');
+          e.disabled = above(e.value);
+          e.title = [effortAbout(e.value), last ? "The level this session's last request ran at" : '', above(e.value) ? capped : ''].filter(Boolean).join('. ');
         }
       }
-      effortPick.value = managed ? '' : s.effort || '';
+      effortPick.value = s.effort || '';
       // Extra high is Claude Code's xhigh, which its settings and the New Session picker call it.
       const shown = effortPick.value || s.defaultEffort || '';
       effortPick.lines = [
-        managed ? `${fixed} (${s.defaultEffortSource || ''}).` : '',
         // A level above the cap, picked or from the settings, runs at the cap; any cap is named, with its file.
         above(shown) ? `${effortName(shown)} is above the cap, so Claude Code runs at ${effortName(cap)}: ${capped}.` : cap ? `${capped}.` : '',
         // No level picked: where the one Claude Code's settings give comes from, which may be per model (SA-234).
-        !managed && !effortPick.value && own
+        !effortPick.value && own
           ? [`No level picked. ${ownWhy}`, skipped].filter(Boolean).join(' ')
-          : !managed && !effortPick.value && s.defaultEffort
-            ? `No level picked, so Claude Code's settings decide it for this model: ${s.defaultEffortSource || ''}.`
+          : !effortPick.value && s.defaultEffort
+            ? `No level picked, so Claude Code's settings decide it for this model: ${s.defaultEffortSource || ''}.${managed ? ` A level picked here overrides it${cap ? `, up to ${effortName(cap)}` : ''}.` : ''}`
             : '',
         // SA-312: nothing picked, so the level the session last ran at.
-        s.effortLastUsed && !managed ? 'No level picked, so a chat here starts at the level this session last ran at.' : '',
+        s.effortLastUsed ? 'No level picked, so a chat here starts at the level this session last ran at.' : '',
         shown === 'xhigh' ? "Extra high is Claude Code's xhigh level." : '',
       ];
       renderChip(effortPick);
@@ -819,7 +838,7 @@
      */
     function renderCopilotEffort(s) {
       const used = s.usedEffort || '';
-      const auto = (s.model || '') === 'auto';
+      const auto = (s.model || '').trim().toLowerCase() === 'auto';
       for (const e of effortPick.entries) {
         if (!e.value) {
           e.label = 'Default';
@@ -940,8 +959,7 @@
         if (!b || b.disabled || !p) return;
         const entry = p.entries[Number(b.dataset.pick)];
         closePicker(true);
-        // The entry shown picks nothing. Under a managed effort that is Default, which the chip shows while the tab
-        // keeps its own pick for a model the managed settings do not name (SA-245), so Default there keeps that pick.
+        // The entry shown picks nothing.
         if (entry && entry.value !== p.value) choose(p, entry.value);
       });
       pickMenu.addEventListener('keydown', (e) => {
@@ -1020,6 +1038,7 @@
       const kept = askKeep();
       const noted = noteKeep();
       patchLive(html);
+      keepHooksOpen(chatLive);
       askRestore(kept);
       noteRestore(noted);
       syncAskCards();
@@ -1061,6 +1080,19 @@
     function liveTouched(el) {
       const part = el && [...chatLive.children].find((c) => c.contains(el));
       if (part) liveSent.delete(part);
+    }
+
+    /**
+     * A button in the pending part that was just pressed and turned off (Send now, a permission card's answer, Send
+     * answers) had the keyboard, and Chromium takes it away from a disabled element, leaving it on the page's body: the
+     * next key typed went nowhere, even after the window lost and got back the focus (SA-416). The box takes it then,
+     * with its caret where it was. Anything else that still has the keyboard (an input the card opened) keeps it.
+     */
+    function keepKeyboardInChat() {
+      const a = document.activeElement;
+      if (a && a !== document.body && a.isConnected && !a.disabled) return;
+      if (input.disabled) return;
+      input.focus({ preventScroll: true });
     }
 
     /** The to-do panel: hidden when the extension sends no list, folded to its head line when the user folded it. */
@@ -1130,6 +1162,7 @@
       if (!b || b.disabled) return;
       card.querySelectorAll('.perm-actions button, input').forEach((x) => (x.disabled = true));
       liveTouched(card);
+      keepKeyboardInChat();
       b.dataset.sent = '1';
       if (how === 'submit') vscode.postMessage({ command: 'chatAnswer', requestId: card.dataset.request, picks: askPicks(card) });
       else vscode.postMessage({ command: 'chatPermission', requestId: card.dataset.request, allow: false });
@@ -1194,6 +1227,7 @@
       if (!b || b.disabled || !note) return;
       card.querySelectorAll('.perm-actions button, .perm-note button, .perm-note input').forEach((x) => (x.disabled = true));
       liveTouched(card);
+      keepKeyboardInChat();
       b.dataset.sent = '1';
       vscode.postMessage({ command: 'chatDenyNote', requestId: card.dataset.request, note });
     }
@@ -1214,6 +1248,7 @@
         if (!b || b.disabled) return;
         b.closest('.queued-actions')?.querySelectorAll('button').forEach((x) => (x.disabled = true));
         liveTouched(b);
+        keepKeyboardInChat();
         vscode.postMessage({ command: 'chatQueued', action: b.dataset.queued, id: Number(b.dataset.id) });
       });
       // Allow / Allow for this session / Always allow / Deny on a permission card. The buttons go inactive at once; the
@@ -1223,6 +1258,7 @@
         if (!b || b.disabled) return;
         b.closest('.perm-actions')?.querySelectorAll('button').forEach((x) => (x.disabled = true));
         liveTouched(b);
+        keepKeyboardInChat();
         const perm = b.dataset.perm;
         vscode.postMessage({
           command: 'chatPermission',
@@ -1242,6 +1278,7 @@
         if (b.dataset.permDiff === 'allow') {
           b.closest('.chat-permission')?.querySelectorAll('.perm-actions button').forEach((x) => (x.disabled = true));
           liveTouched(b);
+          keepKeyboardInChat();
         }
         vscode.postMessage({ command: 'chatDiff', requestId: b.dataset.request, action: b.dataset.permDiff });
       });
@@ -1619,7 +1656,8 @@
     // ---------- the / menu (Chat here) ----------
 
     // A `/` at the start of the box opens a list of what can follow it: Chat here's own commands and the slash commands
-    // and skills Claude Code last listed in this folder (slashCommands.ts). A `/` at the start of a later word opens it
+    // and skills Claude Code last listed in this folder (slashCommands.ts); in a Copilot CLI tab, the folder's skills
+    // that Copilot's model loads from a message (copilotSkills.ts, SA-339). A `/` at the start of a later word opens it
     // with the rows marked midMessage only (SA-188, SA-194): Claude Code runs a command only at the start of a message,
     // and a skill, or a command that is not built in, named later is one Claude loads itself
     // (docs/dev/claude-stream-json.md section 18). Typing filters it; the arrow keys move,
@@ -1635,6 +1673,8 @@
     // This folder's own list has been asked to be checked once from this page (SA-193): a skill added since it was
     // stored then shows before the first message. The extension checks a folder once per window at most.
     let slashChecked = false;
+    // A Copilot CLI tab's skills are read only once `/` is typed (SA-339), so with no rows yet a `/` still asks, once.
+    const slashAsk = !!(chat && chat.commandsAsk);
     let slashRows = [];
     let slashActive = 0;
     let slashQuery = null;
@@ -1648,7 +1688,8 @@
      */
     function slashTyped() {
       if (!slashBox || !slashText || target !== 'here' || !slashCommands.length) return null;
-      if (input.selectionStart !== input.selectionEnd) return null;
+      // The box holds just a message on its way (SA-409): the Enter that sent it must not open the menu again over it.
+      if (input.selectionStart !== input.selectionEnd || unchanged()) return null;
       const m = slashText.slashAt(input.value, input.selectionStart);
       if (!m || (m.start > 0 && !slashCommands.some((c) => c.midMessage))) return null;
       return { start: m.start, query: m.query.toLowerCase() };
@@ -1702,7 +1743,25 @@
       input.removeAttribute('aria-activedescendant');
     }
 
+    /**
+     * A `/word` typed with no rows yet, in a tab whose rows come only when asked: ask, once for each `/` typed (SA-404:
+     * a tab that stays open asks again, and the extension decides whether a read is due).
+     */
+    let slashEmptyAsked = false;
+    function askSlashEmpty() {
+      if (!slashAsk || slashCommands.length || !slashText || target !== 'here') return;
+      const at = input.selectionStart === input.selectionEnd ? slashText.slashAt(input.value, input.selectionStart) : null;
+      if (!at) {
+        slashEmptyAsked = false;
+        return;
+      }
+      if (slashEmptyAsked) return;
+      vscode.postMessage({ command: 'slashCommands', provisional: false });
+      slashEmptyAsked = true;
+    }
+
     function renderSlash() {
+      askSlashEmpty();
       const typed = slashTyped();
       if (!typed) slashDismissed = -1;
       if (!typed || typed.start === slashDismissed || document.activeElement !== input) {
@@ -1715,7 +1774,9 @@
       // Opened (not typed on): a provisional list asks for this folder's own, each time; this folder's stored list asks
       // once to be checked. The menu shows what it has meanwhile, and chatCommands updates it in place. The extension
       // runs one probe per folder at a time, and none once the tab's own chat has started.
-      if (slashQuery === null && (slashProvisional || !slashChecked)) {
+      // A Copilot CLI tab asks on every open (SA-404): CopilotSkillCatalog reads when due, so a list that went stale or
+      // a read that failed is tried again in a tab that stays open.
+      if (slashQuery === null && (slashAsk || slashProvisional || !slashChecked)) {
         vscode.postMessage({ command: 'slashCommands', provisional: slashProvisional });
         slashChecked = true;
       }
@@ -1841,7 +1902,8 @@
     /** The mention the cursor is at the end of (`{ start, query }`), when the box offers the menu; else null. */
     function mentionTyped() {
       if (!mentionBox || !mentions || target !== 'here' || !(chat && chat.mentions)) return null;
-      if (input.selectionStart !== input.selectionEnd) return null;
+      // As for the / menu: not over a message on its way.
+      if (input.selectionStart !== input.selectionEnd || unchanged()) return null;
       return mentions.mentionAt(input.value, input.selectionStart);
     }
 
@@ -2003,6 +2065,10 @@
         // A chip dismissed for that message shows again for the next one.
         dismissedCtx = 0;
         renderContext();
+        // The box changed with no input event: the / and @ menus follow what it holds now, closed once it is empty
+        // (SA-409).
+        renderSlash();
+        renderMention();
         saveDraft();
         note('');
         renderImages();
@@ -2125,6 +2191,32 @@
         saveDraft();
         grow();
       };
+    }
+
+    // The window lost the focus (alt-tab) with the keyboard in the box: when it comes back and the keyboard has landed
+    // on the page's body rather than back in the box, the box takes it, with the selection it had (SA-416). Not when the
+    // keyboard was elsewhere in the page (find box, a menu, a selected passage), nor when the return came with a click
+    // in the page, which puts the keyboard where the user chose. The record is for one return only. A click is noted
+    // from the moment the window is left, since one that brings the window back can come before or after its focus.
+    {
+      let away = null;
+      let pressed = false;
+      window.addEventListener('blur', () => {
+        away = document.activeElement === input ? { start: input.selectionStart, end: input.selectionEnd } : null;
+        pressed = false;
+      });
+      document.addEventListener('pointerdown', () => (pressed = true), true);
+      window.addEventListener('focus', () => {
+        const kept = away;
+        away = null;
+        if (!kept) return;
+        setTimeout(() => {
+          const a = document.activeElement;
+          if (pressed || (a && a !== document.body) || input.disabled) return;
+          input.focus({ preventScroll: true });
+          if (kept.start != null) input.setSelectionRange(kept.start, kept.end);
+        }, 0);
+      });
     }
 
     // The cache can lapse while the tab is open, which changes the default.
@@ -2667,6 +2759,47 @@
   window.addEventListener('focus', postFocus);
   window.addEventListener('blur', postFocus);
   postFocus();
+
+  // Alt-tab away and back (SA-416): VS Code's webview host hands every key on to the workbench, which saw the Alt go
+  // down as the window was left. The Alt coming up after the return completes a lone Alt press for the workbench, and
+  // its title bar's menu took the keyboard from the page. The release itself has to reach the workbench, or VS Code
+  // goes on thinking Alt is down (its toolbars show and run their Alt commands, Split Editor Down for Split Editor Right)
+  // until the next key. What makes it a lone Alt press is that no other key went down between the press and the
+  // release; the workbench forgets the press on a key down that is not a new modifier. So just before such a late
+  // release goes on, the page hands the workbench two key downs of no key at all, with Alt held (the host passes on key
+  // events a script makes in an extension's webview). The page cannot tell whether the workbench thinks Alt is down:
+  // a release the page never saw pressed also comes after a return without Alt held, or when Alt went down in the
+  // workbench before the page took the keyboard. If it does not, the first one is the Alt press for it, and the second
+  // makes it forget that press; if it does, both make it forget. Either way the release clears Alt and the menu bar
+  // stays as it was; where Alt was not down, the toolbars show their Alt commands only until the release lands, a
+  // moment later. Nothing takes the keyboard anywhere, so whatever the user does next in the workbench is left alone.
+  // The two keys reach VS Code as "Alt+unknown", which runs no command: they show in its keyboard shortcuts
+  // troubleshooting log, and end a chord typed half way (Ctrl+K pending) as any other key would. A release whose press
+  // the page saw (Alt pressed and released in the page) is untouched, so a lone Alt still focuses the menu bar, and a
+  // chord (Alt+key) is untouched.
+  {
+    let altDown = false;
+    window.addEventListener('focus', () => (altDown = false));
+    window.addEventListener('blur', () => (altDown = false));
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.isTrusted && e.key === 'Alt') altDown = true;
+      },
+      true,
+    );
+    window.addEventListener(
+      'keyup',
+      (e) => {
+        if (!e.isTrusted || e.key !== 'Alt') return;
+        const late = !altDown;
+        altDown = false;
+        if (!late) return;
+        for (let i = 0; i < 2; i++) window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Unidentified', altKey: true }));
+      },
+      true,
+    );
+  }
 
   let zoomBadge;
   let zoomBadgeTimer;
@@ -3528,7 +3661,8 @@
 
   // ---------- Rewind on a prompt (SA-324) ----------
 
-  // Each Claude Code prompt with a record of its own has a Rewind button in its header row, shown only in a tab that can
+  // Each Claude Code prompt with a record of its own, and each prompt taken into a running turn (SA-408), has a Rewind
+  // button in its header row, shown only in a tab that can
   // Chat here (`body.rewind-on`), on hover or focus. While a rewind cannot go it is greyed out, and its tooltip says why.
   // The chat state says which (`rewindOffered`, `rewindWhy`); the buttons drawn since take it too.
   // (rewindState and REWIND_TITLE are declared at the top: the chat state can come before this part of the page runs.)
@@ -3547,13 +3681,20 @@
     const b = e.target.closest('button.msg-rewind');
     if (!b || !rewindState.offered || rewindState.why) return;
     const msg = b.closest('.msg.user');
-    // The latest prompt the page shows: Claude Code wants it named (docs/dev/rewind-and-checkpoints.md).
+    // The latest prompt the page shows, as Claude Code knows it: a slash command counts too (it has no button), and
+    // Claude Code refuses a rewind that names an older one (docs/dev/rewind-and-checkpoints.md section 7, SA-332). A page
+    // drawn before entries carried it falls back to the latest Rewind button.
+    const known = document.querySelectorAll('.msg.user[data-seen]');
     const shown = document.querySelectorAll('.msg.user .msg-rewind[data-rewind]');
-    const seen = shown.length ? shown[shown.length - 1].dataset.rewind : '';
+    const seen = known.length ? known[known.length - 1].dataset.seen : shown.length ? shown[shown.length - 1].dataset.rewind : '';
     const prompt = msg?.querySelector('.bubble')?.innerText || '';
+    // Its images, by thumbnail id: after a conversation rewind they go back in the box with its text (SA-330).
+    const images = msg ? Array.from(msg.querySelectorAll('.prompt-image[data-image]'), (t) => t.dataset.image) : [];
     // Greyed out at once; the next chat state says whether it may be pressed again.
     syncRewind({ offered: true, why: 'A rewind is already under way' });
-    vscode.postMessage({ command: 'chatRewind', uuid: b.dataset.rewind, seen, prompt });
+    // A prompt taken into a running turn has no file checkpoint: the confirm offers only the conversation (SA-408).
+    const midTurn = b.dataset.midTurn === '1';
+    vscode.postMessage({ command: 'chatRewind', uuid: b.dataset.rewind, seen, prompt, images, midTurn });
   });
 
   // ---------- live updates ----------
@@ -3576,6 +3717,7 @@
     const following = fromBottom() <= AT_BOTTOM;
     const added = u.patch ? patchBlocks(u.patch) : 0;
     if (u.patch) {
+      keepHooksOpen(document.body);
       syncRewind();
       watchImages();
       syncAskCards();
@@ -3632,9 +3774,30 @@
       d?.querySelector('[data-more]')?.remove();
     }
     applyFills(sideBody);
+    openHandoffs(sideBody);
     wireSections();
     focus?.();
   }
+
+  /** The vault items' HANDOFFs shown whole (SA-437), by item key, so a redraw of Session details keeps them open. */
+  const handoffsOpen = new Set();
+  function openHandoffs(root) {
+    root.querySelectorAll('.side-handoff[data-handoff]').forEach((el) => {
+      const open = handoffsOpen.has(el.dataset.handoff);
+      el.classList.toggle('open', open);
+      const more = el.querySelector('[data-handoff-more]');
+      if (more) more.textContent = open ? 'Show less' : 'Show more';
+    });
+  }
+  document.addEventListener('click', (e) => {
+    const more = e.target.closest?.('[data-handoff-more]');
+    const box = more?.closest('.side-handoff[data-handoff]');
+    if (!box) return;
+    const key = box.dataset.handoff;
+    if (handoffsOpen.has(key)) handoffsOpen.delete(key);
+    else handoffsOpen.add(key);
+    openHandoffs(box.parentElement);
+  });
 
   /**
    * The ids of the Session details sections that group their rows while some are live (SA-286, SA-290), and so hold

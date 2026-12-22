@@ -38,6 +38,8 @@ A message another Claude session sent to this one (from an agent team, for examp
 
 These messages aren't counted as prompts. On the session's sidebar card, the message count includes them (hover it to see how many came from other sessions), and search finds their text.
 
+In a GitHub Copilot CLI session, a message another agent sent into the conversation shows the same way, marked **agent message**, with the agent's name when it's one of the session's own subagents and "Another agent" otherwise. It isn't counted as a prompt either, and the sidebar card's count calls it a message from other agents. A subagent's own task is not one of these: it shows on the subagent's card.
+
 ### Subagents
 
 Subagents show as their own green speaker with the prompt Claude gave them and their reply. One that ran in the background shows twice: where Claude started it, and where its reply reached Claude, so you can see what Claude was doing in between and what it did with the reply.
@@ -54,11 +56,17 @@ A run's tab has a message box of its own. While the session runs in [Chat here](
 
 While the session runs in Chat here, a running subagent also has a **Stop** button: on its card, on its row in **Session details**, on its line in the notice above the message box, and beside **Send** in its own run's tab. It stops that subagent only, and Claude carries on without it (see [Stopping one subagent](chat-here.md#stopping-one-subagent)). A subagent that was stopped shows a **stopped** label on its card, with **Stopped before it replied.** in place of a reply, and a **Stopped** tag on its row in Session details.
 
+#### Copilot CLI subagents
+
+A [GitHub Copilot CLI](copilot-and-vscode-chat.md) session's subagents show the same way: a card where Copilot started each one, with the prompt it was given, its reply, and the model and effort it ran at, and a row under Subagents in **Session details** with its type, tool calls and tokens. A subagent Copilot started in the background shows its reply on that card once it has finished. One that failed says why in place of a reply. **Open run** opens its whole run in a tab of its own. Its raw-log button opens the session's log, since Copilot CLI keeps a subagent's run in the session's log rather than a file of its own.
+
+While Copilot CLI has the session open, a subagent still at work says **Running** with what it is doing now, as above. A Copilot CLI subagent can't be stopped on its own or sent a message from here: its card has no **Stop**, and its run's message box and **Stop** are turned off and say why. Stopping the main session's turn stops it too.
+
 ### Two processes on one session
 
 If two Claude Code processes write to the same session at once, its log forks into two branches. Each reply stays under the prompt it answers, and a reply that was logged after the other branch went on is marked **other branch**. When the other branch's real answer arrives, the placeholder reply ("No response requested.") that closed that turn is hidden.
 
-If a Claude Code conversation was rewound (with `/rewind` in a terminal, or by resuming it at an earlier message), the turns after that point are no longer part of the conversation: Claude does not see them, and neither does the transcript. They are left out, and one line, such as "Rewound: 2 later prompts left out of the conversation", marks where they were. A prompt taken back before its reply arrived is left out the same way. What those turns cost still counts in the session's usage and cost.
+If a Claude Code conversation was rewound (with `/rewind` in a terminal, or by resuming it at an earlier message), the turns after that point are no longer part of the conversation: Claude does not see them, and neither does the transcript. They are left out, and one line, such as "Rewound: 2 later prompts left out of the conversation", marks where they were. A prompt taken back before its reply arrived is left out the same way. The sidebar leaves them out too: they don't count in the session's prompts, aren't shown as its last prompt, and a search doesn't find the session by their text. A session rewound to its very first prompt keeps that prompt as its title. A handoff (**Continue in New Session**) quotes only prompts and replies still in the conversation, though it still lists files those turns changed, since the changes may still be on disk. What those turns cost still counts in the session's usage and cost.
 
 ## Search in a transcript
 
@@ -89,6 +97,8 @@ Each subagent's row shows its description with the same model and effort label b
 Subagents are listed in the order they started. Each list in Session details shows its first eight rows, with **Show N more** for the rest. While any subagent is running, the Subagents list splits in two: **Running** at the top lists every running subagent, however many, and **Done** lists the rest below it, still in the order they started. So a running subagent is never behind **Show N more**, even in a long session. When it finishes, it moves back to its place under **Done**. While the pointer or keyboard focus is in the list, rows stay where they are, so nothing moves while you go to click one. They move once you leave the list.
 
 The To-dos list works the same way. To-dos are listed in the order Claude wrote them, and while one is in progress the list splits in two: **In progress** at the top, and **Others** below it with the rest, done or not started, in their order. So the to-do Claude is on now is never behind **Show N more**, however long the list. Rows stay where they are while the pointer or keyboard focus is in the list, and move once you leave it.
+
+A GitHub Copilot CLI session's to-dos come from the small database Copilot CLI keeps in the session's folder, which SessionsAI only reads. They can also be **Blocked**, which shows with its own icon and is listed under **Others**. This needs a recent VS Code; see [The to-do list](chat-here.md#the-to-do-list).
 
 Hover a changed file for three actions:
 

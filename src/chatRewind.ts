@@ -3,7 +3,9 @@
 // does with them.
 
 import * as path from 'path';
-import type { RewindFilesReply } from './claudeChat';
+import { CHAT_IMAGE_TYPES, ChatImage, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_MESSAGE_IMAGE_BYTES, type RewindFilesReply } from './claudeChat';
+import { readLoggedImages } from './loggedImages';
+import type { LoggedImage } from './sessionParser';
 
 /** The Rewind button's name and tooltip, when it can be pressed. */
 export const REWIND_TITLE = 'Rewind to before this prompt';
@@ -16,6 +18,31 @@ export const REWIND_ELSEWHERE_REASON = 'This session is open in another Claude C
 /** The confirm's buttons. The first is the default. */
 export const REWIND_BOTH = 'Conversation and Code';
 export const REWIND_CONVERSATION = 'Conversation Only';
+/** Only the files go back (SA-330): the conversation, the transcript and the message box stay as they are. */
+export const REWIND_CODE = 'Code Only';
+/**
+ * Stops the background tasks started in the turns the rewind cuts that Claude Code leaves running, then rewinds as the
+ * first button does (SA-421). Offered only when there are some.
+ */
+export const REWIND_STOP_FIRST = 'Stop Them and Rewind';
+
+/**
+ * The session's background tasks still running when Rewind is pressed, by what a conversation rewind does to them
+ * (SA-421, docs/dev/rewind-and-checkpoints.md): those started in the turns it cuts are agents, which Claude Code stops
+ * itself, or shells, which it leaves running; those started before the prompt keep running.
+ */
+export interface RewindBackground {
+  cutAgents: number;
+  cutShells: number;
+  kept: number;
+}
+
+/** What the message box says when `/rewind` is typed in it (SA-330): Claude Code does not run it here. */
+export const REWIND_COMMAND_NOTICE = 'Use the Rewind button on a prompt to rewind here.';
+
+/** Why a prompt taken into a running turn offers no code rewind (SA-408). */
+export const MID_TURN_NO_CODE =
+  "Code can't be restored to that point: Claude Code keeps file checkpoints only for the prompt that starts a turn. Code Only on that prompt undoes the whole turn's file changes.";
 
 /** The most files the confirm lists by name. */
 const MAX_LISTED_FILES = 10;
@@ -51,49 +78,196 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 /**
  * The confirm for a rewind (a VS Code modal): the question, its detail, and the buttons offered, the default first.
  * Conversation and Code is offered only when the dry run says the files can go back and some changed; otherwise only
- * Conversation Only, with the reason in the detail. `background`: subagents and shells of the session still running,
- * whose results land after the rewind.
+ * Conversation Only, with the reason in the detail. `background`: the session's background tasks still running
+ * (SA-421): the detail says which Claude Code stops, which keep running, and where their results go. With shells
+ * started in the cut turns, Stop Them and Rewind is offered last; it rewinds as the first button does (`stopThen`).
+ *
+ * `dry` undefined: a prompt taken into a running turn (SA-408). It has no file checkpoint of its own, so no dry run is
+ * made and only Conversation Only is offered, with why.
  */
 export function rewindConfirm(
   prompt: string,
-  dry: RewindFilesReply,
+  dry: RewindFilesReply | undefined,
   folder: string | undefined,
-  background = 0,
-): { message: string; detail: string; buttons: string[] } {
+  background: RewindBackground = { cutAgents: 0, cutShells: 0, kept: 0 },
+): { message: string; detail: string; buttons: string[]; stopThen?: string } {
   const first = prompt.trim().split(/\r?\n/)[0] ?? '';
   const quote = first.length > MAX_QUOTE ? `${first.slice(0, MAX_QUOTE - 1)}…` : first;
   const lines: string[] = [];
   if (quote) {
     lines.push(`“${quote}”`, '');
   }
-  lines.push('The conversation goes back to before this prompt, and the prompt goes back in the message box to edit and send again.');
-  const code = dry.canRewind && dry.filesChanged.length > 0;
-  if (code) {
+  const code = !!dry && dry.canRewind && dry.filesChanged.length > 0;
+  if (!dry) {
     lines.push(
+      'This message was sent while Claude was working. The conversation goes back to just before Claude read it, partway through that turn: what Claude did earlier in the turn stays. The message goes back in the message box to edit and send again.',
+      '',
+      MID_TURN_NO_CODE,
+    );
+  } else if (code) {
+    lines.push(
+      'The conversation goes back to before this prompt, and the prompt goes back in the message box to edit and send again.',
       '',
       `Conversation and Code also puts back ${plural(dry.filesChanged.length, 'file')} Claude changed since (+${dry.insertions} −${dry.deletions} lines):`,
       ...dry.filesChanged.slice(0, MAX_LISTED_FILES).map((f) => `  ${shownPath(f, folder)}`),
       ...(dry.filesChanged.length > MAX_LISTED_FILES ? [`  and ${dry.filesChanged.length - MAX_LISTED_FILES} more`] : []),
       'Changes made by shell commands are not undone.',
+      '',
+      'Code Only puts back the files and leaves the conversation as it is.',
     );
-  } else if (dry.canRewind) {
-    lines.push('', 'Claude changed no files since this prompt.');
   } else {
-    lines.push('', noCodeReason(dry.error));
+    lines.push(
+      'The conversation goes back to before this prompt, and the prompt goes back in the message box to edit and send again.',
+      '',
+      dry.canRewind ? 'Claude changed no files since this prompt.' : noCodeReason(dry.error),
+    );
   }
-  if (background > 0) {
-    lines.push('', `${plural(background, 'background task')} of this session ${background === 1 ? 'is' : 'are'} still running: ${background === 1 ? 'its result lands' : 'their results land'} after the rewind.`);
+  const buttons = code ? [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE] : [REWIND_CONVERSATION];
+  const stopThen = background.cutShells > 0 ? buttons[0] : undefined;
+  lines.push(...backgroundLines(background, dry ? 'prompt' : 'message', code, stopThen));
+  if (stopThen) {
+    buttons.push(REWIND_STOP_FIRST);
   }
-  return { message: 'Rewind to before this prompt?', detail: lines.join('\n'), buttons: code ? [REWIND_BOTH, REWIND_CONVERSATION] : [REWIND_CONVERSATION] };
+  return {
+    message: dry ? 'Rewind to before this prompt?' : 'Rewind to before this message?',
+    detail: lines.join('\n'),
+    buttons,
+    ...(stopThen ? { stopThen } : {}),
+  };
 }
 
-/** What the chat says once a rewind has gone: the conversation, and the files when they were asked for. */
-export function rewindDoneNotice(files: RewindFilesReply | undefined): { text: string; tone: 'info' | 'error' } {
+/**
+ * The confirm's lines about background tasks still running (SA-421), as the probe found Claude Code treats them
+ * (docs/dev/rewind-and-checkpoints.md): agents started in the cut turns are stopped by the conversation rewind, shells
+ * started there run on and report to a Claude that no longer knows them, and tasks started before the prompt run on and
+ * report to the rewound conversation. `what`: "prompt", or "message" for one taken into a running turn; `code`: Code
+ * Only is offered; `stopThen`: the rewind Stop Them and Rewind does, when it is offered.
+ */
+function backgroundLines(b: RewindBackground, what: string, code: boolean, stopThen: string | undefined): string[] {
+  const lines: string[] = [];
+  const is = (n: number, one: string, many: string) => (n === 1 ? one : many);
+  if (b.cutAgents > 0) {
+    const it = is(b.cutAgents, 'it', 'them');
+    lines.push(
+      `Claude Code stops the ${plural(b.cutAgents, 'background agent')} started since this ${what} when the conversation goes back.${code ? ` Code Only leaves ${it} running.` : ''}`,
+    );
+  }
+  if (b.cutShells > 0) {
+    const n = b.cutShells;
+    const it = is(n, 'it', 'them');
+    const kind = stopThen === REWIND_BOTH ? 'the conversation and code' : 'the conversation';
+    lines.push(
+      `${plural(n, 'background shell')} started since this ${what} ${is(n, 'keeps', 'keep')} running after the rewind, and ${is(n, 'reports', 'report')} to a Claude that no longer knows about ${it}. ${REWIND_STOP_FIRST} stops ${it} first, then rewinds ${kind}.`,
+    );
+  }
+  if (b.kept > 0) {
+    lines.push(
+      `${plural(b.kept, 'background task')} started before this ${what} ${is(b.kept, 'keeps', 'keep')} running, and ${is(b.kept, 'its result goes', 'their results go')} to the rewound conversation.`,
+    );
+  }
+  if (code && (b.cutShells > 0 || b.kept > 0 || b.cutAgents > 0)) {
+    lines.push('Files a background task changes after the rewind are not put back.');
+  }
+  return lines.length ? ['', ...lines] : [];
+}
+
+/**
+ * What the chat says when Stop Them and Rewind stopped the tasks but the rewind could not go (SA-421): `stopped` tasks
+ * were stopped, and the conversation and files are as they were.
+ */
+export function stopFirstRefusal(stopped: number, why: string): string {
+  const reason = why.trim().replace(/\.?\s*$/, '.');
+  return `${stopped ? `Stopped ${plural(stopped, 'background shell')}, but the rewind` : 'The rewind'} could not go: ${reason} The conversation and files are as they were.`;
+}
+
+/**
+ * The conversation step of a rewind (SA-421, made testable in SA-439). `rewind` sends rewind_conversation. After Stop
+ * Them and Rewind's stops (`stopped` defined), a refusal because of a turn Claude Code runs or has queued by itself
+ * (`commands_queued`, `turn_running`) is tried again once, after `wait` (ClaudeChat.waitForRewind) says a rewind can
+ * go; `onRetry` hears of it first. Resolves the reply once the conversation has gone back. Otherwise it resolves the
+ * line for the chat: the wait's reason when it gave up, else the refusal's error. Once `gone` (the tab closed during
+ * the wait), it resolves neither, and nothing is tried again.
+ */
+export async function rewindConversationAfterStops<R extends { rewound: boolean; reason?: string; error?: string }>(s: {
+  stopped: number | undefined;
+  rewind: () => Promise<R>;
+  wait: () => Promise<string | undefined>;
+  gone?: () => boolean;
+  onRetry?: (reason: string) => void;
+}): Promise<{ conversation?: R; notice?: string }> {
+  let conversation = await s.rewind();
+  if (!conversation.rewound && s.stopped !== undefined && (conversation.reason === 'commands_queued' || conversation.reason === 'turn_running')) {
+    s.onRetry?.(conversation.reason);
+    const why = await s.wait();
+    if (s.gone?.()) {
+      return {};
+    }
+    if (why) {
+      return { notice: stopFirstRefusal(s.stopped, why) };
+    }
+    conversation = await s.rewind();
+  }
+  if (conversation.rewound) {
+    return { conversation };
+  }
+  const error = (conversation.error ?? '').replace(/\.?\s*$/, '.');
+  return { notice: s.stopped !== undefined ? stopFirstRefusal(s.stopped, error) : `Could not rewind: ${error}` };
+}
+
+/**
+ * What the chat says once Code Only has gone (SA-330): the files restored, as many as the dry run listed, or why not.
+ * The transcript and the message box are left as they were.
+ */
+export function rewindCodeNotice(files: RewindFilesReply, count: number): { text: string; tone: 'info' | 'error' } {
+  if (!files.canRewind) {
+    return { text: `The files were not restored: ${(files.error ?? 'Claude Code gave no reason').replace(/\.?\s*$/, '.')}`, tone: 'error' };
+  }
+  return { text: `Files restored to before this prompt (${plural(count, 'file')}).`, tone: 'info' };
+}
+
+/**
+ * The cut prompt's images, to go back in the message box with its text after a conversation rewind (SA-330): those of
+ * `ids` (its thumbnails' ids) the tab drew (`byId`), each read from its own line of the log (readLoggedImages). An image
+ * the box would refuse is left out and counted in `missing`: one no longer in the log, of a type the API does not take,
+ * larger than one message's image takes, or past the most images or bytes one message takes.
+ */
+export async function rewoundImages(
+  file: string,
+  byId: ReadonlyMap<string, LoggedImage>,
+  ids: unknown,
+): Promise<{ images: ChatImage[]; missing: number }> {
+  const wanted = Array.isArray(ids) ? [...new Set(ids.filter((id): id is string => typeof id === 'string'))] : [];
+  const known = wanted.map((id) => byId.get(id)).filter((im): im is LoggedImage => im !== undefined);
+  const read = await readLoggedImages(file, known.slice(0, MAX_IMAGES), MAX_IMAGE_BYTES);
+  const images: ChatImage[] = [];
+  let total = 0;
+  for (const uri of read) {
+    const m = uri ? /^data:([^;,]+);base64,(.*)$/s.exec(uri) : null;
+    if (!m || !CHAT_IMAGE_TYPES.includes(m[1])) {
+      continue;
+    }
+    const bytes = Buffer.from(m[2], 'base64').length;
+    if (total + bytes > MAX_MESSAGE_IMAGE_BYTES) {
+      continue;
+    }
+    total += bytes;
+    images.push({ mediaType: m[1], data: m[2] });
+  }
+  return { images, missing: wanted.length - images.length };
+}
+
+/**
+ * What the chat says once a rewind has gone: the conversation, and the files when they were asked for. `images`: how
+ * many of the prompt's images went back in the box with its text; `missing`: how many could not (rewoundImages).
+ */
+export function rewindDoneNotice(files: RewindFilesReply | undefined, images = 0, missing = 0): { text: string; tone: 'info' | 'error' } {
+  const back = images > 0 ? 'Its text and images are back in the message box.' : 'Its text is back in the message box.';
+  const lost = missing > 0 ? ` ${missing === 1 ? '1 image' : `${missing} images`} could not be put back.` : '';
   if (!files) {
-    return { text: 'Rewound the conversation to before that prompt. Its text is back in the message box.', tone: 'info' };
+    return { text: `Rewound the conversation to before that prompt. ${back}${lost}`, tone: 'info' };
   }
   if (!files.canRewind) {
-    return { text: `Rewound the conversation, but the files were not restored: ${(files.error ?? 'Claude Code gave no reason').replace(/\.?\s*$/, '.')}`, tone: 'error' };
+    return { text: `Rewound the conversation, but the files were not restored: ${(files.error ?? 'Claude Code gave no reason').replace(/\.?\s*$/, '.')}${lost}`, tone: 'error' };
   }
-  return { text: 'Rewound the conversation and restored the files to before that prompt. Its text is back in the message box.', tone: 'info' };
+  return { text: `Rewound the conversation and restored the files to before that prompt. ${back}${lost}`, tone: 'info' };
 }

@@ -1,0 +1,31 @@
+{
+  "comment": "One turn as Copilot CLI 1.0.123's runtime (copilot --headless --stdio) sends it as session.event notifications, in the record shapes seen there. Text, ids and paths are synthetic. A read in the session folder, a file write and a shell command each ask for permission; the write and the command were declined with user-not-available, so their tool.execution_complete says denied.",
+  "turn": [
+    { "type": "session.title_changed", "ephemeral": true, "id": "eph-1", "data": { "title": "notes" } },
+    { "type": "pending_messages.modified", "ephemeral": true, "id": "eph-2", "data": {} },
+    { "type": "session.auto_mode_resolved", "id": "rec-auto-1", "data": { "chosenModel": "example-model", "availableModels": ["example-model"] } },
+    { "type": "user.message", "id": "rec-user-1", "data": { "content": "Read notes.txt and say what it holds.", "transformedContent": "Read notes.txt and say what it holds.", "interactionId": "int-1" } },
+    { "type": "assistant.turn_start", "id": "rec-ts-1", "data": { "turnId": "0", "interactionId": "int-1", "agentMode": "interactive" } },
+    { "type": "assistant.message", "id": "rec-am-1", "data": { "messageId": "msg-1", "model": "example-model", "content": "", "toolRequests": [{ "toolCallId": "call-read", "name": "view", "arguments": { "path": "notes.txt" } }, { "toolCallId": "call-write", "name": "apply_patch", "arguments": "*** Begin Patch\n*** Add File: out.txt\n+hi\n*** End Patch\n" }, { "toolCallId": "call-shell", "name": "powershell", "arguments": { "command": "echo probe" } }], "interactionId": "int-1", "turnId": "0" } },
+    { "type": "tool.execution_start", "id": "rec-tes-1", "data": { "toolCallId": "call-read", "toolName": "view", "arguments": { "path": "notes.txt" } } },
+    { "type": "permission.requested", "id": "rec-pr-1", "data": { "requestId": "req-read", "permissionRequest": { "kind": "read", "toolCallId": "call-read", "intention": "Read file: notes.txt", "path": "notes.txt" } } },
+    { "type": "permission.completed", "id": "rec-pc-1", "data": { "requestId": "req-read", "toolCallId": "call-read", "result": { "kind": "approved" } } },
+    { "type": "tool.execution_complete", "id": "rec-tec-1", "data": { "toolCallId": "call-read", "success": true, "result": { "content": "the word is plum\n" } } },
+    { "type": "tool.execution_start", "id": "rec-tes-2", "data": { "toolCallId": "call-write", "toolName": "apply_patch", "arguments": "*** Begin Patch\n*** Add File: out.txt\n+hi\n*** End Patch\n" } },
+    { "type": "permission.requested", "id": "rec-pr-2", "data": { "requestId": "req-write", "permissionRequest": { "kind": "write", "toolCallId": "call-write", "intention": "Create file", "fileName": "out.txt", "diff": "+hi", "canOfferSessionApproval": true } } },
+    { "type": "permission.completed", "id": "rec-pc-2", "data": { "requestId": "req-write", "toolCallId": "call-write", "result": { "kind": "denied-no-approval-rule-and-could-not-request-from-user" } } },
+    { "type": "tool.execution_complete", "id": "rec-tec-2", "data": { "toolCallId": "call-write", "success": false, "error": { "message": "Permission denied and could not request permission from user.", "code": "denied" } } },
+    { "type": "tool.execution_start", "id": "rec-tes-3", "data": { "toolCallId": "call-shell", "toolName": "powershell", "arguments": { "command": "echo probe" } } },
+    { "type": "permission.requested", "id": "rec-pr-3", "data": { "requestId": "req-shell", "permissionRequest": { "kind": "shell", "toolCallId": "call-shell", "fullCommandText": "echo probe", "intention": "Run probe", "commands": [{ "identifier": "echo", "readOnly": true }], "possiblePaths": [], "possibleUrls": [], "hasWriteFileRedirection": false, "canOfferSessionApproval": true } } },
+    { "type": "permission.completed", "id": "rec-pc-3", "data": { "requestId": "req-shell", "toolCallId": "call-shell", "result": { "kind": "denied-no-approval-rule-and-could-not-request-from-user" } } },
+    { "type": "tool.execution_complete", "id": "rec-tec-3", "data": { "toolCallId": "call-shell", "success": false, "error": { "message": "Permission denied and could not request permission from user.", "code": "denied" } } },
+    { "type": "some.future_record", "id": "rec-new-1", "data": { "whatever": [1, 2, 3] } },
+    { "type": "assistant.message_start", "ephemeral": true, "id": "eph-3", "data": { "messageId": "msg-2", "phase": "final_answer" } },
+    { "type": "assistant.message_delta", "ephemeral": true, "id": "eph-4", "data": { "messageId": "msg-2", "deltaContent": "It says the word is " } },
+    { "type": "assistant.message_delta", "ephemeral": true, "id": "eph-5", "data": { "messageId": "msg-2", "deltaContent": "plum." } },
+    { "type": "assistant.message", "id": "rec-am-2", "data": { "messageId": "msg-2", "model": "example-model", "content": "It says the word is plum.", "toolRequests": [], "interactionId": "int-1", "turnId": "0" } },
+    { "type": "assistant.turn_end", "id": "rec-te-1", "data": { "turnId": "0" } },
+    { "type": "assistant.idle", "ephemeral": true, "id": "eph-6", "data": {} },
+    { "type": "session.idle", "ephemeral": true, "id": "eph-7", "data": { "mode": "interactive" } }
+  ]
+}

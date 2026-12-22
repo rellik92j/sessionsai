@@ -160,6 +160,25 @@ result. Resumed at turn 1's reply, Claude knew only turn 1.
   `file-history-*` records were not copied, so a file rewind in the fork is not expected to work (not tried). The
   original file is untouched.
 
+**It only takes an entry on the live chain, so no branch can start inside a rewound cut** (SA-328, `2.1.340`,
+2026-12-09, set up as above). `RewindIndex` cuts a marker's whole `cutUuid` subtree without asking when each record was written, so
+a later prompt parented inside the cut would be hidden with it. The probe looked for a way to write one:
+
+- One process sent apple, banana and cherry, rewound to the banana prompt, and exited, once with a further turn on the
+  kept entry and once without. In both logs, `--resume-session-at` with the cut banana reply's uuid failed with
+  `No message found with message.uuid of: <uuid>` and nothing was appended. The cut cherry reply and the cut banana
+  prompt failed the same way.
+- With no rewind at all, the same refusal: two plain turns (apple, banana), a `--resume-session-at` on the apple reply
+  (a new branch), then one on the banana reply, which was now off the latest chain. The loader looks up the id only in
+  the chain it rebuilds from the newest leaf, whether or not a `rewound` marker cut the rest.
+- `rewind_conversation` in a fresh `--resume` process to the cut cherry prompt, with the latest prompt as
+  `last_seen_user_message_uuid`: `{"rewound":false,"error":"target not found","reason":"target_not_found"}`.
+
+So the marked rule's "the subtree is cut, as written" stays: the code was not changed. Also seen: in the process that
+had just sent cherry, `rewind_conversation` to banana *without* `last_seen_user_message_uuid` was refused with
+`stale_target`; with cherry as `last_seen` it rewound. Chat here always sends it (section 7). The interactive
+terminal's `/resume` picker was not driven.
+
 `--resume-drops-turn <user-uuid>` exists alongside it, to refuse the resume if the cut holds anything not from that
 turn (queued messages, task notifications). Not tried.
 
@@ -202,13 +221,14 @@ so every day it stays off is edits lost to rewind for good. It is worth doing be
    conversation only, or code only, like the terminal, with the dry run's file list in the confirm and the cut prompt
    put back in the box (SA-324, plan first). It runs in the live process with the two control requests; no restart and
    no fork. **Done** for conversation and code, and conversation only (SA-324; section 7 has what the build found).
-   Code only, a typed `/rewind`, and the cut prompt's images back in the box are SA-330.
+   Code only, a typed `/rewind`, and the cut prompt's images back in the box followed in SA-330.
 
 ## 6. Not tested
 
 - `/rewind` in an interactive terminal on a session Chat here made (section 2).
 - Either request while a turn is running or messages are queued; the build should refuse both rather than find out.
 - A file rewind in a `--fork-session` fork, and `--resume-drops-turn`.
+- The terminal's `/resume` picker on a rewound session: whether it can start a branch inside the cut (section 3).
 - How long `~/.claude/file-history/` copies are kept, and whether Claude Code's session cleanup removes them.
 - Large files, binary files, and files outside the project folder.
 - Copilot CLI and VS Code Chat sessions: this note is about Claude Code only.
@@ -234,4 +254,103 @@ Probed on `2.1.337` the same way as above (haiku, a throwaway folder, checkpoint
    made by an earlier process was not tried. The transcript after it still showed the compact and the prompt after it
    (the parser's cut stops at the compact boundary, which starts a new chain); that is a parser follow-up, not
    Rewind's.
-5. `/rewind` sent as a `-p` turn was not tried (SA-330).
+5. `/rewind` sent as a `-p` turn: tried for SA-330 on `2.1.340`. It is not run, and nothing is rewound; the turn
+   ends with no API call, and the log gets `local_command` records with "/rewind isn't available in this
+   environment." ([`claude-stream-json.md`](claude-stream-json.md) section 21). Chat here keeps it in the box and
+   points at the Rewind button.
+
+### What counts as the latest prompt seen (SA-332)
+
+Probed on `2.1.340` (haiku, a new throwaway folder per run, `--setting-sources project`, `--strict-mcp-config`, hooks
+off, checkpointing on, Chat here's stream-json flags). One process sent "Remember apple", "Remember banana", then the
+case below, and exited. A fresh `--resume` process, with no turn, then sent `rewind_conversation` to the banana prompt.
+
+| Latest thing in the log | `last_seen` = the banana prompt | `last_seen` that works |
+|---|---|---|
+| `/say`, a project prompt command: a non-meta user record of `<command-name>` tags, then a meta record with the command's text | refused, `unseen_later_turn` | the `<command-name>` record's uuid; the next turn knew only apple |
+| `/context`, a local command: a meta caveat record, the `<command-name>` record, a `system` `local_command` record | refused, `unseen_later_turn` | the `<command-name>` record's uuid |
+| A prompt typed during a Bash call and taken into that turn: a `queued_command` attachment, no user record | refused; naming the typed prompt that started the turn (the latest Rewind button) is refused too | the attachment's `source_uuid` (also the replay's uuid and the `remove` queue operation's `commandUuid`) |
+| A line written during a text-only reply, which ran as a turn of its own | refused | its own user record's uuid: it is logged as a plain prompt, with no `queued_command` |
+
+- **The same process refuses too.** With the same three records sent in one process, `rewind_conversation` to banana
+  naming banana as `last_seen` was refused with `unseen_later_turn`; naming the `/say` record rewound. Without any
+  `last_seen`, a prompt the same process sent still rewinds (section 7, item 1).
+- **"Queued, then its own turn" did not occur.** A `queued_command` repeated later by a user record that starts a turn
+  (the shape the parser has handled since 2.1.292) was not seen on 2.1.340: 0 of 35 typed queued prompts across 215
+  local logs. A prompt taken in mid-turn is the common case: 12 of the 215 logs end with one, and 12 end with a slash
+  command (`/compact` among them). All 36 typed `queued_command`s seen (2.1.219 to 2.1.340; cli, sdk-cli and desktop)
+  carry `source_uuid`.
+- **A queued prompt can be a rewind target.** In a fresh process, `rewind_conversation` with both `target_message_uuid`
+  and `last_seen` set to an absorbed prompt's `source_uuid` rewound (`prefillText` was the queued line), and the next
+  turn knew only the prompts before it. Chat here offers it since SA-408 (below).
+
+So the transcript gives every user entry the id Claude Code knows it by (`seen`: a prompt's uuid, a command's
+`<command-name>` record's uuid, a queued prompt's `source_uuid`), and the page sends the last one it shows. A prompt
+queued and then repeated by a user record gets that record's uuid as well, and with it a Rewind button. Not probed: a
+task notification that starts its own turn, a terminal `!` command, and a peer message between turns. None of them
+gets a `seen` id.
+
+### Rewinding to a prompt taken into a running turn (SA-408)
+
+Probed on `2.1.340` (haiku, a new throwaway folder, the same flags as SA-332), in one process: "Remember apple"; then
+"Write notes.txt = one, then `sleep 12`, then reply ok", and during the Bash call "Edit notes.txt to two, remember
+cherry", which was taken into the turn (Claude edited the file to `two`). SA-332's surviving fresh-process log has the
+same shapes.
+
+- **The cut in the log.** `rewind_conversation` with `target_message_uuid` and `last_seen_user_message_uuid` both the
+  queued line's `source_uuid` answered `rewound: true`, `prefillText` the queued line, and `removedUserMessageUuids`
+  listing the attachment's uuid and the `source_uuid`. The `last-prompt` marker it wrote has `cutUuid` = **the
+  `queued_command` attachment record's own uuid**, not the `source_uuid`; `leafUuid` is the tool result before the
+  attachment, and `lastPrompt` is the text of the typed prompt that started the turn. The next prompt is parented on
+  that tool result. The next turn knew apple and "create notes.txt = one", and nothing of cherry or two. So the
+  parser's marked rule finds the cut by record uuid as for any rewind, and the shape rule finds it as well (the new
+  prompt's parent had the attachment as an earlier child).
+- **No code rewind to that point.** A `rewind_files` dry run with the `source_uuid` answered `canRewind: false, "No
+  file checkpoint found for this message."`, and so did one with the attachment's uuid. A queued line gets no
+  `file-history-snapshot`, and the Edit it caused wrote no `file-history-delta` (the file was already tracked under
+  the turn's snapshot). Only the typed prompt that started the turn has a checkpoint, and restoring to it also undoes
+  the turn's earlier Write. The conversation rewind left notes.txt at `two`.
+
+So the transcript gives a prompt taken in mid-turn (main log only) a Rewind button on its `source_uuid`, marked
+mid-turn: no dry run is made, and the confirm offers only Conversation Only, saying why. The Rewound line counts the
+line as a later prompt; the cost of the rest of that turn stays with the typed prompt that started it. Not probed: a
+line taken in between two tool calls of a subagent (it has no button), and a `/compact` between the line and the
+rewind.
+
+### Background agents and shells still running at a rewind (SA-421)
+
+Probed on `2.1.340` (native build, Windows), in throwaway folders under the temp folder: haiku, `--setting-sources
+project --strict-mcp-config`, hooks off, `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1`, Chat here's stream-json flags
+plus `--replay-user-messages`, and a `sleeper` agent from `--agents` that waits 30 s and then writes files. Turn 1
+writes notes.txt = one, turn 2 overwrites it with two. Seven runs. Claude Code now blocks a subagent's plain `sleep N`
+Bash call ("Blocked: standalone sleep"), so the wait was a `node -e setTimeout` call.
+
+- **`rewind_conversation` stops background agents launched in the turns it cuts.** Right after the reply, stdout gets
+  `task_updated` (killed), `task_notification` with status `stopped`, and `background_tasks_changed` without the agent.
+  No turn follows, and **nothing is written to the main log**: no `<task-notification>`, no `enqueue`. The agent's own
+  log ends with the harness's "[Request interrupted by user]" row, and its meta file says `"finished": true` (not
+  `stoppedByUser`). Seen twice.
+- **Background shells launched in the cut turns are not stopped.** One ran to its end, and its `<task-notification>`
+  started a turn on the new branch, where Claude said it had not started it.
+- **Agents launched in kept turns keep running.** Nothing shows on stdout at the rewind. The report lands on the new
+  leaf (the notification's user record is parented on the kept entry) and Claude reads it in context.
+- **Files.** The file restore happens at the request. An agent from a kept turn that writes afterwards wins: after a
+  Conversation and Code rewind put notes.txt back to `one`, the agent wrote it 25 s later, and both its writes stayed.
+  A write landing during the restore itself was not timed. `rewind_files` is not refused while a turn runs (it went
+  through during Claude Code's own turn for a hand-back); `rewind_conversation` is (`turn_running`).
+- **Stop, then rewind.** Stopping a background agent makes Claude Code run a turn by itself ("the sleeper agent has
+  stopped"); a `rewind_conversation` sent straight after the stop is refused with reason `commands_queued`. Once that
+  turn's `result` was in, the same rewind went through (and cut that turn too). Stopping an idle background shell
+  starts no turn: a rewind 2 s later went through, and the queued notification was dropped.
+
+What the extension does with it:
+
+- `trackTasks` (`src/liveSessions.ts`) ends an agent whose launch record lies in a `rewound` marker's `cutUuid`
+  subtree, since the main log never says so. Shells stay listed. So the Live notice, the confirm's count, the agent's
+  Stop and its run's message box all treat it as ended, also after a rewind done in a terminal.
+- The confirm splits the running tasks by whether their launch lies on the branch the rewind cuts
+  (`tasksLaunchedFrom`, the same subtree rule): agents there are stopped by Claude Code, shells there keep running, and
+  anything from before the prompt keeps running and reports to the rewound conversation. With cut-turn shells it
+  offers **Stop Them and Rewind**: `stop_task` for each of those shells, a wait until nothing refuses a rewind, then
+  the first button's rewind. A `commands_queued` or `turn_running` refusal is retried once, after the turn Claude Code
+  runs by itself has ended (60 s at most). Tasks from kept turns are never stopped by it (the user's call).

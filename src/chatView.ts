@@ -24,6 +24,7 @@ import { FromSettings, SettingsSource, SOURCE_NAMES } from './claudeSettings';
 import { COPILOT_MODES, CopilotMode } from './copilotChat';
 import { shortArgs, type SessionSource } from './sessionParser';
 import { escapeHtml, formatUsd } from './format';
+import { renderHookLine, renderStartHooks } from './loggedHooks';
 import { diffFile } from './proposedEdit';
 import { Todo, TodoStatus, TodoTracker } from './insights';
 import { renderMarkdown } from './markdown';
@@ -410,10 +411,12 @@ function renderPiece(p: LivePiece, activeRequest?: string, cardDiff?: (requestId
       return `<div class="chat-tool${p.status === 'denied' ? ' denied' : ''}"><i class="codicon codicon-tools tool-icon"></i><span class="tool-name">${escapeHtml(p.name)}</span><span class="tool-hint">${escapeHtml(p.hint ?? '')}</span><i class="codicon codicon-${s.icon} status ${s.cls}" title="${s.title}"></i></div>`;
     }
     case 'notice':
+      if (p.startHooks) {
+        // One collapsed row, drawn as the logged reply draws it, so the log's copy takes its place unchanged (SA-417).
+        return renderStartHooks(p.startHooks);
+      }
       if (p.hook) {
-        // Small, and not an alert: the reply goes on around it. A block names the hook, so the user knows where to look.
-        const icon = p.hook.outcome === 'blocked' ? 'circle-slash' : p.hook.outcome === 'failed' ? 'warning' : 'zap';
-        return `<div class="chat-hook ${p.hook.outcome}" role="status" title="${escapeHtml(`A ${p.hook.name} hook from your Claude Code settings`)}"><i class="codicon codicon-${icon}"></i><span>${escapeHtml(p.text)}</span></div>`;
+        return renderHookLine(p.hook);
       }
       return `<div class="chat-notice ${p.tone}" role="${p.tone === 'error' ? 'alert' : 'status'}"><i class="codicon codicon-${p.tone === 'error' ? 'error' : 'info'}"></i><span>${escapeHtml(p.text)}</span></div>`;
     case 'permission':
@@ -531,7 +534,8 @@ export function renderLive(
 }
 
 /**
- * Claude's to-do list as it stands now: the list the log leaves (`base`, todoTracker), carried on through the chat's
+ * The chat's to-do list as it stands now: the list the log leaves (`base`, todoTracker; for Copilot CLI, the list its
+ * to-do database holds, SA-389), carried on through the chat's
  * calls the log does not have yet. A TodoWrite replaces the list, TaskCreate and TaskUpdate change one item (doc
  * section 17). A call still streaming in has no whole input yet, and a failed or declined one changed nothing. A call
  * the log already has is skipped: a log read can land after the log records the call but before stdout's `assistant`
@@ -558,21 +562,22 @@ const TODO_ICON: Record<TodoStatus, { icon: string; label: string }> = {
   done: { icon: 'pass-filled', label: 'Done' },
   active: { icon: 'circle-large-filled', label: 'In progress' },
   pending: { icon: 'circle-large-outline', label: 'Not started' },
+  blocked: { icon: 'circle-slash', label: 'Blocked' },
 };
 
 /**
- * The to-do panel above the message box: its head (how many are done, and what Claude is on now), which folds the list
- * away, then the list. Empty, so the panel hides, when there is no list, and when every item is done once the turn is
- * over: a finished list has nothing more to follow.
+ * The to-do panel above the message box: its head (how many are done, and what the agent is on now), which folds the
+ * list away, then the list. Empty, so the panel hides, when there is no list, and when every item is done once the turn
+ * is over: a finished list has nothing more to follow. `who` names whose list it is, Claude's or Copilot's.
  */
-export function renderTodos(todos: readonly Todo[], busy: boolean): string {
+export function renderTodos(todos: readonly Todo[], busy: boolean, who = CLAUDE_SPEAKER.name): string {
   if (!todos.length || (!busy && todos.every((t) => t.status === 'done'))) {
     return '';
   }
   const done = todos.filter((t) => t.status === 'done').length;
   const now = todos.find((t) => t.status === 'active');
   const head =
-    `<button class="todos-head" data-todos="toggle" aria-expanded="true" aria-controls="chat-todos-list" title="Show or hide Claude's to-do list">` +
+    `<button class="todos-head" data-todos="toggle" aria-expanded="true" aria-controls="chat-todos-list" title="Show or hide ${escapeHtml(who)}'s to-do list">` +
     `<i class="codicon codicon-checklist"></i><span class="todos-title">To-dos</span><span class="todos-progress">${done} of ${todos.length} done</span>` +
     (now ? `<span class="todos-now">${escapeHtml(now.text)}</span>` : '') +
     `<i class="codicon codicon-chevron-down todos-chevron"></i></button>`;
@@ -617,7 +622,7 @@ export const REPORTED_MODE_SOURCE = 'Claude Code reports this mode, not the one 
  * `defaults` (Claude Code only, SA-86): what its own settings give, which the pickers show labelled as Claude Code's
  * default: the mode when no mode was picked, and the model and effort a process with no flag for them runs on.
  * `defaults.modeReported`: the mode is one Claude Code reported, not the one its settings files give.
- * `defaults.effortManaged` (SA-236): the effort is one managed settings fix, which a level picked here does not override.
+ * `defaults.effortManaged` (SA-236): the effort is one managed settings give, which a level picked here overrides (SA-475).
  * `defaults.effortCap` (SA-241): the `maxEffortLevel` Claude Code clamps any level above to, a picked one included, or
  * the organization's cap for the model when that is lower (SA-255, source `organization`).
  * `modeSeq` (SA-257): the number of the page's last mode pick the tab has handled. Until a state carries its number,
@@ -700,7 +705,7 @@ export function chatStateMessage(
     // Claude Code reports a level already capped, so one equal to the cap may be the cap's rather than the model's own:
     // the page names it as the level the model runs at under that cap.
     defaultEffortCapped: !!own?.level && own.level === defaults?.effortCap?.value,
-    // SA-236: managed settings fix the effort for this model, so the picker shows theirs and offers no other level.
+    // SA-236: managed settings give the effort for this model, so the picker's Default entry says it is theirs.
     effortManaged: !!defaults?.effort && !!defaults.effortManaged,
     // SA-241: the highest level Claude Code runs this model at, and the file whose maxEffortLevel says so; or (SA-255)
     // the organization, whose cap for the model on its account is the lower.

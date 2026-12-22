@@ -648,6 +648,67 @@ test('a new chat passes its name to its first process only; the restart that res
   await chat.end(50);
 });
 
+test('startArgs go first on every start, asked again each time, and init reports the agent-vault status (SA-430)', async () => {
+  const config = JSON.stringify({ mcpServers: { 'agent-vault': { type: 'stdio', command: '/vscode', args: ['/s.cjs'], env: { VAULT_DIR: '/v', VAULT_GIT: '1', ELECTRON_RUN_AS_NODE: '1' } } } });
+  let on = true;
+  let asked = 0;
+  const inits = [];
+  const { chat, spawns } = makeChat({
+    sessionId: undefined,
+    mode: 'acceptEdits',
+    startArgs: () => (asked++, on ? ['--mcp-config', config] : []),
+    onInit: (init) => inits.push(init.agentVault),
+  });
+  chat.send('Say ok.');
+  await tick();
+  assert.deepEqual(spawns[0].args, ['--mcp-config', config, ...chatArgs(undefined, 'acceptEdits')]);
+  assert.ok(!spawns[0].args.includes('--strict-mcp-config'));
+  spawns[0].child.say({ ...newSessionStream[0], mcp_servers: [{ name: 'agent-vault', status: 'connected', source: 'dynamic' }] }, ...newSessionStream.slice(1));
+  await tick();
+  assert.deepEqual(inits, ['connected']);
+  // The setting turned off: the restart is asked again and gets nothing.
+  on = false;
+  chat.setMode('plan');
+  await tick();
+  await tick();
+  chat.send('next');
+  await tick();
+  await tick();
+  assert.equal(asked, 2);
+  assert.deepEqual(spawns[1].args, chatArgs(NEW_ID, 'plan'));
+  spawns[1].child.say(result());
+  await tick();
+  await chat.end(50);
+});
+
+test("a worker tab's settings reach the process as a file's path: neither the arguments nor the log carry them (SA-438)", async () => {
+  const { WorkerSettingsFiles } = require('../out/vaultWorkerFiles');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-chat-'));
+  try {
+    const secret = 'synthetic-secret-in-settings-local';
+    const settings = JSON.stringify({ env: { TOKEN: secret }, hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'node "C:/x.js"' }] }] } });
+    const handle = new WorkerSettingsFiles(path.join(dir, 'worker-settings'), () => undefined).handle(() => settings);
+    const { chat, spawns, logs } = makeChat({ sessionId: undefined, mode: 'acceptEdits', startArgs: () => handle.args() });
+    chat.send('Say ok.');
+    await tick();
+    const args = spawns[0].args;
+    assert.equal(args[0], '--settings');
+    assert.equal(fs.readFileSync(args[1], 'utf8'), settings);
+    assert.ok(!args.some((a) => a.includes(secret) || a.includes('SessionStart')), 'the settings are in the arguments');
+    const started = logs.filter((l) => l.startsWith('Starting:'));
+    assert.equal(started.length, 1);
+    assert.ok(started[0].includes(args[1]), 'the log line names the file');
+    assert.ok(!logs.join('\n').includes(secret) && !logs.join('\n').includes('SessionStart'), 'the settings are in the log');
+    spawns[0].child.say(result());
+    await tick();
+    await chat.end(50);
+    handle.dispose();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('a new session whose first init names no usable id keeps starting new ones, and is never told an unsafe id', async () => {
   const ids = [];
   const { chat, spawns } = makeChat({ sessionId: undefined, onSessionId: (id) => ids.push(id) });

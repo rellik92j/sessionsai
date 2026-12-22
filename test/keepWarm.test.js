@@ -177,6 +177,7 @@ function setup(o = {}) {
     clearTimer: clock.clearTimer,
     state: () => (o.gone?.() ? undefined : st),
     launch: () => ({ exe: '/bin/claude', cwd: '/work/demo' }),
+    ...(o.startArgs ? { startArgs: o.startArgs } : {}),
     spawn: sp.spawn,
     shared,
     log: (l) => logs.push(l),
@@ -312,6 +313,18 @@ test('pings on schedule through runOneShot: no-persist arguments, no --model, it
   assert.equal(spawns.length, 2);
   assert.deepEqual(spawns[1].child.users(), [pingText(2, P1 + 50 * MIN + C)]);
   assert.notEqual(spawns[1].child.users()[0], spawns[0].child.users()[0]);
+});
+
+test("a ping starts with the session's agent vault server first on its line while the chats get one (SA-430)", async () => {
+  const lead = ['--mcp-config', '{"mcpServers":{"agent-vault":{}}}'];
+  const asked = [];
+  const { kw, clock, spawns } = setup({ startArgs: (id) => (asked.push(id), lead) });
+  kw.start('sess-0001', { durationMs: 3 * 60 * MIN });
+  await settle();
+  await clock.to(T0 + 45 * MIN + C);
+  assert.equal(spawns.length, 1);
+  assert.deepEqual(spawns[0].args, [...lead, ...chatArgs('sess-0001', 'deny'), ...ONE_SHOT_ARGS]);
+  assert.deepEqual(asked, ['sess-0001']);
 });
 
 test('pingNow refreshes at once, then at 50 and 100 minutes from that ping (the SA-72 check), and still yields to a writer', async () => {

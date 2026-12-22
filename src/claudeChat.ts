@@ -5,11 +5,13 @@
 import * as path from 'path';
 import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS, ownDenyMessage, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, USER_DENY_MESSAGE } from './denyMessages';
 import { KEPT_MESSAGE, type EditedAnswer } from './proposedEdit';
+import { hookRun, hookText, type HookRun, isSessionStart } from './loggedHooks';
 import { toolHint } from './sessionParser';
 import { splitIdeContext } from './editorContext';
-import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, ReportedCommands, withDetails } from './slashCommands';
+import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, mcpDetailsFromCommandsChanged, ReportedCommands, withDetails } from './slashCommands';
 import { accountFromInitialize, accountFromInitKeySource, BillingInfo, billingFrom, LoginAccount, noApiKeyInUse } from './loginBilling';
 import { limitsFromRateLimitEvent, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
+import { agentVaultStatus } from './vaultServer';
 
 /**
  * The permission modes the chat's picker offers. `ask` and `deny` both run Claude Code in its `default` mode and differ
@@ -693,6 +695,8 @@ export interface RewindConversationReply {
   prefillText?: string;
   removedUserMessageUuids: string[];
   error?: string;
+  /** A refusal's code, as Claude Code gives it (`turn_running`, `commands_queued`, `stale_target`, …). */
+  reason?: string;
 }
 
 /** A `rewind_files` reply as the chat reads it; a refusal (`subtype: "error"`) is one that cannot rewind. */
@@ -711,7 +715,8 @@ export function rewindConversationReply(c: ControlReply): RewindConversationRepl
   const r = c.response;
   const removed = Array.isArray(r?.removedUserMessageUuids) ? r.removedUserMessageUuids.filter((u): u is string => typeof u === 'string') : [];
   if (!c.ok || r?.rewound !== true) {
-    return { rewound: false, removedUserMessageUuids: [], error: (c.ok ? str(r?.error) : c.error) || 'Claude Code could not rewind the conversation.' };
+    const reason = c.ok ? str(r?.reason) : undefined;
+    return { rewound: false, removedUserMessageUuids: [], error: (c.ok ? str(r?.error) : c.error) || 'Claude Code could not rewind the conversation.', ...(reason ? { reason } : {}) };
   }
   return { rewound: true, prefillText: str(r.prefillText) ?? undefined, removedUserMessageUuids: removed };
 }
@@ -740,6 +745,15 @@ export function isClearCommand(text: string): boolean {
 // Whatever follows the command. Words after it still clear (`/clear please` did); further lines were not tried, and a
 // message that starts with `/clear` is far more likely meant as the command than as a message.
 const CLEAR_COMMAND = /^\/(?:clear|reset|new)(?:\s[\s\S]*)?$/i;
+
+/**
+ * Whether the message is `/rewind`, which Chat here does not send. As a `-p` turn Claude Code 2.1.340 answers it only
+ * with "/rewind isn't available in this environment." (a local command, no API call; doc section 21), so the chat
+ * catches it and points at the Rewind button on a prompt instead (SA-330).
+ */
+export function isRewindCommand(text: string): boolean {
+  return /^\/rewind(?:\s[\s\S]*)?$/i.test(text.trim());
+}
 
 /** Remote Control on the chat's process: off, asked for and waiting for the reply, or on with the link it gave. */
 export interface RemoteState {
@@ -973,9 +987,11 @@ export type LivePiece =
     }
   /**
    * Something the log does not record in this form: a declined request, a failed turn, a crash. `hook`: a hook's run
-   * (doc section 17), drawn as a small hook notice rather than a plain one.
+   * (doc section 17), drawn as a small hook notice rather than a plain one. `startHooks`: one start's SessionStart
+   * hooks, drawn as one collapsed row (SA-417), which goes at the log read that drops the bubble `owner` names (by id):
+   * the log has the hooks before that prompt, so the logged reply shows the same row in the same place by then.
    */
-  | { kind: 'notice'; id: number; text: string; tone: 'error' | 'info'; expire?: boolean; hook?: HookRun }
+  | { kind: 'notice'; id: number; text: string; tone: 'error' | 'info'; expire?: boolean; hook?: HookRun; startHooks?: HookRun[]; owner?: number }
   /** A permission request waiting for (or answered by) the user: a card with Allow and Deny. */
   | PermissionPiece;
 
@@ -1019,71 +1035,14 @@ export interface PermissionPiece {
   expire?: boolean;
 }
 
-/** How one hook's run ended, as the chat shows it (doc section 17). */
-export interface HookRun {
-  /** Claude Code's name for it: the hook event, with the matcher for a tool event (`PreToolUse:Bash`). */
-  name: string;
-  /**
-   * `blocked`: it stopped what it ran for (exit code 2, or a block or deny in the JSON it printed). `failed`: it went
-   * wrong without blocking (another exit code). `ran`: it ran and printed something.
-   */
-  outcome: 'blocked' | 'failed' | 'ran';
-  /** What it said: the reason in its JSON, else stderr for a block or failure and stdout otherwise. Clipped. */
-  detail?: string;
-  exitCode?: number;
-}
-
-/** The most of a hook's output a notice shows. */
-export const MAX_HOOK_DETAIL = 600;
+// Hook runs as the chat shows them: in loggedHooks.ts, which the transcript shares (SA-417).
+export { hookRun, hookText, MAX_HOOK_DETAIL, type HookRun } from './loggedHooks';
 
 function jsonObject(text: string): Record<string, unknown> | undefined {
   try {
     return obj(JSON.parse(text));
   } catch {
     return undefined;
-  }
-}
-
-/**
- * A `system`/`hook_response` event as the chat shows it, or undefined for one that ran fine and said nothing (most of
- * them: a notice for every quiet Stop or prompt hook would bury the reply). `hook_started` is never shown: only how a
- * run ended says anything.
- */
-export function hookRun(ev: Record<string, unknown>): HookRun | undefined {
-  if (ev.type !== 'system' || ev.subtype !== 'hook_response') {
-    return undefined;
-  }
-  const name = str(ev.hook_name)?.trim() || str(ev.hook_event)?.trim() || 'A';
-  const exitCode = typeof ev.exit_code === 'number' ? ev.exit_code : undefined;
-  const stdout = (str(ev.stdout) ?? '').trim();
-  const stderr = (str(ev.stderr) ?? '').trim();
-  const output = (str(ev.output) ?? '').trim();
-  const clip = (s: string | undefined) => (!s ? undefined : s.length > MAX_HOOK_DETAIL ? `${s.slice(0, MAX_HOOK_DETAIL).trimEnd()}…` : s);
-  // A hook may answer in JSON on stdout with exit code 0: a block or a deny there stops things as exit code 2 does.
-  const json = stdout.startsWith('{') ? jsonObject(stdout) : undefined;
-  const specific = obj(json?.hookSpecificOutput);
-  const jsonBlocks = !!json && (json.decision === 'block' || json.continue === false || specific?.permissionDecision === 'deny');
-  if (exitCode === 2 || jsonBlocks) {
-    const reason = jsonBlocks ? (str(json?.reason) ?? str(json?.stopReason) ?? str(specific?.permissionDecisionReason) ?? str(json?.systemMessage))?.trim() : undefined;
-    return { name, outcome: 'blocked', detail: clip(reason || stderr || output), exitCode };
-  }
-  if (ev.outcome === 'error' || ev.outcome === 'cancelled' || (exitCode !== undefined && exitCode !== 0)) {
-    return { name, outcome: 'failed', detail: clip(stderr || output || stdout), exitCode };
-  }
-  const said = json ? str(json.systemMessage)?.trim() : stdout;
-  return said ? { name, outcome: 'ran', detail: clip(said), exitCode } : undefined;
-}
-
-/** A hook notice's words, which are also what a screen reader hears. */
-export function hookText(h: HookRun): string {
-  const who = `${h.name} hook`;
-  switch (h.outcome) {
-    case 'blocked':
-      return `${who} blocked this${h.detail ? `: ${h.detail}` : '.'}`;
-    case 'failed':
-      return `${who} failed${h.exitCode !== undefined ? ` (exit code ${h.exitCode})` : ''}${h.detail ? `: ${h.detail}` : '.'}`;
-    default:
-      return `${who}: ${h.detail ?? ''}`;
   }
 }
 
@@ -1106,7 +1065,7 @@ export interface TurnEnd {
 export interface ApplyResult {
   reply?: string;
   turnEnd?: TurnEnd;
-  init?: { permissionMode?: string; model?: string; sessionId?: string; commands?: ReportedCommands; apiKeySource?: string };
+  init?: { permissionMode?: string; model?: string; sessionId?: string; commands?: ReportedCommands; apiKeySource?: string; agentVault?: string };
   /** A main-thread `assistant` event's usage: what that API request read from and wrote to the prompt cache. */
   request?: RequestUsage;
   /** The process answered one of the chat's own control requests (`control_response`). */
@@ -1119,6 +1078,8 @@ export interface ApplyResult {
   mode?: string;
   /** A `system`/`task_notification`: a task (a subagent, by its agent id, or a shell) ended, and how. */
   taskEnded?: { taskId: string; status: string };
+  /** A `system`/`commands_changed` event: the MCP prompts' details in it, by `mcp__` name (doc section 18, SA-399). */
+  mcpDetails?: Record<string, CommandDetail>;
   /** The live pieces changed. */
   changed: boolean;
 }
@@ -1408,7 +1369,11 @@ export class LiveChat {
   addUser(text: string, queued: boolean, images = 0, context?: string): void {
     // A new turn clears errors and notes from earlier ones; one queued behind a running turn leaves that turn's alone.
     if (!queued) {
-      this.pieces = this.pieces.filter((p) => p.kind !== 'notice' && !(p.kind === 'permission' && p.state !== 'pending'));
+      // A SessionStart row stays while its bubble does (startHook).
+      const users = new Set(this.pieces.filter((p) => p.kind === 'user').map((p) => p.id));
+      this.pieces = this.pieces.filter(
+        (p) => (p.kind !== 'notice' || (!!p.startHooks && p.owner !== undefined && users.has(p.owner))) && !(p.kind === 'permission' && p.state !== 'pending'),
+      );
     }
     this.pieces.push({ kind: 'user', id: this.nextId++, text, images: images || undefined, context: context || undefined, queued: queued || undefined, sentAt: queued ? undefined : Date.now() });
   }
@@ -1481,6 +1446,7 @@ export class LiveChat {
   dropEarly(): number[] {
     const ids = this.pendingEarly();
     this.pieces = this.pieces.filter((p) => !ids.includes(p.id));
+    this.dropOrphanStartHooks();
     return ids;
   }
 
@@ -1499,6 +1465,7 @@ export class LiveChat {
     }
     this.settled.splice(0, Math.max(0, this.settled.length - MAX_SETTLED));
     this.pieces = this.pieces.filter((p) => !ids.includes(p.id));
+    this.dropOrphanStartHooks();
   }
 
   /** The texts of messages settleEarly took as answered with no replay seen: one that comes late is not another's. */
@@ -1510,6 +1477,7 @@ export class LiveChat {
   /** Nothing reached Claude (the process would not start): every message not yet in the log goes. */
   dropUnsent(): void {
     this.pieces = this.pieces.filter((p) => !(p.kind === 'user' && !p.uuid));
+    this.dropOrphanStartHooks();
   }
 
   notice(text: string, tone: 'error' | 'info'): void {
@@ -1578,8 +1546,15 @@ export class LiveChat {
               ...(sessionId ? { sessionId } : {}),
               ...(commands ? { commands } : {}),
               ...(str(ev.apiKeySource) ? { apiKeySource: str(ev.apiKeySource) } : {}),
+              // The agent-vault server's status, for Session details (SA-430).
+              ...(agentVaultStatus(ev.mcp_servers) ? { agentVault: agentVaultStatus(ev.mcp_servers) } : {}),
             },
           };
+        }
+        if (ev.subtype === 'commands_changed') {
+          // One each time an MCP server connects, each with the whole list so far (doc section 18, SA-399).
+          const mcpDetails = mcpDetailsFromCommandsChanged(ev);
+          return mcpDetails ? { changed: false, mcpDetails } : none;
         }
         if (ev.subtype === 'permission_denied') {
           return { changed: this.denied(str(ev.tool_use_id), str(ev.tool_name), str(ev.decision_reason) ?? str(ev.message)) };
@@ -1845,7 +1820,40 @@ export class LiveChat {
     if (!run) {
       return false;
     }
+    if (isSessionStart(run.name)) {
+      return this.startHook(run);
+    }
     this.pieces.push({ kind: 'notice', id: this.nextId++, text: hookText(run), tone: run.outcome === 'ran' ? 'info' : 'error', hook: run });
+    return true;
+  }
+
+  /**
+   * A SessionStart hook's run (SA-417). Claude Code runs them as the process starts, before it reads the message the
+   * chat started it for, and sends each as it finishes. They gather in one row after that message's bubble, the
+   * bubble they go with: the log records them just before it, so the log read that drops the bubble shows the row in
+   * the logged reply instead, in the same place. It does not go when the turn ends, so nothing above the reader moves
+   * then. A start with no bubble before it (a compaction mid-turn) goes with its turn, as other hook lines that only
+   * said something do.
+   */
+  private startHook(run: HookRun): boolean {
+    let owner: number | undefined;
+    let row: Extract<LivePiece, { kind: 'notice' }> | undefined;
+    for (let i = this.pieces.length - 1; i >= 0; i--) {
+      const p = this.pieces[i];
+      if (p.kind === 'notice' && p.startHooks && !row && i === this.pieces.length - 1) {
+        // The row this start's earlier hooks made: nothing came after it yet.
+        row = p;
+      }
+      if (p.kind === 'user' && !p.queued) {
+        owner = p.id;
+        break;
+      }
+    }
+    if (row) {
+      row.startHooks!.push(run);
+      return true;
+    }
+    this.pieces.push({ kind: 'notice', id: this.nextId++, text: '', tone: 'info', startHooks: [run], owner });
     return true;
   }
 
@@ -1878,8 +1886,13 @@ export class LiveChat {
       if ('streaming' in p) {
         p.streaming = false;
       }
-      // What never got a uuid goes at the next log read: the log has the turn by then. So do the turn's cards.
-      if (p.kind === 'permission' || (p.kind !== 'notice' && !p.uuid) || (p.kind === 'notice' && p.hook?.outcome === 'ran')) {
+      // What never got a uuid goes at the next log read: the log has the turn by then. So do the turn's cards. A
+      // SessionStart row goes with its bubble, not here (startHook), unless it has none.
+      if (
+        p.kind === 'permission' ||
+        (p.kind !== 'notice' && !p.uuid) ||
+        (p.kind === 'notice' && (p.hook?.outcome === 'ran' || (!!p.startHooks && p.owner === undefined)))
+      ) {
         p.expire = true;
       }
     }
@@ -1927,8 +1940,18 @@ export class LiveChat {
       }
       return !p.expire;
     });
+    this.dropOrphanStartHooks();
     this.reportUnlogged(logText);
     return this.pieces.length !== before;
+  }
+
+  /**
+   * A SessionStart row whose bubble went (logged, or taken back) goes with it (startHook): by the read that drops the
+   * bubble, the log has the hooks that came before it, and the logged reply shows them in the row's place.
+   */
+  private dropOrphanStartHooks(): void {
+    const users = new Set(this.pieces.filter((p) => p.kind === 'user').map((p) => p.id));
+    this.pieces = this.pieces.filter((p) => !(p.kind === 'notice' && p.startHooks && p.owner !== undefined && !users.has(p.owner)));
   }
 
   /**
@@ -2200,12 +2223,18 @@ export interface ChatOptions {
    */
   extraArgs?: string[];
   /**
+   * Asked at every start, for options that go first on its command line: the agent vault server's `--mcp-config`
+   * (SA-430), built again each time so a changed setting applies to the next process. `--mcp-config` is variadic, so
+   * these go before chatArgs' first option, never last.
+   */
+  startArgs?: () => readonly string[];
+  /**
    * Every permission request is declined at once with this message, whatever the mode: no card is ever shown. For a
    * run nobody watches (a keep-warm ping).
    */
   declineAll?: string;
   /** A process reported its `init`: the model it runs on, so a caller can stopNow() a run on the wrong one. */
-  onInit?: (init: { permissionMode?: string; model?: string }) => void;
+  onInit?: (init: { permissionMode?: string; model?: string; agentVault?: string }) => void;
   /** A turn ended: its result, the model `init` reported, and the usage of each API request it made. */
   onTurnEnd?: (turn: TurnReport) => void;
   /**
@@ -2510,6 +2539,11 @@ export class ClaudeChat implements SessionChat {
   private initializeRequest?: string;
   /** What the running process's `initialize` reply said about each command. */
   private commandDetails?: Record<string, CommandDetail>;
+  /**
+   * What the running process's `commands_changed` events said about its MCP prompts, by `mcp__` name (SA-399): each
+   * event adds to it, and a later one wins for a name both give.
+   */
+  private mcpDetails?: Record<string, CommandDetail>;
   /** The list the running process's last `init` gave, for a reply that comes after it. */
   private initCommands?: ReportedCommands;
   /** What the running process said about the login: its `initialize` reply's `account`, or its `init`'s key source. */
@@ -2953,6 +2987,25 @@ export class ClaudeChat implements SessionChat {
       return REWIND_IN_FLIGHT_REASON;
     }
     return undefined;
+  }
+
+  /**
+   * Waits for a rewind to be able to go (SA-421): first up to `startMs` for a turn Claude Code may start by itself
+   * (after a task was stopped, or for queued commands) to show, then until nothing refuses a rewind (rewindRefusal),
+   * `capMs` at most in all. Resolves the refusal still standing at the cap, or undefined when a rewind can go.
+   */
+  async waitForRewind(startMs: number, capMs: number, pollMs = 100): Promise<string | undefined> {
+    const started = Date.now();
+    const sleep = () => new Promise<void>((resolve) => setTimeout(resolve, pollMs));
+    while (Date.now() - started < startMs && !this.rewindRefusal()) {
+      await sleep();
+    }
+    let why = this.rewindRefusal();
+    while (why && why !== REWIND_ENDING_REASON && Date.now() - started < capMs) {
+      await sleep();
+      why = this.rewindRefusal();
+    }
+    return why;
   }
 
   /**
@@ -3428,6 +3481,7 @@ export class ClaudeChat implements SessionChat {
     const exe = where.exe;
     const hookEvents = !noHookEvents.has(exe);
     const args = [
+      ...(this.opts.startArgs?.() ?? []),
       ...chatArgs(this.sessionId, this.following ? undefined : this.mode, this.pickedModel, this.opts.agent, hookEvents, this.pickedEffort, this.opts.name),
       ...(this.opts.extraArgs ?? []),
     ];
@@ -3501,6 +3555,7 @@ export class ClaudeChat implements SessionChat {
    */
   private askCommandDetails(): void {
     this.commandDetails = undefined;
+    this.mcpDetails = undefined;
     this.initCommands = undefined;
     this.initializeRequest = undefined;
     this.account = undefined;
@@ -3529,9 +3584,29 @@ export class ClaudeChat implements SessionChat {
     }
     this.commandDetails = details;
     if (this.initCommands) {
-      this.opts.onCommands?.(withDetails(this.initCommands, details));
+      this.opts.onCommands?.(withDetails(this.initCommands, this.allDetails()));
     }
     return true;
+  }
+
+  /** The `initialize` reply's details with the MCP prompts' from `commands_changed`; undefined when neither came. */
+  private allDetails(): Record<string, CommandDetail> | undefined {
+    return this.commandDetails || this.mcpDetails ? { ...this.commandDetails, ...this.mcpDetails } : undefined;
+  }
+
+  /**
+   * A `commands_changed` event's MCP prompt details (SA-399): kept with those of the process's earlier ones, never in
+   * their place, since each server that connects sends one. One after the turn's `init` (a server slow to connect)
+   * sends that list again, with them.
+   */
+  private commandsChanged(mcp: Record<string, CommandDetail>): void {
+    if (!this.opts.onCommands || !Object.keys(mcp).length) {
+      return;
+    }
+    this.mcpDetails = { ...this.mcpDetails, ...mcp };
+    if (this.initCommands) {
+      this.opts.onCommands(withDetails(this.initCommands, this.allDetails()));
+    }
   }
 
   /** The process could not start: nothing was sent, so every message goes back to the message box. */
@@ -3728,6 +3803,9 @@ export class ClaudeChat implements SessionChat {
       if (r.taskEnded) {
         this.taskEnded(r.taskEnded.taskId, r.taskEnded.status);
       }
+      if (r.mcpDetails) {
+        this.commandsChanged(r.mcpDetails);
+      }
       if (r.bridge && this.remote.state !== 'off') {
         this.remote = { ...this.remote, bridge: r.bridge };
         changed = true;
@@ -3759,7 +3837,7 @@ export class ClaudeChat implements SessionChat {
         this.opts.onInit?.(r.init);
         if (r.init.commands) {
           this.initCommands = r.init.commands;
-          this.opts.onCommands?.(withDetails(r.init.commands, this.commandDetails));
+          this.opts.onCommands?.(withDetails(r.init.commands, this.allDetails()));
         }
       }
       if (this.sessionId === undefined && r.init?.sessionId && !unsafeClaudeSessionId(r.init.sessionId)) {
@@ -4068,6 +4146,8 @@ export interface OneShotOptions {
   text: string;
   /** Appended to chatArgs; ONE_SHOT_ARGS when not given. */
   extraArgs?: readonly string[];
+  /** Put before chatArgs, as ChatOptions' startArgs: a keep-warm ping's `--mcp-config`, the same as its chat's (SA-430). */
+  startArgs?: () => readonly string[];
   /** Asked when `init` arrives: a reason to stop the run (the model is not the session's), or undefined to go on. */
   checkInit?: (init: { permissionMode?: string; model?: string }) => string | undefined;
   /** Stops the run when no `result` has come by then. */
@@ -4131,6 +4211,7 @@ export function runOneShot(o: OneShotOptions): Promise<OneShotResult> {
       fileCheckpoints: false,
       log: o.log,
       extraArgs: [...(o.extraArgs ?? ONE_SHOT_ARGS)],
+      startArgs: o.startArgs,
       declineAll: ONE_SHOT_DENY_MESSAGE,
       onUnsent: () => undefined,
       onChange: () => {

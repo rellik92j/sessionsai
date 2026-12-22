@@ -13,6 +13,24 @@ export class CopilotSessionOpenError extends Error {
   }
 }
 
+/**
+ * What Rename Session does about a Copilot CLI session's Chat here tab (SA-407). The tab's runtime holds the session
+ * (its `inuse.<pid>.lock`) from the first message until the chat ends, so renaming it with the chat up would be refused
+ * as open. An idle chat is ended first (`end`), as Continue in terminal does: the tab stays, and its next message starts
+ * the chat again. A chat in the middle of a reply is left alone and the rename refused (`refuse`). `none`: no chat holds
+ * the session.
+ */
+export function chatStepBeforeRename(chat: { holds: boolean; replying: boolean }): 'none' | 'end' | 'refuse' {
+  if (chat.replying) {
+    return 'refuse';
+  }
+  return chat.holds ? 'end' : 'none';
+}
+
+/** Why Rename Session refuses while Copilot replies in the session's Chat here tab. */
+export const chatReplyingRenameMessage = (title: string): string =>
+  `Copilot is replying in the Chat here tab with "${title}". Rename the session once the reply has finished, or stop it in that tab first.`;
+
 /** A name as one line: runs of whitespace (newlines, tabs, U+2028) become one space. */
 export const oneLineName = (name: string): string => name.replace(/\s+/g, ' ').trim();
 

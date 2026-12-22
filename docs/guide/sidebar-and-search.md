@@ -73,7 +73,7 @@ Right-click a project's header for **Open Project Folder in New Window**.
 Rename a Claude Code or GitHub Copilot CLI session from its right-click menu or the pencil in its transcript. **Rename Session…** in the Command Palette asks you to pick one of these sessions first.
 
 - **Claude Code:** it's the same as `/rename` inside Claude Code, so the new name shows up there and in the Claude Code extension too.
-- **GitHub Copilot CLI:** the name is saved where Copilot CLI's own `/rename` saves it, so `copilot --resume <name>` finds the session by its new name. While Copilot CLI has the session open, in a terminal or a [Chat here](chat-here.md#chat-with-a-copilot-cli-session) reply that is still running, the rename is refused, because Copilot CLI would put its own name back. Rename it there with `/rename`, or close it and try again. Sessions from older Copilot CLI versions, saved as a single `.jsonl` file, have no name to change.
+- **GitHub Copilot CLI:** the name is saved where Copilot CLI's own `/rename` saves it, so `copilot --resume <name>` finds the session by its new name. While Copilot CLI has the session open in a terminal, the rename is refused, because Copilot CLI would put its own name back. Rename it there with `/rename`, or close it and try again. If the session is open in a [Chat here](chat-here.md#chat-with-a-copilot-cli-session) tab, the rename ends that chat first and goes ahead; the tab stays open, and your next message there picks the session up again. While Copilot is still replying in the tab, the rename is refused: wait for the reply to finish, or stop it, and rename again. Sessions from older Copilot CLI versions, saved as a single `.jsonl` file, have no name to change.
 
 VS Code Chat sessions can't be renamed here.
 
@@ -95,6 +95,7 @@ Click the **?** in the search box for a list of the filters below. Click one to 
 | `file:auth.ts` | Claude Code and Copilot CLI sessions that changed a file whose path contains `auth.ts` (`file:src/auth` works too) |
 | `skill:ship` | Claude Code and Copilot CLI sessions that used a skill whose name contains `ship`, whether Claude loaded it or, in Claude Code, you typed it as `/ship-change` (Claude Code's own bundled skills, such as `/simplify`, count only when Claude loads them). A skill that failed to load, or was refused, doesn't count |
 | `has:commits`, `has:pr`, `has:edits` | Claude Code and Copilot CLI sessions that made a commit, opened a pull request or changed files; `-has:…` for the opposite |
+| `vault:SA-12` | sessions connected to that [agent vault](agent-vault.md#sessions-and-items) item: the ones that worked on it, and the ones that only touched it, marked **touched**; `-vault:SA-12` for the rest. Needs an agent vault folder set |
 
 VS Code chats never match `file:`, `skill:` or `has:`, and always match their `-` forms.
 
@@ -106,7 +107,7 @@ Right-click a file in the Explorer, or right-click its editor tab, and choose **
 
 ### From the Command Palette
 
-**SessionsAI: Search Sessions…** opens the same search in a box at the top of the window, transcripts included, with the same filters. Enter opens the transcript of the session you pick, and the ▶ button on a row resumes it.
+**SessionsAI: Search Sessions…** opens the same search in a box at the top of the window, transcripts included, with the same filters, `vault:` among them. Enter opens the transcript of the session you pick, and the ▶ button on a row resumes it.
 
 ## Keyboard
 

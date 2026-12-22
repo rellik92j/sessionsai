@@ -1,0 +1,1812 @@
+// The vault area: the Agent Vault view (SA-434) in SessionsAI's activity bar container, and the item panel it opens
+// (SA-435). The ready set, the status groups, the filters, a live update from a file written during the test, the
+// no-vault states; then a row and the palette opening an item's panel, its fields, the pinned HANDOFF, its related
+// items, its links (recorded, never run), and a live update. See docs/dev/e2e.md for how to add a scenario.
+//
+// `seed` builds a throwaway vault in the sandbox (`vault-view`) before VS Code starts, with the bundled core
+// (vendor/vault/host.cjs) in the runner's Node, so the files are core's own format and nothing is hand-written. Its
+// items are synthetic. The folder setting is never set for the whole run: each scenario sets it with `withSetting`
+// and it is removed afterwards, so the chat and resume areas' vault scenarios are unaffected. Scenarios find rows by
+// key, never by total counts.
+
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { assert, clickCardAction, events, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assertVaultEntry, withSetting } from './resume.mjs';
+
+const require = createRequire(import.meta.url);
+const HOST = path.join(ROOT, 'vendor', 'vault', 'host.cjs');
+
+/** The seeded vault's folder; not `agent-vault`, which the resume area's `withAgentVault` deletes. */
+const vaultDir = (s) => path.join(s.dir, 'vault-view');
+const PAGE = 'main[aria-label="Agent vault items"]';
+const FOLDER = 'agentVault.folder';
+
+/**
+ * DEMO, with an item in every status: 1 done; 2 todo after 1 (ready); 3 todo waiting on 4; 4 in progress, high,
+ * assigned; 5 todo, highest, a bug (ready); 6 disregard; 7 blocked; 8 in review; 9 an umbrella; 10 todo but assigned;
+ * 11 waiting on 12, which is deleted (a key that names nothing). OTHER: 1, a story (ready). ARC: archived, 1 done.
+ */
+async function seed(s) {
+  const { VaultService } = require(HOST);
+  const dir = vaultDir(s);
+  const svc = new VaultService({ log: () => undefined });
+  try {
+    await svc.init(dir);
+    // No watcher while seeding: every write below goes through the service's queue, but a reload fired by an earlier
+    // write has nothing to tell the seed, and leaving it off keeps the seed from racing one (SA-458).
+    // `snapshot()` waits for any reload already started.
+    await svc.stopWatching();
+    await svc.snapshot();
+    await svc.createProject({ key: 'DEMO', name: 'Demo work' });
+    await svc.createProject({ key: 'OTHER', name: 'Other work' });
+    await svc.createProject({ key: 'ARC', name: 'Archived work' });
+    const make = (summary, more = {}) => svc.createItem({ project: 'DEMO', summary, ...more });
+    await make('E2E vault finished thing', { status: 'done' });
+    await make('E2E vault follows the finished thing', { dependsOn: ['DEMO-1'], labels: ['parsers'] });
+    await make('E2E vault waits on open work');
+    await make('E2E vault open work', { status: 'in_progress', priority: 'high', assignee: 'ext-worker@e2e-branch' });
+    await svc.updateItem('DEMO-3', { dependsOn: ['DEMO-4'] });
+    await make('E2E vault urgent ready bug', { priority: 'highest', type: 'bug' });
+    await make('E2E vault dropped thing', { status: 'disregard' });
+    await make('E2E vault stuck thing', { status: 'blocked' });
+    await make('E2E vault thing to review', { status: 'in_review', assignee: 'reviewer' });
+    await make('E2E vault gathers others', { labels: ['umbrella'] });
+    await make('E2E vault taken todo', { assignee: 'ext-worker@other-branch' });
+    await make('E2E vault waits on a gone thing');
+    await make('E2E vault gone thing');
+    await svc.updateItem('DEMO-11', { dependsOn: ['DEMO-12'] });
+    await svc.deleteItem('DEMO-12', false);
+    await svc.createItem({ project: 'OTHER', summary: 'E2E vault other project thing', type: 'story' });
+    await svc.createItem({ project: 'ARC', summary: 'E2E vault archived thing', status: 'done' });
+    await svc.hideProject('ARC');
+    await seedItemPanel(s, svc);
+    await seedSessionLinks(svc);
+  } finally {
+    await svc.stopWatching();
+  }
+  writeFileSync(path.join(dir, 'PROTOCOL.md'), '# Synthetic protocol for the end-to-end tests\n');
+  await checkSeed(s);
+}
+
+/** Reads DEMO-4 back from disk with a fresh service and fails the seed when a write was lost (SA-458). */
+async function checkSeed(s) {
+  const four = await withOutsideWriter(s, async (svc) => svc.read((v) => v.getItem('DEMO-4')));
+  const authors = four.comments.map((c) => c.author);
+  const want = ['ext-worker@e2e-older', 'reviewer', 'ext-worker@e2e-branch', 'orchestrator'];
+  if (JSON.stringify(authors) !== JSON.stringify(want)) throw new Error(`the seed lost a comment on DEMO-4: ${JSON.stringify(authors)}`);
+  if (four.links.length !== Object.keys(LINK).length) throw new Error(`the seed lost a link on DEMO-4: ${four.links.length} of ${Object.keys(LINK).length}`);
+}
+
+/** The synthetic files and folder DEMO-4's links name, outside the vault. */
+const linkDir = (s) => path.join(s.dir, 'vault-view-files');
+
+/**
+ * What the item panel scenarios read (SA-435), with no item's status, readiness or group changed: DEMO-4 gets a
+ * markdown description, fields, a met dependency on DEMO-1, comments with two HANDOFFs, and one link of each kind; its
+ * child DEMO-14 is a todo already taken, so it is never ready; DEMO-8 links to DEMO-4.
+ */
+async function seedItemPanel(s, svc) {
+  const files = linkDir(s);
+  mkdirSync(files, { recursive: true });
+  writeFileSync(path.join(files, 'notes.md'), '# Synthetic notes for the end-to-end tests\n');
+  writeFileSync(path.join(files, 'evil.exe'), 'synthetic, never run');
+  await svc.updateItem('DEMO-4', {
+    description: [
+      '## What this is',
+      '',
+      '- a synthetic list item',
+      '- another one',
+      '',
+      '```js',
+      'const synthetic = true;',
+      '```',
+      '',
+      'See [the example page](https://example.com/e2e-description) and ![a synthetic shot](https://example.com/e2e-shot.png).',
+    ].join('\n'),
+    labels: ['e2e-label'],
+    category: 'ui',
+    reporter: 'user',
+    dueDate: '2027-01-15',
+    dependsOn: ['DEMO-1'],
+  });
+  // Signed through VaultService.addComment's author (todo-vault 0.12.0), so each goes through the service's queue.
+  const comment = (body, author) => svc.addComment('DEMO-4', body, author);
+  await comment('HANDOFF\nState: first synthetic handoff', 'ext-worker@e2e-older');
+  await comment('A plain synthetic comment', 'reviewer');
+  await comment('HANDOFF\nState: second synthetic handoff\nNext step: none', 'ext-worker@e2e-branch');
+  await comment('A comment after the handoff', 'orchestrator');
+  const links = [
+    { type: 'url', target: 'https://example.com/e2e-link', label: 'PR #1' },
+    { type: 'url', target: 'command:workbench.action.quit' },
+    { type: 'file', target: path.join(files, 'notes.md') },
+    { type: 'file', target: path.join(files, 'evil.exe') },
+    { type: 'file', target: `${path.join(files, 'evil.exe')}::$DATA` },
+    { type: 'folder', target: files },
+    { type: 'item', target: 'DEMO-7' },
+    // Core refuses a link to a key that names nothing, so this one names DEMO-13, deleted below.
+    { type: 'item', target: 'DEMO-13' },
+    { type: 'note', target: 'A synthetic note' },
+    { type: 'outlook', target: 'AAMkAGSyntheticId=' },
+  ];
+  const gone = (await svc.createItem({ project: 'DEMO', summary: 'E2E vault linked then deleted' })).key;
+  if (gone !== 'DEMO-13') throw new Error(`the seed expected DEMO-13, not ${gone}`);
+  for (const l of links) await svc.addLink('DEMO-4', l);
+  await svc.deleteItem(gone, false);
+  await svc.createItem({ project: 'DEMO', type: 'subtask', parent: 'DEMO-4', summary: 'E2E vault child of open work', assignee: 'e2e-sub-owner' });
+  await svc.addLink('DEMO-8', { type: 'item', target: 'DEMO-4' });
+}
+
+/** DEMO-4's links, by index, as the seed adds them. */
+const LINK = { url: 0, command: 1, notes: 2, exe: 3, stream: 4, folder: 5, item: 6, missing: 7, note: 8, outlook: 9 };
+
+/** Runs `fn(svc)` with a second VaultService on the seeded vault, as an agent writing it from outside VS Code. */
+async function withOutsideWriter(s, fn) {
+  const { VaultService } = require(HOST);
+  const svc = new VaultService({ log: () => undefined });
+  await svc.open(vaultDir(s));
+  try {
+    return await fn(svc);
+  } finally {
+    await svc.stopWatching();
+  }
+}
+
+/** Core's own ready set for the seeded vault, in its work order. */
+const coreReady = (s) => withOutsideWriter(s, async (svc) => svc.listItems({ ready: true, sort: 'work', limit: 500 }).items.map((i) => i.key));
+
+/** Shows the Agent Vault view (SessionsAI: Focus on Agent Vault View) and returns its webview frame. */
+async function vaultView(ctx) {
+  for (const f of ctx.page.frames()) {
+    if (!f.isDetached() && (await f.$(PAGE).catch(() => null)) && (await f.evaluate(() => document.visibilityState === 'visible').catch(() => false))) return f;
+  }
+  await openCommandPalette(ctx.page);
+  await ctx.page.keyboard.type('Focus on Agent Vault View');
+  const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'Focus on Agent Vault View' }).first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
+  return frameWith(ctx.page, PAGE, 'the Agent Vault view');
+}
+
+/** Runs `fn(frame)` with the view on the seeded vault, once it shows its rows. */
+function withVault(ctx, fn) {
+  return withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+    const frame = await vaultView(ctx);
+    await waitFor('the view to show the vault\'s rows', () => frame.$('.row[data-key="DEMO-4"]').catch(() => null), 20_000);
+    return fn(frame);
+  });
+}
+
+/** The keys of the rows in a group ('ready' or a status), in the order shown. */
+const groupKeys = (frame, group) => frame.$$eval(`.group[data-group="${group}"] .row[data-key]`, (els) => els.map((e) => e.dataset.key));
+/** Every row key shown, in order. */
+const shownKeys = (frame) => frame.$$eval('.row[data-key]', (els) => els.map((e) => e.dataset.key));
+
+/** The view's description in its pane header ("3 ready"). */
+const description = (ctx) =>
+  ctx.page.locator('.pane-header', { hasText: 'Agent Vault' }).locator('.description').first().textContent().catch(() => '');
+
+async function typeFilter(frame, text) {
+  await frame.fill('#q', text);
+  await frame.dispatchEvent('#q', 'input');
+}
+
+/** The Agent Vault pane's header in the SessionsAI sidebar, and whether it says it is expanded. */
+const vaultHeader = (ctx) => ctx.page.locator('.pane-header', { hasText: 'Agent Vault' }).first();
+const vaultExpanded = async (ctx) => (await vaultHeader(ctx).getAttribute('aria-expanded').catch(() => null)) === 'true';
+/** Whether the keyboard is in a text editor (not in a view or a webview). */
+const editorHasFocus = (ctx) => ctx.page.evaluate(() => !!document.activeElement?.closest('.editor-group-container .monaco-editor'));
+
+const scenarios = [
+  {
+    // SA-452. First in the area, before any scenario here opens the view. In a run of this scenario alone the sandbox
+    // has never had the folder set, so setting it reveals the view; in a full run an earlier area has set it already,
+    // so the view must stay collapsed: once per user, never again.
+    name: 'vault-reveal-on-first-folder',
+    prompt: 'E2E vault reveal on first folder',
+    async run(ctx) {
+      const before = events(ctx.s).filter((e) => e.event === 'vaultViewRevealed').length;
+      await runCommand(ctx, 'Focus on Sessions View');
+      await vaultHeader(ctx).waitFor({ state: 'visible', timeout: 10_000 });
+      if (await vaultExpanded(ctx)) {
+        await vaultHeader(ctx).click();
+        await waitFor('the Agent Vault view to collapse', async () => !(await vaultExpanded(ctx)), 5_000);
+      }
+      // The keyboard in an editor, where the user would be typing the path in the Settings editor.
+      await runCommand(ctx, 'File: New Untitled Text File');
+      await waitFor('an editor to have the keyboard', () => editorHasFocus(ctx), 10_000);
+      try {
+        await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+          if (before === 0) {
+            await waitFor('the view to be revealed', () => events(ctx.s).some((e) => e.event === 'vaultViewRevealed'), 10_000);
+            await waitFor('the Agent Vault view to expand', () => vaultExpanded(ctx), 10_000);
+            const frame = await frameWith(ctx.page, PAGE, 'the Agent Vault view');
+            await waitFor('the view to show the vault\'s rows', () => frame.$('.row[data-key="DEMO-4"]').catch(() => null), 20_000);
+            assert(await editorHasFocus(ctx), 'revealing the view took the keyboard from the editor');
+          } else {
+            await new Promise((r) => setTimeout(r, 1_500));
+            assert(!(await vaultExpanded(ctx)), 'the view was revealed a second time');
+          }
+          assert(events(ctx.s).filter((e) => e.event === 'vaultViewRevealed').length <= 1, 'the view was revealed more than once');
+        });
+      } finally {
+        await runCommand(ctx, 'View: Revert and Close Editor').catch(() => undefined);
+      }
+    },
+  },
+  {
+    name: 'vault-ready-set',
+    prompt: 'E2E vault ready set',
+    async run(ctx) {
+      const expected = (await coreReady(ctx.s)).filter((k) => !k.startsWith('ARC-'));
+      assert(expected.includes('DEMO-5') && expected.includes('DEMO-2') && expected.includes('OTHER-1'), `core's ready set is not the seeded one: ${expected}`);
+      await withVault(ctx, async (frame) => {
+        await waitFor('the Ready section to list core\'s ready set, in its order', async () => JSON.stringify(await groupKeys(frame, 'ready')) === JSON.stringify(expected), 10_000).catch(async () => {
+          throw new Error(`Ready shows ${JSON.stringify(await groupKeys(frame, 'ready'))}, core says ${JSON.stringify(expected)}`);
+        });
+        // Not ready: waiting on open work, on a gone key, an umbrella, an assigned todo.
+        for (const k of ['DEMO-3', 'DEMO-11', 'DEMO-9', 'DEMO-10']) assert(!expected.includes(k), `${k} is in the ready set`);
+        const header = await frame.$eval('.group[data-group="ready"] .group-header .n', (el) => el.textContent.trim());
+        assert(header === String(expected.length), `the Ready count says ${header}`);
+        await waitFor(`the view's description to say "${expected.length} ready"`, async () => (await description(ctx)) === `${expected.length} ready`, 5_000).catch(async () => {
+          throw new Error(`the description says "${await description(ctx)}"`);
+        });
+      });
+    },
+  },
+  {
+    name: 'vault-status-groups',
+    prompt: 'E2E vault status groups',
+    async run(ctx) {
+      await withVault(ctx, async (frame) => {
+        const headers = await frame.$$eval('.group-header', (els) =>
+          els.map((e) => [e.closest('.group').dataset.group, e.querySelector('.label').textContent, e.querySelector('.n').textContent, e.getAttribute('aria-expanded')]),
+        );
+        const order = headers.map((h) => h[0]);
+        assert(JSON.stringify(order) === JSON.stringify(['ready', 'in_progress', 'in_review', 'blocked', 'todo', 'done', 'disregard']), `the groups are ${JSON.stringify(order)}`);
+        const byGroup = Object.fromEntries(headers.map((h) => [h[0], h]));
+        assert(byGroup.done[3] === 'false' && byGroup.disregard[3] === 'false', 'Done and Disregard are not collapsed');
+        assert(byGroup.todo[3] === 'true', 'To Do is collapsed');
+        assert(byGroup.done[2] === '1' && byGroup.disregard[2] === '1', `the closed counts are ${byGroup.done[2]} and ${byGroup.disregard[2]}`);
+        assert((await groupKeys(frame, 'done')).length === 0, 'a collapsed group draws its rows');
+        assert(JSON.stringify(await groupKeys(frame, 'in_progress')) === '["DEMO-4"]', 'In Progress is not DEMO-4');
+        assert(JSON.stringify(await groupKeys(frame, 'in_review')) === '["DEMO-8"]', 'In Review is not DEMO-8');
+        assert(JSON.stringify(await groupKeys(frame, 'blocked')) === '["DEMO-7"]', 'Blocked is not DEMO-7');
+        const todo = await groupKeys(frame, 'todo');
+        for (const k of ['DEMO-2', 'DEMO-3', 'DEMO-5', 'DEMO-9', 'DEMO-10', 'DEMO-11', 'OTHER-1']) assert(todo.includes(k), `To Do has no ${k}`);
+        assert(todo.indexOf('OTHER-1') > todo.indexOf('DEMO-11'), 'projects are not in order within To Do');
+        assert(!(await shownKeys(frame)).some((k) => k.startsWith('ARC-')), 'an archived project shows');
+        assert(!(await frame.$('[data-project="ARC"]')), 'an archived project has a chip');
+
+        // Opening Done shows its row; closing it again puts it back.
+        await frame.click('.group[data-group="done"] .group-header');
+        await waitFor('Done to open', async () => JSON.stringify(await groupKeys(frame, 'done')) === '["DEMO-1"]', 5_000);
+        await frame.click('.group[data-group="done"] .group-header');
+        await waitFor('Done to close', async () => (await groupKeys(frame, 'done')).length === 0, 5_000);
+
+        // A row: type and priority icons, the assignee's role with the full name in its tooltip.
+        const open = await frame.$eval('.row[data-key="DEMO-4"]', (el) => ({
+          type: el.querySelector('.type').className,
+          prio: el.querySelector('.prio').className + ' ' + (el.querySelector('.prio .codicon')?.className ?? ''),
+          assignee: el.querySelector('.assignee').textContent.trim(),
+          assigneeTip: el.querySelector('.assignee').dataset.tip,
+          text: el.querySelector('.text').textContent,
+        }));
+        assert(/codicon-tasklist/.test(open.type) && /t-task/.test(open.type), `DEMO-4's type icon is ${open.type}`);
+        assert(/p-high/.test(open.prio) && /codicon-chevron-up/.test(open.prio), `DEMO-4's priority icon is ${open.prio}`);
+        assert(open.assignee === 'ext-worker', `DEMO-4's assignee chip says ${open.assignee}`);
+        assert(open.assigneeTip === 'Assignee: ext-worker@e2e-branch', `DEMO-4's assignee tooltip is ${open.assigneeTip}`);
+        assert(open.text === 'E2E vault open work', `DEMO-4's summary is ${open.text}`);
+        const bug = await frame.$eval('.group[data-group="ready"] .row[data-key="DEMO-5"]', (el) => el.querySelector('.type').className + ' ' + el.querySelector('.prio .codicon').className);
+        assert(/codicon-bug/.test(bug) && /codicon-arrow-up/.test(bug), `DEMO-5's icons are ${bug}`);
+        assert(!(await frame.$('.row[data-key="DEMO-2"] .prio .codicon')), 'a medium priority shows an icon');
+
+        // Waiting on: the count, and each key with its status in the tooltip.
+        const waiting = (key) => frame.$eval(`.row[data-key="${key}"] .waiting`, (el) => ({ text: el.textContent.trim(), tip: el.dataset.tip }));
+        const w3 = await waiting('DEMO-3');
+        assert(w3.text === 'waiting on 1' && w3.tip === 'Waiting on:\nDEMO-4: in progress', `DEMO-3 waits: ${JSON.stringify(w3)}`);
+        const w11 = await waiting('DEMO-11');
+        assert(w11.tip === 'Waiting on:\nDEMO-12: no such item', `DEMO-11 waits: ${JSON.stringify(w11)}`);
+        assert(!(await frame.$('.row[data-key="DEMO-2"] .waiting')), 'a met dependency shows a waiting chip');
+      });
+    },
+  },
+  {
+    name: 'vault-filters',
+    prompt: 'E2E vault filters',
+    async run(ctx) {
+      await withVault(ctx, async (frame) => {
+        try {
+          // By assignee: the two ext-worker items, once each (neither is ready).
+          await typeFilter(frame, 'EXT-WORKER');
+          await waitFor('the filter to leave the ext-worker items', async () => JSON.stringify(await shownKeys(frame)) === '["DEMO-4","DEMO-10"]', 5_000).catch(async () => {
+            throw new Error(`the filter left ${JSON.stringify(await shownKeys(frame))}`);
+          });
+          assert(!(await frame.$('.group[data-group="blocked"]')), 'an empty group shows while filtering');
+          // By key, and words across fields: all must match.
+          await typeFilter(frame, 'demo-7');
+          await waitFor('the filter to leave DEMO-7', async () => JSON.stringify(await shownKeys(frame)) === '["DEMO-7"]', 5_000);
+          await typeFilter(frame, 'parsers follows');
+          await waitFor('a label and a summary word to leave DEMO-2', async () => (await shownKeys(frame)).every((k) => k === 'DEMO-2'), 5_000);
+          await typeFilter(frame, 'parsers nothing-like-this');
+          await waitFor('Nothing matches', async () => /Nothing matches/.test(await frame.$eval(PAGE, (el) => el.textContent)), 5_000);
+          // Esc clears it.
+          await frame.focus('#q');
+          await frame.press('#q', 'Escape');
+          await waitFor('Esc to clear the filter', async () => (await frame.inputValue('#q')) === '' && (await shownKeys(frame)).includes('DEMO-4'), 5_000);
+
+          // The OTHER chip shows OTHER alone; All puts every project back.
+          await frame.click('[data-project="OTHER"]');
+          await waitFor('only OTHER to show', async () => {
+            const keys = await shownKeys(frame);
+            return keys.length > 0 && keys.every((k) => k.startsWith('OTHER-'));
+          }, 5_000);
+          assert((await frame.getAttribute('[data-project="OTHER"]', 'aria-pressed')) === 'true', 'the OTHER chip is not pressed');
+          await frame.click('[data-project="*"]');
+          await waitFor('every project to show again', async () => (await shownKeys(frame)).includes('DEMO-4'), 5_000);
+
+          // The filter outlives the view being hidden and shown (getState).
+          await typeFilter(frame, 'stuck');
+          await waitFor('the filter to leave DEMO-7', async () => JSON.stringify(await shownKeys(frame)) === '["DEMO-7"]', 5_000);
+          const icon = ctx.page.locator('.activitybar .action-item', { has: ctx.page.locator('[aria-label^="SessionsAI"]') }).first();
+          await icon.click();
+          await waitFor('the view to be hidden', async () => frame.isDetached() || !(await frame.$(PAGE).catch(() => null)) || (await frame.evaluate(() => document.visibilityState !== 'visible').catch(() => true)), 10_000);
+          await vaultView(ctx);
+          const again = await frameWith(ctx.page, `${PAGE} .row[data-key="DEMO-7"]`, 'the view shown again, with its rows').catch(async (err) => {
+            const pages = [];
+            for (const f of ctx.page.frames()) {
+              if (!f.isDetached() && (await f.$(PAGE).catch(() => null))) pages.push((await f.$eval('#app', (el) => el.textContent).catch(() => '?')).replace(/\s+/g, ' ').slice(0, 200));
+            }
+            throw new Error(`${err.message}; the view's pages say: ${JSON.stringify(pages)}`);
+          });
+          assert((await again.inputValue('#q')) === 'stuck', `the filter came back as "${await again.inputValue('#q')}"`);
+          await waitFor('the filter to apply again', async () => JSON.stringify(await shownKeys(again)) === '["DEMO-7"]', 5_000);
+        } finally {
+          // Put the filter back for the next scenario.
+          const f = await vaultView(ctx);
+          await typeFilter(f, '');
+          if ((await f.$('[data-project="*"]')) && (await f.getAttribute('[data-project="*"]', 'aria-pressed')) !== 'true') await f.click('[data-project="*"]');
+        }
+      });
+    },
+  },
+  {
+    name: 'vault-live-update',
+    prompt: 'E2E vault live update',
+    async run(ctx) {
+      await withVault(ctx, async (frame) => {
+        let created;
+        try {
+          await withOutsideWriter(ctx.s, async (svc) => {
+            created = (await svc.createItem({ project: 'DEMO', summary: 'E2E vault written during the test', priority: 'highest' })).key;
+            await svc.transition('DEMO-4', 'in_review');
+          });
+          await waitFor(`${created} in Ready and DEMO-4 in In Review, with no reload`, async () => (await groupKeys(frame, 'ready')).includes(created) && (await groupKeys(frame, 'in_review')).includes('DEMO-4'), 15_000).catch(async () => {
+            throw new Error(`Ready: ${JSON.stringify(await groupKeys(frame, 'ready'))}, In Review: ${JSON.stringify(await groupKeys(frame, 'in_review'))}`);
+          });
+          assert(!(await groupKeys(frame, 'in_progress')).includes('DEMO-4'), 'DEMO-4 is still in In Progress');
+        } finally {
+          await withOutsideWriter(ctx.s, async (svc) => {
+            if (created) await svc.deleteItem(created, false);
+            const now = svc.listItems({ project: 'DEMO', limit: 500 }).items.find((i) => i.key === 'DEMO-4');
+            if (now?.status === 'in_review') await svc.transition('DEMO-4', 'in_progress');
+          });
+        }
+        await waitFor('the view to show the vault as it was', async () => (await groupKeys(frame, 'in_progress')).includes('DEMO-4') && !(await groupKeys(frame, 'ready')).includes(created), 15_000);
+      });
+    },
+  },
+  {
+    // SA-450: a vault change redraws the list without losing the focused row, even when the row moves to another
+    // group, and a row whose item panel took focus is focused again when the view gets focus back.
+    name: 'vault-keyboard-focus',
+    prompt: 'E2E vault keyboard focus',
+    async run(ctx) {
+      await withVault(ctx, async (frame) => {
+        const focused = () =>
+          frame.evaluate(() => {
+            const el = document.activeElement;
+            const list = document.querySelector('main#list');
+            return {
+              key: el?.dataset?.key ?? null,
+              group: el?.closest?.('.group')?.dataset.group ?? null,
+              top: el && list ? el.getBoundingClientRect().top - list.getBoundingClientRect().top : null,
+              scrollTop: list.scrollTop,
+              maxScroll: list.scrollHeight - list.clientHeight,
+            };
+          });
+        try {
+          // The keyboard on DEMO-7, in Blocked: the filter box first, so the page has focus.
+          await frame.click('#q');
+          await frame.focus('.group[data-group="blocked"] .row[data-key="DEMO-7"]');
+          const before = await focused();
+          assert(before.key === 'DEMO-7', `the focus is on ${before.key}`);
+
+          // A change that redraws and leaves DEMO-7 where it is.
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem('DEMO-4', { priority: 'low' }));
+          await waitFor('DEMO-4 to show low priority', () => frame.$('.row[data-key="DEMO-4"] .prio.p-low').catch(() => null), 15_000);
+          const same = await focused();
+          assert(same.key === 'DEMO-7' && same.group === 'blocked', `after a redraw the focus is on ${same.group}/${same.key}`);
+          assert(Math.abs(same.top - before.top) <= 1 && same.scrollTop === before.scrollTop, `DEMO-7 moved from ${before.top} to ${same.top}, scroll ${before.scrollTop} to ${same.scrollTop}`);
+
+          // DEMO-7 moves to In Progress: the focus follows its key there.
+          await withOutsideWriter(ctx.s, (svc) => svc.transition('DEMO-7', 'in_progress'));
+          await waitFor('DEMO-7 in In Progress', async () => (await groupKeys(frame, 'in_progress')).includes('DEMO-7'), 15_000);
+          const moved = await focused();
+          assert(moved.key === 'DEMO-7' && moved.group === 'in_progress', `after the move the focus is on ${moved.group}/${moved.key}`);
+          const pinned = Math.abs(moved.top - before.top) <= 1 || moved.scrollTop <= 0 || moved.scrollTop >= moved.maxScroll - 1;
+          assert(pinned, `DEMO-7 moved on screen from ${before.top} to ${moved.top} with room to scroll (${moved.scrollTop} of ${moved.maxScroll})`);
+
+          // A click opens DEMO-7's panel, which takes focus; a change redraws the view; focusing the view puts it back on DEMO-7.
+          await frame.click('.row[data-key="DEMO-7"]');
+          await itemPanel(ctx, 'DEMO-7');
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem('DEMO-4', { priority: 'high' }));
+          await waitFor('DEMO-4 to show high priority', () => frame.$('.row[data-key="DEMO-4"] .prio.p-high').catch(() => null), 15_000);
+          await runCommand(ctx, 'Focus on Agent Vault View');
+          await waitFor('the focus back on DEMO-7', async () => (await focused()).key === 'DEMO-7', 10_000).catch(async () => {
+            throw new Error(`the view's focus is on ${JSON.stringify(await focused())}`);
+          });
+        } finally {
+          await withOutsideWriter(ctx.s, async (svc) => {
+            const now = svc.listItems({ project: 'DEMO', limit: 500 }).items;
+            if (now.find((i) => i.key === 'DEMO-7')?.status !== 'blocked') await svc.transition('DEMO-7', 'blocked');
+            if (now.find((i) => i.key === 'DEMO-4')?.priority !== 'high') await svc.updateItem('DEMO-4', { priority: 'high' });
+          });
+        }
+        await waitFor('the view to show the vault as it was', async () => (await groupKeys(frame, 'blocked')).includes('DEMO-7'), 15_000);
+      });
+    },
+  },
+  {
+    name: 'vault-no-folder',
+    prompt: 'E2E vault no folder',
+    async run(ctx) {
+      await withSetting(ctx, FOLDER, undefined, async () => {
+        const frame = await vaultView(ctx);
+        await waitFor('the no-folder state', async () => /No agent vault folder is set/.test(await frame.$eval(PAGE, (el) => el.textContent)), 15_000);
+        assert(!(await frame.isVisible('#q')), 'the filter shows with no vault');
+        // The welcome (SA-452): Pick Vault Folder… first. Not clicked: it opens the OS folder dialog, which the runner
+        // cannot drive; the activation test covers what it writes.
+        const pick = await frame.$('[data-action="pickFolder"]');
+        assert(pick && (await pick.isVisible()), 'no Pick Vault Folder… button');
+        assert(/Pick Vault Folder…/.test(await pick.textContent()), `the pick button says ${await pick.textContent()}`);
+        await frame.click('[data-action="openSetting"]');
+        const settings = ctx.page.locator('.settings-editor');
+        await settings.waitFor({ state: 'visible', timeout: 10_000 });
+        await waitFor('the Settings editor to show the folder setting', async () => /Agent Vault.*Folder/s.test((await settings.innerText().catch(() => '')) || ''), 10_000).catch(async () => {
+          throw new Error(`the Settings editor shows: ${((await settings.innerText().catch(() => '')) || '').slice(0, 300)}`);
+        });
+      });
+    },
+  },
+  {
+    name: 'vault-not-a-vault',
+    prompt: 'E2E vault not a vault',
+    async run(ctx) {
+      const dir = path.join(ctx.s.dir, 'vault-view-not-a-vault');
+      mkdirSync(dir, { recursive: true });
+      try {
+        await withSetting(ctx, FOLDER, dir, async () => {
+          const frame = await vaultView(ctx);
+          await waitFor('the not-a-vault state, with the reason', async () => {
+            const text = await frame.$eval(PAGE, (el) => el.textContent);
+            return /The agent vault is not open/.test(text) && text.includes('is not a vault: it has no items folder');
+          }, 15_000).catch(async () => {
+            throw new Error(`the view says: ${(await frame.$eval(PAGE, (el) => el.textContent)).replace(/\s+/g, ' ').trim()}`);
+          });
+          assert(await frame.isVisible('[data-action="openSetting"]'), 'no Open Setting button');
+        });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  },
+  {
+    name: 'vault-open-item',
+    prompt: 'E2E vault open item',
+    async run(ctx) {
+      await withVault(ctx, async (frame) => {
+        await frame.click('.row[data-key="DEMO-4"]');
+        await itemPanel(ctx, 'DEMO-4');
+        assert((await tabs(ctx, 'DEMO-4').count()) === 1, 'DEMO-4 has no single panel tab');
+        assert((await tabs(ctx, 'DEMO-4.md').count()) === 0, 'the item file opened in an editor');
+        // The same row again reveals that tab; another row opens a panel of its own.
+        await frame.click('.row[data-key="DEMO-4"]');
+        await new Promise((r) => setTimeout(r, 500));
+        assert((await tabs(ctx, 'DEMO-4').count()) === 1, 'a second click opened a second DEMO-4 tab');
+        await frame.click('.row[data-key="DEMO-7"]');
+        const seven = await itemPanel(ctx, 'DEMO-7');
+        assert((await seven.$eval('.summary', (el) => el.textContent)) === 'E2E vault stuck thing', 'DEMO-7\'s panel shows another summary');
+        assert((await tabs(ctx, 'DEMO-4').count()) === 1 && (await tabs(ctx, 'DEMO-7').count()) === 1, 'each item does not have its own tab');
+      });
+    },
+  },
+  {
+    name: 'vault-item-command',
+    prompt: 'E2E vault item command',
+    async run(ctx) {
+      await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+        await openItemFromPalette(ctx, 'demo-8');
+        const frame = await itemPanel(ctx, 'DEMO-8');
+        assert((await frame.$eval('.chip.status', (el) => el.textContent.trim())) === 'In review', 'DEMO-8 is not in review');
+        // A key that names nothing opens nothing, and says so.
+        await openItemFromPalette(ctx, 'DEMO-99');
+        await waitFor('the no-such-item warning', async () => /The agent vault has no item DEMO-99\./.test(await toastText(ctx)), 15_000).catch(async () => {
+          throw new Error(`the toasts say: ${await toastText(ctx)}`);
+        });
+        assert((await tabs(ctx, 'DEMO-99').count()) === 0, 'a panel opened for DEMO-99');
+      });
+    },
+  },
+  {
+    name: 'vault-item-fields-and-handoff',
+    prompt: 'E2E vault item fields and handoff',
+    async run(ctx) {
+      await withVault(ctx, async (view) => {
+        await view.click('.row[data-key="DEMO-4"]');
+        const frame = await itemPanel(ctx, 'DEMO-4');
+        const chip = (sel) => frame.$$eval(sel, (els) => els.map((e) => e.textContent.trim()));
+        assert(JSON.stringify(await chip('.chip.type')) === '["Task"]', `type: ${await chip('.chip.type')}`);
+        assert(JSON.stringify(await chip('.chip.status')) === '["In progress"]', `status: ${await chip('.chip.status')}`);
+        assert(JSON.stringify(await chip('.chip.prio')) === '["High"]', `priority: ${await chip('.chip.prio')}`);
+        assert(JSON.stringify(await chip('.chip.assignee')) === '["ext-worker@e2e-branch"]', `assignee: ${await chip('.chip.assignee')}`);
+        assert(JSON.stringify(await chip('.chip.label')) === '["e2e-label"]', `labels: ${await chip('.chip.label')}`);
+        assert(JSON.stringify(await chip('.chip.category')) === '["ui"]', `category: ${await chip('.chip.category')}`);
+        assert(JSON.stringify(await chip('.chip.reporter')) === '["user"]', `reporter: ${await chip('.chip.reporter')}`);
+        assert(JSON.stringify(await chip('.chip.due')) === '["Due 2027-01-15"]', `due: ${await chip('.chip.due')}`);
+        assert((await chip('.chip.start')).length === 1, 'no start date chip');
+        const tip = await frame.$eval('.chip.assignee', (el) => el.dataset.tip);
+        assert(tip === 'Assignee: ext-worker@e2e-branch', `the assignee tooltip is ${tip}`);
+
+        // The pinned card is the latest HANDOFF, by its author and text; the older one is marked in the list.
+        const pinned = await frame.$eval('.pinned', (el) => ({ author: el.querySelector('.author').textContent, text: el.querySelector('.md').textContent, time: el.querySelector('time')?.dataset.tip ?? el.querySelector('time')?.getAttribute('datetime') }));
+        assert(pinned.author === 'ext-worker@e2e-branch', `the pinned author is ${pinned.author}`);
+        assert(/State: second synthetic handoff/.test(pinned.text) && /Next step: none/.test(pinned.text), `the pinned text is ${pinned.text}`);
+        assert(/^\d{4}-\d{2}-\d{2}T/.test(pinned.time ?? ''), `the pinned time's tooltip is ${pinned.time}`);
+        const comments = await frame.$$eval('.comment', (els) => els.map((e) => [e.querySelector('.author').textContent, e.querySelector('.tag')?.textContent ?? '']));
+        assert(
+          JSON.stringify(comments) ===
+            JSON.stringify([['ext-worker@e2e-older', 'HANDOFF (earlier)'], ['reviewer', ''], ['ext-worker@e2e-branch', 'HANDOFF'], ['orchestrator', '']]),
+          `the comments are ${JSON.stringify(comments)}`,
+        );
+        // The pinned card comes before the description.
+        const order = await frame.$$eval('.pinned, [data-section]', (els) => els.map((e) => e.dataset.section ?? 'pinned'));
+        assert(order[0] === 'pinned' && order[1] === 'description', `the page order is ${order}`);
+
+        // The description: heading, list, code block, and the image as a link.
+        const desc = '[data-section="description"] .md';
+        assert((await frame.$eval(`${desc} h2`, (el) => el.textContent)) === 'What this is', 'no heading');
+        assert((await frame.$$(`${desc} li`)).length === 2, 'no list');
+        assert(/const synthetic = true;/.test(await frame.$eval(`${desc} .code-block code`, (el) => el.textContent)), 'no code block');
+        assert(!(await frame.$(`${desc} img`)), 'an image was drawn');
+        assert(/a synthetic shot/.test(await frame.$eval(`${desc} a.md-image`, (el) => el.textContent)), 'the image is not a link');
+      });
+    },
+  },
+  {
+    name: 'vault-item-related',
+    prompt: 'E2E vault item related',
+    async run(ctx) {
+      await withVault(ctx, async (view) => {
+        await view.click('.row[data-key="DEMO-4"]');
+        const frame = await itemPanel(ctx, 'DEMO-4');
+        const rows = (section) =>
+          frame.$$eval(`[data-section="${section}"] [data-rel]`, (els) => els.map((e) => [e.dataset.rel, e.querySelector('.rstatus').textContent.trim(), e.querySelector('.met') ? 'met' : e.querySelector('.unmet') ? 'unmet' : '']));
+        assert(JSON.stringify(await rows('dependsOn')) === '[["DEMO-1","Done","met"]]', `Depends on: ${JSON.stringify(await rows('dependsOn'))}`);
+        assert(JSON.stringify(await rows('dependents')) === '[["DEMO-3","To do",""]]', `Needed by: ${JSON.stringify(await rows('dependents'))}`);
+        assert(JSON.stringify(await rows('children')) === '[["DEMO-14","To do",""]]', `Children: ${JSON.stringify(await rows('children'))}`);
+        assert(JSON.stringify(await rows('backlinks')) === '[["DEMO-8","In review",""]]', `Linked from: ${JSON.stringify(await rows('backlinks'))}`);
+        const itemLinks = await frame.$$eval('[data-section="links"] .link.t-item', (els) => els.map((e) => [e.querySelector('.ltext').textContent, e.querySelector('.rstatus').textContent]));
+        assert(JSON.stringify(itemLinks) === '[["DEMO-7","Blocked"],["DEMO-13","no such item"]]', `item links: ${JSON.stringify(itemLinks)}`);
+
+        // A dependency opens its own panel.
+        await frame.click('[data-section="dependsOn"] [data-rel="DEMO-1"]');
+        const one = await itemPanel(ctx, 'DEMO-1');
+        assert((await one.$eval('.chip.status', (el) => el.textContent.trim())) === 'Done', 'DEMO-1 is not done');
+
+        // The child's parent chip, and a dependency that names nothing.
+        await view.click('.row[data-key="DEMO-11"]');
+        const eleven = await itemPanel(ctx, 'DEMO-11');
+        const gone = await eleven.$eval('[data-section="dependsOn"] [data-rel="DEMO-12"]', (el) => [el.tagName, el.querySelector('.rstatus').textContent.trim(), !!el.querySelector('.unmet')]);
+        assert(JSON.stringify(gone) === '["DIV","no such item",true]', `DEMO-12 shows as ${JSON.stringify(gone)}`);
+      });
+    },
+  },
+  {
+    name: 'vault-item-links',
+    prompt: 'E2E vault item links',
+    async run(ctx) {
+      const files = linkDir(ctx.s);
+      await withVault(ctx, async (view) => {
+        await view.click('.row[data-key="DEMO-4"]');
+        let frame = await itemPanel(ctx, 'DEMO-4');
+        const since = () => events(ctx.s).length;
+        const after = (n) => events(ctx.s).slice(n);
+        const click = async (i) => {
+          const n = since();
+          await frame.click(`button[data-link="${i}"]`);
+          return n;
+        };
+        const decided = (n, target) => waitFor(`the open decision for ${target}`, () => after(n).find((e) => e.event === 'vault-open' && e.target === target), 10_000);
+
+        // A URL is recorded instead of opened.
+        let n = await click(LINK.url);
+        await waitFor('the URL to be recorded', () => after(n).find((e) => e.event === 'vault-open-external' && e.url === 'https://example.com/e2e-link'), 10_000);
+        // A command: URL is refused by core's allowlist.
+        n = await click(LINK.command);
+        assert((await decided(n, 'command:workbench.action.quit')).ok === false, 'the command: link was allowed');
+        // An executable, and a stream of it, are refused, with no tab.
+        n = await click(LINK.exe);
+        assert((await decided(n, path.join(files, 'evil.exe'))).ok === false, 'evil.exe was allowed');
+        n = await click(LINK.stream);
+        assert((await decided(n, `${path.join(files, 'evil.exe')}::$DATA`)).ok === false, 'the stream was allowed');
+        await new Promise((r) => setTimeout(r, 300));
+        assert(!after(n).some((e) => e.event === 'vault-open-external'), 'a refused link was opened');
+        assert((await tabs(ctx, 'evil.exe').count()) === 0, 'evil.exe opened in a tab');
+        // A folder is shown in the file manager (recorded).
+        n = await click(LINK.folder);
+        await waitFor('the folder to be revealed', () => after(n).find((e) => e.event === 'reveal-log' && e.file === files), 10_000);
+        // A link inside the description goes through the same URL rule.
+        n = since();
+        await frame.click('[data-section="description"] .md a[href="https://example.com/e2e-description"]');
+        await waitFor('the description link to be recorded', () => after(n).find((e) => e.event === 'vault-open-external' && e.url === 'https://example.com/e2e-description'), 10_000);
+        // A note and an Outlook id open nothing.
+        assert(!(await frame.$(`button[data-link="${LINK.note}"]`)) && !(await frame.$(`button[data-link="${LINK.outlook}"]`)), 'a note or Outlook link is a button');
+
+        // The file opens in an editor tab; then back to the panel, whose item link opens DEMO-7's.
+        await click(LINK.notes);
+        await tabs(ctx, 'notes.md').first().waitFor({ state: 'visible', timeout: 10_000 });
+        await tabs(ctx, 'DEMO-4').first().click();
+        frame = await itemPanel(ctx, 'DEMO-4');
+        await frame.click(`button[data-link="${LINK.item}"]`);
+        await itemPanel(ctx, 'DEMO-7');
+      });
+    },
+  },
+  {
+    name: 'vault-item-live',
+    prompt: 'E2E vault item live',
+    async run(ctx) {
+      let key;
+      try {
+        await withVault(ctx, async (view) => {
+          key = await withOutsideWriter(ctx.s, async (svc) => (await svc.createItem({ project: 'DEMO', summary: 'E2E vault panel live item' })).key);
+          await waitFor(`${key} in the view`, () => view.$(`.row[data-key="${key}"]`).catch(() => null), 15_000);
+          await view.click(`.row[data-key="${key}"]`);
+          const frame = await itemPanel(ctx, key);
+          assert(!(await frame.$('.pinned')), 'a new item has a pinned HANDOFF');
+          await withOutsideWriter(ctx.s, async (svc) => {
+            await svc.addComment(key, 'HANDOFF\nState: written while the panel was open');
+            await svc.transition(key, 'in_progress');
+          });
+          await waitFor('the pin and the status chip to update, with no reload', async () => {
+            const pin = await frame.$eval('.pinned .md', (el) => el.textContent).catch(() => '');
+            const status = await frame.$eval('.chip.status', (el) => el.textContent.trim()).catch(() => '');
+            return /written while the panel was open/.test(pin) && status === 'In progress';
+          }, 15_000);
+          await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false));
+          await waitFor('the panel to say the item is gone', async () => new RegExp(`${key} is no longer in the vault`).test(await frame.$eval('#app', (el) => el.textContent).catch(() => '')), 15_000);
+          key = undefined;
+        });
+      } finally {
+        if (key) await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false)).catch(() => undefined);
+      }
+    },
+  },
+  // ---------- edits (SA-436), each on a throwaway item, each checked on disk ----------
+  {
+    name: 'vault-item-status',
+    prompt: 'E2E vault item status',
+    async run(ctx) {
+      await withThrowaway(ctx, 'E2E vault status edit', {}, async (frame, key) => {
+        // A todo item: the picker offers the workflow's moves from todo, and no In review.
+        await frame.click('.chip.status');
+        let rows = await pickerRows(ctx, `Move ${key} from To do`);
+        assert(JSON.stringify(rows) === JSON.stringify(['In progress', 'Blocked', 'Done', 'Disregarded']), `the moves from To do are ${JSON.stringify(rows)}`);
+        await pickRow(ctx, 'In progress');
+        await waitFor('the chip and the file to say in progress', async () => (await chipText(frame, 'status')) === 'In progress' && (await onDisk(ctx, key)).status === 'in_progress', 15_000);
+
+        // Another writer moves it while the picker is open: Done writes nothing, and the picker opens from Blocked.
+        await frame.click('.chip.status');
+        await pickerRows(ctx, `Move ${key} from In progress`);
+        await withOutsideWriter(ctx.s, (svc) => svc.transition(key, 'blocked'));
+        await pickRow(ctx, 'Done');
+        await waitFor('the moved-meanwhile message', async () => new RegExp(`${key} moved to Blocked while the picker was open`).test(await toastText(ctx)), 15_000).catch(async () => {
+          throw new Error(`the toasts say: ${await toastText(ctx)}`);
+        });
+        rows = await pickerRows(ctx, `Move ${key} from Blocked`);
+        assert(JSON.stringify(rows) === JSON.stringify(['To do', 'In progress', 'Disregarded']), `the moves from Blocked are ${JSON.stringify(rows)}`);
+        await ctx.page.keyboard.press('Escape');
+        await new Promise((r) => setTimeout(r, 500));
+        assert((await onDisk(ctx, key)).status === 'blocked', 'a move was written after the item moved');
+      });
+    },
+  },
+  {
+    name: 'vault-item-priority-and-labels',
+    prompt: 'E2E vault item priority and labels',
+    async run(ctx) {
+      await withThrowaway(ctx, 'E2E vault priority and labels edit', { labels: ['e2e-old'] }, async (frame, key) => {
+        await frame.click('.chip.prio');
+        await pickerRows(ctx, `Priority of ${key}`);
+        await pickRow(ctx, 'High');
+        await waitFor('the file to say high', async () => (await onDisk(ctx, key)).priority === 'high', 15_000);
+        await waitFor('the chip to say High', async () => (await chipText(frame, 'prio')) === 'High', 15_000);
+
+        // Untick the old label, tick New label…, and type the new one.
+        await frame.click('.chip.add-label');
+        await pickerRows(ctx, `Labels of ${key}`);
+        await pickRow(ctx, 'e2e-old');
+        await pickRow(ctx, 'New label', { prefix: true });
+        await ctx.page.locator('.quick-input-widget .quick-input-box input').first().press('Enter');
+        const box = await inputBox(ctx, `New label for ${key}`);
+        await box.fill('e2e-new');
+        await box.press('Enter');
+        await waitFor('the file to have e2e-new and not e2e-old', async () => JSON.stringify((await onDisk(ctx, key)).labels) === '["e2e-new"]', 15_000).catch(async () => {
+          throw new Error(`the labels on disk are ${JSON.stringify((await onDisk(ctx, key)).labels)}`);
+        });
+        await waitFor('the label chips to follow', async () => JSON.stringify(await frame.$$eval('.chip.label', (els) => els.map((e) => e.textContent.trim()))) === '["e2e-new"]', 15_000);
+      });
+    },
+  },
+  {
+    name: 'vault-item-assignee-and-summary',
+    prompt: 'E2E vault item assignee and summary',
+    async run(ctx) {
+      await withThrowaway(ctx, 'E2E vault assignee and summary edit', {}, async (frame, key) => {
+        // Assign by typing a name.
+        await frame.click('.chip.add-assignee');
+        await pickerRows(ctx, `Assignee of ${key}`);
+        await pickRow(ctx, 'Someone else', { prefix: true });
+        const box = await inputBox(ctx, `Assignee of ${key}`);
+        await box.fill('e2e-assignee');
+        await box.press('Enter');
+        await waitFor('the file to name e2e-assignee', async () => (await onDisk(ctx, key)).assignee === 'e2e-assignee', 15_000);
+        await waitFor('the assignee chip', async () => (await chipText(frame, 'assignee')) === 'e2e-assignee', 15_000);
+
+        // Unassigned: replacing an assignee asks first.
+        await frame.click('.chip.assignee');
+        await pickerRows(ctx, `Assignee of ${key}`);
+        await pickRow(ctx, 'Unassigned');
+        const ask = await modal(ctx, `e2e-assignee holds ${key}`);
+        await ask.locator('.monaco-button', { hasText: /^Unassign$/ }).click();
+        await waitFor('the file to have no assignee', async () => (await onDisk(ctx, key)).assignee === undefined, 15_000);
+
+        // The summary, inline: Enter saves; a second edit, Escape, saves nothing.
+        await frame.dblclick('h1.summary');
+        await frame.fill('.summary-input', 'E2E vault summary edited inline');
+        await frame.press('.summary-input', 'Enter');
+        await waitFor('the file to have the new summary', async () => (await onDisk(ctx, key)).summary === 'E2E vault summary edited inline', 15_000);
+        await waitFor('the heading to follow', async () => (await frame.$eval('h1.summary', (el) => el.textContent).catch(() => '')) === 'E2E vault summary edited inline', 15_000);
+        await frame.dblclick('h1.summary');
+        await frame.fill('.summary-input', 'E2E vault summary not kept');
+        await frame.press('.summary-input', 'Escape');
+        await new Promise((r) => setTimeout(r, 500));
+        assert(!(await frame.$('.summary-input:not([hidden])').then((e) => e && e.isVisible())), 'the summary editor stayed open');
+        assert((await onDisk(ctx, key)).summary === 'E2E vault summary edited inline', 'Escape saved the summary');
+      });
+    },
+  },
+  {
+    name: 'vault-item-description',
+    prompt: 'E2E vault item description',
+    async run(ctx) {
+      await withThrowaway(ctx, 'E2E vault description edit', { description: 'The first synthetic text' }, async (frame, key) => {
+        // Edit, see the preview, save.
+        await frame.click('[data-edit="description"]');
+        await frame.waitForSelector('.desc-input', { timeout: 10_000 });
+        assert((await frame.inputValue('.desc-input')) === 'The first synthetic text', 'the editor did not start from the description');
+        await frame.fill('.desc-input', '## E2E heading\n\nSome synthetic text.');
+        await waitFor('the preview to draw the heading', async () => (await frame.$eval('.desc-preview h2', (el) => el.textContent).catch(() => '')) === 'E2E heading', 10_000);
+        await frame.click('[data-editor="save-description"]');
+        await waitFor('the file to have the new description', async () => (await onDisk(ctx, key)).description === '## E2E heading\n\nSome synthetic text.', 15_000);
+        await waitFor('the editor to close and the description to show', async () => !(await frame.$('.desc-editor')) && (await frame.$eval('[data-section="description"] .md h2', (el) => el.textContent).catch(() => '')) === 'E2E heading', 15_000);
+
+        // Another writer changes it while it is being edited: the draft survives the live redraw, the text on disk shows
+        // under it, and Save asks before overwriting.
+        await frame.click('[data-edit="description"]');
+        await frame.fill('.desc-input', 'My synthetic draft');
+        await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: 'Written by a synthetic agent' }));
+        await waitFor('the text on disk to show under the editor', async () => /Written by a synthetic agent/.test(await frame.$eval('.on-disk', (el) => el.textContent).catch(() => '')), 15_000);
+        assert((await frame.inputValue('.desc-input')) === 'My synthetic draft', 'the live update lost the draft');
+        await frame.click('[data-editor="save-description"]');
+        const ask = await modal(ctx, `${key}'s description changed on disk while you were editing it`);
+        await ask.locator('.monaco-button', { hasText: /^Overwrite$/ }).click();
+        await waitFor('the file to have the draft', async () => (await onDisk(ctx, key)).description === 'My synthetic draft', 15_000);
+      });
+    },
+  },
+  ...commentScenarios(),
+  ...sessionLinkScenarios(),
+  ...startWorkerScenarios(),
+  ...workerWorktreeScenarios(),
+];
+
+// ---------- comments and the write lock (SA-454) ----------
+// Each on a throwaway item (withThrowaway), so a comment, which cannot be removed, goes when the item does.
+
+/** The composer's send button's text, or '' when there is none. */
+const sendButtonText = (frame) => frame.$eval('[data-editor="send-comment"]', (el) => el.textContent.trim()).catch(() => '');
+
+function commentScenarios() {
+  return [
+    {
+      // A comment typed in the panel is on disk signed with Agent Vault: Comment Author; "me" there signs nothing.
+      name: 'vault-item-comment',
+      prompt: 'E2E vault item comment',
+      async run(ctx) {
+        await withSetting(ctx, 'agentVault.commentAuthor', 'e2e-reviewer', () =>
+          withThrowaway(ctx, 'E2E vault comment', {}, async (frame, key) => {
+            await waitFor('the composer to name the author', async () => (await sendButtonText(frame)) === 'Comment as e2e-reviewer', 15_000).catch(async () => {
+              throw new Error(`the send button says "${await sendButtonText(frame)}"`);
+            });
+            assert(await frame.$eval('[data-editor="send-comment"]', (el) => el.disabled), 'Send is enabled with nothing written');
+            await frame.fill('.comment-input', 'A synthetic review\n\n- one point');
+            await frame.press('.comment-input', 'Control+Enter');
+            const body = 'A synthetic review\n\n- one point';
+            await waitFor('the comment on disk, signed e2e-reviewer', async () => JSON.stringify(((await onDisk(ctx, key)).comments ?? []).map((c) => [c.author, c.body])) === JSON.stringify([['e2e-reviewer', body]]), 15_000).catch(async () => {
+              throw new Error(`the comments on disk are ${JSON.stringify((await onDisk(ctx, key)).comments)}`);
+            });
+            await waitFor('the comment in the panel, and the box empty', async () =>
+              (await frame.$$eval('[data-section="comments"] .comment .author', (els) => els.map((e) => e.textContent.trim())).catch(() => [])).join() === 'e2e-reviewer' &&
+              (await frame.inputValue('.comment-input')) === '', 15_000);
+
+            // "me" names nobody: the composer says so, with no send button, and Ctrl+Enter writes nothing.
+            await withSetting(ctx, 'agentVault.commentAuthor', 'me', async () => {
+              await waitFor('the composer to say "me" is no name', async () => /names nobody/.test(await frame.$eval('.composer-problem', (el) => el.textContent).catch(() => '')), 15_000);
+              assert(!(await frame.$('[data-editor="send-comment"]')), 'a send button is offered for "me"');
+              assert(await frame.$('[data-action="openCommentSetting"]'), 'no Open Setting button');
+              await frame.fill('.comment-input', 'Would be signed me');
+              await frame.press('.comment-input', 'Control+Enter');
+              await new Promise((r) => setTimeout(r, 1000));
+              assert(((await onDisk(ctx, key)).comments ?? []).length === 1, 'a comment was added with "me" as the author');
+            });
+          }),
+        );
+      },
+    },
+    {
+      // SA-453's notice: a panel write that waits on another process's write lock says so after a second, the notice
+      // goes when the write ends, and the edit lands. The lock is a fresh `.write-lock/` folder, removed after ~3 s.
+      name: 'vault-item-write-waits-on-lock',
+      prompt: 'E2E vault item write waits on lock',
+      async run(ctx) {
+        const lock = path.join(vaultDir(ctx.s), '.write-lock');
+        let timer;
+        try {
+          await withThrowaway(ctx, 'E2E vault write waits on lock', {}, async (frame, key) => {
+            const notice = `Still saving ${key}`;
+            mkdirSync(lock);
+            await frame.click('.chip.prio');
+            await pickerRows(ctx, `Priority of ${key}`);
+            await pickRow(ctx, 'High');
+            timer = setTimeout(() => rmSync(lock, { recursive: true, force: true }), 3000);
+            await waitFor('the still-saving notice', async () => (await toastText(ctx)).includes(notice), 10_000).catch(async () => {
+              throw new Error(`the toasts say: ${await toastText(ctx)}`);
+            });
+            assert(existsSync(lock), 'the notice came only after the lock was gone');
+            await waitFor('the lock to be removed', () => !existsSync(lock), 10_000);
+            await waitFor('the edit on disk', async () => (await onDisk(ctx, key)).priority === 'high', 15_000);
+            await waitFor('the still-saving notice to close', async () => !(await toastText(ctx)).includes(notice), 10_000).catch(async () => {
+              throw new Error(`the toasts still say: ${await toastText(ctx)}`);
+            });
+            await waitFor('the chip to say High', async () => (await chipText(frame, 'prio')) === 'High', 15_000);
+          });
+        } finally {
+          clearTimeout(timer);
+          rmSync(lock, { recursive: true, force: true });
+        }
+      },
+    },
+  ];
+}
+
+// ---------- Start a worker on a ready item (SA-438) ----------
+// A throwaway git repo in the sandbox (`worker-repo`) with a project agent and a settings file in its gitignored
+// `.claude/`, named in `agentVault.projects` for DEMO and OTHER, so the start asks nothing. Each start makes a worktree
+// under the repo's `.claude/worktrees/`; the repo is deleted after each scenario. No scenario here changes an item's
+// status or readiness: the refused one assigns DEMO-2 and takes the assignee away again.
+
+/** A repo of its own per scenario: a worker left running in an earlier one's worktree holds that folder on Windows. */
+const workerRepo = (s, id) => path.join(s.dir, `worker-repo-${String(id).replace(/[^a-zA-Z0-9]/g, '').slice(-12)}`);
+const WORKER_AGENT = 'e2e-worker';
+const RELATIVE_HOOK = 'node e2e-relative-hook.js';
+
+function makeWorkerRepo(s, id) {
+  const repo = workerRepo(s, id);
+  rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  mkdirSync(path.join(repo, '.claude', 'agents'), { recursive: true });
+  writeFileSync(path.join(repo, '.gitignore'), '.claude/\n');
+  writeFileSync(path.join(repo, 'README.md'), '# Synthetic repo for the end-to-end tests\n');
+  writeFileSync(path.join(repo, '.claude', 'agents', `${WORKER_AGENT}.md`), `---\nname: ${WORKER_AGENT}\ndescription: Synthetic worker agent for the end-to-end tests.\n---\n\nSynthetic.\n`);
+  writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ permissions: { allow: ['Bash(echo e2e)'] } }));
+  writeFileSync(path.join(repo, '.claude', 'settings.local.json'), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: RELATIVE_HOOK }] }] } }));
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=e2e', '-c', 'user.email=e2e@example.com', ...args], { cwd: repo, stdio: 'pipe' });
+  git('init', '-q');
+  git('add', '.');
+  git('commit', '-q', '-m', 'synthetic');
+  return repo;
+}
+
+/**
+ * Runs `fn(repo)` with the repo made, named for DEMO and OTHER, the vault server on, and the view on the seeded vault.
+ * The usage warning's thresholds (SA-460) are 100% unless `settings.usageWarn` says otherwise: the start still reads the
+ * plan's usage, through the stand-in's Check now answer when none is stored, but no figure a scenario leaves stored
+ * (the chat's 86%, say) makes it ask.
+ */
+function withWorkerRepo(ctx, fn, settings = {}) {
+  const repo = makeWorkerRepo(ctx.s, ctx.id);
+  const projects = { DEMO: { folder: repo, agent: WORKER_AGENT }, OTHER: { folder: repo, agent: WORKER_AGENT } };
+  const warn = { fiveHour: 100, weekly: 100, ...settings.usageWarn };
+  const view = () =>
+    settings.startWorkerIn ? withSetting(ctx, 'agentVault.startWorkerIn', settings.startWorkerIn, () => withVault(ctx, (frame) => fn(repo, frame))) : withVault(ctx, (frame) => fn(repo, frame));
+  const inner = () =>
+    withSetting(ctx, 'agentVault.projects', projects, () =>
+      withSetting(ctx, 'agentVault.giveToSessions', true, () =>
+        withSetting(ctx, 'agentVault.workerUsageWarnFiveHour', warn.fiveHour, () => withSetting(ctx, 'agentVault.workerUsageWarnWeekly', warn.weekly, view)),
+      ),
+    );
+  return inner().finally(() => {
+    try {
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      // A process still in the worktree holds it on Windows; the sandbox goes at the end of the run.
+    }
+  });
+}
+
+/** The events since `since`. */
+const eventsSince = (ctx, since) => events(ctx.s).filter((e) => e.i >= since);
+const markNow = (ctx) => {
+  const all = events(ctx.s);
+  return all.length ? all[all.length - 1].i + 1 : 0;
+};
+
+/** Hovers a row and clicks its Start a Worker. */
+async function clickStart(frame, key) {
+  const wrap = frame.locator(`.row-wrap:has(.row[data-key="${key}"])`).first();
+  await wrap.hover();
+  await wrap.locator(`[data-start="${key}"]`).click();
+}
+
+/** A worker's worktree folder: under the repo's `.claude/worktrees/`, named for the key. */
+const assertWorktree = (repo, cwd, key) => {
+  const prefix = path.join(repo, '.claude', 'worktrees', `worker-${key.toLowerCase()}-`);
+  assert(typeof cwd === 'string' && cwd.toLowerCase().startsWith(prefix.toLowerCase()), `the worker started in ${cwd}, not a worktree under ${prefix}`);
+  assert(existsSync(path.join(cwd, '.git')), `${cwd} is not a git worktree`);
+};
+
+/** The `--settings` value: one JSON with both of the repo's files in it. */
+function assertSettings(value, what) {
+  let s;
+  try {
+    s = JSON.parse(value.trim().startsWith('{') ? value : readFileSync(value, 'utf8'));
+  } catch (err) {
+    throw new Error(`${what}: --settings is not JSON: ${err.message}`);
+  }
+  assert(s.hooks?.SessionStart?.[0]?.hooks?.[0]?.command === RELATIVE_HOOK, `${what}: the local file's hook is missing: ${JSON.stringify(s)}`);
+  assert(JSON.stringify(s.permissions?.allow) === JSON.stringify(['Bash(echo e2e)']), `${what}: the shared file's permissions are missing: ${JSON.stringify(s)}`);
+}
+
+/** The session log a stand-in wrote for `session`, in any projects folder, once it has a line with `needle`. */
+function logWith(ctx, session, needle) {
+  const projects = path.join(ctx.s.claudeConfig, 'projects');
+  return waitFor(`the worker's log to have "${needle}"`, () => {
+    for (const d of existsSync(projects) ? readdirSync(projects) : []) {
+      const f = path.join(projects, d, `${session}.jsonl`);
+      if (existsSync(f)) {
+        const text = readFileSync(f, 'utf8');
+        if (text.includes(needle)) return text;
+      }
+    }
+    return undefined;
+  }, 20_000);
+}
+
+const quickInput = (ctx) => ctx.page.locator('.quick-input-widget');
+async function pickerTitled(ctx, title) {
+  await waitFor(`the picker "${title}"`, async () => (await quickInput(ctx).isVisible()) && ((await quickInput(ctx).locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes(title), 15_000, 200);
+}
+
+function startWorkerScenarios() {
+  return [
+    {
+      name: 'vault-start-worker-chat-here',
+      prompt: 'E2E vault start worker chat here',
+      async run(ctx) {
+        await withWorkerRepo(ctx, async (repo, frame) => {
+          const since = markNow(ctx);
+          await clickStart(frame, 'DEMO-5');
+          const started = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === 'DEMO-5'), 30_000);
+          assert(started.how === 'chatHere' && started.agent === WORKER_AGENT, `started ${JSON.stringify(started)}`);
+          assertWorktree(repo, started.cwd, 'DEMO-5');
+          const ev = await waitFor('the stand-in to start', () => eventsSince(ctx, since).find((e) => e.event === 'start' && e.args.includes('--agent')), 20_000);
+          const { args } = ev;
+          // `--mcp-config` first, since it is variadic; `--settings` right after it, before chatArgs' first option.
+          assert(args[0] === '--mcp-config' && args[2] === '--settings' && args[4] === '-p', `the arguments were ${JSON.stringify(args.map((a) => a.slice(0, 40)))}`);
+          assertVaultEntry(ev.mcpConfig, vaultDir(ctx.s), 'the worker');
+          // A file's path, never the settings themselves, which the "Starting:" log line would show.
+          assert(/settings-[0-9a-f]{16}\.json$/.test(args[3] ?? ''), `--settings is not a settings file: ${String(args[3]).slice(0, 60)}`);
+          assertSettings(args[3], 'the worker');
+          assert(args[args.indexOf('--agent') + 1] === WORKER_AGENT, `--agent was ${args[args.indexOf('--agent') + 1]}`);
+          assert(args[args.indexOf('--name') + 1] === 'DEMO-5 worker: E2E vault urgent ready bug', `--name was ${args[args.indexOf('--name') + 1]}`);
+          const log = await logWith(ctx, ev.session, 'Claim this item, not the first ready one');
+          assert(log.includes('Work DEMO-5: \\"E2E vault urgent ready bug\\"'), 'the first message does not name DEMO-5');
+          const cwd = log
+            .split('\n')
+            .filter((l) => l.includes('Claim this item'))
+            .map((l) => {
+              try {
+                return JSON.parse(l);
+              } catch {
+                return {};
+              }
+            })
+            .find((r) => typeof r.cwd === 'string')?.cwd;
+          assert(cwd, 'the first message has no cwd in the log');
+          assert(cwd.toLowerCase() === started.cwd.toLowerCase(), `the session ran in ${cwd}, not ${started.cwd}`);
+          await waitFor('the start to be told', async () => (await toastText(ctx)).includes('Started a worker on DEMO-5 as e2e-worker'), 10_000);
+          assert((await toastText(ctx)).includes("with a relative command won't run there"), 'the relative hook is not mentioned');
+        });
+      },
+    },
+    {
+      name: 'vault-start-worker-terminal',
+      prompt: 'E2E vault start worker terminal',
+      async run(ctx) {
+        await withWorkerRepo(
+          ctx,
+          async (repo) => {
+            const since = markNow(ctx);
+            await openItemFromPalette(ctx, 'OTHER-1');
+            const panel = await itemPanel(ctx, 'OTHER-1');
+            await panel.locator('.start-worker').click();
+            const ev = await waitFor('the terminal stub to be run', () => eventsSince(ctx, since).find((e) => e.event === 'terminal-resume'), 30_000);
+            const { argv } = ev;
+            assert(argv[0] === '--mcp-config' && /agent-vault-[0-9a-f]{12}\.json$/.test(argv[1] ?? ''), `the terminal ran ${JSON.stringify(argv.map((a) => a.slice(0, 60)))}`);
+            assertVaultEntry(ev.mcpConfig, vaultDir(ctx.s), 'the worker terminal');
+            assert(argv[2] === '--settings' && /settings-[0-9a-f]{16}\.json$/.test(argv[3] ?? ''), `no --settings file: ${JSON.stringify(argv.slice(0, 6))}`);
+            assertSettings(argv[3], 'the worker terminal');
+            assert(argv[4] === '--session-id' && /^[0-9a-f-]{36}$/.test(argv[5]), `no --session-id: ${JSON.stringify(argv.slice(4, 6))}`);
+            assert(JSON.stringify(argv.slice(6, 10)) === JSON.stringify(['--agent', WORKER_AGENT, '--name', 'OTHER-1 worker: E2E vault other project thing']), `the terminal ran ${JSON.stringify(argv.slice(6, 10))}`);
+            const prompt = argv[10];
+            assert(argv.length === 11 && prompt.startsWith('Work OTHER-1: "E2E vault other project thing". Claim this item, not the first ready one.'), `the prompt was ${String(prompt).slice(0, 120)}`);
+            assertWorktree(repo, ev.cwd, 'OTHER-1');
+          },
+          { startWorkerIn: 'terminal' },
+        );
+      },
+    },
+    {
+      // SA-460: at 1% for both windows, any figure warns: the stand-in's Check now answer (23% and 64%) when nothing is
+      // stored, or what an earlier scenario left. Cancel starts nothing. DEMO-2, which no scenario starts: a start on
+      // DEMO-5 (chat-here's) within 15 minutes would ask "Start another?" first.
+      name: 'vault-start-worker-usage-warn',
+      prompt: 'E2E vault start worker usage warn',
+      async run(ctx) {
+        await withWorkerRepo(
+          ctx,
+          async (repo, frame) => {
+            const since = markNow(ctx);
+            await clickStart(frame, 'DEMO-2');
+            const box = await waitFor('the usage warning', () => modal(ctx, "Your plan's usage is high").catch(() => undefined), 30_000, 500);
+            const text = (await box.textContent()) || '';
+            assert(/5-hour \d+%/.test(text) && /weekly \d+%/.test(text), `the warning does not show both figures: ${text}`);
+            assert(/resets /.test(text), `the warning does not show a reset time: ${text}`);
+            assert(text.includes('Start a worker on DEMO-2 anyway?'), `the warning does not name DEMO-2: ${text}`);
+            const buttons = await box.locator('.monaco-button').allTextContents();
+            assert(JSON.stringify(buttons.map((b) => b.trim()).filter((b) => b !== 'Cancel')) === JSON.stringify(['Start Anyway']), `the buttons: ${buttons.join(', ')}`);
+            await box.locator('.monaco-button', { hasText: 'Cancel' }).first().click();
+            await new Promise((r) => setTimeout(r, 2_000));
+            const opened = eventsSince(ctx, since).filter((e) => ['vault-start-worker', 'start', 'terminal-resume'].includes(e.event));
+            assert(!opened.length, `something started anyway: ${JSON.stringify(opened)}`);
+            assert(!existsSync(path.join(repo, '.claude', 'worktrees')), 'a worktree was made for a cancelled start');
+          },
+          { usageWarn: { fiveHour: 1, weekly: 1 } },
+        );
+      },
+    },
+    {
+      name: 'vault-start-worker-hidden-when-not-ready',
+      prompt: 'E2E vault start worker hidden when not ready',
+      async run(ctx) {
+        await withVault(ctx, async (frame) => {
+          const ready = await coreReady(ctx.s);
+          const starts = await frame.$$eval('[data-start]', (els) => els.map((e) => e.dataset.start));
+          // Ready items have it in Ready and in their status group alike; nothing else has it.
+          for (const k of starts) assert(ready.includes(k), `${k} has Start a Worker but is not ready`);
+          for (const k of ['DEMO-5', 'DEMO-2']) assert(starts.filter((s) => s === k).length === 2, `${k} has Start a Worker ${starts.filter((s) => s === k).length} times, not in Ready and To Do`);
+          for (const k of ['DEMO-3', 'DEMO-4', 'DEMO-9', 'DEMO-10', 'DEMO-11']) {
+            assert(await frame.$(`.row[data-key="${k}"]`), `${k} is not shown`);
+            assert(!starts.includes(k), `${k} is not ready but has Start a Worker`);
+          }
+          await openItemFromPalette(ctx, 'DEMO-4');
+          const notReady = await itemPanel(ctx, 'DEMO-4');
+          assert(!(await notReady.$('.start-worker')), "DEMO-4's panel has Start a Worker");
+          await openItemFromPalette(ctx, 'DEMO-5');
+          const isReady = await itemPanel(ctx, 'DEMO-5');
+          await isReady.locator('.start-worker').waitFor({ state: 'visible', timeout: 10_000 });
+        });
+      },
+    },
+    {
+      name: 'vault-start-worker-refused-when-assigned',
+      prompt: 'E2E vault start worker refused when assigned',
+      async run(ctx) {
+        await withWorkerRepo(ctx, async (repo) => {
+          const since = markNow(ctx);
+          await runCommand(ctx, 'Start a Worker on Vault Item');
+          await pickerTitled(ctx, 'Start a Worker on Vault Item');
+          // The list was drawn with DEMO-2 ready; another agent claims it before it is picked.
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem('DEMO-2', { assignee: 'ext-worker@e2e-race-winner' }));
+          try {
+            const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'DEMO-2' }).first();
+            await row.waitFor({ state: 'visible', timeout: 10_000 });
+            await row.click();
+            await waitFor('the refusal naming the holder', async () => (await toastText(ctx)).includes('DEMO-2 is assigned to ext-worker@e2e-race-winner'), 15_000);
+            await new Promise((r) => setTimeout(r, 1_500));
+            const opened = eventsSince(ctx, since).filter((e) => ['vault-start-worker', 'start', 'terminal-resume'].includes(e.event));
+            assert(!opened.length, `something started anyway: ${JSON.stringify(opened)}`);
+            assert(eventsSince(ctx, since).some((e) => e.event === 'vault-start-worker-refused' && e.key === 'DEMO-2'), 'no refusal was recorded');
+            assert(!existsSync(path.join(repo, '.claude', 'worktrees')), 'a worktree was made for a refused start');
+          } finally {
+            await withOutsideWriter(ctx.s, (svc) => svc.updateItem('DEMO-2', { assignee: null }));
+          }
+        });
+      },
+    },
+  ];
+}
+
+// ---------- removing a finished worker's worktree (SA-459) ----------
+// Each scenario makes a throwaway ready item, starts a worker on it in a terminal (the stub exits at once, so nothing
+// is left running in the worktree), closes the item, and deletes it afterwards, so the seeded items never change.
+
+/** Runs `fn(repo, key, worktree)` with a worker started on a throwaway item, in the worker repo. */
+function withStartedWorker(ctx, summary, fn) {
+  return withWorkerRepo(
+    ctx,
+    async (repo, frame) => {
+      let key;
+      try {
+        key = await withOutsideWriter(ctx.s, async (svc) => (await svc.createItem({ project: 'DEMO', summary })).key);
+        await waitFor(`${key} in the view`, () => frame.$(`.row[data-key="${key}"]`).catch(() => null), 15_000);
+        const since = markNow(ctx);
+        await clickStart(frame, key);
+        const started = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === key), 30_000);
+        assertWorktree(repo, started.cwd, key);
+        await waitFor('the terminal stub to run', () => eventsSince(ctx, since).find((e) => e.event === 'terminal-resume'), 30_000);
+        await fn(repo, key, started.cwd);
+      } finally {
+        if (key) await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false)).catch(() => undefined);
+      }
+    },
+    { startWorkerIn: 'terminal' },
+  );
+}
+
+const closeItem = (ctx, key, status = 'done') => withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { status }));
+const listsWorktree = (repo, wt) =>
+  execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repo, encoding: 'utf8' })
+    .split(/\r?\n/)
+    .some((l) => l.startsWith('worktree ') && path.resolve(l.slice(9)).toLowerCase() === path.resolve(wt).toLowerCase());
+
+/** Waits for the offer pass that looked at `key`'s worktree after `since`, and checks it offered nothing. */
+async function passFor(ctx, since, key) {
+  const pass = await waitFor(`the offer pass to look at ${key}`, () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktree-offer-pass' && e.checked.includes(key)), 30_000);
+  assert(!pass.offered.length, `the pass offered ${JSON.stringify(pass.offered)}`);
+  assert(!eventsSince(ctx, since).some((e) => e.event === 'vault-worker-worktree-offer'), `${key}'s worktree was offered`);
+}
+
+/** Runs Remove Finished Worker Worktrees… and returns its `vault-worker-worktrees-checked` verdict for `wt`. */
+async function checkedVerdict(ctx, wt) {
+  const since = markNow(ctx);
+  await runCommand(ctx, 'Remove Finished Worker Worktrees');
+  const ev = await waitFor('the worktrees to be checked', () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktrees-checked'), 30_000);
+  const v = ev.verdicts.find((x) => path.resolve(x.path).toLowerCase() === path.resolve(wt).toLowerCase());
+  assert(v, `the command did not check ${wt}: ${JSON.stringify(ev.verdicts)}`);
+  return v;
+}
+
+function workerWorktreeScenarios() {
+  return [
+    {
+      name: 'vault-worker-worktree-offer',
+      prompt: 'E2E vault worker worktree offer',
+      async run(ctx) {
+        await withStartedWorker(ctx, 'E2E worktree offer item', async (repo, key, wt) => {
+          const since = markNow(ctx);
+          await closeItem(ctx, key);
+          const offer = await waitFor('the offer', () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktree-offer' && e.keys.includes(key)), 30_000);
+          assert(offer.paths.some((p) => path.resolve(p).toLowerCase() === path.resolve(wt).toLowerCase()), `the offer was for ${JSON.stringify(offer.paths)}`);
+          const text = `The worker worktree for ${key} (done) has no uncommitted changes and no open PR. Remove it, along with any gitignored files in it, such as node_modules or .env?`;
+          await waitFor('the toast', async () => (await toastText(ctx)).includes(text), 10_000);
+          assert(existsSync(wt) && listsWorktree(repo, wt), 'the worktree went before Remove was clicked');
+          const toast = ctx.page.locator('.notifications-toasts .notification-toast', { hasText: text }).first();
+          for (const b of ['Remove', 'Review…', "Don't Ask Again"]) {
+            assert(await toast.locator('.monaco-button', { hasText: b }).count(), `the toast has no ${b}`);
+          }
+          // Offered once: another change to the vault, while the toast is still up, runs a pass that offers nothing.
+          const again = markNow(ctx);
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { priority: 'low' }));
+          const pass = await waitFor('the next offer pass', () => eventsSince(ctx, again).find((e) => e.event === 'vault-worker-worktree-offer-pass'), 30_000);
+          assert(!pass.checked.includes(key) && !pass.offered.length, `the next pass was ${JSON.stringify(pass)}`);
+          assert(!eventsSince(ctx, again).some((e) => e.event === 'vault-worker-worktree-offer'), 'offered again');
+          await toast.locator('.monaco-button', { hasText: /^Remove$/ }).click();
+          await waitFor('the worktree to be removed', () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktree-removed' && e.key === key), 30_000);
+          assert(!existsSync(wt), `${wt} is still there`);
+          assert(!listsWorktree(repo, wt), 'git still lists the worktree');
+          await waitFor('the result', async () => (await toastText(ctx)).includes('Removed 1 worker worktree.'), 10_000);
+        });
+      },
+    },
+    {
+      name: 'vault-worker-worktree-kept-dirty',
+      prompt: 'E2E vault worker worktree kept dirty',
+      async run(ctx) {
+        await withStartedWorker(ctx, 'E2E worktree dirty item', async (repo, key, wt) => {
+          writeFileSync(path.join(wt, 'e2e-untracked-notes.txt'), 'synthetic work in progress\n');
+          const since = markNow(ctx);
+          await closeItem(ctx, key, 'disregard');
+          await passFor(ctx, since, key);
+          assert(!eventsSince(ctx, since).some((e) => e.event === 'vault-worker-worktree-offer'), 'a worktree with an untracked file was offered');
+          const v = await checkedVerdict(ctx, wt);
+          assert(!v.remove && /untracked files/.test(v.reason), `the verdict was ${JSON.stringify(v)}`);
+          await waitFor('the message', async () => (await toastText(ctx)).includes('No worker worktree can be removed now.'), 10_000);
+          assert(existsSync(path.join(wt, 'e2e-untracked-notes.txt')) && listsWorktree(repo, wt), 'the worktree was removed');
+        });
+      },
+    },
+    {
+      name: 'vault-worker-worktree-kept-open-pr',
+      prompt: 'E2E vault worker worktree kept open pr',
+      async run(ctx) {
+        await withStartedWorker(ctx, 'E2E worktree open PR item', async (repo, key, wt) => {
+          const branch = 'e2e-worker-pr-branch';
+          const origin = `${repo}-origin.git`;
+          const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=e2e', '-c', 'user.email=e2e@example.com', ...args], { cwd, stdio: 'pipe' });
+          try {
+            git(repo, 'init', '-q', '--bare', origin);
+            git(repo, 'remote', 'add', 'origin', origin);
+            git(wt, 'switch', '-q', '-c', branch);
+            git(wt, 'push', '-q', '-u', 'origin', branch);
+            writeFileSync(ctx.s.ghOpen, JSON.stringify([branch]));
+            const since = markNow(ctx);
+            await closeItem(ctx, key);
+            await passFor(ctx, since, key);
+            assert(!eventsSince(ctx, since).some((e) => e.event === 'vault-worker-worktree-offer'), 'a worktree with an open PR was offered');
+            const v = await checkedVerdict(ctx, wt);
+            assert(!v.remove && v.reason === `${branch} has an open PR`, `the verdict was ${JSON.stringify(v)}`);
+            const asked = eventsSince(ctx, since).find((e) => e.event === 'gh');
+            assert(asked && asked.args.join(' ') === `pr list --head ${branch} --state open --json number` && asked.open, `gh was asked ${JSON.stringify(asked)}`);
+            assert(existsSync(wt) && listsWorktree(repo, wt), 'the worktree was removed');
+          } finally {
+            rmSync(ctx.s.ghOpen, { force: true });
+            rmSync(origin, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+          }
+        });
+      },
+    },
+  ];
+}
+
+// ---------- sessions and items, both ways (SA-437) ----------
+// A block of its own: its items are in a project of their own (LINK), so their keys are known before the seed runs and
+// the session logs that name them can be written with the sandbox. Every item is a todo with an assignee, so none is
+// ready, in progress or closed, and the Agent Vault view's scenarios above see the groups they expect.
+
+const LINK_BRANCH = {
+  row: 'e2e-row-branch',
+  runOne: 'e2e-run-one',
+  runTwo: 'e2e-run-two',
+  panel: 'e2e-panel-branch',
+  search: 'e2e-search-branch',
+  copilotRow: 'e2e-copilot-row',
+  copilotRun: 'e2e-copilot-run',
+};
+const LINKED = { row: 'LINK-1', runOne: 'LINK-2', runTwo: 'LINK-3', panel: 'LINK-4', search: 'LINK-5', copilotRow: 'LINK-6', copilotRun: 'LINK-7' };
+const LINK_SUMMARY = {
+  row: 'E2E vault session row item',
+  runOne: 'E2E vault first run item',
+  runTwo: 'E2E vault second run item',
+  panel: 'E2E vault panel sessions item',
+  search: 'E2E vault sidebar search item',
+  copilotRow: 'E2E vault Copilot session item',
+  copilotRun: 'E2E vault Copilot run item',
+};
+
+async function seedSessionLinks(svc) {
+  await svc.createProject({ key: 'LINK', name: 'Linked work' });
+  for (const k of Object.keys(LINKED)) {
+    const { key } = await svc.createItem({ project: 'LINK', summary: LINK_SUMMARY[k], assignee: `core-worker@${LINK_BRANCH[k]}` });
+    if (key !== LINKED[k]) throw new Error(`the seed expected ${LINKED[k]}, not ${key}`);
+    await svc.addLink(key, { type: 'url', target: `https://github.com/example/e2e/tree/${LINK_BRANCH[k]}`, label: 'branch' });
+  }
+  await svc.addComment(LINKED.row, 'HANDOFF\nState: synthetic session handoff\nNext step: none', `core-worker@${LINK_BRANCH.row}`);
+}
+
+const iso = (hoursAgo, plusMs = 0) => new Date(Date.now() - hoursAgo * 3600_000 + plusMs).toISOString();
+const jsonl = (records) => records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+
+/** A two-record Claude Code session on `branch`, as Claude Code writes one, `hoursAgo` hours old; `extra` after it. */
+function linkedLog({ id, cwd }, { prompt, branch, hoursAgo = 24, extra = [] }) {
+  const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.332', gitBranch: branch };
+  const u1 = `${id.slice(0, 8)}-0000-4000-8000-000000000001`;
+  return jsonl([
+    { parentUuid: null, ...common, type: 'user', message: { role: 'user', content: prompt }, uuid: u1, timestamp: iso(hoursAgo) },
+    {
+      parentUuid: u1,
+      ...common,
+      type: 'assistant',
+      message: { model: 'claude-stand-in', id: `msg_link_${id.slice(-4)}`, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Ready when you are.' }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 5 } },
+      uuid: `${id.slice(0, 8)}-0000-4000-8000-000000000002`,
+      timestamp: iso(hoursAgo, 2000),
+    },
+    ...extra.map((r) => ({ ...common, ...r })),
+  ]);
+}
+
+/** A subagent run of session `id` that claims `key` as `agent`, `hoursAgo` hours ago, with its meta file. */
+function runFiles(id, { agentId, key, agent, hoursAgo }) {
+  const common = { isSidechain: true, agentId, sessionId: id, gitBranch: 'main', userType: 'external', version: '2.1.332' };
+  const call = `toolu_${agentId}`;
+  return {
+    [`${id}/subagents/agent-${agentId}.jsonl`]: jsonl([
+      { ...common, type: 'user', message: { role: 'user', content: `Build ${key}.` }, uuid: `${agentId}-u1`, timestamp: iso(hoursAgo) },
+      { ...common, type: 'assistant', message: { id: `msg_${agentId}_1`, role: 'assistant', model: 'claude-stand-in', content: [{ type: 'tool_use', id: call, name: 'mcp__agent-vault__vault_claim', input: { key, agent } }], usage: { input_tokens: 3, output_tokens: 5 } }, uuid: `${agentId}-a1`, timestamp: iso(hoursAgo, 1000) },
+      { ...common, type: 'user', message: { role: 'user', content: [{ tool_use_id: call, type: 'tool_result', content: [{ type: 'text', text: '{"claimed":true}' }] }] }, uuid: `${agentId}-u2`, timestamp: iso(hoursAgo, 2000) },
+      { ...common, type: 'assistant', message: { id: `msg_${agentId}_2`, role: 'assistant', model: 'claude-stand-in', content: [{ type: 'text', text: `Synthetic work on ${key} is done.` }], usage: { input_tokens: 3, output_tokens: 5 } }, uuid: `${agentId}-a2`, timestamp: iso(hoursAgo, 3000) },
+    ]),
+    [`${id}/subagents/agent-${agentId}.meta.json`]: JSON.stringify({ agentType: 'core-worker', description: `Build ${key}` }),
+  };
+}
+
+/**
+ * A Copilot CLI session (SA-457) on no git branch whose one vault write is a claim of `key` as `agent`: by its own
+ * thread, or with `run` by a `task` subagent run with that agent id. The record shapes are Copilot CLI 1.0.123's.
+ */
+function copilotVaultLog({ id, cwd }, { prompt, key, agent, run, hoursAgo = 24 }) {
+  const rec = (n, type, data, more = {}) => ({ type, data, id: `${id.slice(0, 8)}-c${n}`, timestamp: iso(hoursAgo, n * 1000), ...more });
+  const call = `call_e2e_${id.slice(-6)}`;
+  const task = `call_e2e_task_${id.slice(-6)}`;
+  const mine = run ? { agentId: run } : {};
+  const vault = { mcpServerName: 'agent-vault', mcpToolName: 'vault_claim' };
+  return jsonl([
+    rec(0, 'session.start', { sessionId: id, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.123', context: { cwd } }),
+    rec(1, 'user.message', { content: prompt, transformedContent: prompt }),
+    ...(run
+      ? [
+          rec(2, 'assistant.message', { messageId: 'm1', model: 'copilot-stand-in', content: '', toolRequests: [{ toolCallId: task, name: 'task', arguments: { description: `Build ${key}`, name: 'e2e-helper', agent_type: 'general-purpose', prompt: `Build ${key}.` }, type: 'function' }] }),
+          rec(3, 'tool.execution_start', { toolCallId: task, toolName: 'task', arguments: { description: `Build ${key}`, name: 'e2e-helper', agent_type: 'general-purpose', prompt: `Build ${key}.` } }),
+          rec(4, 'subagent.started', { toolCallId: task, agentName: 'general-purpose', agentDisplayName: 'e2e-helper', agentDescription: `Build ${key}`, agentType: 'general-purpose' }, mine),
+          rec(5, 'user.message', { content: `Build ${key}.`, transformedContent: `Build ${key}.` }, mine),
+        ]
+      : []),
+    rec(6, 'assistant.message', { messageId: 'm2', model: 'copilot-stand-in', content: '', toolRequests: [{ toolCallId: call, name: 'agent-vault-vault_claim', arguments: { key, agent }, type: 'function', ...vault }] }, mine),
+    rec(7, 'tool.execution_start', { toolCallId: call, toolName: 'agent-vault-vault_claim', arguments: { key, agent }, ...vault }, mine),
+    rec(8, 'tool.execution_complete', { toolCallId: call, success: true, result: { content: '{"claimed":true}', structuredContent: '{"claimed":true}' } }, mine),
+    rec(9, 'assistant.message', { messageId: 'm3', model: 'copilot-stand-in', content: `Synthetic work on ${key} is done.`, toolRequests: [] }, mine),
+    ...(run
+      ? [
+          rec(10, 'subagent.completed', { toolCallId: task, agentName: 'general-purpose', agentDisplayName: 'e2e-helper', totalToolCalls: 1 }, mine),
+          rec(11, 'tool.execution_complete', { toolCallId: task, success: true, result: { content: 'Done.', detailedContent: 'Done.' } }),
+          rec(12, 'assistant.message', { messageId: 'm4', model: 'copilot-stand-in', content: 'The helper is done.', toolRequests: [] }),
+        ]
+      : []),
+  ]);
+}
+
+/** Runs `fn(side)` with the folder set and the sessions sidebar shown, so the sidebar holds the vault. */
+function withLinks(ctx, fn) {
+  return withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => fn(await sidebar(ctx)));
+}
+
+/** A vault chip naming `key` in its tooltip (a title, or the data-tip tooltip.js moves it to). */
+const chipFor = (key) => `.chip.vault:is([data-tip*="${key}:"], [title*="${key}:"])`;
+/** The run's own transcript tab, by the chip back to its session, once it shows `key`'s vault chip. */
+const runTab = (ctx, key) => frameWith(ctx.page, `.hero .chips .chip.parent ~ ${chipFor(key)}`, `the run's tab with ${key}'s chip`, 20_000);
+
+function sessionLinkScenarios() {
+  const rowPrompt = 'E2E vault session row chip';
+  const transcriptPrompt = 'E2E vault transcript chip and handoff';
+  const runsPrompt = 'E2E vault session runs items';
+  const panelPrompt = 'E2E vault item sessions';
+  const noFolderPrompt = 'E2E vault session no folder';
+  const searchPrompt = 'E2E vault session search';
+  const copilotRowPrompt = 'E2E vault Copilot session row chip';
+  const copilotRunPrompt = 'E2E vault Copilot run chip';
+  return [
+    {
+      // vault:KEY in the sidebar search (SA-456): the session on the item's branch and one that only commented on it,
+      // the second marked "touched"; with a word as well, only the sessions both hold for. Then the same in the Search
+      // Sessions quick pick (SA-461).
+      name: 'vault-session-search',
+      prompt: searchPrompt,
+      log: (x) => linkedLog(x, { prompt: searchPrompt, branch: LINK_BRANCH.search }),
+      async run(ctx) {
+        // A reviewer's session that only commented on the item, written now so no other scenario lists it.
+        const touchedId = 'e2e00000-0000-4000-8000-000000456456';
+        const touchedFile = path.join(ctx.s.claudeConfig, 'projects', projectDirName(ctx.s.work), `${touchedId}.jsonl`);
+        const call = 'toolu_e2e_search_touched';
+        writeFileSync(
+          touchedFile,
+          linkedLog({ id: touchedId, cwd: ctx.s.work }, {
+            prompt: 'E2E vault search reviewer session',
+            branch: 'main',
+            hoursAgo: 2,
+            extra: [
+              { type: 'assistant', message: { id: 'msg_e2e_search_touched', role: 'assistant', model: 'claude-stand-in', content: [{ type: 'tool_use', id: call, name: 'mcp__agent-vault__vault_add_comment', input: { key: LINKED.search, author: 'reviewer', body: 'A synthetic review' } }], usage: { input_tokens: 3, output_tokens: 5 } }, uuid: 'e2e-search-touched-a', timestamp: iso(2, 5000) },
+              { type: 'user', message: { role: 'user', content: [{ tool_use_id: call, type: 'tool_result', content: '{}' }] }, uuid: 'e2e-search-touched-u', timestamp: iso(2, 6000) },
+            ],
+          }),
+        );
+        // A session in the same folder linked to no item, with the reviewer's words in its title: vault:LINK-5 has to
+        // hide it, so no list check can pass on the words alone, or before any results have come back.
+        const unlinkedId = 'e2e00000-0000-4000-8000-000000456457';
+        const unlinkedFile = path.join(ctx.s.claudeConfig, 'projects', projectDirName(ctx.s.work), `${unlinkedId}.jsonl`);
+        writeFileSync(
+          unlinkedFile,
+          linkedLog({ id: unlinkedId, cwd: ctx.s.work }, { prompt: 'E2E vault search unlinked reviewer session', branch: 'e2e-unlinked-branch', hoursAgo: 2 }),
+        );
+        const owner = `.card[data-id$=":${ctx.id}"]`;
+        const toucher = `.card[data-id$=":${touchedId}"]`;
+        try {
+          await withLinks(ctx, async (side) => {
+            await waitFor("the owner's item tag", () => side.$(`${owner} .tag.vault`).catch(() => null), 20_000);
+            await waitFor('the reviewer session in the list', () => side.$(toucher).catch(() => null), 20_000);
+            await waitFor('the unlinked session in the list', () => side.$(`.card[data-id$=":${unlinkedId}"]`).catch(() => null), 20_000);
+            assert(await side.$('[data-insert="vault:"]'), 'the filter help has no vault:');
+            const shown = () => side.$$eval('.card:not(.skeleton)', (els) => els.map((e) => e.dataset.id.slice(e.dataset.id.lastIndexOf(':') + 1)).sort());
+            const showsOnly = async (query, ids) => {
+              await side.fill('#q', query);
+              const want = JSON.stringify([...ids].sort());
+              await waitFor(`searching ${query} to show ${want}`, async () => JSON.stringify(await shown()) === want, 15_000).catch(async () => {
+                throw new Error(`searching ${query} shows ${JSON.stringify(await shown())}, not ${want}`);
+              });
+            };
+            try {
+              await showsOnly(`vault:${LINKED.search.toLowerCase()}`, [ctx.id, touchedId]);
+              // The reviewer's row says it only touched the item; the owner's own tag names it already, with no second one.
+              const mark = () => side.$eval(`${toucher} .tag.vault-match.touched`, (el) => el.textContent.trim()).catch(() => '');
+              await waitFor('the reviewer row marked touched', async () => (await mark()) === `touched ${LINKED.search}`, 15_000).catch(async () => {
+                throw new Error(`the reviewer's row is marked "${await mark()}"`);
+              });
+              assert((await side.$eval(`${owner} .tag.vault`, (el) => el.textContent.trim())) === LINKED.search, "the owner's tag does not name the item");
+              assert(!(await side.$(`${owner} .tag.vault-match`)), 'the owner has a second tag for the item');
+              await showsOnly(`vault:${LINKED.search} reviewer`, [touchedId]);
+              await showsOnly(`vault:${LINKED.search} -reviewer`, [ctx.id]);
+            } finally {
+              await side.fill('#q', '');
+              await side.press('#q', 'Escape');
+            }
+            // The same search in SessionsAI: Search Sessions… (SA-461), while the sidebar holds the vault: the same two
+            // sessions, the reviewer's marked touched at the start of its description and the owner's worked on.
+            await openCommandPalette(ctx.page);
+            await ctx.page.keyboard.type('SessionsAI: Search Sessions');
+            const widget = ctx.page.locator('.quick-input-widget');
+            const command = widget.locator('.quick-input-list .monaco-list-row').filter({ has: ctx.page.locator('.label-name', { hasText: /^\s*SessionsAI: Search Sessions…\s*$/ }) }).first();
+            await command.waitFor({ state: 'visible', timeout: 10_000 });
+            await command.click();
+            const input = widget.locator('.quick-input-box input').first();
+            await waitFor('the session search picker', async () => ((await input.getAttribute('placeholder')) || '').includes('vault:SA-12'), 10_000, 150);
+            try {
+              await ctx.page.keyboard.type(`vault:${LINKED.search}`);
+              const rows = () =>
+                widget.locator('.quick-input-list .monaco-list-row').evaluateAll((els) =>
+                  els.map((r) => ({
+                    label: (r.querySelector('.label-name')?.textContent || '').trim(),
+                    description: (r.querySelector('.label-description')?.textContent || '').replace(/\s+/g, ' ').trim(),
+                  })),
+                );
+              const reviewer = 'E2E vault search reviewer session';
+              const want = JSON.stringify([reviewer, searchPrompt].sort());
+              await waitFor(`the picker to list ${want}`, async () => JSON.stringify((await rows()).map((r) => r.label).sort()) === want, 15_000).catch(async () => {
+                throw new Error(`the picker lists ${JSON.stringify(await rows())}, not ${want}`);
+              });
+              const listed = await rows();
+              const touched = listed.find((r) => r.label === reviewer).description;
+              const owned = listed.find((r) => r.label === searchPrompt).description;
+              assert(touched.startsWith(`touched ${LINKED.search} · `), `the reviewer's row says "${touched}"`);
+              assert(owned.startsWith(`worked on ${LINKED.search} · `) && !owned.includes('touched'), `the owner's row says "${owned}"`);
+            } finally {
+              await ctx.page.keyboard.press('Escape');
+            }
+          });
+        } finally {
+          rmSync(touchedFile, { force: true });
+          rmSync(unlinkedFile, { force: true });
+        }
+      },
+    },
+    {
+      // A session the user ran on an item's branch: the row's tag names the item, opens it, and follows its status.
+      name: 'vault-session-row-chip',
+      prompt: rowPrompt,
+      log: (x) => linkedLog(x, { prompt: rowPrompt, branch: LINK_BRANCH.row }),
+      async run(ctx) {
+        await withLinks(ctx, async (side) => {
+          const card = `.card[data-id$=":${ctx.id}"]`;
+          await waitFor("the row's item tag", () => side.$(`${card} .tag.vault.s-todo`).catch(() => null), 20_000);
+          // tooltip.js moves a title to data-tip.
+          const tag = await side.$eval(`${card} .tag.vault`, (el) => ({ text: el.textContent.trim(), tip: el.dataset.tip || el.title }));
+          assert(tag.text === LINKED.row, `the tag says ${tag.text}`);
+          assert(tag.tip.includes(LINK_SUMMARY.row) && tag.tip.includes('To do'), `the tag's tooltip is ${tag.tip}`);
+          await clickCardAction(side, card, 'openVaultItem');
+          await itemPanel(ctx, LINKED.row);
+          try {
+            await withOutsideWriter(ctx.s, (svc) => svc.transition(LINKED.row, 'in_progress'));
+            await waitFor('the tag to follow the item to In progress', () => side.$(`${card} .tag.vault.s-in_progress`).catch(() => null), 15_000);
+          } finally {
+            await withOutsideWriter(ctx.s, async (svc) => {
+              if (svc.read((v) => v.getItem(LINKED.row)).status !== 'todo') await svc.transition(LINKED.row, 'todo');
+            });
+          }
+          await waitFor('the tag back at To do', () => side.$(`${card} .tag.vault.s-todo`).catch(() => null), 15_000);
+        });
+      },
+    },
+    {
+      // The transcript header's chip opens the item; Session details has the item and its latest HANDOFF.
+      name: 'vault-transcript-chip-and-handoff',
+      prompt: transcriptPrompt,
+      log: (x) => linkedLog(x, { prompt: transcriptPrompt, branch: LINK_BRANCH.row }),
+      async run(ctx) {
+        await withLinks(ctx, async (side) => {
+          await waitFor("the row's item tag", () => side.$(`.card[data-id$=":${ctx.id}"] .tag.vault`).catch(() => null), 20_000);
+          const frame = await openTranscript(ctx);
+          await waitFor('the header chip', () => frame.$('.hero .chips .chip.vault').catch(() => null), 15_000);
+          const chip = await frame.$eval('.hero .chips .chip.vault', (el) => el.textContent.replace(/\s+/g, ' ').trim());
+          assert(chip.startsWith(LINKED.row) && chip.includes('To do'), `the chip says ${chip}`);
+          const details = await frame.$eval('[data-section="vaultItems"]', (el) => el.textContent.replace(/\s+/g, ' '));
+          for (const want of [LINKED.row, LINK_SUMMARY.row, 'Latest HANDOFF', `core-worker@${LINK_BRANCH.row}`, 'State: synthetic session handoff']) {
+            assert(details.includes(want), `Session details has no "${want}": ${details.slice(0, 300)}`);
+          }
+          await frame.click('.hero .chips .chip.vault');
+          await itemPanel(ctx, LINKED.row);
+        });
+      },
+    },
+    {
+      // An orchestrator whose two worker runs claimed two items: "2 items" on its row, a picker, and each run's tab
+      // with its own item's chip, reached from the item panel's Sessions section.
+      name: 'vault-session-runs-items',
+      prompt: runsPrompt,
+      log: (x) => linkedLog(x, { prompt: runsPrompt, branch: 'main' }),
+      files: ({ id }) => ({
+        ...runFiles(id, { agentId: 'e2erunone000000001', key: LINKED.runOne, agent: `core-worker@${LINK_BRANCH.runOne}`, hoursAgo: 23 }),
+        ...runFiles(id, { agentId: 'e2eruntwo000000002', key: LINKED.runTwo, agent: `core-worker@${LINK_BRANCH.runTwo}`, hoursAgo: 22 }),
+      }),
+      async run(ctx) {
+        await withLinks(ctx, async (side) => {
+          const card = `.card[data-id$=":${ctx.id}"]`;
+          await waitFor('the "2 items" tag', async () => /2 items/.test((await side.$eval(`${card} .tag.vault-runs`, (el) => el.textContent).catch(() => '')) || ''), 20_000);
+          assert(!(await side.$(`${card} .tag.vault`)), 'an orchestrator row has an item tag of its own');
+          await clickCardAction(side, card, 'pickVaultItem');
+          const rows = await pickerRows(ctx, 'Agent vault items of');
+          assert(rows.some((r) => r.includes(LINKED.runOne)) && rows.some((r) => r.includes(LINKED.runTwo)), `the picker lists ${JSON.stringify(rows)}`);
+          await pickRow(ctx, LINKED.runOne, { prefix: true });
+          const panel = await itemPanel(ctx, LINKED.runOne);
+          await waitFor('the run in the Sessions section', () => panel.$('[data-section="sessions"] .session-row').catch(() => null), 15_000);
+          const row = await panel.$eval('[data-section="sessions"] .session-row', (el) => el.textContent.replace(/\s+/g, ' ').trim());
+          assert(row.includes(`core-worker run in ${runsPrompt}`) && row.includes('claimed'), `the Sessions row says ${row}`);
+          await panel.click('[data-section="sessions"] .session-row');
+          const run = await runTab(ctx, LINKED.runOne);
+          assert(!(await run.$(chipFor(LINKED.runTwo))), "the run's tab shows the other run's item");
+        });
+      },
+    },
+    {
+      // A Copilot CLI session (SA-457) on no branch that claimed an item through the agent vault tools: its row's tag
+      // and its transcript's chip name the item, and the item panel's Sessions section lists it.
+      name: 'vault-copilot-session-row-chip',
+      prompt: copilotRowPrompt,
+      source: 'copilot-cli',
+      log: (x) => copilotVaultLog(x, { prompt: copilotRowPrompt, key: LINKED.copilotRow, agent: `core-worker@${LINK_BRANCH.copilotRow}` }),
+      async run(ctx) {
+        await withLinks(ctx, async (side) => {
+          const card = `.card[data-id$=":${ctx.id}"]`;
+          await waitFor("the Copilot row's item tag", () => side.$(`${card} .tag.vault`).catch(() => null), 20_000);
+          const tag = await side.$eval(`${card} .tag.vault`, (el) => ({ text: el.textContent.trim(), tip: el.dataset.tip || el.title }));
+          assert(tag.text === LINKED.copilotRow, `the tag says ${tag.text}`);
+          assert(tag.tip.includes(LINK_SUMMARY.copilotRow), `the tag's tooltip is ${tag.tip}`);
+          const frame = await openTranscript(ctx);
+          await waitFor('the header chip', () => frame.$('.hero .chips .chip.vault').catch(() => null), 15_000);
+          const chip = await frame.$eval('.hero .chips .chip.vault', (el) => el.textContent.replace(/\s+/g, ' ').trim());
+          assert(chip.startsWith(LINKED.copilotRow), `the chip says ${chip}`);
+          await frame.click('.hero .chips .chip.vault');
+          const panel = await itemPanel(ctx, LINKED.copilotRow);
+          await waitFor('the session in the Sessions section', () => panel.$('[data-section="sessions"] .session-row').catch(() => null), 15_000);
+          const rows = await panel.$$eval('[data-section="sessions"] .session-row', (els) => els.map((e) => e.textContent.replace(/\s+/g, ' ').trim()));
+          assert(rows.length === 1 && rows[0].includes(copilotRowPrompt) && rows[0].includes('claimed'), `the Sessions rows are ${JSON.stringify(rows)}`);
+        });
+      },
+    },
+    {
+      // A Copilot CLI session (SA-457) whose `task` run claimed an item: "1 item" on the row, and the item panel's run
+      // row opens the run's own tab with the item's chip.
+      name: 'vault-copilot-run-chip',
+      prompt: copilotRunPrompt,
+      source: 'copilot-cli',
+      log: (x) =>
+        copilotVaultLog(x, { prompt: copilotRunPrompt, key: LINKED.copilotRun, agent: `core-worker@${LINK_BRANCH.copilotRun}`, run: 'e2ec0911-0000-4000-8000-000000000457', hoursAgo: 23 }),
+      async run(ctx) {
+        await withLinks(ctx, async (side) => {
+          const card = `.card[data-id$=":${ctx.id}"]`;
+          await waitFor('the "1 item" tag', async () => /1 item/.test((await side.$eval(`${card} .tag.vault-runs`, (el) => el.textContent).catch(() => '')) || ''), 20_000);
+          assert(!(await side.$(`${card} .tag.vault`)), 'the row has an item tag of its own');
+          await openItemFromPalette(ctx, LINKED.copilotRun);
+          const panel = await itemPanel(ctx, LINKED.copilotRun);
+          await waitFor('the run in the Sessions section', () => panel.$('[data-section="sessions"] .session-row').catch(() => null), 15_000);
+          const row = await panel.$eval('[data-section="sessions"] .session-row', (el) => el.textContent.replace(/\s+/g, ' ').trim());
+          assert(row.includes(copilotRunPrompt) && row.includes('claimed'), `the Sessions row says ${row}`);
+          await panel.click('[data-section="sessions"] .session-row');
+          await runTab(ctx, LINKED.copilotRun);
+        });
+      },
+    },
+    {
+      // The item panel lists the session on its branch and a run that claimed it, newest first, each opening its own
+      // tab; a session that only commented on it is behind the toggle.
+      name: 'vault-item-sessions',
+      prompt: panelPrompt,
+      log: (x) => linkedLog(x, { prompt: panelPrompt, branch: LINK_BRANCH.panel, hoursAgo: 3 }),
+      files: ({ id }) => runFiles(id, { agentId: 'e2epanelrun0000003', key: LINKED.panel, agent: `core-worker@${LINK_BRANCH.panel}`, hoursAgo: 1 }),
+      async run(ctx) {
+        // A reviewer's session that only commented on the item, written now so no other scenario lists it.
+        const touchedId = 'e2e00000-0000-4000-8000-000000437437';
+        const touchedFile = path.join(ctx.s.claudeConfig, 'projects', projectDirName(ctx.s.work), `${touchedId}.jsonl`);
+        const call = 'toolu_e2e_touched';
+        writeFileSync(
+          touchedFile,
+          linkedLog({ id: touchedId, cwd: ctx.s.work }, {
+            prompt: 'E2E vault reviewer session',
+            branch: 'main',
+            hoursAgo: 2,
+            extra: [
+              { type: 'assistant', message: { id: 'msg_e2e_touched', role: 'assistant', model: 'claude-stand-in', content: [{ type: 'tool_use', id: call, name: 'mcp__agent-vault__vault_add_comment', input: { key: LINKED.panel, author: 'reviewer', body: 'A synthetic review' } }], usage: { input_tokens: 3, output_tokens: 5 } }, uuid: 'e2e-touched-a', timestamp: iso(2, 5000) },
+              { type: 'user', message: { role: 'user', content: [{ tool_use_id: call, type: 'tool_result', content: '{}' }] }, uuid: 'e2e-touched-u', timestamp: iso(2, 6000) },
+            ],
+          }),
+        );
+        try {
+          await withLinks(ctx, async () => {
+            await openItemFromPalette(ctx, LINKED.panel);
+            let panel = await itemPanel(ctx, LINKED.panel);
+            const rows = () => panel.$$eval('[data-section="sessions"] .session-row', (els) => els.map((e) => [e.querySelector('.stitle').textContent, e.querySelector('.stag').textContent]));
+            await waitFor('the session and the run, and the toggle', async () => (await rows()).length === 2 && !!(await panel.$('[data-touched]')), 20_000).catch(async () => {
+              throw new Error(`the Sessions section shows ${JSON.stringify(await rows())}`);
+            });
+            assert(
+              JSON.stringify(await rows()) === JSON.stringify([[`core-worker run in ${panelPrompt}`, 'claimed'], [panelPrompt, 'on its branch']]),
+              `the rows, newest first, are ${JSON.stringify(await rows())}`,
+            );
+            assert(/Show 1 session that only touched it/.test(await panel.$eval('[data-touched]', (el) => el.textContent)), 'the toggle does not say 1 session');
+            await panel.click('[data-touched]');
+            await waitFor('the touched session', async () => (await rows()).some(([t, tag]) => t === 'E2E vault reviewer session' && tag === 'touched'), 10_000);
+
+            // The session's row opens its transcript; the run's, the run's own tab.
+            await panel.click(`[data-section="sessions"] .session-row:has(.stag.t-on-its-branch)`);
+            await transcript(ctx);
+            await tabs(ctx, LINKED.panel).first().click();
+            panel = await itemPanel(ctx, LINKED.panel);
+            await panel.click(`[data-section="sessions"] .session-row:has(.stag.t-claimed)`);
+            await runTab(ctx, LINKED.panel);
+          });
+        } finally {
+          rmSync(touchedFile, { force: true });
+        }
+      },
+    },
+    {
+      // With no vault folder: the same kind of session shows no tag, no chip and no Vault items section.
+      name: 'vault-session-no-folder',
+      prompt: noFolderPrompt,
+      log: (x) => linkedLog(x, { prompt: noFolderPrompt, branch: LINK_BRANCH.row }),
+      files: ({ id }) => runFiles(id, { agentId: 'e2enofolder0000004', key: LINKED.runTwo, agent: `core-worker@${LINK_BRANCH.runTwo}`, hoursAgo: 23 }),
+      async run(ctx) {
+        await withSetting(ctx, FOLDER, undefined, async () => {
+          const side = await sidebar(ctx);
+          const card = `.card[data-id$=":${ctx.id}"]`;
+          // Time for a vault an earlier scenario left open to be let go of, and the rows drawn again.
+          await new Promise((r) => setTimeout(r, 2_000));
+          assert(!(await side.$(`${card} .tag.vault, ${card} .tag.vault-runs`)), 'a vault tag with no folder');
+          const frame = await openTranscript(ctx);
+          await new Promise((r) => setTimeout(r, 500));
+          assert(!(await frame.$('.chip.vault, .chip.vault-runs, [data-section="vaultItems"]')), 'a vault chip or section with no folder');
+        });
+      },
+    },
+  ];
+}
+
+/** The item as it is on disk now, read by the runner's own VaultService. */
+const onDisk = (ctx, key) => withOutsideWriter(ctx.s, async (svc) => svc.read((v) => v.getItem(key)));
+
+/** A header chip's text ('status', 'prio', 'assignee'). */
+const chipText = (frame, cls) => frame.$eval(`.chip.${cls}`, (el) => el.textContent.trim()).catch(() => '');
+
+/**
+ * Runs `fn(frame, key)` on a throwaway item made by the outside writer and opened from the view, then deletes it, so
+ * the seeded items and the other scenarios' rows never change, and the edits (which cannot all be undone) go with it.
+ */
+async function withThrowaway(ctx, summary, more, fn) {
+  let key;
+  try {
+    await withVault(ctx, async (view) => {
+      key = await withOutsideWriter(ctx.s, async (svc) => (await svc.createItem({ project: 'DEMO', summary, ...more })).key);
+      await waitFor(`${key} in the view`, () => view.$(`.row[data-key="${key}"]`).catch(() => null), 15_000);
+      await view.click(`.row[data-key="${key}"]`);
+      await fn(await itemPanel(ctx, key), key);
+    });
+  } finally {
+    if (key) await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false)).catch(() => undefined);
+  }
+}
+
+/** Waits for the quick pick titled `title` and returns its rows' text. */
+async function pickerRows(ctx, title) {
+  const box = ctx.page.locator('.quick-input-widget');
+  await waitFor(`the picker "${title}"`, async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes(title), 10_000);
+  const rows = box.locator('.quick-input-list .monaco-list-row');
+  await rows.first().waitFor({ state: 'visible', timeout: 10_000 });
+  return (await rows.locator('.label-name').allTextContents()).map((t) => t.trim());
+}
+
+/**
+ * Clicks the picker's row whose label is `text` (in a multi-select, that ticks or unticks it); with `prefix`, whose
+ * label starts with it. Exact by default, so High is never taken for Highest.
+ */
+async function pickRow(ctx, text, { prefix = false } = {}) {
+  const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const name = ctx.page.locator('.label-name', { hasText: new RegExp(`^\\s*${escaped}${prefix ? '' : '\\s*$'}`) });
+  const row = ctx.page.locator('.quick-input-widget .quick-input-list .monaco-list-row').filter({ has: name }).first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
+}
+
+/** Waits for the input box titled `title` and returns its input. */
+async function inputBox(ctx, title) {
+  const box = ctx.page.locator('.quick-input-widget');
+  await waitFor(`the input box "${title}"`, async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes(title) && !(await box.locator('.quick-input-list .monaco-list-row').first().isVisible().catch(() => false)), 10_000);
+  return box.locator('.quick-input-box input').first();
+}
+
+/** The editor tabs whose label has `text`. */
+const tabs = (ctx, text) => ctx.page.locator('.part.editor .tabs-container .tab', { hasText: text });
+
+const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
+
+/** The item panel's frame for `key`, once it shows the item. */
+function itemPanel(ctx, key) {
+  return frameWith(ctx.page, `#app[data-key="${key}"] .head`, `the item panel of ${key}`, 20_000);
+}
+
+/** Runs the palette command whose label has `label`. */
+async function runCommand(ctx, label) {
+  await openCommandPalette(ctx.page);
+  await ctx.page.keyboard.type(label);
+  const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: label }).first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
+}
+
+/** Runs SessionsAI: Open Agent Vault Item… from the palette and types `key` into its box. */
+async function openItemFromPalette(ctx, key) {
+  await openCommandPalette(ctx.page);
+  await ctx.page.keyboard.type('Open Agent Vault Item');
+  const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'Open Agent Vault Item' }).first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
+  const box = ctx.page.locator('.quick-input-widget');
+  await waitFor('the key box', async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes('Open Agent Vault Item'), 10_000);
+  await box.locator('.quick-input-box input').fill(key);
+  await box.locator('.quick-input-box input').press('Enter');
+}
+
+export default {
+  name: 'vault',
+  seed,
+  scenarios,
+};

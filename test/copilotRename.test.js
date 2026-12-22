@@ -7,6 +7,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const {
+  chatReplyingRenameMessage,
+  chatStepBeforeRename,
   CopilotSessionOpenError,
   copilotSessionDir,
   copilotSessionHolders,
@@ -237,4 +239,19 @@ test('a session folder with no workspace.yaml is refused with a reason', async (
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   await assert.rejects(renameCopilotSession(dir, 'Renamed', () => false), /no workspace\.yaml/);
   assert.deepEqual(fs.readdirSync(dir), ['events.jsonl']);
+});
+
+test('a Chat here tab: an idle chat is ended before the rename, a replying one refuses it, none goes straight on', () => {
+  assert.equal(chatStepBeforeRename({ holds: false, replying: false }), 'none');
+  assert.equal(chatStepBeforeRename({ holds: true, replying: false }), 'end');
+  assert.equal(chatStepBeforeRename({ holds: true, replying: true }), 'refuse');
+  // An ended chat still finishing its reply holds no tab but still replies.
+  assert.equal(chatStepBeforeRename({ holds: false, replying: true }), 'refuse');
+});
+
+test("the mid-reply refusal names the Chat here tab and the session, not Copilot CLI's /rename", () => {
+  const text = chatReplyingRenameMessage('Fix the parser');
+  assert.match(text, /Chat here tab with "Fix the parser"/);
+  assert.match(text, /once the reply has finished/);
+  assert.doesNotMatch(text, /\/rename/);
 });

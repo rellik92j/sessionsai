@@ -9,11 +9,12 @@
 // scenarios find theirs by id (and by the word "otools" in their titles) and ignore every other card. Each puts back
 // what it changed (source chips, search box, tabs).
 
-import { mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { assert, clickCardAction, clickMenuItem, copied, events, frameWith, isExtensionTrace, logPath, selectText, waitFor, sidebar } from '../harness.mjs';
-import { CHAT_HERE_CONTINUE_TIP, withSetting } from './resume.mjs';
+import { assertVaultEntry, CHAT_HERE_CONTINUE_TIP, withAgentVault, withSetting } from './resume.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DAY = 24 * 3600 * 1000;
@@ -255,6 +256,154 @@ function writeCopilotImages(s, folder) {
   utimesSync(file, new Date(start + 70_000), new Date(start + 70_000));
 }
 
+// A Copilot CLI session whose agent ran subagents (SA-343), in the record shapes of test/fixtures/copilot-cli-subagents:
+// one that searched and replied, and one whose log has no end yet. The runs' records carry their `agentId` and sit in
+// the session's own log. Its title and text avoid the other sessions' search words.
+const SUBAGENTS = 'e2e0070a-0000-4000-8000-000000000006';
+const SUBAGENTS_TITLE = 'Osubagents Copilot run check';
+const SUBAGENTS_PROMPTS = ['Osubagents where does the parser read lines?', 'Osubagents watch the build for me'];
+const SUB_DONE = 'e2e0070a-a9e0-4000-8000-000000000001';
+const SUB_OPEN = 'e2e0070a-a9e0-4000-8000-000000000002';
+const SUB_REPLY = 'Osubagents found readLine in src/reader.ts.';
+const SUB_PROMPT = 'Find the function that reads the log one line at a time.';
+const SUB_OPEN_PROMPT = 'Watch the build until it ends.';
+const subagentsLog = (s) => path.join(s.copilot, 'session-state', SUBAGENTS, 'events.jsonl');
+
+function writeCopilotSubagents(s, folder) {
+  const dir = path.join(s.copilot, 'session-state', SUBAGENTS);
+  mkdirSync(dir, { recursive: true });
+  const start = NOW - DAY - 2 * 3600 * 1000;
+  const at = (sec) => new Date(start + sec * 1000).toISOString();
+  let n = 0;
+  const rec = (sec, type, data, agentId) => ({ type, data, ...(agentId ? { agentId } : {}), id: `os${String(++n).padStart(4, '0')}`, timestamp: at(sec) });
+  const task = (id, description, prompt, type) => ({ toolCallId: id, name: 'task', arguments: { description, prompt, agent_type: type, name: 'helper', mode: 'sync' }, type: 'function' });
+  const done = task('call_find', 'Find the line reader', SUB_PROMPT, 'explore');
+  const open = task('call_watch', 'Watch the build', SUB_OPEN_PROMPT, 'general-purpose');
+  const source = `agent-${SUBAGENTS}`;
+  const usage = (sec, agentId) =>
+    rec(sec, 'session.usage_record', { usage: { accounting: { usageId: `osub-${sec}` }, model: 'claude-haiku-4.5', initiator: 'sub-agent', inputTokens: 2000, outputTokens: 30, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningEffort: 'high', interactionType: 'conversation-subagent' } }, agentId);
+  const records = [
+    rec(0, 'session.start', { sessionId: SUBAGENTS, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.123', context: { cwd: folder } }),
+    rec(5, 'user.message', { content: SUBAGENTS_PROMPTS[0], attachments: [] }),
+    rec(6, 'assistant.message', { messageId: 'm1', model: 'claude-sonnet-4.5', content: '', toolRequests: [done] }),
+    rec(6, 'tool.execution_start', { toolCallId: done.toolCallId, toolName: 'task', arguments: done.arguments }),
+    rec(7, 'subagent.started', { toolCallId: done.toolCallId, agentName: 'explore', agentDisplayName: 'helper', agentDescription: done.arguments.description, agentType: 'explore', executionMode: 'sync', resumable: false }, SUB_DONE),
+    rec(7, 'subagent.configured', { model: 'claude-haiku-4.5', multiTurn: true, reasoningEffort: 'high' }, SUB_DONE),
+    rec(7, 'user.message', { content: SUB_PROMPT, source }, SUB_DONE),
+    usage(8, SUB_DONE),
+    rec(8, 'assistant.message', { messageId: 's1', model: 'claude-haiku-4.5', content: 'Osubagents searching now.', toolRequests: [{ toolCallId: 'call_grep', name: 'grep', arguments: { pattern: 'readLine' }, type: 'function' }] }, SUB_DONE),
+    rec(9, 'tool.execution_complete', { toolCallId: 'call_grep', success: true, result: { content: 'src/reader.ts:12: function readLine()' } }, SUB_DONE),
+    usage(10, SUB_DONE),
+    rec(10, 'assistant.message', { messageId: 's2', model: 'claude-haiku-4.5', content: SUB_REPLY, toolRequests: [], phase: 'final_answer' }, SUB_DONE),
+    rec(11, 'subagent.completed', { toolCallId: done.toolCallId, agentName: 'explore', agentDisplayName: 'helper', totalToolCalls: 1, totalTokens: 4060, durationMs: 4000 }, SUB_DONE),
+    rec(11, 'tool.execution_complete', { toolCallId: done.toolCallId, success: true, result: { content: SUB_REPLY }, toolTelemetry: { restrictedProperties: { agent_id: SUB_DONE } } }),
+    rec(12, 'assistant.message', { messageId: 'm2', model: 'claude-sonnet-4.5', content: 'The parser reads lines in readLine.', toolRequests: [] }),
+    rec(60, 'user.message', { content: SUBAGENTS_PROMPTS[1], attachments: [] }),
+    rec(61, 'assistant.message', { messageId: 'm3', model: 'claude-sonnet-4.5', content: '', toolRequests: [open] }),
+    rec(62, 'subagent.started', { toolCallId: open.toolCallId, agentName: 'general-purpose', agentDisplayName: 'helper', agentDescription: open.arguments.description, agentType: 'general-purpose', executionMode: 'sync', resumable: false }, SUB_OPEN),
+    rec(62, 'user.message', { content: SUB_OPEN_PROMPT, source }, SUB_OPEN),
+    rec(63, 'assistant.message', { messageId: 's3', model: 'claude-haiku-4.5', content: '', toolRequests: [{ toolCallId: 'call_build', name: 'bash', arguments: { command: 'npm run build', description: 'Build' }, type: 'function' }] }, SUB_OPEN),
+  ];
+  const file = path.join(dir, 'events.jsonl');
+  writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  writeFileSync(path.join(dir, 'workspace.yaml'), [`id: ${SUBAGENTS}`, `cwd: ${folder}`, `summary: "${SUBAGENTS_TITLE}"`, `created_at: ${at(0)}`, `updated_at: ${at(63)}`, ''].join('\n'));
+  utimesSync(file, new Date(start + 63_000), new Date(start + 63_000));
+}
+
+// A Copilot CLI session whose to-dos are in its session.db (SA-389), the table as Copilot CLI 1.0.123 makes it
+// (test/fixtures/copilot-cli-todos), written through the sql tool. Its title and text avoid the other sessions' words.
+const TODOS = 'e2e0070a-0000-4000-8000-000000000389';
+const TODOS_TITLE = 'Otodos Copilot poem plan';
+const TODOS_PROMPT = 'Otodos plan a short poem with to-dos';
+const todosDb = (s) => path.join(s.copilot, 'session-state', TODOS, 'session.db');
+const todosLog = (s) => path.join(s.copilot, 'session-state', TODOS, 'events.jsonl');
+const TODOS_SQL = readFileSync(new URL('../../fixtures/copilot-cli-todos/schema.sql', import.meta.url), 'utf8');
+
+/** Writes the session's to-do database from scratch: `rows` as [id, title, status]. */
+function writeTodosDb(s, rows) {
+  rmSync(todosDb(s), { force: true });
+  const db = new DatabaseSync(todosDb(s));
+  try {
+    db.exec(TODOS_SQL);
+    const add = db.prepare("INSERT INTO todos (id, title, status, created_at) VALUES (?, ?, ?, '2026-12-01 10:00:00')");
+    for (const r of rows) add.run(...r);
+  } finally {
+    db.close();
+  }
+}
+
+const TODO_ROWS = [
+  ['pick-topic', 'Otodos pick a topic', 'done'],
+  ['draft-lines', 'Otodos draft the lines', 'in_progress'],
+  ['polish', 'Otodos polish the wording', 'blocked'],
+  ['read-aloud', 'Otodos read it aloud', 'pending'],
+];
+
+function writeCopilotTodos(s, folder) {
+  const dir = path.join(s.copilot, 'session-state', TODOS);
+  mkdirSync(dir, { recursive: true });
+  const start = NOW - DAY - 3 * 3600 * 1000;
+  const at = (sec) => new Date(start + sec * 1000).toISOString();
+  let n = 0;
+  const rec = (sec, type, data) => ({ type, data, id: `od${String(++n).padStart(4, '0')}`, timestamp: at(sec) });
+  const query = "INSERT INTO todos (id, title, status) VALUES ('pick-topic', 'Otodos pick a topic', 'done'), ('draft-lines', 'Otodos draft the lines', 'in_progress');";
+  const sql = { toolCallId: 'call_sql_1', name: 'sql', arguments: { description: 'Plan the poem', query }, type: 'function' };
+  const records = [
+    rec(0, 'session.start', { sessionId: TODOS, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.123', context: { cwd: folder } }),
+    rec(5, 'user.message', { content: TODOS_PROMPT, attachments: [] }),
+    rec(6, 'assistant.message', { messageId: 'm1', model: 'claude-sonnet-4.5', content: '', toolRequests: [sql] }),
+    rec(6, 'tool.execution_start', { toolCallId: sql.toolCallId, toolName: 'sql', arguments: sql.arguments }),
+    rec(7, 'tool.execution_complete', { toolCallId: sql.toolCallId, success: true, result: { content: '2 row(s) inserted. Last inserted row ID: 2.' }, toolTelemetry: { properties: { queryType: 'INSERT' } } }),
+    rec(8, 'assistant.message', { messageId: 'm2', model: 'claude-sonnet-4.5', content: 'Otodos the plan is in place.', toolRequests: [] }),
+  ];
+  const file = path.join(dir, 'events.jsonl');
+  writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  writeFileSync(path.join(dir, 'workspace.yaml'), [`id: ${TODOS}`, `cwd: ${folder}`, `summary: "${TODOS_TITLE}"`, `created_at: ${at(0)}`, `updated_at: ${at(8)}`, ''].join('\n'));
+  writeTodosDb(s, TODO_ROWS);
+  utimesSync(file, new Date(start + 8_000), new Date(start + 8_000));
+}
+
+// A Copilot CLI session another agent wrote into (SA-386), in the record shapes of
+// test/fixtures/copilot-cli-agent-message: a background run's brief (its `agentId`, on its card), a message from that
+// run into the main conversation, and one from an agent the log never started. The top-level shape is from the
+// 1.0.122 schema only. Its title and text avoid the other sessions' search words.
+const AGENTMSG = 'e2e0070a-0000-4000-8000-000000000007';
+const AGENTMSG_TITLE = 'Oagentmsg Copilot relay check';
+const AGENTMSG_PROMPTS = ['Oagentmsg count the trees in each row', 'Oagentmsg how many in total?'];
+const AGENTMSG_RUN = 'e2e0070a-a9e0-4000-8000-000000000007';
+const AGENTMSG_FROM_RUN = 'Oagentmsg row two is fenced off, should I skip it?';
+const AGENTMSG_FROM_OTHER = 'Oagentmsg hello from an agent this log never started.';
+
+function writeCopilotAgentMessages(s, folder) {
+  const dir = path.join(s.copilot, 'session-state', AGENTMSG);
+  mkdirSync(dir, { recursive: true });
+  const start = NOW - DAY - 3 * 3600 * 1000;
+  const at = (sec) => new Date(start + sec * 1000).toISOString();
+  let n = 0;
+  const rec = (sec, type, data, agentId) => ({ type, data, ...(agentId ? { agentId } : {}), id: `oa${String(++n).padStart(4, '0')}`, timestamp: at(sec) });
+  const task = { toolCallId: 'call_scout', name: 'task', arguments: { description: 'Walk the rows', prompt: 'Walk each row and count the trees.', agent_type: 'explore', name: 'scout', mode: 'background' }, type: 'function' };
+  const records = [
+    rec(0, 'session.start', { sessionId: AGENTMSG, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.122', context: { cwd: folder } }),
+    rec(5, 'user.message', { content: AGENTMSG_PROMPTS[0], attachments: [] }),
+    rec(6, 'assistant.message', { messageId: 'm1', model: 'claude-sonnet-4.5', content: '', toolRequests: [task] }),
+    rec(6, 'tool.execution_start', { toolCallId: task.toolCallId, toolName: 'task', arguments: task.arguments }),
+    rec(7, 'subagent.started', { toolCallId: task.toolCallId, agentName: 'explore', agentDisplayName: 'scout', agentDescription: 'Walk the rows', agentType: 'explore', executionMode: 'background', resumable: false }, AGENTMSG_RUN),
+    rec(7, 'user.message', { content: task.arguments.prompt, source: `agent-${AGENTMSG}`, parentAgentTaskId: 't1', delivery: 'idle' }, AGENTMSG_RUN),
+    rec(8, 'tool.execution_complete', { toolCallId: task.toolCallId, success: true, result: { content: 'Started scout in the background.' } }),
+    rec(9, 'assistant.message', { messageId: 'm2', model: 'claude-sonnet-4.5', content: 'Scout is walking the rows.', toolRequests: [] }),
+    rec(20, 'user.message', { content: AGENTMSG_FROM_RUN, source: `agent-${AGENTMSG_RUN}`, parentAgentTaskId: 't1', delivery: 'idle' }),
+    rec(21, 'assistant.message', { messageId: 'm3', model: 'claude-sonnet-4.5', content: 'Skip row two.', toolRequests: [] }),
+    rec(30, 'user.message', { content: AGENTMSG_FROM_OTHER, source: 'agent-e2e0070a-dead-4000-8000-000000000009' }),
+    rec(31, 'subagent.completed', { toolCallId: task.toolCallId, agentName: 'explore', agentDisplayName: 'scout', totalToolCalls: 0 }, AGENTMSG_RUN),
+    rec(40, 'user.message', { content: AGENTMSG_PROMPTS[1], attachments: [] }),
+    rec(41, 'assistant.message', { messageId: 'm4', model: 'claude-sonnet-4.5', content: 'Twelve so far.', toolRequests: [] }),
+  ];
+  const file = path.join(dir, 'events.jsonl');
+  writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  writeFileSync(path.join(dir, 'workspace.yaml'), [`id: ${AGENTMSG}`, `cwd: ${folder}`, `summary: "${AGENTMSG_TITLE}"`, `created_at: ${at(0)}`, `updated_at: ${at(41)}`, ''].join('\n'));
+  utimesSync(file, new Date(start + 41_000), new Date(start + 41_000));
+}
+
 /** Writes the sessions into the sandbox. Run by the runner once, before VS Code starts. */
 function seed(s) {
   const cli = path.join(s.dir, 'work', 'otools-cli');
@@ -262,6 +411,12 @@ function seed(s) {
   const usage = path.join(s.dir, 'work', 'ousage-cli');
   const rename = path.join(s.dir, 'work', 'orename-cli');
   const images = path.join(s.dir, 'work', 'oimages-cli');
+  const subagents = path.join(s.dir, 'work', 'osubagents-cli');
+  const todos = path.join(s.dir, 'work', 'otodos-cli');
+  const agentmsg = path.join(s.dir, 'work', 'oagentmsg-cli');
+  mkdirSync(subagents, { recursive: true });
+  mkdirSync(todos, { recursive: true });
+  mkdirSync(agentmsg, { recursive: true });
   mkdirSync(cli, { recursive: true });
   mkdirSync(chat, { recursive: true });
   mkdirSync(usage, { recursive: true });
@@ -272,6 +427,9 @@ function seed(s) {
   writeCopilotUsage(s, usage);
   writeCopilotRename(s, rename);
   writeCopilotImages(s, images);
+  writeCopilotSubagents(s, subagents);
+  writeCopilotTodos(s, todos);
+  writeCopilotAgentMessages(s, agentmsg);
 }
 
 // ---------- steps ----------
@@ -655,6 +813,214 @@ const scenarios = [
     },
   },
   {
+    // SA-343: a Copilot CLI session's subagent runs as cards, as Claude Code's are: the run's prompt and messages off
+    // the main conversation, its reply on its card, and a run with no end shown running while Copilot CLI has the
+    // session open (a live inuse.<pid>.lock, this runner's process standing in for it).
+    name: 'other-tools-copilot-subagent-card',
+    prompt: 'E2E other tools copilot subagent card',
+    async run(ctx) {
+      const log = subagentsLog(ctx.s);
+      const original = readFileSync(log, 'utf8');
+      const lock = path.join(path.dirname(log), `inuse.${process.pid}.lock`);
+      await withEveryTool(ctx, async (side) => {
+        await searchShows(side, 'source:copilot osubagents', [SUBAGENTS]);
+        // The card counts the session's own two prompts, not the subagents' briefs.
+        assert(clean(await side.locator(`${cardSel(SUBAGENTS)} .tag[data-tip$="prompts"]`).textContent()) === '2', 'the card does not count 2 prompts');
+        const frame = await open(ctx, side, SUBAGENTS, SUBAGENTS_TITLE);
+        try {
+          await waitFor('the two subagent cards', async () => (await frame.$$('.msg.subagent')).length === 2);
+          const users = await text(frame, '.msg.user .bubble');
+          assert(users.join('|') === SUBAGENTS_PROMPTS.join('|'), `the prompts read ${JSON.stringify(users)}`);
+          // The subagents' own tool calls and messages are on their runs, not in the main conversation.
+          const tools = await text(frame, '.msg.assistant details.tool .tool-name');
+          assert(tools.join(',') === 'task,task', `the main conversation's tool calls read ${tools.join(',')}`);
+          const replies = (await text(frame, '.msg.assistant')).join(' ');
+          assert(!replies.includes('Osubagents searching now.'), "a subagent's message shows as the main agent's");
+          const cards = await frame.$$eval('.msg.subagent', (els) =>
+            els.map((el) => ({
+              name: el.querySelector('.msg-meta strong')?.textContent?.trim(),
+              pill: !!el.querySelector('.msg-meta .subagent-pill'),
+              model: el.querySelector('.msg-meta .subagent-model')?.textContent?.trim() ?? '',
+              open: el.querySelector('.subagent-open')?.textContent?.trim() ?? '',
+              desc: el.querySelector('.subagent-desc')?.textContent?.trim(),
+              prompt: el.querySelector('.subagent-prompt .md')?.textContent?.trim(),
+              reply: (el.querySelector('.subagent-reply .md') ?? el.querySelector('.subagent-reply'))?.textContent?.replace(/\s+/g, ' ').trim(),
+            })),
+          );
+          const [done, unfinished] = cards;
+          assert(done.name === 'explore' && done.pill && done.desc === 'Find the line reader', `the first card: ${JSON.stringify(done)}`);
+          assert(done.prompt === SUB_PROMPT && done.reply === SUB_REPLY, `the first card's prompt and reply: ${JSON.stringify(done)}`);
+          assert(done.open === 'Open run', `the first card has no Open run: ${JSON.stringify(done)}`);
+          assert(/Haiku/.test(done.model), `the first card's model chip reads "${done.model}"`);
+          // A built-in agent is "Subagent", as in Claude Code's sessions; with no process it has no reply yet.
+          assert(unfinished.name === 'Subagent' && unfinished.reply === 'No reply recorded.', `the second card: ${JSON.stringify(unfinished)}`);
+          // Copilot CLI opens the session: the run with no end is running, at its latest step.
+          writeFileSync(lock, '');
+          appendFileSync(log, JSON.stringify({ type: 'e2e.touch', data: {}, id: 'os-touch-1', timestamp: new Date().toISOString() }) + '\n');
+          await waitFor(
+            'the second card to say it runs',
+            async () => {
+              const last = await frame.$$eval('.msg.subagent', (els) => els.at(-1)?.querySelector('.subagent-reply.running')?.textContent?.replace(/\s+/g, ' ').trim() ?? '');
+              return last === 'Running · bash: npm run build';
+            },
+            10_000,
+          );
+          assert(await has(frame, '.msg.subagent .subagent-pill.running'), 'the running card has no running pill');
+          // Nothing here can stop a Copilot CLI subagent: no Stop on the card.
+          assert(!(await has(frame, '.msg.subagent .subagent-stop, .msg.subagent [data-cmd="stopSubagent"]')), 'the card offers a Stop');
+        } finally {
+          rmSync(lock, { force: true });
+          writeFileSync(log, original);
+          await closeTab(ctx.page, SUBAGENTS_TITLE);
+        }
+      });
+    },
+  },
+  {
+    // SA-386: a message another agent wrote into a Copilot CLI session is its own row, from that agent, marked "agent
+    // message", and not a prompt: the card counts it apart, and the conversation's prompts leave it out.
+    name: 'other-tools-copilot-agent-message',
+    prompt: 'E2E other tools copilot agent message',
+    async run(ctx) {
+      await withEveryTool(ctx, async (side) => {
+        await searchShows(side, 'source:copilot oagentmsg', [AGENTMSG]);
+        const tag = side.locator(`${cardSel(AGENTMSG)} .tag`, { has: side.locator('.codicon-comment') });
+        // tooltip.js moves a title to data-tip.
+        const tip = (await tag.getAttribute('data-tip')) ?? (await tag.getAttribute('title'));
+        assert(clean(await tag.textContent()) === '4', `the card's message count reads ${await tag.textContent()}`);
+        assert(tip === '2 prompts, 2 messages from other agents', `the card's message count says ${tip}`);
+        const frame = await open(ctx, side, AGENTMSG, AGENTMSG_TITLE);
+        try {
+          await waitFor('the two agent messages', async () => (await frame.$$('.msg.peer')).length === 2);
+          const peers = await frame.$$eval('.msg.peer', (els) =>
+            els.map((el) => ({
+              from: el.querySelector('.msg-meta strong')?.textContent?.trim(),
+              pill: el.querySelector('.msg-meta .pill')?.textContent?.trim(),
+              text: el.querySelector('.peer-card')?.textContent?.replace(/\s+/g, ' ').trim(),
+            })),
+          );
+          const want = [
+            { from: 'scout', pill: 'agent message', text: AGENTMSG_FROM_RUN },
+            { from: 'Another agent', pill: 'agent message', text: AGENTMSG_FROM_OTHER },
+          ];
+          assert(JSON.stringify(peers) === JSON.stringify(want), `the agent messages read ${JSON.stringify(peers)}`);
+          // The prompts are the two typed ones: neither agent message, nor the run's brief, which is on its card.
+          const users = await text(frame, '.msg.user .bubble');
+          assert(users.join('|') === AGENTMSG_PROMPTS.join('|'), `the prompts read ${JSON.stringify(users)}`);
+          const card = clean(await frame.textContent('.msg.subagent .subagent-prompt'));
+          assert(card.includes('Walk each row and count the trees.'), `the run's card shows ${card}`);
+        } finally {
+          await closeTab(ctx.page, AGENTMSG_TITLE);
+        }
+      });
+    },
+  },
+  {
+    // SA-343: a Copilot CLI subagent's run opens in a tab of its own, from its card's Open run and from its row in
+    // Session details: its prompt, its tool calls and its reply, read from the session's own log. Its message box is off,
+    // with the reason, since nothing can reach a Copilot CLI subagent; Back to session returns.
+    name: 'other-tools-copilot-subagent-open-run',
+    prompt: 'E2E other tools copilot subagent open run',
+    async run(ctx) {
+      const runFrame = (id) => frameWith(ctx.page, `body.subagent-run[data-session$="#${id}"]`, `the run ${id}`);
+      const reason = (frame) => frame.$eval('#run-message-reason', (el) => (el.hidden ? '' : el.textContent.replace(/\s+/g, ' ').trim()));
+      await withEveryTool(ctx, async (side) => {
+        await searchShows(side, 'source:copilot osubagents', [SUBAGENTS]);
+        let frame = await open(ctx, side, SUBAGENTS, SUBAGENTS_TITLE);
+        try {
+          await waitFor('the subagent cards', async () => (await frame.$$('.msg.subagent')).length === 2);
+          await frame.click(`.msg.subagent .subagent-open[data-arg="${SUB_DONE}"]`);
+          let run = await runFrame(SUB_DONE);
+          const conversation = clean(await run.innerText('.conversation'));
+          for (const want of [SUB_PROMPT, 'Osubagents searching now.', SUB_REPLY]) assert(conversation.includes(want), `the run does not show "${want}": ${conversation}`);
+          assert((await text(run, 'details.tool .tool-name')).join(',') === 'grep', `the run's tool calls read ${(await text(run, 'details.tool .tool-name')).join(',')}`);
+          assert(clean(await run.textContent('.hero .chips .chip.agent')) === 'explore', 'the run header does not name its agent type');
+          assert(await run.$eval('#run-message-input', (el) => el.disabled), "the finished run's box takes a message");
+          assert(/has finished/.test(await reason(run)), `the finished run's box says: ${await reason(run)}`);
+          await run.click('.topbar [data-cmd="openParent"]');
+          frame = await transcriptOf(ctx, SUBAGENTS, SUBAGENTS_TITLE);
+          // Session details lists both runs; the second's row opens its run.
+          if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+          await waitFor('the details panel', async () => frame.isVisible('#side-body'));
+          const rows = await text(frame, '#side-body details[data-section="agents"] .subagent-row .side-main');
+          assert(rows.join('|') === 'Find the line reader|Watch the build', `the Subagents rows read ${rows.join('|')}`);
+          const sub = await text(frame, '#side-body details[data-section="agents"] .subagent-row .side-sub');
+          assert(sub[0].startsWith('explore · 1 tool use · ') && sub[0].endsWith(' out'), `the first row's counts read ${sub[0]}`);
+          await frame.click(`#side-body details[data-section="agents"] [data-agent="${SUB_OPEN}"]`);
+          run = await runFrame(SUB_OPEN);
+          assert(clean(await run.innerText('.conversation')).includes(SUB_OPEN_PROMPT), "the second run does not show its prompt");
+          assert((await text(run, 'details.tool .tool-name')).join(',') === 'bash', 'the second run does not show its command');
+          assert(/can't be sent a message from here/.test(await reason(run)), `the unfinished run's box says: ${await reason(run)}`);
+          const stop = await run.$eval('#run-stop', (el) => ({ off: el.getAttribute('aria-disabled'), why: el.dataset.blocked }));
+          assert(stop.off === 'true' && /can't be stopped on its own/.test(stop.why), `the run's Stop: ${JSON.stringify(stop)}`);
+        } finally {
+          await closeTab(ctx.page, 'Subagent: Watch the build').catch(() => undefined);
+          await closeTab(ctx.page, 'explore: Find the line reader').catch(() => undefined);
+          await closeTab(ctx.page, SUBAGENTS_TITLE).catch(() => undefined);
+        }
+      });
+    },
+  },
+  {
+    // SA-389: a Copilot CLI session's to-dos, which Copilot CLI keeps in the session's session.db, show in Session
+    // details' To-dos with their four states (Blocked as well), and follow the database when the log changes.
+    name: 'other-tools-copilot-todos',
+    prompt: 'E2E other tools copilot todos',
+    async run(ctx) {
+      const log = todosLog(ctx.s);
+      const original = readFileSync(log, 'utf8');
+      await withEveryTool(ctx, async (side) => {
+        await searchShows(side, 'source:copilot otodos', [TODOS]);
+        const frame = await open(ctx, side, TODOS, TODOS_TITLE);
+        try {
+          if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+          await waitFor('the details panel', async () => frame.isVisible('#side-body'));
+          const section = '#side-body details[data-section="todos"]';
+          const read = () =>
+            frame.evaluate((sel) => {
+              const s = document.querySelector(sel);
+              if (!s) return undefined;
+              return {
+                head: (s.querySelector('summary')?.textContent || '').replace(/\s+/g, ' ').trim(),
+                groups: [...s.querySelectorAll('.side-group-head')].map((h) => h.textContent),
+                rows: [...s.querySelectorAll('.side-row.todo')].map((r) => {
+                  const state = ['done', 'active', 'pending', 'blocked'].find((c) => r.classList.contains(c));
+                  return `${state}:${r.querySelector('.codicon')?.getAttribute('title') || r.querySelector('.codicon')?.getAttribute('data-tip')}:${r.querySelector('.side-main')?.textContent}`;
+                }),
+              };
+            }, section);
+          let w;
+          await waitFor('the To-dos section', async () => !!(w = await read()), 10_000).catch((e) => {
+            throw new Error(`${e.message}: ${JSON.stringify(w)}`);
+          });
+          assert(/1 of 4 done/.test(w.head), `the To-dos head reads "${w.head}"`);
+          // The one in progress first, under In progress; the rest, Blocked among them, under Others.
+          const want = [
+            'active:In progress:Otodos draft the lines',
+            'done:Done:Otodos pick a topic',
+            'blocked:Blocked:Otodos polish the wording',
+            'pending:Not started:Otodos read it aloud',
+          ];
+          assert(JSON.stringify(w.rows) === JSON.stringify(want), `the to-do rows read ${JSON.stringify(w.rows)}`);
+          assert(JSON.stringify(w.groups) === '["In progress1","Others3"]', `the groups read ${JSON.stringify(w.groups)}`);
+          const blockedIcon = await frame.$eval(`${section} .side-row.todo.blocked .codicon`, (el) => [...el.classList].includes('codicon-circle-slash'));
+          assert(blockedIcon, 'the blocked to-do has no circle-slash icon');
+          // Copilot CLI marks two done and logs its sql call: the list follows the database.
+          writeTodosDb(ctx.s, TODO_ROWS.map(([id, title, status]) => [id, title, id === 'draft-lines' || id === 'polish' ? 'done' : status]));
+          appendFileSync(log, JSON.stringify({ type: 'tool.execution_complete', data: { toolCallId: 'call_sql_2', success: true, result: { content: '2 row(s) updated.' } }, id: 'od-touch-1', timestamp: new Date().toISOString() }) + '\n');
+          await waitFor('the list to follow the database', async () => /3 of 4 done/.test((w = await read())?.head ?? ''), 10_000).catch((e) => {
+            throw new Error(`${e.message}: ${JSON.stringify(w)}`);
+          });
+          assert(!w.rows.some((r) => r.startsWith('blocked:')), `a to-do is still blocked: ${JSON.stringify(w.rows)}`);
+        } finally {
+          writeFileSync(log, original);
+          writeTodosDb(ctx.s, TODO_ROWS);
+          await closeTab(ctx.page, TODOS_TITLE).catch(() => undefined);
+        }
+      });
+    },
+  },
+  {
     name: 'other-tools-vscode-chat-transcript',
     prompt: 'E2E other tools chat transcript',
     async run(ctx) {
@@ -759,6 +1125,31 @@ const scenarios = [
         for (const want of [FIRST_PROMPT, SECOND_PROMPT]) assert(handoff.includes(want), `the handoff does not carry the prompt "${want}"`);
         assert(call.argv.includes('--add-dir'), 'the new session is not given access to the handoff folder');
       }));
+    },
+  },
+  {
+    // SA-431: with the agent vault server on, the new Copilot CLI session gets it first, and the id it will have
+    // (`--session-id`), so Session details can name the server.
+    name: 'vault-server-copilot-continue',
+    prompt: 'E2E other tools copilot continue with the vault server',
+    async run(ctx) {
+      await withAgentVault(ctx, (dir) =>
+        withSetting(ctx, 'continueInNewSessionTarget', 'sameTool', () => withEveryTool(ctx, async (side) => {
+          await searchShows(side, 'source:copilot otools', [COPILOT]);
+          const before = events(ctx.s).filter((e) => e.event === 'terminal-resume').length;
+          await cardMenu(ctx, side, COPILOT, 'Continue in New Session');
+          const call = await waitFor(
+            'the terminal to start a new Copilot session',
+            () => events(ctx.s).filter((e) => e.event === 'terminal-resume').slice(before).find((e) => e.argv.includes(`Continued: ${COPILOT_TITLE}`)),
+            20_000,
+          );
+          const shown = JSON.stringify(call.argv);
+          assert(call.argv[0] === '--additional-mcp-config' && /^@.*agent-vault-[0-9a-f]{12}\.json$/.test(call.argv[1] ?? ''), `the terminal ran ${shown}`);
+          assert(call.argv[2] === '--session-id' && /^[0-9a-f-]{36}$/.test(call.argv[3] ?? ''), `the new session was not given its id: ${shown}`);
+          assert(!call.argv.includes('--resume'), `Continue resumed the session instead of starting a new one: ${shown}`);
+          assertVaultEntry(call.mcpConfig, dir, 'Continue in New Session in Copilot CLI');
+        })),
+      );
     },
   },
   {

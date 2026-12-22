@@ -21,10 +21,17 @@ function record(event) {
 function userSettings() {
   const config = vscode.workspace.getConfiguration('claudeSessions');
   const values = {};
-  for (const key of Object.keys(JSON.parse(JSON.stringify(config)))) {
-    const value = config.inspect(key)?.globalValue;
-    if (value !== undefined) {
-      values[key] = value;
+  const tree = JSON.parse(JSON.stringify(config));
+  for (const key of Object.keys(tree)) {
+    // A setting under a sub-section (`agentVault.folder`, `keepWarm.spendCapUsd`) comes as an object here: its
+    // settings are reported by their dotted names, as a scenario names them.
+    const names =
+      tree[key] && typeof tree[key] === 'object' && !Array.isArray(tree[key]) ? [key, ...Object.keys(tree[key]).map((k) => `${key}.${k}`)] : [key];
+    for (const name of names) {
+      const value = config.inspect(name)?.globalValue;
+      if (value !== undefined) {
+        values[name] = value;
+      }
     }
   }
   return values;

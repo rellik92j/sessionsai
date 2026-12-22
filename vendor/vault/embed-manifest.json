@@ -1,0 +1,40 @@
+{
+  "manifestVersion": 1,
+  "version": "0.13.0",
+  "sha": "46616f9c51c24617c30f18e02206e6ddce762a0b",
+  "dirty": false,
+  "builtAt": "2026-12-17T23:18:12.011Z",
+  "node": "node24",
+  "files": [
+    {
+      "name": "THIRD-PARTY-NOTICES.txt",
+      "bytes": 15590,
+      "sha256": "eb4ba894cd08b3225c6291faedcecabba3b957d7eb3db8bde302dc0a7ea91c51"
+    },
+    {
+      "name": "host.cjs",
+      "bytes": 920772,
+      "sha256": "1460a2442aeaa7376f51b4d2381164d9b39423d885cc1847b9a6bf4309be5492"
+    },
+    {
+      "name": "host.d.cts",
+      "bytes": 327149,
+      "sha256": "6a8fe22420304b201096f2fdde2e19209e246691c947baa32ba3e9abeb774756"
+    },
+    {
+      "name": "mcp-server.cjs",
+      "bytes": 1556395,
+      "sha256": "7f7aa23f53e5e5c5122552c1798e64f9d2f390c81c421dc9e046b583c4153820"
+    },
+    {
+      "name": "rules.cjs",
+      "bytes": 12857,
+      "sha256": "d9efc066f225477071d98042b453c0b221d13ad1a29bdb8973c5d9811dbd1d55"
+    },
+    {
+      "name": "rules.d.cts",
+      "bytes": 274798,
+      "sha256": "5c2d8ce4fbcb1e03af22a235cc879d639edcd91ac231e80632264e766ece9b0c"
+    }
+  ]
+}

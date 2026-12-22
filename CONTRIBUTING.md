@@ -46,6 +46,7 @@ Everything the extension runs is bundled into `dist/extension.js` by esbuild. Th
 | `src/liveSessions.ts` | Which sessions are open in a Claude Code process right now, and the subagents and shells still running in them, for the **Live** tags and the notice above the message box |
 | `src/usage.ts` | Tokens, API-priced cost (also by day and model), context fill and prompt-cache state |
 | `src/prices.json`, `scripts/sync-prices.mjs` | Claude API prices per model; the script refreshes them from LiteLLM's price map, and a weekly workflow opens a pull request when they change |
+| `vendor/vault/`, `scripts/sync-vault.mjs` | The agent vault's MCP server, host and rules, pre-built by todo-vault and copied from a pinned release; not bundled into `dist/extension.js` (see `docs/dev/vault-embed.md`) |
 | `src/model.ts`, `src/query.ts` | Loaded sessions, grouping and filters, and the search syntax |
 | `src/format.ts` | Small shared helpers: relative times, date groups, paths, tokens and dollar amounts, HTML escaping |
 | `src/sidebarView.ts`, `media/sidebar.*` | The sidebar webview |
@@ -66,6 +67,7 @@ Everything the extension runs is bundled into `dist/extension.js` by esbuild. Th
 | `src/tooltips.ts`, `media/tooltip.*` | The tooltips of all three webviews, shown from each element's `title` (see `docs/dev/tooltips.md`) |
 | `src/handoff.ts` | The prompt that starts Continue in New Session |
 | `src/agents.ts` | The Claude Code agents a new session can start as, and the `claude` arguments that launch it |
+| `src/vaultServer.ts`, `src/vaultInjection.ts` | The bundled agent vault MCP server for the Claude Code processes SessionsAI starts: the vault folder check, the `agent-vault` entry and `--mcp-config`, the config file, and what Session details names |
 | `src/keepWarm.ts`, `src/keepWarmView.ts` | Keep prompt cache warm: the refresh schedule, spend cap and cross-window claims, and what the transcript's cache tile, the menu and the status bar show |
 
 ## Settings and their defaults
@@ -114,6 +116,11 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 - [`rewind-and-checkpoints.md`](docs/dev/rewind-and-checkpoints.md): what Chat here could offer of the terminal's `/rewind`, and file checkpoints over stream-json.
 - [`copilot-chat.md`](docs/dev/copilot-chat.md): Copilot CLI's JSON output, stdin prompts and tool allowances.
 - [`keep-alive.md`](docs/dev/keep-alive.md): keeping a session's prompt cache warm.
+- [`vault-integration.md`](docs/dev/vault-integration.md): bringing the agent vault and its UI into VS Code beside SessionsAI, the options, the decision (one extension, copied build) and the build order.
+- [`vault-embed.md`](docs/dev/vault-embed.md): the vault's server and host files in `vendor/vault/`, copied from a pinned todo-vault release, and how to move to a new release (change the pin, run `scripts/sync-vault.mjs`, commit).
+- [`vault-mcp-spike.md`](docs/dev/vault-mcp-spike.md): what Claude Code and Copilot CLI do when SessionsAI hands a session a bundled vault MCP server.
+- [`vault-webview-spike.md`](docs/dev/vault-webview-spike.md): the vault's React UI running in a VS Code webview, and what broke.
+- [`vault-ui-native.md`](docs/dev/vault-ui-native.md): embedding the vault's React renderer or building native SessionsAI views, and the decision (native, a list, Jira later).
 - [`e2e.md`](docs/dev/e2e.md): the end-to-end tests.
 - [`tooltips.md`](docs/dev/tooltips.md): the webviews' shared tooltip, and the rule for new UI (write `title`).
 - [`screenshots.md`](docs/dev/screenshots.md): retaking the screenshots in `docs/images/`.
@@ -124,11 +131,13 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 - `check-package.mjs` checks what the `.vsix` would contain (see below).
 - `coverage.config.js` holds the settings for `npm run coverage` (see [Coverage](#coverage)).
 - `release-channel.mjs` says whether a release is stable or a preview from its number, and checks that its GitHub release and `.vsix` agree. The publish workflow runs it (see [`release.md`](docs/dev/release.md)).
+- `prune-worktrees.mjs` lists, and with `--delete` removes, the agent worktrees under `.claude/worktrees/` whose work is already merged (about 190 MB each, mostly `node_modules`, so they add up). Run it from the main checkout every few weeks, or after a batch of PRs merged outside the orchestrator's merge flow: `node scripts/prune-worktrees.mjs` is a dry run that prints keep or remove with a reason for each worktree, stray folder and loose file, and `--delete` does it. It keeps a worktree with uncommitted changes or untracked files that are not gitignored (a worker's new files before their first commit; `node_modules` and `dist` alone do not keep it), one changed within the last `--min-age-hours` (default 6; the newest of the folder's mtime, the HEAD reflog entry and the index file's mtime, which protects a worker that has only just started), one on a branch with an open PR (it needs `gh`; `--no-gh` skips that check), a locked one, and one with unpushed commits whose subjects are not in `origin/dev` or `origin/main`. It also deletes the local branches those worktrees held, and `worktree-agent-*` branches, when nothing on them is unpushed and unmerged. `--no-fetch` skips `git fetch --prune origin`.
 - `sync-prices.mjs` refreshes `src/prices.json`.
+- `sync-vault.mjs` copies the agent vault's embed files from the todo-vault release pinned in `package.json` (`todoVault.release`) into `vendor/vault/`, after checking each against the release's manifest (see [`vault-embed.md`](docs/dev/vault-embed.md)).
 - `screenshots.mjs` retakes the screenshots in `docs/images/` over the sample sessions `screenshots/sample-sessions.mjs` writes (see [`screenshots.md`](docs/dev/screenshots.md)).
 - `trial-claude-stream.mjs` and `trial-keep-warm.mjs` are the trial drivers behind `claude-stream-json.md` and `keep-alive.md`. They call the real `claude` CLI.
 - `prepare-keep-warm-check.mjs`, `keep-session-warm.mjs` and `show-session-cache.mjs` are for the manual cache checks in `keep-alive.md`. `keep-session-warm.mjs` calls the real `claude` CLI.
-- `usage-now.mjs` prints one line with the plan's 5-hour and weekly usage, the same check as the Plan usage line's Check now (it starts a throwaway `claude -p` that runs no turn, so it costs no tokens). The answer is cached for 5 minutes in the temp folder, and a failed check prints `Plan usage: unavailable (<reason>)` and exits 0. `--hook SubagentStart` (or `--hook SessionStart`) prints the same line as hook JSON.
+- `usage-now.mjs` prints one line with the plan's 5-hour and weekly usage, the same check as the Plan usage line's Check now (it starts a throwaway `claude -p` that runs no turn, so it costs no tokens). A login with no 5-hour or weekly windows (a Team or Enterprise seat billed by usage) gets its monthly usage-credit spend instead, `Usage spend: $12.34 of $100.00 this month (12%)`, while that spend is switched on; a plan whose paid extra usage is on gets the same figure after its windows. A weekly limit for one model comes last, `weekly Fable 12% (resets …)`, and shows at 0% too. The answer is cached for 5 minutes in the temp folder, and a failed check, or a login with neither windows nor a spend that is on, prints `Plan usage: unavailable (<reason>)` and exits 0. `--hook SubagentStart` (or `--hook SessionStart`) prints the same line as hook JSON.
 
 To give your own Claude Code sessions that line at start, add a `SessionStart` hook that runs it to a settings file that stays local, such as `.claude/settings.json` (gitignored) or `~/.claude/settings.json`. Use the absolute path of your checkout's copy:
 
@@ -161,12 +170,13 @@ Every pull request to `dev` or `main`, and every push to either, runs `.github/w
   - `coverage/lcov.info` is uploaded as the run artifact `coverage-lcov`, kept for 14 days. Its paths are rewritten with forward slashes, so tools on any OS can read it. No outside service is involved.
   - The check fails when a test fails, never on a coverage figure: there is no threshold, and the summary and upload steps cannot fail the job.
 - On Ubuntu and macOS: only `test/copilotProcess.test.js`, because stopping a Copilot CLI turn kills its process group there, which Windows can't exercise.
+  - The macOS leg never fails the run (`continue-on-error`). GitHub cancels it after 15 minutes when no hosted macOS runner is free, so a red `process-tree (macos-latest)` with 0 steps run means a missing runner, not a failure. A real macOS failure shows only on that check, so look at it before a release.
 
 Two more workflows run outside pull requests:
 
 - `sync-prices.yml` runs weekly, refreshes `src/prices.json` and opens a pull request into `dev` when prices changed.
 - `publish-marketplace.yml` publishes a GitHub release's `.vsix` to the Marketplace once a maintainer approves the run, a GitHub pre-release to the Marketplace's pre-release channel. See [`docs/dev/release.md`](docs/dev/release.md).
 
-The file-list check is `scripts/check-package.mjs`, and it also runs on every local `vsce package` or `npm run package` (through `vscode:prepublish`). Packaging stops if a required file is missing (`README.md`, the bundle, the codicon font and stylesheet, or any file in `media/` that git tracks), or if sources, tests, scripts, docs, source maps, `.claude/`, `.tmp/` or any other gitignored local-only file would ship. CI's clean checkout never has those local-only folders, so there it only catches a `.vscodeignore` rule going missing. Files actually sitting in them are caught only by the local run, on the machine where releases are packaged.
+The file-list check is `scripts/check-package.mjs`, and it also runs on every local `vsce package` or `npm run package` (through `vscode:prepublish`). Packaging stops if a required file is missing (`README.md`, the bundle, the codicon font and stylesheet, any file in `media/` that git tracks, or a vault embed file that `vendor/vault/embed-manifest.json` lists, its notices included), or if type declarations, sources, tests, scripts, docs, source maps, `.claude/`, `.tmp/` or any other gitignored local-only file would ship. CI's clean checkout never has those local-only folders, so there it only catches a `.vscodeignore` rule going missing. Files actually sitting in them are caught only by the local run, on the machine where releases are packaged.
 
 If you change `package.json` or `.vscodeignore`, run `npx vsce ls` and check that nothing from `src/`, `test/`, `docs/`, `.claude/` or source maps would ship.

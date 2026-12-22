@@ -3,10 +3,84 @@
 What `src/copilotChat.ts` relies on, checked against GitHub Copilot CLI 1.0.93 on Windows (native `copilot.exe` from
 winget) on 2026-11-26, with throwaway sessions in a scratch folder.
 
-## One process per message
+## Long-lived chat (SA-395)
 
-Prompt mode has no long-lived streaming input like Claude Code's stream-json mode, so each message runs (two long-lived
-modes do exist; see "Long-lived modes: ACP and the SDK runtime" below):
+Since SA-395 a Chat here tab keeps one `copilot --headless --no-auto-update --stdio` process, Copilot CLI's SDK runtime
+(see "Long-lived modes: ACP and the SDK runtime" below), from its first message until the chat ends. The client is
+`src/copilotRuntime.ts`: a small hand-written JSON-RPC 2.0 client with `Content-Length` framing, as `vscode-jsonrpc`
+frames it. No npm SDK, no `koffi`, no copy of the protocol types. The turn logic stays in `src/copilotChat.ts`, which
+reads the runtime's `session.event` records with the same `handleRecord` it uses for a per-message turn's stdout, so
+streaming, the queue, the model and effort pickers, new sessions (SA-336) and the live-to-log handover by record id
+work unchanged.
+
+**Checked 2026-12-09 with Copilot CLI 1.0.123 on Windows**, two premium requests, a throwaway folder and sessions, and
+the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards:
+
+- **Handshake.** `connect` answers `{ protocolVersion: 4, version: "1.0.123" }`, 2 to 11 s after the spawn on a first
+  start. `TESTED_PROTOCOL_VERSIONS` is `[4]` (CLI 1.0.116 to 1.0.123). Any other version, a `connect` that fails (an
+  older runtime with no `connect` is asked `ping`), no answer within 60 s, or an exit before the answer makes the chat
+  fall back to one process per message (below) for the rest of the tab's life, with one info notice in the tab saying
+  why. A `copilot` that cannot be spawned at all (ENOENT) fails the turn as before: the fallback would not help.
+- **Resume.** `session.resume` of a session made in prompt mode works, with no replay of old records. Its reply has
+  `modelState { modelId, reasoningEffort }`, which is the model the tab's pick is compared with. A resume failed once
+  with a transient `SDK session authentication failed` (-32603); the retry worked. A failed resume is a failed turn:
+  the message goes back to the box and the next message tries again.
+- **New session.** `session.create` with a fresh id, and the turn's model and effort (`model`, `inference.reasoningEffort`).
+  The tab binds to it once a `user.message` shows it took the message. One that never took a message is detached and
+  not reused, as a per-message first turn that failed leaves nothing (SA-357).
+- **Model and effort.** `session.model.switchTo { modelId, reasoningEffort? }` before the send, only when the pick
+  differs from what the session is on; Default changes nothing. A refused model: `session.send` returns a messageId,
+  then no `user.message`, a `session.error`, `assistant.idle` and `session.idle`; the turn fails and the message goes
+  back, as in prompt mode. Auto with an effort level is applied with `reasoningEffort: null`, not refused, so the
+  runtime never produces prompt mode's refused-effort error (the e2e `copilot-effort-refused` runs in the fallback).
+  So the chat does not send a level to a session that runs on Auto (Default picked, the resume's `modelState` on Auto,
+  or a new session's `session.create` reply on Auto): the turn runs with none, the effort picker goes back to Default,
+  and an info notice says why (`dropEffortOnAuto`, e2e `copilot-effort-on-auto`). Picking Auto itself already sends
+  none. A new session created with no model whose reply names no model is not caught: its level goes with it.
+- **Turn end** is `session.idle` (`aborted: true` after Stop).
+- **Permissions.** The session is opened with `permissions: { request: true }`, and the runtime asks about every tool
+  call with a `permission.requested` event, **reads included**, even of a file in the session's folder (prompt mode
+  allows those by rule). The chat answers with `session.permissions.handlePendingPermissionRequest` by the mode it is in
+  at that moment (`permissionAnswer`): reads inside the folder always; writes inside the folder in Allow edits and Allow
+  all tools; shell commands whose `possiblePaths` are all inside the folder, MCP, custom tools and memory in Allow all
+  tools. URLs, hooks, extensions, unknown kinds and anything with `managedApprovalRequired` are declined in every mode.
+  A mode change therefore applies to the next request, even mid-turn.
+- **Declining.** Answering `{ kind: "reject" }` **aborts the whole turn** (the tool's error code `rejected`, then an
+  `abort` record and `session.idle` with `aborted: true`). Answering `{ kind: "user-not-available" }` is logged as
+  `denied-no-approval-rule-and-could-not-request-from-user` with error code `denied`, and the model carries on, exactly
+  as prompt mode declines. So the chat only ever declines with `user-not-available`.
+- **Stop.** `session.abort { sessionId }` ended a running turn in under 0.5 s with `session.idle { aborted: true }`.
+  Aborted before the `user.message`, the message is dropped and never runs, so the chat puts it back in the box. If the
+  turn has not ended `ABORT_WAIT_MS` (3 s) after the abort, the runtime's process tree is killed, and the next message
+  starts a new runtime. Stop while the runtime is still starting kills it at once (nothing was sent). Stop after the
+  start but before `session.send` (the resume, create or model switch still waiting for its answer) sends no abort:
+  the turn ends with the message back in the box once that answer comes, and the runtime is killed if the turn has not
+  ended `ABORT_WAIT_MS` later, so a request that never answers cannot hold up Stop It Now, End chat or window close.
+- **Close.** `session.detach` (Copilot CLI writes the log's `session.shutdown`) then `runtime.shutdown`: exit code 0
+  within 0.3 s. The chat closes the runtime's stdin after `runtime.shutdown` too (not checked whether the real CLI
+  exits on that alone; the stand-in does). One that has not exited `RUNTIME_CLOSE_MS` (3 s) later is killed. Ending the chat (End chat, closing
+  the tab, window close) shuts the runtime down once no turn runs; a turn still running is let finish or stopped just
+  as a per-message turn would be, and Stop It Now (Resume, Continue in terminal while replying) aborts it first.
+  `test/copilotRuntime.test.js` checks that each of these leaves no runtime process.
+- **Holding the session.** The runtime holds the session (its `inuse.<pid>.lock`) between turns, as a Claude Code
+  chat's process does, so `CopilotChat.active` is true while it is up and Continue in terminal and Resume end the chat
+  first. Rename Session ends an idle chat first too, and refuses while a reply runs (SA-407, see "Rename" below). The
+  e2e stand-in's runtime writes the same lock while it holds a session.
+- `models.list` answered "Not authenticated" right after `connect` (SA-393's concern; the chat does not use it).
+- **A broken stream never ends the chat.** `FrameReader` looks for `Content-Length:` anywhere in a header block, so
+  text before a header (a stray line on stdout) is skipped. A body that is not JSON (a wrong length) is dropped, and
+  reading starts again at the next `Content-Length:` after its header. Each is logged. Chunks are joined once a frame's
+  body is all there, not on every chunk.
+- **Paths in permission requests** are compared with the session's folder as given: a path starting `~` or holding a
+  `%VAR%` counts as outside, and links and junctions are not resolved.
+
+The e2e stand-in (`test/e2e/stand-in-copilot.mjs`) speaks this protocol when started with `--headless`.
+`COPILOT_HOME/e2e-runtime-protocol.txt` sets the version it reports, so `copilot-runtime-fallback` can force the fallback.
+
+## One process per message (the fallback)
+
+Before SA-395 every Chat here turn ran this way; now it is the fallback when the runtime cannot be used (above). Prompt
+mode has no long-lived streaming input like Claude Code's stream-json mode, so each message runs:
 
 ```
 copilot --resume=<session id> --output-format json --stream on [allowances]
@@ -91,7 +165,8 @@ that the log does not keep. `--stream on` (the default) adds the deltas. What th
 | `result` | Last line: `sessionId`, `exitCode`, and usage totals that are running totals for the session, not this turn. |
 
 Everything else (`session.mcp_*`, `session.skills_loaded`, `model.call_*`, `session.usage_checkpoint`,
-`assistant.idle`, ...) is skipped, as is any type the chat does not know and any line that is not JSON. The usage the
+`assistant.idle`, ...) is skipped by the chat's view (the tab reads `session.skills_loaded` for its `/` menu, and the
+agent-vault server's `session.mcp_server_status_changed` for Session details: see "The agent vault server" below), as is any type the chat does not know and any line that is not JSON. The usage the
 log records is read from `events.jsonl` afterwards, as for any session (next section).
 
 ## Usage records (SA-340)
@@ -330,7 +405,8 @@ such as via a slash command or UI affordance". The record carries no id that tie
   per prompt. The real order above takes the second path.
 - A prompt is a `user.message` with no `agentId` and no `source`. The schema describes `user.message.source` as
   "e.g. `skill-pdf` for hidden skill injection" and also lists `agent-<agent-id>` for an inter-agent prompt. A
-  `skill-` one is not shown at all (see the next section); an `agent-` one still shows as a message.
+  `skill-` one is not shown at all (see the next section); an `agent-` one is a message from another agent (see
+  "Inter-agent messages" below), never a prompt.
 - If the same turn (up to the next prompt) also has a successful `skill` call for that skill, the prompt's
   `typedSkill` is dropped, so one use counts once. The call's name is `skillName ?? args.skill`, compared trimmed and
   case-insensitively with the typed skill's `copilotSkillSpellings`. A failed call (`skillCallLoaded` is false)
@@ -357,10 +433,42 @@ If one turns up, its `content` is the skill's text, which the user never typed. 
   injected "Base directory for this skill:" record is dropped the same way.
 - `CopilotLive.applyCopilot`: it never takes the running bubble's id, whatever order it comes in.
 
-Every other `source` is left as it was: `session-memory-rollover` has empty `content` and was never shown, and an
-`agent-<id>` message is real text sent to the session, so it still shows and still counts as a prompt in the session
-facts. A CLI that tagged the typed `/name …` line itself with a `skill-` source would lose that prompt; check this
+An `agent-<id>` message has its own rules (the next section). Every other `source` is left as it was:
+`session-memory-rollover` has empty `content` and was never shown, and an unknown one with text still shows and still
+counts as a prompt in the session facts. A CLI that tagged the typed `/name …` line itself with a `skill-` source would lose that prompt; check this
 again if a log ever shows a `skill-` source on a `user.message`.
+
+## Inter-agent messages (SA-386)
+
+The 1.0.122 schema lists `agent-<agent-id>` as a `user.message` `source` "for an inter-agent prompt". There are two
+cases, told apart by the record-level `agentId`:
+
+- **A subagent's own first message (`agentId` on the record).** Seen in a real interactive 1.0.122 session: the first
+  record of a `task` call's run. Its `source` named the *session's own* id (`agent-<session id>`), not the schema's
+  agent id. Its keys: `content`, `transformedContent`, `source`, `messageId`, `interactionId`, `turnId`,
+  `parentAgentTaskId`, `delivery`, `hasSubmittedTask`, `supportedNativeDocumentMimeTypes`, `responsesReasoning`,
+  `causalDependencies`. It is the run's brief, and SA-343 already handles it with every other `agentId` record: the
+  run's card shows it as its prompt, and so does the run's own tab. It is not a session prompt, not in the details
+  panel's prompts, and `CopilotLive.applyCopilot` skips it.
+- **A top-level one (no `agentId`).** Some agent writing into the main agent's conversation, such as a background run
+  reporting back. **Schema only:** no local log has one (the one real `agent-` message carries `agentId`), so its
+  shape is taken to be the record above without `agentId`. It is treated as Claude Code's messages from other sessions
+  are:
+  - `parseCopilotSession`: counted in `peerMessageCount`, not `promptCount`, and not `firstPrompt`/`lastPrompt`. The
+    first is `firstPeerMessage`, which titles a session with no workspace name, summary or prompt ("from: text"), as
+    `sessionParser` does. Search still finds its text.
+  - `parseCopilotTranscript`: a `role: 'peer'` entry, not a prompt and no turn, and it never takes a typed skill. So
+    the details panel's prompts, the panel's prompt count and a handoff leave it out with no change of their own. Its
+    images, if it has any, show on its row as a prompt's do. `from` is the display name (`agentDisplayName`, else a
+    named `agentType`) of the run whose agent id the `source` names, when that run's `subagent.started` is in the log,
+    and otherwise "Another agent". A run's own view is unchanged: the message is not one of its records.
+  - `CopilotLive.applyCopilot`: it never takes the running bubble's id, as a hidden skill injection does not.
+  - The row's pill says "agent message" for a Copilot CLI session ("session message" for Claude Code), and the
+    sidebar's comment chip counts it as a message "from other agents".
+
+`isAgentMessage` in `copilotCliParser.ts` (a `source` that starts with `agent-`, trimmed) is the test in all three.
+`test/fixtures/copilot-cli-agent-message` is synthetic: the subagent's message is in the real record's shape, and the
+top-level ones are that shape without `agentId`. If a real top-level one turns up with another shape, check it here.
 
 ## Images: not sent (SA-74)
 
@@ -409,6 +517,127 @@ It is read through one open handle, at most 20 MB and one byte, so a file that g
 gets only a `data:` URI, so it needs no file access. The interactive CLI's paste label in `content` is not known; if it
 names the image, the transcript shows it beside the thumbnail.
 
+## Subagent runs (SA-343)
+
+Checked against GitHub Copilot CLI 1.0.123 on 2026-12-08: one throwaway `-p` session in an empty temp folder (deleted
+afterwards) whose agent started a subagent with the `task` tool, a real 1.0.122 log with a subagent that was
+interrupted, and the `@github/copilot-sdk` 1.0.34 `session-events` typings. Record keys and order only; no text kept.
+`test/fixtures/copilot-cli-subagents` has these shapes with synthetic text and ids.
+
+- **The call.** The `task` tool starts a run: arguments `{ description, prompt, agent_type, name, mode: "sync" |
+  "background" }`. `agent_type` is `general-purpose`, `explore` or a custom agent's name (Claude Code's Agent call
+  names it `subagent_type`); `name` is a short handle the model picks.
+- **The run is in the session's own log.** No file of its own: every record it writes carries a top-level `agentId`
+  (one UUID per run), in the same events.jsonl. The order seen: the main agent's `assistant.message` with the `task`
+  request and its `tool.execution_start`; `subagent.started` `{ toolCallId, agentName, agentDisplayName,
+  agentDescription, agentType, executionMode, model, modelSelectionSource, taskModelSource, resumable }`;
+  `subagent.configured` `{ model, multiTurn, reasoningEffort? }`; the run's prompt as a `user.message` with `agentId` and
+  `source: "agent-<session id>"`; a `system.message`; its own `assistant.turn_start` (`parentToolCallId`),
+  `session.usage_record` (`initiator: "sub-agent"`), `assistant.message`, tool calls and `assistant.turn_end`; then
+  `subagent.completed` `{ toolCallId, agentName, agentDisplayName, model, firstDispatchedModel, totalToolCalls,
+  totalTokens, durationMs, cancelled? }`; then the main agent's `tool.execution_complete` for the `task` call, whose
+  `result.content` is the run's reply and whose `toolTelemetry.restrictedProperties.agent_id` names the run.
+- **The model.** `subagent.started.model` is the one asked for; the run's own requests may run on another (the probe
+  asked for one model and the run answered on another). The run's `assistant.message` and `session.usage_record` carry
+  the one it ran on.
+- **Interrupted.** In the 1.0.122 log, the turn's Stop ended the run with `subagent.completed` `cancelled: true`, and the
+  `task` call returned `success: false` with `error.code: "interrupted"`. The typed-skills fixture, in a 1.0.122
+  interactive order, has the call's result before `subagent.completed`, so the parser takes either order.
+- **Failed** (typings only): `subagent.failed` `{ toolCallId, agentName, agentDisplayName, error, totalToolCalls?,
+  totalTokens?, durationMs? }`.
+- **Not seen yet:** a `mode: "background"` run (the typings have `executionMode`; how its reply reaches the main agent
+  is not known), and a run another run started. The parser handles both from the shapes above: a background run's
+  `task` call returns at once, and the run's card shows its last message once `subagent.completed` comes; a nested run's
+  `subagent.started` names a `task` call made by its parent run.
+
+What SessionsAI does with them (`parseCopilotTranscript`):
+
+- Records with an `agentId` are left out of the main view, so a run's prompt is no longer a user bubble and its messages
+  and tool calls no longer join the main agent's. `parseCopilotSession` does not count a run's prompt as a prompt of the
+  session, nor its model as the session's; search still finds what it said.
+- Each run is a `role: 'subagent'` entry right after the `task` call that started it, as Claude Code's are: its
+  `agentType` as the name (none for `general-purpose`), its description and prompt, and as its reply the call's result,
+  or else the run's last message once it ended. `cancelled` or an interrupted call marks it stopped; `subagent.failed`
+  or a failed call gives "The subagent failed: <error>". A `task` call with no `subagent.*` records gets a card from the
+  call alone, tied to the run its telemetry names when that run's records are in the log.
+- `parseCopilotTranscript(text, { agentId })` is one run's own view for its **Open run** tab: only its records, with its
+  prompt, its messages and tool calls, and the runs it started as cards. `{ progress }` collects each run's tokens, tool
+  calls, current step, model and effort for its Session details row and card.
+- A run counts as running when the log has no end for it and Copilot CLI has the session open (a live
+  `inuse.<pid>.lock`) or this window's Chat here runs it.
+- Chat here's live reply (`CopilotLive.applyCopilot`) skips streamed records with an `agentId`.
+- Stopping one run, or sending one a message, is not offered: a `copilot -p` process per message has no way to reach
+  a running subagent. The run's tab turns its box and **Stop** off and says why.
+
+## To-do lists (SA-389)
+
+**Checked 2026-12-09 with GitHub Copilot CLI 1.0.123 on Windows**: one throwaway `--output-format json --stream on`
+turn in a temp folder, model `auto` (it picked `mai-code-2-flash`), one premium request, asking for three to-dos set
+done, in progress and blocked. The session folder, its process log and the temp folder were deleted afterwards;
+`~/.copilot/session-store.db` may still list the session.
+
+**Where the list lives.** Not in `events.jsonl`. The model keeps it with its `sql` tool, in
+`session-state/<id>/session.db`, a SQLite file made for the session (none of eight earlier local sessions, none of which had used `sql`, had one).
+`sqlite_master` held, as Copilot CLI created it (copied in `test/fixtures/copilot-cli-todos/schema.sql`):
+
+```sql
+CREATE TABLE todos (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        description TEXT,
+        status TEXT DEFAULT 'pending' CHECK(status IN ('pending', 'in_progress', 'done', 'blocked')),
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT DEFAULT (datetime('now'))
+    )
+CREATE TABLE todo_deps (
+        todo_id TEXT NOT NULL,
+        depends_on TEXT NOT NULL,
+        PRIMARY KEY (todo_id, depends_on),
+        FOREIGN KEY (todo_id) REFERENCES todos(id),
+        FOREIGN KEY (depends_on) REFERENCES todos(id)
+    )
+```
+
+`PRAGMA journal_mode` was `delete` (a rollback journal, not WAL). The model wrote one multi-row
+`INSERT INTO todos (id, title, description, status) VALUES (…), (…), (…)` with kebab-case ids; `created_at` is
+`YYYY-MM-DD HH:MM:SS` UTC and the same for rows one statement made. The database stayed after the process exited.
+
+**What the stream says.** The `sql` call is an ordinary tool call: `assistant.message.toolRequests[]` with
+`name: "sql"`, `arguments: { description, query }`, then `tool.execution_start` (same arguments), then
+`tool.execution_complete` with `result.content` ("3 row(s) inserted. Last inserted row ID: 3."), `result.detailedContent`
+("SQL: <query>\n\n<content>") and `toolTelemetry` (`properties.queryType: "INSERT"`, `restrictedProperties.query`,
+`metrics.rowsAffected`). Between start and complete came `session.todos_changed`, **ephemeral and with `data: {}`**:
+it says the list changed, not what it now is. Prompt mode's stdout carries it, and so does the SDK runtime's
+`session.event` stream (every record goes through the same `handleRecord`). The older `update_todo` tool (a markdown
+checklist in the log) is still read where a session used it.
+
+**How SessionsAI reads it** (`src/copilotTodos.ts`, `readCopilotTodos`):
+
+- With Node's built-in `node:sqlite`, `require`d on first use. esbuild leaves it alone (a `node:` builtin). VS Code
+  1.148.0, 1.149.0 and 1.149.1 (Electron 43, Node 24.22) have it with no warning, checked by running `Code.exe` with
+  `ELECTRON_RUN_AS_NODE`. VS Code 1.90 (Electron 29, Node 20), which `engines.vscode` still allows, has none, and Node
+  22 before 22.13 had it only behind `--experimental-sqlite`: there the `require` throws and no Copilot CLI to-do list
+  shows (the `update_todo` list still does). The first VS Code release with it was not pinned down.
+- **Never writes.** A file whose first 16 bytes are not `SQLite format 3\0` is not opened. A database whose header says
+  WAL (byte 18 is 2) with no `-wal` file beside it is opened as `file:…?immutable=1`: checked under Electron 43, a plain
+  read-only open of such a database creates empty `-wal` and `-shm` files, and `immutable` creates none. Anything else
+  (the rollback journal Copilot CLI uses, or WAL with a writer live and its files already there) is opened
+  `readOnly: true` with a 50 ms busy timeout, which uses SQLite's own locks and creates no file. A read-only open refuses
+  writes ("attempt to write a readonly database").
+- Only the columns that are there are read (`pragma_table_info('todos')`), since the model writes the SQL: `title`, else
+  `id`, as the text, `status` mapped `pending`/`in_progress`/`done`/`blocked` to Not started / In progress / Done /
+  Blocked (anything else is Not started), ordered by `created_at, rowid`, at most 500 rows. `description` and
+  `todo_deps` are not shown.
+- No database, no `todos` table, or an error: no list. A busy or mid-write read keeps the last list read and tries
+  again next time. The result is cached on the size and time of the database and its `-wal` / `-journal`, so a page
+  re-render with nothing changed opens nothing.
+- Session details' To-dos and the Chat here to-do panel use the database's list whenever there is one, else the log's
+  `update_todo` list. The panel reads the database again when `CopilotLive.todosChanged` (the count of
+  `session.todos_changed` records) has moved, and every log change re-renders the tab, which reads it too.
+
+Not checked: whether a subagent's to-dos go to the same database (a `session.todos_changed` with an `agentId` re-reads
+it anyway), whether `update_todo` is still offered to the model alongside `sql`, and macOS or Linux.
+
 ## `/clear`: sent as a message, same session (SA-129)
 
 Checked against GitHub Copilot CLI 1.0.117 on 2026-11-29, in a throwaway folder and session, deleted afterwards. The
@@ -435,6 +664,47 @@ bubble and counts as no prompt, and `session.context_cleared` is skipped like an
 (`test/fixtures/copilot-stream/clear.jsonl`). The live tab gives that record's id to no bubble, so a message queued
 behind the turn keeps waiting with its "waits" pill and its Edit and Remove (SA-134). `/reset` and `/new` were not
 tried, nor whether Copilot CLI rolls over by itself when the context fills.
+
+## The `/` menu: skills only (SA-339)
+
+Checked on 2026-12-08 against GitHub Copilot CLI 1.0.123 on Windows 11, in a throwaway folder with four project
+skills, with three one-turn runs sent the way Chat here sends a message (`--output-format json --stream on
+--allow-all-tools`, the message on stdin). Model `auto`, which picked `mai-code-2-flash`. 3 premium requests; the
+session folders were deleted afterwards.
+
+**What runs from stdin:**
+
+- **A skill named at the start** (`/probe-skill`): `user.message.content` held the text as typed, and the model called
+  the `skill` tool (`arguments.skill: "probe-skill"`, `found` true) and followed the skill. So it is agent-invoked, as
+  SA-354 saw with `-p`, not a slash command.
+- **A skill named mid-message** ("… following /probe-skill."): the same, the `skill` tool was called.
+- **A skill with `disable-model-invocation: true`**: not run. The model searched docs and files and answered that the
+  command does not exist. Such skills are left out of the menu, as are `user-invocable: false` ones.
+- **Built-in slash commands**: not run (see `/clear` above). **MCP prompts and prompt files**: no mechanism found in
+  `-p` or stdin mode, and the turn's `commands.changed` came with `commands: []`. The menu has no rows for either.
+
+It is the model that loads the skill: one that ignores `/name` will not. Only one model was tried.
+
+**Where the list comes from, with no model call:**
+
+- `copilot skill list --json`, run in the session's folder (about 1 s), prints `[{ name, description, source, path,
+  enabled }]`, where `path` is the skill's folder. Sources seen: `project` (`.github/skills`, `.claude/skills`,
+  `.agents/skills`), `personal-agents` (`~/.agents/skills`, `~/.copilot/skills`) and `builtin`. It does not say
+  `disable-model-invocation` or `user-invocable`, so `src/copilotSkills.ts` reads the `SKILL.md` frontmatter (the first
+  16 KB, never on a network path).
+- Each turn's stdout carries `session.skills_loaded` (ephemeral, not in `events.jsonl`; SA-354) with
+  `skills[]: { name, commandName, description, source, userInvocable, enabled, path }`. Built-in skills and
+  `user-invocable: false` ones have `userInvocable: false`; a `disable-model-invocation: true` skill still shows
+  `userInvocable: true`, so the frontmatter is read here too. Whether `path` is the folder or the `SKILL.md` was not
+  pinned down; both are read.
+
+**What the menu does** (`CopilotSkillCatalog`): nothing is read when a tab opens. The first `/` typed in a Copilot CLI
+tab asks for the folder's list (the page asks even with no rows, `commandsAsk`), and `skill list` runs then; a list
+older than ten minutes is read again on the next `/`, and a failed read is retried after a minute. Each turn's
+`session.skills_loaded` replaces the folder's list and counts as a read. Rows are kept that are enabled, not built in,
+not `userInvocable: false` and whose frontmatter does not rule them out; every row is offered mid-message. The row's
+name is `commandName` when it is a valid name, else `name`. *Unverified:* a plugin skill's `commandName`
+(`<plugin>:<skill>` is assumed; no plugin was installed for the probe).
 
 ## `@path` mentions: a menu without spaced paths (SA-124, SA-318)
 
@@ -679,7 +949,8 @@ own model is Auto. Continue in terminal does not pass the level (SA-388).
 
 ## Permissions
 
-In this mode Copilot CLI cannot ask. A tool call no rule allows is declined at once: the log records
+This section is the per-message fallback; the long-lived chat answers each request instead (see "Long-lived chat"),
+mapping the same three modes. In prompt mode Copilot CLI cannot ask. A tool call no rule allows is declined at once: the log records
 `permission.requested`, then `permission.completed` with `"kind": "denied-no-approval-rule-and-could-not-request-from-user"`
 (neither is on stdout), and stdout has `tool.execution_complete` with `success: false` and `error.code: "denied"`. The
 model carries on without it.
@@ -695,6 +966,9 @@ declined. So the picker maps:
 | Allow all tools | `--allow-all-tools` | shell commands too; paths are still limited to the folder (no `--allow-all-paths`) |
 
 ## Stop
+
+In the long-lived chat Stop asks the runtime to abort the turn first (see "Long-lived chat"); the kill below is what
+happens to a per-message turn, and to a runtime whose turn has not ended 3 s after the abort.
 
 Stop kills the turn's process tree (`src/copilotProcess.ts`). On Windows the chat runs `taskkill /pid <pid> /T /F`,
 so a shim's `copilot` and any command it was running go too. On macOS and Linux each turn starts detached, as the
@@ -727,6 +1001,47 @@ so and tells the user to let the reply finish or stop it in the terminal, then t
 **Unverified (CLI 1.0.122, 2026-12-07):** what Copilot CLI does with `/exit` typed while a turn is running (whether it
 queues it, ignores it, or exits). `copilot help commands` lists `/exit`, and the e2e stand-in exits on it, but it has
 not been tried against a running turn of the real CLI.
+
+## The agent vault server (SA-431)
+
+With `claudeSessions.agentVault.giveToSessions` on, every Copilot CLI process SessionsAI starts gets the bundled vault
+server as `agent-vault`, as Claude Code's do (SA-430): `--additional-mcp-config @<file>`, first on the command line,
+naming the same content-addressed config file under the extension's global storage (`src/vaultServer.ts`,
+`src/vaultInjection.ts`). The `@` form keeps JSON off a command line a shell shim could rewrite.
+
+- **Where:** the Chat here runtime and each process per message (`CopilotChatOptions.startArgs`, asked at every start);
+  Resume, Send to a terminal and Continue in New Session in Copilot CLI (typed lines); Continue in terminal (the
+  terminal's own process). Not Copy Resume Command, `help config` or `skill list`.
+- **Quoting:** through an npm `.cmd` shim (`shell: true`) Node joins the arguments with spaces and quotes nothing, so the
+  value goes as `"@<path>"` and only after `unsafeShellPath` passes it; `copilot.exe` gets a plain `@<path>`. A typed line
+  always has `"@<path>"`, since a bare `@word` is splatting in PowerShell. A Continue in terminal argument is checked too
+  (a `.cmd` shim runs through cmd.exe) and the terminal quotes a path with a space itself.
+- **New sessions** from Continue in New Session get `--session-id <uuid>` with the flag, so the server is recorded
+  under the id the session will have.
+- **Status:** `session.mcp_server_status_changed` records (`copilotAgentVaultStatus`) set the Session details row's
+  status, as Claude Code's `init` does.
+
+**Checked 2026-12-10 with Copilot CLI 1.0.123 on Windows** (the user's own Copilot CLI home, a throwaway folder and a
+throwaway vault, one premium request; the two session folders and six process logs the runs wrote were deleted
+afterwards):
+
+- `copilot --additional-mcp-config @<file> mcp list` lists the server under "User servers" as `agent-vault (local)`.
+  The flag must come before the `mcp` subcommand. Copilot CLI takes type `stdio` (or `local`), so the entry is the one
+  Claude Code gets.
+- **The headless runtime applies it.** `copilot --additional-mcp-config @<file> --headless --no-auto-update --stdio`,
+  `connect`, then `session.create` with no MCP field: `session.mcp.list` (an RPC the runtime answers) lists
+  `{ name: "agent-vault", status: "connected" }`, and the session gets two ephemeral events,
+  `session.mcp_server_status_changed` `{ serverName: "agent-vault", status: "pending" }` then
+  `{ …, status: "connected", configSource: "user" }`. No `mcpServers` field in `session.create` is needed. The servers
+  start lazily: here on the `session.mcp.list` call, in a chat at its first send.
+- **Prompt mode:** the same records on stdout, plus `session.mcp_server_tools_loaded` `{ serverName, toolCount: 36 }`.
+  With `--available-tools agent-vault --allow-tool agent-vault` and `--model=auto`, the model called
+  `agent-vault-vault_list_projects` (`tool.execution_start` has `mcpServerName: "agent-vault"`,
+  `mcpConfigSource: "user"`) and answered with the throwaway vault's one project key. `result.usage.premiumRequests`
+  was 1. Two runs before it with a named model failed "not available" and cost nothing.
+- `--session-id <uuid>` on a new session makes the session under that id (its session-state folder has that name), as
+  1.0.123's help says. `--resume` is documented for existing sessions only.
+- Shapes are in `test/fixtures/copilot-mcp-status/` (synthetic ids and text).
 
 ## Long-lived modes: ACP and the SDK runtime (SA-344)
 
@@ -842,7 +1157,9 @@ tab would read the session's records from the process instead, which the readers
   `trackFileChanges` from a session's first turn, so it would work only for sessions the tab itself started.
 
 Not checked: Stop (`session/cancel` over ACP, `session.abort` in the SDK), how either mode behaves while a terminal
-`copilot --resume` holds the same session, a declined permission, and macOS or Linux.
+`copilot --resume` holds the same session, a declined permission, and macOS or Linux. (SA-395 since checked the SDK
+runtime's Stop and declined permissions; see "Long-lived chat" above. Its kill path on macOS and Linux is the same
+process-tree kill as a per-message turn's, not checked with the real CLI there.)
 
 ## Rename (SA-342)
 
@@ -873,7 +1190,13 @@ So Rename Session (`src/copilotRename.ts`):
 
 - refuses while any `inuse.<pid>.lock` in the session folder names a live process (`process.kill(pid, 0)`; a lock
   left by a crash names a dead one and is ignored), and says to use `/rename` in Copilot CLI. That covers a terminal
-  Resume, Continue in terminal and a Chat here turn in flight. The check runs again just before the write.
+  Resume and Continue in terminal. The check runs again just before the write.
+- ends this window's Chat here chat with the session first, when it is between turns (SA-407): its runtime holds the
+  lock until the chat ends (see "Long-lived chat"). The chat ends as Continue in terminal ends it (`session.detach`,
+  `runtime.shutdown`), so the runtime has let go before the write and cannot put its copy of the name back; the tab
+  stays, and its next message starts a new runtime. While a reply runs (`chatReplying`, also an ended chat still
+  finishing one) the rename is refused with a message naming the tab, before the name box and again after it
+  (`chatStepBeforeRename`).
 - rewrites only the `name` line (with any indented continuation lines of a block or multi-line value) and
   `user_named`, adding either one at the end if it is missing, and leaves every other line, their order and line
   endings alone;

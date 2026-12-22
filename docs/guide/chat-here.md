@@ -103,23 +103,34 @@ A dialog asks first. It quotes the prompt and offers:
 
 - **Conversation and Code**: the conversation goes back to before the prompt, and the files Claude changed since then go back too. The dialog lists them, with how many lines change. A file Claude created since then is deleted. Changes made by shell commands (Bash) are not undone.
 - **Conversation Only**: the conversation goes back, and the files stay as they are.
+- **Code Only**: the files go back, and the conversation stays as it is. The transcript and the message box don't change, and the chat says how many files were restored.
 
-Either way the prompt leaves the transcript, which shows a **Rewound** line where the cut turns were, and its text goes back in the message box to edit and send again. Claude no longer knows about the cut turns. They stay in the session's log file, and the session's cost still counts them, since they were paid for.
+When the conversation goes back, the prompt leaves the transcript, which shows a **Rewound** line where the cut turns were. Its text goes back in the message box to edit and send again, with any images it had attached. Claude no longer knows about the cut turns. They stay in the session's log file, and the session's cost still counts them, since they were paid for.
 
-**Conversation and Code** is only offered when the files can go back:
+**Conversation and Code** and **Code Only** are only offered when the files can go back:
 
 - If Claude changed no files since the prompt, the dialog says so.
 - A prompt sent before SessionsAI turned file checkpoints on for Chat here, or in a terminal session that had them off, has no copy of the files to go back to. The dialog says why, and only **Conversation Only** is offered.
 - With file checkpoints turned off for Claude Code itself (`CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING`, or a managed policy), the same.
+
+A message you sent while Claude was working, which Claude read during that turn (marked **sent mid-turn**), has a Rewind button too. The conversation goes back to just before Claude read it, partway through that turn: what Claude did earlier in the turn stays. Only **Conversation Only** is offered, because Claude Code keeps a copy of the files only for the prompt that starts a turn, not for the moment a message was read.
 
 Rewind is greyed out, and its tooltip says why, while:
 
 - Claude is working, or a permission card waits for your answer. Press **Stop**, or wait for the turn to end.
 - messages are queued, or wait for an ended chat. Send or remove them first. A rewind never drops or reorders them.
 - the session is open in a terminal (use `/rewind` there) or in another Claude Code process.
-- another rewind is under way. Messages you send meanwhile stay in the box.
+- another rewind is under way. Messages you send meanwhile stay in the box, and so does a message typed in a subagent's own view, whose box is greyed out until the rewind has finished.
 
-Background subagents or shells that are still running don't stop a rewind. The dialog says they are still running: their results reach the conversation after the rewind. With Remote Control on, the claude.ai page may need a reload to show the rewind.
+Background subagents or shells that are still running don't stop a rewind. The dialog says what happens to each of them:
+
+- **Agents started since the prompt** are stopped by Claude Code when the conversation goes back. They don't report back, and the notice above the message box no longer lists them. **Code Only** leaves them running.
+- **Shells started since the prompt** (a watcher, a dev server) keep running. When one ends, its result reaches a Claude that no longer knows it started it. The dialog then also offers **Stop Them and Rewind**: it stops those shells, as each one's own **Stop** does, and then rewinds as the first button would (**Conversation and Code** when it's offered, otherwise **Conversation Only**). If the rewind still can't go after the stops, the chat says so and the conversation and files stay as they were.
+- **Agents and shells started before the prompt** keep running, and their results reach the rewound conversation. **Stop Them and Rewind** doesn't stop them. Use their own **Stop** if you want them gone.
+
+Files a background task changes after a rewind are not put back by it. With Remote Control on, the claude.ai page may need a reload to show the rewind.
+
+Typing `/rewind` in the message box doesn't rewind: Claude Code doesn't run it outside a terminal. It stays in the box, and the chat says to use the Rewind button on a prompt.
 
 ## Step out to a terminal and back
 
@@ -155,7 +166,7 @@ What the session last used is left out when it is what Claude Code would use any
 
 - A session last run in a mode Chat here doesn't offer, such as `bypassPermissions` or `dontAsk`, never starts in it. It starts in the usual mode, and the mode button's tooltip says so.
 - The log names a model without saying whether it ran with the 1M context window. A session on an Opus, Sonnet or Fable model that went beyond 200K tokens of context starts on that model's 1M version. One that never did starts on the default model, so a 1M window it may have had is not dropped; pick the model yourself to carry on with it.
-- When managed settings fix the effort level, the effort button shows theirs.
+- When managed settings set the effort level for the chat's model, the effort button starts on theirs, not on the level the session last ran at. You can still [pick another](#effort).
 
 ### When nothing is picked or recorded
 
@@ -240,9 +251,20 @@ A level your settings give for one model, under `modelSettings` (such as `"model
 
 Claude Code gives the top-level `effortLevel` in your own `~/.claude/settings.json` only to older models (such as Claude Opus 4.6 or Claude Sonnet 4.5). Newer ones, such as Claude Opus 5.5, start at their own default effort unless a `modelSettings` entry names them. For those, the picker asks Claude Code which level it would use, and Default shows it: **Medium**, say, and **Medium (Claude Code default)** in its list and tooltip. The tooltip says it is the model's own default (or, when a `maxEffortLevel` or your organization caps the model at that level, the level Claude Code runs it at under that cap), and, when your `~/.claude/settings.json` has a top-level `effortLevel`, that it counts only for older models. Until Claude Code has answered (or if it can't), the entry reads **Default (Opus 5.5's own default)**. A top-level `effortLevel` in a project's settings or in managed settings counts for every model.
 
-To answer, SessionsAI starts Claude Code for a moment in an empty temporary folder, with no session, no hooks and no MCP servers (a configured `apiKeyHelper` runs, as it does for any `claude` start), asks it which model and level it would use, and closes it. Nothing is sent to a model, and no session is saved. The answer is kept for half an hour, or until Claude Code or your `~/.claude/settings.json` changes.
+To answer, SessionsAI starts Claude Code for a moment in an empty temporary folder, with no session, no hooks and no MCP servers (a configured `apiKeyHelper` runs, as it does for any `claude` start), asks it which model and level it would use, and closes it. Nothing is sent to a model, and no session is saved. The answer is kept for half an hour, or until Claude Code, your `~/.claude/settings.json` or a managed settings file changes.
 
-If your organization's managed settings set the effort for the chat's model (a top-level `effortLevel`, or one under `modelSettings` for that model), Claude Code applies it whatever you pick, as it does every managed setting. The button then shows that level, marked **(managed settings)** in its list and tooltip, the tooltip says a level picked here would not override it, and the other levels in the list are greyed out. Switch to a model the managed settings do not name and the levels can be picked again.
+If your organization's managed settings set the effort for the chat's model (a top-level `effortLevel`, or one under `modelSettings` for that model), that is the level a chat starts at while you haven't picked one. The button shows it, marked **(managed settings)** in its list and tooltip. You can pick any other level, and yours is then the one the button shows and Claude works at; pick **Default** to go back to the managed one. To limit the levels, an organization sets a `maxEffortLevel`, described [below](#where-managed-settings-come-from).
+
+### Where managed settings come from
+
+Your organization can deliver managed settings in several ways: from claude.ai or a Claude apps gateway, through a device-management profile on macOS, through Windows Group Policy or the registry, or as a `managed-settings.json` file with a `managed-settings.d` folder beside it. Claude Code picks among them by its own rules, so SessionsAI asks it which managed settings it applies, with the same short check described above, and the mode, model and effort pickers show those. This check runs whether or not your settings name a model, and it is one per VS Code window, not one per tab. It runs only when a Claude Code tab draws its chat bar and the window's last answer is more than half an hour old, or the managed settings file or a file in its folder has been added, removed or edited since (as well as Claude Code itself or your `~/.claude/settings.json`). Nothing runs on a timer. Each check is one short `claude` start, which runs a configured `apiKeyHelper`; no prompt is sent, so it uses no tokens.
+
+Until Claude Code has answered, the pickers read the managed settings file and its folder directly (`C:\Program Files\ClaudeCode`, `/Library/Application Support/ClaudeCode` or `/etc/claude-code`). The **(Claude Code default)** and **(managed settings)** entries can then be wrong for a moment, and stay wrong with a Claude Code too old to say which managed settings it applies, in these cases:
+
+- the managed settings come from claude.ai or a gateway, a macOS profile, the Windows registry or Group Policy, or a helper program they name;
+- those settings exist alongside a `managed-settings.json`, so Claude Code uses them and not the file.
+
+Once a chat runs, Claude Code reports the mode it is in and the model it runs on, and the pickers show those. Whether settings delivered through claude.ai, a profile or the registry are passed on with their mode, model and effort has not been tried on a managed machine.
 
 If a settings file sets a `maxEffortLevel` (such as `"maxEffortLevel": "high"`, or `"modelSettings": { "opus": { "maxEffortLevel": "high" } }` for one model), Claude Code runs any level above it at that cap, a level picked here included. The levels above the cap are greyed out in the list and marked, for example, **(runs at High)**, and the tooltip names the cap and the file that sets it. A level you picked before the cap applied (on another model, say) stays picked and says **(runs at High)** too. When several files set one, the lowest wins, and a `maxEffortLevel` under `modelSettings` replaces its file's top-level one for that model (`"max"` there lifts it). If your organization caps a model's effort on its Claude account and that cap is lower, the chip uses it the same way, and the tooltip names your organization instead of a file. Claude Code applies an organization's cap only when it talks to Anthropic's API, so when a setting such as `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or `CLAUDE_CODE_USE_FOUNDRY` sends it to another provider, the chip ignores that cap too.
 
@@ -328,13 +350,15 @@ If Copilot CLI refuses the first message before taking it (a model your account 
 
 To carry a session from any tool (Claude Code, Copilot CLI or VS Code Chat) over to a fresh Claude Code session in a tab like this, pick **Chat here** in **Continue in New Session with Tool or Model…** (a card's right-click menu, or the ⌄ next to **Continue in new session** in a transcript), or **New Chat here session** in the ⌃ menu next to **Send**. The new tab opens in the session's folder and is sent a handoff of where the session left off at once, so the session starts straight away: Claude summarizes and waits, or carries on with the message you typed. As with any send to another tool, the old transcript tab then closes unless you turned `claudeSessions.closeTranscriptOnResume` off. See [In another tool, or with another model](continuing-sessions.md#in-another-tool-or-with-another-model).
 
-## Claude's to-do list
+## The to-do list
 
 When Claude keeps a to-do list while it works (its TodoWrite or task tools), the list shows in a panel just above the line that says what the chat is doing, so it stays in view at the bottom of the tab while the conversation scrolls. Its top line says how many items are done and what Claude is on now, and each item shows whether it is done, in progress or not started. The list changes as Claude updates it, during the reply.
 
 Click the top line to fold the list away to that one line, and again to bring it back; it stays folded in that tab. The panel hides when there is no list, and once every item is done and the reply is over.
 
 Recent Claude Code versions only offer these tools for some models and accounts, so many chats never show a list.
+
+A GitHub Copilot CLI chat has the same panel for Copilot's to-do list. Copilot CLI keeps that list in a small database in the session's own folder rather than in its log, and SessionsAI reads it from there, without ever changing it. The list follows Copilot's changes during the reply. Copilot CLI items can also be **Blocked**, shown with their own icon. Reading the database needs a recent VS Code (one whose built-in Node.js includes SQLite, as VS Code 1.148 and later do); on an older one no Copilot CLI to-do list shows. An older Copilot CLI session whose to-do list is in its log shows that list instead.
 
 ## Hooks
 
@@ -348,6 +372,8 @@ The transcript does the same for sessions run in a terminal: a call a `PreToolUs
 
 Lines for blocked and failed hooks stay until your next message, so you can still see why something stopped after Claude has replied.
 
+What your `SessionStart` hooks print when a session starts, resumes or is compacted is one collapsed row at the top of Claude's reply, such as "SessionStart hooks (3)". Click it, or press Enter or Space on it, to see each hook's line, in the order the hooks finished. If one failed, the row says so, for example "SessionStart hooks (3, 1 failed)". The row appears in every transcript, sessions run in a terminal included, and in Chat here it stays in the same place while Claude works and after the reply ends.
+
 Hook lines need Claude Code 2.1.89 or later; with an older Claude Code the chat works as before, just without them.
 
 ## /clear
@@ -360,7 +386,7 @@ Type `/` at the start of the message box to see what can follow it: first the co
 
 Later in a message, a `/` at the start of a word (after a space or a new line) opens the list with skills and with your own commands (your project's, yours and your plugins'), as in "tidy this up following /my-style". Claude Code runs its built-in commands, such as `/compact`, and your MCP servers' prompts only when the message starts with them, so those are left out; but Claude reads a skill or one of your own commands named anywhere in the message and loads it itself. With an older Claude Code that does not say which commands are built in, the list there has skills only. A few of Claude Code's built-in skills, such as `/debug`, are meant for you to run and are not loaded this way; start the message with those. A `/` inside a word, a path or a link (`src/app`, `http://`) opens nothing.
 
-Each row shows Claude Code's short description of the command and what it takes after its name, such as `<name>`; hover a row for the full description and the command's other names. Keep typing to narrow the list. Typing one of a command's other names, such as `/review` for `/code-review`, finds it too.
+Each row shows Claude Code's short description of the command and what it takes after its name, such as `<name>`; an MCP server's prompt (`/mcp__server__prompt`) shows the description its server gives, once a chat in the folder has started that server. A prompt whose name has a `/` in it is listed under that name too, `/` and all. Hover a row for the full description and the command's other names. Keep typing to narrow the list. Typing one of a command's other names, such as `/review` for `/code-review`, finds it too.
 
 Use the arrow keys and Enter or Tab, or click, to put a command in place of what you typed after the `/`, ready for anything you want to add after it; the rest of your message stays as it is, and nothing is sent until you send it. Escape closes the list. A command, or one of its other names, that you have typed out in full goes with one Enter, as before.
 
@@ -369,7 +395,13 @@ Use the arrow keys and Enter or Tab, or click, to put a command in place of what
 - Once a folder's list is known, it is remembered, also in new windows, and each message a chat sends brings it up to date. Before the first message, the list shows the remembered one straight away, and the first time you open it for that folder in a window it is checked in the background, so a skill you have added since shows within a few seconds, without sending anything.
 - Before a folder's first message, the skills of your installed Claude Code plugins (`/plugin:skill`) are already marked as skills, as are your own, your project's and the skills claude.ai syncs for you, so a `/` later in the message offers them too.
 - Commands Claude Code marks as terminal commands are marked "terminal": some still work here, and the others say so in the reply.
-- Copilot CLI sessions have no list.
+
+### In a Copilot CLI session
+
+GitHub Copilot CLI runs no slash command sent from Chat here, so the list has your skills only: your project's and your own, each marked as a skill. Copilot loads a skill you name in the message, at the start or later on, as in "tidy this up following /my-style". It's Copilot's model that loads it, not a command that runs, so the reply decides how it follows it.
+
+- Left out: Copilot CLI's built-in skills, skills turned off in its settings, and skills whose `SKILL.md` says `disable-model-invocation: true` (Copilot runs those only when you type them in its own terminal) or `user-invocable: false`.
+- The first time you type `/` in a folder, Copilot CLI is asked for the list in the background, without starting a session or sending anything, and the menu opens within a few seconds. Each message a chat sends brings the list up to date, and after ten minutes the next `/` asks again, in a tab that stays open too, so a skill you add shows. A list that could not be read is asked for again by the next `/` once a minute has passed. If Copilot CLI cannot be asked, there is no list, and the **SessionsAI Chat** output channel says why.
 
 ## @-mentions: the @ menu
 
@@ -386,9 +418,13 @@ Claude Code reads a mentioned file into your message itself, so Claude sees its 
 
 ## Chat with a Copilot CLI session
 
-A GitHub Copilot CLI session's message box starts on **Chat here** as well. Copilot CLI has no long-lived chat mode, so each message runs one `copilot --resume=<id> --output-format json` process in the session's folder, with your message on its standard input, so quotes, line breaks, `%`, `$` and backticks arrive as typed, whatever their length. Every message continues the same session and its log.
+A GitHub Copilot CLI session's message box starts on **Chat here** as well. Your first message starts Copilot CLI in the session's folder in its long-lived mode (`copilot --headless --stdio`), and the tab keeps that one process for every later message, as a Claude Code chat does. Your messages reach it as typed, so quotes, line breaks, `%`, `$` and backticks arrive as typed, whatever their length. Every message continues the same session and its log.
 
-The reply streams into the tab; one message typed while Copilot is working is queued for the next turn. **Edit** and **Remove** on a queued message work as they do for Claude Code. **Stop** ends the running turn's process. Between turns no process holds the session, so Resume works without ending anything.
+The reply streams into the tab; one message typed while Copilot is working is queued for the next turn. **Edit** and **Remove** on a queued message work as they do for Claude Code. **Stop** asks Copilot CLI to stop the running turn, and ends its process if the turn hasn't stopped a few seconds later; the next message starts a new one. While the chat is open its process holds the session, so **Resume** and **Continue in terminal** end the chat first, as they do for Claude Code, and closing the tab or **End chat** ends the process.
+
+### When the long-lived mode can't be used
+
+If your Copilot CLI speaks a version of its long-lived mode that SessionsAI hasn't been tested with, or that mode doesn't start, the tab says so once and the chat carries on the way older versions of SessionsAI ran it: each message runs one `copilot --resume=<id> --output-format json` process of its own, with your message on its standard input. Everything below works the same, except that a change of permission mode applies from the next message, and between turns no process holds the session, so Resume works without ending anything.
 
 Images can't be sent to a Copilot CLI session from here: pasting or dropping one shows a note in the box, and only Claude Code sessions take them.
 
@@ -396,13 +432,13 @@ Images can't be sent to a Copilot CLI session from here: pasting or dropping one
 
 ### What Copilot may do
 
-Copilot CLI cannot ask for approval in this mode, so the permission button in the message box picks what it may do up front:
+A Copilot CLI tab has no approval cards, so the permission button in the message box picks what Copilot may do up front:
 
 - **Read only** (the default): reading and searching files in the session's folder, nothing else.
-- **Allow edits** (`--allow-tool=write`): file edits too, still no shell commands.
-- **Allow all tools** (`--allow-all-tools`): shell commands too; paths stay limited to the session's folder.
+- **Allow edits** (as `--allow-tool=write`): file edits in the session's folder too, still no shell commands.
+- **Allow all tools** (as `--allow-all-tools`): shell commands too; paths stay limited to the session's folder.
 
-A tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run. A change applies from the next message.
+A tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run, and Copilot carries on without it. A change applies at once, to the next tool call, even while Copilot is replying.
 
 ### Which model Copilot uses
 
@@ -415,7 +451,7 @@ Next to the permission button, a second button picks the model. It starts on the
 
 The list is every model that Copilot CLI version knows, and your account may not have them all. If Copilot CLI refuses a model, listed or typed, the tab shows its error and puts your message back in the box. Copilot CLI keeps a refused model as the session's model, so **Default** would be refused too. The button goes back to the model of the chat's last turn that worked, or else to the model the session was on before, and its tooltip names the refused model, so you can send again at once. It never goes back to a model Copilot CLI already refused: with no other model to go back to, it is on **Default** and the tab asks you to pick another model. When Copilot CLI has refused other models on the session and only Auto has worked since, the open list and the button's tooltip say your account may allow only Auto. The list still offers every model, and the note goes away once another model works. If the list can't be read (no `copilot` on the PATH, say), the button offers Default, Auto and the session's own model only. SessionsAI tries to read the list again a minute later, the next time a Copilot CLI tab needs it.
 
-Each message runs its own process, so a change applies from your next message, even while Copilot is replying, and you can go back to **Default** at any time. The pick belongs to the tab and doesn't change your Copilot CLI settings. Hover the button to see which model Copilot answered with last, which is useful with **Auto**.
+A change applies from your next message, even one you pick while Copilot is replying. **Default** leaves the session on the model it is on. The pick belongs to the tab and doesn't change your Copilot CLI settings. Hover the button to see which model Copilot answered with last, which is useful with **Auto**.
 
 ### Which effort level Copilot uses
 
@@ -423,7 +459,7 @@ A third button, next to the model, picks the reasoning effort: **Default**, **No
 
 The button always starts on **Default**. The level the session's last reply ran at is marked **(last used)** in its list, but isn't picked for you.
 
-Which levels a model takes depends on the model, and **Auto** takes none. While the model button is on **Auto**, the effort button is greyed out and no level is passed; a level you picked before stays and applies again once you pick another model. If Copilot CLI refuses a level, for example because your own Copilot CLI model setting is Auto and the model button is on **Default**, the tab shows its error, puts your message back in the box and sets the effort button back to **Default**, so you can send again at once.
+Which levels a model takes depends on the model, and **Auto** takes none. While the model button is on **Auto**, the effort button is greyed out and no level is passed; a level you picked before stays and applies again once you pick another model. If the model button is on **Default** and the session runs on Auto, for example because your own Copilot CLI model setting is Auto, the message is sent without a level: the tab says so and sets the effort button back to **Default**. If Copilot CLI refuses a level, which can happen when each message runs in a Copilot CLI process of its own, the tab shows its error, puts your message back in the box and sets the effort button back to **Default**, so you can send again at once.
 
 ### What it needs
 

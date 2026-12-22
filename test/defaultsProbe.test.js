@@ -8,7 +8,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { DefaultsProber, DEFAULTS_PROBE_ARGS, DEFAULTS_PROBE_DIR_PREFIX, appliedFromSettings, defaultsProbeArgs } = require('../out/defaultsProbe');
+const { DefaultsProber, DEFAULTS_PROBE_ARGS, DEFAULTS_PROBE_DIR_PREFIX, appliedFromSettings, managedFromSettings, defaultsProbeArgs } = require('../out/defaultsProbe');
 
 const fixture = fs
   .readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'get-settings.jsonl'), 'utf8')
@@ -91,6 +91,37 @@ test("appliedFromSettings reads the applied model and effort, and skips everythi
   assert.deepEqual(appliedFromSettings({ applied: { model: 'claude-opus-5-5', effort: 42 } }), { model: 'claude-opus-5-5' });
 });
 
+// SA-192: Claude Code's own composed managed tier, whichever source it came from.
+test('managedFromSettings reads the policySettings source, null for none, undefined when the reply cannot say', () => {
+  assert.deepEqual(managedFromSettings(reply('managed').response.response), { model: 'sonnet', effortLevel: 'high', permissions: { defaultMode: 'plan', deny: ['Bash(rm:*)'] } });
+  assert.equal(managedFromSettings(reply('own-level').response.response), null, 'sources with no policySettings: none apply');
+  assert.equal(managedFromSettings(reply('older-cli').response.response), null);
+  assert.equal(managedFromSettings(reply('no-sources').response.response), undefined, 'no sources list: an older CLI');
+  assert.equal(managedFromSettings(reply('managed-malformed').response.response), undefined, 'a policySettings entry that is not an object');
+  for (const bad of [undefined, null, 'text', [], { sources: 'x' }, { sources: {} }]) {
+    assert.equal(managedFromSettings(bad), undefined, JSON.stringify(bad));
+  }
+});
+
+test('the prober keeps the managed settings with the answer, and leaves them out when the reply cannot say', async () => {
+  const { prober, spawns, tempRoot } = makeProber();
+  try {
+    const a = prober.probe(undefined, 's');
+    spawns[0].child.answer(reply('managed'));
+    const r = await a;
+    assert.deepEqual(r.managed, { model: 'sonnet', effortLevel: 'high', permissions: { defaultMode: 'plan', deny: ['Bash(rm:*)'] } });
+    assert.deepEqual(prober.managed(undefined), r.managed);
+    const b = prober.probe('claude-opus-5-5', 's');
+    spawns[1].child.answer(reply('no-sources'));
+    const rb = await b;
+    assert.ok(rb.ok && !('managed' in rb), 'no managed key from an older CLI');
+    assert.equal(prober.managed('claude-opus-5-5'), undefined);
+    assert.equal(prober.managed('claude-haiku-5-5'), undefined, 'no answer yet');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
 test('a probe runs in a new folder of its own, sends only get_settings, keeps the answer, and removes the folder', async () => {
   const { prober, spawns, tempRoot } = makeProber();
   try {
@@ -112,7 +143,9 @@ test('a probe runs in a new folder of its own, sends only get_settings, keeps th
     assert.equal(prober.answer('claude-haiku-5-5'), undefined);
     child.answer();
     const r = await done;
-    assert.deepEqual(r, { ok: true, applied: { model: 'claude-haiku-5-5', effort: 'medium' } });
+    // SA-192: the reply lists sources with no policySettings entry, so no managed settings apply.
+    assert.deepEqual(r, { ok: true, applied: { model: 'claude-haiku-5-5', effort: 'medium' }, managed: null });
+    assert.equal(prober.managed('claude-haiku-5-5'), null);
     assert.deepEqual(prober.answer('claude-haiku-5-5'), { model: 'claude-haiku-5-5', effort: 'medium' });
     // Then stdin closes, it exits by itself, and its folder goes.
     assert.equal(child.ended, true);

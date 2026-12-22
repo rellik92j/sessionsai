@@ -5,6 +5,7 @@
 import {
   LoggedImage,
   SessionInfo,
+  SubagentRun,
   TranscriptEntry,
   TranscriptPart,
   base64ImageUri,
@@ -31,7 +32,9 @@ import {
   patchFiles,
   skillCallLoaded,
 } from './tools';
-import { CopilotUsageCollector, NANO_AIU_PER_USD } from './copilotUsage';
+import { CopilotCall, CopilotUsageCollector, NANO_AIU_PER_USD } from './copilotUsage';
+import { SubagentProgress, toolStep } from './subagentProgress';
+import { VaultCalls, copilotVaultToolName } from './vaultWork';
 
 type ToolUsePart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -102,13 +105,37 @@ export function copilotSkillSpellings(name: string, pluginName?: unknown): strin
 /**
  * Whether a `user.message`'s data is a hidden skill injection: the Copilot CLI 1.0.122 schema documents `source` as the
  * message's origin, "e.g. `skill-pdf` for hidden skill injection". Its `content` is the skill's text, which the user
- * never typed, so it is neither shown nor counted as a prompt (SA-363). Schema only: no log seen so far has one. Any
- * other `source` (`agent-<id>`, `session-memory-rollover`) is left as it was.
+ * never typed, so it is neither shown nor counted as a prompt (SA-363). Schema only: no log seen so far has one. An
+ * `agent-<id>` source is isAgentMessage's; any other (`session-memory-rollover`) is left as it was.
  */
 export function isHiddenSkillMessage(data: unknown): boolean {
-  const source = data && typeof data === 'object' ? (data as { source?: unknown }).source : undefined;
-  return typeof source === 'string' && source.trim().startsWith('skill-');
+  return sourceOfMessage(data).startsWith('skill-');
 }
+
+/**
+ * Whether a `user.message`'s data is an inter-agent message: the 1.0.122 schema documents a `source` of
+ * `agent-<agent-id>` for one. A subagent's own first message has one too, with `agentId` on the record (its brief,
+ * shown as its run's prompt, SA-343). One with no `agentId` is some agent writing into the main conversation: it shows
+ * as a message from another agent and is not counted as a prompt (SA-386). That case is from the schema only: no log
+ * seen so far has it.
+ */
+export function isAgentMessage(data: unknown): boolean {
+  return sourceOfMessage(data).startsWith('agent-');
+}
+
+/** The id an inter-agent message's `source` names (`agent-<id>`), or undefined. */
+function agentMessageSender(data: unknown): string | undefined {
+  const source = sourceOfMessage(data);
+  return source.startsWith('agent-') && source.length > 6 ? source.slice(6) : undefined;
+}
+
+function sourceOfMessage(data: unknown): string {
+  const source = data && typeof data === 'object' ? (data as { source?: unknown }).source : undefined;
+  return typeof source === 'string' ? source.trim() : '';
+}
+
+/** Who an inter-agent message is shown as from when its source names no run the log started (else that run's name). */
+const AGENT_MESSAGE_FROM = 'Another agent';
 
 /**
  * The text of a block scalar (`|` literal or `>` folded, with any chomping or indentation indicator) whose header is
@@ -401,7 +428,16 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   const skillCalls = new Map<string, string>();
   let commitCount = 0;
 
-  const noteToolCall = (id: unknown, name: unknown, rawArgs: unknown) => {
+  // The agent vault writes (SA-457): a call is announced by its `assistant.message` tool request and by its
+  // `tool.execution_start`, with the run's `agentId` on both for a subagent's call, and counts once its
+  // `tool.execution_complete` succeeds.
+  const vaultCalls = new VaultCalls();
+
+  const noteToolCall = (id: unknown, name: unknown, rawArgs: unknown, data?: unknown, at?: number, run?: unknown) => {
+    const vaultTool = copilotVaultToolName(data);
+    if (vaultTool) {
+      vaultCalls.add(id, vaultTool, parseArgs(rawArgs), at, typeof run === 'string' && run ? run : undefined);
+    }
     if (typeof id === 'string') {
       if (seenCalls.has(id)) {
         return;
@@ -492,6 +528,10 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   };
 
   const usage = new CopilotUsageCollector();
+  // Each subagent run's name, by agent id, and the first message from another agent: who sent it is named after the
+  // loop, since the run it names may be logged after it.
+  const runNames = new Map<string, string>();
+  let firstPeer: { sender: string | undefined; text: string } | undefined;
 
   for (const r of records(text)) {
     if (!r || typeof r !== 'object' || typeof r.type !== 'string') {
@@ -575,14 +615,29 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
           info.model = d.chosenModel;
         }
         break;
+      case 'subagent.started': {
+        const name = runDisplayName(d);
+        if (typeof r.agentId === 'string' && r.agentId && name && !runNames.has(r.agentId)) {
+          runNames.set(r.agentId, name);
+        }
+        break;
+      }
       case 'user.message': {
         confirm();
         // `content` is what was typed; `transformedContent` adds the CLI's injected context.
         const content = typeof d.content === 'string' ? d.content.trim() : '';
         if (content && !isHiddenSkillMessage(d)) {
-          info.promptCount++;
-          info.firstPrompt ??= content;
-          info.lastPrompt = content;
+          // A subagent's prompt (`agentId`) is the main agent's brief, not one of the session's prompts; search still
+          // finds it, as the transcript shows it on the subagent's card (SA-343). Another agent's message to the main
+          // agent counts as a message from another agent, as Claude Code's peer messages do (SA-386).
+          if (!r.agentId && isAgentMessage(d)) {
+            info.peerMessageCount++;
+            firstPeer ??= { sender: agentMessageSender(d), text: content };
+          } else if (!r.agentId) {
+            info.promptCount++;
+            info.firstPrompt ??= content;
+            info.lastPrompt = content;
+          }
           searchParts.push(content);
         }
         break;
@@ -591,25 +646,26 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         confirm();
         const content = typeof d.content === 'string' ? d.content.trim() : '';
         const tools = Array.isArray(d.toolRequests) ? d.toolRequests.length : 0;
-        if (content || tools) {
+        if ((content || tools) && !r.agentId) {
           info.assistantCount++;
         }
         if (content) {
           searchParts.push(content);
         }
-        if (typeof d.model === 'string') {
+        // A subagent may run on another model than the session's (SA-343).
+        if (typeof d.model === 'string' && !r.agentId) {
           info.model = d.model;
         }
         for (const req of Array.isArray(d.toolRequests) ? d.toolRequests : []) {
           if (req && typeof req === 'object') {
-            noteToolCall(req.toolCallId, req.name, req.arguments);
+            noteToolCall(req.toolCallId, req.name, req.arguments, req, t, r.agentId);
           }
         }
         break;
       }
       case 'tool.execution_start':
         // Usually announced already by the assistant message's toolRequests.
-        noteToolCall(d.toolCallId, d.toolName, d.arguments);
+        noteToolCall(d.toolCallId, d.toolName, d.arguments, d, t, r.agentId);
         break;
       case 'tool.execution_complete': {
         for (const edit of Array.isArray(d.fileEdits) ? d.fileEdits : []) {
@@ -619,6 +675,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         }
         const id = typeof d.toolCallId === 'string' ? d.toolCallId : undefined;
         const ok = copilotCallSucceeded(d);
+        vaultCalls.settle(id, ok);
         if (id && commitCalls.delete(id) && ok) {
           commitCount++;
         }
@@ -681,6 +738,10 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   // record, so this does not happen there.
   info.skills = [...skills].filter((s) => recordedSkills.has(s) || !pluginSkillAliases.has(s.toLowerCase()));
   info.commitCount = commitCount;
+  const vaultWork = vaultCalls.done();
+  if (vaultWork) {
+    info.vaultWork = vaultWork;
+  }
   // Tokens and an estimated cost (copilotUsage.ts); none when the log records no usage, rather than $0.
   const summary = usage.summary();
   if (summary) {
@@ -694,6 +755,9 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
     info.gitBranch = ws.branch;
   }
   info.searchText = joinSearchText(searchParts);
+  if (firstPeer) {
+    info.firstPeerMessage = { from: (firstPeer.sender && runNames.get(firstPeer.sender)) || AGENT_MESSAGE_FROM, text: firstPeer.text };
+  }
 
   // `name` is generated from the first prompt unless the user renamed the session (`user_named: true`).
   const generated = ws.name ?? ws.summary;
@@ -706,21 +770,161 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   } else if (info.firstPrompt) {
     info.title = oneLine(info.firstPrompt);
     info.titleSource = 'prompt';
+  } else if (info.firstPeerMessage) {
+    // As a Claude Code session started by a message from another session is named.
+    info.title = oneLine(`${info.firstPeerMessage.from}: ${info.firstPeerMessage.text}`);
+    info.titleSource = 'prompt';
   } else {
     info.title = '(empty session)';
   }
   return info;
 }
 
-/** Builds a readable transcript of a Copilot CLI session. Streaming deltas and reasoning are skipped. */
-export function parseCopilotTranscript(text: string): TranscriptEntry[] {
+/** What the transcript reads of a Copilot CLI session (parseCopilotTranscript). */
+export interface CopilotTranscriptOptions {
+  /**
+   * One subagent run's own view (SA-343): only the records with this `agentId`, its prompt as the prompt, its messages
+   * and tool calls as the replies, and the runs it started itself as their cards. Without it, the main agent's view.
+   */
+  agentId?: string;
+  /** Filled with each subagent run's progress, by agent id, from the same pass over the log. */
+  progress?: Map<string, SubagentProgress>;
+}
+
+/**
+ * One subagent run in a Copilot CLI log (SA-343), from its `subagent.*` records, the `task` call that started it, and
+ * the records it wrote itself, which carry its `agentId` and sit inline in the session's own events.jsonl.
+ */
+interface CopilotRun {
+  agentId: string;
+  toolCallId?: string;
+  /** agentName / agentType: "general-purpose", "explore", or a custom agent's name. */
+  agentType?: string;
+  /** What a message it sends to the main agent is shown as from (runDisplayName). */
+  displayName?: string;
+  description?: string;
+  background: boolean;
+  prompt?: string;
+  /** Its latest message with text: what it said last, the reply when its call's result is not logged. */
+  lastText?: string;
+  /** Its `task` call's result, as the main agent got it. */
+  result?: string;
+  /** `subagent.completed`, `subagent.failed`, or its call's result came: it ran its course. */
+  ended: boolean;
+  /** Cancelled (`cancelled: true`), or its call was interrupted: it stopped before it replied. */
+  stopped: boolean;
+  /** `subagent.failed`'s error. */
+  error?: string;
+  startedAt?: string;
+  endedAt?: string;
+  entry?: TranscriptEntry;
+  tools: Set<string>;
+  step?: string;
+  inputTokens: number;
+  outputTokens: number;
+  latestTokens: number;
+  /** `subagent.completed`'s own count of the tool calls it made. */
+  totalToolCalls?: number;
+  model?: string;
+  effort?: string;
+}
+
+/** A Copilot CLI subagent run's progress, as subagentProgress gives a Claude Code run's from its own log. */
+function runProgress(run: CopilotRun): SubagentProgress {
+  return {
+    inputTokens: run.inputTokens,
+    outputTokens: run.outputTokens,
+    latestTokens: run.latestTokens,
+    toolUses: Math.max(run.tools.size, run.totalToolCalls ?? 0),
+    ...(run.step ? { step: run.step } : {}),
+    finished: run.ended,
+    ...(run.stopped ? { stopped: true as const } : {}),
+    ...(run.model ? { model: run.model } : {}),
+    ...(run.effort ? { effort: run.effort } : {}),
+  };
+}
+
+/** A subagent card's name: a named agent's type, or none for a built-in one-off agent (shown as "Subagent"). */
+const runName = (type: string | undefined) => (type && type !== 'general-purpose' ? type : undefined);
+
+/** What a `subagent.started` record calls its run, for a message it sends: its display name, else a named agent's type. */
+function runDisplayName(d: any): string | undefined {
+  return str(d?.agentDisplayName)?.trim() ?? runName(str(d?.agentType)?.trim() ?? str(d?.agentName)?.trim());
+}
+
+/**
+ * One subagent run of a Copilot CLI session, by agent id (SA-343), for its own tab: `file` is the session's log, which
+ * holds the run's records too. Undefined when the log does not name the run.
+ */
+export function findCopilotSubagentRun(text: string, file: string, agentId: string): SubagentRun | undefined {
+  // The `task` calls' arguments by call id, for the run's description, prompt and mode when its records lack them.
+  const calls = new Map<string, any>();
+  let run: SubagentRun | undefined;
+  let callId: string | undefined;
+  for (const r of records(text)) {
+    if (!r || typeof r !== 'object') {
+      continue;
+    }
+    const d = r.data && typeof r.data === 'object' ? r.data : {};
+    if (r.type === 'tool.execution_start' && typeof d.toolCallId === 'string' && d.arguments) {
+      calls.set(d.toolCallId, parseArgs(d.arguments));
+    } else if (r.type === 'subagent.started' && r.agentId === agentId && !run) {
+      const type = str(d.agentType) ?? str(d.agentName);
+      run = { agentId, file, agentType: type ?? 'general-purpose', isBuiltIn: !runName(type) };
+      callId = str(d.toolCallId);
+      if (callId) {
+        run.toolUseId = callId;
+      }
+      if (str(d.agentDescription)) {
+        run.description = d.agentDescription;
+      }
+      if (d.executionMode === 'background') {
+        run.background = true;
+      }
+    } else if (r.type === 'user.message' && r.agentId === agentId && run && !run.prompt && str(d.content)) {
+      run.prompt = d.content;
+    }
+  }
+  const args = callId ? calls.get(callId) : undefined;
+  if (run && args) {
+    run.description ??= str(args.description);
+    run.prompt ??= str(args.prompt);
+    if (args.mode === 'background') {
+      run.background = true;
+    }
+  }
+  return run;
+}
+
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined);
+
+/**
+ * Builds a readable transcript of a Copilot CLI session. Streaming deltas and reasoning are skipped. A subagent's
+ * records (`agentId`) are kept out of the main view: each run shows as one card where its `task` call is, and its own
+ * view (`options.agentId`) shows the rest.
+ */
+export function parseCopilotTranscript(text: string, options: CopilotTranscriptOptions = {}): TranscriptEntry[] {
+  const view = typeof options.agentId === 'string' && options.agentId ? options.agentId : undefined;
   const entries: TranscriptEntry[] = [];
+  // Every subagent run the log names, by agent id, and by the `task` call that started it.
+  const runs = new Map<string, CopilotRun>();
+  const runOfCall = new Map<string, CopilotRun>();
+  const runFor = (agentId: string): CopilotRun => {
+    let run = runs.get(agentId);
+    if (!run) {
+      run = { agentId, background: false, ended: false, stopped: false, tools: new Set(), inputTokens: 0, outputTokens: 0, latestTokens: 0 };
+      runs.set(agentId, run);
+    }
+    return run;
+  };
   const toolUses = new Map<string, ToolUsePart>();
   // Successful `skill` calls not yet paired with the `skill.invoked` record that follows them, oldest first.
   const skillCalls: ToolUsePart[] = [];
-  // Prompts the user wrote, as opposed to a message the CLI wrote (`user.message` with a `source`, such as an
-  // inter-agent prompt's "agent-<id>"; a hidden skill injection's "skill-<name>" is not even shown).
+  // Prompts the user wrote, as opposed to a message the CLI wrote (`user.message` with a `source`; another agent's
+  // "agent-<id>" shows as its own row, and a hidden skill injection's "skill-<name>" is not even shown).
   const prompts = new Set<TranscriptEntry>();
+  // Messages from other agents (SA-386), with the agent id their source names, to name the sender once every run is read.
+  const agentMessages: { part: TranscriptPart & { kind: 'text' }; sender: string | undefined }[] = [];
   // The latest prompt, while nothing has answered it yet: a skill the user invokes is loaded before the model runs.
   let openPrompt: TranscriptEntry | undefined;
   // A user-invoked skill logged before its prompt, kept for the next one.
@@ -735,8 +939,15 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
   const turns: Turn[] = [];
   let turn: Turn | undefined;
 
+  // Which logged message each assistant part came from, so a card placed late can split its call's entry there.
+  const messageOf = new WeakMap<TranscriptPart, number>();
+  const messageTimes: (string | undefined)[] = [];
   const pushAssistant = (timestamp: string | undefined, parts: TranscriptPart[]) => {
     openPrompt = undefined;
+    messageTimes.push(timestamp);
+    for (const p of parts) {
+      messageOf.set(p, messageTimes.length - 1);
+    }
     const prev = entries[entries.length - 1];
     if (prev?.role === 'assistant') {
       prev.parts.push(...parts);
@@ -754,6 +965,186 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
   const byteAt = (char: number) => {
     bytesTo = { char, byte: bytesTo.byte + Buffer.byteLength(text.slice(bytesTo.char, char), 'utf8') };
     return bytesTo.byte;
+  };
+
+  /**
+   * A run's card, right after the `task` call that started it, past the cards of the other runs it started alongside.
+   * Usually that is the end of the transcript so far; a run first named by a later record goes back to its call. By
+   * then the main agent's later messages may have joined the call's entry: they move to a new entry after the card, so
+   * the card still comes before the answer that used its result.
+   */
+  const placeRun = (run: CopilotRun, ts: string | undefined) => {
+    if (run.entry) {
+      return;
+    }
+    run.entry = { role: 'subagent', timestamp: ts, parts: [] };
+    const call = run.toolCallId ? toolUses.get(run.toolCallId) : undefined;
+    let at = call ? entries.findIndex((e) => e.parts.includes(call)) : -1;
+    if (at < 0) {
+      entries.push(run.entry);
+      openPrompt = undefined;
+      return;
+    }
+    const held = entries[at];
+    if (held.role === 'assistant') {
+      // The calls made in the same message stay with it, so runs started together still show side by side.
+      const message = messageOf.get(call!);
+      let cut = held.parts.indexOf(call!) + 1;
+      while (cut < held.parts.length && messageOf.get(held.parts[cut]) === message) {
+        cut++;
+      }
+      if (cut < held.parts.length) {
+        const later = held.parts.splice(cut);
+        const first = messageOf.get(later[0]);
+        entries.splice(at + 1, 0, { role: 'assistant', timestamp: first !== undefined ? messageTimes[first] : held.timestamp, parts: later });
+      }
+    }
+    at++;
+    while (entries[at]?.role === 'subagent') {
+      at++;
+    }
+    entries.splice(at, 0, run.entry);
+    if (at === entries.length - 1) {
+      openPrompt = undefined;
+    }
+  };
+  /** What a subagent's own record tells of its run: its prompt, what it said last, its tool calls and its requests. */
+  const noteRun = (run: CopilotRun, r: any, d: any, ts: string | undefined, call: CopilotCall | undefined) => {
+    if (call) {
+      run.inputTokens += call.promptTokens;
+      run.outputTokens += call.tokens.output;
+      run.latestTokens = call.promptTokens + call.tokens.output;
+      run.model = call.model;
+      run.effort = call.effort ?? run.effort;
+    }
+    const step = (id: unknown, name: unknown, args: unknown) => {
+      if (typeof id === 'string') {
+        run.tools.add(id);
+      }
+      run.step = toolStep(String(name ?? 'tool'), parseArgs(args));
+    };
+    switch (r.type) {
+      case 'user.message':
+        run.prompt ??= str(d.content);
+        break;
+      case 'assistant.message': {
+        if (str(d.content)) {
+          run.lastText = d.content;
+          run.step = 'Writing…';
+        }
+        for (const req of Array.isArray(d.toolRequests) ? d.toolRequests : []) {
+          if (req && typeof req === 'object') {
+            step(req.toolCallId, req.name, req.arguments);
+          }
+        }
+        if (!call && str(d.model)) {
+          run.model ??= d.model;
+        }
+        break;
+      }
+      case 'tool.execution_start':
+        if (typeof d.toolCallId !== 'string' || !run.tools.has(d.toolCallId)) {
+          step(d.toolCallId, d.toolName, d.arguments);
+        }
+        break;
+    }
+    run.startedAt ??= ts;
+  };
+  /** A `subagent.*` record: the run started (its card goes after its call, in the view that made the call) or ended. */
+  const subagentRecord = (run: CopilotRun, type: string, d: any, ts: string | undefined) => {
+    switch (type) {
+      case 'subagent.started': {
+        run.toolCallId ??= str(d.toolCallId);
+        run.agentType ??= str(d.agentType) ?? str(d.agentName);
+        run.displayName ??= runDisplayName(d);
+        run.description ??= str(d.agentDescription);
+        run.background ||= d.executionMode === 'background';
+        run.startedAt = ts ?? run.startedAt;
+        if (run.toolCallId) {
+          runOfCall.set(run.toolCallId, run);
+          if (toolUses.has(run.toolCallId)) {
+            placeRun(run, ts);
+          }
+        }
+        break;
+      }
+      case 'subagent.configured':
+        run.effort ??= str(d.reasoningEffort);
+        break;
+      case 'subagent.completed':
+      case 'subagent.failed':
+        // A run whose start was not logged is tied to its call here.
+        if (!run.toolCallId && str(d.toolCallId) && !runOfCall.has(d.toolCallId)) {
+          run.toolCallId = d.toolCallId;
+          runOfCall.set(d.toolCallId, run);
+          if (toolUses.has(d.toolCallId)) {
+            placeRun(run, ts);
+          }
+          const back = returned.get(d.toolCallId);
+          if (back) {
+            returned.delete(d.toolCallId);
+            applyReturn(run, back.d, back.ok, back.ts);
+          }
+        }
+        run.ended = true;
+        run.endedAt = ts;
+        if (d.cancelled === true) {
+          run.stopped = true;
+        }
+        if (type === 'subagent.failed') {
+          run.error = str(d.error) ?? 'unknown error';
+        }
+        if (typeof d.totalToolCalls === 'number' && d.totalToolCalls >= 0) {
+          run.totalToolCalls = d.totalToolCalls;
+        }
+        break;
+    }
+  };
+  // `task` calls that returned before any record named their run, by call id: a later `subagent.completed` may name it.
+  type Returned = { call: ToolUsePart; d: any; ok: boolean; ts: string | undefined };
+  const returned = new Map<string, Returned>();
+  /** A `task` call returned: what it says of the run it started, kept for later when no run is tied to it yet. */
+  const taskReturned = (call: ToolUsePart, d: any, ok: boolean, ts: string | undefined) => {
+    const run = runOfCall.get(call.id!);
+    if (run) {
+      applyReturn(run, d, ok, ts);
+    } else if (call.name === 'task') {
+      returned.set(call.id!, { call, d, ok, ts });
+    }
+  };
+  /**
+   * A `task` call no record ties a run to (a log with no subagent.* records for it): the run its telemetry names, if
+   * that run's records are here, or else the one run not tied to a call that was given the call's prompt, or else a
+   * card from the call alone.
+   */
+  const unclaimedReturn = ({ call, d, ok, ts }: Returned) => {
+    const free = (r: CopilotRun | undefined) => (r && !r.toolCallId ? r : undefined);
+    const prompt = str(call.args?.prompt)?.trim();
+    const asked = prompt ? [...runs.values()].filter((r) => free(r) && r.prompt?.trim() === prompt) : [];
+    const run =
+      free(runs.get(str(d.toolTelemetry?.restrictedProperties?.agent_id) ?? '')) ??
+      (asked.length === 1 ? asked[0] : undefined) ??
+      runFor(`call:${call.id}`);
+    run.toolCallId = call.id;
+    run.background ||= call.args?.mode === 'background';
+    runOfCall.set(call.id!, run);
+    placeRun(run, ts);
+    applyReturn(run, d, ok, ts);
+  };
+  const applyReturn = (run: CopilotRun, d: any, ok: boolean, ts: string | undefined) => {
+    // A background launch returns at once; its run goes on, and ends with its own record.
+    if (run.background && ok) {
+      return;
+    }
+    run.ended = true;
+    run.endedAt ??= ts;
+    if (ok) {
+      run.result = resultText(d.result);
+    } else if (d.error?.code === 'interrupted' || /interrupt|cancel/i.test(typeof d.error === 'string' ? d.error : String(d.error?.message ?? ''))) {
+      run.stopped = true;
+    } else {
+      run.error ??= typeof d.error === 'string' ? d.error : str(d.error?.message) ?? 'unknown error';
+    }
   };
 
   for (const { record: r, line, start: lineStart, end: lineEnd } of numberedRecords(text)) {
@@ -782,6 +1173,20 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
         turn.last = t;
       }
     }
+    const agentId = typeof r.agentId === 'string' && r.agentId ? r.agentId : undefined;
+    if (agentId) {
+      noteRun(runFor(agentId), r, d, ts, call);
+    }
+    // The subagent's own records are its view's, not the main one's; a subagent's own run its parent's (SA-343).
+    if (r.type.startsWith('subagent.')) {
+      if (agentId) {
+        subagentRecord(runFor(agentId), r.type, d, ts);
+      }
+      continue;
+    }
+    if (agentId !== view) {
+      continue;
+    }
     switch (r.type) {
       case 'session.binary_asset': {
         // The bytes of an image attachment (SA-341): only where they are is kept, and read when shown.
@@ -804,18 +1209,26 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
         // Its images (SA-341), not a subagent's: drawn as thumbnails, with a placeholder in the text as for Claude Code.
         const shown = r.agentId ? [] : copilotPromptImages(d.attachments, line, r.id, where);
         if (content || shown.length) {
-          const parts: TranscriptPart[] = [{ kind: 'text', text: content || imagesLabel(shown.length) }];
+          const first: TranscriptPart & { kind: 'text' } = { kind: 'text', text: content || imagesLabel(shown.length) };
+          const parts: TranscriptPart[] = [first];
           if (content && shown.length && !marksImages(content)) {
             parts.push({ kind: 'text', text: imagesLabel(shown.length) });
           }
-          const entry: TranscriptEntry = { role: 'user', timestamp: ts, parts };
+          // Another agent's message to the main agent (SA-386): its own row, from that agent, as Claude Code's peer
+          // messages show. Not a prompt and no turn. Who sent it is named after the loop, from the run its source names.
+          const fromAgent = !r.agentId && isAgentMessage(d);
+          if (fromAgent) {
+            first.from = AGENT_MESSAGE_FROM;
+            agentMessages.push({ part: first, sender: agentMessageSender(d) });
+          }
+          const entry: TranscriptEntry = { role: fromAgent ? 'peer' : 'user', timestamp: ts, parts };
           if (shown.length) {
             entry.images = shown;
             images.push(...shown);
           }
           entries.push(entry);
-          // Any other `source` ("agent-<id>", ...) marks a message the CLI wrote, not one the user typed: it is shown,
-          // but it is not a prompt.
+          // Any other `source` (a context rollover's, an unknown one) marks a message the CLI wrote, not one the user
+          // typed: it is shown, but it is not a prompt.
           const written = typeof d.source === 'string' && d.source.trim() !== '';
           if (!written && !r.agentId) {
             prompts.add(entry);
@@ -873,6 +1286,9 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
           call.result = result;
           if (skillCallLoaded(call)) {
             skillCalls.push(call);
+          }
+          if (call.id) {
+            taskReturned(call, d, !isError, ts);
           }
         } else {
           entries.push({ role: 'tool', timestamp: ts, parts: [{ kind: 'tool_result', ...result }] });
@@ -971,5 +1387,58 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
       };
     }
   }
+  returned.forEach(unclaimedReturn);
+  for (const m of agentMessages) {
+    const name = m.sender ? runs.get(m.sender)?.displayName : undefined;
+    if (name) {
+      m.part.from = name;
+    }
+  }
+  for (const run of runs.values()) {
+    const logged = !run.agentId.startsWith('call:');
+    if (logged) {
+      options.progress?.set(run.agentId, runProgress(run));
+    }
+    if (run.entry) {
+      fillRunEntry(run, run.entry, run.toolCallId ? toolUses.get(run.toolCallId) : undefined, logged);
+    }
+  }
   return entries;
+}
+
+/**
+ * A run's card, as a Claude Code run's (buildTranscript's subagentEntry): who ran and what it was asked, and the reply
+ * the main agent got, or what the run said last when that is not logged. A background run's reply is its last message
+ * once it ended. A stopped run has none; a failed one says why.
+ */
+function fillRunEntry(run: CopilotRun, entry: TranscriptEntry, call: ToolUsePart | undefined, logged: boolean): void {
+  const reply = run.stopped
+    ? undefined
+    : run.background
+      ? run.ended ? run.lastText ?? (run.error ? `The subagent failed: ${run.error}` : undefined) : undefined
+      : (run.result ?? (run.error ? `The subagent failed: ${run.error}` : run.ended ? run.lastText : undefined));
+  entry.parts = reply?.trim() ? [{ kind: 'text', text: reply }] : [];
+  // A foreground run's card is dated when it replied; a background one's marks its launch.
+  if (!run.background && run.endedAt) {
+    entry.timestamp = run.endedAt;
+  }
+  const subagent: NonNullable<TranscriptEntry['subagent']> = {
+    name: runName(run.agentType ?? call?.args?.agent_type),
+    description: run.description ?? call?.args?.description,
+    prompt: run.prompt ?? call?.args?.prompt,
+  };
+  if (run.toolCallId) {
+    subagent.toolUseId = run.toolCallId;
+  }
+  // Its own view can be opened only when the log holds its records.
+  if (logged) {
+    subagent.agentId = run.agentId;
+  }
+  if (run.background) {
+    subagent.background = true;
+  }
+  if (run.stopped) {
+    subagent.stopped = true;
+  }
+  entry.subagent = subagent;
 }

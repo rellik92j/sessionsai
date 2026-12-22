@@ -37,7 +37,8 @@
 //                 after the turn ends, takes in messages passed on to it, and ends by itself later ("quick": sooner)
 //   "background shells" two Bash calls with `run_in_background: true` (SA-294), each launched as Claude Code 2.1.337
 //                 launches one (task_started, local_bash, backgrounded; the result's backgroundTaskId), then a one-line
-//                 reply; the shells "run" until stopped. Noted as `shells-running` with their task ids
+//                 reply; the shells "run" until stopped. Noted as `shells-running` with their task ids; "background
+//                 shells that report" (SA-439): stopping one queues a turn of the stand-in's own (shellReportTurn)
 // A stop_task control request stops either kind of subagent where it is (SA-280): its task events at once, its log and
 // meta file as Claude Code leaves a stopped run's; a foreground one's call gets Claude Code's stop text as its result
 // and the turn goes on, and a background one's stop starts a turn of its own (stoppedTurn). Noted as `stop-task` and
@@ -74,6 +75,13 @@
 // come before the record is written, so the chat can only find the prompt in the log by its text.
 // A message that starts with one of SKILLS is logged and echoed as the command's tags, with the skill's text after it
 // as a meta record, as Claude Code does.
+// While <CLAUDE_CONFIG_DIR>/e2e-session-start-hooks lists hooks, each process runs them as its SessionStart hooks
+// before its first turn (sessionStartHooks, SA-417).
+// "until released" in a slow reply's message makes it hold after HELD_LINES lines, in a "long tool" message makes
+// its tool run, in a "background agent" message makes the report's own turn hold after its first line (SA-466), and
+// in a "todo" message makes the turn hold after each TodoWrite (SA-470),
+// until <CLAUDE_CONFIG_DIR>/e2e-release-<session id> exists (the scenario writes it once in position) or an interrupt
+// comes; noted as `reply-held` and `reply-released` (SA-384).
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
 // closed, before it exits: a window in which the reply is over but the process is still there.
 // An interrupt control request stops either script where it is, as Claude Code does.
@@ -84,8 +92,9 @@
 // in default and its init reports default.
 // Every init lists the same slash commands and skills (SLASH_COMMANDS), for the message box's `/` menu, and the
 // `initialize` control request is answered with their descriptions, argument hints and aliases (COMMAND_DETAILS).
-// In a folder whose `.mcp.json` names MCP servers, a chat's init and initialize reply also list a prompt for each
-// (MCP_PROMPTS); the `/` menu's probe does not.
+// In a folder whose `.mcp.json` names MCP servers, a chat's init also lists a prompt for each (MCP_PROMPTS); the
+// `initialize` reply does not, since it comes before the servers connect, and a `commands_changed` event after it
+// lists them under their display names, as Claude Code does (SA-326). The `/` menu's probe lists none.
 // Two environment variables, set only by the screenshot script (docs/dev/screenshots.md), change what it shows:
 // SESSIONSAI_E2E_MODEL replaces claude-stand-in as the model with no --model, and SESSIONSAI_E2E_PERMISSION_INPUT (a
 // JSON object, `command` and `description`) replaces the Bash input the "permission" script asks about.
@@ -144,17 +153,41 @@ const readSettings = (file) => {
 const projectSettings = readSettings(path.join(process.cwd(), '.claude', 'settings.json'));
 /**
  * The MCP prompts a chat's process lists after its skills and commands (SA-193): one per server the folder's
- * `.mcp.json` names, as Claude Code names them in `slash_commands` (`mcp__<server>__<prompt>`, doc section 18), with
- * a synthetic description. Only a scenario that writes `.mcp.json` has any. The `/` menu's probe never lists them: it
- * starts no MCP server (`--strict-mcp-config`), as Claude Code's does not.
+ * `.mcp.json` names, as Claude Code names them in `slash_commands` (`mcp__<server>__<prompt>`, doc section 18). Only a
+ * scenario that writes `.mcp.json` has any. The `/` menu's probe never lists them: it starts no MCP server
+ * (`--strict-mcp-config`), as Claude Code's does not. The `initialize` reply never has them either: Claude Code answers
+ * it before the servers connect (SA-326). Only the `commands_changed` event that follows it carries a description,
+ * under the display name `<server>:<prompt> (MCP)` (`display`). A server's prompt is `summarize`, or, when its entry
+ * has an `e2ePrompts` list (the stand-in's own key), each name in it, kept as it is, `/` included (SA-403).
  */
 const MCP_PROMPTS = args.includes('--strict-mcp-config')
   ? []
-  : Object.keys(readSettings(path.join(process.cwd(), '.mcp.json')).mcpServers ?? {}).map((server) => ({
-      name: `mcp__${server}__summarize`,
-      description: `Synthetic prompt of the ${server} MCP server`,
-      argumentHint: '<doc>',
-    }));
+  : Object.entries(readSettings(path.join(process.cwd(), '.mcp.json')).mcpServers ?? {}).flatMap(([server, entry]) =>
+      (Array.isArray(entry?.e2ePrompts) ? entry.e2ePrompts : ['summarize']).map((prompt) => ({
+        name: `mcp__${server}__${prompt}`,
+        display: {
+          name: `${server}:${prompt} (MCP)`,
+          description: prompt === 'summarize' ? `Synthetic prompt of the ${server} MCP server` : `Synthetic prompt ${prompt} of the ${server} MCP server`,
+          argumentHint: '',
+        },
+      })),
+    );
+/**
+ * The `--mcp-config` the process was started with (SA-430): the agent vault server's entry, inline JSON or a file's
+ * path, parsed so the `start` note shows what arrived. Noted as `{ servers, agentVault }`, or `{ error }` for a value
+ * that is not JSON; none without the flag. No server is started.
+ */
+const MCP_CONFIG = (() => {
+  const at = args.indexOf('--mcp-config');
+  if (at < 0) return undefined;
+  const value = args[at + 1] ?? '';
+  try {
+    const config = JSON.parse(value.trim().startsWith('{') ? value : readFileSync(value, 'utf8'));
+    return { servers: Object.keys(config.mcpServers ?? {}), agentVault: config.mcpServers?.['agent-vault'] };
+  } catch (err) {
+    return { error: err.message };
+  }
+})();
 const userSettings = readSettings(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'settings.json'));
 // A `setMode` grant (Allow for this session) changes it for the rest of the process, as Claude Code does.
 let permissionMode = args.includes('--permission-mode')
@@ -208,7 +241,7 @@ function extraUsageBlocks() {
   const money = (amount_minor) => ({ amount_minor, currency: 'USD', exponent: 2 });
   return {
     extra_usage: { is_enabled: on, monthly_limit: 5000, used_credits: 1250, utilization: 25, currency: 'USD', decimal_places: 2, disabled_reason: reason, user_disabled: false, spend_limit_reached: false, credits_can_pay: 'synthetic', credits_ever_enabled: true, daily: null, weekly: null },
-    spend: { used: money(1250), limit: money(5000), percent: 25, severity: 'normal', enabled: on, disabled_reason: reason, cap: { money: null, credits: { amount_minor: 0, exponent: 2 } }, balance: null, auto_reload: null, disclaimer: 'A synthetic disclaimer for the e2e run.', can_purchase_credits: false, can_toggle: on },
+    spend: { used: money(1250), limit: money(5000), percent: 25, severity: 'normal', enabled: on, disabled_reason: reason, cap: { money: null, credits: { amount_minor: 0, exponent: 2 } }, balance: null, auto_reload: null, disclaimer: 'Synthetic note. [Learn more](https://example.com/synthetic)', can_purchase_credits: false, can_toggle: on },
   };
 }
 
@@ -362,6 +395,11 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
 // Claude Code does for a current model (SA-235). It writes nothing. Its events are `defaults-probe-start` (args, cwd),
 // `defaults-probe-asked` and `defaults-probe-exit`, with no session id. While <CLAUDE_CONFIG_DIR>/e2e-defaults-probe-fail
 // exists, it writes a line to stderr and exits with code 1 before answering, as a Claude Code that cannot start does.
+// Its `sources` list has a `policySettings` entry (SA-192) when managed settings apply, as Claude Code's does: the
+// object in <CLAUDE_CONFIG_DIR>/e2e-policy-settings.json, which stands for a source the extension cannot read itself (the
+// Windows registry, the macOS plist, server-managed settings) and so wins first, as Claude Code's first-wins ranking
+// has it; else the sandbox's managed folder (SESSIONSAI_E2E_MANAGED_SETTINGS): its managed-settings.json, then each
+// managed-settings.d/*.json not starting with a dot, in name order, a later file's value replacing an earlier one's.
 if (!args.includes('--resume') && args.includes('--no-session-persistence') && args.includes('-p') && args[args.indexOf('--setting-sources') + 1] === 'user') {
   const record = (event, extra = {}) => {
     if (eventsFile) appendFileSync(eventsFile, JSON.stringify({ t: Date.now(), pid: process.pid, event, ...extra }) + '\n');
@@ -373,6 +411,30 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
     process.exit(1);
   }
   const probeModel = (args.includes('--model') ? resolveModel(args[args.indexOf('--model') + 1]) : undefined) || MODEL;
+  /** A JSON object file's object, or undefined. */
+  const readObject = (file) => {
+    try {
+      const v = JSON.parse(readFileSync(file, 'utf8'));
+      return v && typeof v === 'object' && !Array.isArray(v) ? v : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  /** The managed settings this stand-in applies, as described above; undefined for none. */
+  const standInPolicy = () => {
+    const high = readObject(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'e2e-policy-settings.json'));
+    if (high) {
+      return high;
+    }
+    const dir = process.env.SESSIONSAI_E2E_MANAGED_SETTINGS;
+    if (!dir) {
+      return undefined;
+    }
+    const dropIns = path.join(dir, 'managed-settings.d');
+    const names = existsSync(dropIns) ? readdirSync(dropIns).filter((f) => !f.startsWith('.') && f.toLowerCase().endsWith('.json')).sort() : [];
+    const layers = [path.join(dir, 'managed-settings.json'), ...names.map((f) => path.join(dropIns, f))].map(readObject).filter(Boolean);
+    return layers.length ? Object.assign({}, ...layers) : undefined;
+  };
   let pending = '';
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (chunk) => {
@@ -390,7 +452,9 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
       if (msg.type === 'control_request' && msg.request?.subtype === 'get_settings') {
         record('defaults-probe-asked', { model: probeModel });
         const applied = { model: probeModel, effort: MODEL_DEFAULT_EFFORT, advisor: null, apiProvider: 'firstParty' };
-        process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { effective: {}, sources: [], applied } } }) + '\n');
+        const policy = standInPolicy();
+        const sources = policy ? [{ source: 'policySettings', settings: policy }] : [];
+        process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { effective: {}, sources, applied } } }) + '\n');
       } else {
         // Anything else would be a turn, which the probe never sends.
         record('defaults-probe-unexpected', { type: msg.type });
@@ -550,7 +614,10 @@ function logRecord(rec) {
 // rewind_conversation cuts the conversation at a prompt: the next records are parented on the prompt's parent, and the
 // log gets the `last-prompt` record with `rewound: true` and `cutUuid`. As Claude Code 2.1.337 does, it refuses while a
 // turn runs, and refuses a prompt this process did not send ("stale target") unless the request names the latest prompt
-// the client has seen (`last_seen_user_message_uuid`). Noted as `rewind-files` and `rewind-conversation`.
+// the client has seen (`last_seen_user_message_uuid`). As 2.1.340 does, a `last_seen` that is not the latest prompt,
+// command or prompt taken in mid-turn is refused ("unseen later turn"), in this process too (SA-332). A prompt taken in
+// mid-turn can be the target, by its `source_uuid`, cut at its attachment (SA-408); it has no file checkpoint. Noted as
+// `rewind-files` and `rewind-conversation`.
 
 // Read as Claude Code 2.1.337 reads its boolean variables: "1", "true", "yes" or "on", trimmed, in any case. The Agent
 // SDK itself sets it to "true", and Chat here keeps a value the user already set, so `true` must count as on (SA-347).
@@ -655,6 +722,42 @@ function promptOf(r) {
   return c.map((b) => (b?.type === 'text' ? b.text : '')).join('');
 }
 
+/** Text Claude Code logs as a user record that the user did not type: not a prompt the client is shown. */
+const NOT_TYPED = /^(<local-command-|<bash-|<task-notification>|<cross-session-message|<agent-message|\[Request interrupted by user|Caveat: The messages below)/;
+
+/**
+ * The id Claude Code 2.1.340 wants as `last_seen_user_message_uuid`: the latest prompt or command on the live chain
+ * (walked back from the leaf, so a rewound-away one does not count), or, when a prompt typed mid-turn was taken into the
+ * running turn after it, that `queued_command`'s `source_uuid` (docs/dev/rewind-and-checkpoints.md section 7).
+ * Undefined when the chain holds neither.
+ */
+/** A record's `queued_command` attachment when it is a line the user typed mid-turn (not a peer's or a hand-back). */
+function humanQueued(r) {
+  const a = r?.type === 'attachment' ? r.attachment : undefined;
+  return a?.type === 'queued_command' && !a.isMeta && (a.origin == null || a.origin.kind === 'human') && typeof a.source_uuid === 'string' ? a : undefined;
+}
+
+/** A queued line's text: its `prompt`, a string or a block list. */
+function queuedText(prompt) {
+  if (typeof prompt === 'string') return prompt;
+  return Array.isArray(prompt) ? prompt.map((b) => (b?.type === 'text' ? b.text : '')).join('') : '';
+}
+
+function latestSeen(records) {
+  const byUuid = new Map(records.filter((r) => typeof r?.uuid === 'string').map((r) => [r.uuid, r]));
+  const visited = new Set();
+  for (let r = byUuid.get(lastUuid); r && !visited.has(r.uuid); r = byUuid.get(r.parentUuid)) {
+    visited.add(r.uuid);
+    const a = humanQueued(r);
+    if (a) {
+      return a.source_uuid;
+    }
+    const text = promptOf(r);
+    if (text !== undefined && !NOT_TYPED.test(text.trim())) return r.uuid;
+  }
+  return undefined;
+}
+
 function rewindConversation(requestId, target, lastSeen) {
   const reply = (response) => out({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
   const refuse = (reason, error) => {
@@ -662,6 +765,8 @@ function rewindConversation(requestId, target, lastSeen) {
     reply({ rewound: false, prefillText: null, precedingAssistantUuid: null, error, reason });
   };
   if (busy || turn) return refuse('turn_running', 'turn running');
+  // A turn waiting to start (a stopped agent's, a report's) refuses it too, as Claude Code 2.1.340 does (SA-421).
+  if (queue.length) return refuse('commands_queued', 'commands queued');
   const records = readFileSync(logFile, 'utf8')
     .split('\n')
     .flatMap((l) => {
@@ -671,15 +776,44 @@ function rewindConversation(requestId, target, lastSeen) {
         return [];
       }
     });
-  const at = records.findIndex((r) => r.uuid === target && promptOf(r) !== undefined);
+  let at = records.findIndex((r) => r.uuid === target && promptOf(r) !== undefined);
+  // A prompt taken into a running turn is named by its `queued_command`'s `source_uuid`, and the cut is at that
+  // attachment record, as Claude Code 2.1.340 does it (SA-408, docs/dev/rewind-and-checkpoints.md section 7).
+  if (at < 0) at = records.findIndex((r) => typeof r.uuid === 'string' && humanQueued(r)?.source_uuid === target);
   if (at < 0) return refuse('target_not_found', 'target not found');
   if (!ownPrompts.has(target) && typeof lastSeen !== 'string') return refuse('stale_target', 'stale target');
+  // A `last_seen` that is not the latest prompt is refused in this process too (Claude Code 2.1.340, SA-332).
+  if (typeof lastSeen === 'string') {
+    const latest = latestSeen(records);
+    if (latest !== undefined && latest !== lastSeen) {
+      note('rewind-latest', { latest });
+      return refuse('unseen_later_turn', 'unseen later turn');
+    }
+  }
   const cut = records[at];
-  const removed = records.slice(at).filter((r) => promptOf(r) !== undefined && r.uuid).map((r) => r.uuid);
-  const prefillText = promptOf(cut);
+  const queued = humanQueued(cut);
+  const removed = records
+    .slice(at)
+    .flatMap((r) => (promptOf(r) !== undefined && r.uuid ? [r.uuid] : humanQueued(r) && r.uuid ? [r.uuid, humanQueued(r).source_uuid] : []));
+  const prefillText = queued ? queuedText(queued.prompt) : promptOf(cut);
   lastUuid = cut.parentUuid ?? null;
-  appendFileSync(logFile, JSON.stringify({ type: 'last-prompt', lastPrompt: prefillText, leafUuid: lastUuid, explicit: true, rewound: true, cutUuid: target, sessionId }) + '\n');
-  note('rewind-conversation', { target, lastSeen: lastSeen ?? null, rewound: true, removed: removed.length });
+  // The marker's cutUuid is the cut record's own uuid: for a mid-turn prompt, the attachment's, not the source_uuid.
+  appendFileSync(logFile, JSON.stringify({ type: 'last-prompt', lastPrompt: prefillText, leafUuid: lastUuid, explicit: true, rewound: true, cutUuid: cut.uuid, sessionId }) + '\n');
+  note('rewind-conversation', { target, lastSeen: lastSeen ?? null, rewound: true, removed: removed.length, midTurn: !!queued, cutUuid: cut.uuid });
+  // Background agents launched in the cut turns are stopped, as Claude Code 2.1.340 stops them (SA-421): their task
+  // events, their own log as a stopped run's, and nothing in the main log, no turn. Background shells launched there,
+  // and anything launched before the target, run on.
+  for (const r of records.slice(at)) {
+    const agentId = r.type === 'user' && r.toolUseResult?.status === 'async_launched' ? r.toolUseResult.agentId : undefined;
+    const stop = agentId ? stoppable.get(agentId) : undefined;
+    if (!stop) continue;
+    stoppable.delete(agentId);
+    out({ type: 'system', subtype: 'task_updated', task_id: agentId, patch: { status: 'killed' }, uuid: randomUUID(), session_id: sessionId });
+    out({ type: 'system', subtype: 'task_notification', task_id: agentId, status: 'stopped', summary: 'Agent was stopped', uuid: randomUUID(), session_id: sessionId });
+    out({ type: 'system', subtype: 'background_tasks_changed', tasks: [...shells].map(([id, s]) => ({ task_id: id, task_type: 'local_bash', description: s.description })), uuid: randomUUID(), session_id: sessionId });
+    note('rewind-stopped-agent', { agentId });
+    stop(true);
+  }
   reply({ rewound: true, targetMessageUuid: target, prefillText, precedingAssistantUuid: lastUuid, removedUserMessageUuids: removed, firstRemovedUuids: [target], lastKeptUuids: lastUuid ? [lastUuid] : [] });
 }
 
@@ -826,20 +960,60 @@ function result(started, ok) {
   );
 }
 
-/** Streams `lines` as one text block, one every `pace` ms; returns the text sent, and whether it was cut short by an interrupt. */
-async function streamText(messageId, index, lines, pace = LINE_MS) {
+/**
+ * Streams `lines` as one text block, one every `pace` ms; returns the text sent, and whether an interrupt cut it short.
+ * With `holdAfter`, it holds after that many lines until the scenario releases it (holdUntilReleased). An interrupt
+ * that comes once every line is out cuts nothing (SA-384): the turn completes, so a Stop that came too late shows as a
+ * missing `turn-end` `interrupted`, not as a whole reply logged after an interrupted turn.
+ */
+async function streamText(messageId, index, lines, pace = LINE_MS, holdAfter = 0) {
   stream({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } }, messageId);
   let text = '';
+  let sent = 0;
   for (const line of lines) {
+    if (holdAfter && sent === holdAfter && !turn.interrupted) {
+      await holdUntilReleased();
+    }
     if (turn.interrupted) {
       break;
     }
     const chunk = (text ? '\n\n' : '') + line;
     text += chunk;
+    sent++;
     stream({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: chunk } }, messageId);
     await sleep(pace);
   }
-  return { text, cut: turn.interrupted };
+  return { text, cut: turn.interrupted && sent < lines.length };
+}
+
+/** How many lines a held reply streams before it holds: up to FIRST_LINE in the chat scenarios, line 2. */
+const HELD_LINES = 2;
+/** The longest a hold waits for its release, so a scenario that failed first leaves no process held for good. */
+const HOLD_MAX_MS = 90_000;
+/** The file a scenario writes to release this session's held turn; the stand-in removes it once taken. */
+const releaseFile = () => path.join(process.env.CLAUDE_CONFIG_DIR ?? '', `e2e-release-${sessionId}`);
+
+/**
+ * Holds the running turn (an "until released" message, SA-384) until <CLAUDE_CONFIG_DIR>/e2e-release-<session id>
+ * exists, or the turn is interrupted, which ends the hold at once. Noted as `reply-held`, then `reply-released` when the
+ * file was taken (it is removed, so a later held turn waits for its own), or `hold-timed-out` after HOLD_MAX_MS.
+ */
+async function holdUntilReleased() {
+  note('reply-held');
+  const file = releaseFile();
+  const until = Date.now() + HOLD_MAX_MS;
+  while (!turn.interrupted) {
+    if (existsSync(file)) {
+      rmSync(file, { force: true });
+      note('reply-released');
+      return;
+    }
+    if (Date.now() > until) {
+      note('hold-timed-out');
+      return;
+    }
+    await sleep(50);
+  }
 }
 
 function interrupted(started, messageId, partial) {
@@ -853,11 +1027,11 @@ function interrupted(started, messageId, partial) {
   note('turn-end', { how: 'interrupted' });
 }
 
-async function slowReply(started, n, limits = false, slowly = false) {
+async function slowReply(started, n, limits = false, slowly = false, held = false) {
   const messageId = `msg_e2e_${n}a`;
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   const lines = Array.from({ length: REPLY_LINES }, (_, i) => (i === REPLY_LINES - 1 ? `Line ${i + 1} of the stand-in reply. Done.` : `Line ${i + 1} of the stand-in reply.`));
-  const { text, cut } = await streamText(messageId, 0, lines, slowly ? SLOW_LINE_MS : LINE_MS);
+  const { text, cut } = await streamText(messageId, 0, lines, slowly ? SLOW_LINE_MS : LINE_MS, held ? HELD_LINES : 0);
   if (cut) {
     return interrupted(started, messageId, text);
   }
@@ -1161,6 +1335,55 @@ const TODO_STEP_MS = 1500;
 /** How long a `slowly` hook runs: long enough for the extension to read the log while it does. */
 const HOOK_RUN_MS = 4000;
 
+/** Whether this process has run its SessionStart hooks (once, before its first turn). */
+let startHooksRun = false;
+
+/**
+ * The SessionStart hooks <CLAUDE_CONFIG_DIR>/e2e-session-start-hooks lists (SA-417), a JSON array of
+ * `{ stdout, stderr, exitCode, ms }`, run as Claude Code runs a start's hooks: all at once before the first turn's init,
+ * each `hook_started` at once, and each `hook_response` after its `ms`, so they finish in their own order. Each is
+ * logged as it finishes, before the prompt's record, in the shape Claude Code 2.1.340 logs (doc section 17): a
+ * `hook_success`, or for a non-zero exit code a `hook_non_blocking_error` whose stderr carries Claude Code's prefix.
+ * Every hook of the start shares one `toolUseID`. Named `SessionStart:startup` for a new session, `:resume` otherwise.
+ * Noted as `session-start-hooks` (`count`). Without the file, nothing happens.
+ */
+async function sessionStartHooks() {
+  if (startHooksRun) {
+    return;
+  }
+  startHooksRun = true;
+  let hooks;
+  try {
+    hooks = JSON.parse(readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'e2e-session-start-hooks'), 'utf8'));
+  } catch {
+    return;
+  }
+  if (!Array.isArray(hooks) || !hooks.length) {
+    return;
+  }
+  const name = newSession ? 'SessionStart:startup' : 'SessionStart:resume';
+  const start = randomUUID();
+  const ids = hooks.map(() => randomUUID());
+  ids.forEach((id) => out({ type: 'system', subtype: 'hook_started', hook_id: id, hook_name: name, hook_event: 'SessionStart', uuid: randomUUID(), session_id: sessionId }));
+  await Promise.all(
+    hooks.map(async (h, i) => {
+      const ms = Number(h.ms) || 0;
+      await sleep(ms);
+      const stdout = String(h.stdout ?? '');
+      const stderr = String(h.stderr ?? '');
+      const exitCode = Number(h.exitCode ?? 0);
+      const command = `node hooks/start-${i + 1}.js`;
+      out({ type: 'system', subtype: 'hook_response', hook_id: ids[i], hook_name: name, hook_event: 'SessionStart', output: stdout + stderr, stdout, stderr, exit_code: exitCode, outcome: exitCode === 0 ? 'success' : 'error', uuid: randomUUID(), session_id: sessionId });
+      const attachment =
+        exitCode === 0
+          ? { type: 'hook_success', hookName: name, toolUseID: start, hookEvent: 'SessionStart', content: stdout.trim(), stdout, stderr, exitCode, command, durationMs: ms, hookKinds: ['ProjectHookText'] }
+          : { type: 'hook_non_blocking_error', hookName: name, toolUseID: start, hookEvent: 'SessionStart', stderr: `Failed with non-blocking status code: ${stderr.trim() || 'No stderr output'}`, stdout, exitCode, command, durationMs: ms };
+      logRecord({ type: 'attachment', attachment });
+    }),
+  );
+  note('session-start-hooks', { count: hooks.length });
+}
+
 /** One tool call and its result, logged and on stdout as Claude Code sends them. */
 function toolCall(messageId, toolUseId, name, input, toolResult, extra = {}) {
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
@@ -1184,13 +1407,17 @@ const LONG_TOOL_MS = 5000;
  * replay, which comes next, and a `queue-operation` `remove`. One reply answers every prompt and one result ends the turn.
  * Interrupted while the tool runs, the lines it took in run as the next turns anyway.
  */
-async function longToolReply(started, n) {
+async function longToolReply(started, n, held = false) {
   const toolUseId = `toolu_e2e_${n}`;
   const finish = toolCall(`msg_e2e_${n}a`, toolUseId, 'Bash', { command: 'sleep 5', description: 'Wait a while' }, { type: 'tool_result', tool_use_id: toolUseId, content: '', is_error: false });
   turn.joined = [];
   turn.toolRunning = true;
   note('tool-running');
-  for (let waited = 0; waited < LONG_TOOL_MS && !turn.interrupted; waited += 100) {
+  if (held) {
+    // "until released" (SA-384): the tool runs until the scenario lets it finish, or an interrupt.
+    await holdUntilReleased();
+  }
+  for (let waited = 0; !held && waited < LONG_TOOL_MS && !turn.interrupted; waited += 100) {
     await sleep(100);
   }
   turn.toolRunning = false;
@@ -1259,9 +1486,9 @@ async function planReply(started, n) {
 }
 
 /** A closing text block and the turn's result. */
-async function closingText(started, messageId, lines) {
+async function closingText(started, messageId, lines, holdAfter = 0) {
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
-  const { text, cut } = await streamText(messageId, 0, lines);
+  const { text, cut } = await streamText(messageId, 0, lines, LINE_MS, holdAfter);
   if (cut) {
     return interrupted(started, messageId, text);
   }
@@ -1274,9 +1501,11 @@ async function closingText(started, messageId, lines) {
 
 /**
  * A "todo" turn: three TodoWrite calls in Claude Code's shape (doc section 17), TODO_STEP_MS apart: three steps with the
- * first in progress, then the first done and the second in progress, then all done. Then a short reply.
+ * first in progress, then the first done and the second in progress, then all done. Then a short reply. With `held`
+ * ("until released" in the message, SA-470), it holds after each call until the scenario releases it, in place of
+ * TODO_STEP_MS, so three releases see it through.
  */
-async function todoReply(started, n) {
+async function todoReply(started, n, held) {
   const steps = [
     ['in_progress', 'pending', 'pending'],
     ['completed', 'in_progress', 'pending'],
@@ -1295,7 +1524,8 @@ async function todoReply(started, n) {
     toolCall(`msg_e2e_${n}t${k}`, toolUseId, 'TodoWrite', { todos }, { type: 'tool_result', tool_use_id: toolUseId, content }, { log: { toolUseResult: useResult }, out: { tool_use_result: useResult } })();
     note('todo-write', { step: k + 1 });
     before = todos;
-    await sleep(TODO_STEP_MS);
+    if (held) await holdUntilReleased();
+    else await sleep(TODO_STEP_MS);
   }
   return closingText(started, `msg_e2e_${n}z`, ['All three steps are done.']);
 }
@@ -1581,9 +1811,10 @@ const BACKGROUND_AGENT_MS = 2500;
 /**
  * A "background agent" turn (SA-233): an Agent call with `run_in_background: true`, whose result says it was launched,
  * and a short reply that ends the turn. BACKGROUND_AGENT_MS later the agent reports back, and Claude Code starts a turn
- * of its own for the report, ahead of any line written meanwhile (handbackTurn).
+ * of its own for the report, ahead of any line written meanwhile (handbackTurn). With `held` ("until released" in the
+ * message, SA-466), that turn holds after its first line until the scenario releases it.
  */
-async function backgroundAgentReply(started, n) {
+async function backgroundAgentReply(started, n, held = false) {
   const toolUseId = `toolu_e2e_${n}`;
   const agentId = `ae2e${sessionId.replace(/[^a-f0-9]/g, '').slice(-8)}${String(n).padStart(4, '0')}`;
   const launched = toolCall(
@@ -1596,7 +1827,7 @@ async function backgroundAgentReply(started, n) {
   );
   launched();
   setTimeout(() => {
-    queue.unshift({ handback: { agentId, toolUseId: `toolu_e2e_${n}_back` } });
+    queue.unshift({ handback: { agentId, toolUseId: `toolu_e2e_${n}_back`, held } });
     void pump();
   }, BACKGROUND_AGENT_MS).unref?.();
   return closingText(started, `msg_e2e_${n}b`, ['The agent is counting the notes in the background.']);
@@ -1605,9 +1836,9 @@ async function backgroundAgentReply(started, n) {
 /**
  * The turn Claude Code starts by itself for a background agent's report: its `init`, the report as a replay with
  * `isSynthetic` (handBack), and a reply about it, streamed slowly, then its own `result`. Noted as `handback-turn-start`
- * and `turn-end`.
+ * and `turn-end`. `held` holds it after the first line (holdUntilReleased).
  */
-async function handbackTurn({ agentId, toolUseId }) {
+async function handbackTurn({ agentId, toolUseId, held = false }) {
   const n = ++turnSeq;
   const started = Date.now();
   turn = { interrupted: false };
@@ -1615,7 +1846,7 @@ async function handbackTurn({ agentId, toolUseId }) {
   out({ type: 'system', subtype: 'init', session_id: sessionId, model, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
   await sleep(150);
   handBack(agentId, SUBAGENT_REPLY, toolUseId, true);
-  await closingText(started, `msg_e2e_${n}a`, ['The background agent reported back.', 'It says the notes have three lines.', 'Nothing else to do there.', 'That is all.']);
+  await closingText(started, `msg_e2e_${n}a`, ['The background agent reported back.', 'It says the notes have three lines.', 'Nothing else to do there.', 'That is all.'], held ? 1 : 0);
   turn = undefined;
 }
 
@@ -1667,9 +1898,10 @@ const shells = new Map();
  * A "background shells" turn (SA-294): two Bash calls with `run_in_background: true`, each as Claude Code 2.1.337 makes
  * one (doc section 1b): the call, `task_started` with `task_type: local_bash` and `is_backgrounded`, and the result
  * whose `toolUseResult.backgroundTaskId` is the task id, then a one-line reply. Writes the registry entry, so the
- * notice lists the shells as this chat's. Noted as `shells-running`.
+ * notice lists the shells as this chat's. Noted as `shells-running`. `report`: "background shells that report"
+ * (SA-439), whose stop queues a turn of the stand-in's own (shellReportTurn).
  */
-async function backgroundShellsReply(started, n) {
+async function backgroundShellsReply(started, n, report = false) {
   register();
   const specs = [
     { command: 'npm run watch -- --notes', description: 'Watch the stand-in notes' },
@@ -1687,7 +1919,7 @@ async function backgroundShellsReply(started, n) {
     });
     out({ type: 'system', subtype: 'task_started', task_id: taskId, task_type: 'local_bash', tool_use_id: toolUseId, description: spec.description, is_backgrounded: true, uuid: randomUUID(), session_id: sessionId });
     done();
-    shells.set(taskId, { toolUseId, description: spec.description });
+    shells.set(taskId, { toolUseId, description: spec.description, report });
     ids.push(taskId);
     await sleep(100);
   }
@@ -1710,6 +1942,38 @@ function stopShell(taskId) {
   const output = path.join(path.dirname(logFile), sessionId, 'tasks', `${taskId}.output`);
   const text = `<task-notification>\n<task-id>${taskId}</task-id>\n<tool-use-id>${shell.toolUseId}</tool-use-id>\n<output-file>${output}</output-file>\n<status>killed</status>\n<summary>Task "${shell.description}" was stopped by the user or by the app connected to this session</summary>\n</task-notification>`;
   appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: now(), sessionId, content: text }) + '\n');
+  if (shell.report && !queue.some((q) => q.shellReport)) {
+    // "background shells that report" (SA-439): a turn the stand-in runs by itself, queued at once and started
+    // SHELL_REPORT_DELAY_MS later, so a rewind_conversation sent meanwhile is refused with commands_queued. One turn
+    // for the first such shell stopped.
+    queue.push({ shellReport: { taskId, toolUseId: shell.toolUseId, description: shell.description, text } });
+    setTimeout(() => void pump(), SHELL_REPORT_DELAY_MS);
+  }
+}
+
+/** How long after the stop the turn a reporting shell's stop queues starts (SA-439). */
+const SHELL_REPORT_DELAY_MS = 1000;
+/** How long that turn holds before its reply: time to look at both message boxes while the rewind waits on it. */
+const SHELL_REPORT_HOLD_MS = 5000;
+
+/**
+ * The turn a stopped "background shells that report" shell queues (SA-439): a test device, standing for any turn
+ * Claude Code queues by itself while a rewind waits (the probe saw one after an agent's stop, docs/dev/
+ * rewind-and-checkpoints.md). Its prompt is the shell's `<task-notification>`, as stoppedTurn's is, then it holds
+ * SHELL_REPORT_HOLD_MS and gives a one-line reply. Noted as `shell-report-turn-start` and `turn-end`.
+ */
+async function shellReportTurn({ taskId, text }) {
+  const n = ++turnSeq;
+  const started = Date.now();
+  turn = { interrupted: false };
+  note('shell-report-turn-start', { taskId });
+  out({ type: 'system', subtype: 'init', session_id: sessionId, model, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
+  const origin = { kind: 'task-notification' };
+  const uuid = logRecord({ type: 'user', message: { role: 'user', content: text }, origin });
+  out({ type: 'user', message: { role: 'user', content: text }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: now(), isReplay: true, isSynthetic: true, origin });
+  await sleep(SHELL_REPORT_HOLD_MS);
+  await closingText(started, `msg_e2e_${n}a`, ['The background shell was stopped.']);
+  turn = undefined;
 }
 
 /** How long a "messageable agent" turn's agent spends on each of its steps. */
@@ -1774,9 +2038,14 @@ async function messageableAgentReply(started, n, quick) {
     { log: { toolUseResult: { status: 'async_launched', agentId } }, out: { tool_use_result: { status: 'async_launched', agentId } } },
   );
   launched();
-  // stop_task (SA-280) stops it where it is; the main session then runs a turn by itself to say so (stoppedTurn).
+  // stop_task (SA-280) stops it where it is; the main session then runs a turn by itself to say so (stoppedTurn). A
+  // conversation rewind that cuts its launch stops it `silent`ly (SA-421): no turn, nothing in the main log.
   let stopped = false;
-  stoppable.set(agentId, () => (stopped = true));
+  let silent = false;
+  stoppable.set(agentId, (quiet) => {
+    stopped = true;
+    silent = !!quiet;
+  });
   const wait = async () => {
     for (let waited = 0; waited < MESSAGEABLE_STEP_MS && !stopped; waited += 100) {
       await sleep(100);
@@ -1786,7 +2055,8 @@ async function messageableAgentReply(started, n, quick) {
   const stop = () => {
     writeStopped(sidechain, current, path.join(dir, `agent-${agentId}.meta.json`));
     inbox.delete(agentId);
-    note('subagent-stopped', { agentId });
+    note('subagent-stopped', { agentId, ...(silent ? { byRewind: true } : {}) });
+    if (silent) return;
     queue.push({ stoppedNote: { agentId, toolUseId, description } });
     void pump();
   };
@@ -1890,6 +2160,7 @@ async function runTurn(text, blocks, composed = false) {
     lingering = true;
   }
   ensureLog();
+  await sessionStartHooks();
   out({
     type: 'system',
     subtype: 'init',
@@ -1903,6 +2174,8 @@ async function runTurn(text, blocks, composed = false) {
     claude_code_version: VERSION,
     cwd,
     ...(apiBilled() ? { apiKeySource: API_ACCOUNT.apiKeySource } : {}),
+    // As Claude Code lists a server from --mcp-config (vault-mcp-spike.md section 3): connected, source dynamic.
+    ...(MCP_CONFIG?.agentVault ? { mcp_servers: [{ name: 'agent-vault', status: 'connected', source: 'dynamic' }] } : {}),
   });
   // A message that starts with one of the skills is logged and replayed as the command's tags, not as typed, and the
   // skill's text follows it as a meta record (doc section 1).
@@ -1940,9 +2213,9 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/permission/i.test(text)) {
     await permissionReply(started, n, /slowly/i.test(text), /session/i.test(text), /remote answers/i.test(text));
   } else if (/\blong tool\b/i.test(text)) {
-    await longToolReply(started, n);
+    await longToolReply(started, n, /\buntil released\b/i.test(text));
   } else if (/\btodo\b/i.test(text)) {
-    await todoReply(started, n);
+    await todoReply(started, n, /\buntil released\b/i.test(text));
   } else if (/\bhook\b/i.test(text)) {
     await hookReply(started, n, /slowly/i.test(text));
   } else if (/\bforeground subagent\b/i.test(text)) {
@@ -1955,13 +2228,13 @@ async function runTurn(text, blocks, composed = false) {
       /\bwith a type\b/i.test(text),
     );
   } else if (/\bbackground agent\b/i.test(text)) {
-    await backgroundAgentReply(started, n);
+    await backgroundAgentReply(started, n, /\buntil released\b/i.test(text));
   } else if (/\bmessageable agent\b/i.test(text)) {
     await messageableAgentReply(started, n, /\bquick\b/i.test(text));
   } else if (/\bbackground shells\b/i.test(text)) {
-    await backgroundShellsReply(started, n);
+    await backgroundShellsReply(started, n, /\bbackground shells that report\b/i.test(text));
   } else {
-    await slowReply(started, n, /limits/i.test(text), /\bslowly\b/i.test(text));
+    await slowReply(started, n, /limits/i.test(text), /\bslowly\b/i.test(text), /\buntil released\b/i.test(text));
   }
   turn = undefined;
 }
@@ -1986,6 +2259,8 @@ async function pump() {
       await handbackTurn(next.handback);
     } else if (next.stoppedNote) {
       await stoppedTurn(next.stoppedNote);
+    } else if (next.shellReport) {
+      await shellReportTurn(next.shellReport);
     } else {
       await runTurn(next.text, next.content, next.composed);
     }
@@ -2030,12 +2305,17 @@ function onLine(line) {
       turn.answer?.resolve(undefined);
     }
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
-    // Answered at once, before any turn's init, as Claude Code does (section 18).
+    // Answered at once, before any turn's init and before the MCP servers connect, so with no MCP prompts, as Claude
+    // Code does (section 18, SA-326).
     note('initialize');
-    const commands = [...SLASH_COMMANDS.map((name) => ({ name, ...COMMAND_DETAILS[name] })), ...MCP_PROMPTS];
+    const commands = SLASH_COMMANDS.map((name) => ({ name, ...COMMAND_DETAILS[name] }));
     // An API-key login's account says so (SA-160); otherwise the reply is as it always was.
     const account = apiBilled() ? { account: API_ACCOUNT } : {};
     out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands, agents: [], models: [], claude_code_version: VERSION, ...account } } });
+    // Once the servers connect, the whole list again with their prompts under display names (SA-326).
+    if (MCP_PROMPTS.length) {
+      out({ type: 'system', subtype: 'commands_changed', commands: [...commands, ...MCP_PROMPTS.map((p) => p.display)], uuid: randomUUID(), session_id: sessionId });
+    }
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'stop_task') {
     // Stops one running subagent and nothing else (SA-280, doc section 1b): its task events at once, then the reply,
     // which is success whatever the id. The agent writes its stopped log within 100 ms.
@@ -2093,7 +2373,7 @@ function onLine(line) {
   }
 }
 
-note('start', { args });
+note('start', { args, ...(MCP_CONFIG ? { mcpConfig: MCP_CONFIG } : {}) });
 let buf = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {

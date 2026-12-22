@@ -8,6 +8,19 @@
 // A failed check prints `Plan usage: unavailable (<reason>)`, never a made-up 0%, and the exit code is always 0, so a
 // hook running this never blocks a session. Not part of the extension: not bundled, and `scripts/` is not packaged.
 //
+// A login with no 5-hour or weekly windows (a Team or Enterprise seat billed by usage) prints its monthly usage-credit
+// spend instead, while that is switched on (SA-415):
+//
+//   Usage spend: $12.34 of $100.00 this month (12%)
+//
+// A plan with windows whose paid extra usage is on gets the same figure after its windows, `…; usage spend $1.00 of
+// $20.00 this month (5%)`. A spend that is switched off, with no windows, is `Plan usage: unavailable (…)` saying so.
+// The reply gives no monthly reset, so the cache's reset time comes from the usage limits only.
+//
+// A weekly limit for one model comes last, after every other figure, and at 0% too (SA-484):
+//
+//   Plan usage: 5-hour 47% (resets …), weekly 36% (resets …), weekly Fable 12% (resets …)
+//
 //   node scripts/usage-now.mjs            (CLAUDE_BIN names the executable when `claude` is not on PATH)
 //   node scripts/usage-now.mjs --hook SubagentStart
 //
@@ -34,6 +47,15 @@ export const CACHE_FILE = join(tmpdir(), 'sessionsai-usage-now.json');
 const KNOWN_WINDOW = /^(five_hour|seven_day(_(opus|sonnet|haiku|fable))?)$/;
 const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : undefined);
 
+/**
+ * A reset time as ms since epoch, from an ISO date; undefined for anything else, and for a time outside the valid date
+ * range, which the date formatters throw on. `unixSeconds` also takes a number, for `limits[]` entries only.
+ */
+function resetMs(v, { unixSeconds = false } = {}) {
+  const ms = typeof v === 'string' ? Date.parse(v) : unixSeconds && typeof v === 'number' && v > 0 ? v * 1000 : NaN;
+  return Number.isNaN(new Date(ms).getTime()) ? undefined : ms;
+}
+
 function label(id) {
   if (id === 'five_hour') return '5-hour';
   if (id === 'seven_day') return 'weekly';
@@ -59,36 +81,174 @@ export function formatReset(ms, now, timeZone) {
   return `${one('UTC')} / ${one(undefined)}`;
 }
 
+// The spend figure, read by the same rules as spendFrom in src/loginBilling.ts (copied, since this script is not bundled
+// and cannot import TypeScript): `rate_limits.spend` (`used` and `limit` as `{amount_minor, currency, exponent}`,
+// `percent`) while `enabled`, or else `rate_limits.extra_usage` (`used_credits` and `monthly_limit` in minor units of
+// `currency`, with `decimal_places`, and `utilization`) while `is_enabled`. Both blocks come with numbers even when they
+// are off, as on a Pro plan without extra usage, so neither counts by being there.
+const finite = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+const currencyCode = (v) => (typeof v === 'string' && /^[A-Za-z]{3}$/.test(v) ? v.toUpperCase() : undefined);
+const places = (v) => {
+  const n = finite(v);
+  return n !== undefined && Number.isInteger(n) && n >= 0 && n <= 6 ? n : undefined;
+};
+
+/** How many minor units make one of `currency` (100 for USD, 1 for JPY); 100 when it is unknown. */
+function minorPerMajor(currency) {
+  try {
+    return 10 ** (new Intl.NumberFormat('en-US', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits ?? 2);
+  } catch {
+    return 100;
+  }
+}
+
+function amount(v) {
+  const o = obj(v);
+  const minor = finite(o?.amount_minor);
+  const currency = currencyCode(o?.currency);
+  if (!o || minor === undefined || minor < 0 || !currency) return undefined;
+  const exp = places(o.exponent);
+  return { value: minor / (exp !== undefined ? 10 ** exp : minorPerMajor(currency)), currency };
+}
+
+/** `{ used, limit?, pct?, currency }` in major units from `rate_limits`, or undefined; `reached` reads a block that is off. */
+function spendFrom(limits, reached) {
+  const e = obj(limits?.extra_usage);
+  const s = obj(limits?.spend);
+  const used = s && (s.enabled === true || reached) ? amount(s.used) : undefined;
+  if (s && used) {
+    const out = { used: used.value, currency: used.currency };
+    const limit = amount(s.limit);
+    if (limit && limit.currency === used.currency && limit.value > 0) {
+      out.limit = limit.value;
+      const pct = finite(s.percent);
+      if (pct !== undefined && pct >= 0) out.pct = pct;
+    }
+    return out;
+  }
+  const usedMinor = finite(e?.used_credits);
+  if (!e || (e.is_enabled !== true && !reached) || usedMinor === undefined || usedMinor < 0) return undefined;
+  const currency = currencyCode(e.currency) ?? 'USD';
+  const dp = places(e.decimal_places);
+  const per = dp !== undefined ? 10 ** dp : minorPerMajor(currency);
+  const out = { used: usedMinor / per, currency };
+  const limitMinor = finite(e.monthly_limit);
+  if (limitMinor !== undefined && limitMinor > 0) {
+    out.limit = limitMinor / per;
+    const pct = finite(e.utilization);
+    if (pct !== undefined && pct >= 0) out.pct = pct;
+  }
+  return out;
+}
+
 /**
- * The line for a `get_usage` reply's `response`, or undefined when it has no plan figures (`rate_limits_available:
- * false`, no `rate_limits`, or no known window with a number). `timeZone` is for tests; the system's by default.
+ * A plan's paid extra usage, shown beside its windows only while it is on: `is_enabled` or `enabled`, and no
+ * `disabled_reason` on either block, as extraUsageFromUsageReply in src/loginBilling.ts decides it. A plan whose monthly
+ * limit has been reached and turned extra usage off shows no spend here; the extension's chat tab says so.
+ */
+function planSpend(limits) {
+  const e = obj(limits.extra_usage);
+  const s = obj(limits.spend);
+  const reason = (b) => typeof b?.disabled_reason === 'string' && b.disabled_reason.trim() !== '';
+  if (!(e?.is_enabled === true || s?.enabled === true) || reason(e) || reason(s)) return undefined;
+  return spendFrom(limits, false);
+}
+
+/** "$12.34 of $100.00 this month (12%)", or "$12.34 this month" with no limit. */
+export function formatSpend({ used, limit, pct, currency }) {
+  let money;
+  try {
+    money = (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency }).format(n);
+  } catch {
+    money = (n) => `${n.toFixed(2)} ${currency}`;
+  }
+  const of = limit === undefined ? '' : ` of ${money(limit)}`;
+  const share = limit === undefined || pct === undefined ? '' : ` (${Math.round(pct)}%)`;
+  return `${money(used)}${of} this month${share}`;
+}
+
+/** The 5-hour, weekly and named per-model windows in `rate_limits` that have a figure, in the line's order. */
+function namedWindows(limits) {
+  const ids = ['five_hour', 'seven_day', ...Object.keys(limits).filter((k) => k !== 'five_hour' && k !== 'seven_day').sort()];
+  return ids
+    .filter((id) => KNOWN_WINDOW.test(id) && finite(obj(limits[id])?.utilization) !== undefined)
+    .map((id) => ({ id, name: label(id), used: limits[id].utilization, at: resetMs(limits[id].resets_at) }));
+}
+
+const modelKey = (name) => name.toLowerCase().split(/[^a-z0-9]+/)[0];
+
+/**
+ * The weekly limits for one model, which have no key of their own in `rate_limits` (docs/dev/claude-stream-json.md,
+ * "Per-model weekly limits"): `model_scoped`, as src/usageLimits.ts reads it, or, in a reply without that list, the
+ * `weekly_scoped` entries of `limits` it is built from. Unlike the extension's Plan usage line, one at 0% is kept: an
+ * agent running on that model needs to know the limit is there. Left out: an entry with no name or figure, a repeated
+ * name, and a model that already has a named window (`seven_day_opus` beside "Opus").
+ */
+function modelWindows(limits) {
+  const entries = Array.isArray(limits.model_scoped)
+    ? limits.model_scoped.map((m) => ({ name: m?.display_name, used: finite(m?.utilization) ?? finite(m?.utilization_precise), at: resetMs(m?.resets_at) }))
+    : (Array.isArray(limits.limits) ? limits.limits : [])
+        .filter((l) => l?.kind === 'weekly_scoped')
+        .map((l) => ({ name: l.scope?.model?.display_name, used: finite(l.percent) ?? finite(l.percent_precise), at: resetMs(l.resets_at, { unixSeconds: true }) }));
+  const named = new Set(namedWindows(limits).map((w) => w.id));
+  const seen = new Set();
+  const windows = [];
+  for (const { name: raw, used, at } of entries) {
+    const name = typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim().slice(0, 40).trim() : '';
+    if (!name || used === undefined || seen.has(name) || named.has(`seven_day_${modelKey(name)}`)) continue;
+    seen.add(name);
+    windows.push({ name: `weekly ${name}`, used, at });
+  }
+  return windows;
+}
+
+/**
+ * The line for a `get_usage` reply's `response`, or undefined when it has no figures (`rate_limits_available: false`,
+ * no `rate_limits`, or no known window with a number and no spend that is on). A login with plan windows gets
+ * `Plan usage: …`, with `; usage spend …` after the windows while its extra usage is on. A login with no windows (a
+ * Team or Enterprise seat billed by usage) gets `Usage spend: $12.34 of $100.00 this month (12%)` while its spend is on.
+ * Per-model weekly limits follow all of that, so the figures before them read the same with or without them.
+ * `timeZone` is for tests; the system's by default.
  */
 export function usageLine(response, now = Date.now(), timeZone) {
   const r = obj(response);
   const limits = obj(r?.rate_limits);
   if (!r || !limits || r.rate_limits_available === false) return undefined;
-  const parts = [];
-  for (const id of ['five_hour', 'seven_day', ...Object.keys(limits).filter((k) => k !== 'five_hour' && k !== 'seven_day').sort()]) {
-    const w = obj(limits[id]);
-    if (!w || !KNOWN_WINDOW.test(id) || typeof w.utilization !== 'number' || !Number.isFinite(w.utilization)) continue;
-    const pct = Math.round(Math.max(0, Math.min(100, w.utilization)));
-    const at = typeof w.resets_at === 'string' ? Date.parse(w.resets_at) : NaN;
-    const resets = Number.isNaN(at) ? '' : at <= now ? ' (reset)' : ` (resets ${formatReset(at, now, timeZone)})`;
-    parts.push(`${label(id)} ${pct}%${resets}`);
+  const show = (windows) =>
+    windows
+      .map(({ name, used, at }) => {
+        const resets = at === undefined ? '' : at <= now ? ' (reset)' : ` (resets ${formatReset(at, now, timeZone)})`;
+        return `${name} ${Math.round(Math.max(0, Math.min(100, used)))}%${resets}`;
+      })
+      .join(', ');
+  const plan = show(namedWindows(limits));
+  const models = show(modelWindows(limits));
+  // With no plan windows, a seat's spend: read as loginBilling's spendFromUsageReply reads it.
+  const spend = plan ? planSpend(limits) : spendFrom(limits, obj(limits.extra_usage)?.spend_limit_reached === true);
+  if (!plan && !spend) return models ? `Plan usage: ${models}` : undefined;
+  const line = plan ? `Plan usage: ${plan}${spend ? `; usage spend ${formatSpend(spend)}` : ''}` : `Usage spend: ${formatSpend(spend)}`;
+  return models ? `${line}${spend ? ';' : ','} ${models}` : line;
+}
+
+/** Why a successful reply gave no line (usageLine undefined), for the unavailable line. */
+export function noLineReason(response) {
+  const r = obj(response);
+  const limits = obj(r?.rate_limits);
+  const s = obj(limits?.spend);
+  const e = obj(limits?.extra_usage);
+  const off = (s || e) && s?.enabled !== true && e?.is_enabled !== true && e?.spend_limit_reached !== true;
+  if (r && limits && r.rate_limits_available !== false && off) {
+    return 'this login has no plan usage limits, and its usage spend is switched off';
   }
-  return parts.length ? `Plan usage: ${parts.join(', ')}` : undefined;
+  return 'this login has no plan usage limits to show';
 }
 
 /** The earliest future `resets_at` among the windows `usageLine` shows (ms since epoch), or undefined when none has one. */
 export function earliestReset(response, now = Date.now()) {
   const limits = obj(obj(response)?.rate_limits);
-  let first;
-  for (const [id, w] of Object.entries(limits ?? {})) {
-    const at = typeof obj(w)?.resets_at === 'string' ? Date.parse(w.resets_at) : NaN;
-    if (!KNOWN_WINDOW.test(id) || Number.isNaN(at) || at <= now) continue;
-    if (first === undefined || at < first) first = at;
-  }
-  return first;
+  if (!limits) return undefined;
+  const times = [...namedWindows(limits), ...modelWindows(limits)].map((w) => w.at).filter((at) => at !== undefined && at > now);
+  return times.length ? Math.min(...times) : undefined;
 }
 
 export const unavailableLine = (reason) => `Plan usage: unavailable (${String(reason).replace(/\s+/g, ' ').trim().slice(0, 120)})`;
@@ -208,9 +368,16 @@ export function runCheck({ exe = process.env.CLAUDE_BIN || 'claude', timeoutMs =
         if (r.subtype === 'error') {
           finish({ error: typeof r.error === 'string' && r.error.trim() ? r.error : 'claude refused the request' });
         } else {
-          const at = now();
-          const line = usageLine(r.response, at);
-          finish(line === undefined ? { error: 'this login has no plan usage limits to show' } : { line, resetsAt: earliestReset(r.response, at) });
+          let answer;
+          try {
+            const at = now();
+            const line = usageLine(r.response, at);
+            answer = line === undefined ? { error: noLineReason(r.response) } : { line, resetsAt: earliestReset(r.response, at) };
+          } catch (err) {
+            // Thrown in this handler, it would end the script with an error and leave the folder behind.
+            answer = { error: `could not read the usage reply: ${err?.message ?? err}` };
+          }
+          finish(answer);
         }
       }
     });

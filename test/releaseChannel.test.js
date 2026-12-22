@@ -23,7 +23,7 @@ const manifestWith = (properties) =>
   <Metadata>
     <Identity Language="en-US" Id="sessionsai" Version="0.5.100" Publisher="rellik92j" />
     <Properties>
-      <Property Id="Microsoft.VisualStudio.Code.Engine" Value="^1.90.0" />
+      <Property Id="Microsoft.VisualStudio.Code.Engine" Value="^1.123.0" />
       ${properties}
     </Properties>
   </Metadata>

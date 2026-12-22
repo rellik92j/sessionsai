@@ -15,6 +15,7 @@ const {
   loadReported,
   MAX_DESCRIPTION,
   MAX_FOLDERS,
+  mcpDetailsFromCommandsChanged,
   normalizeReported,
   sameReported,
   slashMenu,
@@ -388,6 +389,167 @@ test('no initialize without a menu to fill, and a process that dies after only t
   }
 });
 
+// ---------- MCP prompts' descriptions from commands_changed (SA-399) ----------
+
+const mcpEvents = stream('commands-changed-mcp-prompts.jsonl');
+const mcpReply = mcpEvents[0];
+const mcpChanged = mcpEvents.filter((e) => e.type === 'system' && e.subtype === 'commands_changed');
+const mcpInit = mcpEvents.find((e) => e.type === 'system' && e.subtype === 'init');
+
+test('commands_changed: each MCP prompt under its mcp__ name, the server part normalised, the prompt kept; the rest skipped', () => {
+  const d = mcpDetailsFromCommandsChanged(mcpChanged[2]);
+  const desc = (k) => d[k]?.description;
+  assert.equal(desc('mcp__probe-dash_Under__plain'), 'Synthetic probe prompt plain', 'dash, underscore and case kept');
+  assert.equal(desc('mcp__probe_dots__code.word'), 'Synthetic probe prompt code.word', 'a dot in the server becomes _, in the prompt it stays');
+  assert.equal(desc('mcp__probe_dots__a__b'), 'Synthetic probe prompt a__b');
+  assert.equal(desc('mcp__probe_dots__x:y'), 'Synthetic probe prompt x:y', 'by its mcp__ alias');
+  assert.equal(desc('mcp__probe_dots_x__y'), undefined, 'an alias is sure: no split is guessed beside it');
+  assert.equal(desc('mcp__probe_dots__Mixed'), 'Synthetic probe prompt Mixed');
+  assert.equal(desc('mcp__pr_be__plain'), 'Synthetic probe prompt plain, non-ASCII server');
+  assert.equal(desc('mcp__probe_spaced__plain'), 'Synthetic probe prompt plain, spaced server', 'listed under its mcp__ name');
+  // A colon in the server name: every split is a candidate, and init's list picks the one that is real.
+  assert.equal(desc('mcp__two_part__go'), 'Synthetic probe prompt go, colon in the server name');
+  assert.equal(desc('mcp__two__part:go'), 'Synthetic probe prompt go, colon in the server name');
+  assert.deepEqual(d['mcp__probe_dots__numeric'], { builtin: false }, 'a description of another type is dropped');
+  assert.deepEqual(d['mcp__probe_dots__x:y'], { description: 'Synthetic probe prompt x:y', builtin: false }, 'its own name is no alias');
+  // The initialize reply's commands, and entries that are no MCP prompt, give nothing.
+  assert.ok(Object.keys(d).every((k) => k.startsWith('mcp__')), Object.keys(d).join(', '));
+  assert.equal(Object.keys(d).length, 10);
+  // Each event has the whole list so far: the first, one prompt.
+  assert.deepEqual(Object.keys(mcpDetailsFromCommandsChanged(mcpChanged[0])), ['mcp__probe-dash_Under__plain']);
+  // Entries that are not objects, have no name, have no `(MCP)` mark or no server part are skipped; the rest are read.
+  assert.deepEqual(Object.keys(mcpDetailsFromCommandsChanged(mcpChanged[1])).sort(), [
+    'mcp__probe-dash_Under__plain',
+    'mcp__probe_dots__Mixed',
+    'mcp__probe_dots__a__b',
+    'mcp__probe_dots__code.word',
+    'mcp__probe_dots__numeric',
+    'mcp__probe_dots__x:y',
+  ]);
+  assert.equal(mcpDetailsFromCommandsChanged({ type: 'system', subtype: 'commands_changed' }), undefined, 'no commands array');
+  assert.equal(mcpDetailsFromCommandsChanged({ commands: 'x' }), undefined);
+  assert.deepEqual(mcpDetailsFromCommandsChanged({ commands: [] }), {});
+});
+
+test('commands_changed: a name two entries guess differently gets no description; a sure name wins over a guess', () => {
+  // `a:b:c (MCP)` may be server `a` with prompt `b:c`, or server `a:b` (mcp__a_b) with prompt `c`; `a_b:c (MCP)` is
+  // surely mcp__a_b__c. The guess that collides is dropped rather than shown with the wrong text.
+  const d = mcpDetailsFromCommandsChanged({
+    commands: [
+      { name: 'a:b:c (MCP)', description: 'First' },
+      { name: 'a_b:c (MCP)', description: 'Second' },
+      { name: 'x:y (MCP)', description: 'Guessed' },
+      { name: 'mcp__x__y', description: 'Sure' },
+    ],
+  });
+  assert.equal(d['mcp__a__b:c'].description, 'First');
+  assert.equal(d['mcp__a_b__c'], undefined);
+  assert.equal(d['mcp__x__y'].description, 'Sure');
+  // The same entry twice is no collision.
+  assert.equal(mcpDetailsFromCommandsChanged({ commands: [{ name: 's:p (MCP)', description: 'D' }, { name: 's:p (MCP)', description: 'D' }] })['mcp__s__p'].description, 'D');
+});
+
+test('the live chat passes a commands_changed event’s MCP details on, and skips one without a list', () => {
+  const live = new LiveChat();
+  assert.deepEqual(live.apply(mcpChanged[0]), { changed: false, mcpDetails: mcpDetailsFromCommandsChanged(mcpChanged[0]) });
+  assert.deepEqual(live.apply({ type: 'system', subtype: 'commands_changed', commands: { x: 1 } }), { changed: false });
+});
+
+test('a chat merges each commands_changed into the init’s list: MCP prompts get descriptions, nothing known is wiped', async () => {
+  const menuOf = (r) => Object.fromEntries(slashMenu('claude', r).map((c) => [c.name, c]));
+  {
+    // As Claude Code sends them: the reply, one event per server that connects, then init.
+    const { chat, spawns, got, emit } = fakeChat();
+    chat.send('hi');
+    await tick();
+    await emit(0, [replyTo(spawns[0].lines[0].request_id, mcpReply), ...mcpChanged, mcpInit]);
+    assert.equal(got.length, 1);
+    const by = menuOf(got[0]);
+    assert.equal(by['demo-cmd'].description, 'A synthetic command for the fixture. (project)', 'the reply’s details stay');
+    assert.equal(by['mcp__probe-dash_Under__plain'].description, 'Synthetic probe prompt plain', 'from the first event');
+    assert.equal(by['mcp__probe_dots__code.word'].description, 'Synthetic probe prompt code.word');
+    assert.equal(by['mcp__pr_be__plain'].description, 'Synthetic probe prompt plain, non-ASCII server');
+    assert.equal(by.mcp__two_part__go.description, 'Synthetic probe prompt go, colon in the server name');
+    assert.equal(by['mcp__probe_dots__numeric'].description, undefined);
+    assert.equal(by['mcp__probe-dash_Under__plain'].midMessage, undefined, 'still not offered mid-message');
+    assert.equal(got[0].details['mcp__two__part:go'], undefined, 'a guess init does not list is not kept');
+    // Through storage and back, the descriptions stay.
+    assert.deepEqual(loadReported(JSON.parse(JSON.stringify(storeReported(undefined, '/work/demo', got[0]))), '/work/demo'), got[0]);
+    await chat.stopNow(10);
+  }
+  {
+    // A server slow to connect: its event after init sends the list again, and a later event keeps earlier prompts.
+    const { chat, spawns, got, emit } = fakeChat();
+    chat.send('hi');
+    await tick();
+    await emit(0, [replyTo(spawns[0].lines[0].request_id, mcpReply), mcpInit]);
+    assert.equal(got.length, 1);
+    assert.equal(menuOf(got[0])['mcp__probe-dash_Under__plain'].description, undefined);
+    await emit(0, [mcpChanged[0]]);
+    assert.equal(got.length, 2);
+    assert.equal(menuOf(got[1])['mcp__probe-dash_Under__plain'].description, 'Synthetic probe prompt plain');
+    assert.equal(menuOf(got[1])['demo-cmd'].description, 'A synthetic command for the fixture. (project)');
+    await emit(0, [{ type: 'system', subtype: 'commands_changed', commands: [{ name: 'probe.dots:Mixed (MCP)', description: 'Later' }] }]);
+    assert.equal(menuOf(got[2])['mcp__probe-dash_Under__plain'].description, 'Synthetic probe prompt plain', 'not wiped by a later event');
+    assert.equal(menuOf(got[2])['mcp__probe_dots__Mixed'].description, 'Later');
+    // An event with no list, or no MCP prompt, sends nothing.
+    await emit(0, [{ type: 'system', subtype: 'commands_changed' }, { type: 'system', subtype: 'commands_changed', commands: [{ name: 'compact' }] }]);
+    assert.equal(got.length, 3);
+    await chat.stopNow(10);
+  }
+  {
+    // The initialize reply after the event does not wipe the MCP details.
+    const { chat, spawns, got, emit } = fakeChat();
+    chat.send('hi');
+    await tick();
+    await emit(0, [mcpChanged[0], mcpInit, replyTo(spawns[0].lines[0].request_id, mcpReply)]);
+    assert.equal(got.length, 2);
+    assert.equal(menuOf(got[1])['mcp__probe-dash_Under__plain'].description, 'Synthetic probe prompt plain');
+    assert.equal(menuOf(got[1])['demo-cmd'].description, 'A synthetic command for the fixture. (project)');
+    await chat.stopNow(10);
+  }
+  {
+    // A new process starts with none: the last one's MCP details do not carry over.
+    const { chat, spawns, got, emit } = fakeChat();
+    chat.send('hi');
+    await tick();
+    await emit(0, [mcpChanged[0], mcpInit]);
+    spawns[0].child.emit('exit', 1, null);
+    await tick();
+    chat.send('again');
+    await tick();
+    await emit(1, [mcpInit]);
+    assert.equal(menuOf(got.at(-1))['mcp__probe-dash_Under__plain'].description, undefined);
+    await chat.stopNow(10);
+  }
+});
+
+const slashEvents = stream('mcp-prompt-slash-name.jsonl');
+const slashChanged = slashEvents.find((e) => e.type === 'system' && e.subtype === 'commands_changed');
+const slashInit = slashEvents.find((e) => e.type === 'system' && e.subtype === 'init');
+
+test('an MCP prompt whose name has a / is listed as Claude Code names it; no other name may hold one (SA-403)', () => {
+  const r = commandsFromInit(slashInit);
+  // A `/` in a name that is no mcp__ name, at its start, and whitespace in an mcp__ name still drop it.
+  assert.deepEqual(r.commands, ['compact', 'mcp__probe_dots__slash/name', 'mcp__probe_dots__code.word']);
+  const withMcp = withDetails(r, mcpDetailsFromCommandsChanged(slashChanged));
+  const row = slashMenu('claude', withMcp).find((c) => c.name === 'mcp__probe_dots__slash/name');
+  assert.equal(row.description, 'Synthetic probe prompt slash/name');
+  assert.equal(row.kind, 'command');
+  assert.equal(row.midMessage, undefined, 'an MCP prompt runs only at the start of a message');
+  // Through storage and back, with a probe's list in between (which starts no MCP server), it stays.
+  const stored = loadReported(JSON.parse(JSON.stringify(storeReported(undefined, '/work/demo', withMcp))), '/work/demo');
+  assert.deepEqual(stored, withMcp);
+  const probed = withMcpPrompts({ commands: ['compact'], skills: [], terminal: [] }, stored);
+  assert.deepEqual(probed.commands, ['compact', 'mcp__probe_dots__slash/name', 'mcp__probe_dots__code.word']);
+  assert.equal(probed.details['mcp__probe_dots__slash/name'].description, 'Synthetic probe prompt slash/name');
+  // The same rule for every list a name comes in: aliases, initialize replies, and names past 80 characters.
+  assert.deepEqual(detailsFromInitialize({ commands: [{ name: 'mcp__s__a/b', description: 'D', aliases: ['mcp__s__c/d', 'e/f'] }] }), {
+    'mcp__s__a/b': { description: 'D', aliases: ['mcp__s__c/d'], builtin: false },
+  });
+  assert.deepEqual(commandsFromInit({ slash_commands: [`mcp__s__${'a/'.repeat(36)}`, `mcp__s__${'a/'.repeat(37)}`] }).commands, [`mcp__s__${'a/'.repeat(36)}`]);
+});
+
 // ---------- a folder with no list yet (SA-187) ----------
 
 const probeReply = stream('commands-probe.jsonl').find((e) => e.type === 'control_response').response.response;
@@ -444,6 +606,54 @@ test('an initialize reply marks the skills claude.ai syncs: an anthropic-skills:
   assert.deepEqual(known.skills, ['team-notes', 'Shout-Skill', 'anthropic-skills:demo-writer', 'demo-writer:demo-writer']);
   // Stored and read back, it is the same list.
   assert.ok(sameReported(normalizeReported(JSON.parse(JSON.stringify(r))), r));
+});
+
+// ---------- a synced skill renamed by the first turn's init (SA-321) ----------
+
+const syncedInit = stream('synced-skills-init.jsonl').find((e) => e.type === 'system' && e.subtype === 'init');
+
+test("a turn's init names a synced skill anthropic-skills:<name>: it keeps the reply's details, the bare name as an alias", () => {
+  const r = withDetails(commandsFromInit(syncedInit), detailsFromInitialize(syncedReply));
+  // The reply listed these under the bare name, with the prefixed one as an alias (one in another case).
+  assert.deepEqual(r.details['anthropic-skills:team-notes'], { description: 'A synthetic skill claude.ai syncs.', aliases: ['team-notes'], builtin: false });
+  assert.deepEqual(r.details['anthropic-skills:Shout-Skill'], { description: 'A synthetic synced skill with an alias in another case.', aliases: ['Shout-Skill'], builtin: false });
+  // Listed under the same name in both: its own details, as before.
+  assert.deepEqual(r.details['anthropic-skills:demo-writer'], { description: 'A synthetic synced skill whose bare name collides.', aliases: ['demo-writer'], builtin: false });
+  assert.equal(r.details['clear'].description, 'Start a new session with empty context');
+  assert.equal(r.details['compact'], undefined, 'not in the reply');
+  // In the menu: a skill with its description, offered mid-message, found by its bare name.
+  const menu = slashMenu('claude', r);
+  const row = menu.find((c) => c.name === 'anthropic-skills:team-notes');
+  assert.equal(row.kind, 'skill');
+  assert.equal(row.description, 'A synthetic skill claude.ai syncs.');
+  assert.deepEqual(row.aliases, ['team-notes']);
+  assert.equal(row.midMessage, true);
+  // Stored and read back, it is the same list.
+  assert.ok(sameReported(normalizeReported(JSON.parse(JSON.stringify(r))), r));
+});
+
+test('an init name the reply has only as an alias gets that entry\'s details, in either direction, unless it is unclear whose', () => {
+  const details = detailsFromInitialize({
+    commands: [
+      { name: 'anthropic-skills:notes', description: 'Prefixed in the reply', aliases: ['notes'] },
+      { name: 'plain', description: 'Bare in the reply', argumentHint: '<x>', aliases: ['anthropic-skills:plain', 'pl'] },
+      { name: 'a:twice', description: 'One', aliases: ['twice'] },
+      { name: 'b:twice', description: 'Two', aliases: ['twice'] },
+      { name: 'clear', description: 'Clear', aliases: ['reset'], builtin: true },
+    ],
+  });
+  const r = withDetails({ commands: ['notes', 'anthropic-skills:plain', 'twice', 'clear', 'reset'], skills: ['notes', 'anthropic-skills:plain'], terminal: [] }, details);
+  // The other direction: the reply's name is prefixed, init's is bare.
+  assert.deepEqual(r.details.notes, { description: 'Prefixed in the reply', aliases: ['anthropic-skills:notes'], builtin: false });
+  // The entry's name comes first among the aliases, and the init name is not its own alias.
+  assert.deepEqual(r.details['anthropic-skills:plain'], { description: 'Bare in the reply', argumentHint: '<x>', aliases: ['plain', 'pl'], builtin: false });
+  // Two entries have the alias: nothing, rather than the wrong one.
+  assert.equal(r.details.twice, undefined);
+  // The entry is listed itself: the alias is a name of its own, and takes nothing.
+  assert.equal(r.details.reset, undefined);
+  assert.equal(r.details.clear.description, 'Clear');
+  // Without details, nothing changes.
+  assert.deepEqual(withDetails({ commands: ['notes'], skills: [], terminal: [] }, undefined), { commands: ['notes'], skills: [], terminal: [] });
 });
 
 test('an initialize reply with an odd synced-skill entry still lists the rest', () => {

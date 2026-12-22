@@ -237,6 +237,8 @@ function fakeVscode(state) {
         const panel = { webview: webview(state.panelPosts), reveal() {}, title: '' };
         panel.onDidDispose = (f) => ((panel.dispose = f), disposable);
         panel.webview.onDidReceiveMessage = (f) => ((panel.onMessage = f), disposable);
+        // A test sets panel.visible and calls panel.viewState() as if the panel were hidden or shown.
+        panel.onDidChangeViewState = (f) => ((panel.viewState = f), disposable);
         state.panels.push(panel);
         // A test can change a new panel before the extension uses it (make setting its page take time, say).
         state.onPanel?.(panel);
@@ -296,21 +298,25 @@ function fakeVscode(state) {
         return task({ report() {} }, token);
       },
       setStatusBarMessage() {},
-      showTextDocument: async () => undefined,
+      // Each call is kept in state.shownDocuments; state.showTextDocument, when a test sets it, gives the editor.
+      showTextDocument: async (doc, options) => ((state.shownDocuments ??= []).push({ doc, options }), state.showTextDocument?.(doc, options)),
       // Tests answer quick picks by setting state.pick to a function of the items and options.
       showQuickPick: async (items, options) => state.pick?.(items, options),
       // A quick pick built by hand is answered the same way: state.pick gets its items and { title, placeHolder,
-      // activeItems }, and what it returns is accepted (undefined dismisses it).
+      // activeItems }, and what it returns is accepted (undefined dismisses it). Each one is kept in state.quickPicks;
+      // its type(value) runs its onDidChangeValue listeners, as typing in the box does.
       createQuickPick: () => {
         const accept = [];
         const hide = [];
+        const change = [];
         const qp = {
           items: [],
           activeItems: [],
           selectedItems: [],
+          type: (value) => ((qp.value = value), change.forEach((f) => f(value))),
           onDidAccept: (f) => (accept.push(f), disposable),
           onDidHide: (f) => (hide.push(f), disposable),
-          onDidChangeValue: () => disposable,
+          onDidChangeValue: (f) => (change.push(f), disposable),
           onDidTriggerItemButton: () => disposable,
           hide: () => hide.forEach((f) => f()),
           dispose() {},
@@ -324,6 +330,7 @@ function fakeVscode(state) {
               }
             }),
         };
+        (state.quickPicks ??= []).push(qp);
         return qp;
       },
       // The status bar items made, so a test can read what they show.
@@ -359,6 +366,33 @@ async function waitFor(condition, what, timeout = 10000) {
       throw new Error(`timed out after ${timeout} ms waiting for ${what}`);
     }
     await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+/** The extension's deactivate, on the bundle the last activateWithSidebar loaded: what closing the window runs. */
+function deactivateBundle() {
+  return require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+}
+
+/**
+ * Removes a test's temp folder, for the tests that open an agent vault in it (SA-464). On Windows, Node 24's rmSync
+ * gave up on EPERM within a few milliseconds whatever maxRetries said, so the retries are here, for a few seconds
+ * (a virus scanner or the indexer opening a new file). A folder that still will not go is left and noted rather than
+ * failing a test that passed: what held it is tested where it lives (vaultHost.test.js).
+ */
+async function removeTempFolder(root, t, ms = 5000) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    try {
+      fs.rmSync(root, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      if (Date.now() > deadline || !['EPERM', 'EBUSY', 'EACCES', 'ENOTEMPTY'].includes(err.code)) {
+        t.diagnostic(`left the temp folder ${path.basename(root)}: ${err.code ?? err.message}`);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
   }
 }
 
@@ -438,6 +472,11 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     // globalState: a plain object, so the test can see what is remembered.
     const globalState = { get: (k) => state.memento?.[k], update: async (k, v) => ((state.memento ??= {})[k] = v) };
     ext.activate({ subscriptions: [], extensionUri: vscode.Uri.file(extDir), globalState });
+
+    // SA-433: the agent vault's host code is neither bundled nor loaded at activation; a vault view loads it on first use.
+    const vaultFiles = /[\\/]vendor[\\/]vault[\\/](host|rules)\.cjs$/;
+    assert.deepEqual(Object.keys(require.cache).filter((f) => vaultFiles.test(f)), []);
+    assert.doesNotMatch(fs.readFileSync(bundle, 'utf8'), /var VaultService = class|chokidar/);
 
     const provider = state.providers['claudeSessions.list'];
     assert.ok(provider, 'sidebar webview provider registered');
@@ -914,6 +953,476 @@ test('the --agent agent is a label on the sidebar card, the transcript header an
   }
 });
 
+test('an item panel holds the vault only while it is visible, and one hold at most (SA-435)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-panel-'));
+  const state = { config: {}, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+  const vscode = fakeVscode(state);
+  const originalLoad = Module._load;
+  Module._load = function (request, ...rest) {
+    return request === 'vscode' ? vscode : originalLoad.call(this, request, ...rest);
+  };
+  try {
+    const { VaultItemPanels } = require('../out/vaultItemPanel');
+    let holds = 0;
+    let most = 0;
+    const host = {
+      state: { kind: 'closed' },
+      acquire() {
+        most = Math.max(most, ++holds);
+        let held = true;
+        return { dispose: () => held && ((held = false), holds--) };
+      },
+      onDidChangeState: () => ({ dispose() {} }),
+      onChanged: () => ({ dispose() {} }),
+    };
+    state.onPanel = (p) => (p.visible = true);
+    const panels = new VaultItemPanels({ extensionUri: vscode.Uri.file(root), host, log() {}, revealInOS: async () => {} });
+    panels.open('DEMO-1');
+    assert.equal(holds, 1);
+    const p = state.panels[0];
+    p.visible = false;
+    p.viewState();
+    assert.equal(holds, 0);
+    p.visible = true;
+    p.viewState();
+    p.viewState();
+    assert.equal(holds, 1);
+    panels.open('DEMO-1');
+    assert.equal(state.panels.length, 1, 'an open item is revealed, not opened twice');
+    p.dispose();
+    assert.equal(holds, 0);
+    assert.equal(most, 1);
+    assert.deepEqual(panels.openKeys, []);
+  } finally {
+    Module._load = originalLoad;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the Agent Vault view (SA-434): its page, the vault held only while visible, its rows, and a row opening the item panel (SA-435) and its edits (SA-436)', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-view-'));
+  const projectsDir = path.join(root, 'claude');
+  const noSources = path.join(root, 'none');
+  const vault = path.join(root, 'vault');
+  const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+  const svc = new VaultService({ log: () => undefined });
+  // How long a wait on the vault gets: see `edit` below.
+  const VAULT_WAIT_MS = 30_000;
+  try {
+    await svc.init(vault);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic ready thing' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic taken thing', assignee: 'ext-worker@a-branch' });
+    // For the item panel (SA-435): a HANDOFF, a URL, a stream path the guard refuses, and an item link.
+    await svc.updateItem('DEMO-1', { description: '## Synthetic\n\nSee [the page](https://example.com/page).' });
+    await svc.addComment('DEMO-1', 'HANDOFF\nState: synthetic');
+    await svc.addLink('DEMO-1', { type: 'url', target: 'https://example.com/x', label: 'PR #1' });
+    await svc.addLink('DEMO-1', { type: 'file', target: 'C:\\x\\evil.exe::$DATA' });
+    await svc.addLink('DEMO-1', { type: 'item', target: 'DEMO-2' });
+    await svc.stopWatching();
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    writeSession(path.join(projectsDir, 'C--work-demo'), 'vault-0001', [
+      { type: 'user', message: { content: 'Plan the work' }, cwd: path.join(root, 'demo'), timestamp: '2026-11-19T09:00:00.000Z' },
+    ]);
+    const state = {
+      projectsDir,
+      config: { copilotDir: noSources, vscodeUserDir: noSources, 'agentVault.folder': vault },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const provider = state.providers['claudeSessions.vault'];
+    assert.ok(provider, 'the Agent Vault view is registered');
+    assert.ok(state.commands['claudeSessions.vault.openItem'], 'and its open command');
+    // Contributed beside Sessions, collapsed until opened; the command is in the palette once a vault folder is set.
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).contributes;
+    assert.deepEqual(manifest.views.claudeSessions.map((v) => v.id), ['claudeSessions.list', 'claudeSessions.vault']);
+    assert.equal(manifest.views.claudeSessions[1].visibility, 'collapsed');
+    assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.openItem')?.when, "config.claudeSessions.agentVault.folder != ''");
+    // Start a Worker (SA-438): registered, in the palette once a folder is set, with its three settings.
+    assert.ok(state.commands['claudeSessions.vault.startWorker'], 'and its start-a-worker command');
+    assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.startWorker')?.when, "config.claudeSessions.agentVault.folder != ''");
+    const props = (Array.isArray(manifest.configuration) ? manifest.configuration[0] : manifest.configuration).properties;
+    assert.equal(props['claudeSessions.agentVault.startWorkerIn'].default, 'chatHere');
+    assert.equal(props['claudeSessions.agentVault.workerWorktree'].default, true);
+    assert.equal(props['claudeSessions.agentVault.projects'].scope, 'machine');
+    // Removing finished workers' worktrees (SA-459): registered, in the palette and the view's title menu, its setting on.
+    assert.ok(state.commands['claudeSessions.vault.removeWorkerWorktrees'], 'and its remove-worktrees command');
+    assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.removeWorkerWorktrees')?.when, "config.claudeSessions.agentVault.folder != ''");
+    assert.equal(manifest.menus['view/title'].find((m) => m.command === 'claudeSessions.vault.removeWorkerWorktrees')?.when, 'view == claudeSessions.vault');
+    assert.equal(props['claudeSessions.agentVault.offerWorkerWorktreeRemoval'].default, true);
+
+    const posted = [];
+    let send;
+    let visibility;
+    const view = {
+      visible: false,
+      webview: { ...vscode._webview(posted), onDidReceiveMessage: (f) => ((send = f), { dispose() {} }) },
+      onDidChangeVisibility: (f) => ((visibility = f), { dispose() {} }),
+      onDidDispose: () => ({ dispose() {} }),
+      show() {},
+    };
+    provider.resolveWebviewView(view);
+    const html = view.webview.html;
+    const csp = /http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(html)?.[1] ?? '';
+    assert.match(csp, /default-src 'none'/);
+    assert.match(csp, /script-src 'nonce-/);
+    assert.doesNotMatch(html, /unsafe-inline/);
+    assert.match(html, /codicon\.css/);
+    assert.match(html, /tooltip\.css/);
+    assert.match(html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultFilter\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vault\.js"/);
+    assert.match(html, /<body class="reduce-motion-[a-z]+"/);
+
+    // Resolved while hidden (a collapsed view is never resolved at all): the vault is not opened.
+    send({ type: 'ready' });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(posted.filter((m) => m.type === 'state' && m.state.kind === 'open').length, 0);
+
+    // Shown: it opens the vault and posts the rows.
+    view.visible = true;
+    visibility();
+    send({ type: 'ready' });
+    const open = () => posted.filter((m) => m.type === 'state' && m.state.kind === 'open').pop();
+    await waitFor(() => open(), 'the view to post the open vault', VAULT_WAIT_MS);
+    const model = open().state.model;
+    assert.deepEqual(model.ready.map((r) => r.key), ['DEMO-1']);
+    assert.deepEqual(model.groups.find((g) => g.status === 'todo').rows.map((r) => [r.key, r.assignee]), [['DEMO-1', undefined], ['DEMO-2', 'ext-worker@a-branch']]);
+    assert.equal(view.description, '1 ready');
+
+    // A row opens the item's panel (SA-435), not its file.
+    state.onPanel = (p) => (p.visible = true);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => void warnings.push(m);
+    const external = [];
+    vscode.env.openExternal = async (u) => void external.push(u.fsPath);
+    send({ type: 'open', key: 'DEMO-1' });
+    await waitFor(() => state.panels.length === 1, 'the item panel to open');
+    const panel = state.panels[0];
+    assert.equal(panel.iconPath.id, 'tasklist');
+    assert.equal(state.shownDocuments?.length ?? 0, 0, 'no editor was opened');
+    const panelHtml = panel.webview.html;
+    const panelCsp = /http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(panelHtml)?.[1] ?? '';
+    assert.match(panelCsp, /default-src 'none'/);
+    assert.match(panelCsp, /script-src 'nonce-/);
+    assert.doesNotMatch(panelCsp, /img-src/);
+    assert.doesNotMatch(panelHtml, /unsafe-inline/);
+    assert.match(panelHtml, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultItem\.js"/);
+    assert.match(panelHtml, /<body class="reduce-motion-[a-z]+"/);
+    await panel.onMessage({ type: 'ready' });
+    const itemState = (key) => state.panelPosts.filter((m) => m.type === 'state' && m.state.kind === 'open' && m.state.model.key === key).pop();
+    await waitFor(() => itemState('DEMO-1'), 'the panel to post the item', VAULT_WAIT_MS);
+    const item = itemState('DEMO-1').state.model;
+    assert.equal(panel.title, 'DEMO-1 Synthetic ready thing');
+    assert.equal(item.pinned, 0);
+    assert.equal(item.comments[0].handoff, true);
+    assert.match(item.descriptionHtml, /<h2>Synthetic<\/h2>/);
+    assert.deepEqual(item.links.map((l) => [l.type, l.status]), [['url', undefined], ['file', undefined], ['item', 'todo']]);
+    assert.deepEqual(item.backlinks, []);
+
+    // The same row again reveals the panel rather than opening a second one.
+    send({ type: 'open', key: 'DEMO-1' });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(state.panels.length, 1);
+
+    // Links: the URL opens; the stream path is refused before anything opens; the item link opens its panel.
+    await panel.onMessage({ type: 'openLink', i: 0 });
+    assert.deepEqual(external, ['https://example.com/x']);
+    await panel.onMessage({ type: 'openLink', i: 1 });
+    assert.match(warnings.at(-1), /colon/);
+    await panel.onMessage({ type: 'openHref', href: 'command:workbench.action.quit' });
+    assert.equal(external.length, 1, 'a command: link in markdown was opened');
+    await panel.onMessage({ type: 'openHref', href: 'https://example.com/page' });
+    assert.deepEqual(external, ['https://example.com/x', 'https://example.com/page']);
+    await panel.onMessage({ type: 'openLink', i: 99 });
+    await panel.onMessage({ type: 'openLink', i: 2 });
+    assert.equal(state.panels.length, 2);
+    await state.panels[1].onMessage({ type: 'ready' });
+    await waitFor(() => itemState('DEMO-2'), 'the item link to open DEMO-2\'s panel', VAULT_WAIT_MS);
+    assert.equal(state.panels[1].title, 'DEMO-2 Synthetic taken thing');
+    state.panels[1].dispose();
+
+    // Edits (SA-436). What is on disk is read back through a second VaultService, as an agent would see it.
+    const rules = require(path.join(__dirname, '..', 'vendor', 'vault', 'rules.cjs'));
+    const onDisk = async (key) => (await svc.snapshot()).items.find((i) => i.key === key);
+    const results = () => state.panelPosts.filter((m) => m.type === 'editResult');
+    const lastResult = () => results().at(-1);
+    // The page's message, and the panel's answer to it: the next editResult for that edit.
+    const opOf = (type) => ({ saveSummary: 'summary', saveDescription: 'description', addComment: 'comment' })[type] ?? type.slice(4).toLowerCase();
+    // Each write is a vault commit, a git process. Under load (32 test processes and 24 CPU burners, SA-465) an answer
+    // took up to 8.8 s, near the default 10 s deadline, and a full suite beside other workers is busier still. The
+    // answer is the signal; the longer deadline only says how long a stuck write gets before the test names it.
+    const edit = async (msg) => {
+      const before = results().length;
+      panel.onMessage(msg);
+      await waitFor(() => results().slice(before).some((r) => r.op === opOf(msg.type)), `the answer to ${msg.type}`, VAULT_WAIT_MS);
+    };
+    let modal;
+    vscode.window.showWarningMessage = async (m, ...rest) => {
+      warnings.push(m);
+      return typeof rest[0] === 'object' && rest[0]?.modal ? modal?.(m, rest.slice(1)) : undefined;
+    };
+    state.infos = [];
+
+    // A save carries no key the panel listens to: a forged one still writes DEMO-1 only.
+    await edit({ type: 'saveSummary', text: '  Renamed ready thing ', base: 'Synthetic ready thing', key: 'DEMO-2' });
+    assert.deepEqual(lastResult(), { type: 'editResult', op: 'summary', outcome: 'saved' });
+    assert.equal((await onDisk('DEMO-1')).summary, 'Renamed ready thing');
+    assert.equal((await onDisk('DEMO-2')).summary, 'Synthetic taken thing');
+    // A summary that isn't one line is refused here, before the vault.
+    await edit({ type: 'saveSummary', text: 'two\nlines', base: 'Renamed ready thing' });
+    assert.equal(lastResult().outcome, 'failed');
+    assert.match(lastResult().error, /one line/);
+
+    // The status picker offers only the workflow's moves from todo, and writes the one picked.
+    let offered;
+    state.pick = (items) => ((offered = items.map((i) => i.status)), items.find((i) => i.status === 'in_progress'));
+    await edit({ type: 'pickStatus' });
+    assert.deepEqual(offered, [...rules.TRANSITIONS.todo]);
+    assert.ok(!offered.includes('in_review'));
+    assert.equal((await onDisk('DEMO-1')).status, 'in_progress');
+    assert.equal(lastResult().outcome, 'saved');
+
+    // Another writer moves it while the picker is open: nothing is written, and the picker opens again from there.
+    const picks = [];
+    state.pick = async (items) => {
+      picks.push(items.map((i) => i.status));
+      if (picks.length === 1) {
+        await svc.transition('DEMO-1', 'blocked');
+        return items.find((i) => i.status === 'done');
+      }
+      return undefined;
+    };
+    await edit({ type: 'pickStatus' });
+    assert.deepEqual(picks, [[...rules.TRANSITIONS.in_progress], [...rules.TRANSITIONS.blocked]]);
+    assert.match(state.infos.at(-1), /DEMO-1 moved to Blocked while the picker was open/);
+    assert.equal((await onDisk('DEMO-1')).status, 'blocked');
+    assert.equal(lastResult().outcome, 'cancelled');
+
+    // Priority; and while one picker is open, a second edit is refused rather than run beside it.
+    let release;
+    state.pick = (items) => new Promise((r) => (release = () => r(items.find((i) => i.priority === 'high'))));
+    const first = edit({ type: 'pickPriority' });
+    await waitFor(() => release, 'the priority picker');
+    await edit({ type: 'pickLabels' });
+    assert.deepEqual(lastResult(), { type: 'editResult', op: 'labels', outcome: 'failed', error: 'Another change to this item is still being made.' });
+    release();
+    await first;
+    assert.equal((await onDisk('DEMO-1')).priority, 'high');
+
+    // Labels: ticked and new ones become labels to add and remove.
+    await svc.updateItem('DEMO-1', { labels: ['old-label'] });
+    state.pick = (items, options) => {
+      assert.equal(options.canPickMany, true);
+      assert.equal(items.find((i) => i.value === 'old-label').picked, true);
+      return items.filter((i) => i.label.includes('New label'));
+    };
+    state.input = (options) => (assert.equal(options.validateInput('a,b'), 'A label has no comma.'), 'fresh-label');
+    await edit({ type: 'pickLabels' });
+    assert.deepEqual((await onDisk('DEMO-1')).labels, ['fresh-label']);
+
+    // Assignee: typed, then replacing it asks first (Cancel keeps it; Unassign clears it).
+    state.pick = (items) => items.find((i) => i.label.includes('Someone else'));
+    state.input = (options) => (assert.equal(options.validateInput('me'), '"me" names nobody: use a name.'), 'ext-worker@typed');
+    await edit({ type: 'pickAssignee' });
+    assert.equal((await onDisk('DEMO-1')).assignee, 'ext-worker@typed');
+    state.pick = (items) => items.find((i) => i.value === null);
+    modal = () => undefined;
+    await edit({ type: 'pickAssignee' });
+    assert.equal((await onDisk('DEMO-1')).assignee, 'ext-worker@typed');
+    assert.match(warnings.at(-1), /ext-worker@typed holds DEMO-1\. Unassign it\?/);
+    modal = (m, actions) => actions[0];
+    await edit({ type: 'pickAssignee' });
+    assert.equal((await onDisk('DEMO-1')).assignee, undefined);
+
+    // The description changed on disk while it was being edited: Cancel writes nothing, Overwrite writes the draft.
+    await svc.updateItem('DEMO-1', { description: 'Written by an agent meanwhile' });
+    modal = () => undefined;
+    await edit({ type: 'saveDescription', text: 'My draft', base: '## Synthetic\n\nSee [the page](https://example.com/page).' });
+    assert.equal(lastResult().outcome, 'cancelled');
+    assert.match(warnings.at(-1), /DEMO-1's description changed on disk while you were editing it/);
+    assert.equal((await onDisk('DEMO-1')).description, 'Written by an agent meanwhile');
+    modal = (m, actions) => actions[0];
+    await edit({ type: 'saveDescription', text: 'My draft\r\n', base: '## Synthetic\n\nSee [the page](https://example.com/page).' });
+    assert.equal(lastResult().outcome, 'saved');
+    assert.equal((await onDisk('DEMO-1')).description, 'My draft');
+    // Unchanged since the editor opened (as core stores it): no question asked.
+    const asked = warnings.length;
+    await edit({ type: 'saveDescription', text: 'My second draft', base: 'My draft\r\n  ' });
+    assert.equal(warnings.length, asked);
+    assert.equal((await onDisk('DEMO-1')).description, 'My second draft');
+    // The preview is drawn by the panel's markdown renderer.
+    panel.onMessage({ type: 'preview', text: '## Previewed', n: 3 });
+    await waitFor(() => state.panelPosts.some((m) => m.type === 'preview' && m.n === 3), 'the preview');
+    assert.match(state.panelPosts.filter((m) => m.type === 'preview').at(-1).html, /<h2>Previewed<\/h2>/);
+
+    // Comments (SA-454): signed with the comment author setting, "user" when unset, at application scope; never "me".
+    assert.equal(props['claudeSessions.agentVault.commentAuthor'].default, 'user');
+    assert.equal(props['claudeSessions.agentVault.commentAuthor'].scope, 'application');
+    assert.deepEqual(itemState('DEMO-1').state.commentAs, { author: 'user' });
+    const commentsOn = async (key) => ((await onDisk(key)).comments ?? []).map((c) => [c.author, c.body]);
+    const before = (await commentsOn('DEMO-1')).length;
+    // A forged key is not read: the comment goes on the panel's own item.
+    await edit({ type: 'addComment', body: '  A synthetic review  ', key: 'DEMO-2' });
+    assert.deepEqual(lastResult(), { type: 'editResult', op: 'comment', outcome: 'saved' });
+    assert.deepEqual((await commentsOn('DEMO-1')).at(-1), ['user', 'A synthetic review']);
+    assert.deepEqual(await commentsOn('DEMO-2'), []);
+    // A blank body is refused before the vault.
+    await edit({ type: 'addComment', body: ' \n ' });
+    assert.equal(lastResult().outcome, 'failed');
+    assert.match(lastResult().error, /empty/);
+    assert.match(warnings.at(-1), /^Could not add the comment to DEMO-1: /);
+    // "me" in the setting: the page is told why, and nothing is signed with it.
+    state.config['agentVault.commentAuthor'] = 'me';
+    state.changeConfig('agentVault.commentAuthor');
+    await waitFor(() => 'problem' in (itemState('DEMO-1')?.state.commentAs ?? {}), 'the page to be told "me" is no name', VAULT_WAIT_MS);
+    assert.match(itemState('DEMO-1').state.commentAs.problem, /names nobody/);
+    await edit({ type: 'addComment', body: 'Would be unsigned' });
+    assert.equal(lastResult().outcome, 'failed');
+    assert.match(lastResult().error, /names nobody.*Comment Author/);
+    // A name: the page says it, and the next comment carries it.
+    state.config['agentVault.commentAuthor'] = '  e2e-reviewer ';
+    state.changeConfig('agentVault.commentAuthor');
+    await waitFor(() => itemState('DEMO-1')?.state.commentAs?.author === 'e2e-reviewer', 'the page to be told the new name', VAULT_WAIT_MS);
+    await edit({ type: 'addComment', body: 'HANDOFF\nState: synthetic, from the panel' });
+    assert.equal(lastResult().outcome, 'saved');
+    assert.equal((await commentsOn('DEMO-1')).length, before + 2);
+    assert.deepEqual((await commentsOn('DEMO-1')).at(-1), ['e2e-reviewer', 'HANDOFF\nState: synthetic, from the panel']);
+    delete state.config['agentVault.commentAuthor'];
+    let openedCommentSetting;
+    state.commands['workbench.action.openSettings'] = (q) => (openedCommentSetting = q);
+    await panel.onMessage({ type: 'openCommentSetting' });
+    assert.equal(openedCommentSetting, 'claudeSessions.agentVault.commentAuthor');
+    vscode.window.showWarningMessage = async (m) => void warnings.push(m);
+
+    // From the palette: a typed key in any case; a key that names nothing opens nothing and says so.
+    state.input = () => 'demo-2';
+    await state.commands['claudeSessions.vault.openItem']();
+    assert.equal(state.panels.length, 3);
+    await state.commands['claudeSessions.vault.openItem']('DEMO-99');
+    assert.equal(state.panels.length, 3);
+    assert.equal(warnings.at(-1), 'The agent vault has no item DEMO-99.');
+    state.panels[2].dispose();
+    // Hidden, then closed: the panel lets the vault go.
+    panel.visible = false;
+    panel.viewState();
+    panel.dispose();
+
+    // Hidden again: the page is gone until it says ready, so nothing more is posted to it.
+    view.visible = false;
+    visibility();
+    const count = posted.length;
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(posted.length, count);
+
+    // The no-vault states, and the setting the page's button opens.
+    let openedSetting;
+    state.commands['workbench.action.openSettings'] = (q) => (openedSetting = q);
+    send({ type: 'openSetting' });
+    assert.equal(openedSetting, 'claudeSessions.agentVault.folder');
+    delete state.config['agentVault.folder'];
+    state.changeConfig('agentVault.folder');
+    view.visible = true;
+    visibility();
+    send({ type: 'ready' });
+    await waitFor(() => posted.at(-1)?.state?.kind === 'none', 'the no-folder state');
+    assert.match(posted.at(-1).state.reason, /empty/);
+    assert.equal(view.description, undefined);
+    state.config['agentVault.folder'] = projectsDir;
+    state.changeConfig('agentVault.folder');
+    await waitFor(() => posted.at(-1)?.state?.kind === 'refused', 'the not-a-vault state');
+    assert.match(posted.at(-1).state.reason, /not a vault/);
+    view.visible = false;
+    visibility();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    await svc.stopWatching();
+    // SA-464: however the test ended, the window closes. A view or panel still holding the vault (a test that failed
+    // part-way) leaves its watcher open, which can hold the folder and keeps this process from exiting.
+    await deactivateBundle();
+    await removeTempFolder(root, t);
+  }
+});
+
+test('SA-452: the Agent Vault view is revealed once when its folder is first set, and its welcome picks the folder', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-reveal-'));
+  const projectsDir = path.join(root, 'claude');
+  const noSources = path.join(root, 'none');
+  const vault = path.join(root, 'vault');
+  try {
+    fs.mkdirSync(path.join(vault, 'items'), { recursive: true });
+    writeSession(path.join(projectsDir, 'C--work-demo'), 'reveal-0001', [
+      { type: 'user', message: { content: 'Plan the work' }, cwd: path.join(root, 'demo'), timestamp: '2026-11-19T09:00:00.000Z' },
+    ]);
+    const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [], memento: {} };
+    const { vscode } = await activateWithSidebar(state);
+    const reveals = [];
+    state.commands['claudeSessions.vault.focus'] = (options) => reveals.push(options);
+    const vaultFiles = /[\\/]vendor[\\/]vault[\\/](host|rules)\.cjs$/;
+    const loaded = () => Object.keys(require.cache).filter((f) => vaultFiles.test(f));
+    const before = loaded().length;
+
+    // Another setting changing reveals nothing.
+    state.changeConfig('sources');
+    assert.deepEqual(reveals, []);
+    // Empty to a value: revealed once, without taking focus, and remembered. Nothing of the vault is loaded for it.
+    state.config['agentVault.folder'] = vault;
+    state.changeConfig('agentVault.folder');
+    assert.deepEqual(reveals, [{ preserveFocus: true }]);
+    assert.equal(state.memento['agentVault.viewRevealed'], true);
+    assert.equal(loaded().length, before);
+    // A value to another value is not "first set"; nor is empty to a value again once it has been revealed.
+    state.config['agentVault.folder'] = projectsDir;
+    state.changeConfig('agentVault.folder');
+    delete state.config['agentVault.folder'];
+    state.changeConfig('agentVault.folder');
+    state.config['agentVault.folder'] = vault;
+    state.changeConfig('agentVault.folder');
+    assert.equal(reveals.length, 1);
+
+    // The welcome's Pick Vault Folder…: a folder dialog, and the folder it returns written to the user settings.
+    delete state.config['agentVault.folder'];
+    const posted = [];
+    let send;
+    const view = {
+      visible: true,
+      webview: { ...vscode._webview(posted), onDidReceiveMessage: (f) => ((send = f), { dispose() {} }) },
+      onDidChangeVisibility: () => ({ dispose() {} }),
+      onDidDispose: () => ({ dispose() {} }),
+      show() {},
+    };
+    state.providers['claudeSessions.vault'].resolveWebviewView(view);
+    send({ type: 'ready' });
+    await waitFor(() => posted.at(-1)?.state?.kind === 'none', 'the no-folder state');
+    const dialogs = [];
+    let answer;
+    vscode.window.showOpenDialog = async (options) => (dialogs.push(options), answer);
+    state.updates = [];
+    // Cancelled: nothing is written.
+    send({ type: 'pickFolder' });
+    await waitFor(() => dialogs.length === 1, 'the folder dialog');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(state.updates, []);
+    assert.equal(dialogs[0].canSelectFolders, true);
+    assert.equal(dialogs[0].canSelectFiles, false);
+    assert.equal(dialogs[0].canSelectMany, false);
+    // Picked: the folder goes in the user settings, and the view follows the change.
+    answer = [vscode.Uri.file(vault)];
+    state.reportUpdates = true;
+    send({ type: 'pickFolder' });
+    await waitFor(() => state.updates.length === 1, 'the setting to be written');
+    assert.deepEqual(state.updates, [['agentVault.folder', vault]]);
+    assert.equal(state.updateTargets.at(-1), vscode.ConfigurationTarget.Global);
+    await waitFor(() => posted.at(-1)?.state?.kind !== 'none' && posted.at(-1)?.state?.kind !== undefined, 'the view to leave the no-folder state');
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test("the sidebar and the transcript follow VS Code's Reduce Motion setting, at load and on change", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-reduce-motion-'));
   const projectsDir = path.join(root, 'claude');
@@ -1022,7 +1531,8 @@ setInterval(() => {}, 1000);
       if (exe !== process.execPath || args[0] === standIn || args[0] === 'help') {
         return realSpawn(exe, args, opts);
       }
-      const child = realSpawn(process.execPath, [standIn], opts);
+      // Copilot CLI's long-lived runtime (SA-395) exits at once here, so the chat falls back to a process per message.
+      const child = args.includes('--headless') ? realSpawn(process.execPath, ['-e', 'process.exit(1)'], opts) : realSpawn(process.execPath, [standIn], opts);
       spawned.push(Object.assign(child, { args, cwd: opts?.cwd }));
       return child;
     };
@@ -1103,7 +1613,11 @@ setInterval(() => {}, 1000);
       // Chat here with a Copilot CLI session logged in c:\....
       await state.commands['claudeSessions.openTranscript'](copilot);
       const copilotPanel = state.panels.at(-1);
-      const turn = await chatStart(copilotPanel, 'copilot');
+      const runtime = await chatStart(copilotPanel, 'copilot');
+      assert.ok(runtime.args.includes('--headless'), runtime.args.join(' '));
+      assert.equal(runtime.cwd, UP, 'Chat here, Copilot CLI runtime');
+      await waitFor(() => spawned.length > spawned.indexOf(runtime) + 1, 'the per-message fallback');
+      const turn = spawned[spawned.indexOf(runtime) + 1];
       assert.ok(turn.args.includes(`--resume=${COPILOT_ID}`), turn.args.join(' '));
       assert.equal(turn.cwd, UP, 'Chat here, Copilot CLI');
       await waitFor(() => !alive(turn), 'the Copilot CLI turn to end');
@@ -1141,7 +1655,7 @@ setInterval(() => {}, 1000);
           ['Claude Code', UP],
         ],
       );
-      assert.equal(spawned.length, 4, 'the terminals start no process of their own');
+      assert.equal(spawned.length, 5, 'the terminals start no process of their own');
 
       await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
       await checking;
@@ -2167,7 +2681,7 @@ test('a prompt typed while Claude was mid-turn renders as a user message marked 
     const { send, last } = await activateWithSidebar(state);
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
     const html = state.panels[0].webview.html;
-    const users = [...html.matchAll(/<div class="msg user" id="msg-\d+"><div class="msg-meta">([\s\S]*?)<\/div><div class="bubble">([\s\S]*?)<\/div><\/div>/g)];
+    const users = [...html.matchAll(/<div class="msg user" id="msg-\d+"(?: data-seen="[^"]*")?><div class="msg-meta">([\s\S]*?)<\/div><div class="bubble">([\s\S]*?)<\/div><\/div>/g)];
     assert.equal(users.length, 3);
     assert.doesNotMatch(users[0][1], /sent mid-turn/);
     assert.match(users[0][1], /turn-chip/, 'the prompt that started the turn carries its cost');
@@ -2175,9 +2689,84 @@ test('a prompt typed while Claude was mid-turn renders as a user message marked 
     assert.doesNotMatch(users[1][1], /turn-chip/, 'a queued prompt has no cost of its own');
     assert.match(users[1][2], /read the handoff file if there is one/);
     assert.doesNotMatch(users[2][1], /sent mid-turn/);
+    // SA-332: each carries what Claude Code knows it by as the latest prompt seen; the queued one, its source_uuid.
+    const seen = [...html.matchAll(/<div class="msg user" id="msg-\d+" data-seen="([^"]*)">/g)].map((m) => m[1]);
+    assert.deepEqual(seen, ['85af937e-8f2c-485c-9aff-4e34b5696db9', 'c67799aa-6531-4e1e-8135-8257ee3e0b05', '0effb273-7a47-4ebb-90e1-6cc7d5ff952c']);
 
     send({ type: 'search', query: '"read the handoff file if there is one"' });
     assert.deepEqual(last('searchResults').ids, [`claude:${ID}`]);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SA-332: a slash command renders with the id Claude Code knows it by, and no Rewind button', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-seen-command-'));
+  const projectsDir = path.join(root, 'claude');
+  const ID = '5a332000-aaaa-4000-8000-000000000001';
+  try {
+    fs.mkdirSync(path.join(projectsDir, 'C--work-sample'), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'rewind-latest-command.jsonl'), path.join(projectsDir, 'C--work-sample', `${ID}.jsonl`));
+    relocate(projectsDir, 'C:\\work\\sample', path.join(root, 'sample'));
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const html = state.panels[0].webview.html;
+    const users = [...html.matchAll(/<div class="msg user" id="msg-\d+" data-seen="([^"]*)"><div class="msg-meta">([\s\S]*?)<\/div><div class="bubble">([\s\S]*?)<\/div>/g)];
+    assert.deepEqual(
+      users.map((m) => m[1]),
+      ['5a332000-0000-4000-8000-000000000001', '5a332000-0000-4000-8000-000000000003', '5a332000-0000-4000-8000-000000000005', '5a332000-0000-4000-8000-000000000009'],
+    );
+    assert.match(users[1][2], /data-rewind="5a332000-0000-4000-8000-000000000003"/);
+    assert.doesNotMatch(users[2][2], /msg-rewind/, 'a command has no Rewind button');
+    assert.doesNotMatch(users[3][2], /msg-rewind/);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SA-408: a prompt taken into a running turn renders a Rewind button on its source_uuid, marked mid-turn', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-mid-turn-rewind-'));
+  const projectsDir = path.join(root, 'claude');
+  const ID = '5a332100-aaaa-4000-8000-000000000001';
+  try {
+    fs.mkdirSync(path.join(projectsDir, 'C--work-sample'), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'rewind-latest-queued.jsonl'), path.join(projectsDir, 'C--work-sample', `${ID}.jsonl`));
+    relocate(projectsDir, 'C:\\work\\sample', path.join(root, 'sample'));
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const html = state.panels[0].webview.html;
+    const users = [...html.matchAll(/<div class="msg user" id="msg-\d+" data-seen="([^"]*)"><div class="msg-meta">([\s\S]*?)<\/div><div class="bubble">([\s\S]*?)<\/div>/g)];
+    assert.equal(users.length, 3);
+    const queued = users[2];
+    assert.equal(queued[1], '5a332100-0000-4000-8000-0000000000cc');
+    assert.match(queued[2], /data-rewind="5a332100-0000-4000-8000-0000000000cc" data-mid-turn="1"/);
+    assert.match(queued[2], /sent mid-turn/);
+    // A typed prompt's button is not marked.
+    assert.match(users[1][2], /data-rewind="5a332100-0000-4000-8000-000000000003" title=/);
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -2766,7 +3355,7 @@ test("a prompt's images: thumbnails with no bytes in the page, each image sent w
     assert.deepEqual([...html.matchAll(/<button type="button" class="prompt-image" data-image="([^"]+)"/g)].map((m) => m[1]), ['1.1', '4.0', '4.1', '6.1']);
     assert.ok(!html.includes(PNG), 'no image data in the first render');
     assert.doesNotMatch(html, /data:image\//);
-    const users = [...html.matchAll(/<div class="msg user" id="msg-\d+">[\s\S]*?<div class="bubble">([\s\S]*?)<\/div><\/div>/g)].map((m) => m[1]);
+    const users = [...html.matchAll(/<div class="msg user" id="msg-\d+"(?: data-seen="[^"]*")?>[\s\S]*?<div class="bubble">([\s\S]*?)<\/div><\/div>/g)].map((m) => m[1]);
     assert.equal(users.length, 3);
     // The thumbnails take the placeholder's place.
     assert.match(users[0], /Which colour is on the left of this picture\?/);
@@ -2869,9 +3458,12 @@ test("a Copilot CLI prompt's images (SA-341): thumbnails from the log's assets, 
     assert.deepEqual([...html.matchAll(/<button type="button" class="prompt-image" data-image="([^"]+)"/g)].map((m) => m[1]), ['2.0', '4.0', '4.5', '4.7', '6.0', '8.0', '8.1', '11.0']);
     assert.ok(!html.includes(PNG), 'no image data in the first render');
     assert.match(html, /img-src [^;]* data:;/);
-    const bubbles = [...html.matchAll(/<div class="msg user" id="msg-\d+">[\s\S]*?<div class="bubble">([\s\S]*?)<\/div><\/div><\/div>/g)].map((m) => m[1]);
-    assert.equal(bubbles.length, 6);
+    const bubbles = [...html.matchAll(/<div class="msg user" id="msg-\d+"(?: data-seen="[^"]*")?>[\s\S]*?<div class="bubble">([\s\S]*?)<\/div><\/div><\/div>/g)].map((m) => m[1]);
+    // Not the subagent's task, which is on its card (SA-343), nor the message from another agent, which is its own row
+    // with its thumbnail (SA-386).
+    assert.equal(bubbles.length, 4);
     assert.match(bubbles[1], /Compare @shots\/leaf\.png/);
+    assert.match(html, /<div class="msg peer">[\s\S]*?<strong>Another agent<\/strong><span class="pill">agent message<\/span>[\s\S]*?Look at \[image 1\] here[\s\S]*?data-image="11\.0"/);
     assert.ok(bubbles.every((b) => !/\[(image|\d+ images)\]/.test(b)), "the thumbnails take the placeholder text's place");
     const images = () => state.panelPosts.filter((m) => m.type === 'images');
     const ask = async (ids) => {
@@ -3440,6 +4032,10 @@ process.stdin.on('end', () => {
     if (exe !== process.execPath || args[0] === standIn) {
       return realSpawn(exe, args, opts);
     }
+    if (args.includes('--headless')) {
+      // Copilot CLI's long-lived runtime (SA-395) exits at once here: this test is about the per-message fallback's --model.
+      return realSpawn(process.execPath, ['-e', 'process.exit(1)'], opts);
+    }
     const child = realSpawn(process.execPath, [standIn, ...args], opts);
     (args[0] === 'help' ? helps : spawned).push({ args, opts, child });
     return child;
@@ -3833,9 +4429,12 @@ setInterval(() => {}, 1000);
     const ours = Object.keys(state.memento.slashCommands)[0];
     state.memento.slashCommands = { '/elsewhere': { commands: ['compact'], skills: [], terminal: [] }, ...state.memento.slashCommands };
     // The next turn's init lists the same: nothing more is sent, but the folder is stored as the newest again.
+    // Wait on a chatState posted after this send: the last one before it already says idle, and the
+    // send's busy post is only scheduled, so waiting on "the last post is idle" would return at once.
+    const states = () => state.panelPosts.filter((m) => m.type === 'chatState');
+    const before = states().length;
     await panel.onMessage({ command: 'chatSend', text: 'again' });
-    await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false && spawned.length === 1, 'the second turn');
-    await new Promise((r) => setTimeout(r, 100));
+    await waitFor(() => states().slice(before).at(-1)?.busy === false && spawned.length === 1, 'the second turn');
     assert.equal(posts().length, 2);
     // Stored by folder, so a tab drawn later (here, or in the next window) starts with them.
     const stored = state.memento.slashCommands;
@@ -5029,6 +5628,10 @@ setInterval(() => {}, 1000);
     assert.match(handoff, /wait for my instruction\.$/);
     await waitFor(() => panel.webview.html.includes(`data-session="claude:${NEW_ID(1)}"`), 'the tab to take the new session');
     // The logged name is the session's title once the tab has the session: the tab and the sidebar row.
+    // The reload `init` starts can read the log before the stand-in has appended the name (under load, SA-405); then,
+    // as in VS Code, the log's watcher reports that append, and the model's reload brings the name in.
+    await waitFor(() => fs.readFileSync(logOf(1), 'utf8').includes('"type":"custom-title"'), 'the name in the log');
+    state.watchers.find((w) => !w.disposed && w.pattern.pattern === '*/*.jsonl').change.forEach((f) => f());
     await waitFor(() => panel.title === 'Continued: Plan the release', 'the adopted tab to keep the name');
     const card = () => last('state')?.groups.flatMap((g) => g.sessions).find((c) => c.id === `claude:${NEW_ID(1)}`);
     await waitFor(() => card()?.title === 'Continued: Plan the release', 'the sidebar row to be named');
@@ -6263,6 +6866,30 @@ test('a Copilot CLI model id is checked before Send (resume with a message) or C
     assert.equal(boxes[0].validateInput, undefined);
     assert.equal(r.t.sent, undefined, 'argv, never sendText');
     assert.deepEqual(r.t.shellArgs.slice(0, 2), ['--model', 'x&calc']);
+    assert.deepEqual(state.errors, []);
+
+    // SA-388: Copilot CLI's effort step offers its own levels, and the one picked goes on the command line.
+    r = await run(send, ['gpt-example-6.2-sol', 'minimal']);
+    assert.equal(r.ok, true);
+    assert.deepEqual(shown[1].map((i) => i.value), [undefined, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+    assert.match(r.t.sent, / --model "gpt-example-6\.2-sol" --reasoning-effort minimal -i "/);
+    r = await run(cont, ['copilot-cli', OTHER, 'none'], 'gpt-example-2');
+    assert.equal(r.ok, true);
+    assert.match(r.t.sent, / --model "gpt-example-2" --reasoning-effort none --name "Continued: /);
+    // Auto, typed in any case, refuses every level: there is no effort step, and no --reasoning-effort.
+    r = await run(send, [OTHER, 'high'], ' Auto ');
+    assert.equal(r.ok, true);
+    assert.equal(shown.length, 1, 'no effort step for Auto');
+    assert.match(r.t.sent, / --model "Auto" -i "/);
+    assert.doesNotMatch(r.t.sent, /--reasoning-effort/);
+    r = await run(cont, ['copilot-cli', OTHER, 'high'], 'auto');
+    assert.equal(r.ok, true);
+    assert.equal(shown.length, 2, 'the tool and model steps only');
+    assert.match(r.t.sent, / --model "auto" --name "Continued: /);
+    assert.doesNotMatch(r.t.sent, /--reasoning-effort/);
+    // Claude Code keeps its own levels.
+    r = await run(() => state.commands['claudeSessions.continueInNewSessionWithModel']({ sessionKey: `claude:${CLAUDE_ID}` }), ['claude', undefined, undefined, undefined]);
+    assert.deepEqual(shown[2].map((i) => i.value), [undefined, 'low', 'medium', 'high', 'xhigh', 'max']);
     assert.deepEqual(state.errors, []);
   } finally {
     restore();
@@ -8431,11 +9058,16 @@ test('The e2e stand-in variables for claude and the managed settings folder coun
       const panel = state.panels[0];
       const html = panel.webview.html.replace(/&quot;/g, '"');
       const mode = development ? 'development' : 'production';
-      // The managed settings in the stand-in folder fix Haiku's effort in development; in production that folder is
+      // The managed settings in the stand-in folder set Haiku's effort in development; in production that folder is
       // not read, so the project's level is the default.
       if (development) {
         assert.match(html, /"defaultEffort":"max"/, mode);
         assert.match(html, /"effortManaged":true/, mode);
+        assert.match(html, /"effort":""/, `${mode}: nothing picked`);
+        // SA-475: a level picked over the managed one is the one shown, and the chat starts at it.
+        await panel.onMessage({ command: 'chatEffort', effort: 'high' });
+        const picked = state.panelPosts.filter((m) => m.type === 'chatState').at(-1);
+        assert.deepEqual([picked.effort, picked.defaultEffort, picked.effortManaged], ['high', 'max', true], mode);
       } else {
         assert.doesNotMatch(html, /"defaultEffort":"max"/, `${mode}: the stand-in managed folder was read`);
       }
@@ -8443,6 +9075,8 @@ test('The e2e stand-in variables for claude and the managed settings folder coun
       await panel.onMessage({ command: 'chatSend', text: 'hello', permissionMode: 'default' });
       await waitFor(() => spawned.length >= 1, `Claude Code to start in ${mode} mode`);
       assert.equal(spawned[0][0] === standIn, development, `${mode}: started ${spawned[0].join(' ')}`);
+      const flag = spawned[0].indexOf('--effort');
+      assert.equal(flag < 0 ? undefined : spawned[0][flag + 1], development ? 'high' : undefined, `${mode}: started ${spawned[0].join(' ')}`);
       await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.running === false, `the process to exit in ${mode} mode`);
       await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
       assert.deepEqual(state.errors, [], mode);
@@ -10231,22 +10865,40 @@ setInterval(() => {}, 1000);
   const cp = require('child_process');
   const realSpawn = cp.spawn;
   const spawned = [];
+  // How many lines the chat has written to the stand-in's stdin so far. The stand-in notes each one in its log only
+  // once it has read it, which under load can be well after the write (SA-360).
+  let written = 0;
   cp.spawn = (exe, args, opts) => {
     if (exe !== process.execPath || !args.includes('--input-format')) {
       return realSpawn(exe, args, opts);
     }
     const child = realSpawn(process.execPath, [standIn], opts);
     spawned.push(child);
+    const write = child.stdin.write;
+    child.stdin.write = function (chunk, ...rest) {
+      written += String(chunk).split('\n').length - 1;
+      return write.call(this, chunk, ...rest);
+    };
     return child;
+  };
+  /** The stand-in's log once it has noted every line the chat has written to it so far. */
+  const settledLines = async () => {
+    await waitFor(() => sentLines().split('\n').length - 1 >= written, 'the stand-in to note every line it was sent');
+    return sentLines();
   };
   const fsp = require('fs/promises');
   const realReadFile = fsp.readFile;
   const metaReads = new Map();
+  const metaReadsDone = new Map();
   fsp.readFile = function (f, ...rest) {
+    const read = realReadFile.call(this, f, ...rest);
     if (typeof f === 'string' && f.endsWith('.meta.json')) {
-      metaReads.set(path.basename(f), (metaReads.get(path.basename(f)) ?? 0) + 1);
+      const name = path.basename(f);
+      metaReads.set(name, (metaReads.get(name) ?? 0) + 1);
+      const done = () => metaReadsDone.set(name, (metaReadsDone.get(name) ?? 0) + 1);
+      read.then(done, done);
     }
-    return realReadFile.call(this, f, ...rest);
+    return read;
   };
   try {
     const dir = path.join(projectsDir, 'C--repo');
@@ -10351,6 +11003,13 @@ setInterval(() => {}, 1000);
     await waitFor(() => postsOf.get(main).some((m) => m.type === 'sent' || m.type === 'sendFailed'), 'the message to be sent');
     await handled;
     assert.ok(postsOf.get(main).some((m) => m.type === 'sent'), 'the chat started');
+    // Its turn ends with a get_usage request the chat writes once the reply is in, so the lines it sends of its own
+    // accord are all written before (a) takes what was sent so far (SA-360).
+    await waitFor(() => {
+      const posts = postsOf.get(main);
+      const sent = posts.findIndex((m) => m.type === 'sent');
+      return posts.slice(sent).filter((m) => m.type === 'chatState').at(-1)?.busy === false;
+    }, 'the first turn to end');
     assert.deepEqual(warnings, [], 'nothing else had the session, so it asked nothing');
     await main.onMessage({ command: 'openSubagent', arg: BG });
     const run = state.panels.at(-1);
@@ -10374,7 +11033,7 @@ setInterval(() => {}, 1000);
     await waitFor(() => ELSEWHERE.test(runView().send ?? ''), 'the box to say the session is open in another process');
     await waitFor(() => ELSEWHERE.test(runView().stop ?? ''), 'Stop to say the same');
     // A press anyway is refused, its text given back, and nothing reaches this window's chat.
-    const before = sentLines();
+    const before = await settledLines();
     await run.onMessage({ command: 'runMessage', text: 'Also check the docs.' });
     const refused = postsOf.get(run).filter((m) => m.type === 'runMessageState' && m.refused).at(-1);
     assert.ok(refused, 'the press was refused');
@@ -10385,8 +11044,9 @@ setInterval(() => {}, 1000);
     await run.onMessage({ command: 'stopSubagent', arg: BG });
     assert.deepEqual(warnings, [], 'no confirm opened');
     assert.ok(state.infos.some((m) => ELSEWHERE.test(m)), `the press says why: ${JSON.stringify(state.infos)}`);
+    // A grace period for a write the press might still make; then what was written is compared once the stand-in has it.
     await new Promise((r) => setTimeout(r, 300));
-    assert.equal(sentLines(), before, 'the chat was sent nothing');
+    assert.equal(await settledLines(), before, 'the chat was sent nothing');
 
     // (b) That process exits: both come back on.
     fs.rmSync(regFile);
@@ -10406,7 +11066,7 @@ setInterval(() => {}, 1000);
     assert.equal(warnings.length, 1, 'the confirm opened');
     assert.ok(state.infos.some((m) => ELSEWHERE.test(m)), `the press says why: ${JSON.stringify(state.infos)}`);
     await new Promise((r) => setTimeout(r, 300));
-    assert.doesNotMatch(sentLines(), /stop_task/, 'no stop_task was sent');
+    assert.doesNotMatch(await settledLines(), /stop_task/, 'no stop_task was sent');
     fs.rmSync(regFile);
     liveChanged();
     await waitFor(() => runView().send === '', 'the box to come back on');
@@ -10427,6 +11087,8 @@ setInterval(() => {}, 1000);
     fs.writeFileSync(lateLog, innerLines.slice(0, 2).join('\n').split(INNER).join(LATE) + '\n');
     for (let i = 0; i < 3; i++) {
       subWatchers.at(-1)[i ? 'change' : 'create'].forEach((f) => f({ fsPath: lateLog }));
+      // Each event's read, if it made one, has come back before the next event arrives (SA-360).
+      await waitFor(() => (metaReadsDone.get(lateMeta) ?? 0) >= (metaReads.get(lateMeta) ?? 0), 'the meta file read to come back');
       await new Promise((r) => setTimeout(r, 100));
     }
     assert.equal(metaReads.get(lateMeta), 1, 'its missing meta file was read once');
@@ -11942,9 +12604,16 @@ process.stdin.on('end', () => {
 
     // The session it started becomes the tab's, and the sidebar lists it.
     await waitFor(() => panel.webview.html.includes(`data-session="copilot-cli:${NEW_ID}"`), 'the tab to take the new session');
+    // The tab takes the session on the stand-in's stdout `user.message`, and reloads at once. The stand-in appends that
+    // line to the log just after printing it, so on a busy machine the reload can find only `session.start`, a session
+    // the sidebar hides as empty (SA-465). VS Code's watcher then reports the log's change; the fake one does not, so
+    // once the turn has ended, and its log with it, the test reports the change as VS Code would.
+    await waitFor(() => spawned[0].exitCode !== null, 'the first turn to end');
+    const stateWatcher = state.watchers.find((w) => !w.disposed && w.pattern.pattern === '*/{events.jsonl,workspace.yaml}');
+    assert.ok(stateWatcher, 'the session-state folder is watched');
+    stateWatcher.create.forEach((f) => f());
     await waitFor(() => sidebarIds().includes(`copilot-cli:${NEW_ID}`), 'the sidebar to list the new session');
     await waitFor(() => panel.title === 'Start a Copilot session', 'the tab to be titled by its first prompt');
-    await waitFor(() => spawned[0].exitCode !== null, 'the first turn to end');
 
     // The next message resumes it, and both prompts are in one log.
     assert.equal(await chatSend('And a second one'), 'sent');
@@ -12018,5 +12687,424 @@ test('a Copilot CLI session shows its estimated cost on the card and in the head
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * SA-449: a temp folder with an agent vault (items/ and PROTOCOL.md), a Copilot CLI session for the terminal paths, one
+ * for Chat here, and a Claude Code session; the extension's global storage is `storageName` under it, so a test can give
+ * the config file's path a character a shell acts on.
+ */
+function vaultFlagFixture(prefix, storageName) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const repo = path.join(root, 'repo');
+  const copilotDir = path.join(root, 'copilot');
+  const projectsDir = path.join(root, 'claude');
+  const vault = path.join(root, 'vault');
+  const storage = path.join(root, storageName);
+  const tmp = path.join(root, 'tmp');
+  const ID = 'c449c449-1111-4222-8333-944455556666';
+  const CHAT_ID = 'c449c449-2222-4333-8444-a55566667777';
+  const CLAUDE_ID = 'aaaa-4490';
+  fs.mkdirSync(repo);
+  fs.mkdirSync(tmp);
+  fs.mkdirSync(path.join(vault, 'items'), { recursive: true });
+  fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+  const t0 = new Date(Date.now() - 600_000).toISOString();
+  for (const id of [ID, CHAT_ID]) {
+    const dir = path.join(copilotDir, 'session-state', id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'workspace.yaml'), `id: ${id}\ncwd: ${repo}\nsummary: "Copilot vault flag ${id.slice(-4)}"\n`);
+    const file = path.join(dir, 'events.jsonl');
+    fs.writeFileSync(
+      file,
+      [
+        { type: 'session.start', data: { sessionId: id, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.123', context: { cwd: repo } }, id: 'e-1', timestamp: t0 },
+        { type: 'user.message', data: { content: 'Start the vault flag check' }, id: 'e-2', timestamp: t0 },
+        { type: 'assistant.message', data: { messageId: 'm0', content: 'Ready.', toolRequests: [] }, id: 'e-3', timestamp: t0 },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n',
+    );
+    const old = new Date(Date.now() - 600_000);
+    fs.utimesSync(file, old, old);
+  }
+  writeSession(path.join(projectsDir, 'repo'), CLAUDE_ID, [{ type: 'user', message: { content: 'A Claude Code session' }, cwd: repo, timestamp: t0 }]);
+  const state = {
+    projectsDir,
+    globalStorage: storage,
+    memento: {},
+    config: {
+      copilotDir,
+      vscodeUserDir: path.join(root, 'none'),
+      copilotCommand: 'copilot',
+      claudeCommand: 'claude',
+      'agentVault.folder': vault,
+      'agentVault.giveToSessions': true,
+    },
+    providers: {},
+    commands: {},
+    panels: [],
+    panelPosts: [],
+    errors: [],
+    terminals: [],
+    infos: [],
+  };
+  // The config file SessionsAI wrote, once there is one.
+  const configFile = () => {
+    const dir = path.join(storage, 'mcp');
+    const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => /^agent-vault-[0-9a-f]{12}\.json$/.test(n)) : [];
+    return names.length === 1 ? path.join(dir, names[0]) : undefined;
+  };
+  return { root, repo, storage, tmp, ID, CHAT_ID, CLAUDE_ID, state, configFile };
+}
+
+/** Points os.tmpdir() at `dir` (Continue in Copilot CLI and Send write their files there); returns the undo. */
+function useTmpDir(dir) {
+  const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+  process.env.TMPDIR = process.env.TEMP = process.env.TMP = dir;
+  return () => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) {
+        delete process.env[k];
+      } else {
+        process.env[k] = v;
+      }
+    }
+  };
+}
+
+const escapeRegExp = (s) => s.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+
+test('Send to a terminal for a Copilot CLI session types --additional-mcp-config "@<file>" first, then --resume (SA-449)', async () => {
+  const f = vaultFlagFixture('claude-sessions-copilot-vault-send-', 'storage');
+  const undoTmp = useTmpDir(f.tmp);
+  try {
+    const { vscode } = await activateWithSidebar(f.state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    const session = { sessionKey: `copilot-cli:${f.ID}` };
+    const send = async (text, pickModel, picks = []) => {
+      const answers = [...picks];
+      f.state.pick = (items) => {
+        const value = answers.shift();
+        return items.find((i) => i.value === value);
+      };
+      const before = f.state.terminals.length;
+      assert.equal(await f.state.commands['claudeSessions.sendMessage'](session, text, 'copilot-cli', 'same', pickModel), true);
+      assert.equal(f.state.terminals.length, before + 1, 'a new terminal');
+      const t = f.state.terminals.at(-1);
+      // Ended, so the next Send opens a new terminal rather than typing into this one.
+      t.terminal.exitStatus = { code: 0 };
+      return t;
+    };
+
+    // A short plain message: the flag, then --resume, then the message.
+    let t = await send('next step', false);
+    const file = f.configFile();
+    assert.ok(file, 'the config file is written under global storage');
+    assert.equal(t.sent, `copilot --additional-mcp-config "@${file}" --resume ${f.ID} -i "next step"`);
+    assert.equal(t.shellArgs, undefined, 'typed into the shell');
+    const entry = JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers['agent-vault'];
+    assert.equal(entry.type, 'stdio');
+    assert.equal(entry.env.VAULT_DIR, f.state.config['agentVault.folder']);
+
+    // A message that goes through a file, with a model and a level picked: the flag still comes first, before --resume,
+    // --add-dir, --model and --reasoning-effort (Copilot CLI's --allow-tool and friends are variadic).
+    // Other model, typed in its box.
+    f.state.input = () => 'gpt-example-6.2-sol';
+    t = await send('Say "next"', true, ['\0other', 'low']);
+    assert.match(t.sent, new RegExp(`^copilot --additional-mcp-config "@${escapeRegExp(file)}" --resume ${f.ID} --add-dir "[^"]+" --model "gpt-example-6\\.2-sol" --reasoning-effort low -i "`));
+    assert.equal((t.sent.match(/--additional-mcp-config/g) ?? []).length, 1, 'once');
+
+    // Turned off: the plain line, with no flag.
+    f.state.config['agentVault.giveToSessions'] = false;
+    t = await send('plain again', false);
+    assert.equal(t.sent, `copilot --resume ${f.ID} -i "plain again"`);
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(f.state.errors, []);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+  } finally {
+    undoTmp();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('a config file path a shell could act on drops --additional-mcp-config: Chat here through a .cmd shim, Resume, Send, Continue in terminal and Continue in Copilot CLI; said once (SA-449)', async () => {
+  // `&` chains a command in cmd.exe, and unsafeShellPath refuses it on every platform.
+  const f = vaultFlagFixture('claude-sessions-copilot-vault-unsafe-', 'storage&x');
+  const undoTmp = useTmpDir(f.tmp);
+  // A Chat here process exits at once, before any handshake: only its command line matters here.
+  const exitAtOnce = path.join(f.root, 'exit.js');
+  fs.writeFileSync(exitAtOnce, 'process.exit(1);\n');
+  // On Windows, an npm-style shim: Chat here runs it through cmd.exe (shell: true), so its path must pass unsafeShellPath.
+  const shim = path.join(f.root, 'bin', 'copilot.cmd');
+  fs.mkdirSync(path.dirname(shim));
+  fs.writeFileSync(shim, '@exit /b 1\r\n');
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const chats = [];
+  cp.spawn = (exe, args, opts) => {
+    const copilot = exe === process.execPath || exe === `"${shim}"`;
+    const chat = Array.isArray(args) && (args.includes('--headless') || args.some((a) => String(a).startsWith('--resume=')));
+    if (!copilot || !chat) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [exitAtOnce], { ...opts, shell: false });
+    chats.push({ exe, args, shell: !!opts?.shell, child });
+    return child;
+  };
+  const unsafeWarnings = (warnings) => warnings.filter((m) => /config file's path, .* has "&", which a shell could act on/.test(m));
+  try {
+    f.state.config.copilotCommand = process.execPath;
+    const { vscode } = await activateWithSidebar(f.state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+
+    // Chat here with Copilot CLI as an executable: no shell, so the path is one argument whatever it holds, and the flag
+    // is given, unquoted, first.
+    await f.state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${f.CHAT_ID}` });
+    const panel = f.state.panels.at(-1);
+    const chatSend = async (text) => {
+      const before = chats.length;
+      f.state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text, permissionMode: 'read' });
+      await waitFor(() => chats.length > before, 'a Chat here process');
+      await waitFor(() => chats.every((c) => c.child.exitCode !== null || c.child.signalCode !== null), 'the Chat here processes to exit');
+      await waitFor(() => f.state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false, 'the turn to end');
+      return chats.slice(before);
+    };
+    let started = await chatSend('hello');
+    const file = f.configFile();
+    assert.ok(file, 'the config file is written');
+    assert.ok(file.includes('&'), 'under a path with "&"');
+    for (const c of started) {
+      assert.equal(c.shell, false);
+      assert.deepEqual(c.args.slice(0, 2), ['--additional-mcp-config', `@${file}`], c.args.join(' '));
+    }
+    assert.deepEqual(unsafeWarnings(warnings), [], 'nothing refused without a shell');
+
+    if (process.platform === 'win32') {
+      // Through the .cmd shim: cmd.exe would act on "&", so no flag at all, and the rest of the command line as before.
+      f.state.config.copilotCommand = shim;
+      started = await chatSend('again');
+      assert.ok(started.length > 0);
+      for (const c of started) {
+        assert.equal(c.exe, `"${shim}"`);
+        assert.equal(c.shell, true);
+        assert.ok(!c.args.includes('--additional-mcp-config'), c.args.join(' '));
+        assert.ok(!c.args.some((a) => String(a).includes(file)), 'the path is on no argument');
+      }
+      assert.equal(unsafeWarnings(warnings).length, 1, 'the refusal is said');
+    }
+
+    // The terminal paths: each gets its plain command line, with no flag and no path.
+    f.state.config.copilotCommand = 'copilot';
+    const newTerminal = async (run) => {
+      const before = f.state.terminals.length;
+      assert.ok(await run(), 'started');
+      assert.equal(f.state.terminals.length, before + 1, 'a new terminal');
+      const t = f.state.terminals.at(-1);
+      t.terminal.exitStatus = { code: 0 };
+      const line = t.sent ?? t.shellArgs.join(' ');
+      assert.doesNotMatch(line, /--additional-mcp-config|--mcp-config/);
+      assert.ok(!line.includes(file), 'the path is not on the command line');
+      return t;
+    };
+    const session = { sessionKey: `copilot-cli:${f.ID}` };
+    // Resume (sidebar).
+    let t = await newTerminal(() => f.state.commands['claudeSessions.resume'](session));
+    assert.equal(t.sent, `copilot --resume ${f.ID}`);
+    // Send to a terminal.
+    t = await newTerminal(() => f.state.commands['claudeSessions.sendMessage'](session, 'next step', 'copilot-cli', 'same', false));
+    assert.equal(t.sent, `copilot --resume ${f.ID} -i "next step"`);
+    // Continue in New Session, to GitHub Copilot CLI: no flag, and no --session-id, which is there only to record it.
+    const answers = ['copilot-cli', undefined, undefined];
+    f.state.pick = (items) => {
+      const value = answers.shift();
+      return items.find((i) => i.value === value);
+    };
+    t = await newTerminal(() => f.state.commands['claudeSessions.continueInNewSessionWithModel'](session));
+    assert.match(t.sent, /^copilot --add-dir "[^"]+" --name "Continued: /);
+    assert.doesNotMatch(t.sent, /--session-id/);
+    // Continue in terminal, from the Chat here tab's ⌃ menu: Copilot CLI is the terminal's own process, which may be a
+    // .cmd shim, so the same check.
+    f.state.config.copilotCommand = process.execPath;
+    t = await newTerminal(async () => (await panel.onMessage({ command: 'chatToTerminal' }), true));
+    assert.equal(t.shellPath, process.execPath);
+    assert.deepEqual(t.shellArgs, ['--resume', f.CHAT_ID]);
+    // Claude Code's Resume types its line too (SA-430): plain as well.
+    t = await newTerminal(() => f.state.commands['claudeSessions.resume']({ sessionKey: `claude:${f.CLAUDE_ID}` }));
+    assert.match(t.sent, new RegExp(`^claude .*--resume ${f.CLAUDE_ID}`));
+
+    // Said once in the window, naming the path and the character, however many starts it refused.
+    const said = unsafeWarnings(warnings);
+    assert.equal(said.length, 1, warnings.join('\n'));
+    assert.ok(said[0].includes(file));
+    assert.deepEqual(f.state.errors, []);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+  } finally {
+    cp.spawn = realSpawn;
+    undoTmp();
+    await stopStandInsAndRemove(f.root, chats.map((c) => c.child));
+  }
+});
+
+test('SA-437: a session on an item\'s branch gets its tag on the row, its chip and HANDOFF in the transcript, and a row in the item panel; with no folder, none of it', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-links-'));
+  const projectsDir = path.join(root, 'claude');
+  const noSources = path.join(root, 'none');
+  const vault = path.join(root, 'vault');
+  const bundle = path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js');
+  const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+  const svc = new VaultService({ log: () => undefined });
+  try {
+    await svc.init(vault);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic linked thing', status: 'in_progress', assignee: 'ext-worker@synthetic-branch' });
+    await svc.addComment('DEMO-1', 'HANDOFF\nState: synthetic handoff', 'ext-worker@synthetic-branch');
+    await svc.stopWatching();
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    const cwd = path.join(root, 'demo');
+    fs.mkdirSync(cwd, { recursive: true });
+    writeSession(path.join(projectsDir, 'C--work-demo'), 'link-0001', [
+      { type: 'user', message: { content: 'Build the synthetic thing' }, cwd, gitBranch: 'synthetic-branch', timestamp: '2026-11-19T09:00:00.000Z' },
+    ]);
+    writeSession(path.join(projectsDir, 'C--work-demo'), 'link-0002', [
+      { type: 'user', message: { content: 'Something else' }, cwd, gitBranch: 'main', timestamp: '2026-11-19T08:00:00.000Z' },
+    ]);
+    const card = (posted, id) => posted.filter((m) => m.type === 'state' && m.loaded).pop()?.groups.flatMap((g) => g.sessions).find((c) => c.id === `claude:${id}`);
+
+    // No folder: no tag, and the vault is never opened for the rows.
+    {
+      const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+      const { posted } = await activateWithSidebar(state);
+      await new Promise((r) => setTimeout(r, 200));
+      const c = card(posted, 'link-0001');
+      assert.ok(c, 'the session is listed');
+      assert.ok(!('vault' in c) && !('vaultRuns' in c), `a tag with no folder: ${JSON.stringify(c.vault)}`);
+      await state.commands['claudeSessions.openTranscript']({ sessionKey: 'claude:link-0001' });
+      await waitFor(() => /class="chips"/.test(state.panels[0]?.webview.html ?? ''), 'the transcript');
+      assert.doesNotMatch(state.panels[0].webview.html, /chip vault|data-section="vaultItems"/);
+      assert.deepEqual(state.errors, []);
+      await require(bundle).deactivate();
+    }
+
+    // With the folder: the row's tag, once the vault has opened after the first post.
+    const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources, 'agentVault.folder': vault }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+    const { posted, send } = await activateWithSidebar(state);
+    await waitFor(() => card(posted, 'link-0001')?.vault, 'the row\'s vault tag', 15000);
+    assert.deepEqual(card(posted, 'link-0001').vault, { key: 'DEMO-1', status: 'in_progress', summary: 'Synthetic linked thing', more: 0 });
+    assert.ok(!card(posted, 'link-0002').vault, 'a session on main got a tag');
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).contributes;
+    assert.match(manifest.menus['webview/context'].find((m) => m.command === 'claudeSessions.openSessionVaultItem')?.when ?? '', /sessionVaultItems/);
+
+    // The tag opens the item's panel, through the extension's own list.
+    send({ type: 'run', command: 'openVaultItem', id: 'claude:link-0001' });
+    await waitFor(() => state.panels.some((p) => /data-key="DEMO-1"/.test(p.webview.html)), 'the item panel');
+    const itemPanel = state.panels.find((p) => /data-key="DEMO-1"/.test(p.webview.html));
+    await itemPanel.onMessage({ type: 'ready' });
+    await waitFor(() => state.panelPosts.some((m) => m.type === 'state' && m.state.kind === 'open' && m.state.model.sessions?.length), 'the Sessions section');
+    const model = state.panelPosts.filter((m) => m.type === 'state' && m.state.kind === 'open').pop().state.model;
+    assert.deepEqual(model.sessions.map((r) => [r.sessionKey, r.tag, r.role]), [['claude:link-0001', 'on its branch', 'owned']]);
+
+    // The transcript: the chip and the HANDOFF; its row opens the session's transcript.
+    await itemPanel.onMessage({ type: 'openSession', i: 0 });
+    await waitFor(() => state.panels.some((p) => /chip vault s-in_progress/.test(p.webview.html)), 'the transcript chip');
+    const html = state.panels.find((p) => /chip vault s-in_progress/.test(p.webview.html)).webview.html;
+    assert.match(html, /data-cmd="openVaultItem" data-arg="0"/);
+    assert.match(html, /data-section="vaultItems"/);
+    assert.match(html, /State: synthetic handoff/);
+    assert.deepEqual(state.errors, []);
+    await require(bundle).deactivate();
+  } finally {
+    await svc.stopWatching().catch(() => undefined);
+    // SA-464: the window closes however the test ended, so no watcher outlives it; the folder goes once the vault lets go.
+    await deactivateBundle();
+    await removeTempFolder(root, t);
+  }
+});
+
+test('SA-461: vault:KEY in the Search Sessions quick pick lists the sidebar\'s sessions, each marked worked on or touched; with no folder, none', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-pick-'));
+  const projectsDir = path.join(root, 'claude');
+  const noSources = path.join(root, 'none');
+  const vault = path.join(root, 'vault');
+  const bundle = path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js');
+  const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+  const svc = new VaultService({ log: () => undefined });
+  try {
+    await svc.init(vault);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic linked thing', status: 'in_progress', assignee: 'ext-worker@synthetic-branch' });
+    await svc.stopWatching();
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    const cwd = path.join(root, 'demo');
+    fs.mkdirSync(cwd, { recursive: true });
+    const dir = path.join(projectsDir, 'C--work-demo');
+    writeSession(dir, 'pick-0001', [
+      { type: 'user', message: { content: 'Build the synthetic thing' }, cwd, gitBranch: 'synthetic-branch', timestamp: '2026-11-19T09:00:00.000Z' },
+    ]);
+    // A reviewer's session on main that only commented on the item.
+    writeSession(dir, 'pick-0002', [
+      { type: 'user', message: { content: 'Review the synthetic thing' }, cwd, gitBranch: 'main', timestamp: '2026-11-19T08:00:00.000Z' },
+      { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_pick_1', name: 'mcp__agent-vault__vault_add_comment', input: { key: 'DEMO-1', author: 'reviewer', body: 'A synthetic review' } }] }, cwd, gitBranch: 'main', timestamp: '2026-11-19T08:00:01.000Z' },
+      { type: 'user', message: { role: 'user', content: [{ tool_use_id: 'toolu_pick_1', type: 'tool_result', content: '{}' }] }, cwd, gitBranch: 'main', timestamp: '2026-11-19T08:00:02.000Z' },
+    ]);
+    writeSession(dir, 'pick-0003', [
+      { type: 'user', message: { content: 'Review something else' }, cwd, gitBranch: 'elsewhere', timestamp: '2026-11-19T07:00:00.000Z' },
+    ]);
+    const card = (posted, id) => posted.filter((m) => m.type === 'state' && m.loaded).pop()?.groups.flatMap((g) => g.sessions).find((c) => c.id === `claude:${id}`);
+    /** Opens Search Sessions, types each query in turn, and gives back the rows each one leaves: [title, description]. */
+    const search = async (state, ...queries) => {
+      const results = [];
+      state.pick = () => {
+        const qp = state.quickPicks.at(-1);
+        for (const q of queries) {
+          qp.type(q);
+          results.push(qp.items.map((p) => [p.label, p.description]));
+        }
+        return undefined;
+      };
+      await state.commands['claudeSessions.search']();
+      await waitFor(() => results.length === queries.length, 'the quick pick');
+      return { placeholder: state.quickPicks.at(-1).placeholder, results };
+    };
+
+    // No folder: vault:DEMO-1 matches nothing, -vault:DEMO-1 everything, as in the sidebar.
+    {
+      const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+      const { posted } = await activateWithSidebar(state);
+      await waitFor(() => card(posted, 'pick-0003'), 'the sessions');
+      const { placeholder, results } = await search(state, 'vault:DEMO-1', '-vault:DEMO-1');
+      assert.match(placeholder, /vault:SA-12/);
+      assert.deepEqual(results[0], []);
+      assert.equal(results[1].length, 3);
+      assert.deepEqual(state.errors, []);
+      await require(bundle).deactivate();
+    }
+
+    // With the folder and the sidebar holding the vault: the worker's session, marked worked on, and the reviewer's, marked touched.
+    const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources, 'agentVault.folder': vault }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+    const { posted } = await activateWithSidebar(state);
+    await waitFor(() => card(posted, 'pick-0001')?.vault, 'the row\'s vault tag', 15000);
+    const { results } = await search(state, 'vault:demo-1', 'vault:DEMO-1 review', '');
+    const [all, review, cleared] = results;
+    assert.deepEqual(all.map(([label]) => label).sort(), ['Build the synthetic thing', 'Review the synthetic thing']);
+    const [, touched] = all.find(([label]) => label.startsWith('Review'));
+    const [, owned] = all.find(([label]) => label.startsWith('Build'));
+    assert.match(touched, /^\$\(eye\) touched DEMO-1 · /);
+    assert.match(owned, /^\$\(tasklist\) worked on DEMO-1 · /);
+    assert.doesNotMatch(owned, /touched|eye/);
+    assert.deepEqual(review.map(([label]) => label), ['Review the synthetic thing'], 'with a word as well, only the sessions both hold for');
+    assert.equal(cleared.length, 3, 'an empty box lists every session again');
+    assert.ok(cleared.every(([, d]) => !/touched/.test(d)), 'with the box cleared, no mark');
+    assert.deepEqual(state.errors, []);
+    await require(bundle).deactivate();
+  } finally {
+    await svc.stopWatching().catch(() => undefined);
+    // SA-464: the window closes however the test ended, so no watcher outlives it; the folder goes once the vault lets go.
+    await deactivateBundle();
+    await removeTempFolder(root, t);
   }
 });

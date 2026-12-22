@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { COPILOT_EFFORTS, CopilotChat, copilotChatArgs, copilotTerminalArgs, isCopilotEffort, refusesEffort } = require('../out/copilotChat');
+const { COPILOT_EFFORTS, CopilotChat, copilotChatArgs, copilotEffortArgs, copilotTerminalArgs, isCopilotEffort, refusesEffort } = require('../out/copilotChat');
 const { chatStateMessage } = require('../out/chatView');
 
 const ID = 'c0c0c0c0-0000-4000-8000-000000000001';
@@ -32,8 +32,20 @@ test('--reasoning-effort=<level> goes last; Default, an unknown level and Auto p
   assert.equal(effortArg(copilotChatArgs(undefined, 'read', undefined, 'max')), '--reasoning-effort=max');
 });
 
-test('Continue in terminal does not pass an effort (left to SA-388)', () => {
+test('Continue in terminal does not pass an effort', () => {
   assert.deepEqual(copilotTerminalArgs(ID, 'gpt-example-6'), ['--resume', ID, '--model', 'gpt-example-6']);
+});
+
+test('copilotEffortArgs (Send with a model and effort, Continue in New Session): never with Auto or an unknown level', () => {
+  assert.deepEqual(copilotEffortArgs('gpt-example-6', 'high'), ['--reasoning-effort', 'high']);
+  // Default model: the level is still passed; whether Copilot CLI's own model takes it is up to Copilot CLI.
+  assert.deepEqual(copilotEffortArgs(undefined, 'low'), ['--reasoning-effort', 'low']);
+  assert.deepEqual(copilotEffortArgs('gpt-example-6', 'none'), ['--reasoning-effort', 'none']);
+  assert.deepEqual(copilotEffortArgs('gpt-example-6', 'minimal'), ['--reasoning-effort', 'minimal']);
+  // Auto refuses every level (SA-388), whatever its letter case or spacing.
+  for (const auto of ['auto', 'Auto', ' AUTO ']) assert.deepEqual(copilotEffortArgs(auto, 'low'), [], auto);
+  // Default effort, or a level Copilot CLI does not take (it would be typed into a shell), passes none.
+  for (const effort of [undefined, '', 'ultra', 'High', 'low & calc']) assert.deepEqual(copilotEffortArgs('gpt-example-6', effort), [], String(effort));
 });
 
 test('refusesEffort: Copilot CLI saying the model takes no reasoning effort, coloured or not; other errors are not it', () => {

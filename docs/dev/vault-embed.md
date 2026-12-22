@@ -1,0 +1,150 @@
+# The vault embed bundles in `vendor/vault/`
+
+SessionsAI ships the agent vault's MCP server and host code as pre-built files. The todo-vault repo builds and
+smoke-tests them, and attaches them to the GitHub release of each `v*` tag. SessionsAI copies one release's files into
+`vendor/vault/` and commits them. The decision behind this (one extension, copied build) is in
+[`vault-integration.md`](vault-integration.md).
+
+## What is in the folder
+
+`scripts/sync-vault.mjs` writes these files. `embed-manifest.json` lists the others, so always go by the manifest
+rather than this table.
+
+| File | What it is | In the `.vsix` |
+| --- | --- | --- |
+| `mcp-server.cjs` | The vault's MCP server, with everything bundled in. Runs as `node mcp-server.cjs [vaultDir]`, or under VS Code's own runtime with `ELECTRON_RUN_AS_NODE=1`. | yes |
+| `host.cjs` | The vault's `VaultService`, its only runtime export. | yes |
+| `rules.cjs` | Pure ordering, form, link-row and open-target rules plus the vault's constants. It has no Node built-ins, so it also works inside a webview bundle. | yes |
+| `host.d.cts`, `rules.d.cts` | TypeScript types for `host.cjs` and `rules.cjs`, kept beside them so TypeScript finds them. | no, they are only for compiling |
+| `THIRD-PARTY-NOTICES.txt` | The licences of every package bundled into the files above. It travels with them. | yes |
+| `embed-manifest.json` | `manifestVersion`, `version`, `sha`, `dirty`, `builtAt`, `node`, and `files: [{ name, bytes, sha256 }]`. | yes |
+
+The full contract (exports, manifest fields, Node target) is `EMBED.md` in the todo-vault repo.
+
+## Where the release is pinned
+
+The tag is in `package.json`:
+
+```json
+"todoVault": { "release": "v0.13.0" }
+```
+
+A test checks that the committed folder is that release: the manifest's `version` matches the tag, every file's size
+and SHA-256 match the manifest, and no file the manifest does not list is in the folder.
+
+## Moving to a new vault release
+
+1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.14.0`.
+2. Run `node scripts/sync-vault.mjs`. No token is needed: both repos are public.
+3. Run `npm test`, and `npx vsce ls` to see what the `.vsix` would contain.
+4. Commit `package.json` and `vendor/vault/` together.
+
+The script downloads `embed-manifest.json` from the release first, then every file it lists, from
+`https://github.com/rellik92j/todo-vault/releases/download/<tag>/<name>`. It checks each file's size and SHA-256
+against the manifest, and writes only when every file checks out. On a missing file, a mismatch, a manifest for a
+different version than the tag, or a manifest it does not understand, it stops and leaves `vendor/vault/` as it was.
+When it does write, it replaces the folder's contents, so a file a newer release drops does not linger.
+
+It ignores manifest fields it does not know, and refuses a `manifestVersion` higher than the one it knows (1). todo-vault
+raises `manifestVersion` only when it renames or removes a file or field. Adding one does not raise it. If the script
+refuses a newer `manifestVersion`, read todo-vault's `EMBED.md` for what changed, update `scripts/sync-vault.mjs` and
+`scripts/check-package.mjs` to match, and raise `KNOWN_MANIFEST_VERSION`.
+
+Never edit the files by hand or commit a local build: the test above fails on any byte that differs from the manifest.
+`.gitattributes` marks the folder `linguist-generated` (folded in GitHub diffs) and `-text`, so git never rewrites line
+endings and breaks the hashes.
+
+## Packaging
+
+`.vscodeignore` leaves out the `.d.cts` files. `scripts/check-package.mjs` reads the committed `embed-manifest.json`
+and fails packaging if the manifest, the notices or any file the manifest lists (other than the type files) is missing
+from the `.vsix`, or if a type file would ship.
+
+## Using `host.cjs` in the extension host
+
+`src/vaultHost.ts` (`AgentVaultHost`) is the one place that loads `host.cjs`. There is one per window, made at
+activation, and making it loads nothing.
+
+- **Loaded on first use.** The first `acquire()` that has a vault to open `require`s `host.cjs` and `rules.cjs` from
+  the extension's folder by a computed path, so esbuild leaves them out of `dist/extension.js`. The activation test
+  checks that neither is loaded at activation and that the bundle holds no `VaultService`.
+- **Types only from the `.d.cts` files.** `src/vaultHost.ts` imports the named types (`Item`, `Status`, `VaultService`
+  and the rest) with `import type` from `../vendor/vault/host.cjs` and `rules.cjs`. Both compilers erase those imports;
+  a value import there would pull the whole core into the bundle.
+- **The folder.** The same `claudeSessions.agentVault.folder` setting and check as the vault server. A folder with no
+  `PROTOCOL.md` opens only if the user already chose Use It for it; nothing here asks. A refused folder leaves the host
+  in state `refused`, with the reason the views show.
+- **Watching.** A view holds the vault with `acquire()` and disposes the hold when it stops needing it. The vault is
+  opened, and watched, while at least one hold is out.
+- **Closing (v0.13.0).** The last release, a change of the folder setting, Retry, `dispose()` and the extension's
+  `deactivate` each call `VaultService.close()` and wait for it: it stops the watcher, then waits for every write,
+  reload and git process already started, so nothing still works in the folder afterwards. A closed service is final,
+  so the next open makes a new one, and its synchronous readers throw. `AgentVaultHost` therefore leaves state `open`
+  and lets go of the service before it closes it: a view or panel refresh that arrives late gets the host's own "not
+  open" or "still opening", never the closed service. That also refuses a write, so code that reads and then writes
+  takes its own hold for the whole of it (the item panel's edits, Start a Worker): the view it was started from may be
+  hidden or closed in between. No hold outlives `dispose()`, so it first lets the reads already queued finish, and a
+  save re-reading its item as the window closes is still written. A host.cjs without `close` or `getDependencies` fails to
+  compile here, and at run time leaves the host in state `failed`, naming what is missing.
+- **Dependencies** come from `VaultService.getDependencies` (v0.13.0), the function behind `vault_get_item`'s
+  `dependencies` and `dependents`. Its rows have no item type, so `AgentVaultHost` looks each key's item up.
+- **Every item, not the first 500.** `VaultService.snapshot()` in v0.13.0 stops at 500 items, closed low-priority ones
+  left out first, and `listItems` returns 500 at most per call. `AgentVaultHost.snapshot()`, `fresh()`, `ready()` and
+  `onChanged` therefore page through `listItems` until they have them all. The pages are read with nothing awaited
+  between them, so no write or reload can move an item from one page to another. The pages replace the snapshot's
+  `items` and are never added to them, so a release whose snapshot is complete gives no item twice.
+  `test/vaultOver500.test.js` fails once the pinned release has no limit: the paging of the snapshot can then go.
+  `scripts/measure-vault-view.mjs` times it on a synthetic vault; nearly all of a refresh is core reading the files.
+- **Writes** go through `VaultService`, which queues them and reloads before writing, so fields SessionsAI does not
+  know are kept.
+- **Signed comments.** The item panel's composer adds comments through `AgentVaultHost.addComment(key, body, author)`,
+  signed with `claudeSessions.agentVault.commentAuthor` (application scope, default `user`; blank, `me` and over 120
+  characters are refused before anything is written), since a comment signed "me" breaks the vault protocol's signing
+  rule. The author is a required third argument passed to `VaultService.addComment`, which only the v0.12.0 types
+  declare, so the call does not compile against v0.11.0's, whose host stored every author as "me" (TV-75). There is no
+  runtime version check: host.cjs and `embed-manifest.json` ship together, and `test/vaultItemEdits.test.js` holds the
+  vendored manifest to `SIGNED_COMMENTS_SINCE`, while `test/vaultHost.test.js` reads a comment back from disk through
+  the real host.cjs and checks its author.
+- **The write lock (v0.12.0).** Every write takes a cross-process lock, the folder `.write-lock/` at the vault root,
+  and re-reads the items it changes under it. So SessionsAI's host and the bundled MCP server it gives to sessions
+  are locking writers, and another writer on 0.12.0 or later can no longer revert their fields (TV-79). A write
+  waits up to 30 s for the lock, then fails with a `VaultError` that says so and names the folder; a lock left by a
+  crashed writer is broken once it is 15 s stale. The item panel shows that refusal through `coreErrorText` as it
+  is, and a write still running after a second shows a progress notification (`withSlowNotice`) until it ends.
+  Core's watcher watches only `items/`, `projects/` and `scratch/`, so taking and releasing the lock never reloads
+  the vault or redraws a view. A writer older than 0.12.0 takes no lock and can still revert a field.
+- **What a wait on the lock holds up.** Every call into the service is async, so the extension host never blocks. A
+  read (`snapshot()`, `fresh()`) queued behind this window's own write waits with it, while that write's progress
+  notification shows; a folder change or a close waits too, and the view shows its opening state. Since v0.13.0 a
+  `load()` can itself wait for a write in the same process (TV-84), but `VaultService` runs loads and writes one at a
+  time, so the host never meets that; the bundled MCP server can.
+- **The item panel's edits** (`src/vaultItemPanel.ts`, checks in `src/vaultItemEdits.ts`). Status, priority, assignee
+  and labels are chosen in VS Code pickers run in the extension host; the summary and description come from the page
+  as text, with the text the editor started from. A message names no key: every write goes to the panel's own item.
+  Each edit is one field (labels as `addLabels`/`removeLabels`, which core resolves against the item as it reloads
+  it). Before writing, `AgentVaultHost.fresh()` re-reads the vault (`snapshot()`), and the edit stops or asks if the
+  field changed since the edit began: a stale status picker writes nothing and opens again from the new status;
+  priority and assignee ask; summary and description ask Overwrite or Cancel, comparing text as core stores it (LF,
+  trimmed). The status picker offers `TRANSITIONS[status]` only, and core checks the move again when it writes.
+  Core's zod issue lists are shown as "field: message" (`coreErrorText`). An edit belongs to the vault open when it
+  began: `checkVault()` refuses it after the re-read, and again right before the write, if the host's root differs,
+  since another vault can have an item with the same key.
+- **What the re-read does not close.** There is no compare-and-set between SessionsAI's re-read and its write: a
+  write to the same field from another process landing between them still wins or loses by order. Since v0.12.0
+  (TV-79, the write lock) a write no longer reverts another process's write to a different field, as long as both
+  writers run 0.12.0 or later; an older server or embed still can. The guide tells users to check an item an agent
+  is busy with after editing it.
+- **The views call rules.cjs in the extension host.** `rules.cjs` is CommonJS and the webview pages load no bundle,
+  so the Agent Vault view (`src/vaultView.ts`, `src/vaultItems.ts`) groups and orders the rows with
+  `AgentVaultHost.rules()` (`boardColumns`, `isClosed`) and posts them ready to draw. Its ready set comes from
+  `AgentVaultHost.ready()` alone, so core's `VaultService.prime` (in the bundle since v0.11.0) can replace that one
+  method.
+- **The item panel opens links through rules.cjs.** `src/vaultOpen.ts` sends a URL to `classifyOpen` alone, so the
+  schemes allowed are core's `ALLOWED_EXTERNAL_SCHEMES`. A `file` or `folder` path first meets SessionsAI's own guard
+  (a `:` anywhere but a leading drive letter, a relative path, or a network path is refused), then `classifyOpen`. The
+  guard runs first so NTFS stream names stay refused whatever the pinned release says about them (v0.10.0 let them
+  through; TV-71 fixed it in v0.11.0). Whether a comment is a HANDOFF (the item panel's pin, the transcript's vault
+  chip) is rules.cjs `isHandoff` (exported since v0.12.0), through `AgentVaultHost.rules()`; `VaultRules` types it
+  from `rules.d.cts`, so a release without it fails to compile.
+- **Synced folders.** The host calls `useSyncedRoots` with the `OneDrive`, `OneDriveCommercial` and
+  `OneDriveConsumer` environment variables, so a later attach can link a OneDrive file rather than copy it.

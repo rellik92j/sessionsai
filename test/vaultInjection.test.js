@@ -1,0 +1,324 @@
+// SA-430, SA-431: when the Claude Code and Copilot CLI processes SessionsAI starts get the bundled agent vault server, and what is said when
+// they don't. out/vaultInjection.js against a fake vscode module: settings, warnings and globalState.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const Module = require('module');
+
+const EXT = path.join(__dirname, '..');
+
+function fakeVscode(state) {
+  return {
+    workspace: {
+      getConfiguration: () => ({ get: (k, d) => (k in state.settings ? state.settings[k] : d) }),
+    },
+    window: {
+      showWarningMessage: async (text, ...rest) => {
+        const modal = typeof rest[0] === 'object' && rest[0]?.modal;
+        state.warnings.push({ text, modal: !!modal });
+        return modal ? state.modalAnswer : undefined;
+      },
+    },
+    commands: { executeCommand: async () => undefined },
+  };
+}
+
+function load(state) {
+  const vscode = fakeVscode(state);
+  const originalLoad = Module._load;
+  Module._load = function (request, ...rest) {
+    return request === 'vscode' ? vscode : originalLoad.call(this, request, ...rest);
+  };
+  try {
+    delete require.cache[path.join(EXT, 'out', 'vaultInjection.js')];
+    return require(path.join(EXT, 'out', 'vaultInjection.js'));
+  } finally {
+    Module._load = originalLoad;
+  }
+}
+
+function setup(settings = {}, modalAnswer) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa430-inject-'));
+  const memento = {};
+  const state = { settings, warnings: [], modalAnswer };
+  const { VaultInjection } = load(state);
+  const logs = [];
+  const inj = new VaultInjection(
+    {
+      extensionUri: { fsPath: EXT },
+      globalStorageUri: { fsPath: path.join(root, 'storage') },
+      globalState: { get: (k) => memento[k], update: async (k, v) => void (memento[k] = v) },
+    },
+    (l) => logs.push(l),
+  );
+  const vault = (protocol) => {
+    const v = path.join(root, 'vault');
+    fs.mkdirSync(path.join(v, 'items'), { recursive: true });
+    if (protocol) fs.writeFileSync(path.join(v, 'PROTOCOL.md'), '# Protocol\n');
+    return v;
+  };
+  return { root, inj, state, logs, memento, vault, done: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+
+const flush = () => new Promise((r) => setImmediate(r));
+
+test('off by default: nothing is given and nothing is said, whatever the folder', async () => {
+  const t = setup();
+  try {
+    t.state.settings['agentVault.folder'] = t.vault(true);
+    assert.equal(t.inj.inline(), undefined);
+    assert.equal(await t.inj.file(), undefined);
+    t.state.settings['agentVault.giveToSessions'] = false;
+    assert.equal(t.inj.inline(), undefined);
+    assert.deepEqual(t.state.warnings, []);
+    assert.deepEqual(t.logs, []);
+  } finally {
+    t.done();
+  }
+});
+
+test('on, with an agent vault: the inline entry and a content-addressed config file, both the same entry', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    const v = t.vault(true);
+    t.state.settings['agentVault.folder'] = v;
+    const inline = t.inj.inline();
+    const entry = JSON.parse(inline.json).mcpServers['agent-vault'];
+    assert.equal(entry.command, process.execPath);
+    assert.deepEqual(entry.args, [path.join(EXT, 'vendor', 'vault', 'mcp-server.cjs')]);
+    assert.deepEqual(entry.env, { VAULT_DIR: v, VAULT_GIT: '1', ELECTRON_RUN_AS_NODE: '1' });
+    const manifest = JSON.parse(fs.readFileSync(path.join(EXT, 'vendor', 'vault', 'embed-manifest.json'), 'utf8'));
+    assert.equal(inline.record.version, manifest.version);
+    assert.equal(inline.record.sha, manifest.sha);
+    assert.equal(inline.record.folder, v);
+    const file = await t.inj.file();
+    assert.match(path.basename(file.path), /^agent-vault-[0-9a-f]{12}\.json$/);
+    assert.equal(path.dirname(file.path), path.join(t.root, 'storage', 'mcp'));
+    assert.equal(fs.readFileSync(file.path, 'utf8'), inline.json);
+    assert.equal((await t.inj.file()).path, file.path, 'the same content is the same file');
+    // An old config file from another folder is pruned; a recent one is left for the claude that may still read it.
+    const old = path.join(t.root, 'storage', 'mcp', 'agent-vault-000000000000.json');
+    const recent = path.join(t.root, 'storage', 'mcp', 'agent-vault-111111111111.json');
+    const other = path.join(t.root, 'storage', 'mcp', 'notes.json');
+    for (const f of [old, recent, other]) fs.writeFileSync(f, '{}');
+    const hourAgo = new Date(Date.now() - 3600_000);
+    fs.utimesSync(old, hourAgo, hourAgo);
+    fs.utimesSync(other, hourAgo, hourAgo);
+    await t.inj.file();
+    assert.ok(!fs.existsSync(old));
+    assert.ok(fs.existsSync(recent));
+    assert.ok(fs.existsSync(other), 'only its own files are pruned');
+    assert.deepEqual(t.state.warnings, []);
+  } finally {
+    t.done();
+  }
+});
+
+test('not a vault: nothing is given, the reason is said once per window and logged at every start', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    const v = path.join(t.root, 'plain');
+    fs.mkdirSync(v);
+    t.state.settings['agentVault.folder'] = v;
+    assert.equal(t.inj.inline(), undefined);
+    assert.equal(t.inj.inline(), undefined);
+    assert.equal(await t.inj.file(), undefined);
+    assert.equal(t.state.warnings.length, 1);
+    assert.match(t.state.warnings[0].text, /is not a vault: it has no items folder/);
+    assert.equal(t.logs.length, 3);
+    // Empty and missing folders are said too, each once.
+    t.state.settings['agentVault.folder'] = '';
+    t.inj.inline();
+    t.state.settings['agentVault.folder'] = path.join(t.root, 'gone');
+    t.inj.inline();
+    t.inj.inline();
+    assert.equal(t.state.warnings.length, 3);
+    assert.match(t.state.warnings[1].text, /folder setting \(claudeSessions.agentVault.folder\) is empty/);
+    assert.match(t.state.warnings[2].text, /does not exist/);
+  } finally {
+    t.done();
+  }
+});
+
+test('a vault with no PROTOCOL.md: asked once in a modal; Cancel gives nothing, Use It is remembered for the folder', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    const v = t.vault(false);
+    t.state.settings['agentVault.folder'] = v;
+    // Chat here does not wait for the answer: this process gets nothing.
+    assert.equal(t.inj.inline(), undefined);
+    await flush();
+    assert.equal(t.state.warnings.length, 1);
+    assert.equal(t.state.warnings[0].modal, true);
+    assert.match(t.state.warnings[0].text, /no PROTOCOL\.md, so it may be your personal vault\. Give it to sessions anyway\?/);
+    // Cancelled: not asked again in this window, and nothing is given.
+    assert.equal(await t.inj.file(), undefined);
+    assert.equal(t.inj.inline(), undefined);
+    assert.equal(t.state.warnings.length, 1);
+  } finally {
+    t.done();
+  }
+  const u = setup({ 'agentVault.giveToSessions': true }, 'Use It');
+  try {
+    const v = u.vault(false);
+    u.state.settings['agentVault.folder'] = v;
+    // A terminal command waits for the answer.
+    const file = await u.inj.file();
+    assert.ok(file);
+    assert.equal(u.state.warnings.length, 1);
+    assert.ok(u.inj.inline(), 'remembered: given from now on');
+    assert.equal(u.state.warnings.length, 1, 'and not asked again');
+  } finally {
+    u.done();
+  }
+});
+
+test('records: a start is remembered for Session details, a status merged into it', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    t.inj.record('s1', { version: '0.10.0', sha: 'abc', folder: '/v', at: 5 });
+    const written = t.inj.record('s1', { status: 'failed' });
+    // Seen at once in this window, before the file is written.
+    assert.deepEqual(t.inj.lookup('s1'), { version: '0.10.0', sha: 'abc', folder: '/v', at: 5, status: 'failed' });
+    assert.equal(t.inj.lookup('s2'), undefined);
+    // A status for a session never recorded is dropped.
+    await t.inj.record('s2', { status: 'connected' });
+    assert.equal(t.inj.lookup('s2'), undefined);
+    await written;
+    const file = path.join(t.root, 'storage', 'agent-vault-sessions', 's1.json');
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { version: '0.10.0', sha: 'abc', folder: '/v', at: 5, status: 'failed' });
+  } finally {
+    t.done();
+  }
+});
+
+// SA-447: a keep-warm ping nobody is watching never opens the modal or a warning.
+test('a quiet start (keep-warm) never asks or warns: it gets only what an earlier start allowed, and logs otherwise', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true }, 'Use It');
+  try {
+    // A vault with no PROTOCOL.md nobody has confirmed: no modal, nothing given, a line in the log.
+    const v = t.vault(false);
+    t.state.settings['agentVault.folder'] = v;
+    assert.equal(t.inj.inline({ quiet: true }), undefined);
+    await flush();
+    assert.deepEqual(t.state.warnings, []);
+    assert.equal(t.logs.length, 1);
+    assert.match(t.logs[0], /not given to this process until .* is confirmed/);
+    // Not a vault, empty, missing: logged, never a warning, and a later interactive start still says it once.
+    for (const folder of [path.join(t.root, 'gone'), '']) {
+      t.state.settings['agentVault.folder'] = folder;
+      assert.equal(t.inj.inline({ quiet: true }), undefined);
+    }
+    assert.deepEqual(t.state.warnings, []);
+    assert.equal(t.logs.length, 3);
+    assert.equal(t.inj.inline(), undefined);
+    assert.equal(t.state.warnings.length, 1, 'the quiet start did not use up the warning');
+    // An interactive start confirms the folder (Use It); from then on a quiet start gets it, still without a word.
+    t.state.settings['agentVault.folder'] = v;
+    assert.ok(await t.inj.file());
+    assert.equal(t.state.warnings.length, 2);
+    const quiet = t.inj.inline({ quiet: true });
+    assert.ok(quiet);
+    assert.equal(JSON.parse(quiet.json).mcpServers['agent-vault'].env.VAULT_DIR, v);
+    assert.equal(t.state.warnings.length, 2);
+  } finally {
+    t.done();
+  }
+  // An agent vault (PROTOCOL.md present) needs no question, so a quiet start gets it straight away.
+  const u = setup({ 'agentVault.giveToSessions': true });
+  try {
+    u.state.settings['agentVault.folder'] = u.vault(true);
+    assert.ok(u.inj.inline({ quiet: true }));
+    assert.deepEqual(u.state.warnings, []);
+  } finally {
+    u.done();
+  }
+});
+
+// SA-447: two windows share globalStorage, but each writes globalState whole, so one list lost records.
+test('records: two windows recording at the same time keep both, and each sees the other', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    // A second window: the same global storage, its own VaultInjection.
+    const { VaultInjection } = load(t.state);
+    const shared = { get: (k) => t.memento[k], update: async (k, v) => void (t.memento[k] = v) };
+    const ctx = { extensionUri: { fsPath: EXT }, globalStorageUri: { fsPath: path.join(t.root, 'storage') }, globalState: shared };
+    const a = new VaultInjection(ctx, () => undefined);
+    const b = new VaultInjection(ctx, () => undefined);
+    // Interleaved: each window records before the other's write has landed.
+    const writes = [
+      a.record('aaaa-1', { version: '0.10.0', folder: '/v', at: 1 }),
+      b.record('bbbb-2', { version: '0.10.0', folder: '/v', at: 2 }),
+      a.record('aaaa-1', { status: 'connected' }),
+      b.record('bbbb-2', { status: 'failed' }),
+    ];
+    await Promise.all(writes);
+    // A third window, started after both, reads both records.
+    const c = new VaultInjection(ctx, () => undefined);
+    assert.deepEqual(c.lookup('aaaa-1'), { version: '0.10.0', folder: '/v', at: 1, status: 'connected' });
+    assert.deepEqual(c.lookup('bbbb-2'), { version: '0.10.0', folder: '/v', at: 2, status: 'failed' });
+    // And each window sees the other's.
+    assert.equal(a.lookup('bbbb-2')?.status, 'failed');
+    assert.equal(b.lookup('aaaa-1')?.status, 'connected');
+    // Nothing goes to the one globalState list any more.
+    assert.equal(t.memento['agentVault.sessions'], undefined);
+    // A record SA-430 left in that list is still read.
+    t.memento['agentVault.sessions'] = { old: { version: '0.9.0', folder: '/w', at: 0 } };
+    assert.equal(c.lookup('old')?.version, '0.9.0');
+    // An id that is not a plain name is kept in memory only, never used as a file name.
+    await a.record('../x', { version: '0.10.0', folder: '/v', at: 3 });
+    assert.equal(a.lookup('../x')?.at, 3);
+    assert.deepEqual(fs.readdirSync(path.join(t.root, 'storage', 'agent-vault-sessions')).sort(), ['aaaa-1.json', 'bbbb-2.json']);
+  } finally {
+    t.done();
+  }
+});
+
+// SA-431: Copilot CLI's Chat here starts its process at once and reads the config from a file.
+test('fileNow: the same content-addressed file as file(), written at once; nothing while off or before the question is answered', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    t.state.settings['agentVault.folder'] = t.vault(true);
+    const now = t.inj.fileNow();
+    assert.ok(now, 'written synchronously');
+    assert.ok(fs.existsSync(now.path));
+    assert.equal(fs.readFileSync(now.path, 'utf8'), t.inj.inline().json);
+    assert.equal((await t.inj.file()).path, now.path, 'file() names the same file');
+    assert.equal(t.inj.fileNow().path, now.path, 'and writing it again keeps it');
+    assert.equal(now.record.folder, t.state.settings['agentVault.folder']);
+    t.state.settings['agentVault.giveToSessions'] = false;
+    assert.equal(t.inj.fileNow(), undefined);
+    assert.deepEqual(t.state.warnings, []);
+  } finally {
+    t.done();
+  }
+  const u = setup({ 'agentVault.giveToSessions': true });
+  try {
+    u.state.settings['agentVault.folder'] = u.vault(false);
+    // Like inline(): a vault with no PROTOCOL.md gets nothing this time, and the question is asked meanwhile.
+    assert.equal(u.inj.fileNow(), undefined);
+    await flush();
+    assert.equal(u.state.warnings.length, 1);
+    assert.equal(u.state.warnings[0].modal, true);
+    assert.match(u.state.warnings[0].text, /Give it to sessions anyway\?/);
+  } finally {
+    u.done();
+  }
+});
+
+test('the warnings name no single tool, and an unsafe config path is said once', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    t.state.settings['agentVault.folder'] = path.join(t.root, 'gone');
+    t.inj.fileNow();
+    assert.match(t.state.warnings[0].text, /^SessionsAI did not give its sessions the agent vault server\. .*does not exist/);
+    t.inj.unsafePath('C:\\a&b\\agent-vault-000000000000.json', '&');
+    t.inj.unsafePath('C:\\a&b\\agent-vault-000000000000.json', '&');
+    assert.equal(t.state.warnings.length, 2);
+    assert.match(t.state.warnings[1].text, /has "&", which a shell could act on, so it is not put on a command line\./);
+  } finally {
+    t.done();
+  }
+});

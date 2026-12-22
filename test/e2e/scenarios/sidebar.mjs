@@ -736,7 +736,7 @@ const scenarios = [
           await frame.click('#help-toggle');
           await waitFor('the filter help to open', async () => !(await frame.$eval('#search-help', (el) => el.hidden)));
           const inserts = await frame.$$eval('#search-help [data-insert]', (els) => els.map((e) => e.dataset.insert));
-          for (const want of ['""', '-', 'OR', 'file:', 'skill:', 'has:commits', 'has:pr', 'has:edits']) {
+          for (const want of ['""', '-', 'OR', 'file:', 'skill:', 'has:commits', 'has:pr', 'has:edits', 'vault:']) {
             assert(inserts.includes(want), `the filter help does not offer ${want}`);
           }
           const note = await frame.$eval('#search-help .note', (el) => el.textContent);

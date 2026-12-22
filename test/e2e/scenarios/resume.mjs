@@ -179,6 +179,40 @@ export async function withSetting(ctx, key, value, fn) {
   }
 }
 
+/**
+ * Runs `fn(dir)` with a throwaway agent vault in the sandbox given to sessions (SA-430): `claudeSessions.agentVault.folder`
+ * names it and `agentVault.giveToSessions` is on, then both are removed and the folder deleted. The folder is set
+ * before the switch and cleared after it, so neither change makes the extension warn. `vault: false` makes a folder
+ * with no `items/`, which is not a vault; `on: false` leaves the switch off.
+ */
+export async function withAgentVault(ctx, fn, { vault = true, on = true } = {}) {
+  const dir = path.join(ctx.s.dir, 'agent-vault');
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(vault ? path.join(dir, 'items') : dir, { recursive: true });
+  if (vault) writeFileSync(path.join(dir, 'PROTOCOL.md'), '# Synthetic protocol for the end-to-end tests\n');
+  try {
+    return await withSetting(ctx, 'agentVault.folder', dir, () => (on ? withSetting(ctx, 'agentVault.giveToSessions', true, () => fn(dir)) : fn(dir)));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Checks the agent vault server's config as the stand-in or the terminal stub parsed it (`mcpConfig`): one server,
+ * `agent-vault`, run by VS Code's executable with the bundled server and every variable it needs, for `dir`.
+ */
+export function assertVaultEntry(config, dir, what) {
+  assert(config && !config.error, `${what}: no --mcp-config, or one that would not parse: ${JSON.stringify(config)}`);
+  assert(JSON.stringify(config.servers) === JSON.stringify(['agent-vault']), `${what}: the servers were ${JSON.stringify(config.servers)}`);
+  const e = config.agentVault;
+  assert(e?.type === 'stdio' && typeof e.command === 'string' && e.command.length > 0, `${what}: the entry was ${JSON.stringify(e)}`);
+  assert(e.args?.length === 1 && /[\\/]vendor[\\/]vault[\\/]mcp-server\.cjs$/.test(e.args[0]), `${what}: the server was ${JSON.stringify(e.args)}`);
+  assert(
+    JSON.stringify(e.env) === JSON.stringify({ VAULT_DIR: dir, VAULT_GIT: '1', ELECTRON_RUN_AS_NODE: '1' }),
+    `${what}: the server's env was ${JSON.stringify(e.env)}`,
+  );
+}
+
 /** The session's own transcript tab, not the new Chat here tab, whose title ("Continued: <title>") names it too. */
 const sourceTab = (ctx) => transcriptTab(ctx).filter({ hasNotText: 'Continued: ' });
 
@@ -636,6 +670,12 @@ export default {
         // An id with shell syntax is refused in the box itself (SA-362): Enter does not take it.
         await typeRefused(ctx, CONTINUE_TITLE, 'x&calc', 'A model id may only have letters, digits');
         await typeIn(ctx, CONTINUE_TITLE, 'gpt-e2e');
+        // Copilot CLI's own levels, None and Minimal as well (SA-388).
+        await atStep(ctx, `${CONTINUE_TITLE} (2/2): effort`, 'list');
+        const efforts = await rowLabels(ctx);
+        for (const level of ['None', 'Minimal', 'Low', 'High', 'Max']) {
+          assert(efforts.includes(level), `Copilot CLI's effort picker has no ${level}: ${JSON.stringify(efforts)}`);
+        }
         await choose(ctx, `${CONTINUE_TITLE} (2/2): effort`, 'High');
         const ev = await terminalSince(ctx, since);
         const { argv } = ev;
@@ -647,6 +687,24 @@ export default {
         assert(file, `the prompt does not point at a handoff file: ${argv[argv.indexOf('-i') + 1]}`);
         assertHandoff(ctx, readFileSync(file, 'utf8'));
         assertInWorkFolder(ctx, ev);
+      },
+    },
+    {
+      name: 'continue-with-model-copilot-auto',
+      prompt: 'E2E continue in Copilot CLI on Auto',
+      async run(ctx) {
+        // Copilot CLI's Auto refuses every reasoning effort (SA-388), so typing it in skips the effort step and the
+        // terminal gets no --reasoning-effort.
+        const since = mark(ctx);
+        await sidebarMenu(ctx, 'Continue in New Session with Tool or Model');
+        await choose(ctx, `${CONTINUE_TITLE}: tool`, 'GitHub Copilot CLI');
+        await choose(ctx, `${CONTINUE_TITLE} (1/2): model`, 'Other model…');
+        await typeIn(ctx, CONTINUE_TITLE, 'auto');
+        const { argv } = await terminalSince(ctx, since);
+        assert(argv[argv.indexOf('--model') + 1] === 'auto', `no --model auto: ${JSON.stringify(argv)}`);
+        assert(!argv.includes('--reasoning-effort'), `Auto was given a reasoning effort: ${JSON.stringify(argv)}`);
+        await sleep(500);
+        assert(!(await widget(ctx).isVisible()), 'a picker is still open after choosing Auto');
       },
     },
     {
@@ -834,6 +892,44 @@ export default {
         const ev = await terminalSince(ctx, at);
         assert(same(ev.argv, ['--resume', ctx.id, back]), `the terminal ran ${JSON.stringify(ev.argv)}`);
       },
+    },
+
+    // ---------- the agent vault server (SA-430) ----------
+    {
+      name: 'vault-server-terminal-resume',
+      prompt: 'E2E resume with the agent vault server',
+      run: (ctx) =>
+        withAgentVault(ctx, async (dir) => {
+          const since = mark(ctx);
+          await sidebarMenu(ctx, 'Resume Session');
+          const ev = await terminalSince(ctx, since);
+          // `--mcp-config` first, since it is variadic, with the config file under the extension's storage.
+          assert(ev.argv[0] === '--mcp-config' && /agent-vault-[0-9a-f]{12}\.json$/.test(ev.argv[1] ?? ''), `the terminal ran ${JSON.stringify(ev.argv)}`);
+          assert(same(ev.argv.slice(2), ['--resume', ctx.id]), `the terminal ran ${JSON.stringify(ev.argv)}`);
+          assertVaultEntry(ev.mcpConfig, dir, 'Resume');
+          assertInWorkFolder(ctx, ev);
+        }),
+    },
+    {
+      name: 'vault-server-new-session-terminal',
+      prompt: 'E2E new session with the agent vault server',
+      run: (ctx) =>
+        withAgentVault(ctx, async (dir) => {
+          const since = mark(ctx);
+          await palette(ctx, 'SessionsAI: New Claude Code Session…');
+          await choose(ctx, `${NEW_TITLE}: folder`, 'demo');
+          await choose(ctx, `${NEW_TITLE} (1/3): model`, 'Default');
+          await choose(ctx, `${NEW_TITLE} (2/3): effort`, 'Default');
+          await choose(ctx, `${NEW_TITLE} (3/3): agent`, 'Default (no agent)');
+          const ev = await terminalSince(ctx, since);
+          // A new session gets the id it starts with, so Session details can name the server it was given.
+          assert(
+            ev.argv.length === 4 && ev.argv[0] === '--mcp-config' && ev.argv[2] === '--session-id' && /^[0-9a-f-]{36}$/.test(ev.argv[3]),
+            `the terminal ran ${JSON.stringify(ev.argv)}`,
+          );
+          assertVaultEntry(ev.mcpConfig, dir, 'New Claude Code Session');
+          assertInWorkFolder(ctx, ev);
+        }),
     },
 
     // ---------- New Claude Code Session… ----------

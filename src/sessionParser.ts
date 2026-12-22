@@ -6,7 +6,9 @@ import { UsageCollector, UsageSummary } from './usage';
 import { answerLoggedAsk, ASK_TOOL_NAME, LoggedAsk, loggedAsk } from './loggedQuestions';
 import { LoggedPlan, loggedPlan, PLAN_TOOL_NAME, settleLoggedPlan } from './loggedPlans';
 import { denialNote, isUserDenial } from './denyMessages';
+import { HookRun, loggedStartHook } from './loggedHooks';
 import { IdeContext, ideContextPlaceholder, splitIdeContext } from './editorContext';
+import { VaultCalls, VaultWork } from './vaultWork';
 
 export type TitleSource = 'custom' | 'ai' | 'prompt' | 'command' | 'none';
 
@@ -112,6 +114,11 @@ export interface SessionInfo {
   skills?: string[];
   /** Successful `git commit` runs, for `has:commits` (Claude Code and Copilot CLI). */
   commitCount?: number;
+  /**
+   * Claude Code only (SA-437): the agent vault items it and its subagent runs wrote to, and under which name, from the
+   * vault tool calls whose result was not an error. Unset when there were none.
+   */
+  vaultWork?: VaultWork[];
 }
 
 export type TranscriptPart =
@@ -180,7 +187,12 @@ export type TranscriptPart =
        */
       plan?: LoggedPlan;
     }
-  | { kind: 'tool_result'; text: string; isError: boolean };
+  | { kind: 'tool_result'; text: string; isError: boolean }
+  /**
+   * One start's SessionStart hooks that said something, in the order they finished, at the head of the reply to the
+   * prompt after that start (Claude Code only, SA-417). Drawn as one collapsed row, as Chat here draws them live.
+   */
+  | { kind: 'hooks'; hooks: HookRun[] };
 
 /** What answering one prompt took: every request until the next prompt (subagents not included). */
 export interface TurnStats {
@@ -206,10 +218,26 @@ export interface TranscriptEntry {
    */
   queued?: true;
   /**
-   * On a user prompt with a record of its own in the main log (Claude Code only): that record's `uuid`, which Chat
-   * here's Rewind names (SA-324). Not on a prompt folded in mid-turn, a command, a hand-back or a subagent's prompt.
+   * On a user prompt in the main log (Claude Code only): the id Chat here's Rewind names (SA-324). A prompt with a
+   * record of its own has that record's `uuid`. A prompt folded in mid-turn has the `source_uuid` its `queued_command`
+   * attachment names, which is not a log record's uuid but which Claude Code rewinds to (SA-408), and it is marked
+   * `midTurn`. A prompt queued mid-turn that a user record repeating it later started a turn for gets that record's.
+   * Not on a command, a hand-back or a subagent's prompt.
    */
   uuid?: string;
+  /**
+   * On a prompt folded into a running turn (Claude Code only, main log): its `uuid` is a mid-turn rewind target with
+   * no file checkpoint of its own, so Rewind offers only the conversation (SA-408).
+   */
+  midTurn?: true;
+  /**
+   * On a user entry in the main log (Claude Code only): the id Claude Code knows it by as the latest prompt the client
+   * has seen (`last_seen_user_message_uuid`, SA-332). A typed prompt's is its `uuid`; a command's is its
+   * `<command-name>` record's uuid; a prompt folded in mid-turn has the `source_uuid` its `queued_command` attachment
+   * names. Claude Code 2.1.340 refuses a rewind whose `last_seen` is not the latest of these. Not on a hand-back, a peer
+   * message, a task notification or a subagent's prompt.
+   */
+  seen?: string;
   /**
    * On a user prompt in a subagent's own log: a message the main session passed on to it while it ran (its SendMessage
    * call), which the subagent took in at its next tool round. Logged as a `queued_command` attachment whose origin is
@@ -227,7 +255,7 @@ export interface TranscriptEntry {
    * answers (Claude Code only).
    */
   branch?: true;
-  /** On a subagent entry: who ran and what it was asked (Claude Code only). */
+  /** On a subagent entry: who ran and what it was asked (Claude Code, and Copilot CLI since SA-343). */
   subagent?: {
     name?: string;
     description?: string;
@@ -965,10 +993,25 @@ export function parseSession(
     searchText: '',
   };
   const searchParts: string[] = [];
+  /** The main-thread record each search part came from, so a part from a rewound-away turn can be left out. */
+  const searchOwners: (string | undefined)[] = [];
+  /** The record being read, while it is read. */
+  let owner: string | undefined;
+  const search = (text: string) => {
+    searchParts.push(text);
+    searchOwners.push(owner);
+  };
+  /** Prompts typed, with the record each came from; those a rewind took out are dropped once the whole log is read. */
+  const prompts: { text: string; uuid?: string }[] = [];
+  /** Finds the turns a rewind took out of the conversation, as the transcript does. */
+  const rewinds = new RewindIndex();
+  /** The main-thread record that returned each subagent's result, by agentId. */
+  const subagentOwners = new Map<string, string | undefined>();
   let customTitle: string | undefined;
   let aiTitle: string | undefined;
   let firstCommand: string | undefined;
-  let lastPromptRecord: string | undefined;
+  /** The `last-prompt` records' prompts, with the entry each was written at, for a log whose prompts aren't read. */
+  const lastPromptRecords: { text: string; leaf?: string }[] = [];
   const assistantIds = new Set<string>();
   const changedFiles = new Set<string>();
   const skills = new Set<string>();
@@ -979,16 +1022,16 @@ export function parseSession(
   let commitCount = 0;
   /** Skill tool calls, counted once their result comes back without an error. */
   const skillCalls = new SkillCalls();
+  /** Agent vault writes, the session's own and its runs', counted once their result comes back without an error. */
+  const vaultCalls = new VaultCalls();
   const usage = new UsageCollector();
   /** Hand-backs already added to the search text, by delivery. */
   const handbacks = new HandbackDeliveries();
   /** Prompts queued mid-turn since the last typed prompt, so a user record repeating one is not counted twice. */
   const queuedPrompts = new Set<string>();
   const countPrompt = (text: string) => {
-    info.promptCount++;
-    info.firstPrompt ??= text;
-    info.lastPrompt = text;
-    searchParts.push(text);
+    prompts.push({ text, uuid: owner });
+    search(text);
   };
   /** Messages from other sessions already counted, by delivery. */
   const peerMessages = new PeerDeliveries();
@@ -998,7 +1041,7 @@ export function parseSession(
     }
     info.peerMessageCount++;
     info.firstPeerMessage ??= { from: peer.from, text: peer.text };
-    searchParts.push(peer.text);
+    search(peer.text);
   };
 
   /** The last mode other than `plan` logged so far, for modeBeforePlan. */
@@ -1013,9 +1056,11 @@ export function parseSession(
   };
 
   for (const r of records(text)) {
+    rewinds.add(r);
     if (!r || typeof r !== 'object') {
       continue;
     }
+    owner = !r.isSidechain && typeof r.uuid === 'string' && r.uuid ? r.uuid : undefined;
     if (r.type !== 'assistant' && !r.isSidechain) {
       // What the main thread logs before a reply (the `api-request`, the prompt or tool result, its attachments, a
       // local command) is written before or as the request goes out; the reply's request is timed from the last of it.
@@ -1045,8 +1090,9 @@ export function parseSession(
         }
         continue;
       case 'last-prompt':
-        if (typeof r.lastPrompt === 'string') {
-          lastPromptRecord = r.lastPrompt;
+        // A rewind writes one naming the prompt it cut (the text it hands back to edit), not one still in the conversation.
+        if (typeof r.lastPrompt === 'string' && r.rewound !== true) {
+          lastPromptRecords.push({ text: r.lastPrompt, leaf: typeof r.leafUuid === 'string' ? r.leafUuid : undefined });
         }
         continue;
       case 'agent-name':
@@ -1070,7 +1116,7 @@ export function parseSession(
         // A subagent's hand-back delivered while Claude was mid-turn; the transcript shows it, so search finds it.
         const handback = !r.isSidechain ? parseAgentMessage(r) : undefined;
         if (handback && !handbacks.isRepeat(handback)) {
-          searchParts.push(handback.text);
+          search(handback.text);
         }
         // A message from another session that arrived mid-turn counts like one that arrived between turns.
         const peer = !r.isSidechain && !handback ? parsePeerRecord(r) : undefined;
@@ -1134,12 +1180,12 @@ export function parseSession(
       if (Array.isArray(content)) {
         for (const p of content) {
           if (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
-            searchParts.push(p.text);
+            search(p.text);
           } else if (p?.type === 'tool_use' && p.input && typeof p.input === 'object') {
             // Files a tool read or changed, so searching for a file finds sessions that touched it without naming it.
             for (const key of ['file_path', 'notebook_path', 'path']) {
               if (typeof p.input[key] === 'string' && p.input[key].trim()) {
-                searchParts.push(p.input[key]);
+                search(p.input[key]);
               }
             }
             const name = String(p.name ?? '');
@@ -1149,6 +1195,7 @@ export function parseSession(
               changedFiles.add(file);
             }
             skillCalls.call(p);
+            vaultCalls.call(p, t);
             if (isShellTool(name) && typeof p.input.command === 'string' && isCommitCommand(p.input.command) && typeof p.id === 'string') {
               commitCalls.add(p.id);
             }
@@ -1158,11 +1205,17 @@ export function parseSession(
       continue;
     }
 
-    if ((commitCalls.size || skillCalls.size) && Array.isArray(r.message?.content)) {
+    // The record that brought a subagent's result back, so its reply leaves the search text if a rewind cuts that turn.
+    const spawned = owner ? str(r.toolUseResult?.agentId) : undefined;
+    if (spawned) {
+      subagentOwners.set(spawned, owner);
+    }
+    if ((commitCalls.size || skillCalls.size || vaultCalls.size) && Array.isArray(r.message?.content)) {
       for (const p of r.message.content) {
         if (p?.type !== 'tool_result') {
           continue;
         }
+        vaultCalls.result(p);
         if (commitCalls.delete(p.tool_use_id) && !p.is_error) {
           commitCount++;
         }
@@ -1181,7 +1234,7 @@ export function parseSession(
       const handback = parseAgentMessage(r);
       if (handback) {
         if (!handbacks.isRepeat(handback)) {
-          searchParts.push(handback.text);
+          search(handback.text);
         }
         continue;
       }
@@ -1207,6 +1260,7 @@ export function parseSession(
       queuedPrompts.clear();
     }
   }
+  owner = undefined;
 
   for (const log of subagentLogs) {
     // A log whose records name another session is not this session's, as in the transcript: it adds nothing here.
@@ -1215,27 +1269,55 @@ export function parseSession(
     if (run.sessionId && run.sessionId !== id) {
       continue;
     }
+    // The run's own agent vault writes, under its agent id: a worker's claim is usually here, not in the main thread.
+    const runId = run.agentId;
     for (const r of records(log)) {
       if (r?.type === 'assistant') {
         usage.add(r, true);
       }
+      if (runId && (r?.type === 'assistant' || r?.type === 'user') && Array.isArray(r.message?.content)) {
+        for (const p of r.message.content) {
+          if (p?.type === 'tool_use' && r.type === 'assistant') {
+            vaultCalls.call(p, parseTime(r.timestamp), runId);
+          } else if (p?.type === 'tool_result' && r.type === 'user') {
+            vaultCalls.result(p);
+          }
+        }
+      }
     }
     // The transcript shows each subagent's reply, so a search for it should find the session.
     if (run.reply) {
-      searchParts.push(run.reply);
+      owner = run.agentId ? subagentOwners.get(run.agentId) : undefined;
+      search(run.reply);
     }
   }
+  owner = undefined;
   info.usage = usage.summary();
   if (info.permissionMode === 'plan' && lastNonPlan) {
     info.modeBeforePlan = lastNonPlan;
   }
   info.assistantCount = assistantIds.size;
-  info.searchText = searchParts.join('\n');
+  // Prompts and text a rewind took out of the conversation are left out, as in the transcript: Claude no longer sees
+  // them. Usage, files changed, commits and skills still count them; that work happened and was paid for.
+  const cut = rewinds.cut();
+  const live = (uuid: string | undefined) => !cut || uuid === undefined || !cut.has(uuid);
+  const kept = prompts.filter((p) => live(p.uuid));
+  info.promptCount = kept.length;
+  if (kept.length) {
+    info.firstPrompt = kept[0].text;
+    info.lastPrompt = kept[kept.length - 1].text;
+  }
+  info.searchText = (cut ? searchParts.filter((_, i) => live(searchOwners[i])) : searchParts).join('\n');
   info.changedFiles = [...changedFiles];
   info.skills = [...skills];
   info.commitCount = commitCount;
-  if (!info.lastPrompt && lastPromptRecord) {
-    info.lastPrompt = lastPromptRecord;
+  const vaultWork = vaultCalls.done();
+  if (vaultWork) {
+    info.vaultWork = vaultWork;
+  }
+  const recorded = info.lastPrompt ? undefined : lastPromptRecords.filter((p) => p.text && live(p.leaf)).pop();
+  if (recorded) {
+    info.lastPrompt = recorded.text;
   }
 
   if (customTitle) {
@@ -1255,6 +1337,11 @@ export function parseSession(
     info.titleSource = 'ai';
   } else if (info.firstPrompt) {
     info.title = oneLine(info.firstPrompt);
+    info.titleSource = 'prompt';
+  } else if (prompts.length) {
+    // Rewound to the very first prompt and not prompted again: the session is still the one that prompt started (and
+    // paid for), so it keeps that title rather than reading as empty.
+    info.title = oneLine(prompts[0].text);
     info.titleSource = 'prompt';
   } else if (info.firstPeerMessage) {
     info.title = oneLine(`${info.firstPeerMessage.from}: ${info.firstPeerMessage.text}`);
@@ -1532,12 +1619,19 @@ export interface TranscriptOptions {
 /** A message the main session sent a running subagent; logged in the subagent's log as a meta user record. */
 const isCoordinatorMessage = (r: any) => r?.isMeta === true && r.origin?.kind === 'coordinator';
 
-/** What a main-thread record shows, as far as a rewind is concerned. */
-type ChainKind = 'prompt' | 'command' | 'reply' | 'other';
+/**
+ * What a main-thread record shows, as far as a rewind is concerned. 'queued': a prompt typed mid-turn and folded into
+ * the running turn (a `queued_command` attachment), which a rewind can cut at (SA-408). It counts as a prompt on the
+ * Rewound line, but it never starts a cut by the shape rule, since it opens no turn of its own.
+ */
+type ChainKind = 'prompt' | 'command' | 'queued' | 'reply' | 'other';
 const chainKind = (r: any): ChainKind => {
   if (r.type === 'user' && !r.isMeta && !r.isCompactSummary) {
     const c = classifyUserContent(r.message?.content);
     return c.kind === 'noise' ? 'other' : c.kind;
+  }
+  if (queuedPrompt(r)) {
+    return 'queued';
   }
   if (r.type === 'assistant' && Array.isArray(r.message?.content)) {
     const shows = r.message.content.some(
@@ -1546,6 +1640,17 @@ const chainKind = (r: any): ChainKind => {
     return shows ? 'reply' : 'other';
   }
   return 'other';
+};
+
+/**
+ * The record a main-thread record follows on from. A compact boundary starts a new chain: its `parentUuid` is null and
+ * its `logicalParentUuid` names the record it continues from, so a rewind to a prompt before it takes it out too.
+ */
+export const chainParent = (r: any): string | undefined => {
+  if (typeof r.parentUuid === 'string' && r.parentUuid) {
+    return r.parentUuid;
+  }
+  return r.parentUuid == null && typeof r.logicalParentUuid === 'string' && r.logicalParentUuid ? r.logicalParentUuid : undefined;
 };
 
 /** One stretch of the conversation a rewind took away: how many prompts it held, and whether anything in it shows. */
@@ -1566,9 +1671,14 @@ interface RewoundGroup {
  *   being written after it is a second writer on the same session, not a rewind, and is kept.
  */
 class RewindIndex {
-  private readonly records = new Map<string, { parent?: string; at: number; kind: ChainKind }>();
+  private readonly records = new Map<string, { parent?: string; at: number; kind: ChainKind; repeatedBy?: string }>();
   private readonly children = new Map<string, string[]>();
   private readonly marked: string[] = [];
+  /**
+   * Prompts queued mid-turn since the last prompt or command, paired with a user record repeating one as
+   * buildTranscript pairs them: such a record starts its own turn, so a cut holding both counts the prompt once.
+   */
+  private queued: { uuid: string; text: string }[] = [];
   private count = 0;
 
   add(r: any): void {
@@ -1585,8 +1695,19 @@ class RewindIndex {
     if (typeof r.uuid !== 'string' || !r.uuid || this.records.has(r.uuid)) {
       return;
     }
-    const parent = typeof r.parentUuid === 'string' && r.parentUuid ? r.parentUuid : undefined;
-    this.records.set(r.uuid, { parent, at, kind: chainKind(r) });
+    const parent = chainParent(r);
+    const kind = chainKind(r);
+    this.records.set(r.uuid, { parent, at, kind });
+    if (kind === 'queued') {
+      this.queued.push({ uuid: r.uuid, text: queuedPrompt(r)!.text });
+    } else if (kind === 'prompt' || kind === 'command') {
+      const c = kind === 'prompt' ? classifyUserContent(r.message?.content) : undefined;
+      const repeats = c?.kind === 'prompt' ? this.queued.find((q) => q.text === c.text) : undefined;
+      if (repeats) {
+        this.records.get(repeats.uuid)!.repeatedBy = r.uuid;
+      }
+      this.queued = [];
+    }
     if (parent) {
       const list = this.children.get(parent);
       if (list) {
@@ -1653,9 +1774,14 @@ class RewindIndex {
         continue;
       }
       const group: RewoundGroup = { prompts: 0, visible: false, shown: false };
-      for (const id of this.subtree(root)) {
-        const kind = this.records.get(id)?.kind;
-        if (kind === 'prompt' || kind === 'command') {
+      const ids = this.subtree(root);
+      const inCut = new Set(ids);
+      for (const id of ids) {
+        const rec = this.records.get(id);
+        const kind = rec?.kind;
+        // A queued prompt repeated by a user record in the same cut is that record's prompt, already counted.
+        const counted = kind === 'queued' ? !(rec!.repeatedBy && inCut.has(rec!.repeatedBy)) : kind === 'prompt' || kind === 'command';
+        if (counted) {
           group.prompts++;
         }
         group.visible ||= kind !== undefined && kind !== 'other';
@@ -1671,6 +1797,19 @@ const rewoundText = (prompts: number) =>
   prompts
     ? `Rewound: ${prompts} later ${prompts === 1 ? 'prompt' : 'prompts'} left out of the conversation`
     : 'Rewound: the rest of a reply left out of the conversation';
+
+/**
+ * The uuids of the main-thread records a rewind took out of the conversation (see RewindIndex), or undefined when
+ * nothing was rewound (the usual case).
+ */
+export function rewoundRecords(text: string): ReadonlySet<string> | undefined {
+  const index = new RewindIndex();
+  for (const r of records(text)) {
+    index.add(r);
+  }
+  const cut = index.cut();
+  return cut && new Set(cut.keys());
+}
 
 /**
  * Builds a readable transcript of the main conversation thread, with its subagents' prompts and replies. Turns a
@@ -1881,6 +2020,9 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     }
   };
 
+  // The SessionStart hooks logged since the last prompt, by start (SA-417): the next prompt's reply opens with them.
+  let startHooks: { start: string; hooks: HookRun[] } | undefined;
+
   // In a subagent's own log: its SubagentHandback calls, shown as its reply, whose "delivered" results are dropped.
   const handbackCalls = new Set<string>();
 
@@ -1912,7 +2054,8 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     }
     const group = rewound && typeof r.uuid === 'string' ? rewound.get(r.uuid) : undefined;
     if (group) {
-      const parentOwner = (typeof r.parentUuid === 'string' ? owners.get(r.parentUuid) : undefined) ?? turn;
+      const parentUuid = chainParent(r);
+      const parentOwner = (parentUuid ? owners.get(parentUuid) : undefined) ?? turn;
       if (group.visible && !group.shown) {
         group.shown = true;
         place({ role: 'system', timestamp: r.timestamp, parts: [{ kind: 'text', text: rewoundText(group.prompts) }] }, parentOwner);
@@ -1920,7 +2063,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       // A cut that starts inside a shown prompt's turn: its requests were made for that prompt, so they count there.
       // From a cut prompt on, they belonged to a turn no longer shown.
       const kind = chainKind(r);
-      if (kind === 'prompt' || kind === 'command' || (typeof r.parentUuid === 'string' && cutTurns.has(r.parentUuid))) {
+      if (kind === 'prompt' || kind === 'command' || (parentUuid && cutTurns.has(parentUuid))) {
         cutTurns.add(r.uuid);
       } else {
         owners.set(r.uuid, parentOwner);
@@ -2005,8 +2148,16 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       if (!owner || owner === turn) {
         target = entries[entries.length - 1];
         if (target?.role === 'assistant') {
+          // The SessionStart hooks row placed at the prompt (SA-417) holds nothing of Claude's yet: this record is the
+          // reply's first, so the reply shows its time, and a placeholder here stays removable as one of its own would.
+          const hooksOnly = target.parts.every((p) => p.kind === 'hooks');
           target.parts.push(...parts);
-          if (owner?.synthetic === target && !synthetic) {
+          if (hooksOnly) {
+            target.timestamp = r.timestamp;
+            if (owner && synthetic) {
+              owner.synthetic = target;
+            }
+          } else if (owner?.synthetic === target && !synthetic) {
             owner.synthetic = undefined;
           }
         } else {
@@ -2033,6 +2184,11 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
           if (at >= 0) {
             entries.splice(at, 1);
           }
+          // A SessionStart hooks row that led the placeholder leads the real answer instead (SA-417).
+          const hooks = owner.synthetic.parts.filter((p) => p.kind === 'hooks');
+          if (hooks.length) {
+            target.parts.unshift(...hooks);
+          }
           owner.synthetic = undefined;
         }
       }
@@ -2046,6 +2202,22 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       continue;
     }
 
+    if (r.type === 'attachment' && !options.sidechain) {
+      // A SessionStart hook's run: kept for the reply to the next prompt, whose head shows the start's hooks (SA-417).
+      // Claude Code logs them as each finishes, before that prompt: first in the file for a new session, just before
+      // the next prompt for a resume or a compaction. A start with no prompt after it shows nothing; a later start
+      // before any prompt takes its place, as a new process's hooks are the ones its first reply follows.
+      const hook = loggedStartHook(r.attachment);
+      if (hook) {
+        if (!startHooks || startHooks.start !== hook.start) {
+          startHooks = { start: hook.start, hooks: [] };
+        }
+        if (hook.run) {
+          startHooks.hooks.push(hook.run);
+        }
+        continue;
+      }
+    }
     if (r.type === 'attachment' || (r.type === 'user' && r.isMeta)) {
       // A subagent's reply reaching this session: shown where it arrived, between what Claude did before and after.
       const msg = parseAgentMessage(r);
@@ -2085,6 +2257,13 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
           parts.push({ kind: 'text', text: imagesLabel(queued.images) });
         }
         const entry: TranscriptEntry = { role: 'user', timestamp: r.timestamp ?? r.attachment?.timestamp, parts, queued: true };
+        const source = r.attachment?.source_uuid;
+        if (!options.sidechain && !r.isSidechain && typeof source === 'string' && source) {
+          entry.seen = source;
+          // Claude Code rewinds to it by this id, cutting at the attachment (SA-408); it has no file checkpoint.
+          entry.uuid = source;
+          entry.midTurn = true;
+        }
         if (queued.context) {
           entry.context = queued.context;
         }
@@ -2192,14 +2371,21 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       parts.push({ kind: 'text', text: imagesLabel(c.images) });
     }
     const entry: TranscriptEntry = repeated ?? { role: 'user', timestamp: r.timestamp, parts };
+    // The record's own id, in the main log: what Rewind names for a prompt, and what Claude Code has seen last.
+    const own = typeof r.uuid === 'string' && r.uuid && !r.isSidechain && !r.isMeta && !options.sidechain ? r.uuid : undefined;
+    if (own) {
+      entry.seen = own;
+      if (c.kind === 'prompt') {
+        // A prompt queued mid-turn and repeated here starts its own turn, so it can be rewound to like a typed one.
+        entry.uuid = own;
+        delete entry.midTurn;
+      }
+    }
     if (!repeated) {
       if (c.kind === 'prompt' && c.context) {
         entry.context = c.context;
       }
       entries.push(entry);
-      if (c.kind === 'prompt' && typeof r.uuid === 'string' && r.uuid && !r.isSidechain && !r.isMeta) {
-        entry.uuid = r.uuid;
-      }
       if (c.kind === 'command') {
         pendingCommand = { entry, text: c.text };
       }
@@ -2222,6 +2408,12 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     if (typeof r.uuid === 'string') {
       owners.set(r.uuid, turn);
     }
+    // The hooks of the start before this prompt open its reply, before Claude's first word is logged, so the row is
+    // there as soon as the prompt is: the reply's records are merged into this entry as they come.
+    if (startHooks?.hooks.length) {
+      place({ role: 'assistant', timestamp: r.timestamp, parts: [{ kind: 'hooks', hooks: startHooks.hooks }] }, turn);
+    }
+    startHooks = undefined;
   }
   endTurns();
   // A call whose result was never logged (interrupted): its run goes right after the call.

@@ -9,6 +9,9 @@ out/**
 coverage/**
 **/*.map
 **/*.ts
+# The vault embed's type declarations (vendor/vault/host.d.cts, rules.d.cts): only for compiling, the .cjs files ship.
+**/*.d.cts
+**/*.d.mts
 tsconfig.json
 .vscode/**
 .claude/**

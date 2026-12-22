@@ -67,6 +67,23 @@ function text(v: unknown, max = 80): string | undefined {
   return typeof v === 'string' && v.trim() && v.length <= max ? v.trim() : undefined;
 }
 
+/**
+ * Claude Code's disclaimer is markdown, and the tooltips it goes into are plain text: a link `[text](url)` becomes
+ * `text: url`, and `**bold**`, `__bold__` and `` `code` `` lose their markers. Anything else is left as it is.
+ */
+export function plainNote(markdown: string): string {
+  return markdown
+    .replace(/\[([^\]\n]*)\]\(\s*([^)\s]+)[^)]*\)/g, (_m, label: string, url: string) => (label.trim() ? `${label.trim()}: ${url}` : url))
+    .replace(/\*\*([^*\n]+)\*\*|__([^_\n]+)__/g, (_m, a: string | undefined, b: string | undefined) => a ?? b ?? '')
+    .replace(/`([^`\n]+)`/g, '$1');
+}
+
+/** The note from a reply or from storage, as plain text. */
+function noteText(v: unknown): string | undefined {
+  const raw = text(v, 400);
+  return raw ? plainNote(raw) : undefined;
+}
+
 /** The login as `initialize`'s reply describes it (`response.account`); undefined when it has none. */
 export function accountFromInitialize(response: unknown): LoginAccount | undefined {
   const a = obj(obj(response)?.account);
@@ -152,7 +169,7 @@ function spendFrom(rl: Record<string, unknown> | undefined, reached: boolean): R
         out.pct = pct;
       }
     }
-    const note = text(s.disclaimer, 400);
+    const note = noteText(s.disclaimer);
     if (note) {
       out.note = note;
     }
@@ -364,7 +381,7 @@ function normalizeSpend(v: unknown): ReportedSpend | undefined {
       out.pct = pct;
     }
   }
-  const note = text(o.note, 400);
+  const note = noteText(o.note);
   if (note) {
     out.note = note;
   }

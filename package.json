@@ -2,7 +2,7 @@
   "name": "sessionsai",
   "displayName": "SessionsAI — Claude Code, Copilot, & VS Code Chat Manager",
   "description": "Browse, search, read and resume your Claude Code, GitHub Copilot CLI and VS Code Chat sessions from the VS Code sidebar.",
-  "version": "0.6.100",
+  "version": "0.6.101",
   "publisher": "rellik92j",
   "icon": "media/icon.png",
   "license": "MIT",
@@ -11,13 +11,16 @@
     "url": "https://github.com/rellik92j/sessionsai.git"
   },
   "engines": {
-    "vscode": "^1.90.0"
+    "vscode": "^1.123.0"
   },
   "categories": [
     "AI",
     "Other"
   ],
   "main": "./dist/extension.js",
+  "todoVault": {
+    "release": "v0.13.0"
+  },
   "activationEvents": [],
   "contributes": {
     "viewsContainers": {
@@ -35,6 +38,12 @@
           "type": "webview",
           "id": "claudeSessions.list",
           "name": "Sessions"
+        },
+        {
+          "type": "webview",
+          "id": "claudeSessions.vault",
+          "name": "Agent Vault",
+          "visibility": "collapsed"
         }
       ]
     },
@@ -136,6 +145,27 @@
       {
         "command": "claudeSessions.openRawFile",
         "title": "Open Raw Log",
+        "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.vault.openItem",
+        "title": "Open Agent Vault Item…",
+        "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.vault.startWorker",
+        "title": "Start a Worker on Vault Item…",
+        "category": "SessionsAI",
+        "icon": "$(play)"
+      },
+      {
+        "command": "claudeSessions.vault.removeWorkerWorktrees",
+        "title": "Remove Finished Worker Worktrees…",
+        "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.openSessionVaultItem",
+        "title": "Open Vault Item…",
         "category": "SessionsAI"
       },
       {
@@ -315,6 +345,11 @@
           "command": "claudeSessions.chooseNewChatPermissionMode",
           "when": "view == claudeSessions.list",
           "group": "3_settings@2"
+        },
+        {
+          "command": "claudeSessions.vault.removeWorkerWorktrees",
+          "when": "view == claudeSessions.vault",
+          "group": "1_workers@1"
         }
       ],
       "commandPalette": [
@@ -344,6 +379,22 @@
         },
         {
           "command": "claudeSessions.copyId",
+          "when": "false"
+        },
+        {
+          "command": "claudeSessions.vault.openItem",
+          "when": "config.claudeSessions.agentVault.folder != ''"
+        },
+        {
+          "command": "claudeSessions.vault.startWorker",
+          "when": "config.claudeSessions.agentVault.folder != ''"
+        },
+        {
+          "command": "claudeSessions.vault.removeWorkerWorktrees",
+          "when": "config.claudeSessions.agentVault.folder != ''"
+        },
+        {
+          "command": "claudeSessions.openSessionVaultItem",
           "when": "false"
         },
         {
@@ -442,6 +493,11 @@
           "command": "claudeSessions.openPr",
           "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session' && sessionHasPr",
           "group": "1_main@7"
+        },
+        {
+          "command": "claudeSessions.openSessionVaultItem",
+          "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session' && sessionVaultItems",
+          "group": "1_main@8"
         },
         {
           "command": "claudeSessions.keepWarm",
@@ -618,6 +674,81 @@
           "default": true,
           "markdownDescription": "Send the open file and the selected lines with a **Chat here** message in a Claude Code session, as Claude Code's own VS Code integration does. A chip above the message box shows what goes, and its **×** leaves it out of the next message. What is sent: the file's path, and for a selection its line numbers and its text, up to 20,000 characters. Nothing is sent with a slash command or a message with an `@` mention."
         },
+        "claudeSessions.agentVault.folder": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "The folder of your agent vault: the one agents track their work in, with `PROTOCOL.md` at its root. Empty means none. The **Agent Vault** view shows its items, and `#claudeSessions.agentVault.giveToSessions#` uses it too."
+        },
+        "claudeSessions.agentVault.commentAuthor": {
+          "type": "string",
+          "default": "user",
+          "scope": "application",
+          "maxLength": 120,
+          "markdownDescription": "The name your comments are signed with when you add one from an agent vault item's panel. Agents see it as the comment's author. `me` names nobody and is refused, and so is an empty name: the panel then asks you to set one before it adds a comment. Only your user settings count, so a repo's own settings cannot sign your comments as someone else."
+        },
+        "claudeSessions.agentVault.giveToSessions": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "markdownDescription": "Give the Claude Code and GitHub Copilot CLI sessions SessionsAI starts (**Chat here**, **Resume**, **Continue**, **Send**, **New Claude Code Session**) the agent vault MCP server bundled with SessionsAI, as `agent-vault`, for the folder in `#claudeSessions.agentVault.folder#`. Turning it on gives the server to both tools' sessions. **This replaces any `agent-vault` server in your own Claude Code or Copilot CLI config** for those sessions. Sessions you start yourself, and a copied resume command, keep your own config."
+        },
+        "claudeSessions.agentVault.projects": {
+          "type": "object",
+          "default": {},
+          "scope": "machine",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "folder": {
+                "type": "string",
+                "description": "The folder of the repo this project's work is done in."
+              },
+              "agent": {
+                "type": "string",
+                "description": "The Claude Code agent its workers start as (claude --agent)."
+              }
+            }
+          },
+          "markdownDescription": "Where **Start a Worker** starts workers for each agent vault project, by project key: the folder of the repo its work is done in, and the Claude Code agent a worker starts as, such as `{ \"SA\": { \"folder\": \"C:/code/my-repo\", \"agent\": \"ext-worker\" } }`. A project with no entry, or one whose folder is gone, is asked for, and SessionsAI offers to remember the answer here."
+        },
+        "claudeSessions.agentVault.startWorkerIn": {
+          "type": "string",
+          "enum": [
+            "chatHere",
+            "terminal"
+          ],
+          "enumDescriptions": [
+            "A Chat here tab in SessionsAI.",
+            "A terminal running the Claude Code CLI."
+          ],
+          "default": "chatHere",
+          "markdownDescription": "Where **Start a Worker** runs the worker's Claude Code session."
+        },
+        "claudeSessions.agentVault.workerWorktree": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Start each worker in a git worktree of its own, which SessionsAI makes under the repo's `.claude/worktrees/` on a detached HEAD, so a worker that switches branches never moves your own checkout. Once a worktree's item is done or disregarded, SessionsAI offers to remove it (`#claudeSessions.agentVault.offerWorkerWorktreeRemoval#`). Off, a worker starts in the repo's folder itself."
+        },
+        "claudeSessions.agentVault.offerWorkerWorktreeRemoval": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Offer to remove a worktree **Start a Worker** made once its item is done or disregarded and it has no work to lose: no uncommitted changes, no open pull request on its branch (asked of the GitHub CLI, `gh`), and no commit that no other branch or remote has. Nothing is removed until you click **Remove**; gitignored files in the worktree then go too. Off, **SessionsAI: Remove Finished Worker Worktrees…** still removes them."
+        },
+        "claudeSessions.agentVault.workerUsageWarnFiveHour": {
+          "type": "number",
+          "default": 85,
+          "minimum": 0,
+          "maximum": 100,
+          "markdownDescription": "**Start a Worker** asks before it starts when your plan has used this much of its 5-hour usage window, in percent, or more. The default matches the threshold the orchestrator agent uses before it starts a worker. `0` never asks. Figures that can't be read (an API key login, no Claude Code found) never stop a start."
+        },
+        "claudeSessions.agentVault.workerUsageWarnWeekly": {
+          "type": "number",
+          "default": 97,
+          "minimum": 0,
+          "maximum": 100,
+          "markdownDescription": "**Start a Worker** asks before it starts when your plan has used this much of its weekly usage window, in percent, or more. The default matches the threshold the orchestrator agent uses before it starts a worker. `0` never asks. Per-model weekly windows are not counted."
+        },
         "claudeSessions.apiSpendLimitUsd": {
           "type": "number",
           "default": 0,
@@ -725,13 +856,13 @@
     "test:e2e": "npm run bundle && node test/e2e/run.mjs",
     "screenshots": "npm run bundle && node scripts/screenshots.mjs",
     "package": "npm run compile && npm run bundle && vsce package --allow-missing-repository --out releases/",
-    "bundle": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node20 --external:vscode --sourcemap --outfile=dist/extension.js",
+    "bundle": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node24 --external:vscode --sourcemap --outfile=dist/extension.js",
     "vscode:prepublish": "npm run bundle && node scripts/check-package.mjs"
   },
   "devDependencies": {
     "@types/markdown-it": "^14.2.0",
-    "@types/node": "^20.0.0",
-    "@types/vscode": "^1.90.0",
+    "@types/node": "^24.0.0",
+    "@types/vscode": "^1.120.0",
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^3.0.0",
     "esbuild": "^0.28.2",

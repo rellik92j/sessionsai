@@ -5,7 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { accountFromInitialize, accountFromInitKeySource, billingFrom, extraUsageFromUsageReply, noApiKeyInUse, normalizeBilling, sameBilling, spendFromUsageReply } = require('../out/loginBilling');
+const { accountFromInitialize, accountFromInitKeySource, billingFrom, extraUsageFromUsageReply, noApiKeyInUse, normalizeBilling, plainNote, sameBilling, spendFromUsageReply } = require('../out/loginBilling');
 const { limitsFromUsageReply } = require('../out/usageLimits');
 
 const lines = fs
@@ -305,4 +305,16 @@ test('stored billing is read back only when usable, and compared without its tim
   assert.equal(sameBilling(usage, { ...usage, reported: { ...usage.reported, used: 2 } }), false);
   assert.equal(sameBilling({ billing: 'api', kind: 'API key' }, { billing: 'api', kind: 'Console login' }), false);
   assert.equal(sameBilling(undefined, { billing: 'plan' }), false);
+});
+
+test("Claude Code's markdown disclaimer reads as plain text in the tooltip note (SA-414)", () => {
+  assert.equal(
+    plainNote('Usage credits cover you when you hit your plan limits. [Learn more](https://example.com/synthetic)'),
+    'Usage credits cover you when you hit your plan limits. Learn more: https://example.com/synthetic',
+  );
+  assert.equal(plainNote('See [one](https://example.com/a) and [two](https://example.com/b).'), 'See one: https://example.com/a and two: https://example.com/b.');
+  assert.equal(plainNote('A **bold** and `code` note.'), 'A bold and code note.');
+  assert.equal(plainNote('Synthetic note with no markup (see above) [1].'), 'Synthetic note with no markup (see above) [1].');
+  const r = { rate_limits: { spend: { enabled: true, used: { amount_minor: 100, currency: 'USD', exponent: 2 }, disclaimer: 'Synthetic. [Learn more](https://example.com/synthetic)' } } };
+  assert.equal(spendFromUsageReply(r).note, 'Synthetic. Learn more: https://example.com/synthetic');
 });

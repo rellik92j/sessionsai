@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { claudeDefaults, settingsFiles, managedSettingsDir, parseSettings, effortForModel, managedEffort, effortCap, effortAbove, canonicalModel, aliasResolvesTo, ALIAS_MODELS, ownDefaults, ownDefaultsWanted } = require('../out/claudeSettings');
+const { claudeDefaults, settingsFiles, managedSettingsDir, parseSettings, effortForModel, managedEffort, effortCap, effortAbove, canonicalModel, aliasResolvesTo, ALIAS_MODELS, ownDefaults, ownDefaultsWanted, listJson } = require('../out/claudeSettings');
 const { settingsSourceText, chatStateMessage } = require('../out/chatView');
 const { honourE2eEnv } = require('../out/e2eEnv');
 
@@ -289,7 +289,7 @@ test("a reported model's own full-name key wins over a family-matched alias key,
   // Across files, the more specific file decides: a project's alias key over the user's full-name key.
   d = claudeDefaults(FILES, {}, files({ [FILES.project]: perModel({ opus: 'low' }), [FILES.user]: perModel({ 'claude-opus-5-6': 'max' }) }));
   assert.deepEqual(effortForModel(d, 'claude-opus-5-6', {}, {}), { value: 'low', source: 'project', key: 'opus' });
-  // A managed alias key fixes the level for a newer reported model too (SA-236).
+  // A managed alias key gives the level for a newer reported model too (SA-236).
   d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: perModel({ opus: 'medium' }), [FILES.user]: perModel({ 'claude-opus-5-6': 'max' }) }));
   assert.deepEqual(managedEffort(d, 'claude-opus-5-6', {}, {}), { value: 'medium', source: 'managed', key: 'opus' });
   assert.equal(managedEffort(d, 'claude-opus-5-6', {}), undefined, 'not reported: the table does not name it');
@@ -345,14 +345,14 @@ test('the effort picker names the model a per-model default is set for', () => {
   assert.equal(t.defaultEffortSource, 'from your ~/.claude/settings.json');
 });
 
-// SA-236: managed settings apply above every other level (Claude Code's managed-settings docs), the chip's pick included.
-test('a managed effort, top-level or per-model for the chat model, is one a pick does not override', () => {
+// SA-236: the level managed settings give the chat's model, which the chip names as theirs while nothing is picked.
+test('a managed effort counts top-level, or per-model for the chat model', () => {
   // Managed top-level: every model, over a per-model value in a lower file.
   let d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: { effortLevel: 'low' }, [FILES.user]: perModel({ 'claude-opus-5-5': 'high' }) }));
   assert.deepEqual(managedEffort(d, 'claude-opus-5-5', {}), { value: 'low', source: 'managed' });
   assert.deepEqual(managedEffort(d, 'sonnet', {}), { value: 'low', source: 'managed' });
   assert.deepEqual(managedEffort(d, undefined, {}), { value: 'low', source: 'managed' }, 'no model known yet');
-  // Managed per-model: that model only; another gets the lower file's level, which a pick does override.
+  // Managed per-model: that model only; another gets the lower file's level.
   d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: perModel({ opus: 'max' }), [FILES.user]: { effortLevel: 'medium' } }));
   assert.deepEqual(managedEffort(d, 'claude-opus-5-5', {}), { value: 'max', source: 'managed', key: 'opus' });
   assert.equal(managedEffort(d, 'claude-sonnet-5-5', {}), undefined);
@@ -371,16 +371,22 @@ test('a managed effort, top-level or per-model for the chat model, is one a pick
   assert.equal(managedEffort(claudeDefaults(FILES, env, files({ [FILES.managed[0]]: { effortLevel: 'low' } })), 'opus', env), undefined);
 });
 
-test('the effort picker is told when managed settings fix the level, and only then', () => {
+// SA-475: a picked level overrides a managed one (SA-412), so the page gets both: the pick to show, and whose Default is.
+test('the effort picker is told when managed settings give the level, and still gets the pick', () => {
   const managed = { value: 'low', source: 'managed', key: 'opus' };
   const s = chatStateMessage(undefined, 'ask', 0, false, 'opus', { picked: 'high' }, { mode: false, effort: managed, effortManaged: true });
   assert.equal(s.effortManaged, true);
   assert.equal(s.defaultEffort, 'low');
   assert.equal(s.defaultEffortSource, 'from managed settings, for opus under modelSettings');
-  assert.equal(s.effort, 'high', 'the tab keeps its pick; the page shows the managed level instead');
+  assert.equal(s.effort, 'high', 'the pick, which the page shows');
+  assert.equal(s.effortCap, undefined, 'a managed level alone caps nothing');
+  // Nothing picked: the managed level, and a managed cap beside it.
+  const cap = { value: 'medium', source: 'managed' };
+  const n = chatStateMessage(undefined, 'ask', 0, false, 'opus', {}, { mode: false, effort: managed, effortManaged: true, effortCap: cap });
+  assert.deepEqual([n.effort, n.defaultEffort, n.effortManaged, n.effortCap, n.effortCapSource], ['', 'low', true, 'medium', 'from managed settings']);
   const t = chatStateMessage(undefined, 'ask', 0, false, 'opus', { picked: 'high' }, { mode: false, effort: { value: 'low', source: 'user' }, effortManaged: false });
   assert.equal(t.effortManaged, false);
-  assert.equal(chatStateMessage(undefined, 'ask', 0, false, 'opus', undefined, { mode: false, effortManaged: true }).effortManaged, false, 'no effort, nothing fixed');
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, 'opus', undefined, { mode: false, effortManaged: true }).effortManaged, false, 'no effort, so none from managed settings');
   assert.equal(chatStateMessage(undefined, 'ask').effortManaged, false);
 });
 
@@ -635,6 +641,53 @@ test("the settings files are where Claude Code reads them", () => {
   assert.equal(none.local, undefined);
 });
 
+// SA-192: hidden drop-ins are skipped, as Claude Code's documentation says; the order is code-unit, by name.
+test('the managed drop-in folder lists its .json files in name order, hidden ones and other files left out', () => {
+  const list = () => ['b.json', '.hidden.json', 'A.json', 'notes.txt', 'a.JSON', '10-x.json'];
+  assert.deepEqual(listJson('/d', list), ['b.json', 'A.json', 'a.JSON', '10-x.json']);
+  assert.deepEqual(listJson('/d', () => { throw new Error('ENOENT'); }), [], 'a folder that is not there lists nothing');
+  const f = settingsFiles(undefined, {}, '/home/me', 'linux', (dir) => (dir === '/etc/claude-code/managed-settings.d' ? listJson(dir, list) : []));
+  assert.deepEqual(
+    f.managed.map((p) => path.posix.basename(p)),
+    ['managed-settings.json', '10-x.json', 'A.json', 'a.JSON', 'b.json'],
+    'code-unit order: digits, then upper case, then lower case',
+  );
+});
+
+// SA-192: the managed settings Claude Code reports (policySettings) are the managed layer, in place of the files.
+test('managed settings Claude Code reports win over the managed files; null means none; undefined reads the files', () => {
+  const map = {
+    [FILES.managed[0]]: { ...mode('plan'), model: 'opus', effortLevel: 'low' },
+    [FILES.user]: { ...mode('auto'), model: 'haiku', effortLevel: 'high' },
+  };
+  const reported = { ...mode('dontAsk'), model: 'sonnet', effortLevel: 'xhigh', maxEffortLevel: 'high', modelSettings: { 'claude-opus-5-5': { effortLevel: 'medium' } } };
+  const d = claudeDefaults(FILES, {}, files(map), reported);
+  assert.deepEqual(d.mode, { value: 'dontAsk', source: 'managed' });
+  assert.deepEqual(d.model, { value: 'sonnet', source: 'managed' });
+  assert.deepEqual(d.effort, { value: 'xhigh', source: 'managed' });
+  assert.deepEqual(managedEffort(d, 'claude-opus-5-5', {}), { value: 'medium', source: 'managed', key: 'claude-opus-5-5' }, 'per-model, from the report');
+  assert.deepEqual(managedEffort(d, 'claude-sonnet-5-5', {}), { value: 'xhigh', source: 'managed' });
+  assert.deepEqual(effortCap(d, 'claude-sonnet-5-5', {}), { value: 'high', source: 'managed' });
+  // The managed file is not read once Claude Code has answered.
+  const read = [];
+  claudeDefaults(FILES, {}, (f) => (read.push(f), files(map)(f)), reported);
+  assert.ok(!read.includes(FILES.managed[0]), 'the managed file is not read');
+  // null: Claude Code applies no managed settings (none, or a higher source won with nothing in it): the files are skipped.
+  const none = claudeDefaults(FILES, {}, files(map), null);
+  assert.deepEqual(none.mode, { value: 'auto', source: 'user' });
+  assert.deepEqual(none.model, { value: 'haiku', source: 'user' });
+  assert.equal(managedEffort(none, 'claude-sonnet-5-5', {}), undefined);
+  // undefined: no answer yet, or an older CLI: the managed file decides as before.
+  const files1 = claudeDefaults(FILES, {}, files(map), undefined);
+  assert.deepEqual(files1.mode, { value: 'plan', source: 'managed' });
+  assert.deepEqual(files1.model, { value: 'opus', source: 'managed' });
+  // A reported tier that names none of the three leaves them to the files below it.
+  const quiet = claudeDefaults(FILES, {}, files(map), { permissions: { deny: ['Bash(rm:*)'] } });
+  assert.deepEqual(quiet.mode, { value: 'auto', source: 'user' });
+  // ANTHROPIC_MODEL still wins over a reported model, as over a file's.
+  assert.deepEqual(claudeDefaults(FILES, { ANTHROPIC_MODEL: 'claude-opus-5-5' }, files(map), reported).model, { value: 'claude-opus-5-5', source: 'env' });
+});
+
 // SA-266: where no settings file decides, the chips name what Claude Code reports it applies (src/defaultsProbe.ts).
 test("ownDefaults: a current model with only the user's top-level level runs at its own default, which the probe names", () => {
   const d = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'low' } }));
@@ -675,7 +728,7 @@ test('ownDefaults: with nothing set and no model known, one answer gives both th
   assert.equal(s.defaultEffortSkipped, undefined);
 });
 
-test('ownDefaults: a legacy model takes the user level, and a settings level or model asks nothing', () => {
+test('ownDefaults: a legacy model takes the user level, and a settings level or model asks only for the managed tier', () => {
   const d = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'low', model: 'claude-sonnet-4-6' } }));
   const asked = [];
   const o = ownDefaults(d, 'claude-sonnet-4-6', {}, undefined, (m) => (asked.push(m), undefined));
@@ -684,7 +737,8 @@ test('ownDefaults: a legacy model takes the user level, and a settings level or 
   assert.equal(o.effortUserSkipped, undefined);
   assert.equal(o.modelOwn, undefined);
   assert.deepEqual(asked, [], 'the probe is not consulted');
-  assert.deepEqual([...ownDefaultsWanted(d, 'claude-sonnet-4-6', {})], []);
+  // SA-192: the answer with no model is still wanted, for the managed settings Claude Code applies.
+  assert.deepEqual([...ownDefaultsWanted(d, 'claude-sonnet-4-6', {})], [undefined]);
   const s = chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...o, model: d.model });
   assert.equal(s.defaultEffort, 'low');
   assert.equal(s.defaultEffortOwn, false);

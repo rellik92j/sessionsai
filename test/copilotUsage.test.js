@@ -98,7 +98,8 @@ test('copilot usage: per-prompt cost covers the main agent only, from the prompt
   // 10:01:01 to the turn's end at 10:01:22.
   assert.equal(t.durationMs, 21000);
   assert.equal(t.pricing, 'copilot');
-  assert.equal(prompts[2].turn, undefined);
+  // The subagent's prompt is on its card, not a user bubble (SA-343).
+  assert.equal(prompts.length, 2);
 });
 
 test('copilot usage: a record logged twice counts once, by its accounting sequence, usage id or record id', () => {

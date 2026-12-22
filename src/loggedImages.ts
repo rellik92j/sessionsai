@@ -19,7 +19,7 @@ const inLog = (image: LoggedImage): boolean => !image.copilot || !!image.copilot
  * image's line; a valid log (the usual case) is checked in one native pass and left as it is.
  */
 export function fixImageRanges(raw: Buffer, entries: readonly TranscriptEntry[]): void {
-  const images = entries.flatMap((e) => (e.role === 'user' ? e.images ?? [] : [])).filter(inLog);
+  const images = entries.flatMap((e) => (e.role === 'user' || e.role === 'peer' ? e.images ?? [] : [])).filter(inLog);
   if (!images.length || isUtf8(raw)) {
     return;
   }

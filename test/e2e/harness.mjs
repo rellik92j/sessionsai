@@ -16,6 +16,8 @@ export const OUT = path.join(ROOT, '.e2e-out');
 const STAND_IN = path.join(ROOT, 'test', 'e2e', 'stand-in-claude.mjs');
 /** Stands in for one Copilot CLI turn in Chat here (SESSIONSAI_E2E_COPILOT). */
 const STAND_IN_COPILOT = path.join(ROOT, 'test', 'e2e', 'stand-in-copilot.mjs');
+/** Stands in for gh when a worker worktree's branch is checked for an open PR (SESSIONSAI_E2E_GH, SA-459). */
+const STAND_IN_GH = path.join(ROOT, 'test', 'e2e', 'stand-in-gh.mjs');
 /** Stands in for the Claude Code extension, so "Open in Claude Code Chat" is offered; it only records being asked. */
 const CLAUDE_CODE_STUB = path.join(ROOT, 'test', 'e2e', 'claude-code-stub');
 
@@ -48,7 +50,8 @@ export const sessionIdFor = (n) => `e2e00000-0000-4000-8000-${String(n).padStart
  * chat's "written moments ago" guard does not fire. A session with `log` ({ id, cwd }) => text gets that log instead,
  * and `files` ({ id, cwd }) => { 'path/relative/to/the/project/folder': text } adds files beside its log, the default
  * one or its own. A session with
- * `source: 'copilot-cli'` is a GitHub Copilot CLI session instead, in the sandbox's COPILOT_HOME.
+ * `source: 'copilot-cli'` is a GitHub Copilot CLI session instead, in the sandbox's COPILOT_HOME: its `log` is the
+ * events.jsonl text and its `files` are relative to the session's own folder.
  */
 export function makeSandbox(sessions) {
   const root = sandboxRoot();
@@ -65,6 +68,8 @@ export function makeSandbox(sessions) {
     work: path.join(dir, 'work', 'demo'),
     bin: path.join(dir, 'bin'),
     events: path.join(dir, 'events.jsonl'),
+    // The branches the stand-in gh says have an open PR: a JSON list a scenario writes (SA-459).
+    ghOpen: path.join(dir, 'gh-open-prs.json'),
     // Stands in for the system's managed settings folder (SA-236): empty, so there are none, unless a scenario writes one.
     managed: path.join(dir, 'managed-settings'),
   };
@@ -89,8 +94,13 @@ export function makeSandbox(sessions) {
         { type: 'assistant.message', data: { messageId: `${id.slice(0, 8)}-m1`, model: 'copilot-stand-in', content: 'Ready when you are.', toolRequests: [] }, id: `${id.slice(0, 8)}-c3`, timestamp: at(2000), parentId: `${id.slice(0, 8)}-c2` },
       ];
       const file = path.join(dir, 'events.jsonl');
-      writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+      // `log` gives the events.jsonl text, and `files` more files in the session's folder (a workspace.yaml of its own).
+      writeFileSync(file, log ? log({ id, cwd: s.work }) : records.map((r) => JSON.stringify(r)).join('\n') + '\n');
       writeFileSync(path.join(dir, 'workspace.yaml'), `id: ${id}\ncwd: ${s.work}\ncreated_at: ${at(0)}\nupdated_at: ${at(2000)}\n`);
+      for (const [rel, text] of Object.entries(files ? files({ id, cwd: s.work }) : {})) {
+        mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+        writeFileSync(path.join(dir, rel), text);
+      }
       utimesSync(file, new Date(dayAgo), new Date(dayAgo));
       continue;
     }
@@ -138,10 +148,16 @@ export function makeSandbox(sessions) {
   s.terminalStayUp = path.join(s.bin, 'terminal-stay-up');
   writeFileSync(
     stubScript,
-    `import { appendFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';\n` +
+    `import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';\n` +
       `const argv = process.argv.slice(2);\n` +
       `const record = (e) => appendFileSync(${JSON.stringify(s.events)}, JSON.stringify({ t: Date.now(), ...e }) + '\\n');\n` +
-      `record({ event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd() });\n` +
+      // The agent vault server's config file, read as the command starts: Claude Code's `--mcp-config <file>` (SA-430),
+      // or Copilot CLI's `--additional-mcp-config @<file>` (SA-431), noted with the flag it came in.
+      `const mcpFlag = ['--mcp-config', '--additional-mcp-config'].find((f) => argv.includes(f));\n` +
+      `const mcpAt = mcpFlag ? argv.indexOf(mcpFlag) : -1;\n` +
+      `let mcpConfig;\n` +
+      `if (mcpAt >= 0) { const raw = argv[mcpAt + 1] ?? ''; const file = mcpFlag === '--additional-mcp-config' ? raw.replace(/^@/, '') : raw; try { const c = JSON.parse(readFileSync(file, 'utf8')); mcpConfig = { flag: mcpFlag, raw, file, servers: Object.keys(c.mcpServers ?? {}), agentVault: c.mcpServers?.['agent-vault'] }; } catch (err) { mcpConfig = { flag: mcpFlag, raw, file, error: err.message }; } }\n` +
+      `record({ event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd(), ...(mcpConfig ? { mcpConfig } : {}) });\n` +
       `console.log('stand-in claude terminal', argv.join(' ').slice(0, 200));\n` +
       `const resumeAt = argv.indexOf('--resume');\n` +
       `if (resumeAt >= 0 && existsSync(${JSON.stringify(s.terminalStayUp)})) {\n` +
@@ -235,12 +251,18 @@ function vscodeEnv(s) {
     COPILOT_HOME: s.copilot,
     SESSIONSAI_E2E_CLAUDE: STAND_IN,
     SESSIONSAI_E2E_COPILOT: STAND_IN_COPILOT,
+    SESSIONSAI_E2E_GH: STAND_IN_GH,
+    SESSIONSAI_E2E_GH_OPEN: s.ghOpen,
     SESSIONSAI_E2E_EVENTS: s.events,
     // Reveal Log appends a `reveal-log` line here instead of opening the system's file manager.
     SESSIONSAI_E2E_REVEAL: s.events,
+    // The agent vault's item panel appends a `vault-open-external` line here instead of opening a URL (SA-435).
+    SESSIONSAI_E2E_OPEN_EXTERNAL: s.events,
     // The extension reads managed settings here instead of the system's folder; the folder is not made until a
     // scenario writes one, so the others have none, as before.
     SESSIONSAI_E2E_MANAGED_SETTINGS: s.managed,
+    // A number of milliseconds the Copilot skill list's clock runs ahead by, when a scenario writes this file (SA-404).
+    SESSIONSAI_E2E_SKILLS_CLOCK: path.join(s.copilot, 'e2e-skills-clock'),
   };
 }
 
@@ -384,9 +406,77 @@ export async function launch(s, { args = [] } = {}) {
     env: vscodeEnv(s),
     timeout: 90_000,
   });
-  const page = await app.firstWindow();
+  let page;
+  try {
+    page = await app.firstWindow();
+  } catch (err) {
+    // VS Code logs the mutex wait to main.log only, not to its stdout or stderr.
+    const why = updateMutexError(mainLogs(s.userData));
+    if (!why) throw err;
+    await app.close().catch(() => undefined);
+    throw new Error(why);
+  }
   await page.waitForSelector('.monaco-workbench', { timeout: 90_000 });
+  await waitForExtensionHost(s);
   return { app, page };
+}
+
+/** The text of every main.log under a user-data folder, or '' (VS Code writes one per start, in logs/<time>/). */
+function mainLogs(userData) {
+  const logs = path.join(userData, 'logs');
+  let text = '';
+  try {
+    for (const dir of readdirSync(logs)) {
+      try {
+        text += readFileSync(path.join(logs, dir, 'main.log'), 'utf8');
+      } catch {}
+    }
+  } catch {}
+  return text;
+}
+
+/**
+ * The error to give when VS Code would not open a window because another VS Code's update holds the `vscode-updating`
+ * mutex, or null when `text` (its main.log) does not say so. On Windows, an update the installed VS Code
+ * has downloaded runs its setup in the background, which holds that mutex until every window of the installed VS Code
+ * is closed and the update is applied. VS Code 1.123 to 1.130 check it in a zip build as well, wait 30 s and quit, so a
+ * run pinned to one of them (E2E_VSCODE_VERSION) fails on `firstWindow` with a bare timeout. From 1.131 a zip build
+ * skips the check. See docs/dev/e2e.md, under E2E_VSCODE_VERSION.
+ */
+export function updateMutexError(text) {
+  if (!/vscode-updating|is currently being updated/i.test(text)) return null;
+  const version = process.env.E2E_VSCODE_VERSION || 'stable';
+  return (
+    `VS Code ${version} would not start: the installed VS Code is applying an update and holds the "vscode-updating" ` +
+    'mutex, and this version refuses to open while it is held. Let the installed VS Code finish its update (restart ' +
+    'it, or close all its windows and wait for it to come back), then rerun. See docs/dev/e2e.md, under E2E_VSCODE_VERSION.'
+  );
+}
+
+/** How long a run waits for the extension host to start before its first scenario (see waitForExtensionHost). */
+const EXTENSION_HOST_TIMEOUT_MS = 120_000;
+/** A start slower than this gets a `note:` line, so a run beside another one shows where its time went. */
+const EXTENSION_HOST_NOTE_MS = 10_000;
+
+/**
+ * Waits until the extension host has started and run its startup extensions: the Claude Code stub activates on
+ * `onStartupFinished` and writes a `settings` line first thing. The workbench is drawn well before that, and SessionsAI
+ * activates only when its view opens, so without this the first scenario's own waits (20 s for a sidebar card) also
+ * covered the extension host's start. Two VS Codes starting at once (two e2e runs, from two worktrees) can push that
+ * start past 10 s, when VS Code shows "Extension host did not start in 10 seconds", and the first scenario then failed
+ * on the sidebar's loading skeleton while every later one passed (SA-400). This wait has a limit of its own, and its
+ * error names the slow start rather than a missing card.
+ */
+async function waitForExtensionHost(s) {
+  const started = Date.now();
+  await waitFor(
+    'the extension host to start (the Claude Code stub\'s first "settings" line); VS Code may be starting slowly beside another e2e run or a busy machine',
+    () => events(s).some((e) => e.event === 'settings'),
+    EXTENSION_HOST_TIMEOUT_MS,
+    250,
+  );
+  const took = Date.now() - started;
+  if (took > EXTENSION_HOST_NOTE_MS) console.log(`     note: the extension host took ${(took / 1000).toFixed(1)}s to start`);
 }
 
 /**
@@ -572,6 +662,51 @@ async function focusWindow(ctx) {
     })
     .catch(() => undefined);
 }
+
+/**
+ * Leaves the scenario's VS Code window for another and comes back, as alt-tab does (SA-416). A small window of the
+ * scenario's own Electron takes the OS focus, then VS Code's window gets it back and the small window is closed. A real
+ * OS Alt+Tab is not driven, since it would take over the desktop of whoever runs the tests.
+ *
+ * With `altHeld`, Alt goes down in whatever has the keyboard before the window is left and comes up only after the
+ * return, as it does when the user holds Alt through the switch: that release is what VS Code's title bar took as a
+ * lone Alt press and focused its menu. `frame` is the page that should lose and get back the window's focus, waited on
+ * both ways; without it the steps are only paced. `whileAway` runs once the window is left and before it is focused
+ * again, for input that reaches the page first, as a mouse press does when a click brings the window back.
+ * `afterRelease` runs straight after Alt comes up (after the return, without `altHeld`), for what the user does at
+ * once. Resolves once that is done and the workbench has had a moment to act on it.
+ */
+export async function leaveWindowAndReturn(ctx, { altHeld = false, frame, whileAway, afterRelease } = {}) {
+  const pageFocused = async () => (await frame()).evaluate(() => document.hasFocus());
+  if (altHeld) await ctx.page.keyboard.down('Alt');
+  try {
+    await ctx.app.evaluate(({ BrowserWindow }) => {
+      const w = new BrowserWindow({ width: 240, height: 120, x: 40, y: 40, show: true, title: 'e2e away', webPreferences: { sandbox: true } });
+      globalThis.__e2eAway = w;
+      w.focus();
+    });
+    if (frame) await waitFor('the page to lose the window focus', async () => !(await pageFocused()), 5_000);
+    else await new Promise((r) => setTimeout(r, 500));
+    if (whileAway) await whileAway();
+    await focusWindow(ctx);
+    if (frame) await waitFor('the page to get the window focus back', pageFocused, 5_000);
+    else await new Promise((r) => setTimeout(r, 500));
+  } finally {
+    await ctx.app
+      .evaluate(() => {
+        globalThis.__e2eAway?.destroy();
+        globalThis.__e2eAway = undefined;
+      })
+      .catch(() => undefined);
+    if (altHeld) await ctx.page.keyboard.up('Alt');
+  }
+  if (afterRelease) await afterRelease();
+  await new Promise((r) => setTimeout(r, 300));
+}
+
+/** The element of the workbench (not of any webview) that has the keyboard, as `TAG.class`; `IFRAME.webview` when a webview does. */
+export const workbenchActive = (ctx) =>
+  ctx.page.evaluate(() => (document.activeElement ? `${document.activeElement.tagName}.${String(document.activeElement.className).slice(0, 80)}` : null));
 
 /**
  * Why a page has or has not the keyboard, for an error message (SA-274). `windowFocused` is whether the scenario's VS
@@ -951,13 +1086,19 @@ export async function send(frame, text) {
  * again cannot send it twice: it is sent once more from the page now in front, with a `note:` line that says whether
  * the first page was replaced (its frame detached), what its box held, and the workbench's state. A message the
  * extension did get is never sent again.
+ *
+ * A page drawn anew while the message is typed (its shape changed, as with the log's first tool call) can also
+ * detach the frame between the typing and the Enter, and Playwright then fails the key with "Frame was detached"
+ * (SA-466). That counts as a send that may not have gone: the same check decides.
  */
 export async function sendChecked(ctx, text) {
   const since = events(ctx.s).at(-1)?.i ?? -1;
   const got = () => events(ctx.s, ctx.id).some((e) => e.i > since && e.event === 'chat-send');
   for (let attempt = 1; ; attempt++) {
     const frame = await transcript(ctx);
-    await send(frame, text);
+    await send(frame, text).catch((err) => {
+      if (!/Frame (was|has been) detached|Execution context was destroyed|Cannot find context with specified id/.test(err.message)) throw err;
+    });
     if (await waitFor('the extension to get the message', got, 10_000, 100).catch(() => false)) return frame;
     const detached = frame.isDetached();
     const box = detached ? null : await frame.$eval('#composer-input', (el) => el.value).catch((err) => `unreadable: ${err.message.slice(0, 80)}`);
@@ -1017,11 +1158,23 @@ export async function withTerminalStayingUp(ctx, fn) {
 /** Markdown files open in the markdown preview, as a person can set in `workbench.editorAssociations` (SA-172). */
 export const MARKDOWN_PREVIEW = { '*.md': 'vscode.markdown.preview.editor' };
 
+/** How long `withEditorAssociations` waits for VS Code to report a change it wrote to settings.json. */
+const EDITOR_ASSOCIATIONS_WAIT_MS = 30_000;
+/** A pickup slower than this gets a `note:` line with the time it took. */
+const EDITOR_ASSOCIATIONS_SLOW_MS = 2_000;
+
 /**
  * Runs `fn` with `associations` as the test window's `workbench.editorAssociations` user setting, then removes the
  * setting again, whether `fn` passed or not. Each change returns once VS Code has read it from settings.json: the
  * Claude Code stub reports the setting as VS Code sees it (`editor-associations` events), and this waits for that
  * rather than for a fixed time.
+ *
+ * The change goes from the file through VS Code's file watcher to the configuration service and on to the stub in the
+ * extension host, so a loaded machine slows every step. The wait used to be 10 s, and the removal timed out once in a
+ * transcript run beside a sidebar run (SA-401). It is 30 s now, a pickup over 2 s gets a `note:` line with its time,
+ * and a timeout says what the stub last reported and what settings.json holds. When `fn` itself failed, its error is
+ * the one thrown, with a failed removal added to it, so a removal timing out after a broken scenario no longer hides
+ * why the scenario broke.
  */
 export async function withEditorAssociations(ctx, associations, fn) {
   const file = path.join(ctx.s.userData, 'User', 'settings.json');
@@ -1033,16 +1186,39 @@ export async function withEditorAssociations(ctx, associations, fn) {
     const settings = JSON.parse(readFileSync(file, 'utf8'));
     if (value === undefined) delete settings['workbench.editorAssociations'];
     else settings['workbench.editorAssociations'] = value;
+    const written = Date.now();
     writeFileSync(file, JSON.stringify(settings, null, 2));
     const want = JSON.stringify(value ?? {});
-    await waitFor(`VS Code to pick up workbench.editorAssociations = ${want}`, () => reported().some((e) => e.i > since && JSON.stringify(e.values) === want), 10_000);
+    const what = `VS Code to pick up workbench.editorAssociations = ${want}`;
+    try {
+      await waitFor(what, () => reported().some((e) => e.i > since && JSON.stringify(e.values) === want), EDITOR_ASSOCIATIONS_WAIT_MS);
+    } catch (err) {
+      const last = reported().at(-1);
+      const seen = last ? `${JSON.stringify(last.values)}, ${last.i > since ? `${last.t - written} ms after the write` : 'before the write'}` : 'nothing';
+      let now;
+      try {
+        now = JSON.stringify(JSON.parse(readFileSync(file, 'utf8'))['workbench.editorAssociations'] ?? null);
+      } catch (readErr) {
+        now = `unreadable (${readErr.message})`;
+      }
+      throw new Error(`${err.message}; the stub last reported ${seen}; settings.json now has ${now}`);
+    }
+    const took = (reported().find((e) => e.i > since && JSON.stringify(e.values) === want)?.t ?? Date.now()) - written;
+    if (took > EDITOR_ASSOCIATIONS_SLOW_MS) console.log(`     note: VS Code took ${took} ms to pick up workbench.editorAssociations = ${want}`);
   };
   await set(associations);
+  let result;
   try {
-    return await fn();
-  } finally {
-    await set(undefined);
+    result = await fn();
+  } catch (err) {
+    const failure = err instanceof Error ? err : new Error(String(err));
+    await set(undefined).catch((resetErr) => {
+      failure.message += ` (and removing the editor associations afterwards failed: ${resetErr.message})`;
+    });
+    throw failure;
   }
+  await set(undefined);
+  return result;
 }
 
 /**
@@ -1279,21 +1455,58 @@ export async function checkTooltipHover(ctx, frame, target, away, text) {
  * Moves focus with the keyboard (`keys`, pressed in turn, after a click on `start`), and checks that the element it
  * lands on shows its tooltip, below it, and that Escape closes the tooltip and leaves the focus where it was. Returns
  * the focused element's tooltip text.
+ *
+ * The page closes its tooltip, and drops one still waiting for the delay, when its window loses focus, as VS Code's
+ * hover does. So another window taking the OS focus (another e2e run's VS Code, started while this one runs) between the
+ * key and the delay leaves the element focused, with its focus ring, and no tooltip (SA-382). When the wait runs out
+ * and the scenario's window has lost the OS focus, this takes it back and does the click and the keys once more, with
+ * a `note:` line, as `waitForKeyboard` does. A timeout says whether the window had the OS focus, whether the page did,
+ * and when the page's window lost focus: see `tooltipFocusState`.
  */
 export async function checkTooltipFocus(ctx, frame, start, keys) {
   const { page } = ctx;
-  await start.click();
-  for (const k of keys) await page.keyboard.press(k);
-  const tip = await frame.evaluate(() => {
-    window.__e2eFocused = document.activeElement;
-    return document.activeElement?.getAttribute('data-tip') || '';
-  });
+  const focusByKeys = async () => {
+    // When the page's window loses focus from here on, which closes the tooltip or drops one still to come.
+    await frame.evaluate(() => {
+      window.__e2eBlurs = [];
+      if (!window.__e2eBlurListening) {
+        window.__e2eBlurListening = true;
+        addEventListener('blur', () => window.__e2eBlurs.push(Date.now()));
+      }
+    });
+    await start.click();
+    for (const k of keys) await page.keyboard.press(k);
+    return frame.evaluate(() => {
+      window.__e2eFocused = document.activeElement;
+      return { tip: document.activeElement?.getAttribute('data-tip') || '', at: Date.now() };
+    });
+  };
+  let { tip, at } = await focusByKeys();
   assert(tip, `the keyboard focus landed on an element with no tooltip: ${await frame.evaluate(() => document.activeElement?.outerHTML.slice(0, 120))}`);
   const delay = await tooltipDelay(frame);
-  const shown = await waitFor(`the tooltip "${tip}" to open for the focus`, async () => {
-    const s = await tooltipState(frame);
-    return s.open && s.text === tip ? s : undefined;
-  }, delay + 5_000, 50);
+  const waitShown = () =>
+    waitFor(`the tooltip "${tip}" to open for the focus`, async () => {
+      const s = await tooltipState(frame);
+      return s.open && s.text === tip ? s : undefined;
+    }, delay + 5_000, 50);
+  let shown;
+  try {
+    shown = await waitShown();
+  } catch (err) {
+    let last = err;
+    if ((await windowHasFocus(ctx)) === false) {
+      console.log(`     note: another window had the OS focus while waiting for the tooltip "${tip}"; taking it back`);
+      await focusWindow(ctx);
+      try {
+        ({ tip, at } = await focusByKeys());
+        assert(tip, 'the keyboard focus landed on an element with no tooltip, the second time');
+        shown = await waitShown();
+      } catch (again) {
+        last = again;
+      }
+    }
+    if (!shown) throw new Error(`${last.message}; ${JSON.stringify(await tooltipFocusState(ctx, frame, at))}`);
+  }
   const el = await frame.locator(':focus').boundingBox();
   const clear = shown.side === 'above' ? shown.box.y + shown.box.height <= el.y + 0.5 : shown.box.y >= el.y + el.height - 0.5;
   assert(clear, `the tooltip is over its element: ${JSON.stringify({ tip: shown.box, el })}`);
@@ -1301,6 +1514,30 @@ export async function checkTooltipFocus(ctx, frame, start, keys) {
   await waitFor('Escape to close the tooltip', async () => !(await tooltipState(frame)).open, 3_000);
   assert(await frame.evaluate(() => document.activeElement === window.__e2eFocused), 'Escape moved the focus');
   return tip;
+}
+
+/**
+ * Why a tooltip for keyboard focus did not open, for `checkTooltipFocus`'s error message (SA-382). `windowFocused` is
+ * whether the scenario's VS Code window has the OS focus now, as Electron's main process sees it (see `focusState`).
+ * `pageFocused` is the page's `document.hasFocus()`. `pageBlurs` is each time the page's window lost focus from the
+ * click on, in ms after the keys (`since`; negative before them). Each one closes the tooltip or drops one still
+ * waiting: empty when it never lost focus. `stillFocused` is whether the element the keys focused still has the focus
+ * in the page, and `tooltip` the page's tooltip now.
+ */
+async function tooltipFocusState(ctx, frame, since) {
+  const page = await frame
+    .evaluate(() => ({
+      pageFocused: document.hasFocus(),
+      pageBlurs: window.__e2eBlurs ?? 'not recorded',
+      stillFocused: document.activeElement === window.__e2eFocused,
+    }))
+    .catch((err) => ({ page: err.message }));
+  if (Array.isArray(page.pageBlurs)) page.pageBlurs = page.pageBlurs.map((t) => t - since);
+  return {
+    windowFocused: (await windowHasFocus(ctx)) ?? 'unknown',
+    ...page,
+    tooltip: await tooltipState(frame).then(({ open, text }) => ({ open, text }), (err) => err.message),
+  };
 }
 
 /**

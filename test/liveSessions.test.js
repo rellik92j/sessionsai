@@ -146,16 +146,46 @@ test('on this machine: a running pid is live and the pid of an exited process is
     // This process's pid, but a start time that is not this process's: a pid reused after a crash.
     fs.writeFileSync(path.join(dir, '1.json'), JSON.stringify({ pid: process.pid, sessionId: 'reused', procStart: '100000000000000000' }));
   }
-  const sessions = new live.LiveSessions(() => dir);
+  // The real probe, watched: the start-time lookup spawns PowerShell, which a slow machine can take past its timeout.
+  // A lookup that does not answer leaves a pid counted by design (pinned by the injected-probe tests above), so the
+  // reused-pid check below asserts what the lookup actually returned.
+  const realStartTimes = live.systemProbe.startTimes;
+  let lookup = { called: false, answered: false, ms: 0 };
+  const probe = {
+    ...live.systemProbe,
+    startTimes: realStartTimes && (async (pids) => {
+      const started = Date.now();
+      const times = await realStartTimes(pids).catch(() => undefined);
+      if (!lookup.called) {
+        lookup = { called: true, answered: times !== undefined, ms: Date.now() - started };
+      }
+      return times;
+    }),
+  };
+  const sessions = new live.LiveSessions(() => dir, probe);
   let changes = 0;
   sessions.onDidChange(() => changes++);
   await sessions.refresh();
   assert.equal(sessions.forSession('here').length, 1);
   assert.equal(sessions.forSession('gone').length, 0, 'an exited process is not live');
-  assert.equal(sessions.forSession('reused').length, 0, 'a reused pid is not live');
+  if (process.platform === 'win32') {
+    assert.ok(lookup.called, 'the reused entry is looked up');
+    if (lookup.answered) {
+      assert.equal(sessions.forSession('reused').length, 0, 'a reused pid is not live');
+    } else {
+      t.diagnostic(`the Windows start-time lookup did not answer (${lookup.ms} ms); the reused-pid check is left to the injected-probe tests`);
+      assert.equal(sessions.forSession('reused').length, 1, 'an unchecked pid is counted rather than hidden');
+    }
+  }
   assert.equal(sessions.forSession('here', [process.pid]).length, 0, "this extension's own chat is not somewhere else");
   assert.equal(sessions.ownFor('here', [process.pid])?.pid, process.pid);
   assert.equal(changes, 1);
+  // The exited pid is free for Windows to hand to any new process, and on a loaded machine it did, during the start-time
+  // lookup above (up to its 15 s timeout): the entry, with no start time to check, then came alive on the next refresh
+  // (SA-445). Its check is done, so its file goes before the refresh that must see nothing change. The clock is frozen
+  // so a lookup that timed out is still backing off then, however long the machine stalls.
+  fs.rmSync(path.join(dir, `${exited}.json`));
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   await sessions.refresh();
   assert.equal(changes, 1, 'no change, no event');
   fs.rmSync(path.join(dir, `${process.pid}.json`));

@@ -820,6 +820,69 @@ The extension reads the same files read-only (`src/claudeSettings.ts`: managed `
 `managed-settings.d/`, the project's `settings.local.json` and `settings.json`, then `settings.json` under
 `CLAUDE_CONFIG_DIR` or `~/.claude`) only to fill the pickers before the first `init`; the first `init` then wins.
 
+### Where managed settings come from (SA-192)
+
+Checked on 2026-12-09 against Claude Code's "Deploy managed settings" documentation
+(code.claude.com/docs/en/managed-settings) and the strings in the `2.1.340` `claude.exe` and its bundled settings
+schema (`managedSourcesBehavior`, `policyHelper`, `parentSettingsBehavior`, `wslInheritsWindowsSettings`,
+`HKLM\SOFTWARE\Policies\ClaudeCode`, `/Library/Managed Preferences/com.anthropic.claudecode.plist`). Nothing on the
+test machine was written: no registry key, policy file or Program Files folder, and none existed there.
+
+The managed sources, highest first:
+
+| Rank | Source | Where |
+|---|---|---|
+| 1 | Server-managed settings | Fetched from claude.ai or a Claude apps gateway, cached locally; only with an eligible login |
+| 2 | MDM / OS policy | macOS: the `com.anthropic.claudecode` managed-preferences plist. Windows: a `Settings` value (`REG_SZ` or `REG_EXPAND_SZ`, holding JSON) under `HKLM\SOFTWARE\Policies\ClaudeCode` |
+| 3 | Managed files | `managed-settings.json`, then `managed-settings.d/*.json`, in `C:\Program Files\ClaudeCode`, `/Library/Application Support/ClaudeCode` or `/etc/claude-code` |
+| 4 | Per-user policy (Windows) | `Settings` under `HKCU\SOFTWARE\Policies\ClaudeCode`, used only when no admin source above it is present |
+
+Besides these: a `policyHelper` executable named by the chosen source, whose output replaces the managed tier; an
+embedding host's parent tier (`--managed-settings <json>`, restrictive keys only, dropped when an admin source is
+present); and on WSL, the Windows chain when `wslInheritsWindowsSettings` is set.
+
+How they combine. By default (`managedSourcesBehavior: "first-wins"`) the highest source with at least one policy key
+*is* the managed tier, and the others are not read for it. `"merge"` is an opt-in. Inside the file tier, per the
+documentation, `managed-settings.json` is read first, then the `*.json` files in `managed-settings.d/` in alphabetical
+order; hidden files (a name starting with `.`) and files not ending in `.json` are skipped; a later file's scalar value
+replaces an earlier one's.
+
+**Not verified against a CLI run:** the drop-in order and the hidden-file rule come from the documentation only. Testing
+them needs a write to `C:\Program Files\ClaudeCode` (admin rights), and `CLAUDE_CODE_MANAGED_SETTINGS_PATH`, which the
+binary names, had no effect when pointed at a throwaway folder or file. Whether "alphabetical" is code-unit order (what
+the extension's `.sort()` does) or a locale order is open; it matters only for mixed-case or non-ASCII names.
+
+**Claude Code reports the tier it composed.** The `get_settings` reply (16b) lists a `{"source":"policySettings",
+"settings":{…}}` entry in `sources` when managed settings apply, and none when they do not. Checked with the parent tier
+only: `--managed-settings '{"permissions":{"deny":["Bash(rm:*)"]},"model":"haiku"}'` in a throwaway `CLAUDE_CONFIG_DIR`
+gave a `policySettings` entry with the `permissions` block, and without `model`, which that tier drops as not
+restrictive. It is reported under the probe's own `--setting-sources user`: policy is read whatever
+`--setting-sources` says. `CLAUDE_CODE_REMOTE_SETTINGS_PATH` and `CLAUDE_CODE_MOCK_REMOTE_SETTINGS` changed nothing with
+no login (`served_settings_state: "ineligible"`).
+
+**An admin source's effort is reported too (SA-412).** On `2.1.354`, with a real `managed-settings.json` in the
+system's folder on a hosted Windows and a hosted Linux runner, `policySettings` listed its `effortLevel`,
+`maxEffortLevel` and per-model `modelSettings` effort (16a has the run).
+
+**Not verified:** that an admin source's `model` and `permissions.defaultMode` appear in `policySettings`, and anything
+about a registry, plist or server source. The parent tier filters the first two out, and the SA-412 run did not set them.
+
+**What the extension does** (`managedFromSettings` in `src/defaultsProbe.ts`, `claudeDefaults` in
+`src/claudeSettings.ts`):
+
+1. It reads no registry key, plist or server cache itself, and runs no policy helper: copying the ranking, the merge
+   option and the helper would drift with Claude Code. It takes `policySettings` from the defaults probe that runs with
+   no `--model` (16b), which every Claude Code tab now asks once per window and again every 30 minutes, or at once when
+   the managed file or a drop-in is added, removed or edited.
+2. With an answer, that object is the one managed layer, in place of the files; mode, model, effort, per-model levels
+   and `maxEffortLevel` caps all come from it. An answer with `sources` and no `policySettings` means no managed layer:
+   the managed files are not read then either (a higher source won, or none applies).
+3. With no answer yet, a CLI whose reply has no `sources` list, a `policySettings` entry that is not an object, or an
+   answer older than the last change to the managed files, it reads the managed file and its drop-ins as before, in
+   code-unit name order, skipping hidden ones. Before Claude Code answers, the pickers can then be wrong on a machine
+   whose managed settings come from the server, the registry, a plist or a policy helper, or where first-wins passes
+   over the files.
+
 ## 8. Windows: `.cmd` shims and a session open twice
 
 **Spawn `claude.exe` directly.** The native installer puts `claude.exe` on the PATH (`~/.local/bin`), and spawning it
@@ -1179,6 +1242,13 @@ per-model row a Pro plan gets is most likely "Current week (Fable)".
 **One source of truth.** The extension reads `model_scoped` for per-model limits, and keeps reading the named
 `seven_day_<model>` windows as before (rate_limit_events can update those). It never reads `limits[]`, which would
 repeat the two windows.
+
+**Seen in a real reply** (SA-484, `2.1.354`): the Fable weekly limit came as a `weekly_scoped` entry in `limits[]` and
+as `model_scoped: [{display_name: "Fable", utilization, utilization_precise, resets_at}]`, both at 0, with
+`seven_day_opus` and `seven_day_sonnet` null and no `seven_day_fable` key. `scripts/usage-now.mjs` reads
+`model_scoped` too, with two differences from the extension: it shows a limit at 0%, and it falls back to the
+`weekly_scoped` entries of `limits[]` when `model_scoped` is absent. That fallback can show a limit Claude Code itself
+hides, since `model_scoped` is also absent when its allowlist hides the rows.
 
 **What the extension does** (`limitsFromUsageReply` in `src/usageLimits.ts`):
 
@@ -1860,22 +1930,35 @@ to go on every process the chat starts.
 **Not tried:** `apply_flag_settings` sent halfway through a turn, so the chat never sends one then; and how an older CLI
 without the request answers it.
 
-**Managed settings and a picked level (SA-236): a noted discrepancy.** Claude Code's managed-settings documentation
-(<https://code.claude.com/docs/en/managed-settings>) says managed settings apply above every other level, so no user,
-project, local or `--settings` value overrides them. Read that way, a managed `effortLevel`, top-level or per model under
-`modelSettings`, beats the level the chat picks, which goes in as a flag setting (`--effort`, `apply_flag_settings`).
-The extension follows the documentation: with a managed effort for the chat's model, the effort chip shows that level
-marked **(managed settings)**, its tooltip says a level picked there would not override it, and the other levels in its
-list cannot be picked (`managedEffort` in `src/claudeSettings.ts`). The tab's own pick, if it had one, is kept and still
-passed on.
+**Managed settings and a picked level (SA-412): the pick wins, up to `maxEffortLevel`.** Tested on 2026-12-21 against
+`2.1.354` (the native binary the npm package installs) on throwaway GitHub-hosted `windows-latest` and `ubuntu-latest`
+runners, where the real managed file can be written: `C:\Program Files\ClaudeCode\managed-settings.json` and
+`/etc/claude-code/managed-settings.json`. Each case was a new process with an empty `CLAUDE_CONFIG_DIR` and
+`--model claude-opus-4-6`, with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` set, read back with `get_settings` (16b).
+No login was used and no user line was sent, so no turn ran. Both systems gave the same `applied.effort`:
 
-A read-only search of 2.1.336's bundled code (no managed settings file written, no turn run) suggests otherwise: both
-`--effort X` at launch and `apply_flag_settings {"effortLevel": X}` set the session's effort to a fixed level, and the
-code that picks the effort for a request returns that fixed level before it looks at the table built from the settings
-layers (user, project, local, flag, managed, where managed does beat flag). Read that way, a managed `effortLevel` only
-decides the level when nothing is picked, and only `maxEffortLevel` (SA-241) caps a pick. Not checked against a running
-CLI: that needs a managed settings file in the system's folder, which needs admin rights. If a run ever shows a picked
-level winning over a managed one, the chip's lock is the thing to drop.
+| Managed file | Nothing picked | Picked `high` | Picked `medium` |
+|---|---|---|---|
+| none | `high`, the model's own | not run | not run |
+| `effortLevel: low` | `low` | `high` | `medium` |
+| `modelSettings.claude-opus-4-6.effortLevel: low` | `low` | `high` | `medium` |
+| `effortLevel: low`, `maxEffortLevel: medium` | `low` | `medium`, the cap | not run |
+
+"Picked" was run three ways, each on its own, with the same result: `--effort X` at launch,
+`apply_flag_settings {"effortLevel": X}` in a running process, and `CLAUDE_CODE_EFFORT_LEVEL=X`. So a managed
+`effortLevel` is only the level a session starts at, and `maxEffortLevel` is what limits a pick. Claude Code's
+documentation (<https://code.claude.com/docs/en/managed-settings>, "What a developer can change") says the same of
+`--effort`, `/effort` and the variable, and so did a read-only search of 2.1.336's bundled code: a pick sets the
+session's effort to a fixed level, which is returned before the table built from the settings layers is looked at.
+
+Not covered: the `effort` a real turn logs under a managed file (`applied` comes from the resolver a turn uses), a newer
+model than Opus 4.6, and managed settings from the registry, a plist or the server.
+
+**The chip follows this (SA-475).** With a managed effort for the chat's model and nothing picked, the chip shows that
+level marked **(managed settings)**, and its tooltip says a level picked there overrides it (`managedEffort` in
+`src/claudeSettings.ts`). Every level up to the cap can be picked; the chip then shows the pick, which is what the chat
+is given. The level the session last ran at is not carried over a managed one (`lastUsedEffort` in `src/lastUsed.ts`):
+only a level picked in the tab overrides it. From SA-236 until SA-475 the chip locked on the managed level.
 
 **`maxEffortLevel` (SA-241), from a read-only search of 2.1.336's bundled code.** The setting's own description says
 any level above it (an `/effort` or `/model` pick, `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, a model default) is clamped
@@ -1887,8 +1970,8 @@ names the model replaces that layer's top-level `maxEffortLevel`; a layer whose 
 per-model `max` exempts the model from that layer's top-level cap); across layers the lowest wins. Valid values are
 `low`, `medium`, `high`, `xhigh`, `max`, written exactly; any other is dropped by the settings schema. On the first-party
 API and a gateway, that result is combined, taking the lower, with an organization's per-model cap, which Claude Code
-caches in `~/.claude.json` under `modelAccessCache` (`{ apiName, entitled, maxEffortLevel }`). Not checked against a
-running CLI.
+caches in `~/.claude.json` under `modelAccessCache` (`{ apiName, entitled, maxEffortLevel }`). Checked against a running
+CLI only for a top-level cap in one file: the user's (16b) and a managed one (the SA-412 table above).
 
 **The organization's cap (SA-255), from a read-only string search of 2.1.336's bundled code.** The function that works
 out a model's cap takes the settings layers' result above, then, only when the provider is `firstParty` or `gateway`,
@@ -2016,22 +2099,24 @@ does), and a `sessions/<pid>.json` entry while the process runs, removed when it
 **How the extension uses it** (`src/defaultsProbe.ts`, `ownDefaults` in `src/claudeSettings.ts`):
 
 1. The settings files decide first, as before: `CLAUDE_CODE_EFFORT_LEVEL`, managed, per-model and alias keys, project
-   and local top-level levels, the legacy rule, and `maxEffortLevel` and organization caps. The probe is asked only for
-   the gap they leave: the effort chip's model when no file sets a level for it, and the model when no file names one.
+   and local top-level levels, the legacy rule, and `maxEffortLevel` and organization caps. The probe is asked for the
+   gap they leave: the effort chip's model when no file sets a level for it. The probe with no `--model` is always
+   asked (SA-192): it names the model a chat with no `--model` starts on, and its `sources` give the managed settings
+   Claude Code applies (section 7, "Where managed settings come from").
 2. One short process per model at a time, started through the same launch and spawn helpers as Check now and the `/`
    menu's probe (`usageCheckLaunch`, `spawnChat`), in a new `sessionsai-defaults-` folder under the temp folder that is
    removed once the process has exited. Its args: `-p --input-format stream-json --output-format stream-json --verbose
    --no-session-persistence --strict-mcp-config --setting-sources user --settings {"disableAllHooks":true}`, plus
    `--model <m>` when there is a model. It sends `get_settings` and nothing else, closes stdin once answered, and is
    killed 3 seconds later if it has not exited, or after 20 seconds with no answer.
-3. An answer is kept per window for 30 minutes, and asked again at once when the executable or the user's settings file
-   changes (size or time). A failure is not retried for 10 minutes under the same stamp. The chat never waits for a
+3. An answer is kept per window for 30 minutes, and asked again at once when the executable, the user's settings file
+   or a managed file changes (size or time; a drop-in added or removed too). A failure is not retried for 10 minutes under the same stamp. The chat never waits for a
    probe: it starts and sends as before, and the chips are drawn again when an answer comes.
 4. An older CLI with no `applied` block, a refusal, or no answer is a failure: the chips say whose default it is
    ("Default (Opus 5.5's own default)", "Default (your account's default)") without naming a level or model.
 
-**Not tried:** managed settings (needs admin rights), a logged-in account's default model, and a provider other than
-Anthropic's API.
+**Not tried:** managed settings from an admin source other than the managed file (16a has that run), a
+logged-in account's default model, and a provider other than Anthropic's API.
 
 ## 17. Hook events and the to-do list
 
@@ -2064,7 +2149,8 @@ and a `Stop` hook that printed a line. Four throwaway sessions; their logs, proj
   `"non_execution_kind":"permission-rule"`. The `result` lists it in `permission_denials`. Claude read the reason and
   said in its reply that a hook had blocked the command.
 - Nothing about hooks goes to the session's log beyond the error tool result, so the log alone cannot say a hook ran.
-  (2.1.333 adds a field to that result's record; see the next part.)
+  (2.1.333 adds a field to that result's record; see the next part. SessionStart hooks are logged in 2.1.340; see
+  "SessionStart hooks" below.)
 
 #### A hook that refuses in JSON (SA-141)
 
@@ -2099,6 +2185,57 @@ sessions, one each for `hookSpecificOutput.permissionDecision: "deny"` (with a `
 
 `continue: false`, which stops Claude rather than refusing one call, was not tried.
 
+#### SessionStart hooks: when they come, and the log (SA-417)
+
+Tested on 2026-12-09 against `2.1.340`, the native `claude.exe` on Windows 11, `haiku`, with the chat's own flags plus
+`--include-hook-events`, `--setting-sources project` and `--strict-mcp-config`, in a throwaway folder: once with three
+SessionStart hooks that finished after about 0.3 s, 0.9 s and 1.8 s and a prompt asking for two Bash calls and then a
+word, and once with four: exit code 1, JSON with a `systemMessage`, JSON with only `additionalContext`, and exit code 2.
+Startup, resume and compact records from Chat here sessions' own logs (`entrypoint: "sdk-cli"`) were read as well.
+
+- **On stdout** every SessionStart `hook_response` comes right after the process starts, before the turn's `init` and
+  before the prompt's replay, in the order the hooks **finish**, not the order they are listed in. Chat here starts the
+  process when a message is sent, so they arrive after that message's bubble and before Claude's first word.
+- **In the log** each run is an `attachment` record, written as it finishes, in the same order:
+
+  ```json
+  {"type":"attachment","attachment":{"type":"hook_success","hookName":"SessionStart:startup","toolUseID":"<id>","hookEvent":"SessionStart","content":"<stdout, or a <persisted-output> 2 KB preview>","stdout":"<all of it>","stderr":"","exitCode":0,"command":"<command>","durationMs":492,"hookKinds":["ProjectHookText"]},"uuid":"<uuid>","…":"…"}
+  {"type":"attachment","attachment":{"type":"hook_non_blocking_error","hookName":"SessionStart:startup","toolUseID":"<id>","hookEvent":"SessionStart","stderr":"Failed with non-blocking status code: <stderr, or No stderr output>","stdout":"<stdout>","exitCode":1,"command":"<command>","durationMs":362},"…":"…"}
+  {"type":"attachment","attachment":{"type":"hook_cancelled","hookName":"SessionStart:startup","toolUseID":"<id>","hookEvent":"SessionStart","command":"<command>","durationMs":2333,"timedOut":true,"timeoutMs":2000},"…":"…"}
+  ```
+
+  Every hook of one start shares the `toolUseID`. A stderr may instead start `[<command>]: `. Exit code 2 is a
+  `hook_non_blocking_error` too: SessionStart cannot block. A JSON `systemMessage` adds a `hook_system_message`
+  (`content`) beside its `hook_success`, and JSON `additionalContext` a `hook_additional_context`; both say again what
+  the `hook_success` has. The record uuids differ from the stream's `hook_response` uuids.
+- **Where in the log:** a new session's come first in the file (`parentUuid` null for the first); a resume's and a
+  compaction's just before the next `user` record. So by the time the prompt's record is logged, its start's hooks are.
+
+### What the chat and the transcript do with SessionStart hooks (SA-417)
+
+One start's SessionStart hooks are one collapsed row at the head of the reply, "SessionStart hooks (3)", or "(3, 1
+failed)" when any failed, which opens to each hook's line in the order they finished (`renderStartHooks` in
+`src/loggedHooks.ts`). The same markup live and logged, so the log taking over moves nothing and changes no size:
+
+- **Logged** (`parseTranscript`): `hook_success`, `hook_non_blocking_error` and `hook_cancelled` attachments whose
+  hook is a SessionStart one (main thread only) are read by the same rule as `hookRun` (`loggedStartHook`), from the
+  full `stdout`, with Claude Code's stderr prefixes and its `No stderr output` taken off, so a hook says the same words
+  on both sides. A quiet hook, or one with only `additionalContext`, shows nothing. They are kept until the next prompt
+  or command, whose reply then opens with them (an assistant entry with a `hooks` part is placed as soon as the prompt
+  is, and Claude's records join it; the entry takes the time of Claude's first record, not the prompt's). In a forked
+  log, a `<synthetic>` "No response requested." that lands first in that entry is still dropped when the other
+  branch's answer comes, and the row moves to the head of that answer. A later start before any prompt replaces an earlier one (a different
+  `toolUseID`); a start with no prompt after it shows nothing yet. This holds for every session, run in a terminal too.
+- **Live** (`LiveChat.startHook`): SessionStart `hook_response`s gather in one row after the newest sent bubble,
+  whose id it keeps. The row goes at the log read that drops that bubble, since the log then has its hooks too, and
+  never at the turn's `result`. A SessionStart exit code 2 reads "failed (exit code 2)", not "blocked this", as the log
+  has it. A start with no bubble before it (a compaction in the middle of a turn) goes with its turn, as other hook
+  lines that only printed something do; its logged row then appears at the next prompt, a small move in a rare case.
+- **The page** keeps a row the user opened open (`hooksOpen` in `media/transcript.js`, by `data-hooks-key`, a hash of
+  the lines), when the live reply is drawn again and when the logged row takes the live one's place.
+
+Other hooks (PreToolUse, UserPromptSubmit, Stop, …) keep their own lines as item 1 below says.
+
 ### The to-do list
 
 **In this build neither to-do tool is on by default.** With `haiku` and no settings, `init`'s `tools` listed neither
@@ -2132,7 +2269,7 @@ The `TaskCreate` result's `tool_use_result` is `{"task":{"id":"1","subject":…}
 ### What the chat does with this (SA-121)
 
 1. **Hook notices.** `chatArgs` passes `--include-hook-events`. Each `hook_response` is read by `hookRun` in
-   `src/claudeChat.ts`: exit code 2, or a block or deny in JSON on stdout, is **blocked**; another non-zero exit code,
+   `src/loggedHooks.ts` (SessionStart ones go in their start's row instead, see above): exit code 2, or a block or deny in JSON on stdout, is **blocked**; another non-zero exit code,
    or an `error` or `cancelled` outcome, is **failed**; exit code 0 with something printed **ran**. A hook that ran and
    printed nothing is not shown, since a notice for every quiet `Stop` or prompt hook would bury the reply.
    `hook_started` is never shown. The notice is one small line where it happened in the reply: "PreToolUse:Bash hook
@@ -2386,8 +2523,8 @@ that also sent one short `haiku` turn. The folder was deleted afterwards.
   bare name as an installed plugin's skill (`<plugin>:<plugin>`, with the bare name as its alias). It was listed the
   other way round: as `anthropic-skills:<name>`, with the bare name as its alias.
 - **The first turn's `init`** lists all 14 in `slash_commands` and `skills` as `anthropic-skills:<name>`, whichever
-  way the reply had them. The reply's details stay keyed by the reply's names, so after that turn a bare-named one has
-  no description in the menu (SA-321).
+  way the reply had them. The reply's details are keyed by the reply's names, so a bare-named one is in them only as
+  an alias of `<name>`.
 - **Not seen:** the bundle has a second prefix, `claude-ai:`, in a function that normalises names. It was in no list
   here, so it is not handled. A plugin that follows synced skill state may also carry `anthropic-skills:` names; the
   bundle treats them as skills too, but none was seen.
@@ -2397,6 +2534,19 @@ or any of its `aliases` starts with `anthropic-skills:` (in any case) is marked 
 That covers both shapes above, needs no account folder, and does not depend on which form won a collision. The synced
 folder is not read: it would have to guess which form is the name. A `descriptionEnding` alone marks nothing, since a
 synced plugin's command has the same one.
+
+**Which name the menu shows (SA-321).** The menu's rows are the names the current list has, and the reply's details
+only add to them:
+
+- **Before the first message** the list is the probe's reply, so a synced skill's row is the reply's name: `/<name>`
+  for most, `/anthropic-skills:<name>` for one whose bare name collides. Its aliases are the other form.
+- **After the first turn** the list is that turn's `init`, so every synced skill's row is `/anthropic-skills:<name>`.
+  `init` is what the process says it takes, and in a collision the bare name is another command's, so the row is not
+  renamed back. `withDetails` gives an `init` name the reply has only as an alias that entry's details (description,
+  argument hint, `builtin`), with the entry's name first among its aliases, so the row keeps its description and typing
+  the bare name still finds it. It takes nothing when two entries have the alias (in the collision above, the synced
+  skill and the plugin's skill both alias `<name>`, so a bare `<name>` would get neither), or when the entry's own name is in the list too, as a name listed
+  beside its alias is a command of its own.
 
 ### A `/name` later in the message (SA-188)
 
@@ -2451,8 +2601,9 @@ turn; the folder was deleted afterwards.
 
 - **Where it is listed.** `init` listed `mcp__probe__codeword` in `slash_commands`, not in `skills`, with the server in
   `mcp_servers` as `{"name":"probe","status":"connected","source":"dynamic"}`. The `initialize` reply, answered before
-  the server connected, did not list it, and neither did a `system`/`commands_changed` event (`commands`, the same
-  entry shape as the reply's) that came before `init`. The server was sent `initialize`, then `prompts/list`.
+  the server connected, did not list it. The server was sent `initialize`, then `prompts/list`. (A
+  `system`/`commands_changed` event came before `init` too; it does list the prompt, under another name: see SA-326
+  below.)
 - **At the start of the message** (`/mcp__probe__codeword` alone) it ran: the replay was
   `<command-message>mcp__probe__codeword</command-message>\n<command-name>/mcp__probe__codeword</command-name>`, the
   server was sent `prompts/get` for `codeword`, and the answer was the codeword, with no tool call.
@@ -2466,12 +2617,82 @@ turn; the folder was deleted afterwards.
 So an MCP prompt runs only at the start of a message: the Skill tool refuses it, and Claude has no other way to load it.
 The mid-message refusal comes from the tool, not from the model's judgement, though this was one run on `haiku`.
 
+**Where an MCP prompt's description is (SA-326).** Checked on 2026-12-08 against `2.1.340`, the native `claude.exe` on
+Windows 11, `haiku`, with the same flags and a synthetic stdio server like SA-320's (one prompt, `codeword`, described
+`Synthetic probe prompt that asks for a codeword`, one optional argument). Each run sent `initialize` at once, a
+one-line user message (`Say ok.`) at once or 6 s later, and a second `initialize` after the turn's `result`. Two runs of
+one turn; the folder was deleted afterwards.
+
+- **The `initialize` reply at start never lists it**, by either name, in both runs: it came at about 1 s, before the
+  server connected. The chat sends `initialize` only at the start, so the chat never sees the prompt there.
+- **A `system`/`commands_changed` event follows,** about 0.2 s after the reply and before `init`, with the user message
+  sent at once or 6 s later: one event in these runs, which had one server (with more servers there is one per server
+  that connects; see SA-399 below). Its keys are `type`, `subtype`, `commands`, `uuid`, `session_id` and `written_at`,
+  and `commands` is the reply's list (entries shaped like the reply's) plus one entry:
+
+  ```json
+  {"name":"probe:codeword (MCP)","description":"Synthetic probe prompt that asks for a codeword","argumentHint":""}
+  ```
+
+  So it does carry the description, but under a **display name**, `<server>:<prompt> (MCP)`, not the
+  `mcp__<server>__<prompt>` that `init`'s `slash_commands` lists and that runs. SA-320's note that this event did not
+  list the prompt looked only for `mcp__` names. The argument was not in `argumentHint`.
+- **A second `initialize` after the turn** lists the same `probe:codeword (MCP)` entry, so the reply has the prompt
+  once the server has connected, under the display name too.
+
+**How a display name maps to the `mcp__` name (SA-399).** Checked on 2026-12-09 against `2.1.340`, the native
+`claude.exe` on Windows 11, `haiku`, with the same flags and several synthetic stdio servers (no tools, prompts named on
+the command line, each described `Synthetic probe prompt <name>`). Each run sent `initialize`, `Say ok.`, and a second
+`initialize` after `result`. Two runs; the folder was deleted afterwards.
+
+| Server / prompt | `commands_changed` entry name | `init` `slash_commands` name |
+|---|---|---|
+| `probe-dash_Under` / `plain` | `probe-dash_Under:plain (MCP)` | `mcp__probe-dash_Under__plain` |
+| `probe.dots` / `code.word` | `probe.dots:code.word (MCP)` | `mcp__probe_dots__code.word` |
+| `probe.dots` / `a__b` | `probe.dots:a__b (MCP)` | `mcp__probe_dots__a__b` |
+| `probe.dots` / `x:y` | `probe.dots:x:y (MCP)`, with `aliases: ["mcp__probe_dots__x:y"]` | `mcp__probe_dots__x:y` |
+| `probe.dots` / `slash/name` | `probe.dots:slash/name (MCP)` | `mcp__probe_dots__slash/name` |
+| `probe.dots` / `Mixed` | `probe.dots:Mixed (MCP)` | `mcp__probe_dots__Mixed` |
+| `prōbe` / `plain` | `prōbe:plain (MCP)` | `mcp__pr_be__plain` |
+| `probe spaced` / `plain` | `mcp__probe_spaced__plain` (no display name) | `mcp__probe_spaced__plain` |
+| any server / `Mixed Case`, `say hi` | not listed | not listed |
+
+- **The server name is normalised**: every character outside `[A-Za-z0-9_-]` becomes `_`, case kept. **The prompt
+  name is not**: dots, colons, slashes, `__` and case all stay.
+- **A server name with a space** is listed under its `mcp__` name, not a display name. **A prompt name with a space**
+  is listed nowhere.
+- **One `commands_changed` per server that connects**, each with the whole list so far (2 or 3 per run here, with 2
+  or 3 servers), all before `init` in these runs. A server slow to connect could send its event after `init`.
+- The second `initialize` lists the same entries.
+- Not checked: a server name with a character outside the Basic Multilingual Plane (an emoji), which may become one
+  `_` or two.
+
+What the chat does with this (`mcpDetailsFromCommandsChanged` in `src/slashCommands.ts`, `commandsChanged` in
+`src/claudeChat.ts`): it reads every `commands_changed` event a chat's process sends and keeps the MCP prompts'
+details by `mcp__` name, adding each event's to the ones before (a later event wins for a name both give), never in
+their place. An entry under an `mcp__` name, or with an `mcp__` alias, is taken as that name. A display name gives a
+name for each place its `<server>:<prompt>` could split, since a server name may hold a colon; only a name the `init`
+list has is ever shown, so a wrong split costs nothing, and a name two entries give different details for is dropped:
+a row with no description is better than one with another prompt's. The `initialize` reply's commands in the event,
+and entries of another shape, are skipped. The details go with the `init` list to the folder's stored list, and an
+event after `init` sends that list again. The `/` menu's probe starts no MCP server, so the stored descriptions stay
+across a probe (`withMcpPrompts`). The e2e stand-in sends one event after its `initialize` reply, as Claude Code does,
+and `slash-menu-skill-added` checks the MCP prompt's row shows its description before and after a probe.
+
+**An MCP prompt's name may hold a `/` (SA-403).** Since the prompt part is kept as it is, `init` can list
+`mcp__probe_dots__slash/name`. Every other name the chat reads (`slash_commands`, `skills`, `terminal_slash_commands`,
+the `initialize` reply's names and aliases, and the stored lists) keeps the rule `[A-Za-z0-9][\w.:-]{0,79}`, with no
+`/`; a name starting `mcp__` may also hold `/`, at the same length (`MCP_NAME` in `src/slashCommands.ts`). The menu
+lists it under that name, and picking it puts the whole name in the box. Since the `/word` the menu opens for has no
+second `/` (below), a word starting `mcp__` is the exception: typing on past its `/` keeps the menu open.
+
 What the chat does with this (`slashAt` and `insertSlash` in `media/mentions.js`, `slashTyped` in
 `media/transcript.js`):
 
 1. **Where.** The menu opens for the `/word` the cursor is at the end of: a `/` at the start of the box or after
    whitespace, then no whitespace and no second `/` up to the cursor, and whitespace or the end of the
-   box after it. A `/` in a word, a path or a link (`src/a`, `http://`) opens nothing.
+   box after it. A `/` in a word, a path or a link (`src/a`, `http://`) opens nothing. A word starting `mcp__` may
+   hold a second `/`, as an MCP prompt's name can (SA-403).
 2. **What.** At the start of the box, the whole list, as before. Later, the rows Claude Code's `init` marks as skills
    (built-in ones included), and, since SA-194, the commands the `initialize` reply lists without `builtin: true`
    (a folder's, the user's and plugins' own, which Claude loads the same way; see below). None of Chat here's own,
@@ -2626,6 +2847,21 @@ run for the confirm, then `rewind_conversation`, then `rewind_files` without `dr
 "reason":"stale_target"}`) unless the request also names the latest prompt the client has shown, as
 `last_seen_user_message_uuid`. Chat here always sends it. With it, the request works in a process just started with
 `--resume` and no turn yet. Section 7 of the note has the probes.
+
+Code Only (SA-330) sends `rewind_files` without `dry_run` alone, after the same dry run: the files go back, and the
+conversation is left as it is.
+
+**`/rewind` sent as a turn** (SA-330, tested on 2026-12-08 against `2.1.340`, `haiku`, a throwaway folder, with
+checkpointing on, after one ordinary turn in the same process): it is not run. No API call is made, nothing is
+rewound, and the turn ends at once. The log gets the command and its answer as `local_command` records:
+
+```json
+{"type":"system","subtype":"local_command","content":"/rewind","…":"…"}
+{"type":"system","subtype":"local_command","content":"<local-command-stdout>/rewind isn't available in this environment.</local-command-stdout>","…":"…"}
+```
+
+Chat here does not send `/rewind` (or `/rewind` with words after it): it stays in the box, and the tab says to use
+the Rewind button on a prompt.
 
 ## 22. The open file and selected lines: `<ide_selection>` and `<ide_opened_file>` (SA-345)
 
