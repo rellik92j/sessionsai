@@ -79,3 +79,16 @@ test('with no vault open, vault:KEY matches nothing and -vault:KEY everything', 
   // Queries without vault: are unchanged by the new argument.
   assert.ok(fieldsMatch(parseQuery('has:pr'), { prUrl: 'x' }));
 });
+
+test('the Search Sessions pick marks every vault:KEY hit, worked on or touched (SA-461)', () => {
+  const { vaultMark } = require('../out/vaultSessionLinks');
+  assert.equal(vaultMark(undefined), '', 'no vault: term, no mark');
+  assert.equal(vaultMark([]), '');
+  assert.equal(vaultMark([{ key: 'SYN-1', role: 'owned' }]), '$(tasklist) worked on SYN-1');
+  assert.equal(vaultMark([{ key: 'SYN-9', role: 'touched' }]), '$(eye) touched SYN-9');
+  assert.equal(
+    vaultMark([{ key: 'SYN-2', role: 'owned' }, { key: 'SYN-9', role: 'touched' }, { key: 'SYN-3', role: 'touched' }]),
+    '$(tasklist) worked on SYN-2 · $(eye) touched SYN-9 · $(eye) touched SYN-3',
+    'one mark per item, in the order typed',
+  );
+});

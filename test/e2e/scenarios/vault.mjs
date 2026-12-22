@@ -1421,7 +1421,8 @@ function sessionLinkScenarios() {
   return [
     {
       // vault:KEY in the sidebar search (SA-456): the session on the item's branch and one that only commented on it,
-      // the second marked "touched"; with a word as well, only the sessions both hold for.
+      // the second marked "touched"; with a word as well, only the sessions both hold for. Then the same in the Search
+      // Sessions quick pick (SA-461).
       name: 'vault-session-search',
       prompt: searchPrompt,
       log: (x) => linkedLog(x, { prompt: searchPrompt, branch: LINK_BRANCH.search }),
@@ -1480,6 +1481,38 @@ function sessionLinkScenarios() {
             } finally {
               await side.fill('#q', '');
               await side.press('#q', 'Escape');
+            }
+            // The same search in SessionsAI: Search Sessions… (SA-461), while the sidebar holds the vault: the same two
+            // sessions, the reviewer's marked touched at the start of its description and the owner's worked on.
+            await openCommandPalette(ctx.page);
+            await ctx.page.keyboard.type('SessionsAI: Search Sessions');
+            const widget = ctx.page.locator('.quick-input-widget');
+            const command = widget.locator('.quick-input-list .monaco-list-row').filter({ has: ctx.page.locator('.label-name', { hasText: /^\s*SessionsAI: Search Sessions…\s*$/ }) }).first();
+            await command.waitFor({ state: 'visible', timeout: 10_000 });
+            await command.click();
+            const input = widget.locator('.quick-input-box input').first();
+            await waitFor('the session search picker', async () => ((await input.getAttribute('placeholder')) || '').includes('vault:SA-12'), 10_000, 150);
+            try {
+              await ctx.page.keyboard.type(`vault:${LINKED.search}`);
+              const rows = () =>
+                widget.locator('.quick-input-list .monaco-list-row').evaluateAll((els) =>
+                  els.map((r) => ({
+                    label: (r.querySelector('.label-name')?.textContent || '').trim(),
+                    description: (r.querySelector('.label-description')?.textContent || '').replace(/\s+/g, ' ').trim(),
+                  })),
+                );
+              const reviewer = 'E2E vault search reviewer session';
+              const want = JSON.stringify([reviewer, searchPrompt].sort());
+              await waitFor(`the picker to list ${want}`, async () => JSON.stringify((await rows()).map((r) => r.label).sort()) === want, 15_000).catch(async () => {
+                throw new Error(`the picker lists ${JSON.stringify(await rows())}, not ${want}`);
+              });
+              const listed = await rows();
+              const touched = listed.find((r) => r.label === reviewer).description;
+              const owned = listed.find((r) => r.label === searchPrompt).description;
+              assert(touched.startsWith(`touched ${LINKED.search} · `), `the reviewer's row says "${touched}"`);
+              assert(owned.startsWith(`worked on ${LINKED.search} · `) && !owned.includes('touched'), `the owner's row says "${owned}"`);
+            } finally {
+              await ctx.page.keyboard.press('Escape');
             }
           });
         } finally {

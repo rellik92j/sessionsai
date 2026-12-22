@@ -37,7 +37,8 @@
 //                 after the turn ends, takes in messages passed on to it, and ends by itself later ("quick": sooner)
 //   "background shells" two Bash calls with `run_in_background: true` (SA-294), each launched as Claude Code 2.1.337
 //                 launches one (task_started, local_bash, backgrounded; the result's backgroundTaskId), then a one-line
-//                 reply; the shells "run" until stopped. Noted as `shells-running` with their task ids
+//                 reply; the shells "run" until stopped. Noted as `shells-running` with their task ids; "background
+//                 shells that report" (SA-439): stopping one queues a turn of the stand-in's own (shellReportTurn)
 // A stop_task control request stops either kind of subagent where it is (SA-280): its task events at once, its log and
 // meta file as Claude Code leaves a stopped run's; a foreground one's call gets Claude Code's stop text as its result
 // and the turn goes on, and a background one's stop starts a turn of its own (stoppedTurn). Noted as `stop-task` and
@@ -76,9 +77,11 @@
 // as a meta record, as Claude Code does.
 // While <CLAUDE_CONFIG_DIR>/e2e-session-start-hooks lists hooks, each process runs them as its SessionStart hooks
 // before its first turn (sessionStartHooks, SA-417).
-// "until released" in a slow reply's message makes it hold after HELD_LINES lines, and in a "long tool" message makes
-// its tool run, until <CLAUDE_CONFIG_DIR>/e2e-release-<session id> exists (the scenario writes it once in position) or
-// an interrupt comes; noted as `reply-held` and `reply-released` (SA-384).
+// "until released" in a slow reply's message makes it hold after HELD_LINES lines, in a "long tool" message makes
+// its tool run, in a "background agent" message makes the report's own turn hold after its first line (SA-466), and
+// in a "todo" message makes the turn hold after each TodoWrite (SA-470),
+// until <CLAUDE_CONFIG_DIR>/e2e-release-<session id> exists (the scenario writes it once in position) or an interrupt
+// comes; noted as `reply-held` and `reply-released` (SA-384).
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
 // closed, before it exits: a window in which the reply is over but the process is still there.
 // An interrupt control request stops either script where it is, as Claude Code does.
@@ -1483,9 +1486,9 @@ async function planReply(started, n) {
 }
 
 /** A closing text block and the turn's result. */
-async function closingText(started, messageId, lines) {
+async function closingText(started, messageId, lines, holdAfter = 0) {
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
-  const { text, cut } = await streamText(messageId, 0, lines);
+  const { text, cut } = await streamText(messageId, 0, lines, LINE_MS, holdAfter);
   if (cut) {
     return interrupted(started, messageId, text);
   }
@@ -1498,9 +1501,11 @@ async function closingText(started, messageId, lines) {
 
 /**
  * A "todo" turn: three TodoWrite calls in Claude Code's shape (doc section 17), TODO_STEP_MS apart: three steps with the
- * first in progress, then the first done and the second in progress, then all done. Then a short reply.
+ * first in progress, then the first done and the second in progress, then all done. Then a short reply. With `held`
+ * ("until released" in the message, SA-470), it holds after each call until the scenario releases it, in place of
+ * TODO_STEP_MS, so three releases see it through.
  */
-async function todoReply(started, n) {
+async function todoReply(started, n, held) {
   const steps = [
     ['in_progress', 'pending', 'pending'],
     ['completed', 'in_progress', 'pending'],
@@ -1519,7 +1524,8 @@ async function todoReply(started, n) {
     toolCall(`msg_e2e_${n}t${k}`, toolUseId, 'TodoWrite', { todos }, { type: 'tool_result', tool_use_id: toolUseId, content }, { log: { toolUseResult: useResult }, out: { tool_use_result: useResult } })();
     note('todo-write', { step: k + 1 });
     before = todos;
-    await sleep(TODO_STEP_MS);
+    if (held) await holdUntilReleased();
+    else await sleep(TODO_STEP_MS);
   }
   return closingText(started, `msg_e2e_${n}z`, ['All three steps are done.']);
 }
@@ -1805,9 +1811,10 @@ const BACKGROUND_AGENT_MS = 2500;
 /**
  * A "background agent" turn (SA-233): an Agent call with `run_in_background: true`, whose result says it was launched,
  * and a short reply that ends the turn. BACKGROUND_AGENT_MS later the agent reports back, and Claude Code starts a turn
- * of its own for the report, ahead of any line written meanwhile (handbackTurn).
+ * of its own for the report, ahead of any line written meanwhile (handbackTurn). With `held` ("until released" in the
+ * message, SA-466), that turn holds after its first line until the scenario releases it.
  */
-async function backgroundAgentReply(started, n) {
+async function backgroundAgentReply(started, n, held = false) {
   const toolUseId = `toolu_e2e_${n}`;
   const agentId = `ae2e${sessionId.replace(/[^a-f0-9]/g, '').slice(-8)}${String(n).padStart(4, '0')}`;
   const launched = toolCall(
@@ -1820,7 +1827,7 @@ async function backgroundAgentReply(started, n) {
   );
   launched();
   setTimeout(() => {
-    queue.unshift({ handback: { agentId, toolUseId: `toolu_e2e_${n}_back` } });
+    queue.unshift({ handback: { agentId, toolUseId: `toolu_e2e_${n}_back`, held } });
     void pump();
   }, BACKGROUND_AGENT_MS).unref?.();
   return closingText(started, `msg_e2e_${n}b`, ['The agent is counting the notes in the background.']);
@@ -1829,9 +1836,9 @@ async function backgroundAgentReply(started, n) {
 /**
  * The turn Claude Code starts by itself for a background agent's report: its `init`, the report as a replay with
  * `isSynthetic` (handBack), and a reply about it, streamed slowly, then its own `result`. Noted as `handback-turn-start`
- * and `turn-end`.
+ * and `turn-end`. `held` holds it after the first line (holdUntilReleased).
  */
-async function handbackTurn({ agentId, toolUseId }) {
+async function handbackTurn({ agentId, toolUseId, held = false }) {
   const n = ++turnSeq;
   const started = Date.now();
   turn = { interrupted: false };
@@ -1839,7 +1846,7 @@ async function handbackTurn({ agentId, toolUseId }) {
   out({ type: 'system', subtype: 'init', session_id: sessionId, model, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
   await sleep(150);
   handBack(agentId, SUBAGENT_REPLY, toolUseId, true);
-  await closingText(started, `msg_e2e_${n}a`, ['The background agent reported back.', 'It says the notes have three lines.', 'Nothing else to do there.', 'That is all.']);
+  await closingText(started, `msg_e2e_${n}a`, ['The background agent reported back.', 'It says the notes have three lines.', 'Nothing else to do there.', 'That is all.'], held ? 1 : 0);
   turn = undefined;
 }
 
@@ -1891,9 +1898,10 @@ const shells = new Map();
  * A "background shells" turn (SA-294): two Bash calls with `run_in_background: true`, each as Claude Code 2.1.337 makes
  * one (doc section 1b): the call, `task_started` with `task_type: local_bash` and `is_backgrounded`, and the result
  * whose `toolUseResult.backgroundTaskId` is the task id, then a one-line reply. Writes the registry entry, so the
- * notice lists the shells as this chat's. Noted as `shells-running`.
+ * notice lists the shells as this chat's. Noted as `shells-running`. `report`: "background shells that report"
+ * (SA-439), whose stop queues a turn of the stand-in's own (shellReportTurn).
  */
-async function backgroundShellsReply(started, n) {
+async function backgroundShellsReply(started, n, report = false) {
   register();
   const specs = [
     { command: 'npm run watch -- --notes', description: 'Watch the stand-in notes' },
@@ -1911,7 +1919,7 @@ async function backgroundShellsReply(started, n) {
     });
     out({ type: 'system', subtype: 'task_started', task_id: taskId, task_type: 'local_bash', tool_use_id: toolUseId, description: spec.description, is_backgrounded: true, uuid: randomUUID(), session_id: sessionId });
     done();
-    shells.set(taskId, { toolUseId, description: spec.description });
+    shells.set(taskId, { toolUseId, description: spec.description, report });
     ids.push(taskId);
     await sleep(100);
   }
@@ -1934,6 +1942,38 @@ function stopShell(taskId) {
   const output = path.join(path.dirname(logFile), sessionId, 'tasks', `${taskId}.output`);
   const text = `<task-notification>\n<task-id>${taskId}</task-id>\n<tool-use-id>${shell.toolUseId}</tool-use-id>\n<output-file>${output}</output-file>\n<status>killed</status>\n<summary>Task "${shell.description}" was stopped by the user or by the app connected to this session</summary>\n</task-notification>`;
   appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: now(), sessionId, content: text }) + '\n');
+  if (shell.report && !queue.some((q) => q.shellReport)) {
+    // "background shells that report" (SA-439): a turn the stand-in runs by itself, queued at once and started
+    // SHELL_REPORT_DELAY_MS later, so a rewind_conversation sent meanwhile is refused with commands_queued. One turn
+    // for the first such shell stopped.
+    queue.push({ shellReport: { taskId, toolUseId: shell.toolUseId, description: shell.description, text } });
+    setTimeout(() => void pump(), SHELL_REPORT_DELAY_MS);
+  }
+}
+
+/** How long after the stop the turn a reporting shell's stop queues starts (SA-439). */
+const SHELL_REPORT_DELAY_MS = 1000;
+/** How long that turn holds before its reply: time to look at both message boxes while the rewind waits on it. */
+const SHELL_REPORT_HOLD_MS = 5000;
+
+/**
+ * The turn a stopped "background shells that report" shell queues (SA-439): a test device, standing for any turn
+ * Claude Code queues by itself while a rewind waits (the probe saw one after an agent's stop, docs/dev/
+ * rewind-and-checkpoints.md). Its prompt is the shell's `<task-notification>`, as stoppedTurn's is, then it holds
+ * SHELL_REPORT_HOLD_MS and gives a one-line reply. Noted as `shell-report-turn-start` and `turn-end`.
+ */
+async function shellReportTurn({ taskId, text }) {
+  const n = ++turnSeq;
+  const started = Date.now();
+  turn = { interrupted: false };
+  note('shell-report-turn-start', { taskId });
+  out({ type: 'system', subtype: 'init', session_id: sessionId, model, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
+  const origin = { kind: 'task-notification' };
+  const uuid = logRecord({ type: 'user', message: { role: 'user', content: text }, origin });
+  out({ type: 'user', message: { role: 'user', content: text }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: now(), isReplay: true, isSynthetic: true, origin });
+  await sleep(SHELL_REPORT_HOLD_MS);
+  await closingText(started, `msg_e2e_${n}a`, ['The background shell was stopped.']);
+  turn = undefined;
 }
 
 /** How long a "messageable agent" turn's agent spends on each of its steps. */
@@ -2175,7 +2215,7 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/\blong tool\b/i.test(text)) {
     await longToolReply(started, n, /\buntil released\b/i.test(text));
   } else if (/\btodo\b/i.test(text)) {
-    await todoReply(started, n);
+    await todoReply(started, n, /\buntil released\b/i.test(text));
   } else if (/\bhook\b/i.test(text)) {
     await hookReply(started, n, /slowly/i.test(text));
   } else if (/\bforeground subagent\b/i.test(text)) {
@@ -2188,11 +2228,11 @@ async function runTurn(text, blocks, composed = false) {
       /\bwith a type\b/i.test(text),
     );
   } else if (/\bbackground agent\b/i.test(text)) {
-    await backgroundAgentReply(started, n);
+    await backgroundAgentReply(started, n, /\buntil released\b/i.test(text));
   } else if (/\bmessageable agent\b/i.test(text)) {
     await messageableAgentReply(started, n, /\bquick\b/i.test(text));
   } else if (/\bbackground shells\b/i.test(text)) {
-    await backgroundShellsReply(started, n);
+    await backgroundShellsReply(started, n, /\bbackground shells that report\b/i.test(text));
   } else {
     await slowReply(started, n, /limits/i.test(text), /\bslowly\b/i.test(text), /\buntil released\b/i.test(text));
   }
@@ -2219,6 +2259,8 @@ async function pump() {
       await handbackTurn(next.handback);
     } else if (next.stoppedNote) {
       await stoppedTurn(next.stoppedNote);
+    } else if (next.shellReport) {
+      await shellReportTurn(next.shellReport);
     } else {
       await runTurn(next.text, next.content, next.composed);
     }

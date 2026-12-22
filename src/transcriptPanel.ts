@@ -56,6 +56,7 @@ import {
   rewindCodeNotice,
   rewindConfirm,
   rewindDoneNotice,
+  rewindConversationAfterStops,
   rewoundImages,
   stopFirstRefusal,
 } from './chatRewind';
@@ -95,6 +96,7 @@ import {
   COPILOT_RUN_STOP_REASON,
   RUN_FINISHED_REASON,
   RUN_NO_CHAT_REASON,
+  runEnded,
   runMessageBlock,
   RunUnsent,
   SHELL_STOP_FINISHED_REASON,
@@ -324,6 +326,11 @@ interface TranscriptTab {
   liveTimer?: NodeJS.Timeout;
   /** The background subagents and shells the log has no end for, as last read. */
   tasks?: RunningTask[];
+  /**
+   * The agents a conversation rewind ended, by agent id, as the session's log was last read (SA-439): their runs'
+   * message boxes are off whatever their own logs say. Undefined in a run's tab and before the log is read.
+   */
+  rewoundAgents?: Set<string>;
   /** The "live elsewhere" notice as the page last got it. */
   liveHtml?: string;
   /** Watches the session's subagent logs, so the details panel's subagent rows follow a running one. */
@@ -3564,6 +3571,9 @@ export class TranscriptPanels {
     this.clearNotice(tab);
     tab.rewinding = true;
     this.postChatState(tab);
+    // The session's run views hold their messages too until it ends (SA-439): one passed on meanwhile would be a turn
+    // of the main session, which the rewind then cuts.
+    this.refreshRunBoxes(tab.session);
     try {
       if (!tab.chat?.active && !(await this.mayStartChat(tab))) {
         return;
@@ -3636,24 +3646,20 @@ export class TranscriptPanels {
       if (tab.disposed) {
         return;
       }
-      let conversation = await chat.rewindConversation(uuid, seen);
-      if (!conversation.rewound && stopped !== undefined && (conversation.reason === 'commands_queued' || conversation.reason === 'turn_running')) {
-        // A turn Claude Code runs by itself after a stop (as for a stopped agent) refuses the rewind until it ends: once
-        // it has, the rewind is tried again, once.
-        e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'retry', reason: conversation.reason });
-        const why = await chat.waitForRewind(STOP_THEN_REWIND_START_MS, STOP_THEN_REWIND_CAP_MS);
-        if (tab.disposed) {
-          return;
+      // A turn Claude Code runs by itself after a stop (as for a stopped agent) refuses the rewind until it ends: once it
+      // has, the rewind is tried again, once (rewindConversationAfterStops).
+      const step = await rewindConversationAfterStops({
+        stopped,
+        rewind: () => chat.rewindConversation(uuid, seen),
+        wait: () => chat.waitForRewind(STOP_THEN_REWIND_START_MS, STOP_THEN_REWIND_CAP_MS),
+        gone: () => !!tab.disposed,
+        onRetry: (reason) => e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'retry', reason }),
+      });
+      const conversation = step.conversation;
+      if (!conversation) {
+        if (step.notice) {
+          chat.rewindNotice(step.notice, 'error');
         }
-        if (why) {
-          chat.rewindNotice(stopFirstRefusal(stopped, why), 'error');
-          return;
-        }
-        conversation = await chat.rewindConversation(uuid, seen);
-      }
-      if (!conversation.rewound) {
-        const error = (conversation.error ?? '').replace(/\.?\s*$/, '.');
-        chat.rewindNotice(stopped !== undefined ? stopFirstRefusal(stopped, error) : `Could not rewind: ${error}`, 'error');
         return;
       }
       const files = pick === REWIND_BOTH ? await chat.rewindFiles(uuid, false) : undefined;
@@ -3670,6 +3676,7 @@ export class TranscriptPanels {
       if (!tab.disposed) {
         this.postChat(tab);
       }
+      this.refreshRunBoxes(tab.session);
     }
   }
 
@@ -4215,14 +4222,19 @@ export class TranscriptPanels {
     const background = known ? !!known.background : run.background;
     // A background run the main session no longer lists has been reported on or stopped, whatever its own log says.
     // One a resuming process called unfinished is still listed while a process from before its launch holds the
-    // session, which may be running it (SA-306).
-    const dropped =
-      !!known?.background &&
-      !!parent?.tasks &&
-      !unorphaned(parent.tasks, this.holders(tab.session)).some((t) => t.kind === 'agent' && t.id === run.agentId);
+    // session, which may be running it (SA-306). One whose launch a rewind cut has ended too, though the re-read
+    // transcript no longer lists it and its own log may lack the interrupt row (SA-439).
+    const finished = runEnded({
+      ownFinished: !!own?.finished,
+      listedBackground: !!known?.background,
+      running: parent?.tasks ? unorphaned(parent.tasks, this.holders(tab.session)).some((t) => t.kind === 'agent' && t.id === run.agentId) : undefined,
+      cutByRewind: !!parent?.rewoundAgents?.has(run.agentId),
+    });
     // A foreground run whose call has its result in the main log has ended too.
     const returned = !!known && !known.background && !known.pending;
-    const finished = !!own?.finished || dropped;
+    // While the main session's chat rewinds, a message passed on now would be a turn the rewind cuts (SA-439).
+    const key = sessionKey(tab.session);
+    const rewinding = this.tabs().some((t) => !t.run && !t.disposed && sessionKey(t.session) === key && !!t.rewinding);
     // The same chat rule as the cards' and rows' Stop (canStopSubagents): none while another process has the session
     // open (SA-302), whose process runs the subagent. A message from here would start a second copy of it (SA-305).
     const elsewhere = this.liveElsewhere(tab.session).length > 0;
@@ -4231,7 +4243,7 @@ export class TranscriptPanels {
       this.stopping.delete(`${sessionKey(tab.session)}#${run.agentId}`);
     }
     return {
-      send: runMessageBlock({ finished, elsewhere, chat: !!parent, background }) ?? '',
+      send: runMessageBlock({ finished, rewinding, elsewhere, chat: !!parent, background }) ?? '',
       stop,
       stopping: !stop && this.stopping.has(`${sessionKey(tab.session)}#${run.agentId}`),
       // Its own log as read just now: the header's model and effort chip comes from it (SA-281).
@@ -4987,6 +4999,7 @@ export class TranscriptPanels {
         tab.copilotRuns = read.copilotRuns;
         fixImageRanges(raw, entries);
         tab.tasks = read.tasks && (await settleWaitingFromDisk(read.tasks, session.filePath, session.id));
+        tab.rewoundAgents = read.cutByRewind;
       }
     } catch (err) {
       // A live update that cannot read the log (moved, mid-rewrite) keeps the page as it is.

@@ -991,6 +991,26 @@ async function atPicker(ctx, title) {
   );
 }
 
+/**
+ * Opens the session's transcript in a new tab and waits until the extension has acted on its page's first load, so a
+ * picker opened from the page next is not closed under the scenario. Once that page has loaded, the extension focuses
+ * the tab again (`focus-on-load`, docs/dev/e2e.md), and a focus moving into the webview closes an open picker. The
+ * page's buttons can be clicked before it has loaded, so in a slow window the ⌄ menu opened first and the re-focus then
+ * closed it: the rows stayed in the page, hidden, and the click on one waited its 30 s out (SA-471).
+ */
+async function openTranscriptSettled(ctx) {
+  const since = Date.now();
+  await openTranscript(ctx);
+  const loaded = await waitFor(
+    "the extension to act on the new tab's first page load",
+    () => events(ctx.s).find((e) => e.event === 'focus-on-load' && e.session === ctx.id && e.t >= since),
+    10_000,
+  );
+  if (loaded.refocused) {
+    await waitForKeyboard(ctx, () => page(ctx), 'the new transcript tab to take the keyboard', since);
+  }
+}
+
 /** The open picker's rows: label and description. */
 const pickerRows = async (ctx) =>
   ctx.page.locator('.quick-input-list .monaco-list-row').evaluateAll((rows) =>
@@ -3273,7 +3293,7 @@ export default {
       name: 'transcript-copy-and-reveal-from-chevron',
       prompt: 'E2E transcript copy and reveal from the chevron',
       async run(ctx) {
-        await openTranscript(ctx);
+        await openTranscriptSettled(ctx);
         const TOOL = 'Continue in New Session: tool';
         const chevron = async () => {
           await (await page(ctx)).click('.topbar [data-cmd="continueInNewSessionWithModel"]');

@@ -530,12 +530,13 @@ const HELD_REPLY = 'Tell me twelve lines, until released.';
 
 /**
  * Lets the session's held turn go on (a slow reply's next lines, or a long tool's result), once the scenario is in
- * position, and waits until the stand-in has taken the release. Only a turn held since the last release counts.
+ * position, and waits until the stand-in has taken the release. Only a turn held since the last release counts. A
+ * Copilot CLI tab's stand-in looks for the file in its own home (`dir: ctx.s.copilot`, SA-470).
  */
-async function releaseReply(ctx) {
+async function releaseReply(ctx, dir = ctx.s.claudeConfig) {
   const since = events(ctx.s, ctx.id).findLast((e) => e.event === 'reply-released')?.i ?? -1;
   await waitEvent(ctx.s, ctx.id, 'reply-held', (e) => e.i > since, 10_000);
-  writeFileSync(path.join(ctx.s.claudeConfig, `e2e-release-${ctx.id}`), '');
+  writeFileSync(path.join(dir, `e2e-release-${ctx.id}`), '');
   await waitEvent(ctx.s, ctx.id, 'reply-released', (e) => e.i > since, 10_000);
 }
 
@@ -834,17 +835,32 @@ const runBox = async (ctx, agentId) =>
     };
   });
 
-/** Opens the transcript's Session details panel, if it is shut. */
-async function openSide(ctx) {
-  const page = await transcript(ctx);
-  if (!(await page.$eval('body', (b) => b.classList.contains('side-open')))) await page.click('#side-toggle');
+/**
+ * Clicks the Session details toggle until the panel is `open` (or shut). A page drawn anew (a running subagent's log
+ * growing, say) can take the frame away mid-click, and Playwright then fails with "Frame was detached" (SA-470). A new
+ * page starts with the panel shut, so the state is read again on the page now in front, and the toggle is clicked
+ * only when it is not yet as wanted.
+ */
+async function setSide(ctx, open) {
+  const gone = /Frame (was|has been) detached|Execution context was destroyed|Cannot find context with specified id/;
+  const end = Date.now() + 15_000;
+  for (;;) {
+    try {
+      const page = await transcript(ctx);
+      if ((await page.$eval('body', (b) => b.classList.contains('side-open'))) === open) return;
+      await page.click('#side-toggle', { timeout: 5_000 });
+      return;
+    } catch (err) {
+      if (!gone.test(err.message) || Date.now() > end) throw err;
+    }
+  }
 }
 
+/** Opens the transcript's Session details panel, if it is shut. */
+const openSide = (ctx) => setSide(ctx, true);
+
 /** Shuts the Session details panel, if it is open: in the e2e window it lies over the conversation. */
-async function closeSide(ctx) {
-  const page = await transcript(ctx);
-  if (await page.$eval('body', (b) => b.classList.contains('side-open'))) await page.click('#side-toggle');
-}
+const closeSide = (ctx) => setSide(ctx, false);
 
 /**
  * Presses a subagent's Stop (`press`), waits for the confirm, which names it as `name`, and answers it: `Cancel` or
@@ -1850,12 +1866,18 @@ const copilotTerminalTab = (ctx) => ctx.page.locator('.tabs-container .tab', { h
 
 /** Opens the ⌃ menu next to Send and picks Continue in terminal, checking it is there. */
 async function openToTerminalItem(ctx) {
-  const frame = await transcript(ctx);
-  if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
-  assert(
-    (await frame.$eval('#composer-menu [data-to-terminal]', (b) => b.textContent.trim())) === 'Continue in terminal',
-    'the ⌃ menu has no Continue in terminal',
-  );
+  // The item is drawn with the menu from the chat's state, so a page drawn anew just before can open it without the
+  // item for a moment; the menu is looked at again, on the page now in front, until it has it (SA-470).
+  let frame;
+  let items = '';
+  await waitFor('Continue in terminal in the ⌃ menu', async () => {
+    frame = await transcript(ctx);
+    if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
+    items = await frame.$eval('#composer-menu', (m) => [...m.querySelectorAll('button')].map((b) => b.textContent.trim()).join(' | '));
+    return (await frame.$eval('#composer-menu [data-to-terminal]', (b) => b.textContent.trim()).catch(() => '')) === 'Continue in terminal';
+  }, 5_000).catch((err) => {
+    throw new Error(`${err.message}: the menu has ${items || 'nothing'}`);
+  });
   await frame.click('#composer-menu [data-to-terminal]');
 }
 
@@ -2315,6 +2337,68 @@ const REWIND_SCENARIOS = [
         return l.rewound && !l.prompts.some((p) => p.includes(prompt) || p.includes('background shells'));
       }, 15_000);
       await waitFor('the prompt back in the box', async () => (await composerText(ctx)) === prompt, 5_000);
+      await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
+    // SA-439: Stop Them and Rewind, and a turn Claude Code queues by itself after the stops (the stand-in's "shells that
+    // report"): the first rewind_conversation is refused commands_queued, and it is tried again once that turn has
+    // ended. Meanwhile neither the main box nor the run view of an agent from a kept turn sends anything.
+    name: 'rewind-stop-then-retry',
+    prompt: 'E2E stop background shells, then retry the rewind',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a messageable agent to watch the notes.');
+      const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      // The agent's run view, open behind the session's tab: it is from a kept turn and still runs.
+      await openRun(ctx, agentId);
+      await waitFor("the run's box to take a message", async () => !(await runBox(ctx, agentId)).disabled, 15_000);
+      await (await runFrame(ctx, agentId)).click('.topbar [data-cmd="openParent"]');
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      const prompt = 'Start two background shells that report when stopped.';
+      await sendChecked(ctx, prompt);
+      const { taskIds } = await waitEvent(ctx.s, ctx.id, 'shells-running', undefined, 20_000);
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 20_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      const { box, buttons } = await rewindConfirmShown(ctx, prompt);
+      assert(buttons.includes('Stop Them and Rewind'), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Stop Them and Rewind' }).first().click();
+      const retry = await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'retry', 15_000);
+      assert(retry.reason === 'commands_queued', `the retry's record: ${JSON.stringify(retry)}`);
+      // While the rewind waits for the queued turn: the main box keeps what is typed and sends nothing.
+      const typed = 'Hold this until the rewind is done.';
+      const page = await transcript(ctx);
+      await page.fill('#composer-input', typed);
+      assert(await page.$eval('#composer-send', (b) => b.disabled), 'Send is offered while the rewind waits');
+      await page.press('#composer-input', 'Enter');
+      // And the run's box is off, saying why, with nothing passed on.
+      await waitFor("the run's box to hold while the rewind waits", async () => {
+        const b = await runBox(ctx, agentId);
+        return b.disabled && /rewind is under way/.test(b.reason);
+      }, 5_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'rewind-conversation' && e.rewound), 'the rewind went before the checks above');
+      const done = await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 30_000);
+      assert(done.stopped === 2, `the rewind's record: ${JSON.stringify(done)}`);
+      // The order the stand-in got them in: both stops, the refused conversation, the queued turn, then the retry.
+      const order = events(ctx.s, ctx.id)
+        .filter((e) => ['stop-task', 'rewind-conversation', 'shell-report-turn-start'].includes(e.event))
+        .map((e) => (e.event === 'stop-task' ? `stop:${e.taskId}` : e.event === 'shell-report-turn-start' ? 'report' : e.rewound ? 'conversation' : `refused:${e.reason}`));
+      const want = [...taskIds.map((id) => `stop:${id}`).sort(), 'refused:commands_queued', 'report', 'conversation'];
+      assert(JSON.stringify([...order.slice(0, 2).sort(), ...order.slice(2)]) === JSON.stringify(want), `the stand-in got: ${order.join(', ')}`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && e.text === typed), 'the typed message was sent');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'relay'), 'a message was passed on to the agent');
+      await waitFor('the second prompt to leave the transcript for the Rewound line', async () => {
+        const l = await loggedPrompts(ctx);
+        return l.rewound && !l.prompts.some((p) => p.includes('report when stopped'));
+      }, 15_000);
+      // The cut prompt comes back ahead of what was typed during the wait.
+      await waitFor('the prompt back in the box, with the typed text kept', async () => {
+        const t = await composerText(ctx);
+        return t.includes(prompt) && t.includes(typed) && t.indexOf(prompt) < t.indexOf(typed);
+      }, 5_000);
+      await waitFor("the run's box to take a message again", async () => !(await runBox(ctx, agentId)).disabled, 10_000);
       await (await transcript(ctx)).fill('#composer-input', '');
     },
   },
@@ -3029,7 +3113,9 @@ const COPILOT_SCENARIOS = [
       await withTerminalStayingUp(ctx, async () => {
         const frame = await openTranscript(ctx);
         await chatHere(frame);
-        await send(frame, 'Tell me twelve lines.');
+        // Held, so the reply is still running when Stop It Now is pressed, however slow the window (SA-470). Stop It
+        // Now kills the turn, which ends the hold, so it is never released.
+        await send(frame, HELD_REPLY);
         await midReply(ctx);
         const { pid } = starts(ctx)[0];
         const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
@@ -3064,12 +3150,14 @@ const COPILOT_SCENARIOS = [
       const NAME = 'Renamed while its tab was open';
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      // Held until the refusal has been seen, so the reply is still running when Rename Session is picked (SA-470).
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       await sidebarMenu(ctx, 'Rename Session…');
       await waitFor('the warning that Copilot is replying in the tab', async () => /replying in the Chat here tab/.test(await toastText(ctx)), 10_000);
       const box = ctx.page.locator('.quick-input-widget');
       assert(!(await box.isVisible()), 'the Rename Session box opened mid-reply');
+      await releaseReply(ctx, ctx.s.copilot);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
       await waitFor('the turn to be over in the tab', async () => LAST_TURN.test(await chatState(ctx)), 10_000);
       const runtime = starts(ctx)[0].pid;
@@ -4680,22 +4768,42 @@ const SCENARIOS = [
       // for setting changes. Run first in a window (`--only`), the switch went on before the extension was active, so
       // nothing heard it (SA-448). Opening the sidebar activates it, as an earlier scenario in an area run already has.
       await sidebar(ctx);
-      await withAgentVault(
-        ctx,
-        async (dir) => {
-          // The switch went on with the folder already set: the extension said why, once.
-          await waitFor('the warning that the folder is not a vault', async () => /did not give its sessions the agent vault server.*is not a vault/s.test(await toastText(ctx)), 10_000);
-          const frame = await openTranscript(ctx);
-          await chatHere(frame);
-          await send(frame, 'Say ok quickly.');
-          const start = await waitEvent(ctx.s, ctx.id, 'start');
-          assert(!start.args.includes('--mcp-config'), `the chat got --mcp-config for ${dir}, which is not a vault`);
-          await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
-          const warned = (await toastText(ctx)).split('is not a vault').length - 1;
-          assert(warned === 1, `the warning showed ${warned} times`);
-        },
-        { vault: false },
-      );
+      // VS Code takes a warning toast away after 12 s of the window having focus, so by the end of a slow chat turn the
+      // one shown may be gone (SA-466). The warnings are counted as their toasts come in, then, not as the end shows them.
+      await ctx.page.evaluate(() => {
+        const toasts = () => [...document.querySelectorAll('.notifications-toasts .notification-toast')];
+        const before = new Set(toasts());
+        const seen = new Set();
+        const look = () => {
+          for (const t of toasts()) {
+            if (!before.has(t) && /did not give its sessions the agent vault server.*is not a vault/s.test(t.textContent || '')) seen.add(t);
+          }
+        };
+        const watch = new MutationObserver(look);
+        watch.observe(document.body, { subtree: true, childList: true, characterData: true });
+        window.__e2eNotVaultToasts = { seen, watch };
+      });
+      const warned = () => ctx.page.evaluate(() => window.__e2eNotVaultToasts.seen.size);
+      try {
+        await withAgentVault(
+          ctx,
+          async (dir) => {
+            // The switch went on with the folder already set: the extension said why, once.
+            await waitFor('the warning that the folder is not a vault', async () => (await warned()) > 0, 10_000);
+            const frame = await openTranscript(ctx);
+            await chatHere(frame);
+            await send(frame, 'Say ok quickly.');
+            const start = await waitEvent(ctx.s, ctx.id, 'start');
+            assert(!start.args.includes('--mcp-config'), `the chat got --mcp-config for ${dir}, which is not a vault`);
+            await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+            const times = await warned();
+            assert(times === 1, `the warning showed ${times} times`);
+          },
+          { vault: false },
+        );
+      } finally {
+        await ctx.page.evaluate(() => window.__e2eNotVaultToasts?.watch.disconnect()).catch(() => undefined);
+      }
     },
   },
   {
@@ -4736,7 +4844,9 @@ const SCENARIOS = [
       await chatHere(frame);
       const before = await panel();
       assert(before && before.hidden, `the to-do panel showed before there was a list: ${JSON.stringify(before)}`);
-      await send(frame, 'Work through a todo list.');
+      // Held after each list, so each is still the newest when the scenario looks, however slow the window: unheld,
+      // the lists came 1.5 s apart and a slow window saw the turn end before the second (SA-470).
+      await send(frame, 'Work through a todo list, until released.');
       await waitFor('the first list in the panel', async () => {
         const p = await panel();
         return !p.hidden && /0 of 3 done/.test(p.head);
@@ -4753,6 +4863,7 @@ const SCENARIOS = [
         const q = await panel();
         return q.folded && !q.listShown && !q.hidden;
       }, 5_000);
+      await releaseReply(ctx);
       await waitFor('the second list', async () => /1 of 3 done/.test((await panel()).head), 15_000);
       p = await panel();
       assert(p.folded && !p.listShown, `the update unfolded the list: ${JSON.stringify(p)}`);
@@ -4762,7 +4873,10 @@ const SCENARIOS = [
       p = await panel();
       assert(p.items[0] === 'done: Read the notes' && p.items[1] === 'active: Write the summary', `the list is ${JSON.stringify(p.items)}`);
       // All done: shown while the turn runs, then hidden once it is over.
+      await releaseReply(ctx);
       await waitFor('every item done', async () => /3 of 3 done/.test((await panel()).head), 15_000);
+      assert((await panel())?.hidden === false, 'the finished list hid while the turn still ran');
+      await releaseReply(ctx);
       await waitFor('the finished list to hide once the turn is over', async () => (await panel()).hidden, 20_000);
       assert(/^Ready/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
       assert(events(ctx.s, ctx.id).filter((e) => e.event === 'todo-write').length === 3, 'the stand-in did not write three lists');
@@ -4860,15 +4974,20 @@ const SCENARIOS = [
       const typed = 'What did it find?';
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Start a background agent to count the notes.');
+      // The report's turn holds after its first line until released (SA-466): unheld, it ran about 2 s, and in a slow
+      // window it had ended before the message below was typed, which then went at once and never showed as queued.
+      await send(frame, 'Start a background agent to count the notes until released.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
       await waitFor('the chat to be ready after the first turn', async () => /^Ready/.test(await chatState(ctx)), 10_000);
       await waitEvent(ctx.s, ctx.id, 'handback-turn-start', undefined, 15_000);
       await waitFor('Stop to show for the turn Claude Code started', async () => (await transcript(ctx)).isVisible('#chat-stop'), 5_000);
       assert(/working…/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
-      await send(await transcript(ctx), typed);
+      // The first turn's Agent call is the log's first tool call, which changes the page's shape, so the log read after
+      // it draws the page anew, in a slow window as this message is typed; one typed then can be lost, hence sendChecked.
+      await sendChecked(ctx, typed);
       await waitFor('the message to show as queued', async () => (await queuedShown(ctx)).some((t) => t.includes(typed)), 5_000);
       assert(!(await liveText(ctx)).includes('agent-message'), 'the report shows as a message of the user');
+      await releaseReply(ctx);
       // It goes once that turn has ended, as a turn of its own.
       const start = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === typed, 30_000);
       const ends = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end' && e.i < start.i).length;
@@ -4931,8 +5050,10 @@ const SCENARIOS = [
       await send(frame, 'Start a messageable agent to watch the notes.');
       const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
-      // A main turn that holds on a permission card, so a message sent now waits in the queue.
-      await send(await transcript(ctx), 'Run a command that needs permission.');
+      // A main turn that holds on a permission card, so a message sent now waits in the queue. The first turn's Agent
+      // call is the log's first tool call, which changes the page's shape, so the log read after it draws the page anew;
+      // a message typed as that happens was lost (SA-466), so it goes with sendChecked.
+      await sendChecked(ctx, 'Run a command that needs permission.');
       await waitEvent(ctx.s, ctx.id, 'permission-asked', undefined, 15_000);
       await openRun(ctx, agentId);
       await waitFor('the run\'s box to take a message', async () => !(await runBox(ctx, agentId)).disabled, 15_000);
@@ -5255,7 +5376,28 @@ const SCENARIOS = [
       }, 15_000).catch((e) => {
         throw new Error(`${e.message}: the notice line: ${JSON.stringify(n)}`);
       });
-      await confirmStop(ctx, () => click(ctx, `#live-elsewhere [data-cmd="stopSubagent"][data-arg="${agentId}"]`), 'subagent "Watch the stand-in notes"', 'Stop Subagent');
+      // The notice is back at its own width for the click. At 1000 px its Stop sat past the window's right edge (about
+      // 930 px into a 790 px wide page), so Playwright had to scroll to it, and the running agent's notice is drawn
+      // anew every 2 s or so, each time a new button: in a slow window the click could not land before the button it
+      // scrolled to was replaced, and timed out (SA-470).
+      const stopButton = `#live-elsewhere [data-cmd="stopSubagent"][data-arg="${agentId}"]`;
+      let where;
+      await waitFor('Stop on the notice line inside the window', async () => {
+        const f = await transcript(ctx);
+        await f.evaluate(() => {
+          const el = document.getElementById('live-elsewhere');
+          el.style.removeProperty('width');
+          el.style.removeProperty('box-sizing');
+        });
+        where = await f.$eval(stopButton, (b) => {
+          const r = b.getBoundingClientRect();
+          return { left: r.left, right: r.right, width: innerWidth };
+        }).catch(() => undefined);
+        return where && where.left >= 0 && where.right <= where.width;
+      }, 10_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(where)}`);
+      });
+      await confirmStop(ctx, () => click(ctx, stopButton), 'subagent "Watch the stand-in notes"', 'Stop Subagent');
       const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
       assert(stop.taskId === agentId && stop.running, `stop_task was ${JSON.stringify(stop)}`);
       await waitFor('the stopped subagent to leave the notice', async () => !(await line()), 20_000);
@@ -5566,7 +5708,9 @@ const SCENARIOS = [
               }),
           )
           .catch((err) => `the page was rebuilt before it showed: ${err.message}`);
-        await send(frame, 'Make a todo list of the notes.');
+        // Held after each list, so the turn is still running when the row is measured mid-turn, however slow the
+        // window (SA-470); the three lists are released once the watch below is in place.
+        await send(frame, 'Make a todo list of the notes, until released.');
         const started = await waitEvent(ctx.s, ctx.id, 'session-start-hooks');
         assert(started.count === 3, `the stand-in ran ${started.count} hooks`);
         const live = await liveSeen;
@@ -5599,6 +5743,7 @@ const SCENARIOS = [
           window.__startHooksWatch = new MutationObserver(look);
           window.__startHooksWatch.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
         });
+        for (let k = 0; k < 3; k++) await releaseReply(ctx);
         await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
         const [atEnd] = await rows();
         await waitFor('the reply in the logged conversation', () => logged(ctx, 'All three steps are done.'), 20_000);
@@ -9207,14 +9352,33 @@ const SCENARIOS = [
       await holdSent(ctx);
       await send(await transcript(ctx), second);
       await waitFor('the extension to take the second message', async () => (await heldSent(ctx)) === 1, 15_000);
+      // The seeded reply is scrolled into view first. Quote in reply is placed under the selection, `position: fixed`,
+      // and by now the replies streamed in below may have pushed the seeded one above the window: the button was then
+      // above it too, where no click can reach it (SA-466). The conversation scrolls in <body> (SA-291), and only that is
+      // scrolled, not VS Code's box around the page (see unscrollWebviews).
       const selected = await (await transcript(ctx)).evaluate(() => {
         const reply = [...document.querySelectorAll('.conversation .msg.assistant .md p')].find((p) => /Ready when you are/.test(p.textContent || ''));
         if (!reply) return '';
+        // A third of the way down the window, clear of the header pinned at the top and the message box at the bottom.
+        document.body.scrollTop += (reply.getBoundingClientRect().top - window.innerHeight / 3) / (Number(document.body.style.zoom) || 1);
         window.getSelection().selectAllChildren(reply);
         return window.getSelection().toString().trim();
       });
       assert(selected === 'Ready when you are.', `the reply to quote was not found: ${JSON.stringify(selected)}`);
-      await waitFor('Quote in reply to show', () => transcript(ctx).then((f) => f.$eval('#quote-reply', (b) => !b.hidden)), 5_000);
+      const quoteButton = () =>
+        transcript(ctx).then((f) =>
+          f.$eval('#quote-reply', (b) => {
+            const r = b.getBoundingClientRect();
+            return { hidden: b.hidden, top: Math.round(r.top), bottom: Math.round(r.bottom), height: window.innerHeight };
+          }),
+        );
+      let button;
+      await waitFor('Quote in reply to show in the window', async () => {
+        button = await quoteButton();
+        return !button.hidden && button.top >= 0 && button.bottom <= button.height;
+      }, 5_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(button)}`);
+      });
       await (await transcript(ctx)).click('#quote-reply');
       const quote = '> Ready when you are.';
       await waitFor('the quote alone in the box', async () => (await composerText(ctx)).trim() === quote, 5_000);
