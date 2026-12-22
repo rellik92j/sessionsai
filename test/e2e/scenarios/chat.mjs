@@ -6971,6 +6971,27 @@ const SCENARIOS = [
           assert(!p.hasNew, 'the page says there are new messages below a card that just opened');
         }
 
+        // chatQuestionLayout changed while the card waits, both ways: a page at its end stays there, and a reader who
+        // scrolled up is not moved.
+        const layout = async (value) => {
+          await setSetting(ctx, 'claudeSessions.chatQuestionLayout', value);
+          await askShows(ctx, `the card drawn ${value ?? 'one at a time'}`, { questions: value ? [COLOUR_Q, FRUIT_Q, PLACE_Q] : [COLOUR_Q] });
+          await pause(500);
+        };
+        const oneHigh = (await place()).height;
+        for (const value of ['stacked', undefined]) {
+          await layout(value);
+          const p = await place();
+          assert(value ? p.height > oneHigh + 80 : p.height === oneHigh, `the card is not drawn ${value ?? 'one at a time'}: ${JSON.stringify(p)}`);
+          assert(p.gap <= 2, `the page did not stay at its end as the layout went to ${value ?? 'one at a time'}: ${JSON.stringify(p)}`);
+        }
+        const up = await scrollUp();
+        for (const value of ['stacked', undefined]) {
+          await layout(value);
+          await stays(`changing the layout to ${value ?? 'one at a time'}`, up);
+        }
+        await onPage(() => (document.body.scrollTop = document.body.scrollHeight));
+
         // Back from the message box to the Other box, which is in view.
         await (await transcript(ctx)).focus('#composer-input');
         await tabTo('[data-ask-text]', 'Shift+Tab');
@@ -7054,6 +7075,7 @@ const SCENARIOS = [
         const at = await throughReply(() => onPage((sel) => document.querySelector(`${sel} [data-ask="submit"]`).click(), ASK_CARD));
         assert(at.every((p) => p.top === top), `answering moved a reader who had scrolled up from ${top}: ${JSON.stringify(at)}`);
       } finally {
+        await setSetting(ctx, 'claudeSessions.chatQuestionLayout', undefined);
         await ctx.app.evaluate(({ BrowserWindow }, was) => {
           const win = BrowserWindow.getAllWindows()[0];
           win.setContentSize(...was.size);

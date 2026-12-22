@@ -1477,8 +1477,10 @@
       // The chatQuestionLayout setting, changed while the tab is open: the same card, drawn the other way.
       window.addEventListener('message', (e) => {
         if (e.data?.type !== 'questionLayout' || !chatLive) return;
+        const following = pageHeight() - (pageTop() + pageView()) <= 80;
         document.body.classList.toggle('ask-stacked', e.data.value === 'stacked');
         chatLive.querySelectorAll('.chat-ask.active').forEach(askUpdate);
+        if (following) scrollPageTo(pageHeight());
       });
       // One press never both goes on and sends: Skip on the last question gives the focus to the button that sends, which
       // Enter held down would then press, and Send answers comes up under the pointer where Next or Skip was, for a
