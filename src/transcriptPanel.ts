@@ -5092,6 +5092,7 @@ export class TranscriptPanels {
       css: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'transcript.css')).toString(),
       js: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'transcript.js')).toString(),
       mentionsJs: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'mentions.js')).toString(),
+      askStateJs: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'askState.js')).toString(),
       resetTextJs: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'resetText.js')).toString(),
       tooltipJs: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'tooltip.js')).toString(),
       tooltipCss: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'tooltip.css')).toString(),
@@ -6201,6 +6202,8 @@ interface HtmlOptions {
   js: string;
   /** media/mentions.js, which transcript.js uses for the `@` menu; the page loads it first. */
   mentionsJs?: string;
+  /** media/askState.js, which reads back what the tab kept of its question cards; the page loads it before transcript.js. */
+  askStateJs?: string;
   /** media/resetText.js, the Plan usage line's reset wording; the page loads it before transcript.js too. */
   resetTextJs?: string;
   /** media/tooltip.js and its stylesheet, which show the page's tooltips (SA-289); the page loads it before the rest. */
@@ -7615,7 +7618,7 @@ ${o.chat && !sub ? '<section class="chat-live" id="chat-live" aria-label="Chat i
 ${sub ? renderRunMessage(sub.name, sub.blocked, sub.unsent, { blocked: sub.stop?.blocked ?? STOP_FINISHED_REASON, stopping: sub.stop?.stopping, agentId: sub.agentId }) : renderComposer(session, o)}
 ${renderSide(parts.side, sideWidth)}
 <button class="fab" id="jump" title="Jump to latest"><i class="codicon codicon-arrow-down"></i></button>
-${o.tooltipJs ? `<script nonce="${nonce}" src="${o.tooltipJs}"></script>\n` : ''}${o.resetTextJs ? `<script nonce="${nonce}" src="${o.resetTextJs}"></script>\n` : ''}${o.mentionsJs ? `<script nonce="${nonce}" src="${o.mentionsJs}"></script>\n` : ''}<script nonce="${nonce}" src="${o.js}"></script>
+${o.tooltipJs ? `<script nonce="${nonce}" src="${o.tooltipJs}"></script>\n` : ''}${o.resetTextJs ? `<script nonce="${nonce}" src="${o.resetTextJs}"></script>\n` : ''}${o.askStateJs ? `<script nonce="${nonce}" src="${o.askStateJs}"></script>\n` : ''}${o.mentionsJs ? `<script nonce="${nonce}" src="${o.mentionsJs}"></script>\n` : ''}<script nonce="${nonce}" src="${o.js}"></script>
 </body>
 </html>`;
 }

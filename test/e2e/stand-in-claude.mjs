@@ -11,7 +11,8 @@
 //   "question"    Claude asks two questions with AskUserQuestion (one choice of two, and fruits where any may be
 //                 picked), and the reply repeats the answers it got (`question-answered` notes them), or says they
 //                 were skipped
-//   "three questions" as "question", with a third one (the place) in the same card; checked before "question"
+//   "three questions" as "question", with a third one (the place) in the same card; checked before "question";
+//                 with "behind a permission", a Bash call asks for permission first and the card waits behind it
 //   "two questions" a text and a question (the colour), then once answered, another text with a second question
 //                 (the place) close behind it, then a line repeating the answers (SA-227); checked before "question"
 //   "permission"  a Bash call that asks for permission (can_use_tool); the reply depends on Allow or Deny, and with
@@ -1233,18 +1234,47 @@ const THREE_QUESTIONS = [
  * A "question" turn: Claude asks QUESTIONS with AskUserQuestion and waits. Allowed with `updatedInput.answers`, the tool
  * result carries them, as Claude Code's does, and the reply repeats them; allowed without, the result says the user did
  * not answer; denied, it is the deny message as an error. A question `annotations` marks skipped has no pair in the
- * result, which ends with the skip sentence, as Claude Code 2.1.354's does.
+ * result, which ends with the skip sentence, as Claude Code 2.1.354's does. With `behind`, a Bash call in the same message
+ * asks for permission first, so the question card waits behind that card (`permission-asked`, `permission-answered`). Its
+ * result comes only once the questions are answered, as a slow command's would, so nothing else redraws the card.
  */
-async function questionReply(started, n, questions = QUESTIONS) {
+async function questionReply(started, n, questions = QUESTIONS, behind = false) {
   const messageId = `msg_e2e_${n}a`;
   const toolUseId = `toolu_e2e_${n}`;
   const requestId = `req-e2e-${n}`;
   const input = { questions };
+  const bash = { command: 'echo stand-in', description: 'Print a word' };
+  const at = behind ? 1 : 0;
+  let bashResult = () => {};
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
-  stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input: {} } }, messageId);
+  if (behind) {
+    stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `${toolUseId}_bash`, name: 'Bash', input: {} } }, messageId);
+    finishBlock(messageId, { type: 'tool_use', id: `${toolUseId}_bash`, name: 'Bash', input: bash }, null);
+    stream({ type: 'content_block_stop', index: 0 }, messageId);
+  }
+  stream({ type: 'content_block_start', index: at, content_block: { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input: {} } }, messageId);
   finishBlock(messageId, { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input }, 'tool_use');
-  stream({ type: 'content_block_stop', index: 0 }, messageId);
+  stream({ type: 'content_block_stop', index: at }, messageId);
   stream({ type: 'message_stop' }, messageId);
+  if (behind) {
+    turn.first = {
+      requestId: `${requestId}-bash`,
+      resolve: (r) => {
+        note('permission-answered', { behavior: r.behavior });
+        bashResult = () => {
+          const content = [{ type: 'tool_result', tool_use_id: `${toolUseId}_bash`, content: r.behavior === 'allow' ? 'stand-in\n' : String(r.message ?? 'Denied.'), is_error: r.behavior !== 'allow' }];
+          const uuid = logRecord({ type: 'user', message: { role: 'user', content }, sourceToolAssistantUUID: lastUuid });
+          out({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: now() });
+        };
+      },
+    };
+    out({
+      type: 'control_request',
+      request_id: turn.first.requestId,
+      request: { subtype: 'can_use_tool', tool_name: 'Bash', display_name: 'Bash', input: bash, description: bash.description, tool_use_id: `${toolUseId}_bash`, permission_suggestions: [] },
+    });
+    note('permission-asked', { requestId: turn.first.requestId });
+  }
   const answer = new Promise((resolve) => (turn.answer = { requestId, resolve }));
   out({
     type: 'control_request',
@@ -1257,6 +1287,7 @@ async function questionReply(started, n, questions = QUESTIONS) {
   if (!response) {
     return interrupted(started, messageId, '');
   }
+  bashResult();
   const answers = response.behavior === 'allow' ? (response.updatedInput?.answers ?? {}) : undefined;
   const annotations = response.updatedInput?.annotations;
   note('question-answered', { behavior: response.behavior, answers, annotations, message: response.message });
@@ -2226,7 +2257,7 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/\btwo questions\b/i.test(text)) {
     await twoQuestionsReply(started, n);
   } else if (/\bthree questions\b/i.test(text)) {
-    await questionReply(started, n, THREE_QUESTIONS);
+    await questionReply(started, n, THREE_QUESTIONS, /\bbehind a permission\b/i.test(text));
   } else if (/question/i.test(text)) {
     await questionReply(started, n);
   } else if (/\bedit file\b/i.test(text)) {
@@ -2390,6 +2421,8 @@ function onLine(line) {
       note('answer-after-cancel', { requestId: r.request_id });
     } else if (turn?.answer && r?.request_id === turn.answer.requestId) {
       turn.answer.resolve(r.response ?? {});
+    } else if (turn?.first && r?.request_id === turn.first.requestId) {
+      turn.first.resolve(r.response ?? {});
     }
   }
 }

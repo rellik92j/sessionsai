@@ -326,6 +326,9 @@
   /** Puts the running chat's permission mode on the top bar (SA-313); set by the message box, which knows the chat. */
   let renderStripMode = () => {};
 
+  /** Keeps the top of a question card in view as the page changes; set by the message box, as above. */
+  let askHoldTop = () => () => {};
+
   // ---------- message box ----------
 
   // Type the next message at the bottom of the transcript; it goes to this session or, when that isn't wise or
@@ -1037,6 +1040,7 @@
       // A question card being answered is drawn again whenever the chat changes: what was picked and typed stays.
       const kept = askKeep();
       const noted = noteKeep();
+      const holdTop = askHoldTop();
       patchLive(html);
       keepHooksOpen(chatLive);
       askRestore(kept);
@@ -1044,6 +1048,7 @@
       if (saved.asks && !chatLive.querySelector('.chat-ask.pending')) askSave();
       syncAskCards();
       if (following) scrollPageTo(pageHeight());
+      holdTop(following);
     }
 
     /** What the extension last sent for each top-level part of the pending part (a bubble, the notice), by element. */
@@ -1118,7 +1123,8 @@
     // Where each waiting card of several questions stands, by request: the question shown (chatQuestionLayout's one at a
     // time) and the questions skipped. Kept with the picks in the tab's saved state, so a page drawn anew while the card
     // waits (the log's first tool call does that) has them too.
-    const askState = new Map(Object.entries(saved.asks?.cards || {}).map(([r, s]) => [r, { at: s.at, skipped: new Set(s.skipped) }]));
+    const askSaved = window.SessionsAskState.readAskState(saved.asks);
+    const askState = askSaved.cards;
     const askOf = (card) => {
       const r = card.dataset.request;
       if (!askState.has(r)) askState.set(r, { at: 0, skipped: new Set() });
@@ -1157,7 +1163,6 @@
       if (kept.nav) {
         [...chatLive.querySelectorAll('.chat-ask.pending')].find((c) => c.dataset.request === kept.nav.request)?.querySelector(`.ask-pager [data-ask-nav="${kept.nav.dir}"]`)?.focus();
       }
-      if (!kept.inputs.size) return;
       chatLive.querySelectorAll('.chat-ask.active input').forEach((i) => {
         const v = kept.inputs.get(askKey(i));
         if (v === undefined) return;
@@ -1168,6 +1173,7 @@
           if (i.type === 'text' && kept.focus.start != null) i.setSelectionRange(kept.focus.start, kept.focus.end);
         }
       });
+      // With nothing kept too: a card that was waiting behind another one says at once what is still to answer.
       chatLive.querySelectorAll('.chat-ask.active').forEach(askUpdate);
     }
 
@@ -1263,11 +1269,39 @@
         f?.focus({ preventScroll: true });
       }
       if (following) scrollPageTo(pageHeight());
-      // Under the compact stats line too, which hangs below the top bar once the page is scrolled this far.
-      const strip = document.querySelector('.topbar-stats')?.getBoundingClientRect().height || 0;
-      const above = card.getBoundingClientRect().top - readingTop() - strip - 6;
+      const above = askAbove(card);
       if (above < 0) scrollPageBy(above);
     }
+
+    /** How far the card's top is below the reading area's, with a little room; negative when it is out of view. */
+    function askAbove(card) {
+      // Under the compact stats line too, which hangs below the top bar once the page is scrolled this far.
+      const strip = document.querySelector('.topbar-stats')?.getBoundingClientRect().height || 0;
+      return card.getBoundingClientRect().top - readingTop() - strip - 6;
+    }
+
+    // The cards that have opened (become the one waiting for an answer) in this page.
+    const askOpened = new Set();
+    /**
+     * In a short panel, going to the page's end, or a redraw, would put the heading and "1 of 3" of a card shown one
+     * question at a time out of view. Called before the page changes; what it returns is called after, with whether the
+     * page went to its end, and brings the card's top back when the card just opened there or had its top in view. A
+     * reader who scrolled on to the card's buttons stays there.
+     */
+    askHoldTop = () => {
+      const waiting = () => (askOne() && chatLive?.querySelector('.chat-ask.active.ask-many')) || undefined;
+      const was = waiting();
+      const seen = was && askAbove(was) > -8 ? was.dataset.request : undefined;
+      return (atEnd) => {
+        const card = waiting();
+        if (!card) return;
+        const r = card.dataset.request;
+        const opens = !askOpened.has(r);
+        askOpened.add(r);
+        const above = askAbove(card);
+        if (((atEnd && opens) || seen === r) && above < 0) scrollPageBy(above);
+      };
+    };
 
     /** Skip, one question at a time: marks the question shown skipped and goes to the next. It never sends the card. */
     function askSkipShown(card) {
@@ -1483,10 +1517,17 @@
         chatLive.querySelectorAll('.chat-ask.active').forEach(askUpdate);
         if (following) scrollPageTo(pageHeight());
       });
+      // One press never both goes on and sends: Skip on the last question gives the focus to the button that sends, which
+      // Enter held down would then press, and Send answers comes up under the pointer where Next or Skip was, for a
+      // double-click's second click. So Enter counts once until it comes up, and a click that follows another on the same
+      // spot does not send. A keyboard's or a screen reader's click has a detail of 0 or 1.
+      chatLive?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && e.repeat && e.target.closest('.chat-ask button')) e.preventDefault();
+      });
       chatLive?.addEventListener('click', (e) => {
         const b = e.target.closest('button[data-ask]');
         const card = b?.closest('.chat-ask.active');
-        if (card) askSend(card, b.dataset.ask);
+        if (card && !(e.detail > 1 && b.dataset.ask === 'submit' && askOne() && card.matches('.ask-many'))) askSend(card, b.dataset.ask);
       });
       chatStop.addEventListener('click', () => vscode.postMessage({ command: 'chatStop' }));
       chatEnd.addEventListener('click', () => vscode.postMessage({ command: 'chatEnd' }));
@@ -1509,7 +1550,7 @@
       });
       if (chatLive) {
         patchLive(chat.live || '');
-        askRestore({ inputs: new Map(saved.asks?.inputs || []) });
+        askRestore({ inputs: askSaved.inputs });
       }
       renderTodos(chat.todos || '');
     }
@@ -3635,6 +3676,7 @@
     // Open at the latest message, like a chat.
     scrollPageTo(pageHeight());
   }
+  askHoldTop()(!findBar);
   onScroll();
 
   // ---------- a prompt's images ----------
@@ -3875,6 +3917,7 @@
 
   function applyUpdate(u) {
     const following = fromBottom() <= AT_BOTTOM;
+    const holdTop = askHoldTop();
     const added = u.patch ? patchBlocks(u.patch) : 0;
     if (u.patch) {
       keepHooksOpen(document.body);
@@ -3910,6 +3953,7 @@
         setNewBelow(true);
       }
     }
+    holdTop(following && !!added);
     onScroll();
   }
 

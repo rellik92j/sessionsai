@@ -85,8 +85,13 @@ const ASK_CARD = '#chat-live .chat-ask.active';
 async function askThree(ctx) {
   const frame = await openTranscript(ctx);
   await chatHere(frame);
-  await send(frame, 'Ask me three questions before you start.');
-  await waitEvent(ctx.s, ctx.id, 'question-asked');
+  await askThreeAgain(ctx);
+}
+/** Asks for the card of three questions in a chat that is open, and waits until it shows. */
+async function askThreeAgain(ctx) {
+  const from = eventMark(ctx);
+  await send(await transcript(ctx), 'Ask me three questions before you start.');
+  await waitEvent(ctx.s, ctx.id, 'question-asked', (e) => e.i >= from);
   await waitInTranscript(ctx, `${ASK_CARD} [data-ask="submit"]`, 'the question card');
 }
 /** What a waiting card of several questions shows now: the questions and buttons in view, its place, and the focus. */
@@ -6762,6 +6767,145 @@ const SCENARIOS = [
       const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
       assert(answer.behavior === 'deny' && /not to answer/i.test(answer.message ?? ''), `the stand-in got ${JSON.stringify(answer)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+    },
+  },
+  {
+    // One press never both skips (or goes on) and sends (SA-488): Enter held on the last Skip, whose focus goes to the
+    // button that sends, and a double-click on Next or Skip, where that button then appears under the pointer. A press of
+    // its own sends, by keyboard, by mouse, and by a click with no pointer behind it, as a screen reader makes.
+    name: 'ask-one-press-sends-once',
+    prompt: 'E2E held and double presses on a question card',
+    async run(ctx) {
+      const submit = `${ASK_CARD} [data-ask="submit"]`;
+      const skip = `${ASK_CARD} [data-ask-skip]`;
+      let from = eventMark(ctx);
+      const answered = () => events(ctx.s, ctx.id).filter((e) => e.event === 'question-answered' && e.i >= from);
+      const unsent = async (what) => {
+        await new Promise((r) => setTimeout(r, 700));
+        assert(!answered().length, `${what} sent the card: ${JSON.stringify(answered())}`);
+      };
+      const sentAs = async (behavior) => {
+        const e = await waitEvent(ctx.s, ctx.id, 'question-answered', (e) => e.i >= from, 5_000);
+        assert(e.behavior === behavior, `the stand-in got "${e.behavior}", not ${behavior}`);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
+        from = eventMark(ctx);
+        return e;
+      };
+      const holdEnter = async () => {
+        await ctx.page.keyboard.down('Enter');
+        // Without an up in between, each further down is an auto-repeat.
+        for (let i = 0; i < 3; i++) {
+          await new Promise((r) => setTimeout(r, 60));
+          await ctx.page.keyboard.down('Enter');
+        }
+        await ctx.page.keyboard.up('Enter');
+      };
+
+      // Held Enter, every question skipped: the button is Skip all.
+      await askThree(ctx);
+      await click(ctx, skip);
+      await click(ctx, skip);
+      await askShows(ctx, 'the last question', { questions: [PLACE_Q] });
+      await (await transcript(ctx)).focus(skip);
+      await holdEnter();
+      await unsent('Enter held on the last Skip');
+      await askShows(ctx, 'Skip all, with the keyboard on it', { buttons: ['Skip all', 'Skip (off)'], focus: 'button:Skip all' });
+      await ctx.page.keyboard.press('Enter');
+      await sentAs('deny');
+
+      // Double-clicks on the second question, with the last one answered: Send answers comes up where Next and Skip were.
+      await askThreeAgain(ctx);
+      await pickOption(ctx, 0, 0);
+      await click(ctx, `${ASK_CARD} .perm-actions [data-ask-nav="next"]`);
+      await pickOption(ctx, 1, 0);
+      await click(ctx, `${ASK_CARD} .perm-actions [data-ask-nav="next"]`);
+      await pickOption(ctx, 2, 0);
+      const prev = `${ASK_CARD} .ask-pager [data-ask-nav="prev"]`;
+      for (const [name, sel] of [['Next', `${ASK_CARD} .perm-actions [data-ask-nav="next"]`], ['Skip', skip]]) {
+        await click(ctx, prev);
+        await askShows(ctx, 'the second question', { questions: [FRUIT_Q] });
+        await (await transcript(ctx)).evaluate(() => {
+          window.__clicks = [];
+          document.addEventListener('click', (e) => window.__clicks.push(`${e.target.closest('button')?.dataset.ask ?? 'other'}:${e.detail}`), { capture: true, once: false });
+        });
+        await (await transcript(ctx)).dblclick(sel);
+        const clicks = await (await transcript(ctx)).evaluate(() => window.__clicks);
+        assert(clicks.includes('submit:2'), `the second click of a double-click on ${name} did not land on Send answers, so this proves nothing: ${clicks.join(', ')}`);
+        await unsent(`A double-click on ${name}`);
+        await askShows(ctx, 'the last question, ready to send', { questions: [PLACE_Q], buttons: ['Send answers', 'Skip'] });
+      }
+      await click(ctx, submit);
+      const sent = await sentAs('allow');
+      assert(sent.answers[FRUIT_Q] === '[No preference]' && sent.answers[PLACE_Q] === 'Kitchen', `the stand-in got ${JSON.stringify(sent.answers)}`);
+
+      // A click with no pointer behind it (detail 0).
+      await askThreeAgain(ctx);
+      for (let i = 0; i < 3; i++) await click(ctx, skip);
+      await askShows(ctx, 'Skip all', { buttons: ['Skip all', 'Skip (off)'] });
+      await (await transcript(ctx)).$eval(submit, (b) => b.click());
+      await sentAs('deny');
+    },
+  },
+  {
+    // A question card behind a permission card (SA-488): turned to its last question while it waits, it says what is
+    // still to answer as soon as the permission is answered, with nothing on it touched.
+    name: 'ask-one-behind-permission',
+    prompt: 'E2E questions behind a permission card',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Ask me three questions behind a permission.');
+      await waitEvent(ctx.s, ctx.id, 'question-asked');
+      const next = '#chat-live .chat-ask.pending:not(.active) .ask-pager [data-ask-nav="next"]';
+      await waitInTranscript(ctx, next, 'the question card behind the permission card');
+      // Past the log's re-read, which draws the page anew.
+      await new Promise((r) => setTimeout(r, 3_000));
+      await click(ctx, next);
+      await click(ctx, next);
+      await click(ctx, '#chat-live .chat-permission.active button[data-perm="allow"]');
+      await waitEvent(ctx.s, ctx.id, 'permission-answered');
+      await waitInTranscript(ctx, ASK_CARD, 'the question card to be the one waiting');
+      await askShows(ctx, 'what is still to answer', { questions: [PLACE_Q], buttons: ['Send answers (off)', 'Skip'], missing: 'Still to answer or skip: question 1, question 2, this question.' });
+    },
+  },
+  {
+    // In a short panel, where the card is taller than the room for it, it opens with its heading and "1 of 3" in view
+    // (SA-488), and they stay in view when the log is read again.
+    name: 'ask-one-short-panel',
+    prompt: 'E2E a question card in a short panel',
+    async run(ctx) {
+      const size = await ctx.app.evaluate(({ BrowserWindow }) => {
+        const win = BrowserWindow.getAllWindows()[0];
+        const was = { maximized: win.isMaximized(), size: win.getContentSize() };
+        if (was.maximized) win.unmaximize();
+        win.setContentSize(1200, 560);
+        return was;
+      });
+      try {
+        await askThree(ctx);
+        const place = async () =>
+          (await transcript(ctx)).$eval(ASK_CARD, (card) => {
+            const box = (el) => el.getBoundingClientRect();
+            return {
+              head: Math.round(box(card.querySelector('.perm-head')).top),
+              under: Math.round(box(document.querySelector('.topbar-stats') ?? document.querySelector('.topbar')).bottom),
+              end: Math.round(box(card).bottom),
+              room: Math.round(box(document.querySelector('.composer')).top),
+            };
+          });
+        for (const when of ['as the card opens', 'after the log is read again']) {
+          await new Promise((r) => setTimeout(r, when === 'as the card opens' ? 300 : 3_000));
+          const p = await place();
+          assert(p.end - p.head > p.room - p.under, `${when}: the whole card fits, so this proves nothing: ${JSON.stringify(p)}`);
+          assert(p.head >= p.under && p.head < p.room, `${when}: the card's heading is out of view: ${JSON.stringify(p)}`);
+        }
+      } finally {
+        await ctx.app.evaluate(({ BrowserWindow }, was) => {
+          const win = BrowserWindow.getAllWindows()[0];
+          win.setContentSize(...was.size);
+          if (was.maximized) win.maximize();
+        }, size);
+      }
     },
   },
   {

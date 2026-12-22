@@ -865,7 +865,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     vscode.workspace.workspaceFolders = [];
 
     // Assets referenced by the webviews must exist on disk.
-    for (const f of ['media/sidebar.js', 'media/sidebar.css', 'media/transcript.js', 'media/transcript.css', 'media/overview.js', 'media/costLabel.js', 'media/overview.css', 'media/tooltip.js', 'media/tooltip.css', 'node_modules/@vscode/codicons/dist/codicon.css', 'node_modules/@vscode/codicons/dist/codicon.ttf']) {
+    for (const f of ['media/sidebar.js', 'media/sidebar.css', 'media/transcript.js', 'media/askState.js', 'media/transcript.css', 'media/overview.js', 'media/costLabel.js', 'media/overview.css', 'media/tooltip.js', 'media/tooltip.css', 'node_modules/@vscode/codicons/dist/codicon.css', 'node_modules/@vscode/codicons/dist/codicon.ttf']) {
       assert.ok(fs.existsSync(path.join(extDir, f)), `${f} exists`);
     }
   } finally {
@@ -4800,6 +4800,7 @@ test("Chat here: the @ menu's list is the session folder's files, sent when the 
     // The page has the list box and the script that handles the mentions' text, loaded before transcript.js.
     assert.match(panel.webview.html, /id="mention-menu" role="listbox"[^>]*hidden/);
     assert.match(panel.webview.html, /src="[^"]*mentions\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*transcript\.js"/);
+    assert.match(panel.webview.html, /src="[^"]*askState\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*mentions\.js"/);
     // The shared tooltips (SA-289) load first, with VS Code's hover delay on <body>.
     assert.match(panel.webview.html, /<script nonce="[^"]*" src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*resetText\.js"/);
     assert.match(panel.webview.html, /<link rel="stylesheet" href="[^"]*tooltip\.css">/);
