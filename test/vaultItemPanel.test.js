@@ -14,6 +14,7 @@ const EXT = path.join(__dirname, '..');
 const HOST = path.join(EXT, BUNDLED_HOST_PATH);
 const RULES = path.join(EXT, BUNDLED_RULES_PATH);
 const { VaultService } = require(HOST);
+const { makeBigVault } = require('./helpers/bigVault');
 
 const temps = [];
 test.after(() => {
@@ -103,8 +104,8 @@ async function makeVault() {
   return root;
 }
 
-async function setup() {
-  const root = await makeVault();
+async function setup(root, key = 'SA-1') {
+  root ??= await makeVault();
   let folder = root;
   const host = new AgentVaultHost({
     load: () => ({ host: require(HOST), rules: require(RULES) }),
@@ -126,9 +127,9 @@ async function setup() {
       host.folderChanged();
       assert.deepEqual(await host.whenSettled(), { kind: 'open', root: next });
     },
-    /** SA-1's panel, the vault open and held by nothing else. */
+    /** The item's panel (SA-1 unless `setup` was given another), the vault open and held by nothing else. */
     async open() {
-      panels.open('SA-1');
+      panels.open(key);
       assert.equal((await host.whenSettled()).kind, 'open');
       return ui.panels.at(-1);
     },
@@ -144,11 +145,12 @@ async function setup() {
         return got;
       };
     },
-    /** SA-1 as another reader of the folder sees it. */
+    /** The item as another reader of the folder sees it. */
     async onDisk() {
       const svc = new VaultService({ log: () => undefined });
       try {
-        return (await svc.open(root)).items.find((i) => i.key === 'SA-1');
+        await svc.open(root);
+        return svc.read((v) => v.getItem(key));
       } finally {
         await svc.close();
       }
@@ -157,8 +159,8 @@ async function setup() {
 }
 
 /** Waits for `check`, or fails naming `what`. */
-async function waitFor(check, what) {
-  const end = Date.now() + 30_000;
+async function waitFor(check, what, ms = 30_000) {
+  const end = Date.now() + ms;
   while (!(await check())) {
     assert.ok(Date.now() < end, `timed out waiting for ${what}`);
     await new Promise((r) => setTimeout(r, 20));
@@ -296,6 +298,52 @@ for (const [how, leave] of [
     }
   });
 }
+
+test('a folder changed during the fresh read stops the edit, saying so, and writes to neither vault (SA-481)', async () => {
+  const s = await setup();
+  const other = await makeVault();
+  try {
+    const p = await s.open();
+    const before = [itemFile(s.root), itemFile(other)];
+    let switched;
+    s.betweenReadAndWrite(() => void (switched = s.switchTo(other)));
+    p.send({ type: 'addComment', body: 'A synthetic comment' });
+    await waitFor(() => ui.warnings.length, 'the refusal');
+    await switched;
+    assert.match(ui.warnings[0], /SA-1: The agent vault folder changed while this edit was open\. Nothing was changed\.$/);
+    assert.deepEqual([itemFile(s.root), itemFile(other)], before);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test('a closed item past the first 500 of a vault can be edited, moved and commented on (SA-481)', async () => {
+  const items = Array.from({ length: 505 }, (_, i) => ({ summary: `Synthetic ${i}`, status: i < 20 ? 'todo' : 'done' }));
+  items.push({ summary: 'Synthetic item', status: 'done', priority: 'lowest' });
+  const root = await makeBigVault(items);
+  temps.push(root);
+  const s = await setup(root, 'SA-506');
+  try {
+    const p = await s.open();
+    ui.pick = (rows) => rows[0];
+    // Each edit reads the whole vault several times, which takes many seconds on a busy machine: hence the long wait.
+    for (const [msg, saved] of [
+      [{ type: 'addComment', body: 'A synthetic comment' }, /^    body: A synthetic comment$/m],
+      [{ type: 'saveSummary', text: 'Renamed', base: 'Synthetic item' }, /^summary: Renamed$/m],
+      // Last, since only a closed item is past the first 500.
+      [{ type: 'pickStatus' }, /^status: (?!done)/m],
+    ]) {
+      p.posts.length = 0;
+      p.send(msg);
+      await waitFor(() => p.posts.some((m) => m.type === 'editResult'), `${msg.type} to be answered`, 120_000);
+      assert.deepEqual(ui.warnings, [], msg.type);
+      assert.match(fs.readFileSync(path.join(root, 'items', 'SA-506.md'), 'utf8'), saved, `${msg.type} is on disk`);
+    }
+    p.close();
+  } finally {
+    await s.host.dispose();
+  }
+});
 
 test('an edit sent while the vault is still opening is refused, and nothing is written once it opens (SA-469)', async () => {
   const s = await setup();

@@ -140,7 +140,7 @@ export class VaultView implements vscode.WebviewViewProvider {
         }
         state = {
           kind: 'open',
-          model: buildVaultView(snap, this.host.ready().items, (key) => this.host.dependencies(key), this.host.rules()),
+          model: buildVaultView(snap, this.host.ready(), (key) => this.host.dependencies(key), this.host.rules()),
         };
       } catch (err) {
         if (n !== this.posts || this.host.state.kind !== 'open') {

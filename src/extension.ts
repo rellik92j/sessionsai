@@ -1095,7 +1095,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       let key = typeof arg === 'string' && arg ? (parseItemKey(arg) ?? arg) : undefined;
       if (!key) {
-        const ready = workerHost.ready().items;
+        const ready = workerHost.ready();
         if (!ready.length) {
           void vscode.window.showInformationMessage('Nothing in the agent vault is ready to pick up.');
           return;
