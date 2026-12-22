@@ -6869,12 +6869,13 @@ const SCENARIOS = [
     },
   },
   {
-    // In a short panel, where the card is taller than the room for it (SA-488): the page opens it at the page's end with
-    // "1 of 3" still in view and no word of new messages, follows the reply to an answer given by keyboard, and brings a
-    // message queued while the card waits into view.
+    // In a short panel, where the card is taller than the room for it (SA-488): the page follows the reply to an answer
+    // given by keyboard, brings a message queued while the card waits into view, and leaves a reader who scrolled up, with
+    // the card's top still in view, where they are.
     name: 'ask-one-short-panel',
     prompt: 'E2E a question card in a short panel',
     async run(ctx) {
+      const height = (h) => ctx.app.evaluate(({ BrowserWindow }, h) => BrowserWindow.getAllWindows()[0].setContentSize(1200, h), h);
       const size = await ctx.app.evaluate(({ BrowserWindow }) => {
         const win = BrowserWindow.getAllWindows()[0];
         const was = { maximized: win.isMaximized(), size: win.getContentSize() };
@@ -6883,104 +6884,175 @@ const SCENARIOS = [
         return was;
       });
       const pause = (ms) => new Promise((r) => setTimeout(r, ms));
-      const place = async () =>
-        (await transcript(ctx)).evaluate((sel) => {
+      const onPage = async (fn, arg) => (await transcript(ctx)).evaluate(fn, arg);
+      const place = () =>
+        onPage((sel) => {
           const box = (el) => el?.getBoundingClientRect();
           const b = document.body;
+          const f = box(document.activeElement);
           return {
-            head: Math.round(box(document.querySelector(`${sel} .perm-head > span`))?.top),
-            card: Math.round(box(document.querySelector(sel))?.height),
+            card: Math.round(box(document.querySelector(sel))?.top),
+            height: Math.round(box(document.querySelector(sel))?.height),
             under: Math.round(box(document.querySelector('.topbar-stats')).bottom),
             room: Math.round(box(document.querySelector('.composer')).top),
             queued: Math.round(box([...document.querySelectorAll('#chat-live .queued')].at(-1))?.top),
+            focus: [Math.round(f.top), Math.round(f.bottom)],
+            top: Math.round(b.scrollTop),
             gap: Math.round(b.scrollHeight - b.scrollTop - b.clientHeight),
             hasNew: document.querySelector('#jump').classList.contains('has-new'),
           };
         }, ASK_CARD);
       const key = (k) => ctx.page.keyboard.press(k);
       const input = (q, sel) => `${ASK_CARD} .ask-q[data-q="${q}"] input[${sel}]`;
-      /** Tabs to the card's Next or Send answers and presses it. */
-      const tabTo = async (what) => {
+      /** Presses Tab (or Shift+Tab) until the focus is on what `sel` matches. */
+      const tabTo = async (sel, press = 'Tab') => {
         for (let i = 0; i < 9; i++) {
-          await key('Tab');
-          if (await (await transcript(ctx)).evaluate((w) => document.activeElement.matches(`.perm-actions [data-ask${w}`), what)) return;
+          await key(press);
+          if (await onPage((s) => document.activeElement.matches(s), sel)) return;
         }
-        throw new Error(`Tab never reached the card's [data-ask${what}`);
+        throw new Error(`${press} never reached ${sel}`);
       };
-      /** Answers the last question by keyboard with `press`; the page has to be at its end each time the reply grows. */
-      const follows = async (how, press) => {
+      /** Notes where the page is each time the reply grows, from now until its turn ends. */
+      const throughReply = async (press) => {
         const from = eventMark(ctx);
         const page = await transcript(ctx);
-        const before = await place();
-        assert(before.gap > 80, `${how}: the card does not keep the page from its end, so this proves nothing: ${JSON.stringify(before)}`);
         await page.evaluate(() => {
-          window.__gaps = [];
+          window.__at = [];
           const b = document.body;
           const live = document.querySelector('#chat-live');
           new MutationObserver(() => {
-            if (live.textContent.includes('Thanks for the answers')) window.__gaps.push(Math.round(b.scrollHeight - b.scrollTop - b.clientHeight));
+            if (live.textContent.includes('Thanks for the answers')) window.__at.push({ top: Math.round(b.scrollTop), gap: Math.round(b.scrollHeight - b.scrollTop - b.clientHeight) });
           }).observe(live, { childList: true, subtree: true, characterData: true });
         });
         await press();
         await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
-        const gaps = await page.evaluate(() => window.__gaps);
-        assert(gaps.length && gaps.every((g) => g <= 2), `${how}: the page did not follow the reply to its end: ${gaps.join(', ')}`);
+        const at = await page.evaluate(() => window.__at);
+        assert(at.length, 'the reply was never seen to grow');
+        return at;
+      };
+      const follows = async (how) => {
+        const before = await place();
+        assert(before.gap <= 80, `${how}: the page was not following before the answer: ${JSON.stringify(before)}`);
+        const at = await throughReply(() => key('Enter'));
+        assert(at.every((p) => p.gap <= 2), `${how}: the page did not follow the reply to its end: ${JSON.stringify(at)}`);
+      };
+      /** A message sent now is queued, and comes into view. */
+      const queues = async (when, text) => {
+        await send(await transcript(ctx), text);
+        let p;
+        await waitFor(`the queued message to be in view, ${when}`, async () => {
+          p = await place();
+          return p.gap <= 2 && p.queued >= p.under && p.queued < p.room;
+        }, 5_000).catch((err) => {
+          throw new Error(`${err.message}: ${JSON.stringify(p)}`);
+        });
+      };
+      /** Scrolls up until the card's top is just in view, well short of the page's end, and gives where that is. */
+      const scrollUp = async () => {
+        const was = await place();
+        await onPage((by) => (document.body.scrollTop += by), was.card - was.under - 10);
+        const p = await place();
+        assert(p.gap > 80 && p.card >= p.under && p.card < p.room, `the page is not scrolled up with the card's top in view: ${JSON.stringify(p)}`);
+        return p.top;
+      };
+      const stays = async (what, top) => {
+        await pause(500);
+        const p = await place();
+        assert(p.top === top, `${what} moved a reader who had scrolled up from ${top} to ${p.top}`);
       };
       try {
         await askThree(ctx);
-        for (const when of ['as the card opens', 'after the log is read again']) {
-          await pause(when === 'as the card opens' ? 300 : 3_000);
+        // Past the log's re-read, too.
+        for (const ms of [300, 3_000]) {
+          await pause(ms);
           const p = await place();
-          assert(p.card > p.room - p.under, `${when}: the whole card fits, so this proves nothing: ${JSON.stringify(p)}`);
-          assert(p.head >= p.under && p.head < p.room, `${when}: the card's heading is out of view: ${JSON.stringify(p)}`);
-          assert(p.gap <= 2, `${when}: the page is not at its end: ${JSON.stringify(p)}`);
-          assert(!p.hasNew, `${when}: the page says there are new messages below`);
+          assert(p.height > p.room - p.under, `the whole card fits, so this proves nothing: ${JSON.stringify(p)}`);
+          assert(p.gap <= 2, `the page is not at its end ${ms} ms after the card opened: ${JSON.stringify(p)}`);
+          assert(!p.hasNew, 'the page says there are new messages below a card that just opened');
         }
+
+        // Back from the message box to the Other box, which is in view.
+        await (await transcript(ctx)).focus('#composer-input');
+        await tabTo('[data-ask-text]', 'Shift+Tab');
+        const seen = await onPage(() => {
+          const f = document.activeElement;
+          const r = f.getBoundingClientRect();
+          return [r.top + 3, r.bottom - 3].every((y) => document.elementFromPoint(r.left + 20, y) === f);
+        });
+        assert(seen, `the Other box is covered after Shift+Tab: ${JSON.stringify(await place())}`);
 
         // Every step by keyboard, sent with Tab and Enter.
         await (await transcript(ctx)).focus(input(0, 'data-ask-option'));
         await key('Space');
-        await tabTo('-nav="next"]');
+        await tabTo('.perm-actions [data-ask-nav="next"]');
         await key('Enter');
         await askShows(ctx, 'the second question', { questions: [FRUIT_Q], focus: '1:0' });
         await key('Space');
-        await tabTo('-nav="next"]');
+        await tabTo('.perm-actions [data-ask-nav="next"]');
         await key('Enter');
         await askShows(ctx, 'the last question', { questions: [PLACE_Q], focus: '2:0' });
         await key('Space');
-        await tabTo('="submit"]');
-        await follows('Tab and Enter', () => key('Enter'));
+        await tabTo('[data-ask="submit"]');
+        await follows('Tab and Enter');
 
-        // Sent with Enter under Other.
+        // Sent with Enter under Other, which also goes on from each question before the last.
         await pause(2_500);
         await askThreeAgain(ctx);
-        await pickOption(ctx, 0, 0);
-        await click(ctx, `${ASK_CARD} .perm-actions [data-ask-nav="next"]`);
-        await pickOption(ctx, 1, 0);
-        await click(ctx, `${ASK_CARD} .perm-actions [data-ask-nav="next"]`);
-        await (await transcript(ctx)).focus(input(2, 'data-ask-text'));
+        await pause(3_000);
+        await (await transcript(ctx)).focus('#composer-input');
+        await tabTo('[data-ask-text]', 'Shift+Tab');
+        await ctx.page.keyboard.type('Teal');
+        await key('Enter');
+        await askShows(ctx, 'the second question, by Enter under Other', { questions: [FRUIT_Q] });
+        assert((await place()).gap <= 2, 'the page did not stay at its end as the card went to another question');
+        await click(ctx, input(1, 'data-ask-text'));
+        await ctx.page.keyboard.type('Plums');
+        await key('Enter');
+        await askShows(ctx, 'the last question, by Enter under Other', { questions: [PLACE_Q] });
+        // The line on what is still to answer pushes the last question's Other box up under the stats line: a small scroll
+        // brings it out, and the page still counts as at its end.
+        await onPage(() => (document.body.scrollTop -= 40));
+        await click(ctx, input(2, 'data-ask-text'));
         await ctx.page.keyboard.type('Shelf');
-        await follows('Enter under Other', () => key('Enter'));
+        await follows('Enter under Other');
 
         // A message typed while the card waits: as it opened, and after a move to another question.
         await pause(2_500);
+        // In a taller window, where the whole card fits, a longer question keeps the page at its end too.
+        await height(800);
         await askThreeAgain(ctx);
-        for (const [when, text] of [['on the first question', 'Queued one.'], ['after going to the next question', 'Queued two.']]) {
-          if (text === 'Queued two.') await click(ctx, `${ASK_CARD} .ask-pager [data-ask-nav="next"]`);
-          await send(await transcript(ctx), text);
-          let p;
-          await waitFor(`the queued message to be in view, ${when}`, async () => {
-            p = await place();
-            return p.gap <= 2 && p.queued >= p.under && p.queued < p.room;
-          }, 5_000).catch((err) => {
-            throw new Error(`${err.message}: ${JSON.stringify(p)}`);
-          });
-        }
-        // A reader who scrolled up to the start is left there.
-        await (await transcript(ctx)).evaluate(() => (document.body.scrollTop = 0));
+        await pause(3_000);
+        const go = (dir) => onPage(([sel, d]) => document.querySelector(`${sel} .ask-pager [data-ask-nav="${d}"]`).click(), [ASK_CARD, dir]);
+        await go('next');
+        await askShows(ctx, 'the longer second question', { questions: [FRUIT_Q] });
+        const tall = await place();
+        assert(tall.height < tall.room - tall.under && tall.gap <= 2, `the page did not stay at its end in a taller window: ${JSON.stringify(tall)}`);
+        await go('prev');
+        await height(480);
+        await pause(500);
+        await onPage(() => (document.body.scrollTop = document.body.scrollHeight));
+        await queues('on the first question', 'Queued one.');
+        await go('next');
+        await askShows(ctx, 'the second question', { questions: [FRUIT_Q] });
+        await queues('after going to the next question', 'Queued two.');
+
+        // A reader who scrolled up, with the card's top still in view, is moved by none of these: a message, a redraw
+        // (a queued message taken back), a move to another question and an answer.
+        let top = await scrollUp();
         await send(await transcript(ctx), 'Queued three.');
         await waitFor('the third queued message', async () => (await liveText(ctx)).includes('Queued three.'), 5_000);
-        assert((await (await transcript(ctx)).evaluate(() => document.body.scrollTop)) === 0, 'a message sent from the top of the page scrolled it');
+        await stays('sending a message', top);
+        await onPage(() => [...document.querySelectorAll('#chat-live .queued')].at(-1).querySelector('[data-queued="remove"]').click());
+        await waitFor('the third queued message to go', async () => !(await liveText(ctx)).includes('Queued three.'), 5_000);
+        await stays('a redraw', top);
+        await go('next');
+        await askShows(ctx, 'the last question', { questions: [PLACE_Q] });
+        await stays('going to another question', top);
+        await onPage((sel) => document.querySelectorAll(`${sel} .ask-q`).forEach((q) => q.querySelector('input[data-ask-option]').click()), ASK_CARD);
+        await askShows(ctx, 'Send answers to be on', { buttons: ['Send answers', 'Skip'] });
+        top = await scrollUp();
+        const at = await throughReply(() => onPage((sel) => document.querySelector(`${sel} [data-ask="submit"]`).click(), ASK_CARD));
+        assert(at.every((p) => p.top === top), `answering moved a reader who had scrolled up from ${top}: ${JSON.stringify(at)}`);
       } finally {
         await ctx.app.evaluate(({ BrowserWindow }, was) => {
           const win = BrowserWindow.getAllWindows()[0];

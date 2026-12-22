@@ -225,7 +225,7 @@ Once you've answered, the plan card moves up into the conversation, where Claude
 
 When Claude asks you questions before it goes on (its AskUserQuestion tool, common when planning), they come as a card too, in every mode but Decline prompts: each question with its choices, check boxes where more than one may be picked, and **Other** with a box for your own answer. **Send answers** sends them once every question has one, and Claude carries on with them. On a card with one question, **Skip** answers nothing and Claude carries on without.
 
-When Claude asks several questions at once, the card shows them one at a time, so the conversation above stays in view. It says which one you're on (**1 of 3**), and the arrows beside that go back and forth; your answers stay as you move.
+When Claude asks several questions at once, the card shows them one at a time, which leaves more of the conversation in view. It says which one you're on (**1 of 3**), and the arrows beside that go back and forth; your answers stay as you move.
 
 - **Next** goes to the next question. The last one has **Send answers** instead, and names any question that still needs an answer.
 - **Skip** skips only the question you're on. Claude is told which ones you skipped. To answer one after all, go back to it and pick or type an answer.

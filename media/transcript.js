@@ -1156,7 +1156,7 @@
       // The question shown first: a hidden input cannot take the focus back.
       chatLive.querySelectorAll('.chat-ask.pending').forEach(askShow);
       if (kept.nav) {
-        [...chatLive.querySelectorAll('.chat-ask.pending')].find((c) => c.dataset.request === kept.nav.request)?.querySelector(`.ask-pager [data-ask-nav="${kept.nav.dir}"]`)?.focus();
+        [...chatLive.querySelectorAll('.chat-ask.pending')].find((c) => c.dataset.request === kept.nav.request)?.querySelector(`.ask-pager [data-ask-nav="${kept.nav.dir}"]`)?.focus({ preventScroll: true });
       }
       chatLive.querySelectorAll('.chat-ask.active input').forEach((i) => {
         const v = kept.inputs.get(askKey(i));
@@ -1245,8 +1245,8 @@
 
     /**
      * Shows question `to` of a card. The keyboard stays on the pager button that was pressed while it can be pressed again,
-     * and otherwise goes to the question's picked choice, or its first. The page stays at its end if it was there, unless
-     * that would put the top of the card out of view.
+     * and otherwise goes to the question's picked choice, or its first. The page stays at its end if it was there, and is
+     * not scrolled otherwise.
      */
     function askGo(card, to, from) {
       const st = askOf(card);
@@ -1264,25 +1264,6 @@
         f?.focus({ preventScroll: true });
       }
       if (following) scrollPageTo(pageHeight());
-      const above = askAbove(card);
-      if (above < 0) scrollPageBy(above);
-    }
-
-    /** How far the card's top is below the reading area's, with a little room; negative when it is out of view. */
-    function askAbove(card) {
-      // Under the compact stats line too, which hangs below the top bar once the page is scrolled this far.
-      const strip = document.querySelector('.topbar-stats')?.getBoundingClientRect().height || 0;
-      return card.getBoundingClientRect().top - readingTop() - strip - 6;
-    }
-
-    /**
-     * askGo keeps a tall card's top in view, which can leave the page short of its end, as if the reader had scrolled
-     * away. When they answer such a card or send a message, the page goes to its end, so it follows what comes. A reader
-     * who scrolled up until the card was out of view stays where they are.
-     */
-    function askFollow() {
-      const card = askOne() && chatLive?.querySelector('.chat-ask.active.ask-many');
-      if (card && card.getBoundingClientRect().top < composer.getBoundingClientRect().top) scrollPageTo(pageHeight());
     }
 
     /** Skip, one question at a time: marks the question shown skipped and goes to the next. It never sends the card. */
@@ -1306,7 +1287,6 @@
       const b = card.querySelector(`button[data-ask="${how}"]`);
       if (!b || b.disabled) return;
       const picks = askPicks(card);
-      askFollow();
       card.querySelectorAll('.perm-actions button, .ask-pager button, .ask-missing button, input').forEach((x) => (x.disabled = true));
       liveTouched(card);
       keepKeyboardInChat();
@@ -1464,12 +1444,14 @@
           const other = e.target.closest('.ask-other')?.querySelector('input[data-ask-other]');
           if (other) other.checked = true;
         }
-        // An answer un-skips its question. Stacked, it is also the one shown if the layout changes.
+        // An answer un-skips its question. Stacked, it is also the one shown if the layout changes. Not one at a time: text
+        // typed under Other is reported as changed only once Enter has gone on to the next question.
         const q = e.target.closest('.ask-q');
         if (q && card.matches('.ask-many')) {
           const st = askOf(card);
-          st.at = Number(q.dataset.q);
-          if (q.querySelector('input:checked')) st.skipped.delete(st.at);
+          const i = Number(q.dataset.q);
+          if (!askOne()) st.at = i;
+          if (q.querySelector('input:checked')) st.skipped.delete(i);
         }
         askUpdate(card);
         askSave();
@@ -1495,10 +1477,8 @@
       // The chatQuestionLayout setting, changed while the tab is open: the same card, drawn the other way.
       window.addEventListener('message', (e) => {
         if (e.data?.type !== 'questionLayout' || !chatLive) return;
-        const following = pageHeight() - (pageTop() + pageView()) <= 80;
         document.body.classList.toggle('ask-stacked', e.data.value === 'stacked');
         chatLive.querySelectorAll('.chat-ask.active').forEach(askUpdate);
-        if (following) scrollPageTo(pageHeight());
       });
       // One press never both goes on and sends: Skip on the last question gives the focus to the button that sends, which
       // Enter held down would then press, and Send answers comes up under the pointer where Next or Skip was, for a
@@ -1751,7 +1731,6 @@
       sendBtn.disabled = true;
       setMenu(false);
       if (target === 'here') {
-        askFollow();
         const sent = images.length ? images.map((im) => ({ mediaType: im.mediaType, data: im.data })) : undefined;
         // The editor context goes by the number of the snapshot its chip shows, so it is the one seen (SA-345). A slash
         // command or an @ mention takes none (contextHeld); the extension checks that again.
