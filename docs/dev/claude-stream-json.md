@@ -860,9 +860,12 @@ restrictive. It is reported under the probe's own `--setting-sources user`: poli
 `--setting-sources` says. `CLAUDE_CODE_REMOTE_SETTINGS_PATH` and `CLAUDE_CODE_MOCK_REMOTE_SETTINGS` changed nothing with
 no login (`served_settings_state: "ineligible"`).
 
-**Not verified:** that an admin source's `model`, `effortLevel` and `permissions.defaultMode` appear in
-`policySettings`. Only the parent tier could be tried, and it filters them out; an admin tier needs admin rights or a
-registry write.
+**An admin source's effort is reported too (SA-412).** On `2.1.354`, with a real `managed-settings.json` in the
+system's folder on a hosted Windows and a hosted Linux runner, `policySettings` listed its `effortLevel`,
+`maxEffortLevel` and per-model `modelSettings` effort (16a has the run).
+
+**Not verified:** that an admin source's `model` and `permissions.defaultMode` appear in `policySettings`, and anything
+about a registry, plist or server source. The parent tier filters the first two out, and the SA-412 run did not set them.
 
 **What the extension does** (`managedFromSettings` in `src/defaultsProbe.ts`, `claudeDefaults` in
 `src/claudeSettings.ts`):
@@ -1920,22 +1923,35 @@ to go on every process the chat starts.
 **Not tried:** `apply_flag_settings` sent halfway through a turn, so the chat never sends one then; and how an older CLI
 without the request answers it.
 
-**Managed settings and a picked level (SA-236): a noted discrepancy.** Claude Code's managed-settings documentation
-(<https://code.claude.com/docs/en/managed-settings>) says managed settings apply above every other level, so no user,
-project, local or `--settings` value overrides them. Read that way, a managed `effortLevel`, top-level or per model under
-`modelSettings`, beats the level the chat picks, which goes in as a flag setting (`--effort`, `apply_flag_settings`).
-The extension follows the documentation: with a managed effort for the chat's model, the effort chip shows that level
-marked **(managed settings)**, its tooltip says a level picked there would not override it, and the other levels in its
-list cannot be picked (`managedEffort` in `src/claudeSettings.ts`). The tab's own pick, if it had one, is kept and still
-passed on.
+**Managed settings and a picked level (SA-412): the pick wins, up to `maxEffortLevel`.** Tested on 2026-12-21 against
+`2.1.354` (the native binary the npm package installs) on throwaway GitHub-hosted `windows-latest` and `ubuntu-latest`
+runners, where the real managed file can be written: `C:\Program Files\ClaudeCode\managed-settings.json` and
+`/etc/claude-code/managed-settings.json`. Each case was a new process with an empty `CLAUDE_CONFIG_DIR` and
+`--model claude-opus-4-6`, with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` set, read back with `get_settings` (16b).
+No login was used and no user line was sent, so no turn ran. Both systems gave the same `applied.effort`:
 
-A read-only search of 2.1.336's bundled code (no managed settings file written, no turn run) suggests otherwise: both
-`--effort X` at launch and `apply_flag_settings {"effortLevel": X}` set the session's effort to a fixed level, and the
-code that picks the effort for a request returns that fixed level before it looks at the table built from the settings
-layers (user, project, local, flag, managed, where managed does beat flag). Read that way, a managed `effortLevel` only
-decides the level when nothing is picked, and only `maxEffortLevel` (SA-241) caps a pick. Not checked against a running
-CLI: that needs a managed settings file in the system's folder, which needs admin rights. If a run ever shows a picked
-level winning over a managed one, the chip's lock is the thing to drop.
+| Managed file | Nothing picked | Picked `high` | Picked `medium` |
+|---|---|---|---|
+| none | `high`, the model's own | not run | not run |
+| `effortLevel: low` | `low` | `high` | `medium` |
+| `modelSettings.claude-opus-4-6.effortLevel: low` | `low` | `high` | `medium` |
+| `effortLevel: low`, `maxEffortLevel: medium` | `low` | `medium`, the cap | not run |
+
+"Picked" was run three ways, each on its own, with the same result: `--effort X` at launch,
+`apply_flag_settings {"effortLevel": X}` in a running process, and `CLAUDE_CODE_EFFORT_LEVEL=X`. So a managed
+`effortLevel` is only the level a session starts at, and `maxEffortLevel` is what limits a pick. Claude Code's
+documentation (<https://code.claude.com/docs/en/managed-settings>, "What a developer can change") says the same of
+`--effort`, `/effort` and the variable, and so did a read-only search of 2.1.336's bundled code: a pick sets the
+session's effort to a fixed level, which is returned before the table built from the settings layers is looked at.
+
+Not covered: the `effort` a real turn logs under a managed file (`applied` comes from the resolver a turn uses), a newer
+model than Opus 4.6, and managed settings from the registry, a plist or the server.
+
+**The chip does not follow this yet.** SA-236 read the documentation's general rule, that nothing overrides managed
+settings, as covering effort. With a managed effort for the chat's model, the chip shows that level marked **(managed
+settings)**, its tooltip says a level picked there would not override it, and the other levels in its list cannot be
+picked (`managedEffort` in `src/claudeSettings.ts`). The tab's own pick, if it had one, is kept and still passed on, so
+by this result the chat runs at the pick while the chip shows the managed level. SA-475 is to drop that lock.
 
 **`maxEffortLevel` (SA-241), from a read-only search of 2.1.336's bundled code.** The setting's own description says
 any level above it (an `/effort` or `/model` pick, `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, a model default) is clamped
@@ -1947,8 +1963,8 @@ names the model replaces that layer's top-level `maxEffortLevel`; a layer whose 
 per-model `max` exempts the model from that layer's top-level cap); across layers the lowest wins. Valid values are
 `low`, `medium`, `high`, `xhigh`, `max`, written exactly; any other is dropped by the settings schema. On the first-party
 API and a gateway, that result is combined, taking the lower, with an organization's per-model cap, which Claude Code
-caches in `~/.claude.json` under `modelAccessCache` (`{ apiName, entitled, maxEffortLevel }`). Not checked against a
-running CLI.
+caches in `~/.claude.json` under `modelAccessCache` (`{ apiName, entitled, maxEffortLevel }`). Checked against a running
+CLI only for a top-level cap in one file: the user's (16b) and a managed one (the SA-412 table above).
 
 **The organization's cap (SA-255), from a read-only string search of 2.1.336's bundled code.** The function that works
 out a model's cap takes the settings layers' result above, then, only when the provider is `firstParty` or `gateway`,
@@ -2092,7 +2108,7 @@ does), and a `sessions/<pid>.json` entry while the process runs, removed when it
 4. An older CLI with no `applied` block, a refusal, or no answer is a failure: the chips say whose default it is
    ("Default (Opus 5.5's own default)", "Default (your account's default)") without naming a level or model.
 
-**Not tried:** managed settings from an admin source (needs admin rights; section 7 has what the parent tier showed), a
+**Not tried:** managed settings from an admin source other than the managed file (16a has that run), a
 logged-in account's default model, and a provider other than Anthropic's API.
 
 ## 17. Hook events and the to-do list
