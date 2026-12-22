@@ -70,6 +70,58 @@ async function setSetting(ctx, key, value) {
   await waitFor(`VS Code to pick up ${key} = ${JSON.stringify(value)}`, () => seen().some((e) => e.i > since && holds(e)), 10_000);
 }
 
+/** Runs `fn` with a question card's questions stacked (chatQuestionLayout), then puts the default, one at a time, back. */
+async function withStackedQuestions(ctx, fn) {
+  await setSetting(ctx, 'claudeSessions.chatQuestionLayout', 'stacked');
+  try {
+    await fn();
+  } finally {
+    await setSetting(ctx, 'claudeSessions.chatQuestionLayout', undefined);
+  }
+}
+
+const ASK_CARD = '#chat-live .chat-ask.active';
+/** Opens the session, asks for the stand-in's card of three questions, and waits until it shows. */
+async function askThree(ctx) {
+  const frame = await openTranscript(ctx);
+  await chatHere(frame);
+  await send(frame, 'Ask me three questions before you start.');
+  await waitEvent(ctx.s, ctx.id, 'question-asked');
+  await waitInTranscript(ctx, `${ASK_CARD} [data-ask="submit"]`, 'the question card');
+}
+/** What a waiting card of several questions shows now: the questions and buttons in view, its place, and the focus. */
+const askView = async (ctx) =>
+  (await transcript(ctx)).$eval(ASK_CARD, (card) => {
+    const seen = (el) => !!el && el.getClientRects().length > 0;
+    const text = (sel) => (seen(card.querySelector(sel)) ? card.querySelector(sel).textContent.trim() : undefined);
+    const off = (sel) => card.querySelector(sel).disabled;
+    const f = document.activeElement;
+    return {
+      questions: [...card.querySelectorAll('.ask-q')].filter(seen).map((q) => q.querySelector('.ask-question').textContent),
+      buttons: [...card.querySelectorAll('.perm-actions button')].filter(seen).map((b) => b.textContent.trim() + (b.disabled ? ' (off)' : '')),
+      pos: text('.ask-pos'),
+      ends: `${off('.ask-pager [data-ask-nav="prev"]') ? 'x' : '<'}${off('.ask-pager [data-ask-nav="next"]') ? 'x' : '>'}`,
+      missing: text('.ask-missing'),
+      skipped: [...card.querySelectorAll('.ask-skipped')].some(seen),
+      focus: card.contains(f) ? (f.dataset.askNav ? `pager ${f.dataset.askNav}` : `${f.closest('.ask-q')?.dataset.q ?? 'button'}:${f.value || f.textContent.trim()}`) : 'outside',
+    };
+  });
+/** Waits until askView has every value in `want`. */
+async function askShows(ctx, what, want) {
+  let got;
+  const same = async () => {
+    got = await askView(ctx).catch(() => undefined);
+    return !!got && Object.entries(want).every(([k, v]) => JSON.stringify(got[k]) === JSON.stringify(v));
+  };
+  await waitFor(what, same, 10_000).catch((err) => {
+    throw new Error(`${err.message}: ${JSON.stringify(got)}`);
+  });
+}
+const COLOUR_Q = 'Which colour should the label be?';
+const FRUIT_Q = 'Which fruits go in the bowl?';
+const PLACE_Q = 'Where should the bowl go?';
+const pickOption = (ctx, q, value) => click(ctx, `${ASK_CARD} .ask-q[data-q="${q}"] input[data-ask-option][value="${value}"]`);
+
 /** The --permission-mode the chat's stand-in was started with. */
 async function startedMode(ctx) {
   const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
@@ -6560,51 +6612,156 @@ const SCENARIOS = [
     name: 'ask-question-answer',
     prompt: 'E2E answer Claude questions',
     async run(ctx) {
-      const frame = await openTranscript(ctx);
-      await chatHere(frame);
-      await send(frame, 'Ask me a question before you start.');
-      await waitEvent(ctx.s, ctx.id, 'question-asked');
-      const card = '#chat-live .chat-ask.active';
-      const submit = `${card} button[data-ask="submit"]`;
-      const page = await transcript(ctx);
-      await page.waitForSelector(submit, { timeout: 10_000 });
-      const text = await page.$eval(card, (el) => el.textContent || '');
-      for (const want of ['Claude has 2 questions for you', 'Which colour should the label be?', 'A cool label', 'Which fruits go in the bowl?', 'Pick any that apply', 'Other']) {
-        assert(text.includes(want), `the question card does not show "${want}": ${text.slice(0, 300)}`);
-      }
-      assert(!(await page.$(`${card} button[data-perm="allow"]`)), 'the question card has a plain Allow, which sends no answers');
-      const enabled = async () => (await transcript(ctx)).$eval(submit, (b) => !b.disabled);
-      assert(!(await enabled()), 'Send answers was enabled before any question was answered');
-      await click(ctx, `${card} .ask-q[data-q="0"] input[data-ask-option][value="1"]`);
-      assert(!(await enabled()), 'Send answers was enabled with the fruit question unanswered');
-      await click(ctx, `${card} .ask-q[data-q="1"] input[data-ask-option][value="0"]`);
-      // Typing under Other picks Other, so the typed fruit goes too.
-      await (await transcript(ctx)).fill(`${card} .ask-q[data-q="1"] input[data-ask-text]`, 'Plums');
-      await waitFor('Send answers to be enabled once every question has an answer', enabled, 5_000);
-      await click(ctx, submit);
-      const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
-      assert(answer.behavior === 'allow', `the stand-in got "${answer.behavior}", not allow`);
-      const want = { 'Which colour should the label be?': 'Blue', 'Which fruits go in the bowl?': 'Apple, Plums' };
-      assert(JSON.stringify(answer.answers) === JSON.stringify(want), `the stand-in got the answers ${JSON.stringify(answer.answers)}`);
-      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
-      await waitFor("Claude's reply with the answers in the logged conversation", () => logged(ctx, 'Which fruits go in the bowl? Apple, Plums.'), 15_000);
+      await withStackedQuestions(ctx, async () => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Ask me a question before you start.');
+        await waitEvent(ctx.s, ctx.id, 'question-asked');
+        const card = '#chat-live .chat-ask.active';
+        const submit = `${card} button[data-ask="submit"]`;
+        const page = await transcript(ctx);
+        await page.waitForSelector(submit, { timeout: 10_000 });
+        const text = await page.$eval(card, (el) => el.textContent || '');
+        for (const want of ['Claude has 2 questions for you', 'Which colour should the label be?', 'A cool label', 'Which fruits go in the bowl?', 'Pick any that apply', 'Other']) {
+          assert(text.includes(want), `the question card does not show "${want}": ${text.slice(0, 300)}`);
+        }
+        assert(!(await page.$(`${card} button[data-perm="allow"]`)), 'the question card has a plain Allow, which sends no answers');
+        const enabled = async () => (await transcript(ctx)).$eval(submit, (b) => !b.disabled);
+        assert(!(await enabled()), 'Send answers was enabled before any question was answered');
+        await click(ctx, `${card} .ask-q[data-q="0"] input[data-ask-option][value="1"]`);
+        assert(!(await enabled()), 'Send answers was enabled with the fruit question unanswered');
+        await click(ctx, `${card} .ask-q[data-q="1"] input[data-ask-option][value="0"]`);
+        // Typing under Other picks Other, so the typed fruit goes too.
+        await (await transcript(ctx)).fill(`${card} .ask-q[data-q="1"] input[data-ask-text]`, 'Plums');
+        await waitFor('Send answers to be enabled once every question has an answer', enabled, 5_000);
+        await click(ctx, submit);
+        const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
+        assert(answer.behavior === 'allow', `the stand-in got "${answer.behavior}", not allow`);
+        const want = { 'Which colour should the label be?': 'Blue', 'Which fruits go in the bowl?': 'Apple, Plums' };
+        assert(JSON.stringify(answer.answers) === JSON.stringify(want), `the stand-in got the answers ${JSON.stringify(answer.answers)}`);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+        await waitFor("Claude's reply with the answers in the logged conversation", () => logged(ctx, 'Which fruits go in the bowl? Apple, Plums.'), 15_000);
+      });
     },
   },
   {
     name: 'ask-question-skip',
     prompt: 'E2E skip Claude questions',
     async run(ctx) {
-      const frame = await openTranscript(ctx);
-      await chatHere(frame);
-      await send(frame, 'Ask me a question before you start.');
-      await waitEvent(ctx.s, ctx.id, 'question-asked');
-      await (await transcript(ctx)).waitForSelector('#chat-live .chat-ask.active button[data-ask="skip"]', { timeout: 10_000 });
-      await click(ctx, '#chat-live .chat-ask.active button[data-ask="skip"]');
+      await withStackedQuestions(ctx, async () => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Ask me a question before you start.');
+        await waitEvent(ctx.s, ctx.id, 'question-asked');
+        await (await transcript(ctx)).waitForSelector('#chat-live .chat-ask.active button[data-ask="skip"]', { timeout: 10_000 });
+        await click(ctx, '#chat-live .chat-ask.active button[data-ask="skip"]');
+        const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
+        assert(answer.behavior === 'deny', `the stand-in got "${answer.behavior}", not deny`);
+        assert(/not to answer/i.test(answer.message ?? ''), `the skip message was "${answer.message}"`);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+        await waitFor('the reply after Skip in the logged conversation', () => logged(ctx, 'carrying on without them'), 15_000);
+      });
+    },
+  },
+  {
+    // Several questions one at a time (SA-488): moving back and forth by mouse and keyboard, picks and Other text kept
+    // through that, a page drawn anew and a change of layout, and what is still unanswered said on the last question.
+    name: 'ask-one-at-a-time',
+    prompt: 'E2E three questions one at a time',
+    async run(ctx) {
+      await askThree(ctx);
+      try {
+        await askShows(ctx, 'the first question alone', { questions: [COLOUR_Q], pos: 'Question 1 of 3', ends: 'x>', buttons: ['Next', 'Skip'] });
+        await pickOption(ctx, 0, 1);
+        await click(ctx, `${ASK_CARD} .perm-actions [data-ask-nav="next"]`);
+        await askShows(ctx, 'the second question, with the keyboard in it', { questions: [FRUIT_Q], pos: 'Question 2 of 3', ends: '<>', focus: '1:0' });
+        await (await transcript(ctx)).fill(`${ASK_CARD} .ask-q[data-q="1"] input[data-ask-text]`, 'Plums');
+        // The pager by keyboard: it keeps the focus while it can go on, and hands it to the question at the end.
+        const press = async (dir, key) => (await transcript(ctx)).press(`${ASK_CARD} .ask-pager [data-ask-nav="${dir}"]`, key);
+        await press('prev', 'Enter');
+        await askShows(ctx, 'the first question again, with its pick', { questions: [COLOUR_Q], ends: 'x>', focus: '0:1' });
+        await press('next', 'Space');
+        await askShows(ctx, 'the focus to stay on the pager', { questions: [FRUIT_Q], focus: 'pager next' });
+        // Enter under Other goes on, as Next does, and does not send.
+        await (await transcript(ctx)).press(`${ASK_CARD} .ask-q[data-q="1"] input[data-ask-text]`, 'Enter');
+        await askShows(ctx, 'the last question, itself unanswered', { questions: [PLACE_Q], pos: 'Question 3 of 3', ends: '<x', buttons: ['Send answers (off)', 'Skip'], missing: 'Still to answer or skip: this question.' });
+
+        // Reload draws the page anew: the picks, the typed text and the question shown are still there.
+        const before = await transcript(ctx);
+        await before.click('.topbar [data-cmd="refresh"]');
+        await waitFor('the page to be drawn anew', async () => (await transcript(ctx)) !== before || before.isDetached(), 10_000);
+        await askShows(ctx, 'the card as it was, after a reload', { questions: [PLACE_Q], pos: 'Question 3 of 3' });
+        const typed = async () => (await transcript(ctx)).$eval(`${ASK_CARD} .ask-q[data-q="1"] input[data-ask-text]`, (i) => i.value);
+        assert((await typed()) === 'Plums', `the Other text after a reload: ${await typed()}`);
+
+        // The setting changed while the card waits: every question at once, with the answers, and back.
+        await setSetting(ctx, 'claudeSessions.chatQuestionLayout', 'stacked');
+        await askShows(ctx, 'the questions stacked', { questions: [COLOUR_Q, FRUIT_Q, PLACE_Q], pos: undefined, missing: undefined, buttons: ['Send answers (off)', 'Skip all'] });
+        assert((await typed()) === 'Plums', 'the Other text went with the change of layout');
+        await setSetting(ctx, 'claudeSessions.chatQuestionLayout', undefined);
+        await askShows(ctx, 'one question again', { questions: [PLACE_Q] });
+
+        await pickOption(ctx, 2, 1);
+        await askShows(ctx, 'Send answers to be on', { missing: undefined, buttons: ['Send answers', 'Skip'] });
+        await click(ctx, `${ASK_CARD} [data-ask="submit"]`);
+      } finally {
+        await setSetting(ctx, 'claudeSessions.chatQuestionLayout', undefined);
+      }
       const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
-      assert(answer.behavior === 'deny', `the stand-in got "${answer.behavior}", not deny`);
-      assert(/not to answer/i.test(answer.message ?? ''), `the skip message was "${answer.message}"`);
+      assert(JSON.stringify(answer.answers) === JSON.stringify({ [COLOUR_Q]: 'Blue', [FRUIT_Q]: 'Plums', [PLACE_Q]: 'Hall' }), `the stand-in got ${JSON.stringify(answer.answers)}`);
+      assert(answer.annotations === undefined, `nothing was skipped, but the stand-in got ${JSON.stringify(answer.annotations)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
-      await waitFor('the reply after Skip in the logged conversation', () => logged(ctx, 'carrying on without them'), 15_000);
+    },
+  },
+  {
+    // Skip, one question at a time (SA-488), skips the question shown: one skipped then answered after all, one left
+    // skipped. Claude is told which, and it reads as Skipped in the logged card, never as an answer.
+    name: 'ask-one-skip',
+    prompt: 'E2E skip one question of three',
+    async run(ctx) {
+      await askThree(ctx);
+      const skip = `${ASK_CARD} [data-ask-skip]`;
+      await click(ctx, skip);
+      await askShows(ctx, 'Skip to go to the second question', { questions: [FRUIT_Q], skipped: false });
+      await pickOption(ctx, 1, 0);
+      await click(ctx, skip);
+      await askShows(ctx, 'the last question', { questions: [PLACE_Q], missing: 'Still to answer or skip: this question.' });
+      await pickOption(ctx, 2, 0);
+      await askShows(ctx, 'Send answers to be on with two skipped', { buttons: ['Send answers', 'Skip'], missing: undefined });
+      // Back to the first: it says it was skipped, and a pick answers it after all.
+      await click(ctx, `${ASK_CARD} .ask-pager [data-ask-nav="prev"]`);
+      await askShows(ctx, 'the second question, skipped, its pick gone', { questions: [FRUIT_Q], skipped: true, buttons: ['Next', 'Skip (off)'] });
+      const ticked = await (await transcript(ctx)).$$eval(`${ASK_CARD} .ask-q[data-q="1"] input:checked`, (l) => l.length);
+      assert(ticked === 0, 'a skipped question still has a choice picked');
+      await click(ctx, `${ASK_CARD} .ask-pager [data-ask-nav="prev"]`);
+      await askShows(ctx, 'the first question, skipped', { questions: [COLOUR_Q], skipped: true });
+      await pickOption(ctx, 0, 0);
+      await askShows(ctx, 'the first question, no longer skipped', { skipped: false, buttons: ['Next', 'Skip'] });
+      await click(ctx, `${ASK_CARD} .ask-pager [data-ask-nav="next"]`);
+      await click(ctx, `${ASK_CARD} .ask-pager [data-ask-nav="next"]`);
+      await click(ctx, `${ASK_CARD} [data-ask="submit"]`);
+      const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
+      assert(answer.behavior === 'allow', `the stand-in got "${answer.behavior}", not allow`);
+      assert(JSON.stringify(answer.answers) === JSON.stringify({ [COLOUR_Q]: 'Red', [FRUIT_Q]: '[No preference]', [PLACE_Q]: 'Kitchen' }), `the stand-in got ${JSON.stringify(answer.answers)}`);
+      assert(JSON.stringify(answer.annotations) === JSON.stringify({ [FRUIT_Q]: { unanswered: 'skipped' } }), `the stand-in got the annotations ${JSON.stringify(answer.annotations)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      await waitFor('the logged card to say what was skipped', async () => (await readingOrder(ctx)).includes(`logged card answered: ${COLOUR_Q} = Red | Skipped | Kitchen`), 15_000);
+    },
+  },
+  {
+    // Every question skipped, one at a time (SA-488): Skip on the last one sends nothing; the button beside it then reads
+    // Skip all and declines the call.
+    name: 'ask-one-skip-all',
+    prompt: 'E2E skip all three questions one by one',
+    async run(ctx) {
+      await askThree(ctx);
+      for (let i = 0; i < 3; i++) await click(ctx, `${ASK_CARD} [data-ask-skip]`);
+      await askShows(ctx, 'Skip all, with the keyboard on it', { questions: [PLACE_Q], skipped: true, buttons: ['Skip all', 'Skip (off)'], focus: 'button:Skip all' });
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'question-answered'), 'the last Skip sent the card');
+      await click(ctx, `${ASK_CARD} [data-ask="submit"]`);
+      const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
+      assert(answer.behavior === 'deny' && /not to answer/i.test(answer.message ?? ''), `the stand-in got ${JSON.stringify(answer)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
     },
   },
   {

@@ -2323,6 +2323,14 @@ export class TranscriptPanels {
     }
   }
 
+  /** Applies a changed chatQuestionLayout setting to the open tabs without rebuilding them: a waiting card keeps its answers. */
+  applyQuestionLayout(): void {
+    const value = questionLayoutSetting();
+    for (const tab of this.tabs()) {
+      tab.panel.webview.postMessage({ type: 'questionLayout', value });
+    }
+  }
+
   /** Applies a changed transcriptLineWidth setting to the open tabs without rebuilding them. */
   applyLineWidth(): void {
     const value = lineWidthSetting();
@@ -5047,6 +5055,7 @@ export class TranscriptPanels {
       showThinking,
       lineWidth: lineWidthSetting(),
       pinHeader: pinHeaderSetting(),
+      questionLayout: questionLayoutSetting(),
       zoom: this.zoom,
       sideWidth: sideWidthSetting(),
       composerTarget: this.composerTarget(sourceOf(session)),
@@ -6041,6 +6050,13 @@ export function renderPinButton(pinned: boolean): string {
   return `<button class="icon-btn" id="pin-header" title="${title}" aria-pressed="${pinned}"><i class="codicon codicon-${pinned ? 'pinned' : 'pin'}"></i></button>`;
 }
 
+/** The claudeSessions.chatQuestionLayout setting: how a waiting card with several questions shows them. */
+export type QuestionLayout = 'oneAtATime' | 'stacked';
+
+export function questionLayoutSetting(): QuestionLayout {
+  return vscode.workspace.getConfiguration('claudeSessions').get<string>('chatQuestionLayout', 'oneAtATime') === 'stacked' ? 'stacked' : 'oneAtATime';
+}
+
 /** The claudeSessions.transcriptLineWidth setting. */
 export type LineWidth = 'full' | 'comfortable' | 'narrow';
 
@@ -6116,6 +6132,8 @@ interface HtmlOptions {
   lineWidth?: LineWidth;
   /** The header (title, chips, stats, plan usage) stays under the top bar while the page scrolls (pinTranscriptHeader). */
   pinHeader?: boolean;
+  /** How a waiting question card shows its questions (chatQuestionLayout); one at a time when omitted. */
+  questionLayout?: QuestionLayout;
   /** The transcript's zoom level in percent; 100 when omitted. */
   zoom?: number;
   /** Session details' chosen width in the page's pixels (transcriptDetailsWidth); SIDE_WIDTH_MIN when omitted. */
@@ -7569,7 +7587,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
 <link rel="stylesheet" href="${o.css}">
 ${o.tooltipCss ? `<link rel="stylesheet" href="${o.tooltipCss}">\n` : ''}<title>${escapeHtml(title)}</title>
 </head>
-<body class="line-${o.lineWidth ?? 'full'} ${reduceMotionClass(o.reduceMotion ?? 'auto')}${o.pinHeader ? ' header-pinned' : ''}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.adoptedFrom && !sub ? ` data-adopted-from="${escapeHtml(o.adoptedFrom)}"` : ''}${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}${hoverDelayAttr(o.hoverDelay)}>
+<body class="line-${o.lineWidth ?? 'full'} ${reduceMotionClass(o.reduceMotion ?? 'auto')}${o.pinHeader ? ' header-pinned' : ''}${o.questionLayout === 'stacked' ? ' ask-stacked' : ''}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.adoptedFrom && !sub ? ` data-adopted-from="${escapeHtml(o.adoptedFrom)}"` : ''}${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}${hoverDelayAttr(o.hoverDelay)}>
 <script nonce="${nonce}">document.body.style.zoom = '${zoom}'; document.body.style.setProperty('--zoom', '${zoom}'); document.body.dataset.sideWidth = '${sideWidth}';</script>
 <nav class="topbar">
   <div class="topbar-title">${mark}<span>${escapeHtml(title)}</span></div>

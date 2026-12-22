@@ -669,6 +669,19 @@
           "default": true,
           "markdownDescription": "Show a notification when a **Chat here** reply finishes, or when a permission, plan or question card is waiting for you, while its transcript tab is not the active tab of a focused window. The notification's **Show** button brings the tab back. A turn you stopped yourself is not notified."
         },
+        "claudeSessions.chatQuestionLayout": {
+          "type": "string",
+          "enum": [
+            "oneAtATime",
+            "stacked"
+          ],
+          "enumDescriptions": [
+            "One question at a time, with \"1 of 3\" and buttons to move between them. Skip skips the question shown.",
+            "Every question at once, one below the other. Skip all skips the whole card."
+          ],
+          "default": "oneAtATime",
+          "description": "How a waiting card in a Chat here conversation shows its questions when Claude asks several at once. Changing it keeps what you've already answered."
+        },
         "claudeSessions.chatEditorContext": {
           "type": "boolean",
           "default": true,

@@ -568,6 +568,19 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.match(state.panels[0].webview.html, /<body class="line-full reduce-motion-auto"/);
     delete state.config.transcriptLineWidth;
 
+    // chatQuestionLayout: one question at a time unless it says stacked, and an open tab follows a change (SA-488).
+    assert.doesNotMatch(state.panels[0].webview.html, /ask-stacked/);
+    state.config.chatQuestionLayout = 'stacked';
+    state.changeConfig('chatQuestionLayout');
+    const layouts = () => state.panelPosts.filter((m) => m.type === 'questionLayout').map((m) => m.value);
+    assert.deepEqual(layouts(), ['stacked']);
+    handler({ type: 'run', command: 'openTranscript', id: 'aaaa-1111' });
+    await waitFor(() => /<body class="[^"]* ask-stacked"/.test(state.panels[0].webview.html), 'the page to be drawn stacked');
+    state.config.chatQuestionLayout = 'sideways';
+    state.changeConfig('chatQuestionLayout');
+    assert.deepEqual(layouts(), ['stacked', 'oneAtATime'], 'an unknown value is the default');
+    delete state.config.chatQuestionLayout;
+
     // Transcripts share one preview tab until kept open (Keep open button, or keepOpen from a double-click).
     const open = (id, ...args) =>
       state.commands['claudeSessions.openTranscript']({ ...sessionA, id, title: `Session ${id}` }, ...args);
