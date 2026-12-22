@@ -719,14 +719,16 @@ test('real git: an open PR whose branch moved past HEAD keeps it, detached and o
   });
 });
 
-test('real git: a branch pushed by URL is kept as unpushed until a fetch, then asked about', async (t) => {
+test('real git: a branch pushed by URL is kept as unpushed until its remote branch is known, then asked about', async (t) => {
   await withRealWorktree(t, async (r) => {
     const { url, commit } = withOrigin(r);
     r.run(r.wt, 'switch', '-qc', 'foo');
     commit(r.wt, 'work');
     r.run(r.wt, 'push', '-q', url, 'HEAD:refs/heads/by-url');
     const open = { ...r.d, gh: async (args) => (args[3] === 'by-url' ? '[{"number":1}]' : '[]') };
-    assert.match((await removeWorktree(r.rec, open)).reason, /a commit on no remote/);
+    // git 2.55 notes nothing of the push in refs/remotes; 2.56 does, when the URL is a remote's. Kept either way.
+    const noted = r.run(r.repo, 'for-each-ref', 'refs/remotes/origin/by-url') !== '';
+    assert.match((await removeWorktree(r.rec, open)).reason, noted ? /by-url has an open PR/ : /a commit on no remote/);
     r.run(r.repo, 'fetch', '-q', 'origin');
     assert.match((await removeWorktree(r.rec, open)).reason, /by-url has an open PR/);
     assert.equal((await removeWorktree(r.rec, r.d)).removed, true);
