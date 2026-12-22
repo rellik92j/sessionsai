@@ -769,7 +769,7 @@ test("an item's status is found in a vault of more than 500 items, as it is on d
   const statuses = await freshStatuses(spied, ['DEMO-1', 'DEMO-2', 'DEMO-999']);
   assert.deepEqual([...statuses], [['DEMO-1', 'done'], ['DEMO-2', 'todo'], ['DEMO-999', undefined]]);
   assert.ok(isClosed(statuses.get('DEMO-1')) && !isClosed(statuses.get('DEMO-999')));
-  assert.equal(snap.items.length, 501, 'the host lists every item (SA-481)');
+  assert.equal(snap.items.length, 501, 'the snapshot has every item');
 });
 
 test('real git: a junction git leaves behind is not said to be removed', { skip: process.platform !== 'win32' }, async (t) => {
