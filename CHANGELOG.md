@@ -4,6 +4,45 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.6.101](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.101) - 2026-12-21 (preview)
+
+An agent vault is a folder where agents track their work items. SessionsAI can now show and edit those items, and start sessions on them. It is off until you set `claudeSessions.agentVault.folder`. It also needs a newer VS Code: 1.123 or later.
+
+### Added
+- **Agent Vault view**, under **Sessions** in the side bar. It lists the items that are ready to pick up, then every item by status, with a filter box, project chips and what each item is waiting on. It follows the vault as agents write to it. **Pick Vault Folder…** in the view sets the folder. Vaults with more than 500 items show in full; that has been checked by automated tests only so far. (#444, #446, #450, #453, #457, #482)
+- **A panel for each vault item.** Click a row, or run **SessionsAI: Open Agent Vault Item…**, to read an item with its latest HANDOFF pinned at the top, its description, dependencies, links and comments. (#448, #449)
+- **Edit and comment on a vault item from its panel**: status, priority, assignee, labels, summary and description. If an agent changes the same field while you edit, the panel asks before it overwrites. Comments are signed with the name in `claudeSessions.agentVault.commentAuthor` (`user` by default). (#455, #459, #462)
+- **Start a Worker** on a ready item, from its row, its panel or the Command Palette. It starts a Claude Code session that claims the item and works on it, in a git worktree of its own and as the agent you pick, in a Chat here tab or a terminal. It asks first when 85% of your 5-hour plan usage or 97% of the weekly one is used; both thresholds are settings. (#460, #470)
+- **Remove a finished worker's worktree.** Once the worker's item is done or disregarded, SessionsAI offers to remove the worktree it made, and **SessionsAI: Remove Finished Worker Worktrees…** does it at any time. It keeps a worktree with uncommitted changes, an open pull request or commits found nowhere else. Gitignored files in the worktree go with it. This is new: it has not yet been tried in a real VS Code window, with the real GitHub CLI, or with git older than 2.55. (#469)
+- **Sessions and vault items link to each other.** A session's row and transcript show the item it worked on, and an item's panel lists its sessions, for Claude Code and Copilot CLI. Search for `vault:` and an item's key, such as `vault:SA-12`, in the sidebar or **Search Sessions…** to list them. (#458, #461, #464, #471)
+- **The agent vault server for sessions SessionsAI starts.** Turn on `claudeSessions.agentVault.giveToSessions` to give Claude Code and Copilot CLI sessions the vault's MCP server that comes with SessionsAI. It replaces any `agent-vault` server in your own config for those sessions. (#441, #442, #443, #445, #480)
+- **Code Only in Rewind** puts the files back and leaves the conversation as it is. A rewound prompt's images now return to the message box with its text, and typing `/rewind` points you to the Rewind button. (#400)
+- **Rewind to a message sent mid-turn.** A message Claude read while it was working has a **Rewind** button too, for the conversation only. (#429)
+- **Rewind says what happens to background tasks** that are still running, and offers **Stop Them and Rewind** for shells started since the prompt. Agents that a rewind stopped are no longer listed as running. (#437, #475)
+- **Skills in the / menu of Copilot CLI Chat here tabs**, your own and the project's, at the start of a message or later in it. (#401, #414)
+- **Copilot CLI subagents** show as cards with their prompt, reply, model and **Open run**, and in Session details, as Claude Code's do. Their messages are no longer mixed into the main reply. (#406)
+- **Copilot CLI to-do lists** in Session details and Chat here's to-do panel, including **Blocked** items. This needs VS Code 1.148 or later. (#425)
+- **SessionStart hook output** is one collapsed row at the top of the reply, in every transcript. In Chat here it no longer moves down during the reply and disappears at the end. (#430)
+
+### Changed
+- **SessionsAI needs VS Code 1.123 or later** (it was 1.90). Older versions stay on the last release that supports them. (#440)
+- **Copilot CLI Chat here tabs keep one process running** instead of starting one for each message. A permission mode change applies to the next tool call, even mid-reply, and **Stop** ends the turn without ending the process. With a Copilot CLI version this has not been tested with, the tab says so and runs one process per message as before. **Rename Session…** ends an idle chat first; your next message picks the session up again. (#417, #423)
+- **You can pick another effort level when managed settings set one.** The effort chip starts on the managed level and is no longer locked to it; a managed maximum still applies. (#479)
+- **The mode, model and effort chips follow all managed settings**, including those from claude.ai, a macOS profile or the Windows registry, not only the managed settings file. This has not been tried on a managed machine. (#421)
+- **Continuing or sending to Copilot CLI with a model and effort** offers Copilot CLI's own effort levels, and skips that step for Auto, which takes none. (#412)
+- **Messages from other agents in a Copilot CLI session** are marked **agent message** and no longer count as your prompts. (#424)
+- **Claude Opus 5.6 and Sonnet 5.6 have their own prices** in cost estimates. (#477)
+
+### Fixed
+- **Rewind works after a slash command or a message sent mid-turn.** Claude Code refused every rewind until you sent another prompt. (#413)
+- **Rewound prompts stay out of handoffs and the sidebar**: the prompt count, the last prompt and search. Turns after a `/compact` that a rewind cut no longer show in the transcript. (#397, #402)
+- **The keyboard stays in the Chat here message box** after **Send now**, after you answer a permission card, and when you alt-tab away and back. (#428)
+- **The / menu closes** when you send a slash command with Enter. (#419)
+- **MCP prompts in the / menu show their descriptions**, and prompts with a `/` in their name are listed. Skills synced from claude.ai keep their description after your first message. (#408, #420, #422)
+- **A session continued in a new Chat here tab keeps its name** on the tab, where it could show the first prompt. (#410)
+- **The Copilot CLI effort chip is greyed out for Auto** typed in any case, such as `AUTO`. (#396)
+- **The spend note in the Plan usage tooltips** reads as plain text, without raw link markup. (#426)
+
 ## [0.6.100](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.100) - 2026-12-08 (preview)
 
 ### Added
