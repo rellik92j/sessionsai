@@ -166,7 +166,7 @@ What the session last used is left out when it is what Claude Code would use any
 
 - A session last run in a mode Chat here doesn't offer, such as `bypassPermissions` or `dontAsk`, never starts in it. It starts in the usual mode, and the mode button's tooltip says so.
 - The log names a model without saying whether it ran with the 1M context window. A session on an Opus, Sonnet or Fable model that went beyond 200K tokens of context starts on that model's 1M version. One that never did starts on the default model, so a 1M window it may have had is not dropped; pick the model yourself to carry on with it.
-- When managed settings fix the effort level, the effort button shows theirs.
+- When managed settings set the effort level for the chat's model, the effort button starts on theirs, not on the level the session last ran at. You can still [pick another](#effort).
 
 ### When nothing is picked or recorded
 
@@ -253,7 +253,7 @@ Claude Code gives the top-level `effortLevel` in your own `~/.claude/settings.js
 
 To answer, SessionsAI starts Claude Code for a moment in an empty temporary folder, with no session, no hooks and no MCP servers (a configured `apiKeyHelper` runs, as it does for any `claude` start), asks it which model and level it would use, and closes it. Nothing is sent to a model, and no session is saved. The answer is kept for half an hour, or until Claude Code, your `~/.claude/settings.json` or a managed settings file changes.
 
-If your organization's managed settings set the effort for the chat's model (a top-level `effortLevel`, or one under `modelSettings` for that model), Claude Code applies it whatever you pick, as it does every managed setting. The button then shows that level, marked **(managed settings)** in its list and tooltip, the tooltip says a level picked here would not override it, and the other levels in the list are greyed out. Switch to a model the managed settings do not name and the levels can be picked again.
+If your organization's managed settings set the effort for the chat's model (a top-level `effortLevel`, or one under `modelSettings` for that model), that is the level a chat starts at while you haven't picked one. The button shows it, marked **(managed settings)** in its list and tooltip. You can pick any other level, and yours is then the one the button shows and Claude works at; pick **Default** to go back to the managed one. To limit the levels, an organization sets a `maxEffortLevel`, described [below](#where-managed-settings-come-from).
 
 ### Where managed settings come from
 

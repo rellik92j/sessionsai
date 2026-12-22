@@ -75,7 +75,8 @@ export function lastUsedModel(session: SessionInfo, fallback: string | undefined
 /**
  * The effort level the session's last request ran at, as the effort picker starts on it and a chat passes it as
  * `--effort`. `fallback` is the level a chat with no --effort runs at, when known. Nothing when the log records no
- * level or one the picker does not offer, when it is `fallback`, or when managed settings fix the level (SA-236).
+ * level or one the picker does not offer, when it is `fallback`, or when managed settings give the level (`managed`,
+ * SA-236): a chat with nothing picked then starts at theirs, and only a level the user picks in the tab overrides it.
  */
 export function lastUsedEffort(session: SessionInfo, fallback: string | null | undefined, managed = false): string | undefined {
   const effort = session.usage?.effort;

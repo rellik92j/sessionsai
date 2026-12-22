@@ -9053,11 +9053,16 @@ test('The e2e stand-in variables for claude and the managed settings folder coun
       const panel = state.panels[0];
       const html = panel.webview.html.replace(/&quot;/g, '"');
       const mode = development ? 'development' : 'production';
-      // The managed settings in the stand-in folder fix Haiku's effort in development; in production that folder is
+      // The managed settings in the stand-in folder set Haiku's effort in development; in production that folder is
       // not read, so the project's level is the default.
       if (development) {
         assert.match(html, /"defaultEffort":"max"/, mode);
         assert.match(html, /"effortManaged":true/, mode);
+        assert.match(html, /"effort":""/, `${mode}: nothing picked`);
+        // SA-475: a level picked over the managed one is the one shown, and the chat starts at it.
+        await panel.onMessage({ command: 'chatEffort', effort: 'high' });
+        const picked = state.panelPosts.filter((m) => m.type === 'chatState').at(-1);
+        assert.deepEqual([picked.effort, picked.defaultEffort, picked.effortManaged], ['high', 'max', true], mode);
       } else {
         assert.doesNotMatch(html, /"defaultEffort":"max"/, `${mode}: the stand-in managed folder was read`);
       }
@@ -9065,6 +9070,8 @@ test('The e2e stand-in variables for claude and the managed settings folder coun
       await panel.onMessage({ command: 'chatSend', text: 'hello', permissionMode: 'default' });
       await waitFor(() => spawned.length >= 1, `Claude Code to start in ${mode} mode`);
       assert.equal(spawned[0][0] === standIn, development, `${mode}: started ${spawned[0].join(' ')}`);
+      const flag = spawned[0].indexOf('--effort');
+      assert.equal(flag < 0 ? undefined : spawned[0][flag + 1], development ? 'high' : undefined, `${mode}: started ${spawned[0].join(' ')}`);
       await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.running === false, `the process to exit in ${mode} mode`);
       await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
       assert.deepEqual(state.errors, [], mode);

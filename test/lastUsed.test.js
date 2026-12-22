@@ -125,6 +125,6 @@ test('lastUsedEffort: the last level when the picker offers it and it is not the
   assert.equal(lastUsedEffort(s(undefined), 'high'), undefined);
   assert.equal(lastUsedEffort({}, 'high'), undefined);
   assert.equal(lastUsedEffort(s('ultra'), 'high'), undefined);
-  // Managed settings fix the level (SA-236): their level shows, as before.
+  // Managed settings give the level (SA-236): with nothing picked, theirs shows.
   assert.equal(lastUsedEffort(s('low'), 'high', true), undefined);
 });

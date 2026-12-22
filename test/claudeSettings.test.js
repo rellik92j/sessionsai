@@ -289,7 +289,7 @@ test("a reported model's own full-name key wins over a family-matched alias key,
   // Across files, the more specific file decides: a project's alias key over the user's full-name key.
   d = claudeDefaults(FILES, {}, files({ [FILES.project]: perModel({ opus: 'low' }), [FILES.user]: perModel({ 'claude-opus-5-6': 'max' }) }));
   assert.deepEqual(effortForModel(d, 'claude-opus-5-6', {}, {}), { value: 'low', source: 'project', key: 'opus' });
-  // A managed alias key fixes the level for a newer reported model too (SA-236).
+  // A managed alias key gives the level for a newer reported model too (SA-236).
   d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: perModel({ opus: 'medium' }), [FILES.user]: perModel({ 'claude-opus-5-6': 'max' }) }));
   assert.deepEqual(managedEffort(d, 'claude-opus-5-6', {}, {}), { value: 'medium', source: 'managed', key: 'opus' });
   assert.equal(managedEffort(d, 'claude-opus-5-6', {}), undefined, 'not reported: the table does not name it');
@@ -345,14 +345,14 @@ test('the effort picker names the model a per-model default is set for', () => {
   assert.equal(t.defaultEffortSource, 'from your ~/.claude/settings.json');
 });
 
-// SA-236: managed settings apply above every other level (Claude Code's managed-settings docs), the chip's pick included.
-test('a managed effort, top-level or per-model for the chat model, is one a pick does not override', () => {
+// SA-236: the level managed settings give the chat's model, which the chip names as theirs while nothing is picked.
+test('a managed effort counts top-level, or per-model for the chat model', () => {
   // Managed top-level: every model, over a per-model value in a lower file.
   let d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: { effortLevel: 'low' }, [FILES.user]: perModel({ 'claude-opus-5-5': 'high' }) }));
   assert.deepEqual(managedEffort(d, 'claude-opus-5-5', {}), { value: 'low', source: 'managed' });
   assert.deepEqual(managedEffort(d, 'sonnet', {}), { value: 'low', source: 'managed' });
   assert.deepEqual(managedEffort(d, undefined, {}), { value: 'low', source: 'managed' }, 'no model known yet');
-  // Managed per-model: that model only; another gets the lower file's level, which a pick does override.
+  // Managed per-model: that model only; another gets the lower file's level.
   d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: perModel({ opus: 'max' }), [FILES.user]: { effortLevel: 'medium' } }));
   assert.deepEqual(managedEffort(d, 'claude-opus-5-5', {}), { value: 'max', source: 'managed', key: 'opus' });
   assert.equal(managedEffort(d, 'claude-sonnet-5-5', {}), undefined);
@@ -371,16 +371,22 @@ test('a managed effort, top-level or per-model for the chat model, is one a pick
   assert.equal(managedEffort(claudeDefaults(FILES, env, files({ [FILES.managed[0]]: { effortLevel: 'low' } })), 'opus', env), undefined);
 });
 
-test('the effort picker is told when managed settings fix the level, and only then', () => {
+// SA-475: a picked level overrides a managed one (SA-412), so the page gets both: the pick to show, and whose Default is.
+test('the effort picker is told when managed settings give the level, and still gets the pick', () => {
   const managed = { value: 'low', source: 'managed', key: 'opus' };
   const s = chatStateMessage(undefined, 'ask', 0, false, 'opus', { picked: 'high' }, { mode: false, effort: managed, effortManaged: true });
   assert.equal(s.effortManaged, true);
   assert.equal(s.defaultEffort, 'low');
   assert.equal(s.defaultEffortSource, 'from managed settings, for opus under modelSettings');
-  assert.equal(s.effort, 'high', 'the tab keeps its pick; the page shows the managed level instead');
+  assert.equal(s.effort, 'high', 'the pick, which the page shows');
+  assert.equal(s.effortCap, undefined, 'a managed level alone caps nothing');
+  // Nothing picked: the managed level, and a managed cap beside it.
+  const cap = { value: 'medium', source: 'managed' };
+  const n = chatStateMessage(undefined, 'ask', 0, false, 'opus', {}, { mode: false, effort: managed, effortManaged: true, effortCap: cap });
+  assert.deepEqual([n.effort, n.defaultEffort, n.effortManaged, n.effortCap, n.effortCapSource], ['', 'low', true, 'medium', 'from managed settings']);
   const t = chatStateMessage(undefined, 'ask', 0, false, 'opus', { picked: 'high' }, { mode: false, effort: { value: 'low', source: 'user' }, effortManaged: false });
   assert.equal(t.effortManaged, false);
-  assert.equal(chatStateMessage(undefined, 'ask', 0, false, 'opus', undefined, { mode: false, effortManaged: true }).effortManaged, false, 'no effort, nothing fixed');
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, 'opus', undefined, { mode: false, effortManaged: true }).effortManaged, false, 'no effort, so none from managed settings');
   assert.equal(chatStateMessage(undefined, 'ask').effortManaged, false);
 });
 
