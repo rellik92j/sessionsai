@@ -1,9 +1,13 @@
 'use strict';
-// When a worktree Start a Worker made may be removed, and how (SA-459). Everything git, gh and the vault say is faked.
+// When a worktree Start a Worker made may be removed, and how (SA-459). Everything git, gh and the vault say is
+// faked, except in the last part, which runs real git in throwaway repos: what git leaves out can't be seen in a fake.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const { execFile, execFileSync } = require('node:child_process');
 const {
   checkWorktree,
   discardUnusedWorktree,
@@ -42,18 +46,31 @@ function listing({ branch, locked, prunable, extra = '' } = {}) {
   ].join('\n');
 }
 
+/** Where the fake worktree's own git dir is said to be; `o.inProgress` names what is in it. */
+const GIT_DIR = path.join(REPO, '.git', 'worktrees', 'worker-demo-2-abc123');
+/** git's args without the leading `-c <setting>` pairs. */
+const bare = (args) => (args[0] === '-c' ? bare(args.slice(2)) : args);
+const isStatus = (args) => bare(args)[0] === 'status';
+
 /** Deps whose answers `o` changes. `calls` has every git and gh call. */
 function deps(o = {}) {
   const calls = { git: [], gh: [], removed: [] };
+  const gone = new Set(o.missing ?? []);
   const d = {
-    git: async (args, cwd) => {
-      calls.git.push({ args, cwd });
+    git: async (all, cwd) => {
+      calls.git.push({ args: all, cwd });
+      const args = bare(all);
       const a = args.join(' ');
       if (a === 'worktree list --porcelain') {
         if (o.listFails) throw new Error('fatal: not a git repository');
         return o.listing ?? listing(o);
       }
-      if (a === 'status --porcelain') return o.status ?? '';
+      if (a === 'status --porcelain --untracked-files=normal --ignore-submodules=none') return o.status ?? '';
+      if (a === 'rev-parse --absolute-git-dir') return `${GIT_DIR}\n`;
+      if (a === 'ls-files -v -z') return (o.files ?? ['H README.md']).join('\0');
+      if (a === 'for-each-ref --format=%(refname) refs/worktree') return o.ownRefs ?? '';
+      if (a === 'for-each-ref --points-at HEAD --format=%(refname) %(symref) refs/remotes') return (o.atHead ?? []).join('\n');
+      if (a === 'remote') return (o.remoteNames ?? ['origin']).join('\n');
       if (a === 'for-each-ref --format=%(refname) refs/remotes') return (o.remotes ?? ['refs/remotes/origin/main']).join('\n');
       if (a.startsWith('for-each-ref --format=%(upstream) %(upstream:remotename) refs/heads/')) return o.upstream ?? ' ';
       if (args[0] === 'rev-list' && args.includes('--format=%s')) return (o.own ?? []).map((s) => `commit ${'b'.repeat(40)}\n${s}`).join('\n');
@@ -62,6 +79,7 @@ function deps(o = {}) {
       if (args[0] === 'worktree' && args[1] === 'remove') {
         calls.removed.push(args);
         if (o.removeFails && !(o.removeFailsOnce && calls.removed.length > 1)) throw o.removeFails;
+        if (!o.leftover) gone.add(args[2]);
         return '';
       }
       throw new Error(`unexpected git ${a}`);
@@ -71,7 +89,7 @@ function deps(o = {}) {
       if (o.ghFails) throw new Error(o.ghFails);
       return o.gh ?? '[]';
     },
-    exists: (p) => !(o.missing ?? []).includes(p),
+    exists: (p) => (path.dirname(p) === GIT_DIR ? (o.inProgress ?? []).includes(path.basename(p)) : !gone.has(p)),
     itemStatus: async () => {
       if (o.vaultFails) throw new Error('the agent vault is not open');
       return o.noItem ? undefined : (o.itemStatus ?? 'done');
@@ -80,6 +98,7 @@ function deps(o = {}) {
     removeFolder: (p) => {
       calls.folder = p;
       if (o.folderFails) throw new Error('EBUSY');
+      gone.add(p);
     },
   };
   return { d, calls };
@@ -144,9 +163,13 @@ test('not ours, a gone repo, a worktree git no longer lists, a locked one: kept'
   await keep({ rec: { ...REC, path: path.join(REPO, '.claude', 'worktrees', 'agent-1') } }, /not a worktree Start a Worker made/);
   const gone = await keep({ missing: [REPO] }, /repo .* is gone/);
   assert.equal(gone.gone, true);
-  const unlisted = await keep({ listing: listing().split('\n\n')[0] }, /no longer has it/);
+  const unlisted = await keep({ listing: listing().split('\n\n')[0], missing: [WT] }, /no longer has it/);
   assert.equal(unlisted.gone, true);
-  assert.equal((await keep({ prunable: true }, /no longer has it/)).gone, true);
+  assert.equal((await keep({ prunable: true, missing: [WT] }, /no longer has it/)).gone, true);
+  // git let go of it but its folder is still there: kept, record and all, until the folder is gone.
+  for (const o of [{ listing: listing().split('\n\n')[0] }, { prunable: true }]) {
+    assert.equal((await keep(o, /its folder is still there/)).gone, undefined);
+  }
   assert.equal((await keep({ missing: [WT] }, /no longer has it/)).gone, true);
   await keep({ listFails: true }, /could not list/);
   const locked = await keep({ locked: true }, /locked/);
@@ -231,7 +254,7 @@ test("gh is asked about the branch's upstream too when it was pushed under anoth
   ({ d, calls } = deps({ branch: 'feat-x', upstream: 'refs/remotes/origin/x ' }));
   v = await checkWorktree(REC, d);
   assert.equal(v.remove, false);
-  assert.match(v.reason, /could not tell which branch feat-x's upstream/);
+  assert.match(v.reason, /could not tell which branch refs\/remotes\/origin\/x is/);
   assert.equal(calls.gh.length, 0);
   // A local upstream (refs/heads/…) can have no PR: not asked.
   ({ d, calls } = deps({ branch: 'feat-x', upstream: 'refs/heads/main ', ghFails: 'should not run' }));
@@ -275,13 +298,13 @@ test('a path too long: checked again, the folder deleted, then only its registra
   assert.deepEqual(await removeWorktree(REC, d), { removed: true, how: 'folder' });
   assert.equal(calls.folder, WT);
   assert.equal(calls.removed.length, 2);
-  assert.equal(calls.git.filter((c) => c.args.join(' ') === 'status --porcelain').length, 2, 'checked again before the folder went');
+  assert.equal(calls.git.filter((c) => isStatus(c.args)).length, 2, 'checked again before the folder went');
   assert.ok(!calls.git.some((c) => c.args.includes('prune')), 'no git worktree prune');
   // The re-check finds something new: nothing deleted.
   let n = 0;
   const changing = deps({ removeFails: new Error('Filename too long') });
   const statusOnce = changing.d.git;
-  changing.d.git = async (args, cwd) => (args.join(' ') === 'status --porcelain' && ++n > 1 ? '?? new.txt\n' : statusOnce(args, cwd));
+  changing.d.git = async (args, cwd) => (isStatus(args) && ++n > 1 ? '?? new.txt\n' : statusOnce(args, cwd));
   const r = await removeWorktree(REC, changing.d);
   assert.equal(r.removed, false);
   assert.equal(changing.calls.folder, undefined);
@@ -292,16 +315,51 @@ test('a path too long: checked again, the folder deleted, then only its registra
 test("a failed start's worktree goes only while it holds just what was checked out", async () => {
   const run = async (o) => {
     const { d, calls } = deps(o);
-    return { ok: await discardUnusedWorktree(REPO, WT, d.git), calls };
+    return { ok: await discardUnusedWorktree(REPO, WT, d.git, d.exists), calls };
   };
   let r = await run({});
   assert.equal(r.ok, true);
   assert.deepEqual(r.calls.removed, [['worktree', 'remove', WT]]);
-  for (const o of [{ branch: 'made-a-branch' }, { locked: true }, { status: '?? x\n' }, { unreferenced: `${'c'.repeat(40)}\n` }, { listing: listing().split('\n\n')[0] }, { listFails: true }]) {
+  for (const o of [{ branch: 'made-a-branch' }, { locked: true }, { status: '?? x\n' }, { unreferenced: `${'c'.repeat(40)}\n` }, { listing: listing().split('\n\n')[0] }, { listFails: true }, { inProgress: ['MERGE_HEAD'] }, { extra: `\nworktree ${WT}/.claude/worktrees/agent-1\nHEAD ${SHA}\ndetached` }]) {
     r = await run(o);
     assert.equal(r.ok, false, JSON.stringify(o));
     assert.equal(r.calls.removed.length, 0, JSON.stringify(o));
   }
+});
+
+test('gh is asked about every remote branch at HEAD, on a branch or detached; one that cannot be told keeps it', async () => {
+  const asked = async (o) => {
+    const { d, calls } = deps(o);
+    const v = await checkWorktree(REC, d);
+    return { v, heads: calls.gh.map((c) => c.args[3]).sort() };
+  };
+  const pushed = { atHead: ['refs/remotes/origin/HEAD refs/remotes/origin/other', 'refs/remotes/origin/other '] };
+  // `git push origin HEAD:other` from a detached HEAD, and `git push origin feat-x:other` with no -u.
+  for (const o of [pushed, { ...pushed, branch: 'feat-x' }]) {
+    const open = await asked({ ...o, gh: '[{"number":4}]' });
+    assert.equal(open.v.remove, false);
+    assert.match(open.v.reason, /other has an open PR/);
+    const none = await asked(o);
+    assert.equal(none.v.remove, true);
+    assert.deepEqual(none.heads, ['other'], 'the symbolic <remote>/HEAD is not a branch');
+    await keep({ ...o, ghFails: 'spawn gh ENOENT' }, /could not check for an open PR on other/);
+  }
+  // A remote's name may hold a slash: both readings are asked about. A ref of no remote: kept, gh not asked.
+  assert.deepEqual((await asked({ atHead: ['refs/remotes/team/fork/x '], remoteNames: ['team', 'team/fork'] })).heads, ['fork/x', 'x']);
+  const unclear = await asked({ atHead: ['refs/remotes/old/x '] });
+  assert.match(unclear.v.reason, /could not tell which branch refs\/remotes\/old\/x/);
+  assert.deepEqual(unclear.heads, []);
+});
+
+test('a folder still there after git removed the worktree is not said to be removed, and keeps its record', async () => {
+  const { d } = deps({ leftover: true });
+  const r = await removeWorktree(REC, d);
+  assert.equal(r.removed, false);
+  assert.match(r.reason, /its folder is still there/);
+  const t = cleaner({ leftover: true, choice: REMOVE });
+  await t.c.offer(new Set(['DEMO-2']));
+  assert.match(t.calls.info[0], /^Not removed: DEMO-2: git no longer has it as a worktree, but its folder is still there/);
+  assert.deepEqual(t.list(), [REC]);
 });
 
 // ---------- the offer and the command ----------
@@ -405,7 +463,7 @@ test('two worktrees are offered in one toast', async () => {
 test('the command picks among the removable ones, says why the others are kept, and drops gone records', async () => {
   const gone = { ...REC, key: 'DEMO-7', path: path.join(REPO, '.claude', 'worktrees', 'worker-demo-7-aaaaaa') };
   const dirty = deps({ status: '?? x\n' });
-  let t = cleaner({ records: [REC, gone] });
+  let t = cleaner({ records: [REC, gone], missing: [gone.path] });
   await t.c.command();
   assert.equal(t.calls.picks.length, 1);
   assert.deepEqual(t.calls.picks[0].rows.map((r) => [r.label, r.picked, r.detail]), [['DEMO-2 (done)', true, WT]]);
@@ -421,4 +479,174 @@ test('the command picks among the removable ones, says why the others are kept, 
   await t.c.command();
   assert.equal(t.calls.removed.length, 0);
   void dirty;
+});
+
+// ---------- real git, in throwaway repos ----------
+
+/** Runs `fn` with a repo in the temp folder, a worker worktree in it, and deps that run real git there. gh finds no PR. */
+async function withRealWorktree(t, fn) {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sa459-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  // No config but the repo's own, and no GIT_DIR of a hook that runs the tests.
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('GIT_'))), GIT_CONFIG_GLOBAL: path.join(root, 'none'), GIT_CONFIG_NOSYSTEM: '1', GIT_EDITOR: 'true' };
+  const id = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false'];
+  const run = (cwd, ...args) => execFileSync('git', [...id, ...args], { cwd, env, encoding: 'utf8', stdio: 'pipe' });
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo);
+  run(repo, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'node_modules\n.claude/\n');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'one\n');
+  run(repo, 'add', '.');
+  run(repo, 'commit', '-qm', 'one');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'two\n');
+  run(repo, 'commit', '-qam', 'two');
+  const rec = { path: path.join(repo, '.claude', 'worktrees', 'worker-demo-2-abc123'), repo, key: 'DEMO-2', createdAt: 1 };
+  run(repo, 'worktree', 'add', '-q', '--detach', rec.path, 'HEAD');
+  const gh = [];
+  const d = {
+    git: (args, cwd) => new Promise((resolve, reject) => execFile('git', args, { cwd, env }, (err, out, stderr) => (err ? reject(new Error(String(stderr || err.message).trim())) : resolve(out)))),
+    gh: async (args) => (gh.push(args[3]), '[]'),
+    exists: fs.existsSync,
+    itemStatus: async () => 'done',
+    inUse: () => undefined,
+    removeFolder: () => assert.fail('the folder was deleted by hand'),
+  };
+  await fn({ repo, wt: rec.path, rec, d, run, gh });
+}
+
+/** Neither a click nor a failed start removes it, and `file` is still there. */
+async function keptForReal({ repo, wt, rec, d }, re, file) {
+  const r = await removeWorktree(rec, d);
+  assert.equal(r.removed, false);
+  assert.match(r.reason, re);
+  assert.equal(await discardUnusedWorktree(repo, wt, d.git), false, 'a failed start would remove it');
+  assert.ok(fs.existsSync(file ?? wt), 'it is still there');
+}
+
+test('real git: a clean worktree goes, ignored files and all, by a click and by a failed start', async (t) => {
+  await withRealWorktree(t, async (r) => {
+    fs.mkdirSync(path.join(r.wt, 'node_modules'));
+    fs.writeFileSync(path.join(r.wt, 'node_modules', 'x.js'), 'x');
+    assert.deepEqual(await removeWorktree(r.rec, r.d), { removed: true, how: 'git' });
+    assert.ok(!fs.existsSync(r.wt));
+    r.run(r.repo, 'worktree', 'add', '-q', '--detach', r.wt, 'HEAD');
+    assert.equal(await discardUnusedWorktree(r.repo, r.wt, r.d.git), true);
+    assert.ok(!fs.existsSync(r.wt));
+  });
+});
+
+test('real git: an untracked file keeps it with status.showUntrackedFiles=no', async (t) => {
+  await withRealWorktree(t, async (r) => {
+    r.run(r.repo, 'config', 'status.showUntrackedFiles', 'no');
+    const file = path.join(r.wt, 'notes.txt');
+    fs.writeFileSync(file, 'work');
+    await keptForReal(r, /untracked files/, file);
+    // Written after the check: git's own status, run just before it deletes anything, sees it too.
+    const late = { ...r.d, git: async (args, cwd) => (isStatus(args) ? '' : r.d.git(args, cwd)) };
+    assert.match((await removeWorktree(r.rec, late)).reason, /contains modified or untracked files/);
+    assert.ok(fs.existsSync(file));
+  });
+});
+
+test('real git: an untracked file under a path longer than Windows allows keeps it', async (t) => {
+  await withRealWorktree(t, async (r) => {
+    let dir = r.wt;
+    while (dir.length < 300) dir = path.join(dir, 'x'.repeat(40));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'notes.txt'), 'work');
+    await keptForReal(r, /untracked files/, path.join(dir, 'notes.txt'));
+  });
+});
+
+test('real git: another worktree inside it, under an ignored folder, keeps it', async (t) => {
+  await withRealWorktree(t, async (r) => {
+    const inner = path.join(r.wt, '.claude', 'worktrees', 'agent-1');
+    r.run(r.wt, 'worktree', 'add', '-q', '--detach', inner, 'HEAD');
+    fs.writeFileSync(path.join(inner, 'notes.txt'), 'work');
+    await keptForReal(r, /another worktree, .*agent-1, is inside it/, path.join(inner, 'notes.txt'));
+  });
+});
+
+test('real git: a rebase stopped with an autostash keeps it, though its status is empty', async (t) => {
+  await withRealWorktree(t, async (r) => {
+    fs.writeFileSync(path.join(r.wt, '.gitignore'), 'node_modules\n.claude/\nmore\n');
+    r.run(r.wt, '-c', 'sequence.editor=sed -i s/^pick/edit/', 'rebase', '-q', '-i', '--autostash', 'HEAD~1');
+    assert.equal(r.run(r.wt, 'status', '--porcelain'), '', 'status is empty');
+    await keptForReal(r, /a rebase is in progress/);
+  });
+});
+
+test('real git: a merge, cherry-pick, revert or bisect in progress keeps it, though its status is empty', async (t) => {
+  await withRealWorktree(t, async (r) => {
+    r.run(r.repo, 'branch', 'side', 'HEAD~1');
+    r.run(r.wt, 'switch', '-q', 'side');
+    r.run(r.wt, 'commit', '-q', '--allow-empty', '-m', 'side');
+    r.run(r.wt, 'switch', '-q', '--detach', 'main');
+    const stopped = async (re, start, abort) => {
+      start();
+      assert.equal(r.run(r.wt, 'status', '--porcelain'), '', 'status is empty');
+      await keptForReal(r, re);
+      r.run(r.wt, ...abort);
+    };
+    await stopped(/a merge is in progress/, () => r.run(r.wt, 'merge', '-q', '--no-commit', '--no-ff', 'side'), ['merge', '--abort']);
+    // A pick that comes to nothing stops, with nothing to show in status.
+    await stopped(/a cherry-pick is in progress/, () => assert.throws(() => r.run(r.wt, 'cherry-pick', 'HEAD')), ['cherry-pick', '--abort']);
+    r.run(r.wt, 'revert', '--no-edit', 'HEAD');
+    r.run(r.wt, 'tag', 'reverted');
+    await stopped(/a revert is in progress/, () => r.run(r.wt, 'revert', '--no-commit', 'HEAD~1'), ['revert', '--abort']);
+    await stopped(/a bisect is in progress/, () => r.run(r.wt, 'bisect', 'start'), ['bisect', 'reset']);
+    assert.equal((await removeWorktree(r.rec, r.d)).removed, true, 'with all of them ended it goes');
+  });
+});
+
+test('real git: files marked skip-worktree or assume-unchanged keep it; those a sparse checkout left out do not', async (t) => {
+  await withRealWorktree(t, async (r) => {
+    for (const flag of ['skip-worktree', 'assume-unchanged']) {
+      r.run(r.wt, 'update-index', `--${flag}`, 'a.txt');
+      fs.writeFileSync(path.join(r.wt, 'a.txt'), 'edited');
+      assert.equal(r.run(r.wt, 'status', '--porcelain'), '', 'status is empty');
+      await keptForReal(r, /a\.txt is marked skip-worktree or assume-unchanged/);
+      r.run(r.wt, 'update-index', `--no-${flag}`, 'a.txt');
+      r.run(r.wt, 'checkout', '-q', '--', 'a.txt');
+    }
+    r.run(r.wt, 'sparse-checkout', 'set', '--no-cone', '/.gitignore');
+    assert.match(r.run(r.wt, 'ls-files', '-v'), /^S a\.txt/m);
+    assert.equal((await removeWorktree(r.rec, r.d)).removed, true);
+  });
+});
+
+test("real git: a commit held only by the worktree's own refs/worktree/ keeps it", async (t) => {
+  await withRealWorktree(t, async (r) => {
+    const sha = r.run(r.wt, 'commit-tree', 'HEAD^{tree}', '-m', 'aside').trim();
+    r.run(r.wt, 'update-ref', 'refs/worktree/aside', sha);
+    await keptForReal(r, /refs of its own/);
+  });
+});
+
+test('real git: a HEAD pushed under another name is asked about by that name, on a branch and detached', async (t) => {
+  await withRealWorktree(t, async (r) => {
+    r.run(r.repo, 'init', '-q', '--bare', `${r.repo}-origin.git`);
+    r.run(r.repo, 'remote', 'add', 'origin', `${r.repo}-origin.git`);
+    r.run(r.wt, 'push', '-q', 'origin', 'HEAD:refs/heads/other');
+    const open = { ...r.d, gh: async (args) => (args[3] === 'other' ? '[{"number":1}]' : '[]') };
+    assert.match((await removeWorktree(r.rec, open)).reason, /other has an open PR/);
+    r.run(r.wt, 'switch', '-qc', 'foo');
+    assert.match((await removeWorktree(r.rec, open)).reason, /other has an open PR/);
+    assert.equal((await removeWorktree(r.rec, r.d)).removed, true);
+    assert.deepEqual(new Set(r.gh), new Set(['other']));
+  });
+});
+
+test('real git: a junction git leaves behind is not said to be removed', { skip: process.platform !== 'win32' }, async (t) => {
+  await withRealWorktree(t, async (r) => {
+    const target = path.join(r.repo, 'node_modules');
+    fs.mkdirSync(target);
+    fs.writeFileSync(path.join(target, 'keep.js'), 'x');
+    fs.symlinkSync(target, path.join(r.wt, 'node_modules'), 'junction');
+    const res = await removeWorktree(r.rec, r.d);
+    // Whether this git deletes the junction or leaves it, the answer matches the folder, and the target is untouched.
+    assert.equal(res.removed, !fs.existsSync(r.wt));
+    if (!res.removed) assert.match(res.reason, /its folder is still there/);
+    assert.ok(fs.existsSync(path.join(target, 'keep.js')));
+  });
 });

@@ -1,3 +1,4 @@
+import { existsSync } from 'fs';
 import * as path from 'path';
 import { isInside, normalizePath } from './format';
 
@@ -9,9 +10,10 @@ import { isInside, normalizePath } from './format';
  * `<repo>/.claude/worktrees/worker-<key>-<6 hex>`, and git still lists it as a worktree of that repo. Any other
  * worktree, an agent's or the user's own, is never looked at. A lost record only ever leaves a worktree in place.
  *
- * It may go when, read fresh: it is not locked; its item is done or disregarded; `git status --porcelain` is empty
- * (gitignored files such as node_modules are fine); its branch has no open PR (gh is asked only when the branch is on
- * a remote, and a gh that fails or times out keeps the worktree); and no commit of its HEAD would be lost. Nothing is
+ * It may go when, read fresh: it is not locked; no other worktree is inside it; its item is done or disregarded;
+ * nothing uncommitted is in it (`uncommittedWork`; gitignored files such as node_modules are fine, and go with it); no
+ * remote branch it was pushed as has an open PR (a gh that fails or times out keeps the worktree); and no commit of its
+ * HEAD would be lost. A folder that is still there after git let go of it keeps its record and is said so. Nothing is
  * removed without the user's click, apart from the worktree of a start that failed, which holds only what
  * `git worktree add` checked out.
  */
@@ -92,6 +94,60 @@ export function withoutRecord(list: readonly WorkerWorktreeRecord[], p: string):
   return list.filter((r) => !samePath(r.path, p));
 }
 
+/**
+ * `git status` with every setting that could hide something overridden: `status.showUntrackedFiles=no`, a submodule's
+ * `ignore`, and on Windows `core.longpaths` off, with which git only warns about a folder whose path is too long and
+ * leaves its untracked files out.
+ */
+const STATUS = ['-c', 'core.longpaths=true', 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'];
+/** Never `--force`. The settings are for the status git runs itself before it deletes anything, as in STATUS. */
+const removeArgs = (p: string) => ['-c', 'core.longpaths=true', '-c', 'status.showUntrackedFiles=normal', 'worktree', 'remove', p];
+
+/**
+ * What a worktree's own git dir holds while an operation is stopped halfway. `git status` can be empty then, with a
+ * change set aside by `--autostash`, or the operation itself, held nowhere else. `index.lock`: git is writing there now.
+ */
+const IN_PROGRESS: ReadonlyArray<readonly [file: string, what: string]> = [
+  ['rebase-merge', 'a rebase'],
+  ['rebase-apply', 'a rebase or git am'],
+  ['MERGE_HEAD', 'a merge'],
+  ['MERGE_AUTOSTASH', 'a merge'],
+  ['CHERRY_PICK_HEAD', 'a cherry-pick'],
+  ['REVERT_HEAD', 'a revert'],
+  ['sequencer', 'a cherry-pick or revert'],
+  ['BISECT_LOG', 'a bisect'],
+  ['index.lock', 'a git command'],
+];
+
+const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
+
+/** Why the worktree at `dir` holds something git would delete with it and nothing else has, or undefined. Rejects when git fails. */
+async function uncommittedWork(dir: string, git: WorktreeCheckDeps['git'], exists: (p: string) => boolean): Promise<string | undefined> {
+  if ((await git(STATUS, dir)).trim()) {
+    return 'it has uncommitted changes, or untracked files that are not gitignored';
+  }
+  const gitDir = (await git(['rev-parse', '--absolute-git-dir'], dir)).trim();
+  const op = IN_PROGRESS.find(([file]) => exists(path.join(gitDir, file)));
+  if (op) {
+    return `${op[1]} is in progress in it`;
+  }
+  // git says nothing of an edit to a file marked skip-worktree (S) or assume-unchanged (lower case). One a sparse
+  // checkout left out is marked too, but is not on disk.
+  const hidden = (await git(['ls-files', '-v', '-z'], dir)).split('\0').find((l) => /^[a-zS] /.test(l) && exists(path.join(dir, l.slice(2))));
+  if (hidden) {
+    return `${hidden.slice(2)} is marked skip-worktree or assume-unchanged, so git would not say if it was changed`;
+  }
+  // refs/worktree/ is this worktree's alone, and goes with it.
+  if ((await git(['for-each-ref', '--format=%(refname)', 'refs/worktree'], dir)).trim()) {
+    return 'it has refs of its own under refs/worktree/';
+  }
+  return undefined;
+}
+
+/** Another worktree inside this one. Under a gitignored folder `git status` does not show it, and it would be deleted too. */
+const nestedIn = (listed: ListedWorktree, all: readonly ListedWorktree[]): ListedWorktree | undefined =>
+  all.find((w) => w !== listed && isInside(path.resolve(w.path), path.resolve(listed.path)));
+
 export interface WorktreeCheckDeps {
   /** git with `args` in `cwd`, no shell: stdout, or a rejection whose message is git's stderr. */
   git(args: string[], cwd: string): Promise<string>;
@@ -115,6 +171,51 @@ const firstLine = (err: unknown) => (err instanceof Error ? err.message : String
 
 const isClosed = (status: string) => status === 'done' || status === 'disregard';
 
+/**
+ * The names a PR from the worktree could have as its head: its branch's own, when a remote has one of that name; its
+ * upstream's, which `git push -u origin HEAD:other` names differently; and that of every remote branch at its HEAD, on a
+ * branch or detached, which `git push origin HEAD:other` leaves as the only trace. `unclear`: a ref whose branch can't
+ * be told, since a remote's name may itself hold a slash.
+ */
+async function pushedAs(branch: string | undefined, rec: WorkerWorktreeRecord, git: WorktreeCheckDeps['git']): Promise<string[] | { unclear: string }> {
+  const heads = new Set<string>();
+  if (branch) {
+    const remoteRefs = lines(await git(['for-each-ref', '--format=%(refname)', 'refs/remotes'], rec.repo));
+    if (remoteRefs.some((r) => r.endsWith(`/${branch}`))) {
+      heads.add(branch);
+    }
+    const [upstream = '', remote = ''] = (await git(['for-each-ref', '--format=%(upstream) %(upstream:remotename)', `refs/heads/${branch}`], rec.repo)).trim().split(' ');
+    if (upstream.startsWith('refs/remotes/')) {
+      const prefix = `refs/remotes/${remote}/`;
+      if (!remote || !upstream.startsWith(prefix) || upstream.length === prefix.length) {
+        return { unclear: upstream };
+      }
+      heads.add(upstream.slice(prefix.length));
+    }
+  }
+  // `<remote>/HEAD` only points at another of them, so symbolic refs are left out.
+  const atHead = lines(await git(['for-each-ref', '--points-at', 'HEAD', '--format=%(refname) %(symref)', 'refs/remotes'], rec.path))
+    .map((l) => l.split(' '))
+    .filter(([, symref]) => !symref)
+    .map(([ref]) => ref);
+  if (atHead.length) {
+    const remotes = lines(await git(['remote'], rec.repo));
+    for (const ref of atHead) {
+      const names = remotes.map((r) => `refs/remotes/${r}/`).filter((p) => ref.startsWith(p) && ref.length > p.length);
+      if (!names.length) {
+        return { unclear: ref };
+      }
+      // Remotes `team` and `team/fork` both fit `team/fork/x`: both readings are asked about.
+      for (const p of names) {
+        heads.add(ref.slice(p.length));
+      }
+    }
+  }
+  return [...heads];
+}
+
+const LEFTOVER = 'git no longer has it as a worktree, but its folder is still there: look through it and delete it yourself';
+
 /** Whether the worktree may be removed now, and if not, why. Reads everything fresh; changes nothing. */
 export async function checkWorktree(rec: WorkerWorktreeRecord, d: WorktreeCheckDeps): Promise<WorktreeVerdict> {
   if (!namedLikeOurs(rec)) {
@@ -123,17 +224,26 @@ export async function checkWorktree(rec: WorkerWorktreeRecord, d: WorktreeCheckD
   if (!d.exists(rec.repo)) {
     return { remove: false, reason: `its repo ${rec.repo} is gone`, gone: true };
   }
-  let listed: ListedWorktree | undefined;
+  let all: ListedWorktree[];
   try {
-    listed = parseWorktreeList(await d.git(['worktree', 'list', '--porcelain'], rec.repo)).find((w) => samePath(w.path, rec.path));
+    all = parseWorktreeList(await d.git(['worktree', 'list', '--porcelain'], rec.repo));
   } catch (err) {
     return { remove: false, reason: `git could not list the worktrees of ${rec.repo} (${firstLine(err)})` };
   }
+  const listed = all.find((w) => samePath(w.path, rec.path));
   if (!listed || listed.prunable || !d.exists(rec.path)) {
-    return { remove: false, reason: 'git no longer has it as a worktree', gone: true };
+    // Its folder may still be there: git lets go of a worktree even when it could not delete all of it. What is in it
+    // can't be checked any more, so it is left to the user, and the record stays until the folder is gone.
+    return d.exists(rec.path)
+      ? { remove: false, reason: LEFTOVER }
+      : { remove: false, reason: 'git no longer has it as a worktree', gone: true };
   }
   if (listed.locked) {
     return { remove: false, reason: 'it is locked' };
+  }
+  const nested = nestedIn(listed, all);
+  if (nested) {
+    return { remove: false, reason: `another worktree, ${nested.path}, is inside it` };
   }
   let status: string | undefined;
   try {
@@ -152,45 +262,31 @@ export async function checkWorktree(rec: WorkerWorktreeRecord, d: WorktreeCheckD
     return { remove: false, reason: using, status };
   }
   try {
-    if ((await d.git(['status', '--porcelain'], rec.path)).trim()) {
-      return { remove: false, reason: 'it has uncommitted changes, or untracked files that are not gitignored', status };
+    const work = await uncommittedWork(rec.path, d.git, d.exists);
+    if (work) {
+      return { remove: false, reason: work, status };
     }
   } catch (err) {
-    return { remove: false, reason: `git status failed (${firstLine(err)})`, status };
+    return { remove: false, reason: `git could not check it for uncommitted work (${firstLine(err)})`, status };
   }
   const branch = listed.branch;
   try {
-    if (branch) {
-      // The names a PR from it could have as its head: the branch's own, when a remote has it
-      // (`refs/remotes/<remote>/<branch>`; a remote's name may hold a slash), and its upstream's, which a push such as
-      // `git push -u origin HEAD:other` names differently.
-      const heads = new Set<string>();
-      const remotes = (await d.git(['for-each-ref', '--format=%(refname)', 'refs/remotes'], rec.repo)).split(/\r?\n/).filter(Boolean);
-      if (remotes.some((r) => r.endsWith(`/${branch}`))) {
-        heads.add(branch);
+    const heads = await pushedAs(branch, rec, d.git);
+    if (!Array.isArray(heads)) {
+      return { remove: false, reason: `could not tell which branch ${heads.unclear} is on its remote, to check it for an open PR`, status };
+    }
+    for (const head of heads) {
+      let open: unknown;
+      try {
+        open = JSON.parse(await d.gh(['pr', 'list', '--head', head, '--state', 'open', '--json', 'number'], rec.path));
+      } catch (err) {
+        return { remove: false, reason: `could not check for an open PR on ${head} (${firstLine(err)})`, status };
       }
-      const [upstream = '', remote = ''] = (await d.git(['for-each-ref', '--format=%(upstream) %(upstream:remotename)', `refs/heads/${branch}`], rec.repo)).trim().split(' ');
-      if (upstream.startsWith('refs/remotes/')) {
-        const prefix = `refs/remotes/${remote}/`;
-        // An upstream on a remote whose name can't be told from the ref: can't tell which branch, so it is kept.
-        if (!remote || !upstream.startsWith(prefix) || upstream.length === prefix.length) {
-          return { remove: false, reason: `could not tell which branch ${branch}'s upstream ${upstream} is, to check it for an open PR`, status };
-        }
-        heads.add(upstream.slice(prefix.length));
+      if (!Array.isArray(open)) {
+        return { remove: false, reason: `could not check for an open PR on ${head} (gh gave no list)`, status };
       }
-      for (const head of heads) {
-        let open: unknown;
-        try {
-          open = JSON.parse(await d.gh(['pr', 'list', '--head', head, '--state', 'open', '--json', 'number'], rec.path));
-        } catch (err) {
-          return { remove: false, reason: `could not check for an open PR on ${head} (${firstLine(err)})`, status };
-        }
-        if (!Array.isArray(open)) {
-          return { remove: false, reason: `could not check for an open PR on ${head} (gh gave no list)`, status };
-        }
-        if (open.length) {
-          return { remove: false, reason: `${head} has an open PR`, status };
-        }
+      if (open.length) {
+        return { remove: false, reason: `${head} has an open PR`, status };
       }
     }
     if (!branch) {
@@ -239,8 +335,9 @@ export async function removeWorktree(rec: WorkerWorktreeRecord, d: WorktreeCheck
     return { removed: false, reason: v.reason, ...(v.gone ? { gone: true } : {}) };
   }
   try {
-    await d.git(['worktree', 'remove', rec.path], rec.repo);
-    return { removed: true, how: 'git' };
+    await d.git(removeArgs(rec.path), rec.repo);
+    // git can succeed and still leave the folder, as with a junction in node_modules on Windows.
+    return d.exists(rec.path) ? { removed: false, reason: LEFTOVER } : { removed: true, how: 'git' };
   } catch (err) {
     if (!isPathTooLong(err)) {
       return { removed: false, reason: `git worktree remove failed (${firstLine(err)})` };
@@ -253,33 +350,34 @@ export async function removeWorktree(rec: WorkerWorktreeRecord, d: WorktreeCheck
     try {
       d.removeFolder(rec.path);
       // The folder is gone, so this drops only its registration.
-      await d.git(['worktree', 'remove', rec.path], rec.repo);
+      await d.git(removeArgs(rec.path), rec.repo);
     } catch (e) {
       return { removed: false, reason: `the folder could not be deleted (${firstLine(e)})` };
     }
-    return { removed: true, how: 'folder' };
+    return d.exists(rec.path) ? { removed: false, reason: LEFTOVER } : { removed: true, how: 'folder' };
   }
 }
 
 /**
  * Removes the worktree a failed start made seconds ago, but only while it holds nothing but what `git worktree add`
- * checked out: still on a detached HEAD that some branch, remote branch or tag has, not locked, and `git status
- * --porcelain` empty. No fallback. True when removed.
+ * checked out: still on a detached HEAD that some branch, remote branch or tag has, not locked, no other worktree inside
+ * it, and nothing uncommitted. No fallback. True when removed, its folder included.
  */
-export async function discardUnusedWorktree(repo: string, dir: string, git: WorktreeCheckDeps['git']): Promise<boolean> {
+export async function discardUnusedWorktree(repo: string, dir: string, git: WorktreeCheckDeps['git'], exists: (p: string) => boolean = existsSync): Promise<boolean> {
   try {
-    const listed = parseWorktreeList(await git(['worktree', 'list', '--porcelain'], repo)).find((w) => samePath(w.path, dir));
-    if (!listed || listed.locked || listed.branch || listed.prunable) {
+    const all = parseWorktreeList(await git(['worktree', 'list', '--porcelain'], repo));
+    const listed = all.find((w) => samePath(w.path, dir));
+    if (!listed || listed.locked || listed.branch || listed.prunable || nestedIn(listed, all)) {
       return false;
     }
-    if ((await git(['status', '--porcelain'], dir)).trim()) {
+    if (await uncommittedWork(dir, git, exists)) {
       return false;
     }
     if ((await git(['rev-list', 'HEAD', '--not', '--branches', '--remotes', '--tags'], dir)).trim()) {
       return false;
     }
-    await git(['worktree', 'remove', dir], repo);
-    return true;
+    await git(removeArgs(dir), repo);
+    return !exists(dir);
   } catch {
     return false;
   }

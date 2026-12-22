@@ -149,13 +149,21 @@ Once a worker's item is **Done** or **Disregard**, SessionsAI offers to remove t
 
 Nothing is removed until you click. SessionsAI checks each worktree again just before it removes it, and keeps any worktree that:
 
-- has uncommitted changes, or untracked files that aren't gitignored. Ignored files such as `node_modules` don't count;
-- is on a branch with an open pull request. SessionsAI asks the GitHub CLI (`gh`) when the branch has been pushed, under its own name and under the name of the branch it tracks. If `gh` isn't installed, isn't signed in, or doesn't answer within 15 seconds, the worktree is kept;
+- has uncommitted changes, or untracked files that aren't gitignored;
+- has a rebase, merge, cherry-pick, revert or bisect in progress;
+- has files marked `skip-worktree` or `assume-unchanged`, since git doesn't report changes to those, or refs of its own under `refs/worktree/`;
+- has another git worktree inside it;
+- has an open pull request. SessionsAI asks the GitHub CLI (`gh`) about its branch's name, the branch it tracks, and every remote branch at the commit it has checked out, as far as your repo knows them. If `gh` isn't installed, isn't signed in, or doesn't answer within 15 seconds, the worktree is kept;
 - has commits that no remote and no other local branch has. On a detached HEAD, with no branch of its own, any commit that no branch, remote branch or tag has keeps it;
 - is locked (`git worktree lock`);
 - is open in a SessionsAI tab, a running terminal or the workspace, or holds a session that was active in the last hour.
 
-When a worktree is kept, SessionsAI writes the reason to its **SessionsAI Chat** output. A worktree is removed with `git worktree remove`, never forced. Its branch is kept. SessionsAI only removes worktrees it made itself when it started a worker. Other worktrees, including any made before this feature, are never touched.
+When a worktree is kept, SessionsAI writes the reason to its **SessionsAI Chat** output. A worktree is removed with `git worktree remove`, never forced. Its branch is kept. If git can't delete the whole folder, for example because `node_modules` in it is a link to another folder, SessionsAI says so and leaves the rest for you to delete. SessionsAI only removes worktrees it made itself when it started a worker. Other worktrees, including any made before this feature, are never touched.
+
+Two things go with a removed worktree without a warning, so copy or commit them first if you need them:
+
+- **Gitignored files**, such as `node_modules`, a `.env` file, or a separate clone inside an ignored folder.
+- **Commits you left behind on a detached HEAD.** If you commit with no branch checked out and then check out something else, reset or amend, only the worktree's own reflog still has the old commit, and that is deleted with the worktree. Commits made on a branch stay in that branch's reflog.
 
 If a worker never starts because its tab closed first, its new worktree is removed straight away, but only while it still holds nothing but the commit it was made on.
 
