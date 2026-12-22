@@ -1243,6 +1243,12 @@ per-model row a Pro plan gets is most likely "Current week (Fable)".
 `seven_day_<model>` windows as before (rate_limit_events can update those). It never reads `limits[]`, which would
 repeat the two windows.
 
+**Seen in a real reply** (SA-484, `2.1.354`): the Fable weekly limit came as a `weekly_scoped` entry in `limits[]` and
+as `model_scoped: [{display_name: "Fable", utilization, utilization_precise, resets_at}]`, both at 0, with
+`seven_day_opus` and `seven_day_sonnet` null and no `seven_day_fable` key. `scripts/usage-now.mjs` reads
+`model_scoped` too, with two differences from the extension: it shows a limit at 0%, and it falls back to the
+`weekly_scoped` entries of `limits[]` when `model_scoped` is absent.
+
 **What the extension does** (`limitsFromUsageReply` in `src/usageLimits.ts`):
 
 1. Each `model_scoped` entry with a non-empty `display_name` (whitespace collapsed, cut to 40 characters) and a number
