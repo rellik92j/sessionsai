@@ -26,7 +26,7 @@ The full contract (exports, manifest fields, Node target) is `EMBED.md` in the t
 The tag is in `package.json`:
 
 ```json
-"todoVault": { "release": "v0.13.0" }
+"todoVault": { "release": "v0.13.1" }
 ```
 
 A test checks that the committed folder is that release: the manifest's `version` matches the tag, every file's size
@@ -88,13 +88,14 @@ activation, and making it loads nothing.
   compile here, and at run time leaves the host in state `failed`, naming what is missing.
 - **Dependencies** come from `VaultService.getDependencies` (v0.13.0), the function behind `vault_get_item`'s
   `dependencies` and `dependents`. Its rows have no item type, so `AgentVaultHost` looks each key's item up.
-- **Every item, not the first 500.** `VaultService.snapshot()` in v0.13.0 stops at 500 items, closed low-priority ones
-  left out first, and `listItems` returns 500 at most per call. `AgentVaultHost.snapshot()`, `fresh()`, `ready()` and
-  `onChanged` therefore page through `listItems` until they have them all. The pages are read with nothing awaited
-  between them, so no write or reload can move an item from one page to another. The pages replace the snapshot's
-  `items` and are never added to them, so a release whose snapshot is complete gives no item twice.
-  `test/vaultOver500.test.js` fails once the pinned release has no limit: the paging of the snapshot can then go.
-  `scripts/measure-vault-view.mjs` times it on a synthetic vault; nearly all of a refresh is core reading the files.
+- **Every item, not the first 500.** Since v0.13.1 `VaultService.snapshot()` holds every item, so
+  `AgentVaultHost.snapshot()`, `fresh()` and `onChanged` hand on core's list as it is. `listItems` still returns 500 at
+  most per call, so `ready()` pages through it, with nothing awaited between two pages, so no write or reload can move an
+  item from one page to another. `test/vaultOver500.test.js` fails if a pinned release stops the snapshot at 500 again.
+- **The snapshot never goes to a webview.** It grows with the vault, descriptions and comments included. The Agent
+  Vault view gets a row per item without them (`buildVaultView`), and an item panel gets its own item
+  (`buildItemModel`). `scripts/measure-vault-view.mjs` times a refresh of the view on a synthetic vault and prints the
+  size of the snapshot and of the view's message; nearly all of the time is core reading the files.
 - **Writes** go through `VaultService`, which queues them and reloads before writing, so fields SessionsAI does not
   know are kept.
 - **Signed comments.** The item panel's composer adds comments through `AgentVaultHost.addComment(key, body, author)`,

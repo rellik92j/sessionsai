@@ -4998,12 +4998,18 @@ declare class Vault {
 	 * may hold an older copy of them than the write did, or a newer one, if
 	 * another process wrote the same item after the write ended and before the
 	 * read reached its file. Under the lock neither this process's writes nor
-	 * another process's can change them, so what is on disk then is the answer.
+	 * another process's (on 0.12 or later, which takes the lock) can change
+	 * them, so what is on disk then is the answer.
 	 * Items are re-read by key; projects, which are few, all at once.
 	 *
 	 * If the lock cannot be had (another process holds it past the wait, or the
 	 * root is read-only), the read stays as it was swapped in: what a plain
-	 * load() would leave, and the next load() reads them again.
+	 * load() would leave, and the next load() reads them again. That is returned
+	 * as a notice for load() to pass on, since the caller may have waited 30 s
+	 * for it. Only those two failures are taken this way (TV-90): freshWrite
+	 * reports the lock timeout as a VaultError, and a permission error can only
+	 * be the lock's mkdir, since the reads inside report theirs or skip the
+	 * file. Anything else is a bug or a broken vault, and load() rejects with it.
 	 */
 	private rereadReplaced;
 	/** Resolves once no write in this process is waiting on the lock or holding it. */
@@ -5150,11 +5156,12 @@ declare class Vault {
 	/**
 	 * The refusal for an exclusive create of a project file that found one
 	 * already there (TV-87). Under the write lock the index was just re-read, so
-	 * a file that parses would normally have been caught before the write: one
-	 * that is here anyway either failed to parse, and so appears in no view, or
-	 * was written a moment ago by a build that takes no lock. "Project OPS
-	 * already exists" would send the user looking for a project they cannot
-	 * find in the first case, so that one names the file instead.
+	 * a file that parses would normally have been caught before the write. One
+	 * that is here anyway failed to parse, and so appears in no view, or
+	 * declares another key than its filename, and is indexed under that one
+	 * (TV-92), or was written a moment ago by a build that takes no lock.
+	 * "Project OPS already exists" would send the user looking for a project
+	 * they cannot find in the first two cases, so those name the file instead.
 	 */
 	private projectFileTaken;
 	createItem(rawInput: unknown): Promise<Item>;
@@ -5593,6 +5600,42 @@ declare class Vault {
 	/** How many ancestors an item has. Used to trash children before parents. */
 	private depthOf;
 	/**
+	 * Run a write that changes many files so that it either finishes or leaves
+	 * the vault as it was, files and index both (TV-92). `fn` logs each file
+	 * change in `undo`. If it throws, they are taken back and the error is passed
+	 * on. Nothing has been committed by then, since callers commit afterwards.
+	 *
+	 * Undoing can itself fail, most likely where the first failure came from:
+	 * another program holding a file open on Windows. The rest is still undone,
+	 * and the error names each path that was not and what that means. By what
+	 * could not be undone, this is left:
+	 *
+	 * - The old project file: the whole rename stands. Nothing more is undone,
+	 *   since the items would go back to a project that does not exist. The new
+	 *   project is complete, but the counter is still the old key's, so numbers
+	 *   of items deleted earlier can be handed out again under the new key.
+	 * - An item's old file: the item stays under its new key, with its attachment
+	 *   folder and, in a rename, the new project file. Everything else is back
+	 *   under its old key, so references between that item and the others name
+	 *   keys that no longer exist, in both directions.
+	 * - An item's new file: the item is there twice, and the new copy, which can
+	 *   be deleted, names attachments and items by keys that are gone. A rename
+	 *   keeps the new project file for it. If the attachment folder could not be
+	 *   moved back either, it is the item's only one and has to be moved back
+	 *   first, since deleting the new copy takes the folder with it.
+	 * - An attachment folder: the item is back under its old key, but its files
+	 *   are in the folder named after the new one.
+	 * - An item that refers to a re-keyed one: it still names the new key.
+	 *
+	 * No item or attachment is lost in any of these. The index is read again
+	 * from disk, so it shows what is there. The next write in the vault commits
+	 * whatever was left.
+	 *
+	 * A process killed partway undoes nothing. `rekeyItems` removes old files
+	 * only after every new one is written, so that leaves duplicates at worst.
+	 */
+	private allOrNothing;
+	/**
 	 * Rewrite item keys and every reference to them, in one pass.
 	 *
 	 * Shared by renameProject and moveItemsToProject, which both have to fix the
@@ -5604,6 +5647,9 @@ declare class Vault {
 	 * `overrides` are keyed by the OLD key and applied as the item is rewritten —
 	 * needed because some changes cannot be made before or after. Clearing a
 	 * subtask's parent in a separate write would fail validation on its own.
+	 *
+	 * Every file change goes in `undo`, and the caller runs this inside
+	 * `allOrNothing`, which takes them back if any step here throws.
 	 */
 	private rekeyItems;
 	/**

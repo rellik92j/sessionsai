@@ -176,7 +176,7 @@ export const isClosed = (status: string | undefined): boolean => status === 'don
 
 /**
  * The status of each item in `keys` as it is on disk now, undefined for one the vault does not have. Each is looked up
- * by its key after the re-read: the snapshot's own list stops at 500 items and leaves out closed ones first.
+ * by its key after the re-read.
  */
 export async function freshStatuses(host: { snapshot(): Promise<unknown>; item(key: string): { status: string } | undefined }, keys: readonly string[]): Promise<Map<string, string | undefined>> {
   await host.snapshot();

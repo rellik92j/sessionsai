@@ -139,12 +139,6 @@ function listEvery(service: VaultService, filter: { project?: string; ready?: bo
   }
 }
 
-/**
- * The snapshot with every item. Core's own `items` stops at 500 (todo-vault 0.13.0, SA-481), so they are read again
- * with `listEvery` and replace it whole, never added to it: a release whose snapshot has them all changes nothing here.
- */
-const withEveryItem = (service: VaultService, snapshot: VaultSnapshot): VaultSnapshot => ({ ...snapshot, items: listEvery(service) });
-
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /**
@@ -260,16 +254,19 @@ export class AgentVaultHost {
 
   // ------------------------------------------------------------------ reads
 
-  /** The whole vault, every item in it, re-read from disk, queued behind any write in flight. */
+  /**
+   * The whole vault, every item in it (todo-vault 0.13.1 on; before, core stopped at 500), re-read from disk, queued
+   * behind any write in flight. Fails if the vault is let go of meanwhile, so it never answers for one no longer open.
+   */
   snapshot(): Promise<VaultSnapshot> {
     const service = this.open();
     return service.snapshot().then((snapshot) => {
       if (this.service !== service) {
-        // Let go of while it was being read, so its items can no longer be listed. `open()` says why, if none is open.
+        // `open()` says why, if none is open.
         this.open();
         throw new Error('The agent vault was closed while it was being read.');
       }
-      return withEveryItem(service, snapshot);
+      return snapshot;
     });
   }
 
@@ -485,7 +482,7 @@ export class AgentVaultHost {
     await this.stop();
     try {
       this.service = this.createService();
-      const snapshot = withEveryItem(this.service, await this.service.open(root));
+      const snapshot = await this.service.open(root);
       this.deps.log(`Agent vault: opened ${root}.`);
       this.setState({ kind: 'open', root });
       this.setLinks(snapshot);
@@ -515,11 +512,10 @@ export class AgentVaultHost {
     });
     // Nothing here attaches files, so no copy can happen; this is the second guard for when something does.
     service.useSyncedRoots(syncedRootsFromEnv(this.deps.env ?? process.env));
-    service.onChanged((changed) => {
+    service.onChanged((snapshot) => {
       if (this.current.kind !== 'open') {
         return;
       }
-      const snapshot = withEveryItem(service, changed);
       this.setLinks(snapshot);
       for (const l of [...this.changeListeners]) {
         try {
