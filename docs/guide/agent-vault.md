@@ -107,6 +107,8 @@ The vault belongs to the agents, and they may write to an item while you edit it
 - If the summary or description changes while you edit it, your draft stays, and the new text on disk is shown under the editor. **Save** then asks before it overwrites the new text.
 - An agent's change arriving while you type never clears what you have typed. A draft also survives switching to another tab and back.
 
+If the vault folder setting changes while one of these lists or questions is open, the edit is refused and a warning says so. Nothing is written to either vault.
+
 Writes to the vault take turns. While an agent is writing, your change waits for it to finish. If that takes more than a second, a notification says the change is still being saved. If the vault stays busy for 30 seconds, nothing is written and the panel says why, with what to do if nothing is writing. A program that stopped in the middle of a write holds your change up for 15 seconds at most.
 
 One risk remains. If an agent changes the same field at almost the same moment as you, the later change is the one kept. An agent using a vault server older than todo-vault 0.12.0 doesn't take turns, so it can also undo your change to a different field. After editing an item an agent is busy with, check that both changes are there.

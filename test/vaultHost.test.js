@@ -44,7 +44,7 @@ async function makeVault({ protocol = true } = {}) {
     await svc.createItem({ project: 'SA', summary: 'Gathers others', labels: ['umbrella'] });
     await svc.createItem({ project: 'SA', summary: 'Taken', assignee: 'someone@else' });
   } finally {
-    await svc.stopWatching();
+    await svc.close();
   }
   if (protocol) {
     fs.writeFileSync(path.join(root, 'PROTOCOL.md'), '# Protocol\n');
@@ -80,7 +80,10 @@ test.afterEach(async () => {
   await Promise.all(hosts.splice(0).map((h) => h.dispose()));
 });
 
-/** The service's own watcher, read through its private field so no test waits on timing to know. */
+/**
+ * The service's own watcher, read through its private field so no test waits on timing to know. The host lets go of a
+ * service it closes, so a test that checks a watcher stopped keeps the service itself.
+ */
 const serviceWatcher = (host) => host.service?.watcher;
 
 function waitFor(cond, what, ms = 10000) {
@@ -197,6 +200,15 @@ test("the ready set, dependencies, dependents and moves are core's own", async (
   );
   assert.deepEqual(s.host.dependents('SA-4').map((i) => i.key), ['SA-3']);
   assert.deepEqual(s.host.dependencies('SA-99'), []);
+  assert.deepEqual(s.host.dependents('SA-99'), []);
+  // A key that names nothing is unmet, not left out.
+  const file = s.host.itemPath('SA-3');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/SA-4/, 'SA-98'));
+  await s.host.snapshot();
+  assert.deepEqual(s.host.dependencies('SA-3'), [{ key: 'SA-98', item: undefined }]);
+  assert.deepEqual(s.host.dependents('SA-4'), []);
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/SA-98/, 'SA-4'));
+  await s.host.snapshot();
   assert.equal(s.host.item('SA-4').summary, 'Open work');
   assert.equal(s.host.item('SA-99'), undefined);
   assert.deepEqual(s.host.related('SA-4').backlinks.map((i) => i.key), ['SA-3']);
@@ -351,12 +363,13 @@ test('the last release stops the watcher; the next acquire opens and watches aga
   a.dispose(); // a second dispose of the same hold counts once
   await s.host.whenSettled();
   assert.equal(s.host.state.kind, 'open', 'one holder is left');
-  assert.ok(serviceWatcher(s.host));
+  const service = s.host.service;
+  assert.ok(service.watcher);
 
   b.dispose();
   assert.deepEqual(await s.host.whenSettled(), { kind: 'closed' });
   assert.equal(s.host.watching, false);
-  assert.equal(serviceWatcher(s.host), undefined, "the service's watcher is closed");
+  assert.equal(service.watcher, undefined, "the service's watcher is closed");
   assert.throws(() => s.host.ready(), /no view holds it/);
 
   s.host.acquire();
@@ -372,12 +385,15 @@ test('a change of the folder setting stops the old vault and opens the new one f
   const s = makeHost(first);
   s.host.acquire();
   await s.host.whenSettled();
-  const oldWatcher = serviceWatcher(s.host);
+  const oldService = s.host.service;
+  assert.ok(oldService.watcher);
 
   s.folder = second;
   s.host.folderChanged();
   assert.deepEqual(await s.host.whenSettled(), { kind: 'open', root: path.resolve(second) });
-  assert.notEqual(serviceWatcher(s.host), oldWatcher);
+  assert.equal(oldService.watcher, undefined, 'the old vault is no longer watched');
+  const newService = s.host.service;
+  assert.ok(newService.watcher);
   assert.equal((await s.host.snapshot()).root, path.resolve(second));
 
   // To a folder that is not a vault: refused, and nothing is watched.
@@ -385,7 +401,7 @@ test('a change of the folder setting stops the old vault and opens the new one f
   s.host.folderChanged();
   assert.equal((await s.host.whenSettled()).folderState, 'not-a-vault');
   assert.equal(s.host.watching, false);
-  assert.equal(serviceWatcher(s.host), undefined);
+  assert.equal(newService.watcher, undefined);
   await s.host.dispose();
 
   // With nobody holding it, a folder change opens nothing.
@@ -402,10 +418,11 @@ test('dispose stops the watcher and refuses later holders', async () => {
   const s = makeHost(root);
   s.host.acquire();
   await s.host.whenSettled();
+  const service = s.host.service;
   await s.host.dispose();
   assert.deepEqual(s.host.state, { kind: 'closed' });
   assert.equal(s.host.watching, false);
-  assert.equal(serviceWatcher(s.host), undefined);
+  assert.equal(service.watcher, undefined);
   assert.throws(() => s.host.acquire(), /disposed/);
 });
 
@@ -415,8 +432,8 @@ test('the last release and dispose wait for a reload the watcher started, so not
   const hold = s.host.acquire();
   await s.host.whenSettled();
   // A reload the watcher has just started, held part-way: each one reads the vault and runs git in its folder.
-  const service = s.host.service;
-  const realRead = service.readSnapshot.bind(service);
+  let service = s.host.service;
+  let realRead = service.readSnapshot.bind(service);
   let reading = false;
   let finished = false;
   let release1;
@@ -436,7 +453,7 @@ test('the last release and dispose wait for a reload the watcher started, so not
   const closing = s.host.whenSettled().then(() => (settled = true));
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(settled, false, 'the release finished while a reload was still reading the folder');
-  assert.equal(serviceWatcher(s.host), undefined, 'the watcher is closed first');
+  assert.equal(service.watcher, undefined, 'the watcher is closed first');
   release1();
   await closing;
   assert.equal(finished, true);
@@ -445,6 +462,9 @@ test('the last release and dispose wait for a reload the watcher started, so not
   // dispose (the extension's deactivate) waits the same way.
   s.host.acquire();
   await s.host.whenSettled();
+  assert.notEqual(s.host.service, service, 'a closed service is final, so the next open makes a new one');
+  service = s.host.service;
+  realRead = service.readSnapshot.bind(service);
   finished = false;
   reading = false;
   let release2;
@@ -465,6 +485,70 @@ test('the last release and dispose wait for a reload the watcher started, so not
   release2();
   await disposing;
   assert.equal(finished, true);
+});
+
+test('a folder change waits for a write held by the lock, and late reads meanwhile get "still opening" (SA-467)', async () => {
+  const first = await makeVault();
+  const second = await makeVault();
+  const s = makeHost(first);
+  s.host.acquire();
+  await s.host.whenSettled();
+  // Another process holds the first vault's write lock.
+  const lock = path.join(first, '.write-lock');
+  fs.mkdirSync(lock);
+  let wrote = false;
+  const write = s.host.transition('SA-4', 'in_progress').then(() => (wrote = true));
+
+  s.folder = second;
+  s.host.folderChanged();
+  await waitFor(() => s.host.state.kind === 'opening', 'the switch to start');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(s.host.state.kind, 'opening', 'the switch finished while a write to the old vault was waiting');
+  assert.equal(wrote, false);
+  assert.equal(s.host.service, undefined, 'the new vault was started on before the old one had finished');
+  // What a view or panel refresh calls: this host's own words, never the closed service's.
+  for (const read of ['ready', 'rules', 'snapshot']) {
+    assert.throws(() => s.host[read](), /still opening/, read);
+  }
+  for (const read of ['item', 'related', 'dependencies', 'dependents', 'isReady', 'itemPath', 'resolveAttachment']) {
+    assert.throws(() => s.host[read]('SA-4'), /still opening/, read);
+  }
+
+  fs.rmdirSync(lock);
+  assert.deepEqual(await s.host.whenSettled(), { kind: 'open', root: path.resolve(second) });
+  await write;
+  assert.match(fs.readFileSync(path.join(first, 'items', 'SA-4.md'), 'utf8'), /status: in_progress/, 'the accepted write landed');
+  assert.equal(s.host.item('SA-4').status, 'todo', 'the new vault is the one read');
+  await s.host.dispose();
+});
+
+test('listeners told of a stop find the vault not open, never a closed service (SA-467)', async () => {
+  const root = await makeVault();
+  const s = makeHost(root);
+  s.host.acquire();
+  await s.host.whenSettled();
+  const seen = [];
+  s.host.onDidChangeState((st) => {
+    seen.push(st.kind);
+    assert.throws(() => s.host.ready(), /The agent vault is not open/);
+  });
+  s.folder = tempDir();
+  s.host.folderChanged();
+  await s.host.whenSettled();
+  await s.host.dispose();
+  assert.deepEqual(seen, ['refused', 'closed']);
+  assert.deepEqual(s.logs.filter((l) => /listener failed/.test(l)), []);
+});
+
+test('a host.cjs without close() or getDependencies() is refused, naming what it lacks', async () => {
+  const root = await makeVault();
+  class Older {}
+  const s = makeHost(root, { load: () => ({ host: { VaultService: Older }, rules: require(RULES) }) });
+  s.host.acquire();
+  const state = await s.host.whenSettled();
+  assert.equal(state.kind, 'failed');
+  assert.match(state.message, /close or getDependencies/);
+  await s.host.dispose();
 });
 
 test('a bundle that fails to load leaves the host failed, saying why', async () => {
