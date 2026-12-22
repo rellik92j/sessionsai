@@ -179,6 +179,38 @@ test('usage-now: per-model limits come from limits[] only when model_scoped is a
   assert.equal(line(r), `${PLAN}, weekly opus 9%, weekly Fable 3%`);
 });
 
+test('usage-now: a reset time outside the valid date range is no reset, for every window', async () => {
+  const { usageLine, earliestReset } = await load();
+  // Finite as milliseconds, but past the last valid date (8.64e15 ms).
+  const FAR = 8700000000000;
+  for (const bad of [FAR, Number.MAX_VALUE, '+275760-09-13T00:00:00.001Z']) {
+    const fallback = fableReply({ resets_at: bad });
+    delete fallback.rate_limits.model_scoped;
+    assert.equal(usageLine(fallback, NOW, 'America/Phoenix'), `${PLAN}, weekly Fable 12%`);
+    assert.equal(earliestReset(fallback, NOW), Date.parse('2026-12-04T07:20:00Z'));
+    const r = fableReply({ resets_at: bad });
+    r.rate_limits.five_hour.resets_at = bad;
+    r.rate_limits.seven_day.resets_at = bad;
+    r.rate_limits.seven_day_opus = { utilization: 9, resets_at: bad };
+    assert.equal(usageLine(r, NOW), 'Plan usage: 5-hour 47%, weekly 36%, weekly opus 9%, weekly Fable 12%');
+    assert.equal(earliestReset(r, NOW), undefined);
+  }
+});
+
+test('usage-now: Unix seconds are a reset time only in limits[]', async () => {
+  const { usageLine, earliestReset } = await load();
+  const seconds = Date.parse(FABLE_RESET) / 1000;
+  const r = fableReply({ resets_at: seconds });
+  r.rate_limits.five_hour.resets_at = seconds;
+  r.rate_limits.seven_day.resets_at = seconds;
+  r.rate_limits.seven_day_opus = { utilization: 9, resets_at: seconds };
+  assert.equal(usageLine(r, NOW, 'America/Phoenix'), 'Plan usage: 5-hour 47%, weekly 36%, weekly opus 9%, weekly Fable 12%');
+  assert.equal(earliestReset(r, NOW), undefined);
+  delete r.rate_limits.model_scoped;
+  assert.equal(usageLine(r, NOW, 'America/Phoenix'), `Plan usage: 5-hour 47%, weekly 36%, weekly opus 9%, ${FABLE(12)}`);
+  assert.equal(earliestReset(r, NOW), Date.parse(FABLE_RESET));
+});
+
 test('usage-now: the cache refetches once a per-model limit has reset', async () => {
   const { lineWithCache, earliestReset, usageLine } = await load();
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-')), 'cache.json');
@@ -341,6 +373,49 @@ test('usage-now: the script exits 0 with hook JSON for --hook, and the plain lin
   assert.equal(typo.status, 0);
   assert.equal(typo.stdout, plain.stdout);
   assert.match(typo.stderr, /--hook needs one of/);
+});
+
+test('usage-now: the script survives an out-of-range reset and an error while building the line, and leaves no folder', async () => {
+  const { spawnSync } = require('node:child_process');
+  const script = path.join(__dirname, '..', 'scripts', 'usage-now.mjs');
+  // Runs the script as a hook against a stand-in `claude` that answers get_usage with `rateLimits`.
+  const run = (rateLimits, env = {}) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-'));
+    const tmp = path.join(dir, 'tmp');
+    fs.mkdirSync(tmp);
+    const stub = path.join(dir, 'stub.js');
+    fs.writeFileSync(
+      stub,
+      `require('node:readline').createInterface({ input: process.stdin }).on('line', (l) => {
+         const m = JSON.parse(l);
+         if (m.request.subtype !== 'get_usage') return;
+         const response = { subtype: 'success', request_id: m.request_id, response: { rate_limits: ${JSON.stringify(rateLimits)} } };
+         process.stdout.write(JSON.stringify({ type: 'control_response', response }) + '\\n');
+       });`,
+    );
+    const win = process.platform === 'win32';
+    const bin = path.join(dir, win ? 'claude.cmd' : 'claude');
+    fs.writeFileSync(bin, win ? `@"${process.execPath}" "${stub}"\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${stub}"\n`, { mode: 0o755 });
+    const r = spawnSync(process.execPath, [script, '--hook', 'SubagentStart'], {
+      env: { ...process.env, TMP: tmp, TEMP: tmp, TMPDIR: tmp, CLAUDE_BIN: bin, ...env },
+      encoding: 'utf8',
+      timeout: 40_000,
+    });
+    assert.equal(r.status, 0, r.stderr);
+    // Only the cache file is left: the check's folder is gone.
+    assert.deepEqual(fs.readdirSync(tmp), ['sessionsai-usage-now.json']);
+    return JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
+  };
+  const five_hour = { utilization: 47, resets_at: null };
+  const limits = [{ kind: 'weekly_scoped', percent: 12, resets_at: 8700000000000, scope: { model: { display_name: 'Fable' } } }];
+  assert.equal(run({ five_hour, limits }), 'Plan usage: 5-hour 47%, weekly Fable 12%');
+  assert.equal(run({ five_hour: { utilization: 47, resets_at: 8700000000000 } }), 'Plan usage: 5-hour 47%');
+
+  // Any error while the line is built: here, a date formatter that throws.
+  const breakDates = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-')), 'break-dates.cjs');
+  fs.writeFileSync(breakDates, "Intl.DateTimeFormat = function () { throw new Error('boom'); };");
+  const line = run({ five_hour: { utilization: 47, resets_at: '2099-01-01T00:00:00Z' } }, { NODE_OPTIONS: `--require "${breakDates.replace(/\\/g, '/')}"` });
+  assert.equal(line, 'Plan usage: unavailable (could not read the usage reply: boom)');
 });
 
 test('usage-now: runCheck with no such executable, and one that never answers, are errors', async () => {

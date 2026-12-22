@@ -47,10 +47,13 @@ export const CACHE_FILE = join(tmpdir(), 'sessionsai-usage-now.json');
 const KNOWN_WINDOW = /^(five_hour|seven_day(_(opus|sonnet|haiku|fable))?)$/;
 const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : undefined);
 
-/** A reset time as ms since epoch, from an ISO date or Unix seconds; undefined for anything else. */
-function resetMs(v) {
-  const ms = typeof v === 'string' ? Date.parse(v) : typeof v === 'number' && v > 0 ? v * 1000 : NaN;
-  return Number.isFinite(ms) ? ms : undefined;
+/**
+ * A reset time as ms since epoch, from an ISO date; undefined for anything else, and for a time outside the valid date
+ * range, which the date formatters throw on. `unixSeconds` also takes a number, for `limits[]` entries only.
+ */
+function resetMs(v, { unixSeconds = false } = {}) {
+  const ms = typeof v === 'string' ? Date.parse(v) : unixSeconds && typeof v === 'number' && v > 0 ? v * 1000 : NaN;
+  return Number.isNaN(new Date(ms).getTime()) ? undefined : ms;
 }
 
 function label(id) {
@@ -186,7 +189,7 @@ function modelWindows(limits) {
     ? limits.model_scoped.map((m) => ({ name: m?.display_name, used: finite(m?.utilization) ?? finite(m?.utilization_precise), at: resetMs(m?.resets_at) }))
     : (Array.isArray(limits.limits) ? limits.limits : [])
         .filter((l) => l?.kind === 'weekly_scoped')
-        .map((l) => ({ name: l.scope?.model?.display_name, used: finite(l.percent) ?? finite(l.percent_precise), at: resetMs(l.resets_at) }));
+        .map((l) => ({ name: l.scope?.model?.display_name, used: finite(l.percent) ?? finite(l.percent_precise), at: resetMs(l.resets_at, { unixSeconds: true }) }));
   const named = new Set(namedWindows(limits).map((w) => w.id));
   const seen = new Set();
   const windows = [];
@@ -365,9 +368,16 @@ export function runCheck({ exe = process.env.CLAUDE_BIN || 'claude', timeoutMs =
         if (r.subtype === 'error') {
           finish({ error: typeof r.error === 'string' && r.error.trim() ? r.error : 'claude refused the request' });
         } else {
-          const at = now();
-          const line = usageLine(r.response, at);
-          finish(line === undefined ? { error: noLineReason(r.response) } : { line, resetsAt: earliestReset(r.response, at) });
+          let answer;
+          try {
+            const at = now();
+            const line = usageLine(r.response, at);
+            answer = line === undefined ? { error: noLineReason(r.response) } : { line, resetsAt: earliestReset(r.response, at) };
+          } catch (err) {
+            // Thrown in this handler, it would end the script with an error and leave the folder behind.
+            answer = { error: `could not read the usage reply: ${err?.message ?? err}` };
+          }
+          finish(answer);
         }
       }
     });
