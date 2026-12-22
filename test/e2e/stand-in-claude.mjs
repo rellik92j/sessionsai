@@ -11,6 +11,8 @@
 //   "question"    Claude asks two questions with AskUserQuestion (one choice of two, and fruits where any may be
 //                 picked), and the reply repeats the answers it got (`question-answered` notes them), or says they
 //                 were skipped
+//   "three questions" as "question", with a third one (the place) in the same card; checked before "question";
+//                 with "behind a permission", a Bash call asks for permission first and the card waits behind it
 //   "two questions" a text and a question (the colour), then once answered, another text with a second question
 //                 (the place) close behind it, then a line repeating the answers (SA-227); checked before "question"
 //   "permission"  a Bash call that asks for permission (can_use_tool); the reply depends on Allow or Deny, and with
@@ -1214,21 +1216,65 @@ const QUESTIONS = [
   },
 ];
 
+/** The questions a "three questions" turn asks: QUESTIONS and a third with longer choices (SA-488). */
+const THREE_QUESTIONS = [
+  ...QUESTIONS,
+  {
+    question: 'Where should the bowl go?',
+    header: 'Place',
+    options: [
+      { label: 'Kitchen', description: 'By the window, where everyone passes it on the way out' },
+      { label: 'Hall', description: 'By the door, next to the keys' },
+    ],
+    multiSelect: false,
+  },
+];
+
 /**
  * A "question" turn: Claude asks QUESTIONS with AskUserQuestion and waits. Allowed with `updatedInput.answers`, the tool
  * result carries them, as Claude Code's does, and the reply repeats them; allowed without, the result says the user did
- * not answer; denied, it is the deny message as an error.
+ * not answer; denied, it is the deny message as an error. A question `annotations` marks skipped has no pair in the
+ * result, which ends with the skip sentence, as Claude Code 2.1.354's does. With `behind`, a Bash call in the same message
+ * asks for permission first, so the question card waits behind that card (`permission-asked`, `permission-answered`). Its
+ * result comes only once the questions are answered, as a slow command's would, so nothing else redraws the card.
  */
-async function questionReply(started, n) {
+async function questionReply(started, n, questions = QUESTIONS, behind = false) {
   const messageId = `msg_e2e_${n}a`;
   const toolUseId = `toolu_e2e_${n}`;
   const requestId = `req-e2e-${n}`;
-  const input = { questions: QUESTIONS };
+  const input = { questions };
+  const bash = { command: 'echo stand-in', description: 'Print a word' };
+  const at = behind ? 1 : 0;
+  let bashResult = () => {};
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
-  stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input: {} } }, messageId);
+  if (behind) {
+    stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `${toolUseId}_bash`, name: 'Bash', input: {} } }, messageId);
+    finishBlock(messageId, { type: 'tool_use', id: `${toolUseId}_bash`, name: 'Bash', input: bash }, null);
+    stream({ type: 'content_block_stop', index: 0 }, messageId);
+  }
+  stream({ type: 'content_block_start', index: at, content_block: { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input: {} } }, messageId);
   finishBlock(messageId, { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input }, 'tool_use');
-  stream({ type: 'content_block_stop', index: 0 }, messageId);
+  stream({ type: 'content_block_stop', index: at }, messageId);
   stream({ type: 'message_stop' }, messageId);
+  if (behind) {
+    turn.first = {
+      requestId: `${requestId}-bash`,
+      resolve: (r) => {
+        note('permission-answered', { behavior: r.behavior });
+        bashResult = () => {
+          const content = [{ type: 'tool_result', tool_use_id: `${toolUseId}_bash`, content: r.behavior === 'allow' ? 'stand-in\n' : String(r.message ?? 'Denied.'), is_error: r.behavior !== 'allow' }];
+          const uuid = logRecord({ type: 'user', message: { role: 'user', content }, sourceToolAssistantUUID: lastUuid });
+          out({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: now() });
+        };
+      },
+    };
+    out({
+      type: 'control_request',
+      request_id: turn.first.requestId,
+      request: { subtype: 'can_use_tool', tool_name: 'Bash', display_name: 'Bash', input: bash, description: bash.description, tool_use_id: `${toolUseId}_bash`, permission_suggestions: [] },
+    });
+    note('permission-asked', { requestId: turn.first.requestId });
+  }
   const answer = new Promise((resolve) => (turn.answer = { requestId, resolve }));
   out({
     type: 'control_request',
@@ -1241,15 +1287,19 @@ async function questionReply(started, n) {
   if (!response) {
     return interrupted(started, messageId, '');
   }
+  bashResult();
   const answers = response.behavior === 'allow' ? (response.updatedInput?.answers ?? {}) : undefined;
-  note('question-answered', { behavior: response.behavior, answers, message: response.message });
-  const given = Object.entries(answers ?? {});
+  const annotations = response.updatedInput?.annotations;
+  note('question-answered', { behavior: response.behavior, answers, annotations, message: response.message });
+  const skipped = (q) => annotations?.[q]?.unanswered === 'skipped';
+  const given = Object.entries(answers ?? {}).filter(([q]) => !skipped(q));
+  const skips = questions.flatMap((q, i) => (skipped(q.question) ? [`question ${i + 1}`] : []));
   const toolResult = !answers
     ? { type: 'tool_result', tool_use_id: toolUseId, content: String(response.message ?? 'Denied.'), is_error: true }
     : given.length
-      ? { type: 'tool_result', tool_use_id: toolUseId, content: `Your questions have been answered: ${given.map(([q, a]) => `"${q}"="${a}"`).join(', ')}. You can now continue with these answers in mind.` }
+      ? { type: 'tool_result', tool_use_id: toolUseId, content: `Your questions have been answered: ${given.map(([q, a]) => `"${q}"="${a}"`).join(', ')}. You can now continue with these answers in mind.${skips.length ? ` The user skipped ${skips.join(', ')}; a skip is not a yes.` : ''}` }
       : { type: 'tool_result', tool_use_id: toolUseId, content: 'The user did not answer the questions.' };
-  const useResult = answers ? { questions: QUESTIONS, answers } : `Error: ${response.message}`;
+  const useResult = answers ? { questions, answers, ...(annotations ? { annotations } : {}) } : `Error: ${response.message}`;
   const uuid = logRecord({ type: 'user', message: { role: 'user', content: [toolResult] }, toolUseResult: useResult, sourceToolAssistantUUID: lastUuid });
   out({ type: 'user', message: { role: 'user', content: [toolResult] }, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: now(), tool_use_result: useResult });
   const second = `msg_e2e_${n}b`;
@@ -2206,6 +2256,8 @@ async function runTurn(text, blocks, composed = false) {
     await planReply(started, n);
   } else if (/\btwo questions\b/i.test(text)) {
     await twoQuestionsReply(started, n);
+  } else if (/\bthree questions\b/i.test(text)) {
+    await questionReply(started, n, THREE_QUESTIONS, /\bbehind a permission\b/i.test(text));
   } else if (/question/i.test(text)) {
     await questionReply(started, n);
   } else if (/\bedit file\b/i.test(text)) {
@@ -2369,6 +2421,8 @@ function onLine(line) {
       note('answer-after-cancel', { requestId: r.request_id });
     } else if (turn?.answer && r?.request_id === turn.answer.requestId) {
       turn.answer.resolve(r.response ?? {});
+    } else if (turn?.first && r?.request_id === turn.first.requestId) {
+      turn.first.resolve(r.response ?? {});
     }
   }
 }

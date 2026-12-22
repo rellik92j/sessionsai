@@ -1689,8 +1689,8 @@ test('question answers: Other text, joined multi-select labels, and picks that d
   const { live } = askCard();
   const questions = live.pendingPermissions()[0].questions;
   assert.deepEqual(questionAnswers(questions, [{ options: [], other: '  Green, please ' }, { options: [2], other: 'Plums' }]), {
-    [ASK_COLOUR]: 'Green, please',
-    [ASK_FRUIT]: 'Cherry, Plums',
+    answers: { [ASK_COLOUR]: 'Green, please', [ASK_FRUIT]: 'Cherry, Plums' },
+    skipped: [],
   });
   for (const bad of [
     undefined,
@@ -1706,11 +1706,50 @@ test('question answers: Other text, joined multi-select labels, and picks that d
     [{ options: [], other: '   ' }, { options: [0] }],
     [{ options: [], other: 'x'.repeat(MAX_ANSWER_CHARS + 1) }, { options: [0] }],
     [null, { options: [0] }],
+    // Skipped has to be said outright, and not of a question that was answered; a card skipped whole is declined instead.
+    [{ options: [0] }, { options: [], skipped: 'yes' }],
+    [{ options: [0] }, { options: [1], skipped: true }],
+    [{ options: [0] }, { options: [], other: 'Plums', skipped: true }],
+    [{ options: [], skipped: true }, { options: [], skipped: true }],
   ]) {
     assert.equal(questionAnswers(questions, bad), undefined, JSON.stringify(bad)?.slice(0, 60));
     assert.equal(live.answerQuestionsLine('req-ask', bad), undefined);
   }
   assert.equal(live.pendingPermissions().length, 1, 'still waiting after answers that did not fit');
+});
+
+test('a skipped question goes with the answers as Claude Code marks one, and reads as skipped on the card (SA-488)', () => {
+  const { live } = askCard();
+  const line = live.answerQuestionsLine('req-ask', [{ options: [1] }, { options: [], skipped: true }]);
+  const { updatedInput } = JSON.parse(line).response.response;
+  assert.deepEqual(updatedInput.answers, { [ASK_COLOUR]: 'Blue', [ASK_FRUIT]: '[No preference]' });
+  assert.deepEqual(updatedInput.annotations, { [ASK_FRUIT]: { unanswered: 'skipped' } });
+  const html = renderLive(live.pieces, true);
+  assert.match(html, /<div class="ask-reply">Blue<\/div>/);
+  assert.match(html, /<div class="ask-reply ask-unanswered">.*?<span>Skipped<\/span>/);
+  assert.doesNotMatch(html, /No preference/, 'the stand-in answer never shows');
+
+  const all = askCard().live;
+  const sent = JSON.parse(all.answerQuestionsLine('req-ask', [{ options: [1] }, { options: [0] }]));
+  assert.ok(!('annotations' in sent.response.response.updatedInput), 'nothing extra when no question is skipped');
+});
+
+test('a waiting card with several questions has the controls of both layouts; one with a single question has neither (SA-488)', () => {
+  const html = renderLive(askCard().live.pieces, true);
+  assert.match(html, /class="chat-permission chat-ask pending active ask-many"/);
+  assert.match(html, /data-ask-nav="prev" aria-label="Previous question"[^>]* disabled>/, 'it starts on the first question');
+  assert.match(html, /<span class="ask-sr">Question <\/span><span data-ask-pos>1 of 2<\/span>/);
+  assert.match(html, /data-ask-nav="next" aria-label="Next question"/);
+  assert.equal((html.match(/class="ask-q ask-shown"/g) ?? []).length, 1);
+  assert.match(html, /<fieldset class="ask-q ask-shown" data-q="0">/);
+  assert.match(html, /data-ask-skip title="Skip this question only/);
+  assert.match(html, /data-ask="skip"[^>]*><i[^>]*><\/i><span>Skip all<\/span>/, "the stacked layout's button says it skips them all");
+
+  const one = new LiveChat();
+  one.apply({ type: 'control_request', request_id: 'req-one', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [{ question: 'Which?', options: [{ label: 'A' }] }] }, tool_use_id: 'toolu_one' } });
+  const single = renderLive(one.pieces, true);
+  assert.match(single, /data-ask="skip"[^>]*><i[^>]*><\/i><span>Skip<\/span>/);
+  assert.doesNotMatch(single, /ask-many|ask-pager|ask-shown|ask-missing|ask-skipped|data-ask-nav|data-ask-skip/);
 });
 
 test('Skip declines the questions with a message Claude carries on from; Stop and an ended chat close the card too', () => {

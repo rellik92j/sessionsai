@@ -1759,6 +1759,37 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .ask-other-text:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
 .chat-ask input:disabled,
 .chat-ask input:disabled + .ask-label { cursor: default; opacity: 0.6; }
+/* Several questions: one at a time, or stacked (body.ask-stacked, the chatQuestionLayout setting). The card has both
+   layouts' controls, and these rules pick. */
+.ask-pager { display: none; align-items: center; gap: 2px; margin-left: auto; flex: none; white-space: nowrap; }
+.ask-pager .icon-btn { width: 24px; height: 24px; }
+.ask-pager .icon-btn:disabled { opacity: 0.4; cursor: default; }
+.ask-pager .icon-btn:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+.ask-pos { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.ask-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.ask-many .perm-head > span:first-of-type { min-width: 0; }
+body:not(.ask-stacked) .ask-many .ask-pager { display: inline-flex; }
+body:not(.ask-stacked) .ask-many .ask-q:not(.ask-shown),
+body:not(.ask-stacked) .ask-many [data-ask='skip'],
+body:not(.ask-stacked) .ask-many.ask-last .perm-actions [data-ask-nav],
+body:not(.ask-stacked) .ask-many:not(.ask-last) [data-ask='submit'],
+body.ask-stacked .ask-many .perm-actions [data-ask-nav],
+body.ask-stacked .ask-many [data-ask-skip],
+body.ask-stacked .ask-missing { display: none; }
+.ask-skipped { display: flex; align-items: center; gap: 5px; margin-bottom: 4px; font-style: italic; }
+.ask-missing { margin-top: 9px; }
+.ask-skipped[hidden],
+.ask-missing[hidden] { display: none; }
+.ask-missing button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--vscode-textLink-foreground);
+  font: inherit;
+  cursor: pointer;
+}
+.ask-missing button:hover { text-decoration: underline; }
+.ask-missing button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
 .ask-answered { margin-top: 7px; }
 /* The same card in the logged conversation (SA-227); hidden while the chat's own card for the call waits below. */
 .logged-ask[hidden],

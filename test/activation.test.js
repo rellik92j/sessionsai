@@ -568,6 +568,19 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.match(state.panels[0].webview.html, /<body class="line-full reduce-motion-auto"/);
     delete state.config.transcriptLineWidth;
 
+    // chatQuestionLayout: one question at a time unless it says stacked, and an open tab follows a change (SA-488).
+    assert.doesNotMatch(state.panels[0].webview.html, /ask-stacked/);
+    state.config.chatQuestionLayout = 'stacked';
+    state.changeConfig('chatQuestionLayout');
+    const layouts = () => state.panelPosts.filter((m) => m.type === 'questionLayout').map((m) => m.value);
+    assert.deepEqual(layouts(), ['stacked']);
+    handler({ type: 'run', command: 'openTranscript', id: 'aaaa-1111' });
+    await waitFor(() => /<body class="[^"]* ask-stacked"/.test(state.panels[0].webview.html), 'the page to be drawn stacked');
+    state.config.chatQuestionLayout = 'sideways';
+    state.changeConfig('chatQuestionLayout');
+    assert.deepEqual(layouts(), ['stacked', 'oneAtATime'], 'an unknown value is the default');
+    delete state.config.chatQuestionLayout;
+
     // Transcripts share one preview tab until kept open (Keep open button, or keepOpen from a double-click).
     const open = (id, ...args) =>
       state.commands['claudeSessions.openTranscript']({ ...sessionA, id, title: `Session ${id}` }, ...args);
@@ -852,7 +865,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     vscode.workspace.workspaceFolders = [];
 
     // Assets referenced by the webviews must exist on disk.
-    for (const f of ['media/sidebar.js', 'media/sidebar.css', 'media/transcript.js', 'media/transcript.css', 'media/overview.js', 'media/costLabel.js', 'media/overview.css', 'media/tooltip.js', 'media/tooltip.css', 'node_modules/@vscode/codicons/dist/codicon.css', 'node_modules/@vscode/codicons/dist/codicon.ttf']) {
+    for (const f of ['media/sidebar.js', 'media/sidebar.css', 'media/transcript.js', 'media/askState.js', 'media/transcript.css', 'media/overview.js', 'media/costLabel.js', 'media/overview.css', 'media/tooltip.js', 'media/tooltip.css', 'node_modules/@vscode/codicons/dist/codicon.css', 'node_modules/@vscode/codicons/dist/codicon.ttf']) {
       assert.ok(fs.existsSync(path.join(extDir, f)), `${f} exists`);
     }
   } finally {
@@ -4787,6 +4800,7 @@ test("Chat here: the @ menu's list is the session folder's files, sent when the 
     // The page has the list box and the script that handles the mentions' text, loaded before transcript.js.
     assert.match(panel.webview.html, /id="mention-menu" role="listbox"[^>]*hidden/);
     assert.match(panel.webview.html, /src="[^"]*mentions\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*transcript\.js"/);
+    assert.match(panel.webview.html, /src="[^"]*askState\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*mentions\.js"/);
     // The shared tooltips (SA-289) load first, with VS Code's hover delay on <body>.
     assert.match(panel.webview.html, /<script nonce="[^"]*" src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*resetText\.js"/);
     assert.match(panel.webview.html, /<link rel="stylesheet" href="[^"]*tooltip\.css">/);

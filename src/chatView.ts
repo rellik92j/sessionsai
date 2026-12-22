@@ -346,14 +346,28 @@ function renderPermission(p: PermissionPiece, active: boolean, diff?: CardDiffSt
   return `<div class="chat-permission ${p.state}${active ? ' active' : ''}" data-request="${rid}"${call} role="group" aria-label="${plan ? 'Plan approval' : `Permission for ${escapeHtml(p.toolName)}`}"><div class="perm-head">${head}</div>${desc}${blocked}${body}${foot}</div>`;
 }
 
+/** Send answers' tooltip on a card with several questions; the page puts it back after Skip all (transcript.js, ASK_SEND). */
+const ASK_SEND_MANY_TITLE = 'Send your answers to Claude, once every question is answered or skipped.';
+
 /**
  * A question card (AskUserQuestion, doc section 14): each question with its options as radio buttons, or check boxes
  * when several may be picked, and an "Other" choice with a text box. Send answers stays disabled until every question
  * has an answer (the page checks); Skip declines the call. Once answered, it shows each question with the answer sent.
+ *
+ * A waiting card with several questions carries the controls of both layouts (claudeSessions.chatQuestionLayout), and the
+ * page's `ask-stacked` body class says which show (transcript.css): one question at a time, with "1 of 3", Next and a Skip
+ * for the question shown, or all of them stacked, with Skip all. So a changed setting needs no redraw.
  */
 function renderQuestions(p: PermissionPiece, questions: readonly AskQuestion[], active: boolean): string {
   const rid = escapeHtml(p.requestId);
   const head = `<i class="codicon codicon-question"></i><span>Claude has ${questions.length === 1 ? 'a question' : `${questions.length} questions`} for you</span>`;
+  const many = questions.length > 1;
+  const pager =
+    many && p.state === 'pending'
+      ? `<span class="ask-pager"><button class="icon-btn" data-ask-nav="prev" aria-label="Previous question" title="Previous question" disabled><i class="codicon codicon-chevron-left"></i></button>` +
+        `<span class="ask-pos" aria-atomic="true"><span class="ask-sr">Question </span><span data-ask-pos>1 of ${questions.length}</span></span>` +
+        '<button class="icon-btn" data-ask-nav="next" aria-label="Next question" title="Next question"><i class="codicon codicon-chevron-right"></i></button></span>'
+      : '';
   const legend = (q: AskQuestion) =>
     `${q.header ? `<span class="ask-header">${escapeHtml(q.header)}</span>` : ''}<span class="ask-question">${escapeHtml(q.question)}</span>`;
   let body: string;
@@ -374,16 +388,27 @@ function renderQuestions(p: PermissionPiece, questions: readonly AskQuestion[], 
           `<div class="ask-option ask-other"><label><input type="${type}" name="${name}" value="other" data-ask-other${off}><span class="ask-label">Other</span></label>` +
           `<input type="text" class="ask-other-text" data-ask-text maxlength="${MAX_ANSWER_CHARS}" placeholder="Type your own answer" aria-label="Your own answer: ${escapeHtml(q.question)}"${off}></div>`;
         const hint = q.multiSelect ? '<div class="perm-sub">Pick any that apply.</div>' : '';
-        return `<fieldset class="ask-q" data-q="${i}"><legend>${legend(q)}</legend>${hint}${options}${other}</fieldset>`;
+        const skipped = many ? '<div class="perm-sub ask-skipped" hidden><i class="codicon codicon-circle-slash" aria-hidden="true"></i><span>Skipped. Pick or type an answer to answer it after all.</span></div>' : '';
+        return `<fieldset class="ask-q${many && !i ? ' ask-shown' : ''}" data-q="${i}"><legend>${legend(q)}</legend>${skipped}${hint}${options}${other}</fieldset>`;
       })
       .join('');
+    const next = many
+      ? '<button class="btn primary" data-ask-nav="next" title="Go to the next question"><span>Next</span><i class="codicon codicon-arrow-right"></i></button>'
+      : '';
+    const skipOne = many
+      ? '<button class="btn" data-ask-skip title="Skip this question only. Claude is told you skipped it."><i class="codicon codicon-debug-step-over"></i><span>Skip</span></button>'
+      : '';
     foot = active
-      ? `<div class="perm-actions"><button class="btn primary" data-ask="submit" data-request="${rid}" disabled title="Send your answers to Claude. Every question needs an answer first."><i class="codicon codicon-send"></i><span>Send answers</span></button><button class="btn" data-ask="skip" data-request="${rid}" title="Answer nothing: Claude carries on without the answers"><i class="codicon codicon-close"></i><span>Skip</span></button></div>`
+      ? `${many ? '<div class="perm-sub ask-missing" hidden></div>' : ''}<div class="perm-actions">${next}<button class="btn primary" data-ask="submit" data-request="${rid}" disabled title="${many ? ASK_SEND_MANY_TITLE : 'Send your answers to Claude. Every question needs an answer first.'}"><i class="codicon codicon-send"></i><span>Send answers</span></button>${skipOne}<button class="btn" data-ask="skip" data-request="${rid}" title="Answer nothing: Claude carries on without the answers"><i class="codicon codicon-close"></i><span>${many ? 'Skip all' : 'Skip'}</span></button></div>`
       : '<div class="perm-outcome waiting"><i class="codicon codicon-history"></i><span>Waiting: answer the request above first.</span></div>';
   } else {
     const answers = p.answers ?? {};
     body = questions
       .map((q) => {
+        if (p.skipped?.includes(q.question)) {
+          // As the logged card draws it (loggedQuestions.ts), so the log's copy takes its place unchanged.
+          return `<div class="ask-answered"><div>${legend(q)}</div><div class="ask-reply ask-unanswered"><i class="codicon codicon-circle-slash" aria-hidden="true"></i><span>Skipped</span></div></div>`;
+        }
         const a = answers[q.question];
         return `<div class="ask-answered"><div>${legend(q)}</div>${a !== undefined ? `<div class="ask-reply">${escapeHtml(a)}</div>` : ''}</div>`;
       })
@@ -397,7 +422,7 @@ function renderQuestions(p: PermissionPiece, questions: readonly AskQuestion[], 
   }
   // The call's id, so the page hides the transcript's card for the same call while this one stands for it (SA-227).
   const call = p.toolUseId ? ` data-tool-use="${escapeHtml(p.toolUseId)}"` : '';
-  return `<div class="chat-permission chat-ask ${p.state}${active ? ' active' : ''}" data-request="${rid}"${call} role="group" aria-label="Questions from Claude"><div class="perm-head">${head}</div>${body}${foot}</div>`;
+  return `<div class="chat-permission chat-ask ${p.state}${active ? ' active' : ''}${pager ? ' ask-many' : ''}" data-request="${rid}"${call} role="group" aria-label="Questions from Claude"><div class="perm-head">${head}${pager}</div>${body}${foot}</div>`;
 }
 
 function renderPiece(p: LivePiece, activeRequest?: string, cardDiff?: (requestId: string) => CardDiffState | undefined): string {

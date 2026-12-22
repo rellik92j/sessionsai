@@ -1707,6 +1707,21 @@ answered** (for the other reserved texts) in place of the answer, muted and set 
 preview with it; notes are still shown. Without a `toolUseResult`, the questions named in the text's skip sentence read
 as **Skipped**. A call whose only replies are such stand-ins ends **Not answered**.
 
+**Sending a skip (SA-488).** Tested on 2026-12-21 against `2.1.354`, `haiku`, with the flags above, in one throwaway
+session of two turns, deleted afterwards. Claude Code takes a skipped question in the `updatedInput` of an allow:
+
+```json
+"updatedInput":{"questions":["…as asked…"],"answers":{"<question 1>":"Red","<question 2>":"[No preference]","<question 3>":"Hall"},"annotations":{"<question 2>":{"unanswered":"skipped"}}}
+```
+
+The tool result (not an error) had pairs for questions 1 and 3 only and ended ` The user skipped question 2; a skip is
+not a yes.`, and `tool_use_result` kept `answers` and `annotations` as sent. Claude's reply said the second question was
+skipped. It began `The user answered:`, not `Your questions have been answered:`, although both answers were option
+labels. Leaving question 2 out of `answers`, with the same annotation, gave the same text. Chat here sends both the
+annotation and `[No preference]`, which is what Claude Code itself stores. A card with every question skipped is
+declined, as **Skip** on a card with one question is, and as **Skip all** is in the stacked layout. The page marks a
+skip outright, and the extension refuses picks where a question has neither an answer nor that mark.
+
 **Typed text, another round, and an idle card (SA-252).** 2.1.336's `toolUseResult` can also carry `response` (text
 the user typed for the whole card instead of picking), `followUp: true` (the user asked for another round of questions)
 and `afkTimeoutMs` (the card resolved itself after that many idle milliseconds; absent whenever a person resolved it).

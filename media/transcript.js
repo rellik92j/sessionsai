@@ -1041,6 +1041,7 @@
       keepHooksOpen(chatLive);
       askRestore(kept);
       noteRestore(noted);
+      if (saved.asks && !chatLive.querySelector('.chat-ask.pending')) askSave();
       syncAskCards();
       if (following) scrollPageTo(pageHeight());
     }
@@ -1114,6 +1115,30 @@
       return card && q ? `${card.dataset.request}|${q.dataset.q}|${input.type === 'text' ? 'text' : input.value}` : undefined;
     }
 
+    // Where each waiting card of several questions stands, by request: the question shown (chatQuestionLayout's one at a
+    // time) and the questions skipped. Kept with the picks in the tab's saved state, so a page drawn anew while the card
+    // waits (the log's first tool call does that) has them too.
+    const askSaved = window.SessionsAskState.readAskState(saved.asks);
+    const askState = askSaved.cards;
+    const askOf = (card) => {
+      const r = card.dataset.request;
+      if (!askState.has(r)) askState.set(r, { at: 0, skipped: new Set() });
+      return askState.get(r);
+    };
+    const askOne = () => !document.body.classList.contains('ask-stacked');
+
+    function askSave() {
+      const waiting = new Set([...chatLive.querySelectorAll('.chat-ask.pending')].map((c) => c.dataset.request));
+      for (const r of [...askState.keys()]) if (!waiting.has(r)) askState.delete(r);
+      if (waiting.size) {
+        saved.asks = {
+          cards: Object.fromEntries([...askState].map(([r, s]) => [r, { at: s.at, skipped: [...s.skipped] }])),
+          inputs: [...askKeep().inputs],
+        };
+      } else delete saved.asks;
+      vscode.setState({ ...saved });
+    }
+
     function askKeep() {
       const inputs = new Map();
       chatLive.querySelectorAll('.chat-ask.active input').forEach((i) => {
@@ -1122,11 +1147,17 @@
       });
       const f = document.activeElement;
       const focus = f && chatLive.contains(f) && f.matches('.chat-ask input') ? { key: askKey(f), start: f.selectionStart, end: f.selectionEnd } : undefined;
-      return { inputs, focus };
+      // A pager button that had the keyboard gets it back too.
+      const nav = f && chatLive.contains(f) && f.closest('.ask-pager') ? { request: f.closest('.chat-ask').dataset.request, dir: f.dataset.askNav } : undefined;
+      return { inputs, focus, nav };
     }
 
     function askRestore(kept) {
-      if (!kept.inputs.size) return;
+      // The question shown first: a hidden input cannot take the focus back.
+      chatLive.querySelectorAll('.chat-ask.pending').forEach(askShow);
+      if (kept.nav) {
+        [...chatLive.querySelectorAll('.chat-ask.pending')].find((c) => c.dataset.request === kept.nav.request)?.querySelector(`.ask-pager [data-ask-nav="${kept.nav.dir}"]`)?.focus({ preventScroll: true });
+      }
       chatLive.querySelectorAll('.chat-ask.active input').forEach((i) => {
         const v = kept.inputs.get(askKey(i));
         if (v === undefined) return;
@@ -1137,34 +1168,130 @@
           if (i.type === 'text' && kept.focus.start != null) i.setSelectionRange(kept.focus.start, kept.focus.end);
         }
       });
+      // With nothing kept too: a card that was waiting behind another one says at once what is still to answer.
       chatLive.querySelectorAll('.chat-ask.active').forEach(askUpdate);
     }
 
-    /** What a question card's inputs say, one entry per question: the options picked, and the Other text when chosen. */
+    /**
+     * What a question card's inputs say, one entry per question: the options picked, and the Other text when chosen, or
+     * that it was skipped.
+     */
     function askPicks(card) {
-      return [...card.querySelectorAll('.ask-q')].map((q) => {
+      const { skipped } = askOf(card);
+      return [...card.querySelectorAll('.ask-q')].map((q, i) => {
+        if (skipped.has(i)) return { options: [], skipped: true };
         const options = [...q.querySelectorAll('input[data-ask-option]:checked')].map((i) => Number(i.value));
         const text = (q.querySelector('input[data-ask-text]')?.value || '').trim();
         return q.querySelector('input[data-ask-other]')?.checked && text ? { options, other: text } : { options };
       });
     }
 
-    /** Send answers is enabled once every question has an answer. */
+    /** Draws where a card of several questions stands: the question shown, its place, and the ones skipped. */
+    function askShow(card) {
+      if (!card.matches('.ask-many') || card.querySelector('[data-sent]')) return;
+      const st = askOf(card);
+      const qs = [...card.querySelectorAll('.ask-q')];
+      st.at = Math.min(Math.max(st.at, 0), qs.length - 1);
+      qs.forEach((q, i) => {
+        q.classList.toggle('ask-shown', i === st.at);
+        q.querySelector('.ask-skipped').hidden = !st.skipped.has(i);
+      });
+      card.classList.toggle('ask-last', st.at === qs.length - 1);
+      const pos = card.querySelector('[data-ask-pos]');
+      const text = `${st.at + 1} of ${qs.length}`;
+      // Set only when it changed, as a screen reader reads out each change.
+      if (pos.textContent !== text) pos.textContent = text;
+      card.querySelector('.ask-pager [data-ask-nav="prev"]').disabled = st.at === 0;
+      card.querySelector('.ask-pager [data-ask-nav="next"]').disabled = st.at === qs.length - 1;
+      const skip = card.querySelector('[data-ask-skip]');
+      if (skip) skip.disabled = st.skipped.has(st.at);
+    }
+
+    const ASK_SEND = { icon: 'send', label: 'Send answers', title: 'Send your answers to Claude, once every question is answered or skipped.' };
+    const ASK_SKIP_ALL = { icon: 'close', label: 'Skip all', title: 'Answer nothing: Claude carries on without the answers' };
+
+    /**
+     * Send answers is enabled once every question has an answer or is skipped. With all of them skipped there is nothing
+     * to send: one at a time, the button reads Skip all and declines the call; stacked, the card has its own Skip all.
+     */
     function askUpdate(card) {
       const b = card.querySelector('button[data-ask="submit"]');
       if (!b || b.dataset.sent) return;
+      askShow(card);
       const picks = askPicks(card);
-      b.disabled = !picks.length || !picks.every((p) => p.options.length || p.other);
+      const missing = picks.flatMap((p, i) => (p.options.length || p.other || p.skipped ? [] : [i]));
+      const none = !!picks.length && picks.every((p) => p.skipped);
+      b.disabled = !picks.length || !!missing.length || (none && !askOne());
+      if (!card.matches('.ask-many')) return;
+      const say = none && askOne() ? ASK_SKIP_ALL : ASK_SEND;
+      const label = b.querySelector('span');
+      if (label.textContent !== say.label) {
+        label.textContent = say.label;
+        b.querySelector('.codicon').className = `codicon codicon-${say.icon}`;
+        b.title = say.title;
+      }
+      // On the last question, which has Send answers: what still keeps it from being pressed.
+      const { at } = askOf(card);
+      const line = card.querySelector('.ask-missing');
+      const html = at === picks.length - 1 && missing.length
+        ? `Still to answer or skip: ${missing.map((i) => (i === at ? 'this question' : `<button type="button" data-ask-go="${i}">question ${i + 1}</button>`)).join(', ')}.`
+        : '';
+      if (line.dataset.html !== html) {
+        line.dataset.html = html;
+        line.innerHTML = html;
+      }
+      line.hidden = !html;
+    }
+
+    /**
+     * Shows question `to` of a card. The keyboard stays on the pager button that was pressed while it can be pressed again,
+     * and otherwise goes to the question's picked choice, or its first. The page stays at its end if it was there, and is
+     * not scrolled otherwise.
+     */
+    function askGo(card, to, from) {
+      const st = askOf(card);
+      const qs = card.querySelectorAll('.ask-q');
+      if (to < 0 || to >= qs.length) return;
+      const following = pageHeight() - (pageTop() + pageView()) <= 80;
+      st.at = to;
+      askShow(card);
+      askUpdate(card);
+      askSave();
+      if (!from?.closest('.ask-pager') || from.disabled) {
+        const q = qs[to];
+        // A card behind another one has its choices turned off: the pager's other button takes the keyboard there.
+        const f = q.querySelector('input:checked:not(:disabled)') || q.querySelector('input:not(:disabled)') || card.querySelector('.ask-pager button:not(:disabled)');
+        f?.focus({ preventScroll: true });
+      }
+      if (following) scrollPageTo(pageHeight());
+    }
+
+    /** Skip, one question at a time: marks the question shown skipped and goes to the next. It never sends the card. */
+    function askSkipShown(card) {
+      const st = askOf(card);
+      const q = card.querySelectorAll('.ask-q')[st.at];
+      st.skipped.add(st.at);
+      // Nothing stays picked on it. Text typed under Other stays in its box, for coming back to it.
+      q.querySelectorAll('input[data-ask-option], input[data-ask-other]').forEach((i) => (i.checked = false));
+      if (st.at < card.querySelectorAll('.ask-q').length - 1) {
+        askGo(card, st.at + 1);
+        return;
+      }
+      askUpdate(card);
+      askSave();
+      // Skip is off now: the keyboard goes to what comes next.
+      (card.querySelector('button[data-ask="submit"]:not(:disabled)') || card.querySelector('.ask-missing button'))?.focus();
     }
 
     function askSend(card, how) {
       const b = card.querySelector(`button[data-ask="${how}"]`);
       if (!b || b.disabled) return;
-      card.querySelectorAll('.perm-actions button, input').forEach((x) => (x.disabled = true));
+      const picks = askPicks(card);
+      card.querySelectorAll('.perm-actions button, .ask-pager button, .ask-missing button, input').forEach((x) => (x.disabled = true));
       liveTouched(card);
       keepKeyboardInChat();
       b.dataset.sent = '1';
-      if (how === 'submit') vscode.postMessage({ command: 'chatAnswer', requestId: card.dataset.request, picks: askPicks(card) });
+      if (how === 'submit' && !picks.every((p) => p.skipped)) vscode.postMessage({ command: 'chatAnswer', requestId: card.dataset.request, picks });
       else vscode.postMessage({ command: 'chatPermission', requestId: card.dataset.request, allow: false });
     }
 
@@ -1317,19 +1444,55 @@
           const other = e.target.closest('.ask-other')?.querySelector('input[data-ask-other]');
           if (other) other.checked = true;
         }
+        // An answer un-skips its question. Stacked, it is also the one shown if the layout changes. Not one at a time: text
+        // typed under Other is reported as changed only once Enter has gone on to the next question.
+        const q = e.target.closest('.ask-q');
+        if (q && card.matches('.ask-many')) {
+          const st = askOf(card);
+          const i = Number(q.dataset.q);
+          if (!askOne()) st.at = i;
+          if (q.querySelector('input:checked')) st.skipped.delete(i);
+        }
         askUpdate(card);
+        askSave();
       };
       chatLive?.addEventListener('input', askChanged);
       chatLive?.addEventListener('change', askChanged);
       chatLive?.addEventListener('keydown', (e) => {
         if (e.key !== 'Enter' || e.isComposing || !e.target.matches('.chat-ask.active input[data-ask-text]')) return;
         e.preventDefault();
-        askSend(e.target.closest('.chat-ask'), 'submit');
+        const card = e.target.closest('.chat-ask');
+        // One at a time, Enter goes on as Next does; only on the last question does it send, and never a skip of them all.
+        if (askOne() && card.matches('.ask-many:not(.ask-last)')) askGo(card, askOf(card).at + 1);
+        else if (!askPicks(card).every((p) => p.skipped)) askSend(card, 'submit');
+      });
+      chatLive?.addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-ask-nav], button[data-ask-go], button[data-ask-skip]');
+        const card = b?.closest('.chat-ask.pending');
+        if (!card || b.disabled) return;
+        if (b.dataset.askGo) askGo(card, Number(b.dataset.askGo));
+        else if (b.dataset.askNav) askGo(card, askOf(card).at + (b.dataset.askNav === 'next' ? 1 : -1), b);
+        else askSkipShown(card);
+      });
+      // The chatQuestionLayout setting, changed while the tab is open: the same card, drawn the other way.
+      window.addEventListener('message', (e) => {
+        if (e.data?.type !== 'questionLayout' || !chatLive) return;
+        const following = pageHeight() - (pageTop() + pageView()) <= 80;
+        document.body.classList.toggle('ask-stacked', e.data.value === 'stacked');
+        chatLive.querySelectorAll('.chat-ask.active').forEach(askUpdate);
+        if (following) scrollPageTo(pageHeight());
+      });
+      // One press never both goes on and sends: Skip on the last question gives the focus to the button that sends, which
+      // Enter held down would then press, and Send answers comes up under the pointer where Next or Skip was, for a
+      // double-click's second click. So Enter counts once until it comes up, and a click that follows another on the same
+      // spot does not send. A keyboard's or a screen reader's click has a detail of 0 or 1.
+      chatLive?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && e.repeat && e.target.closest('.chat-ask button')) e.preventDefault();
       });
       chatLive?.addEventListener('click', (e) => {
         const b = e.target.closest('button[data-ask]');
         const card = b?.closest('.chat-ask.active');
-        if (card) askSend(card, b.dataset.ask);
+        if (card && !(e.detail > 1 && b.dataset.ask === 'submit' && askOne() && card.matches('.ask-many'))) askSend(card, b.dataset.ask);
       });
       chatStop.addEventListener('click', () => vscode.postMessage({ command: 'chatStop' }));
       chatEnd.addEventListener('click', () => vscode.postMessage({ command: 'chatEnd' }));
@@ -1350,7 +1513,10 @@
         vscode.setState({ ...saved });
         renderTodos(todosHtml);
       });
-      if (chatLive) patchLive(chat.live || '');
+      if (chatLive) {
+        patchLive(chat.live || '');
+        askRestore({ inputs: askSaved.inputs });
+      }
       renderTodos(chat.todos || '');
     }
 

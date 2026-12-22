@@ -150,6 +150,19 @@ export const ASK_TOOL = 'AskUserQuestion';
 /** The longest answer typed under "Other" that the chat sends. */
 export const MAX_ANSWER_CHARS = 2000;
 
+/** The answer Claude Code itself stores for a question the user skipped; it refuses the label on an option (section 14). */
+const SKIPPED_ANSWER = '[No preference]';
+
+/** What a question card sends back in `updatedInput`, and the questions left out of it on purpose. */
+export interface QuestionReply {
+  /** By question text; a skipped question's is SKIPPED_ANSWER. */
+  answers: Record<string, string>;
+  /** Marks each skipped question, so Claude is told it was skipped rather than answered. Absent when none was. */
+  annotations?: Record<string, { unanswered: 'skipped' }>;
+  /** The skipped questions' texts. */
+  skipped: string[];
+}
+
 /** One question of an AskUserQuestion call, as its card shows it. */
 export interface AskQuestion {
   /** The question's text: Claude Code keys the answer by it. */
@@ -188,15 +201,18 @@ export function askQuestions(input: unknown): AskQuestion[] | undefined {
  * The answers to send for the page's picks, one per question in order, keyed by the question's text as Claude Code
  * expects (`updatedInput.answers`, doc section 14): the option's label, the labels joined with ", " for a multi-select
  * question, and the text typed under "Other" in place of (or, multi-select, after) them. Undefined unless every question
- * has an answer: a single-choice question exactly one, an option index that exists, and "Other" text at most
- * MAX_ANSWER_CHARS long.
+ * has an answer or is marked skipped: a single-choice question exactly one answer, an option index that exists, "Other"
+ * text at most MAX_ANSWER_CHARS long, and nothing picked on a skipped one. Undefined too when all are skipped: that is a
+ * declined call (ASK_SKIP_MESSAGE), not an answered one.
  */
-export function questionAnswers(questions: readonly AskQuestion[], picks: unknown): Record<string, string> | undefined {
-  // `picks` is what the page sent, one `{ options: number[], other?: string }` per question: checked, never trusted.
+export function questionAnswers(questions: readonly AskQuestion[], picks: unknown): QuestionReply | undefined {
+  // `picks` is what the page sent, one `{ options: number[], other?: string, skipped?: true }` per question: checked,
+  // never trusted.
   if (!Array.isArray(picks) || picks.length !== questions.length) {
     return undefined;
   }
   const answers: Record<string, string> = {};
+  const skipped: string[] = [];
   for (let i = 0; i < questions.length; i++) {
     const q = questions[i];
     const pick = obj(picks[i]);
@@ -209,12 +225,27 @@ export function questionAnswers(questions: readonly AskQuestion[], picks: unknow
       return undefined;
     }
     const parts = [...(indexes as number[]).slice().sort((a, b) => a - b).map((n) => q.options[n].label), ...(other ? [other] : [])];
+    if (pick?.skipped === true) {
+      if (parts.length) {
+        return undefined;
+      }
+      skipped.push(q.question);
+      answers[q.question] = SKIPPED_ANSWER;
+      continue;
+    }
     if (!parts.length || (!q.multiSelect && parts.length !== 1)) {
       return undefined;
     }
     answers[q.question] = parts.join(', ');
   }
-  return answers;
+  if (skipped.length === questions.length) {
+    return undefined;
+  }
+  return {
+    answers,
+    ...(skipped.length ? { annotations: Object.fromEntries(skipped.map((q) => [q, { unanswered: 'skipped' as const }])) } : {}),
+    skipped,
+  };
 }
 
 // ---------- the model (doc section 16) ----------
@@ -1016,6 +1047,8 @@ export interface PermissionPiece {
   questions?: AskQuestion[];
   /** The answers sent, by question text. */
   answers?: Record<string, string>;
+  /** The questions sent as skipped, by question text: `answers` has only a stand-in for these. */
+  skipped?: string[];
   /** A plan card's (ExitPlanMode) approve choices, its main button first (planApproveModes; SA-186). */
   planModes?: PlanApproveMode[];
   /** The mode a plan card approved the plan into. */
@@ -1270,20 +1303,22 @@ export class LiveChat {
   /**
    * The user's answers on a question card (AskUserQuestion): the reply line, which allows the call with the questions
    * and the answers as `updatedInput` (doc section 14). Undefined when the card is not the one waiting, has no
-   * questions, or `picks` does not answer every question (questionAnswers).
+   * questions, or `picks` does not answer or skip every question (questionAnswers).
    */
   answerQuestionsLine(requestId: string, picks: unknown): string | undefined {
     const card = this.pendingPermissions()[0];
     if (!card || card.requestId !== requestId || !card.questions) {
       return undefined;
     }
-    const answers = questionAnswers(card.questions, picks);
-    if (!answers) {
+    const reply = questionAnswers(card.questions, picks);
+    if (!reply) {
       return undefined;
     }
+    const { answers, annotations, skipped } = reply;
     card.state = 'allowed';
     card.answers = answers;
-    return allowLine(card.requestId, { ...card.input, answers });
+    card.skipped = skipped;
+    return allowLine(card.requestId, { ...card.input, answers, ...(annotations ? { annotations } : {}) });
   }
 
   /**

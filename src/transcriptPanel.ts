@@ -2323,6 +2323,14 @@ export class TranscriptPanels {
     }
   }
 
+  /** Applies a changed chatQuestionLayout setting to the open tabs without rebuilding them: a waiting card keeps its answers. */
+  applyQuestionLayout(): void {
+    const value = questionLayoutSetting();
+    for (const tab of this.tabs()) {
+      tab.panel.webview.postMessage({ type: 'questionLayout', value });
+    }
+  }
+
   /** Applies a changed transcriptLineWidth setting to the open tabs without rebuilding them. */
   applyLineWidth(): void {
     const value = lineWidthSetting();
@@ -5047,6 +5055,7 @@ export class TranscriptPanels {
       showThinking,
       lineWidth: lineWidthSetting(),
       pinHeader: pinHeaderSetting(),
+      questionLayout: questionLayoutSetting(),
       zoom: this.zoom,
       sideWidth: sideWidthSetting(),
       composerTarget: this.composerTarget(sourceOf(session)),
@@ -5083,6 +5092,7 @@ export class TranscriptPanels {
       css: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'transcript.css')).toString(),
       js: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'transcript.js')).toString(),
       mentionsJs: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'mentions.js')).toString(),
+      askStateJs: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'askState.js')).toString(),
       resetTextJs: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'resetText.js')).toString(),
       tooltipJs: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'tooltip.js')).toString(),
       tooltipCss: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'tooltip.css')).toString(),
@@ -6041,6 +6051,13 @@ export function renderPinButton(pinned: boolean): string {
   return `<button class="icon-btn" id="pin-header" title="${title}" aria-pressed="${pinned}"><i class="codicon codicon-${pinned ? 'pinned' : 'pin'}"></i></button>`;
 }
 
+/** The claudeSessions.chatQuestionLayout setting: how a waiting card with several questions shows them. */
+export type QuestionLayout = 'oneAtATime' | 'stacked';
+
+export function questionLayoutSetting(): QuestionLayout {
+  return vscode.workspace.getConfiguration('claudeSessions').get<string>('chatQuestionLayout', 'oneAtATime') === 'stacked' ? 'stacked' : 'oneAtATime';
+}
+
 /** The claudeSessions.transcriptLineWidth setting. */
 export type LineWidth = 'full' | 'comfortable' | 'narrow';
 
@@ -6116,6 +6133,8 @@ interface HtmlOptions {
   lineWidth?: LineWidth;
   /** The header (title, chips, stats, plan usage) stays under the top bar while the page scrolls (pinTranscriptHeader). */
   pinHeader?: boolean;
+  /** How a waiting question card shows its questions (chatQuestionLayout); one at a time when omitted. */
+  questionLayout?: QuestionLayout;
   /** The transcript's zoom level in percent; 100 when omitted. */
   zoom?: number;
   /** Session details' chosen width in the page's pixels (transcriptDetailsWidth); SIDE_WIDTH_MIN when omitted. */
@@ -6183,6 +6202,8 @@ interface HtmlOptions {
   js: string;
   /** media/mentions.js, which transcript.js uses for the `@` menu; the page loads it first. */
   mentionsJs?: string;
+  /** media/askState.js, which reads back what the tab kept of its question cards; the page loads it before transcript.js. */
+  askStateJs?: string;
   /** media/resetText.js, the Plan usage line's reset wording; the page loads it before transcript.js too. */
   resetTextJs?: string;
   /** media/tooltip.js and its stylesheet, which show the page's tooltips (SA-289); the page loads it before the rest. */
@@ -7569,7 +7590,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
 <link rel="stylesheet" href="${o.css}">
 ${o.tooltipCss ? `<link rel="stylesheet" href="${o.tooltipCss}">\n` : ''}<title>${escapeHtml(title)}</title>
 </head>
-<body class="line-${o.lineWidth ?? 'full'} ${reduceMotionClass(o.reduceMotion ?? 'auto')}${o.pinHeader ? ' header-pinned' : ''}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.adoptedFrom && !sub ? ` data-adopted-from="${escapeHtml(o.adoptedFrom)}"` : ''}${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}${hoverDelayAttr(o.hoverDelay)}>
+<body class="line-${o.lineWidth ?? 'full'} ${reduceMotionClass(o.reduceMotion ?? 'auto')}${o.pinHeader ? ' header-pinned' : ''}${o.questionLayout === 'stacked' ? ' ask-stacked' : ''}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.adoptedFrom && !sub ? ` data-adopted-from="${escapeHtml(o.adoptedFrom)}"` : ''}${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}${hoverDelayAttr(o.hoverDelay)}>
 <script nonce="${nonce}">document.body.style.zoom = '${zoom}'; document.body.style.setProperty('--zoom', '${zoom}'); document.body.dataset.sideWidth = '${sideWidth}';</script>
 <nav class="topbar">
   <div class="topbar-title">${mark}<span>${escapeHtml(title)}</span></div>
@@ -7597,7 +7618,7 @@ ${o.chat && !sub ? '<section class="chat-live" id="chat-live" aria-label="Chat i
 ${sub ? renderRunMessage(sub.name, sub.blocked, sub.unsent, { blocked: sub.stop?.blocked ?? STOP_FINISHED_REASON, stopping: sub.stop?.stopping, agentId: sub.agentId }) : renderComposer(session, o)}
 ${renderSide(parts.side, sideWidth)}
 <button class="fab" id="jump" title="Jump to latest"><i class="codicon codicon-arrow-down"></i></button>
-${o.tooltipJs ? `<script nonce="${nonce}" src="${o.tooltipJs}"></script>\n` : ''}${o.resetTextJs ? `<script nonce="${nonce}" src="${o.resetTextJs}"></script>\n` : ''}${o.mentionsJs ? `<script nonce="${nonce}" src="${o.mentionsJs}"></script>\n` : ''}<script nonce="${nonce}" src="${o.js}"></script>
+${o.tooltipJs ? `<script nonce="${nonce}" src="${o.tooltipJs}"></script>\n` : ''}${o.resetTextJs ? `<script nonce="${nonce}" src="${o.resetTextJs}"></script>\n` : ''}${o.askStateJs ? `<script nonce="${nonce}" src="${o.askStateJs}"></script>\n` : ''}${o.mentionsJs ? `<script nonce="${nonce}" src="${o.mentionsJs}"></script>\n` : ''}<script nonce="${nonce}" src="${o.js}"></script>
 </body>
 </html>`;
 }

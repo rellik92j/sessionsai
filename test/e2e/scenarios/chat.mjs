@@ -70,6 +70,63 @@ async function setSetting(ctx, key, value) {
   await waitFor(`VS Code to pick up ${key} = ${JSON.stringify(value)}`, () => seen().some((e) => e.i > since && holds(e)), 10_000);
 }
 
+/** Runs `fn` with a question card's questions stacked (chatQuestionLayout), then puts the default, one at a time, back. */
+async function withStackedQuestions(ctx, fn) {
+  await setSetting(ctx, 'claudeSessions.chatQuestionLayout', 'stacked');
+  try {
+    await fn();
+  } finally {
+    await setSetting(ctx, 'claudeSessions.chatQuestionLayout', undefined);
+  }
+}
+
+const ASK_CARD = '#chat-live .chat-ask.active';
+/** Opens the session, asks for the stand-in's card of three questions, and waits until it shows. */
+async function askThree(ctx) {
+  const frame = await openTranscript(ctx);
+  await chatHere(frame);
+  await askThreeAgain(ctx);
+}
+/** Asks for the card of three questions in a chat that is open, and waits until it shows. */
+async function askThreeAgain(ctx) {
+  const from = eventMark(ctx);
+  await send(await transcript(ctx), 'Ask me three questions before you start.');
+  await waitEvent(ctx.s, ctx.id, 'question-asked', (e) => e.i >= from);
+  await waitInTranscript(ctx, `${ASK_CARD} [data-ask="submit"]`, 'the question card');
+}
+/** What a waiting card of several questions shows now: the questions and buttons in view, its place, and the focus. */
+const askView = async (ctx) =>
+  (await transcript(ctx)).$eval(ASK_CARD, (card) => {
+    const seen = (el) => !!el && el.getClientRects().length > 0;
+    const text = (sel) => (seen(card.querySelector(sel)) ? card.querySelector(sel).textContent.trim() : undefined);
+    const off = (sel) => card.querySelector(sel).disabled;
+    const f = document.activeElement;
+    return {
+      questions: [...card.querySelectorAll('.ask-q')].filter(seen).map((q) => q.querySelector('.ask-question').textContent),
+      buttons: [...card.querySelectorAll('.perm-actions button')].filter(seen).map((b) => b.textContent.trim() + (b.disabled ? ' (off)' : '')),
+      pos: text('.ask-pos'),
+      ends: `${off('.ask-pager [data-ask-nav="prev"]') ? 'x' : '<'}${off('.ask-pager [data-ask-nav="next"]') ? 'x' : '>'}`,
+      missing: text('.ask-missing'),
+      skipped: [...card.querySelectorAll('.ask-skipped')].some(seen),
+      focus: card.contains(f) ? (f.dataset.askNav ? `pager ${f.dataset.askNav}` : `${f.closest('.ask-q')?.dataset.q ?? 'button'}:${f.value || f.textContent.trim()}`) : 'outside',
+    };
+  });
+/** Waits until askView has every value in `want`. */
+async function askShows(ctx, what, want) {
+  let got;
+  const same = async () => {
+    got = await askView(ctx).catch(() => undefined);
+    return !!got && Object.entries(want).every(([k, v]) => JSON.stringify(got[k]) === JSON.stringify(v));
+  };
+  await waitFor(what, same, 10_000).catch((err) => {
+    throw new Error(`${err.message}: ${JSON.stringify(got)}`);
+  });
+}
+const COLOUR_Q = 'Which colour should the label be?';
+const FRUIT_Q = 'Which fruits go in the bowl?';
+const PLACE_Q = 'Where should the bowl go?';
+const pickOption = (ctx, q, value) => click(ctx, `${ASK_CARD} .ask-q[data-q="${q}"] input[data-ask-option][value="${value}"]`);
+
 /** The --permission-mode the chat's stand-in was started with. */
 async function startedMode(ctx) {
   const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
@@ -6560,51 +6617,471 @@ const SCENARIOS = [
     name: 'ask-question-answer',
     prompt: 'E2E answer Claude questions',
     async run(ctx) {
-      const frame = await openTranscript(ctx);
-      await chatHere(frame);
-      await send(frame, 'Ask me a question before you start.');
-      await waitEvent(ctx.s, ctx.id, 'question-asked');
-      const card = '#chat-live .chat-ask.active';
-      const submit = `${card} button[data-ask="submit"]`;
-      const page = await transcript(ctx);
-      await page.waitForSelector(submit, { timeout: 10_000 });
-      const text = await page.$eval(card, (el) => el.textContent || '');
-      for (const want of ['Claude has 2 questions for you', 'Which colour should the label be?', 'A cool label', 'Which fruits go in the bowl?', 'Pick any that apply', 'Other']) {
-        assert(text.includes(want), `the question card does not show "${want}": ${text.slice(0, 300)}`);
-      }
-      assert(!(await page.$(`${card} button[data-perm="allow"]`)), 'the question card has a plain Allow, which sends no answers');
-      const enabled = async () => (await transcript(ctx)).$eval(submit, (b) => !b.disabled);
-      assert(!(await enabled()), 'Send answers was enabled before any question was answered');
-      await click(ctx, `${card} .ask-q[data-q="0"] input[data-ask-option][value="1"]`);
-      assert(!(await enabled()), 'Send answers was enabled with the fruit question unanswered');
-      await click(ctx, `${card} .ask-q[data-q="1"] input[data-ask-option][value="0"]`);
-      // Typing under Other picks Other, so the typed fruit goes too.
-      await (await transcript(ctx)).fill(`${card} .ask-q[data-q="1"] input[data-ask-text]`, 'Plums');
-      await waitFor('Send answers to be enabled once every question has an answer', enabled, 5_000);
-      await click(ctx, submit);
-      const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
-      assert(answer.behavior === 'allow', `the stand-in got "${answer.behavior}", not allow`);
-      const want = { 'Which colour should the label be?': 'Blue', 'Which fruits go in the bowl?': 'Apple, Plums' };
-      assert(JSON.stringify(answer.answers) === JSON.stringify(want), `the stand-in got the answers ${JSON.stringify(answer.answers)}`);
-      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
-      await waitFor("Claude's reply with the answers in the logged conversation", () => logged(ctx, 'Which fruits go in the bowl? Apple, Plums.'), 15_000);
+      await withStackedQuestions(ctx, async () => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Ask me a question before you start.');
+        await waitEvent(ctx.s, ctx.id, 'question-asked');
+        const card = '#chat-live .chat-ask.active';
+        const submit = `${card} button[data-ask="submit"]`;
+        const page = await transcript(ctx);
+        await page.waitForSelector(submit, { timeout: 10_000 });
+        const text = await page.$eval(card, (el) => el.textContent || '');
+        for (const want of ['Claude has 2 questions for you', 'Which colour should the label be?', 'A cool label', 'Which fruits go in the bowl?', 'Pick any that apply', 'Other']) {
+          assert(text.includes(want), `the question card does not show "${want}": ${text.slice(0, 300)}`);
+        }
+        assert(!(await page.$(`${card} button[data-perm="allow"]`)), 'the question card has a plain Allow, which sends no answers');
+        const enabled = async () => (await transcript(ctx)).$eval(submit, (b) => !b.disabled);
+        assert(!(await enabled()), 'Send answers was enabled before any question was answered');
+        await click(ctx, `${card} .ask-q[data-q="0"] input[data-ask-option][value="1"]`);
+        assert(!(await enabled()), 'Send answers was enabled with the fruit question unanswered');
+        await click(ctx, `${card} .ask-q[data-q="1"] input[data-ask-option][value="0"]`);
+        // Typing under Other picks Other, so the typed fruit goes too.
+        await (await transcript(ctx)).fill(`${card} .ask-q[data-q="1"] input[data-ask-text]`, 'Plums');
+        await waitFor('Send answers to be enabled once every question has an answer', enabled, 5_000);
+        await click(ctx, submit);
+        const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
+        assert(answer.behavior === 'allow', `the stand-in got "${answer.behavior}", not allow`);
+        const want = { 'Which colour should the label be?': 'Blue', 'Which fruits go in the bowl?': 'Apple, Plums' };
+        assert(JSON.stringify(answer.answers) === JSON.stringify(want), `the stand-in got the answers ${JSON.stringify(answer.answers)}`);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+        await waitFor("Claude's reply with the answers in the logged conversation", () => logged(ctx, 'Which fruits go in the bowl? Apple, Plums.'), 15_000);
+      });
     },
   },
   {
     name: 'ask-question-skip',
     prompt: 'E2E skip Claude questions',
     async run(ctx) {
+      await withStackedQuestions(ctx, async () => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Ask me a question before you start.');
+        await waitEvent(ctx.s, ctx.id, 'question-asked');
+        await (await transcript(ctx)).waitForSelector('#chat-live .chat-ask.active button[data-ask="skip"]', { timeout: 10_000 });
+        await click(ctx, '#chat-live .chat-ask.active button[data-ask="skip"]');
+        const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
+        assert(answer.behavior === 'deny', `the stand-in got "${answer.behavior}", not deny`);
+        assert(/not to answer/i.test(answer.message ?? ''), `the skip message was "${answer.message}"`);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+        await waitFor('the reply after Skip in the logged conversation', () => logged(ctx, 'carrying on without them'), 15_000);
+      });
+    },
+  },
+  {
+    // Several questions one at a time (SA-488): moving back and forth by mouse and keyboard, picks and Other text kept
+    // through that, a page drawn anew and a change of layout, and what is still unanswered said on the last question.
+    name: 'ask-one-at-a-time',
+    prompt: 'E2E three questions one at a time',
+    async run(ctx) {
+      await askThree(ctx);
+      try {
+        await askShows(ctx, 'the first question alone', { questions: [COLOUR_Q], pos: 'Question 1 of 3', ends: 'x>', buttons: ['Next', 'Skip'] });
+        await pickOption(ctx, 0, 1);
+        await click(ctx, `${ASK_CARD} .perm-actions [data-ask-nav="next"]`);
+        await askShows(ctx, 'the second question, with the keyboard in it', { questions: [FRUIT_Q], pos: 'Question 2 of 3', ends: '<>', focus: '1:0' });
+        await (await transcript(ctx)).fill(`${ASK_CARD} .ask-q[data-q="1"] input[data-ask-text]`, 'Plums');
+        // The pager by keyboard: it keeps the focus while it can go on, and hands it to the question at the end.
+        const press = async (dir, key) => (await transcript(ctx)).press(`${ASK_CARD} .ask-pager [data-ask-nav="${dir}"]`, key);
+        await press('prev', 'Enter');
+        await askShows(ctx, 'the first question again, with its pick', { questions: [COLOUR_Q], ends: 'x>', focus: '0:1' });
+        await press('next', 'Space');
+        await askShows(ctx, 'the focus to stay on the pager', { questions: [FRUIT_Q], focus: 'pager next' });
+        // Enter under Other goes on, as Next does, and does not send.
+        await (await transcript(ctx)).press(`${ASK_CARD} .ask-q[data-q="1"] input[data-ask-text]`, 'Enter');
+        await askShows(ctx, 'the last question, itself unanswered', { questions: [PLACE_Q], pos: 'Question 3 of 3', ends: '<x', buttons: ['Send answers (off)', 'Skip'], missing: 'Still to answer or skip: this question.' });
+
+        // Reload draws the page anew: the picks, the typed text and the question shown are still there.
+        const before = await transcript(ctx);
+        await before.click('.topbar [data-cmd="refresh"]');
+        await waitFor('the page to be drawn anew', async () => (await transcript(ctx)) !== before || before.isDetached(), 10_000);
+        await askShows(ctx, 'the card as it was, after a reload', { questions: [PLACE_Q], pos: 'Question 3 of 3' });
+        const typed = async () => (await transcript(ctx)).$eval(`${ASK_CARD} .ask-q[data-q="1"] input[data-ask-text]`, (i) => i.value);
+        assert((await typed()) === 'Plums', `the Other text after a reload: ${await typed()}`);
+
+        // The setting changed while the card waits: every question at once, with the answers, and back.
+        await setSetting(ctx, 'claudeSessions.chatQuestionLayout', 'stacked');
+        await askShows(ctx, 'the questions stacked', { questions: [COLOUR_Q, FRUIT_Q, PLACE_Q], pos: undefined, missing: undefined, buttons: ['Send answers (off)', 'Skip all'] });
+        assert((await typed()) === 'Plums', 'the Other text went with the change of layout');
+        await setSetting(ctx, 'claudeSessions.chatQuestionLayout', undefined);
+        await askShows(ctx, 'one question again', { questions: [PLACE_Q] });
+
+        await pickOption(ctx, 2, 1);
+        await askShows(ctx, 'Send answers to be on', { missing: undefined, buttons: ['Send answers', 'Skip'] });
+        await click(ctx, `${ASK_CARD} [data-ask="submit"]`);
+      } finally {
+        await setSetting(ctx, 'claudeSessions.chatQuestionLayout', undefined);
+      }
+      const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
+      assert(JSON.stringify(answer.answers) === JSON.stringify({ [COLOUR_Q]: 'Blue', [FRUIT_Q]: 'Plums', [PLACE_Q]: 'Hall' }), `the stand-in got ${JSON.stringify(answer.answers)}`);
+      assert(answer.annotations === undefined, `nothing was skipped, but the stand-in got ${JSON.stringify(answer.annotations)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+    },
+  },
+  {
+    // Skip, one question at a time (SA-488), skips the question shown: one skipped then answered after all, one left
+    // skipped. Claude is told which, and it reads as Skipped in the logged card, never as an answer.
+    name: 'ask-one-skip',
+    prompt: 'E2E skip one question of three',
+    async run(ctx) {
+      await askThree(ctx);
+      const skip = `${ASK_CARD} [data-ask-skip]`;
+      await click(ctx, skip);
+      await askShows(ctx, 'Skip to go to the second question', { questions: [FRUIT_Q], skipped: false });
+      await pickOption(ctx, 1, 0);
+      await click(ctx, skip);
+      await askShows(ctx, 'the last question', { questions: [PLACE_Q], missing: 'Still to answer or skip: this question.' });
+      await pickOption(ctx, 2, 0);
+      await askShows(ctx, 'Send answers to be on with two skipped', { buttons: ['Send answers', 'Skip'], missing: undefined });
+      // Back to the first: it says it was skipped, and a pick answers it after all.
+      await click(ctx, `${ASK_CARD} .ask-pager [data-ask-nav="prev"]`);
+      await askShows(ctx, 'the second question, skipped, its pick gone', { questions: [FRUIT_Q], skipped: true, buttons: ['Next', 'Skip (off)'] });
+      const ticked = await (await transcript(ctx)).$$eval(`${ASK_CARD} .ask-q[data-q="1"] input:checked`, (l) => l.length);
+      assert(ticked === 0, 'a skipped question still has a choice picked');
+      await click(ctx, `${ASK_CARD} .ask-pager [data-ask-nav="prev"]`);
+      await askShows(ctx, 'the first question, skipped', { questions: [COLOUR_Q], skipped: true });
+      await pickOption(ctx, 0, 0);
+      await askShows(ctx, 'the first question, no longer skipped', { skipped: false, buttons: ['Next', 'Skip'] });
+      await click(ctx, `${ASK_CARD} .ask-pager [data-ask-nav="next"]`);
+      await click(ctx, `${ASK_CARD} .ask-pager [data-ask-nav="next"]`);
+      await click(ctx, `${ASK_CARD} [data-ask="submit"]`);
+      const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
+      assert(answer.behavior === 'allow', `the stand-in got "${answer.behavior}", not allow`);
+      assert(JSON.stringify(answer.answers) === JSON.stringify({ [COLOUR_Q]: 'Red', [FRUIT_Q]: '[No preference]', [PLACE_Q]: 'Kitchen' }), `the stand-in got ${JSON.stringify(answer.answers)}`);
+      assert(JSON.stringify(answer.annotations) === JSON.stringify({ [FRUIT_Q]: { unanswered: 'skipped' } }), `the stand-in got the annotations ${JSON.stringify(answer.annotations)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      await waitFor('the logged card to say what was skipped', async () => (await readingOrder(ctx)).includes(`logged card answered: ${COLOUR_Q} = Red | Skipped | Kitchen`), 15_000);
+    },
+  },
+  {
+    // Every question skipped, one at a time (SA-488): Skip on the last one sends nothing; the button beside it then reads
+    // Skip all and declines the call.
+    name: 'ask-one-skip-all',
+    prompt: 'E2E skip all three questions one by one',
+    async run(ctx) {
+      await askThree(ctx);
+      for (let i = 0; i < 3; i++) await click(ctx, `${ASK_CARD} [data-ask-skip]`);
+      await askShows(ctx, 'Skip all, with the keyboard on it', { questions: [PLACE_Q], skipped: true, buttons: ['Skip all', 'Skip (off)'], focus: 'button:Skip all' });
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'question-answered'), 'the last Skip sent the card');
+      await click(ctx, `${ASK_CARD} [data-ask="submit"]`);
+      const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
+      assert(answer.behavior === 'deny' && /not to answer/i.test(answer.message ?? ''), `the stand-in got ${JSON.stringify(answer)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+    },
+  },
+  {
+    // One press never both skips (or goes on) and sends (SA-488): Enter held on the last Skip, whose focus goes to the
+    // button that sends, and a double-click on Next or Skip, where that button then appears under the pointer. A press of
+    // its own sends, by keyboard, by mouse, and by a click with no pointer behind it, as a screen reader makes.
+    name: 'ask-one-press-sends-once',
+    prompt: 'E2E held and double presses on a question card',
+    async run(ctx) {
+      const submit = `${ASK_CARD} [data-ask="submit"]`;
+      const skip = `${ASK_CARD} [data-ask-skip]`;
+      let from = eventMark(ctx);
+      const answered = () => events(ctx.s, ctx.id).filter((e) => e.event === 'question-answered' && e.i >= from);
+      const unsent = async (what) => {
+        await new Promise((r) => setTimeout(r, 700));
+        assert(!answered().length, `${what} sent the card: ${JSON.stringify(answered())}`);
+      };
+      const sentAs = async (behavior) => {
+        const e = await waitEvent(ctx.s, ctx.id, 'question-answered', (e) => e.i >= from, 5_000);
+        assert(e.behavior === behavior, `the stand-in got "${e.behavior}", not ${behavior}`);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
+        from = eventMark(ctx);
+        return e;
+      };
+      const holdEnter = async () => {
+        await ctx.page.keyboard.down('Enter');
+        // Without an up in between, each further down is an auto-repeat.
+        for (let i = 0; i < 3; i++) {
+          await new Promise((r) => setTimeout(r, 60));
+          await ctx.page.keyboard.down('Enter');
+        }
+        await ctx.page.keyboard.up('Enter');
+      };
+
+      // Held Enter, every question skipped: the button is Skip all.
+      await askThree(ctx);
+      await click(ctx, skip);
+      await click(ctx, skip);
+      await askShows(ctx, 'the last question', { questions: [PLACE_Q] });
+      await (await transcript(ctx)).focus(skip);
+      await holdEnter();
+      await unsent('Enter held on the last Skip');
+      await askShows(ctx, 'Skip all, with the keyboard on it', { buttons: ['Skip all', 'Skip (off)'], focus: 'button:Skip all' });
+      await ctx.page.keyboard.press('Enter');
+      await sentAs('deny');
+
+      // Double-clicks on the second question, with the last one answered: Send answers comes up where Next and Skip were.
+      await askThreeAgain(ctx);
+      await pickOption(ctx, 0, 0);
+      await click(ctx, `${ASK_CARD} .perm-actions [data-ask-nav="next"]`);
+      await pickOption(ctx, 1, 0);
+      await click(ctx, `${ASK_CARD} .perm-actions [data-ask-nav="next"]`);
+      await pickOption(ctx, 2, 0);
+      const prev = `${ASK_CARD} .ask-pager [data-ask-nav="prev"]`;
+      for (const [name, sel] of [['Next', `${ASK_CARD} .perm-actions [data-ask-nav="next"]`], ['Skip', skip]]) {
+        await click(ctx, prev);
+        await askShows(ctx, 'the second question', { questions: [FRUIT_Q] });
+        await (await transcript(ctx)).evaluate(() => {
+          window.__clicks = [];
+          document.addEventListener('click', (e) => window.__clicks.push(`${e.target.closest('button')?.dataset.ask ?? 'other'}:${e.detail}`), { capture: true, once: false });
+        });
+        await (await transcript(ctx)).dblclick(sel);
+        const clicks = await (await transcript(ctx)).evaluate(() => window.__clicks);
+        assert(clicks.includes('submit:2'), `the second click of a double-click on ${name} did not land on Send answers, so this proves nothing: ${clicks.join(', ')}`);
+        await unsent(`A double-click on ${name}`);
+        await askShows(ctx, 'the last question, ready to send', { questions: [PLACE_Q], buttons: ['Send answers', 'Skip'] });
+      }
+      await click(ctx, submit);
+      const sent = await sentAs('allow');
+      assert(sent.answers[FRUIT_Q] === '[No preference]' && sent.answers[PLACE_Q] === 'Kitchen', `the stand-in got ${JSON.stringify(sent.answers)}`);
+
+      // A click with no pointer behind it (detail 0).
+      await askThreeAgain(ctx);
+      for (let i = 0; i < 3; i++) await click(ctx, skip);
+      await askShows(ctx, 'Skip all', { buttons: ['Skip all', 'Skip (off)'] });
+      await (await transcript(ctx)).$eval(submit, (b) => b.click());
+      await sentAs('deny');
+    },
+  },
+  {
+    // A question card behind a permission card (SA-488): turned to its last question while it waits, it says what is
+    // still to answer as soon as the permission is answered, with nothing on it touched.
+    name: 'ask-one-behind-permission',
+    prompt: 'E2E questions behind a permission card',
+    async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Ask me a question before you start.');
+      await send(frame, 'Ask me three questions behind a permission.');
       await waitEvent(ctx.s, ctx.id, 'question-asked');
-      await (await transcript(ctx)).waitForSelector('#chat-live .chat-ask.active button[data-ask="skip"]', { timeout: 10_000 });
-      await click(ctx, '#chat-live .chat-ask.active button[data-ask="skip"]');
-      const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
-      assert(answer.behavior === 'deny', `the stand-in got "${answer.behavior}", not deny`);
-      assert(/not to answer/i.test(answer.message ?? ''), `the skip message was "${answer.message}"`);
-      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
-      await waitFor('the reply after Skip in the logged conversation', () => logged(ctx, 'carrying on without them'), 15_000);
+      const next = '#chat-live .chat-ask.pending:not(.active) .ask-pager [data-ask-nav="next"]';
+      await waitInTranscript(ctx, next, 'the question card behind the permission card');
+      // Past the log's re-read, which draws the page anew.
+      await new Promise((r) => setTimeout(r, 3_000));
+      await click(ctx, next);
+      await click(ctx, next);
+      await click(ctx, '#chat-live .chat-permission.active button[data-perm="allow"]');
+      await waitEvent(ctx.s, ctx.id, 'permission-answered');
+      await waitInTranscript(ctx, ASK_CARD, 'the question card to be the one waiting');
+      await askShows(ctx, 'what is still to answer', { questions: [PLACE_Q], buttons: ['Send answers (off)', 'Skip'], missing: 'Still to answer or skip: question 1, question 2, this question.' });
+    },
+  },
+  {
+    // In a short panel, where the card is taller than the room for it (SA-488): the page follows the reply to an answer
+    // given by keyboard, brings a message queued while the card waits into view, and leaves a reader who scrolled up, with
+    // the card's top still in view, where they are.
+    name: 'ask-one-short-panel',
+    prompt: 'E2E a question card in a short panel',
+    async run(ctx) {
+      const height = (h) => ctx.app.evaluate(({ BrowserWindow }, h) => BrowserWindow.getAllWindows()[0].setContentSize(1200, h), h);
+      const size = await ctx.app.evaluate(({ BrowserWindow }) => {
+        const win = BrowserWindow.getAllWindows()[0];
+        const was = { maximized: win.isMaximized(), size: win.getContentSize() };
+        if (was.maximized) win.unmaximize();
+        win.setContentSize(1200, 480);
+        return was;
+      });
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      const onPage = async (fn, arg) => (await transcript(ctx)).evaluate(fn, arg);
+      const place = () =>
+        onPage((sel) => {
+          const box = (el) => el?.getBoundingClientRect();
+          const b = document.body;
+          const f = box(document.activeElement);
+          return {
+            card: Math.round(box(document.querySelector(sel))?.top),
+            height: Math.round(box(document.querySelector(sel))?.height),
+            under: Math.round(box(document.querySelector('.topbar-stats')).bottom),
+            room: Math.round(box(document.querySelector('.composer')).top),
+            queued: Math.round(box([...document.querySelectorAll('#chat-live .queued')].at(-1))?.top),
+            focus: [Math.round(f.top), Math.round(f.bottom)],
+            top: Math.round(b.scrollTop),
+            gap: Math.round(b.scrollHeight - b.scrollTop - b.clientHeight),
+            hasNew: document.querySelector('#jump').classList.contains('has-new'),
+          };
+        }, ASK_CARD);
+      const key = (k) => ctx.page.keyboard.press(k);
+      const input = (q, sel) => `${ASK_CARD} .ask-q[data-q="${q}"] input[${sel}]`;
+      /** Presses Tab (or Shift+Tab) until the focus is on what `sel` matches. */
+      const tabTo = async (sel, press = 'Tab') => {
+        for (let i = 0; i < 9; i++) {
+          await key(press);
+          if (await onPage((s) => document.activeElement.matches(s), sel)) return;
+        }
+        throw new Error(`${press} never reached ${sel}`);
+      };
+      /** Notes where the page is each time the reply grows, from now until its turn ends. */
+      const throughReply = async (press) => {
+        const from = eventMark(ctx);
+        const page = await transcript(ctx);
+        await page.evaluate(() => {
+          window.__at = [];
+          const b = document.body;
+          const live = document.querySelector('#chat-live');
+          new MutationObserver(() => {
+            if (live.textContent.includes('Thanks for the answers')) window.__at.push({ top: Math.round(b.scrollTop), gap: Math.round(b.scrollHeight - b.scrollTop - b.clientHeight) });
+          }).observe(live, { childList: true, subtree: true, characterData: true });
+        });
+        await press();
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
+        const at = await page.evaluate(() => window.__at);
+        assert(at.length, 'the reply was never seen to grow');
+        return at;
+      };
+      const follows = async (how) => {
+        const before = await place();
+        assert(before.gap <= 80, `${how}: the page was not following before the answer: ${JSON.stringify(before)}`);
+        const at = await throughReply(() => key('Enter'));
+        assert(at.every((p) => p.gap <= 2), `${how}: the page did not follow the reply to its end: ${JSON.stringify(at)}`);
+      };
+      /** A message sent now is queued, and comes into view. */
+      const queues = async (when, text) => {
+        await send(await transcript(ctx), text);
+        let p;
+        await waitFor(`the queued message to be in view, ${when}`, async () => {
+          p = await place();
+          return p.gap <= 2 && p.queued >= p.under && p.queued < p.room;
+        }, 5_000).catch((err) => {
+          throw new Error(`${err.message}: ${JSON.stringify(p)}`);
+        });
+      };
+      /** Scrolls up until the card's top is just in view, well short of the page's end, and gives where that is. */
+      const scrollUp = async () => {
+        const was = await place();
+        await onPage((by) => (document.body.scrollTop += by), was.card - was.under - 10);
+        const p = await place();
+        assert(p.gap > 80 && p.card >= p.under && p.card < p.room, `the page is not scrolled up with the card's top in view: ${JSON.stringify(p)}`);
+        return p.top;
+      };
+      const stays = async (what, top) => {
+        await pause(500);
+        const p = await place();
+        assert(p.top === top, `${what} moved a reader who had scrolled up from ${top} to ${p.top}`);
+      };
+      try {
+        await askThree(ctx);
+        // Past the log's re-read, too.
+        for (const ms of [300, 3_000]) {
+          await pause(ms);
+          const p = await place();
+          assert(p.height > p.room - p.under, `the whole card fits, so this proves nothing: ${JSON.stringify(p)}`);
+          assert(p.gap <= 2, `the page is not at its end ${ms} ms after the card opened: ${JSON.stringify(p)}`);
+          assert(!p.hasNew, 'the page says there are new messages below a card that just opened');
+        }
+
+        // chatQuestionLayout changed while the card waits, both ways: a page at its end stays there, and a reader who
+        // scrolled up is not moved.
+        const layout = async (value) => {
+          await setSetting(ctx, 'claudeSessions.chatQuestionLayout', value);
+          await askShows(ctx, `the card drawn ${value ?? 'one at a time'}`, { questions: value ? [COLOUR_Q, FRUIT_Q, PLACE_Q] : [COLOUR_Q] });
+          await pause(500);
+        };
+        const oneHigh = (await place()).height;
+        for (const value of ['stacked', undefined]) {
+          await layout(value);
+          const p = await place();
+          assert(value ? p.height > oneHigh + 80 : p.height === oneHigh, `the card is not drawn ${value ?? 'one at a time'}: ${JSON.stringify(p)}`);
+          assert(p.gap <= 2, `the page did not stay at its end as the layout went to ${value ?? 'one at a time'}: ${JSON.stringify(p)}`);
+        }
+        const up = await scrollUp();
+        for (const value of ['stacked', undefined]) {
+          await layout(value);
+          await stays(`changing the layout to ${value ?? 'one at a time'}`, up);
+        }
+        await onPage(() => (document.body.scrollTop = document.body.scrollHeight));
+
+        // Back from the message box to the Other box, which is in view.
+        await (await transcript(ctx)).focus('#composer-input');
+        await tabTo('[data-ask-text]', 'Shift+Tab');
+        const seen = await onPage(() => {
+          const f = document.activeElement;
+          const r = f.getBoundingClientRect();
+          return [r.top + 3, r.bottom - 3].every((y) => document.elementFromPoint(r.left + 20, y) === f);
+        });
+        assert(seen, `the Other box is covered after Shift+Tab: ${JSON.stringify(await place())}`);
+
+        // Every step by keyboard, sent with Tab and Enter.
+        await (await transcript(ctx)).focus(input(0, 'data-ask-option'));
+        await key('Space');
+        await tabTo('.perm-actions [data-ask-nav="next"]');
+        await key('Enter');
+        await askShows(ctx, 'the second question', { questions: [FRUIT_Q], focus: '1:0' });
+        await key('Space');
+        await tabTo('.perm-actions [data-ask-nav="next"]');
+        await key('Enter');
+        await askShows(ctx, 'the last question', { questions: [PLACE_Q], focus: '2:0' });
+        await key('Space');
+        await tabTo('[data-ask="submit"]');
+        await follows('Tab and Enter');
+
+        // Sent with Enter under Other, which also goes on from each question before the last.
+        await pause(2_500);
+        await askThreeAgain(ctx);
+        await pause(3_000);
+        await (await transcript(ctx)).focus('#composer-input');
+        await tabTo('[data-ask-text]', 'Shift+Tab');
+        await ctx.page.keyboard.type('Teal');
+        await key('Enter');
+        await askShows(ctx, 'the second question, by Enter under Other', { questions: [FRUIT_Q] });
+        assert((await place()).gap <= 2, 'the page did not stay at its end as the card went to another question');
+        await click(ctx, input(1, 'data-ask-text'));
+        await ctx.page.keyboard.type('Plums');
+        await key('Enter');
+        await askShows(ctx, 'the last question, by Enter under Other', { questions: [PLACE_Q] });
+        // The line on what is still to answer pushes the last question's Other box up under the stats line: a small scroll
+        // brings it out, and the page still counts as at its end.
+        await onPage(() => (document.body.scrollTop -= 40));
+        await click(ctx, input(2, 'data-ask-text'));
+        await ctx.page.keyboard.type('Shelf');
+        await follows('Enter under Other');
+
+        // A message typed while the card waits: as it opened, and after a move to another question.
+        await pause(2_500);
+        // In a taller window, where the whole card fits, a longer question keeps the page at its end too.
+        await height(800);
+        await askThreeAgain(ctx);
+        await pause(3_000);
+        const go = (dir) => onPage(([sel, d]) => document.querySelector(`${sel} .ask-pager [data-ask-nav="${d}"]`).click(), [ASK_CARD, dir]);
+        await go('next');
+        await askShows(ctx, 'the longer second question', { questions: [FRUIT_Q] });
+        const tall = await place();
+        assert(tall.height < tall.room - tall.under && tall.gap <= 2, `the page did not stay at its end in a taller window: ${JSON.stringify(tall)}`);
+        await go('prev');
+        await height(480);
+        await pause(500);
+        await onPage(() => (document.body.scrollTop = document.body.scrollHeight));
+        await queues('on the first question', 'Queued one.');
+        await go('next');
+        await askShows(ctx, 'the second question', { questions: [FRUIT_Q] });
+        await queues('after going to the next question', 'Queued two.');
+
+        // A reader who scrolled up, with the card's top still in view, is moved by none of these: a message, a redraw
+        // (a queued message taken back), a move to another question and an answer.
+        let top = await scrollUp();
+        await send(await transcript(ctx), 'Queued three.');
+        await waitFor('the third queued message', async () => (await liveText(ctx)).includes('Queued three.'), 5_000);
+        await stays('sending a message', top);
+        await onPage(() => [...document.querySelectorAll('#chat-live .queued')].at(-1).querySelector('[data-queued="remove"]').click());
+        await waitFor('the third queued message to go', async () => !(await liveText(ctx)).includes('Queued three.'), 5_000);
+        await stays('a redraw', top);
+        await go('next');
+        await askShows(ctx, 'the last question', { questions: [PLACE_Q] });
+        await stays('going to another question', top);
+        await onPage((sel) => document.querySelectorAll(`${sel} .ask-q`).forEach((q) => q.querySelector('input[data-ask-option]').click()), ASK_CARD);
+        await askShows(ctx, 'Send answers to be on', { buttons: ['Send answers', 'Skip'] });
+        top = await scrollUp();
+        const at = await throughReply(() => onPage((sel) => document.querySelector(`${sel} [data-ask="submit"]`).click(), ASK_CARD));
+        assert(at.every((p) => p.top === top), `answering moved a reader who had scrolled up from ${top}: ${JSON.stringify(at)}`);
+      } finally {
+        await setSetting(ctx, 'claudeSessions.chatQuestionLayout', undefined);
+        await ctx.app.evaluate(({ BrowserWindow }, was) => {
+          const win = BrowserWindow.getAllWindows()[0];
+          win.setContentSize(...was.size);
+          if (was.maximized) win.maximize();
+        }, size);
+      }
     },
   },
   {
