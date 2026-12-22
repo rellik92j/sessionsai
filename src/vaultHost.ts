@@ -117,18 +117,22 @@ export function syncedRootsFromEnv(env: NodeJS.ProcessEnv): string[] {
   return roots;
 }
 
+/** What the host calls that older todo-vault releases lack (both came in v0.13.0). */
+const NEEDED_METHODS = ['close', 'getDependencies'] as const;
+
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /**
  * One per window. A view holds it with `acquire()` while it needs the vault and disposes that when it stops; the
  * vault is opened, and watched, only while at least one holder has it. The last release, a change of the folder
- * setting, `dispose()` and the extension's deactivate each stop the watcher.
+ * setting, `dispose()` and the extension's deactivate each close the service, which is final: the next open makes a new
+ * one.
  */
 export class AgentVaultHost {
   private modules?: VaultModules;
+  /** The service of the vault being opened or open now. Never a closed one: `stop()` lets go of it before closing it. */
   private service?: VaultService;
   private holders = 0;
-  private watchingNow = false;
   private disposed = false;
   private current: VaultHostState = { kind: 'closed' };
   /** Open and close steps, one at a time, in the order they were asked for. */
@@ -147,7 +151,7 @@ export class AgentVaultHost {
 
   /** Whether the service's watcher is running. */
   get watching(): boolean {
-    return this.watchingNow;
+    return this.current.kind === 'open' && this.service !== undefined;
   }
 
   /** Whether host.cjs has been loaded in this window. */
@@ -255,14 +259,23 @@ export class AgentVaultHost {
     return this.open().getRelated(key);
   }
 
-  /** Each key in its `dependsOn`, with the item it names, or undefined for a key that names nothing (unmet). */
+  /**
+   * Each key in its `dependsOn`, with the item it names, or undefined for a key that names nothing (unmet). Which keys
+   * is `VaultService.getDependencies`'s answer; the whole item is looked up because its rows carry no type.
+   */
   dependencies(key: string): Array<{ key: string; item: Item | undefined }> {
-    return this.open().read((v) => (v.hasItem(key) ? v.dependencies(key) : []));
+    return this.item(key) ? this.open().getDependencies(key).dependencies.map((d) => ({ key: d.key, item: this.item(d.key) })) : [];
   }
 
-  /** The items whose `dependsOn` names this one. */
+  /** The items whose `dependsOn` names this one, in work order (`VaultService.getDependencies`). */
   dependents(key: string): Item[] {
-    return this.open().read((v) => (v.hasItem(key) ? v.dependents(key) : []));
+    if (!this.item(key)) {
+      return [];
+    }
+    return this.open()
+      .getDependencies(key)
+      .dependents.map((k) => this.item(k))
+      .filter((i): i is Item => i !== undefined);
   }
 
   /** Whether the item is ready, by core's rule. False for a key that names nothing. */
@@ -396,83 +409,88 @@ export class AgentVaultHost {
   }
 
   /**
-   * Stops the watcher, then waits for the work already queued on the service to finish (SA-464). Closing the watcher
-   * does not end a reload it started just before: that reload still reads the vault and runs four git processes in its
-   * folder (the snapshot's git status), so stop, dispose and deactivate would return while the folder is still in
-   * use. `listScratch` is the cheapest call that joins the service's one queue, behind everything already in it; with
-   * the watcher closed, nothing new joins it from the watcher's side.
+   * Closes the service (SA-467): `close()` stops the watcher, then waits for the work already started, a reload's git
+   * processes in the vault's folder included, so stop, dispose and deactivate return only once the folder is no longer
+   * in use. A write waiting on the vault's write lock can hold that up for 30 s.
+   *
+   * A closed service refuses every call, and its synchronous readers throw. So callers set a state other than `open`
+   * first, and the service is let go of before it closes: a late refresh gets this host's own "not open" instead.
    */
   private async stop(): Promise<void> {
-    if (this.watchingNow && this.service) {
-      this.watchingNow = false;
-      const service = this.service;
-      await service.stopWatching();
-      await service.listScratch().catch(() => undefined);
-    }
+    const service = this.service;
+    this.service = undefined;
+    await service?.close();
   }
 
   private async apply(reopen: boolean): Promise<void> {
     if (this.holders === 0 || this.disposed) {
-      await this.stop();
       if (this.current.kind !== 'closed') {
         this.setState({ kind: 'closed' });
       }
+      await this.stop();
       return;
     }
     const folder = this.deps.folder().trim();
     const folderState = vaultFolderState(folder, this.deps.probe);
     if (!(folderState === 'ok' || (folderState === 'no-protocol' && this.deps.personalOk(folder)))) {
-      await this.stop();
       const reason = vaultFolderProblem(folderState, folder) ?? '';
       this.deps.log(`Agent vault: not opened. ${reason}`);
       this.setState({ kind: 'refused', folderState, reason });
+      await this.stop();
       return;
     }
     const root = path.resolve(folder);
-    if (!reopen && this.current.kind === 'open' && this.current.root === root && this.watchingNow) {
+    if (!reopen && this.current.kind === 'open' && this.current.root === root) {
       return;
     }
     this.setState({ kind: 'opening', root });
+    // The vault it had, if any, is finished with before the next one opens.
+    await this.stop();
     try {
-      const service = this.ensureService();
-      // open() stops the watcher on any vault it had, loads this one and starts watching it.
-      const snapshot = await service.open(root);
-      this.watchingNow = true;
+      this.service = this.createService();
+      const snapshot = await this.service.open(root);
       this.deps.log(`Agent vault: opened ${root}.`);
       this.setState({ kind: 'open', root });
       this.setLinks(snapshot);
     } catch (err) {
-      // A vault that fails to load leaves the service on the one it had, still watched: stop that.
-      this.watchingNow = true;
-      await this.stop().catch(() => undefined);
+      await this.stop();
       this.deps.log(`Agent vault: ${root} could not be opened: ${message(err)}`);
       this.setState({ kind: 'failed', root, message: message(err) });
     }
   }
 
-  private ensureService(): VaultService {
-    if (!this.service) {
-      this.modules ??= this.deps.load();
-      const service = new this.modules.host.VaultService({
-        log: (msg, err) => this.deps.log(`Agent vault: ${msg} ${message(err)}`),
-      });
-      // Nothing here attaches files, so no copy can happen; this is the second guard for when something does.
-      service.useSyncedRoots(syncedRootsFromEnv(this.deps.env ?? process.env));
-      service.onChanged((snapshot) => {
-        if (this.current.kind !== 'open') {
-          return;
-        }
-        this.setLinks(snapshot);
-        for (const l of [...this.changeListeners]) {
-          try {
-            l(snapshot);
-          } catch (err) {
-            this.deps.log(`Agent vault: a change listener failed: ${message(err)}`);
-          }
-        }
-      });
-      this.service = service;
+  /** host.cjs and rules.cjs, loaded once per window; refuses a host.cjs older than the methods this class calls. */
+  private loadModules(): VaultModules {
+    if (!this.modules) {
+      const modules = this.deps.load();
+      const missing = NEEDED_METHODS.filter((m) => typeof modules.host.VaultService.prototype[m] !== 'function');
+      if (missing.length) {
+        throw new Error(`the bundled ${BUNDLED_HOST_PATH} has no VaultService.${missing.join(' or ')}; it is older than SessionsAI needs.`);
+      }
+      this.modules = modules;
     }
-    return this.service;
+    return this.modules;
+  }
+
+  private createService(): VaultService {
+    const service = new (this.loadModules().host.VaultService)({
+      log: (msg, err) => this.deps.log(`Agent vault: ${msg} ${message(err)}`),
+    });
+    // Nothing here attaches files, so no copy can happen; this is the second guard for when something does.
+    service.useSyncedRoots(syncedRootsFromEnv(this.deps.env ?? process.env));
+    service.onChanged((snapshot) => {
+      if (this.current.kind !== 'open') {
+        return;
+      }
+      this.setLinks(snapshot);
+      for (const l of [...this.changeListeners]) {
+        try {
+          l(snapshot);
+        } catch (err) {
+          this.deps.log(`Agent vault: a change listener failed: ${message(err)}`);
+        }
+      }
+    });
+    return service;
   }
 }

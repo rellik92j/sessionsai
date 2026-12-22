@@ -26,7 +26,7 @@ The full contract (exports, manifest fields, Node target) is `EMBED.md` in the t
 The tag is in `package.json`:
 
 ```json
-"todoVault": { "release": "v0.12.0" }
+"todoVault": { "release": "v0.13.0" }
 ```
 
 A test checks that the committed folder is that release: the manifest's `version` matches the tag, every file's size
@@ -34,7 +34,7 @@ and SHA-256 match the manifest, and no file the manifest does not list is in the
 
 ## Moving to a new vault release
 
-1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.13.0`.
+1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.14.0`.
 2. Run `node scripts/sync-vault.mjs`. No token is needed: both repos are public.
 3. Run `npm test`, and `npx vsce ls` to see what the `.vsix` would contain.
 4. Commit `package.json` and `vendor/vault/` together.
@@ -75,8 +75,16 @@ activation, and making it loads nothing.
   `PROTOCOL.md` opens only if the user already chose Use It for it; nothing here asks. A refused folder leaves the host
   in state `refused`, with the reason the views show.
 - **Watching.** A view holds the vault with `acquire()` and disposes the hold when it stops needing it. The vault is
-  opened, and watched, while at least one hold is out. The last release, a change of the folder setting, `dispose()`
-  and the extension's `deactivate` each call `stopWatching()`.
+  opened, and watched, while at least one hold is out.
+- **Closing (v0.13.0).** The last release, a change of the folder setting, Retry, `dispose()` and the extension's
+  `deactivate` each call `VaultService.close()` and wait for it: it stops the watcher, then waits for every write,
+  reload and git process already started, so nothing still works in the folder afterwards. A closed service is final,
+  so the next open makes a new one, and its synchronous readers throw. `AgentVaultHost` therefore leaves state `open`
+  and lets go of the service before it closes it: a view or panel refresh that arrives late gets the host's own "not
+  open" or "still opening", never the closed service. A host.cjs without `close` or `getDependencies` fails to
+  compile here, and at run time leaves the host in state `failed`, naming what is missing.
+- **Dependencies** come from `VaultService.getDependencies` (v0.13.0), the function behind `vault_get_item`'s
+  `dependencies` and `dependents`. Its rows have no item type, so `AgentVaultHost` looks each key's item up.
 - **Writes** go through `VaultService`, which queues them and reloads before writing, so fields SessionsAI does not
   know are kept.
 - **Signed comments.** The item panel's composer adds comments through `AgentVaultHost.addComment(key, body, author)`,
@@ -95,6 +103,11 @@ activation, and making it loads nothing.
   is, and a write still running after a second shows a progress notification (`withSlowNotice`) until it ends.
   Core's watcher watches only `items/`, `projects/` and `scratch/`, so taking and releasing the lock never reloads
   the vault or redraws a view. A writer older than 0.12.0 takes no lock and can still revert a field.
+- **What a wait on the lock holds up.** Every call into the service is async, so the extension host never blocks. A
+  read (`snapshot()`, `fresh()`) queued behind this window's own write waits with it, while that write's progress
+  notification shows; a folder change or a close waits too, and the view shows its opening state. Since v0.13.0 a
+  `load()` can itself wait for a write in the same process (TV-84), but `VaultService` runs loads and writes one at a
+  time, so the host never meets that; the bundled MCP server can.
 - **The item panel's edits** (`src/vaultItemPanel.ts`, checks in `src/vaultItemEdits.ts`). Status, priority, assignee
   and labels are chosen in VS Code pickers run in the extension host; the summary and description come from the page
   as text, with the text the editor started from. A message names no key: every write goes to the panel's own item.
