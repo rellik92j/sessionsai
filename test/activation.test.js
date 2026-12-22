@@ -1050,6 +1050,11 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.equal(props['claudeSessions.agentVault.startWorkerIn'].default, 'chatHere');
     assert.equal(props['claudeSessions.agentVault.workerWorktree'].default, true);
     assert.equal(props['claudeSessions.agentVault.projects'].scope, 'machine');
+    // Removing finished workers' worktrees (SA-459): registered, in the palette and the view's title menu, its setting on.
+    assert.ok(state.commands['claudeSessions.vault.removeWorkerWorktrees'], 'and its remove-worktrees command');
+    assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.removeWorkerWorktrees')?.when, "config.claudeSessions.agentVault.folder != ''");
+    assert.equal(manifest.menus['view/title'].find((m) => m.command === 'claudeSessions.vault.removeWorkerWorktrees')?.when, 'view == claudeSessions.vault');
+    assert.equal(props['claudeSessions.agentVault.offerWorkerWorktreeRemoval'].default, true);
 
     const posted = [];
     let send;

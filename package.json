@@ -159,6 +159,11 @@
         "icon": "$(play)"
       },
       {
+        "command": "claudeSessions.vault.removeWorkerWorktrees",
+        "title": "Remove Finished Worker Worktrees…",
+        "category": "SessionsAI"
+      },
+      {
         "command": "claudeSessions.openSessionVaultItem",
         "title": "Open Vault Item…",
         "category": "SessionsAI"
@@ -340,6 +345,11 @@
           "command": "claudeSessions.chooseNewChatPermissionMode",
           "when": "view == claudeSessions.list",
           "group": "3_settings@2"
+        },
+        {
+          "command": "claudeSessions.vault.removeWorkerWorktrees",
+          "when": "view == claudeSessions.vault",
+          "group": "1_workers@1"
         }
       ],
       "commandPalette": [
@@ -377,6 +387,10 @@
         },
         {
           "command": "claudeSessions.vault.startWorker",
+          "when": "config.claudeSessions.agentVault.folder != ''"
+        },
+        {
+          "command": "claudeSessions.vault.removeWorkerWorktrees",
           "when": "config.claudeSessions.agentVault.folder != ''"
         },
         {
@@ -714,7 +728,12 @@
         "claudeSessions.agentVault.workerWorktree": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Start each worker in a git worktree of its own, which SessionsAI makes under the repo's `.claude/worktrees/` on a detached HEAD, so a worker that switches branches never moves your own checkout. SessionsAI does not remove these worktrees. Off, a worker starts in the repo's folder itself."
+          "markdownDescription": "Start each worker in a git worktree of its own, which SessionsAI makes under the repo's `.claude/worktrees/` on a detached HEAD, so a worker that switches branches never moves your own checkout. Once a worktree's item is done or disregarded, SessionsAI offers to remove it (`#claudeSessions.agentVault.offerWorkerWorktreeRemoval#`). Off, a worker starts in the repo's folder itself."
+        },
+        "claudeSessions.agentVault.offerWorkerWorktreeRemoval": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Offer to remove a worktree **Start a Worker** made once its item is done or disregarded and it has no work to lose: no uncommitted changes, no open pull request on its branch (asked of the GitHub CLI, `gh`), and no commit that no other branch or remote has. Nothing is removed until you click **Remove**; gitignored files in the worktree then go too. Off, **SessionsAI: Remove Finished Worker Worktrees…** still removes them."
         },
         "claudeSessions.agentVault.workerUsageWarnFiveHour": {
           "type": "number",
