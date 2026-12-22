@@ -119,7 +119,9 @@ activation, and making it loads nothing.
   field changed since the edit began: a stale status picker writes nothing and opens again from the new status;
   priority and assignee ask; summary and description ask Overwrite or Cancel, comparing text as core stores it (LF,
   trimmed). The status picker offers `TRANSITIONS[status]` only, and core checks the move again when it writes.
-  Core's zod issue lists are shown as "field: message" (`coreErrorText`).
+  Core's zod issue lists are shown as "field: message" (`coreErrorText`). An edit belongs to the vault open when it
+  began: `checkVault()` refuses it after the re-read, and again right before the write, if the host's root differs,
+  since another vault can have an item with the same key.
 - **What the re-read does not close.** There is no compare-and-set between SessionsAI's re-read and its write: a
   write to the same field from another process landing between them still wins or loses by order. Since v0.12.0
   (TV-79, the write lock) a write no longer reverts another process's write to a different field, as long as both

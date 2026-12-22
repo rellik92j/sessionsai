@@ -1,6 +1,7 @@
 // SA-469: an edit made in an item panel is written even when the panel is hidden or closed right after it, when no
-// other view holds the vault. out/vaultItemPanel.js against a fake vscode module, with the real AgentVaultHost on a
-// throwaway vault. All items are synthetic.
+// other view holds the vault, and never to another vault when the folder setting changes meanwhile.
+// out/vaultItemPanel.js against a fake vscode module, with the real AgentVaultHost on throwaway vaults. All items are
+// synthetic.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -21,7 +22,10 @@ test.after(() => {
   }
 });
 
-/** What the panel uses of VS Code. `ui.pick` answers a picker from its rows; `ui.panels` are the panels made. */
+/**
+ * What the panel uses of VS Code. `ui.pick` answers a picker from its rows, and `ui.confirm` a modal question from its
+ * action; `ui.panels` are the panels made, and `ui.warnings` the warnings shown.
+ */
 function fakeVscode(ui) {
   class ThemeIcon {
     constructor(id) {
@@ -36,7 +40,7 @@ function fakeVscode(ui) {
     workspace: { getConfiguration: () => ({ get: (_k, d) => d }) },
     commands: { executeCommand: async () => undefined },
     window: {
-      showWarningMessage: async (m) => void ui.warnings.push(m),
+      showWarningMessage: async (m, opts, action) => (opts?.modal ? ui.confirm?.(action) : void ui.warnings.push(m)),
       showInformationMessage: async () => undefined,
       showInputBox: async () => ui.input,
       showQuickPick: async (rows) => ui.pick?.(rows),
@@ -73,7 +77,7 @@ function fakeVscode(ui) {
   };
 }
 
-const ui = { panels: [], warnings: [], pick: undefined, input: undefined };
+const ui = { panels: [], warnings: [], pick: undefined, input: undefined, confirm: undefined };
 const { VaultItemPanels } = (() => {
   const vscode = fakeVscode(ui);
   const originalLoad = Module._load;
@@ -101,9 +105,10 @@ async function makeVault() {
 
 async function setup() {
   const root = await makeVault();
+  let folder = root;
   const host = new AgentVaultHost({
     load: () => ({ host: require(HOST), rules: require(RULES) }),
-    folder: () => root,
+    folder: () => folder,
     probe: { isDirectory: (p) => fs.statSync(p, { throwIfNoEntry: false })?.isDirectory() ?? false, isFile: (p) => fs.statSync(p, { throwIfNoEntry: false })?.isFile() ?? false },
     personalOk: () => false,
     log: () => undefined,
@@ -113,6 +118,14 @@ async function setup() {
   ui.warnings.length = 0;
   return {
     host,
+    root,
+    setFolder: (f) => void (folder = f),
+    /** Points the folder setting at `next`, and waits until that vault is open. */
+    async switchTo(next) {
+      folder = next;
+      host.folderChanged();
+      assert.deepEqual(await host.whenSettled(), { kind: 'open', root: next });
+    },
     /** SA-1's panel, the vault open and held by nothing else. */
     async open() {
       panels.open('SA-1');
@@ -227,6 +240,73 @@ test('an edit that is cancelled or refused lets go of the vault too (SA-469)', a
     await waitFor(() => ui.warnings.length, 'the refusal');
     assert.equal(ui.warnings.length, 1);
     assert.deepEqual(await s.host.whenSettled(), { kind: 'closed' });
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+const itemFile = (root) => fs.readFileSync(path.join(root, 'items', 'SA-1.md'), 'utf8');
+
+for (const [how, leave] of [
+  ['hidden', (p) => p.hide()],
+  ['closed', (p) => p.close()],
+  ['visible', () => undefined],
+]) {
+  test(`an edit waiting on a picker or question writes to neither vault when the folder changes, its panel ${how} (SA-469)`, async () => {
+    const s = await setup();
+    const other = await makeVault();
+    try {
+      // The user answers after the panel is left and the setting names another vault, which has an SA-1 too.
+      const answerLate = (answer) => async (arg) => {
+        leave(s.panel);
+        await s.switchTo(other);
+        return answer(arg);
+      };
+      for (const { msg, pick, confirm } of [
+        { msg: { type: 'pickPriority' }, pick: row((r) => r.priority === 'high') },
+        // The base is not what is on disk, so Save asks to overwrite.
+        { msg: { type: 'saveSummary', text: 'Renamed', base: 'An older summary' }, confirm: (action) => action },
+      ]) {
+        const before = [itemFile(s.root), itemFile(other)];
+        s.panel = await s.open();
+        ui.warnings.length = 0;
+        ui.pick = pick && answerLate(pick);
+        ui.confirm = confirm && answerLate(confirm);
+        s.panel.send(msg);
+        const files = () => [itemFile(s.root), itemFile(other)];
+        await waitFor(() => ui.warnings.length || files().join() !== before.join(), `${msg.type} to end`);
+        assert.deepEqual(files(), before, `${msg.type}: both vaults are as they were`);
+        assert.equal(ui.warnings.length, 1);
+        assert.match(ui.warnings[0], /SA-1: The agent vault folder changed while this edit was open\. Nothing was changed\.$/);
+        if (how === 'visible') {
+          // `failed` is what makes the page keep a draft, with the reason beside it.
+          const result = s.panel.posts.find((m) => m.type === 'editResult');
+          assert.equal(result.outcome, 'failed');
+          assert.match(result.error, /folder changed/);
+        }
+        if (how !== 'closed') {
+          s.panel.close();
+        }
+        assert.deepEqual(await s.host.whenSettled(), { kind: 'closed' }, `${msg.type}: the vault is let go of`);
+        s.setFolder(s.root);
+      }
+    } finally {
+      ui.confirm = undefined;
+      await s.host.dispose();
+    }
+  });
+}
+
+test('an edit sent while the vault is still opening is refused, and nothing is written once it opens (SA-469)', async () => {
+  const s = await setup();
+  try {
+    const before = itemFile(s.root);
+    const opened = s.open();
+    ui.panels.at(-1).send({ type: 'addComment', body: 'A synthetic comment' });
+    await opened;
+    await waitFor(() => ui.warnings.length, 'the refusal');
+    assert.match(ui.warnings[0], /was not open when this edit began/);
+    assert.equal(itemFile(s.root), before);
   } finally {
     await s.host.dispose();
   }
