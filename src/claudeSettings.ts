@@ -297,11 +297,11 @@ export function ownDefaultsWanted(d: ClaudeDefaults | undefined, model: string |
 }
 
 /**
- * The effort managed settings fix for a chat on `model` (SA-236): a managed `modelSettings` effort for that model, or a
- * managed top-level `effortLevel`, when it is the one effortForModel gives. Claude Code's documentation says managed
- * settings apply above every other level, the flag settings a Chat here pick is sent as included, so a level picked on
- * the chip does not override it. Unset when no managed file sets one for the model, or CLAUDE_CODE_EFFORT_LEVEL is set
- * (that variable wins over every file here, as effortForModel has it).
+ * The effort managed settings give a chat on `model` (SA-236): a managed `modelSettings` effort for that model, or a
+ * managed top-level `effortLevel`, when it is the one effortForModel gives. It is only the level a chat with none picked
+ * starts at: one picked on the chip overrides it, up to any `maxEffortLevel` (effortCap), as checked against 2.1.354
+ * (SA-412, docs/dev/claude-stream-json.md section 16a). Unset when no managed file sets one for the model, or
+ * CLAUDE_CODE_EFFORT_LEVEL is set (that variable wins over every file here, as effortForModel has it).
  */
 export function managedEffort(
   d: ClaudeDefaults | undefined,

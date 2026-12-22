@@ -771,7 +771,7 @@ function shownModel(tab: TranscriptTab, probed?: Probed): string | undefined {
 /**
  * The level the session's last request ran at, which the effort picker starts on and a chat passes as `--effort` while
  * none is picked (SA-312, lastUsedEffort): nothing when it is the level a chat with no --effort runs at (`defaults`, as
- * shownDefaults gives them), or managed settings fix the level.
+ * shownDefaults gives them), or managed settings give the level.
  */
 function seedEffort(tab: TranscriptTab, defaults: ReturnType<typeof shownDefaults>): string | undefined {
   if (!isClaude(tab.session) || tab.draft || tab.run) {
@@ -828,7 +828,7 @@ function shownDefaults(tab: TranscriptTab, probed?: Probed) {
     modeReported: reported || undefined,
     model: d?.model,
     effort,
-    // SA-236: managed settings fix the level, so a pick on the chip does not override it.
+    // SA-236: the level is the one managed settings give; a pick on the chip overrides it (SA-475).
     effortManaged: !!managedEffort(d, model, process.env, report),
     // SA-241: a maxEffortLevel Claude Code clamps every level above to, a pick on the chip included.
     effortCap: effortCap(d, model, process.env, report),

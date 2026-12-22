@@ -8456,16 +8456,17 @@ const SCENARIOS = [
     },
   },
   {
-    name: 'claude-managed-effort-wins',
-    prompt: 'E2E a managed effort for the model wins over the level picked on the effort chip',
+    name: 'claude-managed-effort-pick-overrides',
+    prompt: 'E2E a level picked on the effort chip overrides a managed effort, up to its cap',
     // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
-    log: seededOn('claude-opus-5-5', 'E2E a managed effort for the model wins over the level picked on the effort chip'),
+    log: seededOn('claude-opus-5-5', 'E2E a level picked on the effort chip overrides a managed effort, up to its cap'),
     async run(ctx) {
-      // SA-236: managed settings apply above every other level, so the chip shows their level and offers no other.
+      // SA-475: a managed effortLevel is only where a chat with none picked starts, so the chip names it as theirs and
+      // offers every level up to the managed maxEffortLevel (SA-412).
       // Synthetic managed settings in the sandbox's stand-in folder; never the system's.
       mkdirSync(ctx.s.managed, { recursive: true });
       const managedFile = path.join(ctx.s.managed, 'managed-settings.json');
-      writeFileSync(managedFile, JSON.stringify({ modelSettings: { 'claude-opus-5-5': { effortLevel: 'low' } } }));
+      writeFileSync(managedFile, JSON.stringify({ modelSettings: { 'claude-opus-5-5': { effortLevel: 'low', maxEffortLevel: 'xhigh' } } }));
       try {
         await withProjectSettings(
           ctx,
@@ -8482,31 +8483,34 @@ const SCENARIOS = [
                 return e.value === value && e.text === text ? e : false;
               }, 5_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
             const levels = async () => (await chatPickerEntries(await transcript(ctx), 'effort')).filter((e) => e.value);
-            // On the settings' Opus: the managed level, saying a pick would not override it, and no level to pick.
+            // On the settings' Opus: the managed level, saying a pick overrides it, and every level up to the cap to pick.
             const managed = await expectEffort('', 'Low (managed settings)', 'the managed effort for Opus');
-            assert(/would not override it/.test(managed.title), `the effort tooltip reads: ${managed.title}`);
+            assert(/A level picked here overrides it, up to Extra high\./.test(managed.title), `the effort tooltip reads: ${managed.title}`);
             assert(/from managed settings, for claude-opus-5-5 under modelSettings/.test(managed.title), `the effort tooltip reads: ${managed.title}`);
-            const locked = await levels();
-            assert(locked.length && locked.every((e) => e.disabled), `levels can be picked under a managed effort: ${JSON.stringify(locked)}`);
+            const offered = await levels();
+            assert(offered.length === 5 && offered.every((e) => e.disabled === (e.value === 'max')), `the levels under a managed effort capped at Extra high: ${JSON.stringify(offered)}`);
+            // High picked over it: the chip shows High, and Default is still the managed level.
+            await pickChatOption(await transcript(ctx), 'effort', 'high');
+            const over = await expectEffort('high', 'High', 'the picked effort over the managed one');
+            assert(!/managed settings give|settings decide it/.test(over.title), `the effort tooltip reads: ${over.title}`);
+            const blank = (await chatPickerEntries(await transcript(ctx), 'effort'))[0];
+            assert(blank.value === '' && blank.text === 'Low (managed settings)' && !blank.disabled && !blank.selected, `the Default entry: ${JSON.stringify(blank)}`);
+            // Default picked again: back to the managed level.
+            await pickChatOption(await transcript(ctx), 'effort', '');
+            await expectEffort('', 'Low (managed settings)', 'the managed effort after Default is picked');
             // Haiku, which the managed file does not name: the project's level, and the levels can be picked as before.
             await pickChatOption(await transcript(ctx), 'model', 'haiku');
             const other = await expectEffort('', 'High (Claude Code default)', 'the project effort for Haiku');
             assert(!/managed/.test(other.title), `the effort tooltip still names managed settings: ${other.title}`);
-            assert((await levels()).every((e) => !e.disabled), 'levels cannot be picked with no managed effort');
+            assert((await levels()).every((e) => !e.disabled), 'a level cannot be picked with no managed effort or cap');
             await pickChatOption(await transcript(ctx), 'effort', 'medium');
             await expectEffort('medium', 'Medium', 'the picked effort for Haiku');
-            // Back to Opus: the managed level wins over the pick.
+            // Back to Opus: the pick stays, and the first message starts Claude Code at it.
             await pickChatOption(await transcript(ctx), 'model', 'opus');
-            await expectEffort('', 'Low (managed settings)', 'the managed effort over the pick');
-            // SA-245: Default, the entry the lock shows, is clicked: nothing changes, and the tab keeps its pick.
-            await pickChatOption(await transcript(ctx), 'effort', '');
-            await expectEffort('', 'Low (managed settings)', 'the managed effort after Default is clicked');
-            // Haiku again: the pick made for it is back, and the first message starts Claude Code at it.
-            await pickChatOption(await transcript(ctx), 'model', 'haiku');
-            await expectEffort('medium', 'Medium', 'the kept pick back on Haiku');
-            await send(await transcript(ctx), 'Say hello at the kept effort.');
+            await expectEffort('medium', 'Medium', 'the pick kept over the managed effort');
+            await send(await transcript(ctx), 'Say hello at the picked effort.');
             const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
-            assert(argAfter(start.args, '--model') === 'haiku' && argAfter(start.args, '--effort') === 'medium', `started with ${start.args.join(' ')}`);
+            assert(argAfter(start.args, '--model') === 'opus' && argAfter(start.args, '--effort') === 'medium', `started with ${start.args.join(' ')}`);
             await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
           },
           { model: 'opus', effortLevel: 'high' },
@@ -8543,7 +8547,7 @@ const SCENARIOS = [
           const e = await effort();
           return e.value === '' && e.text === 'Low (managed settings)' ? e : false;
         }, 15_000).catch(async () => assert(false, `the effort picker shows ${JSON.stringify(await effort())}`));
-        assert(/would not override it/.test(shown.title), `the effort tooltip reads: ${shown.title}`);
+        assert(/A level picked here overrides it\./.test(shown.title), `the effort tooltip reads: ${shown.title}`);
         assert(/from managed settings/.test(shown.title), `the effort tooltip reads: ${shown.title}`);
         // The managed model: with no settings file naming one, Default would otherwise be the account's (Claude Stand In).
         const model = await chatPickerShown(await transcript(ctx), 'model');
