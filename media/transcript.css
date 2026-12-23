@@ -396,7 +396,7 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
 .divider.system { font-weight: 500; font-style: italic; }
 
 .msg { margin: 18px 0; }
-/* Only messages that arrived since the last reload of this session (see transcript.js). */
+/* Only messages that arrived since the last reload of this session and were not on screen live (see transcript.js). */
 .msg.new { animation: rise 0.3s ease-out both; }
 @keyframes rise { from { opacity: 0; transform: translateY(4px); } }
 

@@ -585,6 +585,26 @@ async function midReply(ctx) {
  */
 const HELD_REPLY = 'Tell me twelve lines, until released.';
 
+/** Notes each message that plays the entrance animation from here on, for risen. */
+async function watchRises(ctx) {
+  await (await transcript(ctx)).evaluate(() => {
+    window.__rises = [];
+    document.addEventListener('animationstart', (e) => {
+      if (e.animationName === 'rise') window.__rises.push(e.target.textContent.trim().slice(0, 200));
+    });
+  });
+}
+
+/**
+ * The logged messages that played the entrance animation since watchRises, by the start of their text. A page drawn anew
+ * meanwhile has lost the watch, so the messages marked for the animation count too.
+ */
+const risen = async (ctx) =>
+  (await transcript(ctx)).evaluate(() => {
+    const marked = [...document.querySelectorAll('.conversation .msg.new')].map((m) => m.textContent.trim().slice(0, 200));
+    return [...new Set([...(window.__rises ?? []), ...marked])];
+  });
+
 /**
  * Lets the session's held turn go on (a slow reply's next lines, or a long tool's result), once the scenario is in
  * position, and waits until the stand-in has taken the release. Only a turn held since the last release counts. A
@@ -5813,6 +5833,7 @@ const SCENARIOS = [
           .catch((err) => `the page was rebuilt before it showed: ${err.message}`);
         // Held after each list, so the turn is still running when the row is measured mid-turn, however slow the
         // window (SA-470); the three lists are released once the watch below is in place.
+        await watchRises(ctx);
         await send(frame, 'Make a todo list of the notes, until released.');
         const started = await waitEvent(ctx.s, ctx.id, 'session-start-hooks');
         assert(started.count === 3, `the stand-in ran ${started.count} hooks`);
@@ -5824,12 +5845,10 @@ const SCENARIOS = [
           const r = await rows();
           return r.length === 1 && !r[0].live;
         }, 15_000);
-        // The read that logged the prompt drew its bubble and the reply as new messages, which rise 4px into place over
-        // 0.3s (.msg.new, as every newly logged message does), carrying the row with them. Measured mid-rise, the row
-        // would seem to move by the end of the turn when it did not, so the place is taken once they have settled.
-        await waitFor('the newly logged messages to settle', async () =>
-          (await transcript(ctx)).evaluate(() => !document.getAnimations().some((a) => a.animationName === 'rise' && a.playState === 'running')),
-        5_000);
+        // The read that logged the prompt put its bubble and the reply where the live ones were, without the entrance
+        // animation (SA-422), so the row's place can be taken at once.
+        const rising = await risen(ctx);
+        assert(!rising.length, `logged messages that were on screen live rose into place: ${JSON.stringify(rising)}`);
         assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn ended before the row was measured mid-turn');
         const [mid] = await rows();
         assert(!mid.open && mid.label === 'SessionStart hooks (3, 1 failed)', `the logged row mid-turn: ${JSON.stringify(mid)}`);
@@ -5877,6 +5896,46 @@ const SCENARIOS = [
       } finally {
         rmSync(hooksFile, { force: true });
       }
+    },
+  },
+  {
+    // SA-422: the entrance animation is for messages from elsewhere, not for a chat's own, which were on screen live.
+    name: 'logged-messages-stay-still',
+    prompt: 'E2E logged messages take their place without moving',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await watchRises(ctx);
+      await send(frame, 'Say hello to the still page.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      await waitFor('the prompt and its reply in the logged conversation, the live ones gone', async () =>
+        (await transcript(ctx)).evaluate(() => {
+          const msgs = [...document.querySelectorAll('.conversation .msg')];
+          const at = msgs.findIndex((m) => m.matches('.user') && m.textContent.includes('Say hello to the still page.'));
+          return at >= 0 && !!msgs[at + 1]?.matches('.assistant') && !document.querySelector('#chat-live .msg');
+        }), 20_000);
+      const own = await risen(ctx);
+      assert(!own.length, `the chat's own messages rose into place: ${JSON.stringify(own)}`);
+      // A turn a terminal wrote to the same log was not on screen, so it still animates.
+      const common = { isSidechain: false, sessionId: ctx.id, cwd: ctx.s.work, version: '2.1.337' };
+      const records = [
+        { ...common, type: 'user', message: { role: 'user', content: 'Typed in a terminal.' }, uuid: `${ctx.id}-r1`, timestamp: new Date().toISOString() },
+        {
+          ...common,
+          type: 'assistant',
+          message: { id: 'msg_e2e_rise', role: 'assistant', model: 'claude-stand-in', content: [{ type: 'text', text: 'Answered in a terminal.' }], usage: { input_tokens: 3, output_tokens: 5 } },
+          uuid: `${ctx.id}-r2`,
+          timestamp: new Date().toISOString(),
+        },
+      ];
+      appendFileSync(logPath(ctx.s, ctx.id), records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+      await waitFor("the terminal's turn in the logged conversation", () => logged(ctx, 'Answered in a terminal.'), 20_000);
+      await waitFor("the terminal's prompt and reply to rise into place", async () => {
+        const r = await risen(ctx);
+        return ['Typed in a terminal.', 'Answered in a terminal.'].every((t) => r.some((m) => m.includes(t))) && r.every((m) => m.includes('in a terminal.'));
+      }, 5_000).catch(async (e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(await risen(ctx))}`);
+      });
     },
   },
   {
