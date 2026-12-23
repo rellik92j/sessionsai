@@ -52,8 +52,10 @@ function onWindowsPath(name: string, env: CommandEnv): string | undefined {
 export interface ClaudeCommandEnv extends CommandEnv {
   /** The PATHEXT variable. */
   pathExt?: string;
-  /** The folder the terminal is started in, or undefined when VS Code chooses it: a relative PATH entry starts there. */
+  /** The folder the terminal is started in, or undefined when the session's is gone: a relative PATH entry starts there. */
   cwd?: string;
+  /** A folder to start the terminal in instead, asked for only when a relative PATH entry has to be read without `cwd`. */
+  chooseCwd: () => string;
   /** A file's text, or undefined when it cannot be read. */
   readText: (p: string) => string | undefined;
   /** A path with links and `..` resolved, or undefined when it does not exist. */
@@ -67,12 +69,16 @@ export interface ClaudeCommandEnv extends CommandEnv {
  * - `script`: any other `.cmd` or `.bat`, or cmd.exe itself. cmd.exe reads the whole command line and acts on characters
  *   such as `&` and `%` in an argument, so only text it cannot act on may go there (unsafeInScript). `file` is the
  *   script, where it was found.
+ *
+ * `cwd` is set only when the lookup had to choose the terminal's folder (ClaudeCommandEnv.chooseCwd). The terminal must
+ * then start there, or VS Code could find another file than the one checked.
  */
 export interface ClaudeCommand {
   kind: 'direct' | 'npm' | 'script';
   exe: string;
   args: string[];
   file?: string;
+  cwd?: string;
 }
 
 export function claudeCommand(setting: string | undefined, env: ClaudeCommandEnv): ClaudeCommand {
@@ -80,14 +86,16 @@ export function claudeCommand(setting: string | undefined, env: ClaudeCommandEnv
   if (env.platform !== 'win32') {
     return { kind: 'direct', exe, args };
   }
-  const found = asTerminalFinds(exe, env);
-  const program = found && shimProgram(found, env);
+  let chosen: string | undefined;
+  const look: ClaudeCommandEnv = { ...env, chooseCwd: () => (chosen ??= env.chooseCwd()) };
+  const found = asTerminalFinds(exe, look);
+  const program = found && shimProgram(found, look);
+  const cwd = chosen === undefined ? {} : { cwd: chosen };
   if (program) {
-    return { kind: 'npm', exe: program[0], args: [...program.slice(1), ...args] };
+    return { kind: 'npm', exe: program[0], args: [...program.slice(1), ...args], ...cwd };
   }
   const file = found ?? exe;
-  // Null: it may be a script, so it is taken for one.
-  return found === null || [exe, file, ...args].some(isCmdScript) ? { kind: 'script', exe, args, file } : { kind: 'direct', exe, args };
+  return [exe, file, ...args].some(isCmdScript) ? { kind: 'script', exe, args, file, ...cwd } : { kind: 'direct', exe, args, ...cwd };
 }
 
 /** Whether a word of a command is cmd.exe, or a script it runs. Windows drops dots and spaces at a name's end. */
@@ -98,28 +106,26 @@ function isCmdScript(word: string): boolean {
 /**
  * The file VS Code's terminal starts for `name` on Windows (findExecutable in 1.151.1): in each PATH folder the name with
  * each PATHEXT ending, then the name as it is; last, the name in the terminal's folder. A relative PATH entry, an empty
- * one included, is read from that folder too. Undefined when there is none, and null when a relative entry comes first
- * and the folder is not known (env.cwd), so there is no telling.
+ * one included, is read from that folder too: with no env.cwd, a folder is chosen when the first such entry is reached.
+ * Undefined when there is none.
  */
-function asTerminalFinds(name: string, env: ClaudeCommandEnv): string | null | undefined {
+function asTerminalFinds(name: string, env: ClaudeCommandEnv): string | undefined {
   const { join, isAbsolute, dirname } = path.win32;
   if (isAbsolute(name)) {
     return env.isFile(name) ? name : undefined;
   }
+  let cwd = env.cwd;
   if (dirname(name) === '.') {
     const endings = [...(env.pathExt || '.COM;.EXE;.BAT;.CMD').split(';'), ''];
     for (const entry of env.pathEnv.split(';')) {
-      if (!isAbsolute(entry) && env.cwd === undefined) {
-        return null;
-      }
-      const base = isAbsolute(entry) ? join(entry, name) : join(env.cwd!, entry, name);
+      const base = isAbsolute(entry) ? join(entry, name) : join((cwd ??= env.chooseCwd()), entry, name);
       const found = endings.map((e) => base + e).find((p) => env.isFile(p));
       if (found) {
         return found;
       }
     }
   }
-  const here = env.cwd === undefined ? undefined : join(env.cwd, name);
+  const here = cwd === undefined ? undefined : join(cwd, name);
   return here && env.isFile(here) ? here : undefined;
 }
 
@@ -177,17 +183,29 @@ export function windowsCommandLine(args: readonly string[]): string {
   return args.map((a) => (/^[^\s"]+$/.test(a) ? a : `"${a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`)).join(' ');
 }
 
+/** The terminal options claudeShell gives. */
+export interface ClaudeShell {
+  shellPath: string;
+  shellArgs: string[] | string;
+  cwd?: string;
+}
+
 /**
  * What a terminal starts for `command` with `args` after its own. For npm's shim the command line is quoted here and
  * passed as a string, which VS Code takes as it is on Windows. For a script this is the last check on every start: its own
  * path and each argument must be text cmd.exe cannot act on, so one that a caller did not clear throws rather than runs.
+ * `cwd` is there only when the lookup chose the folder, and then goes before the caller's own.
  */
-export function claudeShell(command: ClaudeCommand, args: readonly string[]): { shellPath: string; shellArgs: string[] | string } {
+export function claudeShell(command: ClaudeCommand, args: readonly string[]): ClaudeShell {
   if (command.kind === 'script' && [...scriptPaths(command), ...args].some((a) => unsafeInScript(a) !== undefined)) {
     throw new Error('Claude Code was not started: its command line has a character the Windows command prompt could act on.');
   }
   const all = [...command.args, ...args];
-  return { shellPath: command.exe, shellArgs: command.kind === 'npm' ? windowsCommandLine(all) : all };
+  return {
+    shellPath: command.exe,
+    shellArgs: command.kind === 'npm' ? windowsCommandLine(all) : all,
+    ...(command.cwd === undefined ? {} : { cwd: command.cwd }),
+  };
 }
 
 /** The paths a script's command line starts with: the script itself, and one the setting has cmd.exe run. */

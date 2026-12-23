@@ -71,7 +71,7 @@ const EXE = `${PACKAGE}\\bin\\claude.exe`;
 const CLI = `${PACKAGE}\\cli.js`;
 
 /** A fake Windows: `files` maps a path to its text, in any case; `links` maps a path to where it really is. */
-const windows = (files, { pathEnv = `C:\\Windows;${NPM};C:\\tools`, links = {}, platform = 'win32', pathExt, cwd } = {}) => {
+const windows = (files, { pathEnv = `C:\\Windows;${NPM};C:\\tools`, links = {}, platform = 'win32', pathExt, cwd, chooseCwd = () => assert.fail('no folder has to be chosen') } = {}) => {
   const all = new Map(Object.entries(files).map(([p, text]) => [p.toLowerCase(), text]));
   const real = (p) => {
     const link = Object.entries(links).find(([from]) => p.toLowerCase().startsWith(from.toLowerCase()));
@@ -82,6 +82,7 @@ const windows = (files, { pathEnv = `C:\\Windows;${NPM};C:\\tools`, links = {}, 
     pathEnv,
     pathExt,
     cwd,
+    chooseCwd,
     isFile: (p) => all.has(p.toLowerCase()),
     readText: (p) => all.get(p.toLowerCase()),
     realPath: (p) => ([...all.keys()].some((f) => f.startsWith(real(p).toLowerCase())) ? real(p) : undefined),
@@ -170,7 +171,7 @@ test('any other .cmd or .bat, and cmd.exe, is a script; an executable is started
 test("a relative or empty PATH entry is read from the terminal's folder, as VS Code does (SA-532)", () => {
   const cwd = 'C:\\work\\demo';
   const bin = `${cwd}\\node_modules\\.bin`;
-  const start = (files, pathEnv, folder = cwd, setting = 'claude') => claudeCommand(setting, windows(files, { pathEnv, cwd: folder ?? undefined, pathExt: '.exe;.bat;.cmd' }));
+  const start = (files, pathEnv, folder = cwd, setting = 'claude') => claudeCommand(setting, windows(files, { pathEnv, cwd: folder, pathExt: '.exe;.bat;.cmd' }));
   const script = (file) => ({ kind: 'script', exe: 'claude', args: [], file });
   const direct = { kind: 'direct', exe: 'claude', args: [] };
   const exe = { 'C:\\tools\\claude.exe': '' };
@@ -183,10 +184,6 @@ test("a relative or empty PATH entry is read from the terminal's folder, as VS C
   assert.deepEqual(start(exe, 'node_modules\\.bin;C:\\tools'), direct, 'nothing in the relative one');
   // npm's shim there is left out like any other.
   assert.deepEqual(start({ [`${cwd}\\claude.cmd`]: npmExeShim(EXE), [`${cwd}\\${EXE}`]: '' }, ';C:\\Windows'), { kind: 'npm', exe: `${cwd}\\${EXE}`, args: [] });
-  // With the folder not known there is no telling, unless an absolute entry has it first.
-  assert.deepEqual(start(exe, 'node_modules\\.bin;C:\\tools', null), script('claude'));
-  assert.deepEqual(start({}, 'C:\\Windows;', null), script('claude'));
-  assert.deepEqual(start(exe, 'C:\\tools;', null), direct);
   // No PATH entry has it: VS Code finds nothing for a bare name, but the folder's file for a whole one.
   assert.deepEqual(start({ [`${cwd}\\claude.cmd`]: '' }, 'C:\\Windows'), direct);
   assert.deepEqual(start({ [`${cwd}\\claude.cmd`]: '' }, 'C:\\Windows', cwd, 'claude.cmd'), { ...script(`${cwd}\\claude.cmd`), exe: 'claude.cmd' });
@@ -194,6 +191,43 @@ test("a relative or empty PATH entry is read from the terminal's folder, as VS C
   const odd = 'C:\\a&rem\\demo';
   assert.match(claudeStartRefusal(start({ [`${odd}\\bin\\claude.cmd`]: '' }, 'bin', odd), {}, TEMP), /the script's path, "C:\\a&rem\\demo\\bin\\claude\.cmd", has "&"/);
   assert.match(claudeStartRefusal(start({ [`${odd}\\bin\\claude.cmd`]: '' }, '', odd, 'bin\\claude.cmd'), {}, TEMP), /the script's path, "C:\\a&rem/);
+});
+
+test("with the session's folder gone, a relative PATH entry is read from a chosen folder, where the terminal then starts (SA-532)", () => {
+  const home = 'C:\\work\\first';
+  /** The command, with the folder it chose taken out and checked against the one claudeShell gives the terminal. */
+  const start = (files, pathEnv, folder = home) => {
+    let asked = 0;
+    const { cwd, ...command } = claudeCommand('claude', windows(files, { pathEnv, chooseCwd: () => (asked++, folder) }));
+    assert.equal(cwd, asked ? folder : undefined);
+    assert.ok(asked <= 1, 'chosen once');
+    assert.equal(claudeShell({ kind: 'direct', exe: 'claude', args: [], ...(cwd && { cwd }) }, []).cwd, cwd);
+    return { command, asked: asked > 0 };
+  };
+  const direct = { kind: 'direct', exe: 'claude', args: [] };
+  // An empty entry comes first, and the script is in a folder cmd would act on: its real path is found, and refused.
+  for (const dir of ['C:\\a&echo,HIT', 'C:\\a,b']) {
+    const { command, asked } = start({ [`${dir}\\claude.cmd`]: '' }, `;${dir}`);
+    assert.ok(asked);
+    assert.equal(command.kind, 'script');
+    assert.equal(command.file.toLowerCase(), `${dir}\\claude.cmd`.toLowerCase());
+    assert.match(claudeStartRefusal(command, {}, TEMP), /the script's path, "C:\\a[&,].*claude\.cmd", has "[&,]"/i);
+    assert.throws(() => claudeShell(command, ['--resume', 'id']), /was not started/);
+  }
+  // A real claude.exe after an empty entry is started directly.
+  const exe = { 'C:\\tools\\claude.exe': '' };
+  assert.deepEqual(start(exe, 'C:\\Windows;;C:\\tools'), { command: direct, asked: true });
+  // What the chosen folder holds comes first, as the PATH says.
+  const there = start({ [`${home}\\node_modules\\.bin\\claude.cmd`]: '', ...exe }, 'node_modules\\.bin;C:\\tools').command;
+  assert.deepEqual([there.kind, there.file.toLowerCase()], ['script', `${home}\\node_modules\\.bin\\claude.cmd`.toLowerCase()]);
+  // npm's shim keeps the folder too, also when only the search for its node reaches a relative entry.
+  assert.equal(start(npmInstall(), `;${NPM}`).command.kind, 'npm');
+  const older = { [`${NPM}\\claude.cmd`]: npmNodeShim(CLI, ''), [`${NPM}\\${CLI}`]: '', 'C:\\tools\\node.exe': '' };
+  const node = start(older, `${NPM};;C:\\tools`);
+  assert.deepEqual([node.command.kind, node.command.exe.toLowerCase(), node.asked], ['npm', 'c:\\tools\\node.exe', true]);
+  // No choice is made when an absolute entry has it first, or there is no relative one: VS Code picks the folder.
+  assert.deepEqual(start(exe, 'C:\\tools;'), { command: direct, asked: false });
+  assert.deepEqual(start({}, 'C:\\Windows'), { command: direct, asked: false });
 });
 
 test('off Windows nothing changes, whatever the command is called (SA-532)', () => {
@@ -300,6 +334,7 @@ test('through real shims every message, name and agent arrives whole or is not s
       platform: 'win32',
       pathEnv: `${dir};${path.dirname(process.execPath)}`,
       pathExt: process.env.PATHEXT,
+      chooseCwd: () => root,
       isFile: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isFile(),
       readText: (p) => fs.readFileSync(p, 'utf8'),
       realPath: (p) => fs.realpathSync.native(p),

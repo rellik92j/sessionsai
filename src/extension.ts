@@ -63,6 +63,7 @@ import {
   ClaudeCommand,
   claudeCommand,
   ClaudeCommandEnv,
+  ClaudeShell,
   claudeShell,
   ClaudeStart,
   claudeStartRefusal,
@@ -303,6 +304,19 @@ function checkedClaude(cwd: string | undefined, start: ClaudeStart & { message?:
   return { command, refusal: claudeStartRefusal(command, { ...start, messageFile }, handoffDir()) };
 }
 
+/**
+ * The folder for a Claude Code terminal whose session's folder is gone, when finding `claude` depends on it (SA-532):
+ * `terminal.integrated.cwd` as VS Code reads it, else the first workspace folder, else the home folder. A value with a
+ * variable (`${…}`) is not followed, since only VS Code can resolve it; nor is a folder that does not exist.
+ */
+function defaultTerminalFolder(): string {
+  const first = vscode.workspace.workspaceFolders?.find((f) => f.uri.scheme === 'file')?.uri;
+  const setting = vscode.workspace.getConfiguration('terminal.integrated', first).get<string>('cwd') || '';
+  const follow = setting && !setting.includes('${') && (first || path.isAbsolute(setting));
+  const folders = [follow ? path.resolve(first?.fsPath ?? '', setting) : undefined, first?.fsPath];
+  return launchFolder(folders.find((p) => p && existsSync(p)) ?? os.homedir());
+}
+
 function claudeCommandEnv(cwd: string | undefined): ClaudeCommandEnv {
   const orUndefined = (read: () => string) => {
     try {
@@ -322,6 +336,7 @@ function claudeCommandEnv(cwd: string | undefined): ClaudeCommandEnv {
       }
     },
     cwd,
+    chooseCwd: defaultTerminalFolder,
     pathExt: process.env.PATHEXT,
     readText: (p) => orUndefined(() => readFileSync(p, 'utf8')),
     realPath: (p) => orUndefined(() => realpathSync.native(p)),
@@ -360,13 +375,14 @@ function resumeFolder(session: SessionInfo): string | undefined {
 
 /**
  * A terminal whose own process is the session's CLI (Claude Code, or Copilot CLI for Continue in terminal, SA-335),
- * started as `shell` says, in `cwd`, named for the session. `editorLocation`, when given, is which editor group it opens in
- * while `claudeSessions.terminalLocation` is `editor`; with `panel` the terminal opens in the panel all the same.
+ * started as `shell` says, in `cwd` unless `shell` has a folder of its own, named for the session. `editorLocation`, when
+ * given, is which editor group it opens in while `claudeSessions.terminalLocation` is `editor`; with `panel` the terminal
+ * opens in the panel all the same.
  */
 function resumeTerminal(
   session: SessionInfo,
   cwd: string | undefined,
-  shell: Pick<vscode.TerminalOptions, 'shellPath' | 'shellArgs'>,
+  shell: Pick<vscode.TerminalOptions, 'shellPath' | 'shellArgs' | 'cwd'>,
   editorLocation?: vscode.TerminalEditorLocationOptions,
 ): vscode.Terminal {
   const options = claudeTerminalOptions(
@@ -1048,13 +1064,13 @@ export function activate(context: vscode.ExtensionContext): void {
    * (SA-532) the name keeps only safe characters, and a message with others goes in a file, in a new folder of its own
    * that `--add-dir` lets the session read without asking; the user is told. `--add-dir` is variadic, so it stays among
    * the first options. Undefined, after saying why, when that file cannot be written. The file is left in the temporary
-   * folder, as Copilot CLI's are.
+   * folder, as Copilot CLI's are. Spread what it gives after claudeTerminalOptions, since it may name the folder.
    */
   const claudeTerminal = async (
     command: ClaudeCommand,
     start: { resumes?: string; name?: string; message?: string; lead?: string[] },
     args: (line: { lead: string[]; sessionId?: string; name: string; message: string }) => string[],
-  ): Promise<{ shellPath: string; shellArgs: string[] | string } | undefined> => {
+  ): Promise<ClaudeShell | undefined> => {
     let { name = '', message = '' } = start;
     const added: string[] = [];
     if (command.kind === 'script') {
@@ -1413,7 +1429,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const cwd = resumeFolder(session);
     // Copilot CLI gets the model only when the tab has one picked, and only an id that is safe on a command line
     // (copilotTerminalArgs); it has no effort to pass yet.
-    let shell: Pick<vscode.TerminalOptions, 'shellPath' | 'shellArgs'> | undefined;
+    let shell: Pick<vscode.TerminalOptions, 'shellPath' | 'shellArgs' | 'cwd'> | undefined;
     if (command) {
       shell = await claudeTerminal(command, { resumes: session.id }, (l) => claudeResumeArgs(session.id, overrides, undefined, l.lead));
     } else {

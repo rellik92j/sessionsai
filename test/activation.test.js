@@ -13982,6 +13982,107 @@ test('Claude Code terminals through a .cmd on Windows: npm\'s is left out, anoth
   }
 });
 
+test("with the session's folder gone, the folder claude is looked up from is the terminal's (SA-532)", { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const { handShim } = require('./helpers/cmdShims');
+  const { launchFolder } = require('../out/launchFolder');
+  const f = vaultFlagFixture('claude-sessions-gone-folder-', 'storage');
+  const undoTmp = useTmpDir(f.tmp);
+  const savedPath = process.env.PATH;
+  const realHome = os.homedir;
+  try {
+    const { state } = f;
+    state.config['agentVault.giveToSessions'] = false;
+    const dir = (...parts) => {
+      const d = path.join(f.root, ...parts);
+      fs.mkdirSync(d, { recursive: true });
+      return d;
+    };
+    const [first, home, own, none, tools, odd] = [dir('first'), dir('home'), dir('own'), dir('none'), dir('tools'), dir('a&rem,x')];
+    fs.writeFileSync(path.join(tools, 'claude.exe'), '');
+    fs.writeFileSync(path.join(odd, 'claude.cmd'), handShim(process.execPath, 'stub.js'));
+    os.homedir = () => home;
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    const folder = { uri: { scheme: 'file', fsPath: first }, name: 'first' };
+    vscode.workspace.workspaceFolders = [folder];
+    fs.rmSync(f.repo, { recursive: true });
+    const session = { sessionKey: `claude:${f.CLAUDE_ID}` };
+    const text = 'Say "x" & rem\nand more';
+    state.config.continueInNewSessionTarget = 'sameTool';
+    await state.commands['claudeSessions.openTranscript'](session);
+    const panel = state.panels[0];
+    const send = () => state.commands['claudeSessions.sendMessage'](session, text, 'claude', 'same', false);
+    const inTerminal = () => panel.onMessage({ command: 'chatToTerminal' });
+    const inNew = () => state.commands['claudeSessions.continueInNewSession'](session);
+    const run = async (start) => {
+      const before = state.terminals.length;
+      await start();
+      const t = state.terminals.length > before ? state.terminals.at(-1) : undefined;
+      if (t) t.terminal.exitStatus = { code: 0 };
+      return t;
+    };
+
+    // An empty entry first, then a script in a folder cmd would act on: the real path is checked, and nothing starts.
+    process.env.PATH = `;${odd}`;
+    for (const start of [send, inTerminal, inNew]) {
+      assert.equal(await run(start), undefined, 'no terminal');
+      assert.match(state.errors.pop(), /the script's path, ".*a&rem,x\\claude\.cmd", has "&"/i);
+    }
+    assert.deepEqual(warnings, [], 'refused before the folder warning');
+
+    // An empty entry before a real claude.exe: started directly, with the message as it is, in the chosen folder.
+    process.env.PATH = `${none};;${tools}`;
+    for (const [start, warning] of [[send, /no longer exists .*resuming may fail/], [inTerminal, /no longer exists .*resuming may fail/], [inNew, /no longer exists .*default folder/]]) {
+      const t = await run(start);
+      assert.equal(t.shellPath, 'claude');
+      assert.ok(!t.shellArgs.includes('--add-dir'), 'no file');
+      assert.equal(t.cwd, launchFolder(first));
+      assert.match(warnings.pop(), warning);
+    }
+    assert.deepEqual(state.infos, []);
+
+    // The folder the terminal gets is the one the script is found in, wherever that is.
+    process.env.PATH = `;${tools}`;
+    const file = (d) => path.join(d, 'claude.cmd');
+    const shim = handShim(process.execPath, 'stub.js');
+    for (const [folders, setting, want] of [
+      [[folder], undefined, first],
+      [[folder], own, own],
+      [[folder], '..\\own', own],
+      [[folder], '${workspaceFolder}\\..\\own', first],
+      [[folder], path.join(f.root, 'not there'), first],
+      [[], undefined, home],
+      [[], '..\\own', home],
+      [[{ uri: { scheme: 'file', fsPath: f.repo }, name: 'gone' }], undefined, home],
+    ]) {
+      vscode.workspace.workspaceFolders = folders;
+      state.config.cwd = setting;
+      fs.writeFileSync(file(want), shim);
+      const t = await run(send);
+      assert.equal(t.cwd, launchFolder(want), String(setting));
+      const told = state.infos.pop();
+      assert.ok(told.toLowerCase().includes(`(${file(want)})`.toLowerCase()), told);
+      fs.rmSync(file(want));
+    }
+
+    // With claude found before any relative entry, VS Code chooses the folder, as before.
+    process.env.PATH = `${tools};`;
+    vscode.workspace.workspaceFolders = [folder];
+    state.config.cwd = undefined;
+    for (const start of [send, inTerminal, inNew]) {
+      assert.equal((await run(start)).cwd, undefined);
+    }
+    assert.deepEqual(state.errors, []);
+  } finally {
+    os.homedir = realHome;
+    process.env.PATH = savedPath;
+    await deactivateBundle();
+    undoTmp();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test('a Windows app alias, which cannot be read, starts Claude Code as before (SA-532)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
   const f = vaultFlagFixture('claude-sessions-alias-', 'storage');
   const realStat = fs.statSync;
