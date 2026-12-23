@@ -8,6 +8,8 @@ const path = require('node:path');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 const { buildVaultView } = require('../out/vaultItems');
 const { SessionVaultLinks } = require('../out/vaultSessionLinks');
+const { arrange, buildTabBase, TAB_COLUMNS, TAB_GROUPS } = require('../out/vaultTabModel');
+const { visibleRows } = require('../media/vaultTabRows.js');
 const { makeBigVault } = require('./helpers/bigVault');
 
 const EXT = path.join(__dirname, '..');
@@ -60,6 +62,10 @@ async function openHost() {
 let shared;
 const sharedHost = () => (shared ??= openHost());
 
+/** The vault as first read, for the tests that only look at it: each `snapshot()` reads every file again. */
+let firstRead;
+const firstSnapshot = () => (firstRead ??= sharedHost().then((host) => host.snapshot()));
+
 /** Every key of the vault, once. */
 function assertEveryItem(items, what) {
   const keys = items.map((i) => i.key);
@@ -73,7 +79,7 @@ test('every item is in the snapshot, the fresh read, the ready set and the group
   const host = await sharedHost();
   // Core's own list, which the host hands on as it is: a pinned release that stops at 500 again fails here.
   assertEveryItem((await host.service.snapshot()).items, "core's snapshot()");
-  const snapshot = await host.snapshot();
+  const snapshot = await firstSnapshot();
   assertEveryItem(snapshot.items, 'snapshot()');
   const fresh = await host.fresh(LAST);
   assert.equal(fresh.item?.key, LAST);
@@ -85,6 +91,25 @@ test('every item is in the snapshot, the fresh read, the ready set and the group
   assert.equal(view.ready.length, READY);
   assert.equal(new Set(view.ready.map((r) => r.key)).size, READY);
   assert.ok(view.groups.find((g) => g.status === 'todo').rows.every((r) => r.ready), 'every ready row can start a worker');
+});
+
+test('the vault tab has each item in every grouping once, whatever the sort', async () => {
+  const host = await sharedHost();
+  const b = buildTabBase(root, await firstSnapshot(), host.ready(), (k) => host.dependencies(k), host.rules());
+  const all = ITEMS.map((_, i) => `SA-${i + 1}`);
+  const keysOf = (sections) => sections.flatMap((s) => s.entries.map((e) => e.key));
+  for (const group of TAB_GROUPS) {
+    for (const column of [undefined, ...TAB_COLUMNS]) {
+      const keys = keysOf(arrange(b, { group, sort: column ? { column, dir: 'desc' } : null }));
+      assert.equal(keys.length, TOTAL, `${group}, ${column}`);
+      assert.deepEqual(new Set(keys), new Set(all), `${group}, ${column}`);
+    }
+  }
+  assert.equal(b.rows.filter((r) => r.ready).length, READY);
+  assert.deepEqual(keysOf(arrange(b, { group: 'none', sort: { column: 'key', dir: 'asc' } })), all, 'keys sort by number');
+  // Closed ones wait to be asked for.
+  const found = visibleRows({ sections: arrange(b, { group: 'none', sort: null }), rows: new Map(b.rows.map((r) => [r.key, r])), passes: () => true, collapsed: {}, showClosed: false });
+  assert.deepEqual([found.sections[0].rows.length, found.closedMatches], [READY, DONE + DISREGARD]);
 });
 
 test('a session links to an item past the first 500, when the vault opens and after a change', async () => {
