@@ -67,6 +67,17 @@ Resuming doesn't ask, because Claude Code ignores `--agent` with `--resume`.
 
 To start one in a SessionsAI tab instead, use **New Session, Chat Here** (see [Chat here](chat-here.md#start-a-new-session-here)).
 
+## When `claude` is a script on Windows
+
+An npm install of Claude Code on Windows puts a script, `claude.cmd`, on your PATH instead of `claude.exe`. Windows reads everything given to such a script as a command line, so an `&`, a `%` or a line break in a message could cut it short or run part of it. SessionsAI avoids that whenever it starts Claude Code in a terminal with a message, a name or options: **Continue in New Session**, a message you send to the CLI, **New Claude Code Session…**, **Continue in terminal** and **Start a Worker**.
+
+- **The script npm installs:** SessionsAI starts the program the script names, directly. Everything arrives as you wrote it.
+- **Any other `.cmd` or `.bat`**, `npx claude` or `cmd /c claude`: a short, plain message is passed as it is. Any other goes in a file, in a new folder under `claude-sessions-handoffs` in your temporary folder, and Claude Code is told to read it. The session may read that folder, which holds nothing else, without asking you, and a notification names the file. A slash command in such a message isn't run as one. The session's name loses the characters Windows could act on.
+
+An agent, a model or a folder path has to arrive exactly. If one has a character Windows could act on, nothing starts, and an error says which one. If it is the path of the [agent vault](agent-vault.md) server's file, the session starts without that server, and a warning says so.
+
+To see which you have, run `where.exe claude` in a terminal: the first line that ends in `.exe`, `.cmd` or `.bat` is the one that runs. To avoid all of this, set `claudeSessions.claudeCommand` to the full path of `claude.exe`. In an npm install it is `node_modules\@anthropic-ai\claude-code\bin\claude.exe`, in the folder `npm prefix -g` prints.
+
 ## Open in Claude Code Chat
 
 **Open in Claude Code Chat** reopens the session in the chat panel of the official Claude Code extension, if you have it installed. In a transcript, the button reads **Open in chat**.

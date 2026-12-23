@@ -52,7 +52,13 @@ safe to delete.
 The output has one line per scenario (`ok   chat/stream`), then one count per area, and ends with
 `Total: N passed, M failed`. The command exits 1 if any scenario failed. For each
 failure, `.e2e-out/` holds `<scenario>.png`, a screenshot of the window at the moment it failed (an agent can Read
-it), and `<scenario>.events.json`, what the stand-in recorded. The empty pane at the right of every screenshot, with
+it), and `<scenario>.events.json`, what the stand-in recorded. A `showed:` line under the `FAIL` line (and `shows` in
+`results.json`) says what the window showed then: the open picker or input box with what is typed in it, every
+notification since the scenario began, with those already hidden, whether the window had the OS focus, what had the
+keyboard, the tabs and any dialog. The vault's item scenarios add the item as its file has it (`onDisk`) and the
+edits the extension finished (`edits`). The screenshot and the line are from before the scenario's cleanup when it
+fails inside `withSetting`. A new helper whose `finally` changes what is on screen should do the same: call
+`await ctx.failed?.(err)` in a `catch` and throw the error again. The first call is the one kept. (SA-479.) The empty pane at the right of every screenshot, with
 only a maximize and a close button, is VS Code's secondary side bar, not an editor group. `E2E_KEEP=1` keeps the
 sandbox folder (settings, session logs, the events file) and prints its path.
 
@@ -104,7 +110,7 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   sandbox's work folder. That is the window's one workspace folder, so no folder picker shows.
 - **The terminals** Resume, Continue, Send and New Claude Code Session open run `claudeSessions.claudeCommand` (or
   `copilotCommand` for a Copilot CLI session), which the sandbox sets to a stub (`terminal-stub.mjs`, run by a copy of
-  Node's own executable, since a `.cmd` file cannot take a multi-line argument). It appends a `terminal-resume` line to
+  Node's own executable, since a `.cmd` file cannot take a multi-line argument; `withCmdShim` puts one in front of it). It appends a `terminal-resume` line to
   the events file with `argv` (each argument, so a multi-line handoff arrives whole), `args` (the same joined by
   spaces) and `cwd` (the folder it started in), and does nothing else. Given `--mcp-config <file>` (the agent vault
   server, SA-430), it also reads that file and records it as `mcpConfig` (`file`, `servers`, `agentVault`), as the
@@ -463,9 +469,10 @@ In the chat area, `HELD_REPLY` is such a message, `endMidReply` sends it by defa
 file once the scenario is in position and waits for `reply-released`. A Wait for the Reply variant releases after the
 click, a notification scenario once the tab has gone to the back, and a Stop variant never releases. No "too quick for
 this check" guard is needed in a held scenario. The held ones are the `waiting-message-` and `rc-` scenarios that end
-the chat mid-reply, `rewind-refused-while-busy`, `end-chat-mid-reply`, `stop`, `close-tab-mid-reply`,
-`reopen-tab-mid-reply`, `notify-reopened-tab-reply-finished`, both `resume-while-replying-` scenarios, `queued-remove`,
-`send-now-hides-edit-remove`, `send-now-two-run-as-one-turn`, `send-now-during-tool-call` (a held `long tool`), and
+the chat mid-reply, `rewind-refused-while-busy`, `end-chat-mid-reply`, `end-chat-reply-stays`, `stop`,
+`close-tab-mid-reply`, `reopen-tab-mid-reply`, `notify-reopened-tab-reply-finished`, both `resume-while-replying-`
+scenarios, `queued-remove`, `send-now-hides-edit-remove`, `send-now-two-run-as-one-turn`,
+`send-now-during-tool-call` (a held `long tool`), and
 `background-agent-handback-turn-runs` (a held `background agent`, whose report's turn holds after its first line;
 unheld, that turn ran about 2 s, and in a slow window it was over before the scenario's message was typed, SA-466).
 `todo-panel` and `session-start-hooks-stay` hold a `todo` turn after each list: unheld, the lists came 1.5 s apart, and
@@ -712,6 +719,7 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `plan-extra-usage-off` | With the stand-in's extra usage off (both blocks there with numbers, off, with a `disabled_reason`): after a Chat here `limits` turn and its `get_usage`, the line is the windows alone for 2 s and more, exactly "Plan usage", the two windows, the age and Check now, and the top bar `5h N%`. Check now, answered the same way, leaves it so. |
 | `plan-model-limit` | If the line shows an API spend an earlier scenario left stored, a `limits` turn first makes the login a plan again. With the stand-in's per-model limit on, Check now (answered as a plan) shows the rows `five_hour` (23%), `seven_day` (64%) and then one for the per-model limit, once each although the reply's `limits[]` repeats the two windows: "Weekly Stand-in Opus", "37%", a green bar at 37% and a "resets" time, with a tooltip saying it is a weekly limit for that model only. The top bar stays on `5h 23%`. With the line held to 200 px, no part of the row sticks out of it. In a `finally`, a Check now answered with an empty `model_scoped` takes the row away, so none is left for later scenarios. |
 | `end-chat-mid-reply` | End chat during the reply: the bar says Claude is finishing, the reply is not interrupted and ends up whole in the log, then the process exits. |
+| `end-chat-reply-stays` | End chat during the reply: from the reply's last line on, every frame has it, live or logged, until the logged one stands alone, and nothing plays the entrance animation (`rise`). |
 | `stop` | Stop during the reply: the stand-in gets an interrupt, the turn ends interrupted, the bar says "Last turn stopped", and the process stays up. |
 | `permission-allow` | A permission card shows with Allow and Deny and the bar waits for an answer; Allow reaches the stand-in as `allow` and the reply carries on. |
 | `permission-deny` | Deny reaches the stand-in as `deny` with the extension's deny message, and the reply carries on without the tool. |
@@ -956,6 +964,7 @@ Search Sessions… (whose rows have a Resume button).
 | `continue-chat-here-sidebar-menu`, `continue-chat-here-topbar-chevron` | Chat here from the sidebar's right-click "with Tool or Model…" (with agents on disk, so its agent step lists them and the pick becomes `--agent`) and from the top bar's ⌄ (no agents, no further step): the stand-in `claude` starts with no `--resume` and its first turn is the handoff, the new tab takes that session and shows the handoff as its first prompt, and no terminal or Claude Code chat opens. The ⌄ one also checks the source tab stays open. |
 | `send-to-chat-here-new-tab` | Send to New Chat here session: the same checks, with the handoff ending in the message; the box empties. The box is then sent to the CLI's same session, so the remembered target goes back to one that counts as no choice. |
 | `send-to-cli-resumes-session`, `send-to-cli-with-handoff` | The message box's Send menu to the Claude Code CLI: `--resume <id> <message>`, or with "A new session, with a handoff" a handoff that ends with the message. |
+| `send-to-cli-cmd-shim` | Windows only (SA-532). Send to the CLI with a message of two lines that has `"`, `&`, `%TEMP%` and `^`, with `claudeCommand` a `.cmd` file: through npm's it arrives whole; through one written by hand it is unchanged in a file in a folder of its own, which `--add-dir` gives the session, and a notification says so. |
 | `send-with-model-and-effort`, `send-with-model-effort-and-agent` | Send with a model and effort…: two steps for the same session (no agent), three for a handoff, and the flags come before the message. |
 | `send-with-model-cancel` | Cancelling either step opens nothing and leaves the message in the box. |
 | `send-to-claude-code-chat` | Send to the Claude Code chat: this session with the message in its input box, then a new chat with a handoff ending in it; the box empties each time. |
@@ -1098,6 +1107,13 @@ characters that a shell or Markdown acts on.
 | Name | What it checks |
 |---|---|
 | `vault-worker-no-agent` | Default (no agent) picked in the agent picker, once with the worker in Chat here and once in a terminal: no `--agent`, and the whole first message is as expected, with the full path of the vault's `PROTOCOL.md` unchanged. |
+
+Start a Worker in a terminal through a `.cmd` file (SA-532), on a vault of its own too. Windows only. Whatever follows an
+`&` in it is `rem`, which does nothing.
+
+| Name | What it checks |
+|---|---|
+| `vault-start-worker-cmd-shim` | An item whose summary has `"`, `&`, `%TEMP%` and `^`. Through npm's `.cmd`, the message, the session's name and an agent named `e2e&rem` arrive as they are. Through one written by hand, the message is in a file and the name has less in it; with the agent `e2e&rem` the start is refused, with no worktree and no terminal. |
 
 Drafts and a change of vault (SA-482). Each scenario makes a second vault, `vault-view-other`, whose only item is DEMO-1,
 types in DEMO-1's panel on the seeded vault and then points the folder setting at the second one. The seeded DEMO-1's

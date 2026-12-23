@@ -12,9 +12,11 @@
 // palette (`when: false`), so the palette reaches this area only through New Claude Code Session and Search Sessions
 // (whose rows have a Resume button). Those are the palette scenarios below.
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, clickCardAction, click, events, frameWith, openCommandPalette, openTranscript, projectDirName, sidebar, sidebarMenu, transcript, waitFor } from '../harness.mjs';
+import { pathToFileURL } from 'node:url';
+import { assert, clickCardAction, click, events, frameWith, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, sidebarMenu, transcript, waitFor } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -174,8 +176,54 @@ export async function withSetting(ctx, key, value, fn) {
   await set(value);
   try {
     return await fn();
+  } catch (err) {
+    // Before the setting goes: without the vault folder, say, the window no longer shows what failed (SA-479).
+    await ctx.failed?.(err);
+    throw err;
   } finally {
     await set(undefined);
+  }
+}
+
+/**
+ * Runs `fn(command)` with `claudeSessions.claudeCommand` naming a `claude.cmd` in a folder of its own that runs the
+ * terminal stub (SA-532), then puts the sandbox's own command back. `npm`: as npm installs an older Claude Code, a
+ * script of the package that the folder's own node.exe runs. `hand`: one line someone wrote. Windows only.
+ */
+export async function withCmdShim(ctx, kind, fn) {
+  const { handShim, npmNodeShim, PACKAGE } = createRequire(import.meta.url)(path.join(ROOT, 'test', 'helpers', 'cmdShims.js'));
+  // claude-terminal.exe, a copy of node.exe, and the stub it runs: neither path has a space (makeSandbox).
+  const [exe, stub] = ctx.s.terminalStub.split(' ');
+  const dir = path.join(ctx.s.dir, `${kind} shim`);
+  const command = path.join(dir, 'claude.cmd');
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(path.join(dir, PACKAGE), { recursive: true });
+  if (kind === 'npm') {
+    linkSync(exe, path.join(dir, 'node.exe'));
+    writeFileSync(path.join(dir, PACKAGE, 'cli.js'), `import(${JSON.stringify(pathToFileURL(stub).href)});\n`);
+  }
+  writeFileSync(command, kind === 'npm' ? npmNodeShim(`${PACKAGE}\\cli.js`) : handShim(exe, stub));
+  try {
+    return await withSetting(ctx, 'claudeCommand', command, () => fn(command));
+  } finally {
+    // withSetting takes the setting away; the sandbox's own value goes back in its place.
+    const file = path.join(ctx.s.userData, 'User', 'settings.json');
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), 'claudeSessions.claudeCommand': ctx.s.terminalStub }, null, 2));
+    await waitFor('VS Code to pick up the stub again', () => events(ctx.s).filter((e) => e.event === 'settings').at(-1)?.values.claudeCommand === ctx.s.terminalStub, 10_000);
+  }
+}
+
+/** The text of the one message file `argv` names, in a folder of its own that `--add-dir` gives (SA-532). */
+export function messageFile(argv, which) {
+  const dir = argv[argv.indexOf('--add-dir') + 1];
+  assert(/claude-sessions-handoffs[\\/]message-[^\\/]+$/.test(dir ?? ''), `no folder for the message: ${JSON.stringify(argv)}`);
+  const file = path.join(dir, 'message.md');
+  try {
+    assert(same(readdirSync(dir), ['message.md']), `${dir} holds ${readdirSync(dir).join(', ')}`);
+    assert(argv.at(-1) === `My ${which} message is in ${file}. Read it and do what it asks.`, `the message was ${argv.at(-1)}`);
+    return readFileSync(file, 'utf8');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -779,6 +827,39 @@ export default {
         assert(ev.argv[2].trimEnd().endsWith(text), `the handoff does not end with the message: ...${ev.argv[2].slice(-120)}`);
       },
     },
+    // SA-532: what follows each "&" does nothing, should cmd ever run it.
+    ...(process.platform === 'win32'
+      ? [
+          {
+            name: 'send-to-cli-cmd-shim',
+            prompt: 'E2E send to the CLI through a cmd file',
+            async run(ctx) {
+              const text = 'First line & rem one\nSecond "line" & rem two, %TEMP% and ^caret';
+              await openTranscript(ctx);
+              for (const kind of ['npm', 'hand']) {
+                await withCmdShim(ctx, kind, async () => {
+                  const frame = await transcript(ctx);
+                  const since = mark(ctx);
+                  await routeTo(frame, text, 'claude');
+                  await frame.click('#composer-send');
+                  const { argv } = await terminalSince(ctx, since);
+                  if (kind === 'npm') {
+                    assert(same(argv, ['--resume', ctx.id, text]), `the terminal ran ${JSON.stringify(argv)}`);
+                  } else {
+                    assert(same([argv[0], ...argv.slice(2, -1)], ['--add-dir', '--resume', ctx.id]), `the terminal ran ${JSON.stringify(argv)}`);
+                    const sent = messageFile(argv, 'next');
+                    assert(sent === text, `the message file holds ${JSON.stringify(sent)}`);
+                    const toasts = () => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents();
+                    await waitFor('the file to be told', async () => (await toasts()).some((t) => t.includes('may read that folder')), 10_000);
+                  }
+                  // The next Send needs the terminal gone, or it would put the message on the clipboard.
+                  await waitFor('the terminal to close', async () => (await ctx.page.locator('.tabs-container .tab', { hasText: 'Claude Code ·' }).count()) === 0, 15_000);
+                });
+              }
+            },
+          },
+        ]
+      : []),
     {
       name: 'send-with-model-and-effort',
       prompt: 'E2E send with a model and effort',
