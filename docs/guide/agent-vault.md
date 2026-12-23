@@ -155,6 +155,7 @@ From top to bottom, the panel shows:
 - **Children** and **Linked from**: the item's subtasks, and other items that link to it.
 - **Links** and **Attachments**.
 - **Comments**, oldest first, each with its author and time. Earlier HANDOFFs are marked **HANDOFF (earlier)**.
+- **History**, closed until you click its title: [what changed, and when](#an-items-history).
 
 Click any related item to open its panel. Click a section's title to collapse it. Links open this way:
 
@@ -164,6 +165,16 @@ Click any related item to open its panel. Click a section's title to collapse it
 - A note is shown as text. An Outlook link shows its id with a copy button.
 
 The panel follows the item as agents write to it. If the item is deleted or moved to another project, the panel says it is no longer in the vault. The panel reads the vault only while its tab is showing.
+
+### An item's history
+
+Click **History** at the bottom of the panel to see how the item has changed, newest change first. Each entry says when the change was made and what it changed, such as `Status: To do → In progress`. Long values are shortened, and an edited description shows only how many lines were added and removed.
+
+- **Show Older Changes** adds 25 more, up to the latest 100.
+- A new change appears at the top while the section is open, and what you were reading stays where it is.
+- An added comment names its author. Other changes don't say who made them, because the vault doesn't record it.
+
+The history comes from the vault's Git repository. If the vault isn't in one, or that repository ignores its folder, the section says that no history is kept. If the vault is a folder inside a larger Git repository, the section says when each change was made but not what changed. If the history can't be read, it says why and offers **Try Again**.
 
 ## Finding an item
 
@@ -231,7 +242,7 @@ Only ready items have the button. When you start a worker, SessionsAI reads the 
 
 **The folder.** The worker runs in the repo the item's project works in. SessionsAI takes that from `claudeSessions.agentVault.projects`. A project that isn't in it, or whose folder is gone, is asked for: pick one of the workspace's folders, a folder that sessions on this project's items ran in, or **Choose a folder…**. Afterwards SessionsAI offers **Remember**, which saves the folder, and the agent, for that project.
 
-**The agent.** The session starts as a Claude Code agent (`claude --agent`), picked from the agents in that folder's `.claude/agents/` and your own `~/.claude/agents/`. The list starts on the agent saved for the project, or else on the only agent whose name ends in `worker`. Pick **Default (no agent)** to start with none: the session's first message then gives the full path of the vault's `PROTOCOL.md` and says to follow it. If the vault has no `PROTOCOL.md`, the message names no file. In a terminal on Windows, when `claude` is a `.cmd` or `.bat` file (as an npm install makes it) and the path has a character the Windows command line could act on, such as `&` or `%`, the message names `PROTOCOL.md` without its path. A folder with no agents starts with no agent and no question.
+**The agent.** The session starts as a Claude Code agent (`claude --agent`), picked from the agents in that folder's `.claude/agents/` and your own `~/.claude/agents/`. The list starts on the agent saved for the project, or else on the only agent whose name ends in `worker`. Pick **Default (no agent)** to start with none: the session's first message then gives the full path of the vault's `PROTOCOL.md` and says to follow it. If the vault has no `PROTOCOL.md`, the message names no file. In a terminal on Windows, where `claude` can be a script, see [When `claude` is a script on Windows](continuing-sessions.md#when-claude-is-a-script-on-windows). A folder with no agents starts with no agent and no question.
 
 **The first message** names the item: claim this item and no other, stop without changing anything if it is already assigned, and work it through to an open pull request.
 

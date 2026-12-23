@@ -52,7 +52,13 @@ safe to delete.
 The output has one line per scenario (`ok   chat/stream`), then one count per area, and ends with
 `Total: N passed, M failed`. The command exits 1 if any scenario failed. For each
 failure, `.e2e-out/` holds `<scenario>.png`, a screenshot of the window at the moment it failed (an agent can Read
-it), and `<scenario>.events.json`, what the stand-in recorded. The empty pane at the right of every screenshot, with
+it), and `<scenario>.events.json`, what the stand-in recorded. A `showed:` line under the `FAIL` line (and `shows` in
+`results.json`) says what the window showed then: the open picker or input box with what is typed in it, every
+notification since the scenario began, with those already hidden, whether the window had the OS focus, what had the
+keyboard, the tabs and any dialog. The vault's item scenarios add the item as its file has it (`onDisk`) and the
+edits the extension finished (`edits`). The screenshot and the line are from before the scenario's cleanup when it
+fails inside `withSetting`. A new helper whose `finally` changes what is on screen should do the same: call
+`await ctx.failed?.(err)` in a `catch` and throw the error again. The first call is the one kept. (SA-479.) The empty pane at the right of every screenshot, with
 only a maximize and a close button, is VS Code's secondary side bar, not an editor group. `E2E_KEEP=1` keeps the
 sandbox folder (settings, session logs, the events file) and prints its path.
 
@@ -104,7 +110,7 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   sandbox's work folder. That is the window's one workspace folder, so no folder picker shows.
 - **The terminals** Resume, Continue, Send and New Claude Code Session open run `claudeSessions.claudeCommand` (or
   `copilotCommand` for a Copilot CLI session), which the sandbox sets to a stub (`terminal-stub.mjs`, run by a copy of
-  Node's own executable, since a `.cmd` file cannot take a multi-line argument). It appends a `terminal-resume` line to
+  Node's own executable, since a `.cmd` file cannot take a multi-line argument; `withCmdShim` puts one in front of it). It appends a `terminal-resume` line to
   the events file with `argv` (each argument, so a multi-line handoff arrives whole), `args` (the same joined by
   spaces) and `cwd` (the folder it started in), and does nothing else. Given `--mcp-config <file>` (the agent vault
   server, SA-430), it also reads that file and records it as `mcpConfig` (`file`, `servers`, `agentVault`), as the
@@ -423,7 +429,8 @@ opens the list, reads every entry, and closes it with Escape. `which` is `mode`,
 It speaks the stream-json protocol of `claude -p --resume <id> --input-format stream-json --output-format stream-json`
 ([claude-stream-json.md](claude-stream-json.md)) with real record shapes and synthetic text, and it appends to the
 session's log the records Claude Code would, with the same `uuid`s as its stdout events, so the transcript view
-reads the turn from the log as it does for the real CLI. It is deterministic and free.
+reads the turn from the log as it does for the real CLI. It is deterministic and free. Ordinary messages that wait
+together run as one turn, their texts joined by a line break, as Claude Code runs them (section 1 there).
 
 Each user message plays a script, picked by a word in it:
 
@@ -464,7 +471,7 @@ click, a notification scenario once the tab has gone to the back, and a Stop var
 this check" guard is needed in a held scenario. The held ones are the `waiting-message-` and `rc-` scenarios that end
 the chat mid-reply, `rewind-refused-while-busy`, `end-chat-mid-reply`, `stop`, `close-tab-mid-reply`,
 `reopen-tab-mid-reply`, `notify-reopened-tab-reply-finished`, both `resume-while-replying-` scenarios, `queued-remove`,
-`send-now-hides-edit-remove`, `send-now-during-tool-call` (a held `long tool`), and
+`send-now-hides-edit-remove`, `send-now-two-run-as-one-turn`, `send-now-during-tool-call` (a held `long tool`), and
 `background-agent-handback-turn-runs` (a held `background agent`, whose report's turn holds after its first line;
 unheld, that turn ran about 2 s, and in a slow window it was over before the scenario's message was typed, SA-466).
 `todo-panel` and `session-start-hooks-stay` hold a `todo` turn after each list: unheld, the lists came 1.5 s apart, and
@@ -813,6 +820,7 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `paste-text-beside-image` | Excel's cells on the real clipboard as Excel puts them, text (`a<tab>b` / `1<tab>2`), HTML and a picture, all at once (`setClipboard`, in VS Code's main process). Ctrl+V in the box, after Chat here: the paste carries the text and a PNG, the box holds the cells as text with their tab and line break, and no thumbnail or note shows. Then a picture alone on the clipboard: Ctrl+V attaches it as a thumbnail and leaves the text as it was. |
 | `paste-plain-text-menu` | The same three formats on the clipboard. Right-click in the box: its menu has Paste as Plain Text right after VS Code's Paste. Into the empty box it puts the cells as text, Send comes on and the box grows; over a selected word it replaces the word, with the cursor after the text. No thumbnail either time. A right-click on a logged prompt, and on the session's sidebar card (which has Resume Session), offer no Paste as Plain Text, and the Command Palette, typed `SessionsAI: P`, lists Permission Mode for New Chats and not it. |
 | `send-now-hides-edit-remove` | Two messages queued behind a running text reply, each with Send now, Edit and Remove, and Send now's tooltip says that with no tool call running it runs as its own turn once the reply ends. Send now on the first: its bubble says "sent, reaches Claude after the running tool" and has no buttons, the second keeps all three, and the bar counts one queued. The reply runs to its end with no interrupt; the sent message is the next turn, ahead of the second, in the same process, and it shows once. |
+| `send-now-two-run-as-one-turn` | Two messages queued behind a running text reply, and Send now on the second, then on the first (SA-529). The stand-in runs the two as one turn, in the order they reached it, as Claude Code does. When that turn ends the chat is idle at once, without the 10 s wait for another turn. Each message shows once, from the log, and neither comes back to the box. |
 | `send-now-during-tool-call` | A `long tool` turn, with two messages queued during its tool call. Send now on the first reaches the stand-in while the tool runs (`enqueued-mid-turn`) and is taken in at the tool result (`joined-turn`): one turn ends, its logged reply answers it, and the next turn is the second message, never the sent one. The sent message then shows once, from the log, with the "sent mid-turn" pill, and not also as a pending bubble. |
 | `send-now-then-type` | Two messages queued behind a slow reply. Send now on the first, given the keyboard and clicked in one step in the page as a mouse click does: a frame later the box has the keyboard, not the page's body (SA-416), and text typed then lands in the box. After a switch to another window and back (`leaveWindowAndReturn`) the box still has it, at the end of that text. With the chat idle, Allow on a permission card leaves the keyboard in the box the same way. On a second card, Deny with note's field has the keyboard while open, and once its note is sent with Enter the box has it. |
 | `window-return-keeps-caret` | Text in the box with part of it selected. Alt goes down, another window takes the OS focus, VS Code's window gets it back, and only then Alt comes up, as when alt-tab is held through the switch (`leaveWindowAndReturn` with `altHeld`; a small window of the run's own Electron stands in for the other program, since a real OS Alt+Tab would take over the desktop). The box has the keyboard with the same selection, the workbench's own focus is on the webview rather than its title bar's menu (SA-416: the late Alt release used to reach VS Code as a lone Alt press), the menu never had it at any moment of the return (a `focusin` count in the workbench, so a brief flash of "File" fails too), and VS Code saw Alt come up: with no key pressed since, the editor group's split button reads Split Editor Right, not its Alt command Split Editor Down, right after the return and a second later. A key typed then replaces the selection. The same switch without Alt keeps the caret. Afterwards Alt+K typed in the box reaches the page with the box keeping the keyboard, a lone Alt pressed and released in the page still gives the menu bar the keyboard, and Escape takes it back. |
@@ -954,6 +962,7 @@ Search Sessions… (whose rows have a Resume button).
 | `continue-chat-here-sidebar-menu`, `continue-chat-here-topbar-chevron` | Chat here from the sidebar's right-click "with Tool or Model…" (with agents on disk, so its agent step lists them and the pick becomes `--agent`) and from the top bar's ⌄ (no agents, no further step): the stand-in `claude` starts with no `--resume` and its first turn is the handoff, the new tab takes that session and shows the handoff as its first prompt, and no terminal or Claude Code chat opens. The ⌄ one also checks the source tab stays open. |
 | `send-to-chat-here-new-tab` | Send to New Chat here session: the same checks, with the handoff ending in the message; the box empties. The box is then sent to the CLI's same session, so the remembered target goes back to one that counts as no choice. |
 | `send-to-cli-resumes-session`, `send-to-cli-with-handoff` | The message box's Send menu to the Claude Code CLI: `--resume <id> <message>`, or with "A new session, with a handoff" a handoff that ends with the message. |
+| `send-to-cli-cmd-shim` | Windows only (SA-532). Send to the CLI with a message of two lines that has `"`, `&`, `%TEMP%` and `^`, with `claudeCommand` a `.cmd` file: through npm's it arrives whole; through one written by hand it is unchanged in a file in a folder of its own, which `--add-dir` gives the session, and a notification says so. |
 | `send-with-model-and-effort`, `send-with-model-effort-and-agent` | Send with a model and effort…: two steps for the same session (no agent), three for a handoff, and the flags come before the message. |
 | `send-with-model-cancel` | Cancelling either step opens nothing and leaves the message in the box. |
 | `send-to-claude-code-chat` | Send to the Claude Code chat: this session with the message in its input box, then a new chat with a handoff ending in it; the box empties each time. |
@@ -1096,6 +1105,13 @@ characters that a shell or Markdown acts on.
 | Name | What it checks |
 |---|---|
 | `vault-worker-no-agent` | Default (no agent) picked in the agent picker, once with the worker in Chat here and once in a terminal: no `--agent`, and the whole first message is as expected, with the full path of the vault's `PROTOCOL.md` unchanged. |
+
+Start a Worker in a terminal through a `.cmd` file (SA-532), on a vault of its own too. Windows only. Whatever follows an
+`&` in it is `rem`, which does nothing.
+
+| Name | What it checks |
+|---|---|
+| `vault-start-worker-cmd-shim` | An item whose summary has `"`, `&`, `%TEMP%` and `^`. Through npm's `.cmd`, the message, the session's name and an agent named `e2e&rem` arrive as they are. Through one written by hand, the message is in a file and the name has less in it; with the agent `e2e&rem` the start is refused, with no worktree and no terminal. |
 
 Drafts and a change of vault (SA-482). Each scenario makes a second vault, `vault-view-other`, whose only item is DEMO-1,
 types in DEMO-1's panel on the seeded vault and then points the folder setting at the second one. The seeded DEMO-1's

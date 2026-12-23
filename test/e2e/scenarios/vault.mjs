@@ -14,11 +14,12 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { assert, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
-import { assertVaultEntry, withSetting } from './resume.mjs';
+import { assertVaultEntry, messageFile, withCmdShim, withSetting } from './resume.mjs';
 
 const require = createRequire(import.meta.url);
 const HOST = path.join(ROOT, 'vendor', 'vault', 'host.cjs');
 const { makeBigVault } = require(path.join(ROOT, 'test', 'helpers', 'bigVault.js'));
+const { addCommits, turnOnHistory } = require(path.join(ROOT, 'test', 'helpers', 'vaultHistory.js'));
 
 /** The seeded vault's folder; not `agent-vault`, which the resume area's `withAgentVault` deletes. */
 const vaultDir = (s) => path.join(s.dir, 'vault-view');
@@ -198,7 +199,14 @@ async function withLongVault(ctx, fn) {
       await svc.createProject({ key: 'TWO', name: 'Second' });
       await svc.createItem({ project: 'TWO', summary: 'Synthetic other item' });
     });
-    return await withSetting(ctx, FOLDER, dir, () => fn(write, dir));
+    const since = Date.now();
+    return await withSetting(ctx, FOLDER, dir, () =>
+      fn(write, dir).catch(async (err) => {
+        // Only the items written since the scenario began, by it or by the extension: the vault has 81.
+        await ctx.failed(err, itemReport(ctx, since, () => write((svc) => svc.listItems({ limit: 500 }).items.filter((i) => Date.parse(i.updated) >= since))));
+        throw err;
+      }),
+    );
   } finally {
     await removeOtherVault(dir);
   }
@@ -1224,6 +1232,7 @@ const scenarios = [
   ...vaultTabScenarios(),
   ...vaultCardScenarios(),
   ...vaultEditScenarios(),
+  ...historyScenarios(),
   ...vaultRowEditScenarios(),
   ...vaultDragScenarios(),
   ...vaultFilterScenarios(),
@@ -1379,6 +1388,95 @@ function otherVaultScenarios() {
             });
           },
         );
+      },
+    },
+  ];
+}
+
+// ---------- an item's history of changes (SA-520) ----------
+
+/** The History section's title, which opens and closes it. */
+const HISTORY = '[data-toggle="history"]';
+
+/** The changes listed in the History section, as text, newest first. */
+const historyRows = (frame) => frame.$$eval('.commit .changes', (els) => els.map((e) => e.textContent.replace(/\s+/g, ' ').trim())).catch(() => []);
+
+/** Where the change `id` is in the window, or null when it is not drawn. */
+const changeTop = (frame, id) => frame.evaluate((c) => document.querySelector(`[data-commit="${c}"]`)?.getBoundingClientRect().top ?? null, id).catch(() => null);
+
+function historyScenarios() {
+  return [
+    {
+      // Closed at first; opening it lists the newest changes, Show Older Changes adds more, and a change from outside
+      // arrives without moving the one being read. The tab comes back with the section open, at the same place.
+      name: 'vault-item-history',
+      prompt: 'E2E vault item history',
+      async run(ctx) {
+        const dir = await makeBigVault([{ summary: 'Synthetic item 1', status: 'todo' }, { summary: 'Synthetic item 2', status: 'todo' }], ctx.s.dir);
+        try {
+          await turnOnHistory(dir);
+          // Every other commit is SA-1's, so its 60 are not the vault's newest 60.
+          addCommits(dir, 120, (i) => (i % 2 ? 2 : 1));
+          await withSetting(ctx, FOLDER, dir, async () => {
+            await openItemFromPalette(ctx, 'SA-1');
+            let frame = await itemPanel(ctx, 'SA-1');
+            assert((await frame.getAttribute(HISTORY, 'aria-expanded')) === 'false', 'History is open at first');
+            await frame.click(HISTORY);
+            await waitFor('the newest 25 changes', async () => (await historyRows(frame)).length === 25, 15_000);
+            const newest = (await historyRows(frame))[0];
+            assert(newest === 'Summary: Change 118 Change 120', `the newest change says "${newest}"`);
+            assert(!/Synthetic Person/.test(await frame.$eval('[data-section="history"]', (el) => el.textContent)), "git's author is shown");
+
+            await frame.click('[data-history="more"]');
+            await waitFor('25 older changes', async () => (await historyRows(frame)).length === 50, 15_000);
+            assert((await historyRows(frame))[49] === 'Summary: Change 20 Change 22', `the 50th change says "${(await historyRows(frame))[49]}"`);
+            assert((await frame.evaluate(() => document.activeElement?.dataset?.history)) === 'more', 'Show Older Changes lost the keyboard');
+
+            const read = await frame.evaluate(() => {
+              const row = document.querySelectorAll('.commit')[20];
+              window.scrollTo(0, window.scrollY + row.getBoundingClientRect().top + 5);
+              return row.dataset.commit;
+            });
+            const before = await changeTop(frame, read);
+            assert(before !== null && Math.abs(before + 5) <= 1, `the page did not scroll to the 21st change: it is at ${before}`);
+            await withOutsideWriter(ctx.s, (svc) => svc.transition('SA-1', 'in_progress'), dir);
+            await waitFor('the new change', async () => /^Status: To do In progress/.test((await historyRows(frame))[0] ?? ''), 15_000);
+            const after = await changeTop(frame, read);
+            assert(after !== null && Math.abs(after - before) <= 1, `the change being read moved from ${before} to ${after}`);
+
+            await openItemFromPalette(ctx, 'SA-2');
+            await itemPanel(ctx, 'SA-2');
+            await openItemFromPalette(ctx, 'SA-1');
+            frame = await itemPanel(ctx, 'SA-1');
+            await waitFor('the changes again, where they were', async () => {
+              const top = await changeTop(frame, read);
+              return top !== null && Math.abs(top - after) <= 1;
+            }, 15_000).catch(async () => {
+              throw new Error(`the tab came back with ${(await historyRows(frame)).length} changes, the one being read at ${await changeTop(frame, read)}, not ${after}`);
+            });
+            await frame.click(HISTORY);
+            assert(!(await frame.$('.commits')), 'History did not close');
+          });
+        } finally {
+          await removeOtherVault(dir);
+        }
+      },
+    },
+    {
+      // The seeded vault is in no Git repository.
+      name: 'vault-item-history-off',
+      prompt: 'E2E vault item history off',
+      async run(ctx) {
+        await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+          await openItemFromPalette(ctx, 'DEMO-4');
+          const frame = await itemPanel(ctx, 'DEMO-4');
+          await frame.click(HISTORY);
+          const said = () => frame.$eval('[data-section="history"] .sec-body', (el) => el.textContent.trim()).catch(() => '');
+          await waitFor('the section to say there is no history', async () => (await said()) === 'This vault keeps no history: its folder is not in a Git repository.', 15_000).catch(async () => {
+            throw new Error(`the section says "${await said()}"`);
+          });
+          assert(!(await frame.$('[data-history]')), 'the section offers more');
+        });
       },
     },
   ];
@@ -1694,6 +1792,85 @@ function startWorkerScenarios() {
         }
       },
     },
+    // SA-532: a worker in a terminal whose `claude` is a .cmd file, on a vault of its own. What follows each "&" does
+    // nothing, should cmd ever run it.
+    ...(process.platform === 'win32'
+      ? [
+          {
+            name: 'vault-start-worker-cmd-shim',
+            prompt: 'E2E vault start worker through a cmd file',
+            async run(ctx) {
+              const { VaultService } = require(HOST);
+              const dir = mkdtempSync(path.join(ctx.s.dir, 'vault cmd shim '));
+              const svc = new VaultService({ log: () => undefined });
+              const summary = 'Make 6" & rem wide, %TEMP% ^up';
+              const odd = 'e2e&rem';
+              try {
+                try {
+                  await svc.init(dir);
+                  await svc.createProject({ key: 'DEMO', name: 'Cmd shim vault' });
+                  for (let i = 0; i < 3; i++) await svc.createItem({ project: 'DEMO', summary });
+                } finally {
+                  await svc.stopWatching();
+                }
+                writeFileSync(path.join(dir, 'PROTOCOL.md'), '# Synthetic protocol for the end-to-end tests\n');
+                await withWorkerRepo(
+                  ctx,
+                  async (repo, frame) => {
+                    writeFileSync(path.join(repo, '.claude', 'agents', 'odd.md'), `---\nname: ${odd}\ndescription: Synthetic agent with an odd name.\n---\n\nSynthetic.\n`);
+                    const worktrees = () => (existsSync(path.join(repo, '.claude', 'worktrees')) ? readdirSync(path.join(repo, '.claude', 'worktrees')).length : 0);
+                    /** Starts a worker on `key` as `agent`, picked, and returns the event `event`. */
+                    const start = async (key, agent, event) => {
+                      const since = markNow(ctx);
+                      await clickStart(frame, key);
+                      await pickerTitled(ctx, `Start a Worker on ${key}: agent`);
+                      await ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: agent }).first().click();
+                      return waitFor(`"${event}" for ${key}`, () => eventsSince(ctx, since).find((e) => e.event === event), 30_000);
+                    };
+                    const prompt = (key) => `Work ${key}: ${JSON.stringify(summary)}. Claim this item, not the first ready one.`;
+                    // The options before the message, without the values that differ each time.
+                    const check = (argv, agent, name, extra) => {
+                      const flags = ['--mcp-config', '--settings', ...extra, '--session-id', '--agent', '--name'];
+                      assert(JSON.stringify(argv.filter((_a, i) => i % 2 === 0).slice(0, -1)) === JSON.stringify(flags) && argv.length === flags.length * 2 + 1, `the terminal ran ${JSON.stringify(argv)}`);
+                      assert(argv[argv.indexOf('--agent') + 1] === agent && argv[argv.indexOf('--name') + 1] === name, `the terminal ran ${JSON.stringify(argv)}`);
+                      assertSettings(argv[3], 'the worker terminal');
+                    };
+
+                    // npm's .cmd is left out, so everything arrives as it is, the agent's name too.
+                    await withCmdShim(ctx, 'npm', async () => {
+                      const ev = await start('DEMO-1', odd, 'terminal-resume');
+                      check(ev.argv, odd, `DEMO-1 worker: ${summary}`, []);
+                      assert(ev.argv.at(-1).startsWith(prompt('DEMO-1')) && ev.argv.at(-1).endsWith('final report.'), `the prompt was ${ev.argv.at(-1)}`);
+                      assertVaultEntry(ev.mcpConfig, dir, 'the worker terminal');
+                      assertWorktree(repo, ev.cwd, 'DEMO-1');
+                    });
+                    // Another .cmd: the message is in a file, and the name has only what cmd cannot act on.
+                    await withCmdShim(ctx, 'hand', async () => {
+                      const ev = await start('DEMO-2', WORKER_AGENT, 'terminal-resume');
+                      check(ev.argv, WORKER_AGENT, 'DEMO-2 worker: Make 6 rem wide, TEMP up', ['--add-dir']);
+                      const sent = messageFile(ev.argv, 'first');
+                      assert(sent.startsWith(prompt('DEMO-2')) && sent.endsWith('final report.'), `the message file holds ${sent}`);
+                      assertVaultEntry(ev.mcpConfig, dir, 'the worker terminal');
+                      assertWorktree(repo, ev.cwd, 'DEMO-2');
+                      // An agent's name has to arrive as it is, so this one starts nothing and makes no worktree.
+                      const before = worktrees();
+                      const since = markNow(ctx);
+                      const refused = await start('DEMO-3', odd, 'vault-start-worker-refused');
+                      assert(refused.reason.includes(`the agent name, "${odd}", has "&"`), `it was refused with ${refused.reason}`);
+                      await waitFor('the refusal to be told', async () => (await toastText(ctx)).includes('Claude Code was not started'), 10_000);
+                      assert(worktrees() === before, 'a worktree was made for a worker that was refused');
+                      assert(!eventsSince(ctx, since).some((e) => e.event === 'terminal-resume'), 'a terminal started for a worker that was refused');
+                    });
+                  },
+                  { agent: null, vault: dir, startWorkerIn: 'terminal' },
+                );
+              } finally {
+                await removeOtherVault(dir);
+              }
+            },
+          },
+        ]
+      : []),
     {
       // SA-460: at 1% for both windows, any figure warns: the stand-in's Check now answer (23% and 64%) when nothing is
       // stored, or what an earlier scenario left. Cancel starts nothing. DEMO-2, which no scenario starts: a start on
@@ -4257,18 +4434,33 @@ function vaultFilterScenarios() {
  * the seeded items and the other scenarios' rows never change, and the edits (which cannot all be undone) go with it.
  */
 async function withThrowaway(ctx, summary, more, fn) {
+  const since = Date.now();
   let key;
   try {
     await withVault(ctx, async (view) => {
       key = await withOutsideWriter(ctx.s, async (svc) => (await svc.createItem({ project: 'DEMO', summary, ...more })).key);
       await waitFor(`${key} in the view`, () => view.$(`.row[data-key="${key}"]`).catch(() => null), 15_000);
       await view.click(`.row[data-key="${key}"]`);
-      await fn(await itemPanel(ctx, key), key);
+      await fn(await itemPanel(ctx, key), key).catch(async (err) => {
+        await ctx.failed(err, itemReport(ctx, since, async () => [await onDisk(ctx, key)]));
+        throw err;
+      });
     });
   } finally {
     if (key) await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false)).catch(() => undefined);
   }
 }
+
+/**
+ * For `ctx.failed`: the items `read` gives as their files have them, and the edits the extension finished since `since`.
+ * With what is on screen that tells a pick or a text that never landed, a write still running (no edit, no picker) and
+ * one refused (its outcome) apart.
+ */
+const itemReport = (ctx, since, read) => ({
+  onDisk: async () =>
+    (await read()).map(({ key, status, priority, assignee, labels, summary, description, comments }) => ({ key, status, priority, assignee: assignee ?? null, labels, summary, description: (description ?? '').slice(0, 200), comments: (comments ?? []).length })),
+  edits: () => events(ctx.s).filter((e) => e.event === 'vault-edit' && e.t >= since).map((e) => ({ key: e.key, op: e.op, outcome: e.outcome })),
+});
 
 /** Waits for the quick pick titled `title` and returns its rows' text. */
 async function pickerRows(ctx, title) {

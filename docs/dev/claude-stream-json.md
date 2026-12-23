@@ -123,10 +123,32 @@ arrives. The earlier probe only covered a reply with no tool call in it.
 - **An interrupt does not give the line back.** With a line written during the tool call, the interrupt's reply said
   `still_queued: []`. The turn ended as interrupted, and the queued line then ran as the next turn anyway.
 
+**Lines that wait together run together (SA-529).** Probed on 2026-12-23 with Claude Code `2.1.354`, `haiku`, throwaway
+sessions, and two or three lines written while a turn ran. Most cases were run once.
+
+| Written while a turn runs | What runs | Replays |
+|---|---|---|
+| Two or three ordinary messages, during a text-only reply | One turn, for all of them | One, with one `uuid` and one `user` record: the texts in the order written, joined by a line break |
+| The same, with images or editor context | One turn | One block list: each message's blocks in turn, with a line break at the end of a message's last block when that is text (its editor context, or its text with none), and none when it is an image |
+| A skill or command next to an ordinary message, or two commands | A turn each, in the order written | One each. A command's is its tags (see SA-195 above) |
+| An unknown `/name`, or a `client_composed` line, next to an ordinary message | A turn each, in the order written | One each, as written |
+| `/context`, then an ordinary message | A turn each | None for `/context`, one for the other |
+| Two ordinary messages, during a tool call | Both join the running turn | One each, after the tool result |
+| A command, then an ordinary message, during a tool call | The ordinary one joins the running turn, and the command runs after it | One each, the ordinary one's first |
+
+So neither the order written nor the text alone says which message a replay is of. The chat takes a command's tags for the
+message typed with that name and those arguments (a plugin's skill may be typed without its plugin's name). It takes any
+other text for the first messages, in the order written, whose texts make up all of it. They all get the replay's
+`uuid`. A log read before the replay matches a record the same way, except a command's. A text that matches nothing is
+taken for the message sent the ordinary way, never for one sent with Send now. When the process dies, the chat gives back
+each message sent with Send now that no replay or record has named. That can include one that ran but has no replay, such
+as `/context`.
+
 So a line written mid-turn reaches Claude at the next tool-result boundary inside the turn if there is one, and
 after the `result` otherwise. Writing a queued message early would get it to Claude sooner during tool work. Once it
 is written, neither the chat nor an interrupt can take it back, which is why the chat holds its queue itself (above).
-Both probes used Claude Code `2.1.332`; a newer CLI that delivers lines differently would need probing again.
+The SA-135 and SA-143 probes used Claude Code `2.1.332`; a newer CLI that delivers lines differently would need
+probing again.
 
 ## 1a. Subagent hand-backs and background tasks (SA-233)
 
@@ -905,6 +927,10 @@ synchronously from `spawn()` (the CVE-2024-27980 fix), so wrap the call in `try`
 - **Killing it orphans Claude.** `child.kill()` killed `cmd.exe` and the `exit` event fired, but `claude.exe` kept
   running and finished the turn, still writing to the pipe and the log. Only a control-request interrupt (or killing
   the process tree) stops it.
+
+That is Chat here. The terminals (SA-532, `src/terminalCommand.ts`) start what npm's own shim names, and give any other
+script only text cmd cannot act on: a line break cannot be quoted for cmd at all, and a plain `&` was enough to end a
+worker's message, since the `\"` before it closes cmd's quotes.
 
 So: resolve `claude.exe` (the configured path, then PATH lookup for `claude.exe`), spawn it without a shell, keep
 user text on stdin, and if only a `.cmd` can be found, either resolve the `.exe` or `node … cli.js` it points at, or

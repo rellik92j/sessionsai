@@ -33,18 +33,15 @@ function codeSpan(text: string): string {
 /**
  * The worker's first message: claim this item, not the first ready one, and stop if it is taken. A worker with an agent
  * follows its role file; one with none follows the vault's PROTOCOL.md at `protocol`, its full path, or is told of no
- * file when the vault has none (SA-530). With `omitPath` the PROTOCOL.md is named without its path, for a command line
- * that the path could break.
+ * file when the vault has none (SA-530).
  */
-export function workerPrompt(key: string, summary: string, opts: { hasAgent: boolean; protocol?: string; omitPath?: boolean }): string {
+export function workerPrompt(key: string, summary: string, opts: { hasAgent: boolean; protocol?: string }): string {
   const end = 'through to an open PR and in_review, then end with your final report.';
   const follow = opts.hasAgent
     ? `Follow your role file ${end}`
     : !opts.protocol
       ? `Take it ${end}`
-      : opts.omitPath
-        ? `Follow the agent vault's PROTOCOL.md (at the root of the agent vault folder) ${end}`
-        : `Follow the agent vault's rules in ${codeSpan(opts.protocol)} ${end}`;
+      : `Follow the agent vault's rules in ${codeSpan(opts.protocol)} ${end}`;
   return [
     `Work ${key}: ${JSON.stringify(summary)}.`,
     'Claim this item, not the first ready one.',

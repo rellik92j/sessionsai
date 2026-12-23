@@ -5,6 +5,7 @@ import { e2eEnv, e2eRecord } from './e2eEnv';
 import { renderVaultMarkdown } from './markdown';
 import { reduceMotionClass, reduceMotionSetting } from './motion';
 import { hoverDelayAttr } from './tooltips';
+import { historyBehind, historyLimit, ItemHistory } from './vaultHistory';
 import type { AgentVaultHost, Disposable } from './vaultHost';
 import type { Item } from '../vendor/vault/host.cjs';
 import {
@@ -88,6 +89,9 @@ export interface ItemSessionsSource {
   onDidChange(listener: () => void): { dispose(): void };
 }
 
+/** How long after a history read that misses the item's latest save it is read again, each time once. */
+const HISTORY_RETRY_MS = [500, 1500, 4000];
+
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /**
@@ -105,6 +109,8 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  *
  * Drafts (SA-482): typed text outlives a change of the vault folder, and the new vault can have an item with the same
  * key. So the page sends the vault each text was started in, and text from another one is written only after a question.
+ *
+ * History (SA-520): read only while the page's History section is open, and again when the item changes.
  */
 export class VaultItemPanels {
   private readonly panels = new Map<string, ItemPanel>();
@@ -206,6 +212,13 @@ class ItemPanel {
   /** The model the page's link and attachment indexes refer to. */
   private model: ItemPanelModel | undefined;
   private disposed = false;
+  /** How many changes the page's History section shows; undefined while it is closed (SA-520). */
+  private historyShown: number | undefined;
+  /** Bumped by each history read and by whatever makes one's answer stale, which is then dropped. */
+  private historyReads = 0;
+  private historyRetry: ReturnType<typeof setTimeout> | undefined;
+  /** The item the history was last read for, as JSON: another change in the vault reads nothing. */
+  private historyItem: string | undefined;
 
   constructor(
     private readonly key: string,
@@ -236,12 +249,14 @@ class ItemPanel {
       // Hidden, the page is gone (no retainContextWhenHidden) and comes back with a new `ready`.
       if (!this.panel.visible) {
         this.pageReady = false;
+        this.closeHistory();
       }
       this.syncHold();
     });
     this.panel.onDidDispose(() => {
       this.disposed = true;
       this.pageReady = false;
+      this.closeHistory();
       this.syncHold();
       onDispose();
     });
@@ -301,14 +316,77 @@ class ItemPanel {
     } else {
       state = pageStateFor(host.state) as ItemPageState;
     }
-    if (n !== this.posts || sameModel(state, this.last)) {
+    if (n !== this.posts) {
       return;
     }
-    this.last = state;
-    if (state.kind === 'open') {
-      this.model = state.model;
+    if (!sameModel(state, this.last)) {
+      this.last = state;
+      if (state.kind === 'open') {
+        this.model = state.model;
+      }
+      void this.panel.webview.postMessage({ type: 'state', state });
     }
-    void this.panel.webview.postMessage({ type: 'state', state });
+    this.refreshHistory(state.kind === 'open');
+  }
+
+  // --------------------------------------------------------------- history (SA-520)
+
+  /** The page opened its History section, or asks for more of it, or for another try. */
+  private openHistory(limit: unknown): void {
+    this.historyShown = historyLimit(limit);
+    void this.readHistory();
+  }
+
+  private closeHistory(): void {
+    this.historyShown = undefined;
+    this.dropHistory();
+  }
+
+  /** Forgets the read under way and the one waiting to be made again. */
+  private dropHistory(): void {
+    this.historyReads++;
+    this.historyItem = undefined;
+    clearTimeout(this.historyRetry);
+  }
+
+  /** After each post: an open section is read again if the item changed, and an answer from a closed vault is dropped. */
+  private refreshHistory(open: boolean): void {
+    if (!open) {
+      this.dropHistory();
+    } else if (this.historyShown !== undefined && JSON.stringify(this.deps.host.item(this.key)) !== this.historyItem) {
+      void this.readHistory();
+    }
+  }
+
+  /** `told` is the answer the page has, when this read is made again after it. */
+  private async readHistory(attempt = 0, told?: ItemHistory): Promise<void> {
+    clearTimeout(this.historyRetry);
+    const n = ++this.historyReads;
+    const host = this.deps.host;
+    const limit = this.historyShown;
+    const item = limit !== undefined && host.state.kind === 'open' ? host.item(this.key) : undefined;
+    if (limit === undefined || !item) {
+      return;
+    }
+    this.historyItem = JSON.stringify(item);
+    let history: ItemHistory | undefined;
+    try {
+      history = await host.history(this.key, limit);
+    } catch (err) {
+      history = { kind: 'failed', message: `This item's history could not be read. ${message(err)}` };
+    }
+    if (n !== this.historyReads || !history) {
+      return;
+    }
+    if (history.kind === 'failed') {
+      this.deps.log(`Agent vault item ${this.key}: ${history.message}`);
+    }
+    if (!sameModel(history, told)) {
+      void this.panel.webview.postMessage({ type: 'history', history, limit });
+    }
+    if (attempt < HISTORY_RETRY_MS.length && historyBehind(item, history)) {
+      this.historyRetry = setTimeout(() => void this.readHistory(attempt + 1, history), HISTORY_RETRY_MS[attempt]);
+    }
   }
 
   private async onMessage(msg: any): Promise<void> {
@@ -328,8 +406,15 @@ class ItemPanel {
       case 'preview':
         this.preview(msg);
         break;
+      case 'openHistory':
+        this.openHistory(msg.limit);
+        break;
+      case 'closeHistory':
+        this.closeHistory();
+        break;
       case 'ready':
         this.pageReady = true;
+        this.closeHistory();
         this.last = undefined;
         await this.post();
         break;

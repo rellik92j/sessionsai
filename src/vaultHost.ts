@@ -23,6 +23,7 @@ import type {
   TRANSITIONS,
   visibleBoardStatuses,
 } from '../vendor/vault/rules.cjs';
+import { ItemHistory, readItemHistory } from './vaultHistory';
 import { FolderProbe, vaultFolderProblem, vaultFolderState, VaultFolderState } from './vaultServer';
 import { buildLinkIndex, LinkIndex } from './vaultSessionLinks';
 
@@ -181,6 +182,8 @@ export class AgentVaultHost {
   /** Branch -> items, for the sessions' links (SA-437): built when the vault opens and on every change, dropped when it closes. */
   private linkIdx: LinkIndex | undefined;
   private readonly linkListeners = new Set<() => void>();
+  /** Reads of an item's history under way: each runs git in the vault's folder, so `stop()` waits for them. */
+  private readonly historyReads = new Set<Promise<unknown>>();
   /** The projects of the snapshot last received, while the vault is open. */
   private projectList: readonly ProjectSummary[] = [];
 
@@ -363,6 +366,25 @@ export class AgentVaultHost {
     return { item: snap.items.find((i) => i.key === key), items: snap.items };
   }
 
+  /**
+   * The item's latest `limit` changes from the vault's git history (SA-520), not queued behind writes. Undefined when
+   * the vault was closed, or another one opened, before the answer came, or when the key names nothing.
+   */
+  async history(key: string, limit: number): Promise<ItemHistory | undefined> {
+    const service = this.open();
+    const item = this.item(key);
+    if (this.current.kind !== 'open' || !item) {
+      return undefined;
+    }
+    const read = readItemHistory(service, this.current.root, item, limit, () => this.service === service);
+    this.historyReads.add(read);
+    try {
+      return await read;
+    } finally {
+      this.historyReads.delete(read);
+    }
+  }
+
   /** An attachment's stored path as an absolute path (core resolves one stored inside the vault against its folder). */
   resolveAttachment(stored: string): string {
     return this.open().resolveAttachment(stored);
@@ -488,6 +510,7 @@ export class AgentVaultHost {
     const service = this.service;
     this.service = undefined;
     await service?.close();
+    await Promise.allSettled([...this.historyReads]);
   }
 
   private async apply(reopen: boolean): Promise<void> {
