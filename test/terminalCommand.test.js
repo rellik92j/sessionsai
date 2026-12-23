@@ -257,6 +257,36 @@ const SPLIT = [
   ['"x --model haiku y"', '"\\"x --model haiku y\\""'],
 ];
 const exe = { kind: 'direct', exe: 'C:\\tools\\claude.exe', args: [] };
+const npm = { kind: 'npm', exe: 'C:\\npm\\claude.exe', args: [] };
+
+// What VS Code changes: it fills in variables before it quotes an array, and in a string too. The first two are agent
+// names that would add an option: nothing is left of the unset variable, so node-pty sees a quote at both ends; and the
+// backslash of ${/} makes the quote after it, which was escaped, end the quotes.
+const VARIABLES = [
+  ['${env:SA535_NOT_SET}"x --model haiku y"', '""$"{env:SA535_NOT_SET}\\"x --model haiku y\\""'],
+  ['"x ${/}" --model haiku y"', '"\\"x "$"{/}\\" --model haiku y\\""'],
+  ['${env:SA535_SET}', '""$"{env:SA535_SET}"'],
+  ['Read ${HOME} and $${/}', '"Read "$"{HOME} and $"$"{/}"'],
+  ['C:\\${/}\\', '"C:\\\\"$"{/}\\\\"'],
+  ['not closed "${', '"not closed \\""$"{"'],
+];
+
+/** VS Code's step (ConfigurationResolverExpression, 1.151.1): each ${…} with its braces in pairs, a value's own as well. */
+function vscodeFills(text, env, inside = []) {
+  const ids = [];
+  for (let at = text.indexOf('${'); at >= 0; ) {
+    let end = at + 2;
+    for (let open = 1; end < text.length && (open += { '{': 1, '}': -1 }[text[end]] ?? 0); end++);
+    if (end < text.length) ids.push(text.slice(at, end + 1));
+    at = text.indexOf('${', end < text.length ? end + 1 : at + 2);
+  }
+  for (const id of ids.filter((i) => !inside.includes(i))) {
+    const name = id.slice(2, -1);
+    const value = name === '/' ? '\\' : name.startsWith('env:') && name.length > 4 ? (env[name.slice(4)] ?? '') : id;
+    text = text.replaceAll(id, () => vscodeFills(value, env, [...inside, id]));
+  }
+  return text;
+}
 
 test('on Windows an argument the terminal would split makes the whole command line a quoted string (SA-535)', () => {
   for (const [text, quoted] of SPLIT) {
@@ -272,30 +302,61 @@ test('on Windows an argument the terminal would split makes the whole command li
   }
 });
 
+test('on Windows no ${…} in an argument reaches VS Code as a variable (SA-535)', () => {
+  for (const command of [exe, npm]) {
+    for (const [text, quoted] of VARIABLES) {
+      const line = (args) => claudeShell(command, args, 'win32').shellArgs;
+      assert.equal(line(claudeStartArgs({ agent: text })), `--agent ${quoted}`);
+      assert.equal(line(claudeStartArgs({ model: text })), `--model ${quoted}`);
+      assert.equal(line(claudeResumeArgs('id', {}, text)), `--resume id ${quoted}`);
+      assert.equal(vscodeFills(line([text]), { SA535_SET: 'filled in' }), quoted);
+    }
+  }
+});
+
+test("a variable in the claudeCommand setting's own words still works on Windows (SA-535)", () => {
+  const env = { DIR: 'C:\\a b\\', PLAIN: 'x' };
+  const line = (args, message) => claudeShell({ ...exe, args }, [message], 'win32', env).shellArgs;
+  // VS Code gets an array as before, and fills it in.
+  assert.deepEqual(line(['--add-dir', '${env:DIR}'], 'Go on'), ['--add-dir', '${env:DIR}', 'Go on']);
+  // In a string ${env:…} is filled in and quoted here, so its last backslash cannot undo the message's quotes.
+  const message = '"one two"';
+  const quoted = '"\\"one two\\""';
+  assert.equal(line(['--add-dir', '${env:DIR}'], message), `--add-dir "C:\\a b\\\\" ${quoted}`);
+  assert.equal(line(['--x=${env:PLAIN}-${env:PLAIN}', '${env:NOT_SET}'], message), `--x=x-x "" ${quoted}`);
+  assert.equal(claudeShell({ ...npm, args: ['${env:DIR}'] }, [], 'win32', env).shellArgs, '"C:\\a b\\\\"');
+  // Any other is left to VS Code, and one that is not whole within its word is no variable.
+  assert.equal(line(['${workspaceFolder}\\${env:PLAIN}'], message), `${'${workspaceFolder}'}\\x ${quoted}`);
+  assert.equal(line(['${env:'], '"a} b"'), '""$"{env:" "\\"a} b\\""');
+});
+
 test('an argument that arrives whole today keeps the array, and so does everything off Windows (SA-535)', () => {
   for (const text of ['Go on, please.', '', '"', '" "x', '"one"', '"one\ntwo"', '"x y" is it', 'is it "x y"', 'Say "x" and "y" now', 'C:\\a b\\', 'a \\"b c', 'one two\nthree', '%NAME% ^ & |']) {
     assert.deepEqual(claudeShell(exe, ['--resume', 'id', text], 'win32').shellArgs, ['--resume', 'id', text], text);
   }
   for (const platform of ['linux', 'darwin']) {
-    for (const [text] of SPLIT) {
+    for (const [text] of [...SPLIT, ...VARIABLES]) {
       assert.deepEqual(claudeShell({ ...exe, exe: 'claude' }, ['--agent', text, text], platform), { shellPath: 'claude', shellArgs: ['--agent', text, text] }, text);
     }
   }
 });
 
-test('a real program gets a message, an agent and a model in double quotes whole (SA-535)', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
+test('a real program gets a message, an agent and a model with quotes or variables whole (SA-535)', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-quoted-'));
   try {
     const got = path.join(root, 'got.json');
     const stub = path.join(root, 'stub.js');
     fs.writeFileSync(stub, `require('fs').writeFileSync(${JSON.stringify(got)}, JSON.stringify(process.argv.slice(2)));`);
-    for (const text of [...SPLIT.map(([t]) => t), '"ends with \\\\"', `"${'word '.repeat(1800)}end"`]) {
+    for (const text of [...[...SPLIT, ...VARIABLES].map(([t]) => t), '"ends with \\\\"', `"${'word '.repeat(1800)}end"`]) {
       const args = claudeNewSessionArgs({ agent: text, model: text }, 'Continued: A b', text);
-      const { shellPath, shellArgs } = claudeShell({ kind: 'direct', exe: process.execPath, args: [stub] }, args);
-      assert.equal(typeof shellArgs, 'string', text.slice(0, 40));
-      fs.rmSync(got, { force: true });
-      spawnSync(shellPath, [shellArgs], { cwd: root, argv0: `"${shellPath}"`, windowsVerbatimArguments: true, windowsHide: true, timeout: 60_000 });
-      assert.deepEqual(JSON.parse(fs.readFileSync(got, 'utf8')), args, text.slice(0, 40));
+      for (const kind of ['direct', 'npm']) {
+        const { shellPath, shellArgs } = claudeShell({ kind, exe: process.execPath, args: [stub] }, args);
+        assert.equal(typeof shellArgs, 'string', text.slice(0, 40));
+        fs.rmSync(got, { force: true });
+        const line = vscodeFills(shellArgs, { SA535_SET: 'filled in' });
+        spawnSync(shellPath, [line], { cwd: root, argv0: `"${shellPath}"`, windowsVerbatimArguments: true, windowsHide: true, timeout: 60_000 });
+        assert.deepEqual(JSON.parse(fs.readFileSync(got, 'utf8')), args, `${kind}: ${text.slice(0, 40)}`);
+      }
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

@@ -14524,7 +14524,7 @@ test('a message or an agent in double quotes reaches Claude Code as one argument
       assert.equal(t.sent, undefined, 'never typed');
       return t.shellArgs;
     };
-    // VS Code takes a string as it is on Windows, and only there.
+    // VS Code takes a string on Windows only.
     const given = (args) => (process.platform === 'win32' ? windowsCommandLine(args) : args);
     const text = '"one two" and "three"';
     assert.deepEqual(await run('sendMessage', session, text, 'claude', 'same', false), given(claudeResumeArgs(f.CLAUDE_ID, {}, text)));

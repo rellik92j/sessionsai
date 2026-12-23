@@ -178,18 +178,45 @@ function shimProgram(file: string, env: ClaudeCommandEnv): string[] | undefined 
   return /\.[cm]?js$/i.test(real) && node && /\.exe$/i.test(node) ? [node, ...flags.split(' ').filter(Boolean), real] : undefined;
 }
 
-/** `args` as one Windows command line, quoted by the rules a program's C runtime splits it by. */
+/**
+ * `args` as one Windows command line, quoted by the rules a program's C runtime splits it by. VS Code fills in variables
+ * such as `${env:X}` and `${/}` in a terminal's arguments after this, and a value can end the quotes it is put in. So no
+ * `${` is left on the line: a quote goes on each side of the `$`, which the program drops again.
+ */
 export function windowsCommandLine(args: readonly string[]): string {
-  return args.map((a) => (/^[^\s"]+$/.test(a) ? a : `"${a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`)).join(' ');
+  return args
+    .map((a) => {
+      if (/^[^\s"]+$/.test(a) && !a.includes('${')) {
+        return a;
+      }
+      const escaped = a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)\$\{/g, (_, slashes: string) => `${slashes}${slashes}"$"{`);
+      return `"${escaped.replace(/(\\+)$/, '$1$1')}"`;
+    })
+    .join(' ');
 }
 
 /**
- * Whether VS Code's terminal would split `arg` on Windows. This copies the rule of its library, node-pty
- * (argsToCommandLine, read in VS Code 1.151.1): an argument with a space or tab gets quotes, except when it already
- * starts and ends with one. The e2e scenario send-to-cli-message-in-quotes notices if that changes.
+ * A word of the claudeCommand setting for a windowsCommandLine. Its variables are the user's own and still work.
+ * `${env:NAME}` is filled in here as VS Code does it (nothing when unset), so its value is quoted with the rest. Any
+ * other is left for VS Code with no quotes round it, where a value that ends with a backslash cannot undo the quotes of
+ * what follows; one with a space is then split. Only a variable that is whole within the word counts.
  */
-function terminalSplits(arg: string): boolean {
-  return arg.startsWith('"') && arg.endsWith('"') && /[ \t]/.test(arg);
+function settingWord(word: string, env: NodeJS.ProcessEnv): string {
+  const parts = word.split(/(\$\{(?!env:[^{}])[^{}]*\})/);
+  const own = (text: string) => windowsCommandLine([text.replace(/\$\{env:([^{}]+)\}/g, (_, name: string) => env[name] ?? '')]);
+  return parts.map((part, i) => (i % 2 ? part : part || parts.length === 1 ? own(part) : '')).join('');
+}
+
+/**
+ * Whether `arg` must be quoted here on Windows, since VS Code's terminal would split or change it. Two things happen to
+ * an argument in an array, in this order (read in VS Code 1.151.1):
+ * - VS Code fills in variables (`${…}`), so what is checked here is not yet what is quoted: any `${` counts.
+ * - Its library, node-pty (argsToCommandLine), puts quotes round an argument with a space or tab, except when it already
+ *   starts and ends with one.
+ * The e2e scenario send-to-cli-message-in-quotes notices if either changes.
+ */
+function needsQuotingHere(arg: string): boolean {
+  return arg.includes('${') || (arg.startsWith('"') && arg.endsWith('"') && /[ \t]/.test(arg));
 }
 
 /** The terminal options claudeShell gives. */
@@ -201,20 +228,26 @@ export interface ClaudeShell {
 
 /**
  * What a terminal starts for `command` with `args` after its own. For npm's shim, and on Windows when VS Code would split
- * an argument (a message, or an agent's name from a repo, which could then add options), the command line is quoted here
- * and passed as a string, which VS Code takes as it is on Windows only. For a script this is the last check on every
- * start: its own path and each argument must be text cmd.exe cannot act on, so one that a caller did not clear throws
- * rather than runs. `cwd` is there only when the lookup chose the folder, and then goes before the caller's own.
+ * or change one of `args` (a message, or an agent's name from a repo, which could then add options), the command line is
+ * quoted here and passed as a string. VS Code takes a string on Windows only, and there it too gets its variables filled
+ * in first, so none may be left in `args` (windowsCommandLine); those in the setting's own words still work
+ * (settingWord). For a script this is the last check on every start: its own path and each argument must be text cmd.exe
+ * cannot act on, so one that a caller did not clear throws rather than runs. `cwd` is there only when the lookup chose
+ * the folder, and then goes before the caller's own.
  */
-export function claudeShell(command: ClaudeCommand, args: readonly string[], platform: NodeJS.Platform = process.platform): ClaudeShell {
+export function claudeShell(
+  command: ClaudeCommand,
+  args: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): ClaudeShell {
   if (command.kind === 'script' && [...scriptPaths(command), ...args].some((a) => unsafeInScript(a) !== undefined)) {
     throw new Error('Claude Code was not started: its command line has a character the Windows command prompt could act on.');
   }
-  const all = [...command.args, ...args];
-  const quoteHere = command.kind === 'npm' || (platform === 'win32' && all.some(terminalSplits));
+  const quoteHere = command.kind === 'npm' || (platform === 'win32' && args.some(needsQuotingHere));
   return {
     shellPath: command.exe,
-    shellArgs: quoteHere ? windowsCommandLine(all) : all,
+    shellArgs: quoteHere ? [...command.args.map((w) => settingWord(w, env)), windowsCommandLine(args)].filter(Boolean).join(' ') : [...command.args, ...args],
     ...(command.cwd === undefined ? {} : { cwd: command.cwd }),
   };
 }
