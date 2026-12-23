@@ -313,6 +313,17 @@
         "key": "ctrl+0",
         "mac": "cmd+0",
         "when": "claudeSessions.transcriptFocus && activeWebviewPanelId == 'claudeSessions.transcript'"
+      },
+      {
+        "command": "runCommands",
+        "key": "escape",
+        "when": "inQuickInput && claudeSessions.vaultRowPicker && view.claudeSessions.vault.visible",
+        "args": {
+          "commands": [
+            "workbench.action.closeQuickOpen",
+            "claudeSessions.vault.focus"
+          ]
+        }
       }
     ],
     "menus": {
@@ -606,27 +617,27 @@
         },
         {
           "command": "claudeSessions.vault.row.open",
-          "when": "webviewId == 'claudeSessions.vaultTab' && webviewSection == 'vaultItem'",
+          "when": "(webviewId == 'claudeSessions.vaultTab' || webviewId == 'claudeSessions.vault') && webviewSection == 'vaultItem'",
           "group": "1_open@1"
         },
         {
           "command": "claudeSessions.vault.row.status",
-          "when": "webviewId == 'claudeSessions.vaultTab' && webviewSection == 'vaultItem'",
+          "when": "(webviewId == 'claudeSessions.vaultTab' || webviewId == 'claudeSessions.vault') && webviewSection == 'vaultItem'",
           "group": "2_change@1"
         },
         {
           "command": "claudeSessions.vault.row.priority",
-          "when": "webviewId == 'claudeSessions.vaultTab' && webviewSection == 'vaultItem'",
+          "when": "(webviewId == 'claudeSessions.vaultTab' || webviewId == 'claudeSessions.vault') && webviewSection == 'vaultItem'",
           "group": "2_change@2"
         },
         {
           "command": "claudeSessions.vault.row.assignee",
-          "when": "webviewId == 'claudeSessions.vaultTab' && webviewSection == 'vaultItem'",
+          "when": "(webviewId == 'claudeSessions.vaultTab' || webviewId == 'claudeSessions.vault') && webviewSection == 'vaultItem'",
           "group": "2_change@3"
         },
         {
           "command": "claudeSessions.vault.row.labels",
-          "when": "webviewId == 'claudeSessions.vaultTab' && webviewSection == 'vaultItem'",
+          "when": "(webviewId == 'claudeSessions.vaultTab' || webviewId == 'claudeSessions.vault') && webviewSection == 'vaultItem'",
           "group": "2_change@4"
         },
         {

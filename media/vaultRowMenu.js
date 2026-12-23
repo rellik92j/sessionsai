@@ -1,4 +1,5 @@
-// The right-click menu of the agent vault's rows and cards, and where the keyboard goes after an edit made from it (SA-498).
+// The right-click menu of the agent vault's rows and cards, in the vault's tab (SA-498) and in the Agent Vault view (SA-513),
+// and where the keyboard goes after an edit made from it.
 // The page loads it before its own script, as `window.SessionsVaultRowMenu`; test/vaultRowMenu.test.js requires it as a module.
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -50,19 +51,22 @@
    * Returns `kept`, the keyboard's mark when it stayed on the row, or `to`, the mark of what it went to instead.
    */
   function redrawEdited({ list, place, draw, row, key, section }) {
-    const drawn = () => list.querySelector(`${row}[data-key="${CSS.escape(key)}"]`);
+    const drawn = () => [...list.querySelectorAll(`${row}[data-key="${CSS.escape(key)}"]`)];
     const keysIn = (inside) => [...list.querySelectorAll(`${inside} ${row}`)].map((x) => x.dataset.key);
-    const was = drawn();
-    const from = was && section(was);
-    const keys = from && keysIn(from.inside);
+    // In the view a ready item shows twice: in Ready, and in its status group.
+    const were = drawn().map((el) => {
+      const at = section(el);
+      return { ...at, group: el.closest('.group')?.dataset.group, keys: keysIn(at.inside) };
+    });
     const went = {};
     place.redraw(draw, (mark) => {
+      const from = were.find((w) => w.group === mark.group) ?? were[0];
       if (mark.key !== key || !from) return mark;
-      if (drawn()) {
+      if (drawn().length) {
         went.kept = mark;
         return mark;
       }
-      const next = besideEdited(keys, key, new Set(keysIn(from.inside)));
+      const next = besideEdited(from.keys, key, new Set(keysIn(from.inside)));
       const el = next
         ? list.querySelector(`${from.inside} ${row}[data-key="${CSS.escape(next)}"]`)
         : from.toggle && list.querySelector(`[data-toggle="${CSS.escape(from.toggle)}"]`);

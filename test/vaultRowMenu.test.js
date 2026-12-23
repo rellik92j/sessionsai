@@ -1,7 +1,10 @@
-// SA-498: the right-click menu of the agent vault's rows and cards, and where the keyboard goes after an edit made from it
-// (media/vaultRowMenu.js, loaded by the pages as is).
+// SA-498, SA-513: the right-click menu of the agent vault's rows and cards, and where the keyboard goes after an edit made
+// from it (media/vaultRowMenu.js, loaded by both pages as is). The rows are synthetic.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 const { besideEdited, menuPoint, opensMenuOnMac } = require('../media/vaultRowMenu.js');
 
 test('after an edit takes its row away, the keyboard goes to the next one left, else to the one before (SA-498)', () => {
@@ -25,4 +28,102 @@ test('Shift+F10 opens the menu from the page on a Mac only, just under the row a
   assert.deepEqual(menuPoint({ left: 20.4, bottom: 150.6 }, list), { clientX: 20, clientY: 151 });
   assert.deepEqual(menuPoint({ left: -300, bottom: 40 }, list), { clientX: 10, clientY: 100 }, 'a row above the list');
   assert.deepEqual(menuPoint({ left: 900, bottom: 5000 }, list), { clientX: 510, clientY: 600 }, 'a card below it and to the right');
+});
+
+// ---------- which row has the keyboard after an edit in the Agent Vault view (SA-513) ----------
+
+/**
+ * The view's list, drawn from `draw()`'s groups (each `{ group, keys }`, or with `shut` for a collapsed one), in the
+ * page's own keepPlace. It knows only the selectors the pages use.
+ */
+function sidebarList(draw) {
+  const document = { body: {}, activeElement: null, hasFocus: () => true, addEventListener: (_type, fn) => (document.focusin = fn), getElementById: () => null };
+  const window = { addEventListener() {} };
+  const context = vm.createContext({ window, document, CSS: { escape: (s) => s } });
+  for (const f of ['vaultPage.js', 'vaultRowMenu.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'media', f), 'utf8'), context, { filename: f });
+  let els = [];
+  const element = (dataset, group) => ({
+    dataset,
+    isConnected: true,
+    getBoundingClientRect: () => ({ top: 0, bottom: 20 }),
+    closest: (s) => (s === '.group' ? { dataset: { group } } : null),
+    focus() {
+      document.activeElement = this;
+      document.focusin({ target: this });
+    },
+  });
+  const matches = (el, selector) => {
+    const { group, rest } = /^(?:\.group\[data-group="(?<group>[^"]+)"\] )?(?<rest>.+)$/.exec(selector).groups;
+    if (group && el.closest('.group').dataset.group !== group) return false;
+    const [, name, value] = /\[data-(\w+)(?:="([^"]+)")?\]$/.exec(rest) ?? [];
+    if (value) return el.dataset[name] === value;
+    return rest === '.group-header' ? !!el.dataset.toggle : !!el.dataset.key;
+  };
+  const list = {
+    scrollTop: 0,
+    scrollLeft: 0,
+    getBoundingClientRect: () => ({ top: 0, bottom: 500 }),
+    contains: (el) => els.includes(el),
+    querySelectorAll: (s) => els.filter((el) => s.split(', ').some((one) => matches(el, one))),
+    querySelector: (s) => list.querySelectorAll(s)[0] ?? null,
+  };
+  const box = element({ id: 'q' });
+  const drawList = () => {
+    if (els.includes(document.activeElement)) document.activeElement = null;
+    els = draw().flatMap(({ group, keys, shut }) => [element({ toggle: group }, group), ...(shut ? [] : keys.map((key) => element({ key }, group)))]);
+  };
+  const place = window.SessionsVaultPage.keepPlace({ list, row: '.row[data-key]', header: '.group-header', whenEmpty: () => box });
+  const section = (el) => ({ inside: `.group[data-group="${el.closest('.group').dataset.group}"]`, toggle: el.closest('.group').dataset.group });
+  drawList();
+  return {
+    focus: (group, key) => list.querySelector(`.group[data-group="${group}"] .row[data-key="${key}"]`).focus(),
+    edited: (key) => context.SessionsVaultRowMenu.redrawEdited({ list, place, draw: drawList, row: '.row', key, section }),
+    redraw: () => place.redraw(drawList),
+    /** Where the keyboard is: 'group/key', the group of a heading, or the filter box. */
+    on() {
+      const el = document.activeElement;
+      return el === box ? 'filter' : el && [el.closest('.group').dataset.group, el.dataset.key].filter(Boolean).join('/');
+    },
+  };
+}
+
+test('in the sidebar, the keyboard stays in the section the menu was opened in, else goes to the item, else beside it (SA-513)', () => {
+  const BEFORE = [{ group: 'ready', keys: ['A-1', 'A-2', 'A-3'] }, { group: 'in_progress', keys: ['A-4'] }, { group: 'todo', keys: ['A-1', 'A-2', 'A-3', 'A-5'] }, { group: 'done', keys: ['A-9'], shut: true }];
+  const ready = (...keys) => ({ group: 'ready', keys });
+  const progress = (...keys) => ({ group: 'in_progress', keys });
+  const todo = (...keys) => ({ group: 'todo', keys });
+  const done = (...keys) => ({ group: 'done', keys, shut: true });
+  for (const [what, from, key, after, on] of [
+    ['a new priority, from Ready', 'ready', 'A-2', [ready('A-2', 'A-1', 'A-3'), progress('A-4'), todo('A-1', 'A-2', 'A-3', 'A-5'), done('A-9')], 'ready/A-2'],
+    ['a new priority, from its status group', 'todo', 'A-2', BEFORE, 'todo/A-2'],
+    ['started, from Ready: the item', 'ready', 'A-2', [ready('A-1', 'A-3'), progress('A-4', 'A-2'), todo('A-1', 'A-3', 'A-5'), done('A-9')], 'in_progress/A-2'],
+    ['back to do, from In Progress: its status group, not Ready', 'in_progress', 'A-4', [ready('A-1', 'A-2', 'A-3', 'A-4'), progress(), todo('A-1', 'A-2', 'A-3', 'A-4', 'A-5'), done('A-9')], 'todo/A-4'],
+    ['the same with To Do collapsed: Ready', 'in_progress', 'A-4', [ready('A-1', 'A-2', 'A-3', 'A-4'), progress(), { ...todo('A-1', 'A-2', 'A-3', 'A-4', 'A-5'), shut: true }, done('A-9')], 'ready/A-4'],
+    ['done, from Ready: the next one there', 'ready', 'A-2', [ready('A-1', 'A-3'), progress('A-4'), todo('A-1', 'A-3', 'A-5'), done('A-9', 'A-2')], 'ready/A-3'],
+    ['done, from its status group: the next one there', 'todo', 'A-3', [ready('A-1', 'A-2'), progress('A-4'), todo('A-1', 'A-2', 'A-5'), done('A-9', 'A-3')], 'todo/A-5'],
+    ['done, the last one there: the one before', 'ready', 'A-3', [ready('A-1', 'A-2'), progress('A-4'), todo('A-1', 'A-2', 'A-5'), done('A-9', 'A-3')], 'ready/A-2'],
+    ['done, the only one there: the heading', 'in_progress', 'A-4', [ready('A-1', 'A-2', 'A-3'), progress(), todo('A-1', 'A-2', 'A-3', 'A-5'), done('A-9', 'A-4')], 'in_progress'],
+    ['the same with a filter, which leaves the heading out: the nearest row', 'in_progress', 'A-4', [ready('A-1', 'A-2', 'A-3'), todo('A-1', 'A-2', 'A-3', 'A-5'), done('A-9', 'A-4')], 'todo/A-1'],
+    ['nothing left that matches the filter', 'todo', 'A-5', [], 'filter'],
+  ]) {
+    let groups = BEFORE;
+    const list = sidebarList(() => groups);
+    list.focus(from, key);
+    groups = after;
+    list.edited(key);
+    assert.equal(list.on(), on, what);
+  }
+});
+
+test('in the sidebar, an edit of a row the keyboard has since left moves nothing, and a change on disk goes to the status group too (SA-513)', () => {
+  let groups = [{ group: 'ready', keys: ['A-1', 'A-2'] }, { group: 'in_progress', keys: ['A-4'] }, { group: 'todo', keys: ['A-1', 'A-2'] }];
+  const list = sidebarList(() => groups);
+  list.focus('todo', 'A-1');
+  groups = [{ group: 'ready', keys: ['A-1'] }, { group: 'in_progress', keys: ['A-4'] }, { group: 'todo', keys: ['A-1'] }];
+  list.edited('A-2');
+  assert.equal(list.on(), 'todo/A-1');
+  list.focus('in_progress', 'A-4');
+  groups = [{ group: 'ready', keys: ['A-1', 'A-4'] }, { group: 'in_progress', keys: [] }, { group: 'todo', keys: ['A-1', 'A-4'] }];
+  list.redraw();
+  assert.equal(list.on(), 'todo/A-4');
 });

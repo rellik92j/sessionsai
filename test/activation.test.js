@@ -1116,6 +1116,20 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.deepEqual(model.groups.find((g) => g.status === 'todo').rows.map((r) => [r.key, r.assignee]), [['DEMO-1', undefined], ['DEMO-2', 'ext-worker@a-branch']]);
     assert.equal(view.description, '1 ready');
 
+    // A row's menu runs the vault tab's commands (SA-513), told apart by the webview it was in: only a picker of the
+    // view's rows switches its Escape key binding on.
+    const contexts = [];
+    state.commands.setContext = (key, on) => void (key === 'claudeSessions.vaultRowPicker' && contexts.push(on));
+    let pickers = 0;
+    const { showQuickPick } = vscode.window;
+    vscode.window.showQuickPick = async () => void pickers++;
+    for (const [webview, seen] of [['claudeSessions.vaultTab', []], ['claudeSessions.vault', [true, false]]]) {
+      await state.commands['claudeSessions.vault.row.priority']({ webview, webviewSection: 'vaultItem', vaultItemKey: 'DEMO-1', vaultRoot: open().state.root });
+      assert.deepEqual(contexts, seen, webview);
+    }
+    assert.equal(pickers, 2);
+    vscode.window.showQuickPick = showQuickPick;
+
     // A row opens the item's panel (SA-435), not its file.
     state.onPanel = (p) => (p.visible = true);
     const warnings = [];
@@ -1364,6 +1378,11 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     view.visible = false;
     visibility();
     assert.deepEqual(state.errors, []);
+
+    // The extension stops: the Escape key binding is off, whatever was open.
+    contexts.length = 0;
+    await deactivateBundle();
+    assert.deepEqual(contexts, [false]);
   } finally {
     await svc.stopWatching();
     // SA-464: however the test ended, the window closes. A view or panel still holding the vault (a test that failed
