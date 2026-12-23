@@ -169,6 +169,30 @@ function startsItem(entry: HistoryEntry): boolean {
   });
 }
 
+/**
+ * The index of the change the item starts at, or -1. A file copied byte for byte has no lines in git's patch for core to
+ * read its paths from, and neither has a change of file mode, so core gives both an empty path. The changes on either
+ * side tell them apart: only across a copy does the file have another path before than after. With no older change on
+ * the page, as when the copy is its last row, it cannot be told yet: the row reads as a save with no visible change, and
+ * Show Older Changes puts it right, except at `HISTORY_MAX`, where there is no larger page.
+ */
+function itemStart(entries: HistoryEntry[]): number {
+  /** Where the file was before the changes seen so far. */
+  let from: string | undefined;
+  return entries.findIndex((entry, i) => {
+    if (startsItem(entry)) {
+      return true;
+    }
+    const file = entry.files[0];
+    if (file?.path === '') {
+      const older = entries.slice(i + 1).find((e) => e.files[0]?.path)?.files[0].path;
+      return from !== undefined && older !== undefined && older !== from;
+    }
+    from = file ? (file.fromPath ?? file.path) : from;
+    return false;
+  });
+}
+
 function fileLines(file: FileChange, at: string, comments: ItemComments): HistoryLine[] {
   const lines: HistoryLine[] = [];
   const kind = KIND_TEXT[file.kind];
@@ -204,7 +228,7 @@ export function historyRow(entry: HistoryEntry, comments: ItemComments = []): Hi
 
 /** A page of commits as the section shows it, ending with the item's own first change. */
 function pageRows(page: HistoryPage, comments: ItemComments | undefined, limit: number): ItemHistory {
-  const start = page.entries.findIndex(startsItem);
+  const start = itemStart(page.entries);
   const own = start < 0 ? page.entries : page.entries.slice(0, start);
   const rows = own.map((e) => historyRow(e, comments));
   if (start >= 0) {

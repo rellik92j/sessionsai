@@ -301,6 +301,52 @@ test("a file copied by hand under a new key, with the same id, leaves out the ot
   assert.deepEqual([texts(history), history.more, history.capped], [[['Created']], false, false]);
 });
 
+for (const [where, make] of [['a vault', makeVault], ['a folder of a larger repository', makeNestedVault]]) {
+  test(`in ${where}, a file copied byte for byte and given its key later leaves out the other item's changes`, async () => {
+    const root = await make();
+    const { host } = await openHost(root);
+    await host.updateItem('SA-1', { description: TEXT });
+    await host.transition('SA-1', 'in_progress');
+    editFile(root, 'SA-1', 'SA-9', (t) => t);
+    commitAll(root, 'By hand');
+    editFile(root, 'SA-9', 'SA-9', (t) => t.replace('key: SA-1', 'key: SA-9'));
+    commitAll(root, 'By hand');
+    await waitFor(() => host.item('SA-9'), 'the copy');
+    const page = await host.service.getHistory({ key: 'SA-9', limit: 25 });
+    assert.deepEqual([page.entries.length, page.entries[1].files[0].path], [5, ''], 'git did not follow the copy');
+    const history = await host.history('SA-9', 25);
+    assert.deepEqual([history.rows.length, texts(history)[1], history.more, history.capped], [2, ['Created'], false, false]);
+  });
+
+  test(`in ${where}, a change of file mode is not where the item starts`, async () => {
+    const root = await make();
+    const { host } = await openHost(root);
+    await host.transition('SA-1', 'in_progress');
+    fs.chmodSync(path.join(root, 'items', 'SA-1.md'), 0o755);
+    execFileSync('git', ['update-index', '--chmod=+x', 'items/SA-1.md'], { cwd: root });
+    execFileSync('git', ['commit', '--quiet', '-m', 'By hand'], { cwd: root });
+    await host.addComment('SA-1', 'A synthetic comment', 'reviewer');
+    assert.equal((await host.service.getHistory({ key: 'SA-1', limit: 25 })).entries[1].files[0].path, '');
+    const rows = texts(await host.history('SA-1', 25));
+    assert.equal(rows.length, 4);
+    assert.deepEqual([rows[1], rows[3]], [['Saved with no visible change'], ['Created']]);
+  });
+}
+
+test('a byte-for-byte copy on the last row of a page is put right by the older changes', async () => {
+  const root = await makeVault();
+  editFile(root, 'SA-1', 'SA-9', (t) => t);
+  commitAll(root, 'By hand');
+  editFile(root, 'SA-9', 'SA-9', (t) => t.replace('key: SA-1', 'key: SA-9'));
+  commitAll(root, 'By hand');
+  addCommits(root, 23, () => 9);
+  const { host } = await openHost(root);
+  const first = await host.history('SA-9', 25);
+  assert.deepEqual([first.rows.length, texts(first)[24], first.more], [25, ['Saved with no visible change'], true]);
+  const more = await host.history('SA-9', 50);
+  assert.deepEqual([more.rows.length, texts(more)[24], more.more, more.capped], [25, ['Created'], false, false]);
+});
+
 test('in a folder of a larger repository, an item made in the commit that trashed one like it starts there', async () => {
   const inside = await makeNestedVault();
   const { host } = await openHost(inside);
