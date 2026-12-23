@@ -47,7 +47,7 @@ const probe = {
   isFile: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isFile(),
 };
 
-const ENTRY = { execPath: '/opt/vscode/code', serverPath: '/ext/vendor/vault/mcp-server.cjs', vaultDir: '/vaults/agent', history: true };
+const ENTRY = { execPath: '/opt/vscode/code', serverPath: '/ext/dist/vaultServerMain.js', vaultDir: '/vaults/agent', history: true };
 
 test('the agent-vault entry: VS Code as Node, the bundled server, and every variable the server needs', () => {
   assert.equal(AGENT_VAULT_SERVER, 'agent-vault');
@@ -55,7 +55,7 @@ test('the agent-vault entry: VS Code as Node, the bundled server, and every vari
   assert.deepEqual(entry, {
     type: 'stdio',
     command: '/opt/vscode/code',
-    args: ['/ext/vendor/vault/mcp-server.cjs'],
+    args: ['/ext/dist/vaultServerMain.js'],
     env: { VAULT_DIR: '/vaults/agent', VAULT_GIT: '1', ELECTRON_RUN_AS_NODE: '1' },
   });
   // No repository to commit to: said outright, so a VAULT_GIT in the user's own environment never decides.

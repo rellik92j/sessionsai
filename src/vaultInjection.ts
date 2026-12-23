@@ -14,6 +14,7 @@ import {
   mcpConfigFileName,
   mcpConfigJson,
   readEmbedVersion,
+  SERVER_MAIN_PATH,
   VAULT_FOLDER_SETTING,
   vaultFolderProblem,
   vaultFolderState,
@@ -160,13 +161,14 @@ export class VaultInjection {
 
   /** The value for `folder`, which has passed the checks; undefined, after saying why, when the bundle is missing. */
   private build(folder: string, quiet = false): VaultInjectionValue | undefined {
-    const serverPath = path.join(this.context.extensionUri.fsPath, BUNDLED_SERVER_PATH);
-    if (!probe.isFile(serverPath)) {
-      this.sayOnce(`no-server`, `The bundled server is missing from the extension (${serverPath}).`, quiet);
+    const [serverPath, bundled] = [SERVER_MAIN_PATH, BUNDLED_SERVER_PATH].map((p) => path.join(this.context.extensionUri.fsPath, p));
+    const missing = [bundled, serverPath].find((p) => !probe.isFile(p));
+    if (missing) {
+      this.sayOnce(`no-server`, `The bundled server is missing from the extension (${missing}).`, quiet);
       return undefined;
     }
     const v = this.embedVersion();
-    const history = gitRepoOf(folder) !== undefined || !!process.env.GIT_DIR;
+    const history = gitRepoOf(folder) !== undefined;
     return {
       json: mcpConfigJson(agentVaultEntry({ execPath: process.execPath, serverPath, vaultDir: folder, history })),
       record: { version: v?.version ?? 'unknown', ...(v?.sha ? { sha: v.sha } : {}), folder, at: Date.now() },

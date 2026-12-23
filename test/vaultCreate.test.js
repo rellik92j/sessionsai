@@ -9,7 +9,7 @@ const path = require('node:path');
 const Module = require('module');
 const { connect } = require('./helpers/mcpClient');
 const { checkFolder, createVault, CreateError, emailProblem, gitSetup, keyProblem, nameProblem, PROTOCOL_TEMPLATE_PATH, startHistory, suggestKey } = require('../out/vaultCreate');
-const { agentVaultEntry, BUNDLED_SERVER_PATH, gitRepoOf } = require('../out/vaultServer');
+const { agentVaultEntry, gitRepoOf, SERVER_MAIN_PATH } = require('../out/vaultServer');
 
 const EXT = path.join(__dirname, '..');
 const { VaultService } = require('../vendor/vault/host.cjs');
@@ -262,7 +262,7 @@ test('history: no name, broken signing, no Git, and a Git that never answers', a
 // ------------------------------------------------------------------ the text and the server
 
 /** The bundled server on `dir`, as SessionsAI gives it to a session. */
-const serve = (dir) => connect(agentVaultEntry({ execPath: process.execPath, serverPath: path.join(EXT, BUNDLED_SERVER_PATH), vaultDir: dir, history: gitRepoOf(dir) !== undefined }));
+const serve = (dir) => connect(agentVaultEntry({ execPath: process.execPath, serverPath: path.join(EXT, SERVER_MAIN_PATH), vaultDir: dir, history: gitRepoOf(dir) !== undefined }));
 
 test('the PROTOCOL.md text matches the bundled server: its tools, their arguments, the statuses and the HANDOFF', async () => {
   const dir = folder();
@@ -590,6 +590,7 @@ test("VS Code started with one of Git's own repository variables: nothing is ask
     GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(repo, '.git', 'objects'),
     GIT_COMMON_DIR: path.join(repo, '.git'),
     GIT_CONFIG: path.join(repo, '.git', 'config'),
+    GIT_REFERENCE_BACKEND: `files://${path.join(repo, '.git')}`,
   };
   for (const [name, value] of Object.entries(vars)) {
     const dir = folder();

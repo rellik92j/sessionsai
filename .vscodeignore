@@ -1,5 +1,5 @@
-# Everything the extension needs at runtime is bundled into dist/extension.js by esbuild,
-# except the codicon font, which the webviews load as a file.
+# Everything the extension needs at runtime is bundled into dist/ by esbuild, except the codicon font, which the
+# webviews load as a file, and vendor/vault/.
 src/**
 test/**
 scripts/**

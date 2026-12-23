@@ -13,6 +13,8 @@ export const AGENT_VAULT_SERVER = 'agent-vault';
 
 /** Where the bundled server is, relative to the extension's folder (synced by scripts/sync-vault.mjs). */
 export const BUNDLED_SERVER_PATH = 'vendor/vault/mcp-server.cjs';
+/** What an entry starts: it takes Git's repository variables out of its environment, then runs that server (vaultServerMain.ts). */
+export const SERVER_MAIN_PATH = 'dist/vaultServerMain.js';
 /** The bundled files' manifest, which names the server's version and build. */
 export const BUNDLED_MANIFEST_PATH = 'vendor/vault/embed-manifest.json';
 
@@ -133,8 +135,8 @@ export function gitRepoOf(dir: string): string | undefined {
  *
  * `VAULT_GIT` is 1 for every vault in a Git repository (TV's review of SA-423: every write is committed). For one in none
  * it is 0 (SA-499): there is nothing to commit to, and with 1 the server tells agents that every write is committed. It
- * is always given, so one in the user's environment never decides. A `GIT_DIR` in VS Code's environment counts as a
- * repository (vaultInjection.ts), since Git commits to the one it names.
+ * is always given, so one in the user's environment never decides. A repository a `GIT_DIR` names doesn't count: the
+ * server's Git never sees that variable (SERVER_MAIN_PATH, SA-554).
  */
 export function agentVaultEntry(o: { execPath: string; serverPath: string; vaultDir: string; history: boolean }): McpStdioEntry {
   return {

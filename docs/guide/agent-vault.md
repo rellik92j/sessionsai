@@ -31,7 +31,7 @@ SessionsAI changes nothing in these, and lets you pick another folder:
 - **A folder that is already an agent vault.** SessionsAI offers **Use This Vault**, which only sets the folder setting.
 - **A vault with no `PROTOCOL.md`**, since it may be your personal vault, and a folder inside another vault.
 
-If Git itself started VS Code, such as to write a commit message, SessionsAI may refuse to create a vault at all, since Git would then use that repository for it. Close VS Code, open it yourself, and try again.
+If Git itself started VS Code, such as to write a commit message, SessionsAI may refuse to create a vault at all, since Git would then use that repository for it. Close VS Code, open it yourself, and try again. A vault you already have still works then, and its changes go only to its own repository.
 
 ## Turning it on
 

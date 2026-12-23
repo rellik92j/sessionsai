@@ -76,6 +76,7 @@ import {
 } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, logChat, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
+import { requireOnOwnRepo } from './vaultGitEnv';
 import { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH, VaultModules } from './vaultHost';
 import { personalVaultConfirmed, VaultConfigFile, VaultInjection } from './vaultInjection';
 import {
@@ -444,7 +445,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const vault = new VaultInjection(context, logChat);
   // The agent vault for the vault views (SA-433): one per window. Creating it loads nothing; host.cjs is required from
   // the extension's folder on the first view's acquire(), and the vault is watched only while a view holds it.
-  const loadVaultHost = (): VaultModules['host'] => require(path.join(context.extensionUri.fsPath, BUNDLED_HOST_PATH));
+  const loadVaultHost = (): VaultModules['host'] =>
+    requireOnOwnRepo(path.join(context.extensionUri.fsPath, BUNDLED_HOST_PATH)) as VaultModules['host'];
   const vaultProbe: FolderProbe = {
     isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
     isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),

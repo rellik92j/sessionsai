@@ -65,12 +65,19 @@ from the `.vsix`, or if a type file would ship.
 `src/vaultHost.ts` (`AgentVaultHost`) is the one place that loads `host.cjs`. There is one per window, made at
 activation, and making it loads nothing.
 
-- **Loaded on first use.** The first `acquire()` that has a vault to open `require`s `host.cjs` and `rules.cjs` from
+- **Loaded on first use.** The first `acquire()` that has a vault to open loads `host.cjs` and `rules.cjs` from
   the extension's folder by a computed path, so esbuild leaves them out of `dist/extension.js`. The activation test
   checks that neither is loaded at activation and that the bundle holds no `VaultService`.
 - **Types only from the `.d.cts` files.** `src/vaultHost.ts` imports the named types (`Item`, `Status`, `VaultService`
   and the rest) with `import type` from `../vendor/vault/host.cjs` and `rules.cjs`. Both compilers erase those imports;
   a value import there would pull the whole core into the bundle.
+- **Git stays in the vault's repository (SA-554).** Core runs `git` with the environment of the process it is in, so a
+  variable that names another repository, such as the `GIT_INDEX_FILE` Git gives its editor, would send the vault's
+  commits there. `requireOnOwnRepo` (`src/vaultGitEnv.ts`) loads `host.cjs` with an `execFile` that leaves those
+  variables (`REPO_VARS`) out. The extension host's `process.env` is every extension's and is never changed. For the
+  server, a session's entry starts `dist/vaultServerMain.js`, which removes them from its own process and then loads
+  `mcp-server.cjs`: an entry's `env` can set a variable but not take one out, and Git fails on an empty one.
+  `test/vaultGitEnv.test.js` tries every variable on both, and fails when a pin starts processes some other way.
 - **The folder.** The same `claudeSessions.agentVault.folder` setting and check as the vault server. A folder with no
   `PROTOCOL.md` opens only if the user already chose Use It for it; nothing here asks. A refused folder leaves the host
   in state `refused`, with the reason the views show.
