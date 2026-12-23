@@ -200,6 +200,7 @@ function harness(opts = {}) {
     isDirectory: (p) => (opts.dirs ?? [REPO]).includes(p),
     isFile: (p) => (opts.protocolFiles ?? [path.join(VAULT, 'PROTOCOL.md')]).includes(p),
     vaultFolder: () => (typeof opts.vault === 'function' ? opts.vault(calls) : 'vault' in opts ? opts.vault : VAULT),
+    realFolder: (p) => (opts.realFolder ? opts.realFolder(p) : p),
     terminalRefusal: (agent, repo) => (assert.equal(repo, REPO), (calls.refusalFor = [...(calls.refusalFor ?? []), agent]), opts.refusal?.(agent)),
     readFile: (p) => files[p],
     folderCandidates: () => opts.candidates ?? [],
@@ -625,6 +626,24 @@ test('a vault folder changed while the worktree was made stops the start, and th
   assert.deepEqual(h.calls.warn, [CHANGED, CHANGED]);
   assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }]);
   assert.deepEqual(h.calls.ask, [], 'no start was recorded');
+});
+
+test("a worktree is recorded with the vault's real folder as the start began, or as unresolved, never without one (SA-548)", async () => {
+  const wt = path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123');
+  const real = path.resolve('/agent vaults/real');
+  let leadsTo = real;
+  for (const kept of [false, true]) {
+    leadsTo = real;
+    // The link is pointed elsewhere while the start runs. `kept`: a start that ran nothing and could not give it back.
+    const h = harness({ realFolder: () => leadsTo, startOk: kept ? 'closed' : true, usage: () => ((leadsTo = path.resolve('/agent vaults/other')), { limits: undefined }) });
+    h.starter.deps.discardWorktree = async () => false;
+    await h.starter.start('DEMO-2');
+    assert.equal(h.calls.usage, 1);
+    assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: real }]);
+  }
+  const h = harness({ realFolder: () => undefined });
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT, vaultUnresolved: true }]);
 });
 
 test("a worker with an agent is not told of the vault's PROTOCOL.md", async () => {

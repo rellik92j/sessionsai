@@ -105,6 +105,19 @@ export function realPaths(dir: string): string[] {
 }
 
 /**
+ * The folder `dir` really is, whatever junction, symlink or `subst` drive it is named through; undefined when that can't
+ * be told. A link can be pointed at another folder later, so what tells one vault from another is this, not the path as
+ * typed (SA-548).
+ */
+export function realFolder(dir: string): string | undefined {
+  try {
+    return realpathSync.native(path.resolve(dir));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The Git repository `dir` is in or at the root of: the nearest folder with a `.git`, which is a file in a worktree or a
  * submodule. Undefined when there is none.
  */

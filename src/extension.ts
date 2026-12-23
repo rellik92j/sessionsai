@@ -85,6 +85,7 @@ import {
   FolderProbe,
   GIVE_TO_SESSIONS_SETTING,
   mcpConfigArgs,
+  realFolder,
   resumeLineWithConfig,
   VAULT_FOLDER_SETTING,
 } from './vaultServer';
@@ -1174,6 +1175,7 @@ export function activate(context: vscode.ExtensionContext): void {
     isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
     isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
     vaultFolder: () => ('root' in workerHost.state ? workerHost.state.root : undefined),
+    realFolder,
     terminalRefusal: (agent, repo) => checkedClaude(repo, workerStart(agent)).refusal,
     readFile: (p) => {
       try {

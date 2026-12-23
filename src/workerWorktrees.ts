@@ -11,7 +11,8 @@ import { isInside, normalizePath } from './format';
  * worktree, an agent's or the user's own, is never looked at. A lost record only ever leaves a worktree in place.
  *
  * It may go when, read fresh: it is not locked; no other worktree is inside it; its item is done or disregarded, in the
- * vault the record names, since another vault can have an item with the same key (SA-548);
+ * vault the record names, since another vault can have an item with the same key (SA-548; vaults are told apart by
+ * their real folders, since the link one is opened through can be pointed at another);
  * nothing uncommitted is in it (`uncommittedWork`; gitignored files such as node_modules are fine, and go with it); no
  * remote branch it was pushed as has an open PR (a gh that fails or times out keeps the worktree); and no commit of its
  * HEAD would be lost. A folder that is still there after git let go of it keeps its record and is said so. Nothing is
@@ -37,9 +38,22 @@ export interface WorkerWorktreeRecord {
   repo: string;
   /** The vault item the worker was started on. */
   key: string;
-  /** The root of the vault that item is in; missing in a record from before SA-548. */
+  /** The real folder of the vault that item is in, as the start began; missing in a record from before SA-548. */
   vault?: string;
+  /** The real folder could not be told then: `vault` is the path as it was set, and the worktree is always kept. */
+  vaultUnresolved?: true;
   createdAt: number;
+}
+
+export type RecordedVault = { vault: string; vaultUnresolved?: true };
+
+/**
+ * What a record says of the vault opened as `folder`. It always names one: a record without a vault is taken for one of
+ * an older version, which the command offers for the user to decide.
+ */
+export function recordedVault(folder: string | undefined, realFolder: (dir: string) => string | undefined): RecordedVault {
+  const real = folder === undefined ? undefined : realFolder(folder);
+  return real === undefined ? { vault: folder ?? '', vaultUnresolved: true } : { vault: real };
 }
 
 /** One entry of `git worktree list --porcelain`. */
@@ -95,6 +109,7 @@ export function readRecords(raw: unknown): WorkerWorktreeRecord[] {
       typeof r.repo === 'string' &&
       typeof r.key === 'string' &&
       (r.vault === undefined || typeof r.vault === 'string') &&
+      (r.vaultUnresolved === undefined || (r.vaultUnresolved === true && r.vault !== undefined)) &&
       typeof r.createdAt === 'number',
   );
 }
@@ -174,6 +189,8 @@ export interface WorktreeCheckDeps {
   exists(p: string): boolean;
   /** The root of the open vault, the one `itemStatus` reads; undefined when none is open. */
   vault(): string | undefined;
+  /** The folder `dir` really is, read from disk each time (`realFolder` in vaultServer.ts); undefined when it can't be told. */
+  realFolder(dir: string): string | undefined;
   /** The item's status as it is on disk now; undefined when the vault has no such item. Throws when the vault is not open. */
   itemStatus(key: string): Promise<string | undefined>;
   /** Why the folder is in use in this window (an open tab or terminal, a workspace folder, a session writing there), or undefined. */
@@ -257,11 +274,22 @@ const LEFTOVER_LISTED =
   'git still lists it but can no longer use it, as after a removal that was interrupted, and its folder is still there: look through it and delete it yourself';
 
 /** Why the open vault can't say whether the record's item is closed, or undefined when it is the item's own vault. */
-function notItsVault(rec: WorkerWorktreeRecord, open: string | undefined): string | undefined {
+function notItsVault(rec: WorkerWorktreeRecord, d: Pick<WorktreeCheckDeps, 'vault' | 'realFolder'>): { reason: string; unresolved?: true } | undefined {
+  const open = d.vault();
   if (open === undefined) {
-    return 'the agent vault is not open';
+    return { reason: 'the agent vault is not open' };
   }
-  return rec.vault !== undefined && samePath(rec.vault, open) ? undefined : `its item ${rec.key} is in another agent vault, ${rec.vault}`;
+  if (rec.vaultUnresolved) {
+    return {
+      reason: `the real folder of its agent vault ${rec.vault} could not be found when its worker was started, so its item can't be checked: once it is finished, remove the worktree with git worktree remove`,
+      unresolved: true,
+    };
+  }
+  const real = d.realFolder(open);
+  if (real === undefined) {
+    return { reason: `the real folder of the open agent vault ${open} could not be found, so it can't be told whether its item ${rec.key} is in it`, unresolved: true };
+  }
+  return rec.vault !== undefined && samePath(rec.vault, real) ? undefined : { reason: `its item ${rec.key} is in another agent vault, ${rec.vault}` };
 }
 
 /** Whether the worktree may be removed now, and if not, why. Reads everything fresh; changes nothing. */
@@ -296,19 +324,19 @@ export async function checkWorktree(rec: WorkerWorktreeRecord, d: WorktreeCheckD
   }
   let status: string | undefined;
   if (rec.vault !== undefined) {
-    let other = notItsVault(rec, d.vault());
+    let other = notItsVault(rec, d);
     if (other) {
-      return { remove: false, reason: other };
+      return { remove: false, reason: other.reason };
     }
     try {
       status = await d.itemStatus(rec.key);
     } catch (err) {
       return { remove: false, reason: `the agent vault could not be read (${firstLine(err)})` };
     }
-    // The folder setting may have changed during the read.
-    other = notItsVault(rec, d.vault());
+    // The folder setting, or where a link in it leads, may have changed during the read.
+    other = notItsVault(rec, d);
     if (other) {
-      return { remove: false, reason: other };
+      return { remove: false, reason: other.reason };
     }
     if (status === undefined) {
       return { remove: false, reason: `the agent vault has no item ${rec.key}` };
@@ -456,6 +484,8 @@ const statusWord = (s?: string) => (s === 'disregard' ? 'disregarded' : s ?? 'st
 export class WorkerWorktreeCleaner {
   /** Worktrees the toast has offered in this window: each is offered once. */
   private readonly offered = new Set<string>();
+  /** Worktrees the log says the toast passed over because a vault's real folder can't be told: said once each. */
+  private readonly unresolved = new Set<string>();
   private busy = false;
   /** Worktrees being removed now, which can take minutes: a second Remove meanwhile leaves them alone. */
   private readonly removing = new Set<string>();
@@ -498,8 +528,7 @@ export class WorkerWorktreeCleaner {
     if (!this.d.offerOn()) {
       return;
     }
-    const vault = this.d.vault();
-    const candidates = this.d.records().filter((r) => closedKeys.has(r.key) && r.vault !== undefined && !notItsVault(r, vault) && !this.offered.has(norm(r.path)));
+    const candidates = this.d.records().filter((r) => closedKeys.has(r.key) && r.vault !== undefined && !this.offered.has(norm(r.path)) && this.inOpenVault(r));
     if (!candidates.length) {
       this.d.record?.({ event: 'vault-worker-worktree-offer-pass', checked: [], offered: [] });
       return;
@@ -538,6 +567,15 @@ export class WorkerWorktreeCleaner {
     } else if (choice === DONT_ASK) {
       await this.d.turnOfferOff();
     }
+  }
+
+  private inOpenVault(rec: WorkerWorktreeRecord): boolean {
+    const other = notItsVault(rec, this.d);
+    if (other?.unresolved && !this.unresolved.has(norm(rec.path))) {
+      this.unresolved.add(norm(rec.path));
+      this.d.log(`Worker worktree ${rec.path} (${rec.key}) is not offered for removal: ${other.reason}.`);
+    }
+    return !other;
   }
 
   /**

@@ -15,6 +15,7 @@ import {
 import { normalizePath } from './format';
 import type { UsageLimits } from './usageLimits';
 import { withSlowNotice } from './vaultItemEdits';
+import { recordedVault, RecordedVault } from './workerWorktrees';
 import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAGE_WARN_DEFAULTS, windowText } from './workerUsageGate';
 
 /**
@@ -72,6 +73,8 @@ export interface WorkerStartDeps {
   isFile(p: string): boolean;
   /** The root of the vault the window has now, also while it opens or after it failed to; undefined when it has none. */
   vaultFolder(): string | undefined;
+  /** The folder `dir` really is (`realFolder` in vaultServer.ts); undefined when it can't be told. */
+  realFolder(dir: string): string | undefined;
   /** Why a terminal in `repo` cannot start a worker as `agent`, or undefined: a script on Windows not safe to give it (SA-532). */
   terminalRefusal(agent: string | undefined, repo: string): string | undefined;
   /** The text of a file, or undefined when it cannot be read. */
@@ -88,7 +91,7 @@ export interface WorkerStartDeps {
    */
   start(how: 'chatHere' | 'terminal', opts: { cwd: string; agent?: string; prompt: string; name: string; settings: () => string | undefined }): Promise<boolean | 'closed'>;
   /** A worktree was made for a worker that started (SA-459): recorded, so it can be offered for removal later. */
-  worktreeMade?(rec: { path: string; repo: string; key: string; vault?: string }): Promise<void>;
+  worktreeMade?(rec: { path: string; repo: string; key: string } & RecordedVault): Promise<void>;
   /** Removes the worktree of a start where nothing ran, if it holds only what was checked out; true when removed. */
   discardWorktree?(repo: string, dir: string): Promise<boolean>;
   /** Shows `title` as a progress note until `done` settles: for a discard that takes more than a moment (SA-485). */
@@ -126,13 +129,15 @@ export class WorkerStarter {
   async start(key: string): Promise<boolean> {
     // Kept for the whole start: the folder setting may change at any step, and the new vault can have the same key.
     const vault = this.deps.vaultFolder();
+    // What a worktree's record says of it: a link in its path may lead to another vault later (SA-548).
+    const home = recordedVault(vault, this.deps.realFolder);
     const id = startId(vault, key);
     if (this.busy.has(id)) {
       return false;
     }
     this.busy.add(id);
     try {
-      return await this.run(key, vault);
+      return await this.run(key, vault, home);
     } catch (err) {
       this.deps.log(`Start a worker on ${key}: ${message(err)}`);
       this.deps.warn(`Could not start a worker on ${key}: ${message(err)}`);
@@ -168,7 +173,7 @@ export class WorkerStarter {
     return item;
   }
 
-  private async run(key: string, vault: string | undefined): Promise<boolean> {
+  private async run(key: string, vault: string | undefined, home: RecordedVault): Promise<boolean> {
     let item = await this.check(key, vault);
     if (!item) {
       return false;
@@ -299,7 +304,7 @@ export class WorkerStarter {
       this.checkVault(vault);
     } catch (err) {
       if (made) {
-        await this.giveBack(key, vault, where.repo, cwd);
+        await this.giveBack(key, home, where.repo, cwd);
       }
       throw err;
     }
@@ -318,14 +323,14 @@ export class WorkerStarter {
     });
     if (ok === 'closed') {
       if (made) {
-        await this.giveBack(key, vault, where.repo, cwd);
+        await this.giveBack(key, home, where.repo, cwd);
       }
       return false;
     }
     // Recorded, so it can be offered for removal once the item closes: also when the first message waits in the new
     // tab's box (ok false), since it may be sent from there.
     if (made) {
-      await d.worktreeMade?.({ path: cwd, repo: where.repo, key, vault });
+      await d.worktreeMade?.({ path: cwd, repo: where.repo, key, ...home });
     }
     if (!ok) {
       return false;
@@ -353,7 +358,7 @@ export class WorkerStarter {
    * Nothing ran in `dir`, so the worktree made for the start goes again; one still holding anything is recorded
    * (SA-459). The removal has no time limit, so one still running after a second says so.
    */
-  private async giveBack(key: string, vault: string | undefined, repo: string, dir: string): Promise<void> {
+  private async giveBack(key: string, home: RecordedVault, repo: string, dir: string): Promise<void> {
     const d = this.deps;
     const discarded = await withSlowNotice(
       async () => (await d.discardWorktree?.(repo, dir)) ?? false,
@@ -362,7 +367,7 @@ export class WorkerStarter {
     if (discarded) {
       d.log(`Start a worker on ${key}: removed ${dir}, the worktree made for a worker that never started.`);
     } else {
-      await d.worktreeMade?.({ path: dir, repo, key, vault });
+      await d.worktreeMade?.({ path: dir, repo, key, ...home });
     }
   }
 

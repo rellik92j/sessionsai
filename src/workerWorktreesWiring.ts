@@ -3,6 +3,7 @@ import { existsSync } from 'fs';
 import * as vscode from 'vscode';
 import { e2eEnv } from './e2eEnv';
 import { AgentVaultHost } from './vaultHost';
+import { realFolder } from './vaultServer';
 import {
   freshStatuses,
   GH_TIMEOUT_MS,
@@ -94,6 +95,7 @@ export function registerWorkerWorktrees(context: vscode.ExtensionContext, w: Wor
     gh,
     exists: (p) => existsSync(p),
     vault: () => (w.host.state.kind === 'open' ? w.host.state.root : undefined),
+    realFolder,
     itemStatus: async (key) => (await freshStatuses(w.host, [key])).get(key),
     inUse: (p) => inUse(p, w),
     records,
