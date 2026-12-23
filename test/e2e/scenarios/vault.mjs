@@ -3900,11 +3900,19 @@ function vaultRowEditScenarios() {
           });
           await viewKeyboardOn(ctx, frame, 'todo/SA-6', "after a late question closed another row's menu");
 
+          // And with the Command Palette open, from the row.
+          const palette = async () => (await quickInput(ctx).isVisible()) && (await quickInput(ctx).locator('.quick-input-box input').first().inputValue()).startsWith('>');
+          await lateQuestion('High', 'low', async () => {
+            await ctx.page.keyboard.press('F1');
+            await waitFor('the Command Palette from the view', palette, 5_000);
+            await asAPersonWould();
+          });
+          await viewKeyboardOn(ctx, frame, 'todo/SA-3', 'after a late question closed the Command Palette');
+
           // The Command Palette over the picker stays open.
           await rightClick(ctx, frame, row, 'Change Priority…');
           await pickerRows(ctx, 'Priority of SA-3');
           await ctx.page.keyboard.press('F1');
-          const palette = async () => (await quickInput(ctx).isVisible()) && (await quickInput(ctx).locator('.quick-input-box input').first().inputValue()).startsWith('>');
           await waitFor('the Command Palette', palette, 5_000);
           await new Promise((r) => setTimeout(r, 1_200));
           assert((await palette()) && !(await frame.evaluate(() => document.hasFocus())), 'the view took the keyboard from the Command Palette');

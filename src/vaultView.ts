@@ -178,9 +178,10 @@ export class VaultView implements vscode.WebviewViewProvider {
   /** The vault as the page shows it now, and its folder; undefined when it shows none. */
   private shown: { root: string; snapshot: ViewSnapshot } | undefined;
   /**
-   * Where the page last said the keyboard is: in it, in a right-click menu of its own, or elsewhere, which can be a picker
-   * opened from a row. A user who closes that menu by going elsewhere still counts as in the menu, since VS Code tells
-   * neither the page nor the extension: a late question then gives the view the keyboard, rather than leave it nowhere.
+   * Where the page last said the keyboard is: in it, in its right-click menu ('menu', which the Command Palette and Go to
+   * File opened from it with their keys count as too), or elsewhere, which can be a picker opened from a row. A user who
+   * goes elsewhere from a menu still counts as in it, since VS Code tells neither the page nor the extension: a late
+   * question then gives the view the keyboard, rather than leave it nowhere.
    */
   private keyboard: 'page' | 'menu' | 'elsewhere' = 'page';
   private readonly menu: VaultRowMenu;
