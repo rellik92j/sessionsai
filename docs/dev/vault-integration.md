@@ -507,13 +507,13 @@ be a second copy of the server for one of the two tools. **SessionsAI: Create Ag
   and before history is turned on, since the boxes for a Git name and email can stay open for as long as the user likes. In
   a repository by then, nothing is committed and the folder setting is not changed.
 - **None is made while VS Code's environment has a Git variable that names a repository or a part of one** (`REPO_VARS`).
-  Git gives its editor `GIT_INDEX_FILE`, and `git add -A` in the new vault then replaces that repository's index.
+  Git gives its editor `GIT_INDEX_FILE`, and `git add -A` in the new vault then replaces that repository's index. A vault that exists already is opened and
+  written, with those variables left out for its own Git commands ([`vault-embed.md`](vault-embed.md), SA-554).
 - **History is on unless the user says no** (user, in chat, 2026-12-23), with Create Without History beside Create.
 - **`VAULT_GIT` is 0 for a vault in no repository.** The server tells agents "Every write is committed to git" whenever it
   is 1, and warns them that there is no history otherwise. `gitRepoOf` looks at each start, so a vault that gets a
   repository later has its writes committed from the next session on; a server already running doesn't commit until then,
-  and the next writer that does takes its writes along. It looks through links and `subst` drives, and a `GIT_DIR` in VS
-  Code's environment counts as a repository too.
+  and the next writer that does takes its writes along. It looks through links and `subst` drives.
 - **When Git can't sign the first commit** the vault is kept, its new repository too, and a warning says why. The first
   change Git can commit then starts the history. Until then the server still says that writes are committed.
 

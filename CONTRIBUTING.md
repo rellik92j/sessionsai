@@ -33,7 +33,7 @@ Without `--base dev`, `gh pr create` and the GitHub website open the pull reques
 
 ## How the code is laid out
 
-Everything the extension runs is bundled into `dist/extension.js` by esbuild. The webviews' scripts and styles are in `media/`.
+Everything the extension runs is bundled into `dist/extension.js` by esbuild, except the agent vault's files in `vendor/vault/` and `dist/vaultServerMain.js`, which starts its MCP server for a session. The webviews' scripts and styles are in `media/`.
 
 | Path | What it does |
 | --- | --- |
