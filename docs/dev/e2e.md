@@ -630,7 +630,7 @@ that its `pid` is gone instead.
 ## Areas
 
 Scenarios are grouped by what they exercise, one module per area in `test/e2e/scenarios/`: `chat`, `transcript`,
-`sidebar`, `resume`, `overview`, `other-tools` and `vault`. The runner finds areas by file name, so an
+`sidebar`, `resume`, `overview`, `other-tools`, `vault` and `vault-create`. The runner finds areas by file name, so an
 area's name is its file name and no list needs editing. Two people adding scenarios to different areas never touch the
 same file. Shared steps (`openTranscript`, `chatHere`, `send`, `click`, `sidebarMenu`, `openCommandPalette`, `modal`, `assert`, `waitFor`,
 `waitEvent`, ...) live in `harness.mjs`; a helper only one area uses stays in that area's module.
@@ -679,7 +679,7 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 
 | Name | What it checks |
 |---|---|
-| `vault-server-chat-here` | A throwaway agent vault in the sandbox (`items/` and `PROTOCOL.md`), with `claudeSessions.agentVault.folder` naming it and `agentVault.giveToSessions` on (SA-430; `withAgentVault` in `scenarios/resume.mjs`). A Chat here turn: the stand-in's `start` has `--mcp-config` first, as inline JSON, and no `--strict-mcp-config`; its parsed config (`mcpConfig`) is one `agent-vault` stdio server run by VS Code's executable with `vendor/vault/mcp-server.cjs`, and env exactly `VAULT_DIR` (the folder), `VAULT_GIT=1` and `ELECTRON_RUN_AS_NODE=1`. After the turn, Session details has an Agent vault row naming the bundled server's version and build from `vendor/vault/embed-manifest.json`, and the folder. |
+| `vault-server-chat-here` | A throwaway agent vault in the sandbox (`items/` and `PROTOCOL.md`), with `claudeSessions.agentVault.folder` naming it and `agentVault.giveToSessions` on (SA-430; `withAgentVault` in `scenarios/resume.mjs`). A Chat here turn: the stand-in's `start` has `--mcp-config` first, as inline JSON, and no `--strict-mcp-config`; its parsed config (`mcpConfig`) is one `agent-vault` stdio server run by VS Code's executable with `vendor/vault/mcp-server.cjs`, and env exactly `VAULT_DIR` (the folder), `VAULT_GIT=0` (the vault is in no Git repository, SA-499) and `ELECTRON_RUN_AS_NODE=1`. After the turn, Session details has an Agent vault row naming the bundled server's version and build from `vendor/vault/embed-manifest.json`, and the folder. |
 | `vault-server-off` | The same vault with the switch off: the Chat here process gets no `--mcp-config`. |
 | `vault-server-not-a-vault` | The folder setting naming a folder with no `items/`, then the switch turned on: one warning toast says SessionsAI did not give its sessions the server because the folder is not a vault. A Chat here turn then gets no `--mcp-config`, and the warning is not shown again. The warnings are counted as their toasts come in (a `MutationObserver` in the workbench page), since VS Code takes a warning toast away after 12 s with the window focused, and a slow turn outlasted it (SA-466). |
 | `vault-server-copilot-chat-here` | A Copilot CLI session with the same throwaway vault given to sessions (SA-431): the stand-in's `runtime-start` has `--additional-mcp-config @<file>` first, the file an `agent-vault-<12 hex>.json`, then the runtime flags, and its parsed `mcpConfig` is the entry `vault-server-chat-here` checks. The stand-in reports the server pending, then connected; after the turn Session details has the Agent vault row with the version, build and folder, and no status tag. |
@@ -1078,7 +1078,7 @@ total counts.
 | `vault-scroll-and-chip-kept` | On a throwaway vault of 81 items, long enough to scroll: with SA-3 focused and the list scrolled away from it, a change on disk leaves both as they were; a focused project chip keeps the focus through a change; and with SA-3's panel in front, a change, then a scroll, then Focus on Agent Vault View, the focus is on SA-3 and the list stays where it was scrolled to. Left on Ready's heading, scrolled out of view, closes Ready and brings the heading back. |
 | `vault-arrow-keys-show-heading` | On the same long vault, with the list scrolled down to To Do: Down from the filter box, and Left on SA-3 in Ready, each move the keyboard to Ready's heading and scroll it into view, still open. With the heading focused and scrolled away from again, a change on disk leaves the list where it was. |
 | `vault-arrow-keys-clear-heading` | On the same long vault, with the Sessions view collapsed so a heading and a row fit, each row an arrow key moves the keyboard to shows whole, clear of its group's heading at the list's top: Up from the first row that shows, Down onto a row under the heading, Down from Ready's heading scrolled away from, and Down past the bottom edge. Home and End show the first and last headings whole. A change on disk leaves the list where it was with the focused row just under the heading, partly under it and wholly under it. |
-| `vault-no-folder` | With the folder setting empty: "No agent vault folder is set", no filter box, a Pick Vault Folder… button (not clicked: it opens the OS folder dialog), and Open Setting opens the Settings editor on the folder setting. |
+| `vault-no-folder` | With the folder setting empty: "No agent vault folder is set", no filter box, a Pick Vault Folder… button (not clicked: it opens the OS folder dialog) with Create Agent Vault… beside it, and Open Setting opens the Settings editor on the folder setting. |
 | `vault-not-a-vault` | A folder with no `items`: the view shows the host's reason and Open Setting. |
 | `vault-open-item` | Clicking a row opens DEMO-4's item panel in one tab, and no `DEMO-4.md` editor; clicking it again opens no second tab; DEMO-7's row opens a panel of its own, with its summary. |
 | `vault-item-command` | With the folder set and the view not opened, the palette's Open Agent Vault Item…, given `demo-8`, opens DEMO-8's panel (In review); given `DEMO-99`, it shows "The agent vault has no item DEMO-99." and opens nothing. |
@@ -1161,7 +1161,7 @@ that it has the keyboard back, wait for it with `waitForKeyboard`, which reports
 | `vault-tab-live-update` | On a throwaway vault of 81 items, long enough to scroll (it fails if the list can't). Sorted by Updated with a filter and the focus on SA-7, the outside writer makes an item: it comes first with no reload, SA-7 keeps the focus and its place on screen, and the sort and filter stay. Renamed out of the filter, it goes. Scrolled away from SA-7, a change on disk leaves the scroll position and the focus as they were. A focused project chip keeps the focus through a change too. Left and Right on a parent's row, and Left on a group's heading, each scrolled out of view, bring it back. |
 | `vault-tab-hidden-and-back` | Grouped by parent, sorted, filtered, closed items shown, DEMO-4 closed, scrolled, the focus on DEMO-7: another tab in front takes the page away, and coming back shows all of it again. |
 | `vault-tab-hidden-and-back-scrolled` | On the long vault, the focus on SA-3 and the list scrolled away from it: another tab in front, then back, and the list is scrolled to the same place with the focus on SA-3. |
-| `vault-tab-not-open` | The folder setting removed with the tab open: the no-folder state in place of the rows. A folder with no `items`: the reason and Open Setting. The vault again: its rows, in the same tab. |
+| `vault-tab-not-open` | The folder setting removed with the tab open: the no-folder state, with its Create Agent Vault… button, in place of the rows. A folder with no `items`: the reason and Open Setting. The vault again: its rows, in the same tab. |
 | `vault-tab-narrow` | With the side bar closed the words show and nothing scrolls sideways. With one and then two editor groups beside it: every column is still there, Type, Status and Priority as icons with their words kept for screen readers, the assignee's role alone, and at under 560 px the list scrolls sideways. |
 
 The `vault-cards-*` scenarios cover the guide's "The items as cards" (SA-497), in the same tab. "The long vault" is the
@@ -1218,6 +1218,23 @@ throwaway vault of six items whose dates are counted from today, the last on the
 | `vault-tab-filter-type-reporter-later` | The chips are the types the vault has, and the reporters are listed once each, whatever their case. Each filter alone, then all of them with the text: one row, the same as a card, and the same again after another tab was in front. Clear Filters clears them all and leaves the keyboard in the filter box. Nothing matches says the filters are why. The chosen reporter goes from the vault: every item shows again. |
 | `vault-tab-due` | Due sorts earliest first, then latest first, with the items that have no date last both times. An overdue open item has the warning icon and says "overdue" to a screen reader; one due later and a done one do not. The same on the cards, where the date is whole and no card is too short. |
 | `vault-cards-filter-while-saving` | With the vault's write lock held by another program, a card dragged to In Progress is filtered out while it is being saved, then Clear Filters: it is where it was dropped, still marked. The lock gone, it is saved. |
+
+Area `vault-create`, `test/e2e/scenarios/vault-create.mjs`, the guide's "Getting started: creating an agent vault" (SA-499). It is
+an area of its own because the `vault` area's scenarios all start
+from its seeded vault. Each scenario has an empty folder of its own in the sandbox (`withFolder`), no vault folder set, and
+takes both vault settings away afterwards.
+
+The runner can drive a folder dialog when VS Code draws it in the page, which `files.simpleDialog.enable` makes it do.
+`withFolder` sets that, then one of SessionsAI's own settings after it, since the stub reports only those: once VS Code
+has read the second it has read the first. `pickFolder` types the path and clicks the dialog's button. The dialog gives a
+lower-case drive letter, so paths are compared without case.
+
+| Name | What it checks |
+|---|---|
+| `vault-create-from-view` | The view's Create Agent Vault… button, an empty folder, a project whose suggested key is typed over. The confirmation names PROTOCOL.md, the project and the Git repository, and nothing is made or set before Create. After it: the vault's files in one commit, the folder setting, the view on the new vault, and `giveToSessions` unset until Turn On in the message is clicked. The commit is signed with the machine's Git name; one without is asked for it. |
+| `vault-create-palette-non-empty` | The palette command and a folder with a file in it: the message names the new `agent-vault` folder, and Use a New Folder, then Create Without History, makes the vault there with no `.git`. The file is as it was. |
+| `vault-create-cancel` | Escape in the folder dialog (opened from the button in the vault's editor tab), Escape at the project's name, and Cancel in the confirmation: each leaves the folder empty and the setting unset. |
+| `vault-create-refused` | A folder inside a Git repository is refused with nothing in it. Pick Another Folder then takes one that is an agent vault, and Use This Vault sets the folder setting. |
 
 ## Writing a scenario
 

@@ -1,9 +1,10 @@
 import { createHash } from 'crypto';
+import { existsSync, realpathSync } from 'fs';
 import * as path from 'path';
 
 /**
  * The agent vault's MCP server for the Claude Code (SA-430) and GitHub Copilot CLI (SA-431) processes SessionsAI starts
- * (option 5 of docs/dev/vault-integration.md). Pure: no vscode import, so the tests run it as it is. SA-433 (the vault
+ * (option 5 of docs/dev/vault-integration.md). No vscode import, so the tests run it as it is. SA-433 (the vault
  * views) builds on these names, so keep them stable.
  */
 
@@ -88,17 +89,59 @@ export interface McpStdioEntry {
 }
 
 /**
+ * `dir` as it is written, then as the folder it really is, which is the one Git goes by. Only `realpathSync.native` sees
+ * through a `subst` drive; the other one still answers on a drive Windows can't resolve.
+ */
+export function realPaths(dir: string): string[] {
+  const start = path.resolve(dir);
+  const real = [realpathSync, realpathSync.native].flatMap((resolve) => {
+    try {
+      return [resolve(start)];
+    } catch {
+      return [];
+    }
+  });
+  return [...new Set([start, ...real])];
+}
+
+/**
+ * The Git repository `dir` is in or at the root of: the nearest folder with a `.git`, which is a file in a worktree or a
+ * submodule. Undefined when there is none.
+ */
+export function gitRepoOf(dir: string): string | undefined {
+  const above = (from: string): string | undefined => {
+    if (existsSync(path.join(from, '.git'))) {
+      return from;
+    }
+    const up = path.dirname(from);
+    return up === from ? undefined : above(up);
+  };
+  for (const p of realPaths(dir)) {
+    const found = above(p);
+    if (found) {
+      return found;
+    }
+  }
+  return undefined;
+}
+
+/**
  * The `agent-vault` entry: VS Code's own executable (`process.execPath`) running the bundled server as Node. Every
  * variable the server needs is here, since Claude Code merges nothing from a same-named entry in the user's config
- * (vault-mcp-spike.md section 3): `VAULT_DIR`, `VAULT_GIT=1` (always, TV's review of SA-423: every write is committed),
- * and `ELECTRON_RUN_AS_NODE=1`, without which Code.exe starts the editor (spike section 4).
+ * (vault-mcp-spike.md section 3): `VAULT_DIR`, `VAULT_GIT`, and `ELECTRON_RUN_AS_NODE=1`, without which Code.exe starts
+ * the editor (spike section 4).
+ *
+ * `VAULT_GIT` is 1 for every vault in a Git repository (TV's review of SA-423: every write is committed). For one in none
+ * it is 0 (SA-499): there is nothing to commit to, and with 1 the server tells agents that every write is committed. It
+ * is always given, so one in the user's environment never decides. A `GIT_DIR` in VS Code's environment counts as a
+ * repository (vaultInjection.ts), since Git commits to the one it names.
  */
-export function agentVaultEntry(o: { execPath: string; serverPath: string; vaultDir: string }): McpStdioEntry {
+export function agentVaultEntry(o: { execPath: string; serverPath: string; vaultDir: string; history: boolean }): McpStdioEntry {
   return {
     type: 'stdio',
     command: o.execPath,
     args: [o.serverPath],
-    env: { VAULT_DIR: o.vaultDir, VAULT_GIT: '1', ELECTRON_RUN_AS_NODE: '1' },
+    env: { VAULT_DIR: o.vaultDir, VAULT_GIT: o.history ? '1' : '0', ELECTRON_RUN_AS_NODE: '1' },
   };
 }
 
