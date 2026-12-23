@@ -134,6 +134,21 @@ async function makeVault({ git = true } = {}) {
   return root;
 }
 
+/** The same vault in a folder of a larger repository, committed there. Returns the vault's folder. */
+async function makeNestedVault() {
+  const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-outer-repo-'));
+  temps.push(outer);
+  const git = (...args) => execFileSync('git', args, { cwd: outer, encoding: 'utf8' });
+  git('init', '--quiet');
+  git('config', 'user.name', 'Synthetic');
+  git('config', 'user.email', 's@example.com');
+  const inside = path.join(outer, 'vault');
+  fs.cpSync(await makeVault({ git: false }), inside, { recursive: true });
+  git('add', '.');
+  git('commit', '--quiet', '-m', 'x');
+  return inside;
+}
+
 const texts = (history) => history.rows.map((r) => r.lines.map((l) => l.text ?? `${l.field}: ${l.before} > ${l.after}`));
 
 test("an item's real changes come newest first, with only its own", async () => {
@@ -231,16 +246,7 @@ test('an item whose key changed keeps its older changes, also beside items with 
 });
 
 test('a vault in a folder of a larger repository says that what changed cannot be shown', async () => {
-  const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-outer-repo-'));
-  temps.push(outer);
-  const git = (...args) => execFileSync('git', args, { cwd: outer, encoding: 'utf8' });
-  git('init', '--quiet');
-  git('config', 'user.name', 'Synthetic');
-  git('config', 'user.email', 's@example.com');
-  const inside = path.join(outer, 'vault');
-  fs.cpSync(await makeVault({ git: false }), inside, { recursive: true });
-  git('add', '.');
-  git('commit', '--quiet', '-m', 'x');
+  const inside = await makeNestedVault();
   const { host } = await openHost(inside);
   await host.transition('SA-1', 'in_progress');
   await host.addComment('SA-1', 'A synthetic comment', 'reviewer');
@@ -255,6 +261,79 @@ test('a vault in a folder of a larger repository says that what changed cannot b
   await host.transition(two, 'in_progress');
   assert.ok((await host.service.getHistory({ key: two, limit: 25 })).entries.length > 2, 'git did not follow the copy');
   assert.deepEqual(texts(await host.history(two, 25)), [['Changed'], ['Created']]);
+});
+
+/** Changes an item's file as a person would, in an editor. */
+const editFile = (root, from, to, change) => fs.writeFileSync(path.join(root, 'items', `${to}.md`), change(fs.readFileSync(path.join(root, 'items', `${from}.md`), 'utf8')));
+const commitAll = (root, message) => {
+  execFileSync('git', ['add', '-A'], { cwd: root });
+  execFileSync('git', ['commit', '--quiet', '-m', message], { cwd: root });
+};
+const OTHER_ID = 'id: 00000000-0000-4000-8000-000000000009';
+
+test('an id edited by hand is one change, and the older ones stay', async () => {
+  const root = await makeVault();
+  const { host } = await openHost(root);
+  await host.transition('SA-1', 'in_progress');
+  editFile(root, 'SA-1', 'SA-1', (t) => t.replace(/^id: .*$/m, OTHER_ID));
+  commitAll(root, 'By hand');
+  await waitFor(() => host.item('SA-1')?.id === OTHER_ID.slice(4), 'the new id');
+  await host.addComment('SA-1', 'A synthetic comment', 'reviewer');
+  const history = await host.history('SA-1', 25);
+  const [comment, id, status, created] = texts(history);
+  assert.equal(history.rows.length, 4);
+  assert.deepEqual(comment, ['Comment added by reviewer: A synthetic comment']);
+  assert.match(id[0], /^Id: \S+ > 00000000-/);
+  assert.equal(status[0], 'Status: To do > In progress');
+  assert.deepEqual(created, ['Created']);
+});
+
+test("a file copied by hand under a new key, with the same id, leaves out the other item's changes", async () => {
+  const root = await makeVault();
+  const { host } = await openHost(root);
+  await host.updateItem('SA-1', { description: TEXT });
+  await host.addComment('SA-1', "The other item's comment", 'reviewer');
+  editFile(root, 'SA-1', 'SA-9', (t) => t.replace('key: SA-1', 'key: SA-9'));
+  commitAll(root, 'By hand');
+  await waitFor(() => host.item('SA-9'), 'the copy');
+  assert.ok((await host.service.getHistory({ key: 'SA-9', limit: 25 })).entries.length > 1, 'git did not follow the copy');
+  const history = await host.history('SA-9', 25);
+  assert.deepEqual([texts(history), history.more, history.capped], [[['Created']], false, false]);
+});
+
+test('in a folder of a larger repository, an item made in the commit that trashed one like it starts there', async () => {
+  const inside = await makeNestedVault();
+  const { host } = await openHost(inside);
+  await host.updateItem('SA-1', { description: TEXT });
+  await host.transition('SA-1', 'in_progress');
+  fs.mkdirSync(path.join(inside, '.trash', 'items'), { recursive: true });
+  editFile(inside, 'SA-1', 'SA-9', (t) => t.replace('key: SA-1', 'key: SA-9').replace(/^id: .*$/m, OTHER_ID));
+  fs.renameSync(path.join(inside, 'items', 'SA-1.md'), path.join(inside, '.trash', 'items', 'SA-1-2026-01-02T03-04-05-678Z.md'));
+  commitAll(inside, 'By hand');
+  await waitFor(() => host.item('SA-9'), 'the new item');
+  const page = await host.service.getHistory({ key: 'SA-9', limit: 25 });
+  assert.deepEqual([page.entries.length, page.entries[0].files[0].kind], [4, 'renamed'], 'git did not call it a rename');
+  const history = await host.history('SA-9', 25);
+  assert.deepEqual([texts(history), history.more, history.capped], [[['Created']], false, false]);
+});
+
+test('in a folder of a larger repository, an item keeps its changes from before its key changed or it was trashed', async () => {
+  const inside = await makeNestedVault();
+  const { host } = await openHost(inside);
+  const vault = host.service.requireVault();
+  await host.updateItem('SA-1', { description: TEXT });
+  const { trashedTo } = (await vault.deleteItem('SA-1'))[0];
+  await vault.restoreItem(path.basename(trashedTo));
+  assert.deepEqual(texts(await host.history('SA-1', 25)).at(-1), ['Created']);
+  const before = (await host.history('SA-1', 25)).rows.length;
+  assert.ok(before > 2, 'the changes from before the trash are gone');
+  await vault.renameProject('SA', 'NEW');
+  await waitFor(() => host.item('NEW-1'), 'NEW-1 to be read');
+  assert.equal((await host.history('NEW-1', 25)).rows.length, before + 1);
+  await vault.createProject({ key: 'OPS', name: 'Synthetic' });
+  await vault.moveItemsToProject('NEW-1', 'OPS');
+  await waitFor(() => host.item('OPS-1'), 'OPS-1 to be read');
+  assert.equal((await host.history('OPS-1', 25)).rows.length, before + 2);
 });
 
 test('a read git fails is a failure with its reason, not an item with no changes', async () => {

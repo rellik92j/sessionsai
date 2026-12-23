@@ -146,16 +146,27 @@ const outsideCore = (file: FileChange) => file.subject === 'other' && /\/items\/
 
 const NESTED_NOTE = "What changed can't be shown, because this vault is a folder inside a larger Git repository.";
 
+/** The commits in which core itself changes the keys of items, by the subjects it gives them. */
+const REKEYED = /^(Rename project|Move) \S+ to /;
+
 /**
  * Whether the item starts at this change, so that everything older is another item's. Git follows copies as well as
- * renames, so an item made with much the same text as another continues into that one's history. The `id` tells them
- * apart: an item keeps it when its key changes. Where core could not read the ids, a copy counts as another item's; in
- * a rename the old file went away in the same commit, as when a key changes.
+ * renames, so an item made with much the same text as another continues into that one's history. Only a change that
+ * brings the file from another path can be the start: an `id` edited in place is a change like any other. A copy always
+ * is, since the file it was made from is still there. A rename is when the `id` changed: an item keeps it when its key
+ * changes. Where core gives no ids (see `outsideCore`), a rename is the item's own only to or from the trash, or in a
+ * commit core made to change keys, so there a key changed and committed by hand ends the list early.
  */
 function startsItem(entry: HistoryEntry): boolean {
-  return entry.files.some(
-    (f) => f.fields.some((c) => c.field === 'id') || (f.kind === 'modified' && f.fromPath !== undefined && (f.unparsed !== undefined || f.subject === 'other')),
-  );
+  return entry.files.some((f) => {
+    if (f.fromPath === undefined) {
+      return false;
+    }
+    if (f.kind === 'modified' || f.fields.some((c) => c.field === 'id')) {
+      return true;
+    }
+    return f.subject === 'other' && ![f.fromPath, f.path].some((p) => /(^|\/)\.trash\/items\//.test(p)) && !REKEYED.test(entry.subject);
+  });
 }
 
 function fileLines(file: FileChange, at: string, comments: ItemComments): HistoryLine[] {
