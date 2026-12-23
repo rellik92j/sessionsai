@@ -49,6 +49,10 @@ vault again first. The page then knows it was the user's own edit, so a card may
 - VS Code gives the keyboard back to a webview tab after a picker. After a modal question asked just as a picker closed, it
   now and then gives it to the webview's outer frame, where no key reaches the page, so the tab is revealed again then
   (`EditFrom.focus`).
+- Chromium clears a page's focused element when an element outside the page takes the focus: a picker, a question, or a plain
+  input added to the workbench by script, with no VS Code code involved. It stays cleared when the page gets the keyboard back.
+  After a switch to another window and back it is kept. So `media/vaultPage.js` and `media/vaultItem.js` (SA-525) each
+  remember their last control and focus it again on the window's `focus` event.
 - macOS has no key for the right-click menu, so the page turns Shift+F10 into the same menu event there. Not tried on a Mac.
 
 **The same menu on the sidebar's rows (SA-513).** One set of commands serves both lists: the `webview` in a command's argument
