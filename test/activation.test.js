@@ -1522,6 +1522,25 @@ test('the vault tab holds the vault only while it is visible, and one hold at mo
     p.dispose();
     assert.equal(holds, 0);
     assert.equal(most, 1);
+
+    // Closed while the vault is read and something else holds it: nothing is posted to the closed page, whether the
+    // read then succeeds or fails, and the rows it read are not kept.
+    host.state = { kind: 'open', root: os.tmpdir() };
+    Object.assign(host, { ready: () => [], dependencies: () => [], rules: () => require('../vendor/vault/rules.cjs') });
+    for (const end of ['resolve', 'reject']) {
+      const read = {};
+      host.snapshot = () => new Promise((resolve, reject) => Object.assign(read, { resolve, reject }));
+      tab.open();
+      const page = state.panels.at(-1);
+      page.onMessage({ type: 'ready', view: null, seq: 0 });
+      assert.ok(read[end], 'the tab reads the vault');
+      page.dispose();
+      const posted = state.panelPosts.length;
+      read[end](end === 'resolve' ? { items: [], projects: [], errors: [] } : new Error('the read failed'));
+      await new Promise((r) => setImmediate(r));
+      assert.equal(state.panelPosts.length, posted, `posted to a closed tab after a read that ${end}s`);
+      assert.equal(tab.base, undefined);
+    }
   } finally {
     Module._load = originalLoad;
   }

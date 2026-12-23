@@ -36,6 +36,18 @@
       })
       .join('');
 
+  /** Draws the project chips in `el`, hidden with fewer than two projects. A chip with the focus keeps it. */
+  function drawProjects(el, list, chosen) {
+    const active = document.activeElement;
+    // Only while the page has the focus, so a redraw never takes it from the editor.
+    const on = document.hasFocus() && el.contains(active) ? active.dataset.project : undefined;
+    el.hidden = list.length < 2;
+    el.innerHTML = el.hidden ? '' : projectChips(list, chosen);
+    if (on === undefined) return;
+    // All, when the chip's project is gone.
+    (el.querySelector(`[data-project="${CSS.escape(on)}"]`) || el.querySelector('[data-project="*"]'))?.focus({ preventScroll: true });
+  }
+
   const errorsLine = (n) =>
     n
       ? `<div class="errors" title="Files in the vault that core could not read. They are left out of every list."><i class="codicon codicon-warning"></i>${n} file${n === 1 ? '' : 's'} could not be read</div>`
@@ -100,7 +112,7 @@
     /**
      * Where the list's focus was when a redraw replaced it while the view did not have focus (say a row was clicked and
      * its item panel took focus, then the vault changed). Put back when the view gets focus again, not before, so a
-     * redraw never takes focus from the editor.
+     * redraw never takes focus from the editor. `at` is the scroll position then.
      */
     let lostFocus = null;
     /**
@@ -112,17 +124,32 @@
     /** The rows and group headers, in the order they show. */
     const focusables = () => [...list.querySelectorAll(`${header}, ${row}`)];
 
-    /** A row by its key and group (a key can show twice, in Ready and in its status) or a group header, with its place in the focus order and its offset from the list's top. */
+    /** How much of `el` shows in the list: 'whole', 'part', or undefined when it is scrolled out of view. */
+    function seen(el) {
+      const view = list.getBoundingClientRect();
+      const top = view.top + covered(el);
+      const r = el.getBoundingClientRect();
+      if (r.bottom <= top || r.top >= view.bottom) return undefined;
+      return r.top >= top - 1 && r.bottom <= view.bottom + 1 ? 'whole' : 'part';
+    }
+
+    /**
+     * A row by its key and group (a key can show twice, in Ready and in its status) or a group header, with its place
+     * in the focus order, its offset from the list's top and how much of it shows.
+     */
     function markOf(el) {
       const inner = within && el.closest(within) ? within : undefined;
       const at = inner ? el.closest(row) : el;
       if (!at) return null;
       const all = focusables();
-      const top = at.getBoundingClientRect().top - list.getBoundingClientRect().top;
-      if (at.dataset.toggle) return { toggle: at.dataset.toggle, index: all.indexOf(at), top };
-      if (at.dataset.key) return { key: at.dataset.key, group: at.closest('.group')?.dataset.group, index: all.indexOf(at), top, ...(inner ? { inner } : {}) };
+      const where = { index: all.indexOf(at), top: at.getBoundingClientRect().top - list.getBoundingClientRect().top, seen: seen(at) };
+      if (at.dataset.toggle) return { toggle: at.dataset.toggle, ...where };
+      if (at.dataset.key) return { key: at.dataset.key, group: at.closest('.group')?.dataset.group, ...where, ...(inner ? { inner } : {}) };
       return null;
     }
+
+    /** `lostFocus`, no longer to be scrolled to when the list has been scrolled since: that is where the user wants it. */
+    const lostMark = () => (lostFocus && lostFocus.at !== list.scrollTop ? { ...lostFocus, seen: undefined } : lostFocus);
 
     /** Where the list's focus is, or was when the view lost focus, so a redraw can find it again; null when it is elsewhere. */
     function focusMark() {
@@ -131,7 +158,7 @@
       // Nothing focused while the page has focus: the user put it nowhere (say a click on blank space).
       if (document.hasFocus()) return null;
       if (lastFocused?.isConnected && list.contains(lastFocused)) return markOf(lastFocused);
-      return lostFocus;
+      return lostMark();
     }
 
     /** The element a mark names in the redrawn list: the same row in the same group, else that key anywhere, else the one now in its place. */
@@ -157,19 +184,23 @@
       else if (r.bottom > view.bottom) list.scrollTop += r.bottom - view.bottom;
     }
 
-    /** Focuses what a mark names, scrolling the list so it stays where it was on screen. */
+    /**
+     * Focuses what a mark names, scrolling the list so it stays where it was on screen. One that was scrolled out of
+     * view gets the focus and nothing scrolls, so a redraw never takes the list from where the user has scrolled it.
+     */
     function restoreFocus(m) {
       const el = findMark(m);
       if (!el) return;
       // A control inside the row, when the row still has it.
       ((m.inner && el.dataset.key === m.key && el.querySelector(m.inner)) || el).focus({ preventScroll: true });
+      if (!m.seen) return;
       if (typeof m.top === 'number') list.scrollTop += el.getBoundingClientRect().top - list.getBoundingClientRect().top - m.top;
-      reveal(el);
+      if (m.seen === 'whole') reveal(el);
     }
 
     // The view gets focus back with nothing focused in it: back to the row (or header) it had, redrawn or not.
     window.addEventListener('focus', () => {
-      const m = lostFocus;
+      const m = lostMark();
       lostFocus = null;
       if (document.activeElement && document.activeElement !== document.body) return;
       if (m) restoreFocus(m);
@@ -200,12 +231,12 @@
         lostFocus = null;
         restoreFocus(mark);
       } else {
-        lostFocus = mark;
+        lostFocus = { ...mark, at: list.scrollTop };
       }
     }
 
-    return { focusables, findMark, markOf, place, redraw, reveal };
+    return { focusables, findMark, markOf, place, redraw, reveal, seen };
   }
 
-  window.SessionsVaultPage = { TYPE_ICONS, PRIORITY_ICONS, STATUS_WORDS, cap, esc, waitingChip, startButton, projectChips, errorsLine, message, notOpen, reduceMotion, keepPlace };
+  window.SessionsVaultPage = { TYPE_ICONS, PRIORITY_ICONS, STATUS_WORDS, cap, esc, waitingChip, startButton, drawProjects, errorsLine, message, notOpen, reduceMotion, keepPlace };
 })();

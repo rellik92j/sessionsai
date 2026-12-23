@@ -4,7 +4,7 @@
 (function () {
   const vscode = acquireVsCodeApi();
   const F = window.SessionsVaultFilter;
-  const { TYPE_ICONS, PRIORITY_ICONS, cap, esc, waitingChip, startButton, projectChips, errorsLine, message, notOpen, reduceMotion, keepPlace } = window.SessionsVaultPage;
+  const { TYPE_ICONS, PRIORITY_ICONS, cap, esc, waitingChip, startButton, drawProjects, errorsLine, message, notOpen, reduceMotion, keepPlace } = window.SessionsVaultPage;
   const saved = vscode.getState() || {};
   /** Group key ('ready' or a status) -> true when collapsed, false when opened; missing keys take the default. */
   const collapsed = saved.collapsed || {};
@@ -78,16 +78,9 @@
     </section>`;
   }
 
-  function renderProjects() {
-    const list = state?.kind === 'open' ? state.model.projects : [];
-    $projects.hidden = list.length < 2;
-    if (list.length < 2) return;
-    $projects.innerHTML = projectChips(list, projects);
-  }
-
   function draw() {
     document.getElementById('clear').hidden = !query;
-    renderProjects();
+    drawProjects($projects, state?.kind === 'open' ? state.model.projects : [], projects);
     const kind = state?.kind;
     $toolbar.hidden = kind !== 'open';
     if (kind !== 'open') {

@@ -18,6 +18,7 @@ import { assertVaultEntry, withSetting } from './resume.mjs';
 
 const require = createRequire(import.meta.url);
 const HOST = path.join(ROOT, 'vendor', 'vault', 'host.cjs');
+const { makeBigVault } = require(path.join(ROOT, 'test', 'helpers', 'bigVault.js'));
 
 /** The seeded vault's folder; not `agent-vault`, which the resume area's `withAgentVault` deletes. */
 const vaultDir = (s) => path.join(s.dir, 'vault-view');
@@ -142,11 +143,11 @@ async function seedItemPanel(s, svc) {
 /** DEMO-4's links, by index, as the seed adds them. */
 const LINK = { url: 0, command: 1, notes: 2, exe: 3, stream: 4, folder: 5, item: 6, missing: 7, note: 8, outlook: 9 };
 
-/** Runs `fn(svc)` with a second VaultService on the seeded vault, as an agent writing it from outside VS Code. */
-async function withOutsideWriter(s, fn) {
+/** Runs `fn(svc)` with a second VaultService on the seeded vault (or `dir`), as an agent writing it from outside VS Code. */
+async function withOutsideWriter(s, fn, dir = vaultDir(s)) {
   const { VaultService } = require(HOST);
   const svc = new VaultService({ log: () => undefined });
-  await svc.open(vaultDir(s));
+  await svc.open(dir);
   try {
     return await fn(svc);
   } finally {
@@ -177,6 +178,75 @@ function withVault(ctx, fn) {
     await waitFor('the view to show the vault\'s rows', () => frame.$('.row[data-key="DEMO-4"]').catch(() => null), 20_000);
     return fn(frame);
   });
+}
+
+// ---------- a vault long enough to scroll ----------
+
+/** A scroll position that leaves the first rows out of view. */
+const AWAY = 500;
+
+/**
+ * Runs `fn(write)` with the folder setting on a throwaway vault whose list is longer than any window here: SA-1 to
+ * SA-80, all to do, and TWO-1, so the project chips show. `write(fn)` runs `fn(svc)` on it from outside VS Code.
+ */
+async function withLongVault(ctx, fn) {
+  const dir = await makeBigVault(Array.from({ length: 80 }, (_, i) => ({ summary: `Synthetic item ${i + 1}`, status: 'todo' })), ctx.s.dir);
+  const write = (change) => withOutsideWriter(ctx.s, change, dir);
+  try {
+    await write(async (svc) => {
+      await svc.createProject({ key: 'TWO', name: 'Second' });
+      await svc.createItem({ project: 'TWO', summary: 'Synthetic other item' });
+    });
+    return await withSetting(ctx, FOLDER, dir, () => fn(write));
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+}
+
+/** Scrolls the page's list to `top`, and fails when the list is too short to go there with room left. */
+async function scrollListTo(frame, top) {
+  const at = await frame.evaluate((y) => {
+    const list = document.querySelector('main#list');
+    list.scrollTop = y;
+    return { scrollTop: list.scrollTop, max: list.scrollHeight - list.clientHeight };
+  }, top);
+  assert(Math.abs(at.scrollTop - top) <= 1 && at.max >= top + 100, `the list cannot scroll to ${top} with room left: ${JSON.stringify(at)}`);
+}
+
+/** What has the focus in the page, how far its list is scrolled, and whether the focused row is out of view (`off`). */
+const listPlace = (frame) =>
+  frame.evaluate(() => {
+    const el = document.activeElement;
+    const list = document.querySelector('main#list');
+    const view = list.getBoundingClientRect();
+    const r = el?.dataset?.key ? el.getBoundingClientRect() : null;
+    return { key: el?.dataset?.key ?? null, chip: el?.dataset?.project ?? null, on: el?.tagName, scrollTop: list.scrollTop, off: !!r && (r.bottom <= view.top || r.top >= view.bottom) };
+  });
+
+/** Changes SA-2's summary from outside VS Code and waits for the page to show it. */
+async function changeOnDisk(frame, write) {
+  const summary = `Synthetic change ${Date.now()}`;
+  await write((svc) => svc.updateItem('SA-2', { summary }));
+  await waitFor('the change on disk to show', () => frame.$eval('main#list', (el, text) => el.textContent.includes(text), summary), 15_000);
+}
+
+/** With the keyboard on `row` and the list scrolled away from it, a change on disk moves neither. */
+async function keepsScrollWhenFocusIsOffScreen(frame, write, row) {
+  await frame.focus(row);
+  await scrollListTo(frame, AWAY);
+  const before = await listPlace(frame);
+  assert(before.key && before.off, `the focused row is still on screen: ${JSON.stringify(before)}`);
+  await changeOnDisk(frame, write);
+  const after = await listPlace(frame);
+  assert(after.key === before.key && Math.abs(after.scrollTop - before.scrollTop) <= 1, `the list was at ${JSON.stringify(before)} and is at ${JSON.stringify(after)}`);
+}
+
+/** With the keyboard on a project chip, a change on disk leaves it there. */
+async function keepsFocusedChip(frame, write) {
+  await frame.focus('[data-project="TWO"]');
+  await changeOnDisk(frame, write);
+  const after = await listPlace(frame);
+  assert(after.chip === 'TWO', `the keyboard went from the TWO chip to ${JSON.stringify(after)}`);
 }
 
 /** The keys of the rows in a group ('ready' or a status), in the order shown. */
@@ -456,6 +526,34 @@ const scenarios = [
           });
         }
         await waitFor('the view to show the vault as it was', async () => (await groupKeys(frame, 'blocked')).includes('DEMO-7'), 15_000);
+      });
+    },
+  },
+  {
+    // SA-496: a vault change never scrolls the list back to a focused row the user has scrolled away from, and leaves
+    // the keyboard on a project chip.
+    name: 'vault-scroll-and-chip-kept',
+    prompt: 'E2E vault scroll and chip kept',
+    async run(ctx) {
+      await withLongVault(ctx, async (write) => {
+        const frame = await vaultView(ctx);
+        const row = '.group[data-group="ready"] .row[data-key="SA-3"]';
+        await waitFor("the long vault's rows", () => frame.$(row).catch(() => null), 20_000);
+        await frame.click('#q');
+        await keepsScrollWhenFocusIsOffScreen(frame, write, row);
+        await keepsFocusedChip(frame, write);
+
+        // The row's item panel has the keyboard when the vault changes, then the list is scrolled: focus put back on
+        // the view goes to the row, and the list stays where it was scrolled to.
+        await scrollListTo(frame, 0);
+        await frame.click(row);
+        await itemPanel(ctx, 'SA-3');
+        await changeOnDisk(frame, write);
+        await scrollListTo(frame, AWAY);
+        await runCommand(ctx, 'Focus on Agent Vault View');
+        await waitFor('the focus back on SA-3', async () => (await listPlace(frame)).key === 'SA-3', 10_000);
+        const after = await listPlace(frame);
+        assert(Math.abs(after.scrollTop - AWAY) <= 1, `the list was scrolled to ${AWAY} and is at ${JSON.stringify(after)}`);
       });
     },
   },
@@ -1993,34 +2091,35 @@ function vaultTabScenarios() {
       },
     },
     {
+      // On a vault long enough to scroll, so the place kept is a real one.
       name: 'vault-tab-live-update',
       prompt: 'E2E vault tab live update',
       async run(ctx) {
-        await withTab(ctx, async (frame) => {
-          let created;
-          try {
-            await groupBy(frame, 'none');
-            await frame.click('[data-sort="updated"]');
-            await waitFor('Updated to be sorted', async () => (await ariaSort(frame)).length === 1, 5_000);
-            await typeFilter(frame, 'e2e vault');
-            // The keyboard on a row further down, with the list scrolled a little where it can be.
-            await frame.focus('.item[data-key="DEMO-7"]');
-            await frame.evaluate(() => (document.querySelector('main#list').scrollTop = 30));
-            const before = await tabFocus(frame);
-            created = await withOutsideWriter(ctx.s, async (svc) => (await svc.createItem({ project: 'DEMO', summary: 'E2E vault written while the tab shows' })).key);
-            await waitFor(`${created} first, with no reload`, async () => (await tabKeys(frame))[0] === created, 15_000);
-            const after = await tabFocus(frame);
-            assert(after.key === 'DEMO-7', `the keyboard went to ${JSON.stringify(after)}`);
-            const kept = Math.abs(after.top - before.top) <= 1 || after.scrollTop <= 0 || after.scrollTop >= after.maxScroll - 1;
-            assert(kept, `DEMO-7 moved from ${before.top} to ${after.top} with room to scroll (${after.scrollTop} of ${after.maxScroll})`);
-            assert(same(await ariaSort(frame), [['updated', 'descending']]) && (await frame.inputValue('#q')) === 'e2e vault', 'the sort or the filter went');
-            // One leaving the filter goes; the rest stay.
-            await withOutsideWriter(ctx.s, (svc) => svc.updateItem(created, { summary: 'E2E renamed' }));
-            await waitFor(`${created} to leave the filter`, async () => !(await tabKeys(frame)).includes(created), 15_000);
-            assert((await tabFocus(frame)).key === 'DEMO-7', 'the keyboard left DEMO-7');
-          } finally {
-            if (created) await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(created, false));
-          }
+        await withLongVault(ctx, async (write) => {
+          await runCommand(ctx, TAB_COMMAND);
+          const frame = await vaultTab(ctx, '.item[data-key="SA-7"]');
+          await groupBy(frame, 'none');
+          await frame.click('[data-sort="updated"]');
+          await waitFor('Updated to be sorted', async () => (await ariaSort(frame)).length === 1, 5_000);
+          await typeFilter(frame, 'synthetic');
+          await frame.focus('.item[data-key="SA-7"]');
+          await scrollListTo(frame, 30);
+          const before = await tabFocus(frame);
+          const atPlace = async (what) => {
+            const now = await tabFocus(frame);
+            assert(now.key === 'SA-7' && Math.abs(now.top - before.top) <= 1, `${what}: the keyboard was at ${JSON.stringify(before)} and is at ${JSON.stringify(now)}`);
+          };
+          const created = await write(async (svc) => (await svc.createItem({ project: 'SA', summary: 'Synthetic item written while the tab shows' })).key);
+          await waitFor(`${created} first, with no reload`, async () => (await tabKeys(frame))[0] === created, 15_000);
+          await atPlace('with a row more above it');
+          assert(same(await ariaSort(frame), [['updated', 'descending']]) && (await frame.inputValue('#q')) === 'synthetic', 'the sort or the filter went');
+          // One leaving the filter goes; the rest stay.
+          await write((svc) => svc.updateItem(created, { summary: 'Renamed' }));
+          await waitFor(`${created} to leave the filter`, async () => !(await tabKeys(frame)).includes(created), 15_000);
+          await atPlace('with a row fewer above it');
+
+          await keepsScrollWhenFocusIsOffScreen(frame, write, '.item[data-key="SA-7"]');
+          await keepsFocusedChip(frame, write);
         });
       },
     },
@@ -2057,6 +2156,31 @@ function vaultTabScenarios() {
           const after = await tabFocus(again);
           assert(Math.abs(after.scrollTop - before.scrollTop) <= 1, `the list came back scrolled to ${after.scrollTop}, not ${before.scrollTop}`);
           await waitFor('the update to end', async () => !/Updating/.test(await again.$eval('#summary', (e) => e.textContent)), 15_000);
+        });
+      },
+    },
+    {
+      name: 'vault-tab-hidden-and-back-scrolled',
+      prompt: 'E2E vault tab hidden and back scrolled',
+      async run(ctx) {
+        await withLongVault(ctx, async () => {
+          await runCommand(ctx, TAB_COMMAND);
+          const frame = await vaultTab(ctx, '.item[data-key="SA-3"]');
+          await groupBy(frame, 'none');
+          await frame.focus('.item[data-key="SA-3"]');
+          await scrollListTo(frame, AWAY);
+          assert((await listPlace(frame)).off, 'SA-3 is still on screen');
+          // The page saves its place on the scroll event.
+          await new Promise((r) => setTimeout(r, 300));
+          await openItemFromPalette(ctx, 'SA-5');
+          await itemPanel(ctx, 'SA-5');
+          await waitFor("the tab's page to go", () => frame.isDetached(), 10_000);
+          await tabs(ctx, 'Agent Vault').first().click();
+          const again = await vaultTab(ctx, '.item[data-key="SA-3"]');
+          await waitFor('the keyboard back on SA-3', async () => (await listPlace(again)).key === 'SA-3', 10_000);
+          await waitFor('the update to end', async () => !/Updating/.test(await again.$eval('#summary', (e) => e.textContent)), 15_000);
+          const after = await listPlace(again);
+          assert(after.key === 'SA-3' && Math.abs(after.scrollTop - AWAY) <= 1, `the list came back at ${JSON.stringify(after)}, not scrolled to ${AWAY}`);
         });
       },
     },

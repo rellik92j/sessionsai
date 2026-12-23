@@ -73,6 +73,8 @@ export class VaultTab {
       this.syncHold();
     });
     panel.onDidDispose(() => {
+      // A read of the vault still running has no page to post to, and must not bring `base` back.
+      this.posts++;
       this.panel = undefined;
       this.pageReady = false;
       this.last = undefined;

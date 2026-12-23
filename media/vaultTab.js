@@ -19,7 +19,7 @@
   let scrollLeft = saved.scrollLeft || 0;
   /** The grouping and sort asked for last: `{ group, sort }`, or null for the host's default. */
   let view = saved.view || null;
-  /** The row or group header that is the list's one Tab stop, as keepPlace's mark, and whether it has the focus. */
+  /** The row or group header that is the list's one Tab stop, as keepPlace's mark with no offset, and whether it has the focus. */
   let current = saved.current || null;
   let focused = !!saved.focused;
   let state = null;
@@ -203,8 +203,7 @@
       return;
     }
     const model = state.model;
-    $projects.hidden = model.projects.length < 2;
-    $projects.innerHTML = model.projects.length < 2 ? '' : P.projectChips(model.projects, projects);
+    P.drawProjects($projects, model.projects, projects);
     $('errors').innerHTML = P.errorsLine(model.errors);
     for (const b of document.querySelectorAll('[data-group-by]')) b.setAttribute('aria-pressed', String(b.dataset.groupBy === model.view.group));
 
@@ -344,7 +343,6 @@
     projects = key === '*' ? null : F.nextProjects(projects, state.model.projects.map((p) => p.key), key);
     save();
     render();
-    $projects.querySelector(`[data-project="${CSS.escape(key)}"]`)?.focus();
   });
 
   /** What a click on a row, or Enter, does: opens the item, or opens and closes a group. */
@@ -428,6 +426,9 @@
       document.body.classList.toggle('scrolled', $list.scrollTop > 2);
       scroll = $list.scrollTop;
       scrollLeft = $list.scrollLeft;
+      // Whether its row shows, for a tab shown again: one scrolled out of view is not scrolled back to.
+      const el = current && place.findMark(current);
+      if (el) current = { ...current, seen: place.seen(el) };
       save();
     },
     { passive: true },
