@@ -243,20 +243,30 @@ test('history: no name, broken signing, no Git, and a Git that never answers', a
     await create(plain);
     assert.deepEqual(await startHistory(plain, VaultService, log), { kind: 'failed', reason: 'Git was not found.' });
   });
+  // The wait can end while the vault is still being opened, as on a busy machine (SA-562).
+  let openNow;
+  const mayOpen = new Promise((resolve) => (openNow = resolve));
+  let asked;
+  const hanging = new Promise((resolve) => (asked = resolve));
   class Hanging extends VaultService {
+    async open(root) {
+      await mayOpen;
+      return super.open(root);
+    }
     turnOnHistory() {
+      asked(this);
       return new Promise(() => undefined);
     }
   }
-  const services = [];
-  class Kept extends Hanging {
-    constructor(o) {
-      super(o);
-      services.push(this);
-    }
+  assert.deepEqual(await startHistory(plain, Hanging, log, undefined, 50), { kind: 'slow' });
+  openNow();
+  const service = await hanging;
+  try {
+    assert.ok('watcher' in service, 'the service keeps its watcher under another name now');
+    assert.equal(service.watcher, undefined, 'the folder is still watched while Git does not answer');
+  } finally {
+    await service.stopWatching();
   }
-  assert.deepEqual(await startHistory(plain, Kept, log, undefined, 50), { kind: 'slow' });
-  await services[0].stopWatching();
 });
 
 // ------------------------------------------------------------------ the text and the server

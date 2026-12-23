@@ -234,6 +234,8 @@ export async function startHistory(root: string, VaultService: Service, log: (li
   const work = (async (): Promise<HistoryResult> => {
     try {
       await service.open(root);
+      // Nothing here needs the watch that comes with it, and with a Git that never answers `close` is never reached.
+      await service.stopWatching();
       const env = gitEnvProblem();
       if (env) {
         return { kind: 'failed', reason: env };
