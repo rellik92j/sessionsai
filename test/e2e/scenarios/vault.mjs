@@ -1266,7 +1266,7 @@ async function makeOtherVault(ctx) {
  * then refuses with an EPERM that rmSync's own `maxRetries` does not wait out, so this tries for up to 10 seconds.
  * It never throws: called from a `finally`, that would hide the scenario's own error.
  */
-async function removeOtherVault(dir) {
+export async function removeOtherVault(dir) {
   const deadline = Date.now() + 10_000;
   for (;;) {
     try {

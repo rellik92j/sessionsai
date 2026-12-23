@@ -3,11 +3,11 @@
 // Kept out of the vault area, whose scenarios all start from its seeded vault. See docs/dev/e2e.md.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, events, frameWith, modal, waitFor } from '../harness.mjs';
 import { withSetting } from './resume.mjs';
-import { runCommand, toastText, vaultView } from './vault.mjs';
+import { removeOtherVault, runCommand, toastText, vaultView } from './vault.mjs';
 
 const FOLDER = 'agentVault.folder';
 const GIVE = 'agentVault.giveToSessions';
@@ -36,7 +36,7 @@ async function withFolder(ctx, fn) {
     await withSetting(ctx, 'agentVault.commentAuthor', 'e2e', () => withSetting(ctx, GIVE, undefined, () => withSetting(ctx, FOLDER, undefined, () => fn(dir))));
   } finally {
     simple(false);
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await removeOtherVault(dir);
   }
 }
 
