@@ -1619,8 +1619,11 @@ export class LiveChat {
     return bubbles;
   }
 
-  /** The running turn's replays: of a message the chat wrote (`own`), and of one Claude Code put in itself (`other`). */
-  private turnReplays: { own?: boolean; other?: boolean } = {};
+  /**
+   * The running turn's replays: of a message the chat wrote (`own`), and of one Claude Code put in itself (`other`).
+   * `ordinary`: one of the chat's did not name only messages sent with Send now, so the turn is the chat's own.
+   */
+  private turnReplays: { own?: boolean; other?: boolean; ordinary?: boolean } = {};
 
   /** Nothing reached Claude (the process would not start): every message not yet in the log goes. */
   dropUnsent(): void {
@@ -1850,11 +1853,17 @@ export class LiveChat {
     if (ev.isReplay === true) {
       // Found in the log already (claimLogged), and maybe dropped since: it names no other bubble.
       if (!uuid || this.logged.has(uuid) || this.pieces.some((x) => x.kind === 'user' && x.uuid === uuid)) {
+        this.turnReplays.ordinary = true;
         return false;
       }
       const echo = promptText(obj(ev.message)?.content).trim();
       const of = this.replayOf(echo);
       const bubbles = this.nameSent(of.length ? of : this.sent().filter((m) => m.bubble && !m.early).slice(0, 1), uuid);
+      // It may have named another bubble than its own (one with the same text left by a process that died), or only a
+      // message taken as answered: the turn still ran a message sent the ordinary way (result).
+      if (!bubbles.length || bubbles.some((p) => !p.early)) {
+        this.turnReplays.ordinary = true;
+      }
       for (const p of bubbles) {
         p.replayedAt = this.results;
         if (echo && echo !== p.text.trim()) {
@@ -2025,10 +2034,11 @@ export class LiveChat {
     this.results++;
     // Only a turn that replayed Claude Code's own message and none of the chat's is taken for another's: a turn with no
     // replay at all (a local command) is the chat's, as it always was. A failed or stopped one ends the chat's too. One
-    // that also took in a message sent with Send now is still another's while the message sent the ordinary way waits
-    // for its replay: that one runs next, so its bubble stays and nothing queued goes ahead of it (SA-529).
+    // that also took in a message sent with Send now, and no other, is still another's while the message sent the
+    // ordinary way waits for its replay: that one runs next, so its bubble stays and nothing queued goes ahead of it
+    // (SA-529).
     const waits = this.pieces.some((p) => p.kind === 'user' && !p.uuid && !p.queued && !p.early && !p.expire);
-    const foreign = !!this.turnReplays.other && !isError && (!this.turnReplays.own || waits);
+    const foreign = !!this.turnReplays.other && !isError && (!this.turnReplays.own || (waits && !this.turnReplays.ordinary));
     this.turnReplays = {};
     const end: TurnEnd = {
       isError: isError && !interrupted,
@@ -2285,8 +2295,10 @@ export class LiveChat {
     // The ones with no replay yet, record by record in the log's order.
     for (const r of records) {
       if (!taken.has(r.uuid)) {
-        const of = joinedAs(r.text, this.sent().filter((m) => (!r.queued || m.early) && r.at >= m.at - CLAIM_SLACK_MS));
-        this.nameSent(of, r.uuid);
+        const sent = this.sent().filter((m) => (!r.queued || m.early) && r.at >= m.at - CLAIM_SLACK_MS);
+        // The bubbles shown first: one taken as answered may have no record at all, and must not take a bubble's.
+        const shown = joinedAs(r.text, sent.filter((m) => m.bubble));
+        this.nameSent(shown.length ? shown : joinedAs(r.text, sent), r.uuid);
       }
     }
   }

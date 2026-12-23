@@ -685,3 +685,72 @@ test('a turn of Claude Code\'s own that takes in a Send now message leaves the o
   await tick();
   assert.equal(e.chat.status.busy, false);
 });
+
+test('a turn that ran an ordinary message is the chat\'s own, also when its replay named another bubble or none', async () => {
+  const handBack = { ...replay('<agent-message from="a1">done</agent-message>', 'u-back'), isSynthetic: true };
+  const toolResult = { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'ok' }] }, uuid: 'u-result' };
+  const next = 'What is next?';
+  /** Sends `text`, queues `next`, and runs a turn that replays `echo` and then a subagent's hand-back. */
+  const turn = async (c, text, echo, beforeReplay = () => {}) => {
+    c.chat.send(text);
+    await tick();
+    c.chat.send(next);
+    const { child } = c.spawns.at(-1);
+    child.say(INIT);
+    beforeReplay();
+    child.say(replay(echo, 'u-turn'), toolResult, handBack, RESULT);
+    await tick();
+    assert.equal(child.users().at(-1), next, 'the queued one goes at once');
+    assert.ok(!c.logs.some((l) => l.startsWith('A turn the chat did not send')));
+    c.chat.live.forget('');
+    assert.equal(users(c.chat).filter((p) => p.text === text && !p.uuid).length, 0, 'none stays under the answer');
+    c.chat.dispose();
+  };
+  const died = async () => {
+    const c = makeChat();
+    c.chat.send('fix it');
+    await tick();
+    c.spawns[0].child.say(INIT);
+    c.spawns[0].child.emit('exit', 1, null);
+    await tick();
+    assert.ok(bubble(c.chat, 'fix it'), 'still shown');
+    return c;
+  };
+  // The same text sent again after the process died before its replay: that bubble is the one the replay names.
+  await turn(await died(), 'fix it', 'fix it');
+  // The same with a log read before the replay, which finds the turn's record: the replay names nothing.
+  const read = await died();
+  await turn(read, 'fix it', 'fix it', () => read.chat.live.forget(record('fix it', 'u-turn')));
+
+  // `/context` sends no replay, so its bubble is still there for a command logged under another name.
+  const context = makeChat();
+  context.chat.send('/context');
+  await tick();
+  context.spawns[0].child.say(INIT, RESULT);
+  await tick();
+  await turn(context, '/tidy', tags('neaten', ''));
+
+  // One taken as answered with the same text: the replay names that one, which has no bubble.
+  const settled = makeChat({ earlyTurnWaitMs: 1 });
+  settled.chat.send(FIRST);
+  await tick();
+  settled.chat.send('go');
+  settled.spawns[0].child.say(INIT, replay(FIRST, 'u-first'));
+  settled.chat.sendNow(bubble(settled.chat, 'go').id);
+  settled.spawns[0].child.say(RESULT);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(settled.chat.status.busy, false, 'taken as answered');
+  await turn(settled, 'go', 'go');
+});
+
+test('a log read before the replay gives the record to the message shown, not to one taken as answered with no record', () => {
+  const l = sentLive(['go']);
+  l.settleEarly();
+  l.addUser('go', false);
+  l.forget(record('go', 'u-2'));
+  assert.deepEqual(texts(l), []);
+  // Its replay then names nothing else.
+  l.addUser('Another.', false);
+  l.apply(replay('go', 'u-2'));
+  assert.equal(l.pieces[0].uuid, undefined);
+});
