@@ -234,6 +234,8 @@ You can change an item from its panel, and its status, priority, assignee and la
 
 If the vault refuses a change, the panel shows the vault's reason.
 
+When a list or question closes, the keyboard is back on the field you opened it from, or in the text you were typing. If you removed the label you opened the list from, it goes to **Labels…** or **Add label…**.
+
 ### When an agent changes the item at the same time
 
 The vault belongs to the agents, and they may write to an item while you edit it. The panel tries not to overwrite their changes by accident:

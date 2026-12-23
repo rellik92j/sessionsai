@@ -69,9 +69,10 @@ export interface EditFrom {
    */
   left?: () => boolean;
   /**
-   * For a list in a side bar (SA-513): VS Code gives the keyboard to the editor area when a picker opened from there
-   * closes. `while(show)` shows a picker or box and is told when it is gone, for the Escape key binding that brings the
-   * keyboard back. A picker the user left for somewhere else brings nothing back.
+   * For a list in a side bar (SA-513), where VS Code gives the keyboard to the editor area when a picker opened from there
+   * closes, and for an item's panel (SA-525), whose page VS Code now and then does not pass it on to. `while(show)` shows a
+   * picker or box and is told when it is gone, for the Escape key binding that brings the keyboard back. A picker the user
+   * left for somewhere else brings nothing back.
    */
   pickers?: { while<T>(show: () => PromiseLike<T>): Promise<T> };
 }
