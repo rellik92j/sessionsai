@@ -9,7 +9,7 @@ const path = require('node:path');
 const Module = require('module');
 const { connect } = require('./helpers/mcpClient');
 const { checkFolder, createVault, CreateError, emailProblem, gitSetup, keyProblem, nameProblem, PROTOCOL_TEMPLATE_PATH, startHistory, suggestKey } = require('../out/vaultCreate');
-const { agentVaultEntry, BUNDLED_SERVER_PATH, gitRepoOf } = require('../out/vaultServer');
+const { agentVaultEntry, gitRepoOf, SERVER_MAIN_PATH } = require('../out/vaultServer');
 
 const EXT = path.join(__dirname, '..');
 const { VaultService } = require('../vendor/vault/host.cjs');
@@ -243,26 +243,36 @@ test('history: no name, broken signing, no Git, and a Git that never answers', a
     await create(plain);
     assert.deepEqual(await startHistory(plain, VaultService, log), { kind: 'failed', reason: 'Git was not found.' });
   });
+  // The wait can end while the vault is still being opened, as on a busy machine (SA-562).
+  let openNow;
+  const mayOpen = new Promise((resolve) => (openNow = resolve));
+  let asked;
+  const hanging = new Promise((resolve) => (asked = resolve));
   class Hanging extends VaultService {
+    async open(root) {
+      await mayOpen;
+      return super.open(root);
+    }
     turnOnHistory() {
+      asked(this);
       return new Promise(() => undefined);
     }
   }
-  const services = [];
-  class Kept extends Hanging {
-    constructor(o) {
-      super(o);
-      services.push(this);
-    }
+  assert.deepEqual(await startHistory(plain, Hanging, log, undefined, 50), { kind: 'slow' });
+  openNow();
+  const service = await hanging;
+  try {
+    assert.ok('watcher' in service, 'the service keeps its watcher under another name now');
+    assert.equal(service.watcher, undefined, 'the folder is still watched while Git does not answer');
+  } finally {
+    await service.stopWatching();
   }
-  assert.deepEqual(await startHistory(plain, Kept, log, undefined, 50), { kind: 'slow' });
-  await services[0].stopWatching();
 });
 
 // ------------------------------------------------------------------ the text and the server
 
 /** The bundled server on `dir`, as SessionsAI gives it to a session. */
-const serve = (dir) => connect(agentVaultEntry({ execPath: process.execPath, serverPath: path.join(EXT, BUNDLED_SERVER_PATH), vaultDir: dir, history: gitRepoOf(dir) !== undefined }));
+const serve = (dir) => connect(agentVaultEntry({ execPath: process.execPath, serverPath: path.join(EXT, SERVER_MAIN_PATH), vaultDir: dir, history: gitRepoOf(dir) !== undefined }));
 
 test('the PROTOCOL.md text matches the bundled server: its tools, their arguments, the statuses and the HANDOFF', async () => {
   const dir = folder();
@@ -590,6 +600,7 @@ test("VS Code started with one of Git's own repository variables: nothing is ask
     GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(repo, '.git', 'objects'),
     GIT_COMMON_DIR: path.join(repo, '.git'),
     GIT_CONFIG: path.join(repo, '.git', 'config'),
+    GIT_REFERENCE_BACKEND: `files://${path.join(repo, '.git')}`,
   };
   for (const [name, value] of Object.entries(vars)) {
     const dir = folder();

@@ -3,6 +3,7 @@ import { existsSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import type { VaultService } from '../vendor/vault/host.cjs';
+import { REPO_VARS } from './vaultGitEnv';
 import { FolderProbe, gitRepoOf, realPaths, vaultFolderState } from './vaultServer';
 
 /**
@@ -42,13 +43,6 @@ export type FolderCheck =
 
 const run = (args: string[], cwd: string): Promise<string | undefined> =>
   new Promise((resolve) => execFile('git', args, { cwd, timeout: 10_000, windowsHide: true, encoding: 'utf8' }, (err, stdout) => resolve(err ? undefined : stdout.trim())));
-
-/**
- * Git's own variables that name a repository or a part of one (from `git rev-parse --local-env-vars`). Git sets some for
- * the editor it starts, and with them the vault's commits would use that repository: with `GIT_INDEX_FILE` they replace
- * its index, and `GIT_CONFIG` is where the name and email for the vault would be written.
- */
-const REPO_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_CONFIG'];
 
 /** Why no vault can be made with the environment VS Code has, or undefined. */
 export function gitEnvProblem(): string | undefined {
@@ -234,6 +228,8 @@ export async function startHistory(root: string, VaultService: Service, log: (li
   const work = (async (): Promise<HistoryResult> => {
     try {
       await service.open(root);
+      // Nothing here needs the watch that comes with it, and with a Git that never answers `close` is never reached.
+      await service.stopWatching();
       const env = gitEnvProblem();
       if (env) {
         return { kind: 'failed', reason: env };

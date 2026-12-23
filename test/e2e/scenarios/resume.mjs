@@ -247,7 +247,7 @@ export async function withAgentVault(ctx, fn, { vault = true, on = true } = {}) 
 
 /**
  * Checks the agent vault server's config as the stand-in or the terminal stub parsed it (`mcpConfig`): one server,
- * `agent-vault`, run by VS Code's executable with the bundled server and every variable it needs, for `dir`. The
+ * `agent-vault`, run by VS Code's executable with the bundled server's launcher and every variable it needs, for `dir`. The
  * throwaway vaults are in no Git repository unless a scenario makes one there, and `VAULT_GIT` says which (SA-499).
  */
 export function assertVaultEntry(config, dir, what) {
@@ -255,7 +255,7 @@ export function assertVaultEntry(config, dir, what) {
   assert(JSON.stringify(config.servers) === JSON.stringify(['agent-vault']), `${what}: the servers were ${JSON.stringify(config.servers)}`);
   const e = config.agentVault;
   assert(e?.type === 'stdio' && typeof e.command === 'string' && e.command.length > 0, `${what}: the entry was ${JSON.stringify(e)}`);
-  assert(e.args?.length === 1 && /[\\/]vendor[\\/]vault[\\/]mcp-server\.cjs$/.test(e.args[0]), `${what}: the server was ${JSON.stringify(e.args)}`);
+  assert(e.args?.length === 1 && /[\\/]dist[\\/]vaultServerMain\.js$/.test(e.args[0]), `${what}: the server was ${JSON.stringify(e.args)}`);
   assert(
     JSON.stringify(e.env) === JSON.stringify({ VAULT_DIR: dir, VAULT_GIT: existsSync(path.join(dir, '.git')) ? '1' : '0', ELECTRON_RUN_AS_NODE: '1' }),
     `${what}: the server's env was ${JSON.stringify(e.env)}`,

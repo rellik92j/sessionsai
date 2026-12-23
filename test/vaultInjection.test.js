@@ -87,7 +87,7 @@ test('on, with an agent vault: the inline entry and a content-addressed config f
     const inline = t.inj.inline();
     const entry = JSON.parse(inline.json).mcpServers['agent-vault'];
     assert.equal(entry.command, process.execPath);
-    assert.deepEqual(entry.args, [path.join(EXT, 'vendor', 'vault', 'mcp-server.cjs')]);
+    assert.deepEqual(entry.args, [path.join(EXT, 'dist', 'vaultServerMain.js')]);
     // The vault is in no Git repository, so the server isn't told that its writes are committed (SA-499).
     assert.deepEqual(entry.env, { VAULT_DIR: v, VAULT_GIT: '0', ELECTRON_RUN_AS_NODE: '1' });
     const manifest = JSON.parse(fs.readFileSync(path.join(EXT, 'vendor', 'vault', 'embed-manifest.json'), 'utf8'));
@@ -117,7 +117,7 @@ test('on, with an agent vault: the inline entry and a content-addressed config f
   }
 });
 
-test('VAULT_GIT is 1 for a vault in a Git repository: its own, one above it, a worktree, through a link or a drive letter of its own, or named by GIT_DIR', (ctx) => {
+test('VAULT_GIT is 1 for a vault in a Git repository: its own, one above it, a worktree, through a link or a drive letter of its own; not one GIT_DIR names', (ctx) => {
   const t = setup({ 'agentVault.giveToSessions': true });
   try {
     const v = t.vault(true);
@@ -146,8 +146,9 @@ test('VAULT_GIT is 1 for a vault in a Git repository: its own, one above it, a w
     assert.equal(git(), '1');
     native.mock.restore();
     assert.equal(git(), '0');
+    // The server's Git never sees GIT_DIR (SA-554), so its writes are not committed there.
     process.env.GIT_DIR = path.join(repo, '.git');
-    assert.equal(git(), '1');
+    assert.equal(git(), '0');
   } finally {
     delete process.env.GIT_DIR;
     t.done();
