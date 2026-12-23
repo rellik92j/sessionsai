@@ -1,21 +1,54 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import type { VaultSnapshot } from '../vendor/vault/host.cjs';
+import type { Item, VaultSnapshot } from '../vendor/vault/host.cjs';
 import { reduceMotionSetting } from './motion';
 import type { AgentVaultHost, Disposable } from './vaultHost';
-import { sameModel } from './vaultItemModel';
-import { arrange, buildTabBase, buildTabModel, DEFAULT_TAB_VIEW, parseTabView, TabView, VaultTabBase, VaultTabModel } from './vaultTabModel';
-import { handleVaultPageMessage, pageStateFor, vaultPageHtml, vaultPageRoots, VaultPageState } from './vaultView';
+import type { PickOp, VaultItemEditor } from './vaultItemEditor';
+import { parseItemKey, sameModel } from './vaultItemModel';
+import {
+  arrange,
+  buildTabBase,
+  buildTabModel,
+  DEFAULT_TAB_VIEW,
+  editedWords,
+  parseTabView,
+  pickStart,
+  TabView,
+  VaultTabBase,
+  VaultTabModel,
+  withItems,
+} from './vaultTabModel';
+import { handleVaultPageMessage, OPEN_VAULT_ITEM_COMMAND, pageStateFor, vaultPageHtml, vaultPageRoots, VaultPageState } from './vaultView';
 
 /** Opens the whole agent vault in an editor tab, or brings that tab to the front. */
 export const OPEN_VAULT_TAB_COMMAND = 'claudeSessions.vault.openTab';
 
-/** What the page is told: the vault not open (and why), or its rows. `updating` while they are the last ones known. */
-export type VaultTabState = Exclude<VaultPageState, { kind: 'open' }> | { kind: 'open'; model: VaultTabModel; updating?: true };
+/** The right-click menu of a row or card (SA-498), as package.json's `webview/context` contributes it. */
+export const VAULT_ROW_MENU: Record<string, PickOp | 'open'> = {
+  'claudeSessions.vault.row.open': 'open',
+  'claudeSessions.vault.row.status': 'status',
+  'claudeSessions.vault.row.priority': 'priority',
+  'claudeSessions.vault.row.assignee': 'assignee',
+  'claudeSessions.vault.row.labels': 'labels',
+};
+
+/**
+ * What the page is told: the vault not open (and why), or its rows. `root` is the folder of the vault the rows are from,
+ * which a row's menu gives back. `updating` while they are the last ones known.
+ */
+export type VaultTabState = Exclude<VaultPageState, { kind: 'open' }> | { kind: 'open'; root: string; model: VaultTabModel; updating?: true };
+
+/** An edit made in the tab, sent with the rows it changed: its item, and what a screen reader hears. */
+interface Edited {
+  key: string;
+  say: string;
+}
 
 export interface VaultTabDeps {
   extensionUri: vscode.Uri;
   host: AgentVaultHost;
+  /** What runs the edits, shared with the item panels. */
+  editor: VaultItemEditor;
   /** The agent vault folder setting as it is now. */
   folder: () => string;
   log: (line: string) => void;
@@ -30,6 +63,9 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  *
  * Reading a vault of several hundred items from disk takes seconds, so the rows last read are kept while the tab is
  * open. A tab shown again draws them at once, marked as updating, until the vault has been read.
+ *
+ * Edits (SA-498) come from the menu of a row or card, through vaultItemEditor.ts. The row changes when the write has
+ * returned, never before, and from what core then has in memory rather than from another read of the vault.
  */
 export class VaultTab {
   private panel: vscode.WebviewPanel | undefined;
@@ -113,7 +149,7 @@ export class VaultTab {
       // Read before now, and hidden since: those rows show while the vault is read again.
       const known = snapshot || this.last ? undefined : this.knownBase();
       if (known?.root === root) {
-        this.send(panel, { kind: 'open', model: buildTabModel(known, this.view), updating: true });
+        this.send(panel, { kind: 'open', root, model: buildTabModel(known, this.view), updating: true });
       }
       try {
         const snap = snapshot ?? (await host.snapshot());
@@ -121,7 +157,7 @@ export class VaultTab {
           return;
         }
         this.base = buildTabBase(root, snap, host.ready(), (key) => host.dependencies(key), host.rules());
-        state = { kind: 'open', model: buildTabModel(this.base, this.view) };
+        state = { kind: 'open', root, model: buildTabModel(this.base, this.view) };
       } catch (err) {
         if (n !== this.posts || host.state.kind !== 'open') {
           return;
@@ -135,7 +171,7 @@ export class VaultTab {
       if (page.kind !== 'opening') {
         this.base = undefined;
       }
-      state = known ? { kind: 'open', model: buildTabModel(known, this.view), updating: true } : page;
+      state = known ? { kind: 'open', root: known.root, model: buildTabModel(known, this.view), updating: true } : page;
     }
     this.send(panel, state);
   }
@@ -146,12 +182,71 @@ export class VaultTab {
     return folder && this.base?.root === path.resolve(folder) ? this.base : undefined;
   }
 
-  private send(panel: vscode.WebviewPanel, state: VaultTabState): void {
-    if (sameModel(state, this.last)) {
+  private send(panel: vscode.WebviewPanel, state: VaultTabState, edited?: Edited): void {
+    if (!edited && sameModel(state, this.last)) {
       return;
     }
     this.last = state;
-    void panel.webview.postMessage({ type: 'state', state, seq: this.seq });
+    void panel.webview.postMessage({ type: 'state', state, seq: this.seq, ...(edited ? { edited } : {}) });
+  }
+
+  // ------------------------------------------------------------------ the menu of a row or card (SA-498)
+
+  /** One of `VAULT_ROW_MENU`'s commands. `arg` is what VS Code merges from the page's `data-vscode-context`. */
+  async menuCommand(what: PickOp | 'open', arg: unknown): Promise<void> {
+    const { vaultItemKey, vaultRoot } = (arg ?? {}) as { vaultItemKey?: unknown; vaultRoot?: unknown };
+    const key = typeof vaultItemKey === 'string' ? parseItemKey(vaultItemKey) : undefined;
+    if (!key || typeof vaultRoot !== 'string') {
+      return;
+    }
+    const { editor, host } = this.deps;
+    if (what === 'open') {
+      if ('root' in host.state && host.state.root !== vaultRoot) {
+        void vscode.window.showWarningMessage(`Could not open ${key}: the agent vault folder changed since this item was shown.`);
+        return;
+      }
+      await vscode.commands.executeCommand(OPEN_VAULT_ITEM_COMMAND, key);
+      return;
+    }
+    const result = await editor.edit(
+      key,
+      what,
+      async (edit) => {
+        // From the rows the tab has, so the picker opens at once rather than after a read of the vault.
+        const picked = await edit.pick(what, this.base?.root === edit.root ? pickStart(this.base, key) : undefined);
+        if (picked.outcome === 'saved' && picked.item) {
+          this.showEdited(edit.root, what, picked.item);
+        }
+        return picked;
+      },
+      { root: vaultRoot, focus: () => this.panel?.active && this.panel.reveal() },
+    );
+    if (result.outcome === 'failed' && result.busy) {
+      void vscode.window.showWarningMessage(`Could not change the ${what} of ${key}: ${result.error}`);
+    }
+  }
+
+  /**
+   * Shows the vault as an edit left it. Called while the edit still holds the vault, so core answers from memory. A
+   * hidden tab keeps it for when it shows again.
+   */
+  private showEdited(root: string, op: PickOp, item: Item): void {
+    const { host } = this.deps;
+    if (this.base?.root !== root || host.state.kind !== 'open' || host.state.root !== root) {
+      return;
+    }
+    try {
+      this.base = withItems(this.base, host.items(), host.ready(), (key) => host.dependencies(key));
+    } catch (err) {
+      // The edit is saved all the same, and the change on disk redraws the tab.
+      this.deps.log(`Agent vault tab: ${message(err)}`);
+      return;
+    }
+    if (this.panel && this.pageReady && this.last?.kind === 'open') {
+      const { updating } = this.last;
+      const state: VaultTabState = { kind: 'open', root, model: buildTabModel(this.base, this.view), ...(updating ? { updating } : {}) };
+      this.send(this.panel, state, { key: item.key, say: editedWords(op, item) });
+    }
   }
 
   private onMessage(msg: any): void {

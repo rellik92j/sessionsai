@@ -37,6 +37,21 @@ it, but following one card would move every other column, so a redraw of the car
 their card back into view instead (`renderForUser` and `setLayout` in `media/vaultTab.js`). A card's height comes from how
 many lines it has, never from its text, so cards that `content-visibility` skips still have their real height.
 
+**Editing from a row or card (SA-498).** The pickers and their checks are in `src/vaultItemEditor.ts`, used by the item panel
+and the tab; an item has one edit running at a time across both. The menu is VS Code's own (`webview/context`), so its look,
+keyboard and screen reader support come with it. Each row and card names its item in `data-vscode-context`, and the list
+around them names the vault the rows are from, so a menu left open while the folder setting changes can't edit the same key
+in the new vault. Two things differ from the panel. The picker opens from the rows the tab has, since a read of a vault of
+600 items takes about a second; the item is still read again before a status, priority or assignee is written. And the new
+value comes from core's memory once the write returns (`AgentVaultHost.items()`), not from the watcher, which reads the
+vault again first. The page then knows it was the user's own edit, so a card may be scrolled to.
+
+- VS Code gives the keyboard back to a webview tab after a picker. After a modal question asked just as a picker closed, it
+  now and then gives it to the webview's outer frame, where no key reaches the page, so the tab is revealed again then
+  (`EditFrom.focus`).
+- macOS has no key for the right-click menu, so the page turns Shift+F10 into the same menu event there. Not tried on a Mac.
+- The sidebar's rows have no menu yet: after a picker VS Code leaves the keyboard in the editor area, not in the view.
+
 ## 1. Summary
 
 - **The desktop UI does not show what the user reviews most.** The React renderer has no ready set, no

@@ -1,5 +1,7 @@
 import type { Item, Status, VaultSnapshot } from '../vendor/vault/host.cjs';
 import type { VaultRules } from './vaultHost';
+import type { PickOp, PickStart } from './vaultItemEditor';
+import { KnownValues, knownValues } from './vaultItemEdits';
 import { rowBuilder, statusLabel, statusOrder, VaultProjectChip, VaultRow } from './vaultItems';
 
 /**
@@ -97,8 +99,20 @@ export interface VaultTabBase {
   projects: VaultProjectChip[];
   items: Item[];
   rows: TabRow[];
+  /** The assignees and labels of the whole vault, archived projects included, for the pickers. */
+  known: KnownValues;
   errors: number;
   rules: TabRules;
+}
+
+type Dependencies = (key: string) => Array<{ key: string; item: Item | undefined }>;
+
+/** An item without its texts. */
+const bare = (i: Item): Item => ({ ...i, description: '', comments: [], links: [], attachments: [] });
+
+function tabRows(items: readonly Item[], ready: readonly Item[], dependencies: Dependencies, rules: TabRules): TabRow[] {
+  const toRow = rowBuilder(ready, dependencies, rules);
+  return items.map((i) => ({ ...toRow(i), closed: rules.isClosed(i.status), ...(i.updated ? { updated: i.updated } : {}) }));
 }
 
 /** A grouping and sort as the page sent them, checked against the known ones; anything else falls back to the default. */
@@ -115,21 +129,63 @@ export function buildTabBase(
   root: string,
   snapshot: Pick<VaultSnapshot, 'projects' | 'items' | 'errors'>,
   ready: readonly Item[],
-  dependencies: (key: string) => Array<{ key: string; item: Item | undefined }>,
+  dependencies: Dependencies,
   rules: TabRules,
 ): VaultTabBase {
   const projects = snapshot.projects.filter((p) => !p.hidden);
   const hidden = new Set(snapshot.projects.filter((p) => p.hidden).map((p) => p.key));
   const items = snapshot.items.filter((i) => !hidden.has(i.project));
-  const toRow = rowBuilder(ready, dependencies, rules);
   return {
     root,
     projects: projects.map((p) => ({ key: p.key, name: p.name, open: p.openItems })),
-    items: items.map((i) => ({ ...i, description: '', comments: [], links: [], attachments: [] })),
-    rows: items.map((i) => ({ ...toRow(i), closed: rules.isClosed(i.status), ...(i.updated ? { updated: i.updated } : {}) })),
+    items: items.map(bare),
+    rows: tabRows(items, ready, dependencies, rules),
+    known: knownValues(snapshot.items),
     errors: snapshot.errors.length,
     rules,
   };
+}
+
+/**
+ * `base` with the vault's items as they are after an edit, so the tab shows it without another read from disk. The other
+ * arguments are as `buildTabBase` takes them, all from after the edit: closing an item can make others ready.
+ */
+export function withItems(base: VaultTabBase, all: readonly Item[], ready: readonly Item[], dependencies: Dependencies): VaultTabBase {
+  const { rules } = base;
+  const open = new Map(base.projects.map((p) => [p.key, 0]));
+  const items = all.filter((i) => open.has(i.project));
+  for (const i of items) {
+    if (!rules.isClosed(i.status)) {
+      open.set(i.project, (open.get(i.project) ?? 0) + 1);
+    }
+  }
+  return {
+    ...base,
+    projects: base.projects.map((p) => ({ ...p, open: open.get(p.key) ?? 0 })),
+    items: items.map(bare),
+    rows: tabRows(items, ready, dependencies, rules),
+    known: knownValues(all),
+  };
+}
+
+/** What an edit's picker opens from: the item as last read. Undefined when `base` has no such item. */
+export function pickStart(base: VaultTabBase, key: string): PickStart | undefined {
+  const item = base.items.find((i) => i.key === key);
+  return item && { item, known: base.known };
+}
+
+/** What a screen reader hears after an edit. */
+export function editedWords(op: PickOp, item: Pick<Item, 'key' | 'status' | 'priority' | 'assignee' | 'labels'>): string {
+  switch (op) {
+    case 'status':
+      return `${item.key} is now ${statusLabel(item.status)}`;
+    case 'priority':
+      return `${item.key} now has ${item.priority} priority`;
+    case 'assignee':
+      return item.assignee ? `${item.key} is now assigned to ${item.assignee}` : `${item.key} is now unassigned`;
+    default:
+      return item.labels?.length ? `${item.key} now has the label${item.labels.length === 1 ? '' : 's'} ${item.labels.join(', ')}` : `${item.key} now has no labels`;
+  }
 }
 
 /** The page's model of `base`, arranged as `view` asks. */

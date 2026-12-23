@@ -6,24 +6,17 @@ import { renderVaultMarkdown } from './markdown';
 import { reduceMotionClass, reduceMotionSetting } from './motion';
 import { hoverDelayAttr } from './tooltips';
 import type { AgentVaultHost, Disposable } from './vaultHost';
-import type { Item, Status } from '../vendor/vault/host.cjs';
+import type { Item } from '../vendor/vault/host.cjs';
 import {
-  checkAssignee,
   checkCommentBody,
-  checkLabel,
   COMMENT_AUTHOR_DEFAULT,
   COMMENT_AUTHOR_SETTING,
   commentAuthor,
-  coreErrorText,
   DESCRIPTION_MAX,
-  isPriority,
-  knownValues,
-  labelDiff,
-  legalMoves,
   parseTextSave,
   unchangedSince,
-  withSlowNotice,
 } from './vaultItemEdits';
+import { CANCELLED, EditOp, ItemEdit, Outcome, PickOp, SAVED, VaultItemEditor } from './vaultItemEditor';
 import { buildItemModel, ItemPanelModel, panelTitle, parseItemKey, sameModel } from './vaultItemModel';
 import { decideOpen, OpenKind } from './vaultOpen';
 import type { ItemSessionView } from './vaultSessionLinks';
@@ -45,30 +38,6 @@ export const TYPE_ICONS: Record<string, string> = {
   subtask: 'list-tree',
 };
 
-/** Each status's codicon and words, as the page draws them, for the status picker. */
-const STATUS_ICONS: Record<string, string> = {
-  todo: 'circle-large-outline',
-  in_progress: 'play-circle',
-  in_review: 'eye',
-  blocked: 'debug-pause',
-  done: 'pass',
-  disregard: 'circle-slash',
-};
-const STATUS_WORDS: Record<string, string> = {
-  todo: 'To do',
-  in_progress: 'In progress',
-  in_review: 'In review',
-  blocked: 'Blocked',
-  done: 'Done',
-  disregard: 'Disregarded',
-};
-const PRIORITY_ICONS: Record<string, string> = { highest: 'arrow-up', high: 'chevron-up', medium: 'dash', low: 'chevron-down', lowest: 'arrow-down' };
-const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
-const statusWord = (s: string) => STATUS_WORDS[s] ?? cap(s.replace(/_/g, ' '));
-
-/** The edits the page can ask for (SA-436). Pickers run here, in the extension host; saves carry their text. */
-export type EditOp = 'status' | 'priority' | 'assignee' | 'labels' | 'summary' | 'description' | 'comment';
-
 /** The comment author setting's full id, which the composer's Open Setting button opens. */
 export const COMMENT_AUTHOR_SETTING_ID = `claudeSessions.${COMMENT_AUTHOR_SETTING}`;
 
@@ -81,13 +50,8 @@ export function commentAsNow(): CommentAs {
   return c.ok ? { author: c.value } : { problem: c.reason };
 }
 
-/** How an edit ended: written (or nothing to write), given up by the user, or refused with a reason. */
-type Outcome = { outcome: 'saved' } | { outcome: 'cancelled' } | { outcome: 'failed'; error: string };
-const SAVED: Outcome = { outcome: 'saved' };
-const CANCELLED: Outcome = { outcome: 'cancelled' };
-
 /** The page's message that asks for each picker. */
-const PICKERS: Record<string, EditOp> = {
+const PICKERS: Record<string, PickOp> = {
   pickStatus: 'status',
   pickPriority: 'priority',
   pickAssignee: 'assignee',
@@ -107,6 +71,8 @@ export interface VaultItemPanelsDeps {
   log: (line: string) => void;
   /** Shows a folder (or a file) selected in the system's file manager; the extension's own, which e2e records. */
   revealInOS: (file: string) => Promise<void>;
+  /** What runs the edits, shared with every other place an item can be edited in; one of the panels' own when left out. */
+  editor?: VaultItemEditor;
   /** The sessions that worked on an item (SA-437); the panel has no Sessions section without it. */
   sessions?: ItemSessionsSource;
 }
@@ -129,11 +95,9 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  * vault (`AgentVaultHost.acquire()`) only while it is visible, or while an edit made in it is still running, and
  * redraws when its item, or anything it shows, changes on disk.
  *
- * Edits (SA-436): status, priority, assignee and labels through VS Code's pickers, run here; the summary and the
+ * Edits (SA-436), through vaultItemEditor.ts: status, priority, assignee and labels by its pickers; the summary and the
  * description through the page, which sends the text and the text it started from. Every write goes to the panel's own
- * item, never to a key a message names, after the checks in vaultItemEdits.ts and a fresh re-read of the item, and
- * through AgentVaultHost, so core reloads before it writes. A field another writer changed since the edit began is
- * not overwritten without asking.
+ * item, never to a key a message names.
  *
  * Comments (SA-454): the page's composer sends the body only; the panel signs it with the comment author setting,
  * never "me", and appends it through the same write path.
@@ -143,8 +107,10 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  */
 export class VaultItemPanels {
   private readonly panels = new Map<string, ItemPanel>();
+  private readonly editor: VaultItemEditor;
 
   constructor(private readonly deps: VaultItemPanelsDeps) {
+    this.editor = deps.editor ?? new VaultItemEditor(deps);
     deps.host.onDidChangeState(() => this.refresh());
     deps.host.onChanged(() => this.refresh());
     // The Sessions section (SA-437): the branch index is built after the vault opens, and sessions come and go.
@@ -164,7 +130,7 @@ export class VaultItemPanels {
       existing.reveal();
       return;
     }
-    const panel = new ItemPanel(key, this.deps, (k) => this.open(k), () => this.panels.delete(key));
+    const panel = new ItemPanel(key, this.deps, this.editor, (k) => this.open(k), () => this.panels.delete(key));
     this.panels.set(key, panel);
   }
 
@@ -249,6 +215,7 @@ class ItemPanel {
   constructor(
     private readonly key: string,
     private readonly deps: VaultItemPanelsDeps,
+    private readonly editor: VaultItemEditor,
     private readonly openItem: (key: string) => void,
     onDispose: () => void,
   ) {
@@ -352,16 +319,16 @@ class ItemPanel {
   private async onMessage(msg: any): Promise<void> {
     const pick = typeof msg?.type === 'string' && Object.prototype.hasOwnProperty.call(PICKERS, msg.type) ? PICKERS[msg.type] : undefined;
     if (pick) {
-      await this.edit(pick, () => this.runPicker(pick));
+      await this.edit(pick, (edit) => edit.pick(pick));
       return;
     }
     switch (msg?.type) {
       case 'saveSummary':
       case 'saveDescription':
-        await this.edit(msg.type === 'saveSummary' ? 'summary' : 'description', () => this.saveText(msg));
+        await this.edit(msg.type === 'saveSummary' ? 'summary' : 'description', (edit) => this.saveText(edit, msg));
         break;
       case 'addComment':
-        await this.edit('comment', () => this.saveComment(msg));
+        await this.edit('comment', (edit) => this.saveComment(edit, msg));
         break;
       case 'preview':
         this.preview(msg);
@@ -419,317 +386,56 @@ class ItemPanel {
 
   // ------------------------------------------------------------------ edits (SA-436)
 
-  /** True while an edit from this panel is being chosen or written: one at a time. */
-  private editing = false;
-  /** The folder of the vault the running edit began in, the only one it may write to. */
-  private editRoot: string | undefined;
-
-  /**
-   * Runs one edit, tells the page how it ended, and says why when core refused it. The edit has its own hold on the
-   * vault: it re-reads the item before it writes, and hiding or closing the panel in between would otherwise close the
-   * vault under it and lose the save. The edit belongs to the vault open when it began: see `checkVault()`.
-   */
-  private async edit(op: EditOp, run: () => Promise<Outcome>): Promise<void> {
-    if (this.editing) {
-      this.postEdit(op, { outcome: 'failed', error: 'Another change to this item is still being made.' });
-      return;
-    }
-    this.editing = true;
-    let result: Outcome;
-    let hold: Disposable | undefined;
-    try {
-      const began = this.deps.host.state;
-      if (began.kind !== 'open') {
-        throw new Error('The agent vault was not open when this edit began. Nothing was changed.');
-      }
-      this.editRoot = began.root;
-      hold = this.deps.host.acquire();
-      result = await run();
-    } catch (err) {
-      result = { outcome: 'failed', error: coreErrorText(err) };
-    } finally {
-      hold?.dispose();
-      this.editRoot = undefined;
-      this.editing = false;
-    }
-    if (result.outcome === 'failed') {
-      this.deps.log(`Agent vault item ${this.key}: ${op} not changed. ${result.error}`);
-      void vscode.window.showWarningMessage(
-        op === 'comment' ? `Could not add the comment to ${this.key}: ${result.error}` : `Could not change the ${op} of ${this.key}: ${result.error}`,
-      );
-    }
-    e2eRecord({ event: 'vault-edit', key: this.key, op, outcome: result.outcome });
-    this.postEdit(op, result);
+  /** Runs one edit of the panel's item, and tells the page how it ended. */
+  private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>): Promise<void> {
+    this.postEdit(op, await this.editor.edit(this.key, op, run));
   }
 
   private postEdit(op: EditOp, result: Outcome): void {
     if (!this.disposed) {
-      void this.panel.webview.postMessage({ type: 'editResult', op, ...result });
+      void this.panel.webview.postMessage({ type: 'editResult', op, outcome: result.outcome, ...(result.outcome === 'failed' ? { error: result.error } : {}) });
     }
-  }
-
-  /**
-   * Refuses the running edit when the vault folder changed since it began, while a picker or question was open, say:
-   * the new vault can have an item with the same key, which the user never meant to change.
-   */
-  private checkVault(): void {
-    const s = this.deps.host.state;
-    if ('root' in s && s.root !== this.editRoot) {
-      throw new Error('The agent vault folder changed while this edit was open. Nothing was changed.');
-    }
-  }
-
-  /**
-   * One write to the vault the edit began in: nothing is awaited between that check and the write. Core holds it
-   * behind the vault's write lock while another process writes (up to 30 s, then a refusal naming the lock), so a write
-   * still running after a second shows a progress notification until it ends.
-   */
-  private write<T>(run: () => Promise<T>): Promise<T> {
-    const checked = () => {
-      this.checkVault();
-      return run();
-    };
-    return withSlowNotice(checked, (done) => {
-      void vscode.window.withProgress(
-        { location: vscode.ProgressLocation.Notification, title: `Still saving ${this.key} to the agent vault: another process may be writing to it…` },
-        () => done,
-      );
-    });
-  }
-
-  /** The item and the vault as they are on disk now; throws when the item is gone, or the vault is another one. */
-  private async current(): Promise<{ item: Item; items: Item[] }> {
-    this.checkVault();
-    const { item, items } = await this.deps.host.fresh(this.key).catch((err) => {
-      // A vault let go of during the read fails it: say the folder changed when that is why.
-      this.checkVault();
-      throw err;
-    });
-    this.checkVault();
-    if (!item) {
-      throw new Error(`${this.key} is no longer in the vault.`);
-    }
-    return { item, items };
-  }
-
-  private runPicker(op: EditOp): Promise<Outcome> {
-    switch (op) {
-      case 'status':
-        return this.pickStatus();
-      case 'priority':
-        return this.pickPriority();
-      case 'assignee':
-        return this.pickAssignee();
-      default:
-        return this.pickLabels();
-    }
-  }
-
-  /**
-   * The moves the workflow allows from the item's status, and only those. If another writer moved the item while the
-   * picker was open, nothing is written: the picker opens again from the new status.
-   */
-  private async pickStatus(): Promise<Outcome> {
-    let { item } = await this.current();
-    for (;;) {
-      const moves = legalMoves(this.deps.host.rules().TRANSITIONS, item.status);
-      if (!moves.length) {
-        return { outcome: 'failed', error: `The vault's workflow has no move from ${statusWord(item.status)}.` };
-      }
-      const picked = await vscode.window.showQuickPick(
-        moves.map((s) => ({ label: `$(${STATUS_ICONS[s] ?? 'circle-outline'}) ${statusWord(s)}`, status: s as Status })),
-        { title: `Move ${this.key} from ${statusWord(item.status)}`, placeHolder: 'The moves the vault\'s workflow allows from here' },
-      );
-      if (!picked) {
-        return CANCELLED;
-      }
-      const now = (await this.current()).item;
-      if (now.status !== item.status) {
-        void vscode.window.showInformationMessage(`${this.key} moved to ${statusWord(now.status)} while the picker was open. Nothing was changed: pick again.`);
-        item = now;
-        continue;
-      }
-      await this.write(() => this.deps.host.transition(this.key, picked.status));
-      return SAVED;
-    }
-  }
-
-  private async pickPriority(): Promise<Outcome> {
-    const { item } = await this.current();
-    const priorities = this.deps.host.rules().PRIORITIES;
-    const picked = await vscode.window.showQuickPick(
-      priorities.map((p) => ({
-        label: `$(${PRIORITY_ICONS[p] ?? 'dash'}) ${cap(p)}`,
-        description: p === item.priority ? 'current' : undefined,
-        priority: p,
-      })),
-      { title: `Priority of ${this.key}`, placeHolder: `Now ${cap(item.priority)}` },
-    );
-    if (!picked || picked.priority === item.priority || !isPriority(priorities, picked.priority)) {
-      return CANCELLED;
-    }
-    const now = (await this.current()).item;
-    if (now.priority !== item.priority && !(await this.confirm(`${this.key}'s priority changed to ${cap(now.priority)} while you were choosing. Set it to ${cap(picked.priority)} anyway?`, 'Set Anyway'))) {
-      return CANCELLED;
-    }
-    await this.write(() => this.deps.host.updateItem(this.key, { priority: picked.priority }));
-    return SAVED;
-  }
-
-  /** Unassigned, a name already in the vault, or one typed. Replacing an assignee asks first. */
-  private async pickAssignee(): Promise<Outcome> {
-    const { item, items } = await this.current();
-    const base = item.assignee || null;
-    const OTHER = 'other';
-    const rows: Array<vscode.QuickPickItem & { value: string | null | typeof OTHER }> = [];
-    if (base) {
-      rows.push({ label: '$(circle-slash) Unassigned', value: null });
-    }
-    for (const name of knownValues(items).assignees) {
-      rows.push({ label: `$(account) ${name}`, description: name === base ? 'current' : undefined, value: name });
-    }
-    rows.push({ label: '$(edit) Someone else…', value: OTHER });
-    const picked = await vscode.window.showQuickPick(rows, { title: `Assignee of ${this.key}`, placeHolder: base ? `Now ${base}` : 'Unassigned now' });
-    if (!picked) {
-      return CANCELLED;
-    }
-    let next: string | null;
-    if (picked.value === OTHER) {
-      const typed = await vscode.window.showInputBox({
-        title: `Assignee of ${this.key}`,
-        prompt: 'A name, such as an agent\'s name or yours',
-        value: base ?? '',
-        validateInput: (v) => {
-          const c = checkAssignee(v);
-          return c.ok ? undefined : c.reason;
-        },
-      });
-      if (typed === undefined) {
-        return CANCELLED;
-      }
-      const c = checkAssignee(typed);
-      if (!c.ok) {
-        return { outcome: 'failed', error: c.reason };
-      }
-      next = c.value;
-    } else {
-      const c = checkAssignee(picked.value);
-      if (!c.ok) {
-        return { outcome: 'failed', error: c.reason };
-      }
-      next = c.value;
-    }
-    if (next === base) {
-      return CANCELLED;
-    }
-    if (base && !(await this.confirm(`${base} holds ${this.key}. ${next ? `Reassign it to ${next}` : 'Unassign it'}?`, next ? 'Reassign' : 'Unassign'))) {
-      return CANCELLED;
-    }
-    const now = (await this.current()).item;
-    const nowAssignee = now.assignee || null;
-    if (nowAssignee !== base && !(await this.confirm(`${this.key}'s assignee changed to ${nowAssignee ?? 'nobody'} while you were choosing. ${next ? `Assign it to ${next}` : 'Unassign it'} anyway?`, 'Change Anyway'))) {
-      return CANCELLED;
-    }
-    await this.write(() => this.deps.host.updateItem(this.key, { assignee: next }));
-    return SAVED;
-  }
-
-  /**
-   * The vault's labels, the item's own ticked, and a new one typed. Written as labels to add and to remove, which core
-   * applies to the item as it is on disk, so a label another writer added meanwhile is kept.
-   */
-  private async pickLabels(): Promise<Outcome> {
-    const { item, items } = await this.current();
-    const current = item.labels ?? [];
-    const all = [...new Set([...current, ...knownValues(items).labels])].sort((a, b) => a.localeCompare(b));
-    const NEW = '\u0000new';
-    const rows: Array<vscode.QuickPickItem & { value: string }> = all.map((l) => ({
-      label: l,
-      picked: current.includes(l),
-      description: l === 'umbrella' ? 'never ready: gathers other work' : undefined,
-      value: l,
-    }));
-    rows.push({ label: '$(add) New label…', value: NEW, alwaysShow: true });
-    const picked = await vscode.window.showQuickPick(rows, {
-      title: `Labels of ${this.key}`,
-      placeHolder: 'Tick the labels it should have',
-      canPickMany: true,
-    });
-    if (!picked) {
-      return CANCELLED;
-    }
-    const chosen = picked.filter((r) => r.value !== NEW).map((r) => r.value);
-    if (picked.some((r) => r.value === NEW)) {
-      const typed = await vscode.window.showInputBox({
-        title: `New label for ${this.key}`,
-        prompt: 'One label, up to 60 characters, with no comma',
-        validateInput: (v) => {
-          const c = checkLabel(v);
-          return c.ok ? undefined : c.reason;
-        },
-      });
-      if (typed === undefined) {
-        return CANCELLED;
-      }
-      const c = checkLabel(typed);
-      if (!c.ok) {
-        return { outcome: 'failed', error: c.reason };
-      }
-      chosen.push(c.value);
-    }
-    for (const l of chosen) {
-      const c = checkLabel(l);
-      if (!c.ok) {
-        return { outcome: 'failed', error: `${l}: ${c.reason}` };
-      }
-    }
-    const { add, remove } = labelDiff(current, chosen);
-    if (!add.length && !remove.length) {
-      return CANCELLED;
-    }
-    await this.write(() => this.deps.host.updateItem(this.key, { ...(add.length ? { addLabels: add } : {}), ...(remove.length ? { removeLabels: remove } : {}) }));
-    return SAVED;
   }
 
   /**
    * Asks before text started in another vault is written to this one's item (SA-482); true when there is nothing to ask
    * or the user agreed. A message that names no vault is asked about too.
    */
-  private async confirmVault(what: 'summary' | 'description' | 'comment', msg: any, item: Item): Promise<boolean> {
-    if (msg?.root === this.editRoot) {
+  private async confirmVault(edit: ItemEdit, what: 'summary' | 'description' | 'comment', msg: any, item: Item): Promise<boolean> {
+    if (msg?.root === edit.root) {
       return true;
     }
     const from = typeof msg?.root === 'string' && msg.root ? `another vault, ${msg.root}` : 'another vault';
-    const here = `The vault open now is ${this.editRoot}, where ${this.key} is "${item.summary}".`;
+    const here = `The vault open now is ${edit.root}, where ${this.key} is "${item.summary}".`;
     return what === 'comment'
-      ? this.confirm(`This comment was started for ${this.key} in ${from}.`, 'Add Here', `${here} Add Here adds the comment to that item, and it can't be removed afterwards. Cancel keeps your text in the panel.`)
-      : this.confirm(`This ${what} was started for ${this.key} in ${from}.`, 'Overwrite', `${here} Overwrite replaces that item's ${what} with yours. Cancel keeps your draft open.`);
+      ? edit.confirm(`This comment was started for ${this.key} in ${from}.`, 'Add Here', `${here} Add Here adds the comment to that item, and it can't be removed afterwards. Cancel keeps your text in the panel.`)
+      : edit.confirm(`This ${what} was started for ${this.key} in ${from}.`, 'Overwrite', `${here} Overwrite replaces that item's ${what} with yours. Cancel keeps your draft open.`);
   }
 
   /**
    * A summary or description from the page. If the field changed on disk since the editor opened, or the draft was
    * started in another vault, nothing is written without the user's Overwrite; Cancel keeps the draft in the page.
    */
-  private async saveText(msg: unknown): Promise<Outcome> {
+  private async saveText(edit: ItemEdit, msg: unknown): Promise<Outcome> {
     const save = parseTextSave(msg);
     if (!save.ok) {
       return { outcome: 'failed', error: save.reason };
     }
     const { field, text, base } = save.value;
-    const { item } = await this.current();
+    const { item } = await edit.current();
     const onDisk = field === 'summary' ? item.summary : item.description;
     if (unchangedSince(text, onDisk)) {
       return SAVED;
     }
-    if ((msg as { root?: unknown }).root !== this.editRoot) {
+    if ((msg as { root?: unknown }).root !== edit.root) {
       // One question, not two: the text it started from is another vault's, so comparing it says nothing here.
-      if (!(await this.confirmVault(field, msg, item))) {
+      if (!(await this.confirmVault(edit, field, msg, item))) {
         return CANCELLED;
       }
-    } else if (!unchangedSince(base, onDisk) && !(await this.confirm(`${this.key}'s ${field} changed on disk while you were editing it.`, 'Overwrite', 'Overwrite replaces it with yours. Cancel keeps your draft open, with the new text in the panel.'))) {
+    } else if (!unchangedSince(base, onDisk) && !(await edit.confirm(`${this.key}'s ${field} changed on disk while you were editing it.`, 'Overwrite', 'Overwrite replaces it with yours. Cancel keeps your draft open, with the new text in the panel.'))) {
       return CANCELLED;
     }
-    await this.write(() => this.deps.host.updateItem(this.key, field === 'summary' ? { summary: text } : { description: text }));
+    await edit.write(() => this.deps.host.updateItem(this.key, field === 'summary' ? { summary: text } : { description: text }));
     return SAVED;
   }
 
@@ -738,7 +444,7 @@ class ItemPanel {
    * last showed it. Comments only append, so there is nothing on disk to compare against; the item is re-read so a
    * comment on an item that is gone says so.
    */
-  private async saveComment(msg: any): Promise<Outcome> {
+  private async saveComment(edit: ItemEdit, msg: any): Promise<Outcome> {
     const body = checkCommentBody(msg?.body);
     if (!body.ok) {
       return { outcome: 'failed', error: body.reason };
@@ -747,11 +453,11 @@ class ItemPanel {
     if ('problem' in as) {
       return { outcome: 'failed', error: `${as.problem} Set Agent Vault: Comment Author to sign comments.` };
     }
-    const { item } = await this.current();
-    if (!(await this.confirmVault('comment', msg, item))) {
+    const { item } = await edit.current();
+    if (!(await this.confirmVault(edit, 'comment', msg, item))) {
       return CANCELLED;
     }
-    await this.write(() => this.deps.host.addComment(this.key, body.value, as.author));
+    await edit.write(() => this.deps.host.addComment(this.key, body.value, as.author));
     return SAVED;
   }
 
@@ -761,12 +467,6 @@ class ItemPanel {
       return;
     }
     void this.panel.webview.postMessage({ type: 'preview', n: msg.n, html: msg.text.trim() ? renderVaultMarkdown(msg.text, 'assistant') : '' });
-  }
-
-  /** A modal question with one action besides Cancel; true when the action was chosen. */
-  private async confirm(message: string, action: string, detail?: string): Promise<boolean> {
-    const answer = await vscode.window.showWarningMessage(message, { modal: true, ...(detail ? { detail } : {}) }, action);
-    return answer === action;
   }
 
   private async openOther(key: string): Promise<void> {
