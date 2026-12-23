@@ -41,7 +41,7 @@ function fakeVscode(ui) {
     workspace: { getConfiguration: () => ({ get: (_k, d) => d }) },
     commands: { executeCommand: async () => undefined },
     window: {
-      showWarningMessage: async (m, opts, action) => (opts?.modal ? ui.confirm?.(action) : void ui.warnings.push(m)),
+      showWarningMessage: async (m, opts, action) => (opts?.modal ? ui.confirm?.(action, m) : void ui.warnings.push(m)),
       showInformationMessage: async () => undefined,
       showInputBox: async () => ui.input,
       showQuickPick: async (rows) => ui.pick?.(rows),
@@ -61,7 +61,8 @@ function fakeVscode(ui) {
           onDidChangeViewState: (fn) => void (on.viewState = fn),
           onDidDispose: (fn) => void (on.dispose = fn),
           reveal() {},
-          send: (msg) => on.message(msg),
+          // As the page does, with the vault the text was started in (SA-482): `ui.root`, unless the message says.
+          send: (msg) => on.message({ root: ui.root, ...msg }),
           hide() {
             panel.visible = false;
             on.viewState();
@@ -106,6 +107,7 @@ async function makeVault() {
 
 async function setup(root, key = 'SA-1') {
   root ??= await makeVault();
+  ui.root = root;
   let folder = root;
   const host = new AgentVaultHost({
     load: () => ({ host: require(HOST), rules: require(RULES) }),
@@ -356,6 +358,57 @@ test('an edit sent while the vault is still opening is refused, and nothing is w
     assert.match(ui.warnings[0], /was not open when this edit began/);
     assert.equal(itemFile(s.root), before);
   } finally {
+    await s.host.dispose();
+  }
+});
+
+test('text started in one vault goes to another only when the user agrees, and is kept when not (SA-482)', async () => {
+  const s = await setup();
+  const other = await makeVault();
+  const asked = [];
+  try {
+    const p = await s.open();
+    p.send({ type: 'ready' });
+    await waitFor(() => p.posts.some((m) => m.state?.kind === 'open'), 'the first state');
+    assert.equal(p.posts.find((m) => m.state?.kind === 'open').state.root, s.root, 'the page is told which vault it shows');
+    await s.switchTo(other);
+    // The same item in both vaults still gives the page a new state: the vault is part of it.
+    await waitFor(() => p.posts.some((m) => m.state?.root === other), 'the other vault\'s state');
+
+    const send = async (msg, answer) => {
+      ui.confirm = (action, m) => (asked.push([m, action]), answer ? action : undefined);
+      asked.length = 0;
+      const n = p.posts.length;
+      p.send(msg);
+      await waitFor(() => p.posts.slice(n).some((m) => m.type === 'editResult'), `${msg.type} to be answered`);
+      return p.posts.slice(n).find((m) => m.type === 'editResult').outcome;
+    };
+    const first = itemFile(s.root);
+    for (const [msg, action, saved] of [
+      [{ type: 'addComment', body: 'A synthetic comment' }, 'Add Here', /A synthetic comment/],
+      // Each starts from the text both vaults have, so "changed on disk" alone would not ask.
+      [{ type: 'saveSummary', text: 'Renamed', base: 'Synthetic item' }, 'Overwrite', /^summary: Renamed$/m],
+      [{ type: 'saveDescription', text: 'New text', base: '' }, 'Overwrite', /New text/],
+    ]) {
+      const before = itemFile(other);
+      assert.equal(await send(msg, false), 'cancelled', msg.type);
+      assert.equal(itemFile(other), before, `${msg.type}: Cancel writes nothing`);
+      assert.equal(asked.length, 1);
+      assert.ok(asked[0][0].includes(s.root), `${msg.type}: the question names the vault the text came from`);
+      assert.equal(asked[0][1], action);
+      assert.equal(await send(msg, true), 'saved', msg.type);
+      assert.equal(asked.length, 1, `${msg.type}: one question`);
+      assert.match(itemFile(other), saved);
+    }
+    // Text started in this vault is not asked about; text that names no vault is.
+    assert.equal(await send({ type: 'addComment', body: 'Started here', root: other }, false), 'saved');
+    assert.equal(asked.length, 0);
+    assert.equal(await send({ type: 'addComment', body: 'From nowhere', root: undefined }, false), 'cancelled');
+    assert.equal(asked.length, 1);
+    assert.equal(itemFile(s.root), first, 'the first vault is as it was');
+    assert.deepEqual(ui.warnings, []);
+  } finally {
+    ui.confirm = undefined;
     await s.host.dispose();
   }
 });

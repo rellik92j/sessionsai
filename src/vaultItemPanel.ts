@@ -97,7 +97,8 @@ const PICKERS: Record<string, EditOp> = {
 /** What the page is told: the item, the item gone from the vault, or the vault not open (and why). */
 export type ItemPageState =
   | Exclude<VaultPageState, { kind: 'open' }>
-  | { kind: 'open'; model: ItemPanelModel; commentAs: CommentAs }
+  /** `root` is the open vault's folder: the page keeps it with each draft, and sends it back with the text (SA-482). */
+  | { kind: 'open'; root: string; model: ItemPanelModel; commentAs: CommentAs }
   | { kind: 'gone'; key: string };
 
 export interface VaultItemPanelsDeps {
@@ -136,6 +137,9 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  *
  * Comments (SA-454): the page's composer sends the body only; the panel signs it with the comment author setting,
  * never "me", and appends it through the same write path.
+ *
+ * Drafts (SA-482): typed text outlives a change of the vault folder, and the new vault can have an item with the same
+ * key. So the page sends the vault each text was started in, and text from another one is written only after a question.
  */
 export class VaultItemPanels {
   private readonly panels = new Map<string, ItemPanel>();
@@ -324,7 +328,7 @@ class ItemPanel {
             sessions: this.deps.sessions?.rows(this.key) ?? [],
             ready: host.isReady(this.key),
           });
-          state = { kind: 'open', model, commentAs: commentAsNow() };
+          state = { kind: 'open', root: host.state.root, model, commentAs: commentAsNow() };
           this.panel.title = panelTitle(this.key, item.summary);
           this.panel.iconPath = new vscode.ThemeIcon(TYPE_ICONS[item.type] ?? 'note');
         }
@@ -688,8 +692,23 @@ class ItemPanel {
   }
 
   /**
-   * A summary or description from the page. If the field changed on disk since the editor opened, nothing is written
-   * without the user's Overwrite; Cancel keeps the draft in the page.
+   * Asks before text started in another vault is written to this one's item (SA-482); true when there is nothing to ask
+   * or the user agreed. A message that names no vault is asked about too.
+   */
+  private async confirmVault(what: 'summary' | 'description' | 'comment', msg: any, item: Item): Promise<boolean> {
+    if (msg?.root === this.editRoot) {
+      return true;
+    }
+    const from = typeof msg?.root === 'string' && msg.root ? `another vault, ${msg.root}` : 'another vault';
+    const here = `The vault open now is ${this.editRoot}, where ${this.key} is "${item.summary}".`;
+    return what === 'comment'
+      ? this.confirm(`This comment was started for ${this.key} in ${from}.`, 'Add Here', `${here} Add Here adds the comment to that item, and it can't be removed afterwards. Cancel keeps your text in the panel.`)
+      : this.confirm(`This ${what} was started for ${this.key} in ${from}.`, 'Overwrite', `${here} Overwrite replaces that item's ${what} with yours. Cancel keeps your draft open.`);
+  }
+
+  /**
+   * A summary or description from the page. If the field changed on disk since the editor opened, or the draft was
+   * started in another vault, nothing is written without the user's Overwrite; Cancel keeps the draft in the page.
    */
   private async saveText(msg: unknown): Promise<Outcome> {
     const save = parseTextSave(msg);
@@ -702,7 +721,12 @@ class ItemPanel {
     if (unchangedSince(text, onDisk)) {
       return SAVED;
     }
-    if (!unchangedSince(base, onDisk) && !(await this.confirm(`${this.key}'s ${field} changed on disk while you were editing it.`, 'Overwrite', 'Overwrite replaces it with yours. Cancel keeps your draft open, with the new text in the panel.'))) {
+    if ((msg as { root?: unknown }).root !== this.editRoot) {
+      // One question, not two: the text it started from is another vault's, so comparing it says nothing here.
+      if (!(await this.confirmVault(field, msg, item))) {
+        return CANCELLED;
+      }
+    } else if (!unchangedSince(base, onDisk) && !(await this.confirm(`${this.key}'s ${field} changed on disk while you were editing it.`, 'Overwrite', 'Overwrite replaces it with yours. Cancel keeps your draft open, with the new text in the panel.'))) {
       return CANCELLED;
     }
     await this.write(() => this.deps.host.updateItem(this.key, field === 'summary' ? { summary: text } : { description: text }));
@@ -723,7 +747,10 @@ class ItemPanel {
     if ('problem' in as) {
       return { outcome: 'failed', error: `${as.problem} Set Agent Vault: Comment Author to sign comments.` };
     }
-    await this.current();
+    const { item } = await this.current();
+    if (!(await this.confirmVault('comment', msg, item))) {
+      return CANCELLED;
+    }
     await this.write(() => this.deps.host.addComment(this.key, body.value, as.author));
     return SAVED;
   }
