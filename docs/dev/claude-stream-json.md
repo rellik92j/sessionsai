@@ -2075,6 +2075,21 @@ entry and a 5.5 one count. A chat started with no `--model` reports the 5.5 mode
 still missed for it. Setting `ANTHROPIC_DEFAULT_OPUS_MODEL` or `ANTHROPIC_DEFAULT_SONNET_MODEL` in the environment
 avoids this.
 
+**The limit also covers the model a reopened session starts on.** `lastUsedModel` (`src/lastUsed.ts`) passes no
+`--model` when the session's last model is the one the default stands for, and it reads an alias from the same table. So
+when Claude Code still resolves the alias to a 5.5 model, the default is `opus` (or `opus[1m]`) and the session was
+last on `claude-opus-5-6` with a prompt above 200K tokens, the chat gets no `--model` and starts on
+`claude-opus-5-5`. With the 5.5 table it got `claude-opus-5-6[1m]`. `sonnet` and `claude-sonnet-5-6` do the same. A
+session that never went above 200K starts on the default with either table. The way out is to give the full name, such as
+`claude-opus-5-6[1m]`, as `model` in Claude Code's settings: 2.1.347 then reports that model in `get_settings`, and the
+same for Sonnet. The chat's own model list does not help before the chat starts: it has the aliases, not the session's
+full name. The two environment variables avoid this too.
+
+**A session last on a 5.5 model stays on it.** With `opus` as the default, a session last on `claude-opus-5-5` with a
+prompt above 200K tokens is no longer on the model the table has for the alias, so the chat passes
+`--model claude-opus-5-5[1m]`. With the 5.5 table it passed none, and 2.1.354 started it on Opus 5.6. `sonnet` and
+`claude-sonnet-5-5` do the same. Where the alias is still a 5.5 model, the model is the same either way.
+
 ### What the chat does with this (SA-164)
 
 1. **An effort picker** sits next to the model picker in the chat bar of a Claude Code session (not Copilot CLI), in a
