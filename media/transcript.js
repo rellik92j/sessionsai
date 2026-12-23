@@ -3472,6 +3472,14 @@
     const sizes = new ResizeObserver(placeStats);
     sizes.observe(hero);
     sizes.observe(bar);
+    // What covers the page below the bar, for the scroll margins of a waiting card's controls (transcript.css).
+    const strip = document.querySelector('.topbar-stats');
+    const covers = new ResizeObserver(() => {
+      document.body.style.setProperty('--stats-h', `${strip.offsetHeight}px`);
+      document.body.style.setProperty('--hero-h', `${hero.offsetHeight}px`);
+    });
+    covers.observe(strip);
+    covers.observe(hero);
     afterZoom.push(placeStats);
     placeStats();
     document.getElementById('to-top').addEventListener('click', (e) => {

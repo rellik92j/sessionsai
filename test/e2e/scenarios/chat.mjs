@@ -6941,6 +6941,8 @@ const SCENARIOS = [
         await send(await transcript(ctx), text);
         let p;
         await waitFor(`the queued message to be in view, ${when}`, async () => {
+          // The bubble before it is in view until this one is drawn, so its text is looked for first.
+          if (!(await liveText(ctx)).includes(text)) return false;
           p = await place();
           return p.gap <= 2 && p.queued >= p.under && p.queued < p.room;
         }, 5_000).catch((err) => {
@@ -7076,6 +7078,133 @@ const SCENARIOS = [
         assert(at.every((p) => p.top === top), `answering moved a reader who had scrolled up from ${top}: ${JSON.stringify(at)}`);
       } finally {
         await setSetting(ctx, 'claudeSessions.chatQuestionLayout', undefined);
+        await ctx.app.evaluate(({ BrowserWindow }, was) => {
+          const win = BrowserWindow.getAllWindows()[0];
+          win.setContentSize(...was.size);
+          if (was.maximized) win.maximize();
+        }, size);
+      }
+    },
+  },
+  {
+    // Tab and Shift+Tab through a waiting card in a short panel never leave the focused control under the message box, the
+    // top bar or its stats line (SA-495), wherever the page was scrolled to when the keyboard went into the card.
+    name: 'card-focus-uncovered',
+    prompt: 'E2E the focused control of a card in a short panel',
+    async run(ctx) {
+      const height = (h) => ctx.app.evaluate(({ BrowserWindow }, h) => BrowserWindow.getAllWindows()[0].setContentSize(1200, h), h);
+      const size = await ctx.app.evaluate(({ BrowserWindow }) => {
+        const win = BrowserWindow.getAllWindows()[0];
+        const was = { maximized: win.isMaximized(), size: win.getContentSize() };
+        if (was.maximized) win.unmaximize();
+        return was;
+      });
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      const onPage = async (fn, arg) => (await transcript(ctx)).evaluate(fn, arg);
+      /** The focused element: whether it is in the card or the message box, and what covers it, if anything. */
+      const focused = (card) =>
+        onPage((sel) => {
+          const f = document.activeElement;
+          const r = f.getBoundingClientRect();
+          const inCard = !!f.closest(sel);
+          const xs = [r.left + 3, (r.left + r.right) / 2, r.right - 3];
+          const over = [r.top + 2, (r.top + r.bottom) / 2, r.bottom - 2].flatMap((y) => xs.map((x) => document.elementFromPoint(x, y))).find((e) => !e || (e !== f && !f.contains(e)));
+          const name = (e) => (e ? `${e.tagName.toLowerCase()}${e.id ? `#${e.id}` : ''}.${e.className}` : 'nothing (out of the window)');
+          return {
+            inCard,
+            inBox: !!f.closest('.composer'),
+            control: `${name(f)} "${(f.value || f.textContent).trim().slice(0, 30)}"`,
+            at: [Math.round(r.top), Math.round(r.bottom)],
+            room: [Math.round(document.querySelector(document.body.classList.contains('header-pinned') ? '.hero' : '.topbar-stats').getBoundingClientRect().bottom), Math.round(document.querySelector('.composer').getBoundingClientRect().top)],
+            coveredBy: inCard && over !== undefined ? name(over) : undefined,
+          };
+        }, card);
+      /**
+       * From the message box up through the card with Shift+Tab until the keyboard leaves it, then back down with Tab.
+       * `back` is how far short of its end the page is scrolled before each way in. Gives how many stops were seen.
+       */
+      const walk = async (card, how, back) => {
+        const from = () => onPage((by) => (document.body.scrollTop = document.body.scrollHeight - document.body.clientHeight - by), back);
+        await (await transcript(ctx)).focus('#composer-input');
+        await from();
+        let stops = 0;
+        for (const press of ['Shift+Tab', 'Tab']) {
+          let inside = false;
+          for (let i = 0; ; i++) {
+            assert(i < 40, `${how}: ${press} never went through the card`);
+            await ctx.page.keyboard.press(press);
+            const f = await focused(card);
+            if (inside && !f.inCard) break;
+            if (!f.inCard) continue;
+            inside = true;
+            stops++;
+            assert(!f.coveredBy, `${how}, ${press}, ${back} px from the end: the focused control is covered: ${JSON.stringify(f)}`);
+          }
+          await from();
+        }
+        return stops;
+      };
+      const walks = async (card, what, least, { heights = [480, 620], backs = [0, 150] } = {}) => {
+        for (const h of heights) {
+          await height(h);
+          await pause(400);
+          for (const back of backs) {
+            const stops = await walk(card, `${what} at ${h} px`, back);
+            assert(stops >= least, `${what} at ${h} px: only ${stops} stops in the card, both ways together`);
+          }
+        }
+      };
+      try {
+        await height(480);
+        await askThree(ctx);
+        await pause(3_000);
+        await walks(ASK_CARD, 'the first question', 6);
+        // A redraw (a queued message taken back) gives the keyboard back to the choice that had it, and does not move a
+        // reader who has since scrolled it under the message box.
+        await send(await transcript(ctx), 'Queued.');
+        await waitInTranscript(ctx, '#chat-live .queued [data-queued="remove"]', 'the queued message');
+        await onPage((sel) => {
+          const f = document.querySelector(`${sel} .ask-q input`);
+          f.focus({ preventScroll: true });
+          document.body.scrollTop -= document.querySelector('.composer').getBoundingClientRect().top + 20 - f.getBoundingClientRect().top;
+        }, ASK_CARD);
+        const place = () => onPage(() => ({ top: Math.round(document.body.scrollTop), focus: document.activeElement.matches('.ask-q input') }));
+        const was = await place();
+        const hidden = await focused(ASK_CARD);
+        assert(was.focus && hidden.coveredBy, `the choice is not under the message box, so this proves nothing: ${JSON.stringify(hidden)}`);
+        await onPage(() => document.querySelector('#chat-live .queued [data-queued="remove"]').click());
+        await waitFor('the queued message to go', () => onPage(() => !document.querySelector('#chat-live .queued')), 5_000);
+        const now = await place();
+        assert(now.focus && now.top === was.top, `a redraw moved the page or took the keyboard: ${JSON.stringify({ was, now })}`);
+        // The last question, every one answered: Send answers is on.
+        await onPage((sel) => {
+          document.querySelectorAll(`${sel} .ask-q`).forEach((q) => q.querySelector('input[data-ask-option]').click());
+          for (let i = 0; i < 2; i++) document.querySelector(`${sel} .ask-pager [data-ask-nav="next"]`).click();
+        }, ASK_CARD);
+        await askShows(ctx, 'the last question with Send answers on', { questions: [PLACE_Q], buttons: ['Send answers', 'Skip'] });
+        await walks(ASK_CARD, 'the last question', 6);
+        await withStackedQuestions(ctx, async () => {
+          await askShows(ctx, 'the questions stacked', { questions: [COLOUR_Q, FRUIT_Q, PLACE_Q] });
+          await walks(ASK_CARD, 'the stacked questions', 12, { backs: [0] });
+        });
+        const from = eventMark(ctx);
+        await click(ctx, `${ASK_CARD} [data-ask="submit"]`);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
+
+        await send(await transcript(ctx), 'Run a command that needs permission.');
+        await waitEvent(ctx.s, ctx.id, 'permission-asked');
+        const card = '#chat-live .chat-permission.active';
+        await waitInTranscript(ctx, `${card} button[data-deny-note="open"]`, 'the permission card');
+        await pause(3_000);
+        await walks(card, 'the permission card', 6);
+        await click(ctx, `${card} button[data-deny-note="open"]`);
+        await (await transcript(ctx)).fill(`${card} input[data-deny-text]`, 'Not now.');
+        await walks(card, 'the permission card with its note open', 10);
+        // The header pinned under the top bar covers more of the page than the stats line does: at 620 px, all of it down to
+        // the message box.
+        await onPage(() => document.body.classList.add('header-pinned'));
+        await walks(card, 'the permission card under a pinned header', 10, { heights: [800] });
+      } finally {
         await ctx.app.evaluate(({ BrowserWindow }, was) => {
           const win = BrowserWindow.getAllWindows()[0];
           win.setContentSize(...was.size);
