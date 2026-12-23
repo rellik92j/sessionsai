@@ -8742,10 +8742,10 @@ const SCENARIOS = [
     name: 'claude-settings-per-model-effort',
     prompt: "E2E the effort picker's default follows the model through modelSettings",
     // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
-    log: seededOn('claude-opus-5-5', "E2E the effort picker's default follows the model through modelSettings"),
+    log: seededOn('claude-opus-5-6', "E2E the effort picker's default follows the model through modelSettings"),
     async run(ctx) {
       // The case from SA-234: a top-level effort, and another for one model under modelSettings, keyed by its full name.
-      const settings = { model: 'opus', effortLevel: 'low', modelSettings: { 'claude-opus-5-5': { effortLevel: 'high' } } };
+      const settings = { model: 'opus', effortLevel: 'low', modelSettings: { 'claude-opus-5-6': { effortLevel: 'high' } } };
       await withProjectSettings(
         ctx,
         async () => {
@@ -8762,7 +8762,7 @@ const SCENARIOS = [
             }, 5_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
           // On the settings' Opus: its per-model level, saying where it is set.
           const first = await expectEffort('', 'High', 'the per-model effort for the settings model');
-          assert(/for claude-opus-5-5 under modelSettings/.test(first.title), `the effort tooltip reads: ${first.title}`);
+          assert(/for claude-opus-5-6 under modelSettings/.test(first.title), `the effort tooltip reads: ${first.title}`);
           // Another model, with no per-model level: the top-level one.
           await pickChatOption(await transcript(ctx), 'model', 'haiku');
           const other = await expectEffort('', 'Low', 'the top-level effort for Haiku');
@@ -8936,14 +8936,14 @@ const SCENARIOS = [
     name: 'claude-managed-effort-pick-overrides',
     prompt: 'E2E a level picked on the effort chip overrides a managed effort, up to its cap',
     // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
-    log: seededOn('claude-opus-5-5', 'E2E a level picked on the effort chip overrides a managed effort, up to its cap'),
+    log: seededOn('claude-opus-5-6', 'E2E a level picked on the effort chip overrides a managed effort, up to its cap'),
     async run(ctx) {
       // SA-475: a managed effortLevel is only where a chat with none picked starts, so the chip names it as theirs and
       // offers every level up to the managed maxEffortLevel (SA-412).
       // Synthetic managed settings in the sandbox's stand-in folder; never the system's.
       mkdirSync(ctx.s.managed, { recursive: true });
       const managedFile = path.join(ctx.s.managed, 'managed-settings.json');
-      writeFileSync(managedFile, JSON.stringify({ modelSettings: { 'claude-opus-5-5': { effortLevel: 'low', maxEffortLevel: 'xhigh' } } }));
+      writeFileSync(managedFile, JSON.stringify({ modelSettings: { 'claude-opus-5-6': { effortLevel: 'low', maxEffortLevel: 'xhigh' } } }));
       try {
         await withProjectSettings(
           ctx,
@@ -8963,7 +8963,7 @@ const SCENARIOS = [
             // On the settings' Opus: the managed level, saying a pick overrides it, and every level up to the cap to pick.
             const managed = await expectEffort('', 'Low (managed settings)', 'the managed effort for Opus');
             assert(/A level picked here overrides it, up to Extra high\./.test(managed.title), `the effort tooltip reads: ${managed.title}`);
-            assert(/from managed settings, for claude-opus-5-5 under modelSettings/.test(managed.title), `the effort tooltip reads: ${managed.title}`);
+            assert(/from managed settings, for claude-opus-5-6 under modelSettings/.test(managed.title), `the effort tooltip reads: ${managed.title}`);
             const offered = await levels();
             assert(offered.length === 5 && offered.every((e) => e.disabled === (e.value === 'max')), `the levels under a managed effort capped at Extra high: ${JSON.stringify(offered)}`);
             // High picked over it: the chip shows High, and Default is still the managed level.
@@ -9001,7 +9001,7 @@ const SCENARIOS = [
     name: 'claude-managed-from-claude-code',
     prompt: 'E2E the chips name the managed settings Claude Code reports, over the managed files',
     // Seeded on the managed model, so the pickers show the settings' defaults, not a last-used model (SA-312).
-    log: seededOn('claude-sonnet-5-5', 'E2E the chips name the managed settings Claude Code reports, over the managed files'),
+    log: seededOn('claude-sonnet-5-6', 'E2E the chips name the managed settings Claude Code reports, over the managed files'),
     async run(ctx) {
       // SA-192: managed settings from a source the extension cannot read itself (the registry, a plist, the server) reach
       // the chips through Claude Code's own report, and win over the managed files as Claude Code's first-wins ranking
@@ -9039,7 +9039,7 @@ const SCENARIOS = [
     name: 'claude-max-effort-cap',
     prompt: 'E2E a maxEffortLevel for the model caps the levels on the effort chip, a picked one included',
     // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
-    log: seededOn('claude-opus-5-5', 'E2E a maxEffortLevel for the model caps the levels on the effort chip, a picked one included'),
+    log: seededOn('claude-opus-5-6', 'E2E a maxEffortLevel for the model caps the levels on the effort chip, a picked one included'),
     async run(ctx) {
       // SA-241: Claude Code runs any level above maxEffortLevel at it, so the chip says so and offers none above it.
       // SA-255: an organization's per-model cap, which Claude Code caches in its state file, caps a model too, on
@@ -9050,8 +9050,8 @@ const SCENARIOS = [
         stateFile,
         JSON.stringify({
           modelAccessCache: [
-            { apiName: 'claude-opus-5-5', entitled: true, maxEffortLevel: 'xhigh' },
-            { apiName: 'claude-sonnet-5-5', entitled: true, maxEffortLevel: 'medium' },
+            { apiName: 'claude-opus-5-6', entitled: true, maxEffortLevel: 'xhigh' },
+            { apiName: 'claude-sonnet-5-6', entitled: true, maxEffortLevel: 'medium' },
           ],
         }),
       );

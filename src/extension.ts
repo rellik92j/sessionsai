@@ -2156,7 +2156,7 @@ async function pickOverrides(
       await vscode.window.showInputBox({
         title,
         prompt: claude ? 'Model alias or full name, as for claude --model' : 'Model name, as for copilot --model',
-        placeHolder: claude ? 'claude-opus-5-5' : 'gpt-5.4',
+        placeHolder: claude ? 'claude-opus-5-6' : 'gpt-5.4',
         // Claude Code gets its model as an argument, not typed into a shell, so only Copilot CLI's is checked.
         ...(claude ? {} : { validateInput: copilotModelInputError }),
       })

@@ -94,7 +94,9 @@ test('lastUsedModel: the session model when it differs from the default, and nev
   assert.equal(lastUsedModel(s('claude-fable-5-1'), 'opus'), undefined);
   assert.equal(lastUsedModel(s('claude-opus-5', STANDARD_CONTEXT), 'haiku'), undefined);
   // The same model as the default, whatever its window: nothing, so the default (which may name [1m]) stays.
-  assert.equal(lastUsedModel(s('claude-opus-5-5', 500_000), 'opus[1m]'), undefined);
+  assert.equal(lastUsedModel(s('claude-opus-5-6', 500_000), 'opus[1m]'), undefined);
+  // The Opus before the one the alias stands for is another model (SA-483).
+  assert.equal(lastUsedModel(s('claude-opus-5-5', 500_000), 'opus[1m]'), 'claude-opus-5-5[1m]');
   // Already in its [1m] form.
   assert.equal(lastUsedModel(s('claude-sonnet-5-5[1m]'), 'opus'), 'claude-sonnet-5-5[1m]');
 });
