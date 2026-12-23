@@ -102,7 +102,7 @@ export function withoutRecord(list: readonly WorkerWorktreeRecord[], p: string):
 const STATUS = ['-c', 'core.longpaths=true', 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'];
 /** Never `--force`. The settings are for the status git runs itself before it deletes anything, as in STATUS. */
 const removeArgs = (p: string) => ['-c', 'core.longpaths=true', '-c', 'status.showUntrackedFiles=normal', 'worktree', 'remove', p];
-/** No limit on the removal: a git stopped partway leaves a half-deleted folder it no longer lists as a worktree. */
+/** No limit on the removal: a git stopped partway leaves a half-deleted folder, listed as prunable if its `.git` went. */
 const NO_LIMIT = 0;
 
 /**
@@ -235,6 +235,9 @@ async function pushedAs(branch: string | undefined, rec: WorkerWorktreeRecord, g
 }
 
 const LEFTOVER = 'git no longer has it as a worktree, but its folder is still there: look through it and delete it yourself';
+/** Still listed, but with no `.git` file in the folder: a removal that was stopped partway leaves it so. */
+const LEFTOVER_LISTED =
+  'git still lists it but can no longer use it, as after a removal that was interrupted, and its folder is still there: look through it and delete it yourself';
 
 /** Whether the worktree may be removed now, and if not, why. Reads everything fresh; changes nothing. */
 export async function checkWorktree(rec: WorkerWorktreeRecord, d: WorktreeCheckDeps): Promise<WorktreeVerdict> {
@@ -252,10 +255,11 @@ export async function checkWorktree(rec: WorkerWorktreeRecord, d: WorktreeCheckD
   }
   const listed = all.find((w) => samePath(w.path, rec.path));
   if (!listed || listed.prunable || !d.exists(rec.path)) {
-    // Its folder may still be there: git lets go of a worktree even when it could not delete all of it. What is in it
-    // can't be checked any more, so it is left to the user, and the record stays until the folder is gone.
+    // Its folder may still be there: git lets go of a worktree even when it could not delete all of it, and one stopped
+    // partway leaves it listed as prunable. What is in it can't be checked any more, so it is left to the user, and the
+    // record stays until the folder is gone.
     return d.exists(rec.path)
-      ? { remove: false, reason: LEFTOVER }
+      ? { remove: false, reason: listed ? LEFTOVER_LISTED : LEFTOVER }
       : { remove: false, reason: 'git no longer has it as a worktree', gone: true };
   }
   if (listed.locked) {

@@ -164,9 +164,9 @@ test('not ours, a gone repo, a worktree git no longer lists, a locked one: kept'
   assert.equal(unlisted.gone, true);
   assert.equal((await keep({ prunable: true, missing: [WT] }, /no longer has it/)).gone, true);
   // git let go of it but its folder is still there: kept, record and all, until the folder is gone.
-  for (const o of [{ listing: listing().split('\n\n')[0] }, { prunable: true }]) {
-    assert.equal((await keep(o, /its folder is still there/)).gone, undefined);
-  }
+  assert.equal((await keep({ listing: listing().split('\n\n')[0] }, /^git no longer has it as a worktree, but its folder is still there/)).gone, undefined);
+  // Listed as prunable, as after an interrupted removal: not said to be let go of (SA-485).
+  assert.equal((await keep({ prunable: true }, /^git still lists it but can no longer use it, .* its folder is still there: look through it and delete it yourself$/)).gone, undefined);
   assert.equal((await keep({ missing: [WT] }, /no longer has it/)).gone, true);
   await keep({ listFails: true }, /could not list/);
   const locked = await keep({ locked: true }, /locked/);
@@ -788,6 +788,15 @@ test("an item's status is found in a vault of more than 500 items, as it is on d
   assert.deepEqual([...statuses], [['DEMO-1', 'done'], ['DEMO-2', 'todo'], ['DEMO-999', undefined]]);
   assert.ok(isClosed(statuses.get('DEMO-1')) && !isClosed(statuses.get('DEMO-999')));
   assert.equal(snap.items.length, 501, 'the snapshot has every item');
+});
+
+test('real git: a removal stopped partway, with its .git gone, is said to be still listed until the folder goes', async (t) => {
+  await withRealWorktree(t, async (r) => {
+    fs.rmSync(path.join(r.wt, '.git'));
+    await keptForReal(r, /^git still lists it but can no longer use it/, path.join(r.wt, 'a.txt'));
+    fs.rmSync(r.wt, { recursive: true });
+    assert.equal((await checkWorktree(r.rec, r.d)).gone, true, 'the record goes with the folder');
+  });
 });
 
 test('real git: a junction git leaves behind is not said to be removed', { skip: process.platform !== 'win32' }, async (t) => {
