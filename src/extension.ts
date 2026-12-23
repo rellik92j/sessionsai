@@ -31,7 +31,7 @@ import { liveLabel, LiveSessions, liveWarning, readRunningTasks, registryDirFor,
 import { GroupBy, projectName, projectPath, SessionModel, workspaceFolderPaths } from './model';
 import { NewChatModeItem, newChatModeItems, settingValueFor } from './newChatMode';
 import { isEmptyQuery, parseQuery, VaultRoleOf } from './query';
-import { askFrom, menuWebview, MenuView, RowPickers, SESSION_PICKER_CONTEXT, showFrom } from './rowPickers';
+import { askFrom, ITEM_PICKER_CONTEXT, menuWebview, MenuView, RowPickers, SESSION_PICKER_CONTEXT, showFrom } from './rowPickers';
 import { SessionInfo, SessionSource } from './sessionParser';
 import { defaultCopilotDir, defaultProjectsDir, defaultVsCodeUserDirs, SessionStore, SourceRoots, sortTime, writeCustomTitle } from './sessionStore';
 import { canRename, canResumeIn, continueFolderWarning, CONTINUE_TARGETS, ContinueTarget, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
@@ -43,7 +43,7 @@ import { itemSessionViews, SessionVaultLinks, vaultMark, VAULT_STATUS_ICONS, vau
 import { parseItemKey } from './vaultItemModel';
 import { COMMENT_AUTHOR_SETTING } from './vaultItemEdits';
 import { VaultItemEditor } from './vaultItemEditor';
-import { VaultItemPanels } from './vaultItemPanel';
+import { FOCUS_ITEM_PANEL_COMMAND, focusEditor, VaultItemPanels } from './vaultItemPanel';
 import {
   START_WORKER_COMMAND,
   START_WORKER_IN_SETTING,
@@ -674,7 +674,8 @@ export function activate(context: vscode.ExtensionContext): void {
   // One editor for the view, the vault's tab and the item panels, so an item has one edit running at a time (SA-498).
   const vaultEditor = new VaultItemEditor({ host: agentVaultHost, log: logChat });
   const vaultRowPickers = new RowPickers();
-  viewPickers = [sessionPickers, vaultRowPickers];
+  const vaultItemPickers = new RowPickers(ITEM_PICKER_CONTEXT);
+  viewPickers = [sessionPickers, vaultRowPickers, vaultItemPickers];
   const vaultView = new VaultView(context.extensionUri, agentVaultHost, { editor: vaultEditor, pickers: vaultRowPickers }, logChat);
   // The whole vault in an editor tab (SA-496): one per window, holding the vault while visible.
   const vaultTab = new VaultTab({
@@ -691,6 +692,7 @@ export function activate(context: vscode.ExtensionContext): void {
     extensionUri: context.extensionUri,
     host: agentVaultHost,
     editor: vaultEditor,
+    pickers: vaultItemPickers,
     log: logChat,
     revealInOS,
     // Its Sessions section (SA-437): from the sessions already loaded, with no scan of its own.
@@ -719,6 +721,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand(CREATE_VAULT_COMMAND, () => vaultCreator.run()),
     ...Object.entries(VAULT_ROW_MENU).map(([id, what]) => vscode.commands.registerCommand(id, (arg: unknown) => (menuWebview(arg) === VaultView.viewId ? vaultView : vaultTab).menuCommand(what, arg))),
     vscode.commands.registerCommand(OPEN_VAULT_ITEM_COMMAND, (key: unknown) => vaultItems.openCommand(key)),
+    vscode.commands.registerCommand(FOCUS_ITEM_PANEL_COMMAND, focusEditor),
     // A session's item (SA-437): from its row's tag or its transcript's chip ('primary'), from the "N items" tag
     // ('pick'), or from the row's right-click Open Vault Item… (a picker when it has more than one).
     vscode.commands.registerCommand(SESSION_VAULT_ITEM_COMMAND, (arg: unknown, mode?: unknown) => openSessionVaultItem(toSession(arg), mode, menuView(arg))),
@@ -2558,7 +2561,7 @@ async function searchSessions(model: SessionModel, vaultRole: (s: SessionInfo) =
 let disposeChats: (() => Promise<void>) | undefined;
 /** The window's agent vault for the vault views (SA-433, SA-434 on). */
 let agentVaultHost: AgentVaultHost | undefined;
-/** What the Escape key bindings of the side bar views' pickers go by (SA-513, SA-528): off when the extension stops. */
+/** What the Escape key bindings of pickers go by: the side bar views' (SA-513, SA-528) and the item panels' (SA-525). Off when the extension stops. */
 let viewPickers: RowPickers[] = [];
 
 /** The window is closing: every chat process gets its stdin closed, and is killed if it does not exit in time. */

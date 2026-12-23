@@ -8,6 +8,8 @@ export const menuWebview = (arg: unknown): unknown => (arg as { webview?: unknow
 export const ROW_PICKER_CONTEXT = 'claudeSessions.vaultRowPicker';
 /** The same for the pickers and boxes opened from a session's right-click menu in the Sessions view (SA-528). */
 export const SESSION_PICKER_CONTEXT = 'claudeSessions.sessionRowPicker';
+/** The same for one opened from an item's panel (SA-525), whose Escape key binding gives the panel the keyboard. */
+export const ITEM_PICKER_CONTEXT = 'claudeSessions.vaultItemPicker';
 
 /**
  * Keeps `ROW_PICKER_CONTEXT` (SA-513), or another such context. An extension is not told why a picker closed, so Escape

@@ -23,8 +23,18 @@ test.after(() => {
   }
 });
 
-const ui = { panels: [], warnings: [], pick: undefined, input: undefined, confirm: undefined };
-const { VaultItemPanels } = withFakeVscode(ui, () => require('../out/vaultItemPanel'));
+const ui = { panels: [], warnings: [], ran: [], pick: undefined, input: undefined, confirm: undefined };
+const { VaultItemPanels, RowPickers, ITEM_PICKER_CONTEXT } = withFakeVscode(ui, () => ({ ...require('../out/vaultItemPanel'), ...require('../out/rowPickers') }));
+
+/** What the panels did about the keyboard since the last call: 'on' and 'off' for the Escape binding's context, 'keyboard' when one took it. */
+const steps = () =>
+  ui.ran.splice(0).map(([id, key, on]) => {
+    if (id === 'setContext') {
+      assert.equal(key, ITEM_PICKER_CONTEXT);
+      return on ? 'on' : 'off';
+    }
+    return id === 'workbench.action.focusActiveEditorGroup' ? 'keyboard' : id;
+  });
 
 async function makeVault() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-panel-'));
@@ -50,8 +60,9 @@ async function setup(root, key = 'SA-1') {
     log: () => undefined,
     env: {},
   });
-  const panels = new VaultItemPanels({ extensionUri: { fsPath: EXT }, host, log: () => undefined, revealInOS: async () => undefined });
+  const panels = new VaultItemPanels({ extensionUri: { fsPath: EXT }, host, pickers: new RowPickers(ITEM_PICKER_CONTEXT), log: () => undefined, revealInOS: async () => undefined });
   ui.warnings.length = 0;
+  ui.ran.length = 0;
   return {
     host,
     root,
@@ -430,11 +441,12 @@ test('a priority or an assignee another writer changed while it was being chosen
         await waitFor(() => s.host.item('SA-1').priority === 'medium' && !s.host.item('SA-1').assignee, 'the item to be as it began');
         ui.pick = lateThan(other, match);
         ui.input = 'a-synthetic-agent';
-        ui.confirm = (a, m) => (asked.push([a, m]), agree ? a : undefined);
-        p.revealed = 0;
+        ui.confirm = (a, m) => (asked.push([a, m]), ui.ran.push(['question']), agree ? a : undefined);
+        steps();
         assert.equal(await send(type), agree ? 'saved' : 'cancelled', type);
         assert.equal(asked.length, 1, `${type}: one question`);
-        assert.equal(p.revealed, 1, `${type}: after the question the panel takes the keyboard back (SA-516)`);
+        const shown = type === 'pickAssignee' ? ['on', 'off', 'on', 'off'] : ['on', 'off'];
+        assert.deepEqual(steps(), [...shown, 'keyboard', 'question', 'keyboard'], `${type}: the panel takes the keyboard after the choice (SA-525) and after the question (SA-516)`);
         assert.equal(asked[0][0], action);
         assert.match(asked[0][1], question);
         assert.match(itemFile(s.root), agree ? saved : kept);
@@ -458,17 +470,51 @@ for (const [how, leave] of [
       await byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', { assignee: 'a-synthetic-agent' }));
       const p = await s.open();
       ui.pick = (rows) => rows.find((r) => r.value === null);
-      ui.confirm = (action) => (leave(p), action);
+      ui.confirm = (action) => (leave(p), steps(), action);
       p.send({ type: 'pickAssignee' });
       await waitFor(async () => ui.warnings.length || !(await s.onDisk()).assignee, 'the item to be unassigned');
       assert.deepEqual(ui.warnings, []);
-      assert.equal(p.revealed, 0);
+      assert.deepEqual(steps(), []);
     } finally {
       ui.confirm = undefined;
       await s.host.dispose();
     }
   });
 }
+
+test('a picker or box given up leaves the keyboard where the user went, and a panel that cannot take it still saves (SA-525)', async () => {
+  const s = await setup();
+  try {
+    const p = await s.open();
+    const send = async (type) => {
+      const n = p.posts.length;
+      p.send({ type });
+      await waitFor(() => p.posts.slice(n).some((m) => m.type === 'editResult'), `${type} to be answered`);
+      return p.posts.slice(n).find((m) => m.type === 'editResult').outcome;
+    };
+    // Escape has its own key binding: the extension can't tell it from a click elsewhere, so it does nothing itself.
+    ui.pick = () => undefined;
+    for (const type of ['pickStatus', 'pickPriority', 'pickAssignee', 'pickLabels']) {
+      assert.equal(await send(type), 'cancelled', type);
+      assert.deepEqual(steps(), ['on', 'off'], type);
+    }
+    ui.pick = (rows) => rows.find((r) => r.value === 'other');
+    assert.equal(await send('pickAssignee'), 'cancelled');
+    assert.deepEqual(steps(), ['on', 'off', 'on', 'off'], 'the box given up');
+
+    ui.run = async (id) => {
+      if (id === 'workbench.action.focusActiveEditorGroup') throw new Error('refused');
+    };
+    ui.pick = (rows) => rows.find((r) => r.priority === 'high');
+    assert.equal(await send('pickPriority'), 'saved');
+    assert.deepEqual(steps(), ['on', 'off', 'keyboard']);
+    assert.match(itemFile(s.root), /^priority: high$/m);
+    assert.deepEqual(ui.warnings, []);
+  } finally {
+    ui.run = undefined;
+    await s.host.dispose();
+  }
+});
 
 test('an item deleted while an edit of it was open is said to be gone, and nothing is written (SA-498)', async () => {
   const s = await setup();

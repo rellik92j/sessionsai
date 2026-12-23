@@ -340,6 +340,17 @@
             "claudeSessions.list.focus"
           ]
         }
+      },
+      {
+        "command": "runCommands",
+        "key": "escape",
+        "when": "inQuickInput && claudeSessions.vaultItemPicker",
+        "args": {
+          "commands": [
+            "workbench.action.closeQuickOpen",
+            "claudeSessions.vault.focusItemPanel"
+          ]
+        }
       }
     ],
     "menus": {
