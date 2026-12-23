@@ -101,7 +101,7 @@ SessionsAI sends nothing over the network. The tools it starts for you do: when 
 SessionsAI writes only these files:
 
 - **Rename** appends one line to a Claude Code session's log, as `/rename` does, or sets a GitHub Copilot CLI session's name in its `workspace.yaml`.
-- A handoff or long message for GitHub Copilot CLI, or for a `claude` that is a script on Windows, goes in a file under `claude-sessions-handoffs` in your temp folder.
+- A handoff or long message for a terminal may go in a file under `claude-sessions-handoffs` in your temp folder.
 - **Always allow in settings.local.json** on a permission card has Claude Code save that rule to the project's `.claude/settings.local.json`.
 - With an [agent vault](docs/guide/agent-vault.md) set, your edits go to its files, and **Start a Worker** makes git worktrees.
 
