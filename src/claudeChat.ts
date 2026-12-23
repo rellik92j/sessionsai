@@ -999,10 +999,12 @@ export type LivePiece =
       expire?: boolean;
       /** When it went to the process (not while queued), so a log read can find its record before the replay names it. */
       sentAt?: number;
+      /** Its place among the messages written to the process, set with `sentAt`: Claude Code runs them in that order. */
+      order?: number;
       /**
        * The text its replay echoed, when not the text as typed: a message that starts with a skill or command is logged
-       * and replayed as `<command-message>…<command-name>/…<command-args>…` (doc section 1), so a log read matches the
-       * record by this text as well (claimLogged).
+       * and replayed as `<command-message>…<command-name>/…<command-args>…`, and one that ran together with others as all
+       * their texts (doc section 1), so a log read matches the record by this text as well (claimLogged).
        */
       echo?: string;
       /**
@@ -1228,6 +1230,65 @@ function promptText(content: unknown): string {
   return Array.isArray(rest) ? rest.map((b) => obj(b)).map((b) => (b?.type === 'text' ? str(b.text) ?? '' : '')).join('') : '';
 }
 
+type UserPiece = Extract<LivePiece, { kind: 'user' }>;
+
+/** A message written to the process that no replay or log record has named yet (LiveChat.sent). */
+interface SentMessage {
+  order: number;
+  at: number;
+  text: string;
+  early?: boolean;
+  /** Its content is a list of blocks (images, editor context), so its text may have no line break after it when joined. */
+  blocks?: boolean;
+  /** Its bubble; none for one settleEarly took as answered. */
+  bubble?: UserPiece;
+}
+
+/**
+ * The messages, from `sent` in the order written, that ran as one turn whose prompt is `text`: the first run of one or
+ * more whose texts, one after the other, make up all of it. Claude Code runs ordinary messages that wait together as one
+ * turn, with one replay and one record, their texts joined by a line break (doc section 1). Empty when none do. An
+ * image sent with no text counts only between two others: before or after them, the text does not tell whether it ran.
+ */
+function joinedAs(text: string, sent: readonly SentMessage[]): SentMessage[] {
+  const whole = text.trim();
+  for (let i = 0; i < sent.length; i++) {
+    let rest = whole;
+    if (whole && !sent[i].text) {
+      continue;
+    }
+    for (let n = i; n < sent.length && rest.startsWith(sent[n].text); n++) {
+      const after = rest.slice(sent[n].text.length);
+      rest = after.trimStart();
+      if (!rest) {
+        return sent.slice(i, n + 1);
+      }
+      if (!sent[n].blocks && !/^\s*\n/.test(after)) {
+        break;
+      }
+    }
+  }
+  return [];
+}
+
+/**
+ * The message, from `sent`, that ran as the skill or command `text` names in its tags (doc section 1): the first typed
+ * with that name and those arguments, or else with the name a plugin's skill has without its plugin (`/skill` for
+ * `/plugin:skill`).
+ */
+function commandAs(text: string, sent: readonly SentMessage[]): SentMessage | undefined {
+  const name = /^<command-(?:message|name)>/.test(text) ? /<command-name>\/([^<]+)<\/command-name>/.exec(text)?.[1].trim() : undefined;
+  if (!name) {
+    return undefined;
+  }
+  const args = /<command-args>([\s\S]*)<\/command-args>/.exec(text)?.[1].trim() ?? '';
+  const typed = sent.flatMap((m) => {
+    const t = /^\/(\S+)([\s\S]*)$/.exec(m.text);
+    return t && t[2].trim() === args ? [{ m, name: t[1] }] : [];
+  });
+  return (typed.find((t) => t.name === name) ?? typed.find((t) => name.endsWith(`:${t.name}`)))?.m;
+}
+
 /** The stdin line for a message: its text, editor context and images. */
 function messageLine(m: ChatMessage): string {
   return userLine(m.text, m.images, m.composed, m.context);
@@ -1426,7 +1487,13 @@ export class LiveChat {
         (p) => (p.kind !== 'notice' || (!!p.startHooks && p.owner !== undefined && users.has(p.owner))) && !(p.kind === 'permission' && p.state !== 'pending'),
       );
     }
-    this.pieces.push({ kind: 'user', id: this.nextId++, text, images: images || undefined, context: context || undefined, queued: queued || undefined, sentAt: queued ? undefined : Date.now() });
+    this.pieces.push({ kind: 'user', id: this.nextId++, text, images: images || undefined, context: context || undefined, queued: queued || undefined, ...(queued ? {} : this.nowSent()) });
+  }
+
+  private lastOrder = 0;
+
+  private nowSent(): { sentAt: number; order: number } {
+    return { sentAt: Date.now(), order: ++this.lastOrder };
   }
 
   /**
@@ -1439,7 +1506,7 @@ export class LiveChat {
     const p = this.pieces.find((x) => x.kind === 'user' && x.queued);
     if (p && p.kind === 'user') {
       p.queued = undefined;
-      p.sentAt = Date.now();
+      Object.assign(p, this.nowSent());
     }
   }
 
@@ -1472,7 +1539,7 @@ export class LiveChat {
     if (p && p.kind === 'user') {
       p.queued = undefined;
       p.early = true;
-      p.sentAt = Date.now();
+      Object.assign(p, this.nowSent());
     }
     return at;
   }
@@ -1505,13 +1572,13 @@ export class LiveChat {
    * No turn came for messages sent with Send now: Claude Code took them in after all, without a replay naming them.
    * They count as delivered, and their bubbles go now (SA-143). Kept until the next log read, such a bubble, with no
    * uuid, was the first one the next queued message's replay could land on, and that message then showed twice until
-   * its turn ended. Their texts are kept for a while, so a late replay of one of them names no other bubble.
+   * its turn ended. They are remembered for a while, so a late replay of one of them names no other bubble.
    */
   settleEarly(): void {
     const ids = this.pendingEarly();
-    for (const p of this.pieces) {
-      if (p.kind === 'user' && ids.includes(p.id)) {
-        this.settled.push(p.text.trim());
+    for (const { bubble, ...message } of this.sent()) {
+      if (bubble && ids.includes(bubble.id)) {
+        this.settled.push(message);
       }
     }
     this.settled.splice(0, Math.max(0, this.settled.length - MAX_SETTLED));
@@ -1519,8 +1586,38 @@ export class LiveChat {
     this.dropOrphanStartHooks();
   }
 
-  /** The texts of messages settleEarly took as answered with no replay seen: one that comes late is not another's. */
-  private settled: string[] = [];
+  /** The messages settleEarly took as answered with no replay seen: one that comes late is not another's. */
+  private settled: SentMessage[] = [];
+
+  /** The messages written to the process that no replay or log record has named yet, in the order written. */
+  private sent(): SentMessage[] {
+    const bubbles = this.pieces.flatMap((p): SentMessage[] =>
+      p.kind === 'user' && !p.uuid && !p.queued
+        ? [{ order: p.order ?? 0, at: p.sentAt ?? 0, text: p.text.trim(), early: p.early, blocks: !!p.images || !!p.context, bubble: p }]
+        : [],
+    );
+    return [...this.settled, ...bubbles].sort((a, b) => a.order - b.order);
+  }
+
+  /** The sent messages a replayed text is of: a skill or command by its tags, any other by its text (joinedAs). */
+  private replayOf(text: string): SentMessage[] {
+    const sent = this.sent();
+    const command = commandAs(text, sent);
+    return command ? [command] : joinedAs(text, sent);
+  }
+
+  /** The turn that ran these messages is `uuid` in the log. The answer is their bubbles, which now have it. */
+  private nameSent(messages: readonly SentMessage[], uuid: string): UserPiece[] {
+    if (messages.some((m) => !m.bubble)) {
+      this.settled = this.settled.filter((m) => !messages.includes(m));
+      this.logged.add(uuid);
+    }
+    const bubbles = messages.flatMap((m) => m.bubble ?? []);
+    for (const p of bubbles) {
+      p.uuid = uuid;
+    }
+    return bubbles;
+  }
 
   /** The running turn's replays: of a message the chat wrote (`own`), and of one Claude Code put in itself (`other`). */
   private turnReplays: { own?: boolean; other?: boolean } = {};
@@ -1584,7 +1681,7 @@ export class LiveChat {
       case 'assistant':
         return { changed: this.assistant(ev), request: requestUsage(ev.message) };
       case 'user':
-        if (ev.isReplay === true && !ownReplay(ev, (text) => this.unclaimed(text))) {
+        if (ev.isReplay === true && !ownReplay(ev, (text) => this.replayOf(text).length > 0)) {
           // Claude Code's own message (a subagent's hand-back, a task notification) is no message of the chat's: it
           // must not take a bubble's place, above all not a queued one's, which would then look sent (SA-233).
           this.turnReplays.other = true;
@@ -1738,39 +1835,33 @@ export class LiveChat {
     return changed;
   }
 
-  /** Whether the chat sent this text and has not had its replay yet: a bubble with no uuid, or a Send now line settled early. */
-  private unclaimed(text: string): boolean {
-    return this.settled.includes(text) || this.pieces.some((x) => x.kind === 'user' && !x.uuid && x.text.trim() === text);
-  }
-
-  /** A replayed user message (its log uuid), or tool results for the calls shown. */
+  /**
+   * A replayed user message (its log uuid), or tool results for the calls shown.
+   *
+   * A replay names the messages it is of, never just the first one waiting: with two sent with Send now, the one that ran
+   * took the other's place, and when the process then died, the one that never ran was lost and the other came back
+   * (SA-529). The order sent does not tell either, since a tool call takes in an ordinary message ahead of a command. One
+   * replay can be of several messages, which then share its uuid. When its text is no sent message's, it is taken for
+   * the one sent the ordinary way, but never for one sent with Send now, nor one still queued: a message that ran may
+   * then come back to the box, but none that did not run is lost. So may a command that sends no replay (`/context`).
+   */
   private user(ev: Record<string, unknown>): boolean {
     const uuid = str(ev.uuid);
     if (ev.isReplay === true) {
       // Found in the log already (claimLogged), and maybe dropped since: it names no other bubble.
-      if (uuid && (this.logged.has(uuid) || this.pieces.some((x) => x.kind === 'user' && x.uuid === uuid))) {
+      if (!uuid || this.logged.has(uuid) || this.pieces.some((x) => x.kind === 'user' && x.uuid === uuid)) {
         return false;
       }
-      // The late replay of a message sent with Send now already taken as answered (settleEarly): its bubble is gone.
-      const late = uuid ? this.settled.indexOf(promptText(obj(ev.message)?.content).trim()) : -1;
-      if (late >= 0) {
-        this.settled.splice(late, 1);
-        this.logged.add(uuid!);
-        return false;
-      }
-      // A sent bubble first: one sent with Send now may stand behind a message still queued (SA-136).
-      const p = this.pieces.find((x) => x.kind === 'user' && !x.uuid && !x.queued) ?? this.pieces.find((x) => x.kind === 'user' && !x.uuid);
-      if (p && p.kind === 'user' && uuid) {
-        p.uuid = uuid;
-        p.queued = undefined;
+      const echo = promptText(obj(ev.message)?.content).trim();
+      const of = this.replayOf(echo);
+      const bubbles = this.nameSent(of.length ? of : this.sent().filter((m) => m.bubble && !m.early).slice(0, 1), uuid);
+      for (const p of bubbles) {
         p.replayedAt = this.results;
-        const echo = promptText(obj(ev.message)?.content).trim();
         if (echo && echo !== p.text.trim()) {
           p.echo = echo;
         }
-        return true;
       }
-      return false;
+      return bubbles.length > 0;
     }
     const content = obj(ev.message)?.content;
     // Calls a PreToolUse hook refused: declined, as a denied card's are, not failed (doc section 17).
@@ -2103,6 +2194,8 @@ export class LiveChat {
    * ever dropped the bubble: each prompt showed again below the reply, logged and pending, one more after every turn.
    * The log's record is what the page shows, so it decides, whatever the replay named. The text matched is the one typed
    * or, once the replay came, the one it echoed: a message that starts with a skill is logged as its echo, not as typed.
+   *
+   * One record can be of several messages that ran as one turn (joinedAs): all of them take its uuid (SA-529).
    */
   private claimLogged(logText: string): void {
     if (this.logKey !== 'uuid') {
@@ -2110,12 +2203,13 @@ export class LiveChat {
     }
     const waiting = this.pieces.filter(
       // A message sent with Send now keeps its own rules (forget): its record is a queued command, logged later.
-      (p): p is Extract<LivePiece, { kind: 'user' }> => p.kind === 'user' && !p.queued && p.sentAt !== undefined && (!p.uuid || (!p.early && !this.inLog(p.uuid, false, logText))),
+      (p): p is UserPiece => p.kind === 'user' && !p.queued && p.sentAt !== undefined && (!p.uuid || (!p.early && !this.inLog(p.uuid, false, logText))),
     );
     if (!waiting.length) {
       return;
     }
-    const since = Math.min(...waiting.map((p) => p.sentAt!)) - CLAIM_SLACK_MS;
+    // Back to one taken as answered too, so it finds its own record and not that of the same text sent again since.
+    const since = Math.min(...waiting.map((p) => p.sentAt!), ...this.settled.map((m) => m.at)) - CLAIM_SLACK_MS;
     const taken = new Set<string>(this.logged);
     for (const p of this.pieces) {
       if (p.kind === 'user' && p.uuid) {
@@ -2165,17 +2259,31 @@ export class LiveChat {
       }
       records.unshift({ uuid, text: promptText(content).trim(), at });
     }
+    // Replayed ones whose uuid the log lacks. Messages that ran as one turn have one replay, so they take one record.
+    const recordOf = new Map<string, string>();
     for (const p of waiting) {
-      const r = records.find((x) => !taken.has(x.uuid) && (!x.queued || p.early) && (x.text === p.text.trim() || x.text === p.echo) && x.at >= p.sentAt! - CLAIM_SLACK_MS);
-      if (r) {
-        if (p.uuid) {
-          // Its replay's uuid stays known, so a later event naming it lands on no other bubble.
-          this.logged.add(p.uuid);
-          this.unlogged.set(p.uuid, { record: r.uuid, results: p.replayedAt ?? this.results });
-        }
-        p.uuid = r.uuid;
+      if (!p.uuid) {
+        continue;
+      }
+      const replayed = p.uuid;
+      const record =
+        recordOf.get(replayed) ??
+        records.find((x) => !taken.has(x.uuid) && !x.queued && (x.text === p.text.trim() || x.text === p.echo) && x.at >= p.sentAt! - CLAIM_SLACK_MS)?.uuid;
+      if (record) {
+        recordOf.set(replayed, record);
+        // Its replay's uuid stays known, so a later event naming it lands on no other bubble.
+        this.logged.add(replayed);
+        this.unlogged.set(replayed, { record, results: p.replayedAt ?? this.results });
+        p.uuid = record;
         p.replayedAt = undefined;
-        taken.add(r.uuid);
+        taken.add(record);
+      }
+    }
+    // The ones with no replay yet, record by record in the log's order.
+    for (const r of records) {
+      if (!taken.has(r.uuid)) {
+        const of = joinedAs(r.text, this.sent().filter((m) => (!r.queued || m.early) && r.at >= m.at - CLAIM_SLACK_MS));
+        this.nameSent(of, r.uuid);
       }
     }
   }
