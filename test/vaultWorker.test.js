@@ -59,6 +59,12 @@ test('a path with backticks is in a longer fence, so the code span still holds a
   assert.ok(p.includes(' ```/v/a`b``c/PROTOCOL.md``` '), p);
 });
 
+test('with the path left out the prompt names PROTOCOL.md as before SA-530, but still no file that is not there', () => {
+  const opts = { hasAgent: false, omitPath: true };
+  assert.equal(workerPrompt('DEMO-1', 'x', { ...opts, protocol: '/a&b/PROTOCOL.md' }), `${CLAIM} Follow the agent vault's PROTOCOL.md (at the root of the agent vault folder) ${END}`);
+  assert.equal(workerPrompt('DEMO-1', 'x', opts), `${CLAIM} Take it ${END}`);
+});
+
 test('with no agent and no PROTOCOL.md the prompt names no file', () => {
   assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: false }), `${CLAIM} Take it ${END}`);
 });
@@ -199,7 +205,8 @@ function harness(opts = {}) {
     setGiveToSessions: async (on) => void calls.setGive.push(on),
     isDirectory: (p) => (opts.dirs ?? [REPO]).includes(p),
     isFile: (p) => (opts.protocolFiles ?? [path.join(VAULT, 'PROTOCOL.md')]).includes(p),
-    vaultFolder: () => ('vault' in opts ? opts.vault : VAULT),
+    vaultFolder: () => (typeof opts.vault === 'function' ? opts.vault(calls) : 'vault' in opts ? opts.vault : VAULT),
+    terminalIsCmdShim: () => !!opts.shim,
     readFile: (p) => files[p],
     folderCandidates: () => opts.candidates ?? [],
     agents: async (folder) => ((calls.agentsFor = [...(calls.agentsFor ?? []), folder]), opts.agents) ?? [{ name: 'demo-worker', scope: 'project' }, { name: 'reviewer', scope: 'project' }],
@@ -455,6 +462,38 @@ test("a worker with no agent is told the PROTOCOL.md's path in Chat here and in 
       assert.doesNotMatch(h.calls.start[0].prompt, /PROTOCOL|rules in|undefined/);
     }
   }
+});
+
+test('a terminal worker behind a .cmd shim is not given a path cmd acts on; every other start is (SA-530)', async () => {
+  const promptFor = async (startIn, shim, vault) => {
+    const protocolFiles = [path.join(vault, 'PROTOCOL.md')];
+    const h = harness({ agents: [], settings: { projects: { DEMO: { folder: REPO } }, startIn }, shim, vault, protocolFiles });
+    assert.equal(await h.starter.start('DEMO-2'), true);
+    return h.calls.start[0].prompt;
+  };
+  for (const name of ['R&D vault', 'my %TEMP% vault']) {
+    const odd = path.resolve('/vaults', name);
+    const named = `rules in \`${path.join(odd, 'PROTOCOL.md')}\` through`;
+    const p = await promptFor('terminal', true, odd);
+    assert.ok(p.includes("Follow the agent vault's PROTOCOL.md (at the root of the agent vault folder) through"), p);
+    assert.ok(!p.includes(name), p);
+    assert.ok((await promptFor('terminal', false, odd)).includes(named), 'an .exe');
+    assert.ok((await promptFor('chatHere', true, odd)).includes(named), 'Chat here');
+  }
+  assert.ok((await promptFor('terminal', true, VAULT)).includes(`rules in \`${path.join(VAULT, 'PROTOCOL.md')}\` through`), 'a shim with a plain path');
+});
+
+test("a vault folder changed while the worktree was made does not put the other vault's PROTOCOL.md in the message (SA-530)", async () => {
+  const other = path.resolve('/agent vaults/other');
+  const h = harness({
+    agents: [],
+    settings: { projects: { DEMO: { folder: REPO } } },
+    vault: (calls) => (calls.git.some((g) => g.args[0] === 'worktree') ? other : VAULT),
+    protocolFiles: [path.join(VAULT, 'PROTOCOL.md'), path.join(other, 'PROTOCOL.md')],
+  });
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.ok(h.calls.git.some((g) => g.args[0] === 'worktree'));
+  assert.ok(h.calls.start[0].prompt.includes(`\`${path.join(VAULT, 'PROTOCOL.md')}\``), h.calls.start[0].prompt);
 });
 
 test("a worker with an agent is not told of the vault's PROTOCOL.md", async () => {

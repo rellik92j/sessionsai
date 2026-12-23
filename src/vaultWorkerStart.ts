@@ -12,6 +12,7 @@ import {
   workerRefusal,
   worktreeName,
 } from './vaultWorker';
+import { unsafeShellPath } from './copilotChat';
 import type { UsageLimits } from './usageLimits';
 import { withSlowNotice } from './vaultItemEdits';
 import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAGE_WARN_DEFAULTS, windowText } from './workerUsageGate';
@@ -68,6 +69,8 @@ export interface WorkerStartDeps {
   isFile(p: string): boolean;
   /** The root of the vault the item was read from; undefined when it is no longer open. */
   vaultFolder(): string | undefined;
+  /** Whether a terminal's `claude` is a Windows .cmd or .bat shim (startsCmdShim). */
+  terminalIsCmdShim(): boolean;
   /** The text of a file, or undefined when it cannot be read. */
   readFile(p: string): string | undefined;
   /** The workspace's folders, and the folders of loaded sessions that worked on the project's items, newest first. */
@@ -232,6 +235,9 @@ export class WorkerStarter {
       return false;
     }
 
+    // The vault that item is from: read now, since the folder setting may change while the worktree is made.
+    const vault = d.vaultFolder();
+
     const cwd = where.worktree ? await this.makeWorktree(key, where.repo) : where.repo;
     if (!cwd) {
       return false;
@@ -257,12 +263,14 @@ export class WorkerStarter {
     const relative = carry ? relativeHookCommands(merged()) : [];
     const how = settings.startIn;
     // Only a worker with no agent is told of the vault's PROTOCOL.md, and only when there is one (SA-530).
-    const vault = agent ? undefined : d.vaultFolder();
-    const protocol = vault ? path.join(vault, 'PROTOCOL.md') : undefined;
+    const file = !agent && vault ? path.join(vault, 'PROTOCOL.md') : undefined;
+    const protocol = file && d.isFile(file) ? file : undefined;
+    // cmd.exe reads a shim's command line, and a character it acts on in the path could cut the message off.
+    const omitPath = !!protocol && how === 'terminal' && d.terminalIsCmdShim() && unsafeShellPath(protocol, true) !== undefined;
     const ok = await d.start(how, {
       cwd,
       agent,
-      prompt: workerPrompt(key, item.summary, { hasAgent: !!agent, protocol: protocol && d.isFile(protocol) ? protocol : undefined }),
+      prompt: workerPrompt(key, item.summary, { hasAgent: !!agent, protocol, omitPath }),
       name: workerName(key, item.summary),
       settings: () => {
         if (!carry) {

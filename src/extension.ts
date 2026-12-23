@@ -58,7 +58,7 @@ import { discardUnusedWorktree } from './workerWorktrees';
 import { registerWorkerWorktrees } from './workerWorktreesWiring';
 import { OPEN_VAULT_TAB_COMMAND, VAULT_ROW_MENU, VaultTab } from './vaultTab';
 import { OPEN_VAULT_ITEM_COMMAND, revealVaultViewOnFirstFolder, VaultView } from './vaultView';
-import { terminalCommandParts } from './terminalCommand';
+import { CommandEnv, startsCmdShim, terminalCommandParts } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, logChat, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
 import { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH, VaultModules } from './vaultHost';
@@ -266,17 +266,22 @@ function claudeCommandParts(): string[] {
   return existsSync(command) ? [command] : command.split(/\s+/);
 }
 
+/** What a command setting is looked up against: this machine's platform, PATH and files. */
+function commandEnv(): CommandEnv {
+  return {
+    platform: process.platform,
+    pathEnv: process.env.PATH ?? process.env.Path ?? '',
+    isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
+  };
+}
+
 /**
  * The copilotCommand setting as executable + leading arguments, by the same rule as claudeCommandParts; on Windows a
  * bare name is found on the PATH, an npm `.cmd` shim included (terminalCommandParts), since that is how npm installs
  * Copilot CLI there.
  */
 function copilotCommandParts(): string[] {
-  return terminalCommandParts(config().get<string>('copilotCommand', 'copilot'), 'copilot', {
-    platform: process.platform,
-    pathEnv: process.env.PATH ?? process.env.Path ?? '',
-    isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
-  }, true);
+  return terminalCommandParts(config().get<string>('copilotCommand', 'copilot'), 'copilot', commandEnv(), true);
 }
 
 /**
@@ -1042,6 +1047,7 @@ export function activate(context: vscode.ExtensionContext): void {
     isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
     isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
     vaultFolder: () => (workerHost.state.kind === 'open' ? workerHost.state.root : undefined),
+    terminalIsCmdShim: () => startsCmdShim(config().get<string>('claudeCommand', 'claude'), 'claude', commandEnv()),
     readFile: (p) => {
       try {
         return readFileSync(p, 'utf8');
