@@ -1087,7 +1087,7 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.doesNotMatch(html, /unsafe-inline/);
     assert.match(html, /codicon\.css/);
     assert.match(html, /tooltip\.css/);
-    assert.match(html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultFilter\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vault\.js"/);
+    assert.match(html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultFilter\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultPage\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vault\.js"/);
     assert.match(html, /<body class="reduce-motion-[a-z]+"/);
 
     // Resolved while hidden (a collapsed view is never resolved at all): the vault is not opened.
@@ -1358,6 +1358,192 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     // part-way) leaves its watcher open, which can hold the folder and keeps this process from exiting.
     await deactivateBundle();
     await removeTempFolder(root, t);
+  }
+});
+
+test('the agent vault\'s editor tab (SA-496): one per window, its rows and orders, the vault held only while it is visible', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-tab-'));
+  const projectsDir = path.join(root, 'claude');
+  const noSources = path.join(root, 'none');
+  const vault = path.join(root, 'vault');
+  const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+  const svc = new VaultService({ log: () => undefined });
+  const VAULT_WAIT_MS = 30_000;
+  try {
+    await svc.init(vault);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic epic', type: 'epic', status: 'in_progress' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic child', parent: 'DEMO-1' });
+    await svc.createItem({ project: 'DEMO', summary: 'A synthetic finished thing', status: 'done' });
+    await svc.stopWatching();
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    fs.mkdirSync(projectsDir, { recursive: true });
+    const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources, 'agentVault.folder': vault }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+    await activateWithSidebar(state);
+
+    // The command and the view's title icon, both only once a vault folder is set.
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).contributes;
+    const id = 'claudeSessions.vault.openTab';
+    const folderSet = "config.claudeSessions.agentVault.folder != ''";
+    assert.equal(manifest.commands.find((c) => c.command === id)?.icon, '$(table)');
+    assert.equal(manifest.menus.commandPalette.find((m) => m.command === id)?.when, folderSet);
+    const icon = manifest.menus['view/title'].find((m) => m.command === id);
+    assert.equal(icon?.when, `view == claudeSessions.vault && ${folderSet}`);
+    assert.match(icon.group, /^navigation/);
+
+    state.onPanel = (p) => (p.visible = true);
+    state.commands[id]();
+    assert.equal(state.panels.length, 1);
+    const panel = state.panels[0];
+    assert.equal(panel.iconPath.id, 'table');
+    let revealed = 0;
+    panel.reveal = () => revealed++;
+    state.commands[id]();
+    assert.equal(state.panels.length, 1, 'a second open brings the same tab forward');
+    assert.equal(revealed, 1);
+
+    const { html } = panel.webview;
+    const csp = /http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(html)?.[1] ?? '';
+    assert.match(csp, /default-src 'none'/);
+    assert.match(csp, /script-src 'nonce-/);
+    assert.doesNotMatch(html, /unsafe-inline/);
+    const files = [...html.matchAll(/(?:src|href)="[^"]*?([\w.]+\.(?:js|css))"/g)].map((m) => m[1]);
+    assert.deepEqual(files, ['codicon.css', 'vault.css', 'vaultTab.css', 'tooltip.css', 'tooltip.js', 'vaultFilter.js', 'vaultPage.js', 'vaultTabRows.js', 'vaultTab.js']);
+
+    // Its rows, by status until asked otherwise.
+    const states = () => state.panelPosts.filter((m) => m.type === 'state');
+    const isOpen = (m) => m?.state.kind === 'open' && !m.state.updating;
+    const shows = (what, check = () => true) => waitFor(() => isOpen(states().at(-1)) && check(states().at(-1).state.model), what, VAULT_WAIT_MS);
+    const entries = (sections) => sections.flatMap((s) => s.entries.map((e) => [e.key, e.depth]));
+    panel.onMessage({ type: 'ready', view: null, seq: 0 });
+    await shows('the tab to post the open vault');
+    const { model } = states().at(-1).state;
+    assert.deepEqual(model.rows.map((r) => [r.key, r.ready, r.closed]).sort(), [['DEMO-1', false, false], ['DEMO-2', true, false], ['DEMO-3', false, true]]);
+    assert.deepEqual(model.view, { group: 'status', sort: null });
+    assert.deepEqual(model.sections.map((s) => s.status), ['in_progress', 'in_review', 'blocked', 'todo', 'done', 'disregard']);
+
+    // Another order is answered at once, with the rows it has and which request it answers.
+    const view = { group: 'parent', sort: { column: 'key', dir: 'desc' } };
+    const before = state.panelPosts.length;
+    panel.onMessage({ type: 'arrange', view, seq: 1 });
+    assert.equal(state.panelPosts.length, before + 1);
+    const order = state.panelPosts.at(-1);
+    assert.deepEqual([order.type, order.view, order.seq], ['order', view, 1]);
+    assert.deepEqual(entries(order.sections), [['DEMO-3', 0], ['DEMO-1', 0], ['DEMO-2', 1]]);
+
+    // A change on disk: the new rows, in the order asked for last.
+    await svc.open(vault);
+    await svc.updateItem('DEMO-2', { summary: 'Changed on disk' });
+    await svc.stopWatching();
+    await shows('the change on disk', (m) => m.rows.some((r) => r.summary === 'Changed on disk'));
+    assert.deepEqual(states().at(-1).state.model.view, view);
+    assert.equal(states().at(-1).seq, 1);
+
+    // Hidden: nothing more is posted, and the vault is let go of. Shown again: the last rows at once, then as read.
+    panel.visible = false;
+    panel.viewState();
+    await new Promise((r) => setTimeout(r, 100));
+    const hiddenAt = state.panelPosts.length;
+    panel.visible = true;
+    panel.viewState();
+    panel.onMessage({ type: 'ready', view, seq: 0 });
+    await shows('the tab shown again to be up to date');
+    const back = state.panelPosts.slice(hiddenAt).filter((m) => m.type === 'state');
+    assert.equal(back[0].state.kind, 'open', 'the rows it had show while the vault opens');
+    assert.equal(back[0].state.updating, true);
+    assert.ok(!back.some((m) => m.state.kind === 'opening'));
+    assert.deepEqual(back.at(-1).state.model.view, view);
+
+    // Shown again with another folder set: never the old vault's rows.
+    panel.visible = false;
+    panel.viewState();
+    state.config['agentVault.folder'] = projectsDir;
+    state.changeConfig('agentVault.folder');
+    const otherAt = state.panelPosts.length;
+    panel.visible = true;
+    panel.viewState();
+    panel.onMessage({ type: 'ready', view, seq: 0 });
+    await waitFor(() => states().at(-1)?.state.kind === 'refused', 'the not-a-vault state', VAULT_WAIT_MS);
+    assert.ok(!state.panelPosts.slice(otherAt).some((m) => m.state?.kind === 'open'), "another vault's rows were shown");
+    delete state.config['agentVault.folder'];
+    state.changeConfig('agentVault.folder');
+    await waitFor(() => states().at(-1)?.state.kind === 'none', 'the no-folder state', VAULT_WAIT_MS);
+
+    // Closed and opened again: a new tab, back to the first order.
+    panel.dispose();
+    state.config['agentVault.folder'] = vault;
+    state.changeConfig('agentVault.folder');
+    state.commands[id]();
+    assert.equal(state.panels.length, 2);
+    state.panels[1].onMessage({ type: 'ready', view: null, seq: 0 });
+    await shows('the new tab to post the vault');
+    assert.deepEqual(states().at(-1).state.model.view, { group: 'status', sort: null });
+    state.panels[1].dispose();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    await svc.stopWatching();
+    await deactivateBundle();
+    await removeTempFolder(root, t);
+  }
+});
+
+test('the vault tab holds the vault only while it is visible, and one hold at most (SA-496)', async () => {
+  const state = { config: {}, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+  const vscode = fakeVscode(state);
+  const originalLoad = Module._load;
+  Module._load = function (request, ...rest) {
+    return request === 'vscode' ? vscode : originalLoad.call(this, request, ...rest);
+  };
+  try {
+    const { VaultTab } = require('../out/vaultTab');
+    let holds = 0;
+    let most = 0;
+    const host = {
+      state: { kind: 'closed' },
+      acquire() {
+        most = Math.max(most, ++holds);
+        let held = true;
+        return { dispose: () => held && ((held = false), holds--) };
+      },
+      onDidChangeState: () => ({ dispose() {} }),
+      onChanged: () => ({ dispose() {} }),
+    };
+    state.onPanel = (p) => (p.visible = true);
+    const tab = new VaultTab({ extensionUri: vscode.Uri.file(os.tmpdir()), host, folder: () => '', log() {} });
+    assert.equal(holds, 0, 'held before the tab is opened');
+    tab.open();
+    tab.open();
+    assert.equal(holds, 1);
+    const p = state.panels[0];
+    for (const visible of [false, true, true, false, true]) {
+      p.visible = visible;
+      p.viewState();
+      assert.equal(holds, visible ? 1 : 0);
+    }
+    p.dispose();
+    assert.equal(holds, 0);
+    assert.equal(most, 1);
+
+    // Closed while the vault is read and something else holds it: nothing is posted to the closed page, whether the
+    // read then succeeds or fails, and the rows it read are not kept.
+    host.state = { kind: 'open', root: os.tmpdir() };
+    Object.assign(host, { ready: () => [], dependencies: () => [], rules: () => require('../vendor/vault/rules.cjs') });
+    for (const end of ['resolve', 'reject']) {
+      const read = {};
+      host.snapshot = () => new Promise((resolve, reject) => Object.assign(read, { resolve, reject }));
+      tab.open();
+      const page = state.panels.at(-1);
+      page.onMessage({ type: 'ready', view: null, seq: 0 });
+      assert.ok(read[end], 'the tab reads the vault');
+      page.dispose();
+      const posted = state.panelPosts.length;
+      read[end](end === 'resolve' ? { items: [], projects: [], errors: [] } : new Error('the read failed'));
+      await new Promise((r) => setImmediate(r));
+      assert.equal(state.panelPosts.length, posted, `posted to a closed tab after a read that ${end}s`);
+      assert.equal(tab.base, undefined);
+    }
+  } finally {
+    Module._load = originalLoad;
   }
 });
 
@@ -2777,13 +2963,120 @@ test('SA-408: a prompt taken into a running turn renders a Rewind button on its 
     assert.equal(users.length, 3);
     const queued = users[2];
     assert.equal(queued[1], '5a332100-0000-4000-8000-0000000000cc');
-    assert.match(queued[2], /data-rewind="5a332100-0000-4000-8000-0000000000cc" data-mid-turn="1"/);
+    // With the prompt that started its turn, whose files Code Only puts back (SA-418).
+    assert.match(queued[2], /data-rewind="5a332100-0000-4000-8000-0000000000cc" data-mid-turn="1" data-turn-prompt="5a332100-0000-4000-8000-000000000003"/);
     assert.match(queued[2], /sent mid-turn/);
     // A typed prompt's button is not marked.
     assert.match(users[1][2], /data-rewind="5a332100-0000-4000-8000-000000000003" title=/);
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("SA-418: Code Only on a mid-turn message dry-runs and restores the starting prompt's checkpoint, never the message's own id", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-mid-turn-code-'));
+  const projectsDir = path.join(root, 'claude');
+  const ID = '5a418000-aaaa-4000-8000-000000000001';
+  // A stand-in for claude: every rewind_files answers with one changed file, and every request is written to a file.
+  const got = path.join(root, 'requests.jsonl');
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const m = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (m.type !== 'control_request') continue;
+    fs.appendFileSync(${JSON.stringify(got)}, JSON.stringify(m.request) + '\\n');
+    const response = m.request.subtype === 'rewind_files' ? { canRewind: true, filesChanged: ['notes.txt'], insertions: 0, deletions: 1 } : {};
+    process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response } }) + '\\n');
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 20));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || args[0] === standIn || args[0] === 'help') return realSpawn(exe, args, opts);
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  try {
+    fs.mkdirSync(path.join(projectsDir, 'C--work-sample'), { recursive: true });
+    const log = path.join(projectsDir, 'C--work-sample', `${ID}.jsonl`);
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'mid-turn-turn-starters.jsonl'), log);
+    relocate(projectsDir, 'C:\\work\\sample', path.join(root, 'sample'));
+    const old = new Date(Date.now() - 120_000);
+    fs.utimesSync(log, old, old);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const asked = [];
+    vscode.window.showWarningMessage = async (message, options, ...buttons) => {
+      asked.push({ message, detail: options?.detail, buttons });
+      return buttons.includes('Code Only') ? 'Code Only' : undefined;
+    };
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    const files = () => (fs.existsSync(got) ? fs.readFileSync(got, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []).filter((r) => /^rewind_/.test(r.subtype));
+    const buttonOf = (text) => {
+      const m = new RegExp(`<div class="msg-meta">(?:(?!</div>)[\\s\\S])*?data-rewind="([^"]*)" data-mid-turn="1"(?: data-turn-prompt="([^"]*)")?(?:(?!</div>)[\\s\\S])*</div><div class="bubble">(?:(?!</div>)[\\s\\S])*${text}`).exec(panel.webview.html);
+      assert.ok(m, `no mid-turn Rewind button on "${text}"`);
+      return { uuid: m[1], turnPrompt: m[2] ?? '' };
+    };
+    const press = (b, turnPromptText) => panel.onMessage({ command: 'chatRewind', ...b, seen: '5a418000-0000-4000-8000-0000000000c9', prompt: 'the message', images: [], midTurn: true, turnPromptText });
+
+    // Started by a slash command: its record's checkpoint is the one asked for, both times, and the conversation stays.
+    const three = buttonOf('Mid-turn three');
+    assert.equal(three.uuid, '5a418000-0000-4000-8000-0000000000c3');
+    assert.ok(three.turnPrompt);
+    await press(three, '/mk');
+    assert.deepEqual(asked.at(-1).buttons, ['Conversation Only', 'Code Only']);
+    assert.match(asked.at(-1).detail, /It puts back 1 file Claude changed since “\/mk”, in later turns too/);
+    assert.deepEqual(files().map((r) => [r.subtype, r.user_message_id, !!r.dry_run]), [
+      ['rewind_files', three.turnPrompt, true],
+      ['rewind_files', three.turnPrompt, false],
+    ]);
+
+    // The page does not show that prompt: it is named plainly, and Code Only still goes to it.
+    await press(three, '');
+    assert.match(asked.at(-1).detail, /since the prompt that started this turn, in later turns too/);
+    assert.deepEqual(files().slice(2).map((r) => [r.subtype, r.user_message_id, !!r.dry_run]), [
+      ['rewind_files', three.turnPrompt, true],
+      ['rewind_files', three.turnPrompt, false],
+    ]);
+
+    // Started by a task notification: nothing is asked of Claude Code, and only Conversation Only is offered.
+    const four = buttonOf('Mid-turn four');
+    assert.equal(four.turnPrompt, '');
+    await press(four, '');
+    assert.deepEqual(asked.at(-1).buttons, ['Conversation Only']);
+    assert.match(asked.at(-1).detail, /this turn wasn't started by one/);
+    assert.equal(files().length, 4);
+    assert.equal(asked.length, 3);
+    assert.deepEqual(state.errors, []);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
   }
 });
 

@@ -20,6 +20,8 @@ const {
 } = require('../out/copilotChat');
 const { resolveExecutable } = require('../out/claudeChat');
 const { GROUP_KILL_GRACE_MS } = require('../out/copilotProcess');
+const { parseCopilotTranscript } = require('../out/copilotCliParser');
+const { tookLivePlace } = require('../out/transcriptUpdate');
 const { chatModes, chatStateMessage, renderLive, COPILOT_SPEAKER } = require('../out/chatView');
 
 const fixture = (name) =>
@@ -140,6 +142,45 @@ test('pieces leave once the session log has their records (by id), and the rest 
   assert.deepEqual(live.pieces.map((p) => p.kind), ['text']);
   assert.ok(live.forget(fixture('turn.jsonl').join('\n')));
   assert.deepEqual(live.pieces, []);
+});
+
+test("a turn's logged prompt and reply are told as the ones that were on screen live, in one log read or two (SA-422)", () => {
+  const lines = fixture('turn.jsonl');
+  const events = parsed('turn.jsonl');
+  const whole = lines.join('\n');
+  // What the tab does with a read of the log: which entries past the shown ones take a pending piece's place.
+  const read = (live, log, shown) => {
+    const before = live.pieces;
+    live.forget(log);
+    const entries = parseCopilotTranscript(log);
+    return { roles: entries.map((e) => e.role), fromLive: tookLivePlace(entries, shown, before, live.pieces) };
+  };
+  const start = () => {
+    const live = new CopilotLive();
+    live.addUser('Read notes.txt and tell me what it says.', false);
+    live.markSent();
+    return live;
+  };
+
+  // The whole turn in one read.
+  const live = start();
+  events.forEach((e) => live.applyCopilot(e));
+  live.endTurn();
+  assert.deepEqual(read(live, whole, 0), { roles: ['user', 'assistant'], fromLive: [0, 1] });
+  assert.deepEqual(live.pieces, []);
+
+  // The prompt logged first, then the reply by the read after the turn.
+  const split = start();
+  const taken = events.findIndex((e) => e.type === 'user.message') + 1;
+  events.slice(0, taken).forEach((e) => split.applyCopilot(e));
+  const prompt = lines.slice(0, lines.findIndex((l) => l.includes('"type":"user.message"')) + 1).join('\n');
+  assert.deepEqual(read(split, prompt, 0), { roles: ['user'], fromLive: [0] });
+  events.slice(taken).forEach((e) => split.applyCopilot(e));
+  split.endTurn();
+  assert.deepEqual(read(split, whole, 1), { roles: ['user', 'assistant'], fromLive: [1] });
+
+  // The same turn run in a terminal: the chat had nothing pending.
+  assert.deepEqual(read(new CopilotLive(), whole, 0), { roles: ['user', 'assistant'], fromLive: [] });
 });
 
 test('a call declined for want of approval is marked declined and says which mode lets it run; other failures are failures', () => {

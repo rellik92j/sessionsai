@@ -20,6 +20,15 @@ on an item). Sections 1 to 7 below are the analysis as written, with the TV revi
 3.2, 5.6 and 5.7; the questions in section 7 are answered in [`vault-integration.md`](vault-integration.md)
 sections 6 and 8.
 
+**Added (user, in chat, 2026-12-22): the whole vault in an editor tab, as a list and then as cards.** The sidebar view is
+too narrow for columns, sorting or parents with their children. SA-496 adds the list: one tab per window, sortable columns,
+grouped by status or by parent. SA-497 adds the items as cards in status columns, in the same tab, which replaces "no
+board for now" above. The list's rows and order are worked out in the extension host (`src/vaultTabModel.ts`), since
+`backlogOrder` and `boardColumns` are in rules.cjs, which the page can't load. Closed rows are not drawn until asked
+for, and rows out of view are skipped with `content-visibility` rather than a virtual list, so find, screen readers and
+focus work as usual. Reading the vault from disk is the slow part (`scripts/measure-vault-view.mjs`), so a tab shown again
+draws the last rows it had while the vault opens.
+
 ## 1. Summary
 
 - **The desktop UI does not show what the user reviews most.** The React renderer has no ready set, no

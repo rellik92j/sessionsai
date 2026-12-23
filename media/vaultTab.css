@@ -1,0 +1,151 @@
+/* The agent vault's editor tab (SA-496), on top of vault.css: the list's columns, its headings and a narrow tab. */
+:root {
+  --page-bg: var(--vscode-editor-background);
+  --row-height: 26px;
+  /* Key, Type, Summary, Status, Priority, Assignee, Category, Updated, Start a Worker. */
+  --columns: 70px 80px minmax(0, 1fr) 100px 80px minmax(80px, 0.35fr) 80px 84px 28px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ---------- toolbar ---------- */
+
+.toolbar { padding: 10px 14px 8px; }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.views:empty { display: none; }
+.bar .search { flex: 1 1 220px; max-width: 420px; }
+.group-by { display: flex; align-items: center; gap: 4px; }
+.group-by-label { margin-right: 2px; font-size: 11px; color: var(--muted); }
+.chip[hidden] { display: none; }
+.note { padding: 0 2px; font-size: 12px; color: var(--muted); }
+.note[hidden] { display: none; }
+.link { padding: 0; border: none; background: none; color: var(--vscode-textLink-foreground); cursor: pointer; }
+.link:hover { text-decoration: underline; }
+.toolbar .errors { margin: 0 2px; }
+
+/* ---------- list ---------- */
+
+/* Its rows are replaced whole, and vaultPage.js keeps the place. */
+.list { overflow: auto; overflow-anchor: none; padding: 0 0 16px; }
+
+.head { position: sticky; top: 0; z-index: 3; background: var(--page-bg); border-bottom: 1px solid var(--hairline); }
+.head-row, .item {
+  display: grid;
+  grid-template-columns: var(--columns);
+  align-items: center;
+  column-gap: 6px;
+  height: var(--row-height);
+  padding: 0 10px 0 14px;
+}
+.head-row > *, .item > * { min-width: 0; overflow: hidden; }
+
+.sort {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  width: 100%;
+  height: 22px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+}
+.sort:hover, [aria-sort] .sort { color: var(--vscode-foreground); }
+.sort .word { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sort .codicon { flex: none; font-size: 12px; }
+.sort .col-icon { display: none; }
+
+.group-header { top: calc(var(--row-height) + 1px); }
+.group-cell { display: flex; align-items: center; gap: 6px; width: 100%; }
+.group-header .n { margin-left: 2px; }
+
+.item {
+  /* Rows out of view cost nothing to lay out. Their height is fixed, so the scroll bar and the place kept hold. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto var(--row-height);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.item:hover { background: var(--vscode-list-hoverBackground, var(--subtle)); }
+.item:focus-visible, .item:focus-within { background: var(--vscode-list-focusBackground, var(--subtle-2)); }
+.item > * { display: flex; align-items: center; gap: 5px; height: 100%; }
+.item .codicon { flex: none; }
+.item .word, .item .text, .item .who, .item time { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.c-key, .c-updated { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.c-type, .c-status, .c-priority, .c-assignee, .c-category { font-size: 12px; }
+.item .branch { color: var(--muted); }
+
+.item .type { color: var(--muted); }
+.item .type.t-bug { color: var(--vscode-charts-red, #f14c4c); }
+.item .type.t-epic { color: var(--vscode-charts-purple, #b180d7); }
+.item .type.t-story { color: var(--vscode-charts-green, #89d185); }
+.item .prio { color: var(--muted); }
+.item .prio.p-highest, .item .prio.p-high { color: var(--vscode-charts-red, #f14c4c); }
+.item .prio.p-low, .item .prio.p-lowest { color: var(--vscode-charts-blue, #3794ff); }
+/* Beats vault.css's own colour for a group's icon. */
+.grid .status { color: var(--muted); }
+.grid .status.s-in_progress { color: var(--vscode-charts-blue, #3794ff); }
+.grid .status.s-in_review { color: var(--vscode-charts-purple, #b180d7); }
+.grid .status.s-blocked { color: var(--vscode-charts-orange, #d18616); }
+.grid .status.s-done { color: var(--vscode-charts-green, #89d185); }
+
+.item .waiting {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--vscode-charts-orange, #d18616);
+  background: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 14%, transparent);
+}
+.item .waiting .codicon { font-size: 12px; }
+.item .inside { flex: none; padding: 0 6px; border-radius: 999px; background: var(--subtle-2); color: var(--muted); font-size: 11px; line-height: 16px; }
+.item .start-worker { color: var(--vscode-charts-green, #89d185); }
+
+/* Grouped by parent: a row sits further in for each parent above it, and one shown only for the rows under it is dim. */
+.item .twisty { flex: none; width: 14px; font-size: 12px; color: var(--muted); }
+.item .d1 { padding-left: 18px; }
+.item .d2 { padding-left: 36px; }
+.item .d3 { padding-left: 54px; }
+.item .d4 { padding-left: 72px; }
+.item .d5 { padding-left: 90px; }
+.item .d6 { padding-left: 108px; }
+.item.context > * { opacity: 0.6; }
+
+/* ---------- a narrow tab ---------- */
+
+/* No column goes: Type, Status, Priority and "waiting on" show their icons alone, and the assignee only the role. */
+@media (max-width: 860px) {
+  :root { --columns: 74px 32px minmax(0, 1fr) 32px 32px 92px 74px 74px 24px; }
+  .c-type .word, .c-status .word, .c-priority .word, .item .waiting span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .sort .col-icon { display: inline-block; }
+  .item .waiting { gap: 0; padding: 0 3px; }
+  .c-type .sort, .c-status .sort, .c-priority .sort { gap: 1px; }
+  .item .branch { display: none; }
+  /* Under this the list scrolls sideways. */
+  .grid { min-width: 590px; }
+}

@@ -11,7 +11,8 @@ orchestrator reviewed the note and both spikes, and the user decided on 2026-12-
 copied build** (section 6). The option 2 analysis stays in section 4 as the alternative that was considered. Where the
 code lives (4.1) and the build order (section 6) follow the decision. The UI route was then decided the same day, after
 SA-428 ([`vault-ui-native.md`](vault-ui-native.md)): **route 2, native SessionsAI views**, built in waves, with a list
-and not a board, and Jira in VS Code left for later (sections 6 and 8).
+and not a board, and Jira in VS Code left for later (sections 6 and 8). On 2026-12-22 the user added a full list and a card
+view in an editor tab (the decision at the top of [`vault-ui-native.md`](vault-ui-native.md)).
 
 **Read against:** the todo-vault repo at commit `8ee3d14` (version 0.9.0), SessionsAI 0.6.100, Claude Code 2.1.340,
 Node 24.18, Windows 11, on 2026-12-09. The todo-vault repo was only read. Its sources were bundled with esbuild into

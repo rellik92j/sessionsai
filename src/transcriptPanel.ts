@@ -152,7 +152,7 @@ import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts,
 import { parseTranscriptAndTasks } from './transcripts';
 import { findCopilotSubagentRun, parseCopilotTranscript } from './copilotCliParser';
 import { copilotSessionDir, copilotSessionHolders } from './copilotRename';
-import { diffBlocks, logSignature } from './transcriptUpdate';
+import { diffBlocks, logSignature, tookLivePlace } from './transcriptUpdate';
 import {
   canRename,
   canResumeIn,
@@ -3008,9 +3008,12 @@ export class TranscriptPanels {
           break;
         case 'chatRewind':
           // Rewind on a prompt (SA-324): the prompt's uuid, the latest prompt the page shows, the prompt's text, and its
-          // images' thumbnail ids (SA-330), and whether it was taken into a running turn (SA-408).
+          // images' thumbnail ids (SA-330), and whether it was taken into a running turn (SA-408), with the prompt that
+          // started that turn (SA-418).
           if (typeof msg.uuid === 'string' && msg.uuid) {
-            await this.chatRewind(tab, msg.uuid, typeof msg.seen === 'string' && msg.seen ? msg.seen : undefined, typeof msg.prompt === 'string' ? msg.prompt : '', msg.images, msg.midTurn === true);
+            const turnPrompt = typeof msg.turnPrompt === 'string' && msg.turnPrompt ? msg.turnPrompt : undefined;
+            const midTurn = msg.midTurn === true ? { uuid: turnPrompt, text: typeof msg.turnPromptText === 'string' ? msg.turnPromptText : '' } : undefined;
+            await this.chatRewind(tab, msg.uuid, typeof msg.seen === 'string' && msg.seen ? msg.seen : undefined, typeof msg.prompt === 'string' ? msg.prompt : '', msg.images, midTurn);
           }
           break;
         case 'checkLimits':
@@ -3560,12 +3563,13 @@ export class TranscriptPanels {
    * the files after, as tested (docs/dev/rewind-and-checkpoints.md). The cut prompt's text and images go back in the
    * box. Code Only (SA-330) sends only the files' request and leaves the conversation and the box alone. Refused,
    * with the reason in the chat, when it cannot go (rewindState), also when that changed between the confirm and the
-   * request (ClaudeChat checks again before writing). `midTurn`: a prompt taken into a running turn (SA-408), which has
-   * no file checkpoint, so no dry run is made and the confirm offers Conversation Only. With background shells started
-   * in the turns the rewind cuts, Stop Them and Rewind (SA-421) stops them first, then rewinds as the first button does;
-   * if the rewind still can't go, the chat says so and the conversation stays as it was.
+   * request (ClaudeChat checks again before writing). `midTurn`: a message taken into a running turn (SA-408), which has
+   * no file checkpoint: the dry run and Code Only go to the prompt that started the turn (its `uuid` and `text`), and the
+   * conversation to the message (SA-418). With no such prompt there is no dry run, and only Conversation Only. With
+   * background shells started in the turns the rewind cuts, Stop Them and Rewind (SA-421) stops them first, then rewinds
+   * as the first button does; if the rewind still can't go, the chat says so and the conversation stays as it was.
    */
-  private async chatRewind(tab: TranscriptTab, uuid: string, seen: string | undefined, prompt: string, imageIds: unknown, midTurn = false): Promise<void> {
+  private async chatRewind(tab: TranscriptTab, uuid: string, seen: string | undefined, prompt: string, imageIds: unknown, midTurn?: { uuid: string | undefined; text: string }): Promise<void> {
     const state = this.rewindState(tab);
     if (!state.offered) {
       return;
@@ -3593,7 +3597,9 @@ export class TranscriptPanels {
       if (!(chat instanceof ClaudeChat) || !(await chat.readyForRewind())) {
         return;
       }
-      const dry = midTurn ? undefined : await chat.rewindFiles(uuid, true);
+      // The prompt whose file checkpoint Code goes back to: never an earlier turn's in place of one that has none.
+      const codeTarget = midTurn ? midTurn.uuid : uuid;
+      const dry = codeTarget ? await chat.rewindFiles(codeTarget, true) : undefined;
       if (tab.disposed) {
         return;
       }
@@ -3613,8 +3619,8 @@ export class TranscriptPanels {
       const cut = running.filter((t) => cutIds.has(t.id));
       const cutShells = cut.filter((t) => t.kind === 'shell');
       const background = { cutAgents: cut.length - cutShells.length, cutShells: cutShells.length, kept: running.length - cut.length };
-      const ask = rewindConfirm(prompt, dry, tab.session.cwd, background);
-      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'confirm', buttons: ask.buttons, files: dry?.filesChanged.length ?? 0, canRewind: dry?.canRewind ?? false, midTurn, background });
+      const ask = rewindConfirm(prompt, dry, tab.session.cwd, background, midTurn && { start: midTurn.uuid ? midTurn.text : undefined });
+      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'confirm', buttons: ask.buttons, files: dry?.filesChanged.length ?? 0, canRewind: dry?.canRewind ?? false, midTurn: !!midTurn, background });
       const asked = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ...ask.buttons);
       if (!asked || tab.disposed) {
         return;
@@ -3639,10 +3645,10 @@ export class TranscriptPanels {
         }
         pick = ask.stopThen;
       }
-      if (pick === REWIND_CODE && dry) {
-        // Code Only (SA-330): the files alone; the transcript and the box stay as they are. Never offered mid-turn.
-        const files = await chat.rewindFiles(uuid, false);
-        const done = rewindCodeNotice(files, dry.filesChanged.length);
+      if (pick === REWIND_CODE && dry && codeTarget) {
+        // Code Only (SA-330): the files alone; the transcript and the box stay as they are.
+        const files = await chat.rewindFiles(codeTarget, false);
+        const done = rewindCodeNotice(files, dry.filesChanged.length, !!midTurn);
         chat.rewindNotice(done.text, done.tone);
         e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'done', pick, files: files.canRewind });
         return;
@@ -5032,7 +5038,9 @@ export class TranscriptPanels {
     }
     // What the log now records leaves the chat's pending part.
     const shownChat = tab.chat ?? tab.ending;
+    const pending = shownChat?.live.pieces ?? [];
     const forgot = !!shownChat?.live.forget(logText);
+    const fromLive = tab.shown ? tookLivePlace(entries, tab.shown.blocks.length, pending, shownChat?.live.pieces ?? []) : [];
     tab.insights = insights;
     const subagentProgress = await this.subagentProgress(tab, insights);
     const showThinking = vscode.workspace.getConfiguration('claudeSessions').get<boolean>('showThinking', false);
@@ -5102,12 +5110,12 @@ export class TranscriptPanels {
     const parts = pageParts(session, entries, options);
     const shown = tab.shown;
     if (full || !shown || shown.shape !== parts.shape) {
-      webview.html = buildPage(session, options, parts);
+      webview.html = buildPage(session, options, parts, fromLive);
       tab.pageSetAt = Date.now();
       // Drawn once with it: the page has moved what was typed in its box to the session's own key.
       tab.adoptedFrom = undefined;
     } else {
-      webview.postMessage(liveUpdate(shown.blocks, parts));
+      webview.postMessage(liveUpdate(shown.blocks, parts, fromLive));
       if (options.liveNotice !== undefined && options.liveNotice !== tab.liveHtml) {
         // A subagent or shell finished (or started) in the log just read.
         webview.postMessage({ type: 'liveElsewhere', html: options.liveNotice });
@@ -5558,11 +5566,12 @@ function copilotLaunch(session: SessionInfo): { exe: string; cwd?: string; shell
   return 'error' in found ? found : { exe: found.exe, cwd, shell: found.shell };
 }
 
-/** The message that brings an open page from `blocks` to `parts` in place (see transcript.js). */
-export function liveUpdate(blocks: readonly string[], parts: PageParts) {
+/** The message that brings an open page from `blocks` to `parts` in place (see transcript.js; `fromLive`: tookLivePlace). */
+export function liveUpdate(blocks: readonly string[], parts: PageParts, fromLive: readonly number[] = []) {
   return {
     type: 'update' as const,
     patch: diffBlocks(blocks, parts.blocks),
+    fromLive,
     title: parts.title,
     chips: parts.chips,
     heroStats: parts.heroStats,
@@ -6633,8 +6642,9 @@ function renderEntry(
         : '';
     // Rewind (SA-324): on a Claude Code prompt with a record of its own, outside a subagent's run. The page shows it only
     // in a tab that can Chat here, and greys it out with the reason while a rewind cannot go (rewindState).
-    // A prompt taken into a running turn has one too (SA-408), marked so the confirm offers only the conversation.
-    const midTurn = e.midTurn ? ' data-mid-turn="1"' : '';
+    // A prompt taken into a running turn has one too (SA-408), marked, with the prompt that started the turn, whose
+    // file checkpoint Code Only restores (SA-418).
+    const midTurn = e.midTurn ? ` data-mid-turn="1"${e.turnPrompt ? ` data-turn-prompt="${escapeHtml(e.turnPrompt)}"` : ''}` : '';
     const rewind = e.uuid && !speakers ? `<button type="button" class="msg-rewind" data-rewind="${escapeHtml(e.uuid)}"${midTurn} title="${REWIND_TITLE}" aria-label="${REWIND_TITLE}"><i class="codicon codicon-discard"></i></button>` : '';
     // What Claude Code knows this entry by as the latest prompt seen, which a rewind names (SA-332): a command has no
     // Rewind button but still counts.
@@ -7534,7 +7544,7 @@ export function buildHtml(session: SessionInfo, entries: TranscriptEntry[], o: H
   return buildPage(session, o, pageParts(session, entries, o));
 }
 
-function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): string {
+function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts, fromLive: readonly number[] = []): string {
   const nonce = randomBytes(16).toString('base64');
   const source = SOURCES[sourceOf(session)];
   const claude = source.id === 'claude';
@@ -7546,7 +7556,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
   // the panel narrower when the tab has no room for it.
   const sideWidth = clampSideWidth(o.sideWidth ?? SIDE_WIDTH_MIN);
   const { title, toolCount } = parts;
-  const blocks = parts.blocks.map((b, i) => `<div class="block" data-block="${i}">${b}</div>`).join('\n');
+  const blocks = parts.blocks.map((b, i) => `<div class="block" data-block="${i}"${fromLive.includes(i) ? ' data-from-live' : ''}>${b}</div>`).join('\n');
   const keepOpen = o.preview
     ? '<button class="btn" data-cmd="keepOpen" title="This tab is reused for the next transcript you open. Keep this one in its own tab."><i class="codicon codicon-pinned"></i><span>Keep open</span></button>'
     : '';

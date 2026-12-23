@@ -9,7 +9,7 @@ import type {
   VaultService,
   VaultSnapshot,
 } from '../vendor/vault/host.cjs';
-import type { boardColumns, classifyOpen, isClosed, isHandoff, PRIORITIES, STATUSES, TRANSITIONS } from '../vendor/vault/rules.cjs';
+import type { backlogOrder, boardColumns, classifyOpen, isClosed, isHandoff, ITEM_TYPES, PRIORITIES, STATUSES, TRANSITIONS } from '../vendor/vault/rules.cjs';
 import { FolderProbe, vaultFolderProblem, vaultFolderState, VaultFolderState } from './vaultServer';
 import { buildLinkIndex, LinkIndex } from './vaultSessionLinks';
 
@@ -33,6 +33,10 @@ export interface VaultRules {
   STATUSES: typeof STATUSES;
   /** The priorities, highest first (the item panel's priority picker, SA-436). */
   PRIORITIES: typeof PRIORITIES;
+  /** The item types, from epic to subtask (the vault tab's Type column, SA-496). */
+  ITEM_TYPES: typeof ITEM_TYPES;
+  /** Parents followed by their children, siblings in the order given (the vault tab's Parent grouping, SA-496). */
+  backlogOrder: typeof backlogOrder;
   boardColumns: typeof boardColumns;
   isClosed: typeof isClosed;
   /**
