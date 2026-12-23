@@ -507,7 +507,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.match(view.webview.html, /codicon\.css/);
     // The shared tooltips (SA-289): their stylesheet, and their script before the page's own, which writes the titles.
     assert.match(view.webview.html, /tooltip\.css/);
-    assert.match(view.webview.html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*sidebar\.js"/);
+    assert.match(view.webview.html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*viewKeyboard\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*sidebar\.js"/);
 
     handler({ type: 'ready' });
     const msg = await waitForLoadedState(posted);
