@@ -346,7 +346,10 @@ export async function pickInCardMenu(ctx, frame, label, byKey = false) {
   if (byKey) await ctx.page.keyboard.press('Shift+F10');
   else await frame.click(cardSel(ctx.id), { button: 'right' });
   const item = ctx.page.locator('.monaco-menu .action-item', { hasText: label }).first();
-  await item.waitFor({ state: 'visible', timeout: 10_000 });
+  await item.waitFor({ state: 'visible', timeout: 10_000 }).catch(async () => {
+    const page = await frame.evaluate(() => ({ has: document.hasFocus(), on: document.activeElement?.className, listAt: document.getElementById('list').scrollTop }));
+    throw new Error(`the card's menu with "${label}" never showed after ${byKey ? 'Shift+F10' : 'a right-click'}: ${JSON.stringify({ page, ...(await focusState(ctx, Date.now())) })}`);
+  });
   await asAPersonWould();
   await clickMenuItem(item, { what: `"${label}" in the card's menu` });
 }
