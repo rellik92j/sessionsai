@@ -3,8 +3,9 @@ import * as vscode from 'vscode';
 import type { Item, VaultSnapshot } from '../vendor/vault/host.cjs';
 import { reduceMotionSetting } from './motion';
 import type { AgentVaultHost, Disposable } from './vaultHost';
-import type { ItemEdit, Outcome, PickOp, VaultItemEditor } from './vaultItemEditor';
-import { parseItemKey, sameModel } from './vaultItemModel';
+import type { PickOp, VaultItemEditor } from './vaultItemEditor';
+import { sameModel } from './vaultItemModel';
+import { VaultRowMenu } from './vaultRowMenu';
 import {
   arrange,
   buildTabBase,
@@ -19,19 +20,10 @@ import {
   VaultTabModel,
   withItems,
 } from './vaultTabModel';
-import { handleVaultPageMessage, OPEN_VAULT_ITEM_COMMAND, pageStateFor, vaultPageHtml, vaultPageRoots, VaultPageState } from './vaultView';
+import { handleVaultPageMessage, pageStateFor, vaultPageHtml, vaultPageRoots, VaultPageState } from './vaultView';
 
 /** Opens the whole agent vault in an editor tab, or brings that tab to the front. */
 export const OPEN_VAULT_TAB_COMMAND = 'claudeSessions.vault.openTab';
-
-/** The right-click menu of a row or card (SA-498), as package.json's `webview/context` contributes it. */
-export const VAULT_ROW_MENU: Record<string, PickOp | 'open'> = {
-  'claudeSessions.vault.row.open': 'open',
-  'claudeSessions.vault.row.status': 'status',
-  'claudeSessions.vault.row.priority': 'priority',
-  'claudeSessions.vault.row.assignee': 'assignee',
-  'claudeSessions.vault.row.labels': 'labels',
-};
 
 /**
  * What the page is told: the vault not open (and why), or its rows. `root` is the folder of the vault the rows are from,
@@ -66,9 +58,10 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  * Reading a vault of several hundred items from disk takes seconds, so the rows last read are kept while the tab is
  * open. A tab shown again draws them at once, marked as updating, until the vault has been read.
  *
- * Edits (SA-498) come from the menu of a row or card, through vaultItemEditor.ts. The row changes when the write has
- * returned, never before, and from what core then has in memory rather than from another read of the vault. A card dragged
- * to another column (SA-518) is drawn there at once, by the page alone and marked as being saved, until `moveEnded`.
+ * Edits (SA-498) come from the menu of a row or card (vaultRowMenu.ts), through vaultItemEditor.ts. The row changes when
+ * the write has returned, never before, and from what core then has in memory rather than from another read of the vault.
+ * A card dragged to another column (SA-518) is drawn there at once, by the page alone and marked as being saved, until
+ * `moveEnded`.
  */
 export class VaultTab {
   private panel: vscode.WebviewPanel | undefined;
@@ -84,7 +77,19 @@ export class VaultTab {
   /** How many orders the page had asked for when it asked for `view`; each message says so. */
   private seq = 0;
 
+  private readonly menu: VaultRowMenu;
+
   constructor(private readonly deps: VaultTabDeps) {
+    this.menu = new VaultRowMenu({
+      host: deps.host,
+      editor: deps.editor,
+      list: {
+        // From the rows the tab has, so the picker opens at once rather than after a read of the vault.
+        pickStart: (root, key) => (this.base?.root === root ? pickStart(this.base, key) : undefined),
+        showEdited: (root, op, item, move) => this.showEdited(root, op, item, move),
+        focus: () => this.panel?.active && this.panel.reveal(),
+      },
+    });
     deps.host.onDidChangeState(() => void this.post());
     deps.host.onChanged((snapshot) => void this.post(snapshot));
   }
@@ -193,26 +198,11 @@ export class VaultTab {
     void panel.webview.postMessage({ type: 'state', state, seq: this.seq, ...(edited ? { edited } : {}) });
   }
 
-  // ------------------------------------------------------------------ the menu of a row or card (SA-498)
+  // ------------------------------------------------------------------ edits from a row or card (SA-498)
 
-  /** One of `VAULT_ROW_MENU`'s commands. `arg` is what VS Code merges from the page's `data-vscode-context`. */
-  async menuCommand(what: PickOp | 'open', arg: unknown): Promise<void> {
-    const { vaultItemKey, vaultRoot } = (arg ?? {}) as { vaultItemKey?: unknown; vaultRoot?: unknown };
-    const key = typeof vaultItemKey === 'string' ? parseItemKey(vaultItemKey) : undefined;
-    if (!key || typeof vaultRoot !== 'string') {
-      return;
-    }
-    const { host } = this.deps;
-    if (what === 'open') {
-      if ('root' in host.state && host.state.root !== vaultRoot) {
-        void vscode.window.showWarningMessage(`Could not open ${key}: the agent vault folder changed since this item was shown.`);
-        return;
-      }
-      await vscode.commands.executeCommand(OPEN_VAULT_ITEM_COMMAND, key);
-      return;
-    }
-    // From the rows the tab has, so the picker opens at once rather than after a read of the vault.
-    await this.edit(key, what, vaultRoot, (edit) => edit.pick(what, this.base?.root === edit.root ? pickStart(this.base, key) : undefined));
+  /** One of `VAULT_ROW_MENU`'s commands, on a row or card here. */
+  menuCommand(what: PickOp | 'open', arg: unknown): Promise<void> {
+    return this.menu.command(what, arg);
   }
 
   /** A card dropped on another column (SA-518). `moveEnded` tells the page that its write is over, saved or not. */
@@ -222,30 +212,10 @@ export class VaultTab {
       return;
     }
     const { id, key, root, from, to } = move;
-    const { outcome } = await this.edit(key, 'status', root, (edit) => edit.move(from, to), id);
+    const { outcome } = await this.menu.edit(key, 'status', root, (edit) => edit.move(from, to), id);
     if (this.panel && this.pageReady) {
       void this.panel.webview.postMessage({ type: 'moveEnded', id, key, ok: outcome === 'saved' });
     }
-  }
-
-  /** Runs one edit of an item drawn from the vault in `root`, and shows what it wrote. `move` is a drag's `CardMove.id`. */
-  private async edit(key: string, what: PickOp, root: string, run: (edit: ItemEdit) => Promise<Outcome>, move?: string): Promise<Outcome> {
-    const result = await this.deps.editor.edit(
-      key,
-      what,
-      async (edit) => {
-        const ended = await run(edit);
-        if (ended.outcome === 'saved' && ended.item) {
-          this.showEdited(edit.root, what, ended.item, move);
-        }
-        return ended;
-      },
-      { root, focus: () => this.panel?.active && this.panel.reveal() },
-    );
-    if (result.outcome === 'failed' && result.busy) {
-      void vscode.window.showWarningMessage(`Could not change the ${what} of ${key}: ${result.error}`);
-    }
-    return result;
   }
 
   /**

@@ -23,7 +23,7 @@ function load() {
     return request === 'vscode' ? vscode : originalLoad.call(this, request, ...rest);
   };
   try {
-    for (const m of ['vaultView', 'motion', 'tooltips']) delete require.cache[path.join(EXT, 'out', `${m}.js`)];
+    for (const m of ['vaultView', 'vaultRowMenu', 'motion', 'tooltips']) delete require.cache[path.join(EXT, 'out', `${m}.js`)];
     return require(path.join(EXT, 'out', 'vaultView.js'));
   } finally {
     Module._load = originalLoad;
@@ -88,7 +88,7 @@ function fakeView(visible) {
 }
 
 const { VaultView } = load();
-const newView = (host) => new VaultView({ fsPath: EXT }, host);
+const newView = (host) => new VaultView({ fsPath: EXT }, host, {});
 
 test('showing and hiding the view many times keeps at most one hold, and hidden it holds none', () => {
   const host = countingHost();

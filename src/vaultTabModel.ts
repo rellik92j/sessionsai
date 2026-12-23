@@ -3,7 +3,7 @@ import type { VaultRules } from './vaultHost';
 import type { PickOp, PickStart } from './vaultItemEditor';
 import { KnownValues, knownValues } from './vaultItemEdits';
 import { parseItemKey } from './vaultItemModel';
-import { rowBuilder, statusLabel, statusOrder, VaultProjectChip, VaultRow } from './vaultItems';
+import { openItems, rowBuilder, statusLabel, statusOrder, VaultProjectChip, VaultRow } from './vaultItems';
 
 /**
  * What the agent vault's editor tab (SA-496) shows: every item of the vault as a row, and the order of the rows for the
@@ -218,13 +218,8 @@ export function buildTabBase(
  */
 export function withItems(base: VaultTabBase, all: readonly Item[], ready: readonly Item[], dependencies: Dependencies): VaultTabBase {
   const { rules } = base;
-  const open = new Map(base.projects.map((p) => [p.key, 0]));
+  const open = openItems(base.projects, all, rules);
   const items = all.filter((i) => open.has(i.project));
-  for (const i of items) {
-    if (!rules.isClosed(i.status)) {
-      open.set(i.project, (open.get(i.project) ?? 0) + 1);
-    }
-  }
   return {
     ...base,
     projects: base.projects.map((p) => ({ ...p, open: open.get(p.key) ?? 0 })),
