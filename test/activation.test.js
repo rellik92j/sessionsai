@@ -690,14 +690,14 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.deepEqual(slowReveals, [[1, false]], 'a page set late but loaded at once takes the keyboard');
 
     // Opens a new preview tab for `id`, does `meanwhile` before its page loads, and returns the tab's reveals.
-    const loadAfter = async (id, meanwhile) => {
+    const loadAfter = async (id, meanwhile, loaded = {}) => {
       await open(id);
       const panel = state.panels[state.panels.length - 1];
       const calls = reveals(panel);
       Object.assign(panel, { active: true, viewColumn: 1 });
       await meanwhile();
       calls.length = 0; // only what the page's load does
-      await panel.onMessage({ command: 'pageLoaded' });
+      await panel.onMessage({ command: 'pageLoaded', ...loaded });
       panel.dispose();
       return calls;
     };
@@ -705,6 +705,9 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.deepEqual(await loadAfter('jjjj', () => handler({ type: 'input' })), [], 'a click in the sidebar meanwhile keeps the keyboard there');
     assert.deepEqual(await loadAfter('kkkk', () => state.windowState.fire({ focused: false })), [], 'the window losing focus meanwhile');
     assert.deepEqual(await loadAfter('llll', () => state.activeTerminal.fire({})), [], 'another terminal becoming active meanwhile');
+    // The reader clicked in the page before it loaded: a picker that click opened would close if the page took focus.
+    assert.deepEqual(await loadAfter('tttt', () => {}, { touched: true }), [], 'a page already clicked in does not take the keyboard again');
+    assert.deepEqual(await loadAfter('uuuu', () => {}, { touched: false }), [[1, false]], 'a page nobody touched takes it');
     // A click before the tab opened (the one that opens it) does not count, and neither does the second click of a
     // double-click, which asks for the same tab again.
     handler({ type: 'input' });
@@ -13472,8 +13475,9 @@ test('Send to a terminal for a Copilot CLI session types --additional-mcp-config
     assert.equal(t.sent, `copilot --resume ${f.ID} -i "plain again"`);
     assert.deepEqual(warnings, []);
     assert.deepEqual(f.state.errors, []);
-    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
   } finally {
+    // However the test ended: a vault host left open keeps this file's process running (SA-494).
+    await deactivateBundle();
     undoTmp();
     fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
@@ -13591,8 +13595,9 @@ test('a config file path a shell could act on drops --additional-mcp-config: Cha
     assert.equal(said.length, 1, warnings.join('\n'));
     assert.ok(said[0].includes(file));
     assert.deepEqual(f.state.errors, []);
-    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
   } finally {
+    // However the test ended: a vault host left open keeps this file's process running (SA-494).
+    await deactivateBundle();
     cp.spawn = realSpawn;
     undoTmp();
     await stopStandInsAndRemove(f.root, chats.map((c) => c.child));

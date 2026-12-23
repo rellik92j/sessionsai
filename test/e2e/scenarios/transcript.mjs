@@ -10,7 +10,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, copied, events, frameWith, tooltipDelay, tooltipState, logPath, loseNextWebviewFocus, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, waitForKeyboard, withEditorAssociations } from '../harness.mjs';
+import { assert, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, copied, events, frameWith, holdNextPageLoad, tooltipDelay, tooltipState, logPath, loseNextWebviewFocus, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, waitForKeyboard, withEditorAssociations } from '../harness.mjs';
 
 // ---------- building logs ----------
 
@@ -994,9 +994,10 @@ async function atPicker(ctx, title) {
 /**
  * Opens the session's transcript in a new tab and waits until the extension has acted on its page's first load, so a
  * picker opened from the page next is not closed under the scenario. Once that page has loaded, the extension focuses
- * the tab again (`focus-on-load`, docs/dev/e2e.md), and a focus moving into the webview closes an open picker. The
- * page's buttons can be clicked before it has loaded, so in a slow window the ⌄ menu opened first and the re-focus then
- * closed it: the rows stayed in the page, hidden, and the click on one waited its 30 s out (SA-471).
+ * the tab again (`focus-on-load`, docs/dev/e2e.md), and a focus moving into the webview closes an open picker. In a
+ * slow window the ⌄ menu opened first and the re-focus then closed it: the rows stayed in the page, hidden, and the click
+ * on one waited its 30 s out (SA-471). A click before the page's `load` now skips the re-focus (SA-473), but one just
+ * after it can still meet it.
  */
 async function openTranscriptSettled(ctx) {
   const since = Date.now();
@@ -3321,6 +3322,50 @@ export default {
         assert(shown.file === log, `revealed ${shown.file}, not ${log}`);
         // None of them continued or resumed anything.
         assert(!events(ctx.s, ctx.id).some((e) => e.event === 'terminal-resume'), 'a terminal started');
+        assertNoPing(ctx);
+      },
+    },
+    {
+      name: 'transcript-picker-before-load-stays',
+      prompt: 'E2E transcript picker opened before the page loads',
+      async run(ctx) {
+        const TOOL = 'Continue in New Session: tool';
+        // The extension focuses a new tab again only when its page loads within 1.5 s, so a slower try proves nothing.
+        for (let attempt = 1; ; attempt++) {
+          const since = Date.now();
+          const held = await holdNextPageLoad(ctx);
+          const [, frame] = await Promise.all([
+            openTranscript(ctx),
+            held.frame(`body[data-session*="${ctx.id}"] .topbar [data-cmd="continueInNewSessionWithModel"]`).then(async (f) => {
+              await f.click('.topbar [data-cmd="continueInNewSessionWithModel"]');
+              await atPicker(ctx, TOOL);
+              assert(!events(ctx.s).some((e) => e.event === 'focus-on-load' && e.session === ctx.id && e.t >= since), 'the picker opened before the page loaded');
+              await held.release(f);
+              return f;
+            }),
+          ]).finally(() => held.stop());
+          const loaded = await waitFor(
+            "the extension to act on the new tab's first page load",
+            () => events(ctx.s).find((e) => e.event === 'focus-on-load' && e.session === ctx.id && e.t >= since),
+            10_000,
+          );
+          if (loaded.sinceSetMs > 1_500 && attempt < 3) {
+            console.log(`     note: the page loaded ${loaded.sinceSetMs} ms after it was set, too late to be focused again; trying once more`);
+            await resetWorkbench(ctx.page);
+            continue;
+          }
+          // Nothing but the click in the page stands in the way of the focus that closed the picker (SA-473).
+          assert(loaded.first && loaded.active && loaded.focusMovesSinceOpen === 0 && loaded.sinceSetMs <= 1_500, `the page's load would focus the tab: ${JSON.stringify(loaded)}`);
+          // Long enough for a focus moving into the page to close the picker.
+          await new Promise((r) => setTimeout(r, 500));
+          assert(await pickerShowing(ctx, TOOL), `the picker is still open once the page has loaded: ${JSON.stringify(loaded)}`);
+          assert(loaded.touched === true && loaded.refocused === false, `the click kept the tab from being focused again: ${JSON.stringify(loaded)}`);
+          const log = logPath(ctx.s, ctx.id);
+          const file = await copied(ctx, () => pick(ctx, TOOL, 'Copy log path'), 'the log path');
+          assert(file === log, `copied ${JSON.stringify(file)}, not the log ${log}`);
+          assert(!frame.isDetached(), 'the page is still the one clicked');
+          break;
+        }
         assertNoPing(ctx);
       },
     },

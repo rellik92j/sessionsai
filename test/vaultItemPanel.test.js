@@ -319,7 +319,7 @@ test('a folder changed during the fresh read stops the edit, saying so, and writ
   }
 });
 
-test('a closed item past the first 500 of a vault can be edited, moved and commented on (SA-481)', async () => {
+test('a closed item past the first 500 of a vault can be edited, moved and commented on (SA-481)', { timeout: 5 * 60_000 }, async () => {
   const items = Array.from({ length: 505 }, (_, i) => ({ summary: `Synthetic ${i}`, status: i < 20 ? 'todo' : 'done' }));
   items.push({ summary: 'Synthetic item', status: 'done', priority: 'lowest' });
   const root = await makeBigVault(items);
@@ -328,7 +328,10 @@ test('a closed item past the first 500 of a vault can be edited, moved and comme
   try {
     const p = await s.open();
     ui.pick = (rows) => rows[0];
-    // Each edit reads the whole vault several times, which takes many seconds on a busy machine: hence the long wait.
+    // Each edit reads the whole vault several times, which took over 45 seconds on a busy machine: hence a limit of its own,
+    // above the 3 minutes other tests get and below the 6 a test file gets (helpers/fileLimit.cjs). The edits share one
+    // wait that ends before it, so that a stuck edit is still named.
+    const end = Date.now() + 4 * 60_000;
     for (const [msg, saved] of [
       [{ type: 'addComment', body: 'A synthetic comment' }, /^    body: A synthetic comment$/m],
       [{ type: 'saveSummary', text: 'Renamed', base: 'Synthetic item' }, /^summary: Renamed$/m],
@@ -337,7 +340,7 @@ test('a closed item past the first 500 of a vault can be edited, moved and comme
     ]) {
       p.posts.length = 0;
       p.send(msg);
-      await waitFor(() => p.posts.some((m) => m.type === 'editResult'), `${msg.type} to be answered`, 120_000);
+      await waitFor(() => p.posts.some((m) => m.type === 'editResult'), `${msg.type} to be answered`, end - Date.now());
       assert.deepEqual(ui.warnings, [], msg.type);
       assert.match(fs.readFileSync(path.join(root, 'items', 'SA-506.md'), 'utf8'), saved, `${msg.type} is on disk`);
     }
