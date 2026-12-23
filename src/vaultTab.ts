@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import type { Item, VaultSnapshot } from '../vendor/vault/host.cjs';
 import { reduceMotionSetting } from './motion';
 import type { AgentVaultHost, Disposable } from './vaultHost';
-import type { PickOp, VaultItemEditor } from './vaultItemEditor';
+import type { ItemEdit, Outcome, PickOp, VaultItemEditor } from './vaultItemEditor';
 import { parseItemKey, sameModel } from './vaultItemModel';
 import {
   arrange,
@@ -11,6 +11,7 @@ import {
   buildTabModel,
   DEFAULT_TAB_VIEW,
   editedWords,
+  parseMove,
   parseTabView,
   pickStart,
   TabView,
@@ -38,10 +39,11 @@ export const VAULT_ROW_MENU: Record<string, PickOp | 'open'> = {
  */
 export type VaultTabState = Exclude<VaultPageState, { kind: 'open' }> | { kind: 'open'; root: string; model: VaultTabModel; updating?: true };
 
-/** An edit made in the tab, sent with the rows it changed: its item, and what a screen reader hears. */
+/** An edit made in the tab, sent with the rows it changed: its item, what a screen reader hears, and a drag's `CardMove.id`. */
 interface Edited {
   key: string;
   say: string;
+  move?: string;
 }
 
 export interface VaultTabDeps {
@@ -65,7 +67,8 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  * open. A tab shown again draws them at once, marked as updating, until the vault has been read.
  *
  * Edits (SA-498) come from the menu of a row or card, through vaultItemEditor.ts. The row changes when the write has
- * returned, never before, and from what core then has in memory rather than from another read of the vault.
+ * returned, never before, and from what core then has in memory rather than from another read of the vault. A card dragged
+ * to another column (SA-518) is drawn there at once, by the page alone and marked as being saved, until `moveEnded`.
  */
 export class VaultTab {
   private panel: vscode.WebviewPanel | undefined;
@@ -99,7 +102,7 @@ export class VaultTab {
     });
     this.panel = panel;
     panel.iconPath = new vscode.ThemeIcon('table');
-    panel.webview.html = vaultPageHtml(panel.webview, extensionUri, { styles: ['vaultTab.css'], scripts: ['vaultTabRows.js', 'vaultTab.js'] });
+    panel.webview.html = vaultPageHtml(panel.webview, extensionUri, { styles: ['vaultTab.css'], scripts: ['vaultTabRows.js', 'vaultTabDrag.js', 'vaultTab.js'] });
     panel.webview.onDidReceiveMessage((msg) => this.onMessage(msg));
     panel.onDidChangeViewState(() => {
       // Hidden, the page is gone (no retainContextWhenHidden) and comes back with a new `ready`.
@@ -199,7 +202,7 @@ export class VaultTab {
     if (!key || typeof vaultRoot !== 'string') {
       return;
     }
-    const { editor, host } = this.deps;
+    const { host } = this.deps;
     if (what === 'open') {
       if ('root' in host.state && host.state.root !== vaultRoot) {
         void vscode.window.showWarningMessage(`Could not open ${key}: the agent vault folder changed since this item was shown.`);
@@ -208,29 +211,48 @@ export class VaultTab {
       await vscode.commands.executeCommand(OPEN_VAULT_ITEM_COMMAND, key);
       return;
     }
-    const result = await editor.edit(
+    // From the rows the tab has, so the picker opens at once rather than after a read of the vault.
+    await this.edit(key, what, vaultRoot, (edit) => edit.pick(what, this.base?.root === edit.root ? pickStart(this.base, key) : undefined));
+  }
+
+  /** A card dropped on another column (SA-518). `moveEnded` tells the page that its write is over, saved or not. */
+  private async move(msg: unknown): Promise<void> {
+    const move = parseMove(msg);
+    if (!move) {
+      return;
+    }
+    const { id, key, root, from, to } = move;
+    const { outcome } = await this.edit(key, 'status', root, (edit) => edit.move(from, to), id);
+    if (this.panel && this.pageReady) {
+      void this.panel.webview.postMessage({ type: 'moveEnded', id, key, ok: outcome === 'saved' });
+    }
+  }
+
+  /** Runs one edit of an item drawn from the vault in `root`, and shows what it wrote. `move` is a drag's `CardMove.id`. */
+  private async edit(key: string, what: PickOp, root: string, run: (edit: ItemEdit) => Promise<Outcome>, move?: string): Promise<Outcome> {
+    const result = await this.deps.editor.edit(
       key,
       what,
       async (edit) => {
-        // From the rows the tab has, so the picker opens at once rather than after a read of the vault.
-        const picked = await edit.pick(what, this.base?.root === edit.root ? pickStart(this.base, key) : undefined);
-        if (picked.outcome === 'saved' && picked.item) {
-          this.showEdited(edit.root, what, picked.item);
+        const ended = await run(edit);
+        if (ended.outcome === 'saved' && ended.item) {
+          this.showEdited(edit.root, what, ended.item, move);
         }
-        return picked;
+        return ended;
       },
-      { root: vaultRoot, focus: () => this.panel?.active && this.panel.reveal() },
+      { root, focus: () => this.panel?.active && this.panel.reveal() },
     );
     if (result.outcome === 'failed' && result.busy) {
       void vscode.window.showWarningMessage(`Could not change the ${what} of ${key}: ${result.error}`);
     }
+    return result;
   }
 
   /**
    * Shows the vault as an edit left it. Called while the edit still holds the vault, so core answers from memory. A
    * hidden tab keeps it for when it shows again.
    */
-  private showEdited(root: string, op: PickOp, item: Item): void {
+  private showEdited(root: string, op: PickOp, item: Item, move?: string): void {
     const { host } = this.deps;
     if (this.base?.root !== root || host.state.kind !== 'open' || host.state.root !== root) {
       return;
@@ -245,7 +267,7 @@ export class VaultTab {
     if (this.panel && this.pageReady && this.last?.kind === 'open') {
       const { updating } = this.last;
       const state: VaultTabState = { kind: 'open', root, model: buildTabModel(this.base, this.view), ...(updating ? { updating } : {}) };
-      this.send(this.panel, state, { key: item.key, say: editedWords(op, item) });
+      this.send(this.panel, state, { key: item.key, say: editedWords(op, item), ...(move ? { move } : {}) });
     }
   }
 
@@ -265,6 +287,9 @@ export class VaultTab {
           this.last = { ...this.last, model: { ...this.last.model, view: this.view, sections } };
           void this.panel.webview.postMessage({ type: 'order', view: this.view, sections, seq: this.seq });
         }
+        break;
+      case 'move':
+        void this.move(msg);
         break;
       default:
         handleVaultPageMessage(msg, this.deps.host, this.deps.log);
