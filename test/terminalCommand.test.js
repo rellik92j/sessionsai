@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { terminalCommandParts } = require('../out/terminalCommand');
+const { startsCmdShim, terminalCommandParts } = require('../out/terminalCommand');
 
 // A fake file system: only the paths listed are files.
 const env = (platform, pathEnv, files) => ({ platform, pathEnv, isFile: (p) => files.includes(p) });
@@ -40,6 +40,21 @@ test('a command with arguments is split on whitespace, and only its first word i
   assert.deepEqual(terminalCommandParts('npx copilot', 'copilot', env('win32', PATH, ['C:\\nodejs\\npx.cmd']), true), ['C:\\nodejs\\npx.cmd', 'copilot']);
   // A name with an extension is the terminal's to find.
   assert.deepEqual(terminalCommandParts('copilot.exe', 'copilot', env('win32', PATH, ['C:\\nodejs\\copilot.exe.exe']), true), ['copilot.exe']);
+});
+
+test('a command starts a cmd shim when it is a .cmd or .bat, by path or found on the PATH (SA-530)', () => {
+  const shim = 'C:\\my npm\\claude.cmd';
+  const starts = (setting, platform, files) => startsCmdShim(setting, 'claude', env(platform, 'C:\\my npm;C:\\tools', files));
+  assert.equal(starts('claude', 'win32', [shim]), true, 'a bare name that is only a shim');
+  assert.equal(starts(undefined, 'win32', [shim]), true, 'the default name');
+  assert.equal(starts(shim, 'win32', [shim]), true, 'a path with a space');
+  assert.equal(starts('claude.CMD', 'win32', []), true);
+  assert.equal(starts('C:\\tools\\claude.bat --verbose', 'win32', []), true);
+  assert.equal(starts('npx claude', 'win32', ['C:\\tools\\npx.cmd']), true);
+  assert.equal(starts('claude', 'win32', [shim, 'C:\\my npm\\claude.exe']), false, '.exe comes first in a folder');
+  assert.equal(starts('C:\\tools\\claude.exe', 'win32', ['C:\\tools\\claude.exe', shim]), false);
+  assert.equal(starts('claude', 'win32', []), false, 'found nowhere');
+  assert.equal(starts('/opt/claude.cmd', 'linux', ['/opt/claude.cmd']), false, 'no cmd.exe off Windows');
 });
 
 test('nothing is looked up off Windows, or without resolve (Claude Code keeps its old rule)', () => {

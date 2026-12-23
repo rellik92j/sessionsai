@@ -25,6 +25,15 @@ export function terminalCommandParts(setting: string | undefined, base: string, 
   return [resolve ? (onWindowsPath(first, env) ?? first) : first, ...rest];
 }
 
+/**
+ * Whether a command setting starts a Windows `.cmd` or `.bat` shim, so that cmd.exe reads the whole command line and acts
+ * on characters such as `&` and `%` in an argument. A bare name counts when the PATH has it only as a shim: VS Code's
+ * terminal finds it there too.
+ */
+export function startsCmdShim(setting: string | undefined, base: string, env: CommandEnv): boolean {
+  return env.platform === 'win32' && /\.(cmd|bat)$/i.test(terminalCommandParts(setting, base, env, true)[0]);
+}
+
 /** A bare command name's full path on the Windows PATH: `.exe` first, then a `.cmd` or `.bat` shim, in PATH order. */
 function onWindowsPath(name: string, env: CommandEnv): string | undefined {
   if (env.platform !== 'win32' || /[\\/]/.test(name) || path.win32.extname(name)) {
