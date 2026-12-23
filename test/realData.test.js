@@ -7,7 +7,9 @@ const { parseTranscript } = require('../out/sessionParser');
 const { readLargestSession } = require('./helpers/largestSession');
 
 const dir = defaultProjectsDir();
-test('loads real sessions', { skip: !fs.existsSync(dir) }, async () => {
+// The first load reads every log on this computer, which takes over a minute on a busy machine and grows with the logs:
+// hence a limit above the 3 minutes other tests get, and below the 6 a test file gets (helpers/fileLimit.cjs).
+test('loads real sessions', { skip: !fs.existsSync(dir), timeout: 5 * 60_000 }, async () => {
   const store = new SessionStore(dir);
   let t = Date.now();
   const sessions = await store.load();
