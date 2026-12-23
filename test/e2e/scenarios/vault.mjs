@@ -959,6 +959,7 @@ const scenarios = [
   ...startWorkerScenarios(),
   ...workerWorktreeScenarios(),
   ...vaultTabScenarios(),
+  ...vaultCardScenarios(),
 ];
 
 // ---------- a draft and a change of vault (SA-482) ----------
@@ -2474,6 +2475,413 @@ function vaultTabScenarios() {
           } finally {
             await runCommand(ctx, 'Focus on Sessions View');
           }
+        });
+      },
+    },
+  ];
+}
+
+// ---------- the vault as cards, in the same tab (SA-497) ----------
+
+/** The status columns, in the order of core's board. */
+const COLUMN_ORDER = require(path.join(ROOT, 'vendor', 'vault', 'rules.cjs')).visibleBoardStatuses(false, 'all');
+
+/** A scroll position that leaves the first cards out of view: they are taller than the list's rows. */
+const CARDS_AWAY = 900;
+
+const layoutIs = async (frame, layout) => (await frame.getAttribute(`[data-layout="${layout}"]`, 'aria-pressed')) === 'true';
+async function showAs(frame, layout) {
+  await frame.click(`[data-layout="${layout}"]`);
+  await waitFor(`the vault shown as ${layout}`, async () => (await layoutIs(frame, layout)) && !!(await frame.$(layout === 'cards' ? '.board' : '.grid')), 5_000);
+}
+
+/** Runs `fn(frame)` with the tab showing cards on the seeded vault. */
+const withCards = (ctx, fn) =>
+  withTab(ctx, async (frame) => {
+    await showAs(frame, 'cards');
+    return fn(frame);
+  });
+
+/** Runs `fn(frame, write)` with the tab showing cards on the long vault (withLongVault). */
+const withLongCards = (ctx, fn) =>
+  withLongVault(ctx, async (write) => {
+    await runCommand(ctx, TAB_COMMAND);
+    const frame = await vaultTab(ctx, '.item[data-key="SA-7"]');
+    await showAs(frame, 'cards');
+    return fn(frame, write);
+  });
+
+/** The cards in a status's column, in the order shown; `lane` for one project's. */
+const cardKeys = (frame, status, lane) => frame.$$eval(`${lane ? `[data-lane="${lane}"] ` : ''}.cell[data-column="${status}"] .card`, (els) => els.map((e) => e.dataset.key));
+const heading = (status) => `[data-toggle="column:${status}"]`;
+/** A card, or a column's heading, as `cardPlace` names what has the keyboard. */
+const at = (name) => (name.includes('-') ? `.card[data-key="${name}"]` : heading(name));
+
+/** What has the keyboard, whether it is whole on screen, clear of the headings, and where the cards are scrolled to. */
+const cardPlace = (frame) =>
+  frame.evaluate(() => {
+    const el = document.activeElement;
+    const list = document.querySelector('main#list');
+    const view = list.getBoundingClientRect();
+    const own = el?.closest?.('.card, .col-head');
+    const r = own?.getBoundingClientRect();
+    const head = document.querySelector('.head')?.offsetHeight ?? 0;
+    const top = view.top + (own?.matches('.card') ? head + (own.closest('.lane').querySelector('.lane-head')?.offsetHeight ?? 0) : 0);
+    return {
+      on: own?.dataset.key ?? own?.dataset.toggle?.replace('column:', '') ?? el?.dataset?.project ?? (el?.id || el?.dataset?.layout || el?.tagName),
+      shown: !!r && r.top >= top - 1 && r.bottom <= view.top + list.clientHeight + 1 && r.left >= view.left - 1 && r.right <= view.left + list.clientWidth + 1,
+      top: list.scrollTop,
+      left: list.scrollLeft,
+      maxTop: list.scrollHeight - list.clientHeight,
+      maxLeft: list.scrollWidth - list.clientWidth,
+    };
+  });
+
+/** Presses `key` and waits for the keyboard to be on `want`, whole on screen. */
+async function pressTo(ctx, frame, key, want) {
+  await ctx.page.keyboard.press(key);
+  await waitFor(`${key} to go to ${want}`, async () => {
+    const p = await cardPlace(frame);
+    return p.on === want && p.shown;
+  }, 5_000).catch(async () => {
+    throw new Error(`${key} did not go to ${want}, on screen: ${JSON.stringify(await cardPlace(frame))}`);
+  });
+}
+
+/** Scrolls the cards to `top` and `left`, and fails when they cannot go there. */
+async function scrollCardsTo(frame, top, left = 0) {
+  await frame.evaluate(([t, l]) => Object.assign(document.querySelector('main#list'), { scrollTop: t, scrollLeft: l }), [top, left]);
+  const p = await cardPlace(frame);
+  assert(Math.abs(p.top - top) <= 1 && Math.abs(p.left - left) <= 1, `the cards cannot scroll to ${top}, ${left}: ${JSON.stringify(p)}`);
+}
+
+const samePlace = (a, b) => a.on === b.on && Math.abs(a.top - b.top) <= 1 && Math.abs(a.left - b.left) <= 1;
+
+/** Runs `change()`, which waits for what it did to show, and fails if the keyboard or either scroll position moved. */
+async function staysPut(frame, what, change) {
+  const before = await cardPlace(frame);
+  await change();
+  const after = await cardPlace(frame);
+  assert(samePlace(before, after), `${what}: the cards were at ${JSON.stringify(before)} and are at ${JSON.stringify(after)}`);
+}
+
+function vaultCardScenarios() {
+  return [
+    {
+      name: 'vault-cards-switch',
+      prompt: 'E2E vault cards switch',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          assert(await layoutIs(frame, 'list'), 'the tab does not start as a list');
+          const listed = Object.fromEntries(await Promise.all(COLUMN_ORDER.map(async (s) => [s, await tabKeys(frame, s)])));
+          await showAs(frame, 'cards');
+          assert((await tabKeys(frame)).length === 0, 'rows of the list are left');
+          const heads = await frame.$$eval('.col-head', (els) => els.map((e) => [e.dataset.toggle.replace('column:', ''), e.getAttribute('aria-expanded'), Number(e.querySelector('.n').textContent)]));
+          assert(same(heads.map((h) => h[0]), COLUMN_ORDER), `the columns are ${JSON.stringify(heads)}`);
+          for (const [status, open, count] of heads) {
+            const closed = status === 'done' || status === 'disregard';
+            assert(open === String(!closed) && (closed ? count > 0 : count === listed[status].length), `${status}'s heading is ${open} with ${count}`);
+            // The list's groups are core's board columns too.
+            assert(same(await cardKeys(frame, status), listed[status]), `${status} has ${JSON.stringify(await cardKeys(frame, status))}, the list has ${JSON.stringify(listed[status])}`);
+          }
+          assert(!(await frame.isVisible('#groupBy')) && !(await frame.isVisible('#closed')), "the list's own controls show with the cards");
+
+          const text = (key) => frame.$eval(at(key), (e) => e.textContent.replace(/\s+/g, ' '));
+          const four = await text('DEMO-4');
+          for (const part of ['DEMO-4', 'Task', 'High', 'E2E vault open work', 'ext-worker@e2e-branch', 'e2e-label']) assert(four.includes(part), `DEMO-4's card has no "${part}": ${four}`);
+          assert(/waiting on 1/.test(await text('DEMO-3')), "DEMO-3's card does not say it waits");
+          const ready = (await coreReady(ctx.s)).filter((k) => !k.startsWith('ARC-')).sort();
+          for (const sel of ['.card.ready', '.card:has(.ready-chip)', '.card:has([data-start])']) {
+            const keys = await frame.$$eval(sel, (els) => els.map((e) => e.dataset.key));
+            assert(same([...keys].sort(), ready), `${sel} is ${JSON.stringify(keys)}, ready are ${JSON.stringify(ready)}`);
+          }
+          // Nothing is cut off at the bottom of a card.
+          const cut = await frame.$$eval('.card', (els) => els.filter((e) => e.querySelector('.card-main').getBoundingClientRect().bottom > e.getBoundingClientRect().bottom + 1).map((e) => e.dataset.key));
+          assert(!cut.length, `these cards are too short for what they say: ${cut}`);
+
+          // The filters are the list's, and go with the switch.
+          await typeFilter(frame, 'EXT-WORKER');
+          await waitFor('the ext-worker cards only', async () => same([...(await frame.$$eval('.card', (els) => els.map((e) => e.dataset.key)))].sort(byNumber), ['DEMO-4', 'DEMO-10']), 5_000);
+          await showAs(frame, 'list');
+          await becomes('the same filter on the list', () => tabKeys(frame), ['DEMO-4', 'DEMO-10']);
+          await showAs(frame, 'cards');
+          await typeFilter(frame, 'nothing-like-this');
+          await waitFor('Nothing matches', async () => /Nothing matches/.test(await frame.$eval(TAB, (el) => el.textContent)), 5_000);
+          await frame.click('[data-action="clearFilters"]');
+          await waitFor('every card back', async () => (await cardKeys(frame, 'in_progress')).includes('DEMO-4'), 5_000);
+          await frame.click('[data-project="OTHER"]');
+          await waitFor('only OTHER to show', async () => {
+            const keys = await frame.$$eval('.card', (els) => els.map((e) => e.dataset.key));
+            return keys.length > 0 && keys.every((k) => k.startsWith('OTHER-'));
+          }, 5_000);
+        });
+      },
+    },
+    {
+      name: 'vault-cards-open-item',
+      prompt: 'E2E vault cards open item',
+      async run(ctx) {
+        await withCards(ctx, async (frame) => {
+          await frame.click(`${at('DEMO-7')} .card-text`);
+          await itemPanel(ctx, 'DEMO-7');
+          await tabs(ctx, 'Agent Vault').first().click();
+          const again = await vaultTab(ctx, at('DEMO-7'), 'its cards again');
+          await waitFor('the keyboard back on DEMO-7', async () => (await cardPlace(again)).on === 'DEMO-7' && (await again.evaluate(() => document.hasFocus())), 10_000).catch(async () => {
+            throw new Error(`the keyboard is on ${JSON.stringify(await cardPlace(again))}`);
+          });
+          // Up to the heading, across to a card, back over it, and down a column.
+          await pressTo(ctx, again, 'ArrowUp', 'blocked');
+          await pressTo(ctx, again, 'ArrowDown', 'DEMO-7');
+          await pressTo(ctx, again, 'ArrowLeft', 'DEMO-8');
+          await pressTo(ctx, again, 'ArrowRight', 'DEMO-7');
+          await pressTo(ctx, again, 'ArrowRight', 'done');
+          const todo = await cardKeys(again, 'todo');
+          await again.focus(at(todo[0]));
+          await pressTo(ctx, again, 'ArrowDown', todo[1]);
+          await pressTo(ctx, again, 'End', todo.at(-1));
+          await pressTo(ctx, again, 'Home', todo[0]);
+          const stops = await again.$$eval('main#list :is(.card, .col-head)[tabindex="0"]', (els) => els.map((e) => e.dataset.key ?? e.dataset.toggle));
+          assert(same(stops, [todo[0]]), `the Tab stops are ${JSON.stringify(stops)}`);
+          await again.focus(at('DEMO-8'));
+          await ctx.page.keyboard.press('Enter');
+          await itemPanel(ctx, 'DEMO-8');
+        });
+      },
+    },
+    {
+      name: 'vault-cards-start-worker',
+      prompt: 'E2E vault cards start worker',
+      async run(ctx) {
+        // An item of its own: a second start on an item within 15 minutes asks first.
+        const key = await withOutsideWriter(ctx.s, async (svc) => (await svc.createItem({ project: 'DEMO', summary: 'E2E vault cards ready thing' })).key);
+        await withWorkerRepo(ctx, async (repo) => {
+          await runCommand(ctx, TAB_COMMAND);
+          const frame = await vaultTab(ctx, `.item[data-key="${key}"]`, key);
+          await showAs(frame, 'cards');
+          const since = markNow(ctx);
+          await frame.focus(at(key));
+          await ctx.page.keyboard.press('Tab');
+          await waitFor("Tab to go to the card's button", () => frame.evaluate((k) => document.activeElement?.dataset?.start === k, key), 5_000);
+          await ctx.page.keyboard.press('Enter');
+          const started = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === key), 30_000);
+          assertWorktree(repo, started.cwd, key);
+          assert((await tabs(ctx, `${key} E2E`).count()) === 0, 'the item opened too');
+          await waitFor('the start to be told', async () => (await toastText(ctx)).includes(`Started a worker on ${key}`), 15_000);
+        }).finally(() => withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false)));
+      },
+    },
+    {
+      // Several hundred finished items, as an agent vault has after some months.
+      name: 'vault-cards-collapsed-columns',
+      prompt: 'E2E vault cards collapsed columns',
+      async run(ctx) {
+        const DONE = 600;
+        const items = Array.from({ length: DONE + 30 }, (_, i) => ({ summary: `Synthetic item ${i + 1}`, status: i < 30 ? 'todo' : 'done' }));
+        const dir = await makeBigVault(items, ctx.s.dir);
+        try {
+          await withSetting(ctx, FOLDER, dir, async () => {
+            await runCommand(ctx, TAB_COMMAND);
+            const frame = await vaultTab(ctx, '.item[data-key="SA-7"]');
+            await showAs(frame, 'cards');
+            assert((await cardKeys(frame, 'done')).length === 0, 'Done is open at first');
+            assert((await frame.$eval(`${heading('done')} .n`, (e) => e.textContent)) === String(DONE), 'Done does not show its count');
+            // The click and the two frames after it: the cards are drawn and on screen by then.
+            const ms = await frame.$eval(heading('done'), (el) => {
+              const from = performance.now();
+              el.click();
+              return new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(performance.now() - from))));
+            });
+            assert((await cardKeys(frame, 'done')).length === DONE, 'Done did not open');
+            console.log(`      opening a column of ${DONE} cards took ${Math.round(ms)} ms`);
+            assert(ms < 1_500, `opening a column of ${DONE} cards took ${Math.round(ms)} ms`);
+
+            // Down the long column, the heading is still there, and closing it leaves the keyboard on it.
+            await frame.focus(at('SA-31'));
+            await pressTo(ctx, frame, 'End', `SA-${DONE + 30}`);
+            await pressTo(ctx, frame, 'Home', 'SA-31');
+            await pressTo(ctx, frame, 'ArrowUp', 'done');
+            await ctx.page.keyboard.press('Enter');
+            await waitFor('Done to close', async () => (await frame.getAttribute(heading('done'), 'aria-expanded')) === 'false', 5_000);
+            assert((await cardPlace(frame)).on === 'done', `the keyboard left the heading: ${JSON.stringify(await cardPlace(frame))}`);
+            // The list's Done group is its own.
+            await ctx.page.keyboard.press(' ');
+            await waitFor('Done to open again', async () => (await cardKeys(frame, 'done')).length === DONE, 5_000);
+            await frame.focus(at('SA-31'));
+            await showAs(frame, 'list');
+            assert((await tabKeys(frame, 'done')).length === 0, "opening the column opened the list's group");
+            const row = await frame.$$eval('main#list [tabindex="0"]', (els) => els.map((e) => e.dataset.key ?? e.dataset.toggle ?? e.dataset.start));
+            assert(same(row, ['done']), `a card with no row in the list left the Tab stop on ${JSON.stringify(row)}, not its group's heading`);
+          });
+        } finally {
+          rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        }
+      },
+    },
+    {
+      name: 'vault-cards-lanes',
+      prompt: 'E2E vault cards lanes',
+      async run(ctx) {
+        await withCards(ctx, async (frame) => {
+          const lanes = () => frame.$$eval('.lane', (els) => els.map((e) => e.dataset.lane ?? null));
+          assert(same(await lanes(), [null]), `the cards start in the lanes ${JSON.stringify(await lanes())}`);
+          const together = await cardKeys(frame, 'todo');
+          await frame.focus(at('DEMO-4'));
+          await frame.click('#lanes');
+          await waitFor('a lane per project', async () => (await lanes()).includes('OTHER'), 5_000);
+          const shown = await lanes();
+          assert(shown.indexOf('DEMO') >= 0 && !shown.includes('ARC'), `the lanes are ${JSON.stringify(shown)}`);
+          const apart = await Promise.all(shown.map((l) => cardKeys(frame, 'todo', l)));
+          assert(apart.every((keys, i) => keys.every((k) => k.startsWith(`${shown[i]}-`))) && same(apart.flat(), together), `To Do is ${JSON.stringify(apart)} by lane, ${JSON.stringify(together)} together`);
+          assert((await frame.$$('.col-head')).length === COLUMN_ORDER.length, 'the headings are repeated');
+          assert(/\d/.test(await frame.$eval('[data-lane="DEMO"] .cell[data-column="done"]', (e) => e.textContent)), "DEMO's lane does not say how many are done");
+          // Down goes on into the next lane.
+          const next = shown.findIndex((_, i) => i > 0 && apart[i].length && apart[i - 1].length);
+          await frame.focus(at(apart[next - 1].at(-1)));
+          await pressTo(ctx, frame, 'ArrowDown', apart[next][0]);
+          // A lane with nothing that matches goes.
+          await typeFilter(frame, 'other project');
+          await waitFor('OTHER to be the only lane', async () => same(await lanes(), ['OTHER']), 5_000);
+          await typeFilter(frame, '');
+          await frame.click('#lanes');
+          await waitFor('one lane again', async () => same(await lanes(), [null]), 5_000);
+        });
+      },
+    },
+    {
+      // On a vault long enough to scroll, so a place kept is a real one.
+      name: 'vault-cards-live-update',
+      prompt: 'E2E vault cards live update',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write) => {
+          const update = (key, change) => write((svc) => svc.updateItem(key, change));
+          const inColumn = (key, status) => waitFor(`${key} in ${status}`, async () => (await cardKeys(frame, status)).includes(key), 15_000);
+
+          // The card with the keyboard changes column: it keeps the keyboard, and nothing scrolls.
+          await scrollCardsTo(frame, 60);
+          await frame.evaluate((sel) => document.querySelector(sel).focus({ preventScroll: true }), at('SA-7'));
+          await staysPut(frame, 'its card moved to In Progress', async () => {
+            await update('SA-7', { status: 'in_progress' });
+            await inColumn('SA-7', 'in_progress');
+          });
+          await update('SA-7', { status: 'todo' });
+          await inColumn('SA-7', 'todo');
+
+          // Scrolled away from it, a change on disk scrolls nothing back, a move of that very card included.
+          await scrollCardsTo(frame, CARDS_AWAY);
+          assert(!(await cardPlace(frame)).shown, 'SA-7 is still on screen');
+          await staysPut(frame, 'a change elsewhere', () => changeOnDisk(frame, write));
+          await staysPut(frame, 'its card moved while out of view', async () => {
+            await update('SA-7', { status: 'blocked' });
+            await inColumn('SA-7', 'blocked');
+          });
+          // Into a collapsed column, its card goes: the keyboard is still among the cards.
+          await update('SA-9', { status: 'in_progress' });
+          await inColumn('SA-9', 'in_progress');
+          await frame.evaluate((sel) => document.querySelector(sel).focus({ preventScroll: true }), at('SA-9'));
+          const { top } = await cardPlace(frame);
+          await update('SA-9', { status: 'done' });
+          await waitFor('SA-9 to be counted in Done', async () => (await frame.$eval(`${heading('done')} .n`, (e) => e.textContent)) === '1', 15_000);
+          const after = await cardPlace(frame);
+          assert(/^(SA|TWO)-\d+$/.test(after.on) && Math.abs(after.top - top) <= 1, `with its card gone the keyboard is at ${JSON.stringify(after)}`);
+
+          // A control with the keyboard keeps it.
+          for (const [sel, on] of [['[data-project="TWO"]', 'TWO'], ['[data-layout="cards"]', 'cards'], ['#lanes', 'lanes'], [heading('blocked'), 'blocked']]) {
+            await frame.focus(sel);
+            assert((await cardPlace(frame)).on === on, `${sel} did not take the keyboard`);
+            await staysPut(frame, `the keyboard on ${sel}`, () => changeOnDisk(frame, write));
+          }
+
+          // What the user does brings their card back: a filter, a lane per project, a project chip, another layout.
+          const back = async (what, act) => {
+            await frame.focus(at('SA-3'));
+            await scrollCardsTo(frame, CARDS_AWAY);
+            assert(!(await cardPlace(frame)).shown, `SA-3 is still on screen before ${what}`);
+            await act();
+            await waitFor(`${what} to bring SA-3 back`, () =>
+              frame.$eval(at('SA-3'), (e) => {
+                const list = document.querySelector('main#list').getBoundingClientRect();
+                const r = e.getBoundingClientRect();
+                return r.top >= list.top + document.querySelector('.head').offsetHeight - 1 && r.bottom <= list.bottom + 1;
+              }), 5_000);
+          };
+          await back('a filter', () => typeFilter(frame, 'synthetic'));
+          await back('a lane per project', () => frame.click('#lanes'));
+          await back('one lane', () => frame.click('#lanes'));
+          await back('a project chip', () => frame.click('[data-project="SA"]'));
+          await back('the list and the cards again', async () => {
+            await showAs(frame, 'list');
+            assert(await frame.$eval('.item[data-key="SA-3"]', (e) => e.getBoundingClientRect().top < innerHeight && e.tabIndex === 0), "the list is not at SA-3's row");
+            await showAs(frame, 'cards');
+          });
+        });
+      },
+    },
+    {
+      name: 'vault-cards-hidden-and-back',
+      prompt: 'E2E vault cards hidden and back',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame) => {
+          await frame.click('#lanes');
+          await frame.click(heading('done'));
+          await typeFilter(frame, 'synthetic');
+          await frame.focus(at('SA-3'));
+          await scrollCardsTo(frame, CARDS_AWAY);
+          assert(!(await cardPlace(frame)).shown, 'SA-3 is still on screen');
+          // The page saves its place on the scroll event.
+          await new Promise((r) => setTimeout(r, 300));
+          await openItemFromPalette(ctx, 'SA-5');
+          await itemPanel(ctx, 'SA-5');
+          await waitFor("the tab's page to go", () => frame.isDetached(), 10_000);
+          await tabs(ctx, 'Agent Vault').first().click();
+          const again = await vaultTab(ctx, at('SA-3'), 'its cards');
+          await waitFor('the keyboard back on SA-3', async () => (await cardPlace(again)).on === 'SA-3', 10_000);
+          await waitFor('the update to end', async () => !/Updating/.test(await again.$eval('#summary', (e) => e.textContent)), 15_000);
+          const after = await cardPlace(again);
+          assert(Math.abs(after.top - CARDS_AWAY) <= 1, `the cards came back at ${JSON.stringify(after)}, not scrolled to ${CARDS_AWAY}`);
+          assert((await again.inputValue('#q')) === 'synthetic' && (await again.getAttribute('#lanes', 'aria-pressed')) === 'true', 'the filter or the lanes did not come back');
+          assert((await again.getAttribute(heading('done'), 'aria-expanded')) === 'true', 'Done came back collapsed');
+        });
+      },
+    },
+    {
+      name: 'vault-cards-narrow',
+      prompt: 'E2E vault cards narrow',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write) => {
+          await write((svc) => svc.updateItem('SA-8', { status: 'blocked' }));
+          await waitFor('SA-8 in Blocked', async () => (await cardKeys(frame, 'blocked')).includes('SA-8'), 15_000);
+          await runCommand(ctx, 'View: New Editor Group to the Right');
+          await waitFor('the columns to need scrolling', async () => (await cardPlace(frame)).maxLeft > 300, 10_000).catch(async () => {
+            throw new Error(`the cards are at ${JSON.stringify(await cardPlace(frame))}`);
+          });
+          const widths = await frame.$$eval('.col-head', (els) => els.map((e) => [e.getAttribute('aria-expanded'), Math.round(e.getBoundingClientRect().width)]));
+          assert(widths.every(([open, w]) => w >= (open === 'true' ? 220 : 132)), `the columns are ${JSON.stringify(widths)} wide`);
+          const cutHeads = await frame.$$eval('.col-head .label', (els) => els.filter((e) => e.scrollWidth > e.clientWidth).map((e) => e.textContent));
+          assert(!cutHeads.length, `these headings are cut off: ${cutHeads}`);
+
+          // The arrow keys bring the next column in; the cards stay under their headings.
+          await frame.focus(at('SA-1'));
+          await scrollCardsTo(frame, 0);
+          await pressTo(ctx, frame, 'ArrowRight', 'in_progress');
+          await pressTo(ctx, frame, 'ArrowRight', 'in_review');
+          await pressTo(ctx, frame, 'ArrowRight', 'blocked');
+          await pressTo(ctx, frame, 'ArrowDown', 'SA-8');
+          const lined = await frame.evaluate(([card, head]) => Math.abs(document.querySelector(card).closest('.cell').getBoundingClientRect().left - document.querySelector(head).getBoundingClientRect().left), [at('SA-8'), heading('blocked')]);
+          assert(lined <= 1, `the cards are ${lined}px off their heading`);
+
+          // A change on disk scrolls sideways no more than it does down, with the card in view or not.
+          await staysPut(frame, 'a change with SA-8 in view', () => changeOnDisk(frame, write));
+          await scrollCardsTo(frame, 100, 40);
+          await staysPut(frame, 'a change with SA-8 off to the side', () => changeOnDisk(frame, write));
+
+          // Opening a column off to the side brings it in.
+          await frame.focus(heading('disregard'));
+          await scrollCardsTo(frame, 0, 0);
+          assert(!(await cardPlace(frame)).shown, 'Disregard is still on screen');
+          await ctx.page.keyboard.press('Enter');
+          await waitFor('Disregard to open, on screen', async () => (await frame.getAttribute(heading('disregard'), 'aria-expanded')) === 'true' && (await cardPlace(frame)).shown, 5_000).catch(async () => {
+            throw new Error(`Disregard is at ${JSON.stringify(await cardPlace(frame))}`);
+          });
         });
       },
     },

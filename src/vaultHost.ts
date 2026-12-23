@@ -9,7 +9,19 @@ import type {
   VaultService,
   VaultSnapshot,
 } from '../vendor/vault/host.cjs';
-import type { backlogOrder, boardColumns, classifyOpen, isClosed, isHandoff, ITEM_TYPES, PRIORITIES, STATUSES, TRANSITIONS } from '../vendor/vault/rules.cjs';
+import type {
+  backlogOrder,
+  boardColumns,
+  boardLanes,
+  classifyOpen,
+  isClosed,
+  isHandoff,
+  ITEM_TYPES,
+  PRIORITIES,
+  STATUSES,
+  TRANSITIONS,
+  visibleBoardStatuses,
+} from '../vendor/vault/rules.cjs';
 import { FolderProbe, vaultFolderProblem, vaultFolderState, VaultFolderState } from './vaultServer';
 import { buildLinkIndex, LinkIndex } from './vaultSessionLinks';
 
@@ -38,6 +50,9 @@ export interface VaultRules {
   /** Parents followed by their children, siblings in the order given (the vault tab's Parent grouping, SA-496). */
   backlogOrder: typeof backlogOrder;
   boardColumns: typeof boardColumns;
+  /** The desktop app's board, in one lane or one per project, and its columns' order (the vault tab's cards, SA-497). */
+  boardLanes: typeof boardLanes;
+  visibleBoardStatuses: typeof visibleBoardStatuses;
   isClosed: typeof isClosed;
   /**
    * Whether a comment is a HANDOFF, by core's own rule (the item panel's pinned handoff, the transcript's vault chip).
