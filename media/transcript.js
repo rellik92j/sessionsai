@@ -1050,6 +1050,7 @@
       // A question card being answered is drawn again whenever the chat changes: what was picked and typed stays.
       const kept = askKeep();
       const noted = noteKeep();
+      const control = cardControlKeep();
       const focusedTop = () => (chatLive.contains(document.activeElement) ? document.activeElement.getBoundingClientRect().top : undefined);
       // Scrolled up, the browser holds what is at the top of the view, unless this draw replaces it: then the page would
       // jump, so the control the reader is on is held instead.
@@ -1059,6 +1060,7 @@
       keepHooksOpen(chatLive);
       askRestore(kept);
       noteRestore(noted);
+      cardControlRestore(control);
       if (saved.asks && !chatLive.querySelector('.chat-ask.pending')) askSave();
       syncAskCards();
       if (following) scrollPageTo(pageHeight());
@@ -1167,17 +1169,12 @@
       });
       const f = document.activeElement;
       const focus = f && chatLive.contains(f) && f.matches('.chat-ask input') ? { key: askKey(f), start: f.selectionStart, end: f.selectionEnd } : undefined;
-      // A pager button that had the keyboard gets it back too.
-      const nav = f && chatLive.contains(f) && f.closest('.ask-pager') ? { request: f.closest('.chat-ask').dataset.request, dir: f.dataset.askNav } : undefined;
-      return { inputs, focus, nav };
+      return { inputs, focus };
     }
 
     function askRestore(kept) {
       // The question shown first: a hidden input cannot take the focus back.
       chatLive.querySelectorAll('.chat-ask.pending').forEach(askShow);
-      if (kept.nav) {
-        [...chatLive.querySelectorAll('.chat-ask.pending')].find((c) => c.dataset.request === kept.nav.request)?.querySelector(`.ask-pager [data-ask-nav="${kept.nav.dir}"]`)?.focus({ preventScroll: true });
-      }
       chatLive.querySelectorAll('.chat-ask.active input').forEach((i) => {
         const v = kept.inputs.get(askKey(i));
         if (v === undefined) return;
@@ -1313,6 +1310,37 @@
       b.dataset.sent = '1';
       if (how === 'submit' && !picks.every((p) => p.skipped)) vscode.postMessage({ command: 'chatAnswer', requestId: card.dataset.request, picks });
       else vscode.postMessage({ command: 'chatPermission', requestId: card.dataset.request, allow: false });
+    }
+
+    // ---------- the keyboard on a waiting card drawn again (SA-508) ----------
+
+    /** What says which of a card's buttons one is, and so what a press of it does. */
+    const CARD_CONTROL_KEYS = ['perm', 'planMode', 'permDiff', 'denyNote', 'ask', 'askNav', 'askGo', 'askSkip'];
+    const cardControlKey = (el) => {
+      const does = CARD_CONTROL_KEYS.filter((k) => el.dataset[k] !== undefined).map((k) => `${k}=${el.dataset[k]}`);
+      // A plan's own links and code blocks have none of these: what they say.
+      return `${el.tagName} ${does.length ? does.join(' ') : el.textContent}`;
+    };
+    const cardControlsLike = (card, tag, key) => [...card.getElementsByTagName(tag)].filter((el) => cardControlKey(el) === key);
+
+    /** The waiting card's control that has the keyboard, for cardControlRestore. Its inputs are askKeep's and noteKeep's. */
+    function cardControlKeep() {
+      const f = document.activeElement;
+      const card = f && chatLive.contains(f) ? f.closest('.chat-permission.pending') : null;
+      // One turned off was just pressed: the card is being answered.
+      if (!card || f.disabled || f.tagName === 'INPUT') return undefined;
+      const key = cardControlKey(f);
+      return { request: card.dataset.request, tag: f.tagName, key, nth: cardControlsLike(card, f.tagName, key).indexOf(f) };
+    }
+
+    /**
+     * Gives the keyboard back to the same control of the same waiting request, and to nothing else: on another request's
+     * card, or another button, the next Enter would answer what the user has not read.
+     */
+    function cardControlRestore(kept) {
+      if (!kept || document.activeElement !== document.body) return;
+      const card = [...chatLive.querySelectorAll('.chat-permission.pending')].find((c) => c.dataset.request === kept.request);
+      if (card) cardControlsLike(card, kept.tag, kept.key)[kept.nth]?.focus({ preventScroll: true });
     }
 
     // ---------- Deny with note on a permission card (SA-118) ----------
