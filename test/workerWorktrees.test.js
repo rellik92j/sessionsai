@@ -783,7 +783,7 @@ test("an item's status is found in a vault of more than 500 items, as it is on d
   // Closed on disk by another program; no waiting for the watcher.
   fs.writeFileSync(first, text.replace(/^status: .*$/m, 'status: done'));
   let snap;
-  const spied = { snapshot: async () => (snap = await host.snapshot()), item: (key) => host.item(key) };
+  const spied = { snapshot: async () => (snap = await host.snapshot()) };
   const statuses = await freshStatuses(spied, ['DEMO-1', 'DEMO-2', 'DEMO-999']);
   assert.deepEqual([...statuses], [['DEMO-1', 'done'], ['DEMO-2', 'todo'], ['DEMO-999', undefined]]);
   assert.ok(isClosed(statuses.get('DEMO-1')) && !isClosed(statuses.get('DEMO-999')));
