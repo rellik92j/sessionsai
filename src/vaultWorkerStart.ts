@@ -13,6 +13,7 @@ import {
   worktreeName,
 } from './vaultWorker';
 import { unsafeShellPath } from './copilotChat';
+import { normalizePath } from './format';
 import type { UsageLimits } from './usageLimits';
 import { withSlowNotice } from './vaultItemEdits';
 import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAGE_WARN_DEFAULTS, windowText } from './workerUsageGate';
@@ -108,20 +109,24 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 
 const CHOOSE = '\0choose';
 
+/** An item across vaults: another vault can have an item with the same key (SA-547). */
+const startId = (vault: string | undefined, key: string) => `${vault === undefined ? '' : normalizePath(vault)}\0${key}`;
+
 export class WorkerStarter {
-  /** Item key -> when a worker was last started on it, in this window. */
+  /** `startId` -> when a worker was last started on that item, in this window. */
   private readonly starts = new Map<string, number>();
-  /** Keys being started now, so a double click starts one. */
+  /** The `startId`s being started now, so a double click starts one. */
   private readonly busy = new Set<string>();
 
   constructor(private readonly deps: WorkerStartDeps) {}
 
   /** Runs the whole flow for `key`; true when a session started. */
   async start(key: string): Promise<boolean> {
-    if (this.busy.has(key)) {
+    const id = startId(this.deps.vaultFolder(), key);
+    if (this.busy.has(id)) {
       return false;
     }
-    this.busy.add(key);
+    this.busy.add(id);
     try {
       return await this.run(key);
     } catch (err) {
@@ -129,7 +134,7 @@ export class WorkerStarter {
       this.deps.warn(`Could not start a worker on ${key}: ${message(err)}`);
       return false;
     } finally {
-      this.busy.delete(key);
+      this.busy.delete(id);
     }
   }
 
@@ -151,7 +156,7 @@ export class WorkerStarter {
       return false;
     }
     const d = this.deps;
-    const minutes = recentStart(this.starts, key, d.now());
+    const minutes = recentStart(this.starts, startId(d.vaultFolder(), key), d.now());
     if (minutes !== undefined) {
       const AGAIN = 'Start Another';
       const ago = minutes < 1 ? 'less than a minute ago' : minutes === 1 ? '1 minute ago' : `${minutes} minutes ago`;
@@ -305,7 +310,7 @@ export class WorkerStarter {
     if (!ok) {
       return false;
     }
-    this.starts.set(key, d.now());
+    this.starts.set(startId(vault, key), d.now());
     d.record?.({ event: 'vault-start-worker', key, how, cwd, agent: agent ?? null });
     const parts = [`Started a worker on ${key}${agent ? ` as ${agent}` : ''}${how === 'terminal' ? ' in a terminal' : ''}, in ${cwd}.`];
     if (relative.length) {

@@ -354,6 +354,36 @@ test('a second start within 15 minutes asks first', async () => {
   assert.equal(calls.start.length, 1);
 });
 
+test("another vault's item with the same key is not taken for the one just started (SA-547)", async () => {
+  let vault = VAULT;
+  const { starter, calls } = harness({ vault: () => vault });
+  assert.equal(await starter.start('DEMO-2'), true);
+  vault = path.join(path.dirname(VAULT), 'other-vault');
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.equal(calls.ask.length, 0, 'nothing was asked about the first vault');
+  assert.equal(calls.start.length, 2);
+  vault = VAULT;
+  assert.equal(await starter.start('DEMO-2'), false);
+  assert.match(calls.ask[0].message, /started on DEMO-2 less than a minute ago/);
+});
+
+test("a start under way in one vault does not stop another vault's item with the same key (SA-547)", async () => {
+  let vault = VAULT;
+  let release;
+  const h = harness({ vault: () => vault });
+  const start = h.starter.deps.start;
+  h.starter.deps.start = (how, o) => new Promise((resolve) => (release = () => resolve(start(how, o))));
+  const first = h.starter.start('DEMO-2');
+  while (!release) await new Promise((r) => setImmediate(r));
+  assert.equal(await h.starter.start('DEMO-2'), false, 'a double click starts one');
+  h.starter.deps.start = start;
+  vault = path.join(path.dirname(VAULT), 'other-vault');
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  release();
+  assert.equal(await first, true);
+  assert.equal(h.calls.ask.length, 0);
+});
+
 // ---------- the usage warning (SA-460) ----------
 
 const HIGH = () => ({ limits: { at: 1_000_000, windows: [{ id: 'five_hour', usedPct: 90, resetsAt: 1_000_000 + 3_600_000 }, { id: 'seven_day', usedPct: 40 }] } });

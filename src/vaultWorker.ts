@@ -224,8 +224,8 @@ export function relativeHookCommands(settings: Json | undefined): string[] {
   return out;
 }
 
-/** Minutes since a start on `key` that is still recent, or undefined. */
-export function recentStart(starts: ReadonlyMap<string, number>, key: string, now: number, windowMs = RECENT_START_MS): number | undefined {
-  const at = starts.get(key);
+/** Minutes since a start on the item `id` that is still recent, or undefined. */
+export function recentStart(starts: ReadonlyMap<string, number>, id: string, now: number, windowMs = RECENT_START_MS): number | undefined {
+  const at = starts.get(id);
   return at !== undefined && now - at >= 0 && now - at < windowMs ? Math.floor((now - at) / 60_000) : undefined;
 }
