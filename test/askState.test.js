@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
-const { HANDOVER_MS, isHandover, isOwnNote, readAskState } = require('../media/askState.js');
+const { HANDOVER_MS, isHandover, isOwnNote, readAskState, readDenyNote } = require('../media/askState.js');
 
 test('what the page saved comes back whole', () => {
   const { cards, inputs } = readAskState({
@@ -50,6 +50,14 @@ test('a note is only for the session that left it, under either of its names, an
     assert.ok(!isOwnNote(odd, ['claude:a']), JSON.stringify(odd));
     assert.ok(!isHandover(odd, ['claude:a'], now), JSON.stringify(odd));
   }
+});
+
+test('an open deny note comes back for its own session, and only whole (SA-550)', () => {
+  const note = { sessions: ['claude:a'], request: 'r1', value: 'Not now.' };
+  assert.deepEqual(readDenyNote(note, ['claude:a']), { request: 'r1', value: 'Not now.' });
+  assert.deepEqual(readDenyNote({ ...note, value: '' }, ['claude:a']), { request: 'r1', value: '' });
+  for (const odd of [undefined, null, 'text', [], {}, { ...note, request: 1 }, { ...note, value: null }, { ...note, sessions: undefined }]) assert.equal(readDenyNote(odd, ['claude:a']), undefined, JSON.stringify(odd));
+  assert.equal(readDenyNote(note, ['claude:b']), undefined, 'another session');
 });
 
 test('transcript.js reads its saved cards only through it', () => {

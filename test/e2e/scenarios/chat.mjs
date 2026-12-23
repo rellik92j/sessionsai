@@ -7769,6 +7769,101 @@ const SCENARIOS = [
     },
   },
   {
+    // An open Deny with note box, with the keyboard elsewhere as the whole page is loaded again, is still open with its
+    // text, and the keyboard stays where it was (SA-550). It comes back for the same waiting request only.
+    name: 'deny-note-kept-page-load',
+    prompt: 'E2E an open deny note and a page load',
+    async run(ctx) {
+      const onPage = async (fn, arg) => (await transcript(ctx)).evaluate(fn, arg);
+      const noteText = `${WAITING_CARD} input[data-deny-text]`;
+      const noteOpen = `${WAITING_CARD} button[data-deny-note="open"]`;
+      const reload = async (what) => {
+        await onPage(() => {
+          window.__e2eOld = true;
+          document.querySelector('.topbar [data-cmd="refresh"]').click();
+        });
+        await waitFor(`the whole page to be loaded again (${what})`, async () => onPage((s) => !window.__e2eOld && !!document.querySelector(s), WAITING_CARD).catch(() => false), 10_000);
+        await new Promise((r) => setTimeout(r, 500));
+      };
+      const note = () =>
+        onPage((s) => {
+          const card = document.querySelector(s);
+          const text = card.querySelector('input[data-deny-text]');
+          return {
+            open: !card.querySelector('.perm-note').hidden,
+            value: text.value,
+            canSend: !card.querySelector('button[data-deny-note="send"]').disabled,
+            keyboard: card.contains(document.activeElement),
+            caret: text.selectionStart,
+            fromEnd: Math.round(document.body.scrollHeight - document.body.clientHeight - document.body.scrollTop),
+          };
+        }, WAITING_CARD);
+      const kept = async (value, what) => {
+        const n = await note();
+        assert(n.open && n.value === value && n.canSend === !!value, `${what}: the note box after the load: ${JSON.stringify(n)}`);
+        assert(!n.keyboard, `${what}: the page loaded again put the keyboard in the card: ${JSON.stringify(n)}`);
+        assert(n.fromEnd <= 2, `${what}: the page loaded again is ${n.fromEnd} px from its end`);
+      };
+      const closed = async (what) => {
+        const n = await note();
+        assert(!n.open && !n.value, `${what}: the note box after the load: ${JSON.stringify(n)}`);
+      };
+
+      await chatHere(await openTranscript(ctx));
+      await send(await transcript(ctx), 'Run a command that needs permission.');
+      await waitInTranscript(ctx, noteOpen, 'the permission card');
+      await new Promise((r) => setTimeout(r, 2_500));
+      await click(ctx, noteOpen);
+      await (await transcript(ctx)).fill(noteText, 'Not now.');
+      await (await transcript(ctx)).focus('#composer-input');
+      await reload('the keyboard in the message box');
+      await kept('Not now.', 'the keyboard in the message box');
+      assert(await focusActivityBar(ctx), 'the activity bar did not take the keyboard');
+      await reload('the keyboard in the activity bar');
+      await kept('Not now.', 'the keyboard in the activity bar');
+      assert(await ctx.page.evaluate(() => !!document.activeElement?.closest('.part.activitybar')), `the page loaded again took the keyboard out of the activity bar, to ${await workbenchActive(ctx)}`);
+
+      // The keyboard in the box, and the page that goes finds no page waiting, as when the new one is slow to load: what
+      // was typed is still there, from the tab's saved state, with the keyboard and the caret.
+      await onPage((s) => {
+        window.focus();
+        document.querySelector(s).focus();
+        document.querySelector(s).setSelectionRange(3, 3);
+        const getItem = Storage.prototype.getItem;
+        Storage.prototype.getItem = function (key) {
+          return key === 'sessionsai.cardFocusWaiting' ? null : getItem.call(this, key);
+        };
+      }, noteText);
+      await waitFor('the page to have the keyboard', () => onPage(() => document.hasFocus()), 5_000);
+      await reload('no page waiting');
+      const slow = await note();
+      assert(slow.open && slow.value === 'Not now.' && slow.keyboard && slow.caret === 3, `no page waiting: the note box after the load: ${JSON.stringify(slow)}`);
+
+      // Closed, it stays closed. Another request's card does not get the note.
+      await click(ctx, `${WAITING_CARD} button[data-deny-note="cancel"]`);
+      await (await transcript(ctx)).focus('#composer-input');
+      await reload('the note cancelled');
+      await closed('the note cancelled');
+      await click(ctx, noteOpen);
+      await onPage((s) => (document.querySelector(s).dataset.request = 'req-e2e-another'), WAITING_CARD);
+      await (await transcript(ctx)).fill(noteText, 'For another request.');
+      await (await transcript(ctx)).focus('#composer-input');
+      await reload('another request');
+      await closed('another request');
+
+      // The note that came back is sent as any is.
+      await click(ctx, noteOpen);
+      await (await transcript(ctx)).fill(noteText, 'Use the scratch folder instead.');
+      await (await transcript(ctx)).focus('#composer-input');
+      await reload('before the note is sent');
+      await kept('Use the scratch folder instead.', 'before the note is sent');
+      await click(ctx, `${WAITING_CARD} button[data-deny-note="send"]`);
+      const answer = await waitEvent(ctx.s, ctx.id, 'permission-answered', undefined, 5_000);
+      assert(answer.behavior === 'deny' && answer.message.endsWith('said: Use the scratch folder instead.'), `the stand-in got ${JSON.stringify(answer)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+    },
+  },
+  {
     // Every transcript tab of a window shares the storage a page leaves its card's keyboard in (SA-551). A tab closed with
     // the keyboard on its card leaves it for no other session, here one whose card has the same request id, and leaves
     // nothing of what was typed.

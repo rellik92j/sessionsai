@@ -1062,6 +1062,7 @@
       noteRestore(noted);
       cardControlRestore(control);
       if (saved.asks && !chatLive.querySelector('.chat-ask.pending')) askSave();
+      if (saved.denyNote && !noteKeep()) noteSave();
       syncAskCards();
       if (following) scrollPageTo(pageHeight());
       const now = was === undefined ? undefined : focusedTop();
@@ -1343,6 +1344,9 @@
       if (card) cardControlsLike(card, kept.tag, kept.key)[kept.nth]?.focus({ preventScroll: true });
     }
 
+    /** What this tab's session goes by. A new session's first page has another key than the pages after it. */
+    const tabSessions = [document.body.dataset.session, document.body.dataset.adoptedFrom].filter(Boolean);
+
     // ---------- Deny with note on a permission card (SA-118) ----------
 
     /** The open note box of the waiting card, what is typed in it and whether it has the focus, kept across redraws. */
@@ -1368,6 +1372,18 @@
       }
     }
 
+    /**
+     * Keeps the open note box in the tab's saved state, as askSave does a question card's picks: a page loaded again has
+     * it wherever the keyboard is (SA-550).
+     */
+    function noteSave() {
+      const note = noteKeep();
+      if (note) saved.denyNote = { sessions: tabSessions, request: note.request, value: note.value };
+      else if (saved.denyNote) delete saved.denyNote;
+      else return;
+      vscode.setState({ ...saved });
+    }
+
     // ---------- the keyboard on a waiting card when the whole page is loaded again (SA-517) ----------
 
     // The first tool call in a session's log does that. The page that goes writes down which control had the keyboard as
@@ -1379,8 +1395,6 @@
     // page waiting to take this one's place has said so: a closed tab leaves none of it behind.
     const CARD_FOCUS = 'sessionsai.cardFocus';
     const CARD_FOCUS_WAITING = 'sessionsai.cardFocusWaiting';
-    /** What this tab's session goes by. A new session's first page has another key than the pages after it. */
-    const tabSessions = [document.body.dataset.session, document.body.dataset.adoptedFrom].filter(Boolean);
 
     /** Takes a note out of the storage. Undefined unless this tab's own session left it, a moment ago. */
     function handoverTake(name) {
@@ -1436,7 +1450,9 @@
       const following = pageHeight() - (pageTop() + pageView()) <= 80;
       // What was typed is not in every note: then it is what this page has already, from the tab's saved state.
       askRestore({ focus: kept.ask.focus, inputs: kept.ask.inputs ? new Map(kept.ask.inputs) : askKeep().inputs });
-      noteRestore(kept.note && { value: '', ...kept.note });
+      const note = noteKeep();
+      noteRestore(kept.note && { value: note?.request === kept.note.request ? note.value : '', ...kept.note });
+      noteSave();
       cardControlRestore(kept.control);
       if (following) scrollPageTo(pageHeight());
     }
@@ -1458,6 +1474,7 @@
       const i = box.querySelector('input[data-deny-text]');
       if (i) i.value = '';
       noteUpdate(card);
+      noteSave();
       card.querySelector('button[data-deny-note="open"]')?.focus();
     }
 
@@ -1477,6 +1494,8 @@
       liveTouched(card);
       keepKeyboardInChat();
       b.dataset.sent = '1';
+      delete saved.denyNote;
+      vscode.setState({ ...saved });
       vscode.postMessage({ command: 'chatDenyNote', requestId: card.dataset.request, note });
     }
 
@@ -1536,13 +1555,17 @@
         const b = e.target.closest('button[data-deny-note]');
         const card = b?.closest('.chat-permission.active');
         if (!card || b.disabled) return;
-        if (b.dataset.denyNote === 'open') noteOpen(card, true);
-        else if (b.dataset.denyNote === 'cancel') noteClose(card);
+        if (b.dataset.denyNote === 'open') {
+          noteOpen(card, true);
+          noteSave();
+        } else if (b.dataset.denyNote === 'cancel') noteClose(card);
         else noteSend(card);
       });
       chatLive?.addEventListener('input', (e) => {
         const card = e.target.matches('input[data-deny-text]') && e.target.closest('.chat-permission.active');
-        if (card) noteUpdate(card);
+        if (!card) return;
+        noteUpdate(card);
+        noteSave();
       });
       chatLive?.addEventListener('keydown', (e) => {
         if (e.isComposing || !e.target.matches('.chat-permission.active input[data-deny-text]')) return;
@@ -1637,6 +1660,8 @@
       if (chatLive) {
         patchLive(chat.live || '');
         askRestore({ inputs: askSaved.inputs });
+        noteRestore(window.SessionsAskState.readDenyNote(saved.denyNote, tabSessions));
+        noteSave();
         window.addEventListener('pagehide', cardFocusLeave);
         if (document.hasFocus()) cardFocusTake();
         else {

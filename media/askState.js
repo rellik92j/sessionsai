@@ -42,5 +42,9 @@
   /** The same for a note only the page loaded in the writer's place may use: written within HANDOVER_MS before `now`. */
   const isHandover = (note, sessions, now) => isOwnNote(note, sessions) && Number.isFinite(note.at) && note.at <= now && now - note.at <= HANDOVER_MS;
 
-  return { HANDOVER_MS, isHandover, isOwnNote, readAskState };
+  /** The open Deny with note box a tab of `sessions` kept (SA-550): its request, and what was typed in it. */
+  const readDenyNote = (note, sessions) =>
+    isOwnNote(note, sessions) && typeof note.request === 'string' && typeof note.value === 'string' ? { request: note.request, value: note.value } : undefined;
+
+  return { HANDOVER_MS, isHandover, isOwnNote, readAskState, readDenyNote };
 });
