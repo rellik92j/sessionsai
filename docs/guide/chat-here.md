@@ -33,7 +33,7 @@ Unlike Claude Code in the terminal, where a message typed mid-turn reaches Claud
 If you'd rather Claude see it sooner, press **Send now** (the paper-plane button) on that message while Claude is working. It goes to Claude Code at once:
 
 - If a tool call is running, Claude reads the message when that tool finishes, inside the same turn, and one reply answers both.
-- If Claude is only writing text, the message runs as its own turn as soon as the reply ends, ahead of the other queued messages.
+- If Claude is only writing text, the message runs as its own turn as soon as the reply ends, ahead of the other queued messages. If you send several this way, Claude Code runs them together as one turn, except skills and commands, which each run on their own.
 
 A sent message shows **sent, reaches Claude after the running tool** and has no Edit or Remove any more, because Claude Code can't give it back. **Stop** doesn't bring it back either: the running turn stops and the sent message runs next. Once Claude has read it, the transcript shows it once, marked **sent mid-turn** when it joined the running turn. Send now is for Claude Code sessions only.
 
