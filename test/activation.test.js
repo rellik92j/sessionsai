@@ -1781,6 +1781,81 @@ test('Copy Resume Command upper-cases a lowercase drive letter on Windows', asyn
   }
 });
 
+test('Copy Resume Command leaves out a folder a shell could act on, for both tools, and says so (SA-566)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copy-folder-'));
+  const projectsDir = path.join(root, 'claude');
+  const copilotDir = path.join(root, 'copilot');
+  const vault = path.join(root, 'vault');
+  const at = '2026-11-19T09:00:00.000Z';
+  const base = process.platform === 'win32' ? 'C:\\work\\' : '/work/';
+  const ORDINARY = `${base}R&D [caf\u00e9] (new) u\u0308ber`;
+  const BAD = `${base}$(echo HIT)`;
+  const sessions = { ok: ORDINARY, bad: BAD };
+  try {
+    fs.mkdirSync(path.join(vault, 'items'), { recursive: true });
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    for (const [id, cwd] of Object.entries(sessions)) {
+      writeSession(path.join(projectsDir, `work-${id}`), `claude-${id}`, [{ type: 'user', message: { content: `A session in the ${id} folder` }, cwd, timestamp: at }]);
+      const dir = path.join(copilotDir, 'session-state', `copilot-${id}`);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'workspace.yaml'), `id: copilot-${id}\ncwd: ${JSON.stringify(cwd)}\nsummary: "A session in the ${id} folder"\n`);
+      const events = [
+        { type: 'session.start', data: { sessionId: `copilot-${id}`, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd } }, id: 'e-1', timestamp: at },
+        { type: 'user.message', data: { content: `A session in the ${id} folder` }, id: 'e-2', timestamp: at },
+      ];
+      fs.writeFileSync(path.join(dir, 'events.jsonl'), events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+    }
+    const state = {
+      projectsDir,
+      globalStorage: path.join(root, 'storage'),
+      memento: {},
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), 'agentVault.folder': vault, 'agentVault.giveToSessions': false },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const copied = [];
+    vscode.env.clipboard.writeText = async (t) => copied.push(t);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => void warnings.push(m);
+
+    // The agent vault server's config file never goes on a copied line, so the line is the same with the server on.
+    for (const server of [false, true]) {
+      state.config['agentVault.giveToSessions'] = server;
+      for (const [source, tool] of [['claude', 'claude'], ['copilot-cli', 'copilot']]) {
+        const what = `${tool}, server ${server ? 'on' : 'off'}`;
+        await state.commands['claudeSessions.copyResumeCommand']({ sessionKey: `${source}:${tool}-ok` });
+        assert.deepEqual(copied.splice(0), [`cd "${ORDINARY}" && ${tool} --resume ${tool}-ok`], what);
+        assert.deepEqual(warnings, [], what);
+
+        await state.commands['claudeSessions.copyResumeCommand']({ sessionKey: `${source}:${tool}-bad` });
+        assert.deepEqual(copied.splice(0), [`${tool} --resume ${tool}-bad`], what);
+        assert.equal(warnings.length, 1, what);
+        assert.match(warnings.pop(), /folder has "\$", which a shell could act on, so the resume command was copied without the cd/);
+
+        // The transcript's ⌄ menu shows the line it copies, and runs the same command.
+        await state.commands['claudeSessions.openTranscript']({ sessionKey: `${source}:${tool}-bad` });
+        let entry;
+        state.pick = (items) => (entry = items.find((i) => i.label === '$(terminal) Copy resume command'));
+        await state.panels.at(-1).onMessage({ command: 'continueInNewSessionWithModel' });
+        assert.equal(entry.description, `${tool} --resume ${tool}-bad`, what);
+        assert.deepEqual(copied.splice(0), [entry.description], what);
+        assert.equal(warnings.splice(0).length, 1, what);
+      }
+    }
+    assert.deepEqual(state.errors, []);
+    assert.deepEqual(state.terminals, []);
+  } finally {
+    // A vault host left open keeps this file's process running (SA-494).
+    await deactivateBundle();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test(
   'every Claude Code and Copilot CLI launch starts in its folder with an upper-case drive letter on Windows',
   { skip: process.platform !== 'win32' && 'drive letters are Windows only' },
