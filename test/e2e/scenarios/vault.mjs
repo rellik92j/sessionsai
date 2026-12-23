@@ -198,7 +198,14 @@ async function withLongVault(ctx, fn) {
       await svc.createProject({ key: 'TWO', name: 'Second' });
       await svc.createItem({ project: 'TWO', summary: 'Synthetic other item' });
     });
-    return await withSetting(ctx, FOLDER, dir, () => fn(write, dir));
+    const since = Date.now();
+    return await withSetting(ctx, FOLDER, dir, () =>
+      fn(write, dir).catch(async (err) => {
+        // Only the items written since the scenario began, by it or by the extension: the vault has 81.
+        await ctx.failed(err, itemReport(ctx, since, () => write((svc) => svc.listItems({ limit: 500 }).items.filter((i) => Date.parse(i.updated) >= since))));
+        throw err;
+      }),
+    );
   } finally {
     await removeOtherVault(dir);
   }
@@ -4108,18 +4115,33 @@ function vaultFilterScenarios() {
  * the seeded items and the other scenarios' rows never change, and the edits (which cannot all be undone) go with it.
  */
 async function withThrowaway(ctx, summary, more, fn) {
+  const since = Date.now();
   let key;
   try {
     await withVault(ctx, async (view) => {
       key = await withOutsideWriter(ctx.s, async (svc) => (await svc.createItem({ project: 'DEMO', summary, ...more })).key);
       await waitFor(`${key} in the view`, () => view.$(`.row[data-key="${key}"]`).catch(() => null), 15_000);
       await view.click(`.row[data-key="${key}"]`);
-      await fn(await itemPanel(ctx, key), key);
+      await fn(await itemPanel(ctx, key), key).catch(async (err) => {
+        await ctx.failed(err, itemReport(ctx, since, async () => [await onDisk(ctx, key)]));
+        throw err;
+      });
     });
   } finally {
     if (key) await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false)).catch(() => undefined);
   }
 }
+
+/**
+ * For `ctx.failed`: the items `read` gives as their files have them, and the edits the extension finished since `since`.
+ * With what is on screen that tells a pick or a text that never landed, a write still running (no edit, no picker) and
+ * one refused (its outcome) apart.
+ */
+const itemReport = (ctx, since, read) => ({
+  onDisk: async () =>
+    (await read()).map(({ key, status, priority, assignee, labels, summary, description, comments }) => ({ key, status, priority, assignee: assignee ?? null, labels, summary, description: (description ?? '').slice(0, 200), comments: (comments ?? []).length })),
+  edits: () => events(ctx.s).filter((e) => e.event === 'vault-edit' && e.t >= since).map((e) => ({ key: e.key, op: e.op, outcome: e.outcome })),
+});
 
 /** Waits for the quick pick titled `title` and returns its rows' text. */
 async function pickerRows(ctx, title) {

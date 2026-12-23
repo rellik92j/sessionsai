@@ -589,6 +589,107 @@ export async function scrolledWebviews(page) {
   );
 }
 
+// ---------- what a failure looked like ----------
+
+/** `work`'s result, or what went wrong with it: an error, or no answer in `ms`. Never throws. */
+const settled = (work, ms = 5_000) => {
+  let timer;
+  const late = new Promise((r) => (timer = setTimeout(() => r(`no answer in ${ms} ms`), ms)));
+  return Promise.race([Promise.resolve().then(work).catch((err) => `unknown: ${err.message}`), late]).finally(() => clearTimeout(timer));
+};
+
+/**
+ * Keeps every notification VS Code shows from here on, for `whatShows`: a toast hides itself after 10 to 15 s, so one
+ * that says why an edit was refused is gone by the time a 15 s wait for that edit runs out. Safe to call again.
+ */
+export async function recordToasts(page) {
+  await page
+    .evaluate(() => {
+      if (window.__e2eToasts) return;
+      window.__e2eToasts = [];
+      let shown = [];
+      setInterval(() => {
+        const now = [...document.querySelectorAll('.notifications-toasts .notification-list-item-message')].map((t) => (t.textContent || '').trim()).filter(Boolean);
+        for (const text of now) if (!shown.includes(text)) window.__e2eToasts.push({ t: Date.now(), text: text.slice(0, 300) });
+        shown = now;
+      }, 250);
+    })
+    .catch(() => undefined);
+}
+
+/**
+ * What the window shows, for a failure's report. `picker` is the open quick pick or input box: its title, what is
+ * typed in it, its message and its first rows; null when none is open. `toasts` are the notifications since `since`,
+ * with `at` in ms after it, those already hidden too (see `recordToasts`). `windowFocused` is the OS focus (see
+ * `focusState`), `active` the workbench's element with the keyboard, and `keyboardIn` the webview documents that have
+ * it, outermost first: the last one's `active` is where a key goes, unless it is an IFRAME, when no page has it.
+ */
+export async function whatShows(ctx, since) {
+  const [workbench, windowFocused, picker, toasts, frames] = await Promise.all([
+    settled(() => workbenchState(ctx.page)),
+    settled(() => windowHasFocus(ctx)),
+    settled(() =>
+      ctx.page.evaluate(() => {
+        const box = document.querySelector('.quick-input-widget');
+        if (!box || !box.getClientRects().length) return null;
+        const text = (sel) => (box.querySelector(sel)?.textContent || '').trim();
+        return {
+          title: text('.quick-input-title'),
+          typed: box.querySelector('.quick-input-box input')?.value ?? null,
+          message: text('.quick-input-message'),
+          rows: [...box.querySelectorAll('.quick-input-list .monaco-list-row')].slice(0, 12).map((r) => {
+            const tick = r.querySelector('input[type="checkbox"], [role="checkbox"]');
+            const ticked = tick && (tick.checked || tick.getAttribute('aria-checked') === 'true');
+            return `${ticked ? '[x] ' : ''}${(r.querySelector('.label-name')?.textContent || '').trim()}${r.classList.contains('focused') ? ' (focused)' : ''}`;
+          }),
+        };
+      }),
+    ),
+    settled(() => ctx.page.evaluate((from) => (window.__e2eToasts ?? []).filter((x) => x.t >= from).map((x) => ({ at: x.t - from, text: x.text })), since)),
+    settled(() =>
+      Promise.all(
+        ctx.page.frames().slice(1).map((f) =>
+          settled(
+            () =>
+              f.evaluate(() => {
+                if (!document.hasFocus()) return null;
+                const el = document.activeElement;
+                const app = document.querySelector('#app[data-key]');
+                return {
+                  page: app ? app.dataset.key : document.querySelector('main[aria-label]')?.getAttribute('aria-label') || document.title,
+                  active: el ? `${el.tagName}${el.id ? `#${el.id}` : ''}.${String(el.className).slice(0, 60)}` : null,
+                };
+              }),
+            2_000,
+          ),
+        ),
+      ),
+    ),
+  ]);
+  // Under Playwright the workbench's own hasFocus stays true whatever has the OS focus, so it is left out.
+  const { hasFocus, ...rest } = typeof workbench === 'object' ? workbench : { workbench };
+  return { picker, toasts, windowFocused: windowFocused ?? 'unknown', ...rest, keyboardIn: Array.isArray(frames) ? frames.filter((f) => f && typeof f === 'object') : frames };
+}
+
+/**
+ * Makes a scenario's `ctx.failed(err, more)`, which takes the screenshot `shot` and reads `whatShows` at the moment of a
+ * failure. A helper whose `finally` changes what is on screen (`withSetting` clears the vault folder) calls it before
+ * that; the runner calls it for a failure nobody reported. Only the first call counts, so a cleanup that fails too, or a
+ * scenario still running after its time ran out, does not replace the first picture. `more` maps names to functions
+ * whose results go in the report, such as the item's file. Resolves with `{ error, shows }`, and never throws.
+ */
+export function failureReporter(ctx, shot) {
+  const since = Date.now();
+  let first;
+  const report = async (err, more) => {
+    await settled(() => ctx.page.screenshot({ path: shot, timeout: 5_000 }), 6_000);
+    const shows = await whatShows(ctx, since);
+    for (const [name, read] of Object.entries(more)) shows[name] = await settled(read);
+    return { error: err.message, shows };
+  };
+  return (err, more = {}) => (first ??= report(err, more));
+}
+
 // ---------- what scenarios use ----------
 
 /** Polls `check` until it returns something truthy, or throws `what` after `timeout` ms. */
