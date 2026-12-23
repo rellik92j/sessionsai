@@ -160,16 +160,25 @@ Nothing is removed until you click. SessionsAI checks each worktree again just b
 - is locked (`git worktree lock`);
 - is open in a SessionsAI tab, a running terminal or the workspace, or holds a session that was active in the last hour. Only the tabs, terminals and folders of the VS Code window you are in count, so look in your other windows first.
 
-Two cases it can't get right. An open pull request is missed when its branch was pushed under another name and the worktree has since moved off the pushed commits, for example by amending them; the pushed commits stay on the remote. And when several commits were squashed into one and their remote branch is gone, the worktree is kept, since their subject lines are nowhere on the remote: remove it yourself with `git worktree remove`.
+In two cases it misses an open pull request, so the worktree can be removed (the pushed commits stay on the remote):
 
-When a worktree is kept, SessionsAI writes the reason to its **SessionsAI Chat** output. A worktree is removed with `git worktree remove`, never forced. Its branch is kept. If git can't delete the whole folder, for example because `node_modules` in it is a link to another folder, SessionsAI says so and leaves the rest for you to delete. SessionsAI only removes worktrees it made itself when it started a worker. Other worktrees, including any made before this feature, are never touched.
+- its branch was pushed under another name, and the worktree has since moved off the pushed commits, for example by amending them;
+- the worktree is on a detached HEAD whose commit is already merged, and the same remote branch then got more commits and a second pull request.
+
+In three cases it keeps a worktree whose work is finished:
+
+- **Several commits were squashed into one and their remote branch is gone.** Their subject lines are nowhere on the remote. Remove the worktree yourself with `git worktree remove`.
+- **The remote's default branch has another name than `main`, `master`, `dev` or `develop`, and your repo doesn't know it is the default.** SessionsAI then can't tell that the work is merged, and an open pull request on any later branch keeps the worktree. Run `git remote set-head origin -a` in the repo once to fix it.
+- **The worktree is exactly at the latest commit of a main branch that has an open pull request itself**, such as one from `dev` into `main`. It is kept until that pull request closes, or the branch moves on and your repo has fetched it.
+
+When a worktree is kept, SessionsAI writes the reason to its **SessionsAI Chat** output. A worktree is removed with `git worktree remove`, never forced. Its branch is kept. If git can't delete the whole folder, for example because `node_modules` in it is a link to another folder, SessionsAI says so and leaves the rest for you to delete. The same goes for a removal that was interrupted, for example because the computer shut down: git may still list that worktree, and `git worktree prune` clears the entry once you have deleted the folder. SessionsAI only removes worktrees it made itself when it started a worker. Other worktrees, including any made before this feature, are never touched.
 
 SessionsAI doesn't look for these two things, and they go with a removed worktree, so copy or commit them first if you need them:
 
 - **Gitignored files**, such as `node_modules`, a `.env` file, or a separate clone inside an ignored folder. A repo you made with `git init` inside a tracked folder goes too.
 - **Commits you left behind on a detached HEAD.** If you commit with no branch checked out and then check out something else, reset or amend, only the worktree's own reflog still has the old commit, and that is deleted with the worktree. Commits made on a branch stay in that branch's reflog.
 
-If a worker never starts because its tab closed first, its new worktree is removed straight away, but only while it still holds nothing but the commit it was made on.
+If a worker never starts because its tab closed first, its new worktree is removed straight away, but only while it still holds nothing but the commit it was made on. If that takes more than a second, a notification shows until it is done.
 
 ## Sessions and items
 

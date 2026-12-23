@@ -1081,6 +1081,7 @@ export function activate(context: vscode.ExtensionContext): void {
     record: e2eRecord,
     worktreeMade: (rec) => worktreeCleaner.add({ ...rec, createdAt: Date.now() }),
     discardWorktree: (repo, dir) => discardUnusedWorktree(repo, dir, workerGit),
+    discarding: (title, done) => void vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title }, () => done),
   });
 
   /**

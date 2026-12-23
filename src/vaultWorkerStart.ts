@@ -13,6 +13,7 @@ import {
   worktreeName,
 } from './vaultWorker';
 import type { UsageLimits } from './usageLimits';
+import { withSlowNotice } from './vaultItemEdits';
 import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAGE_WARN_DEFAULTS, windowText } from './workerUsageGate';
 
 /**
@@ -81,6 +82,8 @@ export interface WorkerStartDeps {
   worktreeMade?(rec: { path: string; repo: string; key: string }): Promise<void>;
   /** Removes the worktree of a start where nothing ran, if it holds only what was checked out; true when removed. */
   discardWorktree?(repo: string, dir: string): Promise<boolean>;
+  /** Shows `title` as a progress note until `done` settles: for a discard that takes more than a moment (SA-485). */
+  discarding?(title: string, done: Promise<void>): void;
   pick<T>(rows: PickRow<T>[], opts: { title: string; placeHolder: string }): Promise<PickRow<T> | undefined>;
   chooseFolder(title: string): Promise<string | undefined>;
   /** A modal question: the action chosen, or undefined for Cancel. */
@@ -266,7 +269,14 @@ export class WorkerStarter {
     const made = cwd !== where.repo;
     if (ok === 'closed') {
       // Nothing ran in it, so the worktree made for it goes again; one still holding anything is recorded (SA-459).
-      if (made && !(await d.discardWorktree?.(where.repo, cwd))) {
+      // The removal has no time limit, so one still running after a second says so.
+      const discarded =
+        made &&
+        (await withSlowNotice(
+          async () => (await d.discardWorktree?.(where.repo, cwd)) ?? false,
+          (done) => d.discarding?.(`Removing the worktree made for ${key}, whose worker never started…`, done),
+        ));
+      if (made && !discarded) {
         await d.worktreeMade?.({ path: cwd, repo: where.repo, key });
       } else if (made) {
         d.log(`Start a worker on ${key}: removed ${cwd}, the worktree made for a worker that never started.`);

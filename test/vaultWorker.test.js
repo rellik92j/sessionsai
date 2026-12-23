@@ -258,6 +258,37 @@ test('a start where nothing ran gives its worktree back; one whose message waits
   assert.equal(h.calls.made, undefined);
 });
 
+test('giving a worktree back shows a note only when it takes more than a moment, until it ends (SA-485)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = harness({ startOk: 'closed' });
+  const notes = [];
+  h.starter.deps.discarding = (title, done) => void notes.push({ title, done });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  t.mock.timers.tick(60_000);
+  assert.equal(notes.length, 0, 'a quick one shows nothing, then or later');
+
+  let finish;
+  const asked = new Promise((resolve) => {
+    h.starter.deps.discardWorktree = () => (resolve(), new Promise((r) => (finish = r)));
+  });
+  const started = h.starter.start('DEMO-2');
+  await asked;
+  await new Promise((r) => setImmediate(r));
+  t.mock.timers.tick(999);
+  assert.equal(notes.length, 0);
+  t.mock.timers.tick(1);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].title, /^Removing the worktree made for DEMO-2, whose worker never started/);
+  let ended = false;
+  void notes[0].done.then(() => (ended = true));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ended, false, 'the note stays while it runs');
+  finish(true);
+  assert.equal(await started, false);
+  await notes[0].done;
+  assert.equal(h.calls.made, undefined, 'removed, so never recorded');
+});
+
 test('an item assigned when read fresh is refused, naming the holder, and nothing is made', async () => {
   const { starter, calls } = harness({ item: { key: 'DEMO-2', project: 'DEMO', summary: 's', type: 'task', status: 'todo', assignee: 'ext-worker@b' } });
   assert.equal(await starter.start('DEMO-2'), false);
