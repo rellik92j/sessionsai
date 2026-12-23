@@ -77,6 +77,8 @@
 // settings' level.
 // "unlogged replay" in a message (any script) makes its isReplay echo name a uuid other than its log record's, and
 // come before the record is written, so the chat can only find the prompt in the log by its text.
+// "held replay" in a message (any script) makes the turn hold once the prompt is logged, before its isReplay echo, until
+// released as "until released" is (SA-502).
 // A message that starts with one of SKILLS is logged and echoed as the command's tags, with the skill's text after it
 // as a meta record, as Claude Code does.
 // While <CLAUDE_CONFIG_DIR>/e2e-session-start-hooks lists hooks, each process runs them as its SessionStart hooks
@@ -2267,6 +2269,10 @@ async function runTurn(text, blocks, composed = false) {
     logRecord({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: skillText }] }, isMeta: true });
   }
   if (!unlogged) {
+    if (/\bheld replay\b/i.test(text)) {
+      // Claude Code's gap before the replay is the model's time to its first token (doc section 1): held open here.
+      await holdUntilReleased();
+    }
     await sleep(150);
     replay(uuid);
   }

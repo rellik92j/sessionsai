@@ -5939,6 +5939,39 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-502: a skill is logged as the command's tags, not as typed, and its replay, which says so, comes later.
+    name: 'command-prompt-shows-once',
+    prompt: 'E2E a skill prompt shows once before its replay',
+    async run(ctx) {
+      const text = '/e2e-skill Say hello after a held replay.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await watchRises(ctx);
+      await send(frame, text);
+      await waitEvent(ctx.s, ctx.id, 'reply-held', undefined, 15_000);
+      const once = async (when) => {
+        const n = await userBubbles(ctx, text);
+        assert(n === 1, `the prompt shows ${n} times ${when}`);
+        assert(!(await liveText(ctx)).includes(text), `the prompt is still pending ${when}`);
+        const rose = await risen(ctx);
+        assert(!rose.length, `the chat's own messages rose into place ${when}: ${JSON.stringify(rose)}`);
+      };
+      // The log is read while the stand-in still holds the replay back.
+      await waitFor('the prompt in the logged conversation', () => logged(ctx, text), 15_000);
+      await once('before its replay');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'reply-released' || e.event === 'hold-timed-out'), 'the replay was no longer held');
+      await releaseReply(ctx);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      await waitFor('the reply in the logged conversation, nothing left live', async () =>
+        (await transcript(ctx)).evaluate((t) => {
+          const msgs = [...document.querySelectorAll('.conversation .msg')];
+          const at = msgs.findIndex((m) => m.matches('.user') && m.textContent.includes(t));
+          return at >= 0 && !!msgs[at + 1]?.matches('.assistant') && !document.querySelector('#chat-live .msg');
+        }, text), 20_000);
+      await once('after the turn');
+    },
+  },
+  {
     name: 'usage-limits',
     prompt: 'E2E plan usage limits',
     async run(ctx) {

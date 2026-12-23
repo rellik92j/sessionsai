@@ -241,17 +241,18 @@ test('a prompt that starts with a skill leaves the pending part by the text its 
   const notes = [];
   live.log = (line) => notes.push(line);
   // Claude Code 2.1.333 logs, and replays, a message that starts with a skill as the command's tags, not as typed, and
-  // logs the skill's text after it as a meta record: real record shapes, synthetic text and ids.
+  // logs the skill's text after it as a meta record: real record shapes, synthetic text and ids. The name tag comes
+  // first here, as Claude Code writes it for its own commands, so only the echo can match the record (SA-502).
   const sessionId = 'c195c195-0000-4000-8000-000000000002';
   const rec = (uuid, r) => JSON.stringify({ parentUuid: null, isSidechain: false, ...r, uuid, timestamp: new Date().toISOString(), sessionId, version: '2.1.333' });
   const typed = '/intake-scaffold Make the folders.\nThen wait for me.';
-  const echoed = '<command-message>intake-scaffold</command-message>\n<command-name>/intake-scaffold</command-name>\n<command-args>Make the folders.\nThen wait for me.</command-args>';
+  const echoed = '<command-name>/intake-scaffold</command-name>\n<command-message>intake-scaffold</command-message>\n<command-args>Make the folders.\nThen wait for me.</command-args>';
   live.addUser(typed, false);
   const log = [
     rec('rec-1', { promptId: 'prompt-1', type: 'user', message: { role: 'user', content: echoed }, permissionMode: 'default', promptSource: 'sdk' }),
     rec('rec-2', { type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Base directory for this skill: C:\\work\\.claude\\skills\\intake-scaffold\n\nMake folders.' }] }, isMeta: true, sourceToolUseID: 'toolu-0' }),
   ].join('\n');
-  // Read before the replay: the record's text is not the text typed, so nothing matches it yet.
+  // Read before the replay: the record is neither the text typed nor a command as claimLogged knows it.
   assert.equal(live.forget(log + '\n'), false);
   // The replay echoes the record's text, and names a uuid the log does not have.
   live.apply({ type: 'user', message: { role: 'user', content: echoed }, session_id: sessionId, parent_tool_use_id: null, uuid: 'replay-1', timestamp: new Date().toISOString(), isReplay: true });
@@ -262,6 +263,108 @@ test('a prompt that starts with a skill leaves the pending part by the text its 
   assert.deepEqual(live.pieces, [], 'the skill prompt is logged, and still pending');
   assert.equal(notes.length, 1, notes.join('\n'));
   assert.match(notes[0], /replay named replay-1, which the log does not have; its record there is rec-1/);
+});
+
+/** A prompt that starts with a skill or command, as Claude Code 2.1.354 logs and replays it: real shape, synthetic text. */
+const commandRecord = (name, args) =>
+  `<command-message>${name}</command-message>\n<command-name>/${name}</command-name>` + (args ? `\n<command-args>${args}</command-args>` : '');
+const userRecord = (uuid, content, at = Date.now(), extra = {}) =>
+  JSON.stringify({ parentUuid: null, isSidechain: false, type: 'user', message: { role: 'user', content }, ...extra, uuid, timestamp: new Date(at).toISOString(), version: '2.1.354' });
+const waitingPrompts = (live) => live.pieces.filter((p) => p.kind === 'user').map((p) => p.text);
+
+test('a prompt that starts with a skill or command leaves the pending part at a log read before its replay (SA-502)', () => {
+  const cases = [
+    ['/probe-skill', 'probe-skill', ''],
+    ['/probe-skill hello  there', 'probe-skill', 'hello  there'],
+    // Arguments are logged as typed but for the space around them: line breaks, markup, even the closing tag.
+    ['/probe-cmd\n  First line.\n\n<b>Second</b> & "third" </command-args> end.  ', 'probe-cmd', 'First line.\n\n<b>Second</b> & "third" </command-args> end.'],
+    ['/nested:probe-cmd one', 'nested:probe-cmd', 'one'],
+    // A plugin's skill typed by its bare name is logged by its full one.
+    ['/probe-pskill hello', 'probe-plugin:probe-pskill', 'hello'],
+  ];
+  for (const [typed, name, args] of cases) {
+    const live = new LiveChat();
+    const notes = [];
+    live.log = (line) => notes.push(line);
+    live.addUser(typed, false);
+    live.addUser('next one', true);
+    const content = commandRecord(name, args);
+    const log = [
+      userRecord('u-1', content),
+      userRecord('u-2', [{ type: 'text', text: 'Base directory for this skill: C:\\work\\.claude\\skills\\probe\n\nSay hello.' }], Date.now(), { isMeta: true }),
+    ].join('\n') + '\n';
+    assert.equal(live.forget(log), true, typed);
+    assert.deepEqual(waitingPrompts(live), ['next one'], typed);
+    // The replay, when it comes, names no other bubble, and there is nothing to say about it.
+    live.apply({ type: 'user', message: { role: 'user', content }, uuid: 'u-1', isReplay: true });
+    assert.equal(live.pieces.find((p) => p.kind === 'user').uuid, undefined, typed);
+    live.apply({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+    live.forget(log);
+    assert.deepEqual(notes, [], typed);
+  }
+});
+
+test('two prompts with the same command take their own records, oldest first (SA-502)', () => {
+  const live = new LiveChat();
+  live.addUser('/probe-cmd go', false);
+  live.addUser('/probe-cmd go', false);
+  const [first, second] = live.pieces;
+  const one = userRecord('u-1', commandRecord('probe-cmd', 'go'));
+  assert.equal(live.forget(one + '\n'), true);
+  assert.equal(first.uuid, 'u-1');
+  assert.deepEqual(live.pieces, [second]);
+  assert.equal(live.forget(one + '\n'), false, 'the first record was taken twice');
+  assert.equal(live.forget(one + '\n' + userRecord('u-2', commandRecord('probe-cmd', 'go')) + '\n'), true);
+  assert.equal(second.uuid, 'u-2');
+});
+
+test("an exact command name wins over a plugin's, whichever was logged first (SA-502)", () => {
+  // One waiting `/foo x`, and a terminal's `/plugin:foo x`: the terminal's stays a prompt of its own in the log.
+  for (const order of [['u-plugin', 'u-exact'], ['u-exact', 'u-plugin']]) {
+    const live = new LiveChat();
+    live.addUser('/foo x', false);
+    const [bubble] = live.pieces;
+    const log = order.map((uuid) => userRecord(uuid, commandRecord(uuid === 'u-exact' ? 'foo' : 'plugin:foo', 'x'))).join('\n') + '\n';
+    assert.equal(live.forget(log), true);
+    assert.equal(bubble.uuid, 'u-exact');
+    // The terminal's record was not taken with it: a bubble that names it in full still can.
+    live.addUser('/plugin:foo x', false);
+    const [other] = live.pieces;
+    assert.equal(live.forget(log), true);
+    assert.equal(other.uuid, 'u-plugin');
+  }
+  // Two waiting: the bare name does not take the record the other bubble names in full.
+  const live = new LiveChat();
+  live.addUser('/foo x', false);
+  live.addUser('/plugin:foo x', false);
+  assert.equal(live.forget(userRecord('u-plugin', commandRecord('plugin:foo', 'x')) + '\n'), true);
+  assert.deepEqual(waitingPrompts(live), ['/foo x']);
+});
+
+test('a command record that is not the prompt sent is not taken for it (SA-502)', () => {
+  const now = Date.now();
+  const queued = { type: 'attachment', attachment: { type: 'queued_command', prompt: commandRecord('foo', 'x'), source_uuid: 'u-q', commandMode: 'prompt' } };
+  const others = {
+    'other arguments': userRecord('u-1', commandRecord('foo', 'y')),
+    'no arguments': userRecord('u-1', commandRecord('foo', '')),
+    'another name': userRecord('u-1', commandRecord('bar', 'x')),
+    'a name that only ends the same': userRecord('u-1', commandRecord('my-foo', 'x')),
+    'logged before it was sent': userRecord('u-1', commandRecord('foo', 'x'), now - 60_000),
+    'a meta record': userRecord('u-1', commandRecord('foo', 'x'), now, { isMeta: true }),
+    'the name tag first': userRecord('u-1', '<command-name>/foo</command-name>\n<command-message>foo</command-message>\n<command-args>x</command-args>'),
+    'the tags inside a longer text': userRecord('u-1', `Look: ${commandRecord('foo', 'x')}`),
+    'a queued command': JSON.stringify({ ...queued, uuid: 'u-1', timestamp: new Date(now).toISOString() }),
+  };
+  for (const [what, record] of Object.entries(others)) {
+    const live = new LiveChat();
+    live.addUser('/foo x', false);
+    assert.equal(live.forget(record + '\n'), false, what);
+    assert.deepEqual(waitingPrompts(live), ['/foo x'], what);
+  }
+  // Nor does a plain prompt match a command by its words.
+  const live = new LiveChat();
+  live.addUser('foo x', false);
+  assert.equal(live.forget(userRecord('u-1', commandRecord('foo', 'x')) + '\n'), false);
 });
 
 test('a read that came before a prompt was logged writes no line about its replay, even when it matched by text (SA-195)', () => {

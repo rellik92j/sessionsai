@@ -79,10 +79,33 @@ uuid the log does not have leaves a sent prompt pending past its turn and drops 
 the log does not have is matched by its text as above. The text matched is the one typed or the one the echo carried:
 a message that starts with a skill or command is logged and echoed as
 `<command-message>name</command-message>\n<command-name>/name</command-name>\n<command-args>…</command-args>` (no args
-tag when there are none), with the skill's text after it as an `isMeta` user record, so its typed text matches nothing.
+tag when there are none), with the skill's text after it as an `isMeta` user record, so its typed text matches nothing
+(until the echo, its command is matched instead: next paragraph).
 Once the prompt's turn has ended and the log still lacks the echo's uuid, a line in the SessionsAI Chat output channel
 says so; a read that only came before the record was written says nothing. The e2e stand-in does this on purpose for a
 message with "unlogged replay" in it.
+
+**A skill or command prompt is matched by its command before the echo (SA-502).** Tested on 2026-12-22 against
+`2.1.354`, `haiku`, with the chat's own flags plus `--setting-sources project --strict-mcp-config`, in a throwaway
+folder with a synthetic skill, command, nested command and plugin skill.
+
+- **How long the gap is.** The echo came 0 to 8 ms before `message_start`, so the gap from the prompt's record to its
+  echo is the model's time to its first token: 0.4 to 0.6 s with a small context, for plain and command prompts alike,
+  and 1.9 s with a 330 KB argument. The chat reads the log 1.5 s after its last write, and Claude Code writes for up to
+  0.3 s after the prompt's record, so a read lands in the gap when the first token takes more than about 1.8 s. Larger
+  models take that long: in 51 logged Opus 5.5 replies with a short first block, the first record came after 1.97 s at
+  the median. A `UserPromptSubmit` hook does not widen it: the record is written after the hook.
+- **What is logged.** A skill (a folder's, a plugin's or a bundled one), a folder's command and `/init` all have the
+  record above, message tag first. The arguments are trimmed at both ends and otherwise as typed: line breaks, `<b>`,
+  `&` and quotes all stay. A line break right after the name separates it from them.
+- **The name can differ from the one typed.** A plugin's skill sent as `/probe-pskill hello` was logged, and echoed, as
+  `/probe-plugin:probe-pskill`.
+- **Logged as typed:** an unknown `/name`, a name in the wrong case, and a skill sent with an image.
+- **No gap:** `/context` and `/compact` have the name tag first, and are written only as the command ends.
+
+So a bubble with no echo yet takes a message-first record with the same arguments and the same name or, when no bubble
+and record agree on the whole name, one whose name ends in `:name`. A read before the echo then drops the bubble, as it
+does a plain prompt's. Without this, the prompt showed twice until the first log read after the echo.
 
 ```json
 {"type":"user","message":{"role":"user","content":"Say ok."},"session_id":"<session-id>","parent_tool_use_id":null,"uuid":"<uuid>","timestamp":"…","isReplay":true}

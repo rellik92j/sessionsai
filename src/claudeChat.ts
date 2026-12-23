@@ -1193,6 +1193,28 @@ function resultText(content: unknown): string {
   return Array.isArray(content) ? content.map((c) => str(obj(c)?.text) ?? '').join('\n') : '';
 }
 
+/** A skill or command and its arguments, as typed or as logged. */
+interface Command {
+  name: string;
+  args: string;
+}
+
+/** The command a message typed as `/name args` starts with. */
+function typedCommand(text: string): Command | undefined {
+  const m = /^\/(\S+)([\s\S]*)$/.exec(text.trim());
+  return m ? { name: m[1], args: m[2].trim() } : undefined;
+}
+
+/**
+ * The command a prompt was logged as (doc section 1): `<command-message>`, then `<command-name>`, then, if it had any,
+ * its arguments as typed, which may hold any text, a closing tag too. A record with the name first (`/context`,
+ * `/compact`) is written only as the command ends, so it is never waited for and is none here.
+ */
+function loggedCommand(text: string): Command | undefined {
+  const m = /^<command-message>[^<]*<\/command-message>\s*<command-name>\/([^\s<]+)<\/command-name>(?:\s*<command-args>([\s\S]*)<\/command-args>)?$/.exec(text);
+  return m ? { name: m[1], args: (m[2] ?? '').trim() } : undefined;
+}
+
 /** How much earlier than a bubble was sent its logged record may be dated and still be its (clock rounding). */
 const CLAIM_SLACK_MS = 2_000;
 /** The most log lines, from the end, a log read looks through for the records of bubbles still without a uuid. */
@@ -2072,6 +2094,10 @@ export class LiveChat {
    * ever dropped the bubble: each prompt showed again below the reply, logged and pending, one more after every turn.
    * The log's record is what the page shows, so it decides, whatever the replay named. The text matched is the one typed
    * or, once the replay came, the one it echoed: a message that starts with a skill is logged as its echo, not as typed.
+   *
+   * Until that echo, such a message is matched by its command (SA-502): the same arguments and the same name or, failing
+   * that, a name that ends in `:name`, since a plugin's skill typed by its bare name is logged as `plugin:name`. Each
+   * looser rule runs only once the stricter one has had its pick for every bubble, so it takes no other bubble's record.
    */
   private claimLogged(logText: string): void {
     if (this.logKey !== 'uuid') {
@@ -2134,17 +2160,32 @@ export class LiveChat {
       }
       records.unshift({ uuid, text: promptText(content).trim(), at });
     }
-    for (const p of waiting) {
-      const r = records.find((x) => !taken.has(x.uuid) && (!x.queued || p.early) && (x.text === p.text.trim() || x.text === p.echo) && x.at >= p.sentAt! - CLAIM_SLACK_MS);
-      if (r) {
-        if (p.uuid) {
-          // Its replay's uuid stays known, so a later event naming it lands on no other bubble.
-          this.logged.add(p.uuid);
-          this.unlogged.set(p.uuid, { record: r.uuid, results: p.replayedAt ?? this.results });
+    type Rule = (x: (typeof records)[number], p: (typeof waiting)[number]) => boolean;
+    const byCommand = (same: (logged: string, typed: string) => boolean): Rule => (x, p) => {
+      const logged = x.queued || p.uuid ? undefined : loggedCommand(x.text);
+      const typed = logged && typedCommand(p.text);
+      return !!typed && typed.args === logged.args && same(logged.name, typed.name);
+    };
+    const rules: Rule[] = [
+      (x, p) => x.text === p.text.trim() || x.text === p.echo,
+      byCommand((logged, typed) => logged === typed),
+      byCommand((logged, typed) => logged.endsWith(`:${typed}`)),
+    ];
+    const matched = new Set<(typeof waiting)[number]>();
+    for (const rule of rules) {
+      for (const p of waiting) {
+        const r = matched.has(p) ? undefined : records.find((x) => !taken.has(x.uuid) && (!x.queued || p.early) && x.at >= p.sentAt! - CLAIM_SLACK_MS && rule(x, p));
+        if (r) {
+          if (p.uuid) {
+            // Its replay's uuid stays known, so a later event naming it lands on no other bubble.
+            this.logged.add(p.uuid);
+            this.unlogged.set(p.uuid, { record: r.uuid, results: p.replayedAt ?? this.results });
+          }
+          p.uuid = r.uuid;
+          p.replayedAt = undefined;
+          taken.add(r.uuid);
+          matched.add(p);
         }
-        p.uuid = r.uuid;
-        p.replayedAt = undefined;
-        taken.add(r.uuid);
       }
     }
   }
