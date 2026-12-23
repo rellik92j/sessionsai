@@ -72,9 +72,9 @@
   }
 
   /** A chip that opens one of the host's pickers (`op`), or a plain chip when the item can't be edited now. */
-  function editChip(live, op, cls, icon, text, tip, label) {
+  function editChip(live, op, cls, icon, text, tip, label, attrs = '') {
     if (!live) return chip(cls, icon, text, tip);
-    return `<button class="chip editable ${cls}${busy[op] ? ' busy' : ''}" data-edit="${esc(op)}" title="${esc(tip)}" aria-label="${esc(label)}">${icon ? `<i class="codicon codicon-${icon}"></i>` : ''}<span>${esc(text)}</span><i class="codicon codicon-edit edit-hint" aria-hidden="true"></i></button>`;
+    return `<button class="chip editable ${cls}${busy[op] ? ' busy' : ''}" data-edit="${esc(op)}"${attrs} title="${esc(tip)}" aria-label="${esc(label)}">${icon ? `<i class="codicon codicon-${icon}"></i>` : ''}<span>${esc(text)}</span><i class="codicon codicon-edit edit-hint" aria-hidden="true"></i></button>`;
   }
 
   function header(m, live) {
@@ -88,7 +88,7 @@
     else if (live) chips.push(editChip(live, 'assignee', 'add-assignee', 'person-add', 'Assign…', 'Unassigned. Assign it', 'Assign it'));
     if (f.reporter) chips.push(chip('reporter', 'person', f.reporter, `Reporter: ${f.reporter}`));
     if (f.category) chips.push(chip('category', 'folder-library', f.category, `Category: ${f.category}`));
-    for (const l of f.labels) chips.push(editChip(live, 'labels', 'label', 'tag', l, `Label: ${l}`, `Label: ${l}. Change the labels`));
+    for (const l of f.labels) chips.push(editChip(live, 'labels', 'label', 'tag', l, `Label: ${l}`, `Label: ${l}. Change the labels`, ` data-label="${esc(l)}"`));
     if (live) chips.push(editChip(live, 'labels', 'add-label', 'add', f.labels.length ? 'Labels…' : 'Add label…', 'Add or remove labels', 'Add or remove labels'));
     if (f.parent) {
       const p = f.parent;
@@ -277,11 +277,9 @@
   function keepPlace(redraw) {
     const y = window.scrollY;
     const at = historyPlace();
-    const focused = focusKey(document.activeElement);
+    const focused = focusKeys(document.activeElement);
     redraw();
-    // A History button can go with its own click (the last page, a retry): the section's title takes the keyboard then.
-    const back = focused && (app.querySelector(focused) || (focused.startsWith('[data-history') && app.querySelector('[data-toggle="history"]')));
-    if (back) back.focus({ preventScroll: true });
+    findFocus(focused)?.focus({ preventScroll: true });
     const row = at && app.querySelector(`[data-commit="${CSS.escape(at.id)}"]`);
     window.scrollTo(0, row ? window.scrollY + row.getBoundingClientRect().top - at.top : y);
   }
@@ -528,6 +526,7 @@
   function sendComment() {
     const body = commentInput.value;
     if (busy.comment || state?.kind !== 'open' || !commentAuthorNow() || !body.trim()) return;
+    keepInBox(composer, commentInput);
     busy.comment = true;
     errors.comment = '';
     drawComposer();
@@ -574,9 +573,16 @@
     app.querySelector(field === 'summary' ? '[data-edit="summary"]' : '[data-edit="description"]')?.focus({ preventScroll: true });
   }
 
+  /** Before a save disables its button, which would leave the keyboard nowhere: from the button to the text it saves. */
+  function keepInBox(editor, input) {
+    if (editor.contains(document.activeElement)) input.focus({ preventScroll: true });
+  }
+
   function saveEdit(field) {
     const d = drafts[field];
     if (!d || busy[field] || state?.kind !== 'open') return;
+    if (field === 'summary') keepInBox(summaryEditor, summaryInput);
+    else keepInBox(descEditor, descInput);
     busy[field] = true;
     errors[field] = '';
     notes[field] = '';
@@ -771,19 +777,72 @@
     { passive: true },
   );
 
-  /** A selector that finds the focused control again after a redraw, or null. */
-  function focusKey(el) {
-    if (!el || el === document.body) return null;
-    for (const attr of ['data-toggle', 'data-link', 'data-attachment', 'data-copy', 'data-edit', 'data-editor', 'data-session', 'data-touched', 'data-history']) {
-      if (el.hasAttribute?.(attr)) return `[${attr}="${CSS.escape(el.getAttribute(attr))}"]`;
+  /** Selectors that find a control again after a redraw, the first that matches being the one; none for no control. */
+  function focusKeys(el) {
+    if (!el || el === document.body) return [];
+    // Every label's chip opens the same picker. One whose label is gone leaves it to the chip that is always there.
+    if (el.dataset?.edit === 'labels') return [...(el.dataset.label === undefined ? [] : [`[data-label="${CSS.escape(el.dataset.label)}"]`]), '.chip.add-label'];
+    // A History button can go with its own click (the last page, a retry): the section's title takes the keyboard then.
+    if (el.dataset?.history) return [`[data-history="${CSS.escape(el.dataset.history)}"]`, '[data-toggle="history"]'];
+    for (const attr of ['data-toggle', 'data-link', 'data-attachment', 'data-copy', 'data-edit', 'data-editor', 'data-session', 'data-touched']) {
+      if (el.hasAttribute?.(attr)) return [`[${attr}="${CSS.escape(el.getAttribute(attr))}"]`];
     }
     if (el.hasAttribute?.('data-rel')) {
       const sec = el.closest('[data-section]')?.dataset.section;
-      return `[data-section="${CSS.escape(sec || '')}"] [data-rel="${CSS.escape(el.getAttribute('data-rel'))}"]`;
+      return [`[data-section="${CSS.escape(sec || '')}"] [data-rel="${CSS.escape(el.getAttribute('data-rel'))}"]`];
     }
-    if (el.classList?.contains('parent')) return '.chip.parent';
+    if (el.classList?.contains('parent')) return ['.chip.parent'];
+    return [];
+  }
+
+  function findFocus(keys) {
+    for (const key of keys) {
+      const el = app.querySelector(key);
+      if (el) return el;
+    }
     return null;
   }
+
+  // Chromium takes the focus off a page's control when anything outside the page gets it, such as a picker, a question or
+  // the side bar, and does not put it back. So the page remembers the control, and puts it back when it has the keyboard
+  // again (SA-525). The pickers and questions are the host's, so this goes by the focus and not by the edit.
+  /** The control the keyboard was last on, and its `focusKeys`; null when the user put it on none. */
+  let lastFocus = null;
+  const rememberFocus = (el) => (lastFocus = el ? { el, keys: focusKeys(el) } : null);
+  document.addEventListener('focusin', (e) => rememberFocus(e.target));
+  // A press puts the keyboard where it lands, or nowhere. It comes before the window's focus event when it brings the
+  // keyboard back, and gives no focusin on a control that has it already. Capture, to be before anything that stops it.
+  window.addEventListener(
+    'pointerdown',
+    (e) => {
+      // The page's own scrollbar takes the keyboard from nothing.
+      const root = document.documentElement;
+      if (e.target === root && (e.clientX >= root.clientWidth || e.clientY >= root.clientHeight)) return;
+      rememberFocus(e.target.closest?.('button, input, textarea, a[href]'));
+    },
+    true,
+  );
+  // A key can still be down when the keyboard comes to a control, from a picker or from another control here. It repeats
+  // there, where the user did not press it: Enter would open the picker again and pick from it, Escape drop a draft.
+  /** The last key pressed since the page got the keyboard, and the control it was pressed on; null for none. */
+  let pressed = null;
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (!e.repeat) pressed = { code: e.code, el: e.target };
+      else if (['Enter', ' ', 'Escape'].includes(e.key) && !(pressed?.code === e.code && pressed.el === e.target)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    },
+    true,
+  );
+  window.addEventListener('focus', () => {
+    pressed = null;
+    if (!lastFocus || (document.activeElement && document.activeElement !== document.body)) return;
+    const el = lastFocus.el.isConnected ? lastFocus.el : findFocus(lastFocus.keys);
+    el?.focus({ preventScroll: true });
+  });
 
   let restored = false;
   /** Where the reader was before the tab was hidden, and how far down the page could go without its history; or null. */

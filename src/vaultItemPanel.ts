@@ -17,7 +17,7 @@ import {
   parseTextSave,
   unchangedSince,
 } from './vaultItemEdits';
-import { CANCELLED, EditOp, ItemEdit, Outcome, PickOp, SAVED, VaultItemEditor } from './vaultItemEditor';
+import { CANCELLED, EditFrom, EditOp, ItemEdit, Outcome, PickOp, SAVED, VaultItemEditor } from './vaultItemEditor';
 import { buildItemModel, ItemPanelModel, panelTitle, parseItemKey, sameModel } from './vaultItemModel';
 import { VaultItemPicker } from './vaultItemPicker';
 import { decideOpen, OpenKind } from './vaultOpen';
@@ -30,6 +30,16 @@ import { START_WORKER_COMMAND } from './vaultWorker';
  * opening a URL in the browser, which the test window cannot see or close. Ignored in production mode (e2eEnv).
  */
 const OPEN_EXTERNAL_STAND_IN_ENV = 'SESSIONSAI_E2E_OPEN_EXTERNAL';
+
+/**
+ * What the Escape key binding of the panels' pickers runs once it has closed one (SA-525). VS Code's own command, run from
+ * the key binding, comes too soon: a webview's outer frame says every 250 ms whether it has the keyboard, and "no", sent
+ * just before the picker closed, then arrives after it and stops the keyboard from being passed on to the page.
+ */
+export const FOCUS_ITEM_PANEL_COMMAND = 'claudeSessions.vault.focusItemPanel';
+
+/** Gives the editor in front, which the panel is, the keyboard, and its page with it. */
+export const focusEditor = (): Thenable<unknown> => vscode.commands.executeCommand('workbench.action.focusActiveEditorGroup');
 
 /** The codicon for each item type, as the Agent Vault view's rows use them. */
 export const TYPE_ICONS: Record<string, string> = {
@@ -75,6 +85,8 @@ export interface VaultItemPanelsDeps {
   revealInOS: (file: string) => Promise<void>;
   /** What runs the edits, shared with every other place an item can be edited in; one of the panels' own when left out. */
   editor?: VaultItemEditor;
+  /** What the Escape key binding of the panels' pickers goes by (SA-525). Without it a picker leaves the keyboard where VS Code puts it. */
+  pickers?: EditFrom['pickers'];
   /** The sessions that worked on an item (SA-437); the panel has no Sessions section without it. */
   sessions?: ItemSessionsSource;
 }
@@ -468,14 +480,22 @@ class ItemPanel {
 
   /** Runs one edit of the panel's item, and tells the page how it ended. */
   private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>): Promise<void> {
-    this.postEdit(op, await this.editor.edit(this.key, op, run, { focus: () => this.takeKeyboard() }));
+    this.postEdit(op, await this.editor.edit(this.key, op, run, { focus: () => this.takeKeyboard(), pickers: this.deps.pickers }));
   }
 
-  /** After a question, if the panel is still the tab in front: see `EditFrom.focus`. */
-  private takeKeyboard(): void {
+  /**
+   * After a choice or a question, if the panel is still the tab in front: see `EditFrom.focus`. By a command and not
+   * `reveal()`, which can't be waited for and could take the keyboard from the question that follows.
+   */
+  private async takeKeyboard(): Promise<void> {
     // A closed panel throws when it is asked whether it is active, which would fail the edit.
-    if (!this.disposed && this.panel.active) {
-      this.panel.reveal();
+    if (this.disposed || !this.panel.active) {
+      return;
+    }
+    try {
+      await focusEditor();
+    } catch (err) {
+      this.deps.log(`Agent vault item ${this.key}: could not take the keyboard. ${message(err)}`);
     }
   }
 

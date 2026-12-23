@@ -21,19 +21,21 @@ export const menuWebview = (arg: unknown): unknown => (arg as { webview?: unknow
 
 /** On while a picker or box opened from a row of the Agent Vault view shows. package.json's Escape key binding goes by it. */
 export const ROW_PICKER_CONTEXT = 'claudeSessions.vaultRowPicker';
+/** The same for one opened from an item's panel (SA-525), whose Escape key binding gives the panel the keyboard. */
+export const ITEM_PICKER_CONTEXT = 'claudeSessions.vaultItemPicker';
 
 /**
- * Keeps `ROW_PICKER_CONTEXT` (SA-513). An extension is not told why a picker closed, so Escape has a key binding that
- * closes it and gives the view the keyboard; a picker closed by a click elsewhere leaves the keyboard there. Left on, it
- * would change what Escape does in every picker of VS Code, so it goes off however a picker ends, when the extension
- * stops, and when it starts: VS Code keeps a context of an extension host that is gone.
+ * Keeps `ROW_PICKER_CONTEXT` (SA-513), or another such context. An extension is not told why a picker closed, so Escape
+ * has a key binding that closes it and gives the view the keyboard; a picker closed by a click elsewhere leaves the
+ * keyboard there. Left on, it would change what Escape does in every picker of VS Code, so it goes off however a picker
+ * ends, when the extension stops, and when it starts: VS Code keeps a context of an extension host that is gone.
  */
 export class RowPickers implements Disposable {
   /** How many show or are about to: one can open just before the one it replaces is known to have closed. */
   private showing = 0;
   private disposed = false;
 
-  constructor() {
+  constructor(private readonly context: string = ROW_PICKER_CONTEXT) {
     void this.set(false);
   }
 
@@ -65,9 +67,9 @@ export class RowPickers implements Disposable {
       return;
     }
     try {
-      await vscode.commands.executeCommand('setContext', ROW_PICKER_CONTEXT, on);
+      await vscode.commands.executeCommand('setContext', this.context, on);
     } catch {
-      // Without it the picker still works, and Escape leaves the keyboard in the editor area.
+      // Without it the picker still works, and Escape leaves the keyboard where VS Code puts it.
     }
   }
 }
