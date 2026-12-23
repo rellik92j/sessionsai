@@ -68,8 +68,8 @@ export interface WorkerStartDeps {
   isFile(p: string): boolean;
   /** The root of the vault the item was read from; undefined when it is no longer open. */
   vaultFolder(): string | undefined;
-  /** Why a terminal cannot start a worker as `agent`, or undefined: a script on Windows that is not safe to give it (SA-532). */
-  terminalRefusal(agent: string | undefined): string | undefined;
+  /** Why a terminal in `repo` cannot start a worker as `agent`, or undefined: a script on Windows not safe to give it (SA-532). */
+  terminalRefusal(agent: string | undefined, repo: string): string | undefined;
   /** The text of a file, or undefined when it cannot be read. */
   readFile(p: string): string | undefined;
   /** The workspace's folders, and the folders of loaded sessions that worked on the project's items, newest first. */
@@ -213,7 +213,7 @@ export class WorkerStarter {
     }
 
     // Before the setting below is turned on or a worktree is made.
-    const refusal = settings.startIn === 'terminal' ? d.terminalRefusal(agent) : undefined;
+    const refusal = settings.startIn === 'terminal' ? d.terminalRefusal(agent, where.repo) : undefined;
     if (refusal) {
       d.record?.({ event: 'vault-start-worker-refused', key, reason: refusal });
       d.warn(refusal);

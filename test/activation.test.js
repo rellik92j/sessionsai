@@ -13827,10 +13827,11 @@ test('Claude Code terminals through a .cmd on Windows: npm\'s is left out, anoth
     fs.writeFileSync(hand, handShim(process.execPath, 'stub.js'));
     fs.writeFileSync(npm, npmExeShim(`${PACKAGE}\\bin\\claude.exe`));
     fs.writeFileSync(program, '');
-    // Two of the repo's agents, one with a name cmd would act on. What follows the "&" does nothing.
+    // Three of the repo's agents, two with a name cmd would act on. What follows the "&" does nothing.
     const agents = path.join(f.repo, '.claude', 'agents');
     fs.mkdirSync(agents, { recursive: true });
     fs.writeFileSync(path.join(agents, 'odd.md'), '---\nname: a&rem\ndescription: Synthetic.\n---\n');
+    fs.writeFileSync(path.join(agents, 'block.md'), '---\nname: a)else,rem\ndescription: Synthetic.\n---\n');
     fs.writeFileSync(path.join(agents, 'plain.md'), '---\nname: plain\ndescription: Synthetic.\n---\n');
     const { vscode } = await activateWithSidebar(state);
     vscode.workspace.workspaceFolders = [{ uri: { scheme: 'file', fsPath: f.repo }, name: 'repo' }];
@@ -13882,9 +13883,12 @@ test('Claude Code terminals through a .cmd on Windows: npm\'s is left out, anoth
     // Another script: a name or model cmd could act on starts nothing, writes nothing and reads no log.
     state.config.claudeCommand = hand;
     reads.length = 0;
-    for (const [start, picks, what] of [
+    for (const [start, picks, what, ch = '&'] of [
       [fresh, { agent: 'a&rem' }, 'the agent name, "a&rem"'],
       [fresh, { model: 'x&rem' }, 'the model name, "x&rem"'],
+      [fresh, { agent: 'a)else,rem' }, 'the agent name, "a)else,rem"', ')'],
+      [cont, { agent: 'a)else,rem' }, 'the agent name, "a)else,rem"', ')'],
+      [send(text), { model: 'x)else,rem' }, 'the model name, "x)else,rem"', ')'],
       [cont, { agent: 'a&rem' }, 'the agent name, "a&rem"'],
       [cont, { model: 'x&rem' }, 'the model name, "x&rem"'],
       [send(text), { model: 'x&rem' }, 'the model name, "x&rem"'],
@@ -13892,7 +13896,7 @@ test('Claude Code terminals through a .cmd on Windows: npm\'s is left out, anoth
       r = await run(start, picks);
       assert.equal(r.ok, false);
       assert.equal(r.t, undefined, 'no terminal');
-      assert.ok(state.errors.pop().includes(`and ${what}, has "&", which the Windows command prompt could act on`));
+      assert.ok(state.errors.pop().includes(`and ${what}, has "${ch}", which the Windows command prompt could act on`));
     }
     assert.deepEqual(written(), []);
     assert.deepEqual(reads.filter((file) => file.includes(f.CLAUDE_ID)), [], 'the log is not read');
@@ -13920,13 +13924,40 @@ test('Claude Code terminals through a .cmd on Windows: npm\'s is left out, anoth
     const sent = inFile(r.t.shellArgs, 'next');
     assert.equal(sent.message, text, 'unchanged');
     assert.deepEqual(r.t.shellArgs.slice(0, -1), ['--mcp-config', config, '--add-dir', sent.dir, '--resume', f.CLAUDE_ID]);
+    // One with no space gets no quotes from VS Code, so a bracket is enough.
+    r = await run(send('x)else,rem'));
+    assert.equal(inFile(r.t.shellArgs, 'next').message, 'x)else,rem');
     r = await run(cont, { agent: 'plain' });
     const handoff = inFile(r.t.shellArgs, 'first');
     assert.match(handoff.message, /^I'm continuing work/);
     assert.notEqual(handoff.dir, sent.dir, 'a folder each');
     const newId = r.t.shellArgs[r.t.shellArgs.indexOf('--session-id') + 1];
     assert.deepEqual(r.t.shellArgs, claudeNewSessionArgs({ agent: 'plain' }, 'Continued: A Claude Code session', r.t.shellArgs.at(-1), ['--mcp-config', config, '--add-dir', handoff.dir], newId));
-    assert.equal(written().length, 2);
+    assert.equal(written().length, 3);
+
+    // A script only a relative PATH entry finds, from each start's own folder (the second is the PATH's last ";").
+    const savedPath = process.env.PATH;
+    state.config.claudeCommand = 'claude';
+    try {
+      for (const [entry, dir] of [['node_modules\\.bin;', 'node_modules\\.bin'], ['', '.']]) {
+        const there = path.join(f.repo, dir, 'claude.cmd');
+        fs.mkdirSync(path.dirname(there), { recursive: true });
+        fs.writeFileSync(there, handShim(process.execPath, 'stub.js'));
+        process.env.PATH = `${entry}${f.tmp};`;
+        for (const start of [fresh, cont]) {
+          r = await run(start, { agent: 'a&rem' });
+          assert.equal(r.t, undefined, 'no terminal');
+          assert.match(state.errors.pop(), /runs through a script here \(.*claude\.cmd\), and the agent name/i);
+        }
+        r = await run(send(text));
+        assert.equal(r.t.shellPath, 'claude');
+        assert.equal(inFile(r.t.shellArgs, 'next').message, text);
+        fs.rmSync(there);
+      }
+    } finally {
+      process.env.PATH = savedPath;
+      state.config.claudeCommand = hand;
+    }
 
     // A temporary folder cmd could act on: only a message that needs the file is refused.
     const odd = path.join(f.root, 'tmp & rem');
@@ -13945,6 +13976,131 @@ test('Claude Code terminals through a .cmd on Windows: npm\'s is left out, anoth
   } finally {
     fsp.readFile = realReadFile;
     // However the test ended: a vault host left open keeps this file's process running (SA-494).
+    await deactivateBundle();
+    undoTmp();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('a Windows app alias, which cannot be read, starts Claude Code as before (SA-532)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const f = vaultFlagFixture('claude-sessions-alias-', 'storage');
+  const realStat = fs.statSync;
+  const savedPath = process.env.PATH;
+  // As stat answers for a file in Microsoft\WindowsApps.
+  const alias = path.join(f.root, 'WindowsApps', 'demo-shell');
+  fs.statSync = (p, ...rest) => {
+    if (String(p).toLowerCase() === `${alias}.exe`.toLowerCase()) {
+      throw Object.assign(new Error(`EACCES: permission denied, stat '${p}'`), { code: 'EACCES' });
+    }
+    return realStat(p, ...rest);
+  };
+  try {
+    const { state } = f;
+    state.config['agentVault.giveToSessions'] = false;
+    // The alias comes first, so a script of that name later on the PATH is not what starts.
+    const later = path.join(f.root, 'later');
+    fs.mkdirSync(later);
+    fs.writeFileSync(path.join(later, 'demo-shell.cmd'), '@rem\r\n');
+    process.env.PATH = `${path.dirname(alias)};${later}`;
+    await activateWithSidebar(state);
+    for (const [setting, start] of [
+      ['demo-shell -Command claude', ['demo-shell', '-Command', 'claude']],
+      [`${alias}.exe`, [`${alias}.exe`]],
+    ]) {
+      state.config.claudeCommand = setting;
+      const ok = await state.commands['claudeSessions.sendMessage']({ sessionKey: `claude:${f.CLAUDE_ID}` }, 'Go "on" & on', 'claude', 'same', false);
+      assert.notEqual(ok, false);
+      const t = state.terminals.pop();
+      t.terminal.exitStatus = { code: 0 };
+      assert.deepEqual([t.shellPath, ...t.shellArgs], [...start, '--resume', f.CLAUDE_ID, 'Go "on" & on']);
+    }
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.statSync = realStat;
+    process.env.PATH = savedPath;
+    await deactivateBundle();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('through a script, a path of SessionsAI\'s own with a bracket and no space leaves the vault server out (SA-532)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const { handShim } = require('./helpers/cmdShims');
+  const f = vaultFlagFixture('claude-sessions-bracket-', 'sto(r)age');
+  try {
+    const { state } = f;
+    const shim = path.join(f.root, 'claude.cmd');
+    fs.writeFileSync(shim, handShim(process.execPath, 'stub.js'));
+    state.config.claudeCommand = shim;
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    await state.commands['claudeSessions.sendMessage']({ sessionKey: `claude:${f.CLAUDE_ID}` }, 'Go on, please.', 'claude', 'same', false);
+    assert.deepEqual(state.terminals.at(-1).shellArgs, ['--resume', f.CLAUDE_ID, 'Go on, please.']);
+    assert.equal(warnings.filter((m) => /config file's path, .* has "\(", which a shell could act on/.test(m)).length, 1, warnings.join('\n'));
+    assert.deepEqual(state.errors, []);
+  } finally {
+    await deactivateBundle();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('Start a Worker in a terminal: a start that fails at the last check says so, and leaves no worktree or held settings file (SA-532)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const { handShim } = require('./helpers/cmdShims');
+  const { execFileSync } = require('child_process');
+  const f = vaultFlagFixture('claude-sessions-worker-throws-', 'storage');
+  const undoTmp = useTmpDir(f.tmp);
+  const fsp = require('fs/promises');
+  const realMkdtemp = fsp.mkdtemp;
+  try {
+    const { state } = f;
+    const vault = state.config['agentVault.folder'];
+    fs.rmSync(vault, { recursive: true });
+    const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+    const svc = new VaultService({ log: () => undefined });
+    await svc.init(vault);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic & rem thing' });
+    await svc.stopWatching();
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: f.repo, encoding: 'utf8' });
+    const settings = path.join(f.repo, '.claude', 'settings.json');
+    fs.mkdirSync(path.dirname(settings));
+    fs.writeFileSync(settings, '{"env":{"DEMO":"1"}}');
+    git('init', '-q');
+    git('commit', '-q', '--allow-empty', '-m', 'Synthetic');
+    const shim = path.join(f.root, 'claude.cmd');
+    fs.writeFileSync(shim, handShim(process.execPath, 'stub.js'));
+    Object.assign(state.config, { claudeCommand: shim, 'agentVault.startWorkerIn': 'terminal', 'agentVault.projects': { DEMO: { folder: f.repo } }, 'agentVault.workerUsageWarnFiveHour': 0, 'agentVault.workerUsageWarnWeekly': 0 });
+    state.pick = (items) => items.find((i) => i.value === undefined) ?? items[0];
+    await activateWithSidebar(state);
+    const start = () => state.commands['claudeSessions.vault.startWorker']('DEMO-1');
+    const worktrees = () => git('worktree', 'list', '--porcelain').match(/^worktree /gm).length;
+    const held = path.join(f.storage, 'worker-settings');
+
+    // A folder no check has seen: only claudeShell, the last one, can stop it.
+    const odd = path.join(f.tmp, 'odd&rem');
+    fsp.mkdtemp = async () => (fs.mkdirSync(odd), odd);
+    await start();
+    assert.deepEqual(state.errors, ['Claude Code was not started: its command line has a character the Windows command prompt could act on.']);
+    assert.equal(state.terminals.length, 0);
+    assert.equal(worktrees(), 1, 'the worktree went again');
+    const [first] = fs.readdirSync(held);
+    assert.ok(first, 'its settings file was written');
+
+    // Not held: the next start's clean-up takes it, now that it is old.
+    fsp.mkdtemp = realMkdtemp;
+    const old = new Date(Date.now() - 48 * 3600_000);
+    fs.utimesSync(path.join(held, first), old, old);
+    fs.writeFileSync(settings, '{"env":{"DEMO":"2"}}');
+    await start();
+    assert.equal(state.errors.length, 1);
+    assert.equal(state.terminals.length, 1);
+    assert.equal(worktrees(), 2);
+    const files = fs.readdirSync(held);
+    assert.equal(files.length, 1, files.join(', '));
+    assert.notEqual(files[0], first);
+  } finally {
+    fsp.mkdtemp = realMkdtemp;
     await deactivateBundle();
     undoTmp();
     fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

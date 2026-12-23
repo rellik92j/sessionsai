@@ -52,6 +52,8 @@ function onWindowsPath(name: string, env: CommandEnv): string | undefined {
 export interface ClaudeCommandEnv extends CommandEnv {
   /** The PATHEXT variable. */
   pathExt?: string;
+  /** The folder the terminal is started in, or undefined when VS Code chooses it: a relative PATH entry starts there. */
+  cwd?: string;
   /** A file's text, or undefined when it cannot be read. */
   readText: (p: string) => string | undefined;
   /** A path with links and `..` resolved, or undefined when it does not exist. */
@@ -78,12 +80,14 @@ export function claudeCommand(setting: string | undefined, env: ClaudeCommandEnv
   if (env.platform !== 'win32') {
     return { kind: 'direct', exe, args };
   }
-  const file = asTerminalFinds(exe, env);
-  const program = file && shimProgram(file, env);
+  const found = asTerminalFinds(exe, env);
+  const program = found && shimProgram(found, env);
   if (program) {
     return { kind: 'npm', exe: program[0], args: [...program.slice(1), ...args] };
   }
-  return [exe, file ?? exe, ...args].some(isCmdScript) ? { kind: 'script', exe, args, file: file ?? exe } : { kind: 'direct', exe, args };
+  const file = found ?? exe;
+  // Null: it may be a script, so it is taken for one.
+  return found === null || [exe, file, ...args].some(isCmdScript) ? { kind: 'script', exe, args, file } : { kind: 'direct', exe, args };
 }
 
 /** Whether a word of a command is cmd.exe, or a script it runs. Windows drops dots and spaces at a name's end. */
@@ -93,23 +97,30 @@ function isCmdScript(word: string): boolean {
 
 /**
  * The file VS Code's terminal starts for `name` on Windows (findExecutable in 1.151.1): in each PATH folder the name with
- * each PATHEXT ending, then the name as it is. Undefined when there is none, or when only the terminal's folder says.
+ * each PATHEXT ending, then the name as it is; last, the name in the terminal's folder. A relative PATH entry, an empty
+ * one included, is read from that folder too. Undefined when there is none, and null when a relative entry comes first
+ * and the folder is not known (env.cwd), so there is no telling.
  */
-function asTerminalFinds(name: string, env: ClaudeCommandEnv): string | undefined {
-  if (path.win32.isAbsolute(name)) {
+function asTerminalFinds(name: string, env: ClaudeCommandEnv): string | null | undefined {
+  const { join, isAbsolute, dirname } = path.win32;
+  if (isAbsolute(name)) {
     return env.isFile(name) ? name : undefined;
   }
-  if (path.win32.dirname(name) !== '.') {
-    return undefined;
-  }
-  const endings = [...(env.pathExt || '.COM;.EXE;.BAT;.CMD').split(';'), ''];
-  for (const dir of env.pathEnv.split(';').filter((d) => path.win32.isAbsolute(d))) {
-    const found = endings.map((e) => path.win32.join(dir, name) + e).find((p) => env.isFile(p));
-    if (found) {
-      return found;
+  if (dirname(name) === '.') {
+    const endings = [...(env.pathExt || '.COM;.EXE;.BAT;.CMD').split(';'), ''];
+    for (const entry of env.pathEnv.split(';')) {
+      if (!isAbsolute(entry) && env.cwd === undefined) {
+        return null;
+      }
+      const base = isAbsolute(entry) ? join(entry, name) : join(env.cwd!, entry, name);
+      const found = endings.map((e) => base + e).find((p) => env.isFile(p));
+      if (found) {
+        return found;
+      }
     }
   }
-  return undefined;
+  const here = env.cwd === undefined ? undefined : join(env.cwd, name);
+  return here && env.isFile(here) ? here : undefined;
 }
 
 const SHIM_HEAD = '@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n';
@@ -168,31 +179,47 @@ export function windowsCommandLine(args: readonly string[]): string {
 
 /**
  * What a terminal starts for `command` with `args` after its own. For npm's shim the command line is quoted here and
- * passed as a string, which VS Code takes as it is on Windows. For a script this is the last check on every start: each
- * argument must be text cmd.exe cannot act on, so one that a caller did not clear throws rather than runs.
+ * passed as a string, which VS Code takes as it is on Windows. For a script this is the last check on every start: its own
+ * path and each argument must be text cmd.exe cannot act on, so one that a caller did not clear throws rather than runs.
  */
 export function claudeShell(command: ClaudeCommand, args: readonly string[]): { shellPath: string; shellArgs: string[] | string } {
-  if (command.kind === 'script' && args.some((a) => unsafeInScript(a) !== undefined)) {
+  if (command.kind === 'script' && [...scriptPaths(command), ...args].some((a) => unsafeInScript(a) !== undefined)) {
     throw new Error('Claude Code was not started: its command line has a character the Windows command prompt could act on.');
   }
   const all = [...command.args, ...args];
   return { shellPath: command.exe, shellArgs: command.kind === 'npm' ? windowsCommandLine(all) : all };
 }
 
-/** The first character of `text` that cmd.exe could act on, in quotes or not, or undefined: the Copilot CLI allowlists. */
-export function unsafeInScript(text: string): string | undefined {
-  return [...text].find((ch) => unsafeShellPath(ch, true) !== undefined && copilotMessageNeedsFile(ch));
+/** The paths a script's command line starts with: the script itself, and one the setting has cmd.exe run. */
+function scriptPaths(command: ClaudeCommand): string[] {
+  return [command.file ?? command.exe, ...command.args.filter(isCmdScript)];
+}
+
+/** What cmd.exe acts on in any argument: all but what one of the Copilot CLI allowlists has. */
+const actsInQuotes = (ch: string) => unsafeShellPath(ch, true) !== undefined && copilotMessageNeedsFile(ch);
+/** What it also acts on outside quotes: it splits at `, ; =`, and a `)` ends an `IF ( … )` block, so an `else` can follow. */
+const ACTS_BARE = /[(),;=]/;
+
+/**
+ * The first character of `arg`, one whole argument, that cmd.exe could act on in a script's command line, or undefined.
+ * VS Code puts quotes only around an argument with a space (one with a tab is refused here), so any other is held to more.
+ */
+export function unsafeInScript(arg: string): string | undefined {
+  const bare = !arg.includes(' ');
+  return [...arg].find((ch) => actsInQuotes(ch) || (bare && ACTS_BARE.test(ch)));
 }
 
 /** Whether `message` must go in a file for this start: only a script's command line cannot carry every message. */
 export function scriptMessageNeedsFile(command: ClaudeCommand, message: string): boolean {
-  return command.kind === 'script' && copilotMessageNeedsFile(message);
+  return command.kind === 'script' && (copilotMessageNeedsFile(message) || unsafeInScript(message) !== undefined);
 }
 
 /** A session name for a script's command line: a space for each character unsafeInScript finds, and not too long. */
 export function scriptSafeName(name: string): string {
-  const safe = [...name.normalize('NFC')].map((ch) => (unsafeInScript(ch) === undefined ? ch : ' ')).join('');
-  return [...safe.replace(/ +/g, ' ').trim()].slice(0, SESSION_NAME_MAX).join('').trimEnd() || 'Session';
+  const spaced = (text: string, unsafe: (ch: string) => boolean) => [...text].map((ch) => (unsafe(ch) ? ' ' : ch)).join('').replace(/ +/g, ' ').trim();
+  const safe = [...spaced(name.normalize('NFC'), actsInQuotes)].slice(0, SESSION_NAME_MAX).join('').trimEnd();
+  // One left with no space gets no quotes.
+  return (unsafeInScript(safe) === undefined ? safe : spaced(safe, (ch) => ACTS_BARE.test(ch))) || 'Session';
 }
 
 /** What a start puts on Claude Code's command line, as far as it is known before anything is made, ended or written. */
@@ -216,7 +243,7 @@ export function claudeStartRefusal(command: ClaudeCommand, start: ClaudeStart, t
   }
   const file = command.file ?? command.exe;
   const parts: Array<[string, string | undefined]> = [
-    ["the script's path", file],
+    ...scriptPaths(command).map((p): [string, string] => ["the script's path", p]),
     ['the agent name', start.agent],
     ['the model name', start.model],
     ['the effort level', start.effort],

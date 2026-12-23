@@ -24,6 +24,21 @@ const npmNodeShim = (target, flags = '') =>
 /** A shim someone wrote: it runs `script` with `node`. */
 const handShim = (node, script) => lines([`@"${node}" "${script}" %*`]);
 
+/** One someone wrote with `%*` inside an `IF` block, for a program that is not there; else it runs `script` with `node`. */
+const handBlockShim = (node, script) => lines(['@if exist "%~dp0missing.exe" (', '  "%~dp0missing.exe" %*', `) else "${node}" "${script}" %*`]);
+
+/** pnpm's shim for a script node runs, as @zkochan/cmd-shim 9.0.8 writes it: `%*` is inside the `IF` block's two sides. */
+const pnpmNodeShim = (target) =>
+  lines([
+    '@SETLOCAL',
+    '@IF EXIST "%~dp0\\node.exe" (',
+    `  "%~dp0\\node.exe"  "%~dp0\\${target}" %*`,
+    ') ELSE (',
+    '  @SET PATHEXT=%PATHEXT:;.JS;=;%',
+    `  node  "%~dp0\\${target}" %*`,
+    ')',
+  ]);
+
 const PACKAGE = 'node_modules\\@anthropic-ai\\claude-code';
 
-module.exports = { handShim, npmExeShim, npmNodeShim, PACKAGE };
+module.exports = { handBlockShim, handShim, npmExeShim, npmNodeShim, PACKAGE, pnpmNodeShim };

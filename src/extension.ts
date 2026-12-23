@@ -70,6 +70,7 @@ import {
   scriptMessageNeedsFile,
   scriptSafeName,
   terminalCommandParts,
+  unsafeInScript,
 } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, logChat, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
@@ -282,12 +283,13 @@ function commandEnv(): CommandEnv {
 }
 
 /**
- * How the claudeCommand setting starts Claude Code in a terminal with `start` on its command line; or undefined, after
- * saying why, when it runs through a script that `start` is not safe to give (SA-532). Called before a start makes,
- * ends or writes anything, and what it returns is what then runs. Off Windows, and with an executable, never refused.
+ * How the claudeCommand setting starts Claude Code in a terminal in `cwd` with `start` on its command line; or
+ * undefined, after saying why, when it runs through a script that `start` is not safe to give (SA-532). Called before
+ * a start makes, ends or writes anything, and what it returns is what then runs. Off Windows, and with an executable,
+ * never refused.
  */
-function claudeForTerminal(start: ClaudeStart & { message?: string }): ClaudeCommand | undefined {
-  const { command, refusal } = checkedClaude(start);
+function claudeForTerminal(cwd: string | undefined, start: ClaudeStart & { message?: string }): ClaudeCommand | undefined {
+  const { command, refusal } = checkedClaude(cwd, start);
   if (refusal) {
     vscode.window.showErrorMessage(refusal);
     return undefined;
@@ -295,13 +297,13 @@ function claudeForTerminal(start: ClaudeStart & { message?: string }): ClaudeCom
   return command;
 }
 
-function checkedClaude(start: ClaudeStart & { message?: string }): { command: ClaudeCommand; refusal?: string } {
-  const command = claudeCommand(config().get<string>('claudeCommand', 'claude'), claudeCommandEnv());
+function checkedClaude(cwd: string | undefined, start: ClaudeStart & { message?: string }): { command: ClaudeCommand; refusal?: string } {
+  const command = claudeCommand(config().get<string>('claudeCommand', 'claude'), claudeCommandEnv(cwd));
   const messageFile = start.messageFile || (start.message !== undefined && scriptMessageNeedsFile(command, start.message));
   return { command, refusal: claudeStartRefusal(command, { ...start, messageFile }, handoffDir()) };
 }
 
-function claudeCommandEnv(): ClaudeCommandEnv {
+function claudeCommandEnv(cwd: string | undefined): ClaudeCommandEnv {
   const orUndefined = (read: () => string) => {
     try {
       return read();
@@ -311,6 +313,15 @@ function claudeCommandEnv(): ClaudeCommandEnv {
   };
   return {
     ...commandEnv(),
+    // A Windows app alias (in Microsoft\WindowsApps) cannot be read, only started: VS Code counts EACCES as found too.
+    isFile: (p) => {
+      try {
+        return !!statSync(p, { throwIfNoEntry: false })?.isFile();
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code === 'EACCES';
+      }
+    },
+    cwd,
     pathExt: process.env.PATHEXT,
     readText: (p) => orUndefined(() => readFileSync(p, 'utf8')),
     realPath: (p) => orUndefined(() => realpathSync.native(p)),
@@ -326,17 +337,23 @@ function copilotCommandParts(): string[] {
   return terminalCommandParts(config().get<string>('copilotCommand', 'copilot'), 'copilot', commandEnv(), true);
 }
 
+/** A session's folder, or undefined when it is gone. */
+function existingFolder(session: SessionInfo): string | undefined {
+  const cwd = projectPath(session);
+  return cwd && existsSync(cwd) ? cwd : undefined;
+}
+
 /**
  * The folder a CLI session resumes in, or undefined when it is gone, after warning that resuming may then fail: each
  * CLI looks its sessions up by folder.
  */
 function resumeFolder(session: SessionInfo): string | undefined {
-  const cwd = projectPath(session);
-  if (cwd && existsSync(cwd)) {
+  const cwd = existingFolder(session);
+  if (cwd) {
     return cwd;
   }
   vscode.window.showWarningMessage(
-    `The session's folder no longer exists (${cwd || 'unknown'}). ${SOURCES[sourceOf(session)].label} looks sessions up by folder, so resuming may fail.`,
+    `The session's folder no longer exists (${projectPath(session) || 'unknown'}). ${SOURCES[sourceOf(session)].label} looks sessions up by folder, so resuming may fail.`,
   );
   return undefined;
 }
@@ -958,14 +975,14 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * The agent vault server's config file for a line typed into a shell, or for a terminal whose process may be a .cmd
    * shim that cmd.exe runs (SA-430, SA-431); undefined while the server is off, or when the file's path has a character
-   * a shell could act on (unsafeShellPath), which is said once and logged.
+   * a shell could act on (`unsafeIn`), which is said once and logged.
    */
-  const vaultShellFile = async (): Promise<VaultConfigFile | undefined> => {
+  const vaultShellFile = async (unsafeIn: (p: string) => string | undefined = unsafeShellPath): Promise<VaultConfigFile | undefined> => {
     const file = await vault.file();
     if (!file) {
       return undefined;
     }
-    const unsafe = unsafeShellPath(file.path);
+    const unsafe = unsafeIn(file.path);
     if (unsafe !== undefined) {
       vault.unsafePath(file.path, unsafe);
       return undefined;
@@ -997,11 +1014,11 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * `--mcp-config <file>` for a Claude Code terminal started as its own process (SA-430), recorded under `sessionId`
    * when given, or [] while the server is off. A new session gets the id it is started with (`--session-id`), so it can
-   * be recorded before Claude Code has written anything. Through a script (SA-532) the path is checked as for a typed
-   * line.
+   * be recorded before Claude Code has written anything. Through a script (SA-532) the path is checked as every argument
+   * there is.
    */
   const vaultTerminalArgs = async (command: ClaudeCommand, sessionId?: string): Promise<{ lead: string[]; sessionId?: string }> => {
-    const file = await (command.kind === 'script' ? vaultShellFile() : vault.file());
+    const file = await (command.kind === 'script' ? vaultShellFile(unsafeInScript) : vault.file());
     if (!file) {
       return { lead: [] };
     }
@@ -1133,7 +1150,7 @@ export function activate(context: vscode.ExtensionContext): void {
     isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
     isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
     vaultFolder: () => (workerHost.state.kind === 'open' ? workerHost.state.root : undefined),
-    terminalRefusal: (agent) => checkedClaude(workerStart(agent)).refusal,
+    terminalRefusal: (agent, repo) => checkedClaude(repo, workerStart(agent)).refusal,
     readFile: (p) => {
       try {
         return readFileSync(p, 'utf8');
@@ -1165,25 +1182,30 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         return sent === 'sent' ? true : sent === 'closed' ? 'closed' : false;
       }
-      // Checked before the worktree was made (terminalRefusal), and again in case the setting changed since.
-      const command = claudeForTerminal(workerStart(opts.agent));
+      // Checked before the worktree was made (terminalRefusal), and again: a relative PATH entry is read from the
+      // worktree now, and the setting may have changed.
+      const command = claudeForTerminal(opts.cwd, workerStart(opts.agent));
       if (!command) {
         return 'closed';
       }
       // The terminal holds its settings file until it closes.
       const settings = workerFiles.handle(opts.settings);
       // `--mcp-config` is variadic, so `--settings` (one value) follows it before any other option, never the prompt.
-      const shell = await claudeTerminal(command, { name: opts.name, message: opts.prompt, lead: settings.args() }, (l) =>
-        claudeNewSessionArgs({ agent: opts.agent }, l.name, l.message, l.lead, l.sessionId),
-      );
-      if (!shell) {
+      let terminal: vscode.Terminal | undefined;
+      try {
+        const shell = await claudeTerminal(command, { name: opts.name, message: opts.prompt, lead: settings.args() }, (l) =>
+          claudeNewSessionArgs({ agent: opts.agent }, l.name, l.message, l.lead, l.sessionId),
+        );
+        terminal = shell && vscode.window.createTerminal({ ...claudeTerminalOptions(`Claude Code · ${opts.name.slice(0, 40)}`, opts.cwd), ...shell });
+      } catch (err) {
+        // claudeShell's last check, say. Told here, so the worktree goes as for any start that ran nothing.
+        logChat(`Start a worker in a terminal: ${(err as Error).message}`);
+        vscode.window.showErrorMessage((err as Error).message);
+      }
+      if (!terminal) {
         settings.dispose();
         return 'closed';
       }
-      const terminal = vscode.window.createTerminal({
-        ...claudeTerminalOptions(`Claude Code · ${opts.name.slice(0, 40)}`, opts.cwd),
-        ...shell,
-      });
       const closed = vscode.window.onDidCloseTerminal((t) => {
         if (t === terminal) {
           settings.dispose();
@@ -1275,7 +1297,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }
     // The same for Claude Code through a script on Windows (SA-532): what it cannot be given is refused here.
-    let claude = isClaude(session) && !isOpen() ? claudeForTerminal({ ...overrides, agent: undefined, message }) : undefined;
+    let claude = isClaude(session) && !isOpen() ? claudeForTerminal(existingFolder(session), { ...overrides, agent: undefined, message }) : undefined;
     if (isClaude(session) && !claude && !isOpen()) {
       return false;
     }
@@ -1286,7 +1308,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return resume(session, message);
     }
     if (isClaude(session) && !claude) {
-      claude = claudeForTerminal({ ...overrides, agent: undefined, message });
+      claude = claudeForTerminal(existingFolder(session), { ...overrides, agent: undefined, message });
       if (!claude) {
         return false;
       }
@@ -1377,7 +1399,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return 'shown';
     }
     // Before the chat ends: Claude Code through a script on Windows may refuse the model or effort (SA-532).
-    const command = claude ? claudeForTerminal({ ...overrides, agent: undefined }) : undefined;
+    const command = claude ? claudeForTerminal(existingFolder(session), { ...overrides, agent: undefined }) : undefined;
     if (claude && !command) {
       return undefined;
     }
@@ -1489,7 +1511,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }
     // And as early for Claude Code through a script on Windows (SA-532): a handoff has several lines, so it needs the file.
-    const command = target === 'claude' ? claudeForTerminal({ ...overrides, messageFile: true }) : undefined;
+    const command = target === 'claude' ? claudeForTerminal(existingFolder(session), { ...overrides, messageFile: true }) : undefined;
     if (target === 'claude' && !command) {
       return false;
     }
@@ -1589,7 +1611,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!overrides) {
       return false;
     }
-    const command = claudeForTerminal(overrides);
+    const command = claudeForTerminal(cwd, overrides);
     const shell = command && (await claudeTerminal(command, {}, (l) => claudeStartArgs(overrides, l.lead, l.sessionId)));
     if (!shell) {
       return false;

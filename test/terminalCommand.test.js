@@ -16,7 +16,7 @@ const {
 } = require('../out/terminalCommand');
 const { claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs } = require('../out/agents');
 const { workerName, workerPrompt } = require('../out/vaultWorker');
-const { handShim, npmExeShim, npmNodeShim, PACKAGE } = require('./helpers/cmdShims');
+const { handBlockShim, handShim, npmExeShim, npmNodeShim, PACKAGE, pnpmNodeShim } = require('./helpers/cmdShims');
 
 // A fake file system: only the paths listed are files.
 const env = (platform, pathEnv, files) => ({ platform, pathEnv, isFile: (p) => files.includes(p) });
@@ -71,7 +71,7 @@ const EXE = `${PACKAGE}\\bin\\claude.exe`;
 const CLI = `${PACKAGE}\\cli.js`;
 
 /** A fake Windows: `files` maps a path to its text, in any case; `links` maps a path to where it really is. */
-const windows = (files, { pathEnv = `C:\\Windows;${NPM};C:\\tools`, links = {}, platform = 'win32', pathExt } = {}) => {
+const windows = (files, { pathEnv = `C:\\Windows;${NPM};C:\\tools`, links = {}, platform = 'win32', pathExt, cwd } = {}) => {
   const all = new Map(Object.entries(files).map(([p, text]) => [p.toLowerCase(), text]));
   const real = (p) => {
     const link = Object.entries(links).find(([from]) => p.toLowerCase().startsWith(from.toLowerCase()));
@@ -81,6 +81,7 @@ const windows = (files, { pathEnv = `C:\\Windows;${NPM};C:\\tools`, links = {}, 
     platform,
     pathEnv,
     pathExt,
+    cwd,
     isFile: (p) => all.has(p.toLowerCase()),
     readText: (p) => all.get(p.toLowerCase()),
     realPath: (p) => ([...all.keys()].some((f) => f.startsWith(real(p).toLowerCase())) ? real(p) : undefined),
@@ -166,6 +167,35 @@ test('any other .cmd or .bat, and cmd.exe, is a script; an executable is started
   assert.deepEqual(claudeCommand(spaced, windows({ [spaced]: '' })), { kind: 'direct', exe: spaced, args: [] });
 });
 
+test("a relative or empty PATH entry is read from the terminal's folder, as VS Code does (SA-532)", () => {
+  const cwd = 'C:\\work\\demo';
+  const bin = `${cwd}\\node_modules\\.bin`;
+  const start = (files, pathEnv, folder = cwd, setting = 'claude') => claudeCommand(setting, windows(files, { pathEnv, cwd: folder ?? undefined, pathExt: '.exe;.bat;.cmd' }));
+  const script = (file) => ({ kind: 'script', exe: 'claude', args: [], file });
+  const direct = { kind: 'direct', exe: 'claude', args: [] };
+  const exe = { 'C:\\tools\\claude.exe': '' };
+  // A PATH that ends in ";" has an empty entry: the folder itself.
+  assert.deepEqual(start({ [`${cwd}\\claude.cmd`]: '' }, 'C:\\Windows;'), script(`${cwd}\\claude.cmd`));
+  assert.deepEqual(start({ [`${bin}\\claude.cmd`]: '' }, 'node_modules\\.bin;C:\\Windows'), script(`${bin}\\claude.cmd`));
+  // The order of the PATH decides, whichever kind of entry comes first.
+  assert.deepEqual(start({ [`${bin}\\claude.cmd`]: '', ...exe }, 'node_modules\\.bin;C:\\tools'), script(`${bin}\\claude.cmd`));
+  assert.deepEqual(start({ [`${bin}\\claude.cmd`]: '', ...exe }, 'C:\\tools;node_modules\\.bin;'), direct);
+  assert.deepEqual(start(exe, 'node_modules\\.bin;C:\\tools'), direct, 'nothing in the relative one');
+  // npm's shim there is left out like any other.
+  assert.deepEqual(start({ [`${cwd}\\claude.cmd`]: npmExeShim(EXE), [`${cwd}\\${EXE}`]: '' }, ';C:\\Windows'), { kind: 'npm', exe: `${cwd}\\${EXE}`, args: [] });
+  // With the folder not known there is no telling, unless an absolute entry has it first.
+  assert.deepEqual(start(exe, 'node_modules\\.bin;C:\\tools', null), script('claude'));
+  assert.deepEqual(start({}, 'C:\\Windows;', null), script('claude'));
+  assert.deepEqual(start(exe, 'C:\\tools;', null), direct);
+  // No PATH entry has it: VS Code finds nothing for a bare name, but the folder's file for a whole one.
+  assert.deepEqual(start({ [`${cwd}\\claude.cmd`]: '' }, 'C:\\Windows'), direct);
+  assert.deepEqual(start({ [`${cwd}\\claude.cmd`]: '' }, 'C:\\Windows', cwd, 'claude.cmd'), { ...script(`${cwd}\\claude.cmd`), exe: 'claude.cmd' });
+  // The path found is the one on the command line, so it is the one checked.
+  const odd = 'C:\\a&rem\\demo';
+  assert.match(claudeStartRefusal(start({ [`${odd}\\bin\\claude.cmd`]: '' }, 'bin', odd), {}, TEMP), /the script's path, "C:\\a&rem\\demo\\bin\\claude\.cmd", has "&"/);
+  assert.match(claudeStartRefusal(start({ [`${odd}\\bin\\claude.cmd`]: '' }, '', odd, 'bin\\claude.cmd'), {}, TEMP), /the script's path, "C:\\a&rem/);
+});
+
 test('off Windows nothing changes, whatever the command is called (SA-532)', () => {
   for (const platform of ['linux', 'darwin']) {
     const env = windows({ '/opt/claude.cmd': npmExeShim(EXE) }, { platform, pathEnv: '/opt' });
@@ -207,6 +237,36 @@ test('a start through a script is refused for an agent, model, effort or path cm
   for (const kind of ['direct', 'npm']) {
     assert.equal(why({ agent: 'a&rem', messageFile: true }, 'C:\\a&b', { kind, exe: 'C:\\x&y\\claude.exe', args: [] }), undefined);
   }
+});
+
+test('an argument that gets no quotes is held to more: no bracket and nothing cmd splits at (SA-532)', () => {
+  const why = (start, temp = TEMP, command = script) => claudeStartRefusal(command, start, temp);
+  for (const ch of ['(', ')', ',', ';', '=']) {
+    const bare = `a${ch}b`;
+    assert.equal(unsafeInScript(bare), ch);
+    assert.equal(unsafeInScript(`a ${ch}b`), undefined, 'in quotes');
+    assert.match(why({ agent: bare }), /the agent name/, ch);
+    assert.match(why({ model: bare }), /the model name/, ch);
+    assert.match(why({ effort: bare }), /the effort level/, ch);
+    assert.match(why({ settingsDir: `C:\\${bare}` }), /storage folder/, ch);
+    assert.match(why({ messageFile: true }, `C:\\${bare}`), /temporary folder/, ch);
+    const at = (dir) => ({ ...script, file: `C:\\${dir}\\claude.cmd` });
+    assert.match(why({}, TEMP, at(bare)), /the script's path/, ch);
+    assert.equal(why({}, TEMP, at(`a ${ch}b`)), undefined, 'in quotes');
+    // One the setting has cmd.exe run, too.
+    assert.match(why({}, TEMP, { ...script, exe: 'cmd', file: 'C:\\Windows\\cmd.exe', args: ['/c', `C:\\${bare}\\claude.cmd`] }), /the script's path, "C:\\a.b/, ch);
+    // The last check has the same rule, for the script and each argument.
+    assert.throws(() => claudeShell(at(bare), ['--resume', 'id']), /was not started/, ch);
+    assert.throws(() => claudeShell(script, ['--agent', bare]), /was not started/, ch);
+    assert.equal(scriptMessageNeedsFile(script, bare), true, ch);
+    assert.equal(scriptMessageNeedsFile(script, `a ${ch}b`), false, ch);
+    assert.equal(scriptSafeName(bare), 'a b');
+    assert.equal(scriptSafeName(`a ${ch}b`), `a ${ch}b`);
+  }
+  assert.equal(scriptSafeName('(x)'), 'x');
+  assert.equal(scriptSafeName('()'), 'Session');
+  // The cut to length takes the only space away, and the quotes with it.
+  assert.equal(unsafeInScript(scriptSafeName(`a)${'x'.repeat(130)} b`)), undefined);
 });
 
 test('a script is given only text cmd cannot act on; anything else throws rather than runs (SA-532)', () => {
@@ -283,6 +343,47 @@ test('through real shims every message, name and agent arrives whole or is not s
     const plain = claudeResumeArgs('id', { model: 'opus' }, "Go on, please: it's fine (1).");
     assert.equal(scriptMessageNeedsFile(commands.hand, plain.at(-1)), false);
     assert.deepEqual(start(commands.hand, plain), plain);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test('text that could close an IF block in a script runs nothing, through a hand-written one and pnpm\'s (SA-532)', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-block-shims-'));
+  try {
+    const got = path.join(root, 'got.json');
+    fs.writeFileSync(path.join(root, 'stub.js'), `require('fs').writeFileSync(${JSON.stringify(got)}, JSON.stringify(process.argv.slice(2)));`);
+    const shims = { hand: handBlockShim(process.execPath, path.join(root, 'stub.js')), pnpm: pnpmNodeShim('..\\stub.js') };
+    const env = { ...process.env, PATH: `${path.dirname(process.execPath)};${process.env.PATH}` };
+    /** Runs the script as Windows does, with `args` whatever they hold: what it printed, and the arguments the stub got. */
+    const raw = (file, args) => {
+      fs.rmSync(got, { force: true });
+      const run = spawnSync(process.env.ComSpec, ['/d', '/s', '/c', `""${file}" ${windowsCommandLine(args)}"`], { cwd: root, env, encoding: 'utf8', windowsVerbatimArguments: true, windowsHide: true, timeout: 60_000 });
+      return { out: run.stdout, args: fs.existsSync(got) ? JSON.parse(fs.readFileSync(got, 'utf8')) : undefined };
+    };
+    for (const [name, text] of Object.entries(shims)) {
+      const file = path.join(root, name, 'claude.cmd');
+      fs.mkdirSync(path.dirname(file));
+      fs.writeFileSync(file, text);
+      const command = claudeCommand(file, { platform: 'win32', pathEnv: '', cwd: root, isFile: (p) => fs.existsSync(p), readText: (p) => fs.readFileSync(p, 'utf8'), realPath: (p) => p });
+      assert.equal(command.kind, 'script', name);
+      for (const odd of ['a)else,echo,HIT', 'a)else,echo,HIT,x-worker']) {
+        // Unchecked, each of these runs echo: this is what the check is for.
+        for (const args of [claudeNewSessionArgs({ agent: odd }, 'a name', 'go on now'), claudeResumeArgs('id', { model: odd }), claudeResumeArgs('id', {}, odd)]) {
+          assert.match(raw(file, args).out, /^HIT/m, `${name}: ${odd}`);
+          assert.throws(() => claudeShell(command, args), /was not started/);
+        }
+        assert.match(claudeStartRefusal(command, { agent: odd }, root), /the agent name, .* has "\)"/);
+        assert.match(claudeStartRefusal(command, { model: odd }, root), /the model name, .* has "\)"/);
+        assert.ok(scriptMessageNeedsFile(command, odd));
+        // What goes on the line instead, and the same characters in quotes, arrive whole.
+        const inFile = `My first message is in ${root}\\message.md. Read it and do what it asks.`;
+        for (const args of [claudeNewSessionArgs({ agent: 'x-worker' }, scriptSafeName(odd), inFile), claudeResumeArgs('id', {}, 'so ) else echo HIT, (or; not) a=b?')]) {
+          claudeShell(command, args);
+          assert.deepEqual(raw(file, args), { out: '', args }, name);
+        }
+      }
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
