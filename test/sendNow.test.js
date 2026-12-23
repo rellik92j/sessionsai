@@ -648,3 +648,40 @@ test('the same text sent again after one was taken as answered leaves with its o
   l.forget(queued + record('Go on.', 'u-2'));
   assert.deepEqual(texts(l), []);
 });
+
+test('a turn of Claude Code\'s own that takes in a Send now message leaves the one sent before it to run next', async () => {
+  const note = { ...replay('<task-notification>done</task-notification>', 'u-note'), isSynthetic: true };
+  const c = await running();
+  // Claude Code runs its own turn first, with a tool call: SECOND joins it, and FIRST still waits.
+  c.child.say(INIT, note);
+  c.chat.sendNow(bubble(c.chat, SECOND).id);
+  c.child.say(replay(SECOND, 'u-second'), RESULT);
+  await tick();
+  assert.equal(c.chat.status.busy, true, 'FIRST runs next');
+  assert.deepEqual(c.child.users(), [FIRST, SECOND], 'nothing queued goes ahead of it');
+  c.chat.live.forget('');
+  assert.ok(bubble(c.chat, FIRST), 'and it still shows');
+  c.child.say(INIT, replay(FIRST, 'u-first'), RESULT);
+  await tick();
+  assert.equal(bubble(c.chat, FIRST).uuid, 'u-first');
+  assert.deepEqual(c.child.users(), [FIRST, SECOND, THIRD]);
+
+  // In the chat's own turn, a note of Claude Code's own changes nothing: the turn ends with its result.
+  const d = await running({}, [SECOND]);
+  d.child.say(INIT, replay(FIRST, 'u-first'), note);
+  d.chat.sendNow(bubble(d.chat, SECOND).id);
+  d.child.say(replay(SECOND, 'u-second'), RESULT);
+  await tick();
+  assert.equal(d.chat.status.busy, false);
+
+  // Nor does a note from a process that died count in the next one's first turn.
+  const e = await running({}, []);
+  e.child.say(INIT, note);
+  e.child.emit('exit', 1, null);
+  await tick();
+  e.chat.send(FIRST);
+  await tick();
+  e.spawns[1].child.say(INIT, replay(FIRST, 'u-1'), RESULT);
+  await tick();
+  assert.equal(e.chat.status.busy, false);
+});

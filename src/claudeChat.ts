@@ -2024,8 +2024,11 @@ export class LiveChat {
     this.interrupting = false;
     this.results++;
     // Only a turn that replayed Claude Code's own message and none of the chat's is taken for another's: a turn with no
-    // replay at all (a local command) is the chat's, as it always was. A failed or stopped one ends the chat's too.
-    const foreign = !!this.turnReplays.other && !this.turnReplays.own && !isError;
+    // replay at all (a local command) is the chat's, as it always was. A failed or stopped one ends the chat's too. One
+    // that also took in a message sent with Send now is still another's while the message sent the ordinary way waits
+    // for its replay: that one runs next, so its bubble stays and nothing queued goes ahead of it (SA-529).
+    const waits = this.pieces.some((p) => p.kind === 'user' && !p.uuid && !p.queued && !p.early && !p.expire);
+    const foreign = !!this.turnReplays.other && !isError && (!this.turnReplays.own || waits);
     this.turnReplays = {};
     const end: TurnEnd = {
       isError: isError && !interrupted,
@@ -2290,6 +2293,8 @@ export class LiveChat {
 
   /** A turn's notes to drop at the next log read (an interrupted or crashed turn). */
   expireAll(): void {
+    // The next turn runs in a new process: what this one replayed says nothing about it.
+    this.turnReplays = {};
     for (const p of this.pieces) {
       if (p.kind !== 'notice' && !(p.kind === 'user' && (p.queued || (p.early && !p.uuid))) && !(p.kind === 'permission' && p.state === 'pending')) {
         p.expire = true;
