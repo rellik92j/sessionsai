@@ -6,6 +6,8 @@ export const menuWebview = (arg: unknown): unknown => (arg as { webview?: unknow
 
 /** On while a picker or box opened from a row of the Agent Vault view shows. package.json's Escape key binding goes by it. */
 export const ROW_PICKER_CONTEXT = 'claudeSessions.vaultRowPicker';
+/** The same for the pickers and boxes opened from a session's right-click menu in the Sessions view (SA-528). */
+export const SESSION_PICKER_CONTEXT = 'claudeSessions.sessionRowPicker';
 
 /**
  * Keeps `context` (SA-513), one for each view. An extension is not told why a picker closed, so Escape has a key binding that
@@ -114,4 +116,26 @@ export class ViewKeyboard {
       this.view.log(err instanceof Error ? err.message : String(err));
     }
   }
+}
+
+/**
+ * The view whose right-click menu a command came from, passed down to what the command opens (SA-528). An argument and
+ * not a shared flag: a command from the palette can run while a menu's still waits. Left out, nothing here is done.
+ */
+export type MenuView = Pick<ViewKeyboard, 'while' | 'focus' | 'left'>;
+
+/** Shows a picker or box. */
+export const showFrom = <T>(view: MenuView | undefined, show: () => PromiseLike<T>): PromiseLike<T> => (view ? view.while(show) : show());
+
+/**
+ * Asks a modal question. The view gets the keyboard back after an answer that `stays` in it, as nothing opens then,
+ * unless the user had left the view before the question showed: VS Code gives the keyboard back there by itself (SA-539).
+ */
+export async function askFrom<T>(view: MenuView | undefined, ask: () => PromiseLike<T>, stays: (answer: T) => boolean): Promise<T> {
+  const left = view?.left();
+  const answer = await ask();
+  if (view && !left && stays(answer)) {
+    await view.focus();
+  }
+  return answer;
 }

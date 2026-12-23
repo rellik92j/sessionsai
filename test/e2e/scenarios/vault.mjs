@@ -318,7 +318,7 @@ async function withTallVaultView(ctx, frame, fn) {
   }
 }
 /** Whether the keyboard is in a text editor (not in a view or a webview). */
-const editorHasFocus = (ctx) => ctx.page.evaluate(() => !!document.activeElement?.closest('.editor-group-container .monaco-editor'));
+export const editorHasFocus = (ctx) => ctx.page.evaluate(() => !!document.activeElement?.closest('.editor-group-container .monaco-editor'));
 
 const scenarios = [
   {
@@ -3696,9 +3696,9 @@ function vaultEditScenarios() {
 // ---------- changing an item from its row in the Agent Vault view (SA-513) ----------
 
 const viewRow = (group, key) => `.group[data-group="${group}"] .row[data-key="${key}"]`;
-const textEditor = (ctx) => ctx.page.locator('.part.editor .monaco-editor .view-lines').first();
+export const textEditor = (ctx) => ctx.page.locator('.part.editor .monaco-editor .view-lines').first();
 /** Clicks in the text editor, below where a picker opens over it. */
-const clickEditor = (ctx) => textEditor(ctx).click({ position: { x: 5, y: 400 }, force: true });
+export const clickEditor = (ctx) => textEditor(ctx).click({ position: { x: 5, y: 400 }, force: true });
 
 /**
  * Runs `fn(frame, write, dir)` with the view on the long vault, tall enough for its menus, beside an open text editor.
@@ -3730,7 +3730,7 @@ async function viewKeyboardOn(ctx, frame, want, what) {
  * The time a person takes to act on a row's menu or picker that just opened. When it closes within about 270 ms, VS Code
  * now and then leaves the keyboard on the webview's outer frame (2 of 102 tries; none of 102 at 400 ms or more): SA-538.
  */
-const asAPersonWould = () => new Promise((r) => setTimeout(r, 500));
+export const asAPersonWould = () => new Promise((r) => setTimeout(r, 500));
 
 /** Escape in a row's picker, no sooner after it opened than a person would press it. */
 async function escapePicker(ctx) {

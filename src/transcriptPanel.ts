@@ -145,6 +145,7 @@ import { renderMarkdown, renderVaultMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { PermissionDiffs } from './permissionDiff';
 import { diffFile } from './proposedEdit';
+import { type MenuView, showFrom } from './rowPickers';
 import { AutoOnlyState, autoOnlyHolds, imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readNestedRuns, readSubagentRuns, runParent } from './sessionStore';
 import { commandsFromInitialize, copilotSlashMenu, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
@@ -1477,8 +1478,9 @@ export class TranscriptPanels {
   /**
    * The keep-warm menu: Stop while it is kept warm, each duration with its estimate, and a custom number of hours.
    * Opened from the cache tile, the top-bar timer, the ⌄ menu, the sidebar and the command palette. A cold cache gets a message instead: a refresh cannot bring it back.
+   * `view` is the sidebar when its menu was used: it has the keyboard again once a time is chosen, before anything starts.
    */
-  async keepWarmMenu(session: SessionInfo): Promise<void> {
+  async keepWarmMenu(session: SessionInfo, view?: MenuView): Promise<void> {
     const s = this.model.find(sessionKey(session)) ?? session;
     if (!isClaude(s)) {
       vscode.window.showInformationMessage('Keeping the prompt cache warm works only for Claude Code sessions.');
@@ -1508,10 +1510,12 @@ export class TranscriptPanels {
       time: timeOfDay,
     };
     const title = 'Keep Prompt Cache Warm';
-    const picked = await pickKeepWarmChoice(
-      keepWarmChoices(input),
-      title,
-      `A short refresh before the cache expires, so resuming reads the context instead of writing it again. Up to ${usd(cap)} a run.`,
+    const picked = await showFrom(view, () =>
+      pickKeepWarmChoice(
+        keepWarmChoices(input),
+        title,
+        `A short refresh before the cache expires, so resuming reads the context instead of writing it again. Up to ${usd(cap)} a run.`,
+      ),
     );
     if (!picked) {
       return;
@@ -1521,22 +1525,30 @@ export class TranscriptPanels {
     if ('custom' in action) {
       // A number of hours, with the run's end and estimate under the box as it is typed. Escape starts nothing, and
       // leaves a run already going as it was.
-      const typed = await vscode.window.showInputBox({
-        title,
-        prompt: customKeepWarmPrompt(input),
-        placeHolder: 'Hours, such as 1.5',
-        validateInput: (text) => {
-          const r = checkKeepWarmHours(input, text, Date.now());
-          return 'error' in r
-            ? { message: r.error, severity: vscode.InputBoxValidationSeverity.Error }
-            : { message: r.message, severity: vscode.InputBoxValidationSeverity.Info };
-        },
-      });
-      const hours = typed === undefined ? undefined : parseKeepWarmHours(typed);
-      if (!hours || 'error' in hours) {
+      const typed = await showFrom(view, () =>
+        vscode.window.showInputBox({
+          title,
+          prompt: customKeepWarmPrompt(input),
+          placeHolder: 'Hours, such as 1.5',
+          validateInput: (text) => {
+            const r = checkKeepWarmHours(input, text, Date.now());
+            return 'error' in r
+              ? { message: r.error, severity: vscode.InputBoxValidationSeverity.Error }
+              : { message: r.message, severity: vscode.InputBoxValidationSeverity.Info };
+          },
+        }),
+      );
+      if (typed === undefined) {
+        return;
+      }
+      await view?.focus();
+      const hours = parseKeepWarmHours(typed);
+      if ('error' in hours) {
         return;
       }
       durationMs = hours.ms;
+    } else {
+      await view?.focus();
     }
     if (this.keepWarm.get(s.id)?.active) {
       // A new duration is a new run: the spend so far stays with the run it belonged to.

@@ -31,7 +31,7 @@ import { liveLabel, LiveSessions, liveWarning, readRunningTasks, registryDirFor,
 import { GroupBy, projectName, projectPath, SessionModel, workspaceFolderPaths } from './model';
 import { NewChatModeItem, newChatModeItems, settingValueFor } from './newChatMode';
 import { isEmptyQuery, parseQuery, VaultRoleOf } from './query';
-import { menuWebview, ROW_PICKER_CONTEXT, RowPickers } from './rowPickers';
+import { askFrom, menuWebview, MenuView, ROW_PICKER_CONTEXT, RowPickers, SESSION_PICKER_CONTEXT, showFrom } from './rowPickers';
 import { SessionInfo, SessionSource } from './sessionParser';
 import { defaultCopilotDir, defaultProjectsDir, defaultVsCodeUserDirs, SessionStore, SourceRoots, sortTime, writeCustomTitle } from './sessionStore';
 import { canRename, canResumeIn, continueFolderWarning, CONTINUE_TARGETS, ContinueTarget, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
@@ -510,8 +510,9 @@ export function activate(context: vscode.ExtensionContext): void {
    * (doc section 8). Asks to end the chat first; while Claude is still replying there, offers to wait for the reply or
    * to stop it now. True when the session is free to resume. `ask`: false when the tab's own action is what ends the
    * chat (Continue in terminal, SA-218), so an idle chat ends without asking; a running reply is still asked about.
+   * `view`: the sidebar, when its menu was used. It has the keyboard again when the user gives up or chooses to wait.
    */
-  const freeFromChat = async (session: SessionInfo, ask = true): Promise<boolean> => {
+  const freeFromChat = async (session: SessionInfo, ask = true, view?: MenuView): Promise<boolean> => {
     if (!transcripts.chatHolds(session)) {
       return true;
     }
@@ -520,11 +521,16 @@ export function activate(context: vscode.ExtensionContext): void {
     if (transcripts.chatReplying(session)) {
       const WAIT = 'Wait for the Reply';
       const STOP = 'Stop It Now';
-      const choice = await vscode.window.showWarningMessage(
-        `${who} is still replying in the chat with "${session.title}". Resuming it somewhere else before the reply ends would put two ${tool} processes on one session, and they fork its log. Wait for the reply to finish, or stop it now (the reply ends where it is).`,
-        { modal: true },
-        WAIT,
-        STOP,
+      const choice = await askFrom(
+        view,
+        () =>
+          vscode.window.showWarningMessage(
+            `${who} is still replying in the chat with "${session.title}". Resuming it somewhere else before the reply ends would put two ${tool} processes on one session, and they fork its log. Wait for the reply to finish, or stop it now (the reply ends where it is).`,
+            { modal: true },
+            WAIT,
+            STOP,
+          ),
+        (answer) => answer !== STOP,
       );
       if (choice === STOP) {
         await transcripts.endChat(session, true);
@@ -554,10 +560,15 @@ export function activate(context: vscode.ExtensionContext): void {
       await transcripts.endChat(session);
       return true;
     }
-    const choice = await vscode.window.showWarningMessage(
-      `"${session.title}" is being chatted with in its transcript tab. Resuming it somewhere else at the same time would put two ${tool} processes on one session, and they fork its log.`,
-      { modal: true },
-      'End Chat and Resume',
+    const choice = await askFrom(
+      view,
+      () =>
+        vscode.window.showWarningMessage(
+          `"${session.title}" is being chatted with in its transcript tab. Resuming it somewhere else at the same time would put two ${tool} processes on one session, and they fork its log.`,
+          { modal: true },
+          'End Chat and Resume',
+        ),
+      (answer) => !answer,
     );
     if (choice !== 'End Chat and Resume') {
       return false;
@@ -570,9 +581,9 @@ export function activate(context: vscode.ExtensionContext): void {
    * A session open in another Claude Code process (a terminal, even one idle at its prompt with subagents still
    * running) would get a second writer, and its log forks (doc section 8). Asks first, naming what runs there; `verb`
    * is the button ("Resume" gives "Resume Anyway") and `doing` what the action does ("Resuming it here as well"). True
-   * when the session is not live elsewhere, or the user goes ahead anyway.
+   * when the session is not live elsewhere, or the user goes ahead anyway. `view` as for freeFromChat.
    */
-  const notLiveElsewhere = async (session: SessionInfo, verb: string, doing: string): Promise<boolean> => {
+  const notLiveElsewhere = async (session: SessionInfo, verb: string, doing: string, view?: MenuView): Promise<boolean> => {
     if (!isClaude(session)) {
       return true;
     }
@@ -583,11 +594,8 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const log = await fs.readFile(session.filePath, 'utf8').catch(() => '');
     const anyway = `${verb} Anyway`;
-    const choice = await vscode.window.showWarningMessage(
-      liveWarning(session.title, elsewhere[0], tasksOf(await readRunningTasks(log, session.filePath, session.id), elsewhere[0], live.forSession(session.id)), doing),
-      { modal: true },
-      anyway,
-    );
+    const warning = liveWarning(session.title, elsewhere[0], tasksOf(await readRunningTasks(log, session.filePath, session.id), elsewhere[0], live.forSession(session.id)), doing);
+    const choice = await askFrom(view, () => vscode.window.showWarningMessage(warning, { modal: true }, anyway), (answer) => !answer);
     return choice === anyway;
   };
 
@@ -613,6 +621,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const setConfig = (key: string, value: unknown) =>
     config().update(key, value, vscode.ConfigurationTarget.Global);
 
+  const sessionPickers = new RowPickers(SESSION_PICKER_CONTEXT);
   const sidebar = new SidebarView(
     context.extensionUri,
     model,
@@ -626,7 +635,11 @@ export function activate(context: vscode.ExtensionContext): void {
     // A transcript tab opened before this click or key leaves the keyboard in the sidebar when its page loads.
     () => transcripts.focusMovedElsewhere(),
     { chip: (s) => vaultLinks.chip(s), want: (on) => vaultLinks.want(on) },
+    sessionPickers,
+    logChat,
   );
+  /** The sidebar, when a command's argument says it came from a session's right-click menu there (SA-528). */
+  const menuView = (arg: unknown): MenuView | undefined => (menuWebview(arg) === SidebarView.viewId ? sidebar.keyboard : undefined);
   // The vault opened, closed or changed: the rows' item tags follow.
   context.subscriptions.push(vaultLinks.onDidChange(() => sidebar.postState()));
   // Keep-warm: the cards' cache tags and right-click entries, and the status bar item while any session is kept warm.
@@ -660,7 +673,8 @@ export function activate(context: vscode.ExtensionContext): void {
   // The Agent Vault view (SA-434): it holds the vault only while visible, so a collapsed view loads nothing.
   // One editor for the view, the vault's tab and the item panels, so an item has one edit running at a time (SA-498).
   const vaultEditor = new VaultItemEditor({ host: agentVaultHost, log: logChat });
-  vaultRowPickers = new RowPickers(ROW_PICKER_CONTEXT);
+  const vaultRowPickers = new RowPickers(ROW_PICKER_CONTEXT);
+  viewPickers = [sessionPickers, vaultRowPickers];
   const vaultView = new VaultView(context.extensionUri, agentVaultHost, { editor: vaultEditor, pickers: vaultRowPickers }, logChat);
   // The whole vault in an editor tab (SA-496): one per window, holding the vault while visible.
   const vaultTab = new VaultTab({
@@ -707,9 +721,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand(OPEN_VAULT_ITEM_COMMAND, (key: unknown) => vaultItems.openCommand(key)),
     // A session's item (SA-437): from its row's tag or its transcript's chip ('primary'), from the "N items" tag
     // ('pick'), or from the row's right-click Open Vault Item… (a picker when it has more than one).
-    vscode.commands.registerCommand(SESSION_VAULT_ITEM_COMMAND, (arg: unknown, mode?: unknown) => openSessionVaultItem(toSession(arg), mode)),
+    vscode.commands.registerCommand(SESSION_VAULT_ITEM_COMMAND, (arg: unknown, mode?: unknown) => openSessionVaultItem(toSession(arg), mode, menuView(arg))),
   );
-  const openSessionVaultItem = async (session: SessionInfo | undefined, mode: unknown) => {
+  const openSessionVaultItem = async (session: SessionInfo | undefined, mode: unknown, view?: MenuView) => {
     if (!session) {
       return;
     }
@@ -742,7 +756,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void vscode.commands.executeCommand(OPEN_VAULT_ITEM_COMMAND, rows[0].key);
       return;
     }
-    const picked = await vscode.window.showQuickPick(rows, { title: `Agent vault items of "${session.title}"`, placeHolder: 'The item to open' });
+    const picked = await showFrom(view, () => vscode.window.showQuickPick(rows, { title: `Agent vault items of "${session.title}"`, placeHolder: 'The item to open' }));
     if (picked?.key) {
       void vscode.commands.executeCommand(OPEN_VAULT_ITEM_COMMAND, picked.key);
     }
@@ -952,14 +966,14 @@ export function activate(context: vscode.ExtensionContext): void {
    * Resumes the session in its own tool. This and the other actions below resolve to true once the session (or its
    * continuation) has opened, so the transcript it was started from can close; false when cancelled or refused.
    */
-  const resume = async (session: SessionInfo, message?: string, liveChecked = false): Promise<boolean> => {
+  const resume = async (session: SessionInfo, message?: string, liveChecked = false, view?: MenuView): Promise<boolean> => {
     if (sourceOf(session) === 'vscode-chat') {
       return openChat(session);
     }
     if (refusesUnsafeId(session)) {
       return false;
     }
-    if (!(await freeFromChat(session))) {
+    if (!(await freeFromChat(session, true, view))) {
       return false;
     }
     const key = sessionKey(session);
@@ -973,7 +987,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       return true;
     }
-    if (!liveChecked && !(await notLiveElsewhere(session, 'Resume', 'Resuming it here as well'))) {
+    if (!liveChecked && !(await notLiveElsewhere(session, 'Resume', 'Resuming it here as well', view))) {
       return false;
     }
     const tool = SOURCES[sourceOf(session)].label;
@@ -1507,7 +1521,7 @@ export function activate(context: vscode.ExtensionContext): void {
    * sends it the handoff at once; its agent is asked as newChatAgent asks, unless `overrides` names one.
    * `oneClick`: the one-click Continue in New Session, which stays one click: no agent step (no `--agent`, as its
    * terminal never had one), and a Chat here tab that cannot start Claude Code names the setting that sends it back to
-   * the session's own tool.
+   * the session's own tool. `view`: the sidebar, when its menu was used, for the folder and agent steps.
    */
   const continueInNewSession = async (
     session: SessionInfo,
@@ -1515,6 +1529,7 @@ export function activate(context: vscode.ExtensionContext): void {
     target: ContinueTarget = sourceOf(session),
     request?: string,
     oneClick = false,
+    view?: MenuView,
   ): Promise<boolean> => {
     if (target === 'claude-chat' && !hasClaudeCode()) {
       vscode.window.showErrorMessage('The Claude Code extension (anthropic.claude-code) is not installed.');
@@ -1547,11 +1562,11 @@ export function activate(context: vscode.ExtensionContext): void {
     let chatHere: { cwd: string; agent?: string } | undefined;
     if (target === 'chat-here') {
       const title = 'Continue in New Session, Chat Here';
-      const folder = hasCwd ? cwd : await newChatFolder(title);
+      const folder = hasCwd ? cwd : await newChatFolder(title, view);
       if (!folder) {
         return false;
       }
-      const agent = overrides.agent || oneClick ? { name: overrides.agent } : await newChatAgent(folder, title);
+      const agent = overrides.agent || oneClick ? { name: overrides.agent } : await newChatAgent(folder, title, view);
       if (!agent) {
         return false;
       }
@@ -1775,15 +1790,15 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   /** Opens the session in the Claude Code chat; `message` goes in its input box (the extension doesn't send it). */
-  const openInClaudeCode = async (session: SessionInfo, message?: string): Promise<boolean> => {
+  const openInClaudeCode = async (session: SessionInfo, message?: string, view?: MenuView): Promise<boolean> => {
     if (!vscode.extensions.getExtension(CLAUDE_CODE_EXTENSION)) {
       vscode.window.showErrorMessage('The Claude Code extension (anthropic.claude-code) is not installed.');
       return false;
     }
-    if (!(await freeFromChat(session))) {
+    if (!(await freeFromChat(session, true, view))) {
       return false;
     }
-    if (!(await notLiveElsewhere(session, 'Open', 'Opening it in the Claude Code chat as well'))) {
+    if (!(await notLiveElsewhere(session, 'Open', 'Opening it in the Claude Code chat as well', view))) {
       return false;
     }
     const folders = vscode.workspace.workspaceFolders?.map((f) => f.uri.fsPath) ?? [];
@@ -1807,9 +1822,10 @@ export function activate(context: vscode.ExtensionContext): void {
 
   /**
    * Asks for a new name and writes it where the session's tool keeps it: a Claude Code session's log, or a Copilot CLI
-   * session's workspace.yaml (src/copilotRename.ts). Resolves to true once renamed and the list reloaded.
+   * session's workspace.yaml (src/copilotRename.ts). Resolves to true once renamed and the list reloaded. `view`: the
+   * sidebar, when its menu was used. It has the keyboard again once a name is given, before anything is written.
    */
-  const rename = async (session: SessionInfo): Promise<boolean> => {
+  const rename = async (session: SessionInfo, view?: MenuView): Promise<boolean> => {
     const copilot = sourceOf(session) === 'copilot-cli';
     // An older flat Copilot CLI log has no workspace.yaml, so nowhere for a name.
     const copilotDir = copilot ? copilotSessionDir(session.filePath) : undefined;
@@ -1825,14 +1841,19 @@ export function activate(context: vscode.ExtensionContext): void {
       vscode.window.showWarningMessage(chatReplyingRenameMessage(session.title));
       return false;
     }
-    const name = await vscode.window.showInputBox({
-      title: 'Rename Session',
-      prompt: `New name for this ${SOURCES[sourceOf(session)].label} session`,
-      value: session.titleSource === 'custom' || session.titleSource === 'ai' ? session.title : '',
-      valueSelection: [0, session.title.length],
-      placeHolder: session.title,
-      validateInput: (v) => (v.trim() ? undefined : 'Enter a name'),
-    });
+    const name = await showFrom(view, () =>
+      vscode.window.showInputBox({
+        title: 'Rename Session',
+        prompt: `New name for this ${SOURCES[sourceOf(session)].label} session`,
+        value: session.titleSource === 'custom' || session.titleSource === 'ai' ? session.title : '',
+        valueSelection: [0, session.title.length],
+        placeHolder: session.title,
+        validateInput: (v) => (v.trim() ? undefined : 'Enter a name'),
+      }),
+    );
+    if (name !== undefined) {
+      await view?.focus();
+    }
     if (!name?.trim() || name.trim() === session.title) {
       return false;
     }
@@ -1871,23 +1892,24 @@ export function activate(context: vscode.ExtensionContext): void {
     return true;
   };
 
-  const withSession = (fn: (s: SessionInfo) => unknown) => (arg: unknown) => {
+  /** `fn` also gets the sidebar when the command came from a session's right-click menu there. */
+  const withSession = (fn: (s: SessionInfo, view?: MenuView) => unknown) => (arg: unknown) => {
     const s = toSession(arg);
     if (s) {
-      return fn(s);
+      return fn(s, menuView(arg));
     }
     return pickSession(model).then((picked) => picked && fn(picked));
   };
 
   /** For commands that only make sense for Claude Code sessions: the picker lists only those, and others are refused. */
-  const withClaudeSession = (what: string, fn: (s: SessionInfo) => unknown) => (arg: unknown) => {
+  const withClaudeSession = (what: string, fn: (s: SessionInfo, view?: MenuView) => unknown) => (arg: unknown) => {
     const s = toSession(arg);
     if (s && !isClaude(s)) {
       vscode.window.showInformationMessage(`${what} works only for Claude Code sessions.`);
       return;
     }
     if (s) {
-      return fn(s);
+      return fn(s, menuView(arg));
     }
     return pickSession(model, isClaude).then((picked) => picked && fn(picked));
   };
@@ -2010,7 +2032,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('claudeSessions.chooseNewChatPermissionMode', () => chooseNewChatMode()),
     // Keep-warm (docs/dev/keep-alive.md section 9). The sidebar's right-click entries get the card's session; the
     // palette's pick one, or list the kept-warm sessions.
-    vscode.commands.registerCommand('claudeSessions.keepWarm', withClaudeSession('Keeping the prompt cache warm', (s) => transcripts.keepWarmMenu(s))),
+    vscode.commands.registerCommand('claudeSessions.keepWarm', withClaudeSession('Keeping the prompt cache warm', (s, view) => transcripts.keepWarmMenu(s, view))),
     vscode.commands.registerCommand('claudeSessions.stopKeepWarm', (arg: unknown) => {
       const s = toSession(arg);
       return s ? transcripts.stopKeepWarm(s) : keptWarmList();
@@ -2054,7 +2076,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('claudeSessions.groupByDate', () => setConfig('groupBy', 'date')),
     vscode.commands.registerCommand('claudeSessions.showCurrentWorkspaceOnly', () => setConfig('currentWorkspaceOnly', true)),
     vscode.commands.registerCommand('claudeSessions.showAll', () => setConfig('currentWorkspaceOnly', false)),
-    vscode.commands.registerCommand('claudeSessions.resume', withSession((s) => resume(s))),
+    vscode.commands.registerCommand('claudeSessions.resume', withSession((s, view) => resume(s, undefined, false, view))),
     // From a transcript's message box: (session, text, target, mode, pickModel). Not in the command palette.
     vscode.commands.registerCommand('claudeSessions.sendMessage', (arg: unknown, text: unknown, target: unknown, mode: unknown, pickModel: unknown) => {
       const s = toSession(arg);
@@ -2064,13 +2086,13 @@ export function activate(context: vscode.ExtensionContext): void {
     // the continueInNewSessionTarget setting says.
     vscode.commands.registerCommand(
       'claudeSessions.continueInNewSession',
-      withSession((s) => continueInNewSession(s, {}, oneClickContinueTarget(sourceOf(s), config().get('continueInNewSessionTarget')), undefined, true)),
+      withSession((s, view) => continueInNewSession(s, {}, oneClickContinueTarget(sourceOf(s), config().get('continueInNewSessionTarget')), undefined, true, view)),
     ),
     // From a transcript's ⌄ (`from` is 'transcript'), the picker also offers keep-warm, for a Claude Code session whose
     // cache can still be kept warm, and Copy Resume Command, Copy Log Path and Reveal Log.
     vscode.commands.registerCommand('claudeSessions.continueInNewSessionWithModel', (arg: unknown, from?: unknown) =>
-      withSession(async (s) => {
-        const choice = await pickContinuation(s, from === 'transcript' && transcripts.canKeepWarm(s), from === 'transcript');
+      withSession(async (s, view) => {
+        const choice = await pickContinuation(s, from === 'transcript' && transcripts.canKeepWarm(s), from === 'transcript', view);
         if (choice === 'keepWarm') {
           await transcripts.keepWarmMenu(s);
           return false;
@@ -2079,13 +2101,13 @@ export function activate(context: vscode.ExtensionContext): void {
           await vscode.commands.executeCommand(`claudeSessions.${choice}`, s);
           return false;
         }
-        return !!choice && continueInNewSession(s, choice.overrides, choice.target);
+        return !!choice && continueInNewSession(s, choice.overrides, choice.target, undefined, false, view);
       })(arg),
     ),
     vscode.commands.registerCommand('claudeSessions.newClaudeSession', () => newClaudeSession()),
     vscode.commands.registerCommand('claudeSessions.newChatSession', () => newChatSession()),
     vscode.commands.registerCommand('claudeSessions.newCopilotChatSession', () => newCopilotChatSession()),
-    vscode.commands.registerCommand('claudeSessions.openInClaudeCode', withClaudeSession('Open in Claude Code Chat', openInClaudeCode)),
+    vscode.commands.registerCommand('claudeSessions.openInClaudeCode', withClaudeSession('Open in Claude Code Chat', (s, view) => openInClaudeCode(s, undefined, view))),
     // Claude Code and Copilot CLI sessions; the picker lists only those, and a VS Code chat is refused.
     vscode.commands.registerCommand('claudeSessions.rename', (arg: unknown) => {
       const s = toSession(arg);
@@ -2093,7 +2115,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showInformationMessage('Rename works only for Claude Code and Copilot CLI sessions.');
         return;
       }
-      return s ? rename(s) : pickSession(model, canRename, 'Select a Claude Code or Copilot CLI session to rename').then((picked) => picked && rename(picked));
+      return s ? rename(s, menuView(arg)) : pickSession(model, canRename, 'Select a Claude Code or Copilot CLI session to rename').then((picked) => picked && rename(picked));
     }),
     // Optional arguments: search words to highlight in the transcript, and true to open it in its own tab
     // rather than the shared preview tab.
@@ -2179,12 +2201,13 @@ const IN_INPUT_BOX = 'with the handoff in the input box, to send when you are re
  * when the Claude Code extension is installed, and Chat here (a new Claude Code session in a transcript tab) after
  * them, for a session from any tool. With `keepWarm`, a last entry opens the keep-warm menu instead, and
  * 'keepWarm' says it was picked. With `copy`, the entries of sessionCopyPicks come after the tools, and the command
- * name says which was picked.
+ * name says which was picked. `view`, here and in the steps below, is the sidebar when its menu was used.
  */
 async function pickContinuation(
   session: SessionInfo,
   keepWarm = false,
   copy = false,
+  view?: MenuView,
 ): Promise<{ target: ContinueTarget; overrides: Overrides } | 'keepWarm' | SessionCopyCommand | undefined> {
   const title = 'Continue in New Session';
   const own = sourceOf(session);
@@ -2233,7 +2256,7 @@ async function pickContinuation(
     ...(copyPicks.length ? [{ label: '', kind: vscode.QuickPickItemKind.Separator }, ...copyPicks.map((p) => ({ ...p, value: undefined, copy: p.value }))] : []),
     ...(keepWarm ? [keepWarmPick] : []),
   ];
-  const tool = await vscode.window.showQuickPick(picks, { title: `${title}: tool`, placeHolder: 'Where the new session runs' });
+  const tool = await showFrom(view, () => vscode.window.showQuickPick(picks, { title: `${title}: tool`, placeHolder: 'Where the new session runs' }));
   if (tool === keepWarmPick) {
     return 'keepWarm';
   }
@@ -2249,7 +2272,7 @@ async function pickContinuation(
   if (target === 'vscode-chat' || target === 'claude-chat' || target === 'chat-here') {
     return { target, overrides: {} };
   }
-  const overrides = await pickOverrides(session, target, title, target === 'claude' ? await agentsFor(session) : undefined);
+  const overrides = await pickOverrides(session, target, title, target === 'claude' ? await agentsFor(session) : undefined, view);
   return overrides && { target, overrides };
 }
 
@@ -2274,18 +2297,18 @@ async function agentsIn(folder: string | undefined): Promise<AgentInfo[]> {
  * The folder a new Chat here session starts in when no other is known: the workspace's when it has one, picked when it
  * has several, and chosen in a dialog when none is open. Undefined when cancelled.
  */
-function newChatFolder(title: string): Promise<string | undefined> {
+function newChatFolder(title: string, view?: MenuView): Promise<string | undefined> {
   const folders = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file');
-  return folders.length === 1 ? Promise.resolve(folders[0].uri.fsPath) : pickFolder(title);
+  return folders.length === 1 ? Promise.resolve(folders[0].uri.fsPath) : pickFolder(title, view);
 }
 
 /**
  * The Claude Code agent a new Chat here session in `cwd` starts as. Asked only when the folder or the user's agents
  * folder has agents (Default, the first row, is none); with none, `{}` and no step. Undefined when cancelled.
  */
-async function newChatAgent(cwd: string, title: string): Promise<{ name?: string } | undefined> {
+async function newChatAgent(cwd: string, title: string, view?: MenuView): Promise<{ name?: string } | undefined> {
   const agents = await agentsIn(cwd);
-  return agents.length ? pickAgent(agents, `${title}: agent`, 'whatever your Claude Code settings say', false) : {};
+  return agents.length ? pickAgent(agents, `${title}: agent`, 'whatever your Claude Code settings say', false, view) : {};
 }
 
 const OTHER_FOLDER = '\0other-folder';
@@ -2294,19 +2317,22 @@ const OTHER_FOLDER = '\0other-folder';
  * The folder a new session starts in: a workspace folder (the first is the default) or, as the alternative, one chosen
  * in a folder dialog, which is the only way when no folder is open. Undefined when cancelled.
  */
-async function pickFolder(title: string): Promise<string | undefined> {
+async function pickFolder(title: string, view?: MenuView): Promise<string | undefined> {
   const folders = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file');
-  const browse = async () =>
-    (
-      await vscode.window.showOpenDialog({
-        title,
-        canSelectFiles: false,
-        canSelectFolders: true,
-        canSelectMany: false,
-        openLabel: 'Start Here',
-        defaultUri: folders[0]?.uri,
-      })
-    )?.[0]?.fsPath;
+  const browse = async () => {
+    const chosen = await vscode.window.showOpenDialog({
+      title,
+      canSelectFiles: false,
+      canSelectFolders: true,
+      canSelectMany: false,
+      openLabel: 'Start Here',
+      defaultUri: folders[0]?.uri,
+    });
+    if (!chosen?.length) {
+      await view?.focus();
+    }
+    return chosen?.[0]?.fsPath;
+  };
   if (!folders.length) {
     return browse();
   }
@@ -2314,7 +2340,7 @@ async function pickFolder(title: string): Promise<string | undefined> {
     ...folders.map((f) => ({ label: `$(root-folder) ${f.name}`, description: f.uri.fsPath, value: f.uri.fsPath })),
     { label: '$(folder-opened) Choose a folder…', description: 'any folder on this machine', value: OTHER_FOLDER },
   ];
-  const picked = await vscode.window.showQuickPick(picks, { title: `${title}: folder`, placeHolder: 'Folder the session starts in' });
+  const picked = await showFrom(view, () => vscode.window.showQuickPick(picks, { title: `${title}: folder`, placeHolder: 'Folder the session starts in' }));
   return picked?.value === OTHER_FOLDER ? browse() : picked?.value;
 }
 
@@ -2331,6 +2357,7 @@ async function pickOverrides(
   target: SessionSource,
   title: string,
   agents?: AgentInfo[],
+  view?: MenuView,
 ): Promise<Overrides | undefined> {
   const steps = agents ? 3 : 2;
   const usedHere = 'used by this session';
@@ -2354,20 +2381,22 @@ async function pickOverrides(
       : []),
     { label: '$(edit) Other model…', description: 'enter a model name', value: OTHER_MODEL },
   ];
-  const model = await vscode.window.showQuickPick(models, { title: `${title} (1/${steps}): model`, placeHolder: 'Model for the new session' });
+  const model = await showFrom(view, () => vscode.window.showQuickPick(models, { title: `${title} (1/${steps}): model`, placeHolder: 'Model for the new session' }));
   if (!model) {
     return undefined;
   }
   let modelValue = model.value;
   if (modelValue === OTHER_MODEL) {
     modelValue = (
-      await vscode.window.showInputBox({
-        title,
-        prompt: claude ? 'Model alias or full name, as for claude --model' : 'Model name, as for copilot --model',
-        placeHolder: claude ? 'claude-opus-5-6' : 'gpt-5.4',
-        // Claude Code gets its model as an argument, not typed into a shell, so only Copilot CLI's is checked.
-        ...(claude ? {} : { validateInput: copilotModelInputError }),
-      })
+      await showFrom(view, () =>
+        vscode.window.showInputBox({
+          title,
+          prompt: claude ? 'Model alias or full name, as for claude --model' : 'Model name, as for copilot --model',
+          placeHolder: claude ? 'claude-opus-5-6' : 'gpt-5.4',
+          // Claude Code gets its model as an argument, not typed into a shell, so only Copilot CLI's is checked.
+          ...(claude ? {} : { validateInput: copilotModelInputError }),
+        }),
+      )
     )?.trim();
     if (!modelValue) {
       return undefined;
@@ -2387,14 +2416,14 @@ async function pickOverrides(
       value: e,
     })),
   ];
-  const effort = await vscode.window.showQuickPick(efforts, { title: `${title} (2/${steps}): effort`, placeHolder: 'Effort level for the new session' });
+  const effort = await showFrom(view, () => vscode.window.showQuickPick(efforts, { title: `${title} (2/${steps}): effort`, placeHolder: 'Effort level for the new session' }));
   if (!effort) {
     return undefined;
   }
   if (!agents) {
     return { model: modelValue, effort: effort.value };
   }
-  const agent = await pickAgent(agents, `${title} (3/${steps}): agent`, settings);
+  const agent = await pickAgent(agents, `${title} (3/${steps}): agent`, settings, true, view);
   return agent && { model: modelValue, effort: effort.value, agent: agent.name };
 }
 
@@ -2404,7 +2433,7 @@ async function pickOverrides(
  * to Claude Code, which stops with "--agent 'x' not found" and lists the ones it has. Without `typed` (Chat here, whose
  * print mode ignores an unknown agent rather than refusing it), only the agents found are offered.
  */
-async function pickAgent(agents: AgentInfo[], title: string, settings: string, typed = true): Promise<{ name?: string } | undefined> {
+async function pickAgent(agents: AgentInfo[], title: string, settings: string, typed = true, view?: MenuView): Promise<{ name?: string } | undefined> {
   const picks: ValuePick[] = [
     { label: '$(settings-gear) Default (no agent)', description: settings },
     ...agents.map((a) => ({
@@ -2416,19 +2445,21 @@ async function pickAgent(agents: AgentInfo[], title: string, settings: string, t
     ...(typed ? [{ label: '$(edit) Enter an agent name…', description: 'any agent Claude Code knows, as for claude --agent', value: OTHER_AGENT }] : []),
   ];
   for (;;) {
-    const picked = await vscode.window.showQuickPick(picks, {
-      title,
-      placeHolder: agents.length ? 'Claude Code agent for the new session (claude --agent)' : 'No agents found in this project or ~/.claude/agents',
-      matchOnDescription: true,
-      matchOnDetail: true,
-    });
+    const picked = await showFrom(view, () =>
+      vscode.window.showQuickPick(picks, {
+        title,
+        placeHolder: agents.length ? 'Claude Code agent for the new session (claude --agent)' : 'No agents found in this project or ~/.claude/agents',
+        matchOnDescription: true,
+        matchOnDetail: true,
+      }),
+    );
     if (!picked) {
       return undefined;
     }
     if (picked.value !== OTHER_AGENT) {
       return { name: picked.value };
     }
-    const typed = (await vscode.window.showInputBox({ title, prompt: 'Agent name, as for claude --agent', placeHolder: 'code-reviewer' }))?.trim();
+    const typed = (await showFrom(view, () => vscode.window.showInputBox({ title, prompt: 'Agent name, as for claude --agent', placeHolder: 'code-reviewer' })))?.trim();
     if (typed) {
       return { name: typed };
     }
@@ -2527,8 +2558,8 @@ async function searchSessions(model: SessionModel, vaultRole: (s: SessionInfo) =
 let disposeChats: (() => Promise<void>) | undefined;
 /** The window's agent vault for the vault views (SA-433, SA-434 on). */
 let agentVaultHost: AgentVaultHost | undefined;
-/** What the Escape key binding of the Agent Vault view's pickers goes by (SA-513): off when the extension stops. */
-let vaultRowPickers: RowPickers | undefined;
+/** What the Escape key bindings of the side bar views' pickers go by (SA-513, SA-528): off when the extension stops. */
+let viewPickers: RowPickers[] = [];
 
 /** The window is closing: every chat process gets its stdin closed, and is killed if it does not exit in time. */
 export function deactivate(): Promise<void> | undefined {
@@ -2537,7 +2568,7 @@ export function deactivate(): Promise<void> | undefined {
   // The agent vault's watcher stops here too (SA-433).
   const host = agentVaultHost?.dispose();
   agentVaultHost = undefined;
-  const pickers = vaultRowPickers?.dispose();
-  vaultRowPickers = undefined;
-  return done || host || pickers ? Promise.all([done, host, pickers]).then(() => undefined) : undefined;
+  const pickers = viewPickers.map((p) => p.dispose());
+  viewPickers = [];
+  return done || host || pickers.length ? Promise.all([done, host, ...pickers]).then(() => undefined) : undefined;
 }

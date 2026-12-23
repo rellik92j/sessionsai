@@ -73,6 +73,11 @@ says which one the menu was in. The shared parts are `src/vaultRowMenu.ts` and `
 - That binding goes by the context `claudeSessions.vaultRowPicker`, on only while such a picker or box shows (`RowPickers`).
   VS Code keeps a context after the extension host is gone, so it is also switched off when the extension stops and starts.
 - Only Escape is bound. Shift+Escape, or a key the user bound to close pickers, leaves the keyboard in the editor area.
+- The Sessions view does the same for what its cards' menu opens (SA-528). Both views use `ViewKeyboard` and `RowPickers`
+  (`src/rowPickers.ts`) and `media/viewKeyboard.js`, each with its own context and key binding, since the command a binding runs
+  is fixed in `package.json`. The view goes down to the pickers as an optional argument (`MenuView`), so the same pickers opened
+  from the palette or a transcript do nothing of this. VS Code's menu takes the focus off the card, so `media/sidebar.js`
+  remembers the card (`menuOf`) and focuses it when the page gets the keyboard back.
 - Which of a ready item's two rows has the keyboard: the one in the section the menu was opened in, else the one in its status
   group, else the one in Ready, else the row beside it as in the tab. A change on disk goes by the same order.
 
