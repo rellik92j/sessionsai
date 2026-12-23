@@ -2027,6 +2027,40 @@ async function rewindConfirmShown(ctx, needle, title = 'Rewind to before this pr
 }
 const rewindEvents = (ctx) => events(ctx.s, ctx.id).filter((e) => e.event === 'rewind-files' || e.event === 'rewind-conversation');
 
+/**
+ * Sends `prompt` (a "long tool" turn) and, while its tool runs, `now` with Send now, and waits until the turn that took
+ * it in has ended and the message is drawn from the log. Returns the message's attachment record, its `source_uuid`,
+ * and the uuid of the prompt that started the turn, both of which its Rewind button must name (SA-408, SA-418).
+ */
+async function messageTakenIn(ctx, prompt, now) {
+  const frame = await openTranscript(ctx);
+  await chatHere(frame);
+  await send(frame, prompt);
+  await waitEvent(ctx.s, ctx.id, 'tool-running', undefined, 15_000);
+  await send(await transcript(ctx), now);
+  await waitFor(`"${now}" to show as queued`, async () => (await queuedShown(ctx)).some((t) => t.includes(now)), 5_000);
+  await queuedAction(ctx, now, 'send');
+  await waitEvent(ctx.s, ctx.id, 'joined-turn', (e) => e.text === now, 15_000);
+  await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+  await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 30_000);
+  const records = logText(ctx.s, ctx.id)
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l));
+  const attachment = records.find((r) => r.type === 'attachment' && r.attachment?.type === 'queued_command' && JSON.stringify(r.attachment.prompt).includes(now));
+  assert(attachment?.attachment.source_uuid, 'the message was not logged as taken into the turn');
+  const source = attachment.attachment.source_uuid;
+  const starter = records.find((r) => r.type === 'user' && !r.isMeta && JSON.stringify(r.message?.content ?? '').includes(prompt))?.uuid;
+  assert(starter, 'the prompt that started the turn is not in the log');
+  await waitFor('the message drawn from the log', async () => (await userBubbles(ctx, now)) === 1 && !(await liveText(ctx)).includes(now), 15_000);
+  const button = await (await transcript(ctx)).evaluate((t) => {
+    const b = [...document.querySelectorAll('.conversation .msg.user:not(.chat-pending)')].find((m) => (m.textContent || '').includes(t))?.querySelector('.msg-rewind');
+    return b ? { rewind: b.dataset.rewind, midTurn: b.dataset.midTurn, turnPrompt: b.dataset.turnPrompt } : null;
+  }, now);
+  assert(button?.rewind === source && button.midTurn === '1' && button.turnPrompt === starter, `the message's Rewind button: ${JSON.stringify(button)}, source_uuid ${source}, starting prompt ${starter}`);
+  return { attachment, source, starter };
+}
+
 const REWIND_SCENARIOS = [
   {
     // The latest prompt, conversation and code: the confirm lists the file Claude edited, the edit is undone, the
@@ -2223,45 +2257,24 @@ const REWIND_SCENARIOS = [
     },
   },
   {
-    // A message sent with Send now while a tool ran, taken into that turn (SA-408): it has a Rewind button. The confirm
-    // offers Conversation Only, with why the code can't go back, and no dry run is asked for. The rewind names the
-    // message's source_uuid; the stand-in cuts at its attachment, as Claude Code does. The message and the rest of the
-    // reply leave the transcript for the Rewound line, the prompt that started the turn stays, and the message is back
-    // in the box.
+    // A message sent with Send now while a tool ran, taken into that turn (SA-408): it has a Rewind button. The dry run
+    // is for the prompt that started the turn (SA-418), which changed no files, so the confirm says so and offers
+    // Conversation Only. The rewind names the message's source_uuid; the stand-in cuts at its attachment, as Claude Code
+    // does. The message and the rest of the reply leave the transcript for the Rewound line, the prompt that started the
+    // turn stays, and the message is back in the box.
     name: 'rewind-mid-turn-prompt',
     prompt: 'E2E rewind a message taken into a running turn',
     async run(ctx) {
       const prompt = 'Run a long tool call, please.';
       const now = 'Also say how long it took.';
-      const frame = await openTranscript(ctx);
-      await chatHere(frame);
-      await send(frame, prompt);
-      await waitEvent(ctx.s, ctx.id, 'tool-running', undefined, 15_000);
-      await send(await transcript(ctx), now);
-      await waitFor(`"${now}" to show as queued`, async () => (await queuedShown(ctx)).some((t) => t.includes(now)), 5_000);
-      await queuedAction(ctx, now, 'send');
-      await waitEvent(ctx.s, ctx.id, 'joined-turn', (e) => e.text === now, 15_000);
-      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
-      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 30_000);
-      const attachment = logText(ctx.s, ctx.id)
-        .split('\n')
-        .filter(Boolean)
-        .map((l) => JSON.parse(l))
-        .find((r) => r.type === 'attachment' && r.attachment?.type === 'queued_command' && JSON.stringify(r.attachment.prompt).includes(now));
-      assert(attachment?.attachment.source_uuid, 'the message was not logged as taken into the turn');
-      const source = attachment.attachment.source_uuid;
-      await waitFor('the message drawn from the log', async () => (await userBubbles(ctx, now)) === 1 && !(await liveText(ctx)).includes(now), 15_000);
-      const button = await (await transcript(ctx)).evaluate((t) => {
-        const b = [...document.querySelectorAll('.conversation .msg.user:not(.chat-pending)')].find((m) => (m.textContent || '').includes(t))?.querySelector('.msg-rewind');
-        return b ? { rewind: b.dataset.rewind, midTurn: b.dataset.midTurn } : null;
-      }, now);
-      assert(button?.rewind === source && button.midTurn === '1', `the message's Rewind button: ${JSON.stringify(button)}, source_uuid ${source}`);
+      const { attachment, source, starter } = await messageTakenIn(ctx, prompt, now);
       const { box, text, buttons } = await rewindConfirmShown(ctx, now, 'Rewind to before this message?');
-      assert(text.includes('Claude Code keeps file checkpoints only for the prompt that starts a turn'), `the confirm says: ${text}`);
+      assert(text.includes(`Claude changed no files since “${prompt}”, the prompt that started this turn.`), `the confirm says: ${text}`);
       assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only']), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Conversation Only' }).first().click();
       await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 15_000);
-      assert(!rewindEvents(ctx).some((e) => e.event === 'rewind-files'), 'a files request was sent for a mid-turn message');
+      const files = rewindEvents(ctx).filter((e) => e.event === 'rewind-files');
+      assert(files.length === 1 && files[0].dryRun && files[0].target === starter, `the files requests: ${JSON.stringify(files)}, not one dry run for ${starter}`);
       const conv = events(ctx.s, ctx.id).find((e) => e.event === 'rewind-conversation');
       assert(conv?.rewound === true && conv.target === source && conv.lastSeen === source && conv.cutUuid === attachment.uuid, `the conversation rewind: ${JSON.stringify(conv)}`);
       await waitFor('the message to leave the transcript for the Rewound line, the prompt staying', async () => {
@@ -2270,6 +2283,39 @@ const REWIND_SCENARIOS = [
       }, 15_000);
       await waitFor('the message back in the box', async () => (await composerText(ctx)) === now, 5_000);
       await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
+    // Code Only on a message taken into a running turn (SA-418): the turn changed a file before the message and again
+    // because of it. The confirm says the whole turn's changes go, names the prompt that started it, lists the file, and
+    // offers no Conversation and Code. The stand-in gets the dry run and the files for that prompt, never for the
+    // message, and no conversation request. The file is as before the turn, and the transcript and the box are unchanged.
+    name: 'rewind-mid-turn-code-only',
+    prompt: 'E2E rewind the code of a whole turn from a message sent into it',
+    async run(ctx) {
+      const prompt = 'Run a long tool call while changing a file, please.';
+      const now = 'Also say how long it took.';
+      const { starter } = await messageTakenIn(ctx, prompt, now);
+      const written = events(ctx.s, ctx.id).filter((e) => e.event === 'mid-turn-file');
+      assert(written.length === 2, `the turn changed the file ${written.length} times, not before and after the message`);
+      const { file } = written[0];
+      assert(readFileSync(file, 'utf8') === 'alpha\ntwo\n', `the file after the turn: ${JSON.stringify(readFileSync(file, 'utf8'))}`);
+      const before = await loggedPrompts(ctx);
+      const { box, text, buttons } = await rewindConfirmShown(ctx, now, 'Rewind to before this message?');
+      assert(text.includes("Code Only undoes the whole turn's file changes, not just those after this message"), `the confirm does not say the whole turn goes: ${text}`);
+      assert(text.includes(`It puts back 1 file Claude changed since “${prompt}”, in later turns too (+0 −1 lines):`), `the confirm says: ${text}`);
+      assert(text.includes(path.basename(file)), `the confirm does not list the file: ${text}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only', 'Code Only']), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Code Only' }).first().click();
+      await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 10_000);
+      assert(readFileSync(file, 'utf8') === 'alpha\n', `the file was not put back to before the turn: ${JSON.stringify(readFileSync(file, 'utf8'))}`);
+      const got = rewindEvents(ctx).map((e) => [e.event, e.target, !!e.dryRun]);
+      assert(JSON.stringify(got) === JSON.stringify([['rewind-files', starter, true], ['rewind-files', starter, false]]), `the stand-in got: ${JSON.stringify(got)}, starting prompt ${starter}`);
+      await waitFor('the notice that the files went back', async () => /Files restored to before the turn this message was sent into \(1 file\)\./.test(await liveText(ctx)), 5_000);
+      const after = await loggedPrompts(ctx);
+      assert(JSON.stringify(after) === JSON.stringify(before) && !after.rewound, `the transcript changed: ${JSON.stringify(after)}`);
+      assert((await composerText(ctx)) === '', `the box holds "${await composerText(ctx)}"`);
+      assert(!logText(ctx.s, ctx.id).includes('"rewound":true'), 'the log was rewound');
     },
   },
   {

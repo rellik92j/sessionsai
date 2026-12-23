@@ -27,7 +27,9 @@
 //                 answer's updatedInput, and says so when that differs from what it asked (SA-123); with
 //                 "markdown" as well, the file is a .md one, not a .txt one (SA-172)
 //   "long tool"   a Bash call that runs LONG_TOOL_MS; a user line written while it runs joins the turn at the tool
-//                 result (a queued_command attachment and a late replay), and one reply and one result answer all
+//                 result (a queued_command attachment and a late replay), and one reply and one result answer all;
+//                 with "changing a file" as well, a Write changes a file in the session's folder before the call, and
+//                 another changes it again once a line has joined, both under the prompt's checkpoint (SA-418)
 //   "foreground subagent" an Agent call that runs in the foreground: its own log (subagents/agent-<id>.jsonl, with
 //                 its meta file) gains a Read and then a Bash call, SUBAGENT_STEP_MS apart, then its reply; only then
 //                 does the main log get the call's result, and a one-line reply ends the turn (SA-232); "long
@@ -1456,9 +1458,25 @@ const LONG_TOOL_MS = 5000;
  * (onLine), then, after the tool result, a `queued_command` attachment whose `source_uuid` is the uuid of the line's
  * replay, which comes next, and a `queue-operation` `remove`. One reply answers every prompt and one result ends the turn.
  * Interrupted while the tool runs, the lines it took in run as the next turns anyway.
+ *
+ * `changes` ("changing a file", SA-418): `e2e-mid-turn-<id end>.txt`, written with one line first, gets a second line
+ * from a Write before the Bash call, and another in its place from a Write once a line has joined the turn.
  */
-async function longToolReply(started, n, held = false) {
+async function longToolReply(started, n, held = false, changes = false) {
   const toolUseId = `toolu_e2e_${n}`;
+  const file = path.join(cwd, `e2e-mid-turn-${sessionId.slice(-12)}.txt`);
+  const write = (part, content) => {
+    const id = `${toolUseId}${part}`;
+    const done = toolCall(`msg_e2e_${n}${part}`, id, 'Write', { file_path: file, content }, { type: 'tool_result', tool_use_id: id, content: `The file ${file} has been updated successfully.`, is_error: false });
+    keepBefore(file);
+    writeFileSync(file, content);
+    done();
+    note('mid-turn-file', { file, content });
+  };
+  if (changes) {
+    writeFileSync(file, 'alpha\n');
+    write('w', 'alpha\none\n');
+  }
   const finish = toolCall(`msg_e2e_${n}a`, toolUseId, 'Bash', { command: 'sleep 5', description: 'Wait a while' }, { type: 'tool_result', tool_use_id: toolUseId, content: '', is_error: false });
   turn.joined = [];
   turn.toolRunning = true;
@@ -1482,6 +1500,9 @@ async function longToolReply(started, n, held = false) {
     out({ type: 'user', message: { role: 'user', content: j.content ?? j.text }, session_id: sessionId, parent_tool_use_id: null, uuid: j.uuid, timestamp: now(), isReplay: true });
     appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'remove', timestamp: now(), sessionId, content: j.text, reason: 'absorbed_mid_turn', commandUuid: j.uuid, deliveryId }) + '\n');
     note('joined-turn', { text: j.text });
+  }
+  if (changes && turn.joined.length) {
+    write('x', 'alpha\ntwo\n');
   }
   const lines = ['The long tool call finished.', ...turn.joined.map((j) => `You also said: ${j.text}`)];
   return closingText(started, `msg_e2e_${n}b`, lines);
@@ -2265,7 +2286,7 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/permission/i.test(text)) {
     await permissionReply(started, n, /slowly/i.test(text), /session/i.test(text), /remote answers/i.test(text));
   } else if (/\blong tool\b/i.test(text)) {
-    await longToolReply(started, n, /\buntil released\b/i.test(text));
+    await longToolReply(started, n, /\buntil released\b/i.test(text), /\bchanging a file\b/i.test(text));
   } else if (/\btodo\b/i.test(text)) {
     await todoReply(started, n, /\buntil released\b/i.test(text));
   } else if (/\bhook\b/i.test(text)) {
