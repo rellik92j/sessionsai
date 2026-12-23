@@ -117,7 +117,7 @@ test('on, with an agent vault: the inline entry and a content-addressed config f
   }
 });
 
-test('VAULT_GIT is 1 for a vault in a Git repository: its own, one above it, a worktree, or through a link', () => {
+test('VAULT_GIT is 1 for a vault in a Git repository: its own, one above it, a worktree, through a link or a drive letter of its own, or named by GIT_DIR', (ctx) => {
   const t = setup({ 'agentVault.giveToSessions': true });
   try {
     const v = t.vault(true);
@@ -139,7 +139,17 @@ test('VAULT_GIT is 1 for a vault in a Git repository: its own, one above it, a w
     fs.symlinkSync(path.join(repo, 'docs', 'vault'), link, 'junction');
     t.state.settings['agentVault.folder'] = link;
     assert.equal(git(), '1');
+    // A `subst` drive onto the vault: only `realpathSync.native` says where it leads, so its answer is given here.
+    t.state.settings['agentVault.folder'] = v;
+    assert.equal(git(), '0');
+    const native = ctx.mock.method(fs.realpathSync, 'native', () => path.join(repo, 'docs', 'vault'));
+    assert.equal(git(), '1');
+    native.mock.restore();
+    assert.equal(git(), '0');
+    process.env.GIT_DIR = path.join(repo, '.git');
+    assert.equal(git(), '1');
   } finally {
+    delete process.env.GIT_DIR;
     t.done();
   }
 });

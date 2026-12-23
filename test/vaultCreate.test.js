@@ -57,16 +57,21 @@ const probe = {
   isDirectory: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isDirectory(),
   isFile: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isFile(),
 };
-/** Runs `fn` with no Git to be found. */
-async function withoutGit(fn) {
-  const before = process.env.PATH;
-  process.env.PATH = folder();
+/** Runs `fn` with `vars` in the environment. */
+async function withEnv(vars, fn) {
+  const before = Object.keys(vars).map((k) => [k, process.env[k]]);
+  Object.assign(process.env, vars);
   try {
     return await fn();
   } finally {
-    process.env.PATH = before;
+    for (const [k, v] of before) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 }
+/** Runs `fn` with no Git to be found. */
+const withoutGit = (fn) => withEnv({ PATH: folder() }, fn);
 const log = () => undefined;
 const create = async (picked, more = {}) =>
   createVault({ picked, check: await checkFolder(picked, probe), protocol: TEMPLATE, key: 'DEMO', name: 'Demo', ...more }, probe, VaultService, log);
@@ -98,12 +103,32 @@ test('where it may not: another vault, a folder in one, and anywhere in a Git re
   const worktree = folder({ '.git': 'gitdir: elsewhere' });
   await withoutGit(async () => assert.deepEqual(await checkFolder(worktree, probe), { kind: 'in-repo', at: worktree }));
   // A repository only Git knows of.
-  process.env.GIT_DIR = path.join(repo, '.git');
-  try {
-    assert.equal((await checkFolder(folder(), probe)).kind, 'in-repo');
-  } finally {
-    delete process.env.GIT_DIR;
-  }
+  await withEnv({ GIT_DIR: path.join(repo, '.git') }, async () => assert.equal((await checkFolder(folder(), probe)).kind, 'in-repo'));
+});
+
+test('where it may not, through a link or a drive letter of its own: a folder in another vault or in a repository', async (t) => {
+  const vault = folder({ 'items/A-1.md': '', '.counters.json': '{}', 'deep/er/keep': '' });
+  fs.rmSync(path.join(vault, 'deep', 'er', 'keep'));
+  const real = fs.realpathSync(vault);
+  // A junction on Windows, which needs no rights.
+  const link = path.join(folder(), 'link');
+  fs.symlinkSync(path.join(vault, 'deep', 'er'), link, 'junction');
+  assert.deepEqual(await checkFolder(link, probe), { kind: 'in-vault', at: real });
+
+  // Only `realpathSync.native` sees through a `subst` drive, and a test can't make one safely (it is the whole login's, and
+  // outlives a killed run), so its answer is given here.
+  const drive = folder();
+  const native = t.mock.method(fs.realpathSync, 'native', () => path.join(vault, 'deep', 'er'));
+  assert.deepEqual(await checkFolder(drive, probe), { kind: 'in-vault', at: vault });
+  const repo = repoWithWork();
+  native.mock.mockImplementation(() => repo);
+  assert.equal(gitRepoOf(drive), repo);
+  assert.deepEqual(await checkFolder(drive, probe), { kind: 'in-repo', at: repo });
+  // A drive whose real path can't be had is taken as it is.
+  native.mock.mockImplementation(() => {
+    throw new Error('a synthetic failure');
+  });
+  assert.deepEqual(await checkFolder(drive, probe), { kind: 'empty', root: drive });
 });
 
 test("a project's key and name", () => {
@@ -314,7 +339,7 @@ test('a session can create and claim an item in the new vault, and is told wheth
 
 /**
  * The command with a fake VS Code. `ui.folders` are the folder dialog's answers in turn, `ui.inputs` the boxes', and
- * `ui.answers` the button clicked in each message (undefined leaves it), or a function that gives it. `ui.asked` is every step, in order.
+ * `ui.answers` the button clicked in each message (undefined leaves it). An input or an answer may be a function that gives it. `ui.asked` is every step, in order.
  */
 function creator(ui, { settings = {}, Service = VaultService } = {}) {
   Object.assign(ui, { asked: [], errors: [], updates: [], settings, ...ui });
@@ -347,8 +372,9 @@ function creator(ui, { settings = {}, Service = VaultService } = {}) {
         return f && [{ fsPath: f }];
       },
       showInputBox: async (o) => {
-        const v = ui.inputs?.shift();
+        let v = ui.inputs?.shift();
         ui.asked.push({ box: o.title, value: o.value });
+        if (typeof v === 'function') v = v();
         if (v !== undefined) assert.equal(o.validateInput(v), undefined);
         return v;
       },
@@ -509,6 +535,84 @@ test('no Git name: asked for after the confirmation says so, and Escape keeps th
   assert.ok(!fs.existsSync(path.join(plain, '.git')));
   assert.ok(left.asked.some((a) => /was created, but it keeps no history/.test(a.text ?? '')));
   assert.deepEqual(left.updates, [['agentVault.folder', plain, 1]]);
+});
+
+test('a repository made around the vault while the name box is open: nothing is committed, and the vault is not put to use', async () => {
+  gitConfig('');
+  // The box answered, and left with Escape.
+  for (const typed of ['Only Here', undefined]) {
+    const dir = folder({ '.env': 'SECRET=1' });
+    const root = path.join(dir, 'agent-vault');
+    let before;
+    const init = () => {
+      git(dir, 'init', '-q');
+      before = everything(dir);
+      return typed;
+    };
+    const ui = { folders: [dir], inputs: ['Demo', 'DEMO', init, 'here@example.com'], answers: ['Use a New Folder', 'Create'] };
+    await creator(ui).run();
+    await settle();
+    assert.deepEqual(everything(dir), before, 'the outer repository, its config and the vault are as they were');
+    assert.throws(() => git(dir, 'rev-parse', '--verify', 'HEAD'), 'the outer repository has a commit');
+    // Each later write would commit the user's files there, so the setting doesn't name the vault either.
+    assert.deepEqual(ui.updates, []);
+    assert.ok(last(ui).text.includes(`${root} is now in the Git repository ${dir}.`), last(ui).text);
+    assert.equal(ui.asked.filter((a) => /was created/.test(a.text ?? '')).length, 1);
+  }
+});
+
+test("a repository made in the vault's own folder while the name box is open: nothing is committed, and the vault is used", async () => {
+  gitConfig('');
+  const dir = folder();
+  let before;
+  const init = () => {
+    git(dir, 'init', '-q');
+    before = everything(dir);
+    return 'Only Here';
+  };
+  const ui = { folders: [dir], inputs: ['Demo', 'DEMO', init, 'here@example.com'], answers: ['Create'] };
+  await creator(ui).run();
+  assert.deepEqual(everything(dir), before);
+  assert.ok(ui.asked.some((a) => /history could not be started\. .+ a Git repository was made/i.test(a.text ?? '')), JSON.stringify(ui.asked));
+  assert.deepEqual(ui.updates, [['agentVault.folder', dir, 1]]);
+});
+
+test("VS Code started with one of Git's own repository variables: nothing is asked, made or committed", async () => {
+  const repo = repoWithWork();
+  git(repo, 'add', 'untracked.txt');
+  const before = everything(repo);
+  const other = folder({ 'a.txt': 'x' });
+  const vars = {
+    GIT_INDEX_FILE: path.join(repo, '.git', 'index'),
+    GIT_DIR: '.git',
+    GIT_WORK_TREE: other,
+    GIT_OBJECT_DIRECTORY: path.join(repo, '.git', 'objects'),
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(repo, '.git', 'objects'),
+    GIT_COMMON_DIR: path.join(repo, '.git'),
+    GIT_CONFIG: path.join(repo, '.git', 'config'),
+  };
+  for (const [name, value] of Object.entries(vars)) {
+    const dir = folder();
+    const started = folder();
+    await create(started);
+    const vault = everything(started);
+    const ui = { folders: [dir], inputs: ['Demo', 'DEMO'], answers: ['Create'] };
+    await withEnv({ [name]: value }, async () => {
+      await creator(ui).run();
+      assert.deepEqual(everything(repo), before, `${name}: the user's repository`);
+      // Another extension can set one later, so the writes look too.
+      const check = { kind: 'empty', root: dir };
+      await assert.rejects(create(dir, { check }), (err) => err instanceof CreateError && err.message.includes(name) && !err.made.length, name);
+      const history = await startHistory(started, VaultService, log);
+      assert.equal(history.kind, 'failed', name);
+      assert.ok(history.reason.includes(name), history.reason);
+    });
+    assert.deepEqual(everything(repo), before, `${name}: the user's repository`);
+    assert.deepEqual([everything(dir), everything(started)], [[], vault], name);
+    assert.deepEqual([ui.asked, ui.updates], [[], []], name);
+    assert.ok(ui.errors.length === 1 && ui.errors[0].includes(name), `${name}: ${ui.errors}`);
+  }
+  assert.deepEqual(everything(other), [['a.txt', 'x']]);
 });
 
 test('a failure is said with what was made, and the setting is left alone; one that only hits the setting names the folder', async () => {

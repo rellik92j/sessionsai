@@ -6,6 +6,7 @@ import {
   createVault,
   CreateError,
   emailProblem,
+  gitEnvProblem,
   GitSetup,
   gitSetup,
   HistoryResult,
@@ -15,6 +16,7 @@ import {
   NewVault,
   projectKey,
   PROTOCOL_TEMPLATE_PATH,
+  repoAround,
   Service,
   startHistory,
   suggestKey,
@@ -115,6 +117,10 @@ export class VaultCreator {
   }
 
   private async ask(): Promise<void> {
+    const env = gitEnvProblem();
+    if (env) {
+      throw new Error(env);
+    }
     const place = await this.pickPlace();
     if (!place) {
       return;
@@ -262,6 +268,15 @@ export class VaultCreator {
       }
     }
     log(`Agent vault: created ${root} with project ${vault.key}; history: ${result?.kind ?? 'not asked for'}.`);
+    const repo = await repoAround(root);
+    if (repo) {
+      // Made while the boxes were open. Naming the vault in the setting would let the views and sessions write to it.
+      log(`Agent vault: ${root} is now in the Git repository ${repo}; the folder setting was not changed.`);
+      void vscode.window.showWarningMessage(
+        `The vault was created, but ${root} is now in the Git repository ${repo}. Each change to the vault would commit your unfinished work there, so its history was not started and the agent vault folder setting was not changed. Move the vault's folder out of that repository, then name it in that setting.`,
+      );
+      return;
+    }
     const problem = result && historyProblem(result);
     if (problem) {
       void vscode.window.showWarningMessage(problem);

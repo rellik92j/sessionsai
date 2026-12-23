@@ -1,8 +1,9 @@
 import { execFile } from 'child_process';
+import { existsSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import type { VaultService } from '../vendor/vault/host.cjs';
-import { FolderProbe, gitRepoOf, vaultFolderState } from './vaultServer';
+import { FolderProbe, gitRepoOf, realPaths, vaultFolderState } from './vaultServer';
 
 /**
  * Creating an agent vault (SA-499): which folders one may go in, the first project's key and name, and the writes. The
@@ -42,6 +43,27 @@ export type FolderCheck =
 const run = (args: string[], cwd: string): Promise<string | undefined> =>
   new Promise((resolve) => execFile('git', args, { cwd, timeout: 10_000, windowsHide: true, encoding: 'utf8' }, (err, stdout) => resolve(err ? undefined : stdout.trim())));
 
+/**
+ * Git's own variables that name a repository or a part of one (from `git rev-parse --local-env-vars`). Git sets some for
+ * the editor it starts, and with them the vault's commits would use that repository: with `GIT_INDEX_FILE` they replace
+ * its index, and `GIT_CONFIG` is where the name and email for the vault would be written.
+ */
+const REPO_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_CONFIG'];
+
+/** Why no vault can be made with the environment VS Code has, or undefined. */
+export function gitEnvProblem(): string | undefined {
+  const set = REPO_VARS.filter((name) => process.env[name] !== undefined);
+  return set.length
+    ? `VS Code was started with ${set.join(' and ')} set, so Git would not keep to the vault's own folder. That can happen when Git starts VS Code, as its editor. Close every VS Code window, open VS Code again yourself, and try again.`
+    : undefined;
+}
+
+/** The repository `dir` is in. Git is asked too: it knows of one the folders don't show, as when GIT_DIR names it. */
+const repoAt = async (dir: string): Promise<string | undefined> => gitRepoOf(dir) ?? (await run(['rev-parse', '--absolute-git-dir'], dir));
+
+/** The repository `dir` is in when that isn't one of its own. */
+export const repoAround = async (dir: string): Promise<string | undefined> => (existsSync(path.join(dir, '.git')) ? undefined : repoAt(dir));
+
 /** `dir`'s parent folders, nearest first. */
 function parents(dir: string): string[] {
   const up = path.dirname(dir);
@@ -57,13 +79,12 @@ export async function checkFolder(dir: string, probe: FolderProbe): Promise<Fold
   if (state === 'no-protocol') {
     return { kind: 'maybe-personal' };
   }
-  // Git's own answer too: it knows of a repository the folders don't show, as when GIT_DIR names one.
-  const repo = gitRepoOf(dir) ?? (await run(['rev-parse', '--absolute-git-dir'], dir));
+  const repo = await repoAt(dir);
   if (repo) {
     return { kind: 'in-repo', at: repo };
   }
   // `.counters.json` as well as `items`, which any folder may have.
-  const vault = parents(path.resolve(dir)).find((p) => probe.isDirectory(path.join(p, 'items')) && probe.isFile(path.join(p, '.counters.json')));
+  const vault = realPaths(dir).flatMap(parents).find((p) => probe.isDirectory(path.join(p, 'items')) && probe.isFile(path.join(p, '.counters.json')));
   if (vault) {
     return { kind: 'in-vault', at: vault };
   }
@@ -169,6 +190,10 @@ export async function createVault(vault: NewVault, probe: FolderProbe, VaultServ
   const made: string[] = [];
   let service: VaultService | undefined;
   try {
+    const env = gitEnvProblem();
+    if (env) {
+      throw new Error(env);
+    }
     const now = await checkFolder(picked, probe);
     if (now.kind !== check.kind || !('root' in now) || now.root !== root) {
       throw new Error(`${picked} changed in the meantime.`);
@@ -199,12 +224,24 @@ export async function createVault(vault: NewVault, probe: FolderProbe, VaultServ
  */
 export type HistoryResult = { kind: 'done' | 'needs-identity' | 'slow' } | { kind: 'failed'; reason: string; repo?: boolean };
 
-/** Turns on the vault's Git history. `identity` is kept in this vault's own Git config only. */
+/**
+ * Turns on the vault's Git history. `identity` is kept in this vault's own Git config only. Nothing is done when the
+ * folder is in a repository by now: the boxes for the name and email can stay open for as long as the user likes, and
+ * core would commit to that repository.
+ */
 export async function startHistory(root: string, VaultService: Service, log: (line: string) => void, identity?: Identity, waitMs = HISTORY_WAIT_MS): Promise<HistoryResult> {
   const service = new VaultService({ log: (msg, err) => log(`Agent vault: ${msg} ${err === undefined ? '' : message(err)}`) });
   const work = (async (): Promise<HistoryResult> => {
     try {
       await service.open(root);
+      const env = gitEnvProblem();
+      if (env) {
+        return { kind: 'failed', reason: env };
+      }
+      const repo = await repoAt(root);
+      if (repo) {
+        return { kind: 'failed', reason: `In the meantime a Git repository was made in ${repo}.`, repo: existsSync(path.join(root, '.git')) };
+      }
       const result = await service.turnOnHistory(identity ? { identity } : {});
       switch (result.outcome) {
         case 'done':

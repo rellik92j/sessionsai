@@ -166,8 +166,9 @@ export class VaultInjection {
       return undefined;
     }
     const v = this.embedVersion();
+    const history = gitRepoOf(folder) !== undefined || !!process.env.GIT_DIR;
     return {
-      json: mcpConfigJson(agentVaultEntry({ execPath: process.execPath, serverPath, vaultDir: folder, history: gitRepoOf(folder) !== undefined })),
+      json: mcpConfigJson(agentVaultEntry({ execPath: process.execPath, serverPath, vaultDir: folder, history })),
       record: { version: v?.version ?? 'unknown', ...(v?.sha ? { sha: v.sha } : {}), folder, at: Date.now() },
     };
   }

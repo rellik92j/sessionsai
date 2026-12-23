@@ -503,12 +503,17 @@ be a second copy of the server for one of the two tools. **SessionsAI: Create Ag
   own copy is the user's, and is never written again.
 - **A vault only goes in an empty folder outside every Git repository.** Core checks neither (tried with 0.13.1):
   `turnOnHistory` commits every file in the folder, a `.env` too, and in a folder inside a repository each vault write
-  runs `git add -A` and commits the user's unfinished work there. The folder is checked again right before the first write.
+  runs `git add -A` and commits the user's unfinished work there. The folder is checked again right before the first write,
+  and before history is turned on, since the boxes for a Git name and email can stay open for as long as the user likes. In
+  a repository by then, nothing is committed and the folder setting is not changed.
+- **None is made while VS Code's environment has a Git variable that names a repository or a part of one** (`REPO_VARS`).
+  Git gives its editor `GIT_INDEX_FILE`, and `git add -A` in the new vault then replaces that repository's index.
 - **History is on unless the user says no** (user, in chat, 2026-12-23), with Create Without History beside Create.
 - **`VAULT_GIT` is 0 for a vault in no repository.** The server tells agents "Every write is committed to git" whenever it
   is 1, and warns them that there is no history otherwise. `gitRepoOf` looks at each start, so a vault that gets a
   repository later has its writes committed from the next session on; a server already running doesn't commit until then,
-  and the next writer that does takes its writes along.
+  and the next writer that does takes its writes along. It looks through links and `subst` drives, and a `GIT_DIR` in VS
+  Code's environment counts as a repository too.
 - **When Git can't sign the first commit** the vault is kept, its new repository too, and a warning says why. The first
   change Git can commit then starts the history. Until then the server still says that writes are committed.
 

@@ -21,7 +21,7 @@ SessionsAI then sets `claudeSessions.agentVault.folder` to the vault, and offers
 
 A new vault is a Git repository of its own, in which every change is a commit signed with your Git name. That is where [an item's history](#an-items-history) comes from, and how a wrong change can be looked up and taken back. If Git has no name and email set, SessionsAI asks for them and keeps them for this vault only.
 
-To make no repository, click **Create Without History** instead of **Create**. The vault works the same, but it keeps no history. Without Git installed, a new vault keeps no history either. To start one later, run `git init` in the vault's folder; agents' sessions commit to it from the next one you start.
+To make no repository, click **Create Without History** instead of **Create**. The vault works the same, but it keeps no history. Without Git installed, a new vault keeps no history either. To start one later, run `git init` in the vault's folder; agents' sessions commit to it from the next one you start. Git needs a name and an email address for that (`git config user.name` and `git config user.email`). Without them nothing is committed, though agents are still told that every change is.
 
 ### Folders a vault can't go in
 
@@ -30,6 +30,8 @@ SessionsAI changes nothing in these, and lets you pick another folder:
 - **A folder in a Git repository.** Every change to the vault would commit your unfinished work in that repository too.
 - **A folder that is already an agent vault.** SessionsAI offers **Use This Vault**, which only sets the folder setting.
 - **A vault with no `PROTOCOL.md`**, since it may be your personal vault, and a folder inside another vault.
+
+If Git itself started VS Code, such as to write a commit message, SessionsAI may refuse to create a vault at all, since Git would then use that repository for it. Close VS Code, open it yourself, and try again.
 
 ## Turning it on
 
