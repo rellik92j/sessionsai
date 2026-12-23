@@ -1975,6 +1975,19 @@ level marked **(managed settings)**, and its tooltip says a level picked there o
 is given. The level the session last ran at is not carried over a managed one (`lastUsedEffort` in `src/lastUsed.ts`):
 only a level picked in the tab overrides it. From SA-236 until SA-475 the chip locked on the managed level.
 
+**A level given at launch outlives a model change (SA-478).** Tested on 2026-12-22 against `2.1.354` on Windows, with an
+empty config folder, no login and no turn, read back with `get_settings` (16b). A project `modelSettings` entry put
+`claude-opus-5-6` at `low` (`--setting-sources project`), and the process was switched with `set_model`:
+
+| Started with | `applied.effort` on Haiku 5.5 | After `set_model claude-opus-5-6` |
+|---|---|---|
+| `--model claude-haiku-5-5 --effort high` | `high` | `high` |
+| `--model claude-haiku-5-5` | `medium`, the model's own | `low`, the new model's |
+
+So while a chat runs with nothing picked, the chip shows the level its process was given, or Default when it was given
+none (`seedEffort` in `src/transcriptPanel.ts`), whatever the new model's settings or a later managed-settings report
+say. Not tried: the same with a managed file in place of the project's settings.
+
 **`maxEffortLevel` (SA-241), from a read-only search of 2.1.336's bundled code.** The setting's own description says
 any level above it (an `/effort` or `/model` pick, `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, a model default) is clamped
 to it, and the code agrees: the function that resolves a requested level returns the cap whenever the level is above it,

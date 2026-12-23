@@ -346,8 +346,9 @@ async function withProjectSettings(ctx, fn, settings = { permissions: { defaultM
  * A scenario's `log`: the harness's default seeded session (one prompt, one reply, no mode or effort recorded), but
  * with the reply on `model`. A scenario about the settings' defaults seeds its session on the settings' model, so the
  * pickers do not start on a different model the session last used (SA-312) and the settings' defaults still show.
+ * `effort`, when given, is the level the reply ran at.
  */
-const seededOn = (model, prompt) => ({ id, cwd }) => {
+const seededOn = (model, prompt, effort) => ({ id, cwd }) => {
   const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.332', gitBranch: 'main' };
   const at = (ms) => new Date(Date.now() - 86_400_000 + ms).toISOString();
   const u1 = `${id.slice(0, 8)}-0000-4000-8000-000000000001`;
@@ -359,6 +360,7 @@ const seededOn = (model, prompt) => ({ id, cwd }) => {
       ...common,
       type: 'assistant',
       message: { model, id: `msg_seed_${id.slice(-4)}`, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Ready when you are.' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 3, output_tokens: 5 } },
+      ...(effort ? { effort } : {}),
       uuid: u2,
       timestamp: at(2000),
     },
@@ -8991,6 +8993,67 @@ const SCENARIOS = [
             await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
           },
           { model: 'opus', effortLevel: 'high' },
+        );
+      } finally {
+        rmSync(managedFile, { force: true });
+      }
+    },
+  },
+  {
+    name: 'claude-effort-stays-across-model-change',
+    prompt: 'E2E a running chat keeps the effort it was started at when its model changes',
+    // Last on the settings' Haiku at High, so a chat with nothing picked starts at High (SA-312).
+    log: seededOn('claude-haiku-5-5', 'E2E a running chat keeps the effort it was started at when its model changes', 'high'),
+    async run(ctx) {
+      // SA-478: Claude Code keeps its --effort when the model changes, so the chip does too, even on a model managed
+      // settings give a level. Synthetic managed settings in the sandbox's stand-in folder; never the system's. The
+      // alias is the key, as the stand-in's Opus has a name of its own.
+      mkdirSync(ctx.s.managed, { recursive: true });
+      const managedFile = path.join(ctx.s.managed, 'managed-settings.json');
+      writeFileSync(managedFile, JSON.stringify({ modelSettings: { opus: { effortLevel: 'low' } } }));
+      try {
+        await withProjectSettings(
+          ctx,
+          async () => {
+            const starts = () => events(ctx.s, ctx.id).filter((e) => e.event === 'start');
+            const turnEnds = () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
+            const effort = async () => chatPickerShown(await transcript(ctx), 'effort');
+            const expectEffort = async (value, text, why) =>
+              waitFor(why, async () => {
+                const e = await effort();
+                return e.value === value && e.text === text ? e : false;
+              }, 10_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
+            const entries = async () => chatPickerEntries(await transcript(ctx), 'effort');
+            const frame = await openTranscript(ctx);
+            await chatHere(frame);
+            await expectEffort('high', 'High (last used)', 'the picker to start on the last-used level');
+            await send(await transcript(ctx), 'Say hello at the last-used effort.');
+            const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+            assert(argAfter(first.args, '--effort') === 'high', `started with ${first.args.join(' ')}`);
+            await waitFor('the first turn to end', () => turnEnds() === 1, 20_000);
+            await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+            // On Opus the process still has High, and Default is the managed level.
+            await pickChatOption(await transcript(ctx), 'model', 'opus');
+            await waitEvent(ctx.s, ctx.id, 'model-set', (e) => e.model === 'opus', 10_000);
+            const isDefault = (e) => e?.value === '' && e.text === 'Low (managed settings)';
+            await waitFor('Default to be the managed level', async () => isDefault((await entries())[0]), 10_000).catch(async () =>
+              assert(false, `the levels on Opus: ${JSON.stringify(await entries())}`),
+            );
+            await expectEffort('high', 'High (last used)', 'the level the chat was started at, on Opus');
+            const levels = await entries();
+            assert(levels.filter((e) => e.selected).map((e) => e.value).join() === 'high' && !levels[0].disabled, `the levels on Opus: ${JSON.stringify(levels)}`);
+            assert(starts().length === 1, `${starts().length} claude processes, not 1`);
+            // Default drops it: the chip shows the managed level, and the next process is given none.
+            await pickChatOption(await transcript(ctx), 'effort', '');
+            await expectEffort('', 'Low (managed settings)', 'the managed level after Default is picked');
+            await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+            await send(await transcript(ctx), 'Say hello at the managed effort.');
+            const second = await waitFor('a second claude process', () => starts()[1], 15_000);
+            assert(argAfter(second.args, '--model') === 'opus' && !second.args.includes('--effort'), `the next chat started with ${second.args.join(' ')}`);
+            await waitFor('the second turn to end', () => turnEnds() === 2, 20_000);
+            await expectEffort('', 'Low (managed settings)', 'the managed level after the turn');
+          },
+          { model: 'haiku', effortLevel: 'medium' },
         );
       } finally {
         rmSync(managedFile, { force: true });

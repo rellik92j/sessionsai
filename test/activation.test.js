@@ -26,15 +26,21 @@ test.after(() => {
 // process (src/defaultsProbe.ts) started in the background as the tab is drawn. The tests below count the processes
 // their own cp.spawn sees, so a defaults probe is set aside here by its args and never reaches them: it is answered by
 // a fake process, with `defaultsProbeApplied` (the model it was asked about, else that `model`), or, while that is
-// unset, it fails as a Claude Code that cannot start does. `defaultsProbes` lists every one started.
+// unset, it fails as a Claude Code that cannot start does. `defaultsProbeManaged`, when set, is reported as the managed
+// settings it applies (SA-192). While `defaultsProbeHold` is a promise, the answer waits for it. `defaultsProbes` lists
+// every one started.
 const { EventEmitter: NodeEmitter } = require('events');
 const childProcess = require('child_process');
 const defaultsProbes = [];
 let defaultsProbeApplied;
+let defaultsProbeManaged;
+let defaultsProbeHold;
 const isDefaultsProbe = (args) =>
   Array.isArray(args) && !args.includes('--resume') && args.includes('--setting-sources') && args[args.indexOf('--setting-sources') + 1] === 'user';
 function fakeDefaultsProbe(args, opts) {
   const applied = defaultsProbeApplied;
+  const sources = defaultsProbeManaged ? [{ source: 'policySettings', settings: defaultsProbeManaged }] : undefined;
+  const hold = defaultsProbeHold;
   const child = new NodeEmitter();
   Object.assign(child, { pid: 0, exitCode: null, signalCode: null, stdout: new NodeEmitter(), stderr: new NodeEmitter() });
   const exit = (code, signal = null) => {
@@ -47,13 +53,14 @@ function fakeDefaultsProbe(args, opts) {
   child.stdin = Object.assign(new NodeEmitter(), {
     write: (line) => {
       const msg = JSON.parse(line);
-      setImmediate(() => {
+      setImmediate(async () => {
+        await hold;
         if (!applied) {
           child.stderr.emit('data', 'Error: synthetic, no Claude Code in this test\n');
           return exit(1);
         }
         const model = args.includes('--model') ? args[args.indexOf('--model') + 1] : applied.model;
-        const response = { applied: { ...applied, model } };
+        const response = { applied: { ...applied, model }, ...(sources ? { sources } : {}) };
         child.stdout.emit('data', JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } }) + '\n');
       });
       return true;
@@ -9315,6 +9322,251 @@ setInterval(() => {}, 1000);
     else process.env.CLAUDE_CODE_EFFORT_LEVEL = savedEnv;
     await stopStandInsAndRemove(root, spawned.map((s) => s.child));
   }
+});
+
+/**
+ * A Claude Code session last on Haiku 5.5 at `last`, open in its tab with nothing picked, for the SA-478 tests: `project`
+ * is the folder's settings, `managed` what Claude Code reports as managed settings, and `late` holds its report until
+ * `report()`. Its stand-in for claude.exe records its stdin, ends each turn with a result, answers `set_model` and
+ * `apply_flag_settings`, and exits at once on a message "exit". Runs `body`, then takes everything down.
+ */
+async function withEffortSession({ last, project, managed, late = false }, body) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-effort-held-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const id = '8a8a8a8a-1111-4222-8333-944455554780';
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const stdinLog = ${JSON.stringify(root)} + '/stdin-' + process.pid + '.log';
+let buf = '';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+const reply = (msg, response) => out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    fs.appendFileSync(stdinLog, line + '\\n');
+    const msg = JSON.parse(line);
+    if (msg.type === 'user' && msg.message.content === 'exit') {
+      process.exit(0);
+    } else if (msg.type === 'user') {
+      out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+    } else if (msg.type === 'control_request' && msg.request.subtype === 'set_model') {
+      reply(msg, { model: msg.request.model === 'opus' ? 'claude-opus-5-6' : msg.request.model });
+    } else if (msg.type === 'control_request' && msg.request.subtype === 'apply_flag_settings') {
+      reply(msg, {});
+    }
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 50));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push({ args, child });
+    return child;
+  };
+  const names = ['ANTHROPIC_MODEL', 'CLAUDE_CODE_EFFORT_LEVEL'];
+  const savedEnv = Object.fromEntries(names.map((k) => [k, process.env[k]]));
+  for (const k of names) delete process.env[k];
+  let report = () => {};
+  try {
+    fs.mkdirSync(path.join(repo, '.claude'), { recursive: true });
+    if (project) {
+      fs.writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify(project));
+    }
+    const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
+    const old = new Date(Date.now() - 60_000);
+    writeSession(path.dirname(log), id, [
+      { type: 'user', message: { content: 'Start the held effort test' }, cwd: repo, uuid: 'he-1', timestamp: old.toISOString() },
+      { type: 'assistant', message: { id: 'm1', model: 'claude-haiku-5-5', content: [{ type: 'text', text: 'Ready.' }], usage: { input_tokens: 5, output_tokens: 2 } }, effort: last, uuid: 'he-2', timestamp: old.toISOString() },
+    ]);
+    fs.utimesSync(log, old, old);
+    defaultsProbeApplied = { model: 'claude-haiku-5-5', effort: 'medium' };
+    defaultsProbeManaged = managed;
+    defaultsProbeHold = late ? new Promise((resolve) => (report = resolve)) : undefined;
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const panel = state.panels[0];
+    const chip = () => state.panelPosts.filter((m) => m.type === 'chatState').at(-1);
+    const effortOf = (args) => (args.includes('--effort') ? args[args.lastIndexOf('--effort') + 1] : undefined);
+    const users = (n) => {
+      const file = path.join(root, `stdin-${spawned[n].child.pid}.log`);
+      const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean) : [];
+      return lines.map((l) => JSON.parse(l)).filter((m) => m.type === 'user').map((m) => m.message.content);
+    };
+    await body({
+      state,
+      panel,
+      chip,
+      spawned,
+      report: () => report(),
+      /** What the nth Claude Code process was given as `--effort`. */
+      given: (n) => effortOf(spawned[n].args),
+      effortOf,
+      exited: (n) => spawned[n].child.exitCode !== null || spawned[n].child.signalCode !== null,
+      /** Sends a message and waits for its turn to end in the nth process. */
+      turn: async (text, n) => {
+        await panel.onMessage({ command: 'chatSend', text });
+        await waitFor(() => spawned.length === n + 1 && users(n).includes(text) && chip()?.busy === false, `the turn "${text}" to end in process ${n + 1}`);
+      },
+    });
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    report();
+    defaultsProbeApplied = undefined;
+    defaultsProbeManaged = undefined;
+    defaultsProbeHold = undefined;
+    cp.spawn = realSpawn;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await stopStandInsAndRemove(root, spawned.map((s) => s.child));
+  }
+}
+
+const OPUS_MANAGED_LOW = { modelSettings: { 'claude-opus-5-6': { effortLevel: 'low' } } };
+
+for (const c of [
+  {
+    name: 'given the last-used level, then switched to a model managed settings give another',
+    session: { last: 'high', project: { model: 'haiku', effortLevel: 'medium' }, managed: OPUS_MANAGED_LOW },
+    given: 'high',
+    toOpus: true,
+    default: { level: 'low', managed: true },
+    then: 'default',
+  },
+  {
+    name: 'the same, continued in a terminal',
+    session: { last: 'high', project: { model: 'haiku', effortLevel: 'medium' }, managed: OPUS_MANAGED_LOW },
+    given: 'high',
+    toOpus: true,
+    default: { level: 'low', managed: true },
+    then: 'terminal',
+  },
+  {
+    name: 'given none on a managed model, then switched to one with no managed effort',
+    session: { last: 'high', project: { model: 'haiku', effortLevel: 'medium' }, managed: { modelSettings: { 'claude-haiku-5-5': { effortLevel: 'low' } } } },
+    given: undefined,
+    toOpus: true,
+    default: { level: 'medium', managed: false },
+    then: 'terminal',
+  },
+  {
+    name: 'given the last-used level, then Claude Code reports a managed one',
+    session: { last: 'high', project: { model: 'haiku', effortLevel: 'medium' }, managed: { effortLevel: 'low' }, late: true },
+    given: 'high',
+    default: { level: 'low', managed: true },
+    then: 'default',
+  },
+  {
+    name: "given none as the last-used level was the model's default, then switched to a model with another default, no managed settings",
+    session: { last: 'low', project: { model: 'haiku', effortLevel: 'medium', modelSettings: { 'claude-haiku-5-5': { effortLevel: 'low' } } } },
+    given: undefined,
+    toOpus: true,
+    default: { level: 'medium', managed: false },
+    then: 'terminal',
+  },
+  {
+    name: "given none before Claude Code reported the model's own default, no settings",
+    session: { last: 'high', late: true },
+    given: undefined,
+    default: { level: 'medium', managed: false },
+    then: 'terminal',
+  },
+]) {
+  test(`Chat here: the effort chip stays on what the running chat was given: ${c.name} (SA-478)`, async () => {
+    await withEffortSession(c.session, async ({ state, panel, chip, spawned, report, given, effortOf, exited, turn }) => {
+      if (!c.session.late) {
+        // Claude Code has reported its managed settings before the chat starts.
+        await waitFor(() => chip(), 'Claude Code to report');
+        assert.equal(chip().effort, c.given ?? '', 'the chip before the chat');
+        assert.equal(chip().effortLastUsed, !!c.given, 'marked as last used only when the chat will start at it');
+      }
+      await turn('hello', 0);
+      assert.equal(given(0), c.given);
+      if (c.session.late) {
+        report();
+      }
+      if (c.toOpus) {
+        await panel.onMessage({ command: 'chatModel', model: 'opus' });
+        await waitFor(() => chip().modelId === 'claude-opus-5-6', 'the switch to Opus');
+      }
+      await waitFor(() => chip().defaultEffort === c.default.level, `Default to be ${c.default.level}`);
+      // The process keeps what it was given, so the chip says that; Default names what a process given none runs at.
+      const shown = () => ({ effort: chip().effort, managed: chip().effortManaged, default: chip().defaultEffort, used: chip().usedEffort, startsAt: chip().effortLastUsed });
+      const want = { effort: c.given ?? '', managed: c.default.managed, default: c.default.level, used: c.session.last, startsAt: false };
+      assert.deepEqual(shown(), want);
+      assert.equal(spawned.length, 1, 'no restart');
+
+      if (c.then === 'terminal') {
+        // Continue in terminal carries on at the level the chat ran at.
+        await panel.onMessage({ command: 'chatToTerminal' });
+        await waitFor(() => state.terminals.length === 1, 'the terminal');
+        assert.equal(effortOf(state.terminals[0].shellArgs), c.given);
+        return;
+      }
+      // Default drops the level: the process is closed between turns, and the next one is given none.
+      await panel.onMessage({ command: 'chatEffort', effort: '' });
+      assert.deepEqual(shown(), { ...want, effort: '' }, 'Default is the managed level, not the last-used one');
+      await waitFor(() => exited(0), 'the process given a level to exit');
+      await turn('again', 1);
+      assert.equal(given(1), undefined);
+      assert.deepEqual(shown(), { ...want, effort: '' });
+    });
+  });
+}
+
+test('Chat here: the effort chip and the next --effort agree when a chat with a last-used level is resumed in its tab (SA-478)', async () => {
+  const session = { last: 'high', project: { model: 'haiku', effortLevel: 'medium' }, managed: OPUS_MANAGED_LOW };
+  await withEffortSession(session, async ({ panel, chip, given, exited, turn }) => {
+    await waitFor(() => chip(), 'Claude Code to report');
+    await turn('hello', 0);
+    assert.equal(given(0), 'high');
+    await panel.onMessage({ command: 'chatModel', model: 'opus' });
+    await waitFor(() => chip().modelId === 'claude-opus-5-6', 'the switch to Opus');
+
+    // Claude Code exits by itself: the tab keeps its chat, whose next process gets the same level.
+    await panel.onMessage({ command: 'chatSend', text: 'exit' });
+    await waitFor(() => exited(0) && chip().running === false, 'the process to exit');
+    assert.equal(chip().effort, 'high');
+    await turn('again', 1);
+    assert.equal(given(1), 'high');
+    assert.equal(chip().effort, 'high');
+
+    // End chat: the next chat is a new one, on the Opus picked, which starts at the managed level.
+    await panel.onMessage({ command: 'chatEnd' });
+    await waitFor(() => exited(1) && chip().running === false && !chip().finishing, 'the chat to end');
+    assert.equal(chip().effort, '');
+    assert.equal(chip().defaultEffort, 'low');
+    await turn('once more', 2);
+    assert.equal(given(2), undefined);
+    assert.equal(chip().effort, '');
+  });
 });
 
 test('Chat here sends the last editor\'s file and selected lines with a message, as the chip showed them (SA-345)', async () => {

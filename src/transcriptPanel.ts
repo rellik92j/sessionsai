@@ -318,8 +318,9 @@ interface TranscriptTab {
   /**
    * The effort level picked in this tab's effort picker (Claude Code, and Copilot CLI since SA-338): every chat the tab
    * starts passes it as `--effort` (Copilot CLI: `--reasoning-effort`), and a running one is set to it from its next
-   * turn. '' is Default picked: the CLI's own level. None: nothing picked, so for Claude Code the level the session last
-   * ran at (seedEffort, SA-312), else Default; a Copilot CLI tab is never seeded (Auto refuses every level).
+   * turn. '' is Default picked: the CLI's own level. None: nothing picked, so for Claude Code the level the running
+   * chat was given, or before one starts the level the session last ran at (seedEffort, SA-312, SA-478), else Default; a
+   * Copilot CLI tab is never seeded (Auto refuses every level).
    */
   chatEffort?: string;
   /** Streamed text arrives many times a second; the page is redrawn at most this often. */
@@ -769,12 +770,21 @@ function shownModel(tab: TranscriptTab, probed?: Probed): string | undefined {
 }
 
 /**
- * The level the session's last request ran at, which the effort picker starts on and a chat passes as `--effort` while
- * none is picked (SA-312, lastUsedEffort): nothing when it is the level a chat with no --effort runs at (`defaults`, as
- * shownDefaults gives them), or managed settings give the level.
+ * The level a chat in the tab runs at while none is picked. Before a chat starts, the one the session's last request
+ * ran at, which the effort picker starts on and the chat passes as `--effort` (SA-312, lastUsedEffort): nothing when it
+ * is the level a chat with no --effort runs at (`defaults`, as shownDefaults gives them), or managed settings give the
+ * level. Once the tab has a chat, the one that chat was given, or nothing when it was given none (SA-478): Claude Code
+ * keeps its --effort when the model changes, and settings it reports after the start change nothing for it.
  */
 function seedEffort(tab: TranscriptTab, defaults: ReturnType<typeof shownDefaults>): string | undefined {
-  if (!isClaude(tab.session) || tab.draft || tab.run) {
+  if (!isClaude(tab.session) || tab.run) {
+    return undefined;
+  }
+  if (tab.chat instanceof ClaudeChat) {
+    // What its running process has, and what the next one it starts gets.
+    return tab.chat.chosenEffort;
+  }
+  if (tab.draft) {
     return undefined;
   }
   // Until the level a chat with no --effort runs at is known (null: Claude Code reports none for the model), the
@@ -788,9 +798,9 @@ const chatEffortFlag = (tab: TranscriptTab, seed: string | undefined): string | 
   tab.chatEffort !== undefined ? tab.chatEffort || undefined : seed;
 
 /**
- * What the effort picker shows: the level picked in the tab, else `seed`, the level the session last ran at (none is
- * Default), and the level the session's last request ran at, from its log, which the picker marks as last used. A
- * Copilot CLI tab (SA-338) has no seed: it starts on Default, as Auto refuses every level.
+ * What the effort picker shows: the level picked in the tab, else `seed`, the level the tab's chat was given or the next
+ * one starts at (seedEffort; none is Default), and the level the session's last request ran at, from its log, which the
+ * picker marks as last used. A Copilot CLI tab (SA-338) has no seed: it starts on Default, as Auto refuses every level.
  */
 const shownEffort = (tab: TranscriptTab, seed?: string): { picked?: string; used?: string } | undefined =>
   isClaude(tab.session)
@@ -4543,7 +4553,8 @@ export class TranscriptPanels {
       this.terminalEnded(out.terminal, true);
     }
     // The tab's own picks go with it; a mode does not, as the terminal may be where the user goes to change it.
-    // With nothing picked, the model and level the session last ran on, as the pickers show them (SA-312).
+    // With nothing picked, the model and level the pickers show: the tab's chat's, or those the session last ran on
+    // (SA-312, SA-478).
     // A Copilot CLI tab passes its model pick, or the session's last selected model (SA-334), but not its effort pick
     // (SA-338 left that to SA-388); an id that is not safe on a command line is dropped here and again where the
     // terminal's arguments are built.
