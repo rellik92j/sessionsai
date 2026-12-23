@@ -109,8 +109,9 @@
    * `within` is a selector for a control inside a row that can have the focus too (a row's button), by its row.
    * `board()` is whether the list shows columns side by side (the vault tab's cards). One scroll position then belongs to
    * every column, so a redraw leaves it as it is rather than follow the focused card, and `reveal` scrolls sideways too.
+   * `whenEmpty()` is what gets the focus when a redraw leaves no row or header to have it; nothing when left out.
    */
-  function keepPlace({ list, row, header, covered = () => 0, within, board = () => false }) {
+  function keepPlace({ list, row, header, covered = () => 0, within, board = () => false, whenEmpty = () => null }) {
     /**
      * Where the list's focus was when a redraw replaced it while the view did not have focus (say a row was clicked and
      * its item panel took focus, then the vault changed). Put back when the view gets focus again, not before, so a
@@ -201,7 +202,10 @@
      */
     function restoreFocus(m) {
       const el = findMark(m);
-      if (!el) return;
+      if (!el) {
+        whenEmpty()?.focus({ preventScroll: true });
+        return;
+      }
       // A control inside the row, when the row still has it.
       ((m.inner && el.dataset.key === m.key && el.querySelector(m.inner)) || el).focus({ preventScroll: true });
       if (!m.seen || board()) return;
@@ -227,15 +231,18 @@
       lastFocused = list.contains(e.target) ? e.target : null;
     });
 
-    /** Redraws the list, keeping the focused row (or header) focused and its place on screen, and the scroll position. */
-    function redraw(draw) {
+    /**
+     * Redraws the list, keeping the focused row (or header) focused and its place on screen, and the scroll position.
+     * `moved(mark)` gives the mark to go to instead of the focused one's, once the list is drawn; the same when left out.
+     */
+    function redraw(draw, moved = (mark) => mark) {
       const mark = focusMark();
       const top = list.scrollTop;
       const left = list.scrollLeft;
       draw();
       list.scrollTop = top;
       list.scrollLeft = left;
-      if (mark) place(mark);
+      if (mark) place(moved(mark));
     }
 
     /** Puts the focus where `mark` says: now when the page has focus, otherwise once it gets it. */

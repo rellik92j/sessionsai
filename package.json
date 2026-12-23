@@ -159,6 +159,31 @@
         "category": "SessionsAI"
       },
       {
+        "command": "claudeSessions.vault.row.open",
+        "title": "Open Item",
+        "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.vault.row.status",
+        "title": "Change Status…",
+        "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.vault.row.priority",
+        "title": "Change Priority…",
+        "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.vault.row.assignee",
+        "title": "Assign…",
+        "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.vault.row.labels",
+        "title": "Labels…",
+        "category": "SessionsAI"
+      },
+      {
         "command": "claudeSessions.vault.startWorker",
         "title": "Start a Worker on Vault Item…",
         "category": "SessionsAI",
@@ -401,6 +426,26 @@
           "when": "config.claudeSessions.agentVault.folder != ''"
         },
         {
+          "command": "claudeSessions.vault.row.open",
+          "when": "false"
+        },
+        {
+          "command": "claudeSessions.vault.row.status",
+          "when": "false"
+        },
+        {
+          "command": "claudeSessions.vault.row.priority",
+          "when": "false"
+        },
+        {
+          "command": "claudeSessions.vault.row.assignee",
+          "when": "false"
+        },
+        {
+          "command": "claudeSessions.vault.row.labels",
+          "when": "false"
+        },
+        {
           "command": "claudeSessions.vault.startWorker",
           "when": "config.claudeSessions.agentVault.folder != ''"
         },
@@ -558,6 +603,31 @@
           "command": "claudeSessions.revealFolder",
           "when": "webviewId == 'claudeSessions.list' && webviewSection == 'project'",
           "group": "1_main@1"
+        },
+        {
+          "command": "claudeSessions.vault.row.open",
+          "when": "webviewId == 'claudeSessions.vaultTab' && webviewSection == 'vaultItem'",
+          "group": "1_open@1"
+        },
+        {
+          "command": "claudeSessions.vault.row.status",
+          "when": "webviewId == 'claudeSessions.vaultTab' && webviewSection == 'vaultItem'",
+          "group": "2_change@1"
+        },
+        {
+          "command": "claudeSessions.vault.row.priority",
+          "when": "webviewId == 'claudeSessions.vaultTab' && webviewSection == 'vaultItem'",
+          "group": "2_change@2"
+        },
+        {
+          "command": "claudeSessions.vault.row.assignee",
+          "when": "webviewId == 'claudeSessions.vaultTab' && webviewSection == 'vaultItem'",
+          "group": "2_change@3"
+        },
+        {
+          "command": "claudeSessions.vault.row.labels",
+          "when": "webviewId == 'claudeSessions.vaultTab' && webviewSection == 'vaultItem'",
+          "group": "2_change@4"
         },
         {
           "command": "claudeSessions.pastePlainText",
