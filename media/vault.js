@@ -36,7 +36,13 @@
 
   const save = () => vscode.setState({ collapsed, query, projects, scroll });
 
-  const { focusables, redraw, reveal } = keepPlace({ list: $list, row: '.row[data-key]', header: '.group-header' });
+  const { focusables, redraw, reveal } = keepPlace({
+    list: $list,
+    row: '.row[data-key]',
+    header: '.group-header',
+    // A row's group heading stays at the top, below the list's own padding.
+    covered: (el) => (el.dataset.toggle ? 0 : parseFloat(getComputedStyle($list).paddingTop) + (el.closest('.group')?.querySelector('.group-header')?.offsetHeight ?? 0)),
+  });
   /** Redraws the list, keeping the focused row (or header) focused and its place on screen, and the scroll position. */
   const render = () => redraw(draw);
   /** Moves the keyboard to a row or header for a key the user pressed, scrolling the list just far enough to show it. */
