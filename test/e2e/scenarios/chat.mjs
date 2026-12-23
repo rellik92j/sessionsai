@@ -4391,6 +4391,32 @@ const QUEUED_SCENARIOS = [
     },
   },
   {
+    // Send now on two messages during a text-only reply (SA-529): Claude Code runs them as one turn, with one replay.
+    name: 'send-now-two-run-as-one-turn',
+    prompt: 'E2E send two queued messages now during a reply',
+    async run(ctx) {
+      const one = 'Send this one early.';
+      const two = 'Send this one early too.';
+      await queueBehindReply(ctx, [one, two], undefined, HELD_REPLY);
+      // The second first, so that is the order they reach Claude Code and run in.
+      await queuedAction(ctx, two, 'send');
+      await queuedAction(ctx, one, 'send');
+      await waitFor('both to show as sent', async () => (await sentNowShown(ctx)).length === 2, 5_000);
+      await releaseReply(ctx);
+      await turnCarriedOn(ctx);
+      const both = `${two}\n${one}`;
+      const start = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text !== HELD_REPLY, 30_000);
+      assert(start.text === both, `the next turn was "${start.text}"`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i > start.i, 30_000);
+      // No wait for a turn of the other one, which would keep the chat busy for 10 s.
+      await chatIdle(ctx, 8_000);
+      await waitFor('both to show once, from the log', async () => (await userBubbles(ctx, one)) === 1 && (await userBubbles(ctx, two)) === 1 && !(await liveText(ctx)).includes(one) && !(await liveText(ctx)).includes(two), 10_000);
+      const turns = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').map((e) => e.text);
+      assert(JSON.stringify(turns) === JSON.stringify([HELD_REPLY, both]), `the turns were ${JSON.stringify(turns)}`);
+      assert((await composerText(ctx)) === '', 'a message came back to the box');
+    },
+  },
+  {
     // Send now (SA-136) during a tool call: the message joins the running turn, one reply answers both, and it shows once.
     name: 'send-now-during-tool-call',
     prompt: 'E2E send a queued message now during a tool call',

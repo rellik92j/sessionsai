@@ -2323,13 +2323,42 @@ const queue = [];
 let busy = false;
 let stdinClosed = false;
 
+/** Whether a waiting user line runs together with its neighbours: not a command or skill, nor one SessionsAI wrote itself. */
+const joins = (m) => m.text !== undefined && !m.composed && !m.text.startsWith('/');
+
+/**
+ * The next turn's message: the first one waiting, with every ordinary one right behind it, as Claude Code 2.1.354 runs
+ * them (docs/dev/claude-stream-json.md section 1). Their texts are joined by a line break, or their blocks put one after
+ * the other when one has blocks.
+ */
+function nextMessage() {
+  const first = queue.shift();
+  const all = [first];
+  while (joins(first) && queue.length && joins(queue[0])) {
+    all.push(queue.shift());
+  }
+  if (all.length === 1) {
+    return first;
+  }
+  const text = all.map((m) => m.text).join('\n');
+  if (!all.some((m) => m.content)) {
+    return { text };
+  }
+  const content = all.flatMap((m, i) => {
+    const blocks = m.content ?? [{ type: 'text', text: m.text }];
+    const last = blocks.at(-1);
+    return i < all.length - 1 && last?.type === 'text' ? [...blocks.slice(0, -1), { ...last, text: `${last.text}\n` }] : blocks;
+  });
+  return { text, content };
+}
+
 async function pump() {
   if (busy) {
     return;
   }
   busy = true;
   while (queue.length) {
-    const next = queue.shift();
+    const next = nextMessage();
     if (next.handback) {
       await handbackTurn(next.handback);
     } else if (next.stoppedNote) {
