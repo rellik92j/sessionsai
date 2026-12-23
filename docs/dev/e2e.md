@@ -1123,7 +1123,8 @@ the Sessions view shown, which is what makes SessionsAI hold the vault for the r
 | `vault-session-no-folder` | With the folder setting empty, a session on LINK-1's branch with a run that claimed LINK-3: no tag on its row, and no vault chip or Vault items section in its transcript. |
 
 The `vault-tab-*` scenarios cover the guide's "The vault in an editor tab" (SA-496), on the same seeded vault. Each opens
-a tab of its own, so it starts grouped by status with no sort and no filter.
+a tab of its own, so it starts grouped by status with no sort and no filter. Those that press keys in the tab, or check
+that it has the keyboard back, wait for it with `waitForKeyboard`, which reports the window's focus when it runs out.
 
 | Name | What it checks |
 |---|---|
@@ -1164,7 +1165,7 @@ gives the picker, the toasts, what a screen reader heard and where the keyboard 
 | `vault-cards-menu` | The Menu key on a card, Change Priority…. A card moved to an open column keeps the keyboard, whole on screen. Moved into the collapsed Done, the last card of a column leaves the keyboard on the column's heading, and any other on the card after it, with nothing scrolled. |
 | `vault-tab-edit-refused` | The outside writer moves the item while the status picker is open: nothing is written, and the picker asks again from the new status. The folder setting changes while DEMO-1's priority picker is open, to a vault with a DEMO-1 of its own: a warning, and neither file is written. |
 | `vault-tab-edit-leaves-filter` | With a filter on: SA-3 unassigned, after its question, leaves the filter, and the keyboard goes to the next row. SA-6's label unticked leaves nothing to match, and the keyboard goes to the filter box. |
-| `vault-tab-nothing-matches-keyboard` | SA-509, in the list and then in the cards. The only match has the keyboard and is changed on disk, or deleted: the keyboard goes to the filter box, and stays there when a match comes back. A project chip that has the keyboard keeps it. |
+| `vault-tab-nothing-matches-keyboard` | SA-509, in the list and then in the cards. The only match has the keyboard and is changed on disk, or deleted: the keyboard goes to the filter box, and stays there when a match comes back. A project chip that has the keyboard keeps it. The message's Clear Filters button keeps it through a change on disk that only raises the item count (SA-510). |
 
 These cover the same menu on a row of the Agent Vault view (SA-513). They are on the long vault, with a text editor open
 beside the view: VS Code gives the keyboard to the editor area when a picker opened from a side bar closes, which could not
