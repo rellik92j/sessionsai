@@ -12,6 +12,7 @@ import {
   workerRefusal,
   worktreeName,
 } from './vaultWorker';
+import { normalizePath } from './format';
 import type { UsageLimits } from './usageLimits';
 import { withSlowNotice } from './vaultItemEdits';
 import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAGE_WARN_DEFAULTS, windowText } from './workerUsageGate';
@@ -29,6 +30,9 @@ import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAG
  * 4. With `agentVault.giveToSessions` off, a modal: turn it on, start anyway, or cancel.
  * 5. The item is read fresh again (the pickers took time), then a git worktree is made for the worker (by default),
  *    and the session starts there with the folder's `.claude` settings passed in, read fresh at each process start.
+ *
+ * The start belongs to the vault open when it began: both reads, and a last check just before the session starts,
+ * refuse it once another vault is open (SA-547).
  */
 
 /** A row of a quick pick, with the value it stands for. */
@@ -66,7 +70,7 @@ export interface WorkerStartDeps {
   setGiveToSessions(on: boolean): Promise<void>;
   isDirectory(p: string): boolean;
   isFile(p: string): boolean;
-  /** The root of the vault the item was read from; undefined when it is no longer open. */
+  /** The root of the vault the window has now, also while it opens or after it failed to; undefined when it has none. */
   vaultFolder(): string | undefined;
   /** Why a terminal in `repo` cannot start a worker as `agent`, or undefined: a script on Windows not safe to give it (SA-532). */
   terminalRefusal(agent: string | undefined, repo: string): string | undefined;
@@ -107,34 +111,54 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 
 const CHOOSE = '\0choose';
 
+/** An item across vaults: another vault can have an item with the same key (SA-547). */
+const startId = (vault: string | undefined, key: string) => `${vault === undefined ? '' : normalizePath(vault)}\0${key}`;
+
 export class WorkerStarter {
-  /** Item key -> when a worker was last started on it, in this window. */
+  /** `startId` -> when a worker was last started on that item, in this window. */
   private readonly starts = new Map<string, number>();
-  /** Keys being started now, so a double click starts one. */
+  /** The `startId`s being started now, so a double click starts one. */
   private readonly busy = new Set<string>();
 
   constructor(private readonly deps: WorkerStartDeps) {}
 
   /** Runs the whole flow for `key`; true when a session started. */
   async start(key: string): Promise<boolean> {
-    if (this.busy.has(key)) {
+    // Kept for the whole start: the folder setting may change at any step, and the new vault can have the same key.
+    const vault = this.deps.vaultFolder();
+    const id = startId(vault, key);
+    if (this.busy.has(id)) {
       return false;
     }
-    this.busy.add(key);
+    this.busy.add(id);
     try {
-      return await this.run(key);
+      return await this.run(key, vault);
     } catch (err) {
       this.deps.log(`Start a worker on ${key}: ${message(err)}`);
       this.deps.warn(`Could not start a worker on ${key}: ${message(err)}`);
       return false;
     } finally {
-      this.busy.delete(key);
+      this.busy.delete(id);
     }
   }
 
-  /** The item if a worker may start on it now; otherwise says why and returns undefined. */
-  private async check(key: string): Promise<WorkerItemInfo | undefined> {
-    const { item, ready, unmet } = await this.deps.fresh(key);
+  /** Throws when another vault than `vault`, the one the start began in, is open now. */
+  private checkVault(vault: string | undefined): void {
+    const now = this.deps.vaultFolder();
+    if (now !== undefined && startId(now, '') !== startId(vault, '')) {
+      throw new Error('The agent vault folder changed while the worker was being started. No worker was started.');
+    }
+  }
+
+  /** The item if a worker may start on it now; otherwise says why and returns undefined. Throws when the vault is another one. */
+  private async check(key: string, vault: string | undefined): Promise<WorkerItemInfo | undefined> {
+    this.checkVault(vault);
+    const { item, ready, unmet } = await this.deps.fresh(key).catch((err) => {
+      // A vault let go of during the read fails it: say the folder changed when that is why.
+      this.checkVault(vault);
+      throw err;
+    });
+    this.checkVault(vault);
     const refusal = workerRefusal(key, item, ready, unmet);
     if (refusal || !item) {
       this.deps.record?.({ event: 'vault-start-worker-refused', key, reason: refusal });
@@ -144,13 +168,13 @@ export class WorkerStarter {
     return item;
   }
 
-  private async run(key: string): Promise<boolean> {
-    let item = await this.check(key);
+  private async run(key: string, vault: string | undefined): Promise<boolean> {
+    let item = await this.check(key, vault);
     if (!item) {
       return false;
     }
     const d = this.deps;
-    const minutes = recentStart(this.starts, key, d.now());
+    const minutes = recentStart(this.starts, startId(vault, key), d.now());
     if (minutes !== undefined) {
       const AGAIN = 'Start Another';
       const ago = minutes < 1 ? 'less than a minute ago' : minutes === 1 ? '1 minute ago' : `${minutes} minutes ago`;
@@ -237,13 +261,10 @@ export class WorkerStarter {
     }
 
     // Read fresh again: the pickers took time, and another agent may have claimed it meanwhile.
-    item = await this.check(key);
+    item = await this.check(key, vault);
     if (!item) {
       return false;
     }
-
-    // The vault that item is from: read now, since the folder setting may change while the worktree is made.
-    const vault = d.vaultFolder();
 
     const cwd = where.worktree ? await this.makeWorktree(key, where.repo) : where.repo;
     if (!cwd) {
@@ -272,6 +293,16 @@ export class WorkerStarter {
     // Only a worker with no agent is told of the vault's PROTOCOL.md, and only when there is one (SA-530).
     const file = !agent && vault ? path.join(vault, 'PROTOCOL.md') : undefined;
     const protocol = file && d.isFile(file) ? file : undefined;
+    const made = cwd !== where.repo;
+    // The worktree took time, and the session's vault server is the one of the folder set when its process starts.
+    try {
+      this.checkVault(vault);
+    } catch (err) {
+      if (made) {
+        await this.giveBack(key, where.repo, cwd);
+      }
+      throw err;
+    }
     const ok = await d.start(how, {
       cwd,
       agent,
@@ -285,20 +316,9 @@ export class WorkerStarter {
         return m ? JSON.stringify(m) : undefined;
       },
     });
-    const made = cwd !== where.repo;
     if (ok === 'closed') {
-      // Nothing ran in it, so the worktree made for it goes again; one still holding anything is recorded (SA-459).
-      // The removal has no time limit, so one still running after a second says so.
-      const discarded =
-        made &&
-        (await withSlowNotice(
-          async () => (await d.discardWorktree?.(where.repo, cwd)) ?? false,
-          (done) => d.discarding?.(`Removing the worktree made for ${key}, whose worker never started…`, done),
-        ));
-      if (made && !discarded) {
-        await d.worktreeMade?.({ path: cwd, repo: where.repo, key });
-      } else if (made) {
-        d.log(`Start a worker on ${key}: removed ${cwd}, the worktree made for a worker that never started.`);
+      if (made) {
+        await this.giveBack(key, where.repo, cwd);
       }
       return false;
     }
@@ -310,7 +330,7 @@ export class WorkerStarter {
     if (!ok) {
       return false;
     }
-    this.starts.set(key, d.now());
+    this.starts.set(startId(vault, key), d.now());
     d.record?.({ event: 'vault-start-worker', key, how, cwd, agent: agent ?? null });
     const parts = [`Started a worker on ${key}${agent ? ` as ${agent}` : ''}${how === 'terminal' ? ' in a terminal' : ''}, in ${cwd}.`];
     if (relative.length) {
@@ -327,6 +347,23 @@ export class WorkerStarter {
       }
     });
     return true;
+  }
+
+  /**
+   * Nothing ran in `dir`, so the worktree made for the start goes again; one still holding anything is recorded
+   * (SA-459). The removal has no time limit, so one still running after a second says so.
+   */
+  private async giveBack(key: string, repo: string, dir: string): Promise<void> {
+    const d = this.deps;
+    const discarded = await withSlowNotice(
+      async () => (await d.discardWorktree?.(repo, dir)) ?? false,
+      (done) => d.discarding?.(`Removing the worktree made for ${key}, whose worker never started…`, done),
+    );
+    if (discarded) {
+      d.log(`Start a worker on ${key}: removed ${dir}, the worktree made for a worker that never started.`);
+    } else {
+      await d.worktreeMade?.({ path: dir, repo, key });
+    }
   }
 
   /**
