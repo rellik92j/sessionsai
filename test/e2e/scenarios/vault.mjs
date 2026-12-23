@@ -595,6 +595,46 @@ const scenarios = [
     },
   },
   {
+    // SA-504: Down from the filter box and Left on a row show the heading they move the keyboard to.
+    name: 'vault-arrow-keys-show-heading',
+    prompt: 'E2E vault arrow keys show heading',
+    async run(ctx) {
+      await withLongVault(ctx, async (write) => {
+        const frame = await vaultView(ctx);
+        const row = '.group[data-group="ready"] .row[data-key="SA-3"]';
+        await waitFor("the long vault's rows", () => frame.$(row).catch(() => null), 20_000);
+        const heading = () =>
+          frame.$eval('[data-toggle="ready"]', (h) => {
+            const list = document.querySelector('main#list');
+            const view = list.getBoundingClientRect();
+            const r = h.getBoundingClientRect();
+            return { focused: h === document.activeElement, shown: r.top >= view.top - 1 && r.bottom <= view.bottom + 1, open: h.getAttribute('aria-expanded'), scrollTop: list.scrollTop };
+          });
+        // Ready is the first group, so from To Do's rows its heading is well above what shows.
+        const inToDo = await frame.$eval('.group[data-group="todo"]', (g) => {
+          const list = document.querySelector('main#list');
+          return Math.round(g.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop) + 200;
+        });
+        for (const [from, key] of [['#q', 'ArrowDown'], [row, 'ArrowLeft']]) {
+          await frame.click('#q');
+          await frame.focus(from);
+          await scrollListTo(frame, inToDo);
+          const before = await heading();
+          assert(!before.focused && !before.shown, `before ${key}, Ready's heading is at ${JSON.stringify(before)}`);
+          await ctx.page.keyboard.press(key);
+          await waitFor(`${key} to reach Ready's heading`, async () => (await heading()).focused, 5_000);
+          const after = await heading();
+          assert(after.shown && after.open === 'true', `${key} left Ready's heading at ${JSON.stringify(after)}`);
+        }
+        // Only the key scrolls: with the heading focused and scrolled away from again, a change on disk does not.
+        await scrollListTo(frame, inToDo);
+        await changeOnDisk(frame, write);
+        const kept = await heading();
+        assert(kept.focused && Math.abs(kept.scrollTop - inToDo) <= 1, `the list was at ${inToDo} and Ready's heading is at ${JSON.stringify(kept)}`);
+      });
+    },
+  },
+  {
     name: 'vault-no-folder',
     prompt: 'E2E vault no folder',
     async run(ctx) {
