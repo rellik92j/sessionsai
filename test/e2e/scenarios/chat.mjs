@@ -2,7 +2,7 @@
 // while an ended chat finishes, and what Resume and Open in Claude Code Chat do while a chat is replying or the
 // session is live in another Claude Code process. See docs/dev/e2e.md for how to add a scenario.
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
 import { leaveWindowAndReturn, sendChecked, workbenchActive } from '../harness.mjs';
@@ -5811,6 +5811,13 @@ const SCENARIOS = [
               return { live: !!d.closest('#chat-live'), open: d.open, label: d.querySelector('summary')?.textContent || '', y: Math.round(box.top - top), h: Math.round(box.height) };
             }),
           );
+        // The seeded history is a day old, and a log read would then put a "Today" separator above the sent prompt that
+        // the live messages do not have, moving the whole turn. A session last used today is what is measured here.
+        const log = logPath(ctx.s, ctx.id);
+        const written = statSync(log).mtime;
+        writeFileSync(log, readFileSync(log, 'utf8').replace(/"timestamp":"[^"]+"/g, `"timestamp":"${new Date().toISOString()}"`));
+        // Still an old file, or Chat here would ask about a session open somewhere else.
+        utimesSync(log, written, written);
         const frame = await openTranscript(ctx);
         await chatHere(frame);
         // The live row shows only until the read that logs the prompt, so the page watches for it from before the send.
@@ -5823,7 +5830,10 @@ const SCENARIOS = [
                   const d = look();
                   if (d && /\(3, 1 failed\)/.test(d.textContent || '')) {
                     seen.disconnect();
-                    resolve({ open: d.open, label: d.querySelector('summary')?.textContent || '' });
+                    // Its place and size there and then, as rows() takes them: the next log read replaces it (SA-427).
+                    const box = d.getBoundingClientRect();
+                    const top = document.querySelector('.msg')?.getBoundingClientRect().top ?? 0;
+                    resolve({ open: d.open, label: d.querySelector('summary')?.textContent || '', y: Math.round(box.top - top), h: Math.round(box.height) });
                   }
                 });
                 seen.observe(document.body, { childList: true, subtree: true, characterData: true });
@@ -5855,6 +5865,8 @@ const SCENARIOS = [
         assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn ended before the row was measured mid-turn');
         const [mid] = await rows();
         assert(!mid.open && mid.label === 'SessionStart hooks (3, 1 failed)', `the logged row mid-turn: ${JSON.stringify(mid)}`);
+        // The logged row took the live one's place, at its size. The turn's end is held to mid-turn below.
+        assert(live.y === mid.y && live.h === mid.h, `the row moved when the logged reply took the live one's place: live ${JSON.stringify(live)}, logged ${JSON.stringify(mid)}`);
         // From here to the end, every change to the page is checked: one row, logged, collapsed, never moved or resized.
         await (await transcript(ctx)).evaluate(() => {
           const top = () => document.querySelector('.msg')?.getBoundingClientRect().top ?? 0;
