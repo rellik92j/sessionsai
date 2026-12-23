@@ -88,7 +88,8 @@ test('on, with an agent vault: the inline entry and a content-addressed config f
     const entry = JSON.parse(inline.json).mcpServers['agent-vault'];
     assert.equal(entry.command, process.execPath);
     assert.deepEqual(entry.args, [path.join(EXT, 'vendor', 'vault', 'mcp-server.cjs')]);
-    assert.deepEqual(entry.env, { VAULT_DIR: v, VAULT_GIT: '1', ELECTRON_RUN_AS_NODE: '1' });
+    // The vault is in no Git repository, so the server isn't told that its writes are committed (SA-499).
+    assert.deepEqual(entry.env, { VAULT_DIR: v, VAULT_GIT: '0', ELECTRON_RUN_AS_NODE: '1' });
     const manifest = JSON.parse(fs.readFileSync(path.join(EXT, 'vendor', 'vault', 'embed-manifest.json'), 'utf8'));
     assert.equal(inline.record.version, manifest.version);
     assert.equal(inline.record.sha, manifest.sha);
@@ -111,6 +112,33 @@ test('on, with an agent vault: the inline entry and a content-addressed config f
     assert.ok(fs.existsSync(recent));
     assert.ok(fs.existsSync(other), 'only its own files are pruned');
     assert.deepEqual(t.state.warnings, []);
+  } finally {
+    t.done();
+  }
+});
+
+test('VAULT_GIT is 1 for a vault in a Git repository: its own, one above it, a worktree, or through a link', () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    const v = t.vault(true);
+    t.state.settings['agentVault.folder'] = v;
+    const git = () => JSON.parse(t.inj.inline().json).mcpServers['agent-vault'].env.VAULT_GIT;
+    assert.equal(git(), '0');
+    // A worktree's or a submodule's `.git` is a file.
+    fs.writeFileSync(path.join(v, '.git'), 'gitdir: elsewhere');
+    assert.equal(git(), '1');
+    fs.rmSync(path.join(v, '.git'));
+    assert.equal(git(), '0');
+    const repo = path.join(t.root, 'repo');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.cpSync(v, path.join(repo, 'docs', 'vault'), { recursive: true });
+    t.state.settings['agentVault.folder'] = path.join(repo, 'docs', 'vault');
+    assert.equal(git(), '1');
+    // Git goes by the folder a link leads to. A junction on Windows, which needs no rights.
+    const link = path.join(t.root, 'link');
+    fs.symlinkSync(path.join(repo, 'docs', 'vault'), link, 'junction');
+    t.state.settings['agentVault.folder'] = link;
+    assert.equal(git(), '1');
   } finally {
     t.done();
   }

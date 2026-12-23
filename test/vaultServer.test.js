@@ -47,7 +47,7 @@ const probe = {
   isFile: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isFile(),
 };
 
-const ENTRY = { execPath: '/opt/vscode/code', serverPath: '/ext/vendor/vault/mcp-server.cjs', vaultDir: '/vaults/agent' };
+const ENTRY = { execPath: '/opt/vscode/code', serverPath: '/ext/vendor/vault/mcp-server.cjs', vaultDir: '/vaults/agent', history: true };
 
 test('the agent-vault entry: VS Code as Node, the bundled server, and every variable the server needs', () => {
   assert.equal(AGENT_VAULT_SERVER, 'agent-vault');
@@ -58,6 +58,8 @@ test('the agent-vault entry: VS Code as Node, the bundled server, and every vari
     args: ['/ext/vendor/vault/mcp-server.cjs'],
     env: { VAULT_DIR: '/vaults/agent', VAULT_GIT: '1', ELECTRON_RUN_AS_NODE: '1' },
   });
+  // No repository to commit to: said outright, so a VAULT_GIT in the user's own environment never decides.
+  assert.equal(agentVaultEntry({ ...ENTRY, history: false }).env.VAULT_GIT, '0');
   const config = JSON.parse(mcpConfigJson(entry));
   assert.deepEqual(Object.keys(config), ['mcpServers']);
   assert.deepEqual(Object.keys(config.mcpServers), ['agent-vault'], 'one server, named so the tools stay mcp__agent-vault__*');

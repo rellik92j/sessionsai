@@ -4,9 +4,36 @@ An agent vault is a folder where agents keep track of their work: the tasks, who
 
 It is off until you turn it on.
 
+## Getting started: creating an agent vault
+
+If you have no agent vault yet, SessionsAI can create one. Click **Create Agent Vault…** in the [Agent Vault view](#the-agent-vault-view), which has the button while no vault folder is set, or run **SessionsAI: Create Agent Vault…** from the Command Palette at any time.
+
+1. **Pick a folder.** An empty folder becomes the vault. If the folder has files in it, even hidden ones, SessionsAI offers to create the vault in a new `agent-vault` folder inside it, so your files stay as they are.
+2. **Name the first project.** A project holds the work on one codebase or goal. Agents can add more later.
+3. **Give it a key**, 2 to 10 letters and digits, such as `APP`. Items are numbered with it: `APP-1`, `APP-2`.
+4. **Check what will be made, and click Create.** Nothing is created or changed before that, so you can leave at any step.
+
+The new vault has the project and a `PROTOCOL.md`: the rules agents follow in the vault, such as how to claim an item and what to write before they stop. That file is yours. Change it to fit how you work; SessionsAI never writes to it again.
+
+SessionsAI then sets `claudeSessions.agentVault.folder` to the vault, and offers to give it to the sessions it starts. Click **Turn On** to do that. It is the same as step 2 of [Turning it on](#turning-it-on), and nothing is turned on without the click.
+
+### The vault's history
+
+A new vault is a Git repository of its own, in which every change is a commit signed with your Git name. That is where [an item's history](#an-items-history) comes from, and how a wrong change can be looked up and taken back. If Git has no name and email set, SessionsAI asks for them and keeps them for this vault only.
+
+To make no repository, click **Create Without History** instead of **Create**. The vault works the same, but it keeps no history. Without Git installed, a new vault keeps no history either. To start one later, run `git init` in the vault's folder; agents' sessions commit to it from the next one you start.
+
+### Folders a vault can't go in
+
+SessionsAI changes nothing in these, and lets you pick another folder:
+
+- **A folder in a Git repository.** Every change to the vault would commit your unfinished work in that repository too.
+- **A folder that is already an agent vault.** SessionsAI offers **Use This Vault**, which only sets the folder setting.
+- **A vault with no `PROTOCOL.md`**, since it may be your personal vault, and a folder inside another vault.
+
 ## Turning it on
 
-1. Set `claudeSessions.agentVault.folder` to your agent vault's folder: the one with `PROTOCOL.md` at its root.
+1. Set `claudeSessions.agentVault.folder` to your agent vault's folder: the one with `PROTOCOL.md` at its root. If you have none, [create one](#getting-started-creating-an-agent-vault).
 2. Turn on `claudeSessions.agentVault.giveToSessions`.
 
 The switch covers both tools: turning it on gives the server to the Claude Code sessions and the Copilot CLI sessions SessionsAI starts.

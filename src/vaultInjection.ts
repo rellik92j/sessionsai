@@ -9,6 +9,7 @@ import {
   BUNDLED_SERVER_PATH,
   EmbedVersion,
   GIVE_TO_SESSIONS_SETTING,
+  gitRepoOf,
   isMcpConfigFileName,
   mcpConfigFileName,
   mcpConfigJson,
@@ -166,7 +167,7 @@ export class VaultInjection {
     }
     const v = this.embedVersion();
     return {
-      json: mcpConfigJson(agentVaultEntry({ execPath: process.execPath, serverPath, vaultDir: folder })),
+      json: mcpConfigJson(agentVaultEntry({ execPath: process.execPath, serverPath, vaultDir: folder, history: gitRepoOf(folder) !== undefined })),
       record: { version: v?.version ?? 'unknown', ...(v?.sha ? { sha: v.sha } : {}), folder, at: Date.now() },
     };
   }
