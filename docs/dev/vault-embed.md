@@ -142,6 +142,14 @@ activation, and making it loads nothing.
   machine, and `test/vaultItemPanel.test.js` holds an edit to them. The reads are core's, so making them cheaper takes
   a todo-vault release that reads only changed files (TV-105, then SA-526). `node scripts/measure-vault-edit.mjs`,
   after `npm run compile`, times an edit on a synthetic vault it makes itself: run it before and after pinning one.
+- **An item's history (SA-520, `src/vaultHistory.ts`)** comes from `VaultService.getHistory({ key, limit })`, read only
+  while the panel's History section is open. It always starts at the newest change and asks for a larger `limit` (100 at
+  most, core's cap), never an `offset`: core passes it to `git log --follow` as `--skip`, which then counts every commit
+  in the vault, so a second page repeats most of the first. Core also gives an empty page when git fails, so an empty
+  one is followed by a `git log -1` of the item's file to tell no history, no changes and a failed read apart. The
+  watcher can report another process's write before that write is committed; the panel then reads again, up to three
+  times. `node scripts/measure-vault-history.mjs 9000`, after `npm run compile`, took 0.7 s for an item with few
+  changes in a vault of 9,000 commits, and 0.1 s for one with many.
 - **What the re-read does not close.** There is no compare-and-set between SessionsAI's re-read and its write: a
   write to the same field from another process landing between them still wins or loses by order. Since v0.12.0
   (TV-79, the write lock) a write no longer reverts another process's write to a different field, as long as both

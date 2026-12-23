@@ -12,9 +12,11 @@
 (function () {
   const vscode = acquireVsCodeApi();
   const saved = vscode.getState() || {};
-  /** Section key -> true when collapsed. */
-  const collapsed = saved.collapsed || {};
+  /** Section key -> true when collapsed. History starts closed, since it is read only while open (SA-520). */
+  const collapsed = { history: true, ...saved.collapsed };
   let scroll = saved.scroll || 0;
+  /** The History section: the host's last answer, how many changes were asked for, and whether an answer is due. */
+  const past = { answer: null, problem: '', limit: saved.historyLimit || 0, loading: false };
   let state = null;
   /** The last item drawn, kept under the "no longer in the vault" notice. */
   let lastModel = null;
@@ -50,7 +52,7 @@
   const statusWord = (s) => STATUS_WORDS[s] || cap(String(s).replace(/_/g, ' '));
 
   const app = document.getElementById('app');
-  const save = () => vscode.setState({ collapsed, scroll, drafts, showTouched });
+  const save = () => vscode.setState({ collapsed, scroll, drafts, showTouched, historyLimit: past.limit });
 
   const esc = (s) =>
     String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -220,6 +222,69 @@
     return section('sessions', 'Sessions', 'history', owned.length, body);
   }
 
+  // ---------- history (SA-520) ----------
+
+  /** Asks the host for the item's latest changes; a limit it does not serve is rounded there. */
+  function askHistory(limit) {
+    past.limit = limit;
+    past.loading = true;
+    past.problem = '';
+    vscode.postMessage({ type: 'openHistory', limit });
+  }
+
+  function historyLine(l) {
+    if (l.text !== undefined) return `<div class="change">${esc(l.text)}</div>`;
+    return `<div class="change"><span class="cfield">${esc(l.field)}:</span> <span class="before">${esc(l.before)}</span> <i class="codicon codicon-arrow-right" role="img" aria-label="changed to"></i> <span class="after">${esc(l.after)}</span></div>`;
+  }
+
+  function historyRow(r) {
+    return `<li class="commit" data-commit="${esc(r.id)}">${when(r.at)}<div class="changes">${r.lines.map(historyLine).join('')}</div></li>`;
+  }
+
+  const HISTORY_READING = '<div class="none reading" role="status"><i class="codicon codicon-loading codicon-modifier-spin"></i>Reading the item\'s history…</div>';
+
+  function renderHistory() {
+    const a = past.answer;
+    const problem = past.problem
+      ? `<div class="edit-error" role="alert"><i class="codicon codicon-error"></i><span>${esc(past.problem)}</span></div><button class="tool-btn" data-history="retry"><i class="codicon codicon-refresh"></i>Try Again</button>`
+      : '';
+    let body;
+    if (!a) body = problem || HISTORY_READING;
+    else if (a.kind !== 'entries') body = `<div class="none">${esc(a.message)}</div>${problem}`;
+    else {
+      body = `<ol class="commits">${a.rows.map(historyRow).join('')}</ol>${problem}`;
+      if (a.more && !past.problem) {
+        // Not the disabled attribute while it loads, which would drop the keyboard focus.
+        body += `<button class="tool-btn" data-history="more" aria-disabled="${past.loading}">${past.loading ? '<i class="codicon codicon-loading codicon-modifier-spin"></i>Reading older changes…' : 'Show Older Changes'}</button>`;
+      } else if (a.capped) body += `<div class="none">Only the latest ${a.rows.length} changes are shown.</div>`;
+    }
+    return section('history', 'History', 'git-commit', null, body);
+  }
+
+  /**
+   * The change at the top of the window, when the reader has scrolled into History: a new change is added above it, so
+   * it, and not the scroll position, is what must stay put. Null anywhere else.
+   */
+  function historyPlace() {
+    const list = app.querySelector('.commits');
+    if (!list || list.getBoundingClientRect().top >= 0) return null;
+    const row = [...list.children].find((r) => r.getBoundingClientRect().bottom > 0);
+    return row ? { id: row.dataset.commit, top: row.getBoundingClientRect().top } : null;
+  }
+
+  /** Runs `redraw`, then puts the focus and the reader's place back. */
+  function keepPlace(redraw) {
+    const y = window.scrollY;
+    const at = historyPlace();
+    const focused = focusKey(document.activeElement);
+    redraw();
+    // A History button can go with its own click (the last page, a retry): the section's title takes the keyboard then.
+    const back = focused && (app.querySelector(focused) || (focused.startsWith('[data-history') && app.querySelector('[data-toggle="history"]')));
+    if (back) back.focus({ preventScroll: true });
+    const row = at && app.querySelector(`[data-commit="${CSS.escape(at.id)}"]`);
+    window.scrollTo(0, row ? window.scrollY + row.getBoundingClientRect().top - at.top : y);
+  }
+
   function bytes(n) {
     if (n < 1024) return `${n} B`;
     if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
@@ -280,6 +345,7 @@
           (live ? '<div class="slot" data-slot="composer"></div>' : ''),
       ),
     );
+    if (live) parts.push(renderHistory());
     return parts.join('');
   }
 
@@ -623,6 +689,11 @@
     if (toggle) {
       const key = toggle.dataset.toggle;
       collapsed[key] = !collapsed[key];
+      if (key === 'history') {
+        past.answer = null;
+        if (collapsed.history) vscode.postMessage({ type: 'closeHistory' });
+        else askHistory(0);
+      }
       save();
       render();
       app.querySelector(`[data-toggle="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
@@ -667,6 +738,16 @@
       vscode.postMessage({ type: 'openSession', i: Number(session.dataset.session) });
       return;
     }
+    const older = e.target.closest('[data-history]');
+    if (older) {
+      if (past.loading) return;
+      const retry = older.dataset.history === 'retry';
+      keepPlace(() => {
+        askHistory(retry ? past.limit : past.answer.rows.length + 1);
+        render();
+      });
+      return;
+    }
     const link = e.target.closest('button[data-link]');
     if (link) {
       vscode.postMessage({ type: 'openLink', i: Number(link.dataset.link) });
@@ -692,7 +773,7 @@
   /** A selector that finds the focused control again after a redraw, or null. */
   function focusKey(el) {
     if (!el || el === document.body) return null;
-    for (const attr of ['data-toggle', 'data-link', 'data-attachment', 'data-copy', 'data-edit', 'data-editor', 'data-session', 'data-touched']) {
+    for (const attr of ['data-toggle', 'data-link', 'data-attachment', 'data-copy', 'data-edit', 'data-editor', 'data-session', 'data-touched', 'data-history']) {
       if (el.hasAttribute?.(attr)) return `[${attr}="${CSS.escape(el.getAttribute(attr))}"]`;
     }
     if (el.hasAttribute?.('data-rel')) {
@@ -704,14 +785,25 @@
   }
 
   let restored = false;
+  /** Where the reader was before the tab was hidden, and how far down the page could go without its history; or null. */
+  let scrollBack = null;
   window.addEventListener('message', (e) => {
     const msg = e.data;
     if (msg?.type === 'editResult') {
-      const y = window.scrollY;
-      const focused = focusKey(document.activeElement);
-      onEditResult(msg);
-      if (focused) app.querySelector(focused)?.focus({ preventScroll: true });
-      window.scrollTo(0, y);
+      keepPlace(() => onEditResult(msg));
+      return;
+    }
+    if (msg?.type === 'history') {
+      if (collapsed.history || state?.kind !== 'open') return;
+      const first = !past.answer;
+      past.loading = false;
+      past.limit = msg.limit;
+      past.problem = msg.history.kind === 'failed' ? msg.history.message : '';
+      if (!past.problem) past.answer = msg.history;
+      keepPlace(render);
+      // Shown again with the section open, the page is only now long enough to go back to where the reader was.
+      if (first && scrollBack !== null && window.scrollY === scrollBack.at) window.scrollTo(0, scrollBack.to);
+      scrollBack = null;
       return;
     }
     if (msg?.type === 'preview') {
@@ -720,17 +812,25 @@
       return;
     }
     if (msg?.type === 'state') {
-      const y = window.scrollY;
-      const focused = focusKey(document.activeElement);
-      state = msg.state;
-      render();
-      if (focused) app.querySelector(focused)?.focus({ preventScroll: true });
+      const root = state?.root;
+      keepPlace(() => {
+        state = msg.state;
+        // Another vault's history, or one from before this vault was closed: the host reads it again by itself.
+        if (state.root !== root) {
+          past.answer = null;
+          past.problem = '';
+        }
+        render();
+      });
       // A live redraw keeps the reader where they were; the saved position comes back once, with the first item.
       if (!restored && state.kind === 'open') {
         restored = true;
-        window.scrollTo(0, scroll);
-      } else {
-        window.scrollTo(0, y);
+        const to = scroll;
+        window.scrollTo(0, to);
+        if (!collapsed.history) {
+          scrollBack = { to, at: window.scrollY };
+          askHistory(past.limit);
+        }
       }
     } else if (msg?.type === 'reduceMotion') {
       const value = msg.value === 'on' || msg.value === 'off' ? msg.value : 'auto';
