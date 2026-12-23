@@ -534,6 +534,13 @@ The control request, and its reply:
 Then the turn closes with the interrupted `result` from the table in section 2. The next user line starts a new turn
 in the same process, and Claude knows the previous one was interrupted.
 
+**The log has the whole reply before the process exits (SA-503).** Measured with 2.1.354 on Windows, one short text reply
+per run. With stdin closed at the `result` (three runs) or at the first text (one), the reply's record was in the log 0.4
+to 0.7 s before the exit, and the log's last write came 0.3 to 0.5 s before it. An interrupt followed by closing stdin
+left the partial reply and the interrupted record there 0.5 s before the exit. A process killed mid-reply logged nothing
+of the reply. So once an ended chat's process has exited, the tab reads the log at once and keeps the live reply on
+screen until that read is drawn (`dropEnded` in `src/transcriptPanel.ts`). A live reply that read did not bring then goes.
+
 On Windows, signals are not real signals: Node's `kill` calls `TerminateProcess`, so only the control request gives a
 clean stop.
 
@@ -927,6 +934,10 @@ synchronously from `spawn()` (the CVE-2024-27980 fix), so wrap the call in `try`
 - **Killing it orphans Claude.** `child.kill()` killed `cmd.exe` and the `exit` event fired, but `claude.exe` kept
   running and finished the turn, still writing to the pipe and the log. Only a control-request interrupt (or killing
   the process tree) stops it.
+
+That is Chat here. The terminals (SA-532, `src/terminalCommand.ts`) start what npm's own shim names, and give any other
+script only text cmd cannot act on: a line break cannot be quoted for cmd at all, and a plain `&` was enough to end a
+worker's message, since the `\"` before it closes cmd's quotes.
 
 So: resolve `claude.exe` (the configured path, then PATH lookup for `claude.exe`), spawn it without a shell, keep
 user text on stdin, and if only a `.cmd` can be found, either resolve the `.exe` or `node … cli.js` it points at, or

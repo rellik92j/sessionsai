@@ -6,13 +6,14 @@
 //   npm run test:e2e -- stop permission       only the scenarios whose name contains one of the words
 //
 // Scenarios live one module per area in test/e2e/scenarios/. Exits 1 when a scenario fails, 2 when an area or scenario
-// name matches nothing. A failing scenario leaves a screenshot and the stand-in's events in .e2e-out/.
+// name matches nothing. A failing scenario prints what the window showed and leaves a screenshot, both from before its
+// cleanup, and the stand-in's events, in .e2e-out/.
 // E2E_KEEP=1 keeps the sandbox folder (logs, settings, events) and prints where it is.
 
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { OUT, events, launch, makeSandbox, removeSandbox, resetOut, resetWorkbench, seededFiles, sessionIdFor } from './harness.mjs';
+import { OUT, events, failureReporter, launch, makeSandbox, recordToasts, removeSandbox, resetOut, resetWorkbench, seededFiles, sessionIdFor } from './harness.mjs';
 
 const SCENARIO_TIMEOUT_MS = 90_000;
 const RESET_TIMEOUT_MS = 20_000;
@@ -125,7 +126,10 @@ try {
   for (const sc of chosen) {
     const started = Date.now();
     const ctx = { page, app, s, id: sc.id, title: sc.title, fixtures: sc.fixtures };
+    const shot = path.join(OUT, `${sc.name}.png`);
+    ctx.failed = failureReporter(ctx, shot);
     try {
+      await recordToasts(page);
       await Promise.race([
         // Each scenario starts on an empty editor area, whatever the one before left open (see resetWorkbench). The reset
         // has a limit of its own, so a reset that hangs says so rather than counting against the scenario.
@@ -138,11 +142,12 @@ try {
       results.push({ area: sc.area, name: sc.name, ok: true, ms: Date.now() - started });
       console.log(`ok   ${sc.area}/${sc.name} (${((Date.now() - started) / 1000).toFixed(1)}s)`);
     } catch (err) {
-      const shot = path.join(OUT, `${sc.name}.png`);
-      await page.screenshot({ path: shot }).catch(() => undefined);
+      // Already taken when a helper reported the failure before its cleanup; `at` says so if the cleanup then failed too.
+      const { error, shows } = await ctx.failed(err);
+      const at = error === err.message ? '' : ` when ${error}`;
       writeFileSync(path.join(OUT, `${sc.name}.events.json`), JSON.stringify(dumpEvents(s, sc), null, 2));
-      results.push({ area: sc.area, name: sc.name, ok: false, error: err.message });
-      console.log(`FAIL ${sc.area}/${sc.name}: ${err.message}\n     screenshot: ${shot}`);
+      results.push({ area: sc.area, name: sc.name, ok: false, error: err.message, shows, ...(at ? { firstError: error } : {}) });
+      console.log(`FAIL ${sc.area}/${sc.name}: ${err.message}\n     showed${at}: ${JSON.stringify(shows)}\n     screenshot: ${shot}`);
       // Close whatever the failure left open (a menu, a dialog) so the next scenario starts clean.
       await page.keyboard.press('Escape').catch(() => undefined);
     }

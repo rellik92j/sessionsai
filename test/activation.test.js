@@ -6541,6 +6541,25 @@ setInterval(() => {}, 1000);
 
     // Going out: the idle chat ends without a question, and only once its process has exited does Claude Code start,
     // as the terminal's own process, resuming the session with the tab's model and effort and no message.
+    if (process.platform === 'win32') {
+      // Through a script whose own path cmd could act on (SA-532): refused before anything, so the chat stays as it is.
+      const shim = path.join(root, 'a&rem', 'claude.cmd');
+      fs.mkdirSync(path.dirname(shim));
+      fs.writeFileSync(shim, '@rem\r\n');
+      state.config.claudeCommand = shim;
+      const before = state.terminals.length;
+      const refused = /^Claude Code was not started\. .*the script's path, .* has "&"/;
+      await panel.onMessage({ command: 'chatToTerminal' });
+      assert.match(state.errors.pop(), refused);
+      // Send to the terminal from the message box, too.
+      assert.equal(await state.commands['claudeSessions.sendMessage']({ sessionKey: `claude:${ID}` }, 'Go on', 'claude', 'same', false), false);
+      assert.match(state.errors.pop(), refused);
+      state.config.claudeCommand = process.execPath;
+      assert.equal(state.terminals.length, before, 'no terminal');
+      assert.deepEqual(warnings, [], 'nothing asked about the chat');
+      assert.ok(alive(spawned[0]), 'the chat goes on');
+      assert.notEqual(lastState().terminalOut, true);
+    }
     let t = await goOut();
     assert.deepEqual(warnings, [], 'an idle chat ends without asking');
     assert.ok(!alive(spawned[0]), 'the chat process exited first');
@@ -7491,7 +7510,7 @@ test('Continue in Copilot CLI without a checked folder returns false rather than
   const start = src.indexOf('const continueInNewSession = async (');
   assert.ok(start >= 0, 'continueInNewSession is in src/extension.ts');
   const body = src.slice(start, src.indexOf('\n  };\n', start));
-  const launch = body.indexOf('claudeCommandParts()');
+  const launch = body.indexOf('await claudeTerminal(command');
   assert.ok(launch >= 0, 'the Claude Code launch is in continueInNewSession');
   assert.doesNotMatch(body, /target === 'copilot-cli' && copilotDir/, 'the Copilot dispatch does not depend on the folder, so it cannot be skipped');
   const dispatch = /if \(target === 'copilot-cli'\) \{\s*(?:\/\/[^\n]*\s*)*if \(!copilotDir\) \{\s*return false;\s*\}\s*return continueInCopilot\(/.exec(body);
@@ -10079,6 +10098,413 @@ for (const c of [
     });
   });
 }
+
+test('Chat here: what a chat left behind still showed goes with one read of the log, and its error stays (SA-503)', async () => {
+  const session = { last: 'high', project: { model: 'haiku', effortLevel: 'medium' } };
+  await withEffortSession(session, async ({ state, chip, spawned, exited, logged, turn }) => {
+    const lives = () => state.panelPosts.filter((m) => m.type === 'chatLive');
+    await waitFor(() => chip(), 'the chip');
+    // Its reply never reaches the log, so the chat still shows it when the session goes on in a terminal.
+    await turn('hello', 0);
+    spawned[0].child.kill();
+    await waitFor(() => exited(0) && chip().running === false, 'the process to exit');
+    assert.match(lives().at(-1).html, /Done\./);
+    await new Promise((r) => setTimeout(r, 20));
+    logged({ type: 'user', message: { content: 'elsewhere' }, uuid: 'he-3' }, loggedReply('elsewhere', 'claude-haiku-4-5', 'low'));
+    await waitFor(() => chip().effort === 'low', 'the chip to follow the reply from elsewhere');
+    await waitFor(() => !/Done\./.test(lives().at(-1).html), 'what was left of the chat to go');
+    assert.match(lives().at(-1).html, /Claude Code exited/);
+    const seen = lives().length;
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(lives().length, seen, 'and nothing is drawn again and again');
+  });
+});
+
+/**
+ * A Claude Code session open in a tab, for the tests of what the tab shows once an ended chat's process has exited
+ * (SA-503). The stand-in for claude.exe says "Reply to <message>." at once and finishes the turn, for a message with
+ * "slow" in it only when `release()` is called; with "thinking" it waits for a `release()` before it says anything too.
+ * It logs the prompt as the turn starts and the reply as it finishes, under the uuids on its stdout, and exits a moment
+ * after its stdin closes. With "lost" in the message it exits with code 1 instead of finishing, the reply unlogged; with
+ * "unlogged" the prompt is not logged either. No watcher fires, so the log is read only when the extension asks for it.
+ * `draft` opens a new session's tab instead, whose log the stand-in starts. `hold()` makes the draws' reads of the log
+ * wait until the function it returns is called; `reads.fail` makes them fail.
+ */
+async function withEndingChat({ draft = false } = {}, body) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-ending-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '8b8b8b8b-1111-4222-8333-944455555030';
+  const OTHER = '8b8b8b8b-2222-4222-8333-944455555030';
+  const log = path.join(projectsDir, 'C--repo', `${ID}.jsonl`);
+  const release = path.join(root, 'release');
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const log = ${JSON.stringify(log)};
+const release = ${JSON.stringify(release)};
+const common = { cwd: ${JSON.stringify(repo)}, sessionId: ${JSON.stringify(ID)} };
+const out = (o) => process.stdout.write(JSON.stringify({ session_id: common.sessionId, ...o }) + '\\n');
+const logged = (o) => fs.appendFileSync(log, JSON.stringify({ ...common, timestamp: new Date().toISOString(), ...o }) + '\\n');
+let buf = '';
+let n = 0;
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (msg.type !== 'user') continue;
+    const text = msg.message.content;
+    const id = process.pid + '-' + ++n;
+    const prompt = { type: 'user', message: { role: 'user', content: text }, uuid: 'eu-' + id };
+    const reply = { type: 'assistant', message: { id: 'em-' + id, role: 'assistant', content: [{ type: 'text', text: 'Reply to ' + text + '.' }] }, uuid: 'ea-' + id };
+    if (!text.includes('unlogged')) logged(prompt);
+    out({ type: 'system', subtype: 'init', model: 'claude-stand-in' });
+    out({ ...prompt, isReplay: true });
+    const whenReleased = (then) => {
+      const poll = setInterval(() => {
+        if (!fs.existsSync(release)) return;
+        fs.unlinkSync(release);
+        clearInterval(poll);
+        then();
+      }, 20);
+    };
+    const finish = () => {
+      if (/lost|unlogged/.test(text)) process.exit(1);
+      logged(reply);
+      out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+    };
+    const say = () => {
+      out(reply);
+      if (text.includes('slow')) whenReleased(finish);
+      else finish();
+    };
+    if (text.includes('thinking')) whenReleased(say);
+    else say();
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 100));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  const fsp = require('fs/promises');
+  const realReadFile = fsp.readFile;
+  const reads = { gate: undefined, fail: false };
+  fsp.readFile = async (file, ...rest) => {
+    if (file === log) {
+      await reads.gate;
+      if (reads.fail) {
+        throw new Error('synthetic: the log cannot be read');
+      }
+    }
+    return realReadFile(file, ...rest);
+  };
+  let openGate = () => {};
+  try {
+    fs.mkdirSync(repo);
+    const old = new Date(Date.now() - 60_000);
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    writeSession(path.dirname(log), OTHER, [{ type: 'user', message: { content: 'Another session' }, cwd: repo, uuid: 'eo-1', timestamp: old.toISOString() }]);
+    if (!draft) {
+      writeSession(path.dirname(log), ID, [
+        { type: 'user', message: { content: 'Start the ending test' }, cwd: repo, uuid: 'e-1', timestamp: old.toISOString() },
+        { type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'e-2', timestamp: old.toISOString() },
+      ]);
+      fs.utimesSync(log, old, old);
+    }
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    /** Follows what a panel's page shows: `frames` has its logged part and its pending part after each change to it. */
+    state.onPanel = (panel) => {
+      let html = '';
+      let base = '';
+      let blocks = [];
+      let live = '';
+      panel.frames = [];
+      const changed = (more) => panel.frames.push({ logged: base + blocks.join(''), live, ...more });
+      Object.defineProperty(panel.webview, 'html', {
+        get: () => html,
+        set: (v) => {
+          html = v;
+          const attr = /data-composer="([^"]*)"/.exec(v)?.[1] ?? '{}';
+          live = JSON.parse(attr.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')).chat?.live ?? '';
+          base = v.replace(attr, '');
+          blocks = [];
+          changed();
+        },
+      });
+      panel.webview.postMessage = async (m) => {
+        state.panelPosts.push(m);
+        if (m.type === 'chatState') {
+          panel.bar = m;
+        } else if (m.type === 'chatLive') {
+          live = m.html;
+          changed({ todos: m.todos });
+        } else if (m.type === 'update') {
+          m.patch?.blocks.forEach((b) => (blocks[b.index] = b.html));
+          changed({ fromLive: m.fromLive, added: m.patch?.blocks.map((b) => b.index) ?? [] });
+        }
+      };
+    };
+    const { vscode } = await activateWithSidebar(state);
+    vscode.workspace.workspaceFolders = [{ name: 'repo', uri: { ...vscode.Uri.file(repo), scheme: 'file' } }];
+    const open = async (id = ID, command = 'openTranscript') => {
+      await state.commands[`claudeSessions.${command}`]({ sessionKey: `claude:${id}` });
+      return state.panels.at(-1);
+    };
+    if (draft) {
+      assert.equal(await state.commands['claudeSessions.newChatSession'](), true);
+    } else {
+      await open();
+    }
+    const last = (panel) => panel.frames.at(-1);
+    await body({
+      state,
+      panel: state.panels[0],
+      open,
+      OTHER,
+      log,
+      spawned,
+      last,
+      alive: (n) => spawned[n].exitCode === null && spawned[n].signalCode === null,
+      reads,
+      hold: () => ((reads.gate = new Promise((r) => (openGate = r))), () => ((reads.gate = undefined), openGate())),
+      release: () => fs.writeFileSync(release, ''),
+      /** Sends a message from the box and waits until its reply shows. */
+      say: async (panel, text) => {
+        await panel.onMessage({ command: 'chatSend', text });
+        await waitFor(() => last(panel).live.includes(`Reply to ${text}.`), `the reply to "${text}" to show`);
+      },
+      /** Ends the chat mid-reply. Resolves once the bar says the reply is finishing; `ending` once the process is gone. */
+      endChat: async (panel) => {
+        const ending = panel.onMessage({ command: 'chatEnd' });
+        await waitFor(() => panel.bar?.finishing === true, 'the bar to show the reply finishing');
+        return { ending };
+      },
+      /** The panel's frames since `from`, none of which may leave `text` out. */
+      neverBlank: (panel, from, text) =>
+        panel.frames.slice(from).forEach((f, i) => assert.ok(f.logged.includes(text) || f.live.includes(text), `"${text}" is missing after change ${i}: ${f.live}`)),
+      /** That the logged entry with `text` came in marked as one that was on screen live. */
+      cameFromLive: (panel, text) => {
+        const at = panel.frames.findIndex((f) => f.logged.includes(text));
+        const f = panel.frames[at];
+        assert.ok(f, `"${text}" is not in the logged part`);
+        assert.ok(f.fromLive?.length, `"${text}" would play the entrance animation`);
+        assert.deepEqual(f.fromLive, f.added.filter((i) => f.fromLive.includes(i)));
+      },
+    });
+    openGate();
+    await deactivateBundle();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    openGate();
+    fsp.readFile = realReadFile;
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+}
+
+/** How often `text` is in `html`. */
+const timesIn = (html, text) => html.split(text).length - 1;
+
+for (const hidden of [false, true]) {
+  test(`Chat here: after End chat the reply stays until the logged one takes its place${hidden ? ', in a tab that is not in front' : ''} (SA-503)`, async () => {
+    await withEndingChat({}, async ({ panel, say, endChat, release, last, alive, neverBlank, cameFromLive }) => {
+      await say(panel, 'slow one');
+      if (hidden) {
+        panel.visible = false;
+        panel.active = false;
+      }
+      const from = panel.frames.length;
+      const { ending } = await endChat(panel);
+      release();
+      await ending;
+      assert.ok(!alive(0));
+      assert.equal(panel.bar.finishing, false, 'the bar does not wait for the log');
+      await waitFor(() => last(panel).logged.includes('Reply to slow one.') && !last(panel).live, 'the logged reply to take over');
+      neverBlank(panel, from, 'Reply to slow one.');
+      cameFromLive(panel, 'Reply to slow one.');
+      assert.equal(timesIn(last(panel).logged, 'Reply to slow one.'), 1);
+      assert.equal(last(panel).todos, '');
+    });
+  });
+}
+
+for (const c of [
+  { name: 'the log has only the prompt', text: 'slow lost one', prompt: true },
+  { name: 'the log did not change', text: 'slow unlogged one', prompt: false },
+  { name: 'the log cannot be read', text: 'slow one', fail: true, prompt: false },
+]) {
+  test(`Chat here: after End chat a reply the page cannot get from the log goes once that was tried: ${c.name} (SA-503)`, async () => {
+    await withEndingChat({}, async ({ panel, say, endChat, release, last, alive, reads }) => {
+      await say(panel, c.text);
+      const { ending } = await endChat(panel);
+      reads.fail = !!c.fail;
+      const from = panel.frames.length;
+      release();
+      await ending;
+      assert.ok(!alive(0));
+      assert.ok(panel.frames.slice(from).some((f) => f.live.includes('Reply to')), 'still shown as the process exited');
+      await waitFor(() => !last(panel).live, 'the live reply to go');
+      assert.ok(!last(panel).logged.includes('Reply to slow'), 'not kept as if it were logged');
+      assert.equal(last(panel).logged.includes(c.text), c.prompt);
+    });
+  });
+}
+
+test('Chat here: after End chat a message that waited shows below the old reply, with the new chat at work, and nothing shows twice (SA-503)', async () => {
+  await withEndingChat({}, async ({ panel, say, endChat, release, last, spawned, hold, neverBlank, cameFromLive }) => {
+    await say(panel, 'slow one');
+    const from = panel.frames.length;
+    const { ending } = await endChat(panel);
+    const sent = panel.onMessage({ command: 'chatSend', text: 'slow two, thinking' });
+    await waitFor(() => /waits for the previous reply to finish/.test(last(panel).live), 'the message to wait');
+    const letGo = hold();
+    release();
+    await ending;
+    await sent;
+    await waitFor(() => spawned.length === 2 && last(panel).live.includes('chat-typing'), 'the new chat to show its working dots');
+    assert.ok(last(panel).live.indexOf('Reply to slow one.') >= 0, 'the old reply is still there');
+    assert.ok(last(panel).live.indexOf('Reply to slow one.') < last(panel).live.indexOf('chat-typing'), 'above the dots');
+    release();
+    await waitFor(() => last(panel).live.includes('Reply to slow two, thinking.'), 'the new chat to reply');
+    const both = panel.frames.slice(from).filter((f) => f.live.includes('Reply to slow one.') && /slow two/.test(f.live));
+    for (const f of both) {
+      assert.ok(f.live.indexOf('Reply to slow one.') < f.live.indexOf('slow two'), 'the old reply stays above the new message');
+    }
+    letGo();
+    await waitFor(() => last(panel).logged.includes('Reply to slow one.') && !last(panel).live.includes('slow one'), 'the logged reply to take over');
+    neverBlank(panel, from, 'Reply to slow one.');
+    cameFromLive(panel, 'Reply to slow one.');
+    assert.equal(timesIn(last(panel).live, 'Reply to slow two, thinking.'), 1, 'the new chat is left as it was');
+    release();
+  });
+});
+
+test('Chat here: a message sent by hand before the ended chat is read from the log shows once, below the old reply (SA-503)', async () => {
+  await withEndingChat({}, async ({ panel, say, endChat, release, last, spawned, hold, neverBlank, cameFromLive }) => {
+    await say(panel, 'slow one');
+    const from = panel.frames.length;
+    const { ending } = await endChat(panel);
+    const letGo = hold();
+    release();
+    await ending;
+    assert.equal(panel.bar.finishing, false);
+    assert.ok(last(panel).live.includes('Reply to slow one.'));
+    const at = panel.frames.length;
+    await panel.onMessage({ command: 'chatSend', text: 'by hand, slow' });
+    await waitFor(() => spawned.length === 2 && last(panel).live.includes('Reply to by hand, slow.'), 'the new chat to reply');
+    for (const f of panel.frames.slice(at)) {
+      assert.equal(timesIn(f.live, 'Reply to slow one.'), 1);
+      assert.ok(!f.live.includes('by hand') || f.live.indexOf('Reply to slow one.') < f.live.indexOf('by hand'), 'the old reply stays above');
+    }
+    letGo();
+    await waitFor(() => last(panel).logged.includes('Reply to slow one.') && !last(panel).live.includes('slow one'), 'the logged reply to take over');
+    neverBlank(panel, from, 'Reply to slow one.');
+    cameFromLive(panel, 'Reply to slow one.');
+    const { logged, live } = last(panel);
+    assert.equal((logged + live).match(/class="bubble">(?:<[^>]+>)*by hand/g)?.length, 1, 'the new prompt shows once');
+    assert.equal(timesIn(live, 'Reply to by hand, slow.'), 1);
+    release();
+  });
+});
+
+test('Chat here: a tab that took up an ended chat keeps its reply until the log has it, and a closed or switched one is left alone (SA-503)', async () => {
+  await withEndingChat({}, async ({ state, panel, open, OTHER, say, endChat, release, last, hold, neverBlank, cameFromLive }) => {
+    // The tab closed mid-reply and the session opened again, in a preview tab.
+    await say(panel, 'slow one');
+    const { ending } = await endChat(panel);
+    panel.dispose();
+    const second = await open();
+    assert.notEqual(second, panel);
+    await waitFor(() => last(second)?.live.includes('Reply to slow one.'), 'the reopened tab to show the finishing reply');
+    const from = second.frames.length;
+    const closedAt = panel.frames.length;
+    release();
+    await ending;
+    await waitFor(() => last(second).logged.includes('Reply to slow one.') && !last(second).live, 'the logged reply to take over');
+    neverBlank(second, from, 'Reply to slow one.');
+    cameFromLive(second, 'Reply to slow one.');
+    assert.equal(panel.frames.length, closedAt, 'nothing goes to the closed tab');
+
+    // The preview tab switches to another session before the read is drawn: nothing of the ended chat goes with it.
+    await say(second, 'slow two');
+    const { ending: ending2 } = await endChat(second);
+    second.dispose();
+    const third = await open();
+    const letGo = hold();
+    release();
+    await ending2;
+    await waitFor(() => third.bar?.finishing === false, 'the process to be gone');
+    assert.ok(last(third).live.includes('Reply to slow two.'));
+    const switching = open(OTHER);
+    letGo();
+    await switching;
+    assert.equal(state.panels.at(-1), third, 'the preview tab took the other session');
+    await new Promise((r) => setTimeout(r, 100));
+    assert.ok(third.webview.html.includes('Another session'));
+    assert.equal(last(third).live, '');
+    assert.ok(!last(third).logged.includes('Reply to slow two.'));
+  });
+});
+
+test("Chat here: End chat in a new session's first reply keeps the reply as the tab takes the session (SA-503)", async () => {
+  await withEndingChat({ draft: true }, async ({ panel, say, endChat, release, last, neverBlank }) => {
+    await waitFor(() => panel.frames.length, 'the new tab to be drawn');
+    await say(panel, 'slow one');
+    const from = panel.frames.length;
+    const { ending } = await endChat(panel);
+    release();
+    await ending;
+    await waitFor(() => last(panel).logged.includes('Reply to slow one.') && !last(panel).live, 'the logged reply to take over');
+    neverBlank(panel, from, 'Reply to slow one.');
+  });
+});
+
+test('Chat here: End chat with nothing left to log reads no log, and neither does closing the window mid-reply (SA-503)', async () => {
+  await withEndingChat({}, async ({ state, panel, last, log, alive, say, release }) => {
+    await panel.onMessage({ command: 'chatSend', text: 'quick' });
+    await waitFor(() => panel.bar?.running && panel.bar.busy === false && last(panel).live.includes('Reply to quick.'), 'the turn to end');
+    await state.commands['claudeSessions.refresh']();
+    await waitFor(() => last(panel).logged.includes('Reply to quick.') && !last(panel).live, 'the log to be read');
+    const more = (n) => fs.appendFileSync(log, JSON.stringify({ type: 'assistant', message: { id: `x${n}`, content: [{ type: 'text', text: `Unread ${n}.` }] }, uuid: `x-${n}`, timestamp: new Date().toISOString() }) + '\n');
+    more(1);
+    await panel.onMessage({ command: 'chatEnd' });
+    assert.ok(!alive(0));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.ok(!last(panel).logged.includes('Unread 1.'), 'no read of its own');
+
+    await say(panel, 'slow end');
+    more(2);
+    release();
+    await deactivateBundle();
+    assert.ok(!alive(1));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.ok(!last(panel).logged.includes('Unread 2.'), 'no read as the window closes');
+  });
+});
 
 test('Chat here sends the last editor\'s file and selected lines with a message, as the chip showed them (SA-345)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-editor-context-'));
@@ -13791,6 +14217,405 @@ test('a config file path a shell could act on drops --additional-mcp-config: Cha
     cp.spawn = realSpawn;
     undoTmp();
     await stopStandInsAndRemove(f.root, chats.map((c) => c.child));
+  }
+});
+
+test('Claude Code terminals through a .cmd on Windows: npm\'s is left out, another gets only safe text, a file or a refusal (SA-532)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const { claudeNewSessionArgs, claudeResumeArgs } = require('../out/agents');
+  const { windowsCommandLine } = require('../out/terminalCommand');
+  const { handShim, npmExeShim, PACKAGE } = require('./helpers/cmdShims');
+  const f = vaultFlagFixture('claude-sessions-cmd-shim-', 'storage');
+  const undoTmp = useTmpDir(f.tmp);
+  const fsp = require('fs/promises');
+  const realReadFile = fsp.readFile;
+  const reads = [];
+  fsp.readFile = (file, ...rest) => (reads.push(String(file)), realReadFile(file, ...rest));
+  try {
+    const { state } = f;
+    const hand = path.join(f.root, 'hand', 'claude.cmd');
+    const npm = path.join(f.root, 'npm', 'claude.cmd');
+    const program = path.join(f.root, 'npm', PACKAGE, 'bin', 'claude.exe');
+    fs.mkdirSync(path.dirname(hand));
+    fs.mkdirSync(path.dirname(program), { recursive: true });
+    fs.writeFileSync(hand, handShim(process.execPath, 'stub.js'));
+    fs.writeFileSync(npm, npmExeShim(`${PACKAGE}\\bin\\claude.exe`));
+    fs.writeFileSync(program, '');
+    // Three of the repo's agents, two with a name cmd would act on. What follows the "&" does nothing.
+    const agents = path.join(f.repo, '.claude', 'agents');
+    fs.mkdirSync(agents, { recursive: true });
+    fs.writeFileSync(path.join(agents, 'odd.md'), '---\nname: a&rem\ndescription: Synthetic.\n---\n');
+    fs.writeFileSync(path.join(agents, 'block.md'), '---\nname: a)else,rem\ndescription: Synthetic.\n---\n');
+    fs.writeFileSync(path.join(agents, 'plain.md'), '---\nname: plain\ndescription: Synthetic.\n---\n');
+    const { vscode } = await activateWithSidebar(state);
+    vscode.workspace.workspaceFolders = [{ uri: { scheme: 'file', fsPath: f.repo }, name: 'repo' }];
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    const session = { sessionKey: `claude:${f.CLAUDE_ID}` };
+    const OTHER = '\0other';
+    const handoffs = path.join(f.tmp, 'claude-sessions-handoffs');
+    const written = () => (fs.existsSync(handoffs) ? fs.readdirSync(handoffs) : []);
+    /** Runs `start` with each step answered by its title, and gives what it returned and the terminal it opened. */
+    const run = async (start, { agent, model } = {}) => {
+      state.pick = (items, options) => {
+        const value = /agent$/.test(options.title) ? agent : /model$/.test(options.title) ? (model ? OTHER : undefined) : /effort$/.test(options.title) ? undefined : /folder$/.test(options.title) ? f.repo : 'claude';
+        const row = items.find((i) => i.value === value);
+        assert.ok(row, `${options.title} has ${value}`);
+        return row;
+      };
+      state.input = () => model;
+      const before = state.terminals.length;
+      const ok = await start();
+      const t = state.terminals.length > before ? state.terminals.at(-1) : undefined;
+      if (t) t.terminal.exitStatus = { code: 0 };
+      assert.equal(t?.sent, undefined, 'never typed');
+      return { ok, t };
+    };
+    const fresh = () => state.commands['claudeSessions.newClaudeSession']();
+    const cont = () => state.commands['claudeSessions.continueInNewSessionWithModel'](session);
+    const send = (text) => () => state.commands['claudeSessions.sendMessage'](session, text, 'claude', 'same', true);
+    const text = 'Say "x" & rem %TEMP% ^\nand more';
+
+    // npm's shim: the program itself, with everything as it is on one quoted line.
+    state.config.claudeCommand = npm;
+    const real = fs.realpathSync.native(program);
+    let r = await run(fresh, { agent: 'a&rem' });
+    const config = f.configFile();
+    assert.equal(r.t.shellPath, real);
+    const id = /--session-id (\S+)/.exec(r.t.shellArgs)[1];
+    assert.equal(r.t.shellArgs, windowsCommandLine(['--mcp-config', config, '--session-id', id, '--agent', 'a&rem']));
+    r = await run(send(text), { model: 'x&rem' });
+    assert.equal(r.t.shellPath, real);
+    assert.equal(r.t.shellArgs, windowsCommandLine(claudeResumeArgs(f.CLAUDE_ID, { model: 'x&rem' }, text, ['--mcp-config', config])));
+    r = await run(cont, { agent: 'a&rem' });
+    assert.equal(r.t.shellPath, real);
+    assert.ok(r.t.shellArgs.includes(' --agent a&rem --name "Continued: A Claude Code session" "I\'m continuing work'), r.t.shellArgs.slice(0, 400));
+    assert.deepEqual(written(), [], 'no file');
+    assert.deepEqual(state.errors, []);
+    assert.deepEqual(state.infos, []);
+
+    // Another script: a name or model cmd could act on starts nothing, writes nothing and reads no log.
+    state.config.claudeCommand = hand;
+    reads.length = 0;
+    for (const [start, picks, what, ch = '&'] of [
+      [fresh, { agent: 'a&rem' }, 'the agent name, "a&rem"'],
+      [fresh, { model: 'x&rem' }, 'the model name, "x&rem"'],
+      [fresh, { agent: 'a)else,rem' }, 'the agent name, "a)else,rem"', ')'],
+      [cont, { agent: 'a)else,rem' }, 'the agent name, "a)else,rem"', ')'],
+      [send(text), { model: 'x)else,rem' }, 'the model name, "x)else,rem"', ')'],
+      [cont, { agent: 'a&rem' }, 'the agent name, "a&rem"'],
+      [cont, { model: 'x&rem' }, 'the model name, "x&rem"'],
+      [send(text), { model: 'x&rem' }, 'the model name, "x&rem"'],
+    ]) {
+      r = await run(start, picks);
+      assert.equal(r.ok, false);
+      assert.equal(r.t, undefined, 'no terminal');
+      assert.ok(state.errors.pop().includes(`and ${what}, has "${ch}", which the Windows command prompt could act on`));
+    }
+    assert.deepEqual(written(), []);
+    assert.deepEqual(reads.filter((file) => file.includes(f.CLAUDE_ID)), [], 'the log is not read');
+    assert.deepEqual(state.infos, []);
+
+    // What it can be given goes on the line; a message that cannot goes in a file, in a folder with nothing else.
+    r = await run(fresh, { agent: 'plain' });
+    assert.equal(r.t.shellPath, hand);
+    assert.deepEqual([...r.t.shellArgs.slice(0, 3), ...r.t.shellArgs.slice(4)], ['--mcp-config', config, '--session-id', '--agent', 'plain']);
+    r = await run(send('Go on, please.'));
+    assert.deepEqual(r.t.shellArgs, ['--mcp-config', config, '--resume', f.CLAUDE_ID, 'Go on, please.']);
+    assert.deepEqual(written(), []);
+    assert.deepEqual(state.infos, [], 'nothing to tell');
+    const inFile = (args, which) => {
+      const dir = args[args.indexOf('--add-dir') + 1];
+      assert.equal(path.dirname(dir), handoffs);
+      assert.deepEqual(fs.readdirSync(dir), ['message.md']);
+      const file = path.join(dir, 'message.md');
+      assert.equal(args.at(-1), `My ${which} message is in ${file}. Read it and do what it asks.`);
+      const told = state.infos.pop();
+      assert.ok(told.includes(file) && told.includes('may read that folder') && told.includes('claudeSessions.claudeCommand'), told);
+      return { dir, message: fs.readFileSync(file, 'utf8') };
+    };
+    r = await run(send(text));
+    const sent = inFile(r.t.shellArgs, 'next');
+    assert.equal(sent.message, text, 'unchanged');
+    assert.deepEqual(r.t.shellArgs.slice(0, -1), ['--mcp-config', config, '--add-dir', sent.dir, '--resume', f.CLAUDE_ID]);
+    // One with no space gets no quotes from VS Code, so a bracket is enough.
+    r = await run(send('x)else,rem'));
+    assert.equal(inFile(r.t.shellArgs, 'next').message, 'x)else,rem');
+    r = await run(cont, { agent: 'plain' });
+    const handoff = inFile(r.t.shellArgs, 'first');
+    assert.match(handoff.message, /^I'm continuing work/);
+    assert.notEqual(handoff.dir, sent.dir, 'a folder each');
+    const newId = r.t.shellArgs[r.t.shellArgs.indexOf('--session-id') + 1];
+    assert.deepEqual(r.t.shellArgs, claudeNewSessionArgs({ agent: 'plain' }, 'Continued: A Claude Code session', r.t.shellArgs.at(-1), ['--mcp-config', config, '--add-dir', handoff.dir], newId));
+    assert.equal(written().length, 3);
+
+    // A script only a relative PATH entry finds, from each start's own folder (the second is the PATH's last ";").
+    const savedPath = process.env.PATH;
+    state.config.claudeCommand = 'claude';
+    try {
+      for (const [entry, dir] of [['node_modules\\.bin;', 'node_modules\\.bin'], ['', '.']]) {
+        const there = path.join(f.repo, dir, 'claude.cmd');
+        fs.mkdirSync(path.dirname(there), { recursive: true });
+        fs.writeFileSync(there, handShim(process.execPath, 'stub.js'));
+        process.env.PATH = `${entry}${f.tmp};`;
+        for (const start of [fresh, cont]) {
+          r = await run(start, { agent: 'a&rem' });
+          assert.equal(r.t, undefined, 'no terminal');
+          assert.match(state.errors.pop(), /runs through a script here \(.*claude\.cmd\), and the agent name/i);
+        }
+        r = await run(send(text));
+        assert.equal(r.t.shellPath, 'claude');
+        assert.equal(inFile(r.t.shellArgs, 'next').message, text);
+        fs.rmSync(there);
+      }
+    } finally {
+      process.env.PATH = savedPath;
+      state.config.claudeCommand = hand;
+    }
+
+    // A temporary folder cmd could act on: only a message that needs the file is refused.
+    const odd = path.join(f.root, 'tmp & rem');
+    fs.mkdirSync(odd);
+    process.env.TMPDIR = process.env.TEMP = process.env.TMP = odd;
+    for (const start of [send(text), cont]) {
+      r = await run(start);
+      assert.equal(r.ok, false);
+      assert.equal(r.t, undefined, 'no terminal');
+      assert.match(state.errors.pop(), /the path of the temporary folder, ".*tmp & rem.*", has "&"/);
+    }
+    assert.deepEqual(fs.readdirSync(odd), []);
+    assert.ok((await run(send('Go on, please.'))).t);
+    assert.deepEqual(state.errors, []);
+    assert.deepEqual(warnings, []);
+  } finally {
+    fsp.readFile = realReadFile;
+    // However the test ended: a vault host left open keeps this file's process running (SA-494).
+    await deactivateBundle();
+    undoTmp();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("with the session's folder gone, the folder claude is looked up from is the terminal's (SA-532)", { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const { handShim } = require('./helpers/cmdShims');
+  const { launchFolder } = require('../out/launchFolder');
+  const f = vaultFlagFixture('claude-sessions-gone-folder-', 'storage');
+  const undoTmp = useTmpDir(f.tmp);
+  const savedPath = process.env.PATH;
+  const realHome = os.homedir;
+  try {
+    const { state } = f;
+    state.config['agentVault.giveToSessions'] = false;
+    const dir = (...parts) => {
+      const d = path.join(f.root, ...parts);
+      fs.mkdirSync(d, { recursive: true });
+      return d;
+    };
+    const [first, home, own, none, tools, odd] = [dir('first'), dir('home'), dir('own'), dir('none'), dir('tools'), dir('a&rem,x')];
+    fs.writeFileSync(path.join(tools, 'claude.exe'), '');
+    fs.writeFileSync(path.join(odd, 'claude.cmd'), handShim(process.execPath, 'stub.js'));
+    os.homedir = () => home;
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    const folder = { uri: { scheme: 'file', fsPath: first }, name: 'first' };
+    vscode.workspace.workspaceFolders = [folder];
+    fs.rmSync(f.repo, { recursive: true });
+    const session = { sessionKey: `claude:${f.CLAUDE_ID}` };
+    const text = 'Say "x" & rem\nand more';
+    state.config.continueInNewSessionTarget = 'sameTool';
+    await state.commands['claudeSessions.openTranscript'](session);
+    const panel = state.panels[0];
+    const send = () => state.commands['claudeSessions.sendMessage'](session, text, 'claude', 'same', false);
+    const inTerminal = () => panel.onMessage({ command: 'chatToTerminal' });
+    const inNew = () => state.commands['claudeSessions.continueInNewSession'](session);
+    const run = async (start) => {
+      const before = state.terminals.length;
+      await start();
+      const t = state.terminals.length > before ? state.terminals.at(-1) : undefined;
+      if (t) t.terminal.exitStatus = { code: 0 };
+      return t;
+    };
+
+    // An empty entry first, then a script in a folder cmd would act on: the real path is checked, and nothing starts.
+    process.env.PATH = `;${odd}`;
+    for (const start of [send, inTerminal, inNew]) {
+      assert.equal(await run(start), undefined, 'no terminal');
+      assert.match(state.errors.pop(), /the script's path, ".*a&rem,x\\claude\.cmd", has "&"/i);
+    }
+    assert.deepEqual(warnings, [], 'refused before the folder warning');
+
+    // An empty entry before a real claude.exe: started directly, with the message as it is, in the chosen folder.
+    process.env.PATH = `${none};;${tools}`;
+    for (const [start, warning] of [[send, /no longer exists .*resuming may fail/], [inTerminal, /no longer exists .*resuming may fail/], [inNew, /no longer exists .*default folder/]]) {
+      const t = await run(start);
+      assert.equal(t.shellPath, 'claude');
+      assert.ok(!t.shellArgs.includes('--add-dir'), 'no file');
+      assert.equal(t.cwd, launchFolder(first));
+      assert.match(warnings.pop(), warning);
+    }
+    assert.deepEqual(state.infos, []);
+
+    // The folder the terminal gets is the one the script is found in. terminal.integrated.cwd does not move it: VS Code
+    // ignores that setting for an extension's terminal.
+    process.env.PATH = `;${tools}`;
+    const file = (d) => path.join(d, 'claude.cmd');
+    const shim = handShim(process.execPath, 'stub.js');
+    for (const [folders, setting, want] of [
+      [[folder], undefined, first],
+      [[folder], own, first],
+      [[], undefined, home],
+      [[], own, home],
+      [[{ uri: { scheme: 'file', fsPath: f.repo }, name: 'gone' }], undefined, home],
+    ]) {
+      vscode.workspace.workspaceFolders = folders;
+      state.config.cwd = setting;
+      fs.writeFileSync(file(want), shim);
+      const t = await run(send);
+      assert.equal(t.cwd, launchFolder(want), String(setting));
+      const told = state.infos.pop();
+      assert.ok(told.toLowerCase().includes(`(${file(want)})`.toLowerCase()), told);
+      fs.rmSync(file(want));
+    }
+
+    // With claude found before any relative entry, VS Code chooses the folder, as before.
+    process.env.PATH = `${tools};`;
+    vscode.workspace.workspaceFolders = [folder];
+    state.config.cwd = undefined;
+    for (const start of [send, inTerminal, inNew]) {
+      assert.equal((await run(start)).cwd, undefined);
+    }
+    assert.deepEqual(state.errors, []);
+  } finally {
+    os.homedir = realHome;
+    process.env.PATH = savedPath;
+    await deactivateBundle();
+    undoTmp();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('a Windows app alias, which cannot be read, starts Claude Code as before (SA-532)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const f = vaultFlagFixture('claude-sessions-alias-', 'storage');
+  const realStat = fs.statSync;
+  const savedPath = process.env.PATH;
+  // As stat answers for a file in Microsoft\WindowsApps.
+  const alias = path.join(f.root, 'WindowsApps', 'demo-shell');
+  fs.statSync = (p, ...rest) => {
+    if (String(p).toLowerCase() === `${alias}.exe`.toLowerCase()) {
+      throw Object.assign(new Error(`EACCES: permission denied, stat '${p}'`), { code: 'EACCES' });
+    }
+    return realStat(p, ...rest);
+  };
+  try {
+    const { state } = f;
+    state.config['agentVault.giveToSessions'] = false;
+    // The alias comes first, so a script of that name later on the PATH is not what starts.
+    const later = path.join(f.root, 'later');
+    fs.mkdirSync(later);
+    fs.writeFileSync(path.join(later, 'demo-shell.cmd'), '@rem\r\n');
+    process.env.PATH = `${path.dirname(alias)};${later}`;
+    await activateWithSidebar(state);
+    for (const [setting, start] of [
+      ['demo-shell -Command claude', ['demo-shell', '-Command', 'claude']],
+      [`${alias}.exe`, [`${alias}.exe`]],
+    ]) {
+      state.config.claudeCommand = setting;
+      const ok = await state.commands['claudeSessions.sendMessage']({ sessionKey: `claude:${f.CLAUDE_ID}` }, 'Go "on" & on', 'claude', 'same', false);
+      assert.notEqual(ok, false);
+      const t = state.terminals.pop();
+      t.terminal.exitStatus = { code: 0 };
+      assert.deepEqual([t.shellPath, ...t.shellArgs], [...start, '--resume', f.CLAUDE_ID, 'Go "on" & on']);
+    }
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.statSync = realStat;
+    process.env.PATH = savedPath;
+    await deactivateBundle();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('through a script, a path of SessionsAI\'s own with a bracket and no space leaves the vault server out (SA-532)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const { handShim } = require('./helpers/cmdShims');
+  const f = vaultFlagFixture('claude-sessions-bracket-', 'sto(r)age');
+  try {
+    const { state } = f;
+    const shim = path.join(f.root, 'claude.cmd');
+    fs.writeFileSync(shim, handShim(process.execPath, 'stub.js'));
+    state.config.claudeCommand = shim;
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    await state.commands['claudeSessions.sendMessage']({ sessionKey: `claude:${f.CLAUDE_ID}` }, 'Go on, please.', 'claude', 'same', false);
+    assert.deepEqual(state.terminals.at(-1).shellArgs, ['--resume', f.CLAUDE_ID, 'Go on, please.']);
+    assert.equal(warnings.filter((m) => /config file's path, .* has "\(", which a shell could act on/.test(m)).length, 1, warnings.join('\n'));
+    assert.deepEqual(state.errors, []);
+  } finally {
+    await deactivateBundle();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('Start a Worker in a terminal: a start that fails at the last check says so, and leaves no worktree or held settings file (SA-532)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const { handShim } = require('./helpers/cmdShims');
+  const { execFileSync } = require('child_process');
+  const f = vaultFlagFixture('claude-sessions-worker-throws-', 'storage');
+  const undoTmp = useTmpDir(f.tmp);
+  const fsp = require('fs/promises');
+  const realMkdtemp = fsp.mkdtemp;
+  try {
+    const { state } = f;
+    const vault = state.config['agentVault.folder'];
+    fs.rmSync(vault, { recursive: true });
+    const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+    const svc = new VaultService({ log: () => undefined });
+    await svc.init(vault);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic & rem thing' });
+    await svc.stopWatching();
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: f.repo, encoding: 'utf8' });
+    const settings = path.join(f.repo, '.claude', 'settings.json');
+    fs.mkdirSync(path.dirname(settings));
+    fs.writeFileSync(settings, '{"env":{"DEMO":"1"}}');
+    git('init', '-q');
+    git('commit', '-q', '--allow-empty', '-m', 'Synthetic');
+    const shim = path.join(f.root, 'claude.cmd');
+    fs.writeFileSync(shim, handShim(process.execPath, 'stub.js'));
+    Object.assign(state.config, { claudeCommand: shim, 'agentVault.startWorkerIn': 'terminal', 'agentVault.projects': { DEMO: { folder: f.repo } }, 'agentVault.workerUsageWarnFiveHour': 0, 'agentVault.workerUsageWarnWeekly': 0 });
+    state.pick = (items) => items.find((i) => i.value === undefined) ?? items[0];
+    await activateWithSidebar(state);
+    const start = () => state.commands['claudeSessions.vault.startWorker']('DEMO-1');
+    const worktrees = () => git('worktree', 'list', '--porcelain').match(/^worktree /gm).length;
+    const held = path.join(f.storage, 'worker-settings');
+
+    // A folder no check has seen: only claudeShell, the last one, can stop it.
+    const odd = path.join(f.tmp, 'odd&rem');
+    fsp.mkdtemp = async () => (fs.mkdirSync(odd), odd);
+    await start();
+    assert.deepEqual(state.errors, ['Claude Code was not started: its command line has a character the Windows command prompt could act on.']);
+    assert.equal(state.terminals.length, 0);
+    assert.equal(worktrees(), 1, 'the worktree went again');
+    const [first] = fs.readdirSync(held);
+    assert.ok(first, 'its settings file was written');
+
+    // Not held: the next start's clean-up takes it, now that it is old.
+    fsp.mkdtemp = realMkdtemp;
+    const old = new Date(Date.now() - 48 * 3600_000);
+    fs.utimesSync(path.join(held, first), old, old);
+    fs.writeFileSync(settings, '{"env":{"DEMO":"2"}}');
+    await start();
+    assert.equal(state.errors.length, 1);
+    assert.equal(state.terminals.length, 1);
+    assert.equal(worktrees(), 2);
+    const files = fs.readdirSync(held);
+    assert.equal(files.length, 1, files.join(', '));
+    assert.notEqual(files[0], first);
+  } finally {
+    fsp.mkdtemp = realMkdtemp;
+    await deactivateBundle();
+    undoTmp();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
