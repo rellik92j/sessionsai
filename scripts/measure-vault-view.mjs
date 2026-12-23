@@ -16,7 +16,7 @@ const require = createRequire(import.meta.url);
 const EXT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require(path.join(EXT, 'out', 'vaultHost.js'));
 const { buildVaultView } = require(path.join(EXT, 'out', 'vaultItems.js'));
-const { arrange, buildTabBase, buildTabModel } = require(path.join(EXT, 'out', 'vaultTabModel.js'));
+const { arrange, buildBoard, buildTabBase, buildTabModel } = require(path.join(EXT, 'out', 'vaultTabModel.js'));
 const { buildLinkIndex } = require(path.join(EXT, 'out', 'vaultSessionLinks.js'));
 const { makeBigVault } = require(path.join(EXT, 'test', 'helpers', 'bigVault.js'));
 
@@ -61,6 +61,7 @@ try {
     await timed('view model', () => view(snapshot, ready));
     base = await timed('tab, rows', () => buildTabBase(root, snapshot, ready, (k) => host.dependencies(k), host.rules()));
     await timed('tab, new order', () => arrange(base, tabView));
+    await timed('tab, cards', () => buildBoard(base));
     await timed('link index', () => buildLinkIndex(snapshot.items));
   }
   console.log(`${count} items, ${snapshot.items.length} in the snapshot; ${runs} runs, medians in ms`);

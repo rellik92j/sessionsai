@@ -107,8 +107,10 @@
    * (`header`, each with `data-toggle`) sit in `.group[data-group]` sections, while `redraw(draw)` replaces them.
    * `covered(el)` is how many pixels at the list's top something sticky covers `el` with; none when left out.
    * `within` is a selector for a control inside a row that can have the focus too (a row's button), by its row.
+   * `board()` is whether the list shows columns side by side (the vault tab's cards). One scroll position then belongs to
+   * every column, so a redraw leaves it as it is rather than follow the focused card, and `reveal` scrolls sideways too.
    */
-  function keepPlace({ list, row, header, covered = () => 0, within }) {
+  function keepPlace({ list, row, header, covered = () => 0, within, board = () => false }) {
     /**
      * Where the list's focus was when a redraw replaced it while the view did not have focus (say a row was clicked and
      * its item panel took focus, then the vault changed). Put back when the view gets focus again, not before, so a
@@ -182,6 +184,15 @@
       const r = el.getBoundingClientRect();
       if (r.top < top) list.scrollTop += r.top - top;
       else if (r.bottom > view.bottom) list.scrollTop += r.bottom - view.bottom;
+      if (!board()) return;
+      // Columns that scroll sideways have a scroll bar along the bottom, over the last of what was just scrolled to.
+      const over = Math.min(el.getBoundingClientRect().bottom - (view.top + list.clientHeight), el.getBoundingClientRect().top - top);
+      if (over > 0) list.scrollTop += over;
+      // A little beside it too, so it does not touch the edge. Too wide to fit, its left side is what shows.
+      const gap = 10;
+      const right = view.left + list.clientWidth;
+      if (r.left < view.left + gap || r.width + 2 * gap > list.clientWidth) list.scrollLeft += r.left - view.left - gap;
+      else if (r.right > right - gap) list.scrollLeft += r.right - right + gap;
     }
 
     /**
@@ -193,7 +204,7 @@
       if (!el) return;
       // A control inside the row, when the row still has it.
       ((m.inner && el.dataset.key === m.key && el.querySelector(m.inner)) || el).focus({ preventScroll: true });
-      if (!m.seen) return;
+      if (!m.seen || board()) return;
       if (typeof m.top === 'number') list.scrollTop += el.getBoundingClientRect().top - list.getBoundingClientRect().top - m.top;
       if (m.seen === 'whole') reveal(el);
     }
@@ -220,8 +231,10 @@
     function redraw(draw) {
       const mark = focusMark();
       const top = list.scrollTop;
+      const left = list.scrollLeft;
       draw();
       list.scrollTop = top;
+      list.scrollLeft = left;
       if (mark) place(mark);
     }
 

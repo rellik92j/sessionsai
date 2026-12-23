@@ -8,6 +8,9 @@ import { rowBuilder, statusLabel, statusOrder, VaultProjectChip, VaultRow } from
  * core: `boardColumns` for the status groups, `backlogOrder` for children under their parents. rules.cjs is CommonJS and
  * the page loads no bundle, so ordering runs here, and the page draws the keys in the order it is given. Filtering, and
  * what is collapsed or hidden, are the page's (media/vaultTabRows.js). No vscode import, so the tests run it as it is.
+ *
+ * The same items as cards (SA-497) are core's `boardLanes`. Both ways to lay them out go with every model, as keys only,
+ * so the page changes between the list, the cards and the lanes at once, with nothing to wait for.
  */
 
 export const TAB_GROUPS = ['none', 'status', 'parent'] as const;
@@ -52,6 +55,23 @@ export interface TabSection {
   entries: TabEntry[];
 }
 
+/** One lane of the cards: core's board lane, as keys. */
+export interface TabLane {
+  /** The lane's project; null in the one lane that holds every project. */
+  project: string | null;
+  /** The keys in each column, in the order of `TabBoard.columns`. */
+  cells: string[][];
+}
+
+/** The items as cards in status columns, in the order the desktop app's board has them. */
+export interface TabBoard {
+  columns: Array<{ status: Status; label: string; closed: boolean }>;
+  /** Every project in one lane. */
+  together: TabLane[];
+  /** One lane for each project that has items, in the projects' order. */
+  byProject: TabLane[];
+}
+
 export interface VaultTabModel {
   projects: VaultProjectChip[];
   /** Every item outside archived projects, in the snapshot's order. */
@@ -62,9 +82,10 @@ export interface VaultTabModel {
   errors: number;
   view: TabView;
   sections: TabSection[];
+  board: TabBoard;
 }
 
-type TabRules = Pick<VaultRules, 'STATUSES' | 'PRIORITIES' | 'ITEM_TYPES' | 'boardColumns' | 'backlogOrder' | 'isClosed'>;
+type TabRules = Pick<VaultRules, 'STATUSES' | 'PRIORITIES' | 'ITEM_TYPES' | 'boardColumns' | 'boardLanes' | 'visibleBoardStatuses' | 'backlogOrder' | 'isClosed'>;
 
 /**
  * The vault as last read, kept so that a new sort or grouping, and a tab shown again while the vault opens, need no read
@@ -120,6 +141,21 @@ export function buildTabModel(base: VaultTabBase, view: TabView): VaultTabModel 
     errors: base.errors,
     view,
     sections: arrange(base, view),
+    board: buildBoard(base),
+  };
+}
+
+/** The cards: every item once in each layout, in the columns and order of core's board. */
+export function buildBoard(base: Pick<VaultTabBase, 'items' | 'projects' | 'rules'>): TabBoard {
+  const { items, projects, rules } = base;
+  const statuses = rules.visibleBoardStatuses(false, 'all');
+  const order = projects.map((p) => p.key);
+  const lanes = (grouped: boolean): TabLane[] =>
+    rules.boardLanes(items, order, grouped, statuses).map((l) => ({ project: l.project, cells: l.columns.map((c) => c.items.map((i) => i.key)) }));
+  return {
+    columns: statuses.map((status) => ({ status, label: statusLabel(status), closed: rules.isClosed(status) })),
+    together: lanes(false),
+    byProject: lanes(true),
   };
 }
 

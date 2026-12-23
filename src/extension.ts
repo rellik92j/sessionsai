@@ -37,6 +37,7 @@ import { canRename, canResumeIn, continueFolderWarning, CONTINUE_TARGETS, Contin
 import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SESSION_VAULT_ITEM_COMMAND, SidebarView } from './sidebarView';
+import { debounceWithMaxWait } from './subagentProgress';
 import { itemSessionViews, SessionVaultLinks, vaultMark, VAULT_STATUS_ICONS, vaultRoleOf, vaultStatusWord } from './vaultSessionLinks';
 import { parseItemKey } from './vaultItemModel';
 import { COMMENT_AUTHOR_SETTING } from './vaultItemEdits';
@@ -79,6 +80,15 @@ const EXTENSION_ID = 'rellik92j.sessionsai';
 const LIVE_MS = 3 * 60 * 1000;
 /** How often Claude Code's registry of running sessions is re-read, to notice a process that has gone without a trace. */
 const LIVE_POLL_MS = 10_000;
+/** How long every watched log must be quiet before the changed ones are read again; a session at work writes in bursts. */
+const LOG_RELOAD_DELAY_MS = 1500;
+/**
+ * The longest a changed log waits for that quiet. One timer serves every session, so without a limit a single busy one
+ * would keep all the others from being brought up to date. A pass checks every log and parses the changed ones again:
+ * about 30 ms with 273 sessions and nothing changed, and 445 ms once to parse those that had. At most one every 5 s keeps
+ * even that under a tenth of the time.
+ */
+const LOG_RELOAD_MAX_WAIT_MS = 5000;
 /** Where the plan usage limits a chat last read are kept (globalState), so every window and the next start show them. */
 const USAGE_LIMITS_KEY = 'usageLimits';
 /** Where the login's billing last learned (a subscription's plan, or API) is kept (globalState), for the same reason. */
@@ -695,11 +705,8 @@ export function activate(context: vscode.ExtensionContext): void {
 
   // File watching: re-parse only the logs that changed, debounced because active sessions write constantly.
   let watchers: vscode.FileSystemWatcher[] = [];
-  let debounce: NodeJS.Timeout | undefined;
-  const scheduleReload = () => {
-    clearTimeout(debounce);
-    debounce = setTimeout(() => model.reload(), 1500);
-  };
+  const reload = debounceWithMaxWait(() => void model.reload(), LOG_RELOAD_DELAY_MS, LOG_RELOAD_MAX_WAIT_MS);
+  const scheduleReload = () => reload.call();
   // A new or deleted chat may be in a workspace folder the store hasn't seen holding chats.
   const scheduleRescan = () => {
     store.rescan();
@@ -727,7 +734,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     { dispose: () => watchers.forEach((w) => w.dispose()) },
-    { dispose: () => clearTimeout(debounce) },
+    { dispose: () => reload.cancel() },
     vscode.extensions.onDidChange(() => {
       updateClaudeCodeContext();
       model.refreshView();

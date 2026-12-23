@@ -1,6 +1,10 @@
 // The agent vault's editor tab (SA-496): every item of the vault in one list with sortable columns. The extension host
 // (src/vaultTab.ts) posts the rows and their order for a grouping and a sort; a click on a heading asks it for another
 // order. Filtering, and what is collapsed or hidden, happen here, on the rows it has (vaultTabRows.js).
+//
+// The same items show as cards in status columns too (SA-497), which the toolbar's switch changes to. The host sends the
+// cards' order with the rows, so nothing is asked for then. Both are drawn in #list, one at a time. A change on disk
+// never scrolls the cards; what the user does themselves (`renderForUser`) brings the card or heading they were on back.
 (function () {
   const vscode = acquireVsCodeApi();
   const F = window.SessionsVaultFilter;
@@ -15,16 +19,22 @@
   let projects = Array.isArray(saved.projects) ? saved.projects : null;
   /** Whether done and disregarded items show where they have no group of their own. */
   let showClosed = !!saved.showClosed;
-  let scroll = saved.scroll || 0;
-  let scrollLeft = saved.scrollLeft || 0;
+  /** What shows: 'list', or 'cards' in status columns. */
+  let layout = saved.layout === 'cards' ? 'cards' : 'list';
+  /** Whether the cards have a lane for each project. */
+  let lanes = !!saved.lanes;
+  /** Where each layout is scrolled to: `{ top, left }`. */
+  const scrolls = { list: { top: 0, left: 0 }, cards: { top: 0, left: 0 }, ...saved.scrolls };
   /** The grouping and sort asked for last: `{ group, sort }`, or null for the host's default. */
   let view = saved.view || null;
-  /** The row or group header that is the list's one Tab stop, as keepPlace's mark with no offset, and whether it has the focus. */
+  /** The row, card or heading that is the list's one Tab stop, as keepPlace's mark with no offset, and whether it has the focus. */
   let current = saved.current || null;
   let focused = !!saved.focused;
   let state = null;
   /** key -> row, of `state`'s model. */
   let rows = new Map();
+  /** The cards as last drawn (`R.visibleBoard`), which the arrow keys go by. */
+  let board = null;
   /** How many orders this page has asked for. The host's messages say how many it had seen, so an older one is not drawn. */
   let asked = 0;
 
@@ -48,23 +58,34 @@
   const PRIORITY_ICONS = { ...P.PRIORITY_ICONS, medium: 'dash' };
   /** The deepest indent the stylesheet has (.d1 to .d6). */
   const MAX_INDENT = 6;
+  const LAYOUTS = [
+    { key: 'list', label: 'List', icon: 'list-flat', tip: 'Show the items as a list' },
+    { key: 'cards', label: 'Cards', icon: 'project', tip: 'Show the items as cards, in a column for each status' },
+  ];
+  /** A card names this many of its labels; the rest are a number, whose tooltip lists them. */
+  const MAX_LABELS = 2;
+  /** A row of the list or a card, and a heading that opens and closes what is under it. */
+  const ROW = ':is(.item, .card)[data-key]';
+  const HEADING = ':is(.group-header, .col-head)';
 
   const app = document.getElementById('app');
-  // `.views` is the toolbar's place for a switch between ways to show the vault; the list is the only one so far.
   app.innerHTML = `
     <header class="toolbar" id="toolbar">
       <div class="bar">
-        <div class="views"></div>
+        <div class="views" role="group" aria-label="Show as">
+          ${LAYOUTS.map((l) => `<button class="chip" data-layout="${l.key}" aria-pressed="false" title="${esc(l.tip)}"><i class="codicon codicon-${l.icon}" aria-hidden="true"></i>${l.label}</button>`).join('')}
+        </div>
         <label class="search">
           <i class="codicon codicon-search"></i>
           <input id="q" type="text" placeholder="Filter items" spellcheck="false" aria-label="Filter items by key, summary, assignee, label or category" />
           <button class="icon-btn clear" id="clear" title="Clear (Esc)" aria-label="Clear filter"><i class="codicon codicon-close"></i></button>
         </label>
-        <div class="group-by" role="group" aria-label="Group by">
+        <div class="group-by" id="groupBy" role="group" aria-label="Group by">
           <span class="group-by-label" aria-hidden="true">Group by</span>
           ${GROUPS.map((g) => `<button class="chip" data-group-by="${g.key}" aria-pressed="false" title="${esc(g.tip)}">${g.label}</button>`).join('')}
         </div>
         <button class="chip" id="closed" aria-pressed="false" hidden></button>
+        <button class="chip" id="lanes" aria-pressed="false" title="Show the cards of each project in a lane of their own" hidden>Lane per project</button>
       </div>
       <div class="projects" id="projects" role="group" aria-label="Show items from" hidden></div>
       <div class="summary" id="summary"></div>
@@ -80,19 +101,22 @@
   const $toolbar = $('toolbar');
   const $projects = $('projects');
   const $closed = $('closed');
+  const $lanes = $('lanes');
   const $note = $('note');
   $q.value = query;
 
-  const save = () => vscode.setState({ collapsed, query, projects, showClosed, scroll, scrollLeft, view, current, focused });
+  const save = () => vscode.setState({ collapsed, query, projects, showClosed, layout, lanes, scrolls, view, current, focused });
 
   const headHeight = () => $list.querySelector('.head')?.offsetHeight ?? 0;
   const place = P.keepPlace({
     list: $list,
-    row: '.item[data-key]',
-    header: '.group-header',
+    row: ROW,
+    header: HEADING,
     within: '.start-worker',
-    // The column headings stay at the top, and under them the heading of the row's group.
-    covered: (el) => headHeight() + ((!el.dataset.toggle && el.closest('.group')?.querySelector('.group-header')?.offsetHeight) || 0),
+    board: () => layout === 'cards',
+    // The column headings stay at the top, and under them the heading of the row's group, or of the card's lane.
+    covered: (el) =>
+      el.matches('.col-head') ? 0 : headHeight() + ((!el.dataset.toggle && el.closest('.group, .lane')?.querySelector('.group-header, .lane-head')?.offsetHeight) || 0),
   });
 
   // ---------- rendering ----------
@@ -118,6 +142,16 @@
   const iconAndWord = (icon, word, cls) =>
     `<i class="codicon codicon-${icon} ${cls}" aria-hidden="true" title="${esc(word)}"></i><span class="word">${esc(word)}</span>`;
 
+  /** An item's assignee, its role apart from its branch, or ''. */
+  function assigneeHtml(r) {
+    if (!r.assignee) return '';
+    const [role, ...branch] = r.assignee.split('@');
+    return `<span class="who" title="${esc(`Assignee: ${r.assignee}`)}">${esc(role)}${branch.length ? `<span class="branch">@${esc(branch.join('@'))}</span>` : ''}</span>`;
+  }
+
+  const typeHtml = (r) => iconAndWord(P.TYPE_ICONS[r.type] || 'circle-outline', cap(r.type), `type t-${esc(r.type)}`);
+  const priorityHtml = (r) => iconAndWord(PRIORITY_ICONS[r.priority] || 'dash', cap(r.priority), `prio p-${esc(r.priority)}`);
+
   /** One row: `e` is its place from `R.visibleRows`; `tree` when the rows are nested, at `level` 1 and deeper. */
   function rowHtml(e, tree, level) {
     const r = rows.get(e.key);
@@ -128,22 +162,18 @@
         ? '<span class="twisty"></span>'
         : `<i class="codicon codicon-chevron-${e.expanded ? 'down' : 'right'} twisty" data-twist aria-hidden="true"></i>`;
     const inside = e.inside ? `<span class="inside" title="${esc(`${e.inside} item${e.inside === 1 ? '' : 's'} under it`)}">${e.inside}</span>` : '';
-    const [role, ...branch] = (r.assignee ?? '').split('@');
-    const assignee = r.assignee
-      ? `<span class="who" title="${esc(`Assignee: ${r.assignee}`)}">${esc(role)}${branch.length ? `<span class="branch">@${esc(branch.join('@'))}</span>` : ''}</span>`
-      : '';
     const cell = (column, html, cls = '') => `<div role="gridcell" class="c-${column}${cls}">${html}</div>`;
     return `<div class="item${e.context ? ' context' : ''}" role="row" tabindex="-1" data-key="${esc(r.key)}" data-status="${esc(r.status)}"${tree ? ` aria-level="${level ?? e.depth + 1}"` : ''}${e.expanded === undefined ? '' : ` aria-expanded="${e.expanded}"`}>${[
       cell('key', esc(r.key)),
-      cell('type', iconAndWord(P.TYPE_ICONS[r.type] || 'circle-outline', cap(r.type), `type t-${esc(r.type)}`)),
+      cell('type', typeHtml(r)),
       cell(
         'summary',
         `${twisty}<span class="text" title="${esc(r.summary)}">${esc(r.summary)}</span>${e.context ? '<span class="sr-only">(shown for the items under it)</span>' : ''}${inside}${P.waitingChip(r)}`,
         nested && e.depth ? ` d${Math.min(e.depth, MAX_INDENT)}` : '',
       ),
       cell('status', iconAndWord(STATUS_ICONS[r.status] || 'circle-large-outline', state.model.statusLabels[r.status] || r.status, `status s-${esc(r.status)}`)),
-      cell('priority', iconAndWord(PRIORITY_ICONS[r.priority] || 'dash', cap(r.priority), `prio p-${esc(r.priority)}`)),
-      cell('assignee', assignee),
+      cell('priority', priorityHtml(r)),
+      cell('assignee', assigneeHtml(r)),
       cell('category', r.category ? `<span class="text" title="${esc(r.category)}">${esc(r.category)}</span>` : ''),
       cell('updated', updatedCell(r)),
       cell('start', P.startButton(r, ' tabindex="-1"')),
@@ -189,28 +219,126 @@
     }
   }
 
+  // ---------- the cards ----------
+
+  function labelsHtml(labels) {
+    const more = labels.slice(MAX_LABELS);
+    return `${labels
+      .slice(0, MAX_LABELS)
+      .map((l) => `<span class="label-chip" title="${esc(`Label: ${l}`)}">${esc(l)}</span>`)
+      .join('')}${more.length ? `<span class="label-chip more" title="${esc(`More labels: ${more.join(', ')}`)}">+${more.length}<span class="sr-only"> more labels: ${esc(more.join(', '))}</span></span>` : ''}`;
+  }
+
+  /** One card. Its height is set by how many lines it has (.lines-0 to .lines-2), never by its text. */
+  function cardHtml(key) {
+    const r = rows.get(key);
+    const people = `${r.ready ? '<span class="ready-chip" title="Ready to be picked up">Ready</span>' : ''}${assigneeHtml(r)}${P.waitingChip(r)}`;
+    const labels = labelsHtml(r.labels);
+    const lines = [people, labels].filter(Boolean);
+    return `<div class="card lines-${lines.length}${r.ready ? ' ready' : ''}" role="row" tabindex="-1" data-key="${esc(key)}" data-status="${esc(r.status)}">
+      <div class="card-main" role="gridcell">
+        <div class="card-top"><span class="card-key">${esc(key)}</span>${typeHtml(r)}${priorityHtml(r)}</div>
+        <div class="card-text" title="${esc(r.summary)}">${esc(r.summary)}</div>
+        ${lines.map((l) => `<div class="card-line">${l}</div>`).join('')}
+      </div>${r.ready ? `<div class="card-start" role="gridcell">${P.startButton(r, ' tabindex="-1"')}</div>` : ''}</div>`;
+  }
+
+  /** The columns' headings, then the cards lane by lane. In a lane of its own, a collapsed column says how many it holds there. */
+  function boardHtml(b) {
+    const nameOf = (project) => state.model.projects.find((p) => p.key === project)?.name;
+    const items = (n) => `${n} item${n === 1 ? '' : 's'}`;
+    return `<div class="board" role="group" aria-label="Agent vault cards">
+      <div class="head"><div class="cells">${b.columns
+        .map(
+          (c) => `<div class="col-head s-${esc(c.status)}" role="button" tabindex="-1" data-toggle="${esc(R.columnToggle(c.status))}" aria-expanded="${c.open}" title="${esc(`${c.label}: ${items(c.count)}`)}">
+          <i class="codicon codicon-chevron-${c.open ? 'down' : 'right'} twisty" aria-hidden="true"></i>
+          <i class="codicon codicon-${STATUS_ICONS[c.status] || 'circle-large-outline'} status s-${esc(c.status)}" aria-hidden="true"></i>
+          <span class="label">${esc(c.label)}</span>
+          <span class="n">${c.count}</span>
+        </div>`,
+        )
+        .join('')}</div></div>
+      ${b.lanes
+        .map(
+          (l) => `<section class="lane"${l.project ? ` data-lane="${esc(l.project)}" aria-label="${esc(nameOf(l.project) || l.project)}"` : ''}>
+        ${l.project ? `<h2 class="lane-head"><span class="lane-name"><span class="card-key">${esc(l.project)}</span>${esc(nameOf(l.project) || '')}<span class="n">${l.count}</span></span></h2>` : ''}
+        <div class="cells">${l.cells
+          .map((cell, i) => {
+            const c = b.columns[i];
+            const inside = c.open ? cell.keys.map(cardHtml).join('') : l.project && cell.count ? `<span class="inside" title="${esc(`${c.label}: ${items(cell.count)}`)}">${cell.count}</span>` : '';
+            // A grid with no rows is none.
+            const grid = cell.keys.length ? ` role="grid" aria-label="${esc([l.project, c.label].filter(Boolean).join(', '))}"` : '';
+            return `<div class="cell${c.open ? '' : ' shut'}" data-column="${esc(c.status)}"${grid}>${inside}</div>`;
+          })
+          .join('')}</div>
+      </section>`,
+        )
+        .join('')}
+    </div>`;
+  }
+
+  function drawBoard(b) {
+    $list.innerHTML = boardHtml(b);
+    // Set from here, since the page's CSP allows no style attribute.
+    const open = b.columns.filter((c) => c.open).length;
+    const { style } = $list.querySelector('.board');
+    style.setProperty('--board-columns', b.columns.map((c) => (c.open ? 'minmax(var(--card-width), 1fr)' : 'var(--shut-width)')).join(' '));
+    style.setProperty('--open', open);
+    style.setProperty('--shut', b.columns.length - open);
+  }
+
   const render = () => {
     place.redraw(draw);
     markCurrent();
   };
+
+  /** The element of `current` when it is drawn: that very row, card or heading, not the one now in its place. */
+  function currentEl() {
+    const el = current && place.findMark(current);
+    return el && (current.key ? el.dataset.key === current.key : el.dataset.toggle === current.toggle) ? el : null;
+  }
+
+  /** Draws again for something the user did. A change on disk leaves the cards where they are; this brings theirs back. */
+  function renderForUser() {
+    render();
+    const el = layout === 'cards' && currentEl();
+    if (el) place.reveal(el);
+  }
+
+  let messageShown = '';
+  /** A message in place of the rows. Drawn again only when it changes, so its button keeps the focus. */
+  function showMessage(html) {
+    if ($list.querySelector('.empty') && messageShown === html) return;
+    messageShown = html;
+    $list.innerHTML = html;
+  }
 
   function draw() {
     $('clear').hidden = !query;
     const open = state?.kind === 'open';
     $toolbar.hidden = !open;
     if (!open) {
-      $list.innerHTML = P.notOpen(state);
+      showMessage(P.notOpen(state));
       return;
     }
     const model = state.model;
     P.drawProjects($projects, model.projects, projects);
     $('errors').innerHTML = P.errorsLine(model.errors);
+    for (const b of document.querySelectorAll('[data-layout]')) b.setAttribute('aria-pressed', String(b.dataset.layout === layout));
     for (const b of document.querySelectorAll('[data-group-by]')) b.setAttribute('aria-pressed', String(b.dataset.groupBy === model.view.group));
 
     const ws = F.words(query);
     const filtering = !!ws.length || !!projects;
-    const byStatus = model.view.group === 'status';
-    const found = R.visibleRows({ sections: model.sections, rows, passes: (r) => F.matches(r, ws, projects), collapsed, showClosed });
+    const passes = (r) => F.matches(r, ws, projects);
+    const cards = layout === 'cards';
+    // Among the cards, as grouped by status, Done and Disregard have a heading of their own to open.
+    const byStatus = cards || model.view.group === 'status';
+    board = cards ? R.visibleBoard({ board: model.board, lanes: lanes && model.projects.length > 1, rows, passes, collapsed, filtering }) : null;
+    const found = board ?? R.visibleRows({ sections: model.sections, rows, passes, collapsed, showClosed });
+    $('groupBy').hidden = cards;
+    // One that has the keyboard stays until it has gone elsewhere.
+    $lanes.hidden = !cards || (model.projects.length < 2 && document.activeElement !== $lanes);
+    $lanes.setAttribute('aria-pressed', String(lanes));
 
     $('summary').textContent = [
       filtering ? `${found.shown} of ${found.total} items` : `${found.total} item${found.total === 1 ? '' : 's'}`,
@@ -227,16 +355,22 @@
       : '';
 
     if (!found.shown && (filtering || !byStatus)) {
-      $list.innerHTML = filtering
-        ? P.message(
-            'search',
-            'Nothing matches',
-            alsoMatch ? 'No open item matches this filter.' : 'No item matches this filter.',
-            '<button class="btn" data-action="clearFilters">Clear Filters</button>',
-          )
-        : found.closedMatches
-          ? P.message('pass', 'Nothing is open', 'Every item in the vault is done or disregarded.')
-          : P.message('book', 'No items yet', 'The vault has no items.');
+      showMessage(
+        filtering
+          ? P.message(
+              'search',
+              'Nothing matches',
+              alsoMatch ? 'No open item matches this filter.' : 'No item matches this filter.',
+              '<button class="btn" data-action="clearFilters">Clear Filters</button>',
+            )
+          : found.closedMatches
+            ? P.message('pass', 'Nothing is open', 'Every item in the vault is done or disregarded.')
+            : P.message('book', 'No items yet', 'The vault has no items.'),
+      );
+      return;
+    }
+    if (cards) {
+      drawBoard(board);
       return;
     }
     const el = grid();
@@ -248,9 +382,9 @@
 
   // ---------- the list's one Tab stop ----------
 
-  /** Makes `el`, a row or a group's heading, what Tab goes to in the list, and its Start a Worker button the next stop. */
+  /** Makes `el`, a row, a card or a heading, what Tab goes to in the list, and its Start a Worker button the next stop. */
   function setTabStop(el) {
-    for (const old of $list.querySelectorAll('.item[tabindex="0"], .group-header[tabindex="0"], .start-worker[tabindex="0"]')) old.tabIndex = -1;
+    for (const old of $list.querySelectorAll(`:is(${ROW}, ${HEADING}, .start-worker)[tabindex="0"]`)) old.tabIndex = -1;
     if (!el) return;
     el.tabIndex = 0;
     const start = el.querySelector('.start-worker');
@@ -261,7 +395,7 @@
   const markCurrent = () => setTabStop((current && place.findMark(current)) || place.focusables()[0]);
 
   document.addEventListener('focusin', (e) => {
-    const el = e.target.closest?.('.item[data-key], .group-header');
+    const el = e.target.closest?.(`${ROW}, ${HEADING}`);
     focused = !!el;
     if (el) {
       const { top, ...mark } = place.markOf(e.target);
@@ -276,7 +410,7 @@
   function setQuery(v) {
     query = v;
     save();
-    render();
+    renderForUser();
   }
 
   /** Asks the host for another order. The rows are drawn when it comes. */
@@ -297,6 +431,30 @@
   function announce(before, after) {
     if (before.group !== after.group) $('say').textContent = after.group === 'none' ? 'Not grouped' : `Grouped by ${after.group}`;
     else if (JSON.stringify(before.sort) !== JSON.stringify(after.sort)) $('say').textContent = sortWords(after.sort);
+  }
+
+  /** Changes between the list and the cards, bringing the row, card or heading the keyboard was last on into view there. */
+  function setLayout(next) {
+    if (next === layout) return;
+    const { top, left } = scrolls[next];
+    layout = next;
+    // The same status's heading in the other layout.
+    const heading = (status) => (next === 'cards' ? R.columnToggle(status) : status);
+    if (current?.toggle) current = { ...current, toggle: heading(current.toggle.replace(/^column:/, '')) };
+    render();
+    $list.scrollTop = top;
+    $list.scrollLeft = left;
+    if (current?.key && !currentEl() && rows.has(current.key)) {
+      // Not drawn there, say in a collapsed column: the heading it is under.
+      const { key, group, ...mark } = current;
+      const under = { ...mark, toggle: heading(rows.get(key).status) };
+      if ($list.querySelector(`[data-toggle="${CSS.escape(under.toggle)}"]`)) current = under;
+    }
+    markCurrent();
+    const el = currentEl();
+    if (el) place.reveal(el);
+    save();
+    $('say').textContent = next === 'cards' ? 'Shown as cards' : 'Shown as a list';
   }
 
   function toggle(key, shut) {
@@ -339,6 +497,11 @@
     $q.focus();
   });
   $closed.addEventListener('click', () => setShowClosed(!showClosed));
+  $lanes.addEventListener('click', () => {
+    lanes = !lanes;
+    save();
+    renderForUser();
+  });
 
   $projects.addEventListener('click', (e) => {
     const chip = e.target.closest('[data-project]');
@@ -346,7 +509,7 @@
     const key = chip.dataset.project;
     projects = key === '*' ? null : F.nextProjects(projects, state.model.projects.map((p) => p.key), key);
     save();
-    render();
+    renderForUser();
   });
 
   /** What a click on a row, or Enter, does: opens the item, or opens and closes a group. */
@@ -370,13 +533,15 @@
     }
     if (action || state?.kind !== 'open') return;
 
+    const show = e.target.closest('[data-layout]');
+    if (show) return setLayout(show.dataset.layout);
     const groupBy = e.target.closest('[data-group-by]');
     if (groupBy) return arrange({ ...view, group: groupBy.dataset.groupBy });
     const sort = e.target.closest('[data-sort]');
     if (sort) return arrange({ ...view, sort: R.nextSort(view.sort, sort.dataset.sort, view.group) });
     const start = e.target.closest('[data-start]');
     if (start) return vscode.postMessage({ type: 'startWorker', key: start.dataset.start });
-    const row = e.target.closest('.item[data-key], .group-header');
+    const row = e.target.closest(`${ROW}, ${HEADING}`);
     if (!row) return;
     if (e.target.closest('[data-twist]')) setOpen(row, row.getAttribute('aria-expanded') !== 'true');
     else activate(row);
@@ -388,8 +553,24 @@
     place.reveal(el);
   }
 
+  /** An arrow, Home, End or Page key among the cards; whether it was one. */
+  function moveOnBoard(el, key, onButton) {
+    if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(key)) return false;
+    if (onButton && key === 'ArrowLeft') {
+      focusRow(el);
+      return true;
+    }
+    const at = el.dataset.key ? { key: el.dataset.key } : { status: board.columns.find((c) => R.columnToggle(c.status) === el.dataset.toggle)?.status };
+    const card = $list.querySelector('.card');
+    const page = card ? Math.max(1, Math.floor(($list.clientHeight - headHeight()) / card.offsetHeight) - 1) : 1;
+    const to = R.nextOnBoard(board, at, key, page);
+    if (to?.filter) $q.focus();
+    else if (to) focusRow($list.querySelector(to.key ? `.card[data-key="${CSS.escape(to.key)}"]` : `[data-toggle="${CSS.escape(R.columnToggle(to.status))}"]`));
+    return true;
+  }
+
   $list.addEventListener('keydown', (e) => {
-    const el = e.target.closest('.item[data-key], .group-header');
+    const el = e.target.closest(`${ROW}, ${HEADING}`);
     if (!el || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
     const onButton = e.target !== el;
     if (e.key === 'Enter' || e.key === ' ') {
@@ -397,6 +578,10 @@
       if (onButton) return;
       e.preventDefault();
       activate(el);
+      return;
+    }
+    if (layout === 'cards') {
+      if (board && moveOnBoard(el, e.key, onButton)) e.preventDefault();
       return;
     }
     const all = place.focusables();
@@ -428,8 +613,7 @@
     () => {
       if (state?.kind !== 'open') return;
       document.body.classList.toggle('scrolled', $list.scrollTop > 2);
-      scroll = $list.scrollTop;
-      scrollLeft = $list.scrollLeft;
+      scrolls[layout] = { top: $list.scrollTop, left: $list.scrollLeft };
       // Whether its row shows, for a tab shown again: one scrolled out of view is not scrolled back to.
       const el = current && place.findMark(current);
       if (el) current = { ...current, seen: place.seen(el) };
@@ -446,8 +630,9 @@
     if (restored) return;
     restored = true;
     const mark = focused && current;
-    $list.scrollTop = saved.scroll || 0;
-    $list.scrollLeft = saved.scrollLeft || 0;
+    const { top, left } = saved.scrolls?.[layout] ?? scrolls[layout];
+    $list.scrollTop = top;
+    $list.scrollLeft = left;
     if (mark && (!document.activeElement || document.activeElement === document.body)) place.place(mark);
   }
 

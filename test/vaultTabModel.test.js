@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 const { buildVaultView } = require('../out/vaultItems');
-const { arrange, buildTabBase, buildTabModel, DEFAULT_TAB_VIEW, parseTabView, TAB_COLUMNS, TAB_GROUPS } = require('../out/vaultTabModel');
+const { arrange, buildBoard, buildTabBase, buildTabModel, DEFAULT_TAB_VIEW, parseTabView, TAB_COLUMNS, TAB_GROUPS } = require('../out/vaultTabModel');
 const { visibleRows, parentToggle } = require('../media/vaultTabRows.js');
 const { makeBigVault } = require('./helpers/bigVault');
 
@@ -160,6 +160,29 @@ test('by parent, items whose parents form a loop come last, as roots, with what 
   assert.deepEqual(rules.backlogOrder(items).map((r) => r.item.key), ['AA-5'], 'core leaves the loops out');
   const [section] = arrange(base(items), { group: 'parent', sort: null });
   assert.deepEqual(section.entries.map((e) => [e.key, e.depth]), [['AA-5', 0], ['AA-1', 0], ['AA-2', 0], ['AA-3', 1], ['AA-4', 0]]);
+});
+
+test('the cards are core\'s board, in its columns and order, together and by project', () => {
+  const items = [
+    item('BB-1'), item('BB-2', { status: 'done' }), item('AA-10'), item('AA-9', { rank: 5 }), item('AA-2'),
+    item('AA-3', { status: 'done' }), item('AA-4', { status: 'blocked' }), item('ARC-1'), item('ZZ-1'),
+  ];
+  const board = buildBoard(base(items));
+  assert.deepEqual(board.columns.map((c) => c.status), rules.visibleBoardStatuses(false, 'all'));
+  assert.deepEqual(board.columns.filter((c) => c.closed).map((c) => [c.status, c.label]), [['done', 'Done'], ['disregard', 'Disregard']]);
+  const shown = items.filter((i) => i.project !== 'ARC');
+  for (const [lanes, grouped] of [[board.together, false], [board.byProject, true]]) {
+    assert.deepEqual(
+      lanes.map((l) => [l.project, l.cells]),
+      rules.boardLanes(shown, ['AA', 'BB'], grouped).map((l) => [l.project, l.columns.map((c) => c.items.map((i) => i.key))]),
+    );
+    assert.deepEqual(lanes.flatMap((l) => l.cells.flat()).sort(), shown.map((i) => i.key).sort(), 'each item is there once');
+  }
+  assert.deepEqual(board.together.map((l) => l.project), [null]);
+  assert.deepEqual(board.together[0].cells[0], ['AA-9', 'AA-2', 'AA-10', 'BB-1', 'ZZ-1']);
+  assert.deepEqual(board.byProject.map((l) => l.project), ['AA', 'BB', 'ZZ'], 'an item of a project the vault does not list still has a lane');
+  // The same whatever the list's order is.
+  assert.deepEqual(buildTabModel(base(items), { group: 'none', sort: { column: 'key', dir: 'desc' } }).board, board);
 });
 
 test('an unknown grouping or sort falls back', () => {
