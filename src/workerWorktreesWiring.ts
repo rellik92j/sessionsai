@@ -93,6 +93,7 @@ export function registerWorkerWorktrees(context: vscode.ExtensionContext, w: Wor
     git: w.git,
     gh,
     exists: (p) => existsSync(p),
+    vault: () => (w.host.state.kind === 'open' ? w.host.state.root : undefined),
     itemStatus: async (key) => (await freshStatuses(w.host, [key])).get(key),
     inUse: (p) => inUse(p, w),
     records,

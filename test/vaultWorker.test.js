@@ -260,7 +260,7 @@ test('a ready item with a remembered folder and agent starts in a new worktree w
   assert.match(calls.inform[0].m, /Started a worker on DEMO-2 as demo-worker/);
   assert.match(calls.inform[0].m, /A hook .* with a relative command won't run there/);
   assert.deepEqual(calls.inform[0].actions, [], 'nothing to remember');
-  assert.deepEqual(calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }], 'the worktree is recorded (SA-459)');
+  assert.deepEqual(calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }], 'the worktree is recorded (SA-459), with the vault its item is in (SA-548)');
   assert.equal(calls.discarded, undefined);
 });
 
@@ -274,12 +274,12 @@ test('a start where nothing ran gives its worktree back; one whose message waits
   h = harness({ startOk: 'closed' });
   h.starter.deps.discardWorktree = async () => false;
   assert.equal(await h.starter.start('DEMO-2'), false);
-  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }]);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }]);
   // 'unsent': the tab is open with the first message in its box, so its worktree may still be used.
   h = harness({ startOk: false });
   assert.equal(await h.starter.start('DEMO-2'), false);
   assert.equal(h.calls.discarded, undefined);
-  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }]);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }]);
   // In the folder itself there is no worktree to give back or record.
   h = harness({ startOk: 'closed', settings: { worktree: false } });
   assert.equal(await h.starter.start('DEMO-2'), false);
@@ -623,7 +623,7 @@ test('a vault folder changed while the worktree was made stops the start, and th
   h.starter.deps.discardWorktree = async () => false;
   assert.equal(await h.starter.start('DEMO-2'), false);
   assert.deepEqual(h.calls.warn, [CHANGED, CHANGED]);
-  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }]);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }]);
   assert.deepEqual(h.calls.ask, [], 'no start was recorded');
 });
 

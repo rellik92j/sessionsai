@@ -88,7 +88,7 @@ export interface WorkerStartDeps {
    */
   start(how: 'chatHere' | 'terminal', opts: { cwd: string; agent?: string; prompt: string; name: string; settings: () => string | undefined }): Promise<boolean | 'closed'>;
   /** A worktree was made for a worker that started (SA-459): recorded, so it can be offered for removal later. */
-  worktreeMade?(rec: { path: string; repo: string; key: string }): Promise<void>;
+  worktreeMade?(rec: { path: string; repo: string; key: string; vault?: string }): Promise<void>;
   /** Removes the worktree of a start where nothing ran, if it holds only what was checked out; true when removed. */
   discardWorktree?(repo: string, dir: string): Promise<boolean>;
   /** Shows `title` as a progress note until `done` settles: for a discard that takes more than a moment (SA-485). */
@@ -299,7 +299,7 @@ export class WorkerStarter {
       this.checkVault(vault);
     } catch (err) {
       if (made) {
-        await this.giveBack(key, where.repo, cwd);
+        await this.giveBack(key, vault, where.repo, cwd);
       }
       throw err;
     }
@@ -318,14 +318,14 @@ export class WorkerStarter {
     });
     if (ok === 'closed') {
       if (made) {
-        await this.giveBack(key, where.repo, cwd);
+        await this.giveBack(key, vault, where.repo, cwd);
       }
       return false;
     }
     // Recorded, so it can be offered for removal once the item closes: also when the first message waits in the new
     // tab's box (ok false), since it may be sent from there.
     if (made) {
-      await d.worktreeMade?.({ path: cwd, repo: where.repo, key });
+      await d.worktreeMade?.({ path: cwd, repo: where.repo, key, vault });
     }
     if (!ok) {
       return false;
@@ -353,7 +353,7 @@ export class WorkerStarter {
    * Nothing ran in `dir`, so the worktree made for the start goes again; one still holding anything is recorded
    * (SA-459). The removal has no time limit, so one still running after a second says so.
    */
-  private async giveBack(key: string, repo: string, dir: string): Promise<void> {
+  private async giveBack(key: string, vault: string | undefined, repo: string, dir: string): Promise<void> {
     const d = this.deps;
     const discarded = await withSlowNotice(
       async () => (await d.discardWorktree?.(repo, dir)) ?? false,
@@ -362,7 +362,7 @@ export class WorkerStarter {
     if (discarded) {
       d.log(`Start a worker on ${key}: removed ${dir}, the worktree made for a worker that never started.`);
     } else {
-      await d.worktreeMade?.({ path: dir, repo, key });
+      await d.worktreeMade?.({ path: dir, repo, key, vault });
     }
   }
 

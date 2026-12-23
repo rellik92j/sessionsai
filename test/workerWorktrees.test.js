@@ -27,7 +27,11 @@ const {
 
 const REPO = path.resolve('/code/repo');
 const WT = path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123');
-const REC = { path: WT, repo: REPO, key: 'DEMO-2', createdAt: 1 };
+const VAULT = path.resolve('/vaults/agent');
+const OTHER_VAULT = path.resolve('/vaults/other');
+const REC = { path: WT, repo: REPO, key: 'DEMO-2', vault: VAULT, createdAt: 1 };
+/** One from before SA-548, which names no vault. */
+const { vault: _vault, ...OLD_REC } = REC;
 const SHA = 'a'.repeat(40);
 
 /** `git worktree list --porcelain` with the main checkout and `wt` (an object of porcelain lines to add). */
@@ -92,7 +96,9 @@ function deps(o = {}) {
       return o.gh ?? '[]';
     },
     exists: (p) => (path.dirname(p) === GIT_DIR ? (o.inProgress ?? []).includes(path.basename(p)) : !gone.has(p)),
+    vault: () => (typeof o.vault === 'function' ? o.vault() : 'vault' in o ? o.vault : VAULT),
     itemStatus: async () => {
+      calls.statusReads = (calls.statusReads ?? 0) + 1;
       if (o.vaultFails) throw new Error('the agent vault is not open');
       return o.noItem ? undefined : (o.itemStatus ?? 'done');
     },
@@ -131,7 +137,7 @@ test("only a folder named as Start a Worker names it, directly under the repo's 
 
 test('records: read leaves out what is not one; add replaces the same path; remove drops it', () => {
   assert.deepEqual(readRecords(undefined), []);
-  assert.deepEqual(readRecords([REC, { path: 1 }, null, 'x']), [REC]);
+  assert.deepEqual(readRecords([REC, OLD_REC, { path: 1 }, { ...REC, vault: 1 }, null, 'x']), [REC, OLD_REC]);
   const two = withRecord([REC], { ...REC, createdAt: 2 });
   assert.equal(two.length, 1);
   assert.equal(two[0].createdAt, 2);
@@ -489,6 +495,93 @@ test('the command picks among the removable ones, says why the others are kept, 
   void dirty;
 });
 
+// ---------- the vault the item is in (SA-548) ----------
+
+test("another vault's item with the same key never decides: not in a check, the toast or the command", async () => {
+  const o = { vault: OTHER_VAULT, itemStatus: 'done' };
+  const { d, calls } = deps(o);
+  const v = await checkWorktree(REC, d);
+  assert.deepEqual(v, { remove: false, reason: `its item DEMO-2 is in another agent vault, ${VAULT}` });
+  assert.equal(calls.statusReads, undefined, "the other vault's item is not read");
+  const t = cleaner({ ...o, choice: REMOVE });
+  await t.c.offer(new Set(['DEMO-2']));
+  assert.equal(t.calls.toast.length, 0);
+  assert.equal(t.calls.git.length, 0, 'not even checked');
+  await t.c.command();
+  assert.equal(t.calls.picks.length, 0);
+  assert.match(t.calls.info[0], /No worker worktree can be removed now\. 1 worker worktree is kept/);
+  assert.equal(t.calls.removed.length, 0);
+  assert.deepEqual(t.list(), [REC], 'its record stays, for when its own vault is open again');
+});
+
+test('with a worktree for the same key from each vault, only the one of the open vault is offered', async () => {
+  const theirs = { ...REC, vault: OTHER_VAULT, path: path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-def456') };
+  const both = { records: [REC, theirs], listing: `${listing()}\nworktree ${theirs.path.replace(/\\/g, '/')}\nHEAD ${SHA}\ndetached\n` };
+  for (const [vault, mine] of [[VAULT, REC], [OTHER_VAULT, theirs]]) {
+    let t = cleaner({ ...both, vault, choice: REMOVE });
+    await t.c.offer(new Set(['DEMO-2']));
+    assert.match(t.calls.toast[0].m, /^The worker worktree for DEMO-2 \(done\) has/);
+    assert.deepEqual(t.calls.removed.map((a) => a[2]), [mine.path]);
+    t = cleaner({ ...both, vault });
+    await t.c.command();
+    assert.deepEqual(t.calls.picks[0].rows.map((r) => r.detail), [mine.path]);
+    assert.deepEqual(t.calls.removed.map((a) => a[2]), [mine.path]);
+  }
+});
+
+test('a vault changed while the item is read, or before Remove is clicked, keeps the worktree', async () => {
+  let open = VAULT;
+  const { d } = deps({ vault: () => open });
+  const status = d.itemStatus;
+  d.itemStatus = async (k) => ((open = OTHER_VAULT), status(k));
+  assert.match((await checkWorktree(REC, d)).reason, /is in another agent vault/);
+  open = VAULT;
+  const t = cleaner({ vault: () => open });
+  t.c.d.toast = async () => ((open = OTHER_VAULT), REMOVE);
+  await t.c.offer(new Set(['DEMO-2']));
+  assert.equal(t.calls.removed.length, 0);
+  assert.match(t.calls.info[0], /Not removed: DEMO-2: its item DEMO-2 is in another agent vault/);
+  await keep({ vault: undefined }, /the agent vault is not open/);
+});
+
+test('the same vault folder spelled another way is the same vault', async () => {
+  const spellings = [`${VAULT}${path.sep}`, ...(process.platform === 'win32' ? [VAULT.toUpperCase(), VAULT.replace(/\\/g, '/')] : [])];
+  for (const vault of spellings) {
+    assert.equal((await checkWorktree(REC, deps({ vault }).d)).remove, true, vault);
+  }
+});
+
+test('a record from before the vault was noted is never in the toast; the command lists it last and unticked', async () => {
+  let t = cleaner({ records: [OLD_REC], choice: REMOVE });
+  await t.c.offer(new Set(['DEMO-2']));
+  assert.equal(t.calls.toast.length, 0);
+  assert.equal(t.calls.removed.length, 0);
+
+  const mine = { ...REC, key: 'DEMO-6', path: path.join(REPO, '.claude', 'worktrees', 'worker-demo-6-def456') };
+  const both = { records: [OLD_REC, mine], listing: `${listing()}\nworktree ${mine.path.replace(/\\/g, '/')}\nHEAD ${SHA}\ndetached\n` };
+  t = cleaner({ ...both, pick: (rows) => rows.filter((r) => r.picked).map((r) => r.value) });
+  await t.c.command();
+  const rows = t.calls.picks[0].rows;
+  assert.deepEqual(rows.map((r) => [r.label, r.picked]), [['DEMO-6 (done)', true], ['DEMO-2 (status not known)', false]]);
+  assert.match(rows[1].detail, /^Made by an older version, which did not note the vault: check that its item is finished\. /);
+  assert.ok(rows[1].detail.endsWith(WT));
+  assert.deepEqual(t.calls.removed.map((a) => a[2]), [mine.path], 'Enter with nothing more ticked leaves it');
+  assert.deepEqual(t.list(), [OLD_REC]);
+
+  // Ticked by the user, it goes, and no item of the open vault is asked about.
+  t = cleaner({ records: [OLD_REC], itemStatus: 'in_progress' });
+  await t.c.command();
+  assert.deepEqual(t.calls.removed.map((a) => a[2]), [WT]);
+  assert.equal(t.calls.statusReads, undefined);
+  assert.deepEqual(t.list(), []);
+
+  // Every other check still keeps it.
+  await keep({ rec: OLD_REC, status: '?? x\n' }, /uncommitted changes/);
+  await keep({ rec: OLD_REC, branch: 'mine', remotes: ['refs/remotes/origin/mine'], gh: '[{"number":1}]' }, /has an open PR/);
+  await keep({ rec: OLD_REC, inUse: 'a terminal is running in it' }, /a terminal is running/);
+  await keep({ rec: OLD_REC, locked: true }, /locked/);
+});
+
 // ---------- real git, in throwaway repos ----------
 
 /** A git that takes longer than this is stopped, so a hang fails its own test. The extension's removal has no limit. */
@@ -518,7 +611,7 @@ async function withRealWorktree(t, fn) {
   run(repo, 'commit', '-qm', 'one');
   fs.writeFileSync(path.join(repo, 'a.txt'), 'two\n');
   run(repo, 'commit', '-qam', 'two');
-  const rec = { path: path.join(repo, '.claude', 'worktrees', 'worker-demo-2-abc123'), repo, key: 'DEMO-2', createdAt: 1 };
+  const rec = { path: path.join(repo, '.claude', 'worktrees', 'worker-demo-2-abc123'), repo, key: 'DEMO-2', vault: VAULT, createdAt: 1 };
   run(repo, 'worktree', 'add', '-q', '--detach', rec.path, 'HEAD');
   const gh = [];
   const d = {
@@ -528,6 +621,7 @@ async function withRealWorktree(t, fn) {
       ),
     gh: async (args) => (gh.push(args[3]), '[]'),
     exists: fs.existsSync,
+    vault: () => VAULT,
     itemStatus: async () => 'done',
     inUse: () => undefined,
   };
