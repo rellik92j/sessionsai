@@ -1166,6 +1166,16 @@ gives the picker, the toasts, what a screen reader heard and where the keyboard 
 | `vault-tab-edit-leaves-filter` | With a filter on: SA-3 unassigned, after its question, leaves the filter, and the keyboard goes to the next row. SA-6's label unticked leaves nothing to match, and the keyboard goes to the filter box. |
 | `vault-tab-nothing-matches-keyboard` | SA-509, in the list and then in the cards. The only match has the keyboard and is changed on disk, or deleted: the keyboard goes to the filter box, and stays there when a match comes back. A project chip that has the keyboard keeps it. |
 
+These cover the guide's "Dragging a card to another column" (SA-518), on the long vault, with Playwright's mouse. It makes
+the page's own pointer events, but a real mouse can behave differently where the pointer leaves the page.
+
+| Name | What it checks |
+|---|---|
+| `vault-cards-drag-status` | With the vault's write lock held by another program: SA-4 dragged to In Progress, with only In Review dimmed, In Progress outlined and no tooltip. It shows there at once, marked Saving… inside the card, with the keyboard on it and nothing written. It can't be picked up again, and SA-5 can, to Blocked. The lock gone, both are saved, the marks go, and a screen reader hears so. SA-6 dropped on the collapsed Done's heading goes once it is saved: the keyboard is on SA-7, and nothing scrolls. |
+| `vault-cards-drag-refused` | A lane per project: In Review, its heading and the other project's In Progress take no drop, and its own In Progress would. The outside writer blocks SA-3 during its drag: the cards don't change until the drop, a warning says why it was refused, and SA-3 is in Blocked with the keyboard. |
+| `vault-cards-drag-cancel` | Escape, also over the card itself, where the release is a click: nothing is written and no item opens. Out of the page and back with the button held, the drag goes on; let go outside it, the drag is over once the pointer is back. A click then opens the item. |
+| `vault-cards-drag-scroll-and-update` | With an editor group beside the tab: held still at the bottom, the cards scroll and then stop by themselves. A change on disk waits until the drop. Held at the right edge, the cards scroll to Blocked, and the card dropped there is whole on screen with the keyboard. |
+
 ## Writing a scenario
 
 Add an entry to `scenarios` in the area's module under `test/e2e/scenarios/` (or make a new area, above):

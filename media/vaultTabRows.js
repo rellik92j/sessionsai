@@ -1,6 +1,6 @@
 // The agent vault's editor tab: which rows and cards show, what a click on a column's heading asks for, where the arrow
-// keys go among the cards, and where the keyboard goes after an edit. No DOM here: the page loads it before vaultTab.js
-// (as `window.SessionsVaultTabRows`), and test/vaultTabRows.test.js requires it as a module.
+// keys go among the cards, which columns take a dragged one, and where the keyboard goes after an edit. No DOM here: the
+// page loads it before vaultTab.js (as `window.SessionsVaultTabRows`), and test/vaultTabRows.test.js requires it as a module.
 // The order of the rows is the extension host's (src/vaultTabModel.ts); nothing here changes it.
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -97,24 +97,54 @@
   const columnToggle = (status) => `column:${status}`;
 
   /**
-   * The cards to draw, from the host's `board` (`{ columns, together, byProject }`, each lane's cells being keys).
+   * How a column takes a dragged card (SA-518): 'drop', 'own' for the column it is in, or 'none'. `moves` is each status's
+   * moves in the vault's workflow, and `lane` the column's project, undefined where the column is every project's.
+   */
+  function dropOn({ moves, card, status, lane }) {
+    if (lane !== undefined && lane !== card.project) return 'none';
+    if (status === card.status) return 'own';
+    return moves[card.status]?.includes(status) ? 'drop' : 'none';
+  }
+
+  /**
+   * A lane's `cells` with each card being saved in the column it was dropped on, at its place in `order`, so it stays
+   * there once saved. One on its way into a collapsed column stays where it is, since it would be gone before it is saved.
+   */
+  function withSaving(cells, columns, order, saving) {
+    const goes = new Map();
+    for (const [key, status] of saving) {
+      const to = columns.findIndex((c) => c.open && c.status === status);
+      if (to >= 0 && cells.some((keys) => keys.includes(key))) goes.set(key, to);
+    }
+    if (!goes.size) return cells;
+    const place = new Map(order.map((key, i) => [key, i]));
+    return cells.map((keys, i) => {
+      const stay = keys.filter((k) => !goes.has(k));
+      const come = [...goes.keys()].filter((k) => goes.get(k) === i);
+      return come.length ? [...stay, ...come].sort((a, b) => place.get(a) - place.get(b)) : stay;
+    });
+  }
+
+  /**
+   * The cards to draw, from the host's `board` (`{ columns, together, byProject, order }`, each lane's cells being keys).
    *
    * - `lanes`: one lane per project, rather than one that holds them all.
    * - `rows`, `passes`, `collapsed`: as `visibleRows` takes them, a column's state under `columnToggle(status)`. A closed
    *   status's column starts collapsed.
    * - `filtering`: whether a filter is on. A lane with no card that passes is then left out.
+   * - `saving`: the cards dropped on another column and not saved yet, as key -> that column's status.
    *
    * Returns `columns` (each with `open` and `count`, the cards that pass in every lane), `lanes` (each `{ project, count,
    * cells: [{ count, keys }] }`, with no keys in a collapsed column), and `shown` and `total` as `visibleRows` has them.
    */
-  function visibleBoard({ board, lanes, rows, passes, collapsed, filtering }) {
+  function visibleBoard({ board, lanes, rows, passes, collapsed, filtering, saving = new Map() }) {
     const columns = board.columns.map((c) => {
       const toggle = columnToggle(c.status);
       return { ...c, open: !(toggle in collapsed ? collapsed[toggle] : c.closed), count: 0 };
     });
     let total = 0;
     const drawn = (lanes ? board.byProject : board.together).map((lane) => {
-      const cells = lane.cells.map((keys, i) => {
+      const cells = withSaving(lane.cells, columns, board.order, saving).map((keys, i) => {
         const known = keys.filter((k) => rows.has(k));
         const passing = known.filter((k) => passes(rows.get(k)));
         total += known.length;
@@ -180,5 +210,5 @@
     clientY: Math.round(Math.min(Math.max(row.bottom, list.top), list.bottom)),
   });
 
-  return { nextSort, parentToggle, columnToggle, visibleRows, visibleBoard, nextOnBoard, besideEdited, opensMenuOnMac, menuPoint };
+  return { nextSort, parentToggle, columnToggle, visibleRows, dropOn, visibleBoard, nextOnBoard, besideEdited, opensMenuOnMac, menuPoint };
 });

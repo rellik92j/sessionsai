@@ -1420,7 +1420,7 @@ test('the agent vault\'s editor tab (SA-496): one per window, its rows and order
     assert.match(csp, /script-src 'nonce-/);
     assert.doesNotMatch(html, /unsafe-inline/);
     const files = [...html.matchAll(/(?:src|href)="[^"]*?([\w.]+\.(?:js|css))"/g)].map((m) => m[1]);
-    assert.deepEqual(files, ['codicon.css', 'vault.css', 'vaultTab.css', 'tooltip.css', 'tooltip.js', 'vaultFilter.js', 'vaultPage.js', 'vaultTabRows.js', 'vaultTab.js']);
+    assert.deepEqual(files, ['codicon.css', 'vault.css', 'vaultTab.css', 'tooltip.css', 'tooltip.js', 'vaultFilter.js', 'vaultPage.js', 'vaultTabRows.js', 'vaultTabDrag.js', 'vaultTab.js']);
 
     // Its rows, by status until asked otherwise.
     const states = () => state.panelPosts.filter((m) => m.type === 'state');
