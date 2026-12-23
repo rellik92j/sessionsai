@@ -1110,6 +1110,7 @@ const scenarios = [
   ...vaultEditScenarios(),
   ...historyScenarios(),
   ...vaultDragScenarios(),
+  ...vaultFilterScenarios(),
 ];
 
 // ---------- a draft and a change of vault (SA-482) ----------
@@ -2314,11 +2315,11 @@ function vaultTabScenarios() {
           const frame = await vaultTab(ctx);
           assert((await tabs(ctx, 'Agent Vault').count()) === 1, 'there is no single Agent Vault tab');
           const heads = await frame.$$eval('[role="columnheader"] .word', (els) => els.map((e) => e.textContent));
-          assert(same(heads, ['Key', 'Type', 'Summary', 'Status', 'Priority', 'Assignee', 'Category', 'Updated']), `the columns are ${JSON.stringify(heads)}`);
+          assert(same(heads, ['Key', 'Type', 'Summary', 'Status', 'Priority', 'Due', 'Assignee', 'Category', 'Updated']), `the columns are ${JSON.stringify(heads)}`);
           // A row says what the vault says.
           const four = await frame.$$eval('.item[data-key="DEMO-4"] > [role="gridcell"]', (els) => els.map((e) => e.textContent.trim()));
-          assert(same(four.slice(0, 7), ['DEMO-4', 'Task', 'E2E vault open work', 'In Progress', 'High', 'ext-worker@e2e-branch', 'ui']), `DEMO-4 shows ${JSON.stringify(four)}`);
-          assert(/ago$|^just now$/.test(four[7]), `DEMO-4 was updated "${four[7]}"`);
+          assert(same(four.toSpliced(5, 1).slice(0, 7), ['DEMO-4', 'Task', 'E2E vault open work', 'In Progress', 'High', 'ext-worker@e2e-branch', 'ui']) && four[5].startsWith('2027-01-15'), `DEMO-4 shows ${JSON.stringify(four)}`);
+          assert(/ago$|^just now$/.test(four[8]), `DEMO-4 was updated "${four[8]}"`);
           // The same groups as the view beside it, each with the same rows.
           const view = await vaultView(ctx);
           for (const g of ['in_progress', 'in_review', 'blocked', 'todo']) assert(same(await tabKeys(frame, g), await groupKeys(view, g)), `${g} is not the same in the view and the tab`);
@@ -2686,7 +2687,7 @@ function vaultTabScenarios() {
             });
           const check = (d, wide) => {
             const where = JSON.stringify(d);
-            assert(d.columns === 9 && d.statusIcon && d.summary >= 60, `a column is gone or the summary has no room: ${where}`);
+            assert(d.columns === 10 && d.statusIcon && d.summary >= 60, `a column is gone or the summary has no room: ${where}`);
             assert(d.typeWord === wide && d.branch === wide, `the words are ${wide ? 'not ' : ''}shown: ${where}`);
             // Hidden or not, the words are there for a screen reader.
             assert(same(d.cells, ['DEMO-4', 'Task', 'E2E vault open work', 'In Progress', 'High']), `the cells say ${where}`);
@@ -2694,7 +2695,7 @@ function vaultTabScenarios() {
           // As wide as the window gives it, then with editor groups beside it.
           await runCommand(ctx, 'View: Close Primary Side Bar');
           try {
-            await waitFor('the tab to be wide', async () => (await drawn()).width > 860, 10_000).catch(async () => {
+            await waitFor('the tab to be wide', async () => (await drawn()).width > 950, 10_000).catch(async () => {
               throw new Error(`the tab is ${JSON.stringify(await drawn())}`);
             });
             const wide = await drawn();
@@ -2703,7 +2704,7 @@ function vaultTabScenarios() {
             await runCommand(ctx, 'View: New Editor Group to the Right');
             await waitFor('the tab to narrow', async () => (await drawn()).width < wide.width - 200, 10_000);
             const half = await drawn();
-            check(half, half.width > 860);
+            check(half, half.width > 950);
             await runCommand(ctx, 'View: New Editor Group to the Right');
             await waitFor('the tab to narrow again', async () => (await drawn()).width < 560, 10_000).catch(async () => {
               throw new Error(`the tab is ${JSON.stringify(await drawn())}`);
@@ -3675,6 +3676,205 @@ function vaultDragScenarios() {
           await keyboardOn(ctx, frame, 'SA-2', 'on the dropped card');
           assert((await cardPlace(frame)).shown, `the dropped card is not whole on screen: ${JSON.stringify(await cardPlace(frame))}`);
           assert((await itemOf(write, 'SA-2')).status === 'blocked', 'the vault does not have the new status');
+        });
+      },
+    },
+  ];
+}
+
+// ---------- the filters by type, reporter and later start, and due dates (SA-521) ----------
+
+/** The day `n` days from today here, as the vault writes days. */
+function dayFromNow(n) {
+  const d = new Date();
+  d.setDate(d.getDate() + n);
+  return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-');
+}
+
+/**
+ * Runs `fn(frame, write)` with the tab on a throwaway vault, as one list: SA-1 a task, overdue, asked for by User; SA-2 a
+ * bug due later and SA-3 a bug starting later, both by user; SA-4 an epic in progress with a later start, by an-agent;
+ * SA-5 done, due longest ago, by an-agent; SA-6 with none of it.
+ */
+async function withPlannedVault(ctx, fn) {
+  const dir = await makeBigVault(['todo', 'todo', 'todo', 'in_progress', 'done', 'todo'].map((status, i) => ({ summary: `Synthetic plan ${i + 1}`, status })), ctx.s.dir);
+  const write = (change) => withOutsideWriter(ctx.s, change, dir);
+  try {
+    await write(async (svc) => {
+      await svc.updateItem('SA-1', { reporter: 'User', dueDate: dayFromNow(-10), labels: ['a-long-label', 'another-long-label', 'third'], assignee: 'an-agent' });
+      await svc.updateItem('SA-2', { type: 'bug', reporter: 'user', dueDate: dayFromNow(10) });
+      await svc.updateItem('SA-3', { type: 'bug', reporter: 'user', startDate: dayFromNow(5) });
+      await svc.updateItem('SA-4', { type: 'epic', reporter: 'an-agent', startDate: dayFromNow(5) });
+      await svc.updateItem('SA-5', { reporter: 'an-agent', dueDate: dayFromNow(-20) });
+    });
+    return await withSetting(ctx, FOLDER, dir, async () => {
+      await runCommand(ctx, TAB_COMMAND);
+      const frame = await vaultTab(ctx, '.item[data-key="SA-1"]');
+      await groupBy(frame, 'none');
+      return fn(frame, write);
+    });
+  } finally {
+    await removeOtherVault(dir);
+  }
+}
+
+/** The keys of the rows or cards that show, by number. */
+const keysShown = async (frame) => (await frame.$$eval(':is(.item, .card)[data-key]', (els) => els.map((e) => e.dataset.key))).sort(byNumber);
+/** What the filters are set to, as the page shows them, and whether Clear Filters shows. */
+const filtersOn = (frame) =>
+  frame.evaluate(() => ({
+    types: [...document.querySelectorAll('#types [aria-pressed="true"]')].map((e) => e.dataset.type),
+    reporter: document.querySelector('#reporter').value,
+    later: document.querySelector('#later').getAttribute('aria-pressed') === 'true',
+    text: document.querySelector('#q').value,
+    clear: !document.querySelector('#clearFilters').hidden,
+  }));
+const NO_FILTER = { types: [], reporter: '', later: false, text: '', clear: false };
+
+function vaultFilterScenarios() {
+  return [
+    {
+      name: 'vault-tab-filter-type-reporter-later',
+      prompt: 'E2E vault tab filter type reporter later',
+      async run(ctx) {
+        await withPlannedVault(ctx, async (frame, write) => {
+          const open = ['SA-1', 'SA-2', 'SA-3', 'SA-4', 'SA-6'];
+          await becomes('the open items', () => keysShown(frame), open);
+          assert(same(await filtersOn(frame), NO_FILTER), `the filters start as ${JSON.stringify(await filtersOn(frame))}`);
+          assert(same(await frame.$$eval('#types .chip', (els) => els.map((e) => e.textContent)), ['Epic', 'Task', 'Bug']), 'the type chips are not the types the vault has');
+          assert(same(await frame.$$eval('#reporter option', (els) => els.map((e) => e.textContent)), ['Any reporter', 'an-agent', 'user']), `the reporters are ${JSON.stringify(await frame.$$eval('#reporter option', (els) => els.map((e) => e.textContent)))}`);
+
+          // One at a time.
+          await frame.click('#later');
+          await becomes('no item to do that starts later', () => keysShown(frame), ['SA-1', 'SA-2', 'SA-4', 'SA-6']);
+          await frame.click('#later');
+          await frame.selectOption('#reporter', 'user');
+          await becomes("user's items, however it is spelled", () => keysShown(frame), ['SA-1', 'SA-2', 'SA-3']);
+          await frame.selectOption('#reporter', '');
+          await frame.click('[data-type="bug"]');
+          await becomes('the bugs', () => keysShown(frame), ['SA-2', 'SA-3']);
+          await frame.click('[data-type="epic"]');
+          await becomes('the bugs and epics', () => keysShown(frame), ['SA-2', 'SA-3', 'SA-4']);
+
+          // Together, with the text, on both layouts.
+          await frame.selectOption('#reporter', 'user');
+          await becomes('the bugs and epics user asked for', () => keysShown(frame), ['SA-2', 'SA-3']);
+          await frame.click('#later');
+          await typeFilter(frame, 'plan');
+          await becomes('the one that all of them match', () => keysShown(frame), ['SA-2']);
+          const on = { types: ['epic', 'bug'], reporter: 'user', later: true, text: 'plan', clear: true };
+          assert(same(await filtersOn(frame), on), `the filters are ${JSON.stringify(await filtersOn(frame))}`);
+          assert(/^1 of 5 items$/.test(await frame.$eval('#summary', (e) => e.textContent)), `the count says ${await frame.$eval('#summary', (e) => e.textContent)}`);
+          await showAs(frame, 'cards');
+          await becomes('the same card', () => keysShown(frame), ['SA-2']);
+          assert(same(await filtersOn(frame), on), `with the cards the filters are ${JSON.stringify(await filtersOn(frame))}`);
+          await showAs(frame, 'list');
+          await becomes('the same row', () => keysShown(frame), ['SA-2']);
+
+          // They come back with the tab.
+          await openItemFromPalette(ctx, 'SA-6');
+          await itemPanel(ctx, 'SA-6');
+          await waitFor("the tab's page to go", () => frame.isDetached(), 10_000);
+          await tabs(ctx, 'Agent Vault').first().click();
+          const again = await vaultTab(ctx, '.item[data-key="SA-2"]');
+          await becomes('the same filters in the tab shown again', () => filtersOn(again), on);
+          await waitFor('the update to end', async () => !/Updating/.test(await again.$eval('#summary', (e) => e.textContent)), 15_000);
+
+          // One button clears them all, and the keyboard goes to the filter box.
+          await again.click('#clearFilters');
+          await becomes('every open item', () => keysShown(again), open);
+          await becomes('no filter', () => filtersOn(again), NO_FILTER);
+          await keyboardOn(ctx, again, 'q', 'in the filter box');
+
+          // Nothing matches: the message says the filters are why.
+          await again.click('[data-type="epic"]');
+          await again.selectOption('#reporter', 'user');
+          await waitFor('Nothing matches', async () => /Nothing matches\s*No item matches the filters\./.test(await again.$eval(TAB, (el) => el.textContent)), 5_000);
+          await again.click('.empty [data-action="clearFilters"]');
+          await becomes('every open item again', () => keysShown(again), open);
+
+          // The chosen reporter goes from the vault: back to any, not an empty list.
+          await again.selectOption('#reporter', 'an-agent');
+          await becomes("an-agent's open item", () => keysShown(again), ['SA-4']);
+          await write(async (svc) => {
+            await svc.updateItem('SA-4', { reporter: 'user' });
+            await svc.updateItem('SA-5', { reporter: 'user' });
+          });
+          await becomes('every open item once an-agent is gone', () => keysShown(again), open, 15_000);
+          await becomes('no filter by reporter', () => filtersOn(again), NO_FILTER);
+        });
+      },
+    },
+    {
+      name: 'vault-tab-due',
+      prompt: 'E2E vault tab due',
+      async run(ctx) {
+        await withPlannedVault(ctx, async (frame) => {
+          await frame.click('#closed');
+          await waitFor('the done item too', async () => (await tabKeys(frame)).includes('SA-5'), 5_000);
+          const unsorted = await tabKeys(frame);
+          const none = unsorted.filter((k) => ['SA-3', 'SA-4', 'SA-6'].includes(k));
+          await frame.click('[data-sort="due"]');
+          await becomes('the earliest due first, and none last', () => tabKeys(frame), ['SA-5', 'SA-1', 'SA-2', ...none]);
+          assert(same(await ariaSort(frame), [['due', 'ascending']]), `aria-sort is ${JSON.stringify(await ariaSort(frame))}`);
+          assert((await said(frame)) === 'Sorted by due date, earliest first', `a screen reader hears "${await said(frame)}"`);
+          await frame.click('[data-sort="due"]');
+          await becomes('the latest due first, and none last', () => tabKeys(frame), ['SA-2', 'SA-1', 'SA-5', ...none]);
+
+          /** An item's due date as it shows: its text, its warning icon, and whether it is all on screen. */
+          const due = (key) =>
+            frame.$eval(`:is(.item, .card)[data-key="${key}"]`, (row) => {
+              const el = row.querySelector('.due');
+              if (!el) return null;
+              const [r, box] = [el.getBoundingClientRect(), (el.closest('.c-due') ?? row).getBoundingClientRect()];
+              return { text: el.textContent.trim(), warns: !!el.querySelector('.codicon-warning'), whole: r.left >= box.left - 1 && r.right <= box.right + 1 && r.bottom <= box.bottom + 1 };
+            });
+          const check = async (where) => {
+            const want = {
+              'SA-1': { text: `${dayFromNow(-10)} overdue`, warns: true, whole: true },
+              'SA-2': { text: dayFromNow(10), warns: false, whole: true },
+              'SA-5': { text: dayFromNow(-20), warns: false, whole: true },
+              'SA-6': null,
+            };
+            for (const [key, w] of Object.entries(want)) assert(same(await due(key), w), `${key} ${where} says ${JSON.stringify(await due(key))}, not ${JSON.stringify(w)}`);
+          };
+          await check('in the list');
+          await showAs(frame, 'cards');
+          await frame.click(heading('done'));
+          await waitFor('Done to open', async () => (await cardKeys(frame, 'done')).includes('SA-5'), 5_000);
+          await check('on its card');
+          const cut = await frame.$$eval('.card', (els) => els.filter((e) => e.querySelector('.card-main').getBoundingClientRect().bottom > e.getBoundingClientRect().bottom + 1).map((e) => e.dataset.key));
+          assert(!cut.length, `these cards are too short for what they say: ${cut}`);
+        });
+      },
+    },
+    {
+      name: 'vault-cards-filter-while-saving',
+      prompt: 'E2E vault cards filter while saving',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write, dir) => {
+          await write(async (svc) => {
+            await svc.updateItem('SA-4', { reporter: 'e2e-one' });
+            await svc.updateItem('SA-5', { reporter: 'e2e-two' });
+          });
+          await waitFor('both reporters', async () => (await frame.$$('#reporter option')).length === 3, 15_000);
+          const lock = path.join(dir, '.write-lock');
+          try {
+            // Another program holds the vault's write lock, so the move waits.
+            mkdirSync(lock);
+            await frame.selectOption('#reporter', 'e2e-one');
+            await becomes('the one card', () => keysShown(frame), ['SA-4']);
+            await dragCard(ctx, frame, 'SA-4', 'in_progress', 60);
+            await becomes('SA-4 being saved', () => savingCards(frame), ['SA-4'], 2_000);
+            await frame.selectOption('#reporter', 'e2e-two');
+            await becomes('the other card', () => keysShown(frame), ['SA-5']);
+            await frame.click('#clearFilters');
+            await waitFor('SA-4 where it was dropped, still being saved', async () => (await inColumn(frame, 'SA-4', 'in_progress')) && same(await savingCards(frame), ['SA-4']), 2_000);
+          } finally {
+            rmSync(lock, { recursive: true, force: true });
+          }
+          await afterEdit(ctx, frame, 'SA-4 to be saved', async () => same(await savingCards(frame), []) && (await inColumn(frame, 'SA-4', 'in_progress')), 30_000);
+          assert((await itemOf(write, 'SA-4')).status === 'in_progress', 'the vault does not have the new status');
         });
       },
     },

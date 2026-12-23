@@ -1,4 +1,4 @@
-// The agent vault's editor tab: which rows and cards show, what a click on a column's heading asks for, where the arrow
+// The agent vault's editor tab: the filters only it has, which rows and cards show, what a click on a column's heading asks for, where the arrow
 // keys go among the cards, which columns take a dragged one, and where the keyboard goes after an edit. No DOM here: the
 // page loads it before vaultTab.js (as `window.SessionsVaultTabRows`), and test/vaultTabRows.test.js requires it as a module.
 // The order of the rows is the extension host's (src/vaultTabModel.ts); nothing here changes it.
@@ -6,6 +6,30 @@
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.SessionsVaultTabRows = factory();
 })(typeof self !== 'undefined' ? self : this, function () {
+  // ---------- the filters by type, reporter and later start, and what is overdue (SA-521) ----------
+
+  /** The day it is here, as the vault writes days (YYYY-MM-DD), so the two compare as text. */
+  function today(d = new Date()) {
+    const two = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+  }
+
+  /** Whether an item starts after `day`. As in the desktop app, only one still to do: any other has begun, or is over. */
+  const isLater = (row, day) => row.status === 'todo' && !!row.startDate && row.startDate > day;
+
+  /** Whether an open item was due before `day`. One due that day is not overdue yet. */
+  const isOverdue = (row, day) => !row.closed && !!row.dueDate && row.dueDate < day;
+
+  /** A reporter's name as the filter compares it: names that differ only in case are one. */
+  const foldName = (name) => String(name || '').trim().toLowerCase();
+
+  /** Whether a row passes: `types` to show (null for all), `reporter` (a folded name, or null for any) and `hideLater`. */
+  const passesFilters = (row, { types, reporter, hideLater, day }) =>
+    (!types || types.includes(row.type)) && (!reporter || foldName(row.reporter) === reporter) && !(hideLater && isLater(row, day));
+
+  /** The chosen reporter while one of `names` is still that person, otherwise null. */
+  const keepReporter = (reporter, names) => (reporter && names.some((n) => foldName(n) === reporter) ? reporter : null);
+
   /**
    * The sort after a click on `column`'s heading: one way, then the other, then unsorted (null). Ascending comes first,
    * but for Updated (newest first), and for Status while the rows are grouped by it, where ascending is how the groups
@@ -210,5 +234,5 @@
     clientY: Math.round(Math.min(Math.max(row.bottom, list.top), list.bottom)),
   });
 
-  return { nextSort, parentToggle, columnToggle, visibleRows, dropOn, visibleBoard, nextOnBoard, besideEdited, opensMenuOnMac, menuPoint };
+  return { today, isLater, isOverdue, foldName, passesFilters, keepReporter, nextSort, parentToggle, columnToggle, visibleRows, dropOn, visibleBoard, nextOnBoard, besideEdited, opensMenuOnMac, menuPoint };
 });

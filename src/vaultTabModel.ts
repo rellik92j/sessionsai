@@ -19,7 +19,7 @@ import { rowBuilder, statusLabel, statusOrder, VaultProjectChip, VaultRow } from
 export const TAB_GROUPS = ['none', 'status', 'parent'] as const;
 export type TabGroup = (typeof TAB_GROUPS)[number];
 
-export const TAB_COLUMNS = ['key', 'type', 'summary', 'status', 'priority', 'assignee', 'category', 'updated'] as const;
+export const TAB_COLUMNS = ['key', 'type', 'summary', 'status', 'priority', 'due', 'assignee', 'category', 'updated'] as const;
 export type TabColumn = (typeof TAB_COLUMNS)[number];
 
 export interface TabSort {
@@ -42,6 +42,11 @@ export interface TabRow extends VaultRow {
   closed: boolean;
   /** When the item last changed, as the vault has it (ISO). */
   updated?: string;
+  /** Who asked for the work, as written on the item. */
+  reporter?: string;
+  /** The day the work is meant to begin, and the day it is due (YYYY-MM-DD). The page compares them with its own today. */
+  startDate?: string;
+  dueDate?: string;
 }
 
 /** A row's place: its key, and how deep it sits under its parents (0 unless grouped by parent). */
@@ -83,6 +88,9 @@ export interface VaultTabModel {
   projects: VaultProjectChip[];
   /** Every item outside archived projects, in the snapshot's order. */
   rows: TabRow[];
+  /** The types the rows have, in core's order, and their reporters, for the filters (SA-521). */
+  types: string[];
+  reporters: string[];
   /** Each status's words. */
   statusLabels: Record<string, string>;
   /** Files core could not parse; the page says so rather than hide them. */
@@ -117,7 +125,41 @@ const bare = (i: Item): Item => ({ ...i, description: '', comments: [], links: [
 
 function tabRows(items: readonly Item[], ready: readonly Item[], dependencies: Dependencies, rules: TabRules): TabRow[] {
   const toRow = rowBuilder(ready, dependencies, rules);
-  return items.map((i) => ({ ...toRow(i), closed: rules.isClosed(i.status), ...(i.updated ? { updated: i.updated } : {}) }));
+  return items.map((i) => ({
+    ...toRow(i),
+    closed: rules.isClosed(i.status),
+    ...(i.updated ? { updated: i.updated } : {}),
+    ...(i.reporter ? { reporter: i.reporter } : {}),
+    ...(i.startDate ? { startDate: i.startDate } : {}),
+    ...(i.dueDate ? { dueDate: i.dueDate } : {}),
+  }));
+}
+
+/** The types `items` have, in core's order; one core does not know goes last. */
+export function typesOf(items: readonly Pick<Item, 'type'>[], rules: Pick<VaultRules, 'ITEM_TYPES'>): string[] {
+  const has = new Set<string>(items.map((i) => i.type));
+  const known: string[] = rules.ITEM_TYPES.filter((t) => has.has(t));
+  return [...known, ...[...has].filter((t) => !known.includes(t)).sort()];
+}
+
+/**
+ * The names `items` have as reporter, sorted. Names that differ only in case are one, in the spelling used most and then
+ * the first alphabetically, as the desktop app's own list has them.
+ */
+export function reportersOf(items: readonly Pick<Item, 'reporter'>[]): string[] {
+  const people = new Map<string, Map<string, number>>();
+  for (const i of items) {
+    const name = i.reporter?.trim();
+    if (!name) {
+      continue;
+    }
+    const spellings = people.get(name.toLowerCase()) ?? new Map<string, number>();
+    spellings.set(name, (spellings.get(name) ?? 0) + 1);
+    people.set(name.toLowerCase(), spellings);
+  }
+  return [...people.values()]
+    .map((spellings) => [...spellings].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0][0])
+    .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
 }
 
 /** A grouping and sort as the page sent them, checked against the known ones; anything else falls back to the default. */
@@ -217,6 +259,8 @@ export function buildTabModel(base: VaultTabBase, view: TabView): VaultTabModel 
   return {
     projects: base.projects,
     rows: base.rows,
+    types: typesOf(base.items, base.rules),
+    reporters: reportersOf(base.items),
     statusLabels: Object.fromEntries(statusOrder(base.rules).map((s) => [s, statusLabel(s)])),
     errors: base.errors,
     view,
@@ -339,6 +383,8 @@ function sortValue(column: TabColumn, rules: TabRules): (item: Item) => string |
       const of = rank(rules.PRIORITIES);
       return (i) => of(i.priority);
     }
+    case 'due':
+      return (i) => i.dueDate || undefined;
     case 'updated':
       return (i) => {
         const t = Date.parse(i.updated ?? '');

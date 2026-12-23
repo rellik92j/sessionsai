@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 const { buildVaultView } = require('../out/vaultItems');
-const { arrange, buildBoard, buildTabBase, buildTabModel, DEFAULT_TAB_VIEW, editedWords, parseTabView, pickStart, TAB_COLUMNS, TAB_GROUPS, withItems } = require('../out/vaultTabModel');
+const { arrange, buildBoard, buildTabBase, buildTabModel, DEFAULT_TAB_VIEW, editedWords, parseTabView, pickStart, reportersOf, TAB_COLUMNS, TAB_GROUPS, typesOf, withItems } = require('../out/vaultTabModel');
 const { visibleRows, parentToggle } = require('../media/vaultTabRows.js');
 const { makeBigVault } = require('./helpers/bigVault');
 
@@ -40,7 +40,7 @@ const order = (items, group, column, dir) => keysOf(arrange(base(items), { group
 
 test('a row is the sidebar\'s row, with whether it is closed and when it was updated', () => {
   const items = [
-    item('AA-1', { status: 'in_progress', assignee: 'ext-worker@a-branch', category: 'ui', labels: ['one'], dependsOn: ['AA-2', 'AA-9'], updated: '2026-02-03T04:05:06.000Z' }),
+    item('AA-1', { status: 'in_progress', assignee: 'ext-worker@a-branch', category: 'ui', labels: ['one'], dependsOn: ['AA-2', 'AA-9'], updated: '2026-02-03T04:05:06.000Z', reporter: 'user', startDate: '2026-02-01', dueDate: '2026-03-01' }),
     item('AA-2', { type: 'bug', priority: 'high' }),
     item('AA-3', { status: 'done', updated: undefined }),
     item('ARC-1'),
@@ -62,7 +62,12 @@ test('a row is the sidebar\'s row, with whether it is closed and when it was upd
     ready: false,
     closed: false,
     updated: '2026-02-03T04:05:06.000Z',
+    reporter: 'user',
+    startDate: '2026-02-01',
+    dueDate: '2026-03-01',
   });
+  assert.ok(!['reporter', 'startDate', 'dueDate'].some((f) => f in model.rows[1]));
+  assert.deepEqual([model.types, model.reporters], [['task', 'bug'], ['user']]);
   assert.equal(model.rows[1].ready, true);
   assert.equal(model.rows[2].closed, true);
   assert.ok(!('updated' in model.rows[2]));
@@ -87,9 +92,9 @@ test('by status, unsorted, the groups and rows are the sidebar\'s', () => {
 
 test('every column sorts both ways', () => {
   const items = [
-    item('AA-10', { type: 'bug', summary: 'beta 10', status: 'done', priority: 'low', assignee: 'zed', category: 'ui', updated: '2026-03-01T00:00:00.000Z' }),
-    item('AA-9', { type: 'epic', summary: 'Beta 9', status: 'in_progress', priority: 'highest', assignee: 'Amy', category: 'data', updated: '2026-01-01T00:00:00.000Z' }),
-    item('BB-1', { type: 'subtask', summary: 'alpha', status: 'todo', priority: 'high', assignee: 'bob', category: 'docs', updated: '2026-02-01T00:00:00.000Z' }),
+    item('AA-10', { type: 'bug', summary: 'beta 10', status: 'done', priority: 'low', assignee: 'zed', category: 'ui', dueDate: '2027-01-02', updated: '2026-03-01T00:00:00.000Z' }),
+    item('AA-9', { type: 'epic', summary: 'Beta 9', status: 'in_progress', priority: 'highest', assignee: 'Amy', category: 'data', dueDate: '2026-02-10', updated: '2026-01-01T00:00:00.000Z' }),
+    item('BB-1', { type: 'subtask', summary: 'alpha', status: 'todo', priority: 'high', assignee: 'bob', category: 'docs', dueDate: '2026-11-09', updated: '2026-02-01T00:00:00.000Z' }),
   ];
   const expected = {
     key: ['AA-9', 'AA-10', 'BB-1'],
@@ -97,6 +102,7 @@ test('every column sorts both ways', () => {
     summary: ['BB-1', 'AA-9', 'AA-10'],
     status: ['AA-9', 'BB-1', 'AA-10'],
     priority: ['AA-9', 'BB-1', 'AA-10'],
+    due: ['AA-9', 'BB-1', 'AA-10'],
     assignee: ['AA-9', 'BB-1', 'AA-10'],
     category: ['AA-9', 'BB-1', 'AA-10'],
     updated: ['AA-9', 'BB-1', 'AA-10'],
@@ -115,7 +121,22 @@ test('empty values go last both ways, ties keep the unsorted order, unknown valu
   assert.deepEqual(order(items, 'none', 'assignee', 'desc'), ['AA-1', 'AA-4', 'AA-5', 'AA-3', 'AA-2']);
   const dates = [item('AA-1', { updated: undefined }), item('AA-2', { updated: 'not a date' }), item('AA-3')];
   assert.deepEqual(order(dates, 'none', 'updated', 'desc'), ['AA-3', 'AA-1', 'AA-2']);
+  const due = [item('AA-1'), item('AA-2', { dueDate: '2026-05-01' }), item('AA-3'), item('AA-4', { dueDate: '2026-04-30' })];
+  assert.deepEqual(order(due, 'none', 'due', 'asc'), ['AA-4', 'AA-2', 'AA-1', 'AA-3']);
+  assert.deepEqual(order(due, 'none', 'due', 'desc'), ['AA-2', 'AA-4', 'AA-1', 'AA-3']);
   assert.deepEqual(order([item('AA-1', { priority: 'someday' }), item('AA-2', { priority: 'lowest' })], 'none', 'priority', 'asc'), ['AA-2', 'AA-1']);
+});
+
+test('the filters offer the types and reporters the vault has (SA-521)', () => {
+  assert.deepEqual(typesOf([{ type: 'subtask' }, { type: 'spike' }, { type: 'epic' }, { type: 'subtask' }], rules), ['epic', 'subtask', 'spike'], "in core's order, an unknown one last");
+  assert.deepEqual(typesOf([], rules), []);
+  const names = (...list) => reportersOf(list.map((reporter) => ({ reporter })));
+  assert.deepEqual(names('user', 'Zed', undefined, '', '  ', 'amy'), ['amy', 'user', 'Zed']);
+  assert.deepEqual(names('john doe', 'John Doe', ' John Doe '), ['John Doe'], 'the spelling used most');
+  assert.deepEqual(names('Sam', 'sam'), ['sam', 'Sam'].sort((a, b) => a.localeCompare(b)).slice(0, 1), 'a tie: the first alphabetically');
+  // An archived project's are not offered: its items never show.
+  const model = buildTabModel(base([item('AA-1', { reporter: 'user' }), item('ARC-1', { type: 'epic', reporter: 'an-old-agent' })]), DEFAULT_TAB_VIEW);
+  assert.deepEqual([model.types, model.reporters], [['task'], ['user']]);
 });
 
 test('by status, a column sorts within each group, and Status turns the groups round', () => {
