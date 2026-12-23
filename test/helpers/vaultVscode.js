@@ -28,6 +28,7 @@ function fakeVscode(ui) {
       withProgress: (_opts, fn) => fn(),
       createWebviewPanel: () => {
         const on = {};
+        let closed = false;
         const panel = {
           visible: true,
           posts: [],
@@ -40,7 +41,11 @@ function fakeVscode(ui) {
           },
           onDidChangeViewState: (fn) => void (on.viewState = fn),
           onDidDispose: (fn) => void (on.dispose = fn),
+          // As VS Code's does, it throws once the panel is closed.
           get active() {
+            if (closed) {
+              throw new Error('Webview is disposed');
+            }
             return panel.visible;
           },
           revealed: 0,
@@ -59,6 +64,7 @@ function fakeVscode(ui) {
           },
           close() {
             panel.visible = false;
+            closed = true;
             on.dispose();
           },
         };

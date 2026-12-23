@@ -52,13 +52,13 @@ export interface PickStart {
   known: KnownValues;
 }
 
-/** The list an edit was asked for in, whose rows can be older than the vault open now. */
+/** The panel or list an edit was asked for in. */
 export interface EditFrom {
-  /** The folder of the vault the row was drawn from. */
-  root: string;
+  /** For a list, whose rows can be older than the vault open now: the folder of the vault the row was drawn from. */
+  root?: string;
   /**
-   * Gives the list the keyboard. Called when a question has been answered: one asked just after a picker closed can
-   * leave the keyboard on the webview's outer frame, where no key reaches the page.
+   * Gives the panel or list the keyboard. Called when a question has been answered: one asked just after a picker
+   * closed can leave the keyboard on the webview's outer frame, where no key reaches the page.
    */
   focus: () => void;
 }
@@ -76,8 +76,8 @@ export class VaultItemEditor {
    * the save. The edit belongs to the vault open when it began: see `ItemEdit.checkVault()`. One refused because another
    * edit of the item is running shows no warning: its caller says so.
    *
-   * `from` is for a list. The edit is refused when another vault than its rows' is open, which can have an item with the
-   * same key. It waits for a vault still opening, since a list shown again draws its rows before that.
+   * `from.root` is for a list. The edit is refused when another vault than its rows' is open, which can have an item
+   * with the same key. It waits for a vault still opening, since a list shown again draws its rows before that.
    */
   async edit(key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, from?: EditFrom): Promise<Outcome> {
     if (this.editing.has(key)) {
@@ -87,12 +87,12 @@ export class VaultItemEditor {
     let result: Outcome;
     let hold: Disposable | undefined;
     try {
-      if (from) {
+      if (from?.root !== undefined) {
         hold = this.deps.host.acquire();
         await this.deps.host.whenSettled();
       }
       const began = this.deps.host.state;
-      if (from && 'root' in began && began.root !== from.root) {
+      if (from?.root !== undefined && 'root' in began && began.root !== from.root) {
         throw new Error('The agent vault folder changed since this item was shown. Nothing was changed.');
       }
       if (began.kind !== 'open') {

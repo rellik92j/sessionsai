@@ -388,7 +388,15 @@ class ItemPanel {
 
   /** Runs one edit of the panel's item, and tells the page how it ended. */
   private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>): Promise<void> {
-    this.postEdit(op, await this.editor.edit(this.key, op, run));
+    this.postEdit(op, await this.editor.edit(this.key, op, run, { focus: () => this.takeKeyboard() }));
+  }
+
+  /** After a question, if the panel is still the tab in front: see `EditFrom.focus`. */
+  private takeKeyboard(): void {
+    // A closed panel throws when it is asked whether it is active, which would fail the edit.
+    if (!this.disposed && this.panel.active) {
+      this.panel.reveal();
+    }
   }
 
   private postEdit(op: EditOp, result: Outcome): void {

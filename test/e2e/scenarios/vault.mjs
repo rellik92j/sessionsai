@@ -1051,6 +1051,8 @@ const scenarios = [
         const ask = await modal(ctx, `e2e-assignee holds ${key}`);
         await ask.locator('.monaco-button', { hasText: /^Unassign$/ }).click();
         await waitFor('the file to have no assignee', async () => (await onDisk(ctx, key)).assignee === undefined, 15_000);
+        // A question asked just after a picker closed can leave the keyboard on the webview's outer frame (SA-516).
+        await waitForKeyboard(ctx, () => frame, 'the panel to have the keyboard back after the question', Date.now(), 10_000);
 
         // The summary, inline: Enter saves; a second edit, Escape, saves nothing.
         await frame.dblclick('h1.summary');
