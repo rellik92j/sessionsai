@@ -1149,6 +1149,18 @@ The `vault-cards-*` scenarios cover the guide's "The items as cards" (SA-497), i
 | `vault-cards-hidden-and-back` | On the long vault, with lanes, a filter, Done open, and the cards scrolled away from the one with the keyboard: another tab in front, then back, and all of it is as it was. |
 | `vault-cards-narrow` | On the long vault with an editor group beside the tab: the columns keep their width and scroll sideways, no heading is cut off, and cards line up with their headings. The arrows bring the next column in. A change on disk scrolls neither way, and opening a column off to the side brings it in. |
 
+These cover the guide's "Changing an item from its row or card" (SA-498), in the same tab. They are on the long vault, but
+for `vault-tab-edit-refused`, whose own item on the seeded vault is deleted afterwards. A wait for an edit that runs out
+gives the picker, the toasts, what a screen reader heard and where the keyboard is.
+
+| Name | What it checks |
+|---|---|
+| `vault-tab-row-menu` | A right-click opens the five entries and takes the keyboard to its row, and Escape gives it back. Shift+F10, Change Status…: only the workflow's moves; SA-12 moves to In Progress with the keyboard on it, and a screen reader hears so. Moved back to To Do by mouse, it stays at the same height on screen. Open Item opens its panel. |
+| `vault-cards-menu` | The Menu key on a card, Change Priority…. A card moved to an open column keeps the keyboard, whole on screen. Moved into the collapsed Done, the last card of a column leaves the keyboard on the column's heading, and any other on the card after it, with nothing scrolled. |
+| `vault-tab-edit-refused` | The outside writer moves the item while the status picker is open: nothing is written, and the picker asks again from the new status. The folder setting changes while DEMO-1's priority picker is open, to a vault with a DEMO-1 of its own: a warning, and neither file is written. |
+| `vault-tab-edit-leaves-filter` | With a filter on: SA-3 unassigned, after its question, leaves the filter, and the keyboard goes to the next row. SA-6's label unticked leaves nothing to match, and the keyboard goes to the filter box. |
+| `vault-tab-nothing-matches-keyboard` | SA-509, in the list and then in the cards. The only match has the keyboard and is changed on disk, or deleted: the keyboard goes to the filter box, and stays there when a match comes back. A project chip that has the keyboard keeps it. |
+
 ## Writing a scenario
 
 Add an entry to `scenarios` in the area's module under `test/e2e/scenarios/` (or make a new area, above):

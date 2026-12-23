@@ -5,6 +5,10 @@
 // The same items show as cards in status columns too (SA-497), which the toolbar's switch changes to. The host sends the
 // cards' order with the rows, so nothing is asked for then. Both are drawn in #list, one at a time. A change on disk
 // never scrolls the cards; what the user does themselves (`renderForUser`) brings the card or heading they were on back.
+//
+// A right-click on a row or card, and Shift+F10 or the Menu key, open VS Code's own menu (SA-498), which package.json
+// contributes. `data-vscode-context` on the row says which item, and on #list which vault. The host makes the edit, and
+// its message then says which item was edited (`edited`).
 (function () {
   const vscode = acquireVsCodeApi();
   const F = window.SessionsVaultFilter;
@@ -67,6 +71,8 @@
   /** A row of the list or a card, and a heading that opens and closes what is under it. */
   const ROW = ':is(.item, .card)[data-key]';
   const HEADING = ':is(.group-header, .col-head)';
+  /** What VS Code's right-click menu is told of a row or card. */
+  const menuContext = (key) => `data-vscode-context="${esc(JSON.stringify({ webviewSection: 'vaultItem', vaultItemKey: key, preventDefaultContextMenuItems: true }))}"`;
 
   const app = document.getElementById('app');
   app.innerHTML = `
@@ -114,6 +120,8 @@
     header: HEADING,
     within: '.start-worker',
     board: () => layout === 'cards',
+    // Nothing matches the filter: the box it is typed in, which stays when a match comes back.
+    whenEmpty: () => ($toolbar.hidden ? null : $q),
     // The column headings stay at the top, and under them the heading of the row's group, or of the card's lane.
     covered: (el) =>
       el.matches('.col-head') ? 0 : headHeight() + ((!el.dataset.toggle && el.closest('.group, .lane')?.querySelector('.group-header, .lane-head')?.offsetHeight) || 0),
@@ -163,7 +171,7 @@
         : `<i class="codicon codicon-chevron-${e.expanded ? 'down' : 'right'} twisty" data-twist aria-hidden="true"></i>`;
     const inside = e.inside ? `<span class="inside" title="${esc(`${e.inside} item${e.inside === 1 ? '' : 's'} under it`)}">${e.inside}</span>` : '';
     const cell = (column, html, cls = '') => `<div role="gridcell" class="c-${column}${cls}">${html}</div>`;
-    return `<div class="item${e.context ? ' context' : ''}" role="row" tabindex="-1" data-key="${esc(r.key)}" data-status="${esc(r.status)}"${tree ? ` aria-level="${level ?? e.depth + 1}"` : ''}${e.expanded === undefined ? '' : ` aria-expanded="${e.expanded}"`}>${[
+    return `<div class="item${e.context ? ' context' : ''}" role="row" tabindex="-1" data-key="${esc(r.key)}" data-status="${esc(r.status)}" ${menuContext(r.key)}${tree ? ` aria-level="${level ?? e.depth + 1}"` : ''}${e.expanded === undefined ? '' : ` aria-expanded="${e.expanded}"`}>${[
       cell('key', esc(r.key)),
       cell('type', typeHtml(r)),
       cell(
@@ -235,7 +243,7 @@
     const people = `${r.ready ? '<span class="ready-chip" title="Ready to be picked up">Ready</span>' : ''}${assigneeHtml(r)}${P.waitingChip(r)}`;
     const labels = labelsHtml(r.labels);
     const lines = [people, labels].filter(Boolean);
-    return `<div class="card lines-${lines.length}${r.ready ? ' ready' : ''}" role="row" tabindex="-1" data-key="${esc(key)}" data-status="${esc(r.status)}">
+    return `<div class="card lines-${lines.length}${r.ready ? ' ready' : ''}" role="row" tabindex="-1" data-key="${esc(key)}" data-status="${esc(r.status)}" ${menuContext(key)}>
       <div class="card-main" role="gridcell">
         <div class="card-top"><span class="card-key">${esc(key)}</span>${typeHtml(r)}${priorityHtml(r)}</div>
         <div class="card-text" title="${esc(r.summary)}">${esc(r.summary)}</div>
@@ -305,6 +313,44 @@
     if (el) place.reveal(el);
   }
 
+  /** The keys drawn in the group or column `el` is in, in every lane, and the key its heading is toggled by. */
+  function drawnBeside(el) {
+    const column = el.closest('.cell')?.dataset.column;
+    const group = el.closest('.group')?.dataset.group;
+    const inside = column ? `.cell[data-column="${CSS.escape(column)}"]` : group ? `.group[data-group="${CSS.escape(group)}"]` : '.group';
+    return { inside, toggle: column ? R.columnToggle(column) : group, keys: [...$list.querySelectorAll(`${inside} ${ROW}`)].map((x) => x.dataset.key) };
+  }
+
+  /**
+   * Draws again after an edit of `key` made here. The row or card keeps the keyboard wherever it went, and a card is
+   * brought into view if it was in view before. When it is no longer drawn (its group is collapsed, or it left the
+   * filter), the keyboard goes to the one beside it, or to the group's heading, and nothing scrolls.
+   */
+  function renderEdited(key) {
+    const drawn = () => $list.querySelector(`${ROW}[data-key="${CSS.escape(key)}"]`);
+    const was = drawn();
+    const beside = was && drawnBeside(was);
+    let follow = false;
+    place.redraw(draw, (mark) => {
+      if (mark.key !== key || !beside) return mark;
+      if (drawn()) {
+        follow = !!mark.seen;
+        return mark;
+      }
+      const now = new Set([...$list.querySelectorAll(`${beside.inside} ${ROW}`)].map((x) => x.dataset.key));
+      const next = R.besideEdited(beside.keys, key, now);
+      const el = next
+        ? $list.querySelector(`${beside.inside} ${ROW}[data-key="${CSS.escape(next)}"]`)
+        : beside.toggle && $list.querySelector(`[data-toggle="${CSS.escape(beside.toggle)}"]`);
+      if (!el) return { ...mark, seen: undefined };
+      const { top, ...to } = place.markOf(el);
+      current = to;
+      return { ...to, seen: undefined };
+    });
+    markCurrent();
+    if (follow && layout === 'cards') place.reveal(drawn());
+  }
+
   let messageShown = '';
   /** A message in place of the rows. Drawn again only when it changes, so its button keeps the focus. */
   function showMessage(html) {
@@ -322,6 +368,7 @@
       return;
     }
     const model = state.model;
+    $list.dataset.vscodeContext = JSON.stringify({ vaultRoot: state.root });
     P.drawProjects($projects, model.projects, projects);
     $('errors').innerHTML = P.errorsLine(model.errors);
     for (const b of document.querySelectorAll('[data-layout]')) b.setAttribute('aria-pressed', String(b.dataset.layout === layout));
@@ -571,6 +618,11 @@
 
   $list.addEventListener('keydown', (e) => {
     const el = e.target.closest(`${ROW}, ${HEADING}`);
+    if (el?.dataset.key && R.opensMenuOnMac(e, navigator.platform)) {
+      e.preventDefault();
+      el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, view: window, ...R.menuPoint(el.getBoundingClientRect(), $list.getBoundingClientRect()) }));
+      return;
+    }
     if (!el || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
     const onButton = e.target !== el;
     if (e.key === 'Enter' || e.key === ' ') {
@@ -624,6 +676,8 @@
 
   // ---------- the host's messages ----------
 
+  /** The edit whose rows have come but are not drawn yet, since an order asked for is still on its way. */
+  let edited = null;
   let restored = false;
   /** The scroll position and the row that had the focus come back once, with the first rows after the page loads. */
   function restore() {
@@ -643,6 +697,7 @@
     const before = state?.kind === 'open' ? state.model.view : undefined;
     if (msg.type === 'state') {
       state = msg.state;
+      edited = msg.edited ?? edited;
       if (state.kind === 'open') {
         rows = new Map(state.model.rows.map((r) => [r.key, r]));
         projects = F.keepProjects(projects, state.model.projects.map((p) => p.key));
@@ -655,10 +710,14 @@
       if (msg.seq !== asked) return;
       view = state.model.view;
     }
-    render();
+    const done = edited;
+    edited = null;
+    if (done && state.kind === 'open') renderEdited(done.key);
+    else render();
     if (state.kind !== 'open') return;
     restore();
-    if (before) announce(before, view);
+    if (done) $('say').textContent = done.say;
+    else if (before) announce(before, view);
   });
 
   // "3h ago" gets older with nothing else to redraw it.

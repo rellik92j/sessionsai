@@ -7,7 +7,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const Module = require('module');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 
 const EXT = path.join(__dirname, '..');
@@ -15,6 +14,7 @@ const HOST = path.join(EXT, BUNDLED_HOST_PATH);
 const RULES = path.join(EXT, BUNDLED_RULES_PATH);
 const { VaultService } = require(HOST);
 const { makeBigVault } = require('./helpers/bigVault');
+const { withFakeVscode } = require('./helpers/vaultVscode');
 
 const temps = [];
 test.after(() => {
@@ -23,75 +23,8 @@ test.after(() => {
   }
 });
 
-/**
- * What the panel uses of VS Code. `ui.pick` answers a picker from its rows, and `ui.confirm` a modal question from its
- * action; `ui.panels` are the panels made, and `ui.warnings` the warnings shown.
- */
-function fakeVscode(ui) {
-  class ThemeIcon {
-    constructor(id) {
-      this.id = id;
-    }
-  }
-  return {
-    ThemeIcon,
-    ViewColumn: { Active: -1 },
-    ProgressLocation: { Notification: 15 },
-    Uri: { joinPath: (base, ...parts) => ({ fsPath: path.join(base.fsPath, ...parts) }) },
-    workspace: { getConfiguration: () => ({ get: (_k, d) => d }) },
-    commands: { executeCommand: async () => undefined },
-    window: {
-      showWarningMessage: async (m, opts, action) => (opts?.modal ? ui.confirm?.(action, m) : void ui.warnings.push(m)),
-      showInformationMessage: async () => undefined,
-      showInputBox: async () => ui.input,
-      showQuickPick: async (rows) => ui.pick?.(rows),
-      withProgress: (_opts, fn) => fn(),
-      createWebviewPanel: () => {
-        const on = {};
-        const panel = {
-          visible: true,
-          posts: [],
-          webview: {
-            html: '',
-            cspSource: 'vscode-resource:',
-            asWebviewUri: (u) => u.fsPath,
-            onDidReceiveMessage: (fn) => void (on.message = fn),
-            postMessage: async (m) => void panel.posts.push(m),
-          },
-          onDidChangeViewState: (fn) => void (on.viewState = fn),
-          onDidDispose: (fn) => void (on.dispose = fn),
-          reveal() {},
-          // As the page does, with the vault the text was started in (SA-482): `ui.root`, unless the message says.
-          send: (msg) => on.message({ root: ui.root, ...msg }),
-          hide() {
-            panel.visible = false;
-            on.viewState();
-          },
-          close() {
-            panel.visible = false;
-            on.dispose();
-          },
-        };
-        ui.panels.push(panel);
-        return panel;
-      },
-    },
-  };
-}
-
 const ui = { panels: [], warnings: [], pick: undefined, input: undefined, confirm: undefined };
-const { VaultItemPanels } = (() => {
-  const vscode = fakeVscode(ui);
-  const originalLoad = Module._load;
-  Module._load = function (request, ...rest) {
-    return request === 'vscode' ? vscode : originalLoad.call(this, request, ...rest);
-  };
-  try {
-    return require('../out/vaultItemPanel');
-  } finally {
-    Module._load = originalLoad;
-  }
-})();
+const { VaultItemPanels } = withFakeVscode(ui, () => require('../out/vaultItemPanel'));
 
 async function makeVault() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-panel-'));
@@ -426,6 +359,93 @@ test('text started in one vault goes to another only when the user agrees, and i
     assert.deepEqual(ui.warnings, []);
   } finally {
     ui.confirm = undefined;
+    await s.host.dispose();
+  }
+});
+
+/** Runs `change(svc)` on a vault as another program would. */
+async function byAnotherWriter(root, change) {
+  const svc = new VaultService({ log: () => undefined });
+  try {
+    await svc.open(root);
+    await change(svc);
+  } finally {
+    await svc.close();
+  }
+}
+
+test('a priority or an assignee another writer changed while it was being chosen is replaced only when the user agrees (SA-498)', async () => {
+  const s = await setup();
+  const asked = [];
+  try {
+    const p = await s.open();
+    const send = async (type) => {
+      const n = p.posts.length;
+      asked.length = 0;
+      p.send({ type });
+      await waitFor(() => p.posts.slice(n).some((m) => m.type === 'editResult'), `${type} to be answered`);
+      return p.posts.slice(n).find((m) => m.type === 'editResult').outcome;
+    };
+    /** Answers the picker with `match`, after another writer has made `change`. */
+    const lateThan = (change, match) => async (rows) => {
+      await byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', change));
+      return rows.find(match);
+    };
+    for (const { type, other, match, action, question, kept, saved } of [
+      {
+        type: 'pickPriority',
+        other: { priority: 'low' },
+        match: (r) => r.priority === 'high',
+        action: 'Set Anyway',
+        question: /^SA-1's priority changed to Low while you were choosing\. Set it to High anyway\?$/,
+        kept: /^priority: low$/m,
+        saved: /^priority: high$/m,
+      },
+      {
+        type: 'pickAssignee',
+        other: { assignee: 'another-agent' },
+        match: (r) => r.value === 'other',
+        action: 'Change Anyway',
+        question: /^SA-1's assignee changed to another-agent while you were choosing\. Assign it to a-synthetic-agent anyway\?$/,
+        kept: /^assignee: another-agent$/m,
+        saved: /^assignee: a-synthetic-agent$/m,
+      },
+    ]) {
+      for (const agree of [false, true]) {
+        await byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', { priority: 'medium', assignee: null }));
+        await waitFor(() => s.host.item('SA-1').priority === 'medium' && !s.host.item('SA-1').assignee, 'the item to be as it began');
+        ui.pick = lateThan(other, match);
+        ui.input = 'a-synthetic-agent';
+        ui.confirm = (a, m) => (asked.push([a, m]), agree ? a : undefined);
+        assert.equal(await send(type), agree ? 'saved' : 'cancelled', type);
+        assert.equal(asked.length, 1, `${type}: one question`);
+        assert.equal(asked[0][0], action);
+        assert.match(asked[0][1], question);
+        assert.match(itemFile(s.root), agree ? saved : kept);
+      }
+    }
+    assert.deepEqual(ui.warnings, []);
+  } finally {
+    ui.confirm = undefined;
+    ui.input = undefined;
+    await s.host.dispose();
+  }
+});
+
+test('an item deleted while an edit of it was open is said to be gone, and nothing is written (SA-498)', async () => {
+  const s = await setup();
+  try {
+    const p = await s.open();
+    ui.pick = async (rows) => {
+      await byAnotherWriter(s.root, (svc) => svc.deleteItem('SA-1'));
+      return rows.find((r) => r.priority === 'high');
+    };
+    p.send({ type: 'pickPriority' });
+    await waitFor(() => ui.warnings.length, 'the refusal');
+    assert.deepEqual(ui.warnings, ['Could not change the priority of SA-1: SA-1 is no longer in the vault.']);
+    assert.equal(p.posts.find((m) => m.type === 'editResult').outcome, 'failed');
+    assert.equal(fs.existsSync(path.join(s.root, 'items', 'SA-1.md')), false);
+  } finally {
     await s.host.dispose();
   }
 });

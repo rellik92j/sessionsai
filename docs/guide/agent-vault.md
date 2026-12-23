@@ -75,6 +75,7 @@ The columns are **Key**, **Type**, **Summary**, **Status**, **Priority**, **Assi
 - **Done and disregarded items:** grouped by status, **Done** and **Disregard** start collapsed. Otherwise these items are hidden until you click **Show done and disregarded**. If a filter also matches hidden ones, a line says how many, with **Show**.
 - **Filter:** the filter box and the project chips work as they do in the view. Grouped by **Parent**, an item that shows keeps the parents above it. A parent that doesn't match the filter, or is done, is dimmed: it shows for context and isn't counted.
 - **Open an item:** click its row, or press **Enter** on it. The arrow keys, **Home**, **End**, **Page Up** and **Page Down** move between rows. **Left** and **Right** close and open a group or a parent, and **Tab** goes from a ready row to its **Start a Worker** button.
+- **Change an item:** right-click its row. See [Changing an item from its row or card](#changing-an-item-from-its-row-or-card).
 
 In a narrow tab, Type, Status and Priority show only their icons, and Assignee only the role. Hover over one for its name. In a very narrow tab the list scrolls sideways.
 
@@ -90,10 +91,25 @@ A card shows the item's key, type, priority, summary, assignee and labels, and t
 - **Lane per project:** with more than one project, this button gives each project's cards a lane of their own, under the project's name. A collapsed column then says in each lane how many items it holds there.
 - **Filter:** the filter box and the project chips are the list's own, and keep what you chose when you change between the two. Each column's number counts the items that match.
 - **Open an item:** click its card, or press **Enter** on it. **Up** and **Down** move through a column, up to its heading, where **Enter** opens or collapses the column. **Left** and **Right** go to the column beside it: to the card level with yours, or to the heading if there is no card there. **Home**, **End**, **Page Up** and **Page Down** move within the column, and **Tab** goes from a ready card to its **▷** button.
+- **Change an item:** right-click its card. See [Changing an item from its row or card](#changing-an-item-from-its-row-or-card).
 
 In a narrow tab the columns keep their width and scroll sideways.
 
-When an agent changes an item, its card moves to its new column and the cards stay scrolled where you left them. The card you were on keeps the keyboard focus. Changing between **List** and **Cards**, filtering, or changing the lanes brings that card back into view. Cards can't be dragged: to change an item's status, open it.
+When an agent changes an item, its card moves to its new column and the cards stay scrolled where you left them. The card you were on keeps the keyboard focus. Changing between **List** and **Cards**, filtering, or changing the lanes brings that card back into view. Cards can't be dragged: to change an item's status, right-click its card.
+
+### Changing an item from its row or card
+
+In the vault's editor tab, right-click a row or card to change its item without opening it:
+
+- **Open Item** opens the item's panel, as a click does.
+- **Change Status…** offers the moves the vault's workflow allows from the item's status.
+- **Change Priority…**, **Assign…** and **Labels…** open the same lists as in the item's panel, and work as [Editing an item](#editing-an-item) describes.
+
+From the keyboard, press **Shift+F10** or the **Menu** key on a row or card. The **Agent Vault** view in the sidebar doesn't have this menu.
+
+The row or card shows the new value once it is saved, and keeps the keyboard focus if it moves to another group or column. If it no longer shows, because it went into a collapsed **Done** or no longer matches the filter, the focus goes to the next one in its group or column. With none left there, it goes to the group's heading. If nothing matches the filter any more, it goes to the filter box.
+
+If the change can't be saved, a warning says why and the item stays as it was.
 
 ## The item panel
 
@@ -120,7 +136,7 @@ The panel follows the item as agents write to it. If the item is deleted or move
 
 ## Editing an item
 
-You can change an item from its panel. Each change is written to the vault straight away, the same way an agent's change is, and the item's other fields are left as they are.
+You can change an item from its panel, and its status, priority, assignee and labels also [from its row or card](#changing-an-item-from-its-row-or-card). Each change is written to the vault straight away, the same way an agent's change is, and the item's other fields are left as they are.
 
 - **Status:** click the status chip. The list offers only the moves the vault's workflow allows from the item's current status. For example, a to-do item can't go straight to In review.
 - **Priority:** click the priority chip and pick one.
@@ -137,7 +153,7 @@ If the vault refuses a change, the panel shows the vault's reason.
 The vault belongs to the agents, and they may write to an item while you edit it. The panel tries not to overwrite their changes by accident:
 
 - If the item's status changes while the status list is open, nothing is written, and the list opens again with the moves from the new status.
-- If the priority or assignee changes while you choose, the panel asks before it replaces it.
+- If the priority or assignee changes while you choose, you are asked before it is replaced.
 - If the summary or description changes while you edit it, your draft stays, and the new text on disk is shown under the editor. **Save** then asks before it overwrites the new text.
 - An agent's change arriving while you type never clears what you have typed. A draft also survives switching to another tab and back.
 
