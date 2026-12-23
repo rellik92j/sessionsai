@@ -1368,6 +1368,50 @@
       }
     }
 
+    // ---------- the keyboard on a waiting card when the whole page is loaded again (SA-517) ----------
+
+    // The first tool call in a session's log does that. The page that goes writes down which control had the keyboard as
+    // it goes, and not when the load began: the reader can move on while the new page loads out of sight, and Allow must
+    // not get the keyboard they had put on Deny. It is in sessionStorage, which the new page, on the same origin, reads at
+    // once; what setState keeps reaches a page only as it was when its load began.
+    const CARD_FOCUS = 'sessionsai.cardFocus';
+
+    function cardFocusLeave() {
+      try {
+        sessionStorage.removeItem(CARD_FOCUS);
+        // The keyboard is elsewhere in VS Code, or in another window: it stays there.
+        if (!document.hasFocus()) return;
+        const ask = askKeep();
+        const note = noteKeep();
+        const control = cardControlKeep();
+        if (!control && !ask.focus && !note?.focused) return;
+        sessionStorage.setItem(CARD_FOCUS, JSON.stringify({ control, note, ask: { ...ask, inputs: [...ask.inputs] } }));
+      } catch {
+        // No storage: the keyboard goes to the page's body.
+      }
+    }
+
+    /**
+     * Run once, as this page first gets the keyboard. The webview host takes the old page out and then focuses this one,
+     * if the old one had the keyboard; at any later time there is nothing written down. The rule is cardControlRestore's:
+     * the same control of the same waiting request, or none.
+     */
+    function cardFocusTake() {
+      let kept;
+      try {
+        kept = JSON.parse(sessionStorage.getItem(CARD_FOCUS));
+        sessionStorage.removeItem(CARD_FOCUS);
+      } catch {
+        return;
+      }
+      if (!kept || document.activeElement !== document.body) return;
+      const following = pageHeight() - (pageTop() + pageView()) <= 80;
+      askRestore({ ...kept.ask, inputs: new Map(kept.ask.inputs) });
+      noteRestore(kept.note);
+      cardControlRestore(kept.control);
+      if (following) scrollPageTo(pageHeight());
+    }
+
     /** Opens the card's note box; its text input, focused when `focus`. */
     function noteOpen(card, focus) {
       const box = card.querySelector('.perm-note');
@@ -1564,6 +1608,9 @@
       if (chatLive) {
         patchLive(chat.live || '');
         askRestore({ inputs: askSaved.inputs });
+        window.addEventListener('pagehide', cardFocusLeave);
+        if (document.hasFocus()) cardFocusTake();
+        else window.addEventListener('focus', cardFocusTake, { once: true });
       }
       renderTodos(chat.todos || '');
     }
