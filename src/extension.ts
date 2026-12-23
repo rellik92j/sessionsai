@@ -56,8 +56,9 @@ import { WorkerSettingsFiles } from './vaultWorkerFiles';
 import { WorkerStarter } from './vaultWorkerStart';
 import { discardUnusedWorktree } from './workerWorktrees';
 import { registerWorkerWorktrees } from './workerWorktreesWiring';
-import { OPEN_VAULT_TAB_COMMAND, VAULT_ROW_MENU, VaultTab } from './vaultTab';
-import { OPEN_VAULT_ITEM_COMMAND, revealVaultViewOnFirstFolder, VaultView } from './vaultView';
+import { menuWebview, OPEN_VAULT_ITEM_COMMAND, RowPickers, VAULT_ROW_MENU } from './vaultRowMenu';
+import { OPEN_VAULT_TAB_COMMAND, VaultTab } from './vaultTab';
+import { revealVaultViewOnFirstFolder, VaultView } from './vaultView';
 import { CommandEnv, startsCmdShim, terminalCommandParts } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, logChat, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
@@ -584,9 +585,10 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
   // The Agent Vault view (SA-434): it holds the vault only while visible, so a collapsed view loads nothing.
-  const vaultView = new VaultView(context.extensionUri, agentVaultHost, logChat);
-  // One for the vault's tab and the item panels, so an item has one edit running at a time (SA-498).
+  // One editor for the view, the vault's tab and the item panels, so an item has one edit running at a time (SA-498).
   const vaultEditor = new VaultItemEditor({ host: agentVaultHost, log: logChat });
+  vaultRowPickers = new RowPickers();
+  const vaultView = new VaultView(context.extensionUri, agentVaultHost, { editor: vaultEditor, pickers: vaultRowPickers }, logChat);
   // The whole vault in an editor tab (SA-496): one per window, holding the vault while visible.
   const vaultTab = new VaultTab({
     extensionUri: context.extensionUri,
@@ -625,7 +627,7 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(VaultView.viewId, vaultView),
     vscode.commands.registerCommand(OPEN_VAULT_TAB_COMMAND, () => vaultTab.open()),
-    ...Object.entries(VAULT_ROW_MENU).map(([id, what]) => vscode.commands.registerCommand(id, (arg: unknown) => vaultTab.menuCommand(what, arg))),
+    ...Object.entries(VAULT_ROW_MENU).map(([id, what]) => vscode.commands.registerCommand(id, (arg: unknown) => (menuWebview(arg) === VaultView.viewId ? vaultView : vaultTab).menuCommand(what, arg))),
     vscode.commands.registerCommand(OPEN_VAULT_ITEM_COMMAND, (key: unknown) => vaultItems.openCommand(key)),
     // A session's item (SA-437): from its row's tag or its transcript's chip ('primary'), from the "N items" tag
     // ('pick'), or from the row's right-click Open Vault Item… (a picker when it has more than one).
@@ -800,6 +802,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       if (e.affectsConfiguration(`${CONFIG}.${VAULT_FOLDER_SETTING}`)) {
         agentVaultHost?.folderChanged();
+        vaultItems.folderChanged();
         // A folder set while the sidebar shows holds the vault for its rows; one cleared lets it go.
         vaultLinks.folderChanged();
         const folder = vaultFolderNow();
@@ -2350,6 +2353,8 @@ async function searchSessions(model: SessionModel, vaultRole: (s: SessionInfo) =
 let disposeChats: (() => Promise<void>) | undefined;
 /** The window's agent vault for the vault views (SA-433, SA-434 on). */
 let agentVaultHost: AgentVaultHost | undefined;
+/** What the Escape key binding of the Agent Vault view's pickers goes by (SA-513): off when the extension stops. */
+let vaultRowPickers: RowPickers | undefined;
 
 /** The window is closing: every chat process gets its stdin closed, and is killed if it does not exit in time. */
 export function deactivate(): Promise<void> | undefined {
@@ -2358,5 +2363,7 @@ export function deactivate(): Promise<void> | undefined {
   // The agent vault's watcher stops here too (SA-433).
   const host = agentVaultHost?.dispose();
   agentVaultHost = undefined;
-  return done || host ? Promise.all([done, host]).then(() => undefined) : undefined;
+  const pickers = vaultRowPickers?.dispose();
+  vaultRowPickers = undefined;
+  return done || host || pickers ? Promise.all([done, host, pickers]).then(() => undefined) : undefined;
 }

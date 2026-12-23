@@ -1070,6 +1070,10 @@ total counts.
 | `vault-not-a-vault` | A folder with no `items`: the view shows the host's reason and Open Setting. |
 | `vault-open-item` | Clicking a row opens DEMO-4's item panel in one tab, and no `DEMO-4.md` editor; clicking it again opens no second tab; DEMO-7's row opens a panel of its own, with its summary. |
 | `vault-item-command` | With the folder set and the view not opened, the palette's Open Agent Vault Item…, given `demo-8`, opens DEMO-8's panel (In review); given `DEMO-99`, it shows "The agent vault has no item DEMO-99." and opens nothing. |
+| `vault-search-words` | The same command with words out of order (`thing FINISHED vault`) lists DEMO-2, open, then DEMO-1, done; DEMO-2's row has its summary, status and project; Enter opens its panel, which has the keyboard. |
+| `vault-search-key` | `demo-1` lists DEMO-1 (done) first, then DEMO-10. `demo-` lists the open items by number with no closed one before them, which fails if VS Code stops honouring `sortByLabel` (see [vault-embed.md](vault-embed.md)). With DEMO-7's panel in front, `demo-1` and Enter bring DEMO-1's own tab back. |
+| `vault-search-list-changes` | On three throwaway items made by the outside writer, with the second row chosen by Down: a change that moves another item to the top leaves the user on their row; when their own item is deleted, no row is the chosen one, and Enter opens nothing and leaves the box open. A click on another row then opens it. |
+| `vault-search-closed-and-archived` | `dropped` finds DEMO-6, marked Disregarded, and a click opens it. `archived thing` finds nothing and says so, and Enter leaves the box open; `arc-1` finds ARC-1, marked as in an archived project, and Enter opens it. |
 | `vault-item-fields-and-handoff` | DEMO-4's chips (type, status, priority, assignee with its tooltip, label, category, reporter, start and due dates); the pinned card is the latest HANDOFF by place (its author, text, and the ISO time in its tooltip) and comes before the description; the comments in stored order, the older HANDOFF marked "HANDOFF (earlier)"; the description's heading, list and code block, and its image drawn as a link, not an image. |
 | `vault-item-related` | Depends on DEMO-1 (Done, met), Needed by DEMO-3, Children DEMO-14, Linked from DEMO-8 (not repeated as a dependent), and the item links' statuses including "no such item"; clicking DEMO-1 opens its panel; DEMO-11's dependency on the deleted DEMO-12 shows "no such item", unmet, and is not a button. |
 | `vault-item-links` | Each of DEMO-4's links, recorded and never run: the https link gives `vault-open-external`; `command:`, `evil.exe` and `evil.exe::$DATA` give a refused `vault-open` and no tab; the folder gives `reveal-log`; the description's link gives `vault-open-external`; a note and an Outlook id are not buttons; the synthetic file opens in an editor tab; back on the panel, the item link opens DEMO-7's panel. |
@@ -1123,7 +1127,8 @@ the Sessions view shown, which is what makes SessionsAI hold the vault for the r
 | `vault-session-no-folder` | With the folder setting empty, a session on LINK-1's branch with a run that claimed LINK-3: no tag on its row, and no vault chip or Vault items section in its transcript. |
 
 The `vault-tab-*` scenarios cover the guide's "The vault in an editor tab" (SA-496), on the same seeded vault. Each opens
-a tab of its own, so it starts grouped by status with no sort and no filter.
+a tab of its own, so it starts grouped by status with no sort and no filter. Those that press keys in the tab, or check
+that it has the keyboard back, wait for it with `waitForKeyboard`, which reports the window's focus when it runs out.
 
 | Name | What it checks |
 |---|---|
@@ -1164,7 +1169,17 @@ gives the picker, the toasts, what a screen reader heard and where the keyboard 
 | `vault-cards-menu` | The Menu key on a card, Change Priority…. A card moved to an open column keeps the keyboard, whole on screen. Moved into the collapsed Done, the last card of a column leaves the keyboard on the column's heading, and any other on the card after it, with nothing scrolled. |
 | `vault-tab-edit-refused` | The outside writer moves the item while the status picker is open: nothing is written, and the picker asks again from the new status. The folder setting changes while DEMO-1's priority picker is open, to a vault with a DEMO-1 of its own: a warning, and neither file is written. |
 | `vault-tab-edit-leaves-filter` | With a filter on: SA-3 unassigned, after its question, leaves the filter, and the keyboard goes to the next row. SA-6's label unticked leaves nothing to match, and the keyboard goes to the filter box. |
-| `vault-tab-nothing-matches-keyboard` | SA-509, in the list and then in the cards. The only match has the keyboard and is changed on disk, or deleted: the keyboard goes to the filter box, and stays there when a match comes back. A project chip that has the keyboard keeps it. |
+| `vault-tab-nothing-matches-keyboard` | SA-509, in the list and then in the cards. The only match has the keyboard and is changed on disk, or deleted: the keyboard goes to the filter box, and stays there when a match comes back. A project chip that has the keyboard keeps it. The message's Clear Filters button keeps it through a change on disk that only raises the item count (SA-510). |
+
+These cover the same menu on a row of the Agent Vault view (SA-513). They are on the long vault, with a text editor open
+beside the view: VS Code gives the keyboard to the editor area when a picker opened from a side bar closes, which could not
+show without one.
+
+| Name | What it checks |
+|---|---|
+| `vault-row-menu` | A right-click: the five entries, and Escape closes the menu. Shift+F10, Change Priority…: Escape gives the keyboard back to the row and writes nothing. The menu on a ready row's Start a Worker button: High shows on both rows of the item, with the keyboard on the one in Ready. A status changed from Ready takes the keyboard to In Progress, and back to To Do it goes to the row in To Do, not the one in Ready. Open Item opens the panel. |
+| `vault-row-edit-keyboard` | The keyboard is back on the row after a question given up, a name box given up, and a typed name with its question answered. It stays where the user went: in the editor after a click there closed the picker, in the editor after a click there while a write waited for the vault's lock, and in the Command Palette opened over the picker. |
+| `vault-row-edit-leaves-list` | Into the collapsed Done from Ready: the keyboard goes to the next row there. The only row of In Progress: to its heading. The outside writer moves the item while the status picker is open: nothing is written, and after Escape in the picker that asks again the keyboard is on the item's new row. A label unticked with a filter on: to the next row, then to the filter box when nothing is left. |
 
 These cover the guide's "Dragging a card to another column" (SA-518), on the long vault, with Playwright's mouse. It makes
 the page's own pointer events, but a real mouse can behave differently where the pointer leaves the page.

@@ -63,6 +63,8 @@ function openPage(statuses) {
   });
   const run = (file) => vm.runInContext(fs.readFileSync(path.join(EXT, 'media', file), 'utf8'), context, { filename: file });
   run('vaultPage.js');
+  run('vaultRowMenu.js');
+  window.SessionsVaultRowMenu = context.SessionsVaultRowMenu;
   // Where the keyboard and the scroll position go is not what this is about.
   window.SessionsVaultPage.keepPlace = () => ({ redraw: (draw) => draw(), findMark: () => null, focusables: () => [], reveal() {}, place() {} });
   run('vaultTab.js');

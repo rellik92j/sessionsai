@@ -4,6 +4,7 @@ import type {
   LinkRow,
   LinkType,
   Priority,
+  ProjectSummary,
   RelatedItems,
   Status,
   VaultService,
@@ -183,6 +184,8 @@ export class AgentVaultHost {
   private readonly linkListeners = new Set<() => void>();
   /** Reads of an item's history under way: each runs git in the vault's folder, so `stop()` waits for them. */
   private readonly historyReads = new Set<Promise<unknown>>();
+  /** The projects of the snapshot last received, while the vault is open. */
+  private projectList: readonly ProjectSummary[] = [];
 
   constructor(private readonly deps: AgentVaultHostDeps) {}
 
@@ -306,6 +309,12 @@ export class AgentVaultHost {
    */
   items(): Item[] {
     return listEvery(this.open());
+  }
+
+  /** Every project, archived ones (`hidden`) included, as of the last change to the vault; nothing is read from disk. */
+  projects(): readonly ProjectSummary[] {
+    this.open();
+    return this.projectList;
   }
 
   /** The item, or undefined for a key that names nothing. */
@@ -469,6 +478,9 @@ export class AgentVaultHost {
 
   private setState(next: VaultHostState): void {
     this.current = next;
+    if (next.kind !== 'open') {
+      this.projectList = [];
+    }
     if (next.kind !== 'open' && this.linkIdx) {
       this.setLinks(undefined);
     }
@@ -534,6 +546,7 @@ export class AgentVaultHost {
       this.service = this.createService();
       const snapshot = await this.service.open(root);
       this.deps.log(`Agent vault: opened ${root}.`);
+      this.projectList = snapshot.projects;
       this.setState({ kind: 'open', root });
       this.setLinks(snapshot);
     } catch (err) {
@@ -566,6 +579,7 @@ export class AgentVaultHost {
       if (this.current.kind !== 'open') {
         return;
       }
+      this.projectList = snapshot.projects;
       this.setLinks(snapshot);
       for (const l of [...this.changeListeners]) {
         try {

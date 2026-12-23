@@ -1,5 +1,5 @@
 // The agent vault's editor tab: the filters only it has, which rows and cards show, what a click on a column's heading asks for, where the arrow
-// keys go among the cards, which columns take a dragged one, and where the keyboard goes after an edit. No DOM here: the
+// keys go among the cards, and which columns take a dragged one. No DOM here: the
 // page loads it before vaultTab.js (as `window.SessionsVaultTabRows`), and test/vaultTabRows.test.js requires it as a module.
 // The order of the rows is the extension host's (src/vaultTabModel.ts); nothing here changes it.
 (function (root, factory) {
@@ -213,26 +213,5 @@
     return all[to] === undefined ? undefined : { key: all[to] };
   }
 
-  /**
-   * Where the keyboard goes when the item it was on is no longer drawn after an edit: of `keys`, its group's or column's
-   * as they were, the next one still in `drawn`, else the one before. Undefined when none is left there.
-   */
-  function besideEdited(keys, key, drawn) {
-    const i = keys.indexOf(key);
-    return keys.slice(i + 1).find((k) => drawn.has(k)) ?? keys.slice(0, Math.max(i, 0)).findLast((k) => drawn.has(k));
-  }
-
-  /**
-   * Whether a key press is Shift+F10 on a Mac, where neither the system nor the browser opens the right-click menu for
-   * it. Elsewhere they do, for the Menu key too, and the page leaves both to them.
-   */
-  const opensMenuOnMac = (e, platform) => /^mac/i.test(platform) && e.key === 'F10' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
-
-  /** Where the menu then opens: at the left of the row, just under it, or at the edge of the list when that is out of view. */
-  const menuPoint = (row, list) => ({
-    clientX: Math.round(Math.min(Math.max(row.left, list.left), list.right)),
-    clientY: Math.round(Math.min(Math.max(row.bottom, list.top), list.bottom)),
-  });
-
-  return { today, isLater, isOverdue, foldName, passesFilters, keepReporter, nextSort, parentToggle, columnToggle, visibleRows, dropOn, visibleBoard, nextOnBoard, besideEdited, opensMenuOnMac, menuPoint };
+  return { today, isLater, isOverdue, foldName, passesFilters, keepReporter, nextSort, parentToggle, columnToggle, visibleRows, dropOn, visibleBoard, nextOnBoard };
 });
