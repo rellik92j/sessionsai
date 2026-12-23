@@ -58,9 +58,16 @@ export interface EditFrom {
   root?: string;
   /**
    * Gives the panel or list the keyboard. Called when a question has been answered: one asked just after a picker
-   * closed can leave the keyboard on the webview's outer frame, where no key reaches the page.
+   * closed can leave the keyboard on the webview's outer frame, where no key reaches the page. With `pickers`, also once
+   * the user has chosen. Waited for, so it can't take the keyboard from a box or question that follows.
    */
-  focus: () => void;
+  focus: () => unknown;
+  /**
+   * For a list in a side bar (SA-513): VS Code gives the keyboard to the editor area when a picker opened from there
+   * closes. `while(show)` shows a picker or box and is told when it is gone, for the Escape key binding that brings the
+   * keyboard back. A picker the user left for somewhere else brings nothing back.
+   */
+  pickers?: { while<T>(show: () => PromiseLike<T>): Promise<T> };
 }
 
 /** Runs the edits, one at a time for each item, however many places ask for them. One per window. */
@@ -99,7 +106,7 @@ export class VaultItemEditor {
         throw new Error('The agent vault was not open when this edit began. Nothing was changed.');
       }
       hold ??= this.deps.host.acquire();
-      result = await run(new ItemEdit(key, began.root, this.deps, from?.focus));
+      result = await run(new ItemEdit(key, began.root, this.deps, from));
     } catch (err) {
       result = { outcome: 'failed', error: coreErrorText(err) };
     } finally {
@@ -124,8 +131,23 @@ export class ItemEdit {
     private readonly key: string,
     readonly root: string,
     private readonly deps: { host: AgentVaultHost },
-    private readonly focus?: () => void,
+    private readonly from?: EditFrom,
   ) {}
+
+  /** Shows a picker or box, as the list it was asked for in wants it shown. */
+  private async show<T>(open: () => PromiseLike<T>): Promise<T> {
+    return this.from?.pickers ? this.from.pickers.while(open) : open();
+  }
+
+  /**
+   * The user has chosen, in the last picker or box there is: the keyboard goes back at once where VS Code does not do
+   * it, before anything is read, asked or written.
+   */
+  private async chosen(): Promise<void> {
+    if (this.from?.pickers) {
+      await this.from.focus();
+    }
+  }
 
   /**
    * Refuses the running edit when the vault folder changed since it began, while a picker or question was open, say:
@@ -234,13 +256,17 @@ export class ItemEdit {
       if (!moves.length) {
         return { outcome: 'failed', error: `The vault's workflow has no move from ${statusWord(item.status)}.` };
       }
-      const picked = await vscode.window.showQuickPick(
-        moves.map((s) => ({ label: `$(${STATUS_ICONS[s] ?? 'circle-outline'}) ${statusWord(s)}`, status: s as Status })),
-        { title: `Move ${this.key} from ${statusWord(item.status)}`, placeHolder: 'The moves the vault\'s workflow allows from here' },
+      const title = `Move ${this.key} from ${statusWord(item.status)}`;
+      const picked = await this.show(() =>
+        vscode.window.showQuickPick(
+          moves.map((s) => ({ label: `$(${STATUS_ICONS[s] ?? 'circle-outline'}) ${statusWord(s)}`, status: s as Status })),
+          { title, placeHolder: 'The moves the vault\'s workflow allows from here' },
+        ),
       );
       if (!picked) {
         return CANCELLED;
       }
+      await this.chosen();
       const now = (await this.current()).item;
       if (now.status !== item.status) {
         void vscode.window.showInformationMessage(`${this.key} moved to ${statusWord(now.status)} while the picker was open. Nothing was changed: pick again.`);
@@ -253,17 +279,20 @@ export class ItemEdit {
 
   private async pickPriority({ item }: PickStart): Promise<Outcome> {
     const priorities = this.deps.host.rules().PRIORITIES;
-    const picked = await vscode.window.showQuickPick(
-      priorities.map((p) => ({
-        label: `$(${PRIORITY_ICONS[p] ?? 'dash'}) ${cap(p)}`,
-        description: p === item.priority ? 'current' : undefined,
-        priority: p,
-      })),
-      { title: `Priority of ${this.key}`, placeHolder: `Now ${cap(item.priority)}` },
+    const picked = await this.show(() =>
+      vscode.window.showQuickPick(
+        priorities.map((p) => ({
+          label: `$(${PRIORITY_ICONS[p] ?? 'dash'}) ${cap(p)}`,
+          description: p === item.priority ? 'current' : undefined,
+          priority: p,
+        })),
+        { title: `Priority of ${this.key}`, placeHolder: `Now ${cap(item.priority)}` },
+      ),
     );
     if (!picked || !isPriority(priorities, picked.priority)) {
       return CANCELLED;
     }
+    await this.chosen();
     // Compared with the item on disk, not with the one the picker opened from: the one marked current may not be.
     const now = (await this.current()).item;
     if (now.priority === picked.priority) {
@@ -287,30 +316,34 @@ export class ItemEdit {
       rows.push({ label: `$(account) ${name}`, description: name === base ? 'current' : undefined, value: name });
     }
     rows.push({ label: '$(edit) Someone else…', value: OTHER });
-    const picked = await vscode.window.showQuickPick(rows, { title: `Assignee of ${this.key}`, placeHolder: base ? `Now ${base}` : 'Unassigned now' });
+    const picked = await this.show(() => vscode.window.showQuickPick(rows, { title: `Assignee of ${this.key}`, placeHolder: base ? `Now ${base}` : 'Unassigned now' }));
     if (!picked) {
       return CANCELLED;
     }
     let next: string | null;
     if (picked.value === OTHER) {
-      const typed = await vscode.window.showInputBox({
-        title: `Assignee of ${this.key}`,
-        prompt: 'A name, such as an agent\'s name or yours',
-        value: base ?? '',
-        validateInput: (v) => {
-          const c = checkAssignee(v);
-          return c.ok ? undefined : c.reason;
-        },
-      });
+      const typed = await this.show(() =>
+        vscode.window.showInputBox({
+          title: `Assignee of ${this.key}`,
+          prompt: 'A name, such as an agent\'s name or yours',
+          value: base ?? '',
+          validateInput: (v) => {
+            const c = checkAssignee(v);
+            return c.ok ? undefined : c.reason;
+          },
+        }),
+      );
       if (typed === undefined) {
         return CANCELLED;
       }
+      await this.chosen();
       const c = checkAssignee(typed);
       if (!c.ok) {
         return { outcome: 'failed', error: c.reason };
       }
       next = c.value;
     } else {
+      await this.chosen();
       const c = checkAssignee(picked.value);
       if (!c.ok) {
         return { outcome: 'failed', error: c.reason };
@@ -346,32 +379,39 @@ export class ItemEdit {
       value: l,
     }));
     rows.push({ label: '$(add) New label…', value: NEW, alwaysShow: true });
-    const picked = await vscode.window.showQuickPick(rows, {
-      title: `Labels of ${this.key}`,
-      placeHolder: 'Tick the labels it should have',
-      canPickMany: true,
-    });
+    const picked = await this.show(() =>
+      vscode.window.showQuickPick(rows, {
+        title: `Labels of ${this.key}`,
+        placeHolder: 'Tick the labels it should have',
+        canPickMany: true,
+      }),
+    );
     if (!picked) {
       return CANCELLED;
     }
     const chosen = picked.filter((r) => r.value !== NEW).map((r) => r.value);
     if (picked.some((r) => r.value === NEW)) {
-      const typed = await vscode.window.showInputBox({
-        title: `New label for ${this.key}`,
-        prompt: 'One label, up to 60 characters, with no comma',
-        validateInput: (v) => {
-          const c = checkLabel(v);
-          return c.ok ? undefined : c.reason;
-        },
-      });
+      const typed = await this.show(() =>
+        vscode.window.showInputBox({
+          title: `New label for ${this.key}`,
+          prompt: 'One label, up to 60 characters, with no comma',
+          validateInput: (v) => {
+            const c = checkLabel(v);
+            return c.ok ? undefined : c.reason;
+          },
+        }),
+      );
       if (typed === undefined) {
         return CANCELLED;
       }
+      await this.chosen();
       const c = checkLabel(typed);
       if (!c.ok) {
         return { outcome: 'failed', error: c.reason };
       }
       chosen.push(c.value);
+    } else {
+      await this.chosen();
     }
     for (const l of chosen) {
       const c = checkLabel(l);
@@ -389,7 +429,7 @@ export class ItemEdit {
   /** A modal question with one action besides Cancel; true when the action was chosen. */
   async confirm(message: string, action: string, detail?: string): Promise<boolean> {
     const answer = await vscode.window.showWarningMessage(message, { modal: true, ...(detail ? { detail } : {}) }, action);
-    this.focus?.();
+    await this.from?.focus();
     return answer === action;
   }
 }

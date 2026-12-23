@@ -58,6 +58,7 @@ The **Agent Vault** view sits in the SessionsAI side bar under **Sessions**. It 
 - Type in the filter box to show only the items whose key, summary, assignee, labels or category contain every word you type. **Esc** clears it. With more than one project, chips under the box show one project or several, as the source chips in **Sessions** do. Items in archived projects are not shown.
 - The view follows the vault as agents write to it, so you don't need to refresh it. An update keeps your place: the row you were on keeps the keyboard focus, even when it moves to another group, and the list doesn't jump. When you come back to the view from an item's panel, the focus is back on the row you opened.
 - Click a row, or press **Enter** on it, to open the item in its own panel (see below). The arrow keys move between rows, and **Left** and **Right** close and open a group.
+- Right-click a row to change its item without opening it (see [Changing an item from its row or card](#changing-an-item-from-its-row-or-card)).
 - The table icon in the view's title opens the whole vault in an editor tab (see [The vault in an editor tab](#the-vault-in-an-editor-tab)).
 
 If no folder is set, the view offers **Pick Vault Folder…**, which opens a folder picker and saves the folder you choose in your user settings, and **Open Setting**, to type the path instead. If the folder isn't a vault, the view says why and offers **Open Setting**. If the vault could not be opened, it shows the error with **Retry**. If some files in the vault could not be read, a line at the top says how many.
@@ -125,15 +126,19 @@ You can't drag a card up or down to change its place in a column. From the keybo
 
 ### Changing an item from its row or card
 
-In the vault's editor tab, right-click a row or card to change its item without opening it:
+In the **Agent Vault** view and in the vault's editor tab, right-click a row or card to change its item without opening it:
 
 - **Open Item** opens the item's panel, as a click does.
 - **Change Status…** offers the moves the vault's workflow allows from the item's status.
 - **Change Priority…**, **Assign…** and **Labels…** open the same lists as in the item's panel, and work as [Editing an item](#editing-an-item) describes.
 
-From the keyboard, press **Shift+F10** or the **Menu** key on a row or card. The **Agent Vault** view in the sidebar doesn't have this menu.
+From the keyboard, press **Shift+F10** or the **Menu** key on a row or card.
 
 The row or card shows the new value once it is saved, and keeps the keyboard focus if it moves to another group or column. If it no longer shows, because it went into a collapsed **Done** or no longer matches the filter, the focus goes to the next one in its group or column. With none left there, it goes to the group's heading. If nothing matches the filter any more, it goes to the filter box.
+
+In the **Agent Vault** view, a ready item has a row in **Ready** and one in its status group. The focus stays in the section you opened the menu in, if the item is still there. Otherwise it goes to the item's row in its status group.
+
+**Escape** in a list or box opened from the view closes it and brings the focus back to the row. SessionsAI has a key binding of its own for this, which you can see under **Escape** in VS Code's Keyboard Shortcuts. It applies only while such a list or box is open. If you click somewhere else instead, the focus stays where you clicked.
 
 If the change can't be saved, a warning says why and the item stays as it was.
 

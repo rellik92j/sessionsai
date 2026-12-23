@@ -37,8 +37,8 @@ it, but following one card would move every other column, so a redraw of the car
 their card back into view instead (`renderForUser` and `setLayout` in `media/vaultTab.js`). A card's height comes from how
 many lines it has, never from its text, so cards that `content-visibility` skips still have their real height.
 
-**Editing from a row or card (SA-498).** The pickers and their checks are in `src/vaultItemEditor.ts`, used by the item panel
-and the tab; an item has one edit running at a time across both. The menu is VS Code's own (`webview/context`), so its look,
+**Editing from a row or card (SA-498).** The pickers and their checks are in `src/vaultItemEditor.ts`, used by the item panel,
+the tab and the sidebar view; an item has one edit running at a time across them. The menu is VS Code's own (`webview/context`), so its look,
 keyboard and screen reader support come with it. Each row and card names its item in `data-vscode-context`, and the list
 around them names the vault the rows are from, so a menu left open while the folder setting changes can't edit the same key
 in the new vault. Two things differ from the panel. The picker opens from the rows the tab has, since a read of a vault of
@@ -50,7 +50,20 @@ vault again first. The page then knows it was the user's own edit, so a card may
   now and then gives it to the webview's outer frame, where no key reaches the page, so the tab is revealed again then
   (`EditFrom.focus`).
 - macOS has no key for the right-click menu, so the page turns Shift+F10 into the same menu event there. Not tried on a Mac.
-- The sidebar's rows have no menu yet: after a picker VS Code leaves the keyboard in the editor area, not in the view.
+
+**The same menu on the sidebar's rows (SA-513).** One set of commands serves both lists: the `webview` in a command's argument
+says which one the menu was in. The shared parts are `src/vaultRowMenu.ts` and `media/vaultRowMenu.js`.
+
+- VS Code closes the menu before it opens the picker, so the picker has nothing to give the keyboard back to when it closes,
+  and VS Code gives it to the editor area. In the tab that is the tab itself; from a side bar the keyboard is lost. So the
+  view is focused once the user has chosen, before anything is asked or written, and again after a question.
+- An extension is not told why a picker closed. Focusing the view after every picker took the keyboard back from an editor
+  the user had just clicked (6 of 6 tries), so Escape has a key binding instead: it closes the picker and focuses the view.
+- That binding goes by the context `claudeSessions.vaultRowPicker`, on only while such a picker or box shows (`RowPickers`).
+  VS Code keeps a context after the extension host is gone, so it is also switched off when the extension stops and starts.
+- Only Escape is bound. Shift+Escape, or a key the user bound to close pickers, leaves the keyboard in the editor area.
+- Which of a ready item's two rows has the keyboard: the one in the section the menu was opened in, else the one in its status
+  group, else the one in Ready, else the row beside it as in the tab. A change on disk goes by the same order.
 
 **Dragging a card to another column (SA-518; user, in chat, 2026-12-22).** Section 5.3's "if a board is wanted later" is
 now built, for the status only; ranking within a column is SA-527. The drag is `media/vaultTabDrag.js`, with pointer events
