@@ -6,9 +6,9 @@
 // cards' order with the rows, so nothing is asked for then. Both are drawn in #list, one at a time. A change on disk
 // never scrolls the cards; what the user does themselves (`renderForUser`) brings the card or heading they were on back.
 //
-// A right-click on a row or card, and Shift+F10 or the Menu key, open VS Code's own menu (SA-498), which package.json
-// contributes. `data-vscode-context` on the row says which item, and on #list which vault. The host makes the edit, and
-// its message then says which item was edited (`edited`).
+// A right-click on a row or card, and Shift+F10 or the Menu key, open VS Code's own menu (SA-498, vaultRowMenu.js), which
+// package.json contributes. `data-vscode-context` on the row says which item, and on #list which vault. The host makes the
+// edit, and its message then says which item was edited (`edited`).
 //
 // A card is dragged to another status column too (SA-518, vaultTabDrag.js). It is drawn there at once, marked "Saving…",
 // until the host says the write is over. What the host sends during a drag waits until the drag ends, so what is under
@@ -22,6 +22,7 @@
   const R = window.SessionsVaultTabRows;
   const P = window.SessionsVaultPage;
   const D = window.SessionsVaultTabDrag;
+  const M = window.SessionsVaultRowMenu;
   const { cap, esc } = P;
   const saved = vscode.getState() || {};
   /** A status, or a parent's `R.parentToggle(key)` -> true when collapsed, false when opened. */
@@ -54,6 +55,8 @@
   let rows = new Map();
   /** The cards as last drawn (`R.visibleBoard`), which the arrow keys go by. */
   let board = null;
+  /** The rows the cards were last drawn from. `rows` is newer while an order asked for is on its way (`receive`). */
+  let boardRows = rows;
   /** The cards dropped on another column and not saved yet, and what the host sent during a drag. */
   const moves = D.cardMoves({ dragging: () => drag.active(), receive });
   /** How many orders this page has asked for. The host's messages say how many it had seen, so an older one is not drawn. */
@@ -90,7 +93,7 @@
   const ROW = ':is(.item, .card)[data-key]';
   const HEADING = ':is(.group-header, .col-head)';
   /** What VS Code's right-click menu is told of a row or card. */
-  const menuContext = (key) => `data-vscode-context="${esc(JSON.stringify({ webviewSection: 'vaultItem', vaultItemKey: key, preventDefaultContextMenuItems: true }))}"`;
+  const menuContext = (key) => `data-vscode-context="${esc(M.rowContext(key))}"`;
 
   const app = document.getElementById('app');
   app.innerHTML = `
@@ -329,6 +332,7 @@
   }
 
   function drawBoard(b) {
+    boardRows = rows;
     $list.innerHTML = boardHtml(b);
     // Set from here, since the page's CSP allows no style attribute.
     const open = b.columns.filter((c) => c.open).length;
@@ -349,50 +353,40 @@
     return el && (current.key ? el.dataset.key === current.key : el.dataset.toggle === current.toggle) ? el : null;
   }
 
-  /** Draws again for something the user did. A change on disk leaves the cards where they are; this brings theirs back. */
+  /** Whether something the user did during a drag is not drawn yet. */
+  let drawAfterDrag = false;
+
+  /**
+   * Draws again for something the user did. A change on disk leaves the cards where they are; this brings theirs back.
+   * During a drag it waits for the end: Ctrl+Z still undoes what was typed in the filter.
+   */
   function renderForUser() {
+    if (drag.active()) {
+      drawAfterDrag = true;
+      return;
+    }
     render();
     const el = layout === 'cards' && currentEl();
     if (el) place.reveal(el);
   }
 
-  /** The keys drawn in the group or column `el` is in, in every lane, and the key its heading is toggled by. */
-  function drawnBeside(el) {
+  /** The group or column `el` is in, in every lane, for `M.redrawEdited`. */
+  function sectionOf(el) {
     const column = el.closest('.cell')?.dataset.column;
     const group = el.closest('.group')?.dataset.group;
     const inside = column ? `.cell[data-column="${CSS.escape(column)}"]` : group ? `.group[data-group="${CSS.escape(group)}"]` : '.group';
-    return { inside, toggle: column ? R.columnToggle(column) : group, keys: [...$list.querySelectorAll(`${inside} ${ROW}`)].map((x) => x.dataset.key) };
+    return { inside, toggle: column ? R.columnToggle(column) : group };
   }
 
   /**
-   * Draws again after an edit of `key` made here. The row or card keeps the keyboard wherever it went, and a card is
-   * brought into view if it was in view before. When it is no longer drawn (its group is collapsed, or it left the
-   * filter), the keyboard goes to the one beside it, or to the group's heading, and nothing scrolls. With `show`, a card
-   * is brought into view wherever it was.
+   * Draws again after an edit of `key` made here (`M.redrawEdited`). A card that keeps the keyboard is brought into view if
+   * it was in view before. With `show`, it is brought into view wherever it was.
    */
   function renderEdited(key, show = false) {
-    const drawn = () => $list.querySelector(`${ROW}[data-key="${CSS.escape(key)}"]`);
-    const was = drawn();
-    const beside = was && drawnBeside(was);
-    let follow = show;
-    place.redraw(draw, (mark) => {
-      if (mark.key !== key || !beside) return mark;
-      if (drawn()) {
-        follow ||= !!mark.seen;
-        return mark;
-      }
-      const now = new Set([...$list.querySelectorAll(`${beside.inside} ${ROW}`)].map((x) => x.dataset.key));
-      const next = R.besideEdited(beside.keys, key, now);
-      const el = next
-        ? $list.querySelector(`${beside.inside} ${ROW}[data-key="${CSS.escape(next)}"]`)
-        : beside.toggle && $list.querySelector(`[data-toggle="${CSS.escape(beside.toggle)}"]`);
-      if (!el) return { ...mark, seen: undefined };
-      const { top, ...to } = place.markOf(el);
-      current = to;
-      return { ...to, seen: undefined };
-    });
+    const { kept, to } = M.redrawEdited({ list: $list, place, draw, row: ROW, key, section: sectionOf });
+    if (to) current = to;
     markCurrent();
-    const card = follow && layout === 'cards' && drawn();
+    const card = (show || kept?.seen) && layout === 'cards' && $list.querySelector(`${ROW}[data-key="${CSS.escape(key)}"]`);
     if (card) place.reveal(card);
   }
 
@@ -444,7 +438,7 @@
       return;
     }
     const model = state.model;
-    $list.dataset.vscodeContext = JSON.stringify({ vaultRoot: state.root });
+    $list.dataset.vscodeContext = M.listContext(state.root);
     P.drawProjects($projects, model.projects, projects);
     drawTypes(model.types);
     drawReporters(model.reporters);
@@ -727,11 +721,7 @@
 
   $list.addEventListener('keydown', (e) => {
     const el = e.target.closest(`${ROW}, ${HEADING}`);
-    if (el?.dataset.key && R.opensMenuOnMac(e, navigator.platform)) {
-      e.preventDefault();
-      el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, view: window, ...R.menuPoint(el.getBoundingClientRect(), $list.getBoundingClientRect()) }));
-      return;
-    }
+    if (el?.dataset.key && M.openOnMac(e, el, $list)) return;
     if (!el || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
     const onButton = e.target !== el;
     if (e.key === 'Enter' || e.key === ' ') {
@@ -788,6 +778,9 @@
   const drag = D.install({
     list: $list,
     takes(key) {
+      // Newer rows have come and are drawn with the order asked for: until then no card is taken, since its status, its
+      // vault or a move of it just saved can differ from what shows. During a drag, what comes waits (`cardMoves`).
+      if (boardRows !== rows) return null;
       const card = rows.get(key);
       if (layout !== 'cards' || state?.kind !== 'open' || !card || moves.saving(key)) return null;
       const allowed = state.model.board.moves;
@@ -800,7 +793,8 @@
         // Into a collapsed column, the card stays where it is until it is saved, which can be out of view by now.
         if (board.columns.find((c) => c.status === to).open) renderEdited(key, true);
         else render();
-      }
+      } else if (drawAfterDrag) renderForUser();
+      drawAfterDrag = false;
       moves.release();
     },
   });

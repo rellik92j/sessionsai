@@ -3,9 +3,9 @@ const path = require('node:path');
 const Module = require('module');
 
 /**
- * What the vault's panels and tab use of VS Code. `ui.pick` answers a picker from its rows, and `ui.confirm` a modal
- * question from its action; `ui.panels` are the panels made, `ui.warnings` the warnings shown, and `ui.ran` the
- * commands run.
+ * What the vault's panels, tab and view use of VS Code. `ui.pick` answers a picker from its rows, `ui.input` is what a box
+ * is given (or a function that says), and `ui.confirm` answers a modal question from its action; `ui.panels` are the panels made, `ui.warnings` the warnings shown, and `ui.ran` the
+ * commands run, which `ui.run` can answer or refuse.
  */
 function fakeVscode(ui) {
   class ThemeIcon {
@@ -19,11 +19,11 @@ function fakeVscode(ui) {
     ProgressLocation: { Notification: 15 },
     Uri: { joinPath: (base, ...parts) => ({ fsPath: path.join(base.fsPath, ...parts) }) },
     workspace: { getConfiguration: () => ({ get: (_k, d) => d }) },
-    commands: { executeCommand: async (...args) => void ui.ran?.push(args) },
+    commands: { executeCommand: async (...args) => (ui.ran?.push(args), ui.run?.(...args)) },
     window: {
       showWarningMessage: async (m, opts, action) => (opts?.modal ? ui.confirm?.(action, m) : void ui.warnings.push(m)),
       showInformationMessage: async () => undefined,
-      showInputBox: async () => ui.input,
+      showInputBox: async () => (typeof ui.input === 'function' ? ui.input() : ui.input),
       showQuickPick: async (rows) => ui.pick?.(rows),
       withProgress: (_opts, fn) => fn(),
       createWebviewPanel: () => {
