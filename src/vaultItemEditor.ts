@@ -63,6 +63,11 @@ export interface EditFrom {
    */
   focus: () => unknown;
   /**
+   * Whether the user has taken the keyboard elsewhere since the last `focus` (SA-539). Asked just before a question shows,
+   * which takes the keyboard itself: VS Code gives it back to where the user was, so `focus` is not called after it.
+   */
+  left?: () => boolean;
+  /**
    * For a list in a side bar (SA-513): VS Code gives the keyboard to the editor area when a picker opened from there
    * closes. `while(show)` shows a picker or box and is told when it is gone, for the Escape key binding that brings the
    * keyboard back. A picker the user left for somewhere else brings nothing back.
@@ -428,8 +433,11 @@ export class ItemEdit {
 
   /** A modal question with one action besides Cancel; true when the action was chosen. */
   async confirm(message: string, action: string, detail?: string): Promise<boolean> {
+    const left = this.from?.left?.() ?? false;
     const answer = await vscode.window.showWarningMessage(message, { modal: true, ...(detail ? { detail } : {}) }, action);
-    await this.from?.focus();
+    if (!left) {
+      await this.from?.focus();
+    }
     return answer === action;
   }
 }

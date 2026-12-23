@@ -267,6 +267,10 @@
     }
   });
 
+  // Whether the page has the keyboard. The extension can't ask VS Code, and it leaves the keyboard where the user took it.
+  window.addEventListener('focus', () => vscode.postMessage({ type: 'keyboard', on: true }));
+  window.addEventListener('blur', () => vscode.postMessage({ type: 'keyboard', on: false }));
+
   render();
   vscode.postMessage({ type: 'ready' });
 })();

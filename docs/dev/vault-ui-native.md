@@ -57,6 +57,9 @@ says which one the menu was in. The shared parts are `src/vaultRowMenu.ts` and `
 - VS Code closes the menu before it opens the picker, so the picker has nothing to give the keyboard back to when it closes,
   and VS Code gives it to the editor area. In the tab that is the tab itself; from a side bar the keyboard is lost. So the
   view is focused once the user has chosen, before anything is asked or written, and again after a question.
+- Not after a question that came late, once the user had gone to the editor (SA-539): VS Code gives the keyboard back there by
+  itself (12 of 12 tries). It does not do so reliably for the view (lost in 24 of 60), so the call can't just go. The page says
+  when it gets and loses the keyboard, and `EditFrom.left` is asked just before the question shows.
 - An extension is not told why a picker closed. Focusing the view after every picker took the keyboard back from an editor
   the user had just clicked (6 of 6 tries), so Escape has a key binding instead: it closes the picker and focuses the view.
 - That binding goes by the context `claudeSessions.vaultRowPicker`, on only while such a picker or box shows (`RowPickers`).

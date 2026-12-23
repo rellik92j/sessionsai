@@ -172,6 +172,8 @@ export class VaultView implements vscode.WebviewViewProvider {
   private posts = 0;
   /** The vault as the page shows it now, and its folder; undefined when it shows none. */
   private shown: { root: string; snapshot: ViewSnapshot } | undefined;
+  /** The page has lost the keyboard since the view was last given it. */
+  private blurred = false;
   private readonly menu: VaultRowMenu;
 
   constructor(
@@ -187,6 +189,8 @@ export class VaultView implements vscode.WebviewViewProvider {
       list: {
         showEdited: (root, op, item) => this.showEdited(root, op, item),
         focus: () => this.focus(),
+        // A page also loses the keyboard when the user goes to another program, and then the view should have it back.
+        left: () => this.blurred && vscode.window.state.focused,
         pickers: edits.pickers,
       },
     });
@@ -242,6 +246,7 @@ export class VaultView implements vscode.WebviewViewProvider {
     if (!this.view?.visible) {
       return;
     }
+    this.blurred = false;
     try {
       await vscode.commands.executeCommand(`${VaultView.viewId}.focus`);
     } catch (err) {
@@ -313,6 +318,9 @@ export class VaultView implements vscode.WebviewViewProvider {
       case 'ready':
         this.pageReady = true;
         void this.post();
+        break;
+      case 'keyboard':
+        this.blurred = msg.on !== true;
         break;
       default:
         handleVaultPageMessage(msg, this.host, this.log);

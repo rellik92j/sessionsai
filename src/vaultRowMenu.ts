@@ -68,7 +68,7 @@ export class RowPickers implements Disposable {
 }
 
 /** The list the menu's rows are in, and what it does for an edit made from one. */
-export interface RowMenuList extends Pick<EditFrom, 'focus' | 'pickers'> {
+export interface RowMenuList extends Pick<EditFrom, 'focus' | 'left' | 'pickers'> {
   /** What a picker opens from: the item as the list, drawn from the vault in `root`, has it. As core has it when left out. */
   pickStart?: (root: string, key: string) => PickStart | undefined;
   /** Shows the vault as an edit left it. Called while the edit still holds the vault. `move` is a drag's `CardMove.id`. */
@@ -111,7 +111,7 @@ export class VaultRowMenu {
         }
         return ended;
       },
-      { root, focus: list.focus, pickers: list.pickers },
+      { root, focus: list.focus, left: list.left, pickers: list.pickers },
     );
     if (result.outcome === 'failed' && result.busy) {
       void vscode.window.showWarningMessage(`Could not change the ${what} of ${key}: ${result.error}`);
