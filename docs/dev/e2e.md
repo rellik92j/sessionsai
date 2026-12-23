@@ -242,12 +242,13 @@ the same way: `transcript-prompt-cost`'s card, left above the list by the scenar
 0.67 px and its click was now and then lost (SA-70). So `openTranscript` and `cardButton` first centre the card by
 scrolling the list itself (`centreCard` in `harness.mjs`), and `openTranscript`'s timeout names any box left scrolled.
 A click can also be lost with nothing scrolled. The sidebar draws its whole list again on every state message (a reload
-of the logs 1.5 s after any is written, a live or keep-warm change), and one that lands between a click's mousedown and
-mouseup swaps the card under the pointer for a new element: the browser fires no `click`, Playwright's click resolves
-all the same, and nothing opens (SA-262). So `openTranscript` records in the sidebar's page what the click's mouse
-events reached and when the list was drawn again, and clicks again (up to twice, with a `note:` line in the output) when
-no `click` reached the card. A click that did reach it is never repeated; if no transcript opens after it, the timeout
-gives those events and the workbench's tabs, editor groups and focus.
+of the logs 1.5 s after the last write to any, or 5 s after the first while writes go on, a live or keep-warm change),
+and one that lands between a click's mousedown and mouseup swaps the card under the pointer for a new element: the
+browser fires no `click`, Playwright's click resolves all the same, and nothing opens (SA-262). So `openTranscript`
+records in the sidebar's page what the click's mouse events reached and when the list was drawn again, and clicks again
+(up to twice, with a `note:` line in the output) when no `click` reached the card. A click that did reach it is never
+repeated; if no transcript opens after it, the timeout gives those events and the workbench's tabs, editor groups and
+focus.
 `centreCard` finds the card and scrolls in one `evaluate`. A `$eval` finds the element and runs the function on it in
 two round trips, and the sidebar re-renders its whole list on every state message, so a re-render in between handed
 the function a card no longer in the page, with no `.list` around it (SA-108).
