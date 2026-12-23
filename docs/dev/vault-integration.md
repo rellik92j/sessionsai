@@ -407,7 +407,8 @@ option: stdio servers are per client, and nothing here makes a shared one.
 
 **What the TV review of the spike adds (rules for the injected entry):**
 
-- **`VAULT_GIT=1` is mandatory.** Without it nothing is corrupted, but that server's writes land uncommitted, and the
+- **`VAULT_GIT=1` is mandatory for a vault in a Git repository.** (One in no repository gets `VAULT_GIT=0` since SA-499:
+  see 4.11.) Without it nothing is corrupted, but that server's writes land uncommitted, and the
   next writer with git on runs `git add -A` and sweeps them into its own commit. History and undo-by-commit then
   misattribute who wrote what, and reverting that commit reverts the stray writes too. It is a hard rule, not a
   default.
@@ -490,8 +491,31 @@ UI or a second process came up. What matters in practice:
 **Decided (user, in chat, 2026-12-09): the workflow is for anyone who installs SessionsAI**, not only this machine.
 Shipping it means generic templates of today's roles, without SA's and TV's paths, the protocol, and the vault server,
 reaching a new user through a setup command or option 4's plugin. Generic role templates and the plugin or setup
-command are planned build work (the last step of the build order in section 6), no longer a question. Which of the
-two carries them is for that item to settle.
+command are planned build work (the last step of the build order in section 6), no longer a question.
+
+**Settled by SA-499: a command, not a plugin.** A plugin can't create a vault or set SessionsAI's settings, and it would
+be a second copy of the server for one of the two tools. **SessionsAI: Create Agent Vault…** (`src/vaultCreate.ts` and
+`src/vaultCreateCommand.ts`) writes the vault through the bundled `VaultService`.
+
+- **The `PROTOCOL.md` text is `templates/agent-vault/PROTOCOL.md`** in this repo. `test/vaultCreate.test.js` starts the bundled
+  server and fails when the text names a tool, argument or status it doesn't have, or a HANDOFF shape core doesn't take,
+  so a new pin shows what has drifted. Its first line has a template number; raise it when the text changes. A vault's
+  own copy is the user's, and is never written again.
+- **A vault only goes in an empty folder outside every Git repository.** Core checks neither (tried with 0.13.1):
+  `turnOnHistory` commits every file in the folder, a `.env` too, and in a folder inside a repository each vault write
+  runs `git add -A` and commits the user's unfinished work there. The folder is checked again right before the first write,
+  and before history is turned on, since the boxes for a Git name and email can stay open for as long as the user likes. In
+  a repository by then, nothing is committed and the folder setting is not changed.
+- **None is made while VS Code's environment has a Git variable that names a repository or a part of one** (`REPO_VARS`).
+  Git gives its editor `GIT_INDEX_FILE`, and `git add -A` in the new vault then replaces that repository's index.
+- **History is on unless the user says no** (user, in chat, 2026-12-23), with Create Without History beside Create.
+- **`VAULT_GIT` is 0 for a vault in no repository.** The server tells agents "Every write is committed to git" whenever it
+  is 1, and warns them that there is no history otherwise. `gitRepoOf` looks at each start, so a vault that gets a
+  repository later has its writes committed from the next session on; a server already running doesn't commit until then,
+  and the next writer that does takes its writes along. It looks through links and `subst` drives, and a `GIT_DIR` in VS
+  Code's environment counts as a repository too.
+- **When Git can't sign the first commit** the vault is kept, its new repository too, and a warning says why. The first
+  change Git can commit then starts the history. Until then the server still says that writes are committed.
 
 ### 4.12 Side by side
 
@@ -571,7 +595,7 @@ orchestrator. Each step names its keys.
    neighbours) into `packages/host`, are filed, and SA does not need them until Jira comes back.
 6. **SA, SA-430 (done: `claudeSessions.agentVault.folder` and `.giveToSessions`, `src/vaultServer.ts`) and SA-431:** the MCP server for the sessions SessionsAI starts (option 5), under `agent-vault`
    (SA-430 for Claude sessions, SA-431 for Copilot CLI), with the rules in 4.6:
-   `VAULT_GIT=1` always, `VAULT_DIR` checked first, `ELECTRON_RUN_AS_NODE=1` with VS Code's executable, a setting to
+   `VAULT_GIT=1` for every vault in a Git repository, `VAULT_DIR` checked first, `ELECTRON_RUN_AS_NODE=1` with VS Code's executable, a setting to
    turn it off, the server's version and build named in the session's details, and a config file path for the
    terminal commands and Copilot CLI (`--additional-mcp-config @<file>`). Also a SessionStart-hook change so
    `vault-server-status` knows about injected servers (a later TV item).
@@ -588,7 +612,8 @@ orchestrator. Each step names its keys.
 9. **SA:** packaging checks (`npx vsce ls`, `.vscodeignore`), third-party notices (4.9), and the listing's `git`
    requirement and Jira statement (4.10).
 10. **Last, SA and TV:** generic role templates, the protocol and the plugin or setup command (option 4), so the
-    workflow reaches anyone who installs SessionsAI (4.11). Planned build work, no longer a question.
+    workflow reaches anyone who installs SessionsAI (4.11). Creating a vault is done (SA-499); the role templates are
+    SA-500.
 
 ### TV items
 

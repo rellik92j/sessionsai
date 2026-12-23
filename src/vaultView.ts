@@ -7,6 +7,7 @@ import { hoverDelayAttr } from './tooltips';
 import type { AgentVaultHost, Disposable, VaultHostState } from './vaultHost';
 import type { PickOp, VaultItemEditor } from './vaultItemEditor';
 import { buildVaultView, snapshotWith, VaultViewModel, ViewSnapshot } from './vaultItems';
+import { CREATE_VAULT_COMMAND } from './vaultCreateCommand';
 import { OPEN_VAULT_ITEM_COMMAND, RowPickers, VaultRowMenu } from './vaultRowMenu';
 import { VAULT_FOLDER_SETTING } from './vaultServer';
 import { editedWords } from './vaultTabModel';
@@ -129,6 +130,9 @@ export function handleVaultPageMessage(msg: any, host: Pick<AgentVaultHost, 'fol
       break;
     case 'pickFolder':
       void pickVaultFolder(log);
+      break;
+    case 'createVault':
+      void vscode.commands.executeCommand(CREATE_VAULT_COMMAND);
       break;
     case 'retry':
       host.folderChanged();

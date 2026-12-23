@@ -160,7 +160,7 @@ async function withOutsideWriter(s, fn, dir = vaultDir(s)) {
 const coreReady = (s) => withOutsideWriter(s, async (svc) => svc.listItems({ ready: true, sort: 'work', limit: 500 }).items.map((i) => i.key));
 
 /** Shows the Agent Vault view (SessionsAI: Focus on Agent Vault View) and returns its webview frame. */
-async function vaultView(ctx) {
+export async function vaultView(ctx) {
   for (const f of ctx.page.frames()) {
     if (!f.isDetached() && (await f.$(PAGE).catch(() => null)) && (await f.evaluate(() => document.visibilityState === 'visible').catch(() => false))) return f;
   }
@@ -754,11 +754,12 @@ const scenarios = [
         const frame = await vaultView(ctx);
         await waitFor('the no-folder state', async () => /No agent vault folder is set/.test(await frame.$eval(PAGE, (el) => el.textContent)), 15_000);
         assert(!(await frame.isVisible('#q')), 'the filter shows with no vault');
-        // The welcome (SA-452): Pick Vault Folder… first. Not clicked: it opens the OS folder dialog, which the runner
-        // cannot drive; the activation test covers what it writes.
+        // The welcome (SA-452): Pick Vault Folder… first. Not clicked: it opens the OS folder dialog; the activation test
+        // covers what it writes. Create Agent Vault… beside it is the vault-create area's.
         const pick = await frame.$('[data-action="pickFolder"]');
         assert(pick && (await pick.isVisible()), 'no Pick Vault Folder… button');
         assert(/Pick Vault Folder…/.test(await pick.textContent()), `the pick button says ${await pick.textContent()}`);
+        assert(await frame.isVisible('[data-action="pickFolder"] + [data-action="createVault"]'), 'no Create Agent Vault… button beside it');
         await frame.click('[data-action="openSetting"]');
         const settings = ctx.page.locator('.settings-editor');
         await settings.waitFor({ state: 'visible', timeout: 10_000 });
@@ -1265,7 +1266,7 @@ async function makeOtherVault(ctx) {
  * then refuses with an EPERM that rmSync's own `maxRetries` does not wait out, so this tries for up to 10 seconds.
  * It never throws: called from a `finally`, that would hide the scenario's own error.
  */
-async function removeOtherVault(dir) {
+export async function removeOtherVault(dir) {
   const deadline = Date.now() + 10_000;
   for (;;) {
     try {
@@ -2913,6 +2914,7 @@ function vaultTabScenarios() {
           const none = await vaultTab(ctx, '[data-action="pickFolder"]', 'the no-folder state');
           assert(/No agent vault folder is set/.test(await none.$eval(TAB, (el) => el.textContent)), 'the welcome does not say no folder is set');
           assert(!(await none.isVisible('#q')) && (await tabKeys(none)).length === 0, 'the filter or rows show with no vault');
+          assert(await none.isVisible('[data-action="pickFolder"] + [data-action="createVault"]'), 'no Create Agent Vault… button');
           await withSetting(ctx, FOLDER, dir, async () => {
             const refused = await vaultTab(ctx, '.empty .codicon-warning', 'the not-a-vault state');
             const text = await refused.$eval(TAB, (el) => el.textContent);
@@ -4461,7 +4463,7 @@ async function inputBox(ctx, title) {
 /** The editor tabs whose label has `text`. */
 const tabs = (ctx, text) => ctx.page.locator('.part.editor .tabs-container .tab', { hasText: text });
 
-const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
+export const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
 
 /** The item panel's frame for `key`, once it shows the item. */
 function itemPanel(ctx, key) {
@@ -4469,7 +4471,7 @@ function itemPanel(ctx, key) {
 }
 
 /** Runs the palette command whose label has `label`. */
-async function runCommand(ctx, label) {
+export async function runCommand(ctx, label) {
   await openCommandPalette(ctx.page);
   await ctx.page.keyboard.type(label);
   const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: label }).first();
