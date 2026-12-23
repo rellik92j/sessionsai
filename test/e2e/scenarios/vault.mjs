@@ -820,6 +820,123 @@ const scenarios = [
     },
   },
   {
+    name: 'vault-search-words',
+    prompt: 'E2E vault search words',
+    async run(ctx) {
+      await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+        const input = await openItemSearch(ctx);
+        // Words out of order: the open item comes before the closed one that has the lower key.
+        await input.fill('thing FINISHED vault');
+        await becomes('the items with every word', () => searchKeys(ctx), ['DEMO-2', 'DEMO-1']);
+        const [first] = await searchList(ctx);
+        for (const part of ['E2E vault follows the finished thing', 'To do', 'Demo work']) assert(first.text.includes(part), `DEMO-2's row says "${first.text}", without "${part}"`);
+        await input.press('Enter');
+        const frame = await itemPanel(ctx, 'DEMO-2');
+        assert((await frame.$eval('.summary', (el) => el.textContent)) === 'E2E vault follows the finished thing', "DEMO-2's panel shows another summary");
+        await waitForKeyboard(ctx, () => frame, "DEMO-2's panel to have the keyboard", Date.now(), 10_000);
+      });
+    },
+  },
+  {
+    name: 'vault-search-key',
+    prompt: 'E2E vault search key',
+    async run(ctx) {
+      await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+        // The full key first, though DEMO-1 is done and longer keys start with it.
+        let input = await openItemSearch(ctx);
+        await input.fill('demo-1');
+        await waitFor('DEMO-1 first, then DEMO-10', async () => same((await searchKeys(ctx)).slice(0, 2), ['DEMO-1', 'DEMO-10']), 15_000).catch(async () => {
+          throw new Error(`the rows are ${JSON.stringify(await searchKeys(ctx))}`);
+        });
+        // Part of a key: by number, with no closed item before an open one. VS Code's own sort would put DEMO-1 first.
+        await input.fill('demo-');
+        await waitFor('DEMO-2 first', async () => (await searchKeys(ctx))[0] === 'DEMO-2', 10_000).catch(async () => {
+          throw new Error(`the rows are ${JSON.stringify(await searchKeys(ctx))}`);
+        });
+        const shown = await searchList(ctx);
+        const open = shown.filter((r) => !/Done|Disregarded/.test(r.text)).map((r) => r.key);
+        assert(open.length > 3 && same(shown.slice(0, open.length).map((r) => r.key), open), `a closed item is among the open ones: ${JSON.stringify(shown)}`);
+        assert(same(open, [...open].sort(byNumber)), `the open items are not by number: ${JSON.stringify(open)}`);
+        await input.fill('demo-1');
+        await input.press('Enter');
+        await itemPanel(ctx, 'DEMO-1');
+        // With another item in front, choosing it again brings its tab back.
+        await openItemFromPalette(ctx, 'DEMO-7');
+        await itemPanel(ctx, 'DEMO-7');
+        input = await openItemSearch(ctx);
+        await input.fill('demo-1');
+        await input.press('Enter');
+        await itemPanel(ctx, 'DEMO-1');
+        assert((await tabs(ctx, 'DEMO-1').count()) === 1, 'choosing DEMO-1 again opened a second tab');
+      });
+    },
+  },
+  {
+    name: 'vault-search-list-changes',
+    prompt: 'E2E vault search list changes',
+    async run(ctx) {
+      const write = (fn) => withOutsideWriter(ctx.s, fn);
+      const keys = [];
+      try {
+        await write(async (svc) => {
+          for (const n of ['one', 'two', 'three']) keys.push((await svc.createItem({ project: 'DEMO', summary: `E2E vault kept row ${n}` })).key);
+        });
+        const [one, two, three] = keys;
+        const on = async () => (await searchList(ctx)).filter((r) => r.focused).map((r) => r.key);
+        await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+          const input = await openItemSearch(ctx);
+          await input.fill('kept row');
+          await becomes('the three items, the last made first', () => searchKeys(ctx), [three, two, one]);
+          await input.press('ArrowDown');
+          await becomes('the second row to be the one', on, [two]);
+          // Another item changes and moves up: the user stays on theirs.
+          await write((svc) => svc.updateItem(one, { summary: 'E2E vault kept row one again' }));
+          await becomes('the changed item first', () => searchKeys(ctx), [one, three, two], 15_000);
+          await becomes('the user to stay on their row', on, [two]);
+          // Theirs goes: they are on none, and Enter opens nothing.
+          await write((svc) => svc.deleteItem(two, false));
+          await becomes('the deleted item to go', () => searchKeys(ctx), [one, three], 15_000);
+          await becomes('no row to be the one', on, []);
+          await input.press('Enter');
+          await new Promise((r) => setTimeout(r, 1_000));
+          assert(await input.isVisible(), 'Enter on no row closed the box');
+          assert((await tabs(ctx, 'E2E vault kept row').count()) === 0, 'Enter on no row opened an item');
+          await pickRow(ctx, three);
+          await itemPanel(ctx, three);
+        });
+      } finally {
+        await write(async (svc) => {
+          for (const k of keys) if (svc.read((v) => v.hasItem(k))) await svc.deleteItem(k, false);
+        });
+      }
+    },
+  },
+  {
+    name: 'vault-search-closed-and-archived',
+    prompt: 'E2E vault search closed and archived',
+    async run(ctx) {
+      await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+        let input = await openItemSearch(ctx);
+        await input.fill('dropped');
+        await becomes('the disregarded item', () => searchKeys(ctx), ['DEMO-6']);
+        assert((await searchList(ctx))[0].text.includes('Disregarded'), "DEMO-6's row does not say it is disregarded");
+        await pickRow(ctx, 'DEMO-6');
+        await itemPanel(ctx, 'DEMO-6');
+        // An archived project's item is not found by its words, only by its key.
+        input = await openItemSearch(ctx);
+        await input.fill('archived thing');
+        await becomes('nothing found', () => searchKeys(ctx), ['No item matches "archived thing"']);
+        await input.press('Enter');
+        await input.fill('arc-1');
+        await becomes("the archived project's item", () => searchKeys(ctx), ['ARC-1']);
+        const [row] = await searchList(ctx);
+        assert(/archived project/.test(row.text), `ARC-1's row says "${row.text}"`);
+        await input.press('Enter');
+        await itemPanel(ctx, 'ARC-1');
+      });
+    },
+  },
+  {
     name: 'vault-item-fields-and-handoff',
     prompt: 'E2E vault item fields and handoff',
     async run(ctx) {
@@ -4168,18 +4285,33 @@ async function runCommand(ctx, label) {
   await row.click();
 }
 
-/** Runs SessionsAI: Open Agent Vault Item… from the palette and types `key` into its box. */
-async function openItemFromPalette(ctx, key) {
+/** Runs SessionsAI: Open Agent Vault Item… from the palette and returns its box's input. */
+async function openItemSearch(ctx) {
   await openCommandPalette(ctx.page);
   await ctx.page.keyboard.type('Open Agent Vault Item');
   const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'Open Agent Vault Item' }).first();
   await row.waitFor({ state: 'visible', timeout: 10_000 });
   await row.click();
   const box = ctx.page.locator('.quick-input-widget');
-  await waitFor('the key box', async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes('Open Agent Vault Item'), 10_000);
-  await box.locator('.quick-input-box input').fill(key);
-  await box.locator('.quick-input-box input').press('Enter');
+  await waitFor('the item search', async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes('Open Agent Vault Item'), 10_000);
+  return box.locator('.quick-input-box input').first();
 }
+
+/** Runs the same command, types `key` and presses Enter. */
+async function openItemFromPalette(ctx, key) {
+  const input = await openItemSearch(ctx);
+  await input.fill(key);
+  await input.press('Enter');
+}
+
+/** The item search's rows that are drawn, in the order shown: each one's label (an item's key), all its text, and whether the user is on it. */
+async function searchList(ctx) {
+  const rows = await ctx.page.locator('.quick-input-widget .quick-input-list .monaco-list-row').evaluateAll((els) =>
+    els.map((el) => ({ index: Number(el.dataset.index), key: el.querySelector('.label-name')?.textContent.trim(), text: el.textContent, focused: el.classList.contains('focused') })),
+  );
+  return rows.sort((a, b) => a.index - b.index);
+}
+const searchKeys = async (ctx) => (await searchList(ctx)).map((r) => r.key);
 
 export default {
   name: 'vault',
