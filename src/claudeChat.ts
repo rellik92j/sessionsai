@@ -2512,6 +2512,8 @@ export class ClaudeChat implements SessionChat {
   private heard = false;
   /** When this chat last heard from its process; its own writes to the log are not another writer's. */
   lastActivity = 0;
+  /** When the chat was made: a chat whose process never started has no lastActivity. */
+  private readonly madeAt = Date.now();
   /** The mode the picker shows: the one picked, or one the running process switched itself to (followCliMode). */
   mode: PermissionMode;
   /**
@@ -2935,6 +2937,14 @@ export class ClaudeChat implements SessionChat {
   /** A process is up or a turn is pending: the session has a writer. */
   get active(): boolean {
     return !!this.child || this.busy || this.queue.length > 0;
+  }
+
+  /**
+   * Whether the session moved on without this chat (SA-478): its process has exited, or never started, and the log's
+   * latest message (`last`) is from after that, so something else wrote it, a terminal say.
+   */
+  leftBehind(last: number | undefined): boolean {
+    return !this.active && last !== undefined && last > Math.max(this.madeAt, this.lastActivity);
   }
 
   send(text: string, images: ChatImage[] = [], context?: SentContext): void {

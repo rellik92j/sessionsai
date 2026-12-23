@@ -4118,3 +4118,25 @@ test('stopTask gives up when no notification comes in time', async (t) => {
   t.mock.timers.tick(STOP_TASK_WAIT_MS);
   assert.equal(await waiting, 'not-running');
 });
+
+test('a chat is left behind once the log has a message from after its process exited, or after it was made if none started (SA-478)', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const { chat, spawns } = makeChat();
+  chat.send('hello');
+  await tick();
+  spawns[0].child.say(result());
+  t.mock.timers.tick(5_000);
+  assert.equal(chat.leftBehind(Date.now() + 1), false, 'its process is up');
+  spawns[0].child.emit('exit', 0, null);
+  assert.equal(chat.active, false);
+  assert.equal(chat.leftBehind(undefined), false);
+  assert.equal(chat.leftBehind(Date.now()), false, "its own process's last message");
+  assert.equal(chat.leftBehind(Date.now() + 1), true);
+
+  const { chat: never } = makeChat({ launch: () => ({ error: 'No claude here.' }) });
+  never.send('hello');
+  await tick();
+  assert.equal(never.active, false);
+  assert.equal(never.leftBehind(Date.now() - 1), false, 'the session as it was when the chat was made');
+  assert.equal(never.leftBehind(Date.now() + 1), true);
+});

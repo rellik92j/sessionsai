@@ -1919,9 +1919,10 @@ const terminalTab = (ctx) => ctx.page.locator('.tabs-container .tab', { hasText:
 
 /**
  * Continue in terminal from the ⌃ menu next to Send: returns the terminal stub's `terminal-up` event (the stub stays
- * up, withTerminalStayingUp) once it is at its prompt, with the out notice and both its buttons on the page.
+ * up, withTerminalStayingUp) once it is at its prompt, with the out notice and both its buttons on the page. `picks` are
+ * the arguments expected after `--resume <id>`: the tab's model and level, when it passes any.
  */
-async function goToTerminal(ctx) {
+async function goToTerminal(ctx, picks = []) {
   const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
   const frame = await transcript(ctx);
   if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
@@ -1932,7 +1933,7 @@ async function goToTerminal(ctx) {
   await frame.click('#composer-menu [data-to-terminal]');
   const up = await waitFor('the terminal to start Claude Code', () => events(ctx.s, ctx.id).find((e) => e.event === 'terminal-up' && e.i >= since), 20_000);
   const resumed = events(ctx.s, ctx.id).find((e) => e.event === 'terminal-resume' && e.i >= since);
-  assert(resumed && resumed.argv.slice(-2).join(' ') === `--resume ${ctx.id}`, `the terminal ran ${JSON.stringify(resumed?.argv)}`);
+  assert(resumed && resumed.argv.slice(-2 - picks.length).join(' ') === ['--resume', ctx.id, ...picks].join(' '), `the terminal ran ${JSON.stringify(resumed?.argv)}`);
   await waitFor('the notice that the session is in a terminal', async () => OUT_NOTICE.test(await tabNoticeText(ctx)), 10_000);
   const f = await transcript(ctx);
   assert((await f.$eval(SHOW_BUTTON, (b) => b.textContent.trim())) === 'Show Terminal', 'the notice has no Show Terminal');
@@ -9163,6 +9164,65 @@ const SCENARIOS = [
       } finally {
         rmSync(managedFile, { force: true });
       }
+    },
+  },
+  {
+    name: 'claude-effort-follows-terminal-after-exit',
+    prompt: 'E2E an exited chat gives way to the effort a terminal went on at',
+    log: seededOn('claude-haiku-5-5', 'E2E an exited chat gives way to the effort a terminal went on at', 'high'),
+    async run(ctx) {
+      // SA-478: a mode picked while idle ends the chat's process and leaves the tab its chat. It goes on at its level
+      // only while the session stays here: once a terminal went on at another, the picker and the next chat follow that.
+      await withProjectSettings(
+        ctx,
+        () =>
+          withTerminalStayingUp(ctx, async () => {
+            const chats = () => events(ctx.s, ctx.id).filter((e) => e.event === 'start');
+            const effort = async () => chatPickerShown(await transcript(ctx), 'effort');
+            const expectEffort = async (value, text, why) =>
+              waitFor(why, async () => {
+                const e = await effort();
+                return e.value === value && e.text === text;
+              }, 15_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
+            await chatHere(await openTranscript(ctx));
+            await expectEffort('high', 'High (last used)', 'the picker to start on the last-used level');
+            await send(await transcript(ctx), 'Say hello before the terminal.');
+            const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+            assert(argAfter(first.args, '--effort') === 'high', `started with ${first.args.join(' ')}`);
+            await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+            await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+            await waitFor("the chat's reply in the logged conversation", () => logged(ctx, 'of the stand-in reply. Done.'), 20_000);
+            await pickChatOption(await transcript(ctx), 'mode', 'plan');
+            await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+            // The model is the stand-in's own name for Haiku, as its reply logged it.
+            await goToTerminal(ctx, ['--model', 'claude-haiku-stand-in', '--effort', 'high']);
+            // A turn in the terminal at Low. The log is then dated a minute back, so the next message is not asked about.
+            const common = { isSidechain: false, sessionId: ctx.id, cwd: ctx.s.work, version: '2.1.337', timestamp: new Date().toISOString() };
+            const records = [
+              { ...common, type: 'user', message: { role: 'user', content: 'Typed in a terminal.' }, uuid: `${ctx.id}-t1` },
+              {
+                ...common,
+                type: 'assistant',
+                message: { id: 'msg_e2e_terminal_low', role: 'assistant', model: 'claude-haiku-5-5', content: [{ type: 'text', text: 'Answered in a terminal.' }], usage: { input_tokens: 3, output_tokens: 5 } },
+                effort: 'low',
+                uuid: `${ctx.id}-t2`,
+              },
+            ];
+            appendFileSync(logPath(ctx.s, ctx.id), records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+            const back = new Date(Date.now() - 60_000);
+            utimesSync(logPath(ctx.s, ctx.id), back, back);
+            await waitFor("the terminal's turn in the logged conversation", () => logged(ctx, 'Answered in a terminal.'), 20_000);
+            await click(ctx, BACK_BUTTON);
+            await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
+            await backInChat(ctx);
+            await expectEffort('low', 'Low (last used)', 'the level the terminal went on at');
+            assert((await pickerMode(ctx)) === 'plan', `the picked mode is gone: ${await pickerMode(ctx)}`);
+            await send(await transcript(ctx), 'Say hello after the terminal.');
+            const second = await waitFor('a second chat', () => chats()[1], 20_000);
+            assert(argAfter(second.args, '--effort') === 'low', `the next chat started with ${second.args.join(' ')}`);
+          }),
+        { model: 'haiku', effortLevel: 'medium' },
+      );
     },
   },
   {

@@ -9621,7 +9621,8 @@ setInterval(() => {}, 1000);
  * A Claude Code session last on Haiku 5.5 at `last`, open in its tab with nothing picked, for the SA-478 tests: `project`
  * is the folder's settings, `managed` what Claude Code reports as managed settings, and `late` holds its report until
  * `report()`. Its stand-in for claude.exe records its stdin, ends each turn with a result, answers `set_model` and
- * `apply_flag_settings`, and exits at once on a message "exit". Runs `body`, then takes everything down.
+ * `apply_flag_settings`, and exits at once on a message "exit". It writes no log: `logged` does. Runs `body`, then
+ * takes everything down.
  */
 async function withEffortSession({ last, project, managed, late = false }, body) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-effort-held-'));
@@ -9681,6 +9682,7 @@ setInterval(() => {}, 1000);
     }
     const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
     const old = new Date(Date.now() - 60_000);
+    let changes = 0;
     writeSession(path.dirname(log), id, [
       { type: 'user', message: { content: 'Start the held effort test' }, cwd: repo, uuid: 'he-1', timestamp: old.toISOString() },
       { type: 'assistant', message: { id: 'm1', model: 'claude-haiku-5-5', content: [{ type: 'text', text: 'Ready.' }], usage: { input_tokens: 5, output_tokens: 2 } }, effort: last, uuid: 'he-2', timestamp: old.toISOString() },
@@ -9720,6 +9722,17 @@ setInterval(() => {}, 1000);
       given: (n) => effortOf(spawned[n].args),
       effortOf,
       exited: (n) => spawned[n].child.exitCode !== null || spawned[n].child.signalCode !== null,
+      /**
+       * Adds records to the session's log as of now, and tells the extension the log changed. The file is left dated a
+       * minute ago, so that no start asks about a log written moments ago.
+       */
+      logged: (...records) => {
+        const at = new Date().toISOString();
+        fs.appendFileSync(log, records.map((r) => JSON.stringify({ cwd: repo, timestamp: at, ...r }) + '\n').join(''));
+        const seen = new Date(old.getTime() + (changes += 1000));
+        fs.utimesSync(log, seen, seen);
+        state.watchers.find((w) => !w.disposed && w.pattern.pattern === '*/*.jsonl').change.forEach((f) => f());
+      },
       /** Sends a message and waits for its turn to end in the nth process. */
       turn: async (text, n) => {
         await panel.onMessage({ command: 'chatSend', text });
@@ -9741,6 +9754,14 @@ setInterval(() => {}, 1000);
     await stopStandInsAndRemove(root, spawned.map((s) => s.child));
   }
 }
+
+/** A reply as Claude Code logs it, for `logged`. */
+const loggedReply = (id, model, effort) => ({
+  type: 'assistant',
+  message: { id: `m-${id}`, model, content: [{ type: 'text', text: 'Done.' }], usage: { input_tokens: 5, output_tokens: 2 } },
+  effort,
+  uuid: `he-${id}`,
+});
 
 const OPUS_MANAGED_LOW = { modelSettings: { 'claude-opus-5-6': { effortLevel: 'low' } } };
 
@@ -9836,16 +9857,21 @@ for (const c of [
 
 test('Chat here: the effort chip and the next --effort agree when a chat with a last-used level is resumed in its tab (SA-478)', async () => {
   const session = { last: 'high', project: { model: 'haiku', effortLevel: 'medium' }, managed: OPUS_MANAGED_LOW };
-  await withEffortSession(session, async ({ panel, chip, given, exited, turn }) => {
+  await withEffortSession(session, async ({ panel, chip, given, exited, logged, turn }) => {
     await waitFor(() => chip(), 'Claude Code to report');
     await turn('hello', 0);
     assert.equal(given(0), 'high');
     await panel.onMessage({ command: 'chatModel', model: 'opus' });
     await waitFor(() => chip().modelId === 'claude-opus-5-6', 'the switch to Opus');
+    logged({ type: 'user', message: { content: 'hello' }, uuid: 'he-3' }, loggedReply('own', 'claude-opus-5-6', 'high'));
 
-    // Claude Code exits by itself: the tab keeps its chat, whose next process gets the same level.
+    // Claude Code exits by itself: the tab keeps its chat, whose next process gets the same level. The log changing
+    // after that with no new message in it (a rename) is not the session going on elsewhere.
     await panel.onMessage({ command: 'chatSend', text: 'exit' });
     await waitFor(() => exited(0) && chip().running === false, 'the process to exit');
+    assert.equal(chip().effort, 'high');
+    logged({ type: 'custom-title', customTitle: 'Renamed since', sessionId: 'x' });
+    await waitFor(() => panel.title === 'Renamed since', 'the rename to show');
     assert.equal(chip().effort, 'high');
     await turn('again', 1);
     assert.equal(given(1), 'high');
@@ -9861,6 +9887,69 @@ test('Chat here: the effort chip and the next --effort agree when a chat with a 
     assert.equal(chip().effort, '');
   });
 });
+
+for (const c of [
+  { name: 'in the terminal it was continued in, after a mode picked while idle ended its process', exit: 'plan', terminal: true },
+  { name: 'in the terminal it was continued in, after its process exited by itself', exit: 'itself', terminal: true },
+  { name: 'in a terminal the tab did not start, after a mode picked while idle ended its process', exit: 'plan', terminal: false },
+]) {
+  test(`Chat here: a chat whose process has exited gives way to what the session last ran with once the session went on ${c.name} (SA-478)`, async () => {
+    const session = { last: 'high', project: { model: 'haiku', effortLevel: 'medium' } };
+    await withEffortSession(session, async ({ state, panel, chip, spawned, given, effortOf, exited, logged, turn }) => {
+      await waitFor(() => chip(), 'the chip');
+      await turn('hello', 0);
+      assert.equal(given(0), 'high');
+      if (c.exit === 'plan') {
+        await panel.onMessage({ command: 'chatMode', mode: 'plan' });
+      } else {
+        await panel.onMessage({ command: 'chatSend', text: 'exit' });
+      }
+      await waitFor(() => exited(0) && chip().running === false, 'the process to exit');
+      assert.equal(chip().effort, 'high', 'the next process would get the same level');
+
+      const goOut = async (n) => {
+        await panel.onMessage({ command: 'chatToTerminal' });
+        assert.equal(state.terminals.length, n);
+        return state.terminals[n - 1];
+      };
+      const comeBack = async (t) => {
+        state.panelPosts.length = 0;
+        state.closeTerminal(t.terminal, { code: 0, reason: 2 });
+        await waitFor(() => state.panelPosts.some((m) => m.type === 'backHere'), 'the tab to come back to Chat here');
+      };
+      const first = c.terminal ? await goOut(1) : undefined;
+      if (first) {
+        assert.equal(effortOf(first.shellArgs), 'high');
+      }
+      // A reply from elsewhere is never stamped with the very millisecond the process exited in.
+      await new Promise((r) => setTimeout(r, 20));
+      logged({ type: 'user', message: { content: 'in the terminal' }, uuid: 'he-3' }, loggedReply('elsewhere', 'claude-haiku-4-5', 'low'));
+      if (first) {
+        await comeBack(first);
+      }
+      await waitFor(() => chip()?.usedEffort === 'low', 'the reply from elsewhere to be read');
+      await waitFor(() => chip().effort === 'low', 'the chip to follow it');
+      assert.equal(chip().effortLastUsed, true);
+      assert.equal(chip().model, 'claude-haiku-4-5', 'the model follows too');
+      if (c.exit === 'plan') {
+        assert.equal(chip().mode, 'plan', 'a mode picked in the tab stays');
+      }
+      // With no chat left in the tab, each later reply from elsewhere still reaches the chip.
+      for (const effort of ['max', 'low']) {
+        logged(loggedReply(`later-${effort}`, 'claude-haiku-4-5', effort));
+        await waitFor(() => chip().effort === effort, `the chip to follow a later reply at ${effort}`);
+      }
+
+      const again = await goOut(c.terminal ? 2 : 1);
+      assert.equal(effortOf(again.shellArgs), 'low', 'Continue in terminal');
+      await comeBack(again);
+      assert.equal(spawned.length, 1);
+      await turn('and here', 1);
+      assert.equal(given(1), 'low', 'the next message');
+      assert.equal(chip().effort, 'low');
+    });
+  });
+}
 
 test('Chat here sends the last editor\'s file and selected lines with a message, as the chip showed them (SA-345)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-editor-context-'));

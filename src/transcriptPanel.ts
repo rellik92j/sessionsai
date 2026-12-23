@@ -781,7 +781,8 @@ function seedEffort(tab: TranscriptTab, defaults: ReturnType<typeof shownDefault
     return undefined;
   }
   if (tab.chat instanceof ClaudeChat) {
-    // What its running process has, and what the next one it starts gets.
+    // What its running process has, and what the next one it starts gets. A chat the session has moved on from is taken
+    // off the tab (dropLeftBehind).
     return tab.chat.chosenEffort;
   }
   if (tab.draft) {
@@ -4170,6 +4171,19 @@ export class TranscriptPanels {
   }
 
   /**
+   * Takes a chat whose process has exited off the tab once the session has moved on without it (SA-478), in a terminal
+   * or another window: the pickers and the next chat then start on what the session last ran with, for anything not
+   * picked in the tab (SA-312), and not on what the old chat held. Nothing waits in such a chat: what it could not send
+   * went back to the box as its process exited. One whose session did not move on stays, and its next process goes on
+   * as the last one did.
+   */
+  private dropLeftBehind(tab: TranscriptTab): void {
+    if (!tab.draft && !tab.run && tab.chat instanceof ClaudeChat && tab.chat.leftBehind(tab.session.lastTime)) {
+      void this.retire(tab);
+    }
+  }
+
+  /**
    * A tab with no chat of its own, opened on a session whose ended chat is still finishing its reply (its tab closed,
    * or End chat, mid-reply), shows that chat as its `ending`, as the tab that ran it does: the finishing state, the
    * reply as it streams in, Stop, and Queue on Send. retire() takes it off again once the process has exited. A
@@ -4967,8 +4981,13 @@ export class TranscriptPanels {
         // name appended between the model's read and the tab's adopt draw (SA-405). The tab's title follows the model.
         const fresh = run ? undefined : this.model.find(sessionKey(tab.session));
         if (fresh) {
+          const moved = fresh !== tab.session;
           tab.session = fresh;
           panel.title = fresh.title;
+          this.dropLeftBehind(tab);
+          if (moved) {
+            this.postChatState(tab);
+          }
         }
         return;
       }
@@ -4981,6 +5000,7 @@ export class TranscriptPanels {
         }
       }
     }
+    this.dropLeftBehind(tab);
     const session = tab.session;
     if (full) {
       // The preview tab switches sessions, and with them sources.
@@ -5157,6 +5177,10 @@ export class TranscriptPanels {
     if (forgot && !full && shown && shown.shape === parts.shape) {
       // Right after the update that brought the same messages in from the log, so nothing shows twice.
       this.postChat(tab);
+    } else if (!full && !run) {
+      // The log may name another model or level than before (a turn in a terminal, say), which the pickers and the next
+      // chat start on (SA-478). A page set anew asks for its state itself.
+      this.postChatState(tab);
     }
   }
 
