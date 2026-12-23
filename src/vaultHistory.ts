@@ -1,6 +1,6 @@
 import { execFile } from 'child_process';
 import type { Item, VaultService } from '../vendor/vault/host.cjs';
-import { withoutRepoVars } from './vaultGitEnv';
+import { vaultGitEnv } from './vaultGitEnv';
 
 /**
  * An item's history of changes, for the item panel's History section (SA-520): one read of core's
@@ -258,7 +258,7 @@ export interface GitRun {
 const runGit = (cwd: string, args: string[]): Promise<GitRun> =>
   new Promise((resolve) => {
     // In English, since `whyEmpty` reads what git says.
-    execFile('git', args, { cwd, timeout: 30_000, windowsHide: true, encoding: 'utf8', env: { ...withoutRepoVars(process.env), LC_ALL: 'C' } }, (err, stdout, stderr) =>
+    execFile('git', args, { cwd, timeout: 30_000, windowsHide: true, encoding: 'utf8', env: { ...vaultGitEnv(process.env), LC_ALL: 'C' } }, (err, stdout, stderr) =>
       resolve({ ok: !err, missing: (err as NodeJS.ErrnoException | null)?.code === 'ENOENT', stdout, stderr }),
     );
   });

@@ -3,7 +3,7 @@ import { existsSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import type { VaultService } from '../vendor/vault/host.cjs';
-import { REPO_VARS } from './vaultGitEnv';
+import { REPO_VARS, withoutCommandVars } from './vaultGitEnv';
 import { FolderProbe, gitRepoOf, realPaths, vaultFolderState } from './vaultServer';
 
 /**
@@ -41,10 +41,18 @@ export type FolderCheck =
   | { kind: 'in-vault' | 'in-repo'; at: string }
   | { kind: 'unreadable'; reason: string };
 
+/** Without what core's commits leave out too, so the name read here is the one they get. A repository variable is kept: see `repoAt`. */
 const run = (args: string[], cwd: string): Promise<string | undefined> =>
-  new Promise((resolve) => execFile('git', args, { cwd, timeout: 10_000, windowsHide: true, encoding: 'utf8' }, (err, stdout) => resolve(err ? undefined : stdout.trim())));
+  new Promise((resolve) =>
+    execFile('git', args, { cwd, timeout: 10_000, windowsHide: true, encoding: 'utf8', env: withoutCommandVars(process.env) }, (err, stdout) =>
+      resolve(err ? undefined : stdout.trim()),
+    ),
+  );
 
-/** Why no vault can be made with the environment VS Code has, or undefined. */
+/**
+ * Why no vault can be made with the environment VS Code has, or undefined. Only a repository variable stops it. What Git
+ * sets for one commit (an author, a date, `-c` settings) names no repository, and leaving it out is enough.
+ */
 export function gitEnvProblem(): string | undefined {
   const set = REPO_VARS.filter((name) => process.env[name] !== undefined);
   return set.length

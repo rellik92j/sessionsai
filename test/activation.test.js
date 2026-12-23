@@ -1062,6 +1062,14 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
       errors: [],
       terminals: [],
     };
+    // The view's core comes through requireOnOwnRepo, never a plain `require`, whose Git commands would follow a variable
+    // that names another repository (SA-554). A cached file's `require` comes through `_load` too.
+    const required = [];
+    const originalLoad = Module._load;
+    t.mock.method(Module, '_load', function (request, ...rest) {
+      required.push(request);
+      return originalLoad.call(this, request, ...rest);
+    });
     const { vscode } = await activateWithSidebar(state);
     const provider = state.providers['claudeSessions.vault'];
     assert.ok(provider, 'the Agent Vault view is registered');
@@ -1116,6 +1124,8 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     send({ type: 'ready' });
     const open = () => posted.filter((m) => m.type === 'state' && m.state.kind === 'open').pop();
     await waitFor(() => open(), 'the view to post the open vault', VAULT_WAIT_MS);
+    Module._load.mock.restore();
+    assert.deepEqual(required.map((r) => /[\\/]vendor[\\/]vault[\\/](\w+)\.cjs$/.exec(r)?.[1]).filter(Boolean), ['rules']);
     const model = open().state.model;
     assert.deepEqual(model.ready.map((r) => r.key), ['DEMO-1']);
     assert.deepEqual(model.groups.find((g) => g.status === 'todo').rows.map((r) => [r.key, r.assignee]), [['DEMO-1', undefined], ['DEMO-2', 'ext-worker@a-branch']]);
