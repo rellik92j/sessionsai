@@ -12,7 +12,7 @@
 // palette (`when: false`), so the palette reaches this area only through New Claude Code Session and Search Sessions
 // (whose rows have a Resume button). Those are the palette scenarios below.
 
-import { linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -247,7 +247,8 @@ export async function withAgentVault(ctx, fn, { vault = true, on = true } = {}) 
 
 /**
  * Checks the agent vault server's config as the stand-in or the terminal stub parsed it (`mcpConfig`): one server,
- * `agent-vault`, run by VS Code's executable with the bundled server and every variable it needs, for `dir`.
+ * `agent-vault`, run by VS Code's executable with the bundled server and every variable it needs, for `dir`. The
+ * throwaway vaults are in no Git repository unless a scenario makes one there, and `VAULT_GIT` says which (SA-499).
  */
 export function assertVaultEntry(config, dir, what) {
   assert(config && !config.error, `${what}: no --mcp-config, or one that would not parse: ${JSON.stringify(config)}`);
@@ -256,7 +257,7 @@ export function assertVaultEntry(config, dir, what) {
   assert(e?.type === 'stdio' && typeof e.command === 'string' && e.command.length > 0, `${what}: the entry was ${JSON.stringify(e)}`);
   assert(e.args?.length === 1 && /[\\/]vendor[\\/]vault[\\/]mcp-server\.cjs$/.test(e.args[0]), `${what}: the server was ${JSON.stringify(e.args)}`);
   assert(
-    JSON.stringify(e.env) === JSON.stringify({ VAULT_DIR: dir, VAULT_GIT: '1', ELECTRON_RUN_AS_NODE: '1' }),
+    JSON.stringify(e.env) === JSON.stringify({ VAULT_DIR: dir, VAULT_GIT: existsSync(path.join(dir, '.git')) ? '1' : '0', ELECTRON_RUN_AS_NODE: '1' }),
     `${what}: the server's env was ${JSON.stringify(e.env)}`,
   );
 }
