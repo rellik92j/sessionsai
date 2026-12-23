@@ -22,6 +22,10 @@ function fakeVscode(ui) {
     workspace: { getConfiguration: () => ({ get: (_k, d) => d }) },
     commands: { executeCommand: async (...args) => (ui.ran?.push(args), ui.run?.(...args)) },
     window: {
+      // The window has the OS focus unless `ui.elsewhere`.
+      get state() {
+        return { focused: !ui.elsewhere };
+      },
       showWarningMessage: async (m, opts, action) => (opts?.modal ? ui.confirm?.(action, m) : void ui.warnings.push(m)),
       showInformationMessage: async () => undefined,
       showInputBox: async () => (typeof ui.input === 'function' ? ui.input() : ui.input),

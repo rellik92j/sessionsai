@@ -17,7 +17,7 @@ const { VaultService } = require(HOST);
 const rules = require(RULES);
 
 const ui = { panels: [], warnings: [], ran: [], pick: undefined, input: undefined, confirm: undefined };
-const { VaultTab, VaultView, VAULT_ROW_MENU, ROW_PICKER_CONTEXT, RowPickers, menuWebview, VaultItemPanels, VaultItemEditor } = withFakeVscode(ui, () => ({
+const { VaultTab, VaultView, VAULT_ROW_MENU, OPEN_VAULT_ITEM_COMMAND, ROW_PICKER_CONTEXT, RowPickers, menuWebview, VaultItemPanels, VaultItemEditor } = withFakeVscode(ui, () => ({
   ...require('../out/vaultTab'),
   ...require('../out/vaultRowMenu'),
   ...require('../out/vaultView'),
@@ -71,7 +71,7 @@ async function waitFor(check, what, ms = 60_000) {
 const settle = (ms = 100) => new Promise((r) => setTimeout(r, ms));
 
 function resetUi() {
-  Object.assign(ui, { pick: undefined, input: undefined, confirm: undefined, run: undefined });
+  Object.assign(ui, { pick: undefined, input: undefined, confirm: undefined, run: undefined, elsewhere: undefined });
   ui.warnings.length = 0;
   ui.ran.length = 0;
 }
@@ -573,6 +573,8 @@ async function setupView() {
       page.visible = false;
       on.visibility();
     },
+    /** What the page says when it gets or loses the keyboard; `menu` when it lost it to a right-click menu of its own. */
+    keyboard: (has, menu = false) => on.message({ type: 'keyboard', on: has, menu }),
     /** What happened since the last call: 'on' and 'off' for the Escape binding's context, 'keyboard' when the view asks for it. */
     steps() {
       const names = { setContext: (key, value) => (assert.equal(key, ROW_PICKER_CONTEXT), value ? 'on' : 'off'), 'claudeSessions.vault.focus': () => 'keyboard' };
@@ -641,6 +643,67 @@ test('from the sidebar, the keyboard is asked for once the user has chosen and a
     ui.pick = did('picker', (rows) => (s.hide(), rows.find((r) => r.priority === 'low')));
     await s.menu('priority', 'SA-1');
     assert.deepEqual(s.steps(), [...picker, 'read', 'write']);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test('from the sidebar, a late question leaves the keyboard where the user went while the item was read again', async () => {
+  const s = await setupView();
+  try {
+    const { fresh } = s.host;
+    let meanwhile;
+    s.host.fresh = async (...args) => {
+      const read = await fresh.apply(s.host, args);
+      await meanwhile();
+      return read;
+    };
+    ui.run = (id) => void (id === 'claudeSessions.vault.focus' && s.keyboard(true));
+    // The question takes the keyboard from the page too, which is not the user leaving.
+    let closed = async () => undefined;
+    ui.confirm = did('question', async () => (s.keyboard(false), await closed()));
+    const next = { medium: ['high', 'low'], high: ['low', 'medium'], low: ['medium', 'high'] };
+    let priority = 'medium';
+    const late = async (left) => {
+      const [byOther, mine] = next[priority];
+      meanwhile = left;
+      ui.pick = did('picker', async (rows) => {
+        await byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', { priority: byOther }));
+        return rows.find((r) => r.priority === mine);
+      });
+      // The menu had the keyboard, then the picker.
+      s.keyboard(false);
+      s.steps();
+      await s.menu('priority', 'SA-1');
+      priority = byOther;
+      await waitFor(() => s.host.item('SA-1').priority === byOther, 'the other writer\'s priority');
+      return s.steps();
+    };
+    const asked = ['on', 'picker', 'off', 'keyboard', 'question'];
+    assert.deepEqual(await late(() => undefined), [...asked, 'keyboard'], 'the user stayed');
+    assert.deepEqual(await late(() => s.keyboard(false)), asked, 'the user went to the editor');
+    assert.deepEqual(await late(() => (s.keyboard(false), s.keyboard(true))), [...asked, 'keyboard'], 'the user went and came back');
+    assert.deepEqual(await late(() => ((ui.elsewhere = true), s.keyboard(false))), [...asked, 'keyboard'], 'the user went to another program');
+    ui.elsewhere = undefined;
+
+    // Still in the view, with another row's menu or picker open, which the question closes: VS Code gives the keyboard to nobody.
+    const menuOnly = () => s.keyboard(false, true);
+    assert.deepEqual(await late(menuOnly), [...asked, 'keyboard'], "another row's menu is open");
+    const otherPicker = async () => {
+      menuOnly();
+      let close;
+      ui.pick = did('other picker', () => new Promise((resolve) => (close = resolve)));
+      const other = s.menu('priority', 'SA-3');
+      await waitFor(() => close, "the other row's picker");
+      return () => (close(), other);
+    };
+    const before = ['on', 'picker', 'off', 'keyboard', 'on', 'other picker'];
+    assert.deepEqual(await late(async () => void (closed = await otherPicker())), [...before, 'question', 'off', 'keyboard'], "another row's picker is open");
+    closed = async () => undefined;
+    // A click in the editor closes that picker, and the page, which had lost the keyboard already, says nothing more.
+    assert.deepEqual(await late(async () => (await otherPicker())()), [...before, 'off', 'question'], "the user left from another row's picker");
+    const opened = await late(() => (menuOnly(), s.menu('open', 'SA-3')));
+    assert.deepEqual(opened, ['on', 'picker', 'off', 'keyboard', OPEN_VAULT_ITEM_COMMAND, 'question'], 'the user opened another item from its menu');
   } finally {
     await s.host.dispose();
   }
