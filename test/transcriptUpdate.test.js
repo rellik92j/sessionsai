@@ -53,6 +53,11 @@ test('logged entries that take a pending message\'s place are told from ones tha
   assert.deepEqual(tookLivePlace(roles('user', 'assistant'), 0, [queued], [queued]), []);
   // One bubble went, two prompts came: the newest is the chat's.
   assert.deepEqual(tookLivePlace(roles('user', 'user', 'assistant'), 0, [prompt], []), [1, 2]);
+  // With no reply pending, one logged before the chat's prompt is a terminal's; one after it answers the chat's.
+  assert.deepEqual(tookLivePlace(roles('user', 'assistant', 'user'), 0, [prompt], []), [2]);
+  assert.deepEqual(tookLivePlace(roles('user', 'assistant', 'user', 'assistant'), 0, [prompt], []), [2, 3]);
+  // With one pending, a reply before the chat's prompt may be the end of its last turn.
+  assert.deepEqual(tookLivePlace(roles('assistant', 'user', 'assistant'), 0, [text, prompt, text], []), [0, 1, 2]);
   // A subagent's reply, a peer's message and another branch's reply were never pending.
   assert.deepEqual(tookLivePlace([...roles('user', 'subagent', 'peer'), { role: 'assistant', branch: true }], 0, [prompt, text], []), [0]);
   // Entries the page already has are left out.

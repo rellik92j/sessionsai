@@ -595,7 +595,6 @@ async function watchRises(ctx) {
   });
 }
 
-
 /**
  * The logged messages that played the entrance animation since watchRises, by the start of their text. A page drawn anew
  * meanwhile has lost the watch, so the messages marked for the animation count too.

@@ -32,7 +32,13 @@ export function diffBlocks(prev: readonly string[], next: readonly string[]): Bl
  * Which of the entries a log read added (those from index `from` on) show what the chat's pending part already did, so
  * the page draws them without the entrance animation (SA-422). `before` and `after` are the pending pieces around the
  * read's forget(). The newest prompts are as many as bubbles went; a reply counts while the chat had one pending, or
- * when its prompt's bubble went. Another process's prompt, a subagent's reply and a peer's message were not there.
+ * when it follows a prompt whose bubble went. Another process's prompt, a subagent's reply and a peer's message were not
+ * there.
+ *
+ * Known limit: entries are matched by role and order, not by text, so one read that holds two writers' messages can take
+ * the wrong ones. While the chat has a reply pending, a terminal's reply in that read counts as the chat's; and a prompt
+ * logged after the chat's own (a terminal's, or a message Copilot CLI wrote itself) is taken in its place, so the
+ * chat's prompt gets the animation instead.
  */
 export function tookLivePlace(
   entries: readonly { role: string; branch?: true }[],
@@ -42,11 +48,11 @@ export function tookLivePlace(
 ): number[] {
   const kept = new Set(after);
   let prompts = before.filter((p) => p.kind === 'user' && !kept.has(p)).length;
-  const reply = prompts > 0 || before.some((p) => p.kind !== 'user' && p.kind !== 'notice');
+  const pending = before.some((p) => p.kind !== 'user' && p.kind !== 'notice');
   const live: number[] = [];
   for (let i = entries.length - 1; i >= from; i--) {
     const e = entries[i];
-    if (e.role === 'user' ? prompts-- > 0 : e.role === 'assistant' && !e.branch && reply) {
+    if (e.role === 'user' ? prompts-- > 0 : e.role === 'assistant' && !e.branch && (pending || prompts > 0)) {
       live.unshift(i);
     }
   }
