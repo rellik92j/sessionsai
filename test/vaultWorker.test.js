@@ -200,7 +200,7 @@ function harness(opts = {}) {
     isDirectory: (p) => (opts.dirs ?? [REPO]).includes(p),
     isFile: (p) => (opts.protocolFiles ?? [path.join(VAULT, 'PROTOCOL.md')]).includes(p),
     vaultFolder: () => (typeof opts.vault === 'function' ? opts.vault(calls) : 'vault' in opts ? opts.vault : VAULT),
-    terminalRefusal: (agent, repo) => (assert.equal(repo, REPO), (calls.refusalFor = [...(calls.refusalFor ?? []), agent]), opts.refusal?.(agent)),
+    terminalRefusal: (agent, repo, text) => (assert.equal(repo, REPO), (calls.refusalFor = [...(calls.refusalFor ?? []), agent]), (calls.refusalText = text), opts.refusal?.(agent)),
     readFile: (p) => files[p],
     folderCandidates: () => opts.candidates ?? [],
     agents: async (folder) => ((calls.agentsFor = [...(calls.agentsFor ?? []), folder]), opts.agents) ?? [{ name: 'demo-worker', scope: 'project' }, { name: 'reviewer', scope: 'project' }],
@@ -599,6 +599,9 @@ test('a terminal that cannot be given the agent starts nothing and changes nothi
     h = harness({ ...opts, agents: agent ? [{ name: agent, scope: 'project' }] : [], settings: { projects: { DEMO: { folder: REPO, agent } }, startIn: 'terminal' } });
     assert.equal(await h.starter.start('DEMO-2'), true);
     assert.deepEqual(h.calls.refusalFor, [agent]);
+    // Asked about the very name and message it then starts with (SA-535).
+    const { name, prompt } = h.calls.start[0];
+    assert.deepEqual(h.calls.refusalText, { name, prompt });
   }
 });
 

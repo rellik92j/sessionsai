@@ -14599,6 +14599,80 @@ test('a message or an agent in double quotes reaches Claude Code as one argument
   }
 });
 
+test('a variable in claudeCommand is filled in for a line quoted here, or the start is refused before anything is made (SA-535)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const { execFileSync } = require('child_process');
+  const f = vaultFlagFixture('claude-sessions-setting-variable-', 'storage');
+  try {
+    const { state } = f;
+    const vault = state.config['agentVault.folder'];
+    fs.rmSync(vault, { recursive: true });
+    const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+    const svc = new VaultService({ log: () => undefined });
+    await svc.init(vault);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    await svc.createItem({ project: 'DEMO', summary: 'Say why ${name} is empty' });
+    await svc.createItem({ project: 'DEMO', summary: 'A plain thing' });
+    await svc.stopWatching();
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: f.repo, encoding: 'utf8' });
+    git('init', '-q');
+    git('commit', '-q', '--allow-empty', '-m', 'Synthetic');
+    Object.assign(state.config, {
+      claudeCommand: 'demo-claude --add-dir ${workspaceFolder}',
+      'agentVault.giveToSessions': false,
+      'agentVault.startWorkerIn': 'terminal',
+      'agentVault.projects': { DEMO: { folder: f.repo } },
+      'agentVault.workerUsageWarnFiveHour': 0,
+      'agentVault.workerUsageWarnWeekly': 0,
+    });
+    state.pick = (items) => items.find((i) => i.value === undefined) ?? items[0];
+    const { vscode } = await activateWithSidebar(state);
+    const asked = [];
+    vscode.window.showWarningMessage = async (m, ...rest) => {
+      asked.push(m);
+      return rest.includes('Start Anyway') ? 'Start Anyway' : undefined;
+    };
+    const folder = (name, p) => ({ uri: { scheme: 'file', fsPath: p }, name });
+    vscode.workspace.workspaceFolders = [folder('my code', 'c:\\work\\my code')];
+    const session = { sessionKey: `claude:${f.CLAUDE_ID}` };
+    const send = (text, mode = 'same') => state.commands['claudeSessions.sendMessage'](session, text, 'claude', mode, false);
+    const last = () => {
+      const t = state.terminals.pop();
+      t.terminal.exitStatus = { code: 0 };
+      return t.shellArgs;
+    };
+    const text = 'Why is ${name} empty?';
+    assert.equal(await send(text), true);
+    assert.equal(last(), `--add-dir "C:\\work\\my code" --resume ${f.CLAUDE_ID} "Why is "$"{name} empty?"`);
+
+    // With two folders VS Code picks one, and the start cannot tell which.
+    vscode.workspace.workspaceFolders = [folder('a', 'c:\\a'), folder('b', 'c:\\b')];
+    const why = /^Claude Code was not started\. The claudeSessions\.claudeCommand setting has \$\{workspaceFolder\}\. /;
+    assert.equal(await send(text), false);
+    // A handoff, whose text is known only after the log is read.
+    assert.equal(await send(text, 'handoff'), false);
+    assert.equal(state.errors.length, 2);
+    for (const e of state.errors.splice(0)) assert.match(e, why);
+    const worktrees = () => git('worktree', 'list', '--porcelain').match(/^worktree /gm).length;
+    await state.commands['claudeSessions.vault.startWorker']('DEMO-1');
+    assert.equal(asked.length, 1, asked.join(' | '));
+    assert.match(asked[0], why);
+    assert.equal(worktrees(), 1, 'no worktree was made');
+    assert.equal(state.terminals.length, 0);
+
+    // Text that needs no quoting here goes in an array, for VS Code to fill in.
+    assert.equal(await send('Go on'), true);
+    assert.deepEqual(last(), ['--add-dir', '${workspaceFolder}', '--resume', f.CLAUDE_ID, 'Go on']);
+    await state.commands['claudeSessions.vault.startWorker']('DEMO-2');
+    assert.deepEqual(last().slice(0, 2), ['--add-dir', '${workspaceFolder}']);
+    assert.equal(worktrees(), 2);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    await deactivateBundle();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test('a Windows app alias, which cannot be read, starts Claude Code as before (SA-532)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
   const f = vaultFlagFixture('claude-sessions-alias-', 'storage');
   const realStat = fs.statSync;

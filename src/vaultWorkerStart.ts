@@ -72,8 +72,11 @@ export interface WorkerStartDeps {
   isFile(p: string): boolean;
   /** The root of the vault the window has now, also while it opens or after it failed to; undefined when it has none. */
   vaultFolder(): string | undefined;
-  /** Why a terminal in `repo` cannot start a worker as `agent`, or undefined: a script on Windows not safe to give it (SA-532). */
-  terminalRefusal(agent: string | undefined, repo: string): string | undefined;
+  /**
+   * Why a terminal in `repo` cannot start a worker as `agent` with this name and first message, or undefined: a script on
+   * Windows not safe to give it (SA-532), or a variable in the claudeCommand setting that can't be filled in (SA-535).
+   */
+  terminalRefusal(agent: string | undefined, repo: string, text: { name: string; prompt: string }): string | undefined;
   /** The text of a file, or undefined when it cannot be read. */
   readFile(p: string): string | undefined;
   /** The workspace's folders, and the folders of loaded sessions that worked on the project's items, newest first. */
@@ -236,8 +239,15 @@ export class WorkerStarter {
       agent = picked.value;
     }
 
+    // Only a worker with no agent is told of the vault's PROTOCOL.md, and only when there is one (SA-530).
+    const text = (summary: string) => {
+      const file = !agent && vault ? path.join(vault, 'PROTOCOL.md') : undefined;
+      const protocol = file && d.isFile(file) ? file : undefined;
+      return { prompt: workerPrompt(key, summary, { hasAgent: !!agent, protocol }), name: workerName(key, summary) };
+    };
+
     // Before the setting below is turned on or a worktree is made.
-    const refusal = settings.startIn === 'terminal' ? d.terminalRefusal(agent, where.repo) : undefined;
+    const refusal = settings.startIn === 'terminal' ? d.terminalRefusal(agent, where.repo, text(item.summary)) : undefined;
     if (refusal) {
       d.record?.({ event: 'vault-start-worker-refused', key, reason: refusal });
       d.warn(refusal);
@@ -290,9 +300,6 @@ export class WorkerStarter {
     const carry = cwd !== where.repo;
     const relative = carry ? relativeHookCommands(merged()) : [];
     const how = settings.startIn;
-    // Only a worker with no agent is told of the vault's PROTOCOL.md, and only when there is one (SA-530).
-    const file = !agent && vault ? path.join(vault, 'PROTOCOL.md') : undefined;
-    const protocol = file && d.isFile(file) ? file : undefined;
     const made = cwd !== where.repo;
     // The worktree took time, and the session's vault server is the one of the folder set when its process starts.
     try {
@@ -306,8 +313,7 @@ export class WorkerStarter {
     const ok = await d.start(how, {
       cwd,
       agent,
-      prompt: workerPrompt(key, item.summary, { hasAgent: !!agent, protocol }),
-      name: workerName(key, item.summary),
+      ...text(item.summary),
       settings: () => {
         if (!carry) {
           return undefined;
