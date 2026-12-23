@@ -241,6 +241,11 @@ interface TranscriptTab {
   /** A chat ended during a turn, still shown here while its reply finishes and its process exits. */
   ending?: SessionChat;
   /**
+   * An ended chat whose process has exited with something of it still to show (its last reply, say), until the log read
+   * made then is drawn (dropEnded). That shows above whatever the tab's next chat does; for all else the chat is gone.
+   */
+  ended?: SessionChat;
+  /**
    * Messages sent while a chat with the session was still ending: shown as waiting until its process has exited, then
    * sent to a new chat, in order.
    */
@@ -948,10 +953,11 @@ function resetMode(tab: ModeFields, session: SessionInfo): void {
 /**
  * The to-do panel's contents (Chat here): the list the log leaves, carried on through the calls of the running chat
  * the log does not have yet. For Copilot CLI the list is its to-do database's (SA-389), read again when the chat has
- * had a `session.todos_changed` since the last read. Empty, which hides the panel, with no chat in the tab, or no list.
+ * had a `session.todos_changed` since the last read. Empty, which hides the panel, with no chat in the tab (nor an ended
+ * one's last pieces), or no list.
  */
 function chatTodos(tab: TranscriptTab): string {
-  const chat = tab.chat ?? tab.ending;
+  const chat = tab.chat ?? tab.ending ?? tab.ended;
   if (!chat || tab.run || !canChatHere(tab.session)) {
     return '';
   }
@@ -962,7 +968,7 @@ function chatTodos(tab: TranscriptTab): string {
       tab.todos = TodoTracker.fromList(fromDb);
     }
   }
-  return renderTodos(liveTodos(tab.todos, chat.live.pieces), !!chat.status.busy, chatSpeaker(sourceOf(tab.session)).name);
+  return renderTodos(liveTodos(tab.todos, livePieces(tab)), !!(tab.chat ?? tab.ending)?.status.busy, chatSpeaker(sourceOf(tab.session)).name);
 }
 
 /**
@@ -1066,8 +1072,8 @@ export interface VaultServerHooks {
   lookup(id: string): VaultServerRecord | undefined;
 }
 
-/** What shows below the logged conversation: the tab's chat's pending part, after any errors its last chat left. */
-const shownPieces = (tab: TranscriptTab): LivePiece[] => [...(tab.keptErrors ?? []), ...((tab.chat ?? tab.ending)?.live.pieces ?? [])];
+/** What the log may not have yet: what is left of the tab's ended chat, then its chat's pending part. */
+const livePieces = (tab: TranscriptTab): LivePiece[] => [...(tab.ended?.live.pieces ?? []), ...((tab.chat ?? tab.ending)?.live.pieces ?? [])];
 
 /** A chat's permission cards still waiting, oldest first: only the first can be answered. */
 function pendingCards(chat: SessionChat | undefined): PermissionPiece[] {
@@ -2510,6 +2516,9 @@ export class TranscriptPanels {
       if (!tab.chat && (switched || run)) {
         tab.ending = undefined;
       }
+      if (switched || run) {
+        tab.ended = undefined;
+      }
       tab.run = run;
       tab.highlight = highlight;
       this.showEnding(tab);
@@ -3871,19 +3880,25 @@ export class TranscriptPanels {
     if (tab.disposed || tab.run) {
       return;
     }
-    const chat = tab.chat ?? tab.ending;
-    const status = chat?.status;
-    const waiting = tab.waiting ?? [];
-    const notice = this.tabNotice(tab);
-    const pieces = shownPieces(tab);
-    panelPost(tab, {
-      type: 'chatLive',
-      html: pieces.length || chat || waiting.length || notice.text ? renderLive(pieces, !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), notice.text, notice.buttons, !!status?.sendNow, (rid) => this.diffs.state(tab, rid)) : '',
-      todos: chatTodos(tab),
-    });
+    panelPost(tab, { type: 'chatLive', html: this.pendingHtml(tab), todos: chatTodos(tab) });
     // A card answered any way (or gone with its chat) takes its diff editors with it (SA-123).
-    void this.diffs.settle(tab, new Set(pendingCards(chat).map((c) => c.requestId)));
+    void this.diffs.settle(tab, new Set(pendingCards(tab.chat ?? tab.ending).map((c) => c.requestId)));
     this.postChatState(tab);
+  }
+
+  /**
+   * What shows below the logged conversation: what is left of an ended chat, any errors the tab's last chat left, the
+   * tab's chat's pending part, the messages waiting to be sent, and the tab's own notice.
+   */
+  private pendingHtml(tab: TranscriptTab): string {
+    const chat = tab.chat ?? tab.ending;
+    const speaker = chatSpeaker(sourceOf(tab.session));
+    const notice = this.tabNotice(tab);
+    const cardDiff = (rid: string) => this.diffs.state(tab, rid);
+    const pieces = [...(tab.keptErrors ?? []), ...(chat?.live.pieces ?? [])];
+    // Drawn on its own, so the next chat's working dots show while the ended one's reply is still above them.
+    const ended = tab.ended ? renderLive(tab.ended.live.pieces, false, [], speaker, undefined, undefined, false, cardDiff) : '';
+    return ended + renderLive(pieces, !!chat?.status.busy, tab.waiting, speaker, notice.text, notice.buttons, !!chat?.status.sendNow, cardDiff);
   }
 
   /** Sends the page the chat bar's state alone: the pickers, the state line and Remote Control. */
@@ -4164,9 +4179,16 @@ export class TranscriptPanels {
         this.ownActivity.set(filed, Math.max(this.ownActivity.get(filed) ?? 0, chat.lastActivity));
       }
       // Every tab showing it goes back to the usual bar: the one that ran it, and any that took it up (showEnding).
+      // What it still showed stays there until the log, which has the whole reply by now, is read and drawn.
+      const left = !this.windowClosing && chat.live.pieces.some((p) => p.kind !== 'notice');
+      const keeping: TranscriptTab[] = [];
       for (const t of new Set([tab, ...this.tabs()])) {
         if (t.ending === chat) {
           t.ending = undefined;
+          if (left && !t.disposed) {
+            t.ended = chat;
+            keeping.push(t);
+          }
           // With no mode picked, the next chat starts in the mode the ended one left the session in (SA-312).
           if (!t.disposed && !t.chat && !t.chatModePicked && !t.run && isClaude(t.session)) {
             t.session = this.model.find(sessionKey(t.session)) ?? t.session;
@@ -4174,6 +4196,9 @@ export class TranscriptPanels {
           }
           this.postChat(t);
         }
+      }
+      if (keeping.length) {
+        void this.dropEnded(chat, keeping);
       }
     });
     this.closing.set(chat, { key, done });
@@ -4187,6 +4212,30 @@ export class TranscriptPanels {
       }
     }
     return done;
+  }
+
+  /**
+   * Reads the logs now that `chat`'s process has exited, and once that read is drawn takes what is left of the chat off
+   * the tabs that kept it (`ended`): the logged reply has taken its place, or the log never got it. That holds too when
+   * the log had not changed, could not be read, or was not drawn.
+   */
+  private async dropEnded(chat: SessionChat, tabs: readonly TranscriptTab[]): Promise<void> {
+    try {
+      // Each tab whose log changed has its draw queued by the time this resolves.
+      await this.model.reload();
+    } catch {
+      // The sessions could not be listed; a tab can still read its own log.
+      tabs.forEach((t) => this.update(t));
+    }
+    for (const t of tabs) {
+      t.queue = t.queue.then(() => {
+        // Another chat may have ended here since, or the tab switched session.
+        if (t.ended === chat) {
+          t.ended = undefined;
+          this.postChat(t);
+        }
+      });
+    }
   }
 
   /**
@@ -4901,12 +4950,16 @@ export class TranscriptPanels {
     await this.closed(key);
   }
 
+  /** The window is closing (dispose): an ended chat's exit reads no log any more. */
+  private windowClosing = false;
+
   /**
    * Ends every chat process (the window is closing): a running reply gets `turnGraceMs` to finish and is then
    * interrupted, and a process not gone `graceMs` after its stdin closed is killed. Also covers the chats already
    * shutting down, from tabs closed or chats ended just before, and waits for all of them.
    */
   dispose(turnGraceMs = 1500, graceMs = 1500): Promise<void> {
+    this.windowClosing = true;
     if (this.zoomTimer) {
       // A zoom the wheel made just before the window closed is still kept.
       clearTimeout(this.zoomTimer);
@@ -5082,17 +5135,12 @@ export class TranscriptPanels {
       insights.todos = dbTodos;
     }
     tab.todos = run || !canChatHere(session) ? undefined : dbTodos ? TodoTracker.fromList(dbTodos) : todoTracker(entries);
-    const liveNow = (tab.chat ?? tab.ending)?.live;
+    const liveNow = (tab.chat ?? tab.ending ?? tab.ended)?.live;
     tab.todosRead = liveNow instanceof CopilotLive ? liveNow.todosChanged : undefined;
     await resolveQuietCommits(session, insights);
     if (tab.disposed && !full) {
       return;
     }
-    // What the log now records leaves the chat's pending part.
-    const shownChat = tab.chat ?? tab.ending;
-    const pending = shownChat?.live.pieces ?? [];
-    const forgot = !!shownChat?.live.forget(logText);
-    const fromLive = tab.shown ? tookLivePlace(entries, tab.shown.blocks.length, pending, shownChat?.live.pieces ?? []) : [];
     tab.insights = insights;
     const subagentProgress = await this.subagentProgress(tab, insights);
     const showThinking = vscode.workspace.getConfiguration('claudeSessions').get<boolean>('showThinking', false);
@@ -5108,6 +5156,12 @@ export class TranscriptPanels {
     const runState = run ? await this.runState(tab) : undefined;
     const runBlocked = runState?.send;
     const runStop = runState ? { blocked: runState.stop, stopping: runState.stopping } : undefined;
+    // What the log now records leaves the chat's pending part, and an ended chat's. Nothing is awaited from here until
+    // the page is brought up to date, so no redraw of the pending part in between leaves a message out of both.
+    const pending = livePieces(tab);
+    const shownChat = tab.chat ?? tab.ending;
+    const forgot = [tab.ended, shownChat].filter((c) => c?.live.forget(logText)).length > 0;
+    const fromLive = tab.shown ? tookLivePlace(entries, tab.shown.blocks.length, pending, livePieces(tab)) : [];
     const options: HtmlOptions = {
       subagent: run
         ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description, blocked: runBlocked, unsent: tab.runUnsent, stop: runStop, model: runState?.own }
@@ -5124,10 +5178,7 @@ export class TranscriptPanels {
         !run && canChatHere(session)
           ? {
               mode: tab.chatMode,
-              live:
-                shownChat || tab.keptErrors || tab.waiting?.length || this.tabNotice(tab).text
-                  ? renderLive(shownPieces(tab), !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), this.tabNotice(tab).text, this.tabNotice(tab).buttons, !!shownChat?.status.sendNow, (rid) => this.diffs.state(tab, rid))
-                  : '',
+              live: this.pendingHtml(tab),
               state: this.chatState(tab, shownChat?.status),
               todos: chatTodos(tab),
               commands: menu?.commands,
