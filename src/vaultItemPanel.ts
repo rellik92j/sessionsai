@@ -18,9 +18,10 @@ import {
 } from './vaultItemEdits';
 import { CANCELLED, EditOp, ItemEdit, Outcome, PickOp, SAVED, VaultItemEditor } from './vaultItemEditor';
 import { buildItemModel, ItemPanelModel, panelTitle, parseItemKey, sameModel } from './vaultItemModel';
+import { VaultItemPicker } from './vaultItemPicker';
 import { decideOpen, OpenKind } from './vaultOpen';
 import type { ItemSessionView } from './vaultSessionLinks';
-import { pageStateFor, VAULT_FOLDER_SETTING_ID, VaultPageState } from './vaultView';
+import { notOpenReason, pageStateFor, VAULT_FOLDER_SETTING_ID, VaultPageState } from './vaultView';
 import { START_WORKER_COMMAND } from './vaultWorker';
 
 /**
@@ -91,7 +92,7 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 
 /**
  * The agent vault's item panels (SA-435): one editor panel per item, opened from a row of the Agent Vault view or
- * from the palette's Open Agent Vault Item…, and revealed when that item's panel is already open. Each holds the
+ * with Open Agent Vault Item… (vaultItemPicker.ts), and revealed when that item's panel is already open. Each holds the
  * vault (`AgentVaultHost.acquire()`) only while it is visible, or while an edit made in it is still running, and
  * redraws when its item, or anything it shows, changes on disk.
  *
@@ -108,9 +109,11 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 export class VaultItemPanels {
   private readonly panels = new Map<string, ItemPanel>();
   private readonly editor: VaultItemEditor;
+  private readonly picker: VaultItemPicker;
 
   constructor(private readonly deps: VaultItemPanelsDeps) {
     this.editor = deps.editor ?? new VaultItemEditor(deps);
+    this.picker = new VaultItemPicker({ host: deps.host, log: deps.log, openItem: (key) => this.open(key) });
     deps.host.onDidChangeState(() => this.refresh());
     deps.host.onChanged(() => this.refresh());
     // The Sessions section (SA-437): the branch index is built after the vault opens, and sessions come and go.
@@ -135,25 +138,14 @@ export class VaultItemPanels {
   }
 
   /**
-   * The command: a key from a row (or another caller), or, with none, one typed into an input box. The key is
-   * checked against the vault first, so a key that names nothing opens no panel and says so.
+   * The command: a key from a row (or another caller), or, with none, an item found in a list of them all (SA-519). A
+   * key given is checked against the vault first, so one that names nothing opens no panel and says so.
    */
   async openCommand(arg: unknown): Promise<void> {
-    let key: string | undefined;
-    if (typeof arg === 'string' && arg) {
-      key = parseItemKey(arg) ?? arg;
-    } else {
-      const typed = await vscode.window.showInputBox({
-        title: 'Open Agent Vault Item',
-        prompt: 'The key of an item in the agent vault',
-        placeHolder: 'SA-123',
-        validateInput: (v) => (!v.trim() || parseItemKey(v) ? undefined : 'A key is a project key, a dash and a number, such as SA-123.'),
-      });
-      key = typed === undefined ? undefined : parseItemKey(typed);
+    if (typeof arg !== 'string' || !arg) {
+      return this.picker.open();
     }
-    if (!key) {
-      return;
-    }
+    const key = parseItemKey(arg) ?? arg;
     if (this.panels.has(key)) {
       this.open(key);
       return;
@@ -163,9 +155,7 @@ export class VaultItemPanels {
     try {
       const state = await this.deps.host.whenSettled();
       if (state.kind !== 'open') {
-        const page = pageStateFor(state);
-        const why = page.kind === 'failed' ? page.message : page.kind === 'none' || page.kind === 'refused' ? page.reason : 'it is still opening.';
-        void vscode.window.showWarningMessage(`Could not open ${key}: the agent vault is not open. ${why}`);
+        void vscode.window.showWarningMessage(`Could not open ${key}: the agent vault is not open. ${notOpenReason(state)}`);
         return;
       }
       if (!this.deps.host.item(key)) {
@@ -178,6 +168,11 @@ export class VaultItemPanels {
     } finally {
       hold.dispose();
     }
+  }
+
+  /** The vault folder setting changed: the item search closes, and forgets the items it last listed. */
+  folderChanged(): void {
+    this.picker.folderChanged();
   }
 
   /** The comment author setting changed: every open panel's composer says the new name, or why there is none. */

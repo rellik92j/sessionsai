@@ -332,6 +332,31 @@ test('the branch index is built when the vault opens, again on a change from out
   assert.equal(s.host.links, undefined, 'the index outlived the vault');
 });
 
+test('the projects come with their names and which are archived, follow a change from outside, and go with the vault (SA-519)', async () => {
+  const root = await makeVault();
+  const other = new VaultService({ log: () => undefined });
+  await other.open(root);
+  await other.stopWatching();
+  await other.createProject({ key: 'ARC', name: 'Old work' });
+  await other.hideProject('ARC');
+  const s = makeHost(root);
+  assert.throws(() => s.host.projects(), /not open/);
+  // Known to a listener told that the vault opened.
+  let atOpen;
+  s.host.onDidChangeState((state) => state.kind === 'open' && (atOpen = s.host.projects()));
+  const hold = s.host.acquire();
+  await s.host.whenSettled();
+  const brief = (projects) => projects.map((p) => [p.key, p.name, p.hidden]).sort();
+  assert.deepEqual(brief(atOpen), [['ARC', 'Old work', true], ['SA', 'Synthetic', false]]);
+
+  await other.unhideProject('ARC');
+  await waitFor(() => s.host.projects().every((p) => !p.hidden), 'the project taken out of the archive');
+  await other.close();
+  hold.dispose();
+  await s.host.whenSettled();
+  assert.throws(() => s.host.projects(), /not open/);
+});
+
 test('fresh() re-reads the item from disk, so an edit checks against what another writer just wrote (SA-436)', async () => {
   const root = await makeVault();
   const s = makeHost(root);
