@@ -290,6 +290,24 @@ async function typeFilter(frame, text) {
 /** The Agent Vault pane's header in the SessionsAI sidebar, and whether it says it is expanded. */
 const vaultHeader = (ctx) => ctx.page.locator('.pane-header', { hasText: 'Agent Vault' }).first();
 const vaultExpanded = async (ctx) => (await vaultHeader(ctx).getAttribute('aria-expanded').catch(() => null)) === 'true';
+/**
+ * Runs `fn()` with the Sessions view collapsed, so the Agent Vault view has the side bar's height. Beside it, the view
+ * starts at VS Code's smallest height, where the long vault's list is too short for a heading and a whole row.
+ */
+async function withTallVaultView(ctx, frame, fn) {
+  const sessions = ctx.page.locator('.part.sidebar .pane-header').filter({ has: ctx.page.locator('h3.title', { hasText: /^\s*Sessions\s*$/ }) }).first();
+  const expand = async (on) => {
+    if ((await sessions.getAttribute('aria-expanded')) !== String(on)) await sessions.click();
+    await waitFor(`the Sessions view to be ${on ? 'open' : 'collapsed'}`, async () => (await sessions.getAttribute('aria-expanded')) === String(on), 5_000);
+  };
+  await expand(false);
+  try {
+    await waitFor('the Agent Vault list to grow', () => frame.$eval('main#list', (l) => l.clientHeight > 200), 5_000);
+    return await fn();
+  } finally {
+    await expand(true);
+  }
+}
 /** Whether the keyboard is in a text editor (not in a view or a webview). */
 const editorHasFocus = (ctx) => ctx.page.evaluate(() => !!document.activeElement?.closest('.editor-group-container .monaco-editor'));
 
@@ -631,6 +649,91 @@ const scenarios = [
         await changeOnDisk(frame, write);
         const kept = await heading();
         assert(kept.focused && Math.abs(kept.scrollTop - inToDo) <= 1, `the list was at ${inToDo} and Ready's heading is at ${JSON.stringify(kept)}`);
+      });
+    },
+  },
+  {
+    // SA-506: the row a key moves the keyboard to is clear of its group's heading, which stays at the list's top.
+    name: 'vault-arrow-keys-clear-heading',
+    prompt: 'E2E vault arrow keys clear heading',
+    async run(ctx) {
+      await withLongVault(ctx, async (write) => {
+        const frame = await vaultView(ctx);
+        const inReady = (key) => `.group[data-group="ready"] .row[data-key="${key}"]`;
+        await waitFor("the long vault's rows", () => frame.$(inReady('SA-40')).catch(() => null), 20_000);
+        /** What has the keyboard, and whether all of it shows: in the list, and not under its group's heading. */
+        const place = () =>
+          frame.evaluate(() => {
+            const el = document.activeElement;
+            const list = document.querySelector('main#list');
+            const view = list.getBoundingClientRect();
+            const r = el.getBoundingClientRect();
+            const heading = el.closest('.group')?.querySelector('.group-header');
+            const under = heading && heading !== el ? heading.getBoundingClientRect().bottom : view.top;
+            const over = (y) => el.contains(document.elementFromPoint(r.left + r.width / 2, y));
+            return {
+              on: el.dataset.key ?? el.dataset.toggle ?? el.id,
+              top: r.top,
+              bottom: r.bottom,
+              under,
+              listBottom: view.bottom,
+              clear: r.top >= under - 1 && r.bottom <= view.bottom + 1 && over(r.top + 2) && over((r.top + r.bottom) / 2) && over(r.bottom - 2),
+              scrollTop: list.scrollTop,
+              max: list.scrollHeight - list.clientHeight,
+            };
+          });
+        const press = async (key, on) => {
+          await ctx.page.keyboard.press(key);
+          await waitFor(`${key} to reach ${on}`, async () => (await place()).on === on, 5_000).catch(async () => {
+            throw new Error(`${key} did not reach ${on}: ${JSON.stringify(await place())}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+          });
+          const now = await place();
+          assert(now.clear, `${key} left ${on} at ${JSON.stringify(now)}`);
+          return now;
+        };
+        /** Scrolls the list so the focused row's top is `below` px under the bottom of its group's heading. */
+        const putUnderHeading = async (below) => {
+          const now = await place();
+          await scrollListTo(frame, Math.round(now.scrollTop + now.top - now.under - below));
+        };
+        const staysOnChange = async (what) => {
+          const before = await place();
+          await changeOnDisk(frame, write);
+          const after = await place();
+          assert(after.on === before.on && Math.abs(after.scrollTop - before.scrollTop) <= 1, `${what}: the list was at ${JSON.stringify(before)} and is at ${JSON.stringify(after)}`);
+        };
+
+        await withTallVaultView(ctx, frame, async () => {
+          await frame.click('#q');
+          await waitForKeyboard(ctx, () => frame, 'the view to have the keyboard', Date.now());
+          // Up from the first row that shows, twice.
+          await frame.focus(inReady('SA-40'));
+          await scrollListTo(frame, AWAY);
+          await putUnderHeading(0);
+          await press('ArrowUp', 'SA-39');
+          await press('ArrowUp', 'SA-38');
+          // Only a key scrolls: a change on disk leaves the row there, partly under the heading, and wholly under it.
+          await staysOnChange('SA-38 just under the heading');
+          await putUnderHeading(-10);
+          assert(!(await place()).clear, 'SA-38 is not partly under the heading');
+          await staysOnChange('SA-38 partly under the heading');
+          await putUnderHeading(-25);
+          await staysOnChange('SA-38 under the heading');
+          // Down onto a row under the heading, and onto Ready's first row from its heading, both scrolled away from.
+          await press('ArrowDown', 'SA-39');
+          await frame.focus('[data-toggle="ready"]');
+          await scrollListTo(frame, AWAY);
+          await press('ArrowDown', 'SA-1');
+          // Down past the bottom edge.
+          await frame.focus(inReady('SA-40'));
+          const low = await place();
+          await scrollListTo(frame, Math.round(low.scrollTop + low.bottom - low.listBottom));
+          await press('ArrowDown', 'SA-41');
+          // Home and End reach the first and last headings.
+          await press('Home', 'ready');
+          const last = await frame.$$eval('.group-header, .row[data-key]', (els) => els.at(-1).dataset.key ?? els.at(-1).dataset.toggle);
+          await press('End', last);
+        });
       });
     },
   },

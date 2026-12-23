@@ -94,6 +94,99 @@ async function askThreeAgain(ctx) {
   await waitEvent(ctx.s, ctx.id, 'question-asked', (e) => e.i >= from);
   await waitInTranscript(ctx, `${ASK_CARD} [data-ask="submit"]`, 'the question card');
 }
+
+const WAITING_CARD = '#chat-live .chat-permission.active';
+/**
+ * For the scenarios on a waiting card drawn again (SA-508): opens the chat, past the log's first tool call, and gives
+ * what puts the keyboard on a control of the card, draws the card again and looks where the keyboard is.
+ */
+async function cardRedraws(ctx) {
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const onPage = async (fn, arg) => (await transcript(ctx)).evaluate(fn, arg);
+  /** What has the keyboard in the page, and whether it is what `sel` matches. */
+  const keyboard = (sel) =>
+    onPage((s) => {
+      const f = document.activeElement;
+      return { on: f === document.body ? 'body' : `${f.tagName.toLowerCase()} "${f.textContent.trim().slice(0, 40)}"`, is: !!s && f.matches(s), y: Math.round(f.getBoundingClientRect().top) };
+    }, sel);
+  const focusOn = async (sel, what) => {
+    await onPage((s) => document.querySelector(s)?.focus({ preventScroll: true }), sel);
+    const k = await keyboard(sel);
+    assert(k.is, `${what}: the keyboard could not be put on it, so this proves nothing: ${JSON.stringify(k)}`);
+    return k;
+  };
+  /** Notes each pending part the extension sends, for `redraw`. */
+  const watchLive = () =>
+    onPage(() => window.addEventListener('message', (e) => e.data?.type === 'chatLive' && e.data.html && !e.data.e2e && (window.__live = e.data)));
+  /**
+   * The waiting card's bubble drawn again: the last pending part, sent to the page again with that bubble changed.
+   * `change`: also another request in its place (`other`), after the first one answered (`next`), it answered with
+   * nothing after it (`answered`), or its Edit, then allow now Allow with my edits (`edited`).
+   */
+  const redraw = async (change = {}) => {
+    const drawn = await onPage((c) => {
+      const old = document.querySelector('#chat-live .chat-permission');
+      const t = document.createElement('template');
+      t.innerHTML = window.__live.html;
+      const now = t.content.querySelector('.chat-permission.active');
+      now.closest('.msg').dataset.e2e = String(performance.now());
+      const rename = (el) => [el, ...el.querySelectorAll('[data-request]')].forEach((x) => (x.dataset.request = 'req-e2e-another'));
+      const answer = (el) => {
+        el.classList.remove('pending', 'active');
+        el.classList.add('allowed');
+        el.querySelectorAll('.perm-actions, .perm-note').forEach((x) => x.remove());
+      };
+      if (c.other) rename(now);
+      if (c.next) {
+        const next = now.cloneNode(true);
+        rename(next);
+        now.after(next);
+      }
+      if (c.next || c.answered) answer(now);
+      if (c.edited) now.querySelector('[data-perm-diff="edit"]').dataset.permDiff = 'allow';
+      window.dispatchEvent(new MessageEvent('message', { data: { ...window.__live, html: t.innerHTML, e2e: true } }));
+      return !old.isConnected;
+    }, change);
+    assert(drawn, 'the card was not drawn again, so this proves nothing');
+    await pause(50);
+  };
+  const keeps = async (sel, what) => {
+    // At its end, where the page stays as the card is drawn again.
+    await onPage(() => (document.body.scrollTop = document.body.scrollHeight));
+    const was = await focusOn(sel, what);
+    await redraw();
+    const now = await keyboard(sel);
+    assert(now.is, `${what}: the card drawn again took the keyboard from it, to ${now.on}`);
+    assert(Math.abs(now.y - was.y) <= 1, `${what}: the card drawn again moved it from ${was.y} to ${now.y}`);
+  };
+  /** The redraw leaves the keyboard on no control, and Enter answers nothing. */
+  const lets = async (sel, change, what) => {
+    await focusOn(sel, what);
+    const from = eventMark(ctx);
+    await redraw(change);
+    const now = await keyboard();
+    assert(now.on === 'body', `${what}: the keyboard is on ${now.on}`);
+    await ctx.page.keyboard.press('Enter');
+    await pause(500);
+    const answers = events(ctx.s, ctx.id).filter((e) => e.i >= from && /-answered$/.test(e.event));
+    assert(!answers.length, `${what}: Enter answered ${JSON.stringify(answers)}`);
+    // The card as it is, for what comes next.
+    await redraw();
+  };
+  const inLive = () => onPage(() => !!document.querySelector('#chat-live .msg.user'));
+  const logRead = () => waitFor('the log to be read again', async () => !(await inLive()), 15_000);
+
+  await chatHere(await openTranscript(ctx));
+  // The first tool call in a log draws the whole page again. After this one, only what changed is.
+  await send(await transcript(ctx), 'Run a command that needs permission.');
+  await waitInTranscript(ctx, `${WAITING_CARD} button[data-perm="deny"]`, 'the first permission card');
+  await click(ctx, `${WAITING_CARD} button[data-perm="deny"]`);
+  await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+  await waitFor('the first turn in the logged conversation', async () => onPage(() => !!document.querySelector('.conversation .tool') && !document.querySelector('#chat-live .msg')), 15_000);
+  await watchLive();
+  return { pause, onPage, keyboard, focusOn, redraw, keeps, lets, inLive, logRead };
+}
+
 /** What a waiting card of several questions shows now: the questions and buttons in view, its place, and the focus. */
 const askView = async (ctx) =>
   (await transcript(ctx)).$eval(ASK_CARD, (card) => {
@@ -346,8 +439,9 @@ async function withProjectSettings(ctx, fn, settings = { permissions: { defaultM
  * A scenario's `log`: the harness's default seeded session (one prompt, one reply, no mode or effort recorded), but
  * with the reply on `model`. A scenario about the settings' defaults seeds its session on the settings' model, so the
  * pickers do not start on a different model the session last used (SA-312) and the settings' defaults still show.
+ * `effort`, when given, is the level the reply ran at.
  */
-const seededOn = (model, prompt) => ({ id, cwd }) => {
+const seededOn = (model, prompt, effort) => ({ id, cwd }) => {
   const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.332', gitBranch: 'main' };
   const at = (ms) => new Date(Date.now() - 86_400_000 + ms).toISOString();
   const u1 = `${id.slice(0, 8)}-0000-4000-8000-000000000001`;
@@ -359,6 +453,7 @@ const seededOn = (model, prompt) => ({ id, cwd }) => {
       ...common,
       type: 'assistant',
       message: { model, id: `msg_seed_${id.slice(-4)}`, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Ready when you are.' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 3, output_tokens: 5 } },
+      ...(effort ? { effort } : {}),
       uuid: u2,
       timestamp: at(2000),
     },
@@ -1917,9 +2012,10 @@ const terminalTab = (ctx) => ctx.page.locator('.tabs-container .tab', { hasText:
 
 /**
  * Continue in terminal from the ⌃ menu next to Send: returns the terminal stub's `terminal-up` event (the stub stays
- * up, withTerminalStayingUp) once it is at its prompt, with the out notice and both its buttons on the page.
+ * up, withTerminalStayingUp) once it is at its prompt, with the out notice and both its buttons on the page. `picks` are
+ * the arguments expected after `--resume <id>`: the tab's model and level, when it passes any.
  */
-async function goToTerminal(ctx) {
+async function goToTerminal(ctx, picks = []) {
   const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
   const frame = await transcript(ctx);
   if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
@@ -1930,7 +2026,7 @@ async function goToTerminal(ctx) {
   await frame.click('#composer-menu [data-to-terminal]');
   const up = await waitFor('the terminal to start Claude Code', () => events(ctx.s, ctx.id).find((e) => e.event === 'terminal-up' && e.i >= since), 20_000);
   const resumed = events(ctx.s, ctx.id).find((e) => e.event === 'terminal-resume' && e.i >= since);
-  assert(resumed && resumed.argv.slice(-2).join(' ') === `--resume ${ctx.id}`, `the terminal ran ${JSON.stringify(resumed?.argv)}`);
+  assert(resumed && resumed.argv.slice(-2 - picks.length).join(' ') === ['--resume', ctx.id, ...picks].join(' '), `the terminal ran ${JSON.stringify(resumed?.argv)}`);
   await waitFor('the notice that the session is in a terminal', async () => OUT_NOTICE.test(await tabNoticeText(ctx)), 10_000);
   const f = await transcript(ctx);
   assert((await f.$eval(SHOW_BUTTON, (b) => b.textContent.trim())) === 'Show Terminal', 'the notice has no Show Terminal');
@@ -7397,6 +7493,8 @@ const SCENARIOS = [
           await askShows(ctx, 'the questions stacked', { questions: [COLOUR_Q, FRUIT_Q, PLACE_Q] });
           await walks(ASK_CARD, 'the stacked questions', 12, { backs: [0] });
         });
+        await height(480);
+        await redrawKeeps(`${ASK_CARD} [data-ask="submit"]`, 'the question card drawn again with the keyboard on Send answers');
         const from = eventMark(ctx);
         await click(ctx, `${ASK_CARD} [data-ask="submit"]`);
         await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
@@ -7420,6 +7518,8 @@ const SCENARIOS = [
         await click(ctx, `${card} button[data-deny-note="cancel"]`);
         await pause(1_500);
         await walks(card, 'the permission card', 6);
+        await height(480);
+        await redrawKeeps(`${card} button[data-perm="allow"]`, 'the permission card drawn again with the keyboard on Allow');
         await click(ctx, `${card} button[data-deny-note="open"]`);
         await (await transcript(ctx)).fill(`${card} input[data-deny-text]`, 'Not now.');
         await walks(card, 'the permission card with its note open', 10);
@@ -7447,6 +7547,116 @@ const SCENARIOS = [
           if (was.maximized) win.maximize();
         }, size);
       }
+    },
+  },
+  {
+    // A waiting card drawn again keeps the keyboard on the control it was on (SA-508). It never goes to another request's
+    // card, an answered one or another button, which the user's next Enter would press unread, nor out of another part
+    // of the window.
+    name: 'card-focus-kept-permission',
+    prompt: 'E2E the keyboard on a permission card drawn again',
+    async run(ctx) {
+      const { pause, onPage, keyboard, focusOn, redraw, keeps, lets, inLive, logRead } = await cardRedraws(ctx);
+      const card = WAITING_CARD;
+      // A permission card. First the redraw the extension makes by itself: the log read again soon after the card opens.
+      const from = eventMark(ctx);
+      await send(await transcript(ctx), 'Run a command that needs permission.');
+      await waitInTranscript(ctx, `${card} button[data-perm="allow"]`, 'the permission card');
+      const allow = `${card} button[data-perm="allow"]`;
+      await focusOn(allow, 'Allow as the card opens');
+      await onPage((s) => (document.querySelector(s).dataset.e2eOld = '1'), allow);
+      assert(await inLive(), 'the log was read again before Allow had the keyboard, so this proves nothing');
+      await logRead();
+      const reread = await keyboard(allow);
+      assert(!(await onPage((s) => document.querySelector(s).dataset.e2eOld, allow)), 'the log read again did not draw the card again, so this proves nothing');
+      assert(reread.is, `the log read again took the keyboard from Allow, to ${reread.on}`);
+      await pause(1_000);
+      await keeps(allow, 'Allow');
+      await keeps(`${card} button[data-perm="deny"]`, 'Deny');
+      await keeps(`${card} button[data-deny-note="open"]`, 'Deny with note');
+      await lets(allow, { other: true }, 'another request in its place');
+      await lets(allow, { next: true }, 'the request answered, and another one waiting');
+      await lets(allow, { answered: true }, 'the request answered');
+      // The note box's own buttons, which are drawn hidden.
+      await click(ctx, `${card} button[data-deny-note="open"]`);
+      await (await transcript(ctx)).fill(`${card} input[data-deny-text]`, 'Not now.');
+      await keeps(`${card} button[data-deny-note="send"]`, "the note's Deny");
+      await keeps(`${card} button[data-deny-note="cancel"]`, "the note's Cancel");
+      await click(ctx, `${card} button[data-deny-note="cancel"]`);
+      // With the keyboard elsewhere in the window, the page does not take it back.
+      await focusOn(allow, 'Allow before the activity bar');
+      assert(await focusActivityBar(ctx), 'the activity bar did not take the keyboard');
+      const inBar = () => ctx.page.evaluate(() => !!document.activeElement?.closest('.part.activitybar'));
+      await redraw();
+      await pause(500);
+      assert(await inBar(), `the card drawn again took the keyboard out of the activity bar, to ${await workbenchActive(ctx)}`);
+      // The control still works: Enter on it answers.
+      await focusOn(`${card} button[data-perm="deny"]`, 'Deny');
+      await redraw();
+      await ctx.page.keyboard.press('Enter');
+      const answer = await waitEvent(ctx.s, ctx.id, 'permission-answered', (e) => e.i >= from, 5_000);
+      assert(answer.behavior === 'deny', `Enter on Deny after a redraw answered ${answer.behavior}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
+    },
+  },
+  {
+    // The same on a question card: Next, the pager, Skip and Send answers.
+    name: 'card-focus-kept-question',
+    prompt: 'E2E the keyboard on a question card drawn again',
+    async run(ctx) {
+      const { pause, onPage, focusOn, redraw, keeps, lets, logRead } = await cardRedraws(ctx);
+      await askThreeAgain(ctx);
+      await logRead();
+      await pause(1_000);
+      await keeps(`${ASK_CARD} .perm-actions [data-ask-nav="next"]`, 'Next');
+      await keeps(`${ASK_CARD} .ask-pager [data-ask-nav="next"]`, "the pager's Next question");
+      await keeps(`${ASK_CARD} [data-ask-skip]`, 'Skip');
+      await lets(`${ASK_CARD} [data-ask-skip]`, { other: true }, 'another question card in its place');
+      await onPage((sel) => {
+        document.querySelectorAll(`${sel} .ask-q`).forEach((q) => q.querySelector('input[data-ask-option]').click());
+        for (let i = 0; i < 2; i++) document.querySelector(`${sel} .ask-pager [data-ask-nav="next"]`).click();
+      }, ASK_CARD);
+      await askShows(ctx, 'the last question with Send answers on', { questions: [PLACE_Q], buttons: ['Send answers', 'Skip'] });
+      const submit = `${ASK_CARD} [data-ask="submit"]`;
+      await keeps(submit, 'Send answers');
+      await focusOn(submit, 'Send answers');
+      await redraw();
+      const from = eventMark(ctx);
+      await ctx.page.keyboard.press('Enter');
+      const sent = await waitEvent(ctx.s, ctx.id, 'question-answered', (e) => e.i >= from, 5_000);
+      assert(sent.behavior === 'allow', `Enter on Send answers after a redraw answered ${sent.behavior}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
+    },
+  },
+  {
+    // The same on an Edit card and a plan card.
+    name: 'card-focus-kept-edit-and-plan',
+    prompt: 'E2E the keyboard on an edit and a plan card drawn again',
+    async run(ctx) {
+      const { pause, keeps, lets, logRead } = await cardRedraws(ctx);
+      const card = WAITING_CARD;
+      // An Edit card: Edit, then allow becomes Allow with my edits in the same place, which must not get the keyboard.
+      await send(await transcript(ctx), 'Edit file notes, please.');
+      await waitInTranscript(ctx, `${card} button[data-perm-diff="edit"]`, 'the card to offer Edit, then allow');
+      await logRead();
+      await pause(1_000);
+      await keeps(`${card} button[data-perm-diff="view"]`, 'View diff');
+      await keeps(`${card} button[data-perm-diff="edit"]`, 'Edit, then allow');
+      await lets(`${card} button[data-perm-diff="edit"]`, { edited: true }, 'Allow with my edits in its place');
+      const from = eventMark(ctx);
+      await click(ctx, `${card} button[data-perm="deny"]`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
+      await pause(2_500);
+
+      // A plan card: its approve button, and its code block, which is a stop of its own.
+      await send(await transcript(ctx), 'Show me a plan card with wide code.');
+      await waitEvent(ctx.s, ctx.id, 'plan-asked');
+      await waitInTranscript(ctx, `${card} .perm-plan pre`, 'the plan card');
+      await logRead();
+      await pause(1_000);
+      await keeps(`${card} button[data-plan-mode="ask"]`, 'Approve and ask me');
+      await keeps(`${card} .perm-plan .copy-code`, "the code block's copy button");
+      await keeps(`${card} .perm-plan pre`, 'the code block');
     },
   },
   {
@@ -9360,6 +9570,198 @@ const SCENARIOS = [
       } finally {
         rmSync(managedFile, { force: true });
       }
+    },
+  },
+  {
+    name: 'claude-effort-stays-across-model-change',
+    prompt: 'E2E a running chat keeps the effort it was started at when its model changes',
+    // Last on the settings' Haiku at High, so a chat with nothing picked starts at High (SA-312).
+    log: seededOn('claude-haiku-5-5', 'E2E a running chat keeps the effort it was started at when its model changes', 'high'),
+    async run(ctx) {
+      // SA-478: Claude Code keeps its --effort when the model changes, so the chip does too, even on a model managed
+      // settings give a level. Synthetic managed settings in the sandbox's stand-in folder; never the system's. The
+      // alias is the key, as the stand-in's Opus has a name of its own.
+      mkdirSync(ctx.s.managed, { recursive: true });
+      const managedFile = path.join(ctx.s.managed, 'managed-settings.json');
+      writeFileSync(managedFile, JSON.stringify({ modelSettings: { opus: { effortLevel: 'low' } } }));
+      try {
+        await withProjectSettings(
+          ctx,
+          async () => {
+            const starts = () => events(ctx.s, ctx.id).filter((e) => e.event === 'start');
+            const turnEnds = () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
+            const effort = async () => chatPickerShown(await transcript(ctx), 'effort');
+            const expectEffort = async (value, text, why) =>
+              waitFor(why, async () => {
+                const e = await effort();
+                return e.value === value && e.text === text ? e : false;
+              }, 10_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
+            const entries = async () => chatPickerEntries(await transcript(ctx), 'effort');
+            const frame = await openTranscript(ctx);
+            await chatHere(frame);
+            await expectEffort('high', 'High (last used)', 'the picker to start on the last-used level');
+            await send(await transcript(ctx), 'Say hello at the last-used effort.');
+            const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+            assert(argAfter(first.args, '--effort') === 'high', `started with ${first.args.join(' ')}`);
+            await waitFor('the first turn to end', () => turnEnds() === 1, 20_000);
+            await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+            // On Opus the process still has High, and Default is the managed level.
+            await pickChatOption(await transcript(ctx), 'model', 'opus');
+            await waitEvent(ctx.s, ctx.id, 'model-set', (e) => e.model === 'opus', 10_000);
+            const isDefault = (e) => e?.value === '' && e.text === 'Low (managed settings)';
+            await waitFor('Default to be the managed level', async () => isDefault((await entries())[0]), 10_000).catch(async () =>
+              assert(false, `the levels on Opus: ${JSON.stringify(await entries())}`),
+            );
+            await expectEffort('high', 'High (last used)', 'the level the chat was started at, on Opus');
+            const levels = await entries();
+            assert(levels.filter((e) => e.selected).map((e) => e.value).join() === 'high' && !levels[0].disabled, `the levels on Opus: ${JSON.stringify(levels)}`);
+            assert(starts().length === 1, `${starts().length} claude processes, not 1`);
+            // Default drops it: the chip shows the managed level, and the next process is given none.
+            await pickChatOption(await transcript(ctx), 'effort', '');
+            await expectEffort('', 'Low (managed settings)', 'the managed level after Default is picked');
+            await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+            await send(await transcript(ctx), 'Say hello at the managed effort.');
+            const second = await waitFor('a second claude process', () => starts()[1], 15_000);
+            assert(argAfter(second.args, '--model') === 'opus' && !second.args.includes('--effort'), `the next chat started with ${second.args.join(' ')}`);
+            await waitFor('the second turn to end', () => turnEnds() === 2, 20_000);
+            await expectEffort('', 'Low (managed settings)', 'the managed level after the turn');
+          },
+          { model: 'haiku', effortLevel: 'medium' },
+        );
+      } finally {
+        rmSync(managedFile, { force: true });
+      }
+    },
+  },
+  {
+    name: 'claude-effort-follows-terminal-after-exit',
+    prompt: 'E2E an exited chat gives way to the effort a terminal went on at',
+    log: seededOn('claude-haiku-5-5', 'E2E an exited chat gives way to the effort a terminal went on at', 'high'),
+    async run(ctx) {
+      // SA-478: a mode picked while idle ends the chat's process and leaves the tab its chat. It goes on at its level
+      // only while the session stays here: once a terminal went on at another, the picker and the next chat follow that.
+      await withProjectSettings(
+        ctx,
+        () =>
+          withTerminalStayingUp(ctx, async () => {
+            const chats = () => events(ctx.s, ctx.id).filter((e) => e.event === 'start');
+            const effort = async () => chatPickerShown(await transcript(ctx), 'effort');
+            const expectEffort = async (value, text, why) =>
+              waitFor(why, async () => {
+                const e = await effort();
+                return e.value === value && e.text === text;
+              }, 15_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
+            await chatHere(await openTranscript(ctx));
+            await expectEffort('high', 'High (last used)', 'the picker to start on the last-used level');
+            await send(await transcript(ctx), 'Say hello before the terminal.');
+            const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+            assert(argAfter(first.args, '--effort') === 'high', `started with ${first.args.join(' ')}`);
+            await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+            await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+            await waitFor("the chat's reply in the logged conversation", () => logged(ctx, 'of the stand-in reply. Done.'), 20_000);
+            await pickChatOption(await transcript(ctx), 'mode', 'plan');
+            await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+            // The model is the stand-in's own name for Haiku, as its reply logged it.
+            await goToTerminal(ctx, ['--model', 'claude-haiku-stand-in', '--effort', 'high']);
+            // A turn in the terminal at Low. The log is then dated a minute back, so the next message is not asked about.
+            const common = { isSidechain: false, sessionId: ctx.id, cwd: ctx.s.work, version: '2.1.337', timestamp: new Date().toISOString() };
+            const records = [
+              { ...common, type: 'user', message: { role: 'user', content: 'Typed in a terminal.' }, uuid: `${ctx.id}-t1` },
+              {
+                ...common,
+                type: 'assistant',
+                message: { id: 'msg_e2e_terminal_low', role: 'assistant', model: 'claude-haiku-5-5', content: [{ type: 'text', text: 'Answered in a terminal.' }], usage: { input_tokens: 3, output_tokens: 5 } },
+                effort: 'low',
+                uuid: `${ctx.id}-t2`,
+              },
+            ];
+            appendFileSync(logPath(ctx.s, ctx.id), records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+            const back = new Date(Date.now() - 60_000);
+            utimesSync(logPath(ctx.s, ctx.id), back, back);
+            await waitFor("the terminal's turn in the logged conversation", () => logged(ctx, 'Answered in a terminal.'), 20_000);
+            await click(ctx, BACK_BUTTON);
+            await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
+            await backInChat(ctx);
+            await expectEffort('low', 'Low (last used)', 'the level the terminal went on at');
+            assert((await pickerMode(ctx)) === 'plan', `the picked mode is gone: ${await pickerMode(ctx)}`);
+            await send(await transcript(ctx), 'Say hello after the terminal.');
+            const second = await waitFor('a second chat', () => chats()[1], 20_000);
+            assert(argAfter(second.args, '--effort') === 'low', `the next chat started with ${second.args.join(' ')}`);
+          }),
+        { model: 'haiku', effortLevel: 'medium' },
+      );
+    },
+  },
+  {
+    name: 'claude-exited-chat-follows-other-writer',
+    prompt: 'E2E an exited chat keeps its error and follows what another writer ran the session at',
+    log: seededOn('claude-haiku-5-5', 'E2E an exited chat keeps its error and follows what another writer ran the session at', 'high'),
+    async run(ctx) {
+      // SA-478: a turn from a writer the tab did not start (another window, say) reaches the tab by the log alone. An
+      // error the exited chat left stays until the next message; and a turn logged while the chat's process was up and
+      // idle counts once that process has exited.
+      await withProjectSettings(
+        ctx,
+        async () => {
+          const starts = () => events(ctx.s, ctx.id).filter((e) => e.event === 'start');
+          const effort = async () => chatPickerShown(await transcript(ctx), 'effort');
+          const expectEffort = async (value, text, why) =>
+            waitFor(why, async () => {
+              const e = await effort();
+              return e.value === value && e.text === text;
+            }, 15_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
+          const errors = async () => (await transcript(ctx)).$$eval('.chat-notice.error', (els) => els.map((el) => el.textContent.trim()));
+          const stopped = async () => (await errors()).some((t) => /^Claude Code stopped in the middle of the turn/.test(t));
+          // A turn from elsewhere at `level`. The log is then dated a minute back, so the next message is not asked about.
+          const elsewhere = async (level) => {
+            const common = { isSidechain: false, sessionId: ctx.id, cwd: ctx.s.work, version: '2.1.337', timestamp: new Date().toISOString() };
+            const records = [
+              { ...common, type: 'user', message: { role: 'user', content: `Typed elsewhere at ${level}.` }, uuid: `${ctx.id}-${level}-1` },
+              {
+                ...common,
+                type: 'assistant',
+                message: { id: `msg_e2e_elsewhere_${level}`, role: 'assistant', model: 'claude-haiku-5-5', content: [{ type: 'text', text: `Answered elsewhere at ${level}.` }], usage: { input_tokens: 3, output_tokens: 5 } },
+                effort: level,
+                uuid: `${ctx.id}-${level}-2`,
+              },
+            ];
+            appendFileSync(logPath(ctx.s, ctx.id), records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+            const back = new Date(Date.now() - 60_000);
+            utimesSync(logPath(ctx.s, ctx.id), back, back);
+            await waitFor('the turn from elsewhere in the logged conversation', () => logged(ctx, `Answered elsewhere at ${level}.`), 20_000);
+          };
+          await chatHere(await openTranscript(ctx));
+          await expectEffort('high', 'High (last used)', 'the picker to start on the last-used level');
+          await send(await transcript(ctx), 'Tell me twelve lines, slowly.');
+          const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+          assert(argAfter(first.args, '--effort') === 'high', `started with ${first.args.join(' ')}`);
+          await waitInTranscript(ctx, '#chat-live .assistant.chat-pending', 'the reply to stream', 15_000);
+          process.kill(first.pid);
+          await waitFor('the error', stopped, 15_000);
+          await elsewhere('low');
+          await expectEffort('low', 'Low (last used)', 'the level the other writer ran at');
+          assert(await stopped(), `the error is gone: ${JSON.stringify(await errors())}`);
+
+          await send(await transcript(ctx), 'Say hello after the error.');
+          const second = await waitFor('a second chat', () => starts()[1], 20_000);
+          assert(argAfter(second.args, '--effort') === 'low', `the next chat started with ${second.args.join(' ')}`);
+          await waitFor('the error to go', async () => !(await stopped()), 10_000);
+          await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+          await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+          await waitFor("the chat's reply in the logged conversation", () => logged(ctx, 'of the stand-in reply. Done.'), 20_000);
+
+          // The other writer goes first this time: the chat's process is up and idle, and keeps its level until it exits.
+          await elsewhere('max');
+          await expectEffort('low', 'Low', 'the running chat to keep its level');
+          await pickChatOption(await transcript(ctx), 'mode', 'plan');
+          await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+          await expectEffort('max', 'Max (last used)', 'the level the other writer ran at, once the process exited');
+          await send(await transcript(ctx), 'Say hello once more.');
+          const third = await waitFor('a third chat', () => starts()[2], 20_000);
+          assert(argAfter(third.args, '--effort') === 'max', `the last chat started with ${third.args.join(' ')}`);
+        },
+        { model: 'haiku', effortLevel: 'medium' },
+      );
     },
   },
   {

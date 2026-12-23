@@ -412,6 +412,14 @@ host allow, `"user_reject"` for a host deny).
 **The `uuid` on `assistant` and `user` events is the `uuid` of the matching record in the session's `.jsonl`.** The
 live stream and the log file can be de-duplicated by it.
 
+**Every reply a process logs is on its stdout, under the same `message.id`.** Tested on 2026-12-22 against `2.1.354` on
+Windows with `haiku`, in a throwaway session deleted afterwards: a turn with a Bash call and a background agent, the turn
+Claude Code started when the agent reported back, and a turn interrupted while its text streamed. The log's main thread
+had four replies, and the stream had named each one in a `message_start`, which comes before anything of the reply is
+logged. So a reply in the log with an id the chat's processes never said came from another writer, a terminal say
+(`ClaudeChat.leftBehind`, SA-478). An error reply Claude Code writes itself (`"model":"<synthetic>"`) was not tried, and
+is not counted (`SessionInfo.lastReply`).
+
 **End of turn, with cost and usage:** a `result` event, always the last line of a turn.
 
 ```json
@@ -2007,6 +2015,19 @@ level marked **(managed settings)**, and its tooltip says a level picked there o
 `src/claudeSettings.ts`). Every level up to the cap can be picked; the chip then shows the pick, which is what the chat
 is given. The level the session last ran at is not carried over a managed one (`lastUsedEffort` in `src/lastUsed.ts`):
 only a level picked in the tab overrides it. From SA-236 until SA-475 the chip locked on the managed level.
+
+**A level given at launch outlives a model change (SA-478).** Tested on 2026-12-22 against `2.1.354` on Windows, with an
+empty config folder, no login and no turn, read back with `get_settings` (16b). A project `modelSettings` entry put
+`claude-opus-5-6` at `low` (`--setting-sources project`), and the process was switched with `set_model`:
+
+| Started with | `applied.effort` on Haiku 5.5 | After `set_model claude-opus-5-6` |
+|---|---|---|
+| `--model claude-haiku-5-5 --effort high` | `high` | `high` |
+| `--model claude-haiku-5-5` | `medium`, the model's own | `low`, the new model's |
+
+So while a chat runs with nothing picked, the chip shows the level its process was given, or Default when it was given
+none (`seedEffort` in `src/transcriptPanel.ts`), whatever the new model's settings or a later managed-settings report
+say. Not tried: the same with a managed file in place of the project's settings.
 
 **`maxEffortLevel` (SA-241), from a read-only search of 2.1.336's bundled code.** The setting's own description says
 any level above it (an `/effort` or `/model` pick, `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, a model default) is clamped
