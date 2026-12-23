@@ -800,9 +800,11 @@
 
   const drag = D.install({
     list: $list,
-    // The card is taken, and its status checked by the host, as it shows, not as in rows that are not drawn yet.
     takes(key) {
-      const card = boardRows.get(key);
+      // Newer rows have come and are drawn with the order asked for: until then no card is taken, since its status, its
+      // vault or a move of it just saved can differ from what shows. During a drag, what comes waits (`cardMoves`).
+      if (boardRows !== rows) return null;
+      const card = rows.get(key);
       if (layout !== 'cards' || state?.kind !== 'open' || !card || moves.saving(key)) return null;
       const allowed = state.model.board.moves;
       return (status, lane) => R.dropOn({ moves: allowed, card, status, lane });
@@ -810,7 +812,7 @@
     ended(key, to) {
       if (to) {
         const { root } = state;
-        vscode.postMessage({ type: 'move', id: moves.start(key, to, root), key, root, from: boardRows.get(key).status, to });
+        vscode.postMessage({ type: 'move', id: moves.start(key, to, root), key, root, from: rows.get(key).status, to });
         // Into a collapsed column, the card stays where it is until it is saved, which can be out of view by now.
         if (board.columns.find((c) => c.status === to).open) renderEdited(key, true);
         else render();
