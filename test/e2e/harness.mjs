@@ -762,6 +762,50 @@ export async function loseNextWebviewFocus(ctx) {
 }
 
 /**
+ * Holds back the `load` event of the next transcript page to open, as a slow stylesheet or a busy machine does, so a
+ * scenario can act in the page before it (SA-473). Call it just before the click that opens the tab. VS Code shows a
+ * page whose `load` has not come 200 ms after writing it, so its buttons can be clicked by then. Returns
+ * `frame(selector)`, the page with `selector` once it is showing with its `load` still held; `release(frame)`, which
+ * lets the `load` listeners run; and `stop()`, after which new pages load as usual. A page nobody released loads by
+ * itself after 10 s.
+ */
+export async function holdNextPageLoad(ctx) {
+  const script = await ctx.page.context().addInitScript(() => {
+    // Only the page itself, which has a parent of its own origin. VS Code writes it into an empty document, which keeps
+    // the window and what is set on it here.
+    if (!window.frameElement || window.__releaseLoad) return;
+    const add = window.addEventListener;
+    const held = [];
+    window.addEventListener = function (type, listener, options) {
+      if (type === 'load') held.push(listener);
+      else add.call(this, type, listener, options);
+    };
+    window.__releaseLoad = () => {
+      delete window.__releaseLoad;
+      window.addEventListener = add;
+      const run = (e) => held.forEach((l) => l.call(window, e));
+      if (document.readyState === 'complete') run(new Event('load'));
+      else add.call(window, 'load', run, { once: true });
+    };
+    setTimeout(() => window.__releaseLoad?.(), 10_000);
+  });
+  return {
+    frame: (selector) =>
+      waitFor('the new page to show before its load', async () => {
+        for (const f of ctx.page.frames()) {
+          const shown = await f
+            .evaluate((sel) => !!window.__releaseLoad && !!document.querySelector(sel) && window.frameElement?.style.visibility === 'visible', selector)
+            .catch(() => false);
+          if (shown) return f;
+        }
+        return undefined;
+      }, 10_000, 20),
+    release: (frame) => frame.evaluate(() => window.__releaseLoad()),
+    stop: () => script.dispose(),
+  };
+}
+
+/**
  * The webview frame whose document has `selector`. VS Code puts each webview in two nested iframes; Playwright lists
  * every frame, so this finds the inner one by what is in it rather than by VS Code's own markup.
  */

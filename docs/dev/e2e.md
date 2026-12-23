@@ -288,7 +288,8 @@ opens from the sidebar is a new tab. The workbench focuses a new webview tab bef
 is lost, so the extension focuses the tab again once its first page has loaded (the page's `pageLoaded` message in
 `src/transcriptPanel.ts`). It does so provided the page loaded within 1.5 s of being set (`FOCUS_ON_LOAD_MS`; the time
 spent reading the log before that does not count) and nothing else took the keyboard since the tab opened: no click or
-key in the sidebar, no other terminal made active, and the window kept its focus. The page sends `pageLoaded` on its
+key in the sidebar, no other terminal made active, and the window kept its focus. Nor does it when the reader clicked
+or pressed a key in the page before it loaded (`touched` in the message, SA-473). The page sends `pageLoaded` on its
 `load` event, since only then does VS Code's webview host make it the frame that takes focus. Sent sooner, a focus
 request could find no such frame and go to the host instead, the likely reason the keyboard now and then stayed in the
 sidebar search box in `transcript-search-highlights` (SA-70). A key pressed on the page itself (`frame.press('body', 'F3')`) only reaches the page once
@@ -319,7 +320,7 @@ back (`focus()`, then on top for a moment if Windows only flashes the taskbar bu
 back gives the keyboard to whatever had it inside the window, so a tab the extension never focused still fails. A
 timeout names the window's focus, the element that has the focus in the workbench, and the extension's own check when
 the page loaded: the extension appends a `focus-on-load` line to the events file (`session`, `first`, `active`,
-`windowFocused`, `focusMovesSinceOpen`, `sinceSetMs`, `refocused`), in development mode only (`e2eRecord` in
+`windowFocused`, `focusMovesSinceOpen`, `sinceSetMs`, `touched`, `refocused`), in development mode only (`e2eRecord` in
 `src/e2eEnv.ts`).
 
 Two other causes were checked and did not fit. A slow page: with sixteen busy processes running (in one run at
@@ -334,6 +335,13 @@ Focusing the webview with the ⌄ menu open closed it, and a click on a row then
 `locator.click: Timeout` (SA-471). So that scenario opens its tab with `openTranscriptSettled(ctx)` in
 `scenarios/transcript.mjs`, which waits for the tab's `focus-on-load` line and, when it says `refocused: true`, for the
 page to have the keyboard. A scenario that opens a picker as soon as its new tab is open should do the same.
+
+Since SA-473 a click or key in the page before its `load` skips the re-focus, so a picker opened that early stays open.
+VS Code shows a page whose `load` has not come 200 ms after writing it, which is how its buttons can be clicked by then.
+`transcript-picker-before-load-stays` makes that happen every time with `holdNextPageLoad(ctx)` from `harness.mjs`,
+which keeps the `load` listeners of the next page from running until the scenario releases them. With the `touched`
+check taken out, the scenario fails. A click that lands after `load` but before the re-focus arrives is not covered, so
+`openTranscriptSettled` is still needed.
 
 A Chat here message is traced the same way, from the extension's side, so a first message that never starts the
 stand-in shows where it stopped (SA-293: once, `subagent-message-stopped` timed out waiting for `subagent-running` with
@@ -878,6 +886,7 @@ Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a c
 | `transcript-kept-warm-cache-not-expired` | A session whose 5-minute cache of 150k tokens lapsed, by its log, five minutes ago: the line under the message box says the prompt cache has expired, and the tile reads "Expired". With Claude Code CLI picked in the ⌃ menu (Chat here always continues the session, so only a terminal target shows Send's default), the default is a handoff, for the expired cache. A keep-warm view posted to the page as a refresh would send it (warm for 40 more minutes, one refresh) turns the default back to resuming the session without a reload, drops the expired reason, and the tile reads "Kept warm until you stop" with the spend. A stopped view whose last refresh lapsed a minute ago makes the default a handoff for the expired cache again, and the tile reads "Expired" with no Stop. The refresh is posted rather than run, since a real one comes minutes into the schedule. No claude process starts. |
 | `transcript-quote-in-reply` | With nothing selected there is no Quote in reply button, nor for text selected in the message box, in the header, in the top bar's title, in the side panel (opened), or in a selection that runs from a reply into the header. "About this:" typed, then both lines of a reply dragged over with the mouse: the button shows inside the window, and clicking it puts the passage in the box after the typed text as quote lines (`> Quotable first line.`, `>`, `> Quotable second line.`) and an empty line, with the box keeping the keyboard and the cursor at the end. The selection and the button go, and nothing is sent: no claude process and no terminal start. |
 | `transcript-copy-and-reveal-from-chevron` | The top bar's ⌄ lists Copy resume command (described with the command), Copy log path and Reveal log in file explorer after the tools, last on a cold cache. Picked in turn: the clipboard holds `cd "<folder>" && <claudeCommand> --resume <id>`, then the log's path, and Reveal records a `reveal-log` for the log. Nothing is continued or started. |
+| `transcript-picker-before-load-stays` | With the new tab's `load` held back (`holdNextPageLoad`), a click on the top bar's ⌄ opens the tool picker; once the page loads, in time to be focused again, the picker is still open, the extension's `focus-on-load` line says `touched: true` and `refocused: false`, and Copy log path picked in it copies the log's path. |
 | `transcript-top-bar-figures-narrow` | A session with every top-bar figure (model, the permission mode it last ran in, context, a warm cache, cost, tokens) and a tool call, opened at its bottom so the figures are in the top bar. The VS Code window is resized (with Electron's `setContentSize`, put back at the end) so the strip has a set width relative to what its figures need. With 40 px to spare, every figure is whole, the mode reading Accept edits. 60 px short, only the tokens figure is cut short, with an ellipsis, and its title holds the whole value. 150 px short, the cache and the context are cut short too and the model and the mode stay whole. 320 px short, the last figures are left out. At every width, nothing overflows the strip, every shortened figure has its whole value in its title, and the Tool calls switch is in the bar with nothing over it. With room again, every figure is whole. |
 | `transcript-zoom-stats-in-top-bar` | The compact stats move into the top bar (`hero-hidden`) just as the hero goes under it: with the hero's bottom 10 px below the bar's they stay out, 10 px above they move in, and back. Checked at 100%, at 150% after Ctrl+wheel (the bar is more than 12 px taller there, so a point measured at the 100% height fails), and at 100% again, all without the page being rebuilt. The old IntersectionObserver failed even the first check: in a webview its `rootMargin` is ignored, so the stats moved only once the hero had left the window. |
 

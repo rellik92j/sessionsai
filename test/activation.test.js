@@ -683,14 +683,14 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.deepEqual(slowReveals, [[1, false]], 'a page set late but loaded at once takes the keyboard');
 
     // Opens a new preview tab for `id`, does `meanwhile` before its page loads, and returns the tab's reveals.
-    const loadAfter = async (id, meanwhile) => {
+    const loadAfter = async (id, meanwhile, loaded = {}) => {
       await open(id);
       const panel = state.panels[state.panels.length - 1];
       const calls = reveals(panel);
       Object.assign(panel, { active: true, viewColumn: 1 });
       await meanwhile();
       calls.length = 0; // only what the page's load does
-      await panel.onMessage({ command: 'pageLoaded' });
+      await panel.onMessage({ command: 'pageLoaded', ...loaded });
       panel.dispose();
       return calls;
     };
@@ -698,6 +698,9 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.deepEqual(await loadAfter('jjjj', () => handler({ type: 'input' })), [], 'a click in the sidebar meanwhile keeps the keyboard there');
     assert.deepEqual(await loadAfter('kkkk', () => state.windowState.fire({ focused: false })), [], 'the window losing focus meanwhile');
     assert.deepEqual(await loadAfter('llll', () => state.activeTerminal.fire({})), [], 'another terminal becoming active meanwhile');
+    // The reader clicked in the page before it loaded: a picker that click opened would close if the page took focus.
+    assert.deepEqual(await loadAfter('tttt', () => {}, { touched: true }), [], 'a page already clicked in does not take the keyboard again');
+    assert.deepEqual(await loadAfter('uuuu', () => {}, { touched: false }), [[1, false]], 'a page nobody touched takes it');
     // A click before the tab opened (the one that opens it) does not count, and neither does the second click of a
     // double-click, which asks for the same tab again.
     handler({ type: 'input' });
