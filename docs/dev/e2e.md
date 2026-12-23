@@ -52,7 +52,13 @@ safe to delete.
 The output has one line per scenario (`ok   chat/stream`), then one count per area, and ends with
 `Total: N passed, M failed`. The command exits 1 if any scenario failed. For each
 failure, `.e2e-out/` holds `<scenario>.png`, a screenshot of the window at the moment it failed (an agent can Read
-it), and `<scenario>.events.json`, what the stand-in recorded. The empty pane at the right of every screenshot, with
+it), and `<scenario>.events.json`, what the stand-in recorded. A `showed:` line under the `FAIL` line (and `shows` in
+`results.json`) says what the window showed then: the open picker or input box with what is typed in it, every
+notification since the scenario began, with those already hidden, whether the window had the OS focus, what had the
+keyboard, the tabs and any dialog. The vault's item scenarios add the item as its file has it (`onDisk`) and the
+edits the extension finished (`edits`). The screenshot and the line are from before the scenario's cleanup when it
+fails inside `withSetting`. A new helper whose `finally` changes what is on screen should do the same: call
+`await ctx.failed?.(err)` in a `catch` and throw the error again. The first call is the one kept. (SA-479.) The empty pane at the right of every screenshot, with
 only a maximize and a close button, is VS Code's secondary side bar, not an editor group. `E2E_KEEP=1` keeps the
 sandbox folder (settings, session logs, the events file) and prints its path.
 

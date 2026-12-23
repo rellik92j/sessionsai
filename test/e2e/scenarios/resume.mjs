@@ -176,6 +176,10 @@ export async function withSetting(ctx, key, value, fn) {
   await set(value);
   try {
     return await fn();
+  } catch (err) {
+    // Before the setting goes: without the vault folder, say, the window no longer shows what failed (SA-479).
+    await ctx.failed?.(err);
+    throw err;
   } finally {
     await set(undefined);
   }

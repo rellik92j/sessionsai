@@ -21,6 +21,21 @@ test('the update mutex in VS Code output gets an error that names it and what to
   }
 });
 
+test('a failure is reported once, from its first call, even when the window answers nothing', async () => {
+  const { failureReporter } = await load();
+  const gone = () => Promise.reject(new Error('page closed'));
+  const shots = [];
+  const ctx = { page: { screenshot: ({ path: p }) => (shots.push(p), gone()), evaluate: gone, frames: () => [] } };
+  const failed = failureReporter(ctx, 'a.png');
+  const first = await failed(new Error('timed out'), { onDisk: async () => ({ status: 'todo' }), edits: gone });
+  assert.equal(first.error, 'timed out');
+  assert.deepEqual(first.shows.onDisk, { status: 'todo' });
+  assert.equal(first.shows.edits, 'unknown: page closed');
+  assert.equal(first.shows.picker, 'unknown: page closed');
+  assert.equal(await failed(new Error('the cleanup failed too')), first);
+  assert.deepEqual(shots, ['a.png']);
+});
+
 test('other start failures are left as they are', async () => {
   const { updateMutexError } = await load();
   assert.equal(updateMutexError(''), null);
