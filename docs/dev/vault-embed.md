@@ -152,6 +152,18 @@ activation, and making it loads nothing.
   `AgentVaultHost.rules()` (`boardColumns`, `isClosed`) and posts them ready to draw. Its ready set comes from
   `AgentVaultHost.ready()` alone, so core's `VaultService.prime` (in the bundle since v0.11.0) can replace that one
   method.
+- **The item search orders its own rows (SA-519).** Open Agent Vault Item… (`src/vaultItemPicker.ts`, matching and
+  order in `src/vaultItemSearch.ts`) is a quick pick with every row `alwaysShow`. VS Code's own filter needs the typed
+  text in one piece, and as soon as something is typed it sorts the rows whose *label* matches by label text: with the
+  key and summary as the label, `sa-1` put SA-10 first. So the label is the key alone, and the picker sets
+  `sortByLabel = false`, which is not in the public API (the proposal `quickPickSortByLabel`) but works in VS Code
+  1.123.0 and 1.151.1 without declaring it. It is set inside a `try`. Without it a full key still comes first, and only
+  part of a key mixes open and closed items; the e2e scenario `vault-search-key` fails then. The rows come from
+  `AgentVaultHost.items()` and `projects()`, read once when the box opens and again on each change, never per key press:
+  at 2,000 items, listing them took about half a second on a busy machine.
+- **A quick pick reports a choice by its place in the list**, looked up in the rows the extension has set by then. So
+  when the list changes by itself, a choice in the next 300 ms counts only if it is surely the row the user was on, or
+  the item whose full key is typed. Otherwise the box stays open and nothing opens.
 - **The item panel opens links through rules.cjs.** `src/vaultOpen.ts` sends a URL to `classifyOpen` alone, so the
   schemes allowed are core's `ALLOWED_EXTERNAL_SCHEMES`. A `file` or `folder` path first meets SessionsAI's own guard
   (a `:` anywhere but a leading drive letter, a relative path, or a network path is refused), then `classifyOpen`. The

@@ -113,7 +113,7 @@ If the change can't be saved, a warning says why and the item stays as it was.
 
 ## The item panel
 
-Each vault item opens in an editor tab of its own, for reading and reviewing. Open one by clicking a row in the **Agent Vault** view or [the vault's editor tab](#the-vault-in-an-editor-tab), or run **SessionsAI: Open Agent Vault Item…** from the Command Palette and type its key, such as `SA-123` (any case). The command shows once a vault folder is set. If the item's panel is already open, its tab comes to the front.
+Each vault item opens in an editor tab of its own, for reading and reviewing. Open one by clicking a row in the **Agent Vault** view or [the vault's editor tab](#the-vault-in-an-editor-tab), or [search for it](#finding-an-item). If the item's panel is already open, its tab comes to the front.
 
 From top to bottom, the panel shows:
 
@@ -133,6 +133,21 @@ Click any related item to open its panel. Click a section's title to collapse it
 - A note is shown as text. An Outlook link shows its id with a copy button.
 
 The panel follows the item as agents write to it. If the item is deleted or moved to another project, the panel says it is no longer in the vault. The panel reads the vault only while its tab is showing.
+
+## Finding an item
+
+To find any item of the vault from anywhere in VS Code, run **SessionsAI: Open Agent Vault Item…** from the Command Palette. The command shows once a vault folder is set, and works with no vault view open. Type to narrow the list, and press **Enter** or click a row to open that item's panel.
+
+- **By words:** an item shows if every word you type is in its key or its summary, in any order and any case. Descriptions and comments aren't searched.
+- **By key:** type a full key, such as `sa-123`, and that item comes first.
+- **Order:** open items come before done and disregarded ones. In each, keys that start with what you typed come first, then the items changed most recently.
+- **Archived projects:** their items are left out, as in the vault's views. Type an item's full key to open one anyway. Its row says **archived project**.
+
+Each row shows the item's key and summary, and under them its status and project.
+
+If no vault view is open, the vault has to be read first, which can take a few seconds in a large one. You can type meanwhile. If you press **Enter** on a full key, the item opens as soon as the vault has been read. Later in the same window, the list starts with the items it last had while the vault is read again.
+
+To open the search with a key of your own, choose one for **SessionsAI: Open Agent Vault Item…** in VS Code's **Keyboard Shortcuts** editor. It has none by default.
 
 ## Editing an item
 

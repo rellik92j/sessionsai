@@ -795,6 +795,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       if (e.affectsConfiguration(`${CONFIG}.${VAULT_FOLDER_SETTING}`)) {
         agentVaultHost?.folderChanged();
+        vaultItems.folderChanged();
         // A folder set while the sidebar shows holds the vault for its rows; one cleared lets it go.
         vaultLinks.folderChanged();
         const folder = vaultFolderNow();

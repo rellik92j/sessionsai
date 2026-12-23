@@ -5,7 +5,8 @@ const Module = require('module');
 /**
  * What the vault's panels and tab use of VS Code. `ui.pick` answers a picker from its rows, and `ui.confirm` a modal
  * question from its action; `ui.panels` are the panels made, `ui.warnings` the warnings shown, and `ui.ran` the
- * commands run.
+ * commands run. `ui.quickPicks` are the quick picks built by hand, each driven through `type`, `move`, `enter` and
+ * `leave`.
  */
 function fakeVscode(ui) {
   class ThemeIcon {
@@ -25,6 +26,7 @@ function fakeVscode(ui) {
       showInformationMessage: async () => undefined,
       showInputBox: async () => ui.input,
       showQuickPick: async (rows) => ui.pick?.(rows),
+      createQuickPick: () => fakeQuickPick(ui),
       withProgress: (_opts, fn) => fn(),
       createWebviewPanel: () => {
         const on = {};
@@ -73,6 +75,63 @@ function fakeVscode(ui) {
       },
     },
   };
+}
+
+/**
+ * A quick pick built by hand. As in VS Code, a choice reaches the extension as a place in the list, looked up in the
+ * rows it has set by then: `enter(n)` chooses the nth, `enter()` the one the user is on, or none.
+ */
+function fakeQuickPick(ui) {
+  const on = { accept: [], hide: [], value: [], active: [] };
+  const listen = (kind) => (fn) => {
+    on[kind].push(fn);
+    return { dispose: () => void on[kind].splice(on[kind].indexOf(fn), 1) };
+  };
+  const fire = (kind, arg) => [...on[kind]].forEach((fn) => fn(arg));
+  const qp = {
+    value: '',
+    items: [],
+    activeItems: [],
+    selectedItems: [],
+    shown: false,
+    disposed: false,
+    onDidAccept: listen('accept'),
+    onDidHide: listen('hide'),
+    onDidChangeValue: listen('value'),
+    onDidChangeActive: listen('active'),
+    show: () => void (qp.shown = true),
+    dispose() {
+      if (!qp.disposed) {
+        qp.disposed = true;
+        fire('hide');
+      }
+    },
+    type(text) {
+      qp.value = text;
+      fire('value', text);
+    },
+    move(n) {
+      qp.activeItems = [qp.items[n]];
+      fire('active', qp.activeItems);
+    },
+    enter(n = qp.items.indexOf(qp.activeItems[0])) {
+      if (n >= 0) {
+        qp.selectedItems = [qp.items[n]];
+      }
+      fire('accept');
+    },
+    /** Escape, or a click elsewhere. */
+    leave: () => fire('hide'),
+  };
+  if (ui.refuseSortByLabel) {
+    Object.defineProperty(qp, 'sortByLabel', {
+      set() {
+        throw new Error('a proposed API');
+      },
+    });
+  }
+  ui.quickPicks.push(qp);
+  return qp;
 }
 
 /** What `load()` requires, given the fake as its `vscode`. */
