@@ -31,7 +31,8 @@ import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAG
  * 5. The item is read fresh again (the pickers took time), then a git worktree is made for the worker (by default),
  *    and the session starts there with the folder's `.claude` settings passed in, read fresh at each process start.
  *
- * The start belongs to the vault open when it began: both reads refuse it once another vault is open (SA-547).
+ * The start belongs to the vault open when it began: both reads, and a last check just before the session starts,
+ * refuse it once another vault is open (SA-547).
  */
 
 /** A row of a quick pick, with the value it stands for. */
@@ -292,6 +293,16 @@ export class WorkerStarter {
     // Only a worker with no agent is told of the vault's PROTOCOL.md, and only when there is one (SA-530).
     const file = !agent && vault ? path.join(vault, 'PROTOCOL.md') : undefined;
     const protocol = file && d.isFile(file) ? file : undefined;
+    const made = cwd !== where.repo;
+    // The worktree took time, and the session's vault server is the one of the folder set when its process starts.
+    try {
+      this.checkVault(vault);
+    } catch (err) {
+      if (made) {
+        await this.giveBack(key, where.repo, cwd);
+      }
+      throw err;
+    }
     const ok = await d.start(how, {
       cwd,
       agent,
@@ -305,20 +316,9 @@ export class WorkerStarter {
         return m ? JSON.stringify(m) : undefined;
       },
     });
-    const made = cwd !== where.repo;
     if (ok === 'closed') {
-      // Nothing ran in it, so the worktree made for it goes again; one still holding anything is recorded (SA-459).
-      // The removal has no time limit, so one still running after a second says so.
-      const discarded =
-        made &&
-        (await withSlowNotice(
-          async () => (await d.discardWorktree?.(where.repo, cwd)) ?? false,
-          (done) => d.discarding?.(`Removing the worktree made for ${key}, whose worker never started…`, done),
-        ));
-      if (made && !discarded) {
-        await d.worktreeMade?.({ path: cwd, repo: where.repo, key });
-      } else if (made) {
-        d.log(`Start a worker on ${key}: removed ${cwd}, the worktree made for a worker that never started.`);
+      if (made) {
+        await this.giveBack(key, where.repo, cwd);
       }
       return false;
     }
@@ -347,6 +347,23 @@ export class WorkerStarter {
       }
     });
     return true;
+  }
+
+  /**
+   * Nothing ran in `dir`, so the worktree made for the start goes again; one still holding anything is recorded
+   * (SA-459). The removal has no time limit, so one still running after a second says so.
+   */
+  private async giveBack(key: string, repo: string, dir: string): Promise<void> {
+    const d = this.deps;
+    const discarded = await withSlowNotice(
+      async () => (await d.discardWorktree?.(repo, dir)) ?? false,
+      (done) => d.discarding?.(`Removing the worktree made for ${key}, whose worker never started…`, done),
+    );
+    if (discarded) {
+      d.log(`Start a worker on ${key}: removed ${dir}, the worktree made for a worker that never started.`);
+    } else {
+      await d.worktreeMade?.({ path: dir, repo, key });
+    }
   }
 
   /**

@@ -422,6 +422,31 @@ test("two starts on one key, the folder changed during the first's usage check: 
   assert.equal(h.calls.git.filter((g) => g.args[0] === 'worktree').length, 1);
 });
 
+test("two starts on one key, the folder changed while the first's worktree is made: one worker, in the second's vault (SA-547)", async () => {
+  let vault = VAULT;
+  let release;
+  const h = harness({ vault: () => vault });
+  const git = h.starter.deps.git;
+  h.starter.deps.git = async (args, cwd) => {
+    const out = await git(args, cwd);
+    if (args[0] === 'worktree' && !release) await new Promise((resolve) => (release = resolve));
+    return out;
+  };
+  const first = h.starter.start('DEMO-2');
+  while (!release) await new Promise((r) => setImmediate(r));
+  vault = path.join(path.dirname(VAULT), 'other-vault');
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  release();
+  assert.equal(await first, false);
+  assert.equal(h.calls.start.length, 1);
+  assert.deepEqual(h.calls.warn, [CHANGED]);
+  assert.equal(h.calls.discarded.length, 1, "the first start's worktree is given back");
+  // Back in the first vault, no start is remembered.
+  vault = VAULT;
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.deepEqual(h.calls.ask, []);
+});
+
 test('a read that fails because the vault folder changed says so; any other failure keeps its own words (SA-547)', async () => {
   let vault = VAULT;
   let h = harness({
@@ -577,7 +602,8 @@ test('a terminal that cannot be given the agent starts nothing and changes nothi
   }
 });
 
-test("a vault folder changed while the worktree was made does not put the other vault's PROTOCOL.md in the message (SA-530)", async () => {
+test('a vault folder changed while the worktree was made stops the start, and the worktree is given back (SA-547)', async () => {
+  // Before SA-547 this start went on, with the first vault's PROTOCOL.md in its message (SA-530).
   const other = path.resolve('/agent vaults/other');
   const h = harness({
     agents: [],
@@ -585,9 +611,20 @@ test("a vault folder changed while the worktree was made does not put the other 
     vault: (calls) => (calls.git.some((g) => g.args[0] === 'worktree') ? other : VAULT),
     protocolFiles: [path.join(VAULT, 'PROTOCOL.md'), path.join(other, 'PROTOCOL.md')],
   });
-  assert.equal(await h.starter.start('DEMO-2'), true);
+  const wt = path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123');
+  assert.equal(await h.starter.start('DEMO-2'), false);
   assert.ok(h.calls.git.some((g) => g.args[0] === 'worktree'));
-  assert.ok(h.calls.start[0].prompt.includes(`\`${path.join(VAULT, 'PROTOCOL.md')}\``), h.calls.start[0].prompt);
+  assert.deepEqual(h.calls.warn, [CHANGED]);
+  assert.equal(h.calls.start.length, 0);
+  assert.deepEqual(h.calls.discarded, [{ repo: REPO, dir: wt }]);
+  assert.equal(h.calls.made, undefined, 'given back, so never recorded');
+  // One that could not be removed is recorded, so it is offered later.
+  h.calls.git.length = 0;
+  h.starter.deps.discardWorktree = async () => false;
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.warn, [CHANGED, CHANGED]);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }]);
+  assert.deepEqual(h.calls.ask, [], 'no start was recorded');
 });
 
 test("a worker with an agent is not told of the vault's PROTOCOL.md", async () => {
