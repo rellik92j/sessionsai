@@ -1,6 +1,7 @@
 // What a tab keeps of its waiting question cards (SA-488), read back from its saved state: where each card stands, and
 // what was picked and typed. Anything of the wrong shape is left out, so it can never keep the page from drawing. No DOM
 // here: the page loads it before transcript.js (as `window.SessionsAskState`), and test/askState.test.js requires it.
+// Also whose a note about a waiting card is (SA-551), as every transcript tab of a window shares one sessionStorage.
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.SessionsAskState = factory();
@@ -29,5 +30,17 @@
     return { cards, inputs };
   }
 
-  return { readAskState };
+  /** How long what one page of a tab wrote down for the next is good for. The next one takes over at once. */
+  const HANDOVER_MS = 10_000;
+
+  /**
+   * Whether a page of one of `sessions` left this note. Both are the names its tab's session goes by: its key, and the
+   * one it had as a new session, before its log gave it that key.
+   */
+  const isOwnNote = (note, sessions) => isRecord(note) && Array.isArray(note.sessions) && note.sessions.some((s) => sessions.includes(s));
+
+  /** The same for a note only the page loaded in the writer's place may use: written within HANDOVER_MS before `now`. */
+  const isHandover = (note, sessions, now) => isOwnNote(note, sessions) && Number.isFinite(note.at) && note.at <= now && now - note.at <= HANDOVER_MS;
+
+  return { HANDOVER_MS, isHandover, isOwnNote, readAskState };
 });
