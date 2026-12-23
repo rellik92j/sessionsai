@@ -69,6 +69,11 @@ export function pageStateFor(state: VaultHostState): VaultPageState {
   }
 }
 
+/** Why a host state that is not open is not, for the end of a warning. */
+export function notOpenReason(state: VaultHostState): string {
+  return state.kind === 'refused' ? state.reason : state.kind === 'failed' ? state.message : 'it is still opening.';
+}
+
 // ---------- what the view and the vault's editor tab (SA-496) share ----------
 
 /** The folders a vault page loads its files from. */

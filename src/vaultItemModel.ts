@@ -188,7 +188,7 @@ export function panelTitle(key: string, summary: string | undefined, max = 40): 
   return full.length > max ? `${full.slice(0, max - 1).trimEnd()}…` : full;
 }
 
-/** A key as typed into the palette's box, upper-cased, or undefined when it is not one. */
+/** A key as typed, upper-cased, or undefined when it is not one. */
 export function parseItemKey(text: string): string | undefined {
   const key = text.trim().toUpperCase();
   return /^[A-Z][A-Z0-9]{1,9}-\d+$/.test(key) ? key : undefined;
