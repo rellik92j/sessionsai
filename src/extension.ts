@@ -54,6 +54,7 @@ import { WorkerSettingsFiles } from './vaultWorkerFiles';
 import { WorkerStarter } from './vaultWorkerStart';
 import { discardUnusedWorktree } from './workerWorktrees';
 import { registerWorkerWorktrees } from './workerWorktreesWiring';
+import { OPEN_VAULT_TAB_COMMAND, VaultTab } from './vaultTab';
 import { OPEN_VAULT_ITEM_COMMAND, revealVaultViewOnFirstFolder, VaultView } from './vaultView';
 import { terminalCommandParts } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
@@ -568,6 +569,13 @@ export function activate(context: vscode.ExtensionContext): void {
   );
   // The Agent Vault view (SA-434): it holds the vault only while visible, so a collapsed view loads nothing.
   const vaultView = new VaultView(context.extensionUri, agentVaultHost, logChat);
+  // The whole vault in an editor tab (SA-496): one per window, holding the vault while visible.
+  const vaultTab = new VaultTab({
+    extensionUri: context.extensionUri,
+    host: agentVaultHost,
+    folder: () => vscode.workspace.getConfiguration(CONFIG).get<string>(VAULT_FOLDER_SETTING, '') ?? '',
+    log: logChat,
+  });
   // The item panels (SA-435): one per item, from a row or from the palette, each holding the vault while visible.
   const vaultItems = new VaultItemPanels({
     extensionUri: context.extensionUri,
@@ -596,6 +604,7 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(VaultView.viewId, vaultView),
+    vscode.commands.registerCommand(OPEN_VAULT_TAB_COMMAND, () => vaultTab.open()),
     vscode.commands.registerCommand(OPEN_VAULT_ITEM_COMMAND, (key: unknown) => vaultItems.openCommand(key)),
     // A session's item (SA-437): from its row's tag or its transcript's chip ('primary'), from the "N items" tag
     // ('pick'), or from the row's right-click Open Vault Item… (a picker when it has more than one).
@@ -730,6 +739,7 @@ export function activate(context: vscode.ExtensionContext): void {
         transcripts.applyReduceMotion();
         sidebar.applyReduceMotion();
         vaultView.applyReduceMotion();
+        vaultTab.applyReduceMotion();
         vaultItems.applyReduceMotion();
       }
       if (!e.affectsConfiguration(CONFIG)) {

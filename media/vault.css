@@ -1,5 +1,7 @@
 /* The Agent Vault view. Built on the sessions list's look (sidebar.css): the same search box, chips and empty states. */
 :root {
+  /* The page's own background; the vault's editor tab has the editor's (vaultTab.css). */
+  --page-bg: var(--vscode-sideBar-background);
   --radius: 8px;
   --subtle: color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
   --subtle-2: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
@@ -16,7 +18,7 @@ body {
   padding: 0;
   overflow: hidden;
   color: var(--vscode-foreground);
-  background: var(--vscode-sideBar-background);
+  background: var(--page-bg);
   font-family: var(--vscode-font-family);
   font-size: var(--vscode-font-size, 13px);
 }
@@ -114,7 +116,7 @@ body.scrolled .toolbar { border-bottom-color: var(--hairline); }
   width: 100%;
   padding: 5px 10px 5px 6px;
   border: none;
-  background: var(--vscode-sideBar-background);
+  background: var(--page-bg);
   cursor: pointer;
   text-align: left;
   font-size: 11px;
@@ -194,7 +196,7 @@ body.scrolled .toolbar { border-bottom-color: var(--hairline); }
   transform: translateY(-50%);
   opacity: 0;
   color: var(--vscode-charts-green, #89d185);
-  background: var(--vscode-sideBar-background);
+  background: var(--page-bg);
 }
 .row-wrap:hover .start-worker, .row-wrap:focus-within .start-worker { opacity: 1; }
 .row-wrap .start-worker:hover { background: var(--vscode-toolbar-hoverBackground, var(--subtle-2)); color: var(--vscode-charts-green, #89d185); }

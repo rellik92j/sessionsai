@@ -148,6 +148,12 @@
         "category": "SessionsAI"
       },
       {
+        "command": "claudeSessions.vault.openTab",
+        "title": "Open Agent Vault in an Editor Tab",
+        "category": "SessionsAI",
+        "icon": "$(table)"
+      },
+      {
         "command": "claudeSessions.vault.openItem",
         "title": "Open Agent Vault Item…",
         "category": "SessionsAI"
@@ -347,6 +353,11 @@
           "group": "3_settings@2"
         },
         {
+          "command": "claudeSessions.vault.openTab",
+          "when": "view == claudeSessions.vault && config.claudeSessions.agentVault.folder != ''",
+          "group": "navigation@0"
+        },
+        {
           "command": "claudeSessions.vault.removeWorkerWorktrees",
           "when": "view == claudeSessions.vault",
           "group": "1_workers@1"
@@ -380,6 +391,10 @@
         {
           "command": "claudeSessions.copyId",
           "when": "false"
+        },
+        {
+          "command": "claudeSessions.vault.openTab",
+          "when": "config.claudeSessions.agentVault.folder != ''"
         },
         {
           "command": "claudeSessions.vault.openItem",

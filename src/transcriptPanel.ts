@@ -152,7 +152,7 @@ import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts,
 import { parseTranscriptAndTasks } from './transcripts';
 import { findCopilotSubagentRun, parseCopilotTranscript } from './copilotCliParser';
 import { copilotSessionDir, copilotSessionHolders } from './copilotRename';
-import { diffBlocks, logSignature } from './transcriptUpdate';
+import { diffBlocks, logSignature, tookLivePlace } from './transcriptUpdate';
 import {
   canRename,
   canResumeIn,
@@ -5040,7 +5040,9 @@ export class TranscriptPanels {
     }
     // What the log now records leaves the chat's pending part.
     const shownChat = tab.chat ?? tab.ending;
+    const pending = shownChat?.live.pieces ?? [];
     const forgot = !!shownChat?.live.forget(logText);
+    const fromLive = tab.shown ? tookLivePlace(entries, tab.shown.blocks.length, pending, shownChat?.live.pieces ?? []) : [];
     tab.insights = insights;
     const subagentProgress = await this.subagentProgress(tab, insights);
     const showThinking = vscode.workspace.getConfiguration('claudeSessions').get<boolean>('showThinking', false);
@@ -5110,12 +5112,12 @@ export class TranscriptPanels {
     const parts = pageParts(session, entries, options);
     const shown = tab.shown;
     if (full || !shown || shown.shape !== parts.shape) {
-      webview.html = buildPage(session, options, parts);
+      webview.html = buildPage(session, options, parts, fromLive);
       tab.pageSetAt = Date.now();
       // Drawn once with it: the page has moved what was typed in its box to the session's own key.
       tab.adoptedFrom = undefined;
     } else {
-      webview.postMessage(liveUpdate(shown.blocks, parts));
+      webview.postMessage(liveUpdate(shown.blocks, parts, fromLive));
       if (options.liveNotice !== undefined && options.liveNotice !== tab.liveHtml) {
         // A subagent or shell finished (or started) in the log just read.
         webview.postMessage({ type: 'liveElsewhere', html: options.liveNotice });
@@ -5566,11 +5568,12 @@ function copilotLaunch(session: SessionInfo): { exe: string; cwd?: string; shell
   return 'error' in found ? found : { exe: found.exe, cwd, shell: found.shell };
 }
 
-/** The message that brings an open page from `blocks` to `parts` in place (see transcript.js). */
-export function liveUpdate(blocks: readonly string[], parts: PageParts) {
+/** The message that brings an open page from `blocks` to `parts` in place (see transcript.js; `fromLive`: tookLivePlace). */
+export function liveUpdate(blocks: readonly string[], parts: PageParts, fromLive: readonly number[] = []) {
   return {
     type: 'update' as const,
     patch: diffBlocks(blocks, parts.blocks),
+    fromLive,
     title: parts.title,
     chips: parts.chips,
     heroStats: parts.heroStats,
@@ -7543,7 +7546,7 @@ export function buildHtml(session: SessionInfo, entries: TranscriptEntry[], o: H
   return buildPage(session, o, pageParts(session, entries, o));
 }
 
-function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): string {
+function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts, fromLive: readonly number[] = []): string {
   const nonce = randomBytes(16).toString('base64');
   const source = SOURCES[sourceOf(session)];
   const claude = source.id === 'claude';
@@ -7555,7 +7558,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
   // the panel narrower when the tab has no room for it.
   const sideWidth = clampSideWidth(o.sideWidth ?? SIDE_WIDTH_MIN);
   const { title, toolCount } = parts;
-  const blocks = parts.blocks.map((b, i) => `<div class="block" data-block="${i}">${b}</div>`).join('\n');
+  const blocks = parts.blocks.map((b, i) => `<div class="block" data-block="${i}"${fromLive.includes(i) ? ' data-from-live' : ''}>${b}</div>`).join('\n');
   const keepOpen = o.preview
     ? '<button class="btn" data-cmd="keepOpen" title="This tab is reused for the next transcript you open. Keep this one in its own tab."><i class="codicon codicon-pinned"></i><span>Keep open</span></button>'
     : '';
