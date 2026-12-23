@@ -6506,6 +6506,44 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-503: the live reply went as the process exited, and the logged one came up to 1.5 s later, rising into place.
+    name: 'end-chat-reply-stays',
+    prompt: 'E2E the reply stays on screen after End chat',
+    async run(ctx) {
+      await endMidReply(ctx);
+      await watchRises(ctx);
+      // From here on each frame notes where the reply's last line is: pending, logged, both or neither.
+      await (await transcript(ctx)).evaluate((line) => {
+        const has = (sel) => [...document.querySelectorAll(sel)].some((m) => m.textContent.includes(line));
+        window.__replyAt = [];
+        const look = () => {
+          const at = [has('#chat-live .msg') && 'live', has('.conversation .msg.assistant') && 'logged'].filter(Boolean).join('+') || 'neither';
+          const prev = window.__replyAt.at(-1);
+          if (prev?.at === at) prev.ms = Math.round(performance.now() - prev.from);
+          else window.__replyAt.push({ at, from: performance.now(), ms: 0 });
+          window.__replyLook = requestAnimationFrame(look);
+        };
+        look();
+      }, LAST_LINE);
+      await releaseReply(ctx);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
+      await waitEvent(ctx.s, ctx.id, 'exit');
+      await waitFor('the logged reply alone', async () =>
+        (await transcript(ctx)).evaluate(() => window.__replyAt?.at(-1)?.at === 'logged' && !document.querySelector('#chat-live .msg')), 15_000);
+      // The usual log read, 1.5 s after the last write, must not bring the reply in again.
+      await new Promise((r) => setTimeout(r, 2_500));
+      const seen = await (await transcript(ctx)).evaluate(() => {
+        cancelAnimationFrame(window.__replyLook);
+        return window.__replyAt.map(({ at, ms }) => ({ at, ms }));
+      });
+      const from = seen.findIndex((s) => s.at !== 'neither');
+      assert(seen[from]?.at === 'live', `the reply's end first showed as ${JSON.stringify(seen)}, not live`);
+      assert(!seen.slice(from).some((s) => s.at === 'neither'), `the reply was off the page for a while: ${JSON.stringify(seen)}`);
+      const rose = await risen(ctx);
+      assert(!rose.length, `messages rose into place: ${JSON.stringify(rose)}`);
+    },
+  },
+  {
     name: 'stop',
     prompt: 'E2E stop the reply',
     async run(ctx) {

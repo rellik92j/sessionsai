@@ -462,8 +462,9 @@ In the chat area, `HELD_REPLY` is such a message, `endMidReply` sends it by defa
 file once the scenario is in position and waits for `reply-released`. A Wait for the Reply variant releases after the
 click, a notification scenario once the tab has gone to the back, and a Stop variant never releases. No "too quick for
 this check" guard is needed in a held scenario. The held ones are the `waiting-message-` and `rc-` scenarios that end
-the chat mid-reply, `rewind-refused-while-busy`, `end-chat-mid-reply`, `stop`, `close-tab-mid-reply`,
-`reopen-tab-mid-reply`, `notify-reopened-tab-reply-finished`, both `resume-while-replying-` scenarios, `queued-remove`,
+the chat mid-reply, `rewind-refused-while-busy`, `end-chat-mid-reply`, `end-chat-reply-stays`, `stop`,
+`close-tab-mid-reply`, `reopen-tab-mid-reply`, `notify-reopened-tab-reply-finished`, both `resume-while-replying-`
+scenarios, `queued-remove`,
 `send-now-hides-edit-remove`, `send-now-during-tool-call` (a held `long tool`), and
 `background-agent-handback-turn-runs` (a held `background agent`, whose report's turn holds after its first line;
 unheld, that turn ran about 2 s, and in a slow window it was over before the scenario's message was typed, SA-466).
@@ -711,6 +712,7 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `plan-extra-usage-off` | With the stand-in's extra usage off (both blocks there with numbers, off, with a `disabled_reason`): after a Chat here `limits` turn and its `get_usage`, the line is the windows alone for 2 s and more, exactly "Plan usage", the two windows, the age and Check now, and the top bar `5h N%`. Check now, answered the same way, leaves it so. |
 | `plan-model-limit` | If the line shows an API spend an earlier scenario left stored, a `limits` turn first makes the login a plan again. With the stand-in's per-model limit on, Check now (answered as a plan) shows the rows `five_hour` (23%), `seven_day` (64%) and then one for the per-model limit, once each although the reply's `limits[]` repeats the two windows: "Weekly Stand-in Opus", "37%", a green bar at 37% and a "resets" time, with a tooltip saying it is a weekly limit for that model only. The top bar stays on `5h 23%`. With the line held to 200 px, no part of the row sticks out of it. In a `finally`, a Check now answered with an empty `model_scoped` takes the row away, so none is left for later scenarios. |
 | `end-chat-mid-reply` | End chat during the reply: the bar says Claude is finishing, the reply is not interrupted and ends up whole in the log, then the process exits. |
+| `end-chat-reply-stays` | End chat during the reply: from the reply's last line on, every frame has it, live or logged, until the logged one stands alone, and nothing plays the entrance animation (`rise`). |
 | `stop` | Stop during the reply: the stand-in gets an interrupt, the turn ends interrupted, the bar says "Last turn stopped", and the process stays up. |
 | `permission-allow` | A permission card shows with Allow and Deny and the bar waits for an answer; Allow reaches the stand-in as `allow` and the reply carries on. |
 | `permission-deny` | Deny reaches the stand-in as `deny` with the extension's deny message, and the reply carries on without the tool. |

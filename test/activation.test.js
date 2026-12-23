@@ -10053,6 +10053,405 @@ for (const c of [
   });
 }
 
+test('Chat here: what a chat left behind still showed goes with one read of the log, and its error stays (SA-503)', async () => {
+  const session = { last: 'high', project: { model: 'haiku', effortLevel: 'medium' } };
+  await withEffortSession(session, async ({ state, chip, spawned, exited, logged, turn }) => {
+    const lives = () => state.panelPosts.filter((m) => m.type === 'chatLive');
+    await waitFor(() => chip(), 'the chip');
+    // Its reply never reaches the log, so the chat still shows it when the session goes on in a terminal.
+    await turn('hello', 0);
+    spawned[0].child.kill();
+    await waitFor(() => exited(0) && chip().running === false, 'the process to exit');
+    assert.match(lives().at(-1).html, /Done\./);
+    await new Promise((r) => setTimeout(r, 20));
+    logged({ type: 'user', message: { content: 'elsewhere' }, uuid: 'he-3' }, loggedReply('elsewhere', 'claude-haiku-4-5', 'low'));
+    await waitFor(() => chip().effort === 'low', 'the chip to follow the reply from elsewhere');
+    await waitFor(() => !/Done\./.test(lives().at(-1).html), 'what was left of the chat to go');
+    assert.match(lives().at(-1).html, /Claude Code exited/);
+    const seen = lives().length;
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(lives().length, seen, 'and nothing is drawn again and again');
+  });
+});
+
+/**
+ * A Claude Code session open in a tab, for the tests of what the tab shows once an ended chat's process has exited
+ * (SA-503). The stand-in for claude.exe says "Reply to <message>." at once and finishes the turn only when `release()` is
+ * called, for a message with "slow" in it. It logs the prompt as the turn starts and the reply as it finishes, under the
+ * uuids on its stdout, and exits a moment after its stdin closes. With "lost" in the message it exits with code 1 instead
+ * of finishing, the reply unlogged; with "unlogged" the prompt is not logged either. No watcher fires, so the log is read
+ * only when the extension asks for it. `draft` opens a new session's tab instead, whose log the stand-in starts.
+ * `hold()` makes the draws' reads of the log wait for the function it returns; `failReads` makes them fail.
+ */
+async function withEndingChat({ draft = false } = {}, body) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-ending-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '8b8b8b8b-1111-4222-8333-944455555030';
+  const OTHER = '8b8b8b8b-2222-4222-8333-944455555030';
+  const log = path.join(projectsDir, 'C--repo', `${ID}.jsonl`);
+  const release = path.join(root, 'release');
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const log = ${JSON.stringify(log)};
+const release = ${JSON.stringify(release)};
+const common = { cwd: ${JSON.stringify(repo)}, sessionId: ${JSON.stringify(ID)} };
+const out = (o) => process.stdout.write(JSON.stringify({ session_id: common.sessionId, ...o }) + '\\n');
+const logged = (o) => fs.appendFileSync(log, JSON.stringify({ ...common, timestamp: new Date().toISOString(), ...o }) + '\\n');
+let buf = '';
+let n = 0;
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (msg.type !== 'user') continue;
+    const text = msg.message.content;
+    const id = process.pid + '-' + ++n;
+    const prompt = { type: 'user', message: { role: 'user', content: text }, uuid: 'eu-' + id };
+    const reply = { type: 'assistant', message: { id: 'em-' + id, role: 'assistant', content: [{ type: 'text', text: 'Reply to ' + text + '.' }] }, uuid: 'ea-' + id };
+    if (!text.includes('unlogged')) logged(prompt);
+    out({ type: 'system', subtype: 'init', model: 'claude-stand-in' });
+    out({ ...prompt, isReplay: true });
+    out(reply);
+    const finish = () => {
+      if (/lost|unlogged/.test(text)) process.exit(1);
+      logged(reply);
+      out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+    };
+    if (!text.includes('slow')) {
+      finish();
+      continue;
+    }
+    const poll = setInterval(() => {
+      if (!fs.existsSync(release)) return;
+      fs.unlinkSync(release);
+      clearInterval(poll);
+      finish();
+    }, 20);
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 100));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  const fsp = require('fs/promises');
+  const realReadFile = fsp.readFile;
+  const reads = { gate: undefined, fail: false };
+  fsp.readFile = async (file, ...rest) => {
+    if (file === log) {
+      await reads.gate;
+      if (reads.fail) {
+        throw new Error('synthetic: the log cannot be read');
+      }
+    }
+    return realReadFile(file, ...rest);
+  };
+  let openGate = () => {};
+  try {
+    fs.mkdirSync(repo);
+    const old = new Date(Date.now() - 60_000);
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    writeSession(path.dirname(log), OTHER, [{ type: 'user', message: { content: 'Another session' }, cwd: repo, uuid: 'eo-1', timestamp: old.toISOString() }]);
+    if (!draft) {
+      writeSession(path.dirname(log), ID, [
+        { type: 'user', message: { content: 'Start the ending test' }, cwd: repo, uuid: 'e-1', timestamp: old.toISOString() },
+        { type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'e-2', timestamp: old.toISOString() },
+      ]);
+      fs.utimesSync(log, old, old);
+    }
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    /** Follows what a panel's page shows: `frames` has its logged part and its pending part after each change to it. */
+    state.onPanel = (panel) => {
+      let html = '';
+      let base = '';
+      let blocks = [];
+      let live = '';
+      panel.frames = [];
+      const changed = (more) => panel.frames.push({ logged: base + blocks.join(''), live, ...more });
+      Object.defineProperty(panel.webview, 'html', {
+        get: () => html,
+        set: (v) => {
+          html = v;
+          const attr = /data-composer="([^"]*)"/.exec(v)?.[1] ?? '{}';
+          live = JSON.parse(attr.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')).chat?.live ?? '';
+          base = v.replace(attr, '');
+          blocks = [];
+          changed();
+        },
+      });
+      panel.webview.postMessage = async (m) => {
+        state.panelPosts.push(m);
+        if (m.type === 'chatState') {
+          panel.bar = m;
+        } else if (m.type === 'chatLive') {
+          live = m.html;
+          changed({ todos: m.todos });
+        } else if (m.type === 'update') {
+          m.patch?.blocks.forEach((b) => (blocks[b.index] = b.html));
+          changed({ fromLive: m.fromLive, added: m.patch?.blocks.map((b) => b.index) ?? [] });
+        }
+      };
+    };
+    const { vscode } = await activateWithSidebar(state);
+    vscode.workspace.workspaceFolders = [{ name: 'repo', uri: { ...vscode.Uri.file(repo), scheme: 'file' } }];
+    const open = async (id = ID, command = 'openTranscript') => {
+      await state.commands[`claudeSessions.${command}`]({ sessionKey: `claude:${id}` });
+      return state.panels.at(-1);
+    };
+    if (draft) {
+      assert.equal(await state.commands['claudeSessions.newChatSession'](), true);
+    } else {
+      await open();
+    }
+    const last = (panel) => panel.frames.at(-1);
+    await body({
+      state,
+      panel: state.panels[0],
+      open,
+      OTHER,
+      log,
+      spawned,
+      last,
+      alive: (n) => spawned[n].exitCode === null && spawned[n].signalCode === null,
+      reads,
+      hold: () => ((reads.gate = new Promise((r) => (openGate = r))), () => ((reads.gate = undefined), openGate())),
+      release: () => fs.writeFileSync(release, ''),
+      /** Sends a message from the box and waits until its reply shows. */
+      say: async (panel, text) => {
+        await panel.onMessage({ command: 'chatSend', text });
+        await waitFor(() => last(panel).live.includes(`Reply to ${text}.`), `the reply to "${text}" to show`);
+      },
+      /** Ends the chat mid-reply. Resolves once the bar says the reply is finishing; `ending` once the process is gone. */
+      endChat: async (panel) => {
+        const ending = panel.onMessage({ command: 'chatEnd' });
+        await waitFor(() => panel.bar?.finishing === true, 'the bar to show the reply finishing');
+        return { ending };
+      },
+      /** The panel's frames since `from`, none of which may leave `text` out. */
+      neverBlank: (panel, from, text) =>
+        panel.frames.slice(from).forEach((f, i) => assert.ok(f.logged.includes(text) || f.live.includes(text), `"${text}" is missing after change ${i}: ${f.live}`)),
+      /** That the logged entry with `text` came in marked as one that was on screen live. */
+      cameFromLive: (panel, text) => {
+        const at = panel.frames.findIndex((f) => f.logged.includes(text));
+        const f = panel.frames[at];
+        assert.ok(f, `"${text}" is not in the logged part`);
+        assert.ok(f.fromLive?.length, `"${text}" would play the entrance animation`);
+        assert.deepEqual(f.fromLive, f.added.filter((i) => f.fromLive.includes(i)));
+      },
+    });
+    openGate();
+    await deactivateBundle();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    openGate();
+    fsp.readFile = realReadFile;
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+}
+
+/** How often `text` is in `html`. */
+const timesIn = (html, text) => html.split(text).length - 1;
+
+for (const hidden of [false, true]) {
+  test(`Chat here: after End chat the reply stays until the logged one takes its place${hidden ? ', in a tab that is not in front' : ''} (SA-503)`, async () => {
+    await withEndingChat({}, async ({ panel, say, endChat, release, last, alive, neverBlank, cameFromLive }) => {
+      await say(panel, 'slow one');
+      if (hidden) {
+        panel.visible = false;
+        panel.active = false;
+      }
+      const from = panel.frames.length;
+      const { ending } = await endChat(panel);
+      release();
+      await ending;
+      assert.ok(!alive(0));
+      assert.equal(panel.bar.finishing, false, 'the bar does not wait for the log');
+      await waitFor(() => last(panel).logged.includes('Reply to slow one.') && !last(panel).live, 'the logged reply to take over');
+      neverBlank(panel, from, 'Reply to slow one.');
+      cameFromLive(panel, 'Reply to slow one.');
+      assert.equal(timesIn(last(panel).logged, 'Reply to slow one.'), 1);
+      assert.equal(last(panel).todos, '');
+    });
+  });
+}
+
+for (const c of [
+  { name: 'the log has only the prompt', text: 'slow lost one', prompt: true },
+  { name: 'the log did not change', text: 'slow unlogged one', prompt: false },
+  { name: 'the log cannot be read', text: 'slow one', fail: true, prompt: false },
+]) {
+  test(`Chat here: after End chat a reply the page cannot get from the log goes once that was tried: ${c.name} (SA-503)`, async () => {
+    await withEndingChat({}, async ({ panel, say, endChat, release, last, alive, reads }) => {
+      await say(panel, c.text);
+      const { ending } = await endChat(panel);
+      reads.fail = !!c.fail;
+      const from = panel.frames.length;
+      release();
+      await ending;
+      assert.ok(!alive(0));
+      assert.ok(panel.frames.slice(from).some((f) => f.live.includes('Reply to')), 'still shown as the process exited');
+      await waitFor(() => !last(panel).live, 'the live reply to go');
+      assert.ok(!last(panel).logged.includes('Reply to slow'), 'not kept as if it were logged');
+      assert.equal(last(panel).logged.includes(c.text), c.prompt);
+    });
+  });
+}
+
+test('Chat here: after End chat a message that waited shows below the old reply, with the new chat at work, and nothing shows twice (SA-503)', async () => {
+  await withEndingChat({}, async ({ panel, say, endChat, release, last, spawned, hold, neverBlank, cameFromLive }) => {
+    await say(panel, 'slow one');
+    const from = panel.frames.length;
+    const { ending } = await endChat(panel);
+    const sent = panel.onMessage({ command: 'chatSend', text: 'slow two' });
+    await waitFor(() => /waits for the previous reply to finish/.test(last(panel).live), 'the message to wait');
+    const letGo = hold();
+    release();
+    await ending;
+    await sent;
+    await waitFor(() => spawned.length === 2 && last(panel).live.includes('Reply to slow two.'), 'the new chat to reply');
+    const both = panel.frames.slice(from).filter((f) => f.live.includes('Reply to slow one.') && /slow two/.test(f.live));
+    assert.ok(both.some((f) => f.live.includes('chat-typing')), 'the working dots show below the old reply');
+    for (const f of both) {
+      assert.ok(f.live.indexOf('Reply to slow one.') < f.live.indexOf('slow two'), 'the old reply stays above the new message');
+    }
+    letGo();
+    await waitFor(() => last(panel).logged.includes('Reply to slow one.') && !last(panel).live.includes('slow one'), 'the logged reply to take over');
+    neverBlank(panel, from, 'Reply to slow one.');
+    cameFromLive(panel, 'Reply to slow one.');
+    assert.equal(timesIn(last(panel).live, 'Reply to slow two.'), 1, 'the new chat is left as it was');
+    release();
+  });
+});
+
+test('Chat here: a message sent by hand before the ended chat is read from the log shows once, below the old reply (SA-503)', async () => {
+  await withEndingChat({}, async ({ panel, say, endChat, release, last, spawned, hold, neverBlank, cameFromLive }) => {
+    await say(panel, 'slow one');
+    const from = panel.frames.length;
+    const { ending } = await endChat(panel);
+    const letGo = hold();
+    release();
+    await ending;
+    assert.equal(panel.bar.finishing, false);
+    assert.ok(last(panel).live.includes('Reply to slow one.'));
+    const at = panel.frames.length;
+    await panel.onMessage({ command: 'chatSend', text: 'by hand, slow' });
+    await waitFor(() => spawned.length === 2 && last(panel).live.includes('Reply to by hand, slow.'), 'the new chat to reply');
+    for (const f of panel.frames.slice(at)) {
+      assert.equal(timesIn(f.live, 'Reply to slow one.'), 1);
+      assert.ok(!f.live.includes('by hand') || f.live.indexOf('Reply to slow one.') < f.live.indexOf('by hand'), 'the old reply stays above');
+    }
+    letGo();
+    await waitFor(() => last(panel).logged.includes('Reply to slow one.') && !last(panel).live.includes('slow one'), 'the logged reply to take over');
+    neverBlank(panel, from, 'Reply to slow one.');
+    cameFromLive(panel, 'Reply to slow one.');
+    const { logged, live } = last(panel);
+    assert.equal((logged + live).match(/class="bubble">(?:<[^>]+>)*by hand/g)?.length, 1, 'the new prompt shows once');
+    assert.equal(timesIn(live, 'Reply to by hand, slow.'), 1);
+    release();
+  });
+});
+
+test('Chat here: a tab that took up an ended chat keeps its reply until the log has it, and a closed or switched one is left alone (SA-503)', async () => {
+  await withEndingChat({}, async ({ state, panel, open, OTHER, say, endChat, release, last, hold, neverBlank, cameFromLive }) => {
+    // The tab closed mid-reply and the session opened again, in a preview tab.
+    await say(panel, 'slow one');
+    const { ending } = await endChat(panel);
+    panel.dispose();
+    const second = await open();
+    assert.notEqual(second, panel);
+    await waitFor(() => last(second)?.live.includes('Reply to slow one.'), 'the reopened tab to show the finishing reply');
+    const from = second.frames.length;
+    const closedAt = panel.frames.length;
+    release();
+    await ending;
+    await waitFor(() => last(second).logged.includes('Reply to slow one.') && !last(second).live, 'the logged reply to take over');
+    neverBlank(second, from, 'Reply to slow one.');
+    cameFromLive(second, 'Reply to slow one.');
+    assert.equal(panel.frames.length, closedAt, 'nothing goes to the closed tab');
+
+    // The preview tab switches to another session before the read is drawn: nothing of the ended chat goes with it.
+    await say(second, 'slow two');
+    const { ending: ending2 } = await endChat(second);
+    second.dispose();
+    const third = await open();
+    const letGo = hold();
+    release();
+    await ending2;
+    await waitFor(() => third.bar?.finishing === false, 'the process to be gone');
+    assert.ok(last(third).live.includes('Reply to slow two.'));
+    const switching = open(OTHER);
+    letGo();
+    await switching;
+    assert.equal(state.panels.at(-1), third, 'the preview tab took the other session');
+    await new Promise((r) => setTimeout(r, 100));
+    assert.ok(third.webview.html.includes('Another session'));
+    assert.equal(last(third).live, '');
+    assert.ok(!last(third).logged.includes('Reply to slow two.'));
+  });
+});
+
+test("Chat here: End chat in a new session's first reply keeps the reply as the tab takes the session (SA-503)", async () => {
+  await withEndingChat({ draft: true }, async ({ panel, say, endChat, release, last, neverBlank }) => {
+    await waitFor(() => panel.frames.length, 'the new tab to be drawn');
+    await say(panel, 'slow one');
+    const from = panel.frames.length;
+    const { ending } = await endChat(panel);
+    release();
+    await ending;
+    await waitFor(() => last(panel).logged.includes('Reply to slow one.') && !last(panel).live, 'the logged reply to take over');
+    neverBlank(panel, from, 'Reply to slow one.');
+  });
+});
+
+test('Chat here: End chat with nothing left to log reads no log, and neither does closing the window mid-reply (SA-503)', async () => {
+  await withEndingChat({}, async ({ state, panel, last, log, alive, say, release }) => {
+    await panel.onMessage({ command: 'chatSend', text: 'quick' });
+    await waitFor(() => panel.bar?.running && panel.bar.busy === false && last(panel).live.includes('Reply to quick.'), 'the turn to end');
+    await state.commands['claudeSessions.refresh']();
+    await waitFor(() => last(panel).logged.includes('Reply to quick.') && !last(panel).live, 'the log to be read');
+    const more = (n) => fs.appendFileSync(log, JSON.stringify({ type: 'assistant', message: { id: `x${n}`, content: [{ type: 'text', text: `Unread ${n}.` }] }, uuid: `x-${n}`, timestamp: new Date().toISOString() }) + '\n');
+    more(1);
+    await panel.onMessage({ command: 'chatEnd' });
+    assert.ok(!alive(0));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.ok(!last(panel).logged.includes('Unread 1.'), 'no read of its own');
+
+    await say(panel, 'slow end');
+    more(2);
+    release();
+    await deactivateBundle();
+    assert.ok(!alive(1));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.ok(!last(panel).logged.includes('Unread 2.'), 'no read as the window closes');
+  });
+});
+
 test('Chat here sends the last editor\'s file and selected lines with a message, as the chip showed them (SA-345)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-editor-context-'));
   const projectsDir = path.join(root, 'claude');
