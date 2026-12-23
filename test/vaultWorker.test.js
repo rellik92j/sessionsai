@@ -59,12 +59,6 @@ test('a path with backticks is in a longer fence, so the code span still holds a
   assert.ok(p.includes(' ```/v/a`b``c/PROTOCOL.md``` '), p);
 });
 
-test('with the path left out the prompt names PROTOCOL.md as before SA-530, but still no file that is not there', () => {
-  const opts = { hasAgent: false, omitPath: true };
-  assert.equal(workerPrompt('DEMO-1', 'x', { ...opts, protocol: '/a&b/PROTOCOL.md' }), `${CLAIM} Follow the agent vault's PROTOCOL.md (at the root of the agent vault folder) ${END}`);
-  assert.equal(workerPrompt('DEMO-1', 'x', opts), `${CLAIM} Take it ${END}`);
-});
-
 test('with no agent and no PROTOCOL.md the prompt names no file', () => {
   assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: false }), `${CLAIM} Take it ${END}`);
 });
@@ -206,7 +200,7 @@ function harness(opts = {}) {
     isDirectory: (p) => (opts.dirs ?? [REPO]).includes(p),
     isFile: (p) => (opts.protocolFiles ?? [path.join(VAULT, 'PROTOCOL.md')]).includes(p),
     vaultFolder: () => (typeof opts.vault === 'function' ? opts.vault(calls) : 'vault' in opts ? opts.vault : VAULT),
-    terminalIsCmdShim: () => !!opts.shim,
+    terminalRefusal: (agent) => ((calls.refusalFor = [...(calls.refusalFor ?? []), agent]), opts.refusal?.(agent)),
     readFile: (p) => files[p],
     folderCandidates: () => opts.candidates ?? [],
     agents: async (folder) => ((calls.agentsFor = [...(calls.agentsFor ?? []), folder]), opts.agents) ?? [{ name: 'demo-worker', scope: 'project' }, { name: 'reviewer', scope: 'project' }],
@@ -464,23 +458,29 @@ test("a worker with no agent is told the PROTOCOL.md's path in Chat here and in 
   }
 });
 
-test('a terminal worker behind a .cmd shim is not given a path cmd acts on; every other start is (SA-530)', async () => {
-  const promptFor = async (startIn, shim, vault) => {
-    const protocolFiles = [path.join(vault, 'PROTOCOL.md')];
-    const h = harness({ agents: [], settings: { projects: { DEMO: { folder: REPO } }, startIn }, shim, vault, protocolFiles });
+test('a terminal that cannot be given the agent starts nothing and changes nothing: no setting, no worktree (SA-532)', async () => {
+  const settings = { projects: { DEMO: { folder: REPO, agent: 'a&rem' } }, giveToSessions: false };
+  const opts = { agents: [{ name: 'a&rem', scope: 'project' }], refusal: (agent) => (agent === 'a&rem' ? 'Synthetic refusal' : undefined), ask: () => 'Turn It On and Start' };
+  let h = harness({ ...opts, settings: { ...settings, startIn: 'terminal' } });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.warn, ['Synthetic refusal']);
+  assert.deepEqual(h.calls.setGive, []);
+  assert.deepEqual(h.calls.ask, []);
+  assert.deepEqual(h.calls.git.filter((g) => g.args[0] !== 'rev-parse'), []);
+  assert.equal(h.calls.start.length, 0);
+  // The next start on the item is not "another" one.
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.ask, []);
+  // Chat here puts nothing through a script, so it is not asked.
+  h = harness({ ...opts, settings: { ...settings, startIn: 'chatHere' } });
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.equal(h.calls.refusalFor, undefined);
+  // An agent it can be given, and none.
+  for (const agent of ['demo-worker', undefined]) {
+    h = harness({ ...opts, agents: agent ? [{ name: agent, scope: 'project' }] : [], settings: { projects: { DEMO: { folder: REPO, agent } }, startIn: 'terminal' } });
     assert.equal(await h.starter.start('DEMO-2'), true);
-    return h.calls.start[0].prompt;
-  };
-  for (const name of ['R&D vault', 'my %TEMP% vault']) {
-    const odd = path.resolve('/vaults', name);
-    const named = `rules in \`${path.join(odd, 'PROTOCOL.md')}\` through`;
-    const p = await promptFor('terminal', true, odd);
-    assert.ok(p.includes("Follow the agent vault's PROTOCOL.md (at the root of the agent vault folder) through"), p);
-    assert.ok(!p.includes(name), p);
-    assert.ok((await promptFor('terminal', false, odd)).includes(named), 'an .exe');
-    assert.ok((await promptFor('chatHere', true, odd)).includes(named), 'Chat here');
+    assert.deepEqual(h.calls.refusalFor, [agent]);
   }
-  assert.ok((await promptFor('terminal', true, VAULT)).includes(`rules in \`${path.join(VAULT, 'PROTOCOL.md')}\` through`), 'a shim with a plain path');
 });
 
 test("a vault folder changed while the worktree was made does not put the other vault's PROTOCOL.md in the message (SA-530)", async () => {

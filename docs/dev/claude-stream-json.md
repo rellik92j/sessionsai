@@ -906,6 +906,10 @@ synchronously from `spawn()` (the CVE-2024-27980 fix), so wrap the call in `try`
   running and finished the turn, still writing to the pipe and the log. Only a control-request interrupt (or killing
   the process tree) stops it.
 
+That is Chat here. The terminals (SA-532, `src/terminalCommand.ts`) start what npm's own shim names, and give any other
+script only text cmd cannot act on: a line break cannot be quoted for cmd at all, and a plain `&` was enough to end a
+worker's message, since the `\"` before it closes cmd's quotes.
+
 So: resolve `claude.exe` (the configured path, then PATH lookup for `claude.exe`), spawn it without a shell, keep
 user text on stdin, and if only a `.cmd` can be found, either resolve the `.exe` or `node … cli.js` it points at, or
 refuse with a clear message.

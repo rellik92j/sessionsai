@@ -6516,6 +6516,25 @@ setInterval(() => {}, 1000);
 
     // Going out: the idle chat ends without a question, and only once its process has exited does Claude Code start,
     // as the terminal's own process, resuming the session with the tab's model and effort and no message.
+    if (process.platform === 'win32') {
+      // Through a script whose own path cmd could act on (SA-532): refused before anything, so the chat stays as it is.
+      const shim = path.join(root, 'a&rem', 'claude.cmd');
+      fs.mkdirSync(path.dirname(shim));
+      fs.writeFileSync(shim, '@rem\r\n');
+      state.config.claudeCommand = shim;
+      const before = state.terminals.length;
+      const refused = /^Claude Code was not started\. .*the script's path, .* has "&"/;
+      await panel.onMessage({ command: 'chatToTerminal' });
+      assert.match(state.errors.pop(), refused);
+      // Send to the terminal from the message box, too.
+      assert.equal(await state.commands['claudeSessions.sendMessage']({ sessionKey: `claude:${ID}` }, 'Go on', 'claude', 'same', false), false);
+      assert.match(state.errors.pop(), refused);
+      state.config.claudeCommand = process.execPath;
+      assert.equal(state.terminals.length, before, 'no terminal');
+      assert.deepEqual(warnings, [], 'nothing asked about the chat');
+      assert.ok(alive(spawned[0]), 'the chat goes on');
+      assert.notEqual(lastState().terminalOut, true);
+    }
     let t = await goOut();
     assert.deepEqual(warnings, [], 'an idle chat ends without asking');
     assert.ok(!alive(spawned[0]), 'the chat process exited first');
@@ -13766,6 +13785,150 @@ test('a config file path a shell could act on drops --additional-mcp-config: Cha
     cp.spawn = realSpawn;
     undoTmp();
     await stopStandInsAndRemove(f.root, chats.map((c) => c.child));
+  }
+});
+
+test('Claude Code terminals through a .cmd on Windows: npm\'s is left out, another gets only safe text, a file or a refusal (SA-532)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const { claudeNewSessionArgs, claudeResumeArgs } = require('../out/agents');
+  const { windowsCommandLine } = require('../out/terminalCommand');
+  const { handShim, npmExeShim, PACKAGE } = require('./helpers/cmdShims');
+  const f = vaultFlagFixture('claude-sessions-cmd-shim-', 'storage');
+  const undoTmp = useTmpDir(f.tmp);
+  const fsp = require('fs/promises');
+  const realReadFile = fsp.readFile;
+  const reads = [];
+  fsp.readFile = (file, ...rest) => (reads.push(String(file)), realReadFile(file, ...rest));
+  try {
+    const { state } = f;
+    const hand = path.join(f.root, 'hand', 'claude.cmd');
+    const npm = path.join(f.root, 'npm', 'claude.cmd');
+    const program = path.join(f.root, 'npm', PACKAGE, 'bin', 'claude.exe');
+    fs.mkdirSync(path.dirname(hand));
+    fs.mkdirSync(path.dirname(program), { recursive: true });
+    fs.writeFileSync(hand, handShim(process.execPath, 'stub.js'));
+    fs.writeFileSync(npm, npmExeShim(`${PACKAGE}\\bin\\claude.exe`));
+    fs.writeFileSync(program, '');
+    // Two of the repo's agents, one with a name cmd would act on. What follows the "&" does nothing.
+    const agents = path.join(f.repo, '.claude', 'agents');
+    fs.mkdirSync(agents, { recursive: true });
+    fs.writeFileSync(path.join(agents, 'odd.md'), '---\nname: a&rem\ndescription: Synthetic.\n---\n');
+    fs.writeFileSync(path.join(agents, 'plain.md'), '---\nname: plain\ndescription: Synthetic.\n---\n');
+    const { vscode } = await activateWithSidebar(state);
+    vscode.workspace.workspaceFolders = [{ uri: { scheme: 'file', fsPath: f.repo }, name: 'repo' }];
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    const session = { sessionKey: `claude:${f.CLAUDE_ID}` };
+    const OTHER = '\0other';
+    const handoffs = path.join(f.tmp, 'claude-sessions-handoffs');
+    const written = () => (fs.existsSync(handoffs) ? fs.readdirSync(handoffs) : []);
+    /** Runs `start` with each step answered by its title, and gives what it returned and the terminal it opened. */
+    const run = async (start, { agent, model } = {}) => {
+      state.pick = (items, options) => {
+        const value = /agent$/.test(options.title) ? agent : /model$/.test(options.title) ? (model ? OTHER : undefined) : /effort$/.test(options.title) ? undefined : /folder$/.test(options.title) ? f.repo : 'claude';
+        const row = items.find((i) => i.value === value);
+        assert.ok(row, `${options.title} has ${value}`);
+        return row;
+      };
+      state.input = () => model;
+      const before = state.terminals.length;
+      const ok = await start();
+      const t = state.terminals.length > before ? state.terminals.at(-1) : undefined;
+      if (t) t.terminal.exitStatus = { code: 0 };
+      assert.equal(t?.sent, undefined, 'never typed');
+      return { ok, t };
+    };
+    const fresh = () => state.commands['claudeSessions.newClaudeSession']();
+    const cont = () => state.commands['claudeSessions.continueInNewSessionWithModel'](session);
+    const send = (text) => () => state.commands['claudeSessions.sendMessage'](session, text, 'claude', 'same', true);
+    const text = 'Say "x" & rem %TEMP% ^\nand more';
+
+    // npm's shim: the program itself, with everything as it is on one quoted line.
+    state.config.claudeCommand = npm;
+    const real = fs.realpathSync.native(program);
+    let r = await run(fresh, { agent: 'a&rem' });
+    const config = f.configFile();
+    assert.equal(r.t.shellPath, real);
+    const id = /--session-id (\S+)/.exec(r.t.shellArgs)[1];
+    assert.equal(r.t.shellArgs, windowsCommandLine(['--mcp-config', config, '--session-id', id, '--agent', 'a&rem']));
+    r = await run(send(text), { model: 'x&rem' });
+    assert.equal(r.t.shellPath, real);
+    assert.equal(r.t.shellArgs, windowsCommandLine(claudeResumeArgs(f.CLAUDE_ID, { model: 'x&rem' }, text, ['--mcp-config', config])));
+    r = await run(cont, { agent: 'a&rem' });
+    assert.equal(r.t.shellPath, real);
+    assert.ok(r.t.shellArgs.includes(' --agent a&rem --name "Continued: A Claude Code session" "I\'m continuing work'), r.t.shellArgs.slice(0, 400));
+    assert.deepEqual(written(), [], 'no file');
+    assert.deepEqual(state.errors, []);
+    assert.deepEqual(state.infos, []);
+
+    // Another script: a name or model cmd could act on starts nothing, writes nothing and reads no log.
+    state.config.claudeCommand = hand;
+    reads.length = 0;
+    for (const [start, picks, what] of [
+      [fresh, { agent: 'a&rem' }, 'the agent name, "a&rem"'],
+      [fresh, { model: 'x&rem' }, 'the model name, "x&rem"'],
+      [cont, { agent: 'a&rem' }, 'the agent name, "a&rem"'],
+      [cont, { model: 'x&rem' }, 'the model name, "x&rem"'],
+      [send(text), { model: 'x&rem' }, 'the model name, "x&rem"'],
+    ]) {
+      r = await run(start, picks);
+      assert.equal(r.ok, false);
+      assert.equal(r.t, undefined, 'no terminal');
+      assert.ok(state.errors.pop().includes(`and ${what}, has "&", which the Windows command prompt could act on`));
+    }
+    assert.deepEqual(written(), []);
+    assert.deepEqual(reads.filter((file) => file.includes(f.CLAUDE_ID)), [], 'the log is not read');
+    assert.deepEqual(state.infos, []);
+
+    // What it can be given goes on the line; a message that cannot goes in a file, in a folder with nothing else.
+    r = await run(fresh, { agent: 'plain' });
+    assert.equal(r.t.shellPath, hand);
+    assert.deepEqual([...r.t.shellArgs.slice(0, 3), ...r.t.shellArgs.slice(4)], ['--mcp-config', config, '--session-id', '--agent', 'plain']);
+    r = await run(send('Go on, please.'));
+    assert.deepEqual(r.t.shellArgs, ['--mcp-config', config, '--resume', f.CLAUDE_ID, 'Go on, please.']);
+    assert.deepEqual(written(), []);
+    assert.deepEqual(state.infos, [], 'nothing to tell');
+    const inFile = (args, which) => {
+      const dir = args[args.indexOf('--add-dir') + 1];
+      assert.equal(path.dirname(dir), handoffs);
+      assert.deepEqual(fs.readdirSync(dir), ['message.md']);
+      const file = path.join(dir, 'message.md');
+      assert.equal(args.at(-1), `My ${which} message is in ${file}. Read it and do what it asks.`);
+      const told = state.infos.pop();
+      assert.ok(told.includes(file) && told.includes('may read that folder') && told.includes('claudeSessions.claudeCommand'), told);
+      return { dir, message: fs.readFileSync(file, 'utf8') };
+    };
+    r = await run(send(text));
+    const sent = inFile(r.t.shellArgs, 'next');
+    assert.equal(sent.message, text, 'unchanged');
+    assert.deepEqual(r.t.shellArgs.slice(0, -1), ['--mcp-config', config, '--add-dir', sent.dir, '--resume', f.CLAUDE_ID]);
+    r = await run(cont, { agent: 'plain' });
+    const handoff = inFile(r.t.shellArgs, 'first');
+    assert.match(handoff.message, /^I'm continuing work/);
+    assert.notEqual(handoff.dir, sent.dir, 'a folder each');
+    const newId = r.t.shellArgs[r.t.shellArgs.indexOf('--session-id') + 1];
+    assert.deepEqual(r.t.shellArgs, claudeNewSessionArgs({ agent: 'plain' }, 'Continued: A Claude Code session', r.t.shellArgs.at(-1), ['--mcp-config', config, '--add-dir', handoff.dir], newId));
+    assert.equal(written().length, 2);
+
+    // A temporary folder cmd could act on: only a message that needs the file is refused.
+    const odd = path.join(f.root, 'tmp & rem');
+    fs.mkdirSync(odd);
+    process.env.TMPDIR = process.env.TEMP = process.env.TMP = odd;
+    for (const start of [send(text), cont]) {
+      r = await run(start);
+      assert.equal(r.ok, false);
+      assert.equal(r.t, undefined, 'no terminal');
+      assert.match(state.errors.pop(), /the path of the temporary folder, ".*tmp & rem.*", has "&"/);
+    }
+    assert.deepEqual(fs.readdirSync(odd), []);
+    assert.ok((await run(send('Go on, please.'))).t);
+    assert.deepEqual(state.errors, []);
+    assert.deepEqual(warnings, []);
+  } finally {
+    fsp.readFile = realReadFile;
+    // However the test ended: a vault host left open keeps this file's process running (SA-494).
+    await deactivateBundle();
+    undoTmp();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
