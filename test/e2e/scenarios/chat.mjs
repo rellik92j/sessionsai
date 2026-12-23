@@ -7212,8 +7212,11 @@ const SCENARIOS = [
           const f = document.activeElement;
           const r = f.getBoundingClientRect();
           const inCard = !!f.closest(sel);
-          const xs = [r.left + 3, (r.left + r.right) / 2, r.right - 3];
-          const over = [r.top + 2, (r.top + r.bottom) / 2, r.bottom - 2].flatMap((y) => xs.map((x) => document.elementFromPoint(x, y))).find((e) => !e || (e !== f && !f.contains(e)));
+          // Near its corners, but inside them: past a rounded corner is what the control stands on.
+          const inset = (size) => Math.min(8, size / 4);
+          const [ix, iy] = [inset(r.width), inset(r.height)];
+          const xs = [r.left + ix, (r.left + r.right) / 2, r.right - ix];
+          const over = [r.top + iy, (r.top + r.bottom) / 2, r.bottom - iy].flatMap((y) => xs.map((x) => document.elementFromPoint(x, y))).find((e) => !e || (e !== f && !f.contains(e)));
           const name = (e) => (e ? `${e.tagName.toLowerCase()}${e.id ? `#${e.id}` : ''}.${e.className}` : 'nothing (out of the window)');
           return {
             inCard,
@@ -7226,13 +7229,15 @@ const SCENARIOS = [
         }, card);
       /**
        * From the message box up through the card with Shift+Tab until the keyboard leaves it, then back down with Tab.
-       * `back` is how far short of its end the page is scrolled before each way in. Gives how many stops were seen.
+       * `back` is how far short of its end the page is scrolled before each way in. `stopAt`: a control it must stop at. Gives
+       * how many stops were seen.
        */
-      const walk = async (card, how, back) => {
+      const walk = async (card, how, back, stopAt) => {
         const from = () => onPage((by) => (document.body.scrollTop = document.body.scrollHeight - document.body.clientHeight - by), back);
         await (await transcript(ctx)).focus('#composer-input');
         await from();
         let stops = 0;
+        let stopped = 0;
         for (const press of ['Shift+Tab', 'Tab']) {
           let inside = false;
           for (let i = 0; ; i++) {
@@ -7243,44 +7248,99 @@ const SCENARIOS = [
             if (!f.inCard) continue;
             inside = true;
             stops++;
+            if (stopAt && (await onPage((s) => document.activeElement.matches(s), stopAt))) stopped++;
             assert(!f.coveredBy, `${how}, ${press}, ${back} px from the end: the focused control is covered: ${JSON.stringify(f)}`);
           }
           await from();
         }
+        assert(!stopAt || stopped === 2, `${how}: the keyboard stopped at ${stopAt} ${stopped} times, not once each way`);
         return stops;
       };
-      const walks = async (card, what, least, { heights = [480, 620], backs = [0, 150] } = {}) => {
+      const walks = async (card, what, least, { heights = [480, 620], backs = [0, 150], stopAt } = {}) => {
         for (const h of heights) {
           await height(h);
           await pause(400);
           for (const back of backs) {
-            const stops = await walk(card, `${what} at ${h} px`, back);
+            const stops = await walk(card, `${what} at ${h} px`, back, stopAt);
             assert(stops >= least, `${what} at ${h} px: only ${stops} stops in the card, both ways together`);
           }
         }
       };
-      try {
-        await height(480);
-        await askThree(ctx);
-        await pause(3_000);
-        await walks(ASK_CARD, 'the first question', 6);
-        // A redraw (a queued message taken back) gives the keyboard back to the choice that had it, and does not move a
-        // reader who has since scrolled it under the message box.
-        await send(await transcript(ctx), 'Queued.');
-        await waitInTranscript(ctx, '#chat-live .queued [data-queued="remove"]', 'the queued message');
-        await onPage((sel) => {
-          const f = document.querySelector(`${sel} .ask-q input`);
+      /** Notes each pending part the extension sends, for `redrawKeeps`. */
+      const watchLive = async () =>
+        onPage(() => window.addEventListener('message', (e) => e.data?.type === 'chatLive' && e.data.html && !e.data.e2e && (window.__live = e.data)));
+      const at = () =>
+        onPage(() => ({
+          y: Math.round(document.activeElement.getBoundingClientRect().top),
+          focus: document.activeElement.id || document.activeElement.className || document.activeElement.type,
+          gap: Math.round(document.body.scrollHeight - document.body.scrollTop - document.body.clientHeight),
+        }));
+      /** Focuses `sel`, then scrolls up until it is under the message box, as a reader would. Gives where it is. */
+      const underBox = async (sel, when) => {
+        await onPage((s) => {
+          const f = document.querySelector(s);
           f.focus({ preventScroll: true });
           document.body.scrollTop -= document.querySelector('.composer').getBoundingClientRect().top + 20 - f.getBoundingClientRect().top;
-        }, ASK_CARD);
-        const place = () => onPage(() => ({ top: Math.round(document.body.scrollTop), focus: document.activeElement.matches('.ask-q input') }));
-        const was = await place();
-        const hidden = await focused(ASK_CARD);
-        assert(was.focus && hidden.coveredBy, `the choice is not under the message box, so this proves nothing: ${JSON.stringify(hidden)}`);
+        }, sel);
+        const was = await at();
+        const f = await focused('#chat-live .chat-permission');
+        assert(f.coveredBy && was.gap > 80, `${when}: the control is not under the message box with the page scrolled up, so this proves nothing: ${JSON.stringify({ f, was })}`);
+        return was;
+      };
+      const stays = async (was, what) => {
+        await onPage(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const now = await at();
+        assert(Math.abs(now.y - was.y) <= 1 && now.focus === was.focus, `${what} moved the focused control or took the keyboard: ${JSON.stringify({ was, now })}`);
+      };
+      /**
+       * The card's own bubble drawn again, as when another tool of its message finishes: the last pending part, sent to the
+       * page again with that bubble changed. The control `sel`, under the message box, keeps its place and the keyboard.
+       */
+      const redrawKeeps = async (sel, what) => {
+        await pause(300);
+        const was = await underBox(sel, what);
+        const redrawn = await onPage((s) => {
+          const card = document.querySelector(s).closest('.chat-permission');
+          const t = document.createElement('template');
+          t.innerHTML = window.__live.html;
+          [...t.content.children].find((c) => c.querySelector(`[data-request="${card.dataset.request}"]`)).dataset.e2e = String(performance.now());
+          window.dispatchEvent(new MessageEvent('message', { data: { ...window.__live, html: t.innerHTML, e2e: true } }));
+          return !card.isConnected;
+        }, sel);
+        assert(redrawn, `${what}: the card was not drawn again, so this proves nothing`);
+        await stays(was, what);
+      };
+      try {
+        await height(480);
+        await chatHere(await openTranscript(ctx));
+        // The first tool call in a log draws the whole page again. After this one, only what changed is.
+        const card = '#chat-live .chat-permission.active';
+        await send(await transcript(ctx), 'Run a command that needs permission.');
+        await waitInTranscript(ctx, `${card} button[data-perm="deny"]`, 'the first permission card');
+        await click(ctx, `${card} button[data-perm="deny"]`);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+        await waitFor('the first turn in the logged conversation', async () => onPage(() => !!document.querySelector('.conversation .tool') && !document.querySelector('#chat-live .msg')), 15_000);
+        await watchLive();
+
+        await askThreeAgain(ctx);
+        // The log is read again soon after the card opens, and the prompt goes from the pending part to the conversation.
+        const choice = `${ASK_CARD} .ask-q input`;
+        const inLive = () => onPage(() => !!document.querySelector('#chat-live .msg.user'));
+        const opened = await underBox(choice, 'as the card opens');
+        assert(await inLive(), 'the log was read again before the choice was in place, so this proves nothing');
+        await waitFor('the log to be read again', async () => !(await inLive()), 15_000);
+        await stays(opened, 'the log read again');
+        await pause(2_000);
+        await stays(opened, 'the log read again, 2 s later');
+        await walks(ASK_CARD, 'the first question', 6);
+        await redrawKeeps(choice, 'the question card drawn again');
+        // A queued message taken back leaves the card as it is, and the reader too.
+        await send(await transcript(ctx), 'Queued.');
+        await waitInTranscript(ctx, '#chat-live .queued [data-queued="remove"]', 'the queued message');
+        const queued = await underBox(choice, 'with a message queued');
         await onPage(() => document.querySelector('#chat-live .queued [data-queued="remove"]').click());
         await waitFor('the queued message to go', () => onPage(() => !document.querySelector('#chat-live .queued')), 5_000);
-        const now = await place();
-        assert(now.focus && now.top === was.top, `a redraw moved the page or took the keyboard: ${JSON.stringify({ was, now })}`);
+        await stays(queued, 'a queued message taken back');
         // The last question, every one answered: Send answers is on.
         await onPage((sel) => {
           document.querySelectorAll(`${sel} .ask-q`).forEach((q) => q.querySelector('input[data-ask-option]').click());
@@ -7297,18 +7357,44 @@ const SCENARIOS = [
         await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
 
         await send(await transcript(ctx), 'Run a command that needs permission.');
-        await waitEvent(ctx.s, ctx.id, 'permission-asked');
-        const card = '#chat-live .chat-permission.active';
         await waitInTranscript(ctx, `${card} button[data-deny-note="open"]`, 'the permission card');
-        await pause(3_000);
+        // With the note box focused but scrolled away, the log read again leaves the conversation being read where it is.
+        await height(480);
+        await click(ctx, `${card} button[data-deny-note="open"]`);
+        await onPage((s) => {
+          document.querySelector(s).focus({ preventScroll: true });
+          document.body.scrollTop -= 200 - document.querySelector('.conversation').getBoundingClientRect().bottom;
+        }, `${card} input[data-deny-text]`);
+        const reading = () => onPage(() => ({ top: Math.round(document.body.scrollTop), focus: document.activeElement.matches('input[data-deny-text]') }));
+        const read = await reading();
+        assert(read.focus && (await inLive()), 'the log was read again before the page was scrolled up, so this proves nothing');
+        await waitFor('the log to be read again', async () => !(await inLive()), 15_000);
+        await pause(300);
+        const after = await reading();
+        assert(after.focus && Math.abs(after.top - read.top) <= 1, `the log read again moved the conversation being read or took the keyboard: ${JSON.stringify({ read, after })}`);
+        await click(ctx, `${card} button[data-deny-note="cancel"]`);
+        await pause(1_500);
         await walks(card, 'the permission card', 6);
         await click(ctx, `${card} button[data-deny-note="open"]`);
         await (await transcript(ctx)).fill(`${card} input[data-deny-text]`, 'Not now.');
         await walks(card, 'the permission card with its note open', 10);
+        await height(480);
+        await redrawKeeps(`${card} input[data-deny-text]`, 'the permission card drawn again with its note open');
         // The header pinned under the top bar covers more of the page than the stats line does: at 620 px, all of it down to
         // the message box.
         await onPage(() => document.body.classList.add('header-pinned'));
         await walks(card, 'the permission card under a pinned header', 10, { heights: [800] });
+        await onPage(() => document.body.classList.remove('header-pinned'));
+        const denied = eventMark(ctx);
+        await click(ctx, `${card} button[data-deny-note="send"]`);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= denied && e.how === 'completed', 15_000);
+
+        // A plan whose code block is too wide for the card, which makes the block a stop of its own.
+        await send(await transcript(ctx), 'Show me a plan card with wide code.');
+        await waitEvent(ctx.s, ctx.id, 'plan-asked');
+        await waitInTranscript(ctx, `${card} .perm-plan pre`, 'the plan card');
+        await pause(3_000);
+        await walks(card, 'the plan card', 8, { stopAt: '.perm-plan pre' });
       } finally {
         await ctx.app.evaluate(({ BrowserWindow }, was) => {
           const win = BrowserWindow.getAllWindows()[0];

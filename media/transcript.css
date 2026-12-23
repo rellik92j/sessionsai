@@ -1683,11 +1683,14 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 /* What the keyboard moves to in a waiting card scrolls clear of what is drawn over the page: the top bar with its stats
    line (or the pinned header) and the message box. A scroll-padding on the page would also apply to the message
    box's own input, which is inside the scrolled page and always covered by that padding. */
-#chat-live .chat-permission :is(button, input, a, summary, .perm-pre, .perm-plan) {
+#chat-live .chat-permission :is(button, input, a, summary, .perm-pre, .perm-plan, .perm-plan pre, .perm-plan table) {
   scroll-margin-top: calc(var(--bar-h, 44px) + var(--stats-h, 30px) + 4px);
   scroll-margin-bottom: calc(var(--composer-h, 110px) + 4px);
 }
-body.header-pinned #chat-live .chat-permission :is(button, input, a, summary, .perm-pre, .perm-plan) {
+/* A plan's wide code block or table scrolls sideways: its own scrollbar, which the browser leaves out of what it scrolls to,
+   stays clear of the message box too. */
+#chat-live .chat-permission .perm-plan :is(pre, table) { scroll-margin-bottom: calc(var(--composer-h, 110px) + 20px); }
+body.header-pinned #chat-live .chat-permission :is(button, input, a, summary, .perm-pre, .perm-plan, .perm-plan pre, .perm-plan table) {
   scroll-margin-top: calc(var(--bar-h, 44px) + var(--hero-h, 30px) + 4px);
 }
 .perm-head { display: flex; align-items: center; gap: 7px; font-size: 13px; }

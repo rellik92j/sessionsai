@@ -1040,6 +1040,11 @@
       // A question card being answered is drawn again whenever the chat changes: what was picked and typed stays.
       const kept = askKeep();
       const noted = noteKeep();
+      const focusedTop = () => (chatLive.contains(document.activeElement) ? document.activeElement.getBoundingClientRect().top : undefined);
+      // Scrolled up, the browser holds what is at the top of the view, unless this draw replaces it: then the page would
+      // jump, so the control the reader is on is held instead.
+      const loggedShows = document.querySelector('.conversation').getBoundingClientRect().bottom > 0;
+      const was = following || loggedShows ? undefined : focusedTop();
       patchLive(html);
       keepHooksOpen(chatLive);
       askRestore(kept);
@@ -1047,6 +1052,8 @@
       if (saved.asks && !chatLive.querySelector('.chat-ask.pending')) askSave();
       syncAskCards();
       if (following) scrollPageTo(pageHeight());
+      const now = was === undefined ? undefined : focusedTop();
+      if (now !== undefined) scrollPageBy(now - was);
     }
 
     /** What the extension last sent for each top-level part of the pending part (a bubble, the notice), by element. */
@@ -1167,7 +1174,7 @@
         if (i.type === 'text') i.value = v;
         else i.checked = v;
         if (kept.focus && kept.focus.key === askKey(i)) {
-          i.focus();
+          i.focus({ preventScroll: true });
           if (i.type === 'text' && kept.focus.start != null) i.setSelectionRange(kept.focus.start, kept.focus.end);
         }
       });
@@ -1318,7 +1325,7 @@
       i.value = kept.value;
       noteUpdate(card);
       if (kept.focused) {
-        i.focus();
+        i.focus({ preventScroll: true });
         if (kept.start != null) i.setSelectionRange(kept.start, kept.end);
       }
     }
