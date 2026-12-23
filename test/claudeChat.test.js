@@ -370,18 +370,16 @@ test('a command record that is not the prompt sent is not taken for it (SA-502)'
 // A read before the replay drops the bubble, so a replay under another uuid finds no bubble of its own (SA-502). It must
 // not take the message queued behind.
 const lateReplays = {
-  'a replay uuid the log does not have, for a command': { typed: '/foo x', echo: commandRecord('foo', 'x'), first: commandRecord('foo', 'x'), noted: true },
+  'a replay uuid the log does not have': { typed: '/foo x', echo: commandRecord('foo', 'x'), first: commandRecord('foo', 'x'), noted: true },
   "a plugin's skill typed by its bare name": { typed: '/foo x', echo: commandRecord('plugin:foo', 'x'), first: commandRecord('plugin:foo', 'x'), noted: true },
   "a terminal's same command, logged first": { typed: '/foo x', echo: commandRecord('foo', 'x'), first: commandRecord('foo', 'x'), own: true },
   "a terminal's plugin command, logged first": { typed: '/foo x', echo: commandRecord('foo', 'x'), first: commandRecord('plugin:foo', 'x'), own: true },
-  'a replay uuid the log does not have, for a plain prompt': { typed: 'Say ok.', echo: 'Say ok.', first: 'Say ok.', noted: true },
-  "a terminal's same words, logged first": { typed: 'Say ok.', echo: 'Say ok.', first: 'Say ok.', own: true },
 };
 
 const replayOf = (live, uuid, content) => live.apply({ type: 'user', message: { role: 'user', content }, uuid, isReplay: true });
 const endTurn = (live) => live.apply({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
 
-test('the late replay of a prompt already found in the log leaves the message queued behind it alone (SA-502)', () => {
+test('the late replay of a command already found in the log leaves the message queued behind it alone (SA-502)', () => {
   for (const [what, { typed, echo, first, own, noted }] of Object.entries(lateReplays)) {
     /** A chat whose prompt was found in the log, whose replay then named another uuid, with `next one` queued. */
     const begin = () => {
@@ -434,52 +432,57 @@ test('the late replay of a prompt already found in the log leaves the message qu
   }
 });
 
-test("a prompt found in the log before its replay does not take a later prompt's replay, though the words are the same (SA-502)", () => {
-  for (const [typed, content] of [['/foo x', commandRecord('foo', 'x')], ['Say ok.', 'Say ok.']]) {
-    const begin = () => {
-      const live = new LiveChat();
-      live.addUser(typed, false);
-      assert.equal(live.forget(userRecord('u-1', content) + '\n'), true, typed);
-      return live;
-    };
-    const lands = (live, how) => {
-      replayOf(live, 'u-2', content);
-      assert.equal(live.pieces.find((p) => p.kind === 'user').uuid, 'u-2', `${typed}: ${how}`);
-    };
-
-    // Its own replay came as expected; the same words then go with Send now, in the same turn.
-    let live = begin();
-    replayOf(live, 'u-1', content);
-    live.addUser(typed, true);
-    live.sendEarly(live.pieces[0].id, 1);
-    lands(live, 'after its own replay');
-
-    // Its replay named another uuid: only that one is let go.
-    live = begin();
-    live.addUser(typed, true);
-    live.sendEarly(live.pieces[0].id, 1);
-    replayOf(live, 'u-other', content);
-    assert.equal(live.pieces[0].uuid, undefined, typed);
-    // Nor is the record that replay named, once logged, the later prompt's.
-    live.forget([userRecord('u-1', content), userRecord('u-other', content)].join('\n') + '\n');
-    assert.equal(live.pieces[0]?.uuid, undefined, typed);
-    assert.deepEqual(waitingPrompts(live), [typed]);
-    lands(live, 'after a replay under another uuid');
-
-    // Its turn ended with no replay.
-    live = begin();
-    endTurn(live);
-    live.addUser(typed, true);
-    live.sendEarly(live.pieces[0].id, 1);
-    lands(live, 'after its turn');
-
-    // Its process died before the replay, and the same words are sent again.
-    live = begin();
-    live.expireAll();
+test("a command found in the log before its replay does not take a later one's replay, though the words are the same (SA-502)", () => {
+  const typed = '/foo x';
+  const content = commandRecord('foo', 'x');
+  const begin = () => {
+    const live = new LiveChat();
     live.addUser(typed, false);
-    live.markSent();
-    lands(live, 'after its process died');
-  }
+    assert.equal(live.forget(userRecord('u-1', content) + '\n'), true);
+    return live;
+  };
+  const lands = (live, how) => {
+    replayOf(live, 'u-2', content);
+    assert.equal(live.pieces.find((p) => p.kind === 'user').uuid, 'u-2', how);
+  };
+
+  // Its own replay came as expected; the same words then go with Send now, in the same turn.
+  let live = begin();
+  replayOf(live, 'u-1', content);
+  live.addUser(typed, true);
+  live.sendEarly(live.pieces[0].id, 1);
+  lands(live, 'after its own replay');
+
+  // Its replay named another uuid: only that one is let go.
+  live = begin();
+  live.addUser(typed, true);
+  live.sendEarly(live.pieces[0].id, 1);
+  replayOf(live, 'u-other', content);
+  assert.equal(live.pieces[0].uuid, undefined);
+  lands(live, 'after a replay under another uuid');
+
+  // Nor is the record that replay named, once logged, a later prompt's.
+  live = begin();
+  replayOf(live, 'u-other', content);
+  endTurn(live);
+  live.addUser(typed, false);
+  live.markSent();
+  assert.equal(live.forget([userRecord('u-1', content), userRecord('u-other', content)].join('\n') + '\n'), false);
+  lands(live, 'after the record of a replay under another uuid');
+
+  // Its turn ended with no replay.
+  live = begin();
+  endTurn(live);
+  live.addUser(typed, true);
+  live.sendEarly(live.pieces[0].id, 1);
+  lands(live, 'after its turn');
+
+  // Its process died before the replay, and the same words are sent again.
+  live = begin();
+  live.expireAll();
+  live.addUser(typed, false);
+  live.markSent();
+  lands(live, 'after its process died');
 });
 
 test("a turn of Claude Code's own that ends first leaves a found prompt's replay still to come (SA-502)", () => {
@@ -495,34 +498,113 @@ test("a turn of Claude Code's own that ends first leaves a found prompt's replay
   assert.deepEqual([next.text, next.queued, next.uuid], ['next one', true, undefined]);
 });
 
-test('a command is matched by its name only while its replay is to come, and only to a prompt record (SA-502)', () => {
+test('a command is matched by its name only while its replay is to come (SA-502)', () => {
   // Its replay came, and said how the log words it: a terminal's bare command is not it.
   const live = new LiveChat();
   live.addUser('/foo x', false);
   replayOf(live, 'u-1', commandRecord('plugin:foo', 'x'));
   assert.equal(live.forget(userRecord('u-terminal', commandRecord('foo', 'x')) + '\n'), false);
   assert.equal(live.pieces[0].uuid, 'u-1');
+});
 
-  // One sent with Send now: Claude Code runs a command as a turn of its own, never inside the running one.
-  const early = new LiveChat();
-  early.addUser('first', false);
-  replayOf(early, 'u-1', 'first');
-  early.addUser('/foo x', true);
-  const [, bubble] = early.pieces;
-  assert.equal(early.sendEarly(bubble.id, 1), 0);
-  const lines = [userRecord('u-1', 'first'), userRecord('u-terminal', commandRecord('foo', 'x'))];
-  const read = () => early.forget(lines.join('\n') + '\n');
+test("a command sent with Send now is never matched by its name: a terminal's may be logged while it waits (SA-502)", () => {
+  const live = new LiveChat();
+  live.addUser('first', false);
+  replayOf(live, 'u-1', 'first');
+  const lines = [userRecord('u-1', 'first')];
+  const read = () => live.forget(lines.join('\n') + '\n');
+  // Two sent now, so the command's turn is not the next one, and a message queued behind them.
+  live.addUser('go', true);
+  live.addUser('/foo x', true);
+  live.addUser('next one', true);
+  const [, go, command, next] = live.pieces;
+  assert.equal(live.sendEarly(go.id, 3), 0);
+  assert.equal(live.sendEarly(command.id, 2), 0);
   read();
-  assert.deepEqual(early.pendingEarly(), [bubble.id], "a terminal's record in the running turn was taken for it");
-  endTurn(early);
-  // A queued command with the same tags is no prompt record, whenever it was logged.
-  lines[1] = JSON.stringify({ type: 'attachment', attachment: { type: 'queued_command', prompt: commandRecord('foo', 'x'), source_uuid: 'u-q', commandMode: 'prompt' }, uuid: 'u-a', timestamp: new Date().toISOString() });
+  endTurn(live);
+  replayOf(live, 'u-2', 'go');
+  lines.push(userRecord('u-2', 'go'), userRecord('u-terminal', commandRecord('foo', 'x')));
   read();
-  assert.deepEqual(early.pendingEarly(), [bubble.id], 'a queued command was taken for it');
-  lines.push(userRecord('u-2', commandRecord('foo', 'x')));
-  assert.equal(read(), true);
-  assert.equal(bubble.uuid, 'u-2');
-  assert.deepEqual(waitingPrompts(early), []);
+  assert.deepEqual(live.pendingEarly(), [command.id], "a terminal's record was taken for it");
+  endTurn(live);
+  read();
+  assert.deepEqual(waitingPrompts(live), ['/foo x', 'next one']);
+  // Its own turn: the replay names its record, and the read after it drops the bubble.
+  lines.push(userRecord('u-3', commandRecord('foo', 'x')));
+  read();
+  assert.deepEqual(live.pendingEarly(), [command.id]);
+  replayOf(live, 'u-3', commandRecord('foo', 'x'));
+  assert.deepEqual([command.uuid, next.uuid, next.queued], ['u-3', undefined, true]);
+  read();
+  assert.deepEqual(waitingPrompts(live), ['next one']);
+});
+
+test('a prompt stopped, or whose process died, before its replay does not take the replay of the same words sent again (SA-502)', async () => {
+  // `logged`: whether the first one was logged before it ended. The log is read only after the second is sent.
+  for (const [typed, content] of [['/foo x', commandRecord('foo', 'x')], ['Say ok.', 'Say ok.']]) {
+    for (const how of ['stop', 'dead process']) {
+      for (const logged of [true, false]) {
+        if (!logged && typed === 'Say ok.') {
+          // A plain prompt's bubble takes the second one's record then, as it always did.
+          continue;
+        }
+        const what = `${typed}, ${how}, ${logged ? 'logged' : 'not logged'}`;
+        const { chat, spawns } = makeChat();
+        const lines = [];
+        const read = () => chat.live.forget(lines.join('\n') + '\n');
+        const init = { type: 'system', subtype: 'init', session_id: 'sess-0001' };
+        chat.send(typed);
+        await tick();
+        spawns[0].child.say(init);
+        if (logged) {
+          lines.push(userRecord('u-1', content));
+        }
+        if (how === 'stop') {
+          chat.interrupt();
+          spawns[0].child.say({ type: 'result', subtype: 'error_during_execution', is_error: true, terminal_reason: 'aborted_streaming', duration_ms: 5 });
+        } else {
+          spawns[0].child.emit('exit', 1, null);
+        }
+        await tick();
+        chat.send(typed);
+        chat.send('next one');
+        await tick();
+        const { child } = spawns.at(-1);
+        child.say(init);
+        if (!logged) {
+          lines.push(userRecord('u-2', content));
+        }
+        read();
+        assert.deepEqual(waitingPrompts(chat.live), [typed, 'next one'], what);
+        child.say({ type: 'user', message: { role: 'user', content }, uuid: 'u-2', isReplay: true });
+        const [again, next] = chat.live.pieces.filter((p) => p.kind === 'user');
+        assert.deepEqual([again.uuid, next.uuid, next.queued], ['u-2', undefined, true], what);
+        if (logged) {
+          lines.push(userRecord('u-2', content));
+        }
+        read();
+        assert.deepEqual(waitingPrompts(chat.live), ['next one'], what);
+      }
+    }
+  }
+});
+
+test("a plain message sent with Send now, when a terminal's same words were taken for it, writes no line about its replay (SA-502)", () => {
+  const live = new LiveChat();
+  const notes = [];
+  live.log = (line) => notes.push(line);
+  live.addUser('first', false);
+  replayOf(live, 'u-1', 'first');
+  live.addUser('Say ok.', true);
+  live.sendEarly(live.pieces[1].id, 1);
+  const lines = [userRecord('u-1', 'first'), userRecord('u-terminal', 'Say ok.')];
+  const read = () => live.forget(lines.join('\n') + '\n');
+  read();
+  lines.push(JSON.stringify({ type: 'attachment', attachment: { type: 'queued_command', prompt: 'Say ok.', source_uuid: 'u-q', commandMode: 'prompt' }, uuid: 'u-a', timestamp: new Date().toISOString() }));
+  replayOf(live, 'u-q', 'Say ok.');
+  endTurn(live);
+  read();
+  assert.deepEqual(notes, []);
 });
 
 test('a read that came before a prompt was logged writes no line about its replay, even when it matched by text (SA-195)', () => {
