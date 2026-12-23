@@ -54,6 +54,8 @@
   let rows = new Map();
   /** The cards as last drawn (`R.visibleBoard`), which the arrow keys go by. */
   let board = null;
+  /** The rows the cards were last drawn from. `rows` is newer while an order asked for is on its way (`receive`). */
+  let boardRows = rows;
   /** The cards dropped on another column and not saved yet, and what the host sent during a drag. */
   const moves = D.cardMoves({ dragging: () => drag.active(), receive });
   /** How many orders this page has asked for. The host's messages say how many it had seen, so an older one is not drawn. */
@@ -329,6 +331,7 @@
   }
 
   function drawBoard(b) {
+    boardRows = rows;
     $list.innerHTML = boardHtml(b);
     // Set from here, since the page's CSP allows no style attribute.
     const open = b.columns.filter((c) => c.open).length;
@@ -349,8 +352,18 @@
     return el && (current.key ? el.dataset.key === current.key : el.dataset.toggle === current.toggle) ? el : null;
   }
 
-  /** Draws again for something the user did. A change on disk leaves the cards where they are; this brings theirs back. */
+  /** Whether something the user did during a drag is not drawn yet. */
+  let drawAfterDrag = false;
+
+  /**
+   * Draws again for something the user did. A change on disk leaves the cards where they are; this brings theirs back.
+   * During a drag it waits for the end: Ctrl+Z still undoes what was typed in the filter.
+   */
   function renderForUser() {
+    if (drag.active()) {
+      drawAfterDrag = true;
+      return;
+    }
     render();
     const el = layout === 'cards' && currentEl();
     if (el) place.reveal(el);
@@ -788,6 +801,9 @@
   const drag = D.install({
     list: $list,
     takes(key) {
+      // Newer rows have come and are drawn with the order asked for: until then no card is taken, since its status, its
+      // vault or a move of it just saved can differ from what shows. During a drag, what comes waits (`cardMoves`).
+      if (boardRows !== rows) return null;
       const card = rows.get(key);
       if (layout !== 'cards' || state?.kind !== 'open' || !card || moves.saving(key)) return null;
       const allowed = state.model.board.moves;
@@ -800,7 +816,8 @@
         // Into a collapsed column, the card stays where it is until it is saved, which can be out of view by now.
         if (board.columns.find((c) => c.status === to).open) renderEdited(key, true);
         else render();
-      }
+      } else if (drawAfterDrag) renderForUser();
+      drawAfterDrag = false;
       moves.release();
     },
   });
