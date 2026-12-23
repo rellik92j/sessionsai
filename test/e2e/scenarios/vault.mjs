@@ -10,7 +10,7 @@
 // key, never by total counts.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { assert, clickCardAction, events, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor } from '../harness.mjs';
@@ -827,12 +827,14 @@ const scenarios = [
 
 // ---------- a draft and a change of vault (SA-482) ----------
 
-/** A second throwaway vault whose only item is DEMO-1, a key the seeded vault has too. */
+/**
+ * A second throwaway vault whose only item is DEMO-1, a key the seeded vault has too. Each call makes its own folder, so
+ * one that `removeOtherVault` had to leave behind is never in the way.
+ */
 const OTHER_SUMMARY = 'E2E other vault item';
 async function makeOtherVault(ctx) {
   const { VaultService } = require(HOST);
-  const dir = path.join(ctx.s.dir, 'vault-view-other');
-  rmSync(dir, { recursive: true, force: true });
+  const dir = mkdtempSync(path.join(ctx.s.dir, 'vault-view-other-'));
   const svc = new VaultService({ log: () => undefined });
   try {
     await svc.init(dir);
@@ -843,6 +845,25 @@ async function makeOtherVault(ctx) {
   }
   writeFileSync(path.join(dir, 'PROTOCOL.md'), '# Synthetic protocol for the end-to-end tests\n');
   return dir;
+}
+
+/**
+ * Removes a second vault. The extension can still be using the folder just after the setting moves off it, and Windows
+ * then refuses with an EPERM that rmSync's own `maxRetries` does not wait out, so this tries for up to 10 seconds.
+ * It never throws: called from a `finally`, that would hide the scenario's own error.
+ */
+async function removeOtherVault(dir) {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch {
+      // Still in use. Past the deadline it stays; the sandbox goes at the end of the run.
+      if (Date.now() >= deadline) return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
 }
 
 /** DEMO-1's file in a vault, as text. */
@@ -867,7 +888,7 @@ async function withDraftAcrossVaults(ctx, type, then) {
     });
     assert(demoOne(vaultDir(ctx.s)) === seeded, 'the seeded DEMO-1 was changed');
   } finally {
-    rmSync(other, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await removeOtherVault(other);
   }
 }
 
