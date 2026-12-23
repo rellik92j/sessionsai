@@ -822,6 +822,7 @@ const scenarios = [
   ...sessionLinkScenarios(),
   ...startWorkerScenarios(),
   ...workerWorktreeScenarios(),
+  ...vaultTabScenarios(),
 ];
 
 // ---------- comments and the write lock (SA-454) ----------
@@ -1715,6 +1716,437 @@ function sessionLinkScenarios() {
           const frame = await openTranscript(ctx);
           await new Promise((r) => setTimeout(r, 500));
           assert(!(await frame.$('.chip.vault, .chip.vault-runs, [data-section="vaultItems"]')), 'a vault chip or section with no folder');
+        });
+      },
+    },
+  ];
+}
+
+// ---------- the whole vault in an editor tab (SA-496) ----------
+// Each scenario opens a tab of its own (the tabs are closed between scenarios), so it starts grouped by status, with no
+// sort and no filter. What a scenario changes in the vault it puts back.
+
+const TAB = 'main[aria-label="Agent vault list"]';
+const TAB_COMMAND = 'Open Agent Vault in an Editor Tab';
+/** The tab's page once it shows `selector`. A hidden tab has no page, so only one showing is found. */
+const vaultTab = (ctx, selector = '.item[data-key="DEMO-4"]', what = 'its rows') => frameWith(ctx.page, `${TAB} ${selector}`, `the Agent Vault tab with ${what}`, 30_000);
+
+/** Runs `fn(frame)` with the tab opened from the palette on the seeded vault, once it shows its rows. */
+function withTab(ctx, fn) {
+  return withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+    await runCommand(ctx, TAB_COMMAND);
+    return fn(await vaultTab(ctx));
+  });
+}
+
+/** The tab's rows in the order shown, as keys; `group` for one status's. */
+const tabKeys = (frame, group) => frame.$$eval(`${group ? `.group[data-group="${group}"] ` : ''}.item[data-key]`, (els) => els.map((e) => e.dataset.key));
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** Waits for `read()` to be `want`, and says what it was if it never is. */
+async function becomes(what, read, want, timeout = 10_000) {
+  await waitFor(what, async () => same(await read(), want), timeout).catch(async () => {
+    throw new Error(`${what}: it is ${JSON.stringify(await read())}, not ${JSON.stringify(want)}`);
+  });
+}
+/** The sorted column and its direction, as a screen reader is told them. */
+const ariaSort = (frame) => frame.$$eval('[role="columnheader"][aria-sort]', (els) => els.map((e) => [e.dataset.column, e.getAttribute('aria-sort')]));
+const groupBy = async (frame, group) => {
+  await frame.click(`[data-group-by="${group}"]`);
+  await waitFor(`the list grouped by ${group}`, async () => (await frame.getAttribute(`[data-group-by="${group}"]`, 'aria-pressed')) === 'true', 5_000);
+};
+/** Where the keyboard is in the tab, and how far its row is from the list's top. */
+const tabFocus = (frame) =>
+  frame.evaluate(() => {
+    const el = document.activeElement;
+    const list = document.querySelector('main#list');
+    const row = el?.closest?.('.item, .group-header');
+    return {
+      key: row?.dataset.key ?? row?.dataset.toggle ?? null,
+      on: el?.dataset?.start ? 'start' : row ? 'row' : (el?.id || el?.dataset?.sort || el?.tagName),
+      top: row ? row.getBoundingClientRect().top - list.getBoundingClientRect().top : null,
+      scrollTop: list.scrollTop,
+      maxScroll: list.scrollHeight - list.clientHeight,
+    };
+  });
+const byNumber = (a, b) => a.localeCompare(b, undefined, { numeric: true });
+
+function vaultTabScenarios() {
+  return [
+    {
+      name: 'vault-tab-title-icon',
+      prompt: 'E2E vault tab title icon',
+      async run(ctx) {
+        const icon = () => vaultHeader(ctx).locator(`.actions [aria-label^="${TAB_COMMAND}"]`);
+        await withVault(ctx, async () => {
+          await vaultHeader(ctx).hover();
+          await icon().first().click({ timeout: 10_000 });
+          const frame = await vaultTab(ctx);
+          assert((await tabs(ctx, 'Agent Vault').count()) === 1, 'there is no single Agent Vault tab');
+          const heads = await frame.$$eval('[role="columnheader"] .word', (els) => els.map((e) => e.textContent));
+          assert(same(heads, ['Key', 'Type', 'Summary', 'Status', 'Priority', 'Assignee', 'Category', 'Updated']), `the columns are ${JSON.stringify(heads)}`);
+          // A row says what the vault says.
+          const four = await frame.$$eval('.item[data-key="DEMO-4"] > [role="gridcell"]', (els) => els.map((e) => e.textContent.trim()));
+          assert(same(four.slice(0, 7), ['DEMO-4', 'Task', 'E2E vault open work', 'In Progress', 'High', 'ext-worker@e2e-branch', 'ui']), `DEMO-4 shows ${JSON.stringify(four)}`);
+          assert(/ago$|^just now$/.test(four[7]), `DEMO-4 was updated "${four[7]}"`);
+          // The same groups as the view beside it, each with the same rows.
+          const view = await vaultView(ctx);
+          for (const g of ['in_progress', 'in_review', 'blocked', 'todo']) assert(same(await tabKeys(frame, g), await groupKeys(view, g)), `${g} is not the same in the view and the tab`);
+          assert(!(await tabKeys(frame)).some((k) => k.startsWith('ARC-')), 'an archived project shows');
+        });
+        await waitFor('the icon to go with the folder setting', async () => (await icon().count()) === 0, 10_000);
+      },
+    },
+    {
+      name: 'vault-tab-command',
+      prompt: 'E2E vault tab command',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          // Another editor in front, then the command again: the same tab comes back, as it was.
+          await groupBy(frame, 'none');
+          await openItemFromPalette(ctx, 'DEMO-7');
+          await itemPanel(ctx, 'DEMO-7');
+          await runCommand(ctx, TAB_COMMAND);
+          const again = await vaultTab(ctx);
+          assert((await tabs(ctx, 'Agent Vault').count()) === 1, 'the command opened a second tab');
+          assert((await again.getAttribute('[data-group-by="none"]', 'aria-pressed')) === 'true', 'the tab came back grouped another way');
+        });
+        // With no folder set the command is not in the palette.
+        await openCommandPalette(ctx.page);
+        await ctx.page.keyboard.type(TAB_COMMAND);
+        await new Promise((r) => setTimeout(r, 1_000));
+        const listed = await ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: TAB_COMMAND }).count();
+        await ctx.page.keyboard.press('Escape');
+        assert(listed === 0, 'the command is in the palette with no vault folder');
+      },
+    },
+    {
+      name: 'vault-tab-sort',
+      prompt: 'E2E vault tab sort',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          const demo = async () => (await tabKeys(frame)).filter((k) => k.startsWith('DEMO-'));
+          await groupBy(frame, 'none');
+          const unsorted = await tabKeys(frame);
+          const sorted = [...unsorted].sort(byNumber);
+          assert(same(await ariaSort(frame), []), 'a column says it is sorted at first');
+
+          // Up, down, unsorted; the heading keeps the keyboard.
+          await frame.click('[data-sort="key"]');
+          await becomes('the rows sorted by key', () => tabKeys(frame), sorted);
+          assert(same(await ariaSort(frame), [['key', 'ascending']]), `aria-sort is ${JSON.stringify(await ariaSort(frame))}`);
+          assert((await demo()).indexOf('DEMO-2') < (await demo()).indexOf('DEMO-10'), 'DEMO-10 sorts before DEMO-2');
+          assert((await tabFocus(frame)).on === 'key', `the keyboard went to ${JSON.stringify(await tabFocus(frame))}`);
+          await becomes('the announcement', () => frame.$eval('#say', (el) => el.textContent), 'Sorted by key, ascending');
+          await ctx.page.keyboard.press('Enter');
+          await becomes('the rows the other way', () => tabKeys(frame), [...sorted].reverse());
+          assert(same(await ariaSort(frame), [['key', 'descending']]), `aria-sort is ${JSON.stringify(await ariaSort(frame))}`);
+          await ctx.page.keyboard.press('Enter');
+          await becomes('the rows unsorted again', () => tabKeys(frame), unsorted);
+          assert(same(await ariaSort(frame), []), 'aria-sort stays once unsorted');
+
+          // Updated goes newest first.
+          await frame.click('[data-sort="updated"]');
+          await waitFor('Updated to be sorted', async () => same(await ariaSort(frame), [['updated', 'descending']]), 5_000);
+          const times = await frame.$$eval('.item time', (els) => els.map((e) => Number(e.dataset.t)));
+          assert(times.length > 5 && times.every((t, i) => !i || t <= times[i - 1]), 'the rows are not newest first');
+
+          // By status: sorted inside each group, and Status turns the groups round, with the closed ones still closed.
+          await groupBy(frame, 'status');
+          await frame.click('[data-sort="priority"]');
+          await waitFor('Priority to be sorted', async () => same(await ariaSort(frame), [['priority', 'ascending']]), 5_000);
+          assert((await tabKeys(frame, 'todo'))[0] === 'DEMO-5', `To Do starts with ${(await tabKeys(frame, 'todo'))[0]}, not the highest priority`);
+          const groups = () => frame.$$eval('.group', (els) => els.map((e) => e.dataset.group));
+          const order = await groups();
+          await frame.click('[data-sort="status"]');
+          await becomes('the groups the other way round', groups, [...order].reverse());
+          assert((await tabKeys(frame, 'done')).length === 0 && (await tabKeys(frame, 'disregard')).length === 0, 'Done or Disregard opened');
+        });
+      },
+    },
+    {
+      name: 'vault-tab-group-by-parent',
+      prompt: 'E2E vault tab group by parent',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          await groupBy(frame, 'parent');
+          const row = (key) => frame.$eval(`.item[data-key="${key}"]`, (e) => ({ level: e.getAttribute('aria-level'), expanded: e.getAttribute('aria-expanded'), context: e.classList.contains('context'), next: e.nextElementSibling?.dataset.key }));
+          assert(same(await row('DEMO-4'), { level: '1', expanded: 'true', context: false, next: 'DEMO-14' }), `DEMO-4 is ${JSON.stringify(await row('DEMO-4'))}`);
+          assert((await row('DEMO-14')).level === '2' && (await row('DEMO-14')).expanded === null, `DEMO-14 is ${JSON.stringify(await row('DEMO-14'))}`);
+          assert((await frame.getAttribute('.grid', 'role')) === 'treegrid', 'it is not a treegrid');
+
+          // Left on the child goes to its parent, Left again closes it, Right opens it.
+          await frame.focus('.item[data-key="DEMO-14"]');
+          await ctx.page.keyboard.press('ArrowLeft');
+          await waitFor('Left to go to the parent', async () => (await tabFocus(frame)).key === 'DEMO-4', 5_000);
+          await ctx.page.keyboard.press('ArrowLeft');
+          await waitFor('Left to close the parent', async () => !(await tabKeys(frame)).includes('DEMO-14'), 5_000);
+          assert((await row('DEMO-4')).expanded === 'false' && (await tabFocus(frame)).key === 'DEMO-4', 'the closed parent lost the keyboard');
+          assert((await frame.$eval('.item[data-key="DEMO-4"] .inside', (e) => e.textContent)) === '1', 'the closed parent does not say it has 1 item');
+          await ctx.page.keyboard.press('ArrowRight');
+          await waitFor('Right to open the parent', async () => (await tabKeys(frame)).includes('DEMO-14'), 5_000);
+
+          // A filter that matches only the child keeps its parent, dimmed and not counted.
+          await typeFilter(frame, 'child of open');
+          await becomes('the child under its parent', () => tabKeys(frame), ['DEMO-4', 'DEMO-14']);
+          assert((await row('DEMO-4')).context && !(await row('DEMO-14')).context, 'the parent is not dimmed, or the child is');
+          assert(/^1 of \d+ items$/.test(await frame.$eval('#summary', (e) => e.textContent)), `the count says ${await frame.$eval('#summary', (e) => e.textContent)}`);
+        });
+      },
+    },
+    {
+      name: 'vault-tab-filter-and-closed',
+      prompt: 'E2E vault tab filter and closed',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          // By status, Done is closed until it is opened.
+          assert((await tabKeys(frame, 'done')).length === 0 && (await frame.getAttribute('[data-toggle="done"]', 'aria-expanded')) === 'false', 'Done is open at first');
+          await frame.click('[data-toggle="done"]');
+          await waitFor('Done to open', async () => (await tabKeys(frame, 'done')).includes('DEMO-1'), 5_000);
+
+          // The same filters as the view's: any case, every word, in any of the fields.
+          await typeFilter(frame, 'EXT-WORKER');
+          await becomes('the ext-worker items', () => tabKeys(frame), ['DEMO-4', 'DEMO-10']);
+          await typeFilter(frame, 'parsers follows');
+          await becomes('a label and a summary word', () => tabKeys(frame), ['DEMO-2']);
+
+          // In one list, done and disregarded items wait to be asked for.
+          await groupBy(frame, 'none');
+          await typeFilter(frame, 'finished thing');
+          await becomes('the open match only', () => tabKeys(frame), ['DEMO-2']);
+          assert(/^1 done or disregarded item also matches\. Show$/.test(await frame.$eval('#note', (e) => e.textContent.trim())), `the note says ${await frame.$eval('#note', (e) => e.textContent)}`);
+          await frame.click('#note [data-action="showClosed"]');
+          await waitFor('the done match too', async () => same([...(await tabKeys(frame))].sort(byNumber), ['DEMO-1', 'DEMO-2']), 5_000);
+          assert((await frame.getAttribute('#closed', 'aria-pressed')) === 'true', 'the chip is not pressed');
+          await frame.click('#closed');
+          await becomes('the open match only, again', () => tabKeys(frame), ['DEMO-2']);
+
+          await typeFilter(frame, 'nothing-like-this');
+          await waitFor('Nothing matches', async () => /Nothing matches/.test(await frame.$eval(TAB, (el) => el.textContent)), 5_000);
+          await frame.click('[data-action="clearFilters"]');
+          await waitFor('every row back', async () => (await frame.inputValue('#q')) === '' && (await tabKeys(frame)).includes('DEMO-4'), 5_000);
+
+          await frame.click('[data-project="OTHER"]');
+          await waitFor('only OTHER to show', async () => {
+            const keys = await tabKeys(frame);
+            return keys.length > 0 && keys.every((k) => k.startsWith('OTHER-'));
+          }, 5_000);
+          await frame.click('[data-project="*"]');
+          await waitFor('every project again', async () => (await tabKeys(frame)).includes('DEMO-4'), 5_000);
+        });
+      },
+    },
+    {
+      name: 'vault-tab-open-item',
+      prompt: 'E2E vault tab open item',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          await frame.click('.item[data-key="DEMO-7"] .text');
+          await itemPanel(ctx, 'DEMO-7');
+          // Back on the tab, the row it was opened from has the keyboard, and the arrows and Enter open the one before.
+          await tabs(ctx, 'Agent Vault').first().click();
+          let again = await vaultTab(ctx);
+          await waitFor('the keyboard back on DEMO-7', async () => (await tabFocus(again)).key === 'DEMO-7' && (await again.evaluate(() => document.hasFocus())), 10_000).catch(async () => {
+            throw new Error(`the keyboard is on ${JSON.stringify(await tabFocus(again))}`);
+          });
+          await ctx.page.keyboard.press('ArrowUp');
+          await waitFor("Up to go to the group's heading", async () => (await tabFocus(again)).key === 'blocked', 5_000);
+          await ctx.page.keyboard.press('ArrowUp');
+          await waitFor('Up to go to DEMO-8', async () => (await tabFocus(again)).key === 'DEMO-8', 5_000);
+          // One Tab stop: the row with the keyboard, and no other.
+          const stops = await again.$$eval('main#list [tabindex="0"]', (els) => els.map((e) => e.dataset.key ?? e.dataset.toggle ?? e.dataset.start));
+          assert(same(stops, ['DEMO-8']), `the Tab stops are ${JSON.stringify(stops)}`);
+          await ctx.page.keyboard.press('Enter');
+          await itemPanel(ctx, 'DEMO-8');
+          await tabs(ctx, 'Agent Vault').first().click();
+          again = await vaultTab(ctx);
+          await again.focus('.item[data-key="DEMO-7"]');
+          await ctx.page.keyboard.press('Home');
+          await waitFor('Home to go to the first heading', async () => (await tabFocus(again)).key === 'in_progress', 5_000);
+          await ctx.page.keyboard.press('End');
+          await waitFor('End to go to the last heading', async () => (await tabFocus(again)).key === 'disregard', 5_000);
+        });
+      },
+    },
+    {
+      name: 'vault-tab-start-worker',
+      prompt: 'E2E vault tab start worker',
+      async run(ctx) {
+        // An item of its own: a second start on an item within 15 minutes asks first.
+        const key = await withOutsideWriter(ctx.s, async (svc) => (await svc.createItem({ project: 'DEMO', summary: 'E2E vault tab ready thing' })).key);
+        await withWorkerRepo(ctx, async (repo) => {
+          await runCommand(ctx, TAB_COMMAND);
+          const frame = await vaultTab(ctx, `.item[data-key="${key}"]`, key);
+          const ready = await coreReady(ctx.s);
+          const starts = await frame.$$eval('[data-start]', (els) => els.map((e) => e.dataset.start));
+          assert(same([...starts].sort(), ready.filter((k) => !k.startsWith('ARC-')).sort()), `Start a Worker is on ${JSON.stringify(starts)}, ready are ${JSON.stringify(ready)}`);
+          // From the row, Tab goes to its button, and Enter there starts a worker rather than opening the item.
+          const since = markNow(ctx);
+          await frame.focus(`.item[data-key="${key}"]`);
+          await ctx.page.keyboard.press('Tab');
+          await waitFor("Tab to go to the row's button", async () => same([(await tabFocus(frame)).key, (await tabFocus(frame)).on], [key, 'start']), 5_000);
+          await ctx.page.keyboard.press('Enter');
+          const started = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === key), 30_000);
+          assertWorktree(repo, started.cwd, key);
+          assert((await tabs(ctx, `${key} E2E`).count()) === 0, 'the item opened too');
+          await waitFor('the start to be told', async () => (await toastText(ctx)).includes(`Started a worker on ${key}`), 15_000);
+        }).finally(() => withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false)));
+      },
+    },
+    {
+      name: 'vault-tab-live-update',
+      prompt: 'E2E vault tab live update',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          let created;
+          try {
+            await groupBy(frame, 'none');
+            await frame.click('[data-sort="updated"]');
+            await waitFor('Updated to be sorted', async () => (await ariaSort(frame)).length === 1, 5_000);
+            await typeFilter(frame, 'e2e vault');
+            // The keyboard on a row further down, with the list scrolled a little where it can be.
+            await frame.focus('.item[data-key="DEMO-7"]');
+            await frame.evaluate(() => (document.querySelector('main#list').scrollTop = 30));
+            const before = await tabFocus(frame);
+            created = await withOutsideWriter(ctx.s, async (svc) => (await svc.createItem({ project: 'DEMO', summary: 'E2E vault written while the tab shows' })).key);
+            await waitFor(`${created} first, with no reload`, async () => (await tabKeys(frame))[0] === created, 15_000);
+            const after = await tabFocus(frame);
+            assert(after.key === 'DEMO-7', `the keyboard went to ${JSON.stringify(after)}`);
+            const kept = Math.abs(after.top - before.top) <= 1 || after.scrollTop <= 0 || after.scrollTop >= after.maxScroll - 1;
+            assert(kept, `DEMO-7 moved from ${before.top} to ${after.top} with room to scroll (${after.scrollTop} of ${after.maxScroll})`);
+            assert(same(await ariaSort(frame), [['updated', 'descending']]) && (await frame.inputValue('#q')) === 'e2e vault', 'the sort or the filter went');
+            // One leaving the filter goes; the rest stay.
+            await withOutsideWriter(ctx.s, (svc) => svc.updateItem(created, { summary: 'E2E renamed' }));
+            await waitFor(`${created} to leave the filter`, async () => !(await tabKeys(frame)).includes(created), 15_000);
+            assert((await tabFocus(frame)).key === 'DEMO-7', 'the keyboard left DEMO-7');
+          } finally {
+            if (created) await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(created, false));
+          }
+        });
+      },
+    },
+    {
+      name: 'vault-tab-hidden-and-back',
+      prompt: 'E2E vault tab hidden and back',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          await groupBy(frame, 'parent');
+          await frame.click('[data-sort="summary"]');
+          await waitFor('Summary to be sorted', async () => (await ariaSort(frame)).length === 1, 5_000);
+          await frame.click('#closed');
+          await typeFilter(frame, 'demo');
+          await frame.focus('.item[data-key="DEMO-4"]');
+          await ctx.page.keyboard.press('ArrowLeft');
+          await waitFor('DEMO-4 to close', async () => !(await tabKeys(frame)).includes('DEMO-14'), 5_000);
+          await frame.focus('.item[data-key="DEMO-7"]');
+          await frame.evaluate(() => (document.querySelector('main#list').scrollTop = 24));
+          await waitFor('the scroll position to be kept', () => frame.evaluate(() => document.querySelector('main#list').scrollTop > 0 || document.querySelector('main#list').scrollHeight <= document.querySelector('main#list').clientHeight), 2_000);
+          await new Promise((r) => setTimeout(r, 200));
+          const keys = await tabKeys(frame);
+          const before = await tabFocus(frame);
+
+          await openItemFromPalette(ctx, 'DEMO-8');
+          await itemPanel(ctx, 'DEMO-8');
+          await waitFor("the tab's page to go", () => frame.isDetached(), 10_000);
+          await tabs(ctx, 'Agent Vault').first().click();
+          const again = await vaultTab(ctx);
+          await becomes('the same rows in the same order', () => tabKeys(again), keys);
+          assert(same(await ariaSort(again), [['summary', 'ascending']]), `the sort came back as ${JSON.stringify(await ariaSort(again))}`);
+          assert((await again.inputValue('#q')) === 'demo' && (await again.getAttribute('#closed', 'aria-pressed')) === 'true', 'the filter or the closed items did not come back');
+          assert((await again.getAttribute('.item[data-key="DEMO-4"]', 'aria-expanded')) === 'false', 'DEMO-4 came back open');
+          await waitFor('the keyboard back on DEMO-7', async () => (await tabFocus(again)).key === 'DEMO-7', 10_000);
+          const after = await tabFocus(again);
+          assert(Math.abs(after.scrollTop - before.scrollTop) <= 1, `the list came back scrolled to ${after.scrollTop}, not ${before.scrollTop}`);
+          await waitFor('the update to end', async () => !/Updating/.test(await again.$eval('#summary', (e) => e.textContent)), 15_000);
+        });
+      },
+    },
+    {
+      name: 'vault-tab-not-open',
+      prompt: 'E2E vault tab not open',
+      async run(ctx) {
+        const dir = path.join(ctx.s.dir, 'vault-tab-not-a-vault');
+        mkdirSync(dir, { recursive: true });
+        try {
+          await withTab(ctx, async () => undefined);
+          // The folder setting cleared with the tab open: the welcome, in place of the rows.
+          const none = await vaultTab(ctx, '[data-action="pickFolder"]', 'the no-folder state');
+          assert(/No agent vault folder is set/.test(await none.$eval(TAB, (el) => el.textContent)), 'the welcome does not say no folder is set');
+          assert(!(await none.isVisible('#q')) && (await tabKeys(none)).length === 0, 'the filter or rows show with no vault');
+          await withSetting(ctx, FOLDER, dir, async () => {
+            const refused = await vaultTab(ctx, '.empty .codicon-warning', 'the not-a-vault state');
+            const text = await refused.$eval(TAB, (el) => el.textContent);
+            assert(/The agent vault is not open/.test(text) && text.includes('is not a vault: it has no items folder'), `the tab says ${text.replace(/\s+/g, ' ').trim()}`);
+            await refused.click('[data-action="openSetting"]');
+            const settings = ctx.page.locator('.settings-editor');
+            await settings.waitFor({ state: 'visible', timeout: 10_000 });
+            // VS Code may show the Settings editor over the window; Escape closes it there.
+            await ctx.page.keyboard.press('Escape');
+          });
+          // A vault again: its rows, in the same tab.
+          await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+            if (await ctx.page.locator('.monaco-modal-editor-block').isVisible()) await ctx.page.keyboard.press('Escape');
+            await tabs(ctx, 'Agent Vault').first().click();
+            await vaultTab(ctx);
+          });
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    },
+    {
+      name: 'vault-tab-narrow',
+      prompt: 'E2E vault tab narrow',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          const drawn = () =>
+            frame.evaluate(() => {
+              const list = document.querySelector('main#list');
+              const row = document.querySelector('.item[data-key="DEMO-4"]');
+              const shows = (sel) => {
+                const r = row.querySelector(sel)?.getBoundingClientRect();
+                return !!r && r.width > 2 && r.height > 2;
+              };
+              return {
+                width: innerWidth,
+                columns: [...document.querySelectorAll('[role="columnheader"]')].filter((e) => e.getBoundingClientRect().width > 8).length,
+                typeWord: shows('.c-type .word'),
+                statusIcon: shows('.c-status .codicon'),
+                branch: shows('.branch'),
+                summary: Math.round(row.querySelector('.c-summary').getBoundingClientRect().width),
+                sideways: list.scrollWidth > list.clientWidth,
+                cells: [...row.querySelectorAll('[role="gridcell"]')].map((e) => e.textContent.trim()).slice(0, 5),
+              };
+            });
+          const check = (d, wide) => {
+            const where = JSON.stringify(d);
+            assert(d.columns === 9 && d.statusIcon && d.summary >= 60, `a column is gone or the summary has no room: ${where}`);
+            assert(d.typeWord === wide && d.branch === wide, `the words are ${wide ? 'not ' : ''}shown: ${where}`);
+            // Hidden or not, the words are there for a screen reader.
+            assert(same(d.cells, ['DEMO-4', 'Task', 'E2E vault open work', 'In Progress', 'High']), `the cells say ${where}`);
+          };
+          // As wide as the window gives it, then with editor groups beside it.
+          await runCommand(ctx, 'View: Close Primary Side Bar');
+          try {
+            await waitFor('the tab to be wide', async () => (await drawn()).width > 860, 10_000).catch(async () => {
+              throw new Error(`the tab is ${JSON.stringify(await drawn())}`);
+            });
+            const wide = await drawn();
+            check(wide, true);
+            assert(!wide.sideways, `a wide tab scrolls sideways: ${JSON.stringify(wide)}`);
+            await runCommand(ctx, 'View: New Editor Group to the Right');
+            await waitFor('the tab to narrow', async () => (await drawn()).width < wide.width - 200, 10_000);
+            const half = await drawn();
+            check(half, half.width > 860);
+            await runCommand(ctx, 'View: New Editor Group to the Right');
+            await waitFor('the tab to narrow again', async () => (await drawn()).width < 560, 10_000).catch(async () => {
+              throw new Error(`the tab is ${JSON.stringify(await drawn())}`);
+            });
+            const third = await drawn();
+            check(third, false);
+            assert(third.sideways, `a very narrow tab does not scroll sideways: ${JSON.stringify(third)}`);
+          } finally {
+            await runCommand(ctx, 'Focus on Sessions View');
+          }
         });
       },
     },

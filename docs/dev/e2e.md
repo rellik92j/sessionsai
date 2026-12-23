@@ -1083,6 +1083,23 @@ the Sessions view shown, which is what makes SessionsAI hold the vault for the r
 | `vault-item-sessions` | LINK-4's panel, from the palette: its Sessions section lists the run that claimed it (newer) and then the session on its branch; a reviewer session written during the test, which only commented on LINK-4, is behind "Show 1 session that only touched it" and shows as touched once toggled. The session's row opens its transcript, the run's row the run's tab. The reviewer log is deleted afterwards. |
 | `vault-session-no-folder` | With the folder setting empty, a session on LINK-1's branch with a run that claimed LINK-3: no tag on its row, and no vault chip or Vault items section in its transcript. |
 
+The `vault-tab-*` scenarios cover the guide's "The vault in an editor tab" (SA-496), on the same seeded vault. Each opens
+a tab of its own, so it starts grouped by status with no sort and no filter.
+
+| Name | What it checks |
+|---|---|
+| `vault-tab-title-icon` | The table icon in the Agent Vault view's title opens the tab: one tab, the eight columns in order, DEMO-4's cells, each open status with the same rows as the view beside it, and no archived item. Once the folder setting is removed the icon is gone. |
+| `vault-tab-command` | The palette's Open Agent Vault in an Editor Tab opens it; with an item's panel in front, the command brings the same tab back, still grouped as it was. With no folder set the palette does not list it. |
+| `vault-tab-sort` | Key goes ascending (DEMO-2 before DEMO-10), descending (Enter on the heading, which keeps the focus), then unsorted, with `aria-sort` and the announcement following; Updated starts with the newest; by status, Priority sorts inside To Do, and Status turns the groups around with Done and Disregard still collapsed. |
+| `vault-tab-group-by-parent` | DEMO-14 comes right after DEMO-4, one level deeper, in a `treegrid`. Left goes to the parent, then closes it (it says 1 item is inside), and Right opens it. A filter that matches only DEMO-14 keeps DEMO-4 above it, dimmed and not counted. |
+| `vault-tab-filter-and-closed` | By status, Done opens on a click. The text filter finds the same rows as the view's. In one list, done items are left out: a filter that also matches one says so, Show shows it, and the chip hides it again. Nothing matches and Clear Filters; the OTHER chip and All. |
+| `vault-tab-open-item` | A click opens DEMO-7's panel. Back on the tab the focus is on DEMO-7, the arrows go to the group's heading and to DEMO-8, the only Tab stop in the list, and Enter opens it. Home and End go to the first and last heading. |
+| `vault-tab-start-worker` | Start a Worker is on exactly the items core calls ready. Tab goes from a ready row (made by the outside writer) to its button, and Enter there starts a worker in a worktree and does not open the item. |
+| `vault-tab-live-update` | Sorted by Updated with a filter and the focus on DEMO-7, the outside writer makes an item: it comes first with no reload, DEMO-7 keeps the focus and its place on screen, and the sort and filter stay. Renamed out of the filter, it goes. |
+| `vault-tab-hidden-and-back` | Grouped by parent, sorted, filtered, closed items shown, DEMO-4 closed, scrolled, the focus on DEMO-7: another tab in front takes the page away, and coming back shows all of it again. |
+| `vault-tab-not-open` | The folder setting removed with the tab open: the no-folder state in place of the rows. A folder with no `items`: the reason and Open Setting. The vault again: its rows, in the same tab. |
+| `vault-tab-narrow` | With the side bar closed the words show and nothing scrolls sideways. With one and then two editor groups beside it: every column is still there, Type, Status and Priority as icons with their words kept for screen readers, the assignee's role alone, and at under 560 px the list scrolls sideways. |
+
 ## Writing a scenario
 
 Add an entry to `scenarios` in the area's module under `test/e2e/scenarios/` (or make a new area, above):

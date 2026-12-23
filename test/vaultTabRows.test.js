@@ -1,0 +1,107 @@
+// SA-496: which rows the agent vault's editor tab draws, and what a click on a heading asks for (media/vaultTabRows.js,
+// loaded by the page as is).
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { nextSort, parentToggle, visibleRows } = require('../media/vaultTabRows.js');
+
+const CLOSED = new Set(['done', 'disregard']);
+/** key -> row, from [key, status] pairs. */
+const rowsOf = (list) => new Map(list.map(([key, status = 'todo']) => [key, { key, status, closed: CLOSED.has(status) }]));
+const only = (...keys) => (r) => keys.includes(r.key);
+const every = () => true;
+const show = (input) => visibleRows({ passes: every, collapsed: {}, showClosed: false, ...input });
+
+/** One section as the host sends a tree: 'A > B' would be [['A', 0], ['B', 1]]. */
+const tree = (...entries) => [{ entries: entries.map(([key, depth = 0]) => ({ key, depth })) }];
+
+test('a heading goes one way, then the other, then unsorted', () => {
+  const clicks = (column, group) => {
+    const seen = [];
+    let sort = null;
+    for (let i = 0; i < 4; i++) seen.push((sort = nextSort(sort, column, group))?.dir ?? null);
+    return seen;
+  };
+  for (const c of ['key', 'type', 'summary', 'priority', 'assignee', 'category']) {
+    assert.deepEqual(clicks(c, 'status'), ['asc', 'desc', null, 'asc'], c);
+  }
+  assert.deepEqual(clicks('updated', 'none'), ['desc', 'asc', null, 'desc'], 'Updated: newest first');
+  assert.deepEqual(clicks('status', 'none'), ['asc', 'desc', null, 'asc']);
+  assert.deepEqual(clicks('status', 'status'), ['desc', 'asc', null, 'desc'], 'the first click turns the groups round');
+  assert.deepEqual(nextSort({ column: 'key', dir: 'desc' }, 'type', 'none'), { column: 'type', dir: 'asc' }, 'another column starts again');
+});
+
+test('by status: closed groups are collapsed until opened, and a group counts what passes', () => {
+  const rows = rowsOf([['A-1'], ['A-2'], ['A-3', 'done']]);
+  const sections = [
+    { status: 'todo', label: 'To Do', closed: false, entries: [{ key: 'A-1', depth: 0 }, { key: 'A-2', depth: 0 }] },
+    { status: 'done', label: 'Done', closed: true, entries: [{ key: 'A-3', depth: 0 }] },
+  ];
+  const first = show({ sections, rows });
+  assert.deepEqual(first.sections.map((s) => [s.status, s.open, s.count, s.rows.map((r) => r.key)]), [
+    ['todo', true, 2, ['A-1', 'A-2']],
+    ['done', false, 1, []],
+  ]);
+  assert.deepEqual([first.shown, first.total, first.closedMatches], [3, 3, 0]);
+
+  const opened = show({ sections, rows, collapsed: { done: false, todo: true } });
+  assert.deepEqual(opened.sections.map((s) => s.rows.map((r) => r.key)), [[], ['A-3']]);
+
+  // Turned round by a sort on Status, they are still collapsed.
+  assert.deepEqual(show({ sections: [...sections].reverse(), rows }).sections.map((s) => [s.status, s.open]), [['done', false], ['todo', true]]);
+
+  const filtered = show({ sections, rows, passes: only('A-2', 'A-3') });
+  assert.deepEqual(filtered.sections.map((s) => s.count), [1, 1]);
+  assert.deepEqual([filtered.shown, filtered.total], [2, 3]);
+});
+
+test('in one list, closed items are left out until asked for, and counted', () => {
+  const rows = rowsOf([['A-1'], ['A-2', 'done'], ['A-3', 'disregard'], ['A-4']]);
+  const sections = tree(['A-2'], ['A-1'], ['A-3'], ['A-4']);
+  const hidden = show({ sections, rows });
+  assert.deepEqual(hidden.sections[0].rows.map((r) => r.key), ['A-1', 'A-4']);
+  assert.deepEqual([hidden.shown, hidden.total, hidden.closedMatches], [2, 2, 2]);
+  const shown = show({ sections, rows, showClosed: true });
+  assert.deepEqual(shown.sections[0].rows.map((r) => r.key), ['A-2', 'A-1', 'A-3', 'A-4'], "in the host's order");
+  assert.deepEqual([shown.shown, shown.total], [4, 4]);
+  // A filter that only matches hidden ones shows none, and says how many there are.
+  const filtered = show({ sections, rows, passes: only('A-3') });
+  assert.deepEqual([filtered.sections[0].rows.length, filtered.shown, filtered.total, filtered.closedMatches], [0, 0, 2, 1]);
+});
+
+test('by parent: a row keeps the parents above it, dimmed and not counted', () => {
+  // E-1 (done) > T-1 (todo) > S-1 (done), S-2 (todo); E-2 (todo), with nothing that shows under it; E-3 (done) > T-3 (done).
+  const rows = rowsOf([['E-1', 'done'], ['T-1'], ['S-1', 'done'], ['S-2'], ['E-2'], ['T-2', 'done'], ['E-3', 'done'], ['T-3', 'done']]);
+  const sections = tree(['E-1', 0], ['T-1', 1], ['S-1', 2], ['S-2', 2], ['E-2', 0], ['T-2', 1], ['E-3', 0], ['T-3', 1]);
+  const open = show({ sections, rows });
+  assert.deepEqual(open.sections[0].rows, [
+    { key: 'E-1', depth: 0, context: true, expanded: true },
+    { key: 'T-1', depth: 1, context: false, expanded: true },
+    { key: 'S-2', depth: 2, context: false },
+    { key: 'E-2', depth: 0, context: false },
+  ]);
+  assert.deepEqual([open.shown, open.total, open.closedMatches], [3, 3, 5]);
+
+  // A filter that matches only a grandchild keeps both parents.
+  const found = show({ sections, rows, passes: only('S-2') });
+  assert.deepEqual(found.sections[0].rows.map((r) => [r.key, r.context]), [['E-1', true], ['T-1', true], ['S-2', false]]);
+  assert.equal(found.shown, 1);
+  // One matching a parent alone does not bring its children.
+  assert.deepEqual(show({ sections, rows, passes: only('T-1') }).sections[0].rows.map((r) => [r.key, r.expanded]), [['E-1', true], ['T-1', undefined]]);
+});
+
+test('by parent: a collapsed row hides everything under it and says how many match', () => {
+  const rows = rowsOf([['E-1'], ['T-1'], ['S-1'], ['T-2', 'done'], ['E-2']]);
+  const sections = tree(['E-1', 0], ['T-1', 1], ['S-1', 2], ['T-2', 1], ['E-2', 0]);
+  const shut = show({ sections, rows, collapsed: { [parentToggle('E-1')]: true } });
+  assert.deepEqual(shut.sections[0].rows, [
+    { key: 'E-1', depth: 0, context: false, expanded: false, inside: 2 },
+    { key: 'E-2', depth: 0, context: false },
+  ]);
+  assert.deepEqual([shut.shown, shut.total], [4, 4], 'collapsed rows are counted');
+  // A status of the same name is another key.
+  assert.notEqual(parentToggle('done'), 'done');
+});
+
+test('a key the rows do not have is skipped', () => {
+  assert.deepEqual(show({ sections: tree(['A-1'], ['A-9']), rows: rowsOf([['A-1']]) }).sections[0].rows.map((r) => r.key), ['A-1']);
+});
