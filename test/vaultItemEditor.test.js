@@ -372,6 +372,135 @@ test('an item deleted meanwhile is said to be gone', async () => {
   }
 });
 
+// ---------- a card dragged to another column (SA-518) ----------
+
+let moves = 0;
+/** What the page sends when a card is dropped, and the answer to it. */
+async function drop(s, more = {}) {
+  const msg = { type: 'move', id: String(++moves), key: 'SA-1', root: s.root, from: 'todo', to: 'in_progress', ...more };
+  const page = ui.panels.at(-1);
+  page.send(msg);
+  await waitFor(() => page.posts.some((m) => m.type === 'moveEnded' && m.id === msg.id), 'the answer to the drop');
+  return page.posts.find((m) => m.type === 'moveEnded' && m.id === msg.id);
+}
+const columnOf = (model, key) => model.board.columns.find((_, i) => model.board.together[0].cells[i].includes(key))?.status;
+
+test('a dropped card is moved, and the page gets its rows before the answer', async () => {
+  const s = await setup();
+  try {
+    const n = s.page.posts.length;
+    assert.deepEqual(await drop(s), { type: 'moveEnded', id: String(moves), key: 'SA-1', ok: true });
+    const posts = s.page.posts.slice(n);
+    const at = posts.findIndex((m) => m.edited);
+    assert.deepEqual(posts[at].edited, { key: 'SA-1', say: 'SA-1 is now In Progress', move: String(moves) });
+    assert.equal(columnOf(posts[at].state.model, 'SA-1'), 'in_progress');
+    assert.ok(at < posts.findIndex((m) => m.type === 'moveEnded'));
+    assert.match(file(s.root, 'SA-1'), /^status: in_progress$/m);
+    assert.deepEqual(ui.warnings, []);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test('a dropped card is refused, with a warning and nothing written, when it can no longer go there', async () => {
+  const s = await setup();
+  const other = await makeVault();
+  try {
+    const refused = async (more, warning) => {
+      const before = [s.root, other].map((r) => file(r, 'SA-1'));
+      ui.warnings.length = 0;
+      assert.equal((await drop(s, more)).ok, false);
+      assert.equal(ui.warnings.length, 1);
+      assert.match(ui.warnings[0], warning);
+      assert.deepEqual([s.root, other].map((r) => file(r, 'SA-1')), before);
+    };
+    await refused({ to: 'in_review' }, /^Could not change the status of SA-1: The vault's workflow has no move from To do to In review\.$/);
+    await refused({ to: 'someday' }, /no move from To do to Someday/);
+    await refused({ to: 'todo' }, /no move from To do to To do/);
+    await refused({ key: 'SA-99' }, /SA-99 is no longer in the vault/);
+    await refused({ root: other }, /The agent vault folder changed since this item was shown\. Nothing was changed\.$/);
+    // Another writer got there first, also when the workflow would allow the move from there.
+    await byAnotherWriter(s.root, (svc) => svc.transition('SA-1', 'blocked'));
+    await refused({}, /^Could not change the status of SA-1: it moved to Blocked while you were dragging it\. Nothing was changed\.$/);
+    // The vault refuses the write itself.
+    s.host.transition = async () => {
+      throw new Error('the write lock is held');
+    };
+    await refused({ from: 'blocked' }, /^Could not change the status of SA-1: the write lock is held$/);
+
+    // A message that names no card, vault or status is no drop.
+    const n = s.page.posts.length;
+    ui.warnings.length = 0;
+    for (const bad of [{ key: '../SA-1' }, { key: 1 }, { root: undefined }, { from: null }, { to: 7 }, { id: 3 }]) s.page.send({ type: 'move', id: 'x', key: 'SA-1', root: s.root, from: 'blocked', to: 'todo', ...bad });
+    await settle();
+    assert.equal(s.page.posts.slice(n).filter((m) => m.type === 'moveEnded').length, 0);
+    assert.deepEqual(ui.warnings, []);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test('a card still being saved is not moved again, and another one is', async () => {
+  const s = await setup();
+  try {
+    let go;
+    const transition = s.host.transition.bind(s.host);
+    s.host.transition = (...args) => new Promise((resolve) => (go = () => resolve(transition(...args))));
+    const first = drop(s);
+    await waitFor(() => go, 'the first write to start');
+    const finish = go;
+    assert.equal((await drop(s, { to: 'blocked' })).ok, false);
+    assert.deepEqual(ui.warnings, ['Could not change the status of SA-1: Another change to this item is still being made.']);
+    s.host.transition = transition;
+    assert.equal((await drop(s, { key: 'SA-2', to: 'blocked' })).ok, true);
+    finish();
+    assert.equal((await first).ok, true);
+    assert.match(file(s.root, 'SA-1'), /^status: in_progress$/m);
+    assert.match(file(s.root, 'SA-2'), /^status: blocked$/m);
+    assert.equal(ui.warnings.length, 1);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+for (const [how, leave] of [
+  ['loads again', () => undefined],
+  ['is hidden', (p) => p.hide()],
+  ['is closed', (p) => p.close()],
+]) {
+  test(`a drop is still saved when its page ${how} meanwhile, and the next page shows what is on disk`, async () => {
+    const s = await setup();
+    try {
+      let go;
+      const transition = s.host.transition.bind(s.host);
+      s.host.transition = (...args) => new Promise((resolve) => (go = () => resolve(transition(...args))));
+      s.page.send({ type: 'move', id: 'old', key: 'SA-1', root: s.root, from: 'todo', to: 'in_progress' });
+      await waitFor(() => go, 'the write to start');
+      leave(s.page);
+      const n = s.page.posts.length;
+      if (how === 'loads again') {
+        await s.shows();
+        const shown = s.page.posts.slice(n).filter((m) => m.state?.kind === 'open');
+        assert.deepEqual(new Set(shown.map((m) => columnOf(m.state.model, 'SA-1'))), new Set(['todo']), 'not saved yet: where it is on disk');
+      }
+      go();
+      await waitFor(() => /^status: in_progress$/m.test(file(s.root, 'SA-1')), 'the write');
+      await waitFor(() => !s.tab.deps.editor.editing.size, 'the edit to end');
+      if (how !== 'loads again') assert.equal(s.page.posts.length, n, 'nothing is sent to a page that has gone');
+      assert.deepEqual(ui.warnings, []);
+      if (how === 'is closed') s.tab.open();
+      else if (how === 'is hidden') s.page.show();
+      const page = ui.panels.at(-1);
+      const from = page.posts.length;
+      page.send({ type: 'ready', view: null, seq: 0 });
+      await waitFor(() => page.posts.slice(from).some((m) => m.state?.kind === 'open' && !m.state.updating), 'the rows');
+      for (const m of page.posts.slice(from)) if (m.state?.kind === 'open') assert.equal(columnOf(m.state.model, 'SA-1'), 'in_progress');
+    } finally {
+      await s.host.dispose();
+    }
+  });
+}
+
 test('Open Item opens the item, and a context that names no item or no vault does nothing', async () => {
   const s = await setup();
   try {

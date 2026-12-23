@@ -2,7 +2,7 @@
 // loaded by the page as is).
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { besideEdited, columnToggle, menuPoint, nextOnBoard, nextSort, opensMenuOnMac, parentToggle, visibleBoard, visibleRows } = require('../media/vaultTabRows.js');
+const { besideEdited, columnToggle, dropOn, menuPoint, nextOnBoard, nextSort, opensMenuOnMac, parentToggle, visibleBoard, visibleRows } = require('../media/vaultTabRows.js');
 
 const CLOSED = new Set(['done', 'disregard']);
 /** key -> row, from [key, status] pairs. */
@@ -120,6 +120,7 @@ const BOARD = {
     { project: 'A', cells: [['A-1', 'A-2', 'A-3'], ['A-4'], ['A-5']] },
     { project: 'B', cells: [['B-1'], [], ['B-2']] },
   ],
+  order: ['A-1', 'A-2', 'A-3', 'A-4', 'A-5', 'B-1', 'B-2'],
 };
 const BOARD_ROWS = rowsOf([['A-1'], ['A-2'], ['A-3'], ['A-4', 'in_review'], ['A-5', 'done'], ['B-1'], ['B-2', 'done']]);
 const cards = (input = {}) => visibleBoard({ board: BOARD, lanes: false, rows: BOARD_ROWS, passes: every, collapsed: {}, filtering: false, ...input });
@@ -179,6 +180,31 @@ test('cards: the arrow keys go through a column and to the one beside it', () =>
   assert.equal(go(lanes, 'B-1', 'ArrowRight'), 'in_review', 'nothing there in this lane');
   assert.equal(go(lanes, 'A-4', 'ArrowRight'), 'A-5', 'beside it in the same lane');
   assert.equal(go(lanes, 'A-5', 'ArrowDown'), 'B-2');
+});
+
+test('dragging: only the columns the workflow allows take the card, and no other project\'s lane (SA-518)', () => {
+  const { TRANSITIONS: moves } = require('../vendor/vault/rules.cjs');
+  const on = (status, lane) => ['todo', 'in_progress', 'in_review', 'blocked', 'done', 'disregard'].map((to) => dropOn({ moves, card: { project: 'A', status }, status: to, lane }));
+  assert.deepEqual(on('todo'), ['own', 'drop', 'none', 'drop', 'drop', 'drop']);
+  assert.deepEqual(on('done'), ['drop', 'drop', 'none', 'none', 'own', 'drop']);
+  assert.deepEqual(on('todo', 'A'), on('todo'), 'its own lane takes what the headings do');
+  assert.deepEqual(new Set(on('todo', 'B')), new Set(['none']));
+  assert.deepEqual(new Set(on('someday').slice(0, 6)), new Set(['none']), 'a status the workflow does not know');
+});
+
+test('cards: one being saved shows where it was dropped, at its own place, and stays put when that column is collapsed (SA-518)', () => {
+  const saving = (list) => new Map(list);
+  const cells = (b) => b.lanes.map((l) => l.cells.map((c) => c.keys));
+  const one = cards({ saving: saving([['A-2', 'in_review']]) });
+  assert.deepEqual(cells(one), [[['A-1', 'A-3', 'B-1'], ['A-2', 'A-4'], []]]);
+  assert.deepEqual([one.columns.map((c) => c.count), one.total], [[3, 2, 2], 7], 'the counts go with it');
+  const shut = cards({ saving: saving([['A-2', 'done'], ['A-3', 'in_review']]) });
+  assert.deepEqual(cells(shut), [[['A-1', 'A-2', 'B-1'], ['A-3', 'A-4'], []]], 'Done is collapsed');
+  const open = cards({ lanes: true, collapsed: { [columnToggle('done')]: false }, saving: saving([['B-1', 'done'], ['A-1', 'done']]) });
+  assert.deepEqual(cells(open), [[['A-2', 'A-3'], ['A-4'], ['A-1', 'A-5']], [[], [], ['B-1', 'B-2']]], 'each in its own lane');
+  // The write is on disk before the answer comes: the same picture. A card deleted meanwhile is nowhere.
+  assert.deepEqual(cells(cards({ saving: saving([['A-4', 'in_review'], ['A-9', 'in_review']]) })), cells(cards()));
+  assert.deepEqual(cells(cards({ passes: only('A-1', 'A-4'), filtering: true, saving: saving([['A-2', 'in_review']]) })), [[['A-1'], ['A-4'], []]], 'a filter still hides it');
 });
 
 test('after an edit takes its row away, the keyboard goes to the next one left, else to the one before (SA-498)', () => {

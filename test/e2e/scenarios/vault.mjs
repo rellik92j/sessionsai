@@ -187,7 +187,8 @@ const AWAY = 500;
 
 /**
  * Runs `fn(write)` with the folder setting on a throwaway vault whose list is longer than any window here: SA-1 to
- * SA-80, all to do, and TWO-1, so the project chips show. `write(fn)` runs `fn(svc)` on it from outside VS Code.
+ * SA-80, all to do, and TWO-1, so the project chips show. `write(fn)` runs `fn(svc)` on it from outside VS Code, and
+ * `fn` gets the vault's folder too.
  */
 async function withLongVault(ctx, fn) {
   const dir = await makeBigVault(Array.from({ length: 80 }, (_, i) => ({ summary: `Synthetic item ${i + 1}`, status: 'todo' })), ctx.s.dir);
@@ -197,7 +198,7 @@ async function withLongVault(ctx, fn) {
       await svc.createProject({ key: 'TWO', name: 'Second' });
       await svc.createItem({ project: 'TWO', summary: 'Synthetic other item' });
     });
-    return await withSetting(ctx, FOLDER, dir, () => fn(write));
+    return await withSetting(ctx, FOLDER, dir, () => fn(write, dir));
   } finally {
     await removeOtherVault(dir);
   }
@@ -1223,6 +1224,7 @@ const scenarios = [
   ...vaultTabScenarios(),
   ...vaultCardScenarios(),
   ...vaultEditScenarios(),
+  ...vaultDragScenarios(),
 ];
 
 // ---------- a draft and a change of vault (SA-482) ----------
@@ -2765,13 +2767,13 @@ const withCards = (ctx, fn) =>
     return fn(frame);
   });
 
-/** Runs `fn(frame, write)` with the tab showing cards on the long vault (withLongVault). */
+/** Runs `fn(frame, write, dir)` with the tab showing cards on the long vault (withLongVault). */
 const withLongCards = (ctx, fn) =>
-  withLongVault(ctx, async (write) => {
+  withLongVault(ctx, async (write, dir) => {
     await runCommand(ctx, TAB_COMMAND);
     const frame = await vaultTab(ctx, '.item[data-key="SA-7"]');
     await showAs(frame, 'cards');
-    return fn(frame, write);
+    return fn(frame, write, dir);
   });
 
 /** The cards in a status's column, in the order shown; `lane` for one project's. */
@@ -3423,6 +3425,282 @@ function vaultEditScenarios() {
             await keyboardOn(ctx, frame, 'TWO', `on the project chip in the ${layout}`);
             await typeFilter(frame, '');
           }
+        });
+      },
+    },
+  ];
+}
+
+// ---------- dragging a card to another column (SA-518) ----------
+// On the long vault, with Playwright's mouse, which makes the page's own pointer events.
+
+/** The columns as a drag shows them, as statuses: those that take no drop, the one a drop goes to, and what else shows. */
+const dragState = (frame) =>
+  frame.evaluate(() => {
+    const statuses = (sel) => [...new Set([...document.querySelectorAll(sel)].map((e) => e.dataset.column))];
+    return {
+      copy: document.querySelector('.drag-copy .card-key')?.textContent ?? null,
+      refused: statuses('.col-head.no-drop'),
+      here: statuses('.drop-here'),
+      tip: !document.querySelector('.sessions-tip').hidden,
+    };
+  });
+
+/** Presses on a card and moves far enough for it to be a drag. */
+async function pickUp(ctx, frame, key) {
+  const box = await frame.locator(`${at(key)} .card-text`).boundingBox();
+  await ctx.page.mouse.move(box.x + 30, box.y + box.height / 2);
+  await ctx.page.mouse.down();
+  await ctx.page.mouse.move(box.x + 50, box.y + box.height / 2 + 8, { steps: 4 });
+  await waitFor(`${key} to be picked up`, async () => (await dragState(frame)).copy === key, 5_000);
+}
+
+/**
+ * Moves the pointer over a column's heading, or `down` pixels under it, among its cards. A column out of view is brought
+ * in as a person would, by holding the card at that edge of the cards.
+ */
+async function moveOver(ctx, frame, status, down = 0) {
+  // Clear of where the cards scroll by themselves.
+  const EDGE = 45;
+  for (let i = 0; i < 80; i++) {
+    const list = await frame.locator('main#list').boundingBox();
+    const box = await frame.locator(heading(status)).boundingBox();
+    const y = box.y + box.height / 2 + down;
+    const left = Math.max(box.x, list.x + EDGE);
+    const right = Math.min(box.x + box.width, list.x + list.width - EDGE);
+    if (right - left > 40) {
+      const x = (left + right) / 2;
+      await ctx.page.mouse.move(x, y, { steps: 8 });
+      // The cards were still scrolling until then.
+      const now = await frame.locator(heading(status)).boundingBox();
+      if (x > now.x && x < now.x + now.width) return;
+      continue;
+    }
+    const wiggle = i % 2;
+    await ctx.page.mouse.move(box.x < list.x + EDGE ? list.x + 15 + wiggle : list.x + list.width - 15 - wiggle, y);
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  throw new Error(`${status} did not come into view: ${JSON.stringify(await cardPlace(frame))}`);
+}
+
+/** Drags a card to a column and lets go there. */
+async function dragCard(ctx, frame, key, status, down = 0) {
+  await pickUp(ctx, frame, key);
+  await moveOver(ctx, frame, status, down);
+  await becomes(`${status} to take the drop`, async () => (await dragState(frame)).here, [status], 5_000);
+  await ctx.page.mouse.up();
+}
+
+const inColumn = async (frame, key, status) => (await cardKeys(frame, status)).includes(key);
+const savingCards = (frame) => frame.$$eval('.card.saving', (els) => els.map((e) => e.dataset.key));
+const itemTabs = (ctx) => tabs(ctx, /^\s*SA-\d+/).count();
+
+function vaultDragScenarios() {
+  return [
+    {
+      name: 'vault-cards-drag-status',
+      prompt: 'E2E vault cards drag status',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write, dir) => {
+          const lock = path.join(dir, '.write-lock');
+          try {
+            // Another program holds the vault's write lock, so the first two moves wait.
+            mkdirSync(lock);
+            await pickUp(ctx, frame, 'SA-4');
+            let now = await dragState(frame);
+            assert(same(now.refused, ['in_review']) && same(now.here, []), `over its own column a card to do shows ${JSON.stringify(now)}`);
+            await moveOver(ctx, frame, 'in_progress', 200);
+            await becomes('In Progress to be marked', async () => (await dragState(frame)).here, ['in_progress'], 5_000);
+            now = await dragState(frame);
+            assert(!now.tip, 'a tooltip shows during the drag');
+            await ctx.page.mouse.up();
+            await waitFor('SA-4 to show in In Progress, being saved', async () => (await inColumn(frame, 'SA-4', 'in_progress')) && same(await savingCards(frame), ['SA-4']), 2_000);
+            assert(same(await dragState(frame), { copy: null, refused: [], here: [], tip: false }), `the drag left ${JSON.stringify(await dragState(frame))}`);
+            const mark = await frame.$eval(`${at('SA-4')} .saving-mark`, (e) => {
+              const [r, card] = [e.getBoundingClientRect(), e.closest('.card').getBoundingClientRect()];
+              return { text: e.textContent.trim(), inside: r.left >= card.left && r.right <= card.right && r.bottom <= card.bottom, busy: e.closest('.card').getAttribute('aria-busy') };
+            });
+            assert(same(mark, { text: 'Saving…', inside: true, busy: 'true' }), `the card's mark is ${JSON.stringify(mark)}`);
+            await keyboardOn(ctx, frame, 'SA-4', 'on the dropped card');
+            assert(/^status: todo$/m.test(readFileSync(path.join(dir, 'items', 'SA-4.md'), 'utf8')), 'the item was written while the vault was locked');
+
+            // It can't be picked up again yet, and another card can.
+            const box = await frame.locator(at('SA-4')).boundingBox();
+            await ctx.page.mouse.move(box.x + 30, box.y + 40);
+            await ctx.page.mouse.down();
+            await ctx.page.mouse.move(box.x + 30, box.y + 160, { steps: 5 });
+            assert((await dragState(frame)).copy === null, 'a card being saved was picked up');
+            await ctx.page.mouse.up();
+            await dragCard(ctx, frame, 'SA-5', 'blocked', 200);
+            await becomes('the cards being saved', async () => (await savingCards(frame)).sort(), ['SA-4', 'SA-5'], 2_000);
+          } finally {
+            rmSync(lock, { recursive: true, force: true });
+          }
+          await afterEdit(ctx, frame, 'both cards to be saved', async () => same(await savingCards(frame), []), 30_000);
+          assert((await inColumn(frame, 'SA-4', 'in_progress')) && (await inColumn(frame, 'SA-5', 'blocked')), 'a saved card is not where it was dropped');
+          assert((await itemOf(write, 'SA-4')).status === 'in_progress' && (await itemOf(write, 'SA-5')).status === 'blocked', 'the vault does not have both statuses');
+          assert((await said(frame)) === 'SA-5 is now Blocked', `a screen reader hears "${await said(frame)}"`);
+          await keyboardOn(ctx, frame, 'SA-5', 'on the card saved last');
+          assert((await cardPlace(frame)).shown, `it is not whole on screen: ${JSON.stringify(await cardPlace(frame))}`);
+
+          // Done is collapsed: the card goes there once it is saved, and the keyboard to the one after it. The drag
+          // scrolls the cards sideways, and what follows scrolls nothing.
+          await scrollCardsTo(frame, 0);
+          await dragCard(ctx, frame, 'SA-6', 'done');
+          const { top, left } = await cardPlace(frame);
+          assert(left > 0 || (await cardPlace(frame)).maxLeft === 0, 'Done was in view already');
+          await afterEdit(ctx, frame, 'SA-6 to be counted in Done', async () => (await frame.$eval(`${heading('done')} .n`, (e) => e.textContent)) === '1' && !(await frame.$(at('SA-6'))));
+          await keyboardOn(ctx, frame, 'SA-7', 'on the card after the one that went');
+          const after = await cardPlace(frame);
+          assert(Math.abs(after.top - top) <= 1 && Math.abs(after.left - left) <= 1, `the cards were at ${top}, ${left} and are at ${JSON.stringify(after)}`);
+          assert((await itemOf(write, 'SA-6')).status === 'done', 'the vault does not have SA-6 done');
+          assert((await itemTabs(ctx)) === 0, 'a drag opened an item');
+        });
+      },
+    },
+    {
+      name: 'vault-cards-drag-refused',
+      prompt: 'E2E vault cards drag refused',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write) => {
+          // Two lanes of one card each, both on screen.
+          await write(async (svc) => {
+            for (const key of ['SA-3', 'TWO-1']) await svc.updateItem(key, { category: 'e2e-dragged' });
+          });
+          await typeFilter(frame, 'e2e-dragged');
+          await frame.click('#lanes');
+          await becomes('a lane for each project', () => frame.$$eval('.lane', (els) => els.map((e) => e.dataset.lane)), ['SA', 'TWO'], 15_000);
+          const over = async (sel) => {
+            const box = await frame.locator(sel).boundingBox();
+            await ctx.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 8 });
+          };
+          const text = () => write((svc) => svc.read((v) => JSON.stringify([v.getItem('SA-3'), v.getItem('TWO-1')])));
+          const before = await text();
+          const refusedHere = () => frame.evaluate(() => document.body.classList.contains('drag-refused'));
+          for (const [what, sel] of [
+            ['In Review', '[data-lane="SA"] .cell[data-column="in_review"]'],
+            ["In Review's heading", heading('in_review')],
+            ["the other project's In Progress", '[data-lane="TWO"] .cell[data-column="in_progress"]'],
+          ]) {
+            await pickUp(ctx, frame, 'SA-3');
+            const dim = await frame.$eval('[data-lane="TWO"] .cell[data-column="in_progress"]', (e) => Number(getComputedStyle(e).opacity));
+            assert(dim < 1, "the other project's lane is not dimmed");
+            await over('[data-lane="SA"] .cell[data-column="in_progress"]');
+            await becomes('its own In Progress to take it', async () => (await dragState(frame)).here, ['in_progress'], 5_000);
+            await over(sel);
+            await waitFor(`${what} to refuse it`, async () => (await refusedHere()) && !(await dragState(frame)).here.length, 5_000);
+            await ctx.page.mouse.up();
+            assert((await dragState(frame)).copy === null && same(await savingCards(frame), []), `a drop on ${what} did something`);
+          }
+          assert((await text()) === before, 'a refused drop was written');
+
+          // Another writer moves it during the drag. The cards don't change until it ends, and nothing is written over it.
+          await pickUp(ctx, frame, 'SA-3');
+          await over('[data-lane="SA"] .cell[data-column="in_progress"]');
+          await write((svc) => svc.transition('SA-3', 'blocked'));
+          await new Promise((r) => setTimeout(r, 3_000));
+          assert((await dragState(frame)).copy === 'SA-3' && (await inColumn(frame, 'SA-3', 'todo')), 'the cards changed during the drag');
+          await ctx.page.mouse.up();
+          await afterEdit(ctx, frame, 'the refusal', async () => /Could not change the status of SA-3: it moved to Blocked while you were dragging it\. Nothing was changed\./.test(await toastText(ctx)));
+          await afterEdit(ctx, frame, 'SA-3 in Blocked, unmarked', async () => (await inColumn(frame, 'SA-3', 'blocked')) && same(await savingCards(frame), []));
+          await keyboardOn(ctx, frame, 'SA-3', 'on the card that was refused');
+          assert((await itemOf(write, 'SA-3')).status === 'blocked', "the other writer's status was written over");
+        });
+      },
+    },
+    {
+      name: 'vault-cards-drag-cancel',
+      prompt: 'E2E vault cards drag cancel',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write, dir) => {
+          const file = () => readFileSync(path.join(dir, 'items', 'SA-3.md'), 'utf8');
+          const before = file();
+          const over = async () => {
+            await pickUp(ctx, frame, 'SA-3');
+            await moveOver(ctx, frame, 'in_progress', 200);
+            await becomes('In Progress to take it', async () => (await dragState(frame)).here, ['in_progress'], 5_000);
+          };
+          const ended = (what) => waitFor(`${what} to end the drag`, async () => same(await dragState(frame), { copy: null, refused: [], here: [], tip: false }), 5_000);
+
+          await over();
+          await ctx.page.keyboard.press('Escape');
+          await ended('Escape');
+          await ctx.page.mouse.up();
+          await keyboardOn(ctx, frame, 'SA-3', 'on the card after Escape');
+
+          // Back over its own card before Escape: the release is then a click on it, which must open nothing.
+          await over();
+          const card = await frame.locator(at('SA-3')).boundingBox();
+          await ctx.page.mouse.move(card.x + 40, card.y + 40, { steps: 8 });
+          await ctx.page.keyboard.press('Escape');
+          await ended('Escape over the card');
+          await ctx.page.mouse.up();
+
+          // Out of the page and back with the button held, the drag goes on. Let go outside it, over the side bar, the
+          // drag is over by the time the pointer is back.
+          await over();
+          const side = await ctx.page.locator('.part.sidebar').boundingBox();
+          const leave = () => ctx.page.mouse.move(side.x + side.width / 2, side.y + side.height / 2, { steps: 12 });
+          await leave();
+          await moveOver(ctx, frame, 'in_progress', 200);
+          assert(same((await dragState(frame)).here, ['in_progress']), `after leaving the page and coming back the drag is ${JSON.stringify(await dragState(frame))}`);
+          await leave();
+          await ctx.page.mouse.up();
+          await moveOver(ctx, frame, 'blocked', 200);
+          await ended('coming back');
+
+          await new Promise((r) => setTimeout(r, 1_000));
+          assert((await inColumn(frame, 'SA-3', 'todo')) && same(await savingCards(frame), []) && file() === before, 'a cancelled drag changed the item');
+          assert((await itemTabs(ctx)) === 0, 'a cancelled drag opened the item');
+          // A click still opens it.
+          await frame.click(`${at('SA-3')} .card-text`);
+          await itemPanel(ctx, 'SA-3');
+        });
+      },
+    },
+    {
+      name: 'vault-cards-drag-scroll-and-update',
+      prompt: 'E2E vault cards drag scroll and update',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write) => {
+          await runCommand(ctx, 'View: New Editor Group to the Right');
+          await waitFor('the columns to need scrolling', async () => (await cardPlace(frame)).maxLeft > 300, 10_000);
+          await frame.focus(at('SA-2'));
+          await scrollCardsTo(frame, 0);
+          const list = await frame.locator('main#list').boundingBox();
+          await pickUp(ctx, frame, 'SA-2');
+
+          // Held still at the bottom, the cards scroll on, and stop by themselves.
+          await ctx.page.mouse.move(list.x + 120, list.y + list.height - 25, { steps: 6 });
+          await waitFor('the cards to scroll down', async () => (await cardPlace(frame)).top > 300, 5_000);
+          const stopped = async () => {
+            const { top, left } = await cardPlace(frame);
+            await new Promise((r) => setTimeout(r, 300));
+            const p = await cardPlace(frame);
+            return p.top === top && p.left === left ? p : undefined;
+          };
+          const down = await waitFor('the scrolling to stop', stopped, 6_000);
+          assert(down.top < down.maxTop - 100, `the cards scrolled on to the end: ${JSON.stringify(down)}`);
+
+          // The vault changes: what is under the pointer does not, until the drop.
+          const summary = `Synthetic change ${Date.now()}`;
+          await write((svc) => svc.updateItem('SA-9', { summary, status: 'in_progress' }));
+          await new Promise((r) => setTimeout(r, 3_000));
+          assert((await inColumn(frame, 'SA-9', 'todo')) && (await dragState(frame)).copy === 'SA-2', 'the cards changed during the drag');
+
+          // Sideways too, to a column that was out of view.
+          const right = await frame.$eval(heading('blocked'), (e) => e.getBoundingClientRect().left - document.querySelector('main#list').clientWidth);
+          assert(right > 0, 'Blocked is in view already');
+          await moveOver(ctx, frame, 'blocked', 200);
+          assert((await cardPlace(frame)).left > 0, 'the cards did not scroll sideways');
+          await becomes('Blocked to take it', async () => (await dragState(frame)).here, ['blocked'], 5_000);
+          await ctx.page.mouse.up();
+          await becomes('In Progress once the drag is over', () => cardKeys(frame, 'in_progress'), ['SA-9'], 3_000);
+          assert((await frame.$eval(at('SA-9'), (e) => e.textContent)).includes(summary), 'the held change does not show');
+          await afterEdit(ctx, frame, 'SA-2 to be saved in Blocked', async () => (await inColumn(frame, 'SA-2', 'blocked')) && same(await savingCards(frame), []), 30_000);
+          await keyboardOn(ctx, frame, 'SA-2', 'on the dropped card');
+          assert((await cardPlace(frame)).shown, `the dropped card is not whole on screen: ${JSON.stringify(await cardPlace(frame))}`);
+          assert((await itemOf(write, 'SA-2')).status === 'blocked', 'the vault does not have the new status');
         });
       },
     },
