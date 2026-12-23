@@ -94,6 +94,99 @@ async function askThreeAgain(ctx) {
   await waitEvent(ctx.s, ctx.id, 'question-asked', (e) => e.i >= from);
   await waitInTranscript(ctx, `${ASK_CARD} [data-ask="submit"]`, 'the question card');
 }
+
+const WAITING_CARD = '#chat-live .chat-permission.active';
+/**
+ * For the scenarios on a waiting card drawn again (SA-508): opens the chat, past the log's first tool call, and gives
+ * what puts the keyboard on a control of the card, draws the card again and looks where the keyboard is.
+ */
+async function cardRedraws(ctx) {
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const onPage = async (fn, arg) => (await transcript(ctx)).evaluate(fn, arg);
+  /** What has the keyboard in the page, and whether it is what `sel` matches. */
+  const keyboard = (sel) =>
+    onPage((s) => {
+      const f = document.activeElement;
+      return { on: f === document.body ? 'body' : `${f.tagName.toLowerCase()} "${f.textContent.trim().slice(0, 40)}"`, is: !!s && f.matches(s), y: Math.round(f.getBoundingClientRect().top) };
+    }, sel);
+  const focusOn = async (sel, what) => {
+    await onPage((s) => document.querySelector(s)?.focus({ preventScroll: true }), sel);
+    const k = await keyboard(sel);
+    assert(k.is, `${what}: the keyboard could not be put on it, so this proves nothing: ${JSON.stringify(k)}`);
+    return k;
+  };
+  /** Notes each pending part the extension sends, for `redraw`. */
+  const watchLive = () =>
+    onPage(() => window.addEventListener('message', (e) => e.data?.type === 'chatLive' && e.data.html && !e.data.e2e && (window.__live = e.data)));
+  /**
+   * The waiting card's bubble drawn again: the last pending part, sent to the page again with that bubble changed.
+   * `change`: also another request in its place (`other`), after the first one answered (`next`), it answered with
+   * nothing after it (`answered`), or its Edit, then allow now Allow with my edits (`edited`).
+   */
+  const redraw = async (change = {}) => {
+    const drawn = await onPage((c) => {
+      const old = document.querySelector('#chat-live .chat-permission');
+      const t = document.createElement('template');
+      t.innerHTML = window.__live.html;
+      const now = t.content.querySelector('.chat-permission.active');
+      now.closest('.msg').dataset.e2e = String(performance.now());
+      const rename = (el) => [el, ...el.querySelectorAll('[data-request]')].forEach((x) => (x.dataset.request = 'req-e2e-another'));
+      const answer = (el) => {
+        el.classList.remove('pending', 'active');
+        el.classList.add('allowed');
+        el.querySelectorAll('.perm-actions, .perm-note').forEach((x) => x.remove());
+      };
+      if (c.other) rename(now);
+      if (c.next) {
+        const next = now.cloneNode(true);
+        rename(next);
+        now.after(next);
+      }
+      if (c.next || c.answered) answer(now);
+      if (c.edited) now.querySelector('[data-perm-diff="edit"]').dataset.permDiff = 'allow';
+      window.dispatchEvent(new MessageEvent('message', { data: { ...window.__live, html: t.innerHTML, e2e: true } }));
+      return !old.isConnected;
+    }, change);
+    assert(drawn, 'the card was not drawn again, so this proves nothing');
+    await pause(50);
+  };
+  const keeps = async (sel, what) => {
+    // At its end, where the page stays as the card is drawn again.
+    await onPage(() => (document.body.scrollTop = document.body.scrollHeight));
+    const was = await focusOn(sel, what);
+    await redraw();
+    const now = await keyboard(sel);
+    assert(now.is, `${what}: the card drawn again took the keyboard from it, to ${now.on}`);
+    assert(Math.abs(now.y - was.y) <= 1, `${what}: the card drawn again moved it from ${was.y} to ${now.y}`);
+  };
+  /** The redraw leaves the keyboard on no control, and Enter answers nothing. */
+  const lets = async (sel, change, what) => {
+    await focusOn(sel, what);
+    const from = eventMark(ctx);
+    await redraw(change);
+    const now = await keyboard();
+    assert(now.on === 'body', `${what}: the keyboard is on ${now.on}`);
+    await ctx.page.keyboard.press('Enter');
+    await pause(500);
+    const answers = events(ctx.s, ctx.id).filter((e) => e.i >= from && /-answered$/.test(e.event));
+    assert(!answers.length, `${what}: Enter answered ${JSON.stringify(answers)}`);
+    // The card as it is, for what comes next.
+    await redraw();
+  };
+  const inLive = () => onPage(() => !!document.querySelector('#chat-live .msg.user'));
+  const logRead = () => waitFor('the log to be read again', async () => !(await inLive()), 15_000);
+
+  await chatHere(await openTranscript(ctx));
+  // The first tool call in a log draws the whole page again. After this one, only what changed is.
+  await send(await transcript(ctx), 'Run a command that needs permission.');
+  await waitInTranscript(ctx, `${WAITING_CARD} button[data-perm="deny"]`, 'the first permission card');
+  await click(ctx, `${WAITING_CARD} button[data-perm="deny"]`);
+  await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+  await waitFor('the first turn in the logged conversation', async () => onPage(() => !!document.querySelector('.conversation .tool') && !document.querySelector('#chat-live .msg')), 15_000);
+  await watchLive();
+  return { pause, onPage, keyboard, focusOn, redraw, keeps, lets, inLive, logRead };
+}
+
 /** What a waiting card of several questions shows now: the questions and buttons in view, its place, and the focus. */
 const askView = async (ctx) =>
   (await transcript(ctx)).$eval(ASK_CARD, (card) => {
@@ -7352,6 +7445,8 @@ const SCENARIOS = [
           await askShows(ctx, 'the questions stacked', { questions: [COLOUR_Q, FRUIT_Q, PLACE_Q] });
           await walks(ASK_CARD, 'the stacked questions', 12, { backs: [0] });
         });
+        await height(480);
+        await redrawKeeps(`${ASK_CARD} [data-ask="submit"]`, 'the question card drawn again with the keyboard on Send answers');
         const from = eventMark(ctx);
         await click(ctx, `${ASK_CARD} [data-ask="submit"]`);
         await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
@@ -7375,6 +7470,8 @@ const SCENARIOS = [
         await click(ctx, `${card} button[data-deny-note="cancel"]`);
         await pause(1_500);
         await walks(card, 'the permission card', 6);
+        await height(480);
+        await redrawKeeps(`${card} button[data-perm="allow"]`, 'the permission card drawn again with the keyboard on Allow');
         await click(ctx, `${card} button[data-deny-note="open"]`);
         await (await transcript(ctx)).fill(`${card} input[data-deny-text]`, 'Not now.');
         await walks(card, 'the permission card with its note open', 10);
@@ -7402,6 +7499,116 @@ const SCENARIOS = [
           if (was.maximized) win.maximize();
         }, size);
       }
+    },
+  },
+  {
+    // A waiting card drawn again keeps the keyboard on the control it was on (SA-508). It never goes to another request's
+    // card, an answered one or another button, which the user's next Enter would press unread, nor out of another part
+    // of the window.
+    name: 'card-focus-kept-permission',
+    prompt: 'E2E the keyboard on a permission card drawn again',
+    async run(ctx) {
+      const { pause, onPage, keyboard, focusOn, redraw, keeps, lets, inLive, logRead } = await cardRedraws(ctx);
+      const card = WAITING_CARD;
+      // A permission card. First the redraw the extension makes by itself: the log read again soon after the card opens.
+      const from = eventMark(ctx);
+      await send(await transcript(ctx), 'Run a command that needs permission.');
+      await waitInTranscript(ctx, `${card} button[data-perm="allow"]`, 'the permission card');
+      const allow = `${card} button[data-perm="allow"]`;
+      await focusOn(allow, 'Allow as the card opens');
+      await onPage((s) => (document.querySelector(s).dataset.e2eOld = '1'), allow);
+      assert(await inLive(), 'the log was read again before Allow had the keyboard, so this proves nothing');
+      await logRead();
+      const reread = await keyboard(allow);
+      assert(!(await onPage((s) => document.querySelector(s).dataset.e2eOld, allow)), 'the log read again did not draw the card again, so this proves nothing');
+      assert(reread.is, `the log read again took the keyboard from Allow, to ${reread.on}`);
+      await pause(1_000);
+      await keeps(allow, 'Allow');
+      await keeps(`${card} button[data-perm="deny"]`, 'Deny');
+      await keeps(`${card} button[data-deny-note="open"]`, 'Deny with note');
+      await lets(allow, { other: true }, 'another request in its place');
+      await lets(allow, { next: true }, 'the request answered, and another one waiting');
+      await lets(allow, { answered: true }, 'the request answered');
+      // The note box's own buttons, which are drawn hidden.
+      await click(ctx, `${card} button[data-deny-note="open"]`);
+      await (await transcript(ctx)).fill(`${card} input[data-deny-text]`, 'Not now.');
+      await keeps(`${card} button[data-deny-note="send"]`, "the note's Deny");
+      await keeps(`${card} button[data-deny-note="cancel"]`, "the note's Cancel");
+      await click(ctx, `${card} button[data-deny-note="cancel"]`);
+      // With the keyboard elsewhere in the window, the page does not take it back.
+      await focusOn(allow, 'Allow before the activity bar');
+      assert(await focusActivityBar(ctx), 'the activity bar did not take the keyboard');
+      const inBar = () => ctx.page.evaluate(() => !!document.activeElement?.closest('.part.activitybar'));
+      await redraw();
+      await pause(500);
+      assert(await inBar(), `the card drawn again took the keyboard out of the activity bar, to ${await workbenchActive(ctx)}`);
+      // The control still works: Enter on it answers.
+      await focusOn(`${card} button[data-perm="deny"]`, 'Deny');
+      await redraw();
+      await ctx.page.keyboard.press('Enter');
+      const answer = await waitEvent(ctx.s, ctx.id, 'permission-answered', (e) => e.i >= from, 5_000);
+      assert(answer.behavior === 'deny', `Enter on Deny after a redraw answered ${answer.behavior}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
+    },
+  },
+  {
+    // The same on a question card: Next, the pager, Skip and Send answers.
+    name: 'card-focus-kept-question',
+    prompt: 'E2E the keyboard on a question card drawn again',
+    async run(ctx) {
+      const { pause, onPage, focusOn, redraw, keeps, lets, logRead } = await cardRedraws(ctx);
+      await askThreeAgain(ctx);
+      await logRead();
+      await pause(1_000);
+      await keeps(`${ASK_CARD} .perm-actions [data-ask-nav="next"]`, 'Next');
+      await keeps(`${ASK_CARD} .ask-pager [data-ask-nav="next"]`, "the pager's Next question");
+      await keeps(`${ASK_CARD} [data-ask-skip]`, 'Skip');
+      await lets(`${ASK_CARD} [data-ask-skip]`, { other: true }, 'another question card in its place');
+      await onPage((sel) => {
+        document.querySelectorAll(`${sel} .ask-q`).forEach((q) => q.querySelector('input[data-ask-option]').click());
+        for (let i = 0; i < 2; i++) document.querySelector(`${sel} .ask-pager [data-ask-nav="next"]`).click();
+      }, ASK_CARD);
+      await askShows(ctx, 'the last question with Send answers on', { questions: [PLACE_Q], buttons: ['Send answers', 'Skip'] });
+      const submit = `${ASK_CARD} [data-ask="submit"]`;
+      await keeps(submit, 'Send answers');
+      await focusOn(submit, 'Send answers');
+      await redraw();
+      const from = eventMark(ctx);
+      await ctx.page.keyboard.press('Enter');
+      const sent = await waitEvent(ctx.s, ctx.id, 'question-answered', (e) => e.i >= from, 5_000);
+      assert(sent.behavior === 'allow', `Enter on Send answers after a redraw answered ${sent.behavior}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
+    },
+  },
+  {
+    // The same on an Edit card and a plan card.
+    name: 'card-focus-kept-edit-and-plan',
+    prompt: 'E2E the keyboard on an edit and a plan card drawn again',
+    async run(ctx) {
+      const { pause, keeps, lets, logRead } = await cardRedraws(ctx);
+      const card = WAITING_CARD;
+      // An Edit card: Edit, then allow becomes Allow with my edits in the same place, which must not get the keyboard.
+      await send(await transcript(ctx), 'Edit file notes, please.');
+      await waitInTranscript(ctx, `${card} button[data-perm-diff="edit"]`, 'the card to offer Edit, then allow');
+      await logRead();
+      await pause(1_000);
+      await keeps(`${card} button[data-perm-diff="view"]`, 'View diff');
+      await keeps(`${card} button[data-perm-diff="edit"]`, 'Edit, then allow');
+      await lets(`${card} button[data-perm-diff="edit"]`, { edited: true }, 'Allow with my edits in its place');
+      const from = eventMark(ctx);
+      await click(ctx, `${card} button[data-perm="deny"]`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
+      await pause(2_500);
+
+      // A plan card: its approve button, and its code block, which is a stop of its own.
+      await send(await transcript(ctx), 'Show me a plan card with wide code.');
+      await waitEvent(ctx.s, ctx.id, 'plan-asked');
+      await waitInTranscript(ctx, `${card} .perm-plan pre`, 'the plan card');
+      await logRead();
+      await pause(1_000);
+      await keeps(`${card} button[data-plan-mode="ask"]`, 'Approve and ask me');
+      await keeps(`${card} .perm-plan .copy-code`, "the code block's copy button");
+      await keeps(`${card} .perm-plan pre`, 'the code block');
     },
   },
   {
