@@ -163,9 +163,12 @@ activation, and making it loads nothing.
   at 2,000 items, listing them took about half a second on a busy machine.
 - **A quick pick reports a choice by its place in the list**, looked up in the rows the extension has set by then. So
   when the list changes by itself, for a moment a choice counts only if it can mean one item alone, or is the item whose
-  full key is typed. Otherwise the box stays open and nothing opens. The moment is 300 ms from when VS Code is sent the
-  rows, which is when the extension host is next free, and it ends only after what was waiting has been handled: timed by
-  the clock from the change, it ran out while the host was busy, and an Enter pressed meanwhile opened another item.
+  full key is typed. Otherwise the box stays open and nothing opens. The moment lasts until 300 ms after VS Code has
+  drawn the new rows, not after they were set: with the extension host or the window stuck in between, an Enter on the
+  old rows comes in later than any fixed time. What says they are drawn is `onDidChangeActive`. VS Code 1.123.0 and
+  1.151.1 send it after every change: the first row, then the row the extension made active, if that is another one or
+  none. Without it the moment ends after 5 s. So it can end too early only if the window is stuck for longer than that, or
+  if the user, still on the old rows, moves to the very places it waits for.
 - **The item panel opens links through rules.cjs.** `src/vaultOpen.ts` sends a URL to `classifyOpen` alone, so the
   schemes allowed are core's `ALLOWED_EXTERNAL_SCHEMES`. A `file` or `folder` path first meets SessionsAI's own guard
   (a `:` anywhere but a leading drive letter, a relative path, or a network path is refused), then `classifyOpen`. The

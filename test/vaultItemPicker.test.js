@@ -24,6 +24,7 @@ test.afterEach(async () => {
   ui.warnings.length = 0;
   ui.quickPicks.length = 0;
   ui.refuseSortByLabel = false;
+  ui.stuck = undefined;
 });
 test.after(() => {
   for (const d of temps) {
@@ -65,10 +66,11 @@ function setup(root) {
     const closed = s.picker.open();
     return { qp: ui.quickPicks.at(-1), closed };
   };
-  /** The same, once the vault's items show. */
-  s.openRead = async () => {
+  /** The same, once the vault's items have been on screen for a moment. */
+  s.openRead = async (ms) => {
     const box = s.open();
-    await waitFor(() => !box.qp.busy, 'the vault to be read');
+    await waitFor(() => !box.qp.busy, 'the vault to be read', ms);
+    await settle();
     return box;
   };
   /** Checks that nothing holds the vault any more. */
@@ -111,8 +113,8 @@ const whileBusy = (s, ms, pressed) =>
       busyFor(ms, pressed).then(resolve, reject);
     });
   });
-/** Past the moment after a change in which a choice may have been made on the old rows. */
-const settle = () => new Promise((r) => setTimeout(r, 350));
+/** Until the window has drawn a change, and past the moment after it in which a choice may be meant for the old rows. */
+const settle = () => new Promise((r) => setTimeout(r, 500));
 
 test('the box opens at once and keeps what is typed while the vault is read; a choice opens the item and lets go', async () => {
   const s = setup(await vaultOf());
@@ -334,16 +336,65 @@ test('an Enter pressed while the extension host is busy past the guard, right af
   gone.qp.leave();
 });
 
-test('an Enter that waits while the extension host is busy as the guard ends opens no other item', async () => {
+/**
+ * A box with the user on SA-3 (or in place `n`), the second of SA-2, SA-3, SA-4, SA-1. Then SA-4 goes to the top while the window is
+ * stuck, for longer than the guard would last if it were timed from the change: the user still sees the old rows.
+ */
+async function changedWhileStuck(n = 1) {
+  ui.stuck = undefined;
   const s = setup(await vaultOf());
-  const { qp, closed } = await s.openRead();
-  qp.move(1);
+  const { qp } = await s.openRead();
+  qp.move(n);
+  ui.stuck = [];
   await s.host.updateItem('SA-4', { summary: 'Search sessions again' });
-  await waitFor(() => labels(qp)[0] === 'SA-4', 'the item just changed to come first');
-  // The guard has begun, and runs out in here. From an immediate, so that its timer is up before the Enter is handled.
-  await new Promise((r) => setTimeout(r, 50));
-  await new Promise((resolve, reject) => setImmediate(() => busyFor(600, () => qp.enter(1)).then(resolve, reject)));
-  await closed;
+  await waitFor(() => labels(qp)[0] === 'SA-4' && ui.stuck.length === 1, 'the item just changed to come first');
+  assert.deepEqual(labels(qp), ['SA-4', 'SA-2', 'SA-3', 'SA-1']);
+  await settle();
+  return { s, qp };
+}
+
+test('an Enter on the old rows opens no other item, however late the window draws the new ones', async () => {
+  let { s, qp } = await changedWhileStuck();
+  qp.enter(1);
+  assert.deepEqual(s.opened, [['SA-3', 'open']]);
+
+  // Down to SA-4 first, which is the place SA-3 has in the new rows: that is not yet VS Code's word that they are drawn.
+  ({ s, qp } = await changedWhileStuck());
+  qp.move(2);
+  await settle();
+  qp.enter(2);
+  assert.deepEqual(s.opened, []);
+  // Once they are, and a moment has passed, Enter opens the row the user is on.
+  ui.stuck.shift()();
+  await settle();
+  assert.deepEqual(active(qp), ['SA-3']);
+  qp.enter();
+  assert.deepEqual(s.opened, [['SA-3', 'open']]);
+});
+
+test('two changes the window draws late: the guard lasts until it has drawn both', async () => {
+  // On the first row, so VS Code says the same of both changes: that the user is on the first row.
+  const { s, qp } = await changedWhileStuck(0);
+  await s.host.updateItem('SA-1', { status: 'todo', summary: 'Drag two cards' });
+  await waitFor(() => labels(qp)[0] === 'SA-1' && ui.stuck.length === 2, 'the second change');
+  ui.stuck.shift()();
+  await settle();
+  // SA-4 is first on screen, and SA-1 in the rows of the second change.
+  qp.enter(0);
+  assert.deepEqual(s.opened, []);
+  ui.stuck.shift()();
+  await settle();
+  qp.enter();
+  assert.deepEqual(s.opened, [['SA-1', 'open']]);
+});
+
+test('where VS Code never says it has drawn the new rows, Enter works again after a while', async () => {
+  const { s, qp } = await changedWhileStuck();
+  qp.move(2);
+  qp.enter(2);
+  assert.deepEqual(s.opened, []);
+  await new Promise((r) => setTimeout(r, 5_000));
+  qp.enter(2);
   assert.deepEqual(s.opened, [['SA-3', 'open']]);
 });
 
@@ -377,6 +428,7 @@ test('Enter on the first row as others come first opens none of them, until the 
   // SA-2 is what the user saw first, SA-4 came between, and SA-3 is there now.
   change('SA-4', '2098-01-01T00:00:00.000Z');
   assert.deepEqual(active(qp), ['SA-4']);
+  await new Promise((r) => setTimeout(r, 50));
   change('SA-3', '2099-01-01T00:00:00.000Z');
   assert.deepEqual(active(qp), ['SA-3']);
   qp.enter(0);
@@ -504,7 +556,8 @@ test('the list works where VS Code refuses sortByLabel', async () => {
 test('every item is there in a vault of more than 500', async () => {
   const total = 520;
   const s = setup(await vaultOf(Array.from({ length: total }, (_, i) => ({ summary: `Synthetic ${i + 1}`, status: i < 10 ? 'todo' : 'done', priority: 'low' }))));
-  const { qp, closed } = await s.openRead();
+  // On a busy machine the read alone has taken a minute.
+  const { qp, closed } = await s.openRead(150_000);
   assert.equal(new Set(labels(qp)).size, total);
   qp.type(`synthetic ${total}`);
   assert.deepEqual(labels(qp), [`SA-${total}`]);

@@ -22,32 +22,16 @@ interface PickerRow extends vscode.QuickPickItem {
   row: SearchRow;
 }
 
-/**
- * How long after the list changed by itself a choice may still have been made on the rows before it: VS Code tells the
- * extension the place of the chosen row, not which row it was.
- */
+/** How long a choice may still have been meant for the rows before a change, once VS Code has drawn those after it. */
 const SWAP_MS = 300;
 
 /**
- * Calls `done` once a choice made on the rows before those just set can no longer come in, and returns what cancels that.
- * It is not timed from now by the clock: VS Code is sent the rows only when the extension host is next free, and hands
- * over what was pressed meanwhile only after that. So SWAP_MS starts once the rows are sent, and once it is over, what
- * already waits to be handled is let in first.
+ * How long to wait for VS Code to say it has drawn them, so that the box never refuses a row for good. 1.123.0 and
+ * 1.151.1 say so after every change, also when the user stays on the same row or is on none. What is left is a VS Code
+ * that does not; two changes so close together that it draws them as one; and a report on rows that fewer have replaced
+ * meanwhile, which comes in as no row.
  */
-function afterSwap(done: () => void): () => void {
-  let immediate: NodeJS.Immediate | undefined;
-  let timer = setTimeout(() => {
-    timer = setTimeout(() => {
-      immediate = setImmediate(() => {
-        timer = setTimeout(done, 0);
-      });
-    }, SWAP_MS);
-  }, 0);
-  return () => {
-    clearTimeout(timer);
-    clearImmediate(immediate);
-  };
-}
+const DRAWN_MAX_MS = 5_000;
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -92,12 +76,15 @@ export class VaultItemPicker {
     let rows: SearchRow[] = [];
     /**
      * Set when the list changed by itself, until no choice made before that can come in: what it showed since, the
-     * newest last, and the places VS Code said the user moved to since.
+     * newest last; the places VS Code said the user was on since; and the places it has yet to say because of the
+     * changes, in order (-1 for no row). It says those as it draws the new rows, so after any choice made on the old.
      */
-    let swapped: { shown: Shown[]; moves: Set<number> } | undefined;
-    let cancelSwap: (() => void) | undefined;
-    /** The row the user had moved to went away, and no other has been moved to since. */
-    let gone = false;
+    let swapped: { shown: Shown[]; moves: Set<number>; due: number[] } | undefined;
+    let swapTimer: NodeJS.Timeout | undefined;
+    const endSwapIn = (ms: number): void => {
+      clearTimeout(swapTimer);
+      swapTimer = setTimeout(() => (swapped = undefined), ms);
+    };
     let finished = false;
     let resolve: () => void;
     const closed = new Promise<void>((r) => (resolve = r));
@@ -108,7 +95,7 @@ export class VaultItemPicker {
         return;
       }
       finished = true;
-      cancelSwap?.();
+      clearTimeout(swapTimer);
       if (this.close === finish) {
         this.close = undefined;
       }
@@ -134,10 +121,10 @@ export class VaultItemPicker {
         return;
       }
       const on = qp.activeItems[0]?.row;
-      const moved = !typed && (gone || (on !== undefined && on.key !== rows[0]?.key));
-      cancelSwap?.();
+      // Also when they are on none, since their row went away: they stay on none until they move to one.
+      const moved = !typed && rows.length > 0 && on !== rows[0];
       // Within an earlier change, the place VS Code last named may be one in the rows before it: that is not taken over.
-      const before = typed || !rows.length ? undefined : (swapped ?? { shown: [{ rows, on }], moves: new Set<number>() });
+      const before = typed || !rows.length ? undefined : (swapped ?? { shown: [{ rows, on }], moves: new Set<number>(), due: [] });
       rows = next;
       const items = rows.map((row): PickerRow => ({
         label: row.label,
@@ -148,9 +135,14 @@ export class VaultItemPicker {
         row,
       }));
       const active = moved ? items.find((i) => i.row.key !== undefined && i.row.key === on?.key) : items[0];
-      gone = moved && !active;
-      swapped = before && { shown: [...before.shown, { rows, on: active?.row }], moves: before.moves };
-      cancelSwap = swapped && afterSwap(() => (swapped = undefined));
+      if (before) {
+        // VS Code goes to the first row, then to the one it is told, and says both.
+        const due = active === items[0] ? [0] : [0, active ? items.indexOf(active) : -1];
+        swapped = { shown: [...before.shown, { rows, on: active?.row }], moves: before.moves, due: [...before.due, ...due] };
+        endSwapIn(DRAWN_MAX_MS);
+      } else {
+        swapped = undefined;
+      }
       qp.items = items;
       // Always said, or VS Code would put the user on the first row when theirs is gone.
       qp.activeItems = active ? [active] : [];
@@ -226,9 +218,18 @@ export class VaultItemPicker {
         draw(true);
       }),
       qp.onDidChangeActive((active) => {
-        if (active.length) {
-          gone = false;
-          swapped?.moves.add(rows.indexOf(active[0].row));
+        if (!swapped) {
+          return;
+        }
+        // Whether this is a change's report or a move by the user can't be told for sure, so it counts as a move too. A
+        // move on the old rows passes for the report only if it is to the very place that is due.
+        const place = active.length ? rows.indexOf(active[0].row) : -1;
+        swapped.moves.add(place);
+        if (swapped.due[0] === place) {
+          swapped.due.shift();
+          if (!swapped.due.length) {
+            endSwapIn(SWAP_MS);
+          }
         }
       }),
       host.onDidChangeState((state) => {

@@ -80,6 +80,10 @@ function fakeVscode(ui) {
 /**
  * A quick pick built by hand. As in VS Code, a choice reaches the extension as a place in the list, looked up in the
  * rows it has set by then: `enter(n)` chooses the nth, `enter()` the one the user is on, or none.
+ *
+ * Also as in VS Code 1.123.0 and 1.151.1, the window draws rows the extension set only once that is done, and then says
+ * which row is active: the first one, and after it the one it was told, if that is another or none. While `ui.stuck`
+ * is an array the window is stuck: each draw waits in it, for the test to call.
  */
 function fakeQuickPick(ui) {
   if (ui.failCreate) {
@@ -91,10 +95,42 @@ function fakeQuickPick(ui) {
     return { dispose: () => void on[kind].splice(on[kind].indexOf(fn), 1) };
   };
   const fire = (kind, arg) => [...on[kind]].forEach((fn) => fn(arg));
+  let items = [];
+  let activeItems = [];
+  let sending;
+  const say = (place) => {
+    activeItems = [items[place]].filter(Boolean);
+    fire('active', activeItems);
+  };
+  const send = () => {
+    sending = undefined;
+    const told = items.indexOf(activeItems[0]);
+    const drawn = () => {
+      if (!qp.disposed) {
+        say(0);
+        if (told) {
+          say(told);
+        }
+      }
+    };
+    // From an immediate, so that what the window had sent before comes in first.
+    setImmediate(() => (ui.stuck ? void ui.stuck.push(drawn) : drawn()));
+  };
   const qp = {
     value: '',
-    items: [],
-    activeItems: [],
+    get items() {
+      return items;
+    },
+    set items(rows) {
+      items = rows;
+      sending ??= setTimeout(send, 0);
+    },
+    get activeItems() {
+      return activeItems;
+    },
+    set activeItems(rows) {
+      activeItems = rows;
+    },
     selectedItems: [],
     shown: false,
     disposed: false,
@@ -119,8 +155,7 @@ function fakeQuickPick(ui) {
       fire('value', text);
     },
     move(n) {
-      qp.activeItems = [qp.items[n]];
-      fire('active', qp.activeItems);
+      say(n);
     },
     enter(n = qp.items.indexOf(qp.activeItems[0])) {
       if (n >= 0) {
