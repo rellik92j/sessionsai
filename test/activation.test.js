@@ -14673,6 +14673,65 @@ test('a variable in claudeCommand is filled in for a line quoted here, or the st
   }
 });
 
+test('the agent vault server\'s config path is checked before a start makes anything, and the last check is never silent (SA-535)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const f = vaultFlagFixture('claude-sessions-odd-storage-', 'st${x}y');
+  try {
+    const { state } = f;
+    const GIVE = 'agentVault.giveToSessions';
+    state.config.claudeCommand = 'demo-claude --add-dir ${file}';
+    const { vscode } = await activateWithSidebar(state);
+    vscode.workspace.workspaceFolders = [{ uri: { scheme: 'file', fsPath: f.repo }, name: 'repo' }];
+    state.pick = (items, options) => items.find((i) => i.value === (/folder$/.test(options.title) ? f.repo : undefined)) ?? items[0];
+    const session = { sessionKey: `claude:${f.CLAUDE_ID}` };
+    state.config.continueInNewSessionTarget = 'sameTool';
+    await state.commands['claudeSessions.openTranscript'](session);
+    const panel = state.panels[0];
+    const starts = {
+      Send: () => state.commands['claudeSessions.sendMessage'](session, 'Go on', 'claude', 'same', false),
+      'Continue in New Session': () => state.commands['claudeSessions.continueInNewSession'](session),
+      'New Claude Code Session': () => state.commands['claudeSessions.newClaudeSession'](),
+      'Continue in terminal': () => panel.onMessage({ command: 'chatToTerminal' }),
+    };
+    const why = /^Claude Code was not started\. The claudeSessions\.claudeCommand setting has \$\{file\}\. .* write \$\{env:NAME\} in the setting/;
+    const run = async (what) => {
+      await starts[what]();
+      const t = state.terminals.pop();
+      if (t) t.terminal.exitStatus = { code: 0 };
+      return t?.shellArgs;
+    };
+    const made = () => ['mcp', 'agent-vault-sessions'].filter((d) => fs.existsSync(path.join(f.storage, d)));
+
+    for (const what of Object.keys(starts)) {
+      assert.equal(await run(what), undefined, what);
+      assert.equal(state.errors.length, 1, what);
+      assert.match(state.errors.pop(), why, what);
+      assert.deepEqual(made(), [], what);
+    }
+
+    // With the server off nothing needs quoting: the array, as before. The setting is read last for the server's file.
+    let reads = 0;
+    let onAt = Infinity;
+    Object.defineProperty(state.config, GIVE, { get: () => ++reads >= onAt, configurable: true, enumerable: true });
+    for (const what of Object.keys(starts)) {
+      reads = 0;
+      onAt = Infinity;
+      assert.deepEqual((await run(what))?.slice(0, 2), ['--add-dir', '${file}'], what);
+      // Turned on after the checks: only claudeShell, the last one, sees the path.
+      onAt = reads;
+      reads = 0;
+      assert.equal(await run(what), undefined, what);
+      assert.equal(state.errors.length, 1, what);
+      assert.match(state.errors.pop(), why, what);
+      assert.deepEqual(made().slice(0, 1), ['mcp'], `${what} got past the checks`);
+      await waitFor(() => made().length === 2, 'the record');
+      for (const d of made()) fs.rmSync(path.join(f.storage, d), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  } finally {
+    await deactivateBundle();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test('a Windows app alias, which cannot be read, starts Claude Code as before (SA-532)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
   const f = vaultFlagFixture('claude-sessions-alias-', 'storage');
   const realStat = fs.statSync;

@@ -79,7 +79,8 @@ export interface ClaudeCommandEnv extends CommandEnv {
  *
  * `filled` and `unfilled` are for a line quoted here (claudeShell), and there on Windows only, when the setting's words
  * after the first have a `${`: `filled` is `args` with VS Code's variables filled in, or `unfilled` the first variable
- * whose value is not certain here, with which no line can be quoted.
+ * whose value is not certain here, with which no line can be quoted. `several` is set when naming the folder would make it
+ * certain: a folder variable with no name, and several folders open.
  */
 export interface ClaudeCommand {
   kind: 'direct' | 'npm' | 'script';
@@ -88,7 +89,7 @@ export interface ClaudeCommand {
   file?: string;
   cwd?: string;
   filled?: string[];
-  unfilled?: string;
+  unfilled?: { variable: string; several?: true };
 }
 
 export function claudeCommand(setting: string | undefined, env: ClaudeCommandEnv): ClaudeCommand {
@@ -130,9 +131,9 @@ function fillWords(words: readonly string[], env: ClaudeCommandEnv, lead: readon
  * braces in pairs. When VS Code has an error for one, it leaves the whole word as it was written. A value is taken as it
  * is: a `${` in it is text.
  */
-function fillWord(word: string, env: ClaudeCommandEnv): string | { unfilled: string } {
+function fillWord(word: string, env: ClaudeCommandEnv): string | Required<Pick<ClaudeCommand, 'unfilled'>> {
   let text = '';
-  let unfilled: string | undefined;
+  let unfilled: ClaudeCommand['unfilled'];
   for (let at = 0; at < word.length; ) {
     const end = variableEnd(word, at);
     if (end === undefined) {
@@ -144,13 +145,17 @@ function fillWord(word: string, env: ClaudeCommandEnv): string | { unfilled: str
       return word;
     }
     if (value === undefined) {
-      unfilled ??= word.slice(at, end);
+      const variable = word.slice(at, end);
+      unfilled ??= { variable, ...(env.folders.length > 1 && FOLDER_UNNAMED.test(variable) ? { several: true } : {}) };
     }
     text += value ?? '';
     at = end;
   }
   return unfilled === undefined ? text : { unfilled };
 }
+
+/** A variable for the window's folder that does not say which one. */
+const FOLDER_UNNAMED = /^\$\{(?:workspaceFolder|workspaceRoot|cwd|workspaceFolderBasename|workspaceRootFolderName):?\}$/;
 
 /** Where the variable that starts at `at` ends, or undefined when none does. */
 function variableEnd(word: string, at: number): number | undefined {
@@ -323,11 +328,16 @@ function needsQuotingHere(arg: string): boolean {
   return arg.includes('${') || (arg.startsWith('"') && arg.endsWith('"') && /[ \t]/.test(arg));
 }
 
-/** Why a start whose line must be quoted here cannot have `variable` in the setting (ClaudeCommand.unfilled). */
-function unfilledRefusal(variable: string): string {
+/**
+ * Why a start whose line must be quoted here cannot have this variable in the setting (ClaudeCommand.unfilled), and what
+ * to write instead. The setting is split at spaces, quotes or not, so a value that may have one goes in `${env:NAME}`.
+ */
+function unfilledRefusal({ variable, several }: NonNullable<ClaudeCommand['unfilled']>): string {
   return (
     `Claude Code was not started. The claudeSessions.claudeCommand setting has ${variable}. ` +
-    "SessionsAI has to fill it in itself for this start, and can't tell what VS Code would put there. Write the value itself in the setting instead."
+    "SessionsAI has to fill it in itself for this start, and can't tell what VS Code would put there. " +
+    (several ? `Several folders are open, so name the one you mean: ${variable.replace(/:?\}$/, ':name}')}. If its name has a space, put` : 'Put') +
+    ' the value in an environment variable, write ${env:NAME} in the setting instead, and restart VS Code.'
   );
 }
 
@@ -408,6 +418,8 @@ export interface ClaudeStart {
   messageFile?: boolean;
   /** The folder of the `--settings` file, for a worker. */
   settingsDir?: string;
+  /** The folder of the `--mcp-config` file, when the start may get the agent vault server. A script then goes without it. */
+  mcpConfigDir?: string;
 }
 
 /**
@@ -417,7 +429,7 @@ export interface ClaudeStart {
  */
 export function claudeStartRefusal(command: ClaudeCommand, start: ClaudeStart, tempDir: string): string | undefined {
   if (command.kind !== 'script') {
-    const given = [start.agent, start.model, start.effort, start.name, start.message, start.settingsDir];
+    const given = [start.agent, start.model, start.effort, start.name, start.message, start.settingsDir, start.mcpConfigDir];
     const quoteHere = command.kind === 'npm' || given.some((a) => a !== undefined && needsQuotingHere(a));
     return quoteHere && command.unfilled !== undefined ? unfilledRefusal(command.unfilled) : undefined;
   }

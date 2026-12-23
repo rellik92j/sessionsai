@@ -81,6 +81,8 @@ export class VaultInjection {
   private readonly said = new Set<string>();
   /** The personal-vault question for a folder, asked once per window: its answer. */
   private readonly asked = new Map<string, Promise<boolean>>();
+  /** The folders that question was answered no for: they get no server in this window. */
+  private readonly declined = new Set<string>();
   private version?: EmbedVersion | null;
 
   constructor(
@@ -135,6 +137,7 @@ export class VaultInjection {
         ),
       ).then(async (choice) => {
         if (choice !== USE) {
+          this.declined.add(key);
           this.log(`Agent vault server: ${folder} was not confirmed, so no session gets it in this window.`);
           return false;
         }
@@ -215,6 +218,22 @@ export class VaultInjection {
   }
 
   /**
+   * The folder file() would write in if a start now may get the server, for a check of the command line before anything
+   * is made (SA-535); undefined when it gets none. Asks, says and writes nothing.
+   */
+  fileFolder(): string | undefined {
+    const { on, folder } = this.settings();
+    const state = on ? vaultFolderState(folder, probe) : 'empty';
+    const may = state === 'ok' || (state === 'no-protocol' && !this.declined.has(folderKey(folder)));
+    return may ? this.configDir() : undefined;
+  }
+
+  private configDir(): string | undefined {
+    const storage = this.context.globalStorageUri?.fsPath;
+    return storage ? path.join(storage, 'mcp') : undefined;
+  }
+
+  /**
    * For the terminal commands: the config written to a file under the extension's global storage (content-addressed,
    * so two windows never half-write one file a starting claude reads), after the personal-vault question if it is
    * due. Undefined when nothing is to be given.
@@ -245,12 +264,11 @@ export class VaultInjection {
   private write(r: VaultInjectionValue, sync: true): VaultConfigFile | undefined;
   private write(r: VaultInjectionValue): Promise<VaultConfigFile | undefined>;
   private write(r: VaultInjectionValue, sync = false): VaultConfigFile | undefined | Promise<VaultConfigFile | undefined> {
-    const storage = this.context.globalStorageUri?.fsPath;
-    if (!storage) {
+    const dir = this.configDir();
+    if (!dir) {
       this.log('Agent vault server: no global storage folder to write its config in.');
       return sync ? undefined : Promise.resolve(undefined);
     }
-    const dir = path.join(storage, 'mcp');
     const file = path.join(dir, mcpConfigFileName(r.json));
     const failed = (err: unknown) => {
       this.sayOnce('write', `Its config file could not be written: ${(err as Error).message}`);

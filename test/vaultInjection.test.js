@@ -346,6 +346,27 @@ test('fileNow: the same content-addressed file as file(), written at once; nothi
   }
 });
 
+test('fileFolder: the folder of the file a start may get, with nothing asked, said or written; none when it gets none (SA-535)', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    const { settings } = t.state;
+    settings['agentVault.folder'] = path.join(t.root, 'gone');
+    assert.equal(t.inj.fileFolder(), undefined, 'not a vault');
+    settings['agentVault.folder'] = t.vault(false);
+    const dir = path.join(t.root, 'storage', 'mcp');
+    assert.equal(t.inj.fileFolder(), dir, 'it may, once the question is answered');
+    assert.deepEqual([t.state.warnings, t.logs, fs.existsSync(dir)], [[], [], false]);
+    assert.equal(await t.inj.file(), undefined);
+    assert.equal(t.inj.fileFolder(), undefined, 'answered no');
+    settings['agentVault.folder'] = t.vault(true);
+    assert.equal(path.dirname((await t.inj.file()).path), t.inj.fileFolder());
+    settings['agentVault.giveToSessions'] = false;
+    assert.equal(t.inj.fileFolder(), undefined, 'off');
+  } finally {
+    t.done();
+  }
+});
+
 test('the warnings name no single tool, and an unsafe config path is said once', async () => {
   const t = setup({ 'agentVault.giveToSessions': true });
   try {

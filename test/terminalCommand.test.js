@@ -371,17 +371,21 @@ test('a variable that cannot be filled in refuses a line quoted here, and no oth
     ['--add-dir ${workspaceFolder}', '${workspaceFolder}', several],
     ['${workspaceFolderBasename}', '${workspaceFolderBasename}', several],
     ['${cwd}', '${cwd}', { folders: [] }],
+    // Several folders, but a name would not help.
+    ['${file}', '${file}', { ...several }],
   ]) {
     const direct = withSetting('direct', words, opts);
     const npmShim = withSetting('npm', words, opts);
-    const why = `Claude Code was not started. The claudeSessions.claudeCommand setting has ${named}. SessionsAI has to fill it in itself for this start, and can't tell what VS Code would put there. Write the value itself in the setting instead.`;
-    for (const start of [{ message: 'Why is ${name} empty?' }, { agent: '"a b"' }, { model: 'a${b}' }, { name: 'SA-1 worker: ${x}' }]) {
+    // What to write instead: the folder's name when that is all that is missing, else an environment variable.
+    const put = opts === several ? `Several folders are open, so name the one you mean: ${named.slice(0, -1)}:name}. If its name has a space, put` : 'Put';
+    const why = `Claude Code was not started. The claudeSessions.claudeCommand setting has ${named}. SessionsAI has to fill it in itself for this start, and can't tell what VS Code would put there. ${put} the value in an environment variable, write \${env:NAME} in the setting instead, and restart VS Code.`;
+    for (const start of [{ message: 'Why is ${name} empty?' }, { agent: '"a b"' }, { model: 'a${b}' }, { name: 'SA-1 worker: ${x}' }, { mcpConfigDir: 'C:\\st${x}y\\mcp' }]) {
       assert.equal(claudeStartRefusal(direct, start, TEMP), why);
       const args = Object.values(start);
       assert.throws(() => claudeShell(direct, args, 'win32'), { message: why });
     }
     // Nothing on the line needs quoting: the array, as before. npm's is always quoted here.
-    const plain = { agent: 'x-worker', model: 'opus', name: 'Continued: A b', message: 'Say "hi"', settingsDir: 'C:\\a b' };
+    const plain = { agent: 'x-worker', model: 'opus', name: 'Continued: A b', message: 'Say "hi"', settingsDir: 'C:\\a b', mcpConfigDir: 'C:\\a b\\mcp' };
     assert.equal(claudeStartRefusal(direct, plain, TEMP), undefined);
     assert.deepEqual(claudeShell(direct, ['Say "hi"'], 'win32').shellArgs, [...words.split(' '), 'Say "hi"']);
     assert.equal(claudeStartRefusal(npmShim, {}, TEMP), why);
