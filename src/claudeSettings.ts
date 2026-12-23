@@ -98,16 +98,18 @@ export interface ModelReport {
 }
 
 /**
- * The full model each alias `claude --model` takes stands for, copied by hand from Claude Code 2.1.336's own model
- * catalog for Anthropic's API (its alias resolver falls back to these when its served catalog names none). Claude Code
- * can point an alias elsewhere without a release of this extension: a newer catalog, another provider, or the
- * ANTHROPIC_DEFAULT_<FAMILY>_MODEL variable, which wins here too. So this is only the fallback for a model no chat has
- * reported yet: once a chat reports its model, an alias key is matched by family (aliasKeyMatches). Refresh it when a
- * Claude Code release moves an alias: a chat started with `--model <alias>` reports the full name in its `init`.
+ * The full model each alias `claude --model` takes stands for on Anthropic's API, each checked against Claude Code
+ * 2.1.354 (SA-483; docs/dev/claude-stream-json.md section 16a has the check, to run again for a newer version). 2.1.347
+ * still had `opus` and `sonnet` on the 5.5 models, and by its changelog an Enterprise plan stays there until an admin
+ * turns the 5.6 ones on; the same section says what is then shown wrong. Claude Code can point an alias elsewhere
+ * without a release of this extension: a newer catalog, another provider, or the ANTHROPIC_DEFAULT_<FAMILY>_MODEL
+ * variable, which wins here too. So this is only the fallback for a model no chat has reported yet: once a chat
+ * reports its model, an alias key is matched by family (aliasKeyMatches). Refresh it when a Claude Code release moves
+ * an alias.
  */
 export const ALIAS_MODELS: Readonly<Record<string, string>> = {
-  opus: 'claude-opus-5-5',
-  sonnet: 'claude-sonnet-5-5',
+  opus: 'claude-opus-5-6',
+  sonnet: 'claude-sonnet-5-6',
   haiku: 'claude-haiku-5-5',
   fable: 'claude-fable-5-2',
 };

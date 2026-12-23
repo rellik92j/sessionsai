@@ -6,7 +6,9 @@
 // Edits (SA-436): the status, priority, assignee and label chips ask the host for its pickers; the summary and the
 // description are edited here and sent with the text they started from, so the host can tell whether another writer
 // changed them meanwhile. The editors are kept as DOM nodes outside render()'s string and put back after each redraw,
-// so a live update never loses what is being typed; their drafts are saved with setState too.
+// so a live update never loses what is being typed; their drafts are saved with setState too. Each draft keeps the
+// folder of the vault it was started in (SA-482) and is sent with it: after a change of the folder setting the same key
+// can name another item, so the editor says where the text came from and the host asks before it writes it there.
 (function () {
   const vscode = acquireVsCodeApi();
   const saved = vscode.getState() || {};
@@ -16,12 +18,14 @@
   let state = null;
   /** The last item drawn, kept under the "no longer in the vault" notice. */
   let lastModel = null;
-  /** The drafts being edited: { text, base } for the summary and the description, or null. */
+  /** The drafts being edited: { text, base, root } for the summary and the description, or null. */
   // The comment being written (SA-454) is a plain string: comments only append, so it has no text to start from.
   const drafts = {
     summary: saved.drafts?.summary || null,
     description: saved.drafts?.description || null,
     comment: typeof saved.drafts?.comment === 'string' ? saved.drafts.comment : '',
+    /** The vault the comment was started in; null while the box is empty. */
+    commentRoot: saved.drafts?.commentRoot || null,
   };
   /** Edits waiting for the host's answer: op -> true. */
   const busy = {};
@@ -243,6 +247,9 @@
   function descriptionBody(m, live) {
     const rendered = m.descriptionHtml ? `<div class="md">${m.descriptionHtml}</div>` : '<div class="none">No description.</div>';
     if (!live) return rendered;
+    if (drafts.description && fromOtherVault(drafts.description.root)) {
+      return `<div class="slot" data-slot="description"></div><div class="on-disk"><div class="on-disk-head"><i class="codicon codicon-warning"></i>The description in the vault open now:</div>${rendered}</div>`;
+    }
     if (drafts.description) {
       // The editor; under it, when the description changed on disk since the editor opened, the text there now.
       const changed = norm(m.descriptionSource) !== norm(drafts.description.base);
@@ -327,6 +334,15 @@
   /** Text as core stores it, for "changed on disk" checks: LF line endings and no surrounding whitespace. */
   const norm = (s) => String(s ?? '').replace(/\r\n?/g, '\n').trim();
 
+  /** Whether text started in the vault at `root` is now shown on another vault's item. */
+  const fromOtherVault = (root) => state?.kind === 'open' && root !== state.root;
+
+  /** The line under an editor whose text was started in another vault, or ''. */
+  const otherVaultLine = (field, root) =>
+    fromOtherVault(root)
+      ? `<div class="other-vault" role="status" data-other-vault="${field}"><i class="codicon codicon-warning"></i><span>You started this in another vault${root ? ` (${esc(root)})` : ''}. The panel now shows ${esc(state.model.key)} in ${esc(state.root)}.</span></div>`
+      : '';
+
   const el = (tag, attrs, html) => {
     const e = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
@@ -374,11 +390,12 @@
       node.querySelectorAll('[data-editor^="save"]').forEach((b) => (b.disabled = saving));
       node.classList.toggle('busy', saving);
       const note = field === 'summary' ? summaryNote : descNote;
-      note.innerHTML = errors[field]
+      const said = errors[field]
         ? `<span class="edit-error" role="alert" data-error="${field}"><i class="codicon codicon-error"></i>${esc(errors[field])}</span>`
         : notes[field]
           ? `<span class="note-text">${esc(notes[field])}</span>`
           : '';
+      note.innerHTML = otherVaultLine(field, drafts[field].root) + said;
       if (hadFocus) {
         input.focus({ preventScroll: true });
         try {
@@ -418,7 +435,8 @@
     if (composerActions.innerHTML !== html) composerActions.innerHTML = html;
     commentInput.readOnly = sending;
     composer.classList.toggle('busy', sending);
-    const note = errors.comment ? `<span class="edit-error" role="alert" data-error="comment"><i class="codicon codicon-error"></i>${esc(errors.comment)}</span>` : '';
+    const refused = errors.comment ? `<span class="edit-error" role="alert" data-error="comment"><i class="codicon codicon-error"></i>${esc(errors.comment)}</span>` : '';
+    const note = (commentInput.value.trim() ? otherVaultLine('comment', drafts.commentRoot) : '') + refused;
     if (composerNote.innerHTML !== note) composerNote.innerHTML = note;
   }
 
@@ -446,10 +464,13 @@
     busy.comment = true;
     errors.comment = '';
     drawComposer();
-    vscode.postMessage({ type: 'addComment', body });
+    vscode.postMessage({ type: 'addComment', body, root: drafts.commentRoot });
   }
 
   commentInput.addEventListener('input', () => {
+    // The first text in an empty box ties it to the vault shown now; more typing does not move it to another.
+    if (!commentInput.value.trim()) drafts.commentRoot = null;
+    else if (!drafts.comment.trim()) drafts.commentRoot = state?.root ?? null;
     drafts.comment = commentInput.value;
     save();
     drawComposer();
@@ -465,7 +486,7 @@
     if (state?.kind !== 'open' || drafts[field]) return;
     const m = state.model;
     const base = field === 'summary' ? m.summary : m.descriptionSource;
-    drafts[field] = { text: base, base };
+    drafts[field] = { text: base, base, root: state.root };
     errors[field] = '';
     notes[field] = '';
     save();
@@ -493,7 +514,7 @@
     errors[field] = '';
     notes[field] = '';
     render();
-    vscode.postMessage({ type: field === 'summary' ? 'saveSummary' : 'saveDescription', text: d.text, base: d.base });
+    vscode.postMessage({ type: field === 'summary' ? 'saveSummary' : 'saveDescription', text: d.text, base: d.base, root: d.root });
   }
 
   let previewN = 0;
@@ -545,6 +566,7 @@
       if (msg.outcome === 'saved') {
         commentInput.value = '';
         drafts.comment = '';
+        drafts.commentRoot = null;
         errors.comment = '';
         save();
       } else if (msg.outcome === 'failed') {

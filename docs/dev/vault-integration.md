@@ -78,8 +78,8 @@ the user's personal vault are two folders, chosen by `VAULT_DIR` for the server 
 - **Renderer** (`src/renderer`). React, with no Node (`contextIsolation`, `sandbox`, `nodeIntegration: false`) and a
   strict CSP. Views: board, backlog table, agenda, calendar, item detail with a tiptap editor, history, scratch pad,
   trash, Jira settings, mapping and push, command palette. It works from one snapshot of the whole vault (projects,
-  up to 500 items, scratch notes, git status, trash count), and every write answers with a fresh snapshot that
-  replaces it.
+  every item (up to 500 before v0.13.1), scratch notes, git status, trash count), and every write answers with a
+  fresh snapshot that replaces it.
 
 ### 2.4 What the renderer needs from main
 

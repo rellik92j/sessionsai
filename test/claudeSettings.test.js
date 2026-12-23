@@ -81,8 +81,8 @@ test('a mode the picker has no entry for is kept by its CLI name; one Claude Cod
   // `permissions` of the wrong kind.
   assert.equal(claudeDefaults(FILES, {}, files({ [FILES.user]: { permissions: 'plan' } })).mode, undefined);
   // A model that could read as a flag, or effort of the wrong kind, is skipped too.
-  assert.deepEqual(claudeDefaults(FILES, {}, files({ [FILES.project]: { model: '--evil', effortLevel: 7 }, [FILES.user]: { model: 'claude-opus-5-5[1m]', effortLevel: 'xhigh' } })), {
-    model: { value: 'claude-opus-5-5[1m]', source: 'user' },
+  assert.deepEqual(claudeDefaults(FILES, {}, files({ [FILES.project]: { model: '--evil', effortLevel: 7 }, [FILES.user]: { model: 'claude-opus-5-6[1m]', effortLevel: 'xhigh' } })), {
+    model: { value: 'claude-opus-5-6[1m]', source: 'user' },
     effort: { value: 'xhigh', source: 'user' },
   });
 });
@@ -117,27 +117,27 @@ const perModel = (map) => ({ modelSettings: Object.fromEntries(Object.entries(ma
 
 test('a per-model effort under modelSettings is the default for that model, the top-level one for the rest', () => {
   // Per-model only: it gives that model's effort, and no top-level one for the rest.
-  let d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ 'claude-opus-5-5': 'high' }) }));
-  assert.deepEqual(effortForModel(d, 'claude-opus-5-5', {}), { value: 'high', source: 'user', key: 'claude-opus-5-5' });
-  assert.equal(effortForModel(d, 'claude-sonnet-5-5', {}), undefined);
+  let d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ 'claude-opus-5-6': 'high' }) }));
+  assert.deepEqual(effortForModel(d, 'claude-opus-5-6', {}), { value: 'high', source: 'user', key: 'claude-opus-5-6' });
+  assert.equal(effortForModel(d, 'claude-sonnet-5-6', {}), undefined);
   assert.equal(d.effort, undefined);
   // Top-level only, in a project file: every model.
   d = claudeDefaults(FILES, {}, files({ [FILES.project]: { effortLevel: 'medium' } }));
   assert.equal(d.effortLayers, undefined);
-  assert.deepEqual(effortForModel(d, 'claude-opus-5-5', {}), { value: 'medium', source: 'project' });
+  assert.deepEqual(effortForModel(d, 'claude-opus-5-6', {}), { value: 'medium', source: 'project' });
   assert.deepEqual(effortForModel(d, undefined, {}), { value: 'medium', source: 'project' });
   // Both, in the one file (the case from the bug): the per-model value for its model, the top-level one for another.
-  d = claudeDefaults(FILES, {}, files({ [FILES.project]: { effortLevel: 'medium', ...perModel({ 'claude-opus-5-5': 'high' }) } }));
-  assert.deepEqual(effortForModel(d, 'claude-opus-5-5', {}), { value: 'high', source: 'project', key: 'claude-opus-5-5' });
-  assert.deepEqual(effortForModel(d, 'claude-sonnet-5-5', {}), { value: 'medium', source: 'project' });
+  d = claudeDefaults(FILES, {}, files({ [FILES.project]: { effortLevel: 'medium', ...perModel({ 'claude-opus-5-6': 'high' }) } }));
+  assert.deepEqual(effortForModel(d, 'claude-opus-5-6', {}), { value: 'high', source: 'project', key: 'claude-opus-5-6' });
+  assert.deepEqual(effortForModel(d, 'claude-sonnet-5-6', {}), { value: 'medium', source: 'project' });
   assert.deepEqual(effortForModel(d, 'opus', {}).value, 'high', 'the alias is the model it stands for');
   assert.deepEqual(effortForModel(d, 'sonnet', {}).value, 'medium');
   assert.deepEqual(effortForModel(d, undefined, {}).value, 'medium', 'no model known: the top-level value');
   // The same in the user's file: its top-level value counts for an older model only (SA-235).
-  d = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'medium', ...perModel({ 'claude-opus-5-5': 'high' }) } }));
-  assert.deepEqual(effortForModel(d, 'opus', {}), { value: 'high', source: 'user', key: 'claude-opus-5-5' });
+  d = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'medium', ...perModel({ 'claude-opus-5-6': 'high' }) } }));
+  assert.deepEqual(effortForModel(d, 'opus', {}), { value: 'high', source: 'user', key: 'claude-opus-5-6' });
   assert.deepEqual(effortForModel(d, 'claude-sonnet-4-6', {}), { value: 'medium', source: 'user' });
-  assert.equal(effortForModel(d, 'claude-sonnet-5-5', {}), undefined);
+  assert.equal(effortForModel(d, 'claude-sonnet-5-6', {}), undefined);
   // A per-model value for another model only.
   d = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'low', ...perModel({ 'claude-haiku-5-5': 'max' }) } }));
   assert.deepEqual(effortForModel(d, 'claude-opus-4-6', {}), { value: 'low', source: 'user' });
@@ -169,7 +169,7 @@ test("the user's top-level effortLevel is the default for an older model only, n
     }
   }
   // Newer models start at their own default, which is not known here: no level is claimed.
-  for (const model of ['claude-opus-5-5', 'opus', 'opus[1m]', 'sonnet', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2', 'claude-opus-5-6', 'best', 'opusplan']) {
+  for (const model of ['claude-opus-5-6', 'opus', 'opus[1m]', 'sonnet', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2', 'claude-opus-5-7', 'best', 'opusplan']) {
     assert.equal(effortForModel(d, model, {}), undefined, model);
   }
   // A name that looks like a Claude model but does not read as one, and no model known: not claimed either.
@@ -182,7 +182,7 @@ test("the user's top-level effortLevel is the default for an older model only, n
   // A top-level value in any other file counts for every model, newer ones included.
   for (const file of [FILES.managed[0], FILES.local, FILES.project]) {
     const e = claudeDefaults(FILES, {}, files({ [file]: { effortLevel: 'high' }, [FILES.user]: { effortLevel: 'low' } }));
-    assert.equal(effortForModel(e, 'claude-opus-5-5', {}).value, 'high', file);
+    assert.equal(effortForModel(e, 'claude-opus-5-6', {}).value, 'high', file);
     assert.equal(effortForModel(e, 'claude-opus-4-6', {}).value, 'high', file);
   }
 });
@@ -218,33 +218,58 @@ test("on an install Claude Code pins, the pinned models keep their own effort ov
 
 test('CLAUDE_CODE_EFFORT_LEVEL wins over a per-model effort', () => {
   const env = { CLAUDE_CODE_EFFORT_LEVEL: 'low' };
-  const d = claudeDefaults(FILES, env, files({ [FILES.user]: { effortLevel: 'medium', ...perModel({ 'claude-opus-5-5': 'high' }) } }));
-  assert.deepEqual(effortForModel(d, 'claude-opus-5-5', env), { value: 'low', source: 'env' });
+  const d = claudeDefaults(FILES, env, files({ [FILES.user]: { effortLevel: 'medium', ...perModel({ 'claude-opus-5-6': 'high' }) } }));
+  assert.deepEqual(effortForModel(d, 'claude-opus-5-6', env), { value: 'low', source: 'env' });
 });
 
 test('modelSettings keys match by the full name, an alias, and a [1m] suffix, in any case', () => {
-  for (const key of ['claude-opus-5-5', 'opus', 'opus[1m]', 'claude-opus-5-5[1m]', 'Claude-Opus-5-5']) {
+  for (const key of ['claude-opus-5-6', 'opus', 'opus[1m]', 'claude-opus-5-6[1m]', 'Claude-Opus-5-6']) {
     const d = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'medium', ...perModel({ [key]: 'xhigh' }) } }));
-    for (const model of ['claude-opus-5-5', 'opus', 'claude-opus-5-5[1m]', 'opus[1m]']) {
+    for (const model of ['claude-opus-5-6', 'opus', 'claude-opus-5-6[1m]', 'opus[1m]']) {
       assert.deepEqual(effortForModel(d, model, {}), { value: 'xhigh', source: 'user', key }, `${key} / ${model}`);
     }
     assert.equal(effortForModel(d, 'claude-opus-4-8', {}).value, 'medium', `${key}: another Opus is not it`);
   }
   // In one file, the key that is the model's own name wins over one that resolves to it, whichever comes first.
-  const d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ opus: 'low', 'claude-opus-5-5': 'high', 'claude-opus-5-5[1m]': 'max' }) }));
-  assert.deepEqual(effortForModel(d, 'opus', {}), { value: 'high', source: 'user', key: 'claude-opus-5-5' });
+  const d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ opus: 'low', 'claude-opus-5-6': 'high', 'claude-opus-5-6[1m]': 'max' }) }));
+  assert.deepEqual(effortForModel(d, 'opus', {}), { value: 'high', source: 'user', key: 'claude-opus-5-6' });
   // ANTHROPIC_DEFAULT_OPUS_MODEL changes what the alias stands for.
   const env = { ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-4-8' };
-  const e = claudeDefaults(FILES, env, files({ [FILES.user]: perModel({ 'claude-opus-4-8': 'low', 'claude-opus-5-5': 'high' }) }));
+  const e = claudeDefaults(FILES, env, files({ [FILES.user]: perModel({ 'claude-opus-4-8': 'low', 'claude-opus-5-6': 'high' }) }));
   assert.equal(effortForModel(e, 'opus', env).value, 'low');
   assert.equal(canonicalModel('opus', env), 'claude-opus-4-8');
   assert.equal(canonicalModel('Sonnet[1m]', {}), ALIAS_MODELS.sonnet);
   // What a running chat reports an alias resolved to.
-  assert.equal(aliasResolvesTo('opus', 'claude-opus-5-6'), true);
-  assert.equal(aliasResolvesTo('opus[1m]', 'claude-opus-5-6[1m]'), true);
-  assert.equal(aliasResolvesTo('opus', 'claude-sonnet-5-5'), false);
-  assert.equal(aliasResolvesTo('claude-opus-5-5', 'claude-opus-5-6'), false, 'not an alias');
+  assert.equal(aliasResolvesTo('opus', 'claude-opus-5-7'), true);
+  assert.equal(aliasResolvesTo('opus[1m]', 'claude-opus-5-7[1m]'), true);
+  assert.equal(aliasResolvesTo('opus', 'claude-sonnet-5-6'), false);
+  assert.equal(aliasResolvesTo('claude-opus-5-6', 'claude-opus-5-7'), false, 'not an alias');
   assert.equal(aliasResolvesTo('opus', 'sonnet'), false);
+});
+
+// SA-483: as Claude Code 2.1.354 answered for each of these (docs/dev/claude-stream-json.md section 16a).
+test('opus and sonnet stand for the 5.6 models, so a 5.5 entry is not theirs', () => {
+  assert.deepEqual({ ...ALIAS_MODELS }, { opus: 'claude-opus-5-6', sonnet: 'claude-sonnet-5-6', haiku: 'claude-haiku-5-5', fable: 'claude-fable-5-2' });
+  for (const family of ['opus', 'sonnet']) {
+    const [now, before] = [`claude-${family}-5-6`, `claude-${family}-5-5`];
+    // An entry for the 5.5 model: that model only.
+    let d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: { modelSettings: { [before]: { effortLevel: 'low', maxEffortLevel: 'medium' } } } }));
+    for (const model of [family, `${family}[1m]`, now]) {
+      assert.equal(effortForModel(d, model, {}), undefined, model);
+      assert.equal(managedEffort(d, model, {}), undefined, model);
+      assert.equal(effortCap(d, model, {}), undefined, model);
+    }
+    assert.equal(managedEffort(d, before, {}).value, 'low');
+    assert.equal(effortCap(d, before, {}).value, 'medium');
+    // An entry for the alias: the 5.6 model, not the 5.5 one picked by its full name, reported or not.
+    d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ [family]: 'low' }) }));
+    assert.equal(effortForModel(d, now, {}).value, 'low');
+    assert.equal(effortForModel(d, before, {}), undefined);
+    assert.equal(effortForModel(d, before, {}, {}), undefined);
+    // An older Claude Code, where a chat started on the alias reports the 5.5 model: the alias's entry counts for it.
+    assert.equal(aliasResolvesTo(family, before), true);
+    assert.equal(effortForModel(d, before, {}, { alias: family }).value, 'low');
+  }
 });
 
 // SA-237: Claude Code resolves an alias key to what the alias stands for on that install, which the copied table can
@@ -252,7 +277,7 @@ test('modelSettings keys match by the full name, an alias, and a [1m] suffix, in
 test('an alias key matches a newer reported model of its family than the alias table knows', () => {
   const d = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'medium', ...perModel({ opus: 'high' }) } }));
   const opus = { value: 'high', source: 'user', key: 'opus' };
-  for (const model of ['claude-opus-5-6', 'claude-opus-6', 'claude-opus-6-1[1m]', 'Claude-Opus-5-6', 'us.anthropic.claude-opus-5-6-v1:0', 'claude-opus-5-6-20270101']) {
+  for (const model of ['claude-opus-5-7', 'claude-opus-6', 'claude-opus-6-1[1m]', 'Claude-Opus-5-7', 'us.anthropic.claude-opus-5-7-v1:0', 'claude-opus-5-7-20270101']) {
     // Not reported (a pick not yet sent, the settings' model before the first message): only the table counts.
     assert.equal(effortForModel(d, model, {}), undefined, model);
     // Reported by the chat: the key counts for it.
@@ -266,14 +291,14 @@ test('an alias key matches a newer reported model of its family than the alias t
   assert.deepEqual(effortForModel(d, 'claude-opus-4-8', {}, { alias: 'opus' }), opus);
   assert.deepEqual(effortForModel(d, 'claude-opus-4-8', {}, { alias: 'Opus[1m]' }), opus);
   // Another family, a name with no readable version, an old-style name: not it.
-  for (const model of ['claude-sonnet-5-6', 'claude-opus-next', 'claude-3-opus', 'opus-5-6']) {
+  for (const model of ['claude-sonnet-5-6', 'claude-opus-next', 'claude-3-opus', 'opus-5-7']) {
     assert.notDeepEqual(effortForModel(d, model, {}, {}), opus, model);
   }
   // ANTHROPIC_DEFAULT_OPUS_MODEL says which model the alias is: no family match beyond it.
-  const env = { ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5' };
+  const env = { ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-6' };
   const e = claudeDefaults(FILES, env, files({ [FILES.user]: perModel({ opus: 'high' }) }));
-  assert.equal(effortForModel(e, 'claude-opus-5-6', env, {}), undefined);
-  assert.deepEqual(effortForModel(e, 'claude-opus-5-5', env, {}), opus);
+  assert.equal(effortForModel(e, 'claude-opus-5-7', env, {}), undefined);
+  assert.deepEqual(effortForModel(e, 'claude-opus-5-6', env, {}), opus);
   // Each alias has its own family.
   const s = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ sonnet: 'low', haiku: 'max', fable: 'xhigh' }) }));
   assert.equal(effortForModel(s, 'claude-sonnet-6', {}, {}).value, 'low');
@@ -284,43 +309,43 @@ test('an alias key matches a newer reported model of its family than the alias t
 
 test("a reported model's own full-name key wins over a family-matched alias key, as Claude Code's precedence has it", () => {
   // In one file, the model's own name wins over the alias, whichever is written first.
-  let d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ opus: 'low', 'claude-opus-5-6': 'max' }) }));
-  assert.deepEqual(effortForModel(d, 'claude-opus-5-6', {}, {}), { value: 'max', source: 'user', key: 'claude-opus-5-6' });
+  let d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ opus: 'low', 'claude-opus-5-7': 'max' }) }));
+  assert.deepEqual(effortForModel(d, 'claude-opus-5-7', {}, {}), { value: 'max', source: 'user', key: 'claude-opus-5-7' });
   // Across files, the more specific file decides: a project's alias key over the user's full-name key.
-  d = claudeDefaults(FILES, {}, files({ [FILES.project]: perModel({ opus: 'low' }), [FILES.user]: perModel({ 'claude-opus-5-6': 'max' }) }));
-  assert.deepEqual(effortForModel(d, 'claude-opus-5-6', {}, {}), { value: 'low', source: 'project', key: 'opus' });
+  d = claudeDefaults(FILES, {}, files({ [FILES.project]: perModel({ opus: 'low' }), [FILES.user]: perModel({ 'claude-opus-5-7': 'max' }) }));
+  assert.deepEqual(effortForModel(d, 'claude-opus-5-7', {}, {}), { value: 'low', source: 'project', key: 'opus' });
   // A managed alias key gives the level for a newer reported model too (SA-236).
-  d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: perModel({ opus: 'medium' }), [FILES.user]: perModel({ 'claude-opus-5-6': 'max' }) }));
-  assert.deepEqual(managedEffort(d, 'claude-opus-5-6', {}, {}), { value: 'medium', source: 'managed', key: 'opus' });
-  assert.equal(managedEffort(d, 'claude-opus-5-6', {}), undefined, 'not reported: the table does not name it');
+  d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: perModel({ opus: 'medium' }), [FILES.user]: perModel({ 'claude-opus-5-7': 'max' }) }));
+  assert.deepEqual(managedEffort(d, 'claude-opus-5-7', {}, {}), { value: 'medium', source: 'managed', key: 'opus' });
+  assert.equal(managedEffort(d, 'claude-opus-5-7', {}), undefined, 'not reported: the table does not name it');
 });
 
 // Claude Code 2.1.336 lower-cases a modelSettings key, full name or alias, before matching it, and counts a key as the
 // model's own name only when it is written exactly as that name.
 test('modelSettings keys match in any case; the exact lower-case name wins in its file, else the first written', () => {
-  for (const key of ['OPUS', 'Opus[1M]', 'CLAUDE-OPUS-5-5', 'claude-OPUS-5-5[1m]']) {
+  for (const key of ['OPUS', 'Opus[1M]', 'CLAUDE-OPUS-5-6', 'claude-OPUS-5-6[1m]']) {
     const d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ [key]: 'high' }) }));
-    assert.deepEqual(effortForModel(d, 'claude-opus-5-5', {}), { value: 'high', source: 'user', key }, key);
+    assert.deepEqual(effortForModel(d, 'claude-opus-5-6', {}), { value: 'high', source: 'user', key }, key);
   }
-  let d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ 'Claude-Opus-5-5': 'low', 'claude-opus-5-5': 'max' }) }));
-  assert.equal(effortForModel(d, 'claude-opus-5-5', {}).value, 'max');
-  d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ 'Claude-Opus-5-5': 'low', opus: 'max' }) }));
-  assert.equal(effortForModel(d, 'claude-opus-5-5', {}).value, 'low');
-  d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ opus: 'max', 'Claude-Opus-5-5': 'low' }) }));
-  assert.equal(effortForModel(d, 'claude-opus-5-5', {}).value, 'max');
+  let d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ 'Claude-Opus-5-6': 'low', 'claude-opus-5-6': 'max' }) }));
+  assert.equal(effortForModel(d, 'claude-opus-5-6', {}).value, 'max');
+  d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ 'Claude-Opus-5-6': 'low', opus: 'max' }) }));
+  assert.equal(effortForModel(d, 'claude-opus-5-6', {}).value, 'low');
+  d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ opus: 'max', 'Claude-Opus-5-6': 'low' }) }));
+  assert.equal(effortForModel(d, 'claude-opus-5-6', {}).value, 'max');
 });
 
 test('per-model efforts across files: the most specific file that sets one, per-model or top-level, decides', () => {
   // A project's top-level effortLevel wins over the user's per-model one.
-  let d = claudeDefaults(FILES, {}, files({ [FILES.project]: { effortLevel: 'low' }, [FILES.user]: perModel({ 'claude-opus-5-5': 'high' }) }));
-  assert.deepEqual(effortForModel(d, 'claude-opus-5-5', {}), { value: 'low', source: 'project' });
+  let d = claudeDefaults(FILES, {}, files({ [FILES.project]: { effortLevel: 'low' }, [FILES.user]: perModel({ 'claude-opus-5-6': 'high' }) }));
+  assert.deepEqual(effortForModel(d, 'claude-opus-5-6', {}), { value: 'low', source: 'project' });
   // A project's per-model value wins over its own top-level one and the user's per-model one.
-  d = claudeDefaults(FILES, {}, files({ [FILES.project]: { effortLevel: 'low', ...perModel({ opus: 'medium' }) }, [FILES.user]: perModel({ 'claude-opus-5-5': 'high' }) }));
-  assert.deepEqual(effortForModel(d, 'claude-opus-5-5', {}), { value: 'medium', source: 'project', key: 'opus' });
-  assert.deepEqual(effortForModel(d, 'claude-sonnet-5-5', {}), { value: 'low', source: 'project' });
+  d = claudeDefaults(FILES, {}, files({ [FILES.project]: { effortLevel: 'low', ...perModel({ opus: 'medium' }) }, [FILES.user]: perModel({ 'claude-opus-5-6': 'high' }) }));
+  assert.deepEqual(effortForModel(d, 'claude-opus-5-6', {}), { value: 'medium', source: 'project', key: 'opus' });
+  assert.deepEqual(effortForModel(d, 'claude-sonnet-5-6', {}), { value: 'low', source: 'project' });
   // A managed per-model value wins over everything below it; a model it does not name gets the local top-level value.
-  d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: perModel({ 'claude-opus-5-5': 'max' }), [FILES.local]: { effortLevel: 'low' } }));
-  assert.deepEqual(effortForModel(d, 'claude-opus-5-5', {}), { value: 'max', source: 'managed', key: 'claude-opus-5-5' });
+  d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: perModel({ 'claude-opus-5-6': 'max' }), [FILES.local]: { effortLevel: 'low' } }));
+  assert.deepEqual(effortForModel(d, 'claude-opus-5-6', {}), { value: 'max', source: 'managed', key: 'claude-opus-5-6' });
   assert.deepEqual(effortForModel(d, 'claude-haiku-5-5', {}), { value: 'low', source: 'local' });
 });
 
@@ -338,9 +363,9 @@ test('modelSettings of the wrong shape is skipped, never thrown on', () => {
 });
 
 test('the effort picker names the model a per-model default is set for', () => {
-  const s = chatStateMessage(undefined, 'ask', 0, false, 'opus', undefined, { mode: false, effort: { value: 'high', source: 'user', key: 'claude-opus-5-5' } });
+  const s = chatStateMessage(undefined, 'ask', 0, false, 'opus', undefined, { mode: false, effort: { value: 'high', source: 'user', key: 'claude-opus-5-6' } });
   assert.equal(s.defaultEffort, 'high');
-  assert.equal(s.defaultEffortSource, 'from your ~/.claude/settings.json, for claude-opus-5-5 under modelSettings');
+  assert.equal(s.defaultEffortSource, 'from your ~/.claude/settings.json, for claude-opus-5-6 under modelSettings');
   const t = chatStateMessage(undefined, 'ask', 0, false, 'opus', undefined, { mode: false, effort: { value: 'medium', source: 'user' } });
   assert.equal(t.defaultEffortSource, 'from your ~/.claude/settings.json');
 });
@@ -348,14 +373,14 @@ test('the effort picker names the model a per-model default is set for', () => {
 // SA-236: the level managed settings give the chat's model, which the chip names as theirs while nothing is picked.
 test('a managed effort counts top-level, or per-model for the chat model', () => {
   // Managed top-level: every model, over a per-model value in a lower file.
-  let d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: { effortLevel: 'low' }, [FILES.user]: perModel({ 'claude-opus-5-5': 'high' }) }));
-  assert.deepEqual(managedEffort(d, 'claude-opus-5-5', {}), { value: 'low', source: 'managed' });
+  let d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: { effortLevel: 'low' }, [FILES.user]: perModel({ 'claude-opus-5-6': 'high' }) }));
+  assert.deepEqual(managedEffort(d, 'claude-opus-5-6', {}), { value: 'low', source: 'managed' });
   assert.deepEqual(managedEffort(d, 'sonnet', {}), { value: 'low', source: 'managed' });
   assert.deepEqual(managedEffort(d, undefined, {}), { value: 'low', source: 'managed' }, 'no model known yet');
   // Managed per-model: that model only; another gets the lower file's level.
   d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: perModel({ opus: 'max' }), [FILES.user]: { effortLevel: 'medium' } }));
-  assert.deepEqual(managedEffort(d, 'claude-opus-5-5', {}), { value: 'max', source: 'managed', key: 'opus' });
-  assert.equal(managedEffort(d, 'claude-sonnet-5-5', {}), undefined);
+  assert.deepEqual(managedEffort(d, 'claude-opus-5-6', {}), { value: 'max', source: 'managed', key: 'opus' });
+  assert.equal(managedEffort(d, 'claude-sonnet-5-6', {}), undefined);
   assert.equal(managedEffort(d, undefined, {}), undefined);
   // A managed drop-in counts as managed too.
   const dropIn = { ...FILES, managed: [FILES.managed[0], '/managed/managed-settings.d/10-effort.json'] };
@@ -402,7 +427,7 @@ test('a top-level maxEffortLevel caps every model; none, or max, caps nothing', 
     ['user', FILES.user],
   ]) {
     const d = claudeDefaults(FILES, {}, files({ [file]: { maxEffortLevel: 'high' } }));
-    for (const model of ['claude-opus-5-5', 'opus', 'claude-opus-4-6', undefined]) {
+    for (const model of ['claude-opus-5-6', 'opus', 'claude-opus-4-6', undefined]) {
       assert.deepEqual(effortCap(d, model, {}), { value: 'high', source }, `${source} / ${model}`);
     }
   }
@@ -424,12 +449,12 @@ test('a top-level maxEffortLevel caps every model; none, or max, caps nothing', 
 
 test("a per-model maxEffortLevel replaces its file's top-level one for that model only; max exempts it", () => {
   let d = claudeDefaults(FILES, {}, files({ [FILES.user]: { maxEffortLevel: 'medium', ...capFor({ opus: 'xhigh' }) } }));
-  assert.deepEqual(effortCap(d, 'claude-opus-5-5', {}), { value: 'xhigh', source: 'user', key: 'opus' });
+  assert.deepEqual(effortCap(d, 'claude-opus-5-6', {}), { value: 'xhigh', source: 'user', key: 'opus' });
   assert.deepEqual(effortCap(d, 'opus[1m]', {}), { value: 'xhigh', source: 'user', key: 'opus' });
-  assert.deepEqual(effortCap(d, 'claude-sonnet-5-5', {}), { value: 'medium', source: 'user' });
+  assert.deepEqual(effortCap(d, 'claude-sonnet-5-6', {}), { value: 'medium', source: 'user' });
   assert.deepEqual(effortCap(d, undefined, {}), { value: 'medium', source: 'user' }, 'no model known: the top-level value');
   // A per-model max exempts the model from its file's top-level cap.
-  d = claudeDefaults(FILES, {}, files({ [FILES.user]: { maxEffortLevel: 'low', ...capFor({ 'claude-opus-5-5': 'max' }) } }));
+  d = claudeDefaults(FILES, {}, files({ [FILES.user]: { maxEffortLevel: 'low', ...capFor({ 'claude-opus-5-6': 'max' }) } }));
   assert.equal(effortCap(d, 'opus', {}), undefined);
   assert.deepEqual(effortCap(d, 'haiku', {}), { value: 'low', source: 'user' });
   // A per-model cap with no top-level one: that model only.
@@ -437,12 +462,12 @@ test("a per-model maxEffortLevel replaces its file's top-level one for that mode
   assert.deepEqual(effortCap(d, 'claude-haiku-5-5', {}), { value: 'low', source: 'project', key: 'haiku' });
   assert.equal(effortCap(d, 'opus', {}), undefined);
   // Within one file, the lowest of the keys that match the model.
-  d = claudeDefaults(FILES, {}, files({ [FILES.user]: capFor({ 'claude-opus-5-5': 'xhigh', opus: 'medium', 'Opus[1m]': 'high' }) }));
-  assert.deepEqual(effortCap(d, 'claude-opus-5-5', {}), { value: 'medium', source: 'user', key: 'opus' });
+  d = claudeDefaults(FILES, {}, files({ [FILES.user]: capFor({ 'claude-opus-5-6': 'xhigh', opus: 'medium', 'Opus[1m]': 'high' }) }));
+  assert.deepEqual(effortCap(d, 'claude-opus-5-6', {}), { value: 'medium', source: 'user', key: 'opus' });
   // Keys match as effortLevel's do: an alias key by family once the chat reports a newer model (SA-237).
   d = claudeDefaults(FILES, {}, files({ [FILES.user]: capFor({ opus: 'high' }) }));
-  assert.equal(effortCap(d, 'claude-opus-5-6', {}), undefined, 'not reported');
-  assert.deepEqual(effortCap(d, 'claude-opus-5-6', {}, {}), { value: 'high', source: 'user', key: 'opus' });
+  assert.equal(effortCap(d, 'claude-opus-5-7', {}), undefined, 'not reported');
+  assert.deepEqual(effortCap(d, 'claude-opus-5-7', {}, {}), { value: 'high', source: 'user', key: 'opus' });
   // A per-model cap and effortLevel side by side are both read.
   d = claudeDefaults(FILES, {}, files({ [FILES.user]: { modelSettings: { opus: { effortLevel: 'max', maxEffortLevel: 'high' } } } }));
   assert.equal(effortForModel(d, 'opus', {}).value, 'max');
@@ -502,9 +527,9 @@ test("the state file's modelAccessCache is read as Claude Code takes it, skippin
   const { modelAccessCaps } = require('../out/claudeSettings');
   const fixture = parseSettings(fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-state', 'model-access-cache.json'), 'utf8'));
   assert.deepEqual(modelAccessCaps(fixture), [
-    { model: 'claude-opus-5-5', value: 'medium' },
-    { model: 'claude-opus-5-5', value: 'low' },
-    { model: 'claude-sonnet-5-5', value: 'max' },
+    { model: 'claude-opus-5-6', value: 'medium' },
+    { model: 'claude-opus-5-6', value: 'low' },
+    { model: 'claude-sonnet-5-6', value: 'max' },
     { model: 'claude-haiku-5-5' },
     { model: 'Claude-Fable-5-2[1m]', value: 'high' },
     { model: 'claude-opus-4-8' },
@@ -516,20 +541,20 @@ test("the state file's modelAccessCache is read as Claude Code takes it, skippin
   const caps = modelAccessCaps(fixture);
   const d = claudeDefaults(WITH_STATE, {}, files({}));
   const cap = (model) => effortCap(d, model, {}, undefined, orgList(caps));
-  assert.deepEqual(cap('claude-opus-5-5'), { value: 'medium', source: 'organization', key: 'claude-opus-5-5' });
-  assert.deepEqual(cap('opus'), { value: 'medium', source: 'organization', key: 'claude-opus-5-5' }, 'an alias, as the model it stands for');
+  assert.deepEqual(cap('claude-opus-5-6'), { value: 'medium', source: 'organization', key: 'claude-opus-5-6' });
+  assert.deepEqual(cap('opus'), { value: 'medium', source: 'organization', key: 'claude-opus-5-6' }, 'an alias, as the model it stands for');
   assert.deepEqual(cap('claude-fable-5-2'), { value: 'high', source: 'organization', key: 'Claude-Fable-5-2[1m]' }, 'any case, no [1m]; entitled false still caps');
-  assert.equal(cap('claude-sonnet-5-5'), undefined, 'max caps nothing');
+  assert.equal(cap('claude-sonnet-5-6'), undefined, 'max caps nothing');
   assert.equal(cap('claude-haiku-5-5'), undefined, 'an entry with no level caps nothing');
   assert.equal(cap('claude-opus-4-8'), undefined, 'a level Claude Code does not take caps nothing');
-  assert.equal(cap('claude-opus-5-6'), undefined, 'a model with no entry');
+  assert.equal(cap('claude-opus-5-7'), undefined, 'a model with no entry');
 });
 
 test("an organization's cap below the settings files' cap is the cap, and names the organization", () => {
-  const caps = [{ model: 'claude-opus-5-5', value: 'medium' }];
+  const caps = [{ model: 'claude-opus-5-6', value: 'medium' }];
   // Lower than the settings files' cap: the organization's.
   let d = claudeDefaults(WITH_STATE, {}, files({ [FILES.project]: { maxEffortLevel: 'high' } }));
-  assert.deepEqual(effortCap(d, 'opus', {}, undefined, orgList(caps)), { value: 'medium', source: 'organization', key: 'claude-opus-5-5' });
+  assert.deepEqual(effortCap(d, 'opus', {}, undefined, orgList(caps)), { value: 'medium', source: 'organization', key: 'claude-opus-5-6' });
   assert.deepEqual(effortCap(d, 'haiku', {}, undefined, orgList(caps)), { value: 'high', source: 'project' }, 'another model: the file');
   // Higher than the settings files' cap: the file's. Equal: the organization's, as Claude Code picks it.
   d = claudeDefaults(WITH_STATE, {}, files({ [FILES.user]: capFor({ opus: 'low' }) }));
@@ -538,9 +563,9 @@ test("an organization's cap below the settings files' cap is the cap, and names 
   assert.equal(effortCap(d, 'opus', {}, undefined, orgList(caps)).source, 'organization');
   // No settings cap at all: the organization's alone. A per-model max in the files does not lift it.
   d = claudeDefaults(WITH_STATE, {}, files({ [FILES.user]: capFor({ opus: 'max' }) }));
-  assert.deepEqual(effortCap(d, 'opus', {}, undefined, orgList(caps)), { value: 'medium', source: 'organization', key: 'claude-opus-5-5' });
+  assert.deepEqual(effortCap(d, 'opus', {}, undefined, orgList(caps)), { value: 'medium', source: 'organization', key: 'claude-opus-5-6' });
   // The page names the organization, not a settings file.
-  const s = chatStateMessage(undefined, 'ask', 0, false, 'opus', { picked: 'max' }, { mode: false, effortCap: { value: 'medium', source: 'organization', key: 'claude-opus-5-5' } });
+  const s = chatStateMessage(undefined, 'ask', 0, false, 'opus', { picked: 'max' }, { mode: false, effortCap: { value: 'medium', source: 'organization', key: 'claude-opus-5-6' } });
   assert.equal(s.effortCap, 'medium');
   assert.equal(s.effortCapOrg, true);
   assert.equal(s.effortCapSource, "from your organization's limits on your Claude account, as Claude Code last fetched them");
@@ -548,7 +573,7 @@ test("an organization's cap below the settings files' cap is the cap, and names 
 });
 
 test("on Bedrock, Vertex, Foundry or another provider switch, the organization's cap is ignored", () => {
-  const caps = [{ model: 'claude-opus-5-5', value: 'low' }];
+  const caps = [{ model: 'claude-opus-5-6', value: 'low' }];
   for (const name of ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD', 'CLAUDE_CODE_USE_MANTLE']) {
     for (const value of ['1', 'true', 'YES', ' on ']) {
       const env = { [name]: value };
@@ -587,26 +612,26 @@ test('the state file is read for an organization cap only on demand, once per ch
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-state-'));
   try {
     const file = path.join(root, '.claude.json');
-    fs.writeFileSync(file, JSON.stringify({ modelAccessCache: [{ apiName: 'claude-opus-5-5', entitled: true, maxEffortLevel: 'low' }] }));
+    fs.writeFileSync(file, JSON.stringify({ modelAccessCache: [{ apiName: 'claude-opus-5-6', entitled: true, maxEffortLevel: 'low' }] }));
     const before = fs.readFileSync(file, 'utf8');
     let stamp = 'a';
     const reads = [];
     const read = (f) => (reads.push(f), fs.readFileSync(f, 'utf8'));
-    assert.deepEqual(orgEffortCaps(file, () => stamp, read), [{ model: 'claude-opus-5-5', value: 'low' }]);
-    assert.deepEqual(orgEffortCaps(file, () => stamp, read), [{ model: 'claude-opus-5-5', value: 'low' }]);
+    assert.deepEqual(orgEffortCaps(file, () => stamp, read), [{ model: 'claude-opus-5-6', value: 'low' }]);
+    assert.deepEqual(orgEffortCaps(file, () => stamp, read), [{ model: 'claude-opus-5-6', value: 'low' }]);
     assert.equal(reads.length, 1, 'unchanged: not read again');
     stamp = 'b';
     fs.writeFileSync(file, '{ "modelAccessCache": [');
     assert.deepEqual(orgEffortCaps(file, () => stamp, read), [], 'malformed: none');
     assert.equal(reads.length, 2);
     fs.writeFileSync(file, before);
-    assert.deepEqual(orgEffortCaps(file), [{ model: 'claude-opus-5-5', value: 'low' }], 'the default stamp and reader');
+    assert.deepEqual(orgEffortCaps(file), [{ model: 'claude-opus-5-6', value: 'low' }], 'the default stamp and reader');
     assert.equal(fs.readFileSync(file, 'utf8'), before, 'read-only');
     assert.deepEqual(orgEffortCaps(path.join(root, 'missing.json')), [], 'missing: none');
     assert.deepEqual(orgEffortCaps(root), [], 'a folder: none');
     // Through effortCap with the default reader.
     const real = claudeDefaults({ ...FILES, globalConfig: file }, {}, files({}));
-    assert.deepEqual(effortCap(real, 'opus', {}), { value: 'low', source: 'organization', key: 'claude-opus-5-5' });
+    assert.deepEqual(effortCap(real, 'opus', {}), { value: 'low', source: 'organization', key: 'claude-opus-5-6' });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -660,14 +685,14 @@ test('managed settings Claude Code reports win over the managed files; null mean
     [FILES.managed[0]]: { ...mode('plan'), model: 'opus', effortLevel: 'low' },
     [FILES.user]: { ...mode('auto'), model: 'haiku', effortLevel: 'high' },
   };
-  const reported = { ...mode('dontAsk'), model: 'sonnet', effortLevel: 'xhigh', maxEffortLevel: 'high', modelSettings: { 'claude-opus-5-5': { effortLevel: 'medium' } } };
+  const reported = { ...mode('dontAsk'), model: 'sonnet', effortLevel: 'xhigh', maxEffortLevel: 'high', modelSettings: { 'claude-opus-5-6': { effortLevel: 'medium' } } };
   const d = claudeDefaults(FILES, {}, files(map), reported);
   assert.deepEqual(d.mode, { value: 'dontAsk', source: 'managed' });
   assert.deepEqual(d.model, { value: 'sonnet', source: 'managed' });
   assert.deepEqual(d.effort, { value: 'xhigh', source: 'managed' });
-  assert.deepEqual(managedEffort(d, 'claude-opus-5-5', {}), { value: 'medium', source: 'managed', key: 'claude-opus-5-5' }, 'per-model, from the report');
-  assert.deepEqual(managedEffort(d, 'claude-sonnet-5-5', {}), { value: 'xhigh', source: 'managed' });
-  assert.deepEqual(effortCap(d, 'claude-sonnet-5-5', {}), { value: 'high', source: 'managed' });
+  assert.deepEqual(managedEffort(d, 'claude-opus-5-6', {}), { value: 'medium', source: 'managed', key: 'claude-opus-5-6' }, 'per-model, from the report');
+  assert.deepEqual(managedEffort(d, 'claude-sonnet-5-6', {}), { value: 'xhigh', source: 'managed' });
+  assert.deepEqual(effortCap(d, 'claude-sonnet-5-6', {}), { value: 'high', source: 'managed' });
   // The managed file is not read once Claude Code has answered.
   const read = [];
   claudeDefaults(FILES, {}, (f) => (read.push(f), files(map)(f)), reported);
@@ -676,7 +701,7 @@ test('managed settings Claude Code reports win over the managed files; null mean
   const none = claudeDefaults(FILES, {}, files(map), null);
   assert.deepEqual(none.mode, { value: 'auto', source: 'user' });
   assert.deepEqual(none.model, { value: 'haiku', source: 'user' });
-  assert.equal(managedEffort(none, 'claude-sonnet-5-5', {}), undefined);
+  assert.equal(managedEffort(none, 'claude-sonnet-5-6', {}), undefined);
   // undefined: no answer yet, or an older CLI: the managed file decides as before.
   const files1 = claudeDefaults(FILES, {}, files(map), undefined);
   assert.deepEqual(files1.mode, { value: 'plan', source: 'managed' });
@@ -685,46 +710,46 @@ test('managed settings Claude Code reports win over the managed files; null mean
   const quiet = claudeDefaults(FILES, {}, files(map), { permissions: { deny: ['Bash(rm:*)'] } });
   assert.deepEqual(quiet.mode, { value: 'auto', source: 'user' });
   // ANTHROPIC_MODEL still wins over a reported model, as over a file's.
-  assert.deepEqual(claudeDefaults(FILES, { ANTHROPIC_MODEL: 'claude-opus-5-5' }, files(map), reported).model, { value: 'claude-opus-5-5', source: 'env' });
+  assert.deepEqual(claudeDefaults(FILES, { ANTHROPIC_MODEL: 'claude-opus-5-6' }, files(map), reported).model, { value: 'claude-opus-5-6', source: 'env' });
 });
 
 // SA-266: where no settings file decides, the chips name what Claude Code reports it applies (src/defaultsProbe.ts).
 test("ownDefaults: a current model with only the user's top-level level runs at its own default, which the probe names", () => {
   const d = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'low' } }));
-  const answers = { 'claude-sonnet-5-5': { model: 'claude-sonnet-5-5', effort: 'medium' }, '': { model: 'claude-opus-5-5', effort: 'high' } };
+  const answers = { 'claude-sonnet-5-6': { model: 'claude-sonnet-5-6', effort: 'medium' }, '': { model: 'claude-opus-5-6', effort: 'high' } };
   const probed = (m) => answers[m ?? ''];
-  const o = ownDefaults(d, 'claude-sonnet-5-5', {}, undefined, probed);
+  const o = ownDefaults(d, 'claude-sonnet-5-6', {}, undefined, probed);
   assert.equal(o.effort, undefined, 'not the user level (SA-235)');
-  assert.deepEqual(o.effortOwn, { model: 'claude-sonnet-5-5', level: 'medium' });
+  assert.deepEqual(o.effortOwn, { model: 'claude-sonnet-5-6', level: 'medium' });
   assert.equal(o.effortUserSkipped, 'low');
-  assert.deepEqual(o.modelOwn, { model: 'claude-opus-5-5' }, 'no settings model: the one Claude Code starts on');
-  assert.deepEqual([...ownDefaultsWanted(d, 'claude-sonnet-5-5', {})], ['claude-sonnet-5-5', undefined]);
+  assert.deepEqual(o.modelOwn, { model: 'claude-opus-5-6' }, 'no settings model: the one Claude Code starts on');
+  assert.deepEqual([...ownDefaultsWanted(d, 'claude-sonnet-5-6', {})], ['claude-sonnet-5-6', undefined]);
   // A `modelSettings` entry with no effortLevel (only autoCompactWindow) changes nothing, as in Claude Code 2.1.337.
-  const entry = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'low', modelSettings: { 'claude-sonnet-5-5': { autoCompactWindow: 100000 } } } }));
-  assert.deepEqual(ownDefaults(entry, 'claude-sonnet-5-5', {}, undefined, probed).effortOwn, { model: 'claude-sonnet-5-5', level: 'medium' });
+  const entry = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'low', modelSettings: { 'claude-sonnet-5-6': { autoCompactWindow: 100000 } } } }));
+  assert.deepEqual(ownDefaults(entry, 'claude-sonnet-5-6', {}, undefined, probed).effortOwn, { model: 'claude-sonnet-5-6', level: 'medium' });
   // The page: the level, marked as the model's own, with the user's level it passed over.
-  const s = chatStateMessage(undefined, 'ask', 0, false, 'claude-sonnet-5-5', undefined, { mode: true, ...o, model: d.model });
+  const s = chatStateMessage(undefined, 'ask', 0, false, 'claude-sonnet-5-6', undefined, { mode: true, ...o, model: d.model });
   assert.equal(s.defaultEffort, 'medium');
   assert.equal(s.defaultEffortOwn, true);
-  assert.equal(s.defaultEffortModel, 'Sonnet 5.5');
+  assert.equal(s.defaultEffortModel, 'Sonnet 5.6');
   assert.equal(s.defaultEffortSkipped, 'low');
   assert.equal(s.defaultEffortSource, undefined);
-  assert.equal(s.defaultModel, 'claude-opus-5-5');
-  assert.equal(s.defaultModelLabel, 'Opus 5.5');
+  assert.equal(s.defaultModel, 'claude-opus-5-6');
+  assert.equal(s.defaultModelLabel, 'Opus 5.6');
   assert.equal(s.defaultModelOwn, true);
   assert.equal(s.defaultModelSource, undefined);
 });
 
 test('ownDefaults: with nothing set and no model known, one answer gives both the model and its level', () => {
   const d = claudeDefaults(FILES, {}, files({}));
-  const o = ownDefaults(d, undefined, {}, undefined, (m) => (m === undefined ? { model: 'claude-opus-5-5', effort: 'high' } : undefined));
-  assert.deepEqual(o.effortOwn, { model: 'claude-opus-5-5', level: 'high' });
+  const o = ownDefaults(d, undefined, {}, undefined, (m) => (m === undefined ? { model: 'claude-opus-5-6', effort: 'high' } : undefined));
+  assert.deepEqual(o.effortOwn, { model: 'claude-opus-5-6', level: 'high' });
   assert.equal(o.effortUserSkipped, undefined);
-  assert.deepEqual(o.modelOwn, { model: 'claude-opus-5-5' });
+  assert.deepEqual(o.modelOwn, { model: 'claude-opus-5-6' });
   assert.deepEqual([...ownDefaultsWanted(d, undefined, {})], [undefined]);
   const s = chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...o });
   assert.equal(s.defaultEffort, 'high');
-  assert.equal(s.defaultEffortModel, 'Opus 5.5');
+  assert.equal(s.defaultEffortModel, 'Opus 5.6');
   assert.equal(s.defaultEffortSkipped, undefined);
 });
 
@@ -751,8 +776,8 @@ test('ownDefaults: a legacy model takes the user level, and a settings level or 
     [{}, { [FILES.managed[0]]: { effortLevel: 'high' } }],
   ]) {
     const dd = claudeDefaults(FILES, env, files(map));
-    assert.ok(ownDefaults(dd, 'claude-opus-5-5', env).effort, JSON.stringify(map));
-    assert.ok(!ownDefaultsWanted(dd, 'claude-opus-5-5', env).has('claude-opus-5-5'), JSON.stringify(map));
+    assert.ok(ownDefaults(dd, 'claude-opus-5-6', env).effort, JSON.stringify(map));
+    assert.ok(!ownDefaultsWanted(dd, 'claude-opus-5-6', env).has('claude-opus-5-6'), JSON.stringify(map));
   }
 });
 
@@ -776,34 +801,34 @@ test('ownDefaults: a model whose default is not known says whose it is, and one 
   assert.equal(t.defaultEffortNone, true);
   assert.equal(t.defaultEffort, undefined);
   // No probe at all: nothing is named, and still whose default it is.
-  assert.deepEqual(ownDefaults(d, 'claude-opus-5-5', {}).effortOwn, { model: 'claude-opus-5-5', level: undefined });
+  assert.deepEqual(ownDefaults(d, 'claude-opus-5-6', {}).effortOwn, { model: 'claude-opus-5-6', level: undefined });
 });
 
 test("ownDefaults: a reported level at the cap is the level under that cap, not called the model's own default", () => {
   // Claude Code's get_settings reports the level after maxEffortLevel (16b), so at the cap it may be the cap's level.
   const d = claudeDefaults(FILES, {}, files({ [FILES.user]: { maxEffortLevel: 'low' } }));
-  const cap = effortCap(d, 'claude-sonnet-5-5', {});
+  const cap = effortCap(d, 'claude-sonnet-5-6', {});
   assert.deepEqual(cap, { value: 'low', source: 'user' });
-  const o = ownDefaults(d, 'claude-sonnet-5-5', {}, undefined, () => ({ model: 'claude-sonnet-5-5', effort: 'low' }));
-  const s = chatStateMessage(undefined, 'ask', 0, false, 'claude-sonnet-5-5', undefined, { mode: true, ...o, effortCap: cap });
+  const o = ownDefaults(d, 'claude-sonnet-5-6', {}, undefined, () => ({ model: 'claude-sonnet-5-6', effort: 'low' }));
+  const s = chatStateMessage(undefined, 'ask', 0, false, 'claude-sonnet-5-6', undefined, { mode: true, ...o, effortCap: cap });
   assert.equal(s.defaultEffort, 'low');
   assert.equal(s.defaultEffortOwn, true);
   assert.equal(s.defaultEffortCapped, true);
   assert.equal(s.effortCap, 'low');
   // An organization's cap counts the same way.
-  const org = chatStateMessage(undefined, 'ask', 0, false, 'claude-sonnet-5-5', undefined, { mode: true, ...o, effortCap: { value: 'low', source: 'organization' } });
+  const org = chatStateMessage(undefined, 'ask', 0, false, 'claude-sonnet-5-6', undefined, { mode: true, ...o, effortCap: { value: 'low', source: 'organization' } });
   assert.equal(org.defaultEffortCapped, true);
   assert.equal(org.effortCapOrg, true);
   // A level under the cap is the model's own; so is any level with no cap, and a level a settings file gives is no
   // model default at all.
-  const under = ownDefaults(d, 'claude-sonnet-5-5', {}, undefined, () => ({ model: 'claude-sonnet-5-5', effort: 'medium' }));
+  const under = ownDefaults(d, 'claude-sonnet-5-6', {}, undefined, () => ({ model: 'claude-sonnet-5-6', effort: 'medium' }));
   assert.equal(chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...under, effortCap: { value: 'high', source: 'user' } }).defaultEffortCapped, false);
   assert.equal(chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...o }).defaultEffortCapped, false);
-  const set = claudeDefaults(FILES, {}, files({ [FILES.user]: { maxEffortLevel: 'low', modelSettings: { 'claude-sonnet-5-5': { effortLevel: 'low' } } } }));
-  const fromFile = ownDefaults(set, 'claude-sonnet-5-5', {}, undefined, () => ({ model: 'claude-sonnet-5-5', effort: 'low' }));
+  const set = claudeDefaults(FILES, {}, files({ [FILES.user]: { maxEffortLevel: 'low', modelSettings: { 'claude-sonnet-5-6': { effortLevel: 'low' } } } }));
+  const fromFile = ownDefaults(set, 'claude-sonnet-5-6', {}, undefined, () => ({ model: 'claude-sonnet-5-6', effort: 'low' }));
   assert.equal(chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...fromFile, effortCap: cap }).defaultEffortCapped, false);
   // Unknown or no level: nothing to call capped.
-  const unknown = ownDefaults(d, 'claude-sonnet-5-5', {}, undefined, () => undefined);
+  const unknown = ownDefaults(d, 'claude-sonnet-5-6', {}, undefined, () => undefined);
   assert.equal(chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...unknown, effortCap: cap }).defaultEffortCapped, false);
 });
 
