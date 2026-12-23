@@ -19,6 +19,7 @@ import { assertVaultEntry, messageFile, withCmdShim, withSetting } from './resum
 const require = createRequire(import.meta.url);
 const HOST = path.join(ROOT, 'vendor', 'vault', 'host.cjs');
 const { makeBigVault } = require(path.join(ROOT, 'test', 'helpers', 'bigVault.js'));
+const { addCommits, turnOnHistory } = require(path.join(ROOT, 'test', 'helpers', 'vaultHistory.js'));
 
 /** The seeded vault's folder; not `agent-vault`, which the resume area's `withAgentVault` deletes. */
 const vaultDir = (s) => path.join(s.dir, 'vault-view');
@@ -1224,6 +1225,7 @@ const scenarios = [
   ...vaultTabScenarios(),
   ...vaultCardScenarios(),
   ...vaultEditScenarios(),
+  ...historyScenarios(),
   ...vaultRowEditScenarios(),
   ...vaultDragScenarios(),
   ...vaultFilterScenarios(),
@@ -1379,6 +1381,95 @@ function otherVaultScenarios() {
             });
           },
         );
+      },
+    },
+  ];
+}
+
+// ---------- an item's history of changes (SA-520) ----------
+
+/** The History section's title, which opens and closes it. */
+const HISTORY = '[data-toggle="history"]';
+
+/** The changes listed in the History section, as text, newest first. */
+const historyRows = (frame) => frame.$$eval('.commit .changes', (els) => els.map((e) => e.textContent.replace(/\s+/g, ' ').trim())).catch(() => []);
+
+/** Where the change `id` is in the window, or null when it is not drawn. */
+const changeTop = (frame, id) => frame.evaluate((c) => document.querySelector(`[data-commit="${c}"]`)?.getBoundingClientRect().top ?? null, id).catch(() => null);
+
+function historyScenarios() {
+  return [
+    {
+      // Closed at first; opening it lists the newest changes, Show Older Changes adds more, and a change from outside
+      // arrives without moving the one being read. The tab comes back with the section open, at the same place.
+      name: 'vault-item-history',
+      prompt: 'E2E vault item history',
+      async run(ctx) {
+        const dir = await makeBigVault([{ summary: 'Synthetic item 1', status: 'todo' }, { summary: 'Synthetic item 2', status: 'todo' }], ctx.s.dir);
+        try {
+          await turnOnHistory(dir);
+          // Every other commit is SA-1's, so its 60 are not the vault's newest 60.
+          addCommits(dir, 120, (i) => (i % 2 ? 2 : 1));
+          await withSetting(ctx, FOLDER, dir, async () => {
+            await openItemFromPalette(ctx, 'SA-1');
+            let frame = await itemPanel(ctx, 'SA-1');
+            assert((await frame.getAttribute(HISTORY, 'aria-expanded')) === 'false', 'History is open at first');
+            await frame.click(HISTORY);
+            await waitFor('the newest 25 changes', async () => (await historyRows(frame)).length === 25, 15_000);
+            const newest = (await historyRows(frame))[0];
+            assert(newest === 'Summary: Change 118 Change 120', `the newest change says "${newest}"`);
+            assert(!/Synthetic Person/.test(await frame.$eval('[data-section="history"]', (el) => el.textContent)), "git's author is shown");
+
+            await frame.click('[data-history="more"]');
+            await waitFor('25 older changes', async () => (await historyRows(frame)).length === 50, 15_000);
+            assert((await historyRows(frame))[49] === 'Summary: Change 20 Change 22', `the 50th change says "${(await historyRows(frame))[49]}"`);
+            assert((await frame.evaluate(() => document.activeElement?.dataset?.history)) === 'more', 'Show Older Changes lost the keyboard');
+
+            const read = await frame.evaluate(() => {
+              const row = document.querySelectorAll('.commit')[20];
+              window.scrollTo(0, window.scrollY + row.getBoundingClientRect().top + 5);
+              return row.dataset.commit;
+            });
+            const before = await changeTop(frame, read);
+            assert(before !== null && Math.abs(before + 5) <= 1, `the page did not scroll to the 21st change: it is at ${before}`);
+            await withOutsideWriter(ctx.s, (svc) => svc.transition('SA-1', 'in_progress'), dir);
+            await waitFor('the new change', async () => /^Status: To do In progress/.test((await historyRows(frame))[0] ?? ''), 15_000);
+            const after = await changeTop(frame, read);
+            assert(after !== null && Math.abs(after - before) <= 1, `the change being read moved from ${before} to ${after}`);
+
+            await openItemFromPalette(ctx, 'SA-2');
+            await itemPanel(ctx, 'SA-2');
+            await openItemFromPalette(ctx, 'SA-1');
+            frame = await itemPanel(ctx, 'SA-1');
+            await waitFor('the changes again, where they were', async () => {
+              const top = await changeTop(frame, read);
+              return top !== null && Math.abs(top - after) <= 1;
+            }, 15_000).catch(async () => {
+              throw new Error(`the tab came back with ${(await historyRows(frame)).length} changes, the one being read at ${await changeTop(frame, read)}, not ${after}`);
+            });
+            await frame.click(HISTORY);
+            assert(!(await frame.$('.commits')), 'History did not close');
+          });
+        } finally {
+          await removeOtherVault(dir);
+        }
+      },
+    },
+    {
+      // The seeded vault is in no Git repository.
+      name: 'vault-item-history-off',
+      prompt: 'E2E vault item history off',
+      async run(ctx) {
+        await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+          await openItemFromPalette(ctx, 'DEMO-4');
+          const frame = await itemPanel(ctx, 'DEMO-4');
+          await frame.click(HISTORY);
+          const said = () => frame.$eval('[data-section="history"] .sec-body', (el) => el.textContent.trim()).catch(() => '');
+          await waitFor('the section to say there is no history', async () => (await said()) === 'This vault keeps no history: its folder is not in a Git repository.', 15_000).catch(async () => {
+            throw new Error(`the section says "${await said()}"`);
+          });
+          assert(!(await frame.$('[data-history]')), 'the section offers more');
+        });
       },
     },
   ];
