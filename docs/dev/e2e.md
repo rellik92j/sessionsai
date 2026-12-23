@@ -1120,7 +1120,7 @@ a tab of its own, so it starts grouped by status with no sort and no filter.
 
 | Name | What it checks |
 |---|---|
-| `vault-tab-title-icon` | The table icon in the Agent Vault view's title opens the tab: one tab, the eight columns in order, DEMO-4's cells, each open status with the same rows as the view beside it, and no archived item. Once the folder setting is removed the icon is gone. |
+| `vault-tab-title-icon` | The table icon in the Agent Vault view's title opens the tab: one tab, the nine columns in order, DEMO-4's cells, each open status with the same rows as the view beside it, and no archived item. Once the folder setting is removed the icon is gone. |
 | `vault-tab-command` | The palette's Open Agent Vault in an Editor Tab opens it; with an item's panel in front, the command brings the same tab back, still grouped as it was. With no folder set the palette does not list it. |
 | `vault-tab-sort` | Key goes ascending (DEMO-2 before DEMO-10), descending (Enter on the heading, which keeps the focus), then unsorted, with `aria-sort` and the announcement following; Updated starts with the newest; by status, Priority sorts inside To Do, and Status turns the groups around with Done and Disregard still collapsed. |
 | `vault-tab-group-by-parent` | DEMO-14 comes right after DEMO-4, one level deeper, in a `treegrid`. Left goes to the parent, then closes it (it says 1 item is inside), and Right opens it. A filter that matches only DEMO-14 keeps DEMO-4 above it, dimmed and not counted. |
@@ -1168,6 +1168,15 @@ the page's own pointer events, but a real mouse can behave differently where the
 | `vault-cards-drag-refused` | A lane per project: In Review, its heading and the other project's In Progress take no drop, and its own In Progress would. The outside writer blocks SA-3 during its drag: the cards don't change until the drop, a warning says why it was refused, and SA-3 is in Blocked with the keyboard. |
 | `vault-cards-drag-cancel` | Escape, also over the card itself, where the release is a click: nothing is written and no item opens. Out of the page and back with the button held, the drag goes on; let go outside it, the drag is over once the pointer is back. A click then opens the item. |
 | `vault-cards-drag-scroll-and-update` | With an editor group beside the tab: held still at the bottom, the cards scroll and then stop by themselves. A change on disk waits until the drop. Held at the right edge, the cards scroll to Blocked, and the card dropped there is whole on screen with the keyboard. |
+
+These cover the guide's "Filtering by type, reporter and start date" and the due dates (SA-521), the first two on a
+throwaway vault of six items whose dates are counted from today, the last on the long vault.
+
+| Name | What it checks |
+|---|---|
+| `vault-tab-filter-type-reporter-later` | The chips are the types the vault has, and the reporters are listed once each, whatever their case. Each filter alone, then all of them with the text: one row, the same as a card, and the same again after another tab was in front. Clear Filters clears them all and leaves the keyboard in the filter box. Nothing matches says the filters are why. The chosen reporter goes from the vault: every item shows again. |
+| `vault-tab-due` | Due sorts earliest first, then latest first, with the items that have no date last both times. An overdue open item has the warning icon and says "overdue" to a screen reader; one due later and a done one do not. The same on the cards, where the date is whole and no card is too short. |
+| `vault-cards-filter-while-saving` | With the vault's write lock held by another program, a card dragged to In Progress is filtered out while it is being saved, then Clear Filters: it is where it was dropped, still marked. The lock gone, it is saved. |
 
 ## Writing a scenario
 

@@ -3,8 +3,8 @@
 :root {
   --page-bg: var(--vscode-editor-background);
   --row-height: 26px;
-  /* Key, Type, Summary, Status, Priority, Assignee, Category, Updated, Start a Worker. */
-  --columns: 70px 80px minmax(0, 1fr) 100px 80px minmax(80px, 0.35fr) 80px 84px 28px;
+  /* Key, Type, Summary, Status, Priority, Due, Assignee, Category, Updated, Start a Worker. */
+  --columns: 70px 80px minmax(0, 1fr) 100px 80px 84px minmax(80px, 0.35fr) 80px 84px 28px;
   /* The narrowest an open column of cards gets, and a collapsed one. */
   --card-width: 220px;
   --shut-width: 132px;
@@ -33,6 +33,23 @@
 .group-by[hidden] { display: none; }
 .group-by-label { margin-right: 2px; font-size: 11px; color: var(--muted); }
 .chip[hidden] { display: none; }
+.filters { gap: 6px 14px; }
+.reporter {
+  max-width: 180px;
+  height: 22px;
+  padding: 0 4px;
+  border: 1px solid var(--vscode-dropdown-border, var(--hairline));
+  border-radius: 6px;
+  background: var(--vscode-dropdown-background);
+  color: var(--vscode-dropdown-foreground);
+  font: inherit;
+  font-size: 11px;
+}
+.reporter.on { border-color: var(--accent); }
+.reporter[hidden] { display: none; }
+.found { gap: 4px 10px; }
+.found .link { font-size: 11px; }
+.found .link[hidden] { display: none; }
 .note { padding: 0 2px; font-size: 12px; color: var(--muted); }
 .note[hidden] { display: none; }
 .link { padding: 0; border: none; background: none; color: var(--vscode-textLink-foreground); cursor: pointer; }
@@ -92,9 +109,13 @@
 .item > * { display: flex; align-items: center; gap: 5px; height: 100%; }
 .item .codicon { flex: none; }
 .item .word, .item .text, .item .who, .item time { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.c-key, .c-updated { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.c-key, .c-due, .c-updated { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .c-type, .c-status, .c-priority, .c-assignee, .c-category { font-size: 12px; }
 :is(.item, .card) .branch { color: var(--muted); }
+
+:is(.item, .card) .due { flex: none; display: inline-flex; align-items: center; gap: 3px; color: var(--muted); font-variant-numeric: tabular-nums; }
+:is(.item, .card) .due .codicon { font-size: 12px; }
+:is(.item, .card) .due.overdue { color: var(--vscode-charts-red, #f14c4c); }
 
 :is(.item, .card) .type { color: var(--muted); }
 :is(.item, .card) .type.t-bug { color: var(--vscode-charts-red, #f14c4c); }
@@ -272,8 +293,8 @@ body.vscode-high-contrast .card.drag-copy { border: 2px solid var(--vscode-contr
 /* ---------- a narrow tab ---------- */
 
 /* No column goes: Type, Status, Priority and "waiting on" show their icons alone, and the assignee only the role. */
-@media (max-width: 860px) {
-  :root { --columns: 74px 32px minmax(0, 1fr) 32px 32px 92px 74px 74px 24px; }
+@media (max-width: 950px) {
+  :root { --columns: 74px 32px minmax(0, 1fr) 32px 32px 84px 92px 74px 74px 24px; }
   .c-type .word, .c-status .word, .c-priority .word, .item .waiting span {
     position: absolute;
     width: 1px;
@@ -286,5 +307,5 @@ body.vscode-high-contrast .card.drag-copy { border: 2px solid var(--vscode-contr
   .c-type .sort, .c-status .sort, .c-priority .sort { gap: 1px; }
   .item .branch { display: none; }
   /* Under this the list scrolls sideways. */
-  .grid { min-width: 590px; }
+  .grid { min-width: 680px; }
 }
