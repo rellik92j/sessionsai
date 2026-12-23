@@ -388,6 +388,32 @@ test('two changes the window draws late: the guard lasts until it has drawn both
   assert.deepEqual(s.opened, [['SA-1', 'open']]);
 });
 
+test('two changes the window draws late, the second with fewer rows: Enter works again while more changes come', async () => {
+  // On the last row, so that the place VS Code is to name for the first change is gone with the second.
+  const { s, qp } = await changedWhileStuck(3);
+  await s.host.service.deleteItem('SA-3', false);
+  await waitFor(() => labels(qp).length === 3 && ui.stuck.length === 2, 'the deleted item to go');
+  assert.deepEqual(labels(qp), ['SA-4', 'SA-2', 'SA-1']);
+  ui.stuck.shift()();
+  await settle();
+  // The first change is on screen, with SA-3 where SA-1 is in the rows of the second.
+  qp.move(2);
+  qp.enter(2);
+  assert.deepEqual(s.opened, []);
+  ui.stuck.shift()();
+  ui.stuck = undefined;
+  assert.deepEqual(active(qp), ['SA-1']);
+  // Another item changes over and over, and the user's row stays where it is.
+  for (const n of [1, 2, 3]) {
+    await s.host.updateItem('SA-4', { summary: `Search sessions, change ${n}` });
+    await waitFor(() => qp.items[0].description === `Search sessions, change ${n}`, `change ${n}`);
+    await settle();
+  }
+  assert.deepEqual(active(qp), ['SA-1']);
+  qp.enter();
+  assert.deepEqual(s.opened, [['SA-1', 'open']]);
+});
+
 test('where VS Code never says it has drawn the new rows, Enter works again after a while', async () => {
   const { s, qp } = await changedWhileStuck();
   qp.move(2);

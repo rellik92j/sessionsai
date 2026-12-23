@@ -28,8 +28,7 @@ const SWAP_MS = 300;
 /**
  * How long to wait for VS Code to say it has drawn them, so that the box never refuses a row for good. 1.123.0 and
  * 1.151.1 say so after every change, also when the user stays on the same row or is on none. What is left is a VS Code
- * that does not; two changes so close together that it draws them as one; and a report on rows that fewer have replaced
- * meanwhile, which comes in as no row.
+ * that does not, and two changes so close together that it draws them as one: then this counts from the last change.
  */
 const DRAWN_MAX_MS = 5_000;
 
@@ -225,7 +224,10 @@ export class VaultItemPicker {
         // move on the old rows passes for the report only if it is to the very place that is due.
         const place = active.length ? rows.indexOf(active[0].row) : -1;
         swapped.moves.add(place);
-        if (swapped.due[0] === place) {
+        // A report is looked up in the rows of now: the place an earlier change waits for comes in as no row when fewer
+        // rows have replaced its own.
+        const due = swapped.due[0] < rows.length ? swapped.due[0] : -1;
+        if (swapped.due.length && place === due) {
           swapped.due.shift();
           if (!swapped.due.length) {
             endSwapIn(SWAP_MS);
