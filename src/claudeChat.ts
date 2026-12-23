@@ -6,7 +6,7 @@ import * as path from 'path';
 import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS, ownDenyMessage, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, USER_DENY_MESSAGE } from './denyMessages';
 import { KEPT_MESSAGE, type EditedAnswer } from './proposedEdit';
 import { hookRun, hookText, type HookRun, isSessionStart } from './loggedHooks';
-import { toolHint } from './sessionParser';
+import { type SessionInfo, toolHint } from './sessionParser';
 import { splitIdeContext } from './editorContext';
 import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, mcpDetailsFromCommandsChanged, ReportedCommands, withDetails } from './slashCommands';
 import { accountFromInitialize, accountFromInitKeySource, BillingInfo, billingFrom, LoginAccount, noApiKeyInUse } from './loginBilling';
@@ -842,6 +842,19 @@ export interface RequestUsage {
   output: number;
 }
 
+/**
+ * The reply a stdout line belongs to, by the id its log record has too: `message_start` as the reply starts, before
+ * anything of it is logged, or `assistant` with a block of it. Undefined for any other line.
+ */
+function replyId(line: unknown): string | undefined {
+  const ev = obj(line);
+  if (ev?.type === 'assistant') {
+    return str(obj(ev.message)?.id) ?? str(ev.uuid);
+  }
+  const e = ev?.type === 'stream_event' ? obj(ev.event) : undefined;
+  return e?.type === 'message_start' ? str(obj(e.message)?.id) ?? str(ev?.api_message_id) : undefined;
+}
+
 /** The usage of an `assistant` event's message, or undefined when it carries none. Missing or odd counts read as 0. */
 export function requestUsage(message: unknown): RequestUsage | undefined {
   const m = obj(message);
@@ -1025,6 +1038,9 @@ export type LivePiece =
   | { kind: 'notice'; id: number; text: string; tone: 'error' | 'info'; expire?: boolean; hook?: HookRun; startHooks?: HookRun[]; owner?: number }
   /** A permission request waiting for (or answered by) the user: a card with Allow and Deny. */
   | PermissionPiece;
+
+/** A line in the chat that is no message: an error, a note, or what a hook said. */
+export type NoticePiece = Extract<LivePiece, { kind: 'notice' }>;
 
 export interface PermissionPiece {
   kind: 'permission';
@@ -1518,6 +1534,21 @@ export class LiveChat {
   notice(text: string, tone: 'error' | 'info'): void {
     // Shown until the next message is sent, not dropped at the next log read.
     this.pieces.push({ kind: 'notice', id: this.nextId++, text, tone });
+  }
+
+  /**
+   * Takes out the errors that show until the next message is sent, for the tab to keep when it lets go of the chat
+   * before that (SA-478).
+   */
+  takeErrors(): NoticePiece[] {
+    const errors = this.pieces.filter((p): p is NoticePiece => p.kind === 'notice' && p.tone === 'error' && !p.expire);
+    this.pieces = this.pieces.filter((p) => !(errors as LivePiece[]).includes(p));
+    return errors;
+  }
+
+  /** Shows errors taken from the tab's last chat (takeErrors), until the next message is sent, as this chat's own. */
+  addErrors(errors: readonly NoticePiece[]): void {
+    this.pieces.push(...errors.map((p) => ({ ...p, id: this.nextId++ })));
   }
 
   /** Applies one parsed stdout line. Unknown types and shapes are skipped. */
@@ -2512,6 +2543,10 @@ export class ClaudeChat implements SessionChat {
   private heard = false;
   /** When this chat last heard from its process; its own writes to the log are not another writer's. */
   lastActivity = 0;
+  /** When the chat was made: a chat whose process never started has no lastActivity. */
+  private readonly madeAt = Date.now();
+  /** Every reply this chat's processes said on stdout, by the id the log has it under (replyId). */
+  private readonly ownReplies = new Set<string>();
   /** The mode the picker shows: the one picked, or one the running process switched itself to (followCliMode). */
   mode: PermissionMode;
   /**
@@ -2935,6 +2970,22 @@ export class ClaudeChat implements SessionChat {
   /** A process is up or a turn is pending: the session has a writer. */
   get active(): boolean {
     return !!this.child || this.busy || this.queue.length > 0;
+  }
+
+  /**
+   * Whether the session moved on without this chat (SA-478): its process has exited, or never started, and something
+   * else, a terminal say, wrote to the log since. That is so when the log's latest message (`lastTime`) is from after
+   * the exit, or when its last reply (`lastReply`) came while the chat's process was up but is not one the process
+   * said. Every reply of a turn is on its stdout, whoever started the turn, under the id the log has.
+   */
+  leftBehind({ lastTime, lastReply }: Pick<SessionInfo, 'lastTime' | 'lastReply'>): boolean {
+    if (this.active) {
+      return false;
+    }
+    return (
+      (lastTime !== undefined && lastTime > Math.max(this.madeAt, this.lastActivity)) ||
+      (lastReply !== undefined && lastReply.at > this.madeAt && !this.ownReplies.has(lastReply.id))
+    );
   }
 
   send(text: string, images: ChatImage[] = [], context?: SentContext): void {
@@ -3798,6 +3849,10 @@ export class ClaudeChat implements SessionChat {
         this.heard = true;
         this.opts.log(`stdout (not JSON): ${line.slice(0, 200)}`);
         continue;
+      }
+      const reply = replyId(ev);
+      if (reply) {
+        this.ownReplies.add(reply);
       }
       const r = this.live.apply(ev);
       changed ||= r.changed;

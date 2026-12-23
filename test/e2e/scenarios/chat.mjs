@@ -346,8 +346,9 @@ async function withProjectSettings(ctx, fn, settings = { permissions: { defaultM
  * A scenario's `log`: the harness's default seeded session (one prompt, one reply, no mode or effort recorded), but
  * with the reply on `model`. A scenario about the settings' defaults seeds its session on the settings' model, so the
  * pickers do not start on a different model the session last used (SA-312) and the settings' defaults still show.
+ * `effort`, when given, is the level the reply ran at.
  */
-const seededOn = (model, prompt) => ({ id, cwd }) => {
+const seededOn = (model, prompt, effort) => ({ id, cwd }) => {
   const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.332', gitBranch: 'main' };
   const at = (ms) => new Date(Date.now() - 86_400_000 + ms).toISOString();
   const u1 = `${id.slice(0, 8)}-0000-4000-8000-000000000001`;
@@ -359,6 +360,7 @@ const seededOn = (model, prompt) => ({ id, cwd }) => {
       ...common,
       type: 'assistant',
       message: { model, id: `msg_seed_${id.slice(-4)}`, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Ready when you are.' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 3, output_tokens: 5 } },
+      ...(effort ? { effort } : {}),
       uuid: u2,
       timestamp: at(2000),
     },
@@ -1917,9 +1919,10 @@ const terminalTab = (ctx) => ctx.page.locator('.tabs-container .tab', { hasText:
 
 /**
  * Continue in terminal from the ⌃ menu next to Send: returns the terminal stub's `terminal-up` event (the stub stays
- * up, withTerminalStayingUp) once it is at its prompt, with the out notice and both its buttons on the page.
+ * up, withTerminalStayingUp) once it is at its prompt, with the out notice and both its buttons on the page. `picks` are
+ * the arguments expected after `--resume <id>`: the tab's model and level, when it passes any.
  */
-async function goToTerminal(ctx) {
+async function goToTerminal(ctx, picks = []) {
   const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
   const frame = await transcript(ctx);
   if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
@@ -1930,7 +1933,7 @@ async function goToTerminal(ctx) {
   await frame.click('#composer-menu [data-to-terminal]');
   const up = await waitFor('the terminal to start Claude Code', () => events(ctx.s, ctx.id).find((e) => e.event === 'terminal-up' && e.i >= since), 20_000);
   const resumed = events(ctx.s, ctx.id).find((e) => e.event === 'terminal-resume' && e.i >= since);
-  assert(resumed && resumed.argv.slice(-2).join(' ') === `--resume ${ctx.id}`, `the terminal ran ${JSON.stringify(resumed?.argv)}`);
+  assert(resumed && resumed.argv.slice(-2 - picks.length).join(' ') === ['--resume', ctx.id, ...picks].join(' '), `the terminal ran ${JSON.stringify(resumed?.argv)}`);
   await waitFor('the notice that the session is in a terminal', async () => OUT_NOTICE.test(await tabNoticeText(ctx)), 10_000);
   const f = await transcript(ctx);
   assert((await f.$eval(SHOW_BUTTON, (b) => b.textContent.trim())) === 'Show Terminal', 'the notice has no Show Terminal');
@@ -9327,6 +9330,198 @@ const SCENARIOS = [
       } finally {
         rmSync(managedFile, { force: true });
       }
+    },
+  },
+  {
+    name: 'claude-effort-stays-across-model-change',
+    prompt: 'E2E a running chat keeps the effort it was started at when its model changes',
+    // Last on the settings' Haiku at High, so a chat with nothing picked starts at High (SA-312).
+    log: seededOn('claude-haiku-5-5', 'E2E a running chat keeps the effort it was started at when its model changes', 'high'),
+    async run(ctx) {
+      // SA-478: Claude Code keeps its --effort when the model changes, so the chip does too, even on a model managed
+      // settings give a level. Synthetic managed settings in the sandbox's stand-in folder; never the system's. The
+      // alias is the key, as the stand-in's Opus has a name of its own.
+      mkdirSync(ctx.s.managed, { recursive: true });
+      const managedFile = path.join(ctx.s.managed, 'managed-settings.json');
+      writeFileSync(managedFile, JSON.stringify({ modelSettings: { opus: { effortLevel: 'low' } } }));
+      try {
+        await withProjectSettings(
+          ctx,
+          async () => {
+            const starts = () => events(ctx.s, ctx.id).filter((e) => e.event === 'start');
+            const turnEnds = () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
+            const effort = async () => chatPickerShown(await transcript(ctx), 'effort');
+            const expectEffort = async (value, text, why) =>
+              waitFor(why, async () => {
+                const e = await effort();
+                return e.value === value && e.text === text ? e : false;
+              }, 10_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
+            const entries = async () => chatPickerEntries(await transcript(ctx), 'effort');
+            const frame = await openTranscript(ctx);
+            await chatHere(frame);
+            await expectEffort('high', 'High (last used)', 'the picker to start on the last-used level');
+            await send(await transcript(ctx), 'Say hello at the last-used effort.');
+            const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+            assert(argAfter(first.args, '--effort') === 'high', `started with ${first.args.join(' ')}`);
+            await waitFor('the first turn to end', () => turnEnds() === 1, 20_000);
+            await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+            // On Opus the process still has High, and Default is the managed level.
+            await pickChatOption(await transcript(ctx), 'model', 'opus');
+            await waitEvent(ctx.s, ctx.id, 'model-set', (e) => e.model === 'opus', 10_000);
+            const isDefault = (e) => e?.value === '' && e.text === 'Low (managed settings)';
+            await waitFor('Default to be the managed level', async () => isDefault((await entries())[0]), 10_000).catch(async () =>
+              assert(false, `the levels on Opus: ${JSON.stringify(await entries())}`),
+            );
+            await expectEffort('high', 'High (last used)', 'the level the chat was started at, on Opus');
+            const levels = await entries();
+            assert(levels.filter((e) => e.selected).map((e) => e.value).join() === 'high' && !levels[0].disabled, `the levels on Opus: ${JSON.stringify(levels)}`);
+            assert(starts().length === 1, `${starts().length} claude processes, not 1`);
+            // Default drops it: the chip shows the managed level, and the next process is given none.
+            await pickChatOption(await transcript(ctx), 'effort', '');
+            await expectEffort('', 'Low (managed settings)', 'the managed level after Default is picked');
+            await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+            await send(await transcript(ctx), 'Say hello at the managed effort.');
+            const second = await waitFor('a second claude process', () => starts()[1], 15_000);
+            assert(argAfter(second.args, '--model') === 'opus' && !second.args.includes('--effort'), `the next chat started with ${second.args.join(' ')}`);
+            await waitFor('the second turn to end', () => turnEnds() === 2, 20_000);
+            await expectEffort('', 'Low (managed settings)', 'the managed level after the turn');
+          },
+          { model: 'haiku', effortLevel: 'medium' },
+        );
+      } finally {
+        rmSync(managedFile, { force: true });
+      }
+    },
+  },
+  {
+    name: 'claude-effort-follows-terminal-after-exit',
+    prompt: 'E2E an exited chat gives way to the effort a terminal went on at',
+    log: seededOn('claude-haiku-5-5', 'E2E an exited chat gives way to the effort a terminal went on at', 'high'),
+    async run(ctx) {
+      // SA-478: a mode picked while idle ends the chat's process and leaves the tab its chat. It goes on at its level
+      // only while the session stays here: once a terminal went on at another, the picker and the next chat follow that.
+      await withProjectSettings(
+        ctx,
+        () =>
+          withTerminalStayingUp(ctx, async () => {
+            const chats = () => events(ctx.s, ctx.id).filter((e) => e.event === 'start');
+            const effort = async () => chatPickerShown(await transcript(ctx), 'effort');
+            const expectEffort = async (value, text, why) =>
+              waitFor(why, async () => {
+                const e = await effort();
+                return e.value === value && e.text === text;
+              }, 15_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
+            await chatHere(await openTranscript(ctx));
+            await expectEffort('high', 'High (last used)', 'the picker to start on the last-used level');
+            await send(await transcript(ctx), 'Say hello before the terminal.');
+            const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+            assert(argAfter(first.args, '--effort') === 'high', `started with ${first.args.join(' ')}`);
+            await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+            await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+            await waitFor("the chat's reply in the logged conversation", () => logged(ctx, 'of the stand-in reply. Done.'), 20_000);
+            await pickChatOption(await transcript(ctx), 'mode', 'plan');
+            await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+            // The model is the stand-in's own name for Haiku, as its reply logged it.
+            await goToTerminal(ctx, ['--model', 'claude-haiku-stand-in', '--effort', 'high']);
+            // A turn in the terminal at Low. The log is then dated a minute back, so the next message is not asked about.
+            const common = { isSidechain: false, sessionId: ctx.id, cwd: ctx.s.work, version: '2.1.337', timestamp: new Date().toISOString() };
+            const records = [
+              { ...common, type: 'user', message: { role: 'user', content: 'Typed in a terminal.' }, uuid: `${ctx.id}-t1` },
+              {
+                ...common,
+                type: 'assistant',
+                message: { id: 'msg_e2e_terminal_low', role: 'assistant', model: 'claude-haiku-5-5', content: [{ type: 'text', text: 'Answered in a terminal.' }], usage: { input_tokens: 3, output_tokens: 5 } },
+                effort: 'low',
+                uuid: `${ctx.id}-t2`,
+              },
+            ];
+            appendFileSync(logPath(ctx.s, ctx.id), records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+            const back = new Date(Date.now() - 60_000);
+            utimesSync(logPath(ctx.s, ctx.id), back, back);
+            await waitFor("the terminal's turn in the logged conversation", () => logged(ctx, 'Answered in a terminal.'), 20_000);
+            await click(ctx, BACK_BUTTON);
+            await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
+            await backInChat(ctx);
+            await expectEffort('low', 'Low (last used)', 'the level the terminal went on at');
+            assert((await pickerMode(ctx)) === 'plan', `the picked mode is gone: ${await pickerMode(ctx)}`);
+            await send(await transcript(ctx), 'Say hello after the terminal.');
+            const second = await waitFor('a second chat', () => chats()[1], 20_000);
+            assert(argAfter(second.args, '--effort') === 'low', `the next chat started with ${second.args.join(' ')}`);
+          }),
+        { model: 'haiku', effortLevel: 'medium' },
+      );
+    },
+  },
+  {
+    name: 'claude-exited-chat-follows-other-writer',
+    prompt: 'E2E an exited chat keeps its error and follows what another writer ran the session at',
+    log: seededOn('claude-haiku-5-5', 'E2E an exited chat keeps its error and follows what another writer ran the session at', 'high'),
+    async run(ctx) {
+      // SA-478: a turn from a writer the tab did not start (another window, say) reaches the tab by the log alone. An
+      // error the exited chat left stays until the next message; and a turn logged while the chat's process was up and
+      // idle counts once that process has exited.
+      await withProjectSettings(
+        ctx,
+        async () => {
+          const starts = () => events(ctx.s, ctx.id).filter((e) => e.event === 'start');
+          const effort = async () => chatPickerShown(await transcript(ctx), 'effort');
+          const expectEffort = async (value, text, why) =>
+            waitFor(why, async () => {
+              const e = await effort();
+              return e.value === value && e.text === text;
+            }, 15_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
+          const errors = async () => (await transcript(ctx)).$$eval('.chat-notice.error', (els) => els.map((el) => el.textContent.trim()));
+          const stopped = async () => (await errors()).some((t) => /^Claude Code stopped in the middle of the turn/.test(t));
+          // A turn from elsewhere at `level`. The log is then dated a minute back, so the next message is not asked about.
+          const elsewhere = async (level) => {
+            const common = { isSidechain: false, sessionId: ctx.id, cwd: ctx.s.work, version: '2.1.337', timestamp: new Date().toISOString() };
+            const records = [
+              { ...common, type: 'user', message: { role: 'user', content: `Typed elsewhere at ${level}.` }, uuid: `${ctx.id}-${level}-1` },
+              {
+                ...common,
+                type: 'assistant',
+                message: { id: `msg_e2e_elsewhere_${level}`, role: 'assistant', model: 'claude-haiku-5-5', content: [{ type: 'text', text: `Answered elsewhere at ${level}.` }], usage: { input_tokens: 3, output_tokens: 5 } },
+                effort: level,
+                uuid: `${ctx.id}-${level}-2`,
+              },
+            ];
+            appendFileSync(logPath(ctx.s, ctx.id), records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+            const back = new Date(Date.now() - 60_000);
+            utimesSync(logPath(ctx.s, ctx.id), back, back);
+            await waitFor('the turn from elsewhere in the logged conversation', () => logged(ctx, `Answered elsewhere at ${level}.`), 20_000);
+          };
+          await chatHere(await openTranscript(ctx));
+          await expectEffort('high', 'High (last used)', 'the picker to start on the last-used level');
+          await send(await transcript(ctx), 'Tell me twelve lines, slowly.');
+          const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+          assert(argAfter(first.args, '--effort') === 'high', `started with ${first.args.join(' ')}`);
+          await waitInTranscript(ctx, '#chat-live .assistant.chat-pending', 'the reply to stream', 15_000);
+          process.kill(first.pid);
+          await waitFor('the error', stopped, 15_000);
+          await elsewhere('low');
+          await expectEffort('low', 'Low (last used)', 'the level the other writer ran at');
+          assert(await stopped(), `the error is gone: ${JSON.stringify(await errors())}`);
+
+          await send(await transcript(ctx), 'Say hello after the error.');
+          const second = await waitFor('a second chat', () => starts()[1], 20_000);
+          assert(argAfter(second.args, '--effort') === 'low', `the next chat started with ${second.args.join(' ')}`);
+          await waitFor('the error to go', async () => !(await stopped()), 10_000);
+          await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+          await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+          await waitFor("the chat's reply in the logged conversation", () => logged(ctx, 'of the stand-in reply. Done.'), 20_000);
+
+          // The other writer goes first this time: the chat's process is up and idle, and keeps its level until it exits.
+          await elsewhere('max');
+          await expectEffort('low', 'Low', 'the running chat to keep its level');
+          await pickChatOption(await transcript(ctx), 'mode', 'plan');
+          await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+          await expectEffort('max', 'Max (last used)', 'the level the other writer ran at, once the process exited');
+          await send(await transcript(ctx), 'Say hello once more.');
+          const third = await waitFor('a third chat', () => starts()[2], 20_000);
+          assert(argAfter(third.args, '--effort') === 'max', `the last chat started with ${third.args.join(' ')}`);
+        },
+        { model: 'haiku', effortLevel: 'medium' },
+      );
     },
   },
   {

@@ -24,9 +24,11 @@ import {
   isPermissionMode,
   isPlanApproveMode,
   isRewindCommand,
+  LivePiece,
   MAX_IMAGE_BYTES,
   MAX_IMAGES,
   MAX_MESSAGE_IMAGE_BYTES,
+  NoticePiece,
   PermissionMode,
   PermissionPiece,
   pickerMode,
@@ -318,10 +320,16 @@ interface TranscriptTab {
   /**
    * The effort level picked in this tab's effort picker (Claude Code, and Copilot CLI since SA-338): every chat the tab
    * starts passes it as `--effort` (Copilot CLI: `--reasoning-effort`), and a running one is set to it from its next
-   * turn. '' is Default picked: the CLI's own level. None: nothing picked, so for Claude Code the level the session last
-   * ran at (seedEffort, SA-312), else Default; a Copilot CLI tab is never seeded (Auto refuses every level).
+   * turn. '' is Default picked: the CLI's own level. None: nothing picked, so for Claude Code the level the running
+   * chat was given, or before one starts the level the session last ran at (seedEffort, SA-312, SA-478), else Default; a
+   * Copilot CLI tab is never seeded (Auto refuses every level).
    */
   chatEffort?: string;
+  /**
+   * Claude Code only: the errors of a chat the session moved on from (dropLeftBehind). They show until the next message
+   * is sent, as they would in the chat; a new chat takes them over (tabChat).
+   */
+  keptErrors?: NoticePiece[];
   /** Streamed text arrives many times a second; the page is redrawn at most this often. */
   liveTimer?: NodeJS.Timeout;
   /** The background subagents and shells the log has no end for, as last read. */
@@ -769,12 +777,22 @@ function shownModel(tab: TranscriptTab, probed?: Probed): string | undefined {
 }
 
 /**
- * The level the session's last request ran at, which the effort picker starts on and a chat passes as `--effort` while
- * none is picked (SA-312, lastUsedEffort): nothing when it is the level a chat with no --effort runs at (`defaults`, as
- * shownDefaults gives them), or managed settings give the level.
+ * The level a chat in the tab runs at while none is picked. Before a chat starts, the one the session's last request
+ * ran at, which the effort picker starts on and the chat passes as `--effort` (SA-312, lastUsedEffort): nothing when it
+ * is the level a chat with no --effort runs at (`defaults`, as shownDefaults gives them), or managed settings give the
+ * level. Once the tab has a chat, the one that chat was given, or nothing when it was given none (SA-478): Claude Code
+ * keeps its --effort when the model changes, and settings it reports after the start change nothing for it.
  */
 function seedEffort(tab: TranscriptTab, defaults: ReturnType<typeof shownDefaults>): string | undefined {
-  if (!isClaude(tab.session) || tab.draft || tab.run) {
+  if (!isClaude(tab.session) || tab.run) {
+    return undefined;
+  }
+  if (tab.chat instanceof ClaudeChat) {
+    // What its running process has, and what the next one it starts gets. A chat the session has moved on from is taken
+    // off the tab (dropLeftBehind).
+    return tab.chat.chosenEffort;
+  }
+  if (tab.draft) {
     return undefined;
   }
   // Until the level a chat with no --effort runs at is known (null: Claude Code reports none for the model), the
@@ -788,9 +806,9 @@ const chatEffortFlag = (tab: TranscriptTab, seed: string | undefined): string | 
   tab.chatEffort !== undefined ? tab.chatEffort || undefined : seed;
 
 /**
- * What the effort picker shows: the level picked in the tab, else `seed`, the level the session last ran at (none is
- * Default), and the level the session's last request ran at, from its log, which the picker marks as last used. A
- * Copilot CLI tab (SA-338) has no seed: it starts on Default, as Auto refuses every level.
+ * What the effort picker shows: the level picked in the tab, else `seed`, the level the tab's chat was given or the next
+ * one starts at (seedEffort; none is Default), and the level the session's last request ran at, from its log, which the
+ * picker marks as last used. A Copilot CLI tab (SA-338) has no seed: it starts on Default, as Auto refuses every level.
  */
 const shownEffort = (tab: TranscriptTab, seed?: string): { picked?: string; used?: string } | undefined =>
   isClaude(tab.session)
@@ -1047,6 +1065,9 @@ export interface VaultServerHooks {
   /** What was remembered about session `id`, for Session details. */
   lookup(id: string): VaultServerRecord | undefined;
 }
+
+/** What shows below the logged conversation: the tab's chat's pending part, after any errors its last chat left. */
+const shownPieces = (tab: TranscriptTab): LivePiece[] => [...(tab.keptErrors ?? []), ...((tab.chat ?? tab.ending)?.live.pieces ?? [])];
 
 /** A chat's permission cards still waiting, oldest first: only the first can be answered. */
 function pendingCards(chat: SessionChat | undefined): PermissionPiece[] {
@@ -3455,6 +3476,10 @@ export class TranscriptPanels {
               onCommands: (commands) => this.gotCommands(tab, commands),
             });
       made = tab.chat;
+      if (tab.chat instanceof ClaudeChat && tab.keptErrors) {
+        tab.chat.live.addErrors(tab.keptErrors);
+        tab.keptErrors = undefined;
+      }
     }
     // The shared preview tab would otherwise be taken over by the next transcript opened.
     if (tab.preview) {
@@ -3791,6 +3816,8 @@ export class TranscriptPanels {
     }
     tab.liveTimer = setTimeout(() => {
       tab.liveTimer = undefined;
+      // Its process may have exited after a reply from elsewhere was read, and the log need not change again.
+      this.dropLeftBehind(tab);
       this.postChat(tab);
     }, LIVE_REDRAW_MS);
   }
@@ -3848,9 +3875,10 @@ export class TranscriptPanels {
     const status = chat?.status;
     const waiting = tab.waiting ?? [];
     const notice = this.tabNotice(tab);
+    const pieces = shownPieces(tab);
     panelPost(tab, {
       type: 'chatLive',
-      html: chat || waiting.length || notice.text ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), notice.text, notice.buttons, !!status?.sendNow, (rid) => this.diffs.state(tab, rid)) : '',
+      html: pieces.length || chat || waiting.length || notice.text ? renderLive(pieces, !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), notice.text, notice.buttons, !!status?.sendNow, (rid) => this.diffs.state(tab, rid)) : '',
       todos: chatTodos(tab),
     });
     // A card answered any way (or gone with its chat) takes its diff editors with it (SA-123).
@@ -4159,6 +4187,21 @@ export class TranscriptPanels {
       }
     }
     return done;
+  }
+
+  /**
+   * Takes a chat whose process has exited off the tab once the session has moved on without it (SA-478), in a terminal
+   * or another window: the pickers and the next chat then start on what the session last ran with, for anything not
+   * picked in the tab (SA-312), and not on what the old chat held. Nothing waits in such a chat: what it could not send
+   * went back to the box as its process exited. Its errors stay on the tab, since they may not have been read yet. One
+   * whose session did not move on stays, and its next process goes on as the last one did.
+   */
+  private dropLeftBehind(tab: TranscriptTab): void {
+    if (!tab.draft && !tab.run && tab.chat instanceof ClaudeChat && tab.chat.leftBehind(tab.session)) {
+      const errors = tab.chat.live.takeErrors();
+      tab.keptErrors = errors.length ? errors : undefined;
+      void this.retire(tab);
+    }
   }
 
   /**
@@ -4551,7 +4594,8 @@ export class TranscriptPanels {
       this.terminalEnded(out.terminal, true);
     }
     // The tab's own picks go with it; a mode does not, as the terminal may be where the user goes to change it.
-    // With nothing picked, the model and level the session last ran on, as the pickers show them (SA-312).
+    // With nothing picked, the model and level the pickers show: the tab's chat's, or those the session last ran on
+    // (SA-312, SA-478).
     // A Copilot CLI tab passes its model pick, or the session's last selected model (SA-334), but not its effort pick
     // (SA-338 left that to SA-388); an id that is not safe on a command line is dropped here and again where the
     // terminal's arguments are built.
@@ -4958,8 +5002,13 @@ export class TranscriptPanels {
         // name appended between the model's read and the tab's adopt draw (SA-405). The tab's title follows the model.
         const fresh = run ? undefined : this.model.find(sessionKey(tab.session));
         if (fresh) {
+          const moved = fresh !== tab.session;
           tab.session = fresh;
           panel.title = fresh.title;
+          this.dropLeftBehind(tab);
+          if (moved) {
+            this.postChatState(tab);
+          }
         }
         return;
       }
@@ -4972,6 +5021,7 @@ export class TranscriptPanels {
         }
       }
     }
+    this.dropLeftBehind(tab);
     const session = tab.session;
     if (full) {
       // The preview tab switches sessions, and with them sources.
@@ -5075,8 +5125,8 @@ export class TranscriptPanels {
           ? {
               mode: tab.chatMode,
               live:
-                shownChat || tab.waiting?.length || this.tabNotice(tab).text
-                  ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), this.tabNotice(tab).text, this.tabNotice(tab).buttons, !!shownChat?.status.sendNow, (rid) => this.diffs.state(tab, rid))
+                shownChat || tab.keptErrors || tab.waiting?.length || this.tabNotice(tab).text
+                  ? renderLive(shownPieces(tab), !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), this.tabNotice(tab).text, this.tabNotice(tab).buttons, !!shownChat?.status.sendNow, (rid) => this.diffs.state(tab, rid))
                   : '',
               state: this.chatState(tab, shownChat?.status),
               todos: chatTodos(tab),
@@ -5148,6 +5198,10 @@ export class TranscriptPanels {
     if (forgot && !full && shown && shown.shape === parts.shape) {
       // Right after the update that brought the same messages in from the log, so nothing shows twice.
       this.postChat(tab);
+    } else if (!full && !run) {
+      // The log may name another model or level than before (a turn in a terminal, say), which the pickers and the next
+      // chat start on (SA-478). A page set anew asks for its state itself.
+      this.postChatState(tab);
     }
   }
 

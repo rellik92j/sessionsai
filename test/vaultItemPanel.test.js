@@ -252,18 +252,32 @@ test('a folder changed during the fresh read stops the edit, saying so, and writ
   }
 });
 
-test('a closed item past the first 500 of a vault can be edited, moved and commented on (SA-481)', { timeout: 5 * 60_000 }, async () => {
+test('a closed item past the first 500 of a vault can be edited, moved and commented on (SA-481)', { timeout: 5 * 60_000 }, async (t) => {
   const items = Array.from({ length: 505 }, (_, i) => ({ summary: `Synthetic ${i}`, status: i < 20 ? 'todo' : 'done' }));
   items.push({ summary: 'Synthetic item', status: 'done', priority: 'lowest' });
   const root = await makeBigVault(items);
   temps.push(root);
+  // The vault is read whole about 15 times here, one file after another, and most of the test's time went on those reads
+  // (SA-505). Nothing changes the other 505 items, so each of their files is read from disk once and then from memory. The
+  // edited item's file always comes from disk.
+  const readFile = fs.promises.readFile;
+  const others = new Map();
+  t.mock.method(fs.promises, 'readFile', (file, ...rest) => {
+    if (path.dirname(file) !== path.join(root, 'items') || path.basename(file) === 'SA-506.md') {
+      return readFile(file, ...rest);
+    }
+    if (!others.has(file)) {
+      others.set(file, readFile(file, ...rest));
+    }
+    return others.get(file);
+  });
   const s = await setup(root, 'SA-506');
   try {
     const p = await s.open();
     ui.pick = (rows) => rows[0];
-    // Each edit reads the whole vault several times, which took over 45 seconds on a busy machine: hence a limit of its own,
-    // above the 3 minutes other tests get and below the 6 a test file gets (helpers/fileLimit.cjs). The edits share one
-    // wait that ends before it, so that a stuck edit is still named.
+    // Each edit goes through the whole vault several times, which took over 45 seconds on a busy machine when every file
+    // came from disk: hence a limit of its own, above the 3 minutes other tests get and below the 6 a test file gets
+    // (helpers/fileLimit.cjs). The edits share one wait that ends before it, so that a stuck edit is still named.
     const end = Date.now() + 4 * 60_000;
     for (const [msg, saved] of [
       [{ type: 'addComment', body: 'A synthetic comment' }, /^    body: A synthetic comment$/m],
