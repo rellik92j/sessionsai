@@ -107,6 +107,16 @@ So a bubble with no echo yet takes a message-first record with the same argument
 and record agree on the whole name, one whose name ends in `:name`. A read before the echo then drops the bubble, as it
 does a plain prompt's. Without this, the prompt showed twice until the first log read after the echo.
 
+- **Send now:** a skill written mid-turn was not taken into the running turn, as plain text can be (SA-135
+  below). It ran next, as a turn of its own. So one sent with Send now is matched by its command only once the turn it
+  was sent in has ended; the same command logged before that is a terminal's.
+- **The echo that comes after a match** usually names the record taken. It can also name another uuid: one the log does
+  not have (SA-195, not seen in a probe), or the prompt's own, when the record taken was a terminal's identical prompt.
+  The chat remembers the text of each prompt it matched before its echo, plain ones too, and an echo of that text (or of
+  that command) then names no other bubble. Before, it landed on the next queued message, which lost Edit, Remove and
+  Send now and looked sent. The text is forgotten when the echo comes, when the prompt's turn ends, or when the next
+  message goes out, so a later prompt with the same words keeps its own echo.
+
 ```json
 {"type":"user","message":{"role":"user","content":"Say ok."},"session_id":"<session-id>","parent_tool_use_id":null,"uuid":"<uuid>","timestamp":"…","isReplay":true}
 ```

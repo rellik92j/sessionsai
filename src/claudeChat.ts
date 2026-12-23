@@ -983,6 +983,8 @@ export type LivePiece =
        * section 1). It can no longer be edited or removed. Until it has a uuid, Claude has not taken it in yet.
        */
       early?: boolean;
+      /** How many turns had ended (LiveChat.results) when Send now sent it: a command runs only after the next one ends. */
+      earlyAt?: number;
       expire?: boolean;
       /** When it went to the process (not while queued), so a log read can find its record before the replay names it. */
       sentAt?: number;
@@ -1215,6 +1217,25 @@ function loggedCommand(text: string): Command | undefined {
   return m ? { name: m[1], args: (m[2] ?? '').trim() } : undefined;
 }
 
+/**
+ * How a prompt's logged or echoed text can be the one typed, strictest first: word for word, then as the same command
+ * with the same arguments, by its whole name or, failing that, by one that ends in `:name`, since a plugin's skill typed
+ * by its bare name is logged as `plugin:name`.
+ */
+const SAME_PROMPT: ((logged: string, typed: string) => boolean)[] = [
+  (logged, typed) => logged === typed,
+  sameCommand((logged, typed) => logged === typed),
+  sameCommand((logged, typed) => logged.endsWith(`:${typed}`)),
+];
+
+function sameCommand(sameName: (logged: string, typed: string) => boolean): (logged: string, typed: string) => boolean {
+  return (logged, typed) => {
+    const l = loggedCommand(logged);
+    const t = l && typedCommand(typed);
+    return !!t && t.args === l.args && sameName(l.name, t.name);
+  };
+}
+
 /** How much earlier than a bubble was sent its logged record may be dated and still be its (clock rounding). */
 const CLAIM_SLACK_MS = 2_000;
 /** The most log lines, from the end, a log read looks through for the records of bubbles still without a uuid. */
@@ -1441,6 +1462,8 @@ export class LiveChat {
    * or every queued turn's blocks would pile up. Other notices stay, as addUser(queued) leaves them.
    */
   markSent(): void {
+    // No turn runs now, so no earlier prompt's replay is still to come, not even of one whose process died.
+    this.awaited = [];
     this.pieces = this.pieces.filter((x) => !(x.kind === 'notice' && x.hook));
     const p = this.pieces.find((x) => x.kind === 'user' && x.queued);
     if (p && p.kind === 'user') {
@@ -1478,6 +1501,7 @@ export class LiveChat {
     if (p && p.kind === 'user') {
       p.queued = undefined;
       p.early = true;
+      p.earlyAt = this.results;
       p.sentAt = Date.now();
     }
     return at;
@@ -1527,6 +1551,14 @@ export class LiveChat {
 
   /** The texts of messages settleEarly took as answered with no replay seen: one that comes late is not another's. */
   private settled: string[] = [];
+
+  /**
+   * Prompts claimLogged found in the log before their replay, as typed, with the record each took. The bubble is gone by
+   * the time the replay comes, and the replay may name another uuid: one the log does not have (SA-195), or the prompt's
+   * own when the record taken was a terminal's. So it is known by its text, and names no other bubble (user). Kept until
+   * the replay comes or the turn it belongs to ends, so it is never taken for a later prompt's with the same text.
+   */
+  private awaited: { text: string; record: string }[] = [];
 
   /** The running turn's replays: of a message the chat wrote (`own`), and of one Claude Code put in itself (`other`). */
   private turnReplays: { own?: boolean; other?: boolean } = {};
@@ -1740,13 +1772,23 @@ export class LiveChat {
     if (ev.isReplay === true) {
       // Found in the log already (claimLogged), and maybe dropped since: it names no other bubble.
       if (uuid && (this.logged.has(uuid) || this.pieces.some((x) => x.kind === 'user' && x.uuid === uuid))) {
+        this.awaited = this.awaited.filter((w) => w.record !== uuid);
         return false;
       }
+      const echo = promptText(obj(ev.message)?.content).trim();
       // The late replay of a message sent with Send now already taken as answered (settleEarly): its bubble is gone.
-      const late = uuid ? this.settled.indexOf(promptText(obj(ev.message)?.content).trim()) : -1;
+      const late = uuid ? this.settled.indexOf(echo) : -1;
       if (late >= 0) {
         this.settled.splice(late, 1);
         this.logged.add(uuid!);
+        return false;
+      }
+      // The late replay of a prompt found in the log already, under another uuid (awaited).
+      const found = uuid ? SAME_PROMPT.map((same) => this.awaited.find((w) => same(echo, w.text))).find((w) => w) : undefined;
+      if (found) {
+        this.awaited = this.awaited.filter((w) => w !== found);
+        this.logged.add(uuid!);
+        this.unlogged.set(uuid!, { record: found.record, results: this.results });
         return false;
       }
       // A sent bubble first: one sent with Send now may stand behind a message still queued (SA-136).
@@ -1755,7 +1797,6 @@ export class LiveChat {
         p.uuid = uuid;
         p.queued = undefined;
         p.replayedAt = this.results;
-        const echo = promptText(obj(ev.message)?.content).trim();
         if (echo && echo !== p.text.trim()) {
           p.echo = echo;
         }
@@ -1939,6 +1980,10 @@ export class LiveChat {
     this.abandonPending('The turn ended before it was answered.');
     // A late replay of a message taken as answered comes, if at all, before the next turn ends.
     this.settled = [];
+    if (!foreign) {
+      // So has one of a prompt this turn answered; a turn of Claude Code's own leaves the prompt's still to come.
+      this.awaited = [];
+    }
     for (const p of this.pieces) {
       if ('streaming' in p) {
         p.streaming = false;
@@ -2095,9 +2140,12 @@ export class LiveChat {
    * The log's record is what the page shows, so it decides, whatever the replay named. The text matched is the one typed
    * or, once the replay came, the one it echoed: a message that starts with a skill is logged as its echo, not as typed.
    *
-   * Until that echo, such a message is matched by its command (SA-502): the same arguments and the same name or, failing
-   * that, a name that ends in `:name`, since a plugin's skill typed by its bare name is logged as `plugin:name`. Each
-   * looser rule runs only once the stricter one has had its pick for every bubble, so it takes no other bubble's record.
+   * Until that echo, such a message is matched by its command (SA-502, SAME_PROMPT). Each looser rule runs only once the
+   * stricter one has had its pick for every bubble, so it takes no other bubble's record. One sent with Send now is
+   * matched so only once the turn it was sent in has ended: a turn never takes a command in (doc section 1), so a record
+   * logged before that is a terminal's.
+   *
+   * A bubble matched before its replay leaves its text in `awaited`, so that replay names no other bubble.
    */
   private claimLogged(logText: string): void {
     if (this.logKey !== 'uuid') {
@@ -2160,26 +2208,27 @@ export class LiveChat {
       }
       records.unshift({ uuid, text: promptText(content).trim(), at });
     }
-    type Rule = (x: (typeof records)[number], p: (typeof waiting)[number]) => boolean;
-    const byCommand = (same: (logged: string, typed: string) => boolean): Rule => (x, p) => {
-      const logged = x.queued || p.uuid ? undefined : loggedCommand(x.text);
-      const typed = logged && typedCommand(p.text);
-      return !!typed && typed.args === logged.args && same(logged.name, typed.name);
-    };
-    const rules: Rule[] = [
-      (x, p) => x.text === p.text.trim() || x.text === p.echo,
-      byCommand((logged, typed) => logged === typed),
-      byCommand((logged, typed) => logged.endsWith(`:${typed}`)),
-    ];
+    const mayBeCommand = (x: (typeof records)[number], p: (typeof waiting)[number]) => !x.queued && !p.uuid && !(p.early && p.earlyAt === this.results);
     const matched = new Set<(typeof waiting)[number]>();
-    for (const rule of rules) {
+    for (const [i, same] of SAME_PROMPT.entries()) {
       for (const p of waiting) {
-        const r = matched.has(p) ? undefined : records.find((x) => !taken.has(x.uuid) && (!x.queued || p.early) && x.at >= p.sentAt! - CLAIM_SLACK_MS && rule(x, p));
+        const typed = p.text.trim();
+        const r = matched.has(p)
+          ? undefined
+          : records.find(
+              (x) =>
+                !taken.has(x.uuid) &&
+                (!x.queued || p.early) &&
+                x.at >= p.sentAt! - CLAIM_SLACK_MS &&
+                (i === 0 ? same(x.text, typed) || x.text === p.echo : mayBeCommand(x, p) && same(x.text, typed)),
+            );
         if (r) {
           if (p.uuid) {
             // Its replay's uuid stays known, so a later event naming it lands on no other bubble.
             this.logged.add(p.uuid);
             this.unlogged.set(p.uuid, { record: r.uuid, results: p.replayedAt ?? this.results });
+          } else {
+            this.awaited.push({ text: typed, record: r.uuid });
           }
           p.uuid = r.uuid;
           p.replayedAt = undefined;
