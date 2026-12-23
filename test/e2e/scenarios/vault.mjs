@@ -1128,9 +1128,20 @@ const scenarios = [
         assert((await onDisk(ctx, key)).status === 'blocked', 'a move was written after the item moved');
         await panelKeyboardOn(ctx, frame, '.chip.status', 'after Escape in the picker');
 
+        // Enter still down when the chip has the keyboard again picks nothing more.
+        const since = Date.now();
+        await ctx.page.keyboard.press('Enter');
+        await pickerRows(ctx, `Move ${key} from Blocked`);
+        await ctx.page.keyboard.press('ArrowDown');
+        await holdKey(ctx, 'Enter', 'the chip to say In progress', async () => (await chipText(frame, 'status')) === 'In progress');
+        await panelKeyboardOn(ctx, frame, '.chip.status', 'after a pick with Enter held down');
+        const edits = itemReport(ctx, since, async () => []).edits();
+        assert(edits.length === 1 && (await onDisk(ctx, key)).status === 'in_progress', `with Enter held down the edits were ${JSON.stringify(edits)}`);
+        assert(!(await ctx.page.locator('.quick-input-widget').isVisible()), 'Enter held down opened the picker again');
+
         // A click on another control closes the picker, and the keyboard stays there.
         await frame.click('.chip.status');
-        await pickerRows(ctx, `Move ${key} from Blocked`);
+        await pickerRows(ctx, `Move ${key} from In progress`);
         await frame.click('[data-toggle="comments"]');
         await waitFor('the picker to close', async () => !(await ctx.page.locator('.quick-input-widget').isVisible()), 10_000);
         await new Promise((r) => setTimeout(r, 500));
@@ -1142,7 +1153,7 @@ const scenarios = [
     name: 'vault-item-priority-and-labels',
     prompt: 'E2E vault item priority and labels',
     async run(ctx) {
-      await withThrowaway(ctx, 'E2E vault priority and labels edit', { labels: ['e2e-keep', 'e2e-old'] }, async (frame, key) => {
+      await withThrowaway(ctx, 'E2E vault priority and labels edit', { labels: ['e2e-keep', 'e2e-old'], description: 'A synthetic line.\n\n'.repeat(80) }, async (frame, key) => {
         await frame.click('.chip.prio');
         await pickerRows(ctx, `Priority of ${key}`);
         await pickRow(ctx, 'High');
@@ -1150,6 +1161,17 @@ const scenarios = [
         await waitFor('the chip to say High', async () => (await chipText(frame, 'prio')) === 'High', 15_000);
 
         await panelKeyboardOn(ctx, frame, '.chip.prio', 'after a priority was picked');
+
+        // A press on the page's scrollbar leaves the keyboard on the chip, so the next picker gives it back too.
+        const page = await (await frame.$('html')).boundingBox();
+        const { inner, client } = await frame.evaluate(() => ({ inner: window.innerWidth, client: document.documentElement.clientWidth }));
+        assert(inner > client, 'the page has no scrollbar to press');
+        await ctx.page.mouse.click(page.x + (client + inner) / 2, page.y + 20);
+        await panelKeyboardOn(ctx, frame, '.chip.prio', 'after a press on the scrollbar');
+        await ctx.page.keyboard.press('Enter');
+        await pickerRows(ctx, `Priority of ${key}`);
+        await ctx.page.keyboard.press('Escape');
+        await panelKeyboardOn(ctx, frame, '.chip.prio', 'after a press on the scrollbar and Escape in the picker');
 
         // Given up, the keyboard is back on the label's own chip, not on the first label's.
         await frame.focus('[data-label="e2e-old"]');
@@ -1191,7 +1213,15 @@ const scenarios = [
         await waitFor('the file to name e2e-assignee', async () => (await onDisk(ctx, key)).assignee === 'e2e-assignee', 15_000);
         await waitFor('the assignee chip', async () => (await chipText(frame, 'assignee')) === 'e2e-assignee', 15_000);
 
-        // Unassigned: replacing an assignee asks first.
+        // Unassigned: replacing an assignee asks first. Cancel with Space, still down when the chip has the keyboard again.
+        await frame.click('.chip.assignee');
+        await pickerRows(ctx, `Assignee of ${key}`);
+        await pickRow(ctx, 'Unassigned');
+        await (await modal(ctx, `e2e-assignee holds ${key}`)).locator('.monaco-button', { hasText: /^Cancel$/ }).focus();
+        await holdKey(ctx, 'Space', 'the assignee chip to have the keyboard', () => hasKeyboardOn(frame, '.chip.assignee'));
+        await new Promise((r) => setTimeout(r, 500));
+        assert(!(await ctx.page.locator('.quick-input-widget').isVisible()), 'Space held down opened the picker again');
+
         await frame.click('.chip.assignee');
         await pickerRows(ctx, `Assignee of ${key}`);
         await pickRow(ctx, 'Unassigned');
@@ -1228,7 +1258,12 @@ const scenarios = [
         assert((await frame.inputValue('.desc-input')) === 'The first synthetic text', 'the editor did not start from the description');
         await frame.fill('.desc-input', '## E2E heading\n\nSome synthetic text.');
         await waitFor('the preview to draw the heading', async () => (await frame.$eval('.desc-preview h2', (el) => el.textContent).catch(() => '')) === 'E2E heading', 10_000);
-        await frame.click('[data-editor="save-description"]');
+        // Save with Enter held down: it types nothing in the box, and does not open the editor again.
+        await frame.$eval('.desc-input', (el) => el.addEventListener('input', () => (el.dataset.e2eTyped = 'yes')));
+        const box = await frame.$('.desc-input');
+        await frame.focus('[data-editor="save-description"]');
+        await holdKey(ctx, 'Enter', 'the description to be saved', async () => (await onDisk(ctx, key)).description.startsWith('## E2E heading'));
+        assert(!(await box.evaluate((el) => el.dataset.e2eTyped)), 'Enter held down on Save typed in the text box');
         await waitFor('the file to have the new description', async () => (await onDisk(ctx, key)).description === '## E2E heading\n\nSome synthetic text.', 15_000);
         await waitFor('the editor to close and the description to show', async () => !(await frame.$('.desc-editor')) && (await frame.$eval('[data-section="description"] .md h2', (el) => el.textContent).catch(() => '')) === 'E2E heading', 15_000);
 
@@ -1248,6 +1283,14 @@ const scenarios = [
           await asked.waitFor({ state: 'hidden', timeout: 10_000 });
           await panelKeyboardOn(ctx, frame, '.desc-input', `after ${how} and Cancel`);
         }
+        // The key that chose Cancel, still down when the box has the keyboard again, types nothing.
+        for (const held of ['Enter', 'Space']) {
+          await frame.click('[data-editor="save-description"]');
+          await (await question()).locator('.monaco-button', { hasText: /^Cancel$/ }).focus();
+          await holdKey(ctx, held, 'the text box to have the keyboard', () => hasKeyboardOn(frame, '.desc-input'));
+          const draft = await frame.inputValue('.desc-input');
+          assert(draft === 'My synthetic draft', `${held} held down on Cancel made the draft ${JSON.stringify(draft)}`);
+        }
         await ctx.page.keyboard.press('Control+End');
         await ctx.page.keyboard.type('!');
         await waitFor('the typing to land in the draft', async () => (await frame.inputValue('.desc-input')) === 'My synthetic draft!', 5_000);
@@ -1256,6 +1299,17 @@ const scenarios = [
         await ask.locator('.monaco-button', { hasText: /^Overwrite$/ }).click();
         await waitFor('the file to have the draft', async () => (await onDisk(ctx, key)).description === 'My synthetic draft!', 15_000);
         await panelKeyboardOn(ctx, frame, '[data-edit="description"]', 'after the draft was saved');
+
+        // Escape still down after it closed the Command Palette does not throw a summary's draft away.
+        await frame.dblclick('h1.summary');
+        await frame.fill('.summary-input', 'E2E vault summary draft');
+        await ctx.page.keyboard.press('F1');
+        const palette = ctx.page.locator('.quick-input-widget');
+        await palette.waitFor({ state: 'visible', timeout: 10_000 });
+        await waitFor('the panel to lose the keyboard', () => frame.evaluate(() => !document.hasFocus()), 5_000);
+        await holdKey(ctx, 'Escape', 'the panel to have the keyboard', () => frame.evaluate(() => document.hasFocus()));
+        const kept = await frame.$eval('.summary-input', (el) => el.value).catch(() => null);
+        assert(kept === 'E2E vault summary draft', `Escape held down on the Command Palette left the draft as ${JSON.stringify(kept)}`);
       });
     },
   },
@@ -4502,6 +4556,23 @@ async function panelKeyboardOn(ctx, frame, sel, when) {
   await waitFor(`the keyboard on ${sel} ${when}`, () => frame.evaluate((q) => !!document.activeElement?.matches(q), sel), 5_000).catch(async (err) => {
     throw new Error(`${err.message}; it is on ${await frame.evaluate(() => document.activeElement?.outerHTML.slice(0, 160))}`);
   });
+}
+
+const hasKeyboardOn = (frame, sel) => frame.evaluate((q) => document.hasFocus() && !!document.activeElement?.matches(q), sel);
+
+/** Holds `key` down, repeating as the OS does, until `done`, for half a second more, and lets go. */
+async function holdKey(ctx, key, what, done) {
+  const { keyboard } = ctx.page;
+  try {
+    await keyboard.down(key);
+    await waitFor(`${what}, with ${key} held down`, async () => (await keyboard.down(key), done()), 15_000, 30);
+    for (let i = 0; i < 15; i++) {
+      await keyboard.down(key);
+      await new Promise((r) => setTimeout(r, 33));
+    }
+  } finally {
+    await keyboard.up(key);
+  }
 }
 
 /** The editor tabs whose label has `text`. */

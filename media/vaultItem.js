@@ -812,8 +812,33 @@
   document.addEventListener('focusin', (e) => rememberFocus(e.target));
   // A press puts the keyboard where it lands, or nowhere. It comes before the window's focus event when it brings the
   // keyboard back, and gives no focusin on a control that has it already. Capture, to be before anything that stops it.
-  window.addEventListener('pointerdown', (e) => rememberFocus(e.target.closest?.('button, input, textarea, a[href]')), true);
+  window.addEventListener(
+    'pointerdown',
+    (e) => {
+      // The page's own scrollbar takes the keyboard from nothing.
+      const root = document.documentElement;
+      if (e.target === root && (e.clientX >= root.clientWidth || e.clientY >= root.clientHeight)) return;
+      rememberFocus(e.target.closest?.('button, input, textarea, a[href]'));
+    },
+    true,
+  );
+  // A key can still be down when the keyboard comes to a control, from a picker or from another control here. It repeats
+  // there, where the user did not press it: Enter would open the picker again and pick from it, Escape drop a draft.
+  /** The last key pressed since the page got the keyboard, and the control it was pressed on; null for none. */
+  let pressed = null;
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (!e.repeat) pressed = { code: e.code, el: e.target };
+      else if (['Enter', ' ', 'Escape'].includes(e.key) && !(pressed?.code === e.code && pressed.el === e.target)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    },
+    true,
+  );
   window.addEventListener('focus', () => {
+    pressed = null;
     if (!lastFocus || (document.activeElement && document.activeElement !== document.body)) return;
     const el = lastFocus.el.isConnected ? lastFocus.el : findFocus(lastFocus.keys);
     el?.focus({ preventScroll: true });

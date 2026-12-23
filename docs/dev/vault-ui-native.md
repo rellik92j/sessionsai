@@ -53,6 +53,8 @@ vault again first. The page then knows it was the user's own edit, so a card may
   input added to the workbench by script, with no VS Code code involved. It stays cleared when the page gets the keyboard back.
   After a switch to another window and back it is kept. So `media/vaultPage.js` and `media/vaultItem.js` (SA-525) each
   remember their last control and focus it again on the window's `focus` event.
+- A key that closed a picker or question can still be down then, and its repeats go to that control. So the item panel ignores
+  a repeated Enter, Space or Escape on a control it was not pressed on.
 - macOS has no key for the right-click menu, so the page turns Shift+F10 into the same menu event there. Not tried on a Mac.
 
 **The same menu on the sidebar's rows (SA-513).** One set of commands serves both lists: the `webview` in a command's argument
