@@ -1,9 +1,13 @@
 // The Agent Vault view: renders the rows VaultView posts (already grouped and ordered in the extension host by core's
 // rules) and sends a row's key back to open it. Filtering by project and text happens here, on the rows it has. What it
 // shares with the vault's editor tab is in vaultPage.js.
+//
+// A row has the tab's right-click menu too (SA-513, vaultRowMenu.js). The host makes the edit, and its message then says
+// which item was edited (`edited`).
 (function () {
   const vscode = acquireVsCodeApi();
   const F = window.SessionsVaultFilter;
+  const M = window.SessionsVaultRowMenu;
   const { TYPE_ICONS, PRIORITY_ICONS, cap, esc, waitingChip, startButton, drawProjects, errorsLine, message, notOpen, reduceMotion, keepPlace } = window.SessionsVaultPage;
   const saved = vscode.getState() || {};
   /** Group key ('ready' or a status) -> true when collapsed, false when opened; missing keys take the default. */
@@ -25,7 +29,8 @@
       <div class="projects" id="projects" role="group" aria-label="Show items from" hidden></div>
       <div class="summary" id="summary"></div>
     </header>
-    <main id="list" class="list" aria-label="Agent vault items"></main>`;
+    <main id="list" class="list" aria-label="Agent vault items"></main>
+    <div class="sr-only" id="say" role="status" aria-live="polite"></div>`;
 
   const $q = document.getElementById('q');
   const $list = document.getElementById('list');
@@ -36,15 +41,23 @@
 
   const save = () => vscode.setState({ collapsed, query, projects, scroll });
 
-  const { focusables, redraw, reveal } = keepPlace({
+  const place = keepPlace({
     list: $list,
     row: '.row[data-key]',
     header: '.group-header',
     // A row's group heading stays at the top, below the list's own padding.
     covered: (el) => (el.dataset.toggle ? 0 : parseFloat(getComputedStyle($list).paddingTop) + (el.closest('.group')?.querySelector('.group-header')?.offsetHeight ?? 0)),
+    // Nothing matches the filter: the box it is typed in, which stays when a match comes back.
+    whenEmpty: () => ($toolbar.hidden ? null : $q),
   });
+  const { focusables, redraw, reveal } = place;
   /** Redraws the list, keeping the focused row (or header) focused and its place on screen, and the scroll position. */
   const render = () => redraw(draw);
+  /** The section a row is in, for `M.redrawEdited`. */
+  function sectionOf(el) {
+    const { group } = el.closest('.group').dataset;
+    return { inside: `.group[data-group="${CSS.escape(group)}"]`, toggle: group };
+  }
   /** Moves the keyboard to a row or header for a key the user pressed, scrolling the list just far enough to show it. */
   function focusRow(el) {
     if (!el) return;
@@ -66,7 +79,7 @@
     // A ready item's Start a Worker (SA-438): beside the row, not in it, since a button can't hold another. It shows
     // on hover and on focus, and Tab reaches it from the row.
     const start = startButton(r);
-    return `<div class="row-wrap${r.ready ? ' has-start' : ''}"><button class="row" data-key="${esc(r.key)}" data-status="${esc(r.status)}" title="${esc(`${r.key}: ${r.summary}`)}">
+    return `<div class="row-wrap${r.ready ? ' has-start' : ''}" data-vscode-context="${esc(M.rowContext(r.key))}"><button class="row" data-key="${esc(r.key)}" data-status="${esc(r.status)}" title="${esc(`${r.key}: ${r.summary}`)}">
       <i class="codicon codicon-${typeIcon} type t-${esc(r.type)}" title="${esc(cap(r.type))}"></i>
       <span class="prio p-${esc(r.priority)}" title="${esc(`${cap(r.priority)} priority`)}">${prioIcon ? `<i class="codicon codicon-${prioIcon}"></i>` : ''}</span>
       <span class="key">${esc(r.key)}</span>
@@ -101,6 +114,7 @@
       return;
     }
     const model = state.model;
+    $list.dataset.vscodeContext = M.listContext(state.root);
     const ws = F.words(query);
     const filtering = !!ws.length || !!projects;
     const pass = (r) => F.matches(r, ws, projects);
@@ -188,7 +202,12 @@
     if (r) vscode.postMessage({ type: 'open', key: r.dataset.key });
   });
 
+  // The menu opens on a row's Start a Worker button too: the keyboard goes to the row, which it comes back to.
+  $list.addEventListener('contextmenu', (e) => e.target.closest('.row-wrap')?.querySelector('.row').focus({ preventScroll: true }));
+
   $list.addEventListener('keydown', (e) => {
+    const row = e.target.closest('.row-wrap')?.querySelector('.row');
+    if (row && M.openOnMac(e, row, $list)) return;
     const all = focusables();
     const i = all.indexOf(document.activeElement);
     if (i < 0) return;
@@ -232,7 +251,12 @@
     if (msg?.type === 'state') {
       state = msg.state;
       if (state.kind === 'open') projects = F.keepProjects(projects, state.model.projects.map((p) => p.key));
-      render();
+      if (msg.edited && state.kind === 'open') {
+        M.redrawEdited({ list: $list, place, draw, row: '.row', key: msg.edited.key, section: sectionOf });
+        document.getElementById('say').textContent = msg.edited.say;
+      } else {
+        render();
+      }
       // The scroll position comes back once, with the first rows after the page loads.
       if (!restored && state.kind === 'open') {
         restored = true;

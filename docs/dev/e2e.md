@@ -1166,6 +1166,16 @@ gives the picker, the toasts, what a screen reader heard and where the keyboard 
 | `vault-tab-edit-leaves-filter` | With a filter on: SA-3 unassigned, after its question, leaves the filter, and the keyboard goes to the next row. SA-6's label unticked leaves nothing to match, and the keyboard goes to the filter box. |
 | `vault-tab-nothing-matches-keyboard` | SA-509, in the list and then in the cards. The only match has the keyboard and is changed on disk, or deleted: the keyboard goes to the filter box, and stays there when a match comes back. A project chip that has the keyboard keeps it. |
 
+These cover the same menu on a row of the Agent Vault view (SA-513). They are on the long vault, with a text editor open
+beside the view: VS Code gives the keyboard to the editor area when a picker opened from a side bar closes, which could not
+show without one.
+
+| Name | What it checks |
+|---|---|
+| `vault-row-menu` | A right-click: the five entries, and Escape closes the menu. Shift+F10, Change Priority…: Escape gives the keyboard back to the row and writes nothing. The menu on a ready row's Start a Worker button: High shows on both rows of the item, with the keyboard on the one in Ready. A status changed from Ready takes the keyboard to In Progress, and back to To Do it goes to the row in To Do, not the one in Ready. Open Item opens the panel. |
+| `vault-row-edit-keyboard` | The keyboard is back on the row after a question given up, a name box given up, and a typed name with its question answered. It stays where the user went: in the editor after a click there closed the picker, in the editor after a click there while a write waited for the vault's lock, and in the Command Palette opened over the picker. |
+| `vault-row-edit-leaves-list` | Into the collapsed Done from Ready: the keyboard goes to the next row there. The only row of In Progress: to its heading. The outside writer moves the item while the status picker is open: nothing is written, and after Escape in the picker that asks again the keyboard is on the item's new row. A label unticked with a filter on: to the next row, then to the filter box when nothing is left. |
+
 These cover the guide's "Dragging a card to another column" (SA-518), on the long vault, with Playwright's mouse. It makes
 the page's own pointer events, but a real mouse can behave differently where the pointer leaves the page.
 

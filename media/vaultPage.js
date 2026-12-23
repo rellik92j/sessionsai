@@ -164,14 +164,18 @@
       return lostMark();
     }
 
-    /** The element a mark names in the redrawn list: the same row in the same group, else that key anywhere, else the one now in its place. */
+    /**
+     * The element a mark names in the redrawn list: the same row in the same group, else that key anywhere, else the one
+     * now in its place. A key that shows twice shows in Ready first and then in its status group, whose row it is then:
+     * the last one.
+     */
     function findMark(m) {
       if (m.toggle) {
         const h = list.querySelector(`[data-toggle="${CSS.escape(m.toggle)}"]`);
         if (h) return h;
       } else if (m.key) {
         const key = `${row}[data-key="${CSS.escape(m.key)}"]`;
-        const r = (m.group && list.querySelector(`.group[data-group="${CSS.escape(m.group)}"] ${key}`)) || list.querySelector(key);
+        const r = (m.group && list.querySelector(`.group[data-group="${CSS.escape(m.group)}"] ${key}`)) || [...list.querySelectorAll(key)].at(-1);
         if (r) return r;
       }
       const all = focusables();
