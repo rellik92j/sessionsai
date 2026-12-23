@@ -1090,6 +1090,13 @@ Comments and the write lock (SA-454), in a block of their own after the edits, e
 | `vault-item-comment` | With `agentVault.commentAuthor` set to `e2e-reviewer`: the composer's button says "Comment as e2e-reviewer" and is disabled while the box is empty; a comment sent with Ctrl+Enter is on disk, exactly once, signed `e2e-reviewer` with its text, shows in Comments with that author, and the box empties. With the setting `me`: the composer says it names nobody, offers Open Setting and no send button, and Ctrl+Enter writes nothing. |
 | `vault-item-write-waits-on-lock` | A fresh `.write-lock/` folder in the seeded vault, as another writer would hold it; High picked in the priority picker waits for it. A "Still saving …" notification shows while the lock is still there; the lock is removed after about 3 s, the priority is high on disk, the notification closes and the chip says High. |
 
+Start a Worker with no agent (SA-530), on a vault of its own that is deleted afterwards. Its folder's name has spaces and
+characters that a shell or Markdown acts on.
+
+| Name | What it checks |
+|---|---|
+| `vault-worker-no-agent` | Default (no agent) picked in the agent picker, once with the worker in Chat here and once in a terminal: no `--agent`, and the whole first message is as expected, with the full path of the vault's `PROTOCOL.md` unchanged. |
+
 Drafts and a change of vault (SA-482). Each scenario makes a second vault, `vault-view-other`, whose only item is DEMO-1,
 types in DEMO-1's panel on the seeded vault and then points the folder setting at the second one. The seeded DEMO-1's
 file must be unchanged at the end, and the second vault is deleted.

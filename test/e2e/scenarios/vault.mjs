@@ -171,11 +171,11 @@ async function vaultView(ctx) {
   return frameWith(ctx.page, PAGE, 'the Agent Vault view');
 }
 
-/** Runs `fn(frame)` with the view on the seeded vault, once it shows its rows. */
-function withVault(ctx, fn) {
-  return withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+/** Runs `fn(frame)` with the view on the seeded vault, or the one in `dir`, once it shows its rows (`key`'s among them). */
+function withVault(ctx, fn, dir = vaultDir(ctx.s), key = 'DEMO-4') {
+  return withSetting(ctx, FOLDER, dir, async () => {
     const frame = await vaultView(ctx);
-    await waitFor('the view to show the vault\'s rows', () => frame.$('.row[data-key="DEMO-4"]').catch(() => null), 20_000);
+    await waitFor('the view to show the vault\'s rows', () => frame.$(`.row[data-key="${key}"]`).catch(() => null), 20_000);
     return fn(frame);
   });
 }
@@ -1493,14 +1493,16 @@ function makeWorkerRepo(s, id) {
  * Runs `fn(repo)` with the repo made, named for DEMO and OTHER, the vault server on, and the view on the seeded vault.
  * The usage warning's thresholds (SA-460) are 100% unless `settings.usageWarn` says otherwise: the start still reads the
  * plan's usage, through the stand-in's Check now answer when none is stored, but no figure a scenario leaves stored
- * (the chat's 86%, say) makes it ask.
+ * (the chat's 86%, say) makes it ask. `settings.agent: null` remembers no agent, so the start asks for one;
+ * `settings.vault` is another vault's folder, with a DEMO-1.
  */
 function withWorkerRepo(ctx, fn, settings = {}) {
   const repo = makeWorkerRepo(ctx.s, ctx.id);
-  const projects = { DEMO: { folder: repo, agent: WORKER_AGENT }, OTHER: { folder: repo, agent: WORKER_AGENT } };
+  const entry = settings.agent === null ? { folder: repo } : { folder: repo, agent: WORKER_AGENT };
+  const projects = { DEMO: entry, OTHER: entry };
   const warn = { fiveHour: 100, weekly: 100, ...settings.usageWarn };
-  const view = () =>
-    settings.startWorkerIn ? withSetting(ctx, 'agentVault.startWorkerIn', settings.startWorkerIn, () => withVault(ctx, (frame) => fn(repo, frame))) : withVault(ctx, (frame) => fn(repo, frame));
+  const onVault = () => (settings.vault ? withVault(ctx, (frame) => fn(repo, frame), settings.vault, 'DEMO-1') : withVault(ctx, (frame) => fn(repo, frame)));
+  const view = () => (settings.startWorkerIn ? withSetting(ctx, 'agentVault.startWorkerIn', settings.startWorkerIn, onVault) : onVault());
   const inner = () =>
     withSetting(ctx, 'agentVault.projects', projects, () =>
       withSetting(ctx, 'agentVault.giveToSessions', true, () =>
@@ -1636,6 +1638,59 @@ function startWorkerScenarios() {
           },
           { startWorkerIn: 'terminal' },
         );
+      },
+    },
+    {
+      // SA-530: Default (no agent) picked for each start. The vault is one of its own, in a folder whose name has spaces
+      // and characters a shell or Markdown acts on, so the path must arrive as it is in Chat here and in a terminal.
+      name: 'vault-worker-no-agent',
+      prompt: 'E2E vault worker no agent',
+      async run(ctx) {
+        const { VaultService } = require(HOST);
+        const dir = mkdtempSync(path.join(ctx.s.dir, "vault no agent & it's (a) #1 _x_ $HOME %TEMP% "));
+        const svc = new VaultService({ log: () => undefined });
+        try {
+          try {
+            await svc.init(dir);
+            await svc.createProject({ key: 'DEMO', name: 'No agent vault' });
+            for (const where of ['chat here', 'terminal']) await svc.createItem({ project: 'DEMO', summary: `E2E no agent ${where}` });
+          } finally {
+            await svc.stopWatching();
+          }
+          const protocol = path.join(dir, 'PROTOCOL.md');
+          writeFileSync(protocol, '# Synthetic protocol for the end-to-end tests\n');
+          const message = (key, where) =>
+            `Work ${key}: "E2E no agent ${where}". Claim this item, not the first ready one. If it is already assigned to another agent when you check, stop without changing anything and report that. If you lose the claim on verify, delete your branch and stop. Do not pick another item. Follow the agent vault's rules in \`${protocol}\` through to an open PR and in_review, then end with your final report.`;
+          /** Starts a worker on `key` with no agent, and returns what `event` recorded of its process. */
+          const start = async (frame, key, event) => {
+            const since = markNow(ctx);
+            await clickStart(frame, key);
+            await pickerTitled(ctx, `Start a Worker on ${key}: agent`);
+            await ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'Default (no agent)' }).first().click();
+            const started = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === key), 30_000);
+            assert(started.agent === null, `it started as ${started.agent}`);
+            return waitFor('its process', () => eventsSince(ctx, since).find((e) => e.event === event), 30_000);
+          };
+          await withWorkerRepo(
+            ctx,
+            async (_repo, frame) => {
+              const chat = await start(frame, 'DEMO-1', 'start');
+              assert(!chat.args.includes('--agent'), `Chat here ran ${JSON.stringify(chat.args)}`);
+              const log = await logWith(ctx, chat.session, 'Claim this item');
+              const want = message('DEMO-1', 'chat here');
+              const sent = log.split('\n').filter((l) => l.includes('Claim this item'));
+              assert(sent.some((l) => l.includes(JSON.stringify(want).slice(1, -1))), `the first message was ${sent[0]}`);
+              await withSetting(ctx, 'agentVault.startWorkerIn', 'terminal', async () => {
+                const { argv } = await start(frame, 'DEMO-2', 'terminal-resume');
+                assert(!argv.includes('--agent'), `the terminal ran ${JSON.stringify(argv)}`);
+                assert(argv.at(-1) === message('DEMO-2', 'terminal'), `the prompt was ${argv.at(-1)}`);
+              });
+            },
+            { agent: null, vault: dir },
+          );
+        } finally {
+          await removeOtherVault(dir);
+        }
       },
     },
     {
