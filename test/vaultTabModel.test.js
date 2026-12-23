@@ -1,14 +1,13 @@
 // SA-496: the rows of the agent vault's editor tab and their order for every grouping and sort, with the bundled core's
-// own rules (vendor/vault), so the status groups and the parent order are core's. All items are synthetic.
+// own rules (vendor/vault), so the status groups and the parent order are core's. All items are synthetic. A vault of over
+// 1,000 items in the tab is tested in vaultOver500.test.js, which has one open.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
-const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
+const { BUNDLED_RULES_PATH } = require('../out/vaultHost');
 const { buildVaultView } = require('../out/vaultItems');
-const { arrange, buildBoard, buildTabBase, buildTabModel, DEFAULT_TAB_VIEW, editedWords, parseTabView, pickStart, reportersOf, TAB_COLUMNS, TAB_GROUPS, typesOf, withItems } = require('../out/vaultTabModel');
+const { arrange, buildBoard, buildTabBase, buildTabModel, DEFAULT_TAB_VIEW, editedWords, parseTabView, pickStart, reportersOf, TAB_COLUMNS, typesOf, withItems } = require('../out/vaultTabModel');
 const { visibleRows, parentToggle } = require('../media/vaultTabRows.js');
-const { makeBigVault } = require('./helpers/bigVault');
 
 const EXT = path.join(__dirname, '..');
 const rules = require(path.join(EXT, BUNDLED_RULES_PATH));
@@ -227,47 +226,6 @@ test('an unknown grouping or sort falls back', () => {
   for (const raw of [undefined, null, 'none', {}, { group: 'colour', sort: { column: 'rank', dir: 'asc' } }, { group: 7, sort: { column: 'key', dir: 'up' } }, { sort: { column: '__proto__', dir: 'asc' } }]) {
     assert.deepEqual(parseTabView(raw), DEFAULT_TAB_VIEW, JSON.stringify(raw));
   }
-});
-
-test('a vault of more than 1,000 items: each is in every grouping once, whatever the sort', async (t) => {
-  const READY = 510;
-  const items = [
-    ...Array.from({ length: READY }, (_, i) => ({ summary: `Ready ${i}`, status: 'todo' })),
-    ...Array.from({ length: 460 }, (_, i) => ({ summary: `Done ${i}`, status: 'done', priority: 'low' })),
-    ...Array.from({ length: 40 }, (_, i) => ({ summary: `Dropped ${i}`, status: 'disregard', priority: 'lowest' })),
-  ];
-  const root = await makeBigVault(items);
-  const host = new AgentVaultHost({
-    load: () => ({ host: require(path.join(EXT, BUNDLED_HOST_PATH)), rules }),
-    folder: () => root,
-    probe: {
-      isDirectory: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isDirectory(),
-      isFile: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isFile(),
-    },
-    personalOk: () => false,
-    log: () => undefined,
-    env: {},
-  });
-  t.after(async () => {
-    await host.dispose();
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  });
-  host.acquire();
-  assert.equal((await host.whenSettled()).kind, 'open');
-  const b = buildTabBase(root, await host.snapshot(), host.ready(), (k) => host.dependencies(k), host.rules());
-  const all = items.map((_, i) => `SA-${i + 1}`);
-  for (const group of TAB_GROUPS) {
-    for (const column of [undefined, ...TAB_COLUMNS]) {
-      const keys = keysOf(arrange(b, { group, sort: column ? { column, dir: 'desc' } : null }));
-      assert.equal(keys.length, items.length, `${group}, ${column}`);
-      assert.deepEqual(new Set(keys), new Set(all), `${group}, ${column}`);
-    }
-  }
-  assert.equal(b.rows.filter((r) => r.ready).length, READY);
-  assert.deepEqual(keysOf(arrange(b, { group: 'none', sort: { column: 'key', dir: 'asc' } })), all, 'keys sort by number');
-  // Closed ones wait to be asked for.
-  const found = visibleRows({ sections: arrange(b, { group: 'none', sort: null }), rows: new Map(b.rows.map((r) => [r.key, r])), passes: () => true, collapsed: {}, showClosed: false });
-  assert.deepEqual([found.sections[0].rows.length, found.closedMatches], [READY, 500]);
 });
 
 test('after an edit the model is what a read of the vault would give, and pickers open from it (SA-498)', () => {
