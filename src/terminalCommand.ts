@@ -183,6 +183,15 @@ export function windowsCommandLine(args: readonly string[]): string {
   return args.map((a) => (/^[^\s"]+$/.test(a) ? a : `"${a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`)).join(' ');
 }
 
+/**
+ * Whether VS Code's terminal would split `arg` on Windows. This copies the rule of its library, node-pty
+ * (argsToCommandLine, read in VS Code 1.151.1): an argument with a space or tab gets quotes, except when it already
+ * starts and ends with one. The e2e scenario send-to-cli-message-in-quotes notices if that changes.
+ */
+function terminalSplits(arg: string): boolean {
+  return arg.startsWith('"') && arg.endsWith('"') && /[ \t]/.test(arg);
+}
+
 /** The terminal options claudeShell gives. */
 export interface ClaudeShell {
   shellPath: string;
@@ -191,19 +200,21 @@ export interface ClaudeShell {
 }
 
 /**
- * What a terminal starts for `command` with `args` after its own. For npm's shim the command line is quoted here and
- * passed as a string, which VS Code takes as it is on Windows. For a script this is the last check on every start: its own
- * path and each argument must be text cmd.exe cannot act on, so one that a caller did not clear throws rather than runs.
- * `cwd` is there only when the lookup chose the folder, and then goes before the caller's own.
+ * What a terminal starts for `command` with `args` after its own. For npm's shim, and on Windows when VS Code would split
+ * an argument (a message, or an agent's name from a repo, which could then add options), the command line is quoted here
+ * and passed as a string, which VS Code takes as it is on Windows only. For a script this is the last check on every
+ * start: its own path and each argument must be text cmd.exe cannot act on, so one that a caller did not clear throws
+ * rather than runs. `cwd` is there only when the lookup chose the folder, and then goes before the caller's own.
  */
-export function claudeShell(command: ClaudeCommand, args: readonly string[]): ClaudeShell {
+export function claudeShell(command: ClaudeCommand, args: readonly string[], platform: NodeJS.Platform = process.platform): ClaudeShell {
   if (command.kind === 'script' && [...scriptPaths(command), ...args].some((a) => unsafeInScript(a) !== undefined)) {
     throw new Error('Claude Code was not started: its command line has a character the Windows command prompt could act on.');
   }
   const all = [...command.args, ...args];
+  const quoteHere = command.kind === 'npm' || (platform === 'win32' && all.some(terminalSplits));
   return {
     shellPath: command.exe,
-    shellArgs: command.kind === 'npm' ? windowsCommandLine(all) : all,
+    shellArgs: quoteHere ? windowsCommandLine(all) : all,
     ...(command.cwd === undefined ? {} : { cwd: command.cwd }),
   };
 }

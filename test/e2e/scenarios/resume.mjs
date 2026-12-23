@@ -826,6 +826,20 @@ export default {
         assert(ev.argv[2].trimEnd().endsWith(text), `the handoff does not end with the message: ...${ev.argv[2].slice(-120)}`);
       },
     },
+    {
+      // SA-535: VS Code's own terminal puts no quotes round a message that starts and ends with one.
+      name: 'send-to-cli-message-in-quotes',
+      prompt: 'E2E send to the CLI a message in quotes',
+      async run(ctx) {
+        const frame = await openTranscript(ctx);
+        const text = '"one two" and "three"';
+        const since = mark(ctx);
+        await routeTo(frame, text, 'claude');
+        await frame.click('#composer-send');
+        const ev = await terminalSince(ctx, since);
+        assert(same(ev.argv, ['--resume', ctx.id, text]), `the terminal ran ${JSON.stringify(ev.argv)}`);
+      },
+    },
     // SA-532: what follows each "&" does nothing, should cmd ever run it.
     ...(process.platform === 'win32'
       ? [

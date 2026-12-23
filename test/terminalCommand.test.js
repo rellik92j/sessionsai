@@ -247,6 +247,61 @@ test("a command line for npm's shim is quoted as a C runtime reads it (SA-532)",
   assert.equal(windowsCommandLine(['--name', 'a b', '', 'x&y', 'say "hi"', 'C:\\a b\\', 'C:\\a\\', 'a\\"b', 'one\ntwo']), '--name "a b" "" x&y "say \\"hi\\"" "C:\\a b\\\\" C:\\a\\ "a\\\\\\"b" "one\ntwo"');
 });
 
+// What VS Code's terminal splits: it puts no quotes round text that has a space or tab and already starts and ends with one.
+const SPLIT = [
+  ['"one two"', '"\\"one two\\""'],
+  ['"one two" and "three"', '"\\"one two\\" and \\"three\\""'],
+  ['"C:\\a b\\" or "x\\"', '"\\"C:\\a b\\\\\\" or \\"x\\\\\\""'],
+  ['"one\ttwo"', '"\\"one\ttwo\\""'],
+  ['"one two\nthree"', '"\\"one two\nthree\\""'],
+  ['"x --model haiku y"', '"\\"x --model haiku y\\""'],
+];
+const exe = { kind: 'direct', exe: 'C:\\tools\\claude.exe', args: [] };
+
+test('on Windows an argument the terminal would split makes the whole command line a quoted string (SA-535)', () => {
+  for (const [text, quoted] of SPLIT) {
+    const line = (command, args) => claudeShell(command, args, 'win32').shellArgs;
+    assert.equal(line(exe, claudeResumeArgs('id', {}, text)), `--resume id ${quoted}`);
+    assert.equal(line(exe, claudeStartArgs({ agent: text })), `--agent ${quoted}`);
+    assert.equal(line(exe, claudeStartArgs({ model: text })), `--model ${quoted}`);
+    // The rest of the line is quoted too: the setting's own words, a name, and a path that ends with a backslash.
+    assert.equal(
+      line({ ...exe, exe: 'npx', args: ['claude'] }, ['--add-dir', 'C:\\a b\\', ...claudeNewSessionArgs({ agent: text }, 'Continued: A b', 'Say "hi"')]),
+      `claude --add-dir "C:\\a b\\\\" --agent ${quoted} --name "Continued: A b" "Say \\"hi\\""`,
+    );
+  }
+});
+
+test('an argument that arrives whole today keeps the array, and so does everything off Windows (SA-535)', () => {
+  for (const text of ['Go on, please.', '', '"', '" "x', '"one"', '"one\ntwo"', '"x y" is it', 'is it "x y"', 'Say "x" and "y" now', 'C:\\a b\\', 'a \\"b c', 'one two\nthree', '%NAME% ^ & |']) {
+    assert.deepEqual(claudeShell(exe, ['--resume', 'id', text], 'win32').shellArgs, ['--resume', 'id', text], text);
+  }
+  for (const platform of ['linux', 'darwin']) {
+    for (const [text] of SPLIT) {
+      assert.deepEqual(claudeShell({ ...exe, exe: 'claude' }, ['--agent', text, text], platform), { shellPath: 'claude', shellArgs: ['--agent', text, text] }, text);
+    }
+  }
+});
+
+test('a real program gets a message, an agent and a model in double quotes whole (SA-535)', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-quoted-'));
+  try {
+    const got = path.join(root, 'got.json');
+    const stub = path.join(root, 'stub.js');
+    fs.writeFileSync(stub, `require('fs').writeFileSync(${JSON.stringify(got)}, JSON.stringify(process.argv.slice(2)));`);
+    for (const text of [...SPLIT.map(([t]) => t), '"ends with \\\\"', `"${'word '.repeat(1800)}end"`]) {
+      const args = claudeNewSessionArgs({ agent: text, model: text }, 'Continued: A b', text);
+      const { shellPath, shellArgs } = claudeShell({ kind: 'direct', exe: process.execPath, args: [stub] }, args);
+      assert.equal(typeof shellArgs, 'string', text.slice(0, 40));
+      fs.rmSync(got, { force: true });
+      spawnSync(shellPath, [shellArgs], { cwd: root, argv0: `"${shellPath}"`, windowsVerbatimArguments: true, windowsHide: true, timeout: 60_000 });
+      assert.deepEqual(JSON.parse(fs.readFileSync(got, 'utf8')), args, text.slice(0, 40));
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
 const script = { kind: 'script', exe: 'claude', args: [], file: 'C:\\tools\\claude.cmd' };
 const TEMP = 'C:\\Users\\me\\AppData\\Local\\Temp\\claude-sessions-handoffs';
 
