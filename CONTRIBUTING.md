@@ -76,7 +76,7 @@ When an update is applied with **Restart Extensions** and the window is not relo
 
 ## Tests
 
-`npm test` compiles to `out/`, bundles `dist/extension.js` and runs `test/*.test.js` with Node's test runner. A test that takes over 3 minutes fails, and so does a test file whose process is still running after 6 (`test/helpers/fileLimit.cjs`), naming what keeps it open.
+`npm test` compiles to `out/`, bundles `dist/extension.js` and runs `test/*.test.js` with Node's test runner. A test that takes over 3 minutes fails, unless it sets a longer `timeout` of its own, and so does a test file whose process is still running after 6 (`test/helpers/fileLimit.cjs`), naming what keeps it open.
 
 - Only `extension`, `model`, `sidebarView`, `transcriptPanel` and `overviewPanel` import VS Code. Every other file in `src/` is unit tested from `out/` with plain Node, directly or through the files that use it.
 - `test/activation.test.js` loads the bundled extension against a fake VS Code API and drives the webviews' messages. A new runtime dependency has to survive bundling, so this test must stay green.
