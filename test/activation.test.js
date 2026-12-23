@@ -12838,8 +12838,9 @@ test('Send to a terminal for a Copilot CLI session types --additional-mcp-config
     assert.equal(t.sent, `copilot --resume ${f.ID} -i "plain again"`);
     assert.deepEqual(warnings, []);
     assert.deepEqual(f.state.errors, []);
-    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
   } finally {
+    // However the test ended: a vault host left open keeps this file's process running (SA-494).
+    await deactivateBundle();
     undoTmp();
     fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
@@ -12957,8 +12958,9 @@ test('a config file path a shell could act on drops --additional-mcp-config: Cha
     assert.equal(said.length, 1, warnings.join('\n'));
     assert.ok(said[0].includes(file));
     assert.deepEqual(f.state.errors, []);
-    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
   } finally {
+    // However the test ended: a vault host left open keeps this file's process running (SA-494).
+    await deactivateBundle();
     cp.spawn = realSpawn;
     undoTmp();
     await stopStandInsAndRemove(f.root, chats.map((c) => c.child));

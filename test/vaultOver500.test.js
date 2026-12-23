@@ -67,7 +67,9 @@ function assertEveryItem(items, what) {
   assert.equal(new Set(keys).size, TOTAL, `${what}: no item twice`);
 }
 
-test('every item is in the snapshot, the fresh read, the ready set and the groups, once each', async () => {
+// Also opens the vault the tests here share, which took over 2 minutes in all on a busy machine: hence a limit above the 3
+// minutes other tests get, and below the 6 a test file gets (helpers/fileLimit.cjs).
+test('every item is in the snapshot, the fresh read, the ready set and the groups, once each', { timeout: 5 * 60_000 }, async () => {
   const host = await sharedHost();
   // Core's own list, which the host hands on as it is: a pinned release that stops at 500 again fails here.
   assertEveryItem((await host.service.snapshot()).items, "core's snapshot()");
