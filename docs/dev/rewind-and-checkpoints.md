@@ -312,10 +312,49 @@ same shapes.
   the turn's earlier Write. The conversation rewind left notes.txt at `two`.
 
 So the transcript gives a prompt taken in mid-turn (main log only) a Rewind button on its `source_uuid`, marked
-mid-turn: no dry run is made, and the confirm offers only Conversation Only, saying why. The Rewound line counts the
+mid-turn. SA-408 offered only Conversation Only there; SA-418 added Code Only (below). The Rewound line counts the
 line as a later prompt; the cost of the rest of that turn stays with the typed prompt that started it. Not probed: a
 line taken in between two tool calls of a subagent (it has no button), and a `/compact` between the line and the
 rewind.
+
+### Code Only on a prompt taken into a running turn (SA-418)
+
+Probed on `2.1.354` (haiku, a new throwaway folder per case, Chat here's flags, `--setting-sources project`,
+`--strict-mcp-config`, hooks off, checkpoints on). The probe script is in a comment on SA-418.
+
+- **The queued line still has no checkpoint**, by its `source_uuid` or the attachment's uuid, in the same process or a
+  fresh `--resume`. The prompt that started the turn has one: a dry run on it lists the file written before the line and
+  the one written because of it. Both `file-history-delta` records name that prompt's snapshot.
+- **It covers everything since, not only that turn.** After one more typed turn that wrote later.txt, the same dry run
+  listed later.txt as well.
+- **A project slash command starts a turn with a checkpoint too**, on its `<command-name>` record.
+- **A turn a `<task-notification>` starts has no checkpoint.** Its edits are kept under the earlier typed prompt's
+  snapshot, so restoring to "the last prompt before the line" would undo more than one turn.
+- **Conversation to before the line, with files to the turn's start**, goes through in either order, but Claude then says
+  it created a file that is gone. So Conversation and Code is not offered on such a line.
+
+So Code Only sends the dry run and the restore with the uuid of the record that started the turn (`turnPrompt`), found
+by following `parentUuid` (`logicalParentUuid` across a compact boundary), and never with an earlier prompt's. The local
+logs (2.1.219 to 2.1.354) mark which records start a turn:
+
+- A record that starts one has `turnOrigin` (`sdk`, `human`, `peer`, `task_notification`, `scheduled` for a wakeup,
+  `system` for another session's idle notice) and `turnPosition`. A wakeup and an idle notice are `isMeta` records with
+  no `origin` and no snapshot, so these fields are what tells that they start a turn.
+- Records before about 2.1.281, and some later task notifications (up to 2.1.347), have neither. `promptSource: "system"`
+  or a `wakeupSource` on a meta record then says the same: Claude Code sent it as a prompt, so it starts a turn with no
+  checkpoint. No local log has a wakeup or idle notice without `turnOrigin`, so this is a guard, tested on made-up
+  records. Of the local records that only go on with a turn (compact summaries, skill loads, reminders, a typed
+  command's text), none carries either field. The logs hold no hook feedback record, so that one is not checked.
+- With none of those fields, an `origin` other than `human` or the text itself (`<task-notification>`, `<bash-input>`,
+  another session's message, an agent's report) says that no prompt started the turn. A meta record with nothing to
+  go by goes on with the turn it follows. One such record was seen, the "Continue from where you left off." of a session
+  resumed after its turn was cut off (2.1.220), and that does carry on the cut turn.
+- A meta record that only goes with the turn it is in (a typed command's or skill's text, a reminder) has
+  `turnCompanion: true`, or the `sourceToolUseID` of a skill Claude loaded.
+- A compact summary carries the running turn's `turnOrigin` and `turnPosition`, but starts none.
+
+A record whose parent is not in the log gives no `turnPrompt`, so no Code Only. Not probed: a dry run after a compact
+inside the turn (the dry run decides what is offered), and a turn started by another session's message (none is offered).
 
 ### Background agents and shells still running at a rewind (SA-421)
 

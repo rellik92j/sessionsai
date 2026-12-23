@@ -154,12 +154,15 @@
   // ---------- new messages ----------
 
   // The page is rebuilt on every reload, so only messages added since the last render of this same session get the
-  // entrance animation; opening a transcript, or switching this tab to another one, shows it still.
+  // entrance animation; opening a transcript, or switching this tab to another one, shows it still. Nor does one that
+  // took a Chat here message's place (data-from-live): it was on screen already.
   {
     const msgs = document.querySelectorAll('.conversation .msg');
     const key = document.body.dataset.session;
     if (key && saved.seen?.key === key) {
-      for (let i = saved.seen.count; i < msgs.length; i++) msgs[i].classList.add('new');
+      for (let i = saved.seen.count; i < msgs.length; i++) {
+        if (!msgs[i].closest('[data-from-live]')) msgs[i].classList.add('new');
+      }
     }
     saved.seen = { key, count: msgs.length };
     vscode.setState({ ...saved });
@@ -3858,9 +3861,13 @@
     const images = msg ? Array.from(msg.querySelectorAll('.prompt-image[data-image]'), (t) => t.dataset.image) : [];
     // Greyed out at once; the next chat state says whether it may be pressed again.
     syncRewind({ offered: true, why: 'A rewind is already under way' });
-    // A prompt taken into a running turn has no file checkpoint: the confirm offers only the conversation (SA-408).
+    // A message taken into a running turn has no file checkpoint of its own (SA-408): Code Only goes back to the prompt
+    // that started the turn, which the confirm names by its text (SA-418).
     const midTurn = b.dataset.midTurn === '1';
-    vscode.postMessage({ command: 'chatRewind', uuid: b.dataset.rewind, seen, prompt, images, midTurn });
+    const turnPrompt = midTurn ? b.dataset.turnPrompt || '' : '';
+    const start = turnPrompt ? Array.from(known).find((m) => m.dataset.seen === turnPrompt) : undefined;
+    const turnPromptText = start?.querySelector('.bubble')?.innerText || '';
+    vscode.postMessage({ command: 'chatRewind', uuid: b.dataset.rewind, seen, prompt, images, midTurn, turnPrompt, turnPromptText });
   });
 
   // ---------- live updates ----------
@@ -3881,7 +3888,7 @@
 
   function applyUpdate(u) {
     const following = fromBottom() <= AT_BOTTOM;
-    const added = u.patch ? patchBlocks(u.patch) : 0;
+    const added = u.patch ? patchBlocks(u.patch, u.fromLive) : 0;
     if (u.patch) {
       keepHooksOpen(document.body);
       syncRewind();
@@ -4062,8 +4069,11 @@
     });
   }
 
-  /** Replaces the blocks that changed and adds the new ones; returns how many messages were added. */
-  function patchBlocks(patch) {
+  /**
+   * Replaces the blocks that changed and adds the new ones; returns how many messages were added. Those of `fromLive`
+   * (block indexes) take the place of Chat here's pending ones, so they appear without the entrance animation.
+   */
+  function patchBlocks(patch, fromLive = []) {
     const conv = document.querySelector('.conversation');
     if (!conv) return 0;
     let added = 0;
@@ -4081,7 +4091,7 @@
         const next = Array.from(conv.querySelectorAll(':scope > .block')).find((b) => Number(b.dataset.block) > index);
         conv.insertBefore(block, next ?? conv.querySelector(':scope > .empty'));
         block.querySelectorAll('.msg').forEach((m) => {
-          m.classList.add('new');
+          if (!fromLive.includes(index)) m.classList.add('new');
           added++;
         });
       }

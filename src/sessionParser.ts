@@ -227,9 +227,15 @@ export interface TranscriptEntry {
   uuid?: string;
   /**
    * On a prompt folded into a running turn (Claude Code only, main log): its `uuid` is a mid-turn rewind target with
-   * no file checkpoint of its own, so Rewind offers only the conversation (SA-408).
+   * no file checkpoint of its own (SA-408). Rewind offers the conversation, and the files as `turnPrompt` says.
    */
   midTurn?: true;
+  /**
+   * With `midTurn`: the uuid of the prompt or command that started the running turn, whose file checkpoint Code Only
+   * restores (SA-418). Unset when something else started it (a task notification, a hand-back, another session's
+   * message, a wakeup), which has no checkpoint, or when the log does not say.
+   */
+  turnPrompt?: string;
   /**
    * On a user entry in the main log (Claude Code only): the id Claude Code knows it by as the latest prompt the client
    * has seen (`last_seen_user_message_uuid`, SA-332). A typed prompt's is its `uuid`; a command's is its
@@ -1653,6 +1659,41 @@ export const chainParent = (r: any): string | undefined => {
   return r.parentUuid == null && typeof r.logicalParentUuid === 'string' && r.logicalParentUuid ? r.logicalParentUuid : undefined;
 };
 
+/**
+ * How a main-thread record starts a turn, for the file checkpoint a mid-turn message can go back to (SA-418): 'prompt'
+ * for a typed prompt or a command, which Claude Code makes a checkpoint for; 'other' for what starts one with none (a
+ * task notification, a hand-back, another session's message or idle notice, a wakeup); undefined for a record that goes
+ * on with the turn it is in (a reply, a tool result, a compact summary, a skill's load, a hook's feedback). Claude Code
+ * marks a record that starts a turn with `turnOrigin` and `turnPosition`, and one that only goes with it with
+ * `turnCompanion`. Before those fields, `promptSource: "system"` or a `wakeupSource` says that Claude Code, not the
+ * user, sent the record as a prompt (docs/dev/rewind-and-checkpoints.md section 7).
+ */
+const startsTurn = (r: any): 'prompt' | 'other' | undefined => {
+  if (r.type !== 'user' || r.isCompactSummary) {
+    return undefined;
+  }
+  const content = r.message?.content;
+  if (Array.isArray(content) && content.some((p) => p?.type === 'tool_result')) {
+    return undefined;
+  }
+  if (!r.isMeta && classifyUserContent(content).kind !== 'noise') {
+    return 'prompt';
+  }
+  if (r.turnCompanion === true || r.sourceToolUseID) {
+    return undefined;
+  }
+  const origin = r.origin?.kind;
+  if (r.turnOrigin || r.turnPosition || r.promptSource === 'system' || r.wakeupSource || (typeof origin === 'string' && origin !== 'human')) {
+    return 'other';
+  }
+  // A record with none of those fields: the text says what it is.
+  if (r.isMeta) {
+    return parsePeerRecord(r) || parseAgentMessage(r) ? 'other' : undefined;
+  }
+  const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('') : '';
+  return /^\s*<(task-notification|bash-input)>/.test(text) ? 'other' : undefined;
+};
+
 /** One stretch of the conversation a rewind took away: how many prompts it held, and whether anything in it shows. */
 interface RewoundGroup {
   prompts: number;
@@ -1931,6 +1972,12 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
    * the record it answers. Following the parent keeps that reply with its own prompt.
    */
   const owners = new Map<string, Turn | undefined>();
+  /**
+   * The prompt or command that started each main-log record's turn, by uuid (SA-418), found through its chainParent, so
+   * a compact boundary inside the turn is crossed. Undefined when something else started it. Apart from `owners`, whose
+   * turns are what is shown: those run on through a notification's turn, which has no prompt.
+   */
+  const turnPrompts = new Map<string, string | undefined>();
   /** Rewound-away records at or after a cut prompt: their turn is not shown, so their cost goes to no shown prompt. */
   const cutTurns = new Set<string>();
   /** Prompts queued mid-turn since the last typed prompt, so a user record repeating one shows once. */
@@ -2051,6 +2098,11 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     const command = pendingCommand;
     if (r.type === 'user' || r.type === 'assistant') {
       pendingCommand = undefined;
+    }
+    if (!options.sidechain && typeof r.uuid === 'string') {
+      const starts = startsTurn(r);
+      const parent = chainParent(r);
+      turnPrompts.set(r.uuid, starts === 'prompt' ? r.uuid : starts || !parent ? undefined : turnPrompts.get(parent));
     }
     const group = rewound && typeof r.uuid === 'string' ? rewound.get(r.uuid) : undefined;
     if (group) {
@@ -2260,9 +2312,14 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
         const source = r.attachment?.source_uuid;
         if (!options.sidechain && !r.isSidechain && typeof source === 'string' && source) {
           entry.seen = source;
-          // Claude Code rewinds to it by this id, cutting at the attachment (SA-408); it has no file checkpoint.
+          // Claude Code rewinds to it by this id, cutting at the attachment (SA-408); it has no file checkpoint. The
+          // prompt that started the turn has one (SA-418).
           entry.uuid = source;
           entry.midTurn = true;
+          const start = turnPrompts.get(r.uuid);
+          if (start) {
+            entry.turnPrompt = start;
+          }
         }
         if (queued.context) {
           entry.context = queued.context;
@@ -2379,6 +2436,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
         // A prompt queued mid-turn and repeated here starts its own turn, so it can be rewound to like a typed one.
         entry.uuid = own;
         delete entry.midTurn;
+        delete entry.turnPrompt;
       }
     }
     if (!repeated) {
