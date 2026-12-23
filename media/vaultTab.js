@@ -54,6 +54,8 @@
   let rows = new Map();
   /** The cards as last drawn (`R.visibleBoard`), which the arrow keys go by. */
   let board = null;
+  /** The rows the cards were last drawn from. `rows` is newer while an order asked for is on its way (`receive`). */
+  let boardRows = rows;
   /** The cards dropped on another column and not saved yet, and what the host sent during a drag. */
   const moves = D.cardMoves({ dragging: () => drag.active(), receive });
   /** How many orders this page has asked for. The host's messages say how many it had seen, so an older one is not drawn. */
@@ -329,6 +331,7 @@
   }
 
   function drawBoard(b) {
+    boardRows = rows;
     $list.innerHTML = boardHtml(b);
     // Set from here, since the page's CSP allows no style attribute.
     const open = b.columns.filter((c) => c.open).length;
@@ -349,8 +352,18 @@
     return el && (current.key ? el.dataset.key === current.key : el.dataset.toggle === current.toggle) ? el : null;
   }
 
-  /** Draws again for something the user did. A change on disk leaves the cards where they are; this brings theirs back. */
+  /** Whether something the user did during a drag is not drawn yet. */
+  let drawAfterDrag = false;
+
+  /**
+   * Draws again for something the user did. A change on disk leaves the cards where they are; this brings theirs back.
+   * During a drag it waits for the end: Ctrl+Z still undoes what was typed in the filter.
+   */
   function renderForUser() {
+    if (drag.active()) {
+      drawAfterDrag = true;
+      return;
+    }
     render();
     const el = layout === 'cards' && currentEl();
     if (el) place.reveal(el);
@@ -787,8 +800,9 @@
 
   const drag = D.install({
     list: $list,
+    // The card is taken, and its status checked by the host, as it shows, not as in rows that are not drawn yet.
     takes(key) {
-      const card = rows.get(key);
+      const card = boardRows.get(key);
       if (layout !== 'cards' || state?.kind !== 'open' || !card || moves.saving(key)) return null;
       const allowed = state.model.board.moves;
       return (status, lane) => R.dropOn({ moves: allowed, card, status, lane });
@@ -796,11 +810,12 @@
     ended(key, to) {
       if (to) {
         const { root } = state;
-        vscode.postMessage({ type: 'move', id: moves.start(key, to, root), key, root, from: rows.get(key).status, to });
+        vscode.postMessage({ type: 'move', id: moves.start(key, to, root), key, root, from: boardRows.get(key).status, to });
         // Into a collapsed column, the card stays where it is until it is saved, which can be out of view by now.
         if (board.columns.find((c) => c.status === to).open) renderEdited(key, true);
         else render();
-      }
+      } else if (drawAfterDrag) renderForUser();
+      drawAfterDrag = false;
       moves.release();
     },
   });
