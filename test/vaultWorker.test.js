@@ -378,6 +378,70 @@ test("a start under way in one vault does not stop another vault's item with the
   assert.equal(h.calls.ask.length, 0);
 });
 
+const CHANGED = 'Could not start a worker on DEMO-2: The agent vault folder changed while the worker was being started. No worker was started.';
+
+test('a start whose vault folder changes while the usage check runs stops, and starts nothing (SA-547)', async () => {
+  let vault = VAULT;
+  const h = harness({
+    vault: () => vault,
+    usage: () => {
+      vault = path.join(path.dirname(VAULT), 'other-vault');
+      return { limits: undefined };
+    },
+  });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.warn, [CHANGED]);
+  assert.equal(h.calls.start.length, 0);
+  assert.ok(!h.calls.git.some((g) => g.args[0] === 'worktree'), 'no worktree was made');
+  assert.equal(h.calls.made, undefined);
+  // No start was recorded, in either vault.
+  h.starter.deps.usage = undefined;
+  for (const v of [vault, VAULT]) {
+    vault = v;
+    assert.equal(await h.starter.start('DEMO-2'), true);
+  }
+  assert.deepEqual(h.calls.ask, []);
+});
+
+test("two starts on one key, the folder changed during the first's usage check: one worker, in the second's vault (SA-547)", async () => {
+  let vault = VAULT;
+  const waiting = [];
+  const h = harness({ vault: () => vault, usage: () => new Promise((resolve) => waiting.push(() => resolve({ limits: undefined }))) });
+  const reached = async (n) => {
+    while (waiting.length < n) await new Promise((r) => setImmediate(r));
+  };
+  const first = h.starter.start('DEMO-2');
+  await reached(1);
+  vault = path.join(path.dirname(VAULT), 'other-vault');
+  const second = h.starter.start('DEMO-2');
+  await reached(2);
+  for (const go of waiting) go();
+  assert.deepEqual(await Promise.all([first, second]), [false, true]);
+  assert.deepEqual(h.calls.warn, [CHANGED]);
+  assert.equal(h.calls.start.length, 1);
+  assert.equal(h.calls.git.filter((g) => g.args[0] === 'worktree').length, 1);
+});
+
+test('a read that fails because the vault folder changed says so; any other failure keeps its own words (SA-547)', async () => {
+  let vault = VAULT;
+  let h = harness({
+    vault: () => vault,
+    fresh: () => {
+      vault = path.join(path.dirname(VAULT), 'other-vault');
+      throw new Error('synthetic read failure');
+    },
+  });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.warn, [CHANGED]);
+  h = harness({
+    fresh: () => {
+      throw new Error('synthetic read failure');
+    },
+  });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.warn, ['Could not start a worker on DEMO-2: synthetic read failure']);
+});
+
 // ---------- the usage warning (SA-460) ----------
 
 const HIGH = () => ({ limits: { at: 1_000_000, windows: [{ id: 'five_hour', usedPct: 90, resetsAt: 1_000_000 + 3_600_000 }, { id: 'seven_day', usedPct: 40 }] } });

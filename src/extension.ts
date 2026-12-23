@@ -1163,7 +1163,7 @@ export function activate(context: vscode.ExtensionContext): void {
     setGiveToSessions: (on) => Promise.resolve(config().update(GIVE_TO_SESSIONS_SETTING, on, vscode.ConfigurationTarget.Global)),
     isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
     isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
-    vaultFolder: () => (workerHost.state.kind === 'open' ? workerHost.state.root : undefined),
+    vaultFolder: () => ('root' in workerHost.state ? workerHost.state.root : undefined),
     terminalRefusal: (agent, repo) => checkedClaude(repo, workerStart(agent)).refusal,
     readFile: (p) => {
       try {
