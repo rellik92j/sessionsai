@@ -1097,7 +1097,7 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.doesNotMatch(html, /unsafe-inline/);
     assert.match(html, /codicon\.css/);
     assert.match(html, /tooltip\.css/);
-    assert.match(html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultFilter\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultPage\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vault\.js"/);
+    assert.match(html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultFilter\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultPage\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultRowMenu\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vault\.js"/);
     assert.match(html, /<body class="reduce-motion-[a-z]+"/);
 
     // Resolved while hidden (a collapsed view is never resolved at all): the vault is not opened.
@@ -1420,7 +1420,7 @@ test('the agent vault\'s editor tab (SA-496): one per window, its rows and order
     assert.match(csp, /script-src 'nonce-/);
     assert.doesNotMatch(html, /unsafe-inline/);
     const files = [...html.matchAll(/(?:src|href)="[^"]*?([\w.]+\.(?:js|css))"/g)].map((m) => m[1]);
-    assert.deepEqual(files, ['codicon.css', 'vault.css', 'vaultTab.css', 'tooltip.css', 'tooltip.js', 'vaultFilter.js', 'vaultPage.js', 'vaultTabRows.js', 'vaultTabDrag.js', 'vaultTab.js']);
+    assert.deepEqual(files, ['codicon.css', 'vault.css', 'vaultTab.css', 'tooltip.css', 'tooltip.js', 'vaultFilter.js', 'vaultPage.js', 'vaultRowMenu.js', 'vaultTabRows.js', 'vaultTabDrag.js', 'vaultTab.js']);
 
     // Its rows, by status until asked otherwise.
     const states = () => state.panelPosts.filter((m) => m.type === 'state');

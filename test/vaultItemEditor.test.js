@@ -18,6 +18,7 @@ const rules = require(RULES);
 const ui = { panels: [], warnings: [], ran: [], pick: undefined, input: undefined, confirm: undefined };
 const { VaultTab, VAULT_ROW_MENU, VaultItemPanels, VaultItemEditor } = withFakeVscode(ui, () => ({
   ...require('../out/vaultTab'),
+  ...require('../out/vaultRowMenu'),
   ...require('../out/vaultItemPanel'),
   ...require('../out/vaultItemEditor'),
 }));

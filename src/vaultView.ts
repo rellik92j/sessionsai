@@ -6,13 +6,12 @@ import { reduceMotionClass, reduceMotionSetting } from './motion';
 import { hoverDelayAttr } from './tooltips';
 import type { AgentVaultHost, Disposable, VaultHostState } from './vaultHost';
 import { buildVaultView, VaultViewModel } from './vaultItems';
+import { OPEN_VAULT_ITEM_COMMAND } from './vaultRowMenu';
 import { VAULT_FOLDER_SETTING } from './vaultServer';
 import { START_WORKER_COMMAND } from './vaultWorker';
 
 /** The setting the view's no-vault states open. */
 export const VAULT_FOLDER_SETTING_ID = `claudeSessions.${VAULT_FOLDER_SETTING}`;
-/** Opens an item's panel (SA-435): a row's key, or with none, a key typed into an input box. */
-export const OPEN_VAULT_ITEM_COMMAND = 'claudeSessions.vault.openItem';
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -98,7 +97,7 @@ ${[uri(codicons, 'codicon.css'), ...['vault.css', ...page.styles, 'tooltip.css']
 </head>
 <body class="${reduceMotionClass()}"${hoverDelayAttr()}>
 <div id="app"></div>
-${['tooltip.js', 'vaultFilter.js', 'vaultPage.js', ...page.scripts].map((f) => `<script nonce="${nonce}" src="${uri(media, f)}"></script>`).join('\n')}
+${['tooltip.js', 'vaultFilter.js', 'vaultPage.js', 'vaultRowMenu.js', ...page.scripts].map((f) => `<script nonce="${nonce}" src="${uri(media, f)}"></script>`).join('\n')}
 </body>
 </html>`;
 }
