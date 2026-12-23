@@ -11859,6 +11859,70 @@ test("Session details: a run whose log changes before it is tied to its Agent ca
   }
 });
 
+test('a log that changed is read within 5 s while another session keeps writing, and 1.5 s after the last write otherwise', async (t) => {
+  const projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-busy-'));
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-busy-repo-'));
+  try {
+    const dir = path.join(projectsDir, 'C--repo');
+    const prompt = (content) => ({ type: 'user', message: { content }, cwd: repo, timestamp: '2026-12-01T10:00:00.000Z' });
+    writeSession(dir, 'open-aaaa', [prompt('The open one')]);
+    writeSession(dir, 'busy-bbbb', [prompt('The busy one')]);
+    const none = path.join(projectsDir, 'none');
+    const state = { projectsDir, config: { copilotDir: none, vscodeUserDir: none }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+    const { posted } = await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: 'claude:open-aaaa' });
+    const watcher = state.watchers.find((w) => !w.disposed && w.pattern.pattern === '*/*.jsonl');
+    const append = (id, text) => {
+      fs.appendFileSync(path.join(dir, `${id}.jsonl`), text);
+      watcher.change.forEach((f) => f());
+    };
+    const updates = () => JSON.stringify(state.panelPosts.filter((m) => m.type === 'update'));
+
+    // A fake clock for the wait, so a busy machine changes nothing. The file reads it leads to are real: they are waited
+    // for with setImmediate and performance.now, which stay real.
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    const settle = async (done, what) => {
+      const start = performance.now();
+      while (!done()) {
+        assert.ok(performance.now() - start < 10_000, `timed out waiting for ${what}`);
+        await new Promise((r) => setImmediate(r));
+      }
+    };
+    const pause = (ms) => {
+      const start = performance.now();
+      return settle(() => performance.now() - start >= ms, 'the pause');
+    };
+
+    // The open session gets a message and the first half of a next line; the other one is then written every 0.5 s.
+    const next = JSON.stringify(prompt('The line finished later'));
+    append('open-aaaa', JSON.stringify(prompt('Shown while the other writes')) + '\n' + next.slice(0, -40));
+    for (let at = 500; at < 5000; at += 500) {
+      t.mock.timers.tick(500);
+      append('busy-bbbb', JSON.stringify(prompt(`Busy at ${at}`)) + '\n');
+    }
+    t.mock.timers.tick(499);
+    await pause(100);
+    assert.ok(!updates().includes('Shown while'), 'not read before the limit');
+    t.mock.timers.tick(1);
+    await settle(() => updates().includes('Shown while the other writes'), 'the open transcript to show the message at the limit');
+    assert.ok(!updates().includes('The line finished'), 'the half-written line is left out');
+
+    // Its second half arrives, with nothing else written: the ordinary wait, and the line is whole.
+    await pause(50);
+    append('open-aaaa', next.slice(-40) + '\n');
+    t.mock.timers.tick(1499);
+    await pause(100);
+    assert.ok(!updates().includes('The line finished'), 'not read before the ordinary wait is over');
+    t.mock.timers.tick(1);
+    await settle(() => updates().includes('The line finished later'), 'the finished line');
+    assert.deepEqual(state.errors, []);
+  } finally {
+    t.mock.timers.reset();
+    fs.rmSync(projectsDir, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('transcript zoom: Ctrl+wheel steps and the commands reach every open tab, and the level is kept in transcriptZoom', async () => {
   const projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-zoom-'));
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-zoom-repo-'));

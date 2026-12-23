@@ -1514,13 +1514,15 @@ async function longToolReply(started, n, held = false, changes = false) {
  * A "plan card" turn (SA-186): Claude asks to leave plan mode with ExitPlanMode, as a `can_use_tool` request, and waits.
  * Approved, the process goes on in the mode a `setMode` grant names, else `default`, and says so in a `status` event
  * before the tool result, as Claude Code does (docs/dev/claude-stream-json.md section 6a). A session whose log says "no
- * auto mode" stays in `default` when approved into `auto`. Declined, it stays in plan mode.
+ * auto mode" stays in `default` when approved into `auto`. Declined, it stays in plan mode. With `wide`,
+ * the plan ends with a code block too wide for the card, which the keyboard stops at (SA-495).
  */
-async function planReply(started, n) {
+async function planReply(started, n, wide = false) {
   const messageId = `msg_e2e_${n}a`;
   const toolUseId = `toolu_e2e_${n}`;
   const requestId = `req-e2e-${n}`;
-  const input = { plan: '## Plan\n\n1. Write the stand-in file.\n2. Check it.', planFilePath: path.join(cwd, 'stand-in-plan.md') };
+  const code = wide ? `\n\n\`\`\`\n${'stand_in_'.repeat(40)}\nsecond line\n\`\`\`` : '';
+  const input = { plan: `## Plan\n\n1. Write the stand-in file.\n2. Check it.${code}`, planFilePath: path.join(cwd, 'stand-in-plan.md') };
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: toolUseId, name: 'ExitPlanMode', input: {} } }, messageId);
   finishBlock(messageId, { type: 'tool_use', id: toolUseId, name: 'ExitPlanMode', input }, 'tool_use');
@@ -2280,7 +2282,7 @@ async function runTurn(text, blocks, composed = false) {
     // Checked first: the message passed on can have any script's word in it.
     await relayReply(started, n, text);
   } else if (/\bplan card\b/i.test(text)) {
-    await planReply(started, n);
+    await planReply(started, n, /\bwide code\b/i.test(text));
   } else if (/\btwo questions\b/i.test(text)) {
     await twoQuestionsReply(started, n);
   } else if (/\bthree questions\b/i.test(text)) {

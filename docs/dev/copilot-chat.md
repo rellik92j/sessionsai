@@ -861,11 +861,11 @@ reload brings a record after that time. Such a reload has (some of) the chat's o
 ran on the session by then (a turn in a terminal resume, say), so from then on the newer log wins: the tab drops its
 word, a chat it still has takes the log's state (`syncAutoOnly`), and its next chat starts from the log. Taking the
 time at the turn's start, not when the chat speaks, matters because the chat speaks only once its process has closed,
-and the log reload is a 1.5 s trailing debounce: a terminal's turn that reached a reload while the process was still
-closing would otherwise count as older than the chat's word. A reload in the middle of the chat's own turn can make
-the hint follow the log for a moment; the turn's last records put it right. Comparing the log's state instead would
-miss a chat's turn and a terminal's that land before one reload and leave the state as it was before both. The tab's
-word is also dropped when the tab shows another session.
+and the log reload waits for 1.5 s without a write (5 s at most): a terminal's turn that reached a reload while the
+process was still closing would otherwise count as older than the chat's word. A reload in the middle of the chat's own
+turn can make the hint follow the log for a moment; the turn's last records put it right. Comparing the log's state
+instead would miss a chat's turn and a terminal's that land before one reload and leave the state as it was before both.
+The tab's word is also dropped when the tab shows another session.
 
 ### What a refused model and a plain resume do (SA-357)
 

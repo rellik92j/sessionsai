@@ -29,6 +29,14 @@ for, and rows out of view are skipped with `content-visibility` rather than a vi
 focus work as usual. Reading the vault from disk is the slow part (`scripts/measure-vault-view.mjs`), so a tab shown again
 draws the last rows it had while the vault opens.
 
+The cards (SA-497) are core's `boardLanes` over `visibleBoardStatuses`, so their columns and order are the desktop app's
+board. The host sends both layouts, together and by project, as keys with every model: they don't depend on the list's sort,
+and the page can then change between list, cards and lanes with nothing to wait for. All the columns share one scroller, so
+`keepPlace` (`media/vaultPage.js`) treats them apart from a list: a list follows its focused row when rows come or go above
+it, but following one card would move every other column, so a redraw of the cards never scrolls. What the user does brings
+their card back into view instead (`renderForUser` and `setLayout` in `media/vaultTab.js`). A card's height comes from how
+many lines it has, never from its text, so cards that `content-visibility` skips still have their real height.
+
 ## 1. Summary
 
 - **The desktop UI does not show what the user reviews most.** The React renderer has no ready set, no
