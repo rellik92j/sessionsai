@@ -2650,20 +2650,22 @@ export class TranscriptPanels {
     // loaded, a tab that is still the active one is focused again, provided nothing else took the keyboard since the
     // tab opened (focusMoves) and the page came within FOCUS_ON_LOAD_MS of being set. Clicking a terminal or the
     // sidebar does not change the active editor, so without those checks a late reveal could pull the keyboard out
-    // from under someone typing there. Later pages (a rebuilt one, another session in the preview tab) leave focus
-    // where it is.
+    // from under someone typing there. A page the reader already clicked or typed in (`touched`) has the keyboard, or
+    // a picker one of its buttons opened does, which a focus moving into the page would close. Later pages (a rebuilt
+    // one, another session in the preview tab) leave focus where it is.
     let focusOnLoad = true;
     panel.webview.onDidReceiveMessage(async (msg) => {
       if (msg?.command === 'pageLoaded') {
         const sinceSet = tab.pageSetAt === undefined ? undefined : Date.now() - tab.pageSetAt;
         const inTime = sinceSet !== undefined && sinceSet <= FOCUS_ON_LOAD_MS;
         const movedSince = this.focusMoves - tab.focusMovesAtOpen;
-        const refocus = focusOnLoad && panel.active && movedSince === 0 && inTime;
+        const touched = msg.touched === true;
+        const refocus = focusOnLoad && panel.active && movedSince === 0 && inTime && !touched;
         if (refocus) {
           panel.reveal(panel.viewColumn, false);
         }
         // An e2e scenario that waits for a new tab to take the keyboard names which check said no (SA-274).
-        e2eRecord({ event: 'focus-on-load', session: tab.session.id, first: focusOnLoad, active: panel.active, windowFocused: vscode.window.state.focused, focusMovesSinceOpen: movedSince, sinceSetMs: sinceSet ?? null, refocused: refocus });
+        e2eRecord({ event: 'focus-on-load', session: tab.session.id, first: focusOnLoad, active: panel.active, windowFocused: vscode.window.state.focused, focusMovesSinceOpen: movedSince, sinceSetMs: sinceSet ?? null, touched, refocused: refocus });
         focusOnLoad = false;
         // A run's messages given back unsent that its page has not yet said it has (SA-279): one posted while this page
         // was still loading was lost, and a page drawn before it was given back does not have it. The page takes each

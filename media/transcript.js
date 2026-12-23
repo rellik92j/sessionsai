@@ -9,9 +9,19 @@
   // Only once the page's `load` has fired: VS Code's webview host keeps a new page in a hidden pending frame until then
   // and only makes it the frame that takes focus on that event. A focus request that arrives sooner, while there is no
   // such frame yet, goes to the host itself and the keyboard can stay where it was (SA-70).
-  const pageLoaded = () => vscode.postMessage({ command: 'pageLoaded' });
+  // `touched`: the reader clicked or pressed a key in the page before that. The host shows a page whose `load` is slow
+  // to come, so its buttons work by then, and focusing the page again would close the picker one of them opened (SA-473).
+  let touched = false;
+  const touch = () => (touched = true);
+  const pageLoaded = () => {
+    for (const type of ['pointerdown', 'keydown']) window.removeEventListener(type, touch, true);
+    vscode.postMessage({ command: 'pageLoaded', touched });
+  };
   if (document.readyState === 'complete') pageLoaded();
-  else window.addEventListener('load', pageLoaded, { once: true });
+  else {
+    for (const type of ['pointerdown', 'keydown']) window.addEventListener(type, touch, true);
+    window.addEventListener('load', pageLoaded, { once: true });
+  }
 
   /** The page's zoom, 1 at 100% (see "zoom" below). */
   function zoomFactor() {
