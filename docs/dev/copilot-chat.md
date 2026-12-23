@@ -978,8 +978,9 @@ group's id) may then belong to another process. A detached turn no longer gets s
 group. If the extension host dies without stopping a turn, the turn's output pipe closes, and copilot is expected to end
 the next time it writes to it. That case has not been tested.
 
-`test/copilotProcess.test.js` checks this with a stand-in turn that starts a command, on the `process-tree` CI job's
-Linux and macOS runners. It has not been checked with the real Copilot CLI on either platform.
+`test/copilotProcess.test.js` checks this with a stand-in turn that starts a command, on a Linux runner in CI's
+`process-tree` job and a macOS one in `test-macos.yml` (weekly, by hand and on PRs into `main`). It has not been
+checked with the real Copilot CLI on either platform.
 
 A run killed mid-reply left the log ending at `assistant.turn_start` with no `turn_end`; the next `--resume` of the
 session worked normally.

@@ -1,0 +1,44 @@
+# The macOS half of test.yml's process-tree job, kept off feature PRs. GitHub cancels a hosted macOS job it finds no
+# runner for within 15 minutes ("not acquired by Runner of type hosted"), and that turned whole Test runs red with
+# nothing wrong in the code. `continue-on-error` did not help: the run still ended as failed.
+#
+# A run cancelled with no steps run is a missing runner: rerun it. A run whose test step failed is a real macOS failure.
+#
+# It runs on every PR into main, so macOS is checked before every release and hotfix; weekly on dev, to find a
+# macOS-only failure before the release PR does; and by hand, on the branch picked in "Run workflow".
+name: Test on macOS
+
+on:
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '43 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run still going for the old one; other runs always finish.
+concurrency:
+  group: test-macos-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Stopping a Copilot CLI chat turn kills its process group on macOS and Linux. Only that test file runs here: the rest
+  # of the suite assumes Windows paths in places.
+  process-tree-macos:
+    runs-on: macos-latest
+    # Under a minute, normally. Time spent waiting for a runner does not count.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # A scheduled run would check out the default branch (main), so dev is named. Empty means the event's own ref.
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '' }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run compile
+      - run: node --test test/copilotProcess.test.js
