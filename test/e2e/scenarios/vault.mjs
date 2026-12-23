@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, clickCardAction, events, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assert, clickCardAction, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
 import { assertVaultEntry, withSetting } from './resume.mjs';
 
 const require = createRequire(import.meta.url);
@@ -2558,11 +2558,12 @@ async function scrollCardsTo(frame, top, left = 0) {
 const samePlace = (a, b) => a.on === b.on && Math.abs(a.top - b.top) <= 1 && Math.abs(a.left - b.left) <= 1;
 
 /** Runs `change()`, which waits for what it did to show, and fails if the keyboard or either scroll position moved. */
-async function staysPut(frame, what, change) {
+async function staysPut(ctx, frame, what, change) {
+  await waitForKeyboard(ctx, () => frame, `the tab to have the keyboard before ${what}`, Date.now());
   const before = await cardPlace(frame);
   await change();
   const after = await cardPlace(frame);
-  assert(samePlace(before, after), `${what}: the cards were at ${JSON.stringify(before)} and are at ${JSON.stringify(after)}`);
+  assert(samePlace(before, after), `${what}: the cards were at ${JSON.stringify(before)} and are at ${JSON.stringify(after)}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
 }
 
 function vaultCardScenarios() {
@@ -2626,7 +2627,8 @@ function vaultCardScenarios() {
           await itemPanel(ctx, 'DEMO-7');
           await tabs(ctx, 'Agent Vault').first().click();
           const again = await vaultTab(ctx, at('DEMO-7'), 'its cards again');
-          await waitFor('the keyboard back on DEMO-7', async () => (await cardPlace(again)).on === 'DEMO-7' && (await again.evaluate(() => document.hasFocus())), 10_000).catch(async () => {
+          await waitForKeyboard(ctx, () => again, 'the tab to get the keyboard back', Date.now());
+          await waitFor('the keyboard back on DEMO-7', async () => (await cardPlace(again)).on === 'DEMO-7', 10_000).catch(async () => {
             throw new Error(`the keyboard is on ${JSON.stringify(await cardPlace(again))}`);
           });
           // Up to the heading, across to a card, back over it, and down a column.
@@ -2759,7 +2761,7 @@ function vaultCardScenarios() {
           // The card with the keyboard changes column: it keeps the keyboard, and nothing scrolls.
           await scrollCardsTo(frame, 60);
           await frame.evaluate((sel) => document.querySelector(sel).focus({ preventScroll: true }), at('SA-7'));
-          await staysPut(frame, 'its card moved to In Progress', async () => {
+          await staysPut(ctx, frame, 'its card moved to In Progress', async () => {
             await update('SA-7', { status: 'in_progress' });
             await inColumn('SA-7', 'in_progress');
           });
@@ -2769,8 +2771,8 @@ function vaultCardScenarios() {
           // Scrolled away from it, a change on disk scrolls nothing back, a move of that very card included.
           await scrollCardsTo(frame, CARDS_AWAY);
           assert(!(await cardPlace(frame)).shown, 'SA-7 is still on screen');
-          await staysPut(frame, 'a change elsewhere', () => changeOnDisk(frame, write));
-          await staysPut(frame, 'its card moved while out of view', async () => {
+          await staysPut(ctx, frame, 'a change elsewhere', () => changeOnDisk(frame, write));
+          await staysPut(ctx, frame, 'its card moved while out of view', async () => {
             await update('SA-7', { status: 'blocked' });
             await inColumn('SA-7', 'blocked');
           });
@@ -2788,7 +2790,7 @@ function vaultCardScenarios() {
           for (const [sel, on] of [['[data-project="TWO"]', 'TWO'], ['[data-layout="cards"]', 'cards'], ['#lanes', 'lanes'], [heading('blocked'), 'blocked']]) {
             await frame.focus(sel);
             assert((await cardPlace(frame)).on === on, `${sel} did not take the keyboard`);
-            await staysPut(frame, `the keyboard on ${sel}`, () => changeOnDisk(frame, write));
+            await staysPut(ctx, frame, `the keyboard on ${sel}`, () => changeOnDisk(frame, write));
           }
 
           // What the user does brings their card back: a filter, a lane per project, a project chip, another layout.
@@ -2834,6 +2836,7 @@ function vaultCardScenarios() {
           await waitFor("the tab's page to go", () => frame.isDetached(), 10_000);
           await tabs(ctx, 'Agent Vault').first().click();
           const again = await vaultTab(ctx, at('SA-3'), 'its cards');
+          await waitForKeyboard(ctx, () => again, 'the tab to get the keyboard back', Date.now());
           await waitFor('the keyboard back on SA-3', async () => (await cardPlace(again)).on === 'SA-3', 10_000);
           await waitFor('the update to end', async () => !/Updating/.test(await again.$eval('#summary', (e) => e.textContent)), 15_000);
           const after = await cardPlace(again);
@@ -2870,9 +2873,9 @@ function vaultCardScenarios() {
           assert(lined <= 1, `the cards are ${lined}px off their heading`);
 
           // A change on disk scrolls sideways no more than it does down, with the card in view or not.
-          await staysPut(frame, 'a change with SA-8 in view', () => changeOnDisk(frame, write));
+          await staysPut(ctx, frame, 'a change with SA-8 in view', () => changeOnDisk(frame, write));
           await scrollCardsTo(frame, 100, 40);
-          await staysPut(frame, 'a change with SA-8 off to the side', () => changeOnDisk(frame, write));
+          await staysPut(ctx, frame, 'a change with SA-8 off to the side', () => changeOnDisk(frame, write));
 
           // Opening a column off to the side brings it in.
           await frame.focus(heading('disregard'));
