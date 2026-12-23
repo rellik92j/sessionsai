@@ -2038,6 +2038,58 @@ model of the alias's family no older than the table's entry, unless the alias's 
 The second rule is a guess: it assumes an alias only moves on to newer models, so an older Opus picked by its full name
 does not get an `opus` entry.
 
+**What each alias stands for (SA-483).** Checked on 2026-12-22 on Windows 11, by asking each version for `get_settings`
+(section 16b) with `--model <alias>`, in an empty folder with a throwaway `CLAUDE_CONFIG_DIR` and no login. No turn ran.
+
+| Claude Code | `opus`, `best` | `sonnet`, `opusplan` | `haiku` | `fable` |
+|---|---|---|---|---|
+| 2.1.341, 2.1.347 | `claude-opus-5-5` | `claude-sonnet-5-5` | `claude-haiku-5-5` | `claude-fable-5-2` |
+| 2.1.354 | `claude-opus-5-6` | `claude-sonnet-5-6` | `claude-haiku-5-5` | `claude-fable-5-2` |
+
+2.1.354 gave the same for `opus`, `sonnet`, `haiku` and `fable` with a signed-in account's config folder. Its changelog
+has the move under 2.1.354, and says that on an Enterprise plan the 5.6 models are off until an admin turns them on, and
+that some Bedrock regions stay on older ones; neither was tried. To check another version, from an empty folder
+(`applied.model` in the reply is the answer):
+
+```bash
+echo '{"type":"control_request","request_id":"p","request":{"subtype":"get_settings"}}' |
+  CLAUDE_CONFIG_DIR=<empty folder> claude -p --input-format stream-json --output-format stream-json --verbose \
+    --no-session-persistence --strict-mcp-config --setting-sources user --model opus
+```
+
+The level follows the resolved model. With only `modelSettings.<key>.effortLevel: low` in the user's file:
+
+| Key | `--model` | 2.1.347 | 2.1.354 |
+|---|---|---|---|
+| `claude-opus-5-5` | `opus` | `low` | `medium`, Opus 5.6's own |
+| `opus` | `opus` | `low` | `low` |
+| `opus` | `claude-opus-5-5` | `low` | `medium`, the model's own |
+| `opus` | `claude-opus-5-6` | `high` (a model it does not know) | `low` |
+
+`ALIAS_MODELS` has the 2.1.354 row, whichever version is installed. **The limit:** where Claude Code still resolves
+`opus` or `sonnet` to a 5.5 model, a chat on the alias is taken as 5.6 until it reports its model. Until then, a
+per-model effort or cap (a managed one or an organization's cap included) for the 5.5 full name is missed, and one for
+the 5.6 full name is shown. When no settings file gives a level, the defaults probe asks that Claude Code about the
+alias, and its answer is right. Once a chat started on, or switched to, the alias reports the 5.5 model, both an alias
+entry and a 5.5 one count. A chat started with no `--model` reports the 5.5 model with no alias, so an alias entry is
+still missed for it. Setting `ANTHROPIC_DEFAULT_OPUS_MODEL` or `ANTHROPIC_DEFAULT_SONNET_MODEL` in the environment
+avoids this.
+
+**The limit also covers the model a reopened session starts on.** `lastUsedModel` (`src/lastUsed.ts`) passes no
+`--model` when the session's last model is the one the default stands for, and it reads an alias from the same table. So
+when Claude Code still resolves the alias to a 5.5 model, the default is `opus` (or `opus[1m]`) and the session was
+last on `claude-opus-5-6` with a prompt above 200K tokens, the chat gets no `--model` and starts on
+`claude-opus-5-5`. With the 5.5 table it got `claude-opus-5-6[1m]`. `sonnet` and `claude-sonnet-5-6` do the same. A
+session that never went above 200K starts on the default with either table. The way out is to give the full name, such as
+`claude-opus-5-6[1m]`, as `model` in Claude Code's settings: 2.1.347 then reports that model in `get_settings`, and the
+same for Sonnet. The chat's own model list does not help before the chat starts: it has the aliases, not the session's
+full name. The two environment variables avoid this too.
+
+**A session last on a 5.5 model stays on it.** With `opus` as the default, a session last on `claude-opus-5-5` with a
+prompt above 200K tokens is no longer on the model the table has for the alias, so the chat passes
+`--model claude-opus-5-5[1m]`. With the 5.5 table it passed none, and 2.1.354 started it on Opus 5.6. `sonnet` and
+`claude-sonnet-5-5` do the same. Where the alias is still a 5.5 model, the model is the same either way.
+
 ### What the chat does with this (SA-164)
 
 1. **An effort picker** sits next to the model picker in the chat bar of a Claude Code session (not Copilot CLI), in a

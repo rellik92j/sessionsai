@@ -6,9 +6,9 @@
   },
   "additionalModelOptionsCache": [],
   "modelAccessCache": [
-    { "apiName": "claude-opus-5-5", "entitled": true, "maxEffortLevel": "medium" },
-    { "apiName": "claude-opus-5-5", "entitled": true, "maxEffortLevel": "low" },
-    { "apiName": "claude-sonnet-5-5", "entitled": true, "maxEffortLevel": "max" },
+    { "apiName": "claude-opus-5-6", "entitled": true, "maxEffortLevel": "medium" },
+    { "apiName": "claude-opus-5-6", "entitled": true, "maxEffortLevel": "low" },
+    { "apiName": "claude-sonnet-5-6", "entitled": true, "maxEffortLevel": "max" },
     { "apiName": "claude-haiku-5-5", "entitled": true },
     { "apiName": "Claude-Fable-5-2[1m]", "entitled": false, "maxEffortLevel": "high", "someFutureField": { "nested": 1 } },
     { "apiName": "claude-mythos-5-1", "entitled": "yes", "maxEffortLevel": "low" },
