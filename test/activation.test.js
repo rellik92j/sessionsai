@@ -10076,12 +10076,13 @@ test('Chat here: what a chat left behind still showed goes with one read of the 
 
 /**
  * A Claude Code session open in a tab, for the tests of what the tab shows once an ended chat's process has exited
- * (SA-503). The stand-in for claude.exe says "Reply to <message>." at once and finishes the turn only when `release()` is
- * called, for a message with "slow" in it. It logs the prompt as the turn starts and the reply as it finishes, under the
- * uuids on its stdout, and exits a moment after its stdin closes. With "lost" in the message it exits with code 1 instead
- * of finishing, the reply unlogged; with "unlogged" the prompt is not logged either. No watcher fires, so the log is read
- * only when the extension asks for it. `draft` opens a new session's tab instead, whose log the stand-in starts.
- * `hold()` makes the draws' reads of the log wait for the function it returns; `failReads` makes them fail.
+ * (SA-503). The stand-in for claude.exe says "Reply to <message>." at once and finishes the turn, for a message with
+ * "slow" in it only when `release()` is called; with "thinking" it waits for a `release()` before it says anything too.
+ * It logs the prompt as the turn starts and the reply as it finishes, under the uuids on its stdout, and exits a moment
+ * after its stdin closes. With "lost" in the message it exits with code 1 instead of finishing, the reply unlogged; with
+ * "unlogged" the prompt is not logged either. No watcher fires, so the log is read only when the extension asks for it.
+ * `draft` opens a new session's tab instead, whose log the stand-in starts. `hold()` makes the draws' reads of the log
+ * wait until the function it returns is called; `reads.fail` makes them fail.
  */
 async function withEndingChat({ draft = false } = {}, body) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-ending-'));
@@ -10116,22 +10117,26 @@ process.stdin.on('data', (d) => {
     if (!text.includes('unlogged')) logged(prompt);
     out({ type: 'system', subtype: 'init', model: 'claude-stand-in' });
     out({ ...prompt, isReplay: true });
-    out(reply);
+    const whenReleased = (then) => {
+      const poll = setInterval(() => {
+        if (!fs.existsSync(release)) return;
+        fs.unlinkSync(release);
+        clearInterval(poll);
+        then();
+      }, 20);
+    };
     const finish = () => {
       if (/lost|unlogged/.test(text)) process.exit(1);
       logged(reply);
       out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
     };
-    if (!text.includes('slow')) {
-      finish();
-      continue;
-    }
-    const poll = setInterval(() => {
-      if (!fs.existsSync(release)) return;
-      fs.unlinkSync(release);
-      clearInterval(poll);
-      finish();
-    }, 20);
+    const say = () => {
+      out(reply);
+      if (text.includes('slow')) whenReleased(finish);
+      else finish();
+    };
+    if (text.includes('thinking')) whenReleased(say);
+    else say();
   }
 });
 process.stdin.on('end', () => setTimeout(() => process.exit(0), 100));
@@ -10328,15 +10333,18 @@ test('Chat here: after End chat a message that waited shows below the old reply,
     await say(panel, 'slow one');
     const from = panel.frames.length;
     const { ending } = await endChat(panel);
-    const sent = panel.onMessage({ command: 'chatSend', text: 'slow two' });
+    const sent = panel.onMessage({ command: 'chatSend', text: 'slow two, thinking' });
     await waitFor(() => /waits for the previous reply to finish/.test(last(panel).live), 'the message to wait');
     const letGo = hold();
     release();
     await ending;
     await sent;
-    await waitFor(() => spawned.length === 2 && last(panel).live.includes('Reply to slow two.'), 'the new chat to reply');
+    await waitFor(() => spawned.length === 2 && last(panel).live.includes('chat-typing'), 'the new chat to show its working dots');
+    assert.ok(last(panel).live.indexOf('Reply to slow one.') >= 0, 'the old reply is still there');
+    assert.ok(last(panel).live.indexOf('Reply to slow one.') < last(panel).live.indexOf('chat-typing'), 'above the dots');
+    release();
+    await waitFor(() => last(panel).live.includes('Reply to slow two, thinking.'), 'the new chat to reply');
     const both = panel.frames.slice(from).filter((f) => f.live.includes('Reply to slow one.') && /slow two/.test(f.live));
-    assert.ok(both.some((f) => f.live.includes('chat-typing')), 'the working dots show below the old reply');
     for (const f of both) {
       assert.ok(f.live.indexOf('Reply to slow one.') < f.live.indexOf('slow two'), 'the old reply stays above the new message');
     }
@@ -10344,7 +10352,7 @@ test('Chat here: after End chat a message that waited shows below the old reply,
     await waitFor(() => last(panel).logged.includes('Reply to slow one.') && !last(panel).live.includes('slow one'), 'the logged reply to take over');
     neverBlank(panel, from, 'Reply to slow one.');
     cameFromLive(panel, 'Reply to slow one.');
-    assert.equal(timesIn(last(panel).live, 'Reply to slow two.'), 1, 'the new chat is left as it was');
+    assert.equal(timesIn(last(panel).live, 'Reply to slow two, thinking.'), 1, 'the new chat is left as it was');
     release();
   });
 });
