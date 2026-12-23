@@ -415,3 +415,90 @@ test('text started in one vault goes to another only when the user agrees, and i
     await s.host.dispose();
   }
 });
+
+/** Changes the item on disk as another program would, and gives the item back. */
+async function byAnotherWriter(root, change) {
+  const svc = new VaultService({ log: () => undefined });
+  try {
+    await svc.open(root);
+    await change(svc);
+  } finally {
+    await svc.close();
+  }
+}
+
+test('a priority or an assignee another writer changed while it was being chosen is replaced only when the user agrees (SA-498)', async () => {
+  const s = await setup();
+  const asked = [];
+  try {
+    const p = await s.open();
+    const send = async (type) => {
+      const n = p.posts.length;
+      asked.length = 0;
+      p.send({ type });
+      await waitFor(() => p.posts.slice(n).some((m) => m.type === 'editResult'), `${type} to be answered`);
+      return p.posts.slice(n).find((m) => m.type === 'editResult').outcome;
+    };
+    /** Answers the picker with `match`, after another writer has made `change`. */
+    const lateThan = (change, match) => async (rows) => {
+      await byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', change));
+      return rows.find(match);
+    };
+    for (const { type, other, match, action, question, kept, saved } of [
+      {
+        type: 'pickPriority',
+        other: { priority: 'low' },
+        match: (r) => r.priority === 'high',
+        action: 'Set Anyway',
+        question: /^SA-1's priority changed to Low while you were choosing\. Set it to High anyway\?$/,
+        kept: /^priority: low$/m,
+        saved: /^priority: high$/m,
+      },
+      {
+        type: 'pickAssignee',
+        other: { assignee: 'another-agent' },
+        match: (r) => r.value === 'other',
+        action: 'Change Anyway',
+        question: /^SA-1's assignee changed to another-agent while you were choosing\. Assign it to a-synthetic-agent anyway\?$/,
+        kept: /^assignee: another-agent$/m,
+        saved: /^assignee: a-synthetic-agent$/m,
+      },
+    ]) {
+      for (const agree of [false, true]) {
+        await byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', { priority: 'medium', assignee: null }));
+        await waitFor(() => s.host.item('SA-1').priority === 'medium' && !s.host.item('SA-1').assignee, 'the item to be as it began');
+        ui.pick = lateThan(other, match);
+        ui.input = 'a-synthetic-agent';
+        ui.confirm = (a, m) => (asked.push([a, m]), agree ? a : undefined);
+        assert.equal(await send(type), agree ? 'saved' : 'cancelled', type);
+        assert.equal(asked.length, 1, `${type}: one question`);
+        assert.equal(asked[0][0], action);
+        assert.match(asked[0][1], question);
+        assert.match(itemFile(s.root), agree ? saved : kept);
+      }
+    }
+    assert.deepEqual(ui.warnings, []);
+  } finally {
+    ui.confirm = undefined;
+    ui.input = undefined;
+    await s.host.dispose();
+  }
+});
+
+test('an item deleted while an edit of it was open is said to be gone, and nothing is written (SA-498)', async () => {
+  const s = await setup();
+  try {
+    const p = await s.open();
+    ui.pick = async (rows) => {
+      await byAnotherWriter(s.root, (svc) => svc.deleteItem('SA-1'));
+      return rows.find((r) => r.priority === 'high');
+    };
+    p.send({ type: 'pickPriority' });
+    await waitFor(() => ui.warnings.length, 'the refusal');
+    assert.deepEqual(ui.warnings, ['Could not change the priority of SA-1: SA-1 is no longer in the vault.']);
+    assert.equal(p.posts.find((m) => m.type === 'editResult').outcome, 'failed');
+    assert.equal(fs.existsSync(path.join(s.root, 'items', 'SA-1.md')), false);
+  } finally {
+    await s.host.dispose();
+  }
+});
