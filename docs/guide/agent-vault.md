@@ -66,6 +66,8 @@ If no folder is set, the view offers **Pick Vault Folder…**, which opens a fol
 
 To see every item of the vault in one wide list, click the table icon in the **Agent Vault** view's title, or run **SessionsAI: Open Agent Vault in an Editor Tab** from the Command Palette. Both show once a vault folder is set. VS Code shows a view's title icons only while the view is open, so with the view collapsed, use the command. There is one such tab in a window: opening it again brings it to the front.
 
+The tab opens as a list. **List** and **Cards** at its top change between that and [the items as cards](#the-items-as-cards).
+
 The columns are **Key**, **Type**, **Summary**, **Status**, **Priority**, **Assignee**, **Category** and **Updated**, which says how long ago the item last changed. An item that waits on others has the **waiting on N** chip after its summary, and a ready item has **Start a Worker** at the end of its row.
 
 - **Sort:** click a column's heading to sort by it, click it again to sort the other way, and a third time to go back to the vault's own order. **Updated** starts with the newest. **Type**, **Status** and **Priority** sort in their usual order, such as highest to lowest, not alphabetically. Items with nothing in the column come last.
@@ -77,6 +79,21 @@ The columns are **Key**, **Type**, **Summary**, **Status**, **Priority**, **Assi
 In a narrow tab, Type, Status and Priority show only their icons, and Assignee only the role. Hover over one for its name. In a very narrow tab the list scrolls sideways.
 
 The tab follows the vault as agents write to it and keeps your place, sort and filter. It reads the vault only while it is showing. When you come back to it from another tab, it shows the rows it had, with "Updating…", until it has read the vault again. Closing the tab forgets the sort, grouping and filter. If there is no vault to show, the tab says why, with the same buttons as the view.
+
+### The items as cards
+
+Click **Cards** at the top of the vault's editor tab to see the items as cards, in one column per status: **To Do**, **In Progress**, **In Review**, **Blocked**, **Done** and **Disregard**. The columns and the order of the cards in them are the same as on the vault app's board.
+
+A card shows the item's key, type, priority, summary, assignee and labels, and the **waiting on N** chip if it waits on others. It names two labels; hover over the **+N** after them for the rest. A ready item's card has a green edge, a **Ready** chip and the **▷** button, which starts a worker on it.
+
+- **Columns:** **Done** and **Disregard** start collapsed, showing how many items they hold. Click a column's heading to open or collapse it. The list's groups are not affected.
+- **Lane per project:** with more than one project, this button gives each project's cards a lane of their own, under the project's name. A collapsed column then says in each lane how many items it holds there.
+- **Filter:** the filter box and the project chips are the list's own, and keep what you chose when you change between the two. Each column's number counts the items that match.
+- **Open an item:** click its card, or press **Enter** on it. **Up** and **Down** move through a column, up to its heading, where **Enter** opens or collapses the column. **Left** and **Right** go to the column beside it: to the card level with yours, or to the heading if there is no card there. **Home**, **End**, **Page Up** and **Page Down** move within the column, and **Tab** goes from a ready card to its **▷** button.
+
+In a narrow tab the columns keep their width and scroll sideways.
+
+When an agent changes an item, its card moves to its new column and the cards stay scrolled where you left them. The card you were on keeps the keyboard focus. Changing between **List** and **Cards**, filtering, or changing the lanes brings that card back into view. Cards can't be dragged: to change an item's status, open it.
 
 ## The item panel
 

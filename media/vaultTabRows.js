@@ -1,4 +1,5 @@
-// The agent vault's editor tab: which rows show, and what a click on a column's heading asks for. No DOM here: the page
+// The agent vault's editor tab: which rows and cards show, what a click on a column's heading asks for, and where the
+// arrow keys go among the cards. No DOM here: the page
 // loads it before vaultTab.js (as `window.SessionsVaultTabRows`), and test/vaultTabRows.test.js requires it as a module.
 // The order of the rows is the extension host's (src/vaultTabModel.ts); nothing here changes it.
 (function (root, factory) {
@@ -92,5 +93,71 @@
     return { sections: out, shown, total, closedMatches };
   }
 
-  return { nextSort, parentToggle, visibleRows };
+  /** The key a card column's collapsed state is kept under, apart from the list's status groups. */
+  const columnToggle = (status) => `column:${status}`;
+
+  /**
+   * The cards to draw, from the host's `board` (`{ columns, together, byProject }`, each lane's cells being keys).
+   *
+   * - `lanes`: one lane per project, rather than one that holds them all.
+   * - `rows`, `passes`, `collapsed`: as `visibleRows` takes them, a column's state under `columnToggle(status)`. A closed
+   *   status's column starts collapsed.
+   * - `filtering`: whether a filter is on. A lane with no card that passes is then left out.
+   *
+   * Returns `columns` (each with `open` and `count`, the cards that pass in every lane), `lanes` (each `{ project, count,
+   * cells: [{ count, keys }] }`, with no keys in a collapsed column), and `shown` and `total` as `visibleRows` has them.
+   */
+  function visibleBoard({ board, lanes, rows, passes, collapsed, filtering }) {
+    const columns = board.columns.map((c) => {
+      const toggle = columnToggle(c.status);
+      return { ...c, open: !(toggle in collapsed ? collapsed[toggle] : c.closed), count: 0 };
+    });
+    let total = 0;
+    const drawn = (lanes ? board.byProject : board.together).map((lane) => {
+      const cells = lane.cells.map((keys, i) => {
+        const known = keys.filter((k) => rows.has(k));
+        const passing = known.filter((k) => passes(rows.get(k)));
+        total += known.length;
+        columns[i].count += passing.length;
+        return { count: passing.length, keys: columns[i].open ? passing : [] };
+      });
+      return { project: lane.project, count: cells.reduce((n, c) => n + c.count, 0), cells };
+    });
+    return { columns, lanes: drawn.filter((l) => l.count || !filtering), shown: columns.reduce((n, c) => n + c.count, 0), total };
+  }
+
+  /**
+   * Where a key goes among the cards of `board` (from `visibleBoard`). `at` is where the keyboard is: `{ key }` on a card,
+   * or `{ status }` on a column's heading. Up and Down go through a column, lane after lane, below its heading, and Page
+   * Up and Page Down go `page` cards. Left and Right go to the column beside, to the card as far down in the same lane,
+   * or to the heading when that column shows no card there: a collapsed column can then be opened.
+   *
+   * Returns the place to go to, `{ filter: true }` for Up from a heading, or undefined for nowhere.
+   */
+  function nextOnBoard(board, at, key, page) {
+    const { columns, lanes } = board;
+    let col = columns.findIndex((c) => c.status === at.status);
+    let lane = -1;
+    let place = -1;
+    if (at.key) {
+      lane = lanes.findIndex((l) => l.cells.some((c) => c.keys.includes(at.key)));
+      if (lane < 0) return undefined;
+      col = lanes[lane].cells.findIndex((c) => c.keys.includes(at.key));
+      place = lanes[lane].cells[col].keys.indexOf(at.key);
+    }
+    if (col < 0) return undefined;
+    if (key === 'ArrowLeft' || key === 'ArrowRight') {
+      const to = col + (key === 'ArrowLeft' ? -1 : 1);
+      if (!columns[to]) return undefined;
+      const beside = at.key ? lanes[lane].cells[to].keys : [];
+      return beside.length ? { key: beside[Math.min(place, beside.length - 1)] } : { status: columns[to].status };
+    }
+    const all = lanes.flatMap((l) => l.cells[col].keys);
+    const i = at.key ? all.indexOf(at.key) : -1;
+    if (key === 'ArrowUp' && i < 1) return i < 0 ? { filter: true } : { status: columns[col].status };
+    const to = { ArrowUp: i - 1, ArrowDown: i + 1, Home: 0, End: all.length - 1, PageUp: Math.max(i - page, 0), PageDown: Math.min(i + page, all.length - 1) }[key];
+    return all[to] === undefined ? undefined : { key: all[to] };
+  }
+
+  return { nextSort, parentToggle, columnToggle, visibleRows, visibleBoard, nextOnBoard };
 });

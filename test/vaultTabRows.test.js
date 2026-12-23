@@ -2,7 +2,7 @@
 // loaded by the page as is).
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { nextSort, parentToggle, visibleRows } = require('../media/vaultTabRows.js');
+const { columnToggle, nextOnBoard, nextSort, parentToggle, visibleBoard, visibleRows } = require('../media/vaultTabRows.js');
 
 const CLOSED = new Set(['done', 'disregard']);
 /** key -> row, from [key, status] pairs. */
@@ -104,4 +104,79 @@ test('by parent: a collapsed row hides everything under it and says how many mat
 
 test('a key the rows do not have is skipped', () => {
   assert.deepEqual(show({ sections: tree(['A-1'], ['A-9']), rows: rowsOf([['A-1']]) }).sections[0].rows.map((r) => r.key), ['A-1']);
+});
+
+// ---------- the cards (SA-497) ----------
+
+/** Two projects' items in three columns: A has To Do 1 to 3, In Review 4 and Done 5; B has To Do 1 and Done 2. */
+const BOARD = {
+  columns: [
+    { status: 'todo', label: 'To Do', closed: false },
+    { status: 'in_review', label: 'In Review', closed: false },
+    { status: 'done', label: 'Done', closed: true },
+  ],
+  together: [{ project: null, cells: [['A-1', 'A-2', 'A-3', 'B-1'], ['A-4'], ['A-5', 'B-2']] }],
+  byProject: [
+    { project: 'A', cells: [['A-1', 'A-2', 'A-3'], ['A-4'], ['A-5']] },
+    { project: 'B', cells: [['B-1'], [], ['B-2']] },
+  ],
+};
+const BOARD_ROWS = rowsOf([['A-1'], ['A-2'], ['A-3'], ['A-4', 'in_review'], ['A-5', 'done'], ['B-1'], ['B-2', 'done']]);
+const cards = (input = {}) => visibleBoard({ board: BOARD, lanes: false, rows: BOARD_ROWS, passes: every, collapsed: {}, filtering: false, ...input });
+
+test('cards: a closed status\'s column starts collapsed, with its count, and opens; any column collapses', () => {
+  const first = cards();
+  assert.deepEqual(first.columns.map((c) => [c.status, c.open, c.count]), [['todo', true, 4], ['in_review', true, 1], ['done', false, 2]]);
+  assert.deepEqual(first.lanes[0].cells.map((c) => c.keys), [['A-1', 'A-2', 'A-3', 'B-1'], ['A-4'], []]);
+  assert.deepEqual([first.shown, first.total], [7, 7]);
+  const next = cards({ collapsed: { [columnToggle('done')]: false, [columnToggle('todo')]: true } });
+  assert.deepEqual(next.columns.map((c) => [c.open, c.count]), [[false, 4], [true, 1], [true, 2]]);
+  assert.deepEqual(next.lanes[0].cells.map((c) => c.keys), [[], ['A-4'], ['A-5', 'B-2']]);
+  // The list's groups are another matter.
+  assert.deepEqual(cards({ collapsed: { done: false, todo: true } }), first);
+});
+
+test('cards: lanes count their own, and a filter leaves out the lanes and cards it does not match', () => {
+  const all = cards({ lanes: true });
+  assert.deepEqual(all.lanes.map((l) => [l.project, l.count, l.cells.map((c) => c.count)]), [['A', 5, [3, 1, 1]], ['B', 2, [1, 0, 1]]]);
+  assert.deepEqual(all.columns, cards().columns, 'the headings count every lane');
+  const some = cards({ lanes: true, passes: only('A-2', 'A-5'), filtering: true });
+  assert.deepEqual(some.lanes.map((l) => [l.project, l.count]), [['A', 2]]);
+  assert.deepEqual(some.columns.map((c) => c.count), [1, 0, 1], 'a collapsed column counts what matches');
+  assert.deepEqual([some.shown, some.total], [2, 7]);
+  // A key with no row, say from an order older than the rows, is left out.
+  const gone = new Map(BOARD_ROWS);
+  gone.delete('A-1');
+  assert.deepEqual(cards({ rows: gone }).lanes[0].cells[0].keys, ['A-2', 'A-3', 'B-1']);
+});
+
+test('cards: the arrow keys go through a column and to the one beside it', () => {
+  const go = (board, at, key, page = 2) => {
+    const to = nextOnBoard(board, typeof at === 'string' && at.includes('-') ? { key: at } : { status: at }, key, page);
+    return to && (to.key ?? to.status ?? to);
+  };
+  const one = cards();
+  assert.equal(go(one, 'A-1', 'ArrowDown'), 'A-2');
+  assert.equal(go(one, 'A-2', 'ArrowUp'), 'A-1');
+  assert.equal(go(one, 'A-1', 'ArrowUp'), 'todo', 'the heading is above the first card');
+  assert.deepEqual(go(one, 'todo', 'ArrowUp'), { filter: true });
+  assert.equal(go(one, 'todo', 'ArrowDown'), 'A-1');
+  assert.equal(go(one, 'B-1', 'ArrowDown'), undefined);
+  assert.equal(go(one, 'A-3', 'ArrowRight'), 'A-4', 'a shorter column: its last card');
+  assert.equal(go(one, 'A-4', 'ArrowLeft'), 'A-1');
+  assert.equal(go(one, 'A-4', 'ArrowRight'), 'done', 'a collapsed column: its heading, to open it from');
+  assert.equal(go(one, 'done', 'ArrowDown'), undefined);
+  assert.equal(go(one, 'done', 'ArrowRight'), undefined);
+  assert.equal(go(one, 'done', 'ArrowLeft'), 'in_review');
+  assert.equal(go(one, 'A-1', 'ArrowLeft'), undefined);
+  assert.deepEqual([go(one, 'A-2', 'Home'), go(one, 'A-2', 'End'), go(one, 'todo', 'End')], ['A-1', 'B-1', 'B-1']);
+  assert.deepEqual([go(one, 'A-1', 'PageDown'), go(one, 'A-3', 'PageDown'), go(one, 'A-2', 'PageUp')], ['A-3', 'B-1', 'A-1']);
+  assert.equal(go(one, 'A-9', 'ArrowDown'), undefined, 'a card no longer drawn');
+
+  const lanes = cards({ lanes: true, collapsed: { [columnToggle('done')]: false } });
+  assert.equal(go(lanes, 'A-3', 'ArrowDown'), 'B-1', 'on into the next lane');
+  assert.equal(go(lanes, 'B-1', 'ArrowUp'), 'A-3');
+  assert.equal(go(lanes, 'B-1', 'ArrowRight'), 'in_review', 'nothing there in this lane');
+  assert.equal(go(lanes, 'A-4', 'ArrowRight'), 'A-5', 'beside it in the same lane');
+  assert.equal(go(lanes, 'A-5', 'ArrowDown'), 'B-2');
 });

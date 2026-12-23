@@ -1,9 +1,13 @@
-/* The agent vault's editor tab (SA-496), on top of vault.css: the list's columns, its headings and a narrow tab. */
+/* The agent vault's editor tab (SA-496), on top of vault.css: the list's columns, its headings and a narrow tab, and the
+   same items as cards in status columns (SA-497). */
 :root {
   --page-bg: var(--vscode-editor-background);
   --row-height: 26px;
   /* Key, Type, Summary, Status, Priority, Assignee, Category, Updated, Start a Worker. */
   --columns: 70px 80px minmax(0, 1fr) 100px 80px minmax(80px, 0.35fr) 80px 84px 28px;
+  /* The narrowest an open column of cards gets, and a collapsed one. */
+  --card-width: 220px;
+  --shut-width: 132px;
 }
 
 .sr-only {
@@ -22,9 +26,11 @@
 
 .toolbar { padding: 10px 14px 8px; }
 .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
-.views:empty { display: none; }
+.views { display: flex; align-items: center; gap: 4px; }
+.views .codicon { font-size: 12px; }
 .bar .search { flex: 1 1 220px; max-width: 420px; }
 .group-by { display: flex; align-items: center; gap: 4px; }
+.group-by[hidden] { display: none; }
 .group-by-label { margin-right: 2px; font-size: 11px; color: var(--muted); }
 .chip[hidden] { display: none; }
 .note { padding: 0 2px; font-size: 12px; color: var(--muted); }
@@ -88,23 +94,23 @@
 .item .word, .item .text, .item .who, .item time { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .c-key, .c-updated { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .c-type, .c-status, .c-priority, .c-assignee, .c-category { font-size: 12px; }
-.item .branch { color: var(--muted); }
+:is(.item, .card) .branch { color: var(--muted); }
 
-.item .type { color: var(--muted); }
-.item .type.t-bug { color: var(--vscode-charts-red, #f14c4c); }
-.item .type.t-epic { color: var(--vscode-charts-purple, #b180d7); }
-.item .type.t-story { color: var(--vscode-charts-green, #89d185); }
-.item .prio { color: var(--muted); }
-.item .prio.p-highest, .item .prio.p-high { color: var(--vscode-charts-red, #f14c4c); }
-.item .prio.p-low, .item .prio.p-lowest { color: var(--vscode-charts-blue, #3794ff); }
+:is(.item, .card) .type { color: var(--muted); }
+:is(.item, .card) .type.t-bug { color: var(--vscode-charts-red, #f14c4c); }
+:is(.item, .card) .type.t-epic { color: var(--vscode-charts-purple, #b180d7); }
+:is(.item, .card) .type.t-story { color: var(--vscode-charts-green, #89d185); }
+:is(.item, .card) .prio { color: var(--muted); }
+:is(.item, .card) .prio.p-highest, :is(.item, .card) .prio.p-high { color: var(--vscode-charts-red, #f14c4c); }
+:is(.item, .card) .prio.p-low, :is(.item, .card) .prio.p-lowest { color: var(--vscode-charts-blue, #3794ff); }
 /* Beats vault.css's own colour for a group's icon. */
-.grid .status { color: var(--muted); }
-.grid .status.s-in_progress { color: var(--vscode-charts-blue, #3794ff); }
-.grid .status.s-in_review { color: var(--vscode-charts-purple, #b180d7); }
-.grid .status.s-blocked { color: var(--vscode-charts-orange, #d18616); }
-.grid .status.s-done { color: var(--vscode-charts-green, #89d185); }
+:is(.grid, .board) .status { color: var(--muted); }
+:is(.grid, .board) .status.s-in_progress { color: var(--vscode-charts-blue, #3794ff); }
+:is(.grid, .board) .status.s-in_review { color: var(--vscode-charts-purple, #b180d7); }
+:is(.grid, .board) .status.s-blocked { color: var(--vscode-charts-orange, #d18616); }
+:is(.grid, .board) .status.s-done { color: var(--vscode-charts-green, #89d185); }
 
-.item .waiting {
+:is(.item, .card) .waiting {
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -116,9 +122,9 @@
   color: var(--vscode-charts-orange, #d18616);
   background: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 14%, transparent);
 }
-.item .waiting .codicon { font-size: 12px; }
+:is(.item, .card) .waiting .codicon { font-size: 12px; }
 .item .inside { flex: none; padding: 0 6px; border-radius: 999px; background: var(--subtle-2); color: var(--muted); font-size: 11px; line-height: 16px; }
-.item .start-worker { color: var(--vscode-charts-green, #89d185); }
+:is(.item, .card) .start-worker { color: var(--vscode-charts-green, #89d185); }
 
 /* Grouped by parent: a row sits further in for each parent above it, and one shown only for the rows under it is dim. */
 .item .twisty { flex: none; width: 14px; font-size: 12px; color: var(--muted); }
@@ -129,6 +135,107 @@
 .item .d5 { padding-left: 90px; }
 .item .d6 { padding-left: 108px; }
 .item.context > * { opacity: 0.6; }
+
+/* ---------- cards ---------- */
+
+.board {
+  --gap: 8px;
+  /* As wide as its columns need, so the headings and the lanes' names stay in place all the way across. */
+  min-width: calc(var(--open) * var(--card-width) + var(--shut) * var(--shut-width) + (var(--open) + var(--shut) - 1) * var(--gap) + 20px);
+}
+.cells { display: grid; grid-template-columns: var(--board-columns); column-gap: var(--gap); padding: 0 10px; }
+.col-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+.col-head:hover { color: var(--vscode-foreground); }
+.col-head .codicon { flex: none; }
+.col-head .twisty { font-size: 12px; }
+.col-head .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:is(.col-head, .lane-head) .n, .cell .inside {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--subtle-2);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: normal;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lane-head {
+  position: sticky;
+  top: 31px;
+  z-index: 2;
+  height: 26px;
+  margin: 0;
+  background: var(--page-bg);
+  font-size: 12px;
+  font-weight: 600;
+}
+.lane-name { position: sticky; left: 0; display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 16px; }
+.lane + .lane { margin-top: 8px; border-top: 1px solid var(--hairline); }
+
+.cell { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 6px 0; border-radius: var(--radius); background: var(--subtle); }
+.cell:not(.shut) { padding: 6px; }
+.cell.shut { align-items: center; }
+
+.card {
+  position: relative;
+  flex: none;
+  /* As the list's rows: one out of view costs nothing to lay out, and its height is known, so nothing moves. */
+  height: 72px;
+  content-visibility: auto;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: var(--page-bg);
+  cursor: pointer;
+  user-select: none;
+}
+.card.lines-1 { height: 94px; }
+.card.lines-2 { height: 116px; }
+.card.ready { border-left: 3px solid var(--vscode-charts-green, #89d185); }
+.card:hover { background: var(--vscode-list-hoverBackground, var(--subtle)); }
+.card:focus-visible, .card:focus-within { background: var(--vscode-list-focusBackground, var(--subtle-2)); }
+.card-main { padding: 6px 8px; }
+.card-top { display: flex; align-items: center; gap: 5px; height: 18px; font-size: 11px; white-space: nowrap; }
+.card.ready .card-top { padding-right: 22px; }
+.card-top .codicon { flex: none; font-size: 13px; }
+.card-top .word { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+.card-key { flex: none; margin-right: 3px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.card-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  height: 34px;
+  margin-top: 3px;
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 17px;
+  overflow-wrap: anywhere;
+}
+.card-line { display: flex; align-items: center; gap: 5px; height: 18px; margin-top: 4px; font-size: 11px; white-space: nowrap; }
+.card .who { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.label-chip, .ready-chip { min-width: 0; overflow: hidden; text-overflow: ellipsis; padding: 0 6px; border-radius: 999px; line-height: 16px; }
+.label-chip { color: var(--muted); background: var(--subtle-2); }
+.label-chip.more { flex: none; }
+.ready-chip {
+  flex: none;
+  color: var(--vscode-charts-green, #89d185);
+  background: color-mix(in srgb, var(--vscode-charts-green, #89d185) 14%, transparent);
+}
+.card-start { position: absolute; top: 4px; right: 4px; }
 
 /* ---------- a narrow tab ---------- */
 

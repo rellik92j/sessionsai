@@ -1124,6 +1124,20 @@ a tab of its own, so it starts grouped by status with no sort and no filter.
 | `vault-tab-not-open` | The folder setting removed with the tab open: the no-folder state in place of the rows. A folder with no `items`: the reason and Open Setting. The vault again: its rows, in the same tab. |
 | `vault-tab-narrow` | With the side bar closed the words show and nothing scrolls sideways. With one and then two editor groups beside it: every column is still there, Type, Status and Priority as icons with their words kept for screen readers, the assignee's role alone, and at under 560 px the list scrolls sideways. |
 
+The `vault-cards-*` scenarios cover the guide's "The items as cards" (SA-497), in the same tab. "The long vault" is the
+81 items `vault-tab-live-update` uses.
+
+| Name | What it checks |
+|---|---|
+| `vault-cards-switch` | The tab starts as a list. Cards shows core's columns in core's order, each with the same items as the list's group, Done and Disregard collapsed with their counts, and the list's own controls gone. DEMO-4's card has every part, DEMO-3's waits, and the ready mark and Start a Worker are on exactly the items core calls ready. No card is too short for what it says. A filter carries over to the list and back; Nothing matches and Clear Filters; the OTHER chip. |
+| `vault-cards-open-item` | A click opens DEMO-7's panel. Back on the tab the focus is on DEMO-7, and the arrows go to its heading, the columns beside it and a collapsed column's heading. Down, End and Home move in To Do, the card with the keyboard is the only Tab stop, and Enter opens an item. |
+| `vault-cards-start-worker` | Tab goes from a ready card to its button, and Enter there starts a worker in a worktree and does not open the item. |
+| `vault-cards-collapsed-columns` | A vault with 600 done items: Done shows its count and no cards. Opening it takes under 1.5 seconds (it prints how long). End, Home and Up go through the long column and back to its heading, and Enter and Space there close and open it with the keyboard staying on it. The list's Done group stays collapsed, and has the Tab stop when the list has no row for the card. |
+| `vault-cards-lanes` | Lane per project: each lane has its own project's cards, together the same as in one lane, under one row of headings; a collapsed column says how many are in the lane. Down goes on into the next lane, and a filter takes away a lane with no match. |
+| `vault-cards-live-update` | On the long vault. The card with the keyboard changes column on disk: it keeps the keyboard and nothing scrolls, in view or not. One that goes into a collapsed column leaves the keyboard among the cards. A project chip, the switch, the lanes button and a column's heading each keep the keyboard through a change. A filter, the lanes, a project chip and changing layout each bring the card back into view. |
+| `vault-cards-hidden-and-back` | On the long vault, with lanes, a filter, Done open, and the cards scrolled away from the one with the keyboard: another tab in front, then back, and all of it is as it was. |
+| `vault-cards-narrow` | On the long vault with an editor group beside the tab: the columns keep their width and scroll sideways, no heading is cut off, and cards line up with their headings. The arrows bring the next column in. A change on disk scrolls neither way, and opening a column off to the side brings it in. |
+
 ## Writing a scenario
 
 Add an entry to `scenarios` in the area's module under `test/e2e/scenarios/` (or make a new area, above):
