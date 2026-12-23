@@ -423,7 +423,8 @@ opens the list, reads every entry, and closes it with Escape. `which` is `mode`,
 It speaks the stream-json protocol of `claude -p --resume <id> --input-format stream-json --output-format stream-json`
 ([claude-stream-json.md](claude-stream-json.md)) with real record shapes and synthetic text, and it appends to the
 session's log the records Claude Code would, with the same `uuid`s as its stdout events, so the transcript view
-reads the turn from the log as it does for the real CLI. It is deterministic and free.
+reads the turn from the log as it does for the real CLI. It is deterministic and free. Ordinary messages that wait
+together run as one turn, their texts joined by a line break, as Claude Code runs them (section 1 there).
 
 Each user message plays a script, picked by a word in it:
 
@@ -464,8 +465,8 @@ click, a notification scenario once the tab has gone to the back, and a Stop var
 this check" guard is needed in a held scenario. The held ones are the `waiting-message-` and `rc-` scenarios that end
 the chat mid-reply, `rewind-refused-while-busy`, `end-chat-mid-reply`, `end-chat-reply-stays`, `stop`,
 `close-tab-mid-reply`, `reopen-tab-mid-reply`, `notify-reopened-tab-reply-finished`, both `resume-while-replying-`
-scenarios, `queued-remove`,
-`send-now-hides-edit-remove`, `send-now-during-tool-call` (a held `long tool`), and
+scenarios, `queued-remove`, `send-now-hides-edit-remove`, `send-now-two-run-as-one-turn`,
+`send-now-during-tool-call` (a held `long tool`), and
 `background-agent-handback-turn-runs` (a held `background agent`, whose report's turn holds after its first line;
 unheld, that turn ran about 2 s, and in a slow window it was over before the scenario's message was typed, SA-466).
 `todo-panel` and `session-start-hooks-stay` hold a `todo` turn after each list: unheld, the lists came 1.5 s apart, and
@@ -815,6 +816,7 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `paste-text-beside-image` | Excel's cells on the real clipboard as Excel puts them, text (`a<tab>b` / `1<tab>2`), HTML and a picture, all at once (`setClipboard`, in VS Code's main process). Ctrl+V in the box, after Chat here: the paste carries the text and a PNG, the box holds the cells as text with their tab and line break, and no thumbnail or note shows. Then a picture alone on the clipboard: Ctrl+V attaches it as a thumbnail and leaves the text as it was. |
 | `paste-plain-text-menu` | The same three formats on the clipboard. Right-click in the box: its menu has Paste as Plain Text right after VS Code's Paste. Into the empty box it puts the cells as text, Send comes on and the box grows; over a selected word it replaces the word, with the cursor after the text. No thumbnail either time. A right-click on a logged prompt, and on the session's sidebar card (which has Resume Session), offer no Paste as Plain Text, and the Command Palette, typed `SessionsAI: P`, lists Permission Mode for New Chats and not it. |
 | `send-now-hides-edit-remove` | Two messages queued behind a running text reply, each with Send now, Edit and Remove, and Send now's tooltip says that with no tool call running it runs as its own turn once the reply ends. Send now on the first: its bubble says "sent, reaches Claude after the running tool" and has no buttons, the second keeps all three, and the bar counts one queued. The reply runs to its end with no interrupt; the sent message is the next turn, ahead of the second, in the same process, and it shows once. |
+| `send-now-two-run-as-one-turn` | Two messages queued behind a running text reply, and Send now on the second, then on the first (SA-529). The stand-in runs the two as one turn, in the order they reached it, as Claude Code does. When that turn ends the chat is idle at once, without the 10 s wait for another turn. Each message shows once, from the log, and neither comes back to the box. |
 | `send-now-during-tool-call` | A `long tool` turn, with two messages queued during its tool call. Send now on the first reaches the stand-in while the tool runs (`enqueued-mid-turn`) and is taken in at the tool result (`joined-turn`): one turn ends, its logged reply answers it, and the next turn is the second message, never the sent one. The sent message then shows once, from the log, with the "sent mid-turn" pill, and not also as a pending bubble. |
 | `send-now-then-type` | Two messages queued behind a slow reply. Send now on the first, given the keyboard and clicked in one step in the page as a mouse click does: a frame later the box has the keyboard, not the page's body (SA-416), and text typed then lands in the box. After a switch to another window and back (`leaveWindowAndReturn`) the box still has it, at the end of that text. With the chat idle, Allow on a permission card leaves the keyboard in the box the same way. On a second card, Deny with note's field has the keyboard while open, and once its note is sent with Enter the box has it. |
 | `window-return-keeps-caret` | Text in the box with part of it selected. Alt goes down, another window takes the OS focus, VS Code's window gets it back, and only then Alt comes up, as when alt-tab is held through the switch (`leaveWindowAndReturn` with `altHeld`; a small window of the run's own Electron stands in for the other program, since a real OS Alt+Tab would take over the desktop). The box has the keyboard with the same selection, the workbench's own focus is on the webview rather than its title bar's menu (SA-416: the late Alt release used to reach VS Code as a lone Alt press), the menu never had it at any moment of the return (a `focusin` count in the workbench, so a brief flash of "File" fails too), and VS Code saw Alt come up: with no key pressed since, the editor group's split button reads Split Editor Right, not its Alt command Split Editor Down, right after the return and a second later. A key typed then replaces the selection. The same switch without Alt keeps the caret. Afterwards Alt+K typed in the box reaches the page with the box keeping the keyboard, a lone Alt pressed and released in the page still gives the menu bar the keyboard, and Escape takes it back. |
@@ -1072,13 +1074,17 @@ total counts.
 | `vault-not-a-vault` | A folder with no `items`: the view shows the host's reason and Open Setting. |
 | `vault-open-item` | Clicking a row opens DEMO-4's item panel in one tab, and no `DEMO-4.md` editor; clicking it again opens no second tab; DEMO-7's row opens a panel of its own, with its summary. |
 | `vault-item-command` | With the folder set and the view not opened, the palette's Open Agent Vault Item…, given `demo-8`, opens DEMO-8's panel (In review); given `DEMO-99`, it shows "The agent vault has no item DEMO-99." and opens nothing. |
+| `vault-search-words` | The same command with words out of order (`thing FINISHED vault`) lists DEMO-2, open, then DEMO-1, done; DEMO-2's row has its summary, status and project; Enter opens its panel, which has the keyboard. |
+| `vault-search-key` | `demo-1` lists DEMO-1 (done) first, then DEMO-10. `demo-` lists the open items by number with no closed one before them, which fails if VS Code stops honouring `sortByLabel` (see [vault-embed.md](vault-embed.md)). With DEMO-7's panel in front, `demo-1` and Enter bring DEMO-1's own tab back. |
+| `vault-search-list-changes` | On three throwaway items made by the outside writer, with the second row chosen by Down: a change that moves another item to the top leaves the user on their row; when their own item is deleted, no row is the chosen one, and Enter opens nothing and leaves the box open. A click on another row then opens it. |
+| `vault-search-closed-and-archived` | `dropped` finds DEMO-6, marked Disregarded, and a click opens it. `archived thing` finds nothing and says so, and Enter leaves the box open; `arc-1` finds ARC-1, marked as in an archived project, and Enter opens it. |
 | `vault-item-fields-and-handoff` | DEMO-4's chips (type, status, priority, assignee with its tooltip, label, category, reporter, start and due dates); the pinned card is the latest HANDOFF by place (its author, text, and the ISO time in its tooltip) and comes before the description; the comments in stored order, the older HANDOFF marked "HANDOFF (earlier)"; the description's heading, list and code block, and its image drawn as a link, not an image. |
 | `vault-item-related` | Depends on DEMO-1 (Done, met), Needed by DEMO-3, Children DEMO-14, Linked from DEMO-8 (not repeated as a dependent), and the item links' statuses including "no such item"; clicking DEMO-1 opens its panel; DEMO-11's dependency on the deleted DEMO-12 shows "no such item", unmet, and is not a button. |
 | `vault-item-links` | Each of DEMO-4's links, recorded and never run: the https link gives `vault-open-external`; `command:`, `evil.exe` and `evil.exe::$DATA` give a refused `vault-open` and no tab; the folder gives `reveal-log`; the description's link gives `vault-open-external`; a note and an Outlook id are not buttons; the synthetic file opens in an editor tab; back on the panel, the item link opens DEMO-7's panel. |
 | `vault-item-live` | An outside writer creates an item, which is opened from the view; it adds a HANDOFF comment and moves the item to in progress, and the pin and status chip update with no reload; it deletes the item, and the panel says it is no longer in the vault. |
 | `vault-item-status` | On a throwaway item (made by the outside writer, deleted at the end, as are the three below): the status chip's picker lists exactly In progress, Blocked, Done and Disregarded for a to-do item, with no In review; In progress is written to disk and the chip follows. With the picker open, the outside writer moves the item to blocked: picking Done says it moved to Blocked while the picker was open, writes nothing, and the picker opens again with the moves from Blocked. |
 | `vault-item-priority-and-labels` | Priority set to High through its picker, on disk and on the chip. In the labels picker, the seeded label unticked and New label… ticked, then `e2e-new` typed: on disk the labels are exactly `["e2e-new"]`, and the label chips follow. |
-| `vault-item-assignee-and-summary` | Someone else… and a typed name assign the item; Unassigned asks first ("… holds …"), and Unassign clears it on disk. The summary, double-clicked, edited and saved with Enter, is on disk and in the heading; a second edit left with Escape writes nothing. |
+| `vault-item-assignee-and-summary` | Someone else… and a typed name assign the item; Unassigned asks first ("… holds …"), and Unassign clears it on disk and gives the panel the keyboard back. The summary, double-clicked, edited and saved with Enter, is on disk and in the heading; a second edit left with Escape writes nothing. |
 | `vault-item-description` | Edit starts from the stored description; the preview draws the typed heading; Save writes it and closes the editor. A second edit: the outside writer changes the description meanwhile, the draft survives the live redraw and the text on disk shows under the editor; Save asks, and Overwrite writes the draft. |
 
 Comments and the write lock (SA-454), in a block of their own after the edits, each on a throwaway item as above.
@@ -1087,6 +1093,13 @@ Comments and the write lock (SA-454), in a block of their own after the edits, e
 |---|---|
 | `vault-item-comment` | With `agentVault.commentAuthor` set to `e2e-reviewer`: the composer's button says "Comment as e2e-reviewer" and is disabled while the box is empty; a comment sent with Ctrl+Enter is on disk, exactly once, signed `e2e-reviewer` with its text, shows in Comments with that author, and the box empties. With the setting `me`: the composer says it names nobody, offers Open Setting and no send button, and Ctrl+Enter writes nothing. |
 | `vault-item-write-waits-on-lock` | A fresh `.write-lock/` folder in the seeded vault, as another writer would hold it; High picked in the priority picker waits for it. A "Still saving …" notification shows while the lock is still there; the lock is removed after about 3 s, the priority is high on disk, the notification closes and the chip says High. |
+
+Start a Worker with no agent (SA-530), on a vault of its own that is deleted afterwards. Its folder's name has spaces and
+characters that a shell or Markdown acts on.
+
+| Name | What it checks |
+|---|---|
+| `vault-worker-no-agent` | Default (no agent) picked in the agent picker, once with the worker in Chat here and once in a terminal: no `--agent`, and the whole first message is as expected, with the full path of the vault's `PROTOCOL.md` unchanged. |
 
 Drafts and a change of vault (SA-482). Each scenario makes a second vault, `vault-view-other`, whose only item is DEMO-1,
 types in DEMO-1's panel on the seeded vault and then points the folder setting at the second one. The seeded DEMO-1's
@@ -1118,11 +1131,12 @@ the Sessions view shown, which is what makes SessionsAI hold the vault for the r
 | `vault-session-no-folder` | With the folder setting empty, a session on LINK-1's branch with a run that claimed LINK-3: no tag on its row, and no vault chip or Vault items section in its transcript. |
 
 The `vault-tab-*` scenarios cover the guide's "The vault in an editor tab" (SA-496), on the same seeded vault. Each opens
-a tab of its own, so it starts grouped by status with no sort and no filter.
+a tab of its own, so it starts grouped by status with no sort and no filter. Those that press keys in the tab, or check
+that it has the keyboard back, wait for it with `waitForKeyboard`, which reports the window's focus when it runs out.
 
 | Name | What it checks |
 |---|---|
-| `vault-tab-title-icon` | The table icon in the Agent Vault view's title opens the tab: one tab, the eight columns in order, DEMO-4's cells, each open status with the same rows as the view beside it, and no archived item. Once the folder setting is removed the icon is gone. |
+| `vault-tab-title-icon` | The table icon in the Agent Vault view's title opens the tab: one tab, the nine columns in order, DEMO-4's cells, each open status with the same rows as the view beside it, and no archived item. Once the folder setting is removed the icon is gone. |
 | `vault-tab-command` | The palette's Open Agent Vault in an Editor Tab opens it; with an item's panel in front, the command brings the same tab back, still grouped as it was. With no folder set the palette does not list it. |
 | `vault-tab-sort` | Key goes ascending (DEMO-2 before DEMO-10), descending (Enter on the heading, which keeps the focus), then unsorted, with `aria-sort` and the announcement following; Updated starts with the newest; by status, Priority sorts inside To Do, and Status turns the groups around with Done and Disregard still collapsed. |
 | `vault-tab-group-by-parent` | DEMO-14 comes right after DEMO-4, one level deeper, in a `treegrid`. Left goes to the parent, then closes it (it says 1 item is inside), and Right opens it. A filter that matches only DEMO-14 keeps DEMO-4 above it, dimmed and not counted. |
@@ -1159,7 +1173,36 @@ gives the picker, the toasts, what a screen reader heard and where the keyboard 
 | `vault-cards-menu` | The Menu key on a card, Change Priority…. A card moved to an open column keeps the keyboard, whole on screen. Moved into the collapsed Done, the last card of a column leaves the keyboard on the column's heading, and any other on the card after it, with nothing scrolled. |
 | `vault-tab-edit-refused` | The outside writer moves the item while the status picker is open: nothing is written, and the picker asks again from the new status. The folder setting changes while DEMO-1's priority picker is open, to a vault with a DEMO-1 of its own: a warning, and neither file is written. |
 | `vault-tab-edit-leaves-filter` | With a filter on: SA-3 unassigned, after its question, leaves the filter, and the keyboard goes to the next row. SA-6's label unticked leaves nothing to match, and the keyboard goes to the filter box. |
-| `vault-tab-nothing-matches-keyboard` | SA-509, in the list and then in the cards. The only match has the keyboard and is changed on disk, or deleted: the keyboard goes to the filter box, and stays there when a match comes back. A project chip that has the keyboard keeps it. |
+| `vault-tab-nothing-matches-keyboard` | SA-509, in the list and then in the cards. The only match has the keyboard and is changed on disk, or deleted: the keyboard goes to the filter box, and stays there when a match comes back. A project chip that has the keyboard keeps it. The message's Clear Filters button keeps it through a change on disk that only raises the item count (SA-510). |
+
+These cover the same menu on a row of the Agent Vault view (SA-513). They are on the long vault, with a text editor open
+beside the view: VS Code gives the keyboard to the editor area when a picker opened from a side bar closes, which could not
+show without one.
+
+| Name | What it checks |
+|---|---|
+| `vault-row-menu` | A right-click: the five entries, and Escape closes the menu. Shift+F10, Change Priority…: Escape gives the keyboard back to the row and writes nothing. The menu on a ready row's Start a Worker button: High shows on both rows of the item, with the keyboard on the one in Ready. A status changed from Ready takes the keyboard to In Progress, and back to To Do it goes to the row in To Do, not the one in Ready. Open Item opens the panel. |
+| `vault-row-edit-keyboard` | The keyboard is back on the row after a question given up, a name box given up, and a typed name with its question answered. It stays where the user went: in the editor after a click there closed the picker, in the editor after a click there while a write waited for the vault's lock, and in the Command Palette opened over the picker. |
+| `vault-row-edit-leaves-list` | Into the collapsed Done from Ready: the keyboard goes to the next row there. The only row of In Progress: to its heading. The outside writer moves the item while the status picker is open: nothing is written, and after Escape in the picker that asks again the keyboard is on the item's new row. A label unticked with a filter on: to the next row, then to the filter box when nothing is left. |
+
+These cover the guide's "Dragging a card to another column" (SA-518), on the long vault, with Playwright's mouse. It makes
+the page's own pointer events, but a real mouse can behave differently where the pointer leaves the page.
+
+| Name | What it checks |
+|---|---|
+| `vault-cards-drag-status` | With the vault's write lock held by another program: SA-4 dragged to In Progress, with only In Review dimmed, In Progress outlined and no tooltip. It shows there at once, marked Saving… inside the card, with the keyboard on it and nothing written. It can't be picked up again, and SA-5 can, to Blocked. The lock gone, both are saved, the marks go, and a screen reader hears so. SA-6 dropped on the collapsed Done's heading goes once it is saved: the keyboard is on SA-7, and nothing scrolls. |
+| `vault-cards-drag-refused` | A lane per project: In Review, its heading and the other project's In Progress take no drop, and its own In Progress would. The outside writer blocks SA-3 during its drag: the cards don't change until the drop, a warning says why it was refused, and SA-3 is in Blocked with the keyboard. |
+| `vault-cards-drag-cancel` | Escape, also over the card itself, where the release is a click: nothing is written and no item opens. Out of the page and back with the button held, the drag goes on; let go outside it, the drag is over once the pointer is back. A click then opens the item. |
+| `vault-cards-drag-scroll-and-update` | With an editor group beside the tab: held still at the bottom, the cards scroll and then stop by themselves. A change on disk waits until the drop. Held at the right edge, the cards scroll to Blocked, and the card dropped there is whole on screen with the keyboard. |
+
+These cover the guide's "Filtering by type, reporter and start date" and the due dates (SA-521), the first two on a
+throwaway vault of six items whose dates are counted from today, the last on the long vault.
+
+| Name | What it checks |
+|---|---|
+| `vault-tab-filter-type-reporter-later` | The chips are the types the vault has, and the reporters are listed once each, whatever their case. Each filter alone, then all of them with the text: one row, the same as a card, and the same again after another tab was in front. Clear Filters clears them all and leaves the keyboard in the filter box. Nothing matches says the filters are why. The chosen reporter goes from the vault: every item shows again. |
+| `vault-tab-due` | Due sorts earliest first, then latest first, with the items that have no date last both times. An overdue open item has the warning icon and says "overdue" to a screen reader; one due later and a done one do not. The same on the cards, where the date is whole and no card is too short. |
+| `vault-cards-filter-while-saving` | With the vault's write lock held by another program, a card dragged to In Progress is filtered out while it is being saved, then Clear Filters: it is where it was dropped, still marked. The lock gone, it is saved. |
 
 ## Writing a scenario
 

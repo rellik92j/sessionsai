@@ -1,4 +1,5 @@
-// SA-498: an item's status, priority, assignee and labels changed from its row or card in the vault's tab.
+// SA-498: an item's status, priority, assignee and labels changed from its row or card in the vault's tab, and from its
+// row in the Agent Vault view (SA-513).
 // out/vaultTab.js, out/vaultItemPanel.js and out/vaultItemEditor.js against a fake vscode module, with the real
 // AgentVaultHost on throwaway vaults. The panel's own edits are in vaultItemPanel.test.js. All items are synthetic.
 const test = require('node:test');
@@ -16,8 +17,10 @@ const { VaultService } = require(HOST);
 const rules = require(RULES);
 
 const ui = { panels: [], warnings: [], ran: [], pick: undefined, input: undefined, confirm: undefined };
-const { VaultTab, VAULT_ROW_MENU, VaultItemPanels, VaultItemEditor } = withFakeVscode(ui, () => ({
+const { VaultTab, VaultView, VAULT_ROW_MENU, ROW_PICKER_CONTEXT, RowPickers, menuWebview, VaultItemPanels, VaultItemEditor } = withFakeVscode(ui, () => ({
   ...require('../out/vaultTab'),
+  ...require('../out/vaultRowMenu'),
+  ...require('../out/vaultView'),
   ...require('../out/vaultItemPanel'),
   ...require('../out/vaultItemEditor'),
 }));
@@ -67,25 +70,32 @@ async function waitFor(check, what, ms = 60_000) {
 }
 const settle = (ms = 100) => new Promise((r) => setTimeout(r, ms));
 
-async function setup() {
-  const root = await makeVault();
-  let folder = root;
-  const host = new AgentVaultHost({
+function resetUi() {
+  Object.assign(ui, { pick: undefined, input: undefined, confirm: undefined, run: undefined });
+  ui.warnings.length = 0;
+  ui.ran.length = 0;
+}
+
+const newHost = (folder) =>
+  new AgentVaultHost({
     load: () => ({ host: require(HOST), rules }),
-    folder: () => folder,
+    folder,
     probe: { isDirectory: (p) => fs.statSync(p, { throwIfNoEntry: false })?.isDirectory() ?? false, isFile: (p) => fs.statSync(p, { throwIfNoEntry: false })?.isFile() ?? false },
     personalOk: () => false,
     log: () => undefined,
     env: {},
   });
+
+async function setup() {
+  const root = await makeVault();
+  let folder = root;
+  const host = newHost(() => folder);
   const log = () => undefined;
   const editor = new VaultItemEditor({ host, log });
   const deps = { extensionUri: { fsPath: EXT }, host, editor, log };
   const tab = new VaultTab({ ...deps, folder: () => folder });
   const panels = new VaultItemPanels({ ...deps, revealInOS: async () => undefined });
-  Object.assign(ui, { pick: undefined, input: undefined, confirm: undefined });
-  ui.warnings.length = 0;
-  ui.ran.length = 0;
+  resetUi();
   tab.open();
   const page = ui.panels.at(-1);
   const states = () => page.posts.filter((m) => m.type === 'state');
@@ -372,6 +382,135 @@ test('an item deleted meanwhile is said to be gone', async () => {
   }
 });
 
+// ---------- a card dragged to another column (SA-518) ----------
+
+let moves = 0;
+/** What the page sends when a card is dropped, and the answer to it. */
+async function drop(s, more = {}) {
+  const msg = { type: 'move', id: String(++moves), key: 'SA-1', root: s.root, from: 'todo', to: 'in_progress', ...more };
+  const page = ui.panels.at(-1);
+  page.send(msg);
+  await waitFor(() => page.posts.some((m) => m.type === 'moveEnded' && m.id === msg.id), 'the answer to the drop');
+  return page.posts.find((m) => m.type === 'moveEnded' && m.id === msg.id);
+}
+const columnOf = (model, key) => model.board.columns.find((_, i) => model.board.together[0].cells[i].includes(key))?.status;
+
+test('a dropped card is moved, and the page gets its rows before the answer', async () => {
+  const s = await setup();
+  try {
+    const n = s.page.posts.length;
+    assert.deepEqual(await drop(s), { type: 'moveEnded', id: String(moves), key: 'SA-1', ok: true });
+    const posts = s.page.posts.slice(n);
+    const at = posts.findIndex((m) => m.edited);
+    assert.deepEqual(posts[at].edited, { key: 'SA-1', say: 'SA-1 is now In Progress', move: String(moves) });
+    assert.equal(columnOf(posts[at].state.model, 'SA-1'), 'in_progress');
+    assert.ok(at < posts.findIndex((m) => m.type === 'moveEnded'));
+    assert.match(file(s.root, 'SA-1'), /^status: in_progress$/m);
+    assert.deepEqual(ui.warnings, []);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test('a dropped card is refused, with a warning and nothing written, when it can no longer go there', async () => {
+  const s = await setup();
+  const other = await makeVault();
+  try {
+    const refused = async (more, warning) => {
+      const before = [s.root, other].map((r) => file(r, 'SA-1'));
+      ui.warnings.length = 0;
+      assert.equal((await drop(s, more)).ok, false);
+      assert.equal(ui.warnings.length, 1);
+      assert.match(ui.warnings[0], warning);
+      assert.deepEqual([s.root, other].map((r) => file(r, 'SA-1')), before);
+    };
+    await refused({ to: 'in_review' }, /^Could not change the status of SA-1: The vault's workflow has no move from To do to In review\.$/);
+    await refused({ to: 'someday' }, /no move from To do to Someday/);
+    await refused({ to: 'todo' }, /no move from To do to To do/);
+    await refused({ key: 'SA-99' }, /SA-99 is no longer in the vault/);
+    await refused({ root: other }, /The agent vault folder changed since this item was shown\. Nothing was changed\.$/);
+    // Another writer got there first, also when the workflow would allow the move from there.
+    await byAnotherWriter(s.root, (svc) => svc.transition('SA-1', 'blocked'));
+    await refused({}, /^Could not change the status of SA-1: it moved to Blocked while you were dragging it\. Nothing was changed\.$/);
+    // The vault refuses the write itself.
+    s.host.transition = async () => {
+      throw new Error('the write lock is held');
+    };
+    await refused({ from: 'blocked' }, /^Could not change the status of SA-1: the write lock is held$/);
+
+    // A message that names no card, vault or status is no drop.
+    const n = s.page.posts.length;
+    ui.warnings.length = 0;
+    for (const bad of [{ key: '../SA-1' }, { key: 1 }, { root: undefined }, { from: null }, { to: 7 }, { id: 3 }]) s.page.send({ type: 'move', id: 'x', key: 'SA-1', root: s.root, from: 'blocked', to: 'todo', ...bad });
+    await settle();
+    assert.equal(s.page.posts.slice(n).filter((m) => m.type === 'moveEnded').length, 0);
+    assert.deepEqual(ui.warnings, []);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test('a card still being saved is not moved again, and another one is', async () => {
+  const s = await setup();
+  try {
+    let go;
+    const transition = s.host.transition.bind(s.host);
+    s.host.transition = (...args) => new Promise((resolve) => (go = () => resolve(transition(...args))));
+    const first = drop(s);
+    await waitFor(() => go, 'the first write to start');
+    const finish = go;
+    assert.equal((await drop(s, { to: 'blocked' })).ok, false);
+    assert.deepEqual(ui.warnings, ['Could not change the status of SA-1: Another change to this item is still being made.']);
+    s.host.transition = transition;
+    assert.equal((await drop(s, { key: 'SA-2', to: 'blocked' })).ok, true);
+    finish();
+    assert.equal((await first).ok, true);
+    assert.match(file(s.root, 'SA-1'), /^status: in_progress$/m);
+    assert.match(file(s.root, 'SA-2'), /^status: blocked$/m);
+    assert.equal(ui.warnings.length, 1);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+for (const [how, leave] of [
+  ['loads again', () => undefined],
+  ['is hidden', (p) => p.hide()],
+  ['is closed', (p) => p.close()],
+]) {
+  test(`a drop is still saved when its page ${how} meanwhile, and the next page shows what is on disk`, async () => {
+    const s = await setup();
+    try {
+      let go;
+      const transition = s.host.transition.bind(s.host);
+      s.host.transition = (...args) => new Promise((resolve) => (go = () => resolve(transition(...args))));
+      s.page.send({ type: 'move', id: 'old', key: 'SA-1', root: s.root, from: 'todo', to: 'in_progress' });
+      await waitFor(() => go, 'the write to start');
+      leave(s.page);
+      const n = s.page.posts.length;
+      if (how === 'loads again') {
+        await s.shows();
+        const shown = s.page.posts.slice(n).filter((m) => m.state?.kind === 'open');
+        assert.deepEqual(new Set(shown.map((m) => columnOf(m.state.model, 'SA-1'))), new Set(['todo']), 'not saved yet: where it is on disk');
+      }
+      go();
+      await waitFor(() => /^status: in_progress$/m.test(file(s.root, 'SA-1')), 'the write');
+      await waitFor(() => !s.tab.deps.editor.editing.size, 'the edit to end');
+      if (how !== 'loads again') assert.equal(s.page.posts.length, n, 'nothing is sent to a page that has gone');
+      assert.deepEqual(ui.warnings, []);
+      if (how === 'is closed') s.tab.open();
+      else if (how === 'is hidden') s.page.show();
+      const page = ui.panels.at(-1);
+      const from = page.posts.length;
+      page.send({ type: 'ready', view: null, seq: 0 });
+      await waitFor(() => page.posts.slice(from).some((m) => m.state?.kind === 'open' && !m.state.updating), 'the rows');
+      for (const m of page.posts.slice(from)) if (m.state?.kind === 'open') assert.equal(columnOf(m.state.model, 'SA-1'), 'in_progress');
+    } finally {
+      await s.host.dispose();
+    }
+  });
+}
+
 test('Open Item opens the item, and a context that names no item or no vault does nothing', async () => {
   const s = await setup();
   try {
@@ -389,7 +528,7 @@ test('Open Item opens the item, and a context that names no item or no vault doe
   }
 });
 
-test('the menu of a row or card: Open Item, then the four changes, in the vault tab only and not in the palette', () => {
+test('the menu of a row or card: Open Item, then the four changes, in the vault tab and the Agent Vault view and not in the palette', () => {
   const { contributes } = require('../package.json');
   const ids = Object.keys(VAULT_ROW_MENU);
   const titles = ids.map((id) => contributes.commands.find((c) => c.command === id)?.title);
@@ -397,6 +536,294 @@ test('the menu of a row or card: Open Item, then the four changes, in the vault 
   const entries = contributes.menus['webview/context'].filter((m) => m.command.startsWith('claudeSessions.vault.row.'));
   assert.deepEqual(entries.map((m) => m.command), ids);
   assert.deepEqual([...entries].sort((a, b) => a.group.localeCompare(b.group)).map((m) => m.command), ids, 'the groups keep that order');
-  for (const m of entries) assert.equal(m.when, "webviewId == 'claudeSessions.vaultTab' && webviewSection == 'vaultItem'");
+  for (const m of entries) assert.equal(m.when, "(webviewId == 'claudeSessions.vaultTab' || webviewId == 'claudeSessions.vault') && webviewSection == 'vaultItem'");
   for (const id of ids) assert.equal(contributes.menus.commandPalette.find((m) => m.command === id)?.when, 'false');
+});
+
+// ---------- from a row of the Agent Vault view (SA-513) ----------
+
+/** The view, showing the vault, and what an edit does to the keyboard in `steps()`. */
+async function setupView() {
+  const root = await makeVault();
+  let folder = root;
+  const host = newHost(() => folder);
+  resetUi();
+  const pickers = new RowPickers();
+  const view = new VaultView({ fsPath: EXT }, host, { editor: new VaultItemEditor({ host, log: () => undefined }), pickers }, () => undefined);
+  const on = {};
+  const posts = [];
+  const page = {
+    visible: true,
+    webview: { html: '', cspSource: 'vscode-resource:', asWebviewUri: (u) => u.fsPath, onDidReceiveMessage: (fn) => void (on.message = fn), postMessage: async (m) => void posts.push(m) },
+    onDidChangeVisibility: (fn) => void (on.visibility = fn),
+    onDidDispose: () => undefined,
+  };
+  view.resolveWebviewView(page);
+  const s = {
+    root,
+    host,
+    view,
+    page,
+    posts,
+    pickers,
+    shown: () => posts.findLast((m) => m.type === 'state')?.state,
+    rows: (group) => s.shown().model.groups.find((g) => g.status === group).rows.map((r) => r.key),
+    menu: (what, key, from = root) => view.menuCommand(what, { webview: 'claudeSessions.vault', webviewSection: 'vaultItem', vaultItemKey: key, vaultRoot: from }),
+    hide() {
+      page.visible = false;
+      on.visibility();
+    },
+    /** What happened since the last call: 'on' and 'off' for the Escape binding's context, 'keyboard' when the view asks for it. */
+    steps() {
+      const names = { setContext: (key, value) => (assert.equal(key, ROW_PICKER_CONTEXT), value ? 'on' : 'off'), 'claudeSessions.vault.focus': () => 'keyboard' };
+      return ui.ran.splice(0).map(([id, ...args]) => names[id]?.(...args) ?? id);
+    },
+    async switchTo(next) {
+      folder = next;
+      host.folderChanged();
+      assert.deepEqual(await host.whenSettled(), { kind: 'open', root: next });
+    },
+  };
+  on.message({ type: 'ready' });
+  await waitFor(() => s.shown()?.kind === 'open', 'the rows');
+  return s;
+}
+
+/** A step of the user's own in `ui.ran`, then the answer. */
+const did = (name, answer) => (...args) => {
+  ui.ran.push([name]);
+  return typeof answer === 'function' ? answer(...args) : answer;
+};
+
+test('from the sidebar, the keyboard is asked for once the user has chosen and after a question, and never after a picker given up', async () => {
+  const s = await setupView();
+  try {
+    assert.deepEqual(s.steps(), ['off'], 'a context left by an extension host that is gone is cleared');
+    const { fresh, updateItem, transition } = s.host;
+    s.host.fresh = (...args) => (ui.ran.push(['read']), fresh.apply(s.host, args));
+    s.host.updateItem = (...args) => (ui.ran.push(['write']), updateItem.apply(s.host, args));
+    s.host.transition = (...args) => (ui.ran.push(['write']), transition.apply(s.host, args));
+    const picker = ['on', 'picker', 'off'];
+    const box = ['on', 'box', 'off'];
+    const pick = (match) => did('picker', (rows) => (typeof match === 'function' ? rows.find(match) : match));
+    const other = pick((r) => r.value === 'other');
+    const newLabel = did('picker', (rows) => rows.filter((r) => r.label.includes('New label')));
+    const yes = did('question', (action) => action);
+    for (const [name, what, key, answers, steps] of [
+      ['a picker given up', 'priority', 'SA-1', { pick: pick() }, picker],
+      ['a choice', 'priority', 'SA-1', { pick: pick((r) => r.priority === 'high') }, [...picker, 'keyboard', 'read', 'write']],
+      ['the box given up', 'assignee', 'SA-1', { pick: other, input: did('box') }, [...picker, ...box]],
+      ['a name typed, then a question', 'assignee', 'SA-3', { pick: other, input: did('box', 'second-agent'), confirm: yes }, [...picker, ...box, 'keyboard', 'question', 'keyboard', 'read', 'write']],
+      ['the question given up', 'assignee', 'SA-3', { pick: pick((r) => r.value === null), confirm: did('question') }, [...picker, 'keyboard', 'question', 'keyboard']],
+      ['the labels given up', 'labels', 'SA-1', { pick: did('picker') }, picker],
+      ['labels ticked', 'labels', 'SA-1', { pick: did('picker', () => []) }, [...picker, 'keyboard', 'write']],
+      ['a new label', 'labels', 'SA-1', { pick: newLabel, input: did('box', 'fresh') }, [...picker, ...box, 'keyboard', 'write']],
+      ['a new label given up', 'labels', 'SA-1', { pick: newLabel, input: did('box') }, [...picker, ...box]],
+      ['a status', 'status', 'SA-1', { pick: pick((r) => r.status === 'in_progress') }, [...picker, 'keyboard', 'read', 'write']],
+    ]) {
+      Object.assign(ui, { pick: undefined, input: undefined, confirm: undefined }, answers);
+      await s.menu(what, key);
+      assert.deepEqual(s.steps(), steps, name);
+    }
+    assert.deepEqual(ui.warnings, []);
+
+    // Another writer moves the item while the status picker is open: the picker that asks again is one more.
+    let asked = 0;
+    ui.pick = did('picker', async (rows) => {
+      if (asked++) return undefined;
+      await byAnotherWriter(s.root, (svc) => svc.transition('SA-1', 'blocked'));
+      return rows.find((r) => r.status === 'done');
+    });
+    await s.menu('status', 'SA-1');
+    assert.deepEqual(s.steps(), [...picker, 'keyboard', 'read', ...picker]);
+
+    // Hidden while the picker was open: asking for the keyboard would show the view again.
+    ui.pick = did('picker', (rows) => (s.hide(), rows.find((r) => r.priority === 'low')));
+    await s.menu('priority', 'SA-1');
+    assert.deepEqual(s.steps(), [...picker, 'read', 'write']);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test("Escape's key binding is off again however a picker from the sidebar ends", async () => {
+  const s = await setupView();
+  try {
+    s.steps();
+    ui.pick = did('picker', () => Promise.reject(new Error('the picker failed')));
+    await s.menu('priority', 'SA-1');
+    assert.deepEqual(s.steps(), ['on', 'picker', 'off']);
+    assert.deepEqual(ui.warnings.splice(0), ['Could not change the priority of SA-1: the picker failed']);
+    ui.pick = did('picker', (rows) => rows.find((r) => r.value === 'other'));
+    ui.input = did('box', () => Promise.reject(new Error('the box failed')));
+    await s.menu('assignee', 'SA-1');
+    assert.deepEqual(s.steps(), ['on', 'picker', 'off', 'on', 'box', 'off']);
+    ui.warnings.length = 0;
+
+    // VS Code refuses the context itself: the edit works all the same.
+    ui.run = async (id) => {
+      if (id === 'setContext') throw new Error('refused');
+    };
+    ui.pick = did('picker', (rows) => rows.find((r) => r.priority === 'high'));
+    await s.menu('priority', 'SA-1');
+    assert.deepEqual(s.steps(), ['on', 'picker', 'off', 'keyboard']);
+    assert.match(file(s.root, 'SA-1'), /^priority: high$/m);
+    ui.run = undefined;
+
+    // The vault folder changes while the picker is open, and the user chooses, or gives up.
+    const before = file(s.root, 'SA-1');
+    const next = await makeVault();
+    ui.pick = did('picker', async (rows) => (await s.switchTo(next), rows.find((r) => r.priority === 'low')));
+    await s.menu('priority', 'SA-1');
+    assert.deepEqual(s.steps(), ['on', 'picker', 'off', 'keyboard']);
+    assert.match(ui.warnings.splice(0).join(), /^Could not change the priority of SA-1: The agent vault folder changed/);
+    ui.pick = did('picker', async () => void (await s.switchTo(s.root)));
+    await s.menu('priority', 'SA-1', next);
+    assert.deepEqual(s.steps(), ['on', 'picker', 'off']);
+    assert.deepEqual(ui.warnings, []);
+    assert.equal(file(s.root, 'SA-1'), before);
+
+    // The extension stops with a picker open: off at once, and nothing puts it on again.
+    let close;
+    ui.pick = did('picker', () => new Promise((resolve) => (close = resolve)));
+    const open = s.menu('priority', 'SA-1');
+    await waitFor(() => close, 'the picker');
+    await s.pickers.dispose();
+    assert.deepEqual(s.steps(), ['on', 'picker', 'off']);
+    close();
+    await open;
+    ui.pick = did('picker');
+    await s.menu('priority', 'SA-1');
+    assert.ok(!s.steps().includes('on'));
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test('a picker that opens as another closes keeps its Escape key binding', async () => {
+  resetUi();
+  const pickers = new RowPickers();
+  const ends = [];
+  const open = () => pickers.while(() => new Promise((resolve) => ends.push(resolve)));
+  const context = () => ui.ran.findLast(([id]) => id === 'setContext')[2];
+  const first = open();
+  await waitFor(() => ends.length === 1, 'the first picker');
+  const second = open();
+  await waitFor(() => ends.length === 2, 'the second picker');
+  ends[0]('one');
+  assert.equal(await first, 'one');
+  assert.equal(context(), true, 'the second one still shows');
+  ends[1]('two');
+  assert.equal(await second, 'two');
+  assert.equal(context(), false);
+});
+
+test("the vault tab's and the item panel's pickers never touch the sidebar's Escape key binding", async () => {
+  const s = await setup();
+  try {
+    ui.pick = (rows) => rows.find((r) => r.priority === 'high');
+    await s.menu('priority', 'SA-1');
+    s.panels.open('SA-3');
+    const panel = ui.panels.at(-1);
+    panel.send({ type: 'ready' });
+    await waitFor(() => panel.posts.some((m) => m.state?.kind === 'open'), 'the item in its panel');
+    ui.root = s.root;
+    panel.send({ type: 'pickPriority' });
+    await waitFor(() => /^priority: high$/m.test(file(s.root, 'SA-3')), 'the priority from the panel');
+    assert.deepEqual(ui.ran, []);
+  } finally {
+    ui.root = undefined;
+    await s.host.dispose();
+  }
+});
+
+test('an edit from the sidebar shows once it is written, in Ready and in its status group, and one that failed does not', async () => {
+  const s = await setupView();
+  try {
+    const ready = () => s.shown().model.ready.map((r) => r.key);
+    assert.equal(s.shown().root, s.root, 'the menu gives back which vault its row is from');
+    assert.deepEqual(ready(), ['SA-1']);
+    const said = () => s.posts.filter((m) => m.edited).map((m) => m.edited);
+
+    const { updateItem } = s.host;
+    let write;
+    s.host.updateItem = () => new Promise((_resolve, reject) => (write = reject));
+    ui.pick = (rows) => rows.find((r) => r.priority === 'high');
+    const n = s.posts.length;
+    const failing = s.menu('priority', 'SA-1');
+    await waitFor(() => write, 'the write to start');
+    write(new Error('the write lock is held'));
+    await failing;
+    assert.equal(s.posts.length, n, 'nothing is posted');
+    assert.deepEqual(ui.warnings.splice(0), ['Could not change the priority of SA-1: the write lock is held']);
+    s.host.updateItem = updateItem;
+
+    await s.menu('priority', 'SA-1');
+    assert.deepEqual(said(), [{ key: 'SA-1', say: 'SA-1 now has high priority' }]);
+    const { model } = s.posts.findLast((m) => m.edited).state;
+    assert.equal(model.ready[0].priority, 'high');
+    assert.equal(model.groups.find((g) => g.status === 'todo').rows.find((r) => r.key === 'SA-1').priority, 'high');
+
+    // Finishing it makes the one that waits on it ready, and the project has one open item less.
+    ui.pick = (rows) => rows.find((r) => r.status === 'done');
+    await s.menu('status', 'SA-1');
+    assert.deepEqual(said().at(-1), { key: 'SA-1', say: 'SA-1 is now Done' });
+    const done = s.posts.findLast((m) => m.edited).state.model;
+    assert.deepEqual(done.ready.map((r) => r.key), ['SA-2']);
+    assert.deepEqual(done.groups.find((g) => g.status === 'done').rows.map((r) => r.key), ['SA-1']);
+    assert.equal(done.projects[0].open, 2);
+    assert.equal(s.page.description, '1 ready');
+    assert.deepEqual(ui.warnings, []);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test('an edit from the sidebar is refused for a row of another vault, and still finishes or warns when the view is hidden', async () => {
+  const s = await setupView();
+  try {
+    const other = await makeVault();
+    ui.pick = () => assert.fail('a picker opened');
+    await s.menu('priority', 'SA-1', other);
+    assert.match(ui.warnings.splice(0).join(), /^Could not change the priority of SA-1: The agent vault folder changed since this item was shown/);
+
+    ui.pick = (rows) => rows.find((r) => r.priority === 'high');
+    const { updateItem } = s.host;
+    s.host.updateItem = (...args) => {
+      const write = updateItem.apply(s.host, args);
+      s.hide();
+      return write;
+    };
+    const n = s.posts.length;
+    await s.menu('priority', 'SA-1');
+    assert.match(file(s.root, 'SA-1'), /^priority: high$/m);
+    assert.equal(s.posts.length, n, 'a hidden page is told nothing');
+    assert.deepEqual(ui.warnings, []);
+    assert.deepEqual(await s.host.whenSettled(), { kind: 'closed' }, 'the vault is let go of after the write');
+
+    // From a menu opened just before: the edit opens the vault again for itself.
+    s.host.updateItem = () => Promise.reject(new Error('the write lock is held'));
+    ui.pick = (rows) => rows.find((r) => r.priority === 'low');
+    await s.menu('priority', 'SA-1');
+    assert.deepEqual(ui.warnings, ['Could not change the priority of SA-1: the write lock is held']);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test("Escape's key binding holds only in a picker of the sidebar's rows, while the view shows", () => {
+  const { contributes } = require('../package.json');
+  const escape = contributes.keybindings.filter((k) => k.key === 'escape');
+  assert.deepEqual(escape, [
+    {
+      command: 'runCommands',
+      key: 'escape',
+      when: `inQuickInput && ${ROW_PICKER_CONTEXT} && view.claudeSessions.vault.visible`,
+      args: { commands: ['workbench.action.closeQuickOpen', 'claudeSessions.vault.focus'] },
+    },
+  ]);
+  assert.equal(VaultView.viewId, 'claudeSessions.vault');
+  // One set of commands for both lists: which one a menu was opened in is in the argument.
+  assert.equal(menuWebview({ webview: 'claudeSessions.vault' }), VaultView.viewId);
+  for (const arg of [undefined, null, {}, 'SA-1']) assert.equal(menuWebview(arg), undefined);
 });

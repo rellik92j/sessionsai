@@ -58,6 +58,7 @@ The **Agent Vault** view sits in the SessionsAI side bar under **Sessions**. It 
 - Type in the filter box to show only the items whose key, summary, assignee, labels or category contain every word you type. **Esc** clears it. With more than one project, chips under the box show one project or several, as the source chips in **Sessions** do. Items in archived projects are not shown.
 - The view follows the vault as agents write to it, so you don't need to refresh it. An update keeps your place: the row you were on keeps the keyboard focus, even when it moves to another group, and the list doesn't jump. When you come back to the view from an item's panel, the focus is back on the row you opened.
 - Click a row, or press **Enter** on it, to open the item in its own panel (see below). The arrow keys move between rows, and **Left** and **Right** close and open a group.
+- Right-click a row to change its item without opening it (see [Changing an item from its row or card](#changing-an-item-from-its-row-or-card)).
 - The table icon in the view's title opens the whole vault in an editor tab (see [The vault in an editor tab](#the-vault-in-an-editor-tab)).
 
 If no folder is set, the view offers **Pick Vault Folder…**, which opens a folder picker and saves the folder you choose in your user settings, and **Open Setting**, to type the path instead. If the folder isn't a vault, the view says why and offers **Open Setting**. If the vault could not be opened, it shows the error with **Retry**. If some files in the vault could not be read, a line at the top says how many.
@@ -68,52 +69,82 @@ To see every item of the vault in one wide list, click the table icon in the **A
 
 The tab opens as a list. **List** and **Cards** at its top change between that and [the items as cards](#the-items-as-cards).
 
-The columns are **Key**, **Type**, **Summary**, **Status**, **Priority**, **Assignee**, **Category** and **Updated**, which says how long ago the item last changed. An item that waits on others has the **waiting on N** chip after its summary, and a ready item has **Start a Worker** at the end of its row.
+The columns are **Key**, **Type**, **Summary**, **Status**, **Priority**, **Due**, **Assignee**, **Category** and **Updated**, which says how long ago the item last changed. An open item whose due date has passed is overdue: its date is red, with a warning icon. A done or disregarded item never is. An item that waits on others has the **waiting on N** chip after its summary, and a ready item has **Start a Worker** at the end of its row.
 
-- **Sort:** click a column's heading to sort by it, click it again to sort the other way, and a third time to go back to the vault's own order. **Updated** starts with the newest. **Type**, **Status** and **Priority** sort in their usual order, such as highest to lowest, not alphabetically. Items with nothing in the column come last.
+- **Sort:** click a column's heading to sort by it, click it again to sort the other way, and a third time to go back to the vault's own order. **Updated** starts with the newest, and **Due** with the earliest date. **Type**, **Status** and **Priority** sort in their usual order, such as highest to lowest, not alphabetically. Items with nothing in the column come last, whichever way you sort.
 - **Group by:** the tab opens grouped by **Status**, like the view. Sorting then works inside each group, and sorting by **Status** turns the groups around. **Parent** puts each item under its parent, and sorts the items under one parent among themselves. **None** is one plain list.
 - **Done and disregarded items:** grouped by status, **Done** and **Disregard** start collapsed. Otherwise these items are hidden until you click **Show done and disregarded**. If a filter also matches hidden ones, a line says how many, with **Show**.
-- **Filter:** the filter box and the project chips work as they do in the view. Grouped by **Parent**, an item that shows keeps the parents above it. A parent that doesn't match the filter, or is done, is dimmed: it shows for context and isn't counted.
+- **Filter:** the filter box and the project chips work as they do in the view, and the tab has [more filters](#filtering-by-type-reporter-and-start-date). Grouped by **Parent**, an item that shows keeps the parents above it. A parent that doesn't match the filter, or is done, is dimmed: it shows for context and isn't counted.
 - **Open an item:** click its row, or press **Enter** on it. The arrow keys, **Home**, **End**, **Page Up** and **Page Down** move between rows. **Left** and **Right** close and open a group or a parent, and **Tab** goes from a ready row to its **Start a Worker** button.
 - **Change an item:** right-click its row. See [Changing an item from its row or card](#changing-an-item-from-its-row-or-card).
 
 In a narrow tab, Type, Status and Priority show only their icons, and Assignee only the role. Hover over one for its name. In a very narrow tab the list scrolls sideways.
 
-The tab follows the vault as agents write to it and keeps your place, sort and filter. It reads the vault only while it is showing. When you come back to it from another tab, it shows the rows it had, with "Updating…", until it has read the vault again. Closing the tab forgets the sort, grouping and filter. If there is no vault to show, the tab says why, with the same buttons as the view.
+The tab follows the vault as agents write to it and keeps your place, sort and filter. It reads the vault only while it is showing. When you come back to it from another tab, it shows the rows it had, with "Updating…", until it has read the vault again. Closing the tab forgets the sort, grouping and filters. If there is no vault to show, the tab says why, with the same buttons as the view.
+
+### Filtering by type, reporter and start date
+
+The vault's editor tab has these filters beside the project chips, for the list and the cards alike:
+
+- **Type:** click **Epic**, **Story**, **Task**, **Bug** or **Subtask** to show only that type, and another to show it too. Click one again to stop showing it. With none chosen, every type shows. Only the types your vault has are offered.
+- **Reporter:** pick a name to show only what that person or agent asked for. Names that differ only in capital letters count as one. The list isn't there if no item has a reporter.
+- **Hide later:** hides items in **To Do** whose start date is after today. They come back by themselves on that day. An item that is already in progress, in review or blocked still shows, whatever its start date.
+
+An item has to match every filter you set, the text and the projects included. While any is on, the count reads like "3 of 40 items", with **Clear Filters** beside it to clear them all. If nothing matches, the tab says the filters are why. If the last item of a type or reporter you chose goes from the vault, that choice is dropped.
 
 ### The items as cards
 
 Click **Cards** at the top of the vault's editor tab to see the items as cards, in one column per status: **To Do**, **In Progress**, **In Review**, **Blocked**, **Done** and **Disregard**. The columns and the order of the cards in them are the same as on the vault app's board.
 
-A card shows the item's key, type, priority, summary, assignee and labels, and the **waiting on N** chip if it waits on others. It names two labels; hover over the **+N** after them for the rest. A ready item's card has a green edge, a **Ready** chip and the **▷** button, which starts a worker on it.
+A card shows the item's key, type, priority, summary, assignee, due date and labels, and the **waiting on N** chip if it waits on others. An overdue item's date has a warning icon, as in the list. A card names two labels; hover over the **+N** after them for the rest. A ready item's card has a green edge, a **Ready** chip and the **▷** button, which starts a worker on it.
 
 - **Columns:** **Done** and **Disregard** start collapsed, showing how many items they hold. Click a column's heading to open or collapse it. The list's groups are not affected.
 - **Lane per project:** with more than one project, this button gives each project's cards a lane of their own, under the project's name. A collapsed column then says in each lane how many items it holds there.
-- **Filter:** the filter box and the project chips are the list's own, and keep what you chose when you change between the two. Each column's number counts the items that match.
+- **Filter:** the filters are the list's own, and keep what you chose when you change between the two. Each column's number counts the items that match.
 - **Open an item:** click its card, or press **Enter** on it. **Up** and **Down** move through a column, up to its heading, where **Enter** opens or collapses the column. **Left** and **Right** go to the column beside it: to the card level with yours, or to the heading if there is no card there. **Home**, **End**, **Page Up** and **Page Down** move within the column, and **Tab** goes from a ready card to its **▷** button.
 - **Change an item:** right-click its card. See [Changing an item from its row or card](#changing-an-item-from-its-row-or-card).
+- **Change its status:** drag its card to another column. See [Dragging a card to another column](#dragging-a-card-to-another-column).
 
 In a narrow tab the columns keep their width and scroll sideways.
 
-When an agent changes an item, its card moves to its new column and the cards stay scrolled where you left them. The card you were on keeps the keyboard focus. Changing between **List** and **Cards**, filtering, or changing the lanes brings that card back into view. Cards can't be dragged: to change an item's status, right-click its card.
+When an agent changes an item, its card moves to its new column and the cards stay scrolled where you left them. The card you were on keeps the keyboard focus. Changing between **List** and **Cards**, filtering, or changing the lanes brings that card back into view.
+
+### Dragging a card to another column
+
+Drag a card to another column to change its item's status:
+
+- The column a drop would go to is outlined. The columns the vault's workflow doesn't allow from the item's status are dimmed and take no drop. With a lane per project, so are the other projects' lanes.
+- A column's heading takes a drop too, which is how you drop on a collapsed column.
+- To reach a column or heading that is out of view, hold the card near an edge of the cards and they scroll. They stop if you hold it still for a moment, and go on when you move it. The mouse wheel works as well.
+- Press **Escape** to cancel, or let go anywhere else. Nothing is changed.
+
+The card moves at once, faded and marked **Saving…** until the vault has the new status. If you drop it on a collapsed column, it stays where it was until then. You can drag other cards meanwhile. If saving takes more than five seconds, a notification says so. If the change can't be saved, the card goes back and a warning says why.
+
+Agents' changes that arrive while you drag show once you let go. If an agent changed the status of the very item you are dragging, nothing is written over it: the card goes to the agent's status, and a warning says so.
+
+You can't drag a card up or down to change its place in a column. From the keyboard, change the status with **Change Status…** in the card's menu.
 
 ### Changing an item from its row or card
 
-In the vault's editor tab, right-click a row or card to change its item without opening it:
+In the **Agent Vault** view and in the vault's editor tab, right-click a row or card to change its item without opening it:
 
 - **Open Item** opens the item's panel, as a click does.
 - **Change Status…** offers the moves the vault's workflow allows from the item's status.
 - **Change Priority…**, **Assign…** and **Labels…** open the same lists as in the item's panel, and work as [Editing an item](#editing-an-item) describes.
 
-From the keyboard, press **Shift+F10** or the **Menu** key on a row or card. The **Agent Vault** view in the sidebar doesn't have this menu.
+From the keyboard, press **Shift+F10** or the **Menu** key on a row or card.
 
 The row or card shows the new value once it is saved, and keeps the keyboard focus if it moves to another group or column. If it no longer shows, because it went into a collapsed **Done** or no longer matches the filter, the focus goes to the next one in its group or column. With none left there, it goes to the group's heading. If nothing matches the filter any more, it goes to the filter box.
+
+In the **Agent Vault** view, a ready item has a row in **Ready** and one in its status group. The focus stays in the section you opened the menu in, if the item is still there. Otherwise it goes to the item's row in its status group.
+
+**Escape** in a list or box opened from the view closes it and brings the focus back to the row. SessionsAI has a key binding of its own for this, which you can see under **Escape** in VS Code's Keyboard Shortcuts. It applies only while such a list or box is open. If you click somewhere else instead, the focus stays where you clicked.
 
 If the change can't be saved, a warning says why and the item stays as it was.
 
 ## The item panel
 
-Each vault item opens in an editor tab of its own, for reading and reviewing. Open one by clicking a row in the **Agent Vault** view or [the vault's editor tab](#the-vault-in-an-editor-tab), or run **SessionsAI: Open Agent Vault Item…** from the Command Palette and type its key, such as `SA-123` (any case). The command shows once a vault folder is set. If the item's panel is already open, its tab comes to the front.
+Each vault item opens in an editor tab of its own, for reading and reviewing. Open one by clicking a row in the **Agent Vault** view or [the vault's editor tab](#the-vault-in-an-editor-tab), or [search for it](#finding-an-item). If the item's panel is already open, its tab comes to the front.
 
 From top to bottom, the panel shows:
 
@@ -124,6 +155,7 @@ From top to bottom, the panel shows:
 - **Children** and **Linked from**: the item's subtasks, and other items that link to it.
 - **Links** and **Attachments**.
 - **Comments**, oldest first, each with its author and time. Earlier HANDOFFs are marked **HANDOFF (earlier)**.
+- **History**, closed until you click its title: [what changed, and when](#an-items-history).
 
 Click any related item to open its panel. Click a section's title to collapse it. Links open this way:
 
@@ -133,6 +165,31 @@ Click any related item to open its panel. Click a section's title to collapse it
 - A note is shown as text. An Outlook link shows its id with a copy button.
 
 The panel follows the item as agents write to it. If the item is deleted or moved to another project, the panel says it is no longer in the vault. The panel reads the vault only while its tab is showing.
+
+### An item's history
+
+Click **History** at the bottom of the panel to see how the item has changed, newest change first. Each entry says when the change was made and what it changed, such as `Status: To do → In progress`. Long values are shortened, and an edited description shows only how many lines were added and removed.
+
+- **Show Older Changes** adds 25 more, up to the latest 100.
+- A new change appears at the top while the section is open, and what you were reading stays where it is.
+- An added comment names its author. Other changes don't say who made them, because the vault doesn't record it.
+
+The history comes from the vault's Git repository. If the vault isn't in one, or that repository ignores its folder, the section says that no history is kept. If the vault is a folder inside a larger Git repository, the section says when each change was made but not what changed. If the history can't be read, it says why and offers **Try Again**.
+
+## Finding an item
+
+To find any item of the vault from anywhere in VS Code, run **SessionsAI: Open Agent Vault Item…** from the Command Palette. The command shows once a vault folder is set, and works with no vault view open. Type to narrow the list, and press **Enter** or click a row to open that item's panel.
+
+- **By words:** an item shows if every word you type is in its key or its summary, in any order and any case. Descriptions and comments aren't searched.
+- **By key:** type a full key, such as `sa-123`, and that item comes first.
+- **Order:** open items come before done and disregarded ones. In each, keys that start with what you typed come first, then the items changed most recently.
+- **Archived projects:** their items are left out, as in the vault's views. Type an item's full key to open one anyway. Its row says **archived project**.
+
+Each row shows the item's key and summary, and under them its status and project.
+
+If no vault view is open, the vault has to be read first, which can take a few seconds in a large one. You can type meanwhile. If you press **Enter** on a full key, the item opens as soon as the vault has been read. Later in the same window, the list starts with the items it last had while the vault is read again.
+
+To open the search with a key of your own, choose one for **SessionsAI: Open Agent Vault Item…** in VS Code's **Keyboard Shortcuts** editor. It has none by default.
 
 ## Editing an item
 
@@ -185,7 +242,7 @@ Only ready items have the button. When you start a worker, SessionsAI reads the 
 
 **The folder.** The worker runs in the repo the item's project works in. SessionsAI takes that from `claudeSessions.agentVault.projects`. A project that isn't in it, or whose folder is gone, is asked for: pick one of the workspace's folders, a folder that sessions on this project's items ran in, or **Choose a folder…**. Afterwards SessionsAI offers **Remember**, which saves the folder, and the agent, for that project.
 
-**The agent.** The session starts as a Claude Code agent (`claude --agent`), picked from the agents in that folder's `.claude/agents/` and your own `~/.claude/agents/`. The list starts on the agent saved for the project, or else on the only agent whose name ends in `worker`. Pick **Default (no agent)** to start with none: the session is then told to follow the vault's `PROTOCOL.md`. A folder with no agents starts with no agent and no question.
+**The agent.** The session starts as a Claude Code agent (`claude --agent`), picked from the agents in that folder's `.claude/agents/` and your own `~/.claude/agents/`. The list starts on the agent saved for the project, or else on the only agent whose name ends in `worker`. Pick **Default (no agent)** to start with none: the session's first message then gives the full path of the vault's `PROTOCOL.md` and says to follow it. If the vault has no `PROTOCOL.md`, the message names no file. In a terminal on Windows, when `claude` is a `.cmd` or `.bat` file (as an npm install makes it) and the path has a character the Windows command line could act on, such as `&` or `%`, the message names `PROTOCOL.md` without its path. A folder with no agents starts with no agent and no question.
 
 **The first message** names the item: claim this item and no other, stop without changing anything if it is already assigned, and work it through to an open pull request.
 

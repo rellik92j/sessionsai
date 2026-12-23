@@ -2,7 +2,8 @@ import type { Item, Status, VaultSnapshot } from '../vendor/vault/host.cjs';
 import type { VaultRules } from './vaultHost';
 import type { PickOp, PickStart } from './vaultItemEditor';
 import { KnownValues, knownValues } from './vaultItemEdits';
-import { rowBuilder, statusLabel, statusOrder, VaultProjectChip, VaultRow } from './vaultItems';
+import { parseItemKey } from './vaultItemModel';
+import { openItems, rowBuilder, statusLabel, statusOrder, VaultProjectChip, VaultRow } from './vaultItems';
 
 /**
  * What the agent vault's editor tab (SA-496) shows: every item of the vault as a row, and the order of the rows for the
@@ -18,7 +19,7 @@ import { rowBuilder, statusLabel, statusOrder, VaultProjectChip, VaultRow } from
 export const TAB_GROUPS = ['none', 'status', 'parent'] as const;
 export type TabGroup = (typeof TAB_GROUPS)[number];
 
-export const TAB_COLUMNS = ['key', 'type', 'summary', 'status', 'priority', 'assignee', 'category', 'updated'] as const;
+export const TAB_COLUMNS = ['key', 'type', 'summary', 'status', 'priority', 'due', 'assignee', 'category', 'updated'] as const;
 export type TabColumn = (typeof TAB_COLUMNS)[number];
 
 export interface TabSort {
@@ -41,6 +42,11 @@ export interface TabRow extends VaultRow {
   closed: boolean;
   /** When the item last changed, as the vault has it (ISO). */
   updated?: string;
+  /** Who asked for the work, as written on the item. */
+  reporter?: string;
+  /** The day the work is meant to begin, and the day it is due (YYYY-MM-DD). The page compares them with its own today. */
+  startDate?: string;
+  dueDate?: string;
 }
 
 /** A row's place: its key, and how deep it sits under its parents (0 unless grouped by parent). */
@@ -72,12 +78,19 @@ export interface TabBoard {
   together: TabLane[];
   /** One lane for each project that has items, in the projects' order. */
   byProject: TabLane[];
+  /** Every key in the order a column has its cards, which is the same in each, so a card being moved has a place (SA-518). */
+  order: string[];
+  /** The statuses the workflow lets an item move to, by the one it has. */
+  moves: VaultRules['TRANSITIONS'];
 }
 
 export interface VaultTabModel {
   projects: VaultProjectChip[];
   /** Every item outside archived projects, in the snapshot's order. */
   rows: TabRow[];
+  /** The types the rows have, in core's order, and their reporters, for the filters (SA-521). */
+  types: string[];
+  reporters: string[];
   /** Each status's words. */
   statusLabels: Record<string, string>;
   /** Files core could not parse; the page says so rather than hide them. */
@@ -87,7 +100,7 @@ export interface VaultTabModel {
   board: TabBoard;
 }
 
-type TabRules = Pick<VaultRules, 'STATUSES' | 'PRIORITIES' | 'ITEM_TYPES' | 'boardColumns' | 'boardLanes' | 'visibleBoardStatuses' | 'backlogOrder' | 'isClosed'>;
+type TabRules = Pick<VaultRules, 'STATUSES' | 'PRIORITIES' | 'ITEM_TYPES' | 'TRANSITIONS' | 'boardColumns' | 'boardLanes' | 'visibleBoardStatuses' | 'backlogOrder' | 'isClosed'>;
 
 /**
  * The vault as last read, kept so that a new sort or grouping, and a tab shown again while the vault opens, need no read
@@ -112,7 +125,41 @@ const bare = (i: Item): Item => ({ ...i, description: '', comments: [], links: [
 
 function tabRows(items: readonly Item[], ready: readonly Item[], dependencies: Dependencies, rules: TabRules): TabRow[] {
   const toRow = rowBuilder(ready, dependencies, rules);
-  return items.map((i) => ({ ...toRow(i), closed: rules.isClosed(i.status), ...(i.updated ? { updated: i.updated } : {}) }));
+  return items.map((i) => ({
+    ...toRow(i),
+    closed: rules.isClosed(i.status),
+    ...(i.updated ? { updated: i.updated } : {}),
+    ...(i.reporter ? { reporter: i.reporter } : {}),
+    ...(i.startDate ? { startDate: i.startDate } : {}),
+    ...(i.dueDate ? { dueDate: i.dueDate } : {}),
+  }));
+}
+
+/** The types `items` have, in core's order; one core does not know goes last. */
+export function typesOf(items: readonly Pick<Item, 'type'>[], rules: Pick<VaultRules, 'ITEM_TYPES'>): string[] {
+  const has = new Set<string>(items.map((i) => i.type));
+  const known: string[] = rules.ITEM_TYPES.filter((t) => has.has(t));
+  return [...known, ...[...has].filter((t) => !known.includes(t)).sort()];
+}
+
+/**
+ * The names `items` have as reporter, sorted. Names that differ only in case are one, in the spelling used most and then
+ * the first alphabetically, as the desktop app's own list has them.
+ */
+export function reportersOf(items: readonly Pick<Item, 'reporter'>[]): string[] {
+  const people = new Map<string, Map<string, number>>();
+  for (const i of items) {
+    const name = i.reporter?.trim();
+    if (!name) {
+      continue;
+    }
+    const spellings = people.get(name.toLowerCase()) ?? new Map<string, number>();
+    spellings.set(name, (spellings.get(name) ?? 0) + 1);
+    people.set(name.toLowerCase(), spellings);
+  }
+  return [...people.values()]
+    .map((spellings) => [...spellings].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0][0])
+    .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
 }
 
 /** A grouping and sort as the page sent them, checked against the known ones; anything else falls back to the default. */
@@ -122,6 +169,25 @@ export function parseTabView(raw: unknown): TabView {
   const column = TAB_COLUMNS.find((c) => c === v.sort?.column);
   const dir = v.sort?.dir;
   return { group, sort: column && (dir === 'asc' || dir === 'desc') ? { column, dir } : null };
+}
+
+/** A card dropped on another column (SA-518). */
+export interface CardMove {
+  /** The page's own name for the move, which the answer gives back. */
+  id: string;
+  key: string;
+  /** The folder of the vault the card was drawn from. */
+  root: string;
+  /** The status the card had when it was picked up, and the column's. */
+  from: string;
+  to: string;
+}
+
+/** A `move` message from the page; undefined when it is none. The edit checks the statuses (`ItemEdit.move`). */
+export function parseMove(raw: unknown): CardMove | undefined {
+  const { id, key: rawKey, root, from, to } = (raw ?? {}) as Record<string, unknown>;
+  const key = typeof rawKey === 'string' ? parseItemKey(rawKey) : undefined;
+  return key && typeof id === 'string' && typeof root === 'string' && typeof from === 'string' && typeof to === 'string' ? { id, key, root, from, to } : undefined;
 }
 
 /** Reads what the tab needs from a snapshot. The other arguments are as `buildVaultView` takes them. */
@@ -152,13 +218,8 @@ export function buildTabBase(
  */
 export function withItems(base: VaultTabBase, all: readonly Item[], ready: readonly Item[], dependencies: Dependencies): VaultTabBase {
   const { rules } = base;
-  const open = new Map(base.projects.map((p) => [p.key, 0]));
+  const open = openItems(base.projects, all, rules);
   const items = all.filter((i) => open.has(i.project));
-  for (const i of items) {
-    if (!rules.isClosed(i.status)) {
-      open.set(i.project, (open.get(i.project) ?? 0) + 1);
-    }
-  }
   return {
     ...base,
     projects: base.projects.map((p) => ({ ...p, open: open.get(p.key) ?? 0 })),
@@ -193,6 +254,8 @@ export function buildTabModel(base: VaultTabBase, view: TabView): VaultTabModel 
   return {
     projects: base.projects,
     rows: base.rows,
+    types: typesOf(base.items, base.rules),
+    reporters: reportersOf(base.items),
     statusLabels: Object.fromEntries(statusOrder(base.rules).map((s) => [s, statusLabel(s)])),
     errors: base.errors,
     view,
@@ -212,6 +275,9 @@ export function buildBoard(base: Pick<VaultTabBase, 'items' | 'projects' | 'rule
     columns: statuses.map((status) => ({ status, label: statusLabel(status), closed: rules.isClosed(status) })),
     together: lanes(false),
     byProject: lanes(true),
+    // Core's own order, by asking for every item as one column.
+    order: rules.boardColumns(items.map((i) => ({ ...i, status: statuses[0] })), order, [statuses[0]])[0].items.map((i) => i.key),
+    moves: rules.TRANSITIONS,
   };
 }
 
@@ -312,6 +378,8 @@ function sortValue(column: TabColumn, rules: TabRules): (item: Item) => string |
       const of = rank(rules.PRIORITIES);
       return (i) => of(i.priority);
     }
+    case 'due':
+      return (i) => i.dueDate || undefined;
     case 'updated':
       return (i) => {
         const t = Date.parse(i.updated ?? '');

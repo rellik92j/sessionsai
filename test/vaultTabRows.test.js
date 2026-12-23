@@ -2,7 +2,7 @@
 // loaded by the page as is).
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { besideEdited, columnToggle, menuPoint, nextOnBoard, nextSort, opensMenuOnMac, parentToggle, visibleBoard, visibleRows } = require('../media/vaultTabRows.js');
+const { columnToggle, dropOn, foldName, isLater, isOverdue, keepReporter, nextOnBoard, nextSort, parentToggle, passesFilters, today, visibleBoard, visibleRows } = require('../media/vaultTabRows.js');
 
 const CLOSED = new Set(['done', 'disregard']);
 /** key -> row, from [key, status] pairs. */
@@ -21,13 +21,62 @@ test('a heading goes one way, then the other, then unsorted', () => {
     for (let i = 0; i < 4; i++) seen.push((sort = nextSort(sort, column, group))?.dir ?? null);
     return seen;
   };
-  for (const c of ['key', 'type', 'summary', 'priority', 'assignee', 'category']) {
+  for (const c of ['key', 'type', 'summary', 'priority', 'due', 'assignee', 'category']) {
     assert.deepEqual(clicks(c, 'status'), ['asc', 'desc', null, 'asc'], c);
   }
   assert.deepEqual(clicks('updated', 'none'), ['desc', 'asc', null, 'desc'], 'Updated: newest first');
   assert.deepEqual(clicks('status', 'none'), ['asc', 'desc', null, 'asc']);
   assert.deepEqual(clicks('status', 'status'), ['desc', 'asc', null, 'desc'], 'the first click turns the groups round');
   assert.deepEqual(nextSort({ column: 'key', dir: 'desc' }, 'type', 'none'), { column: 'type', dir: 'asc' }, 'another column starts again');
+});
+
+// ---------- the filters and what is overdue (SA-521) ----------
+
+const DAY = '2026-05-10';
+
+test('today is the local day, written as the vault writes days', () => {
+  assert.equal(today(new Date(2026, 0, 5, 0, 1)), '2026-01-05');
+  assert.equal(today(new Date(2026, 11, 31, 23, 59)), '2026-12-31');
+});
+
+test('overdue: open and due before today', () => {
+  const due = (dueDate, closed = false) => isOverdue({ dueDate, closed }, DAY);
+  assert.equal(due('2026-05-09'), true);
+  assert.equal(due('2025-12-31'), true);
+  assert.equal(due(DAY), false, 'due today');
+  assert.equal(due('2026-05-11'), false);
+  assert.equal(due(undefined), false);
+  assert.equal(due('2026-05-09', true), false, 'done or disregarded');
+});
+
+test('later: still to do, with a start after today', () => {
+  const later = (startDate, status = 'todo') => isLater({ startDate, status }, DAY);
+  assert.equal(later('2026-05-11'), true);
+  assert.equal(later(DAY), false, 'starts today');
+  assert.equal(later('2026-05-09'), false);
+  assert.equal(later(undefined), false);
+  for (const status of ['in_progress', 'in_review', 'blocked', 'done', 'disregard']) assert.equal(later('2026-05-11', status), false, status);
+});
+
+test('the filters combine, and none of them on passes everything', () => {
+  const row = { type: 'bug', reporter: ' John Doe ', status: 'todo', startDate: '2026-06-01' };
+  const passes = (filters) => passesFilters(row, { types: null, reporter: null, hideLater: false, day: DAY, ...filters });
+  assert.equal(passes({}), true);
+  assert.equal(passesFilters({ type: 'task', status: 'todo' }, { types: null, reporter: null, hideLater: true, day: DAY }), true);
+  assert.equal(passes({ types: ['task', 'bug'] }), true);
+  assert.equal(passes({ types: ['task'] }), false);
+  assert.equal(passes({ reporter: foldName('JOHN doe') }), true, 'any case');
+  assert.equal(passes({ reporter: 'john' }), false, 'the whole name');
+  assert.equal(passesFilters({ type: 'bug', status: 'todo' }, { types: null, reporter: 'john doe', hideLater: false, day: DAY }), false, 'no reporter');
+  assert.equal(passes({ hideLater: true }), false);
+  assert.equal(passes({ types: ['bug'], reporter: 'john doe' }), true);
+  assert.equal(passes({ types: ['bug'], reporter: 'someone' }), false);
+});
+
+test('a chosen reporter stays while the vault has that person, however spelled', () => {
+  assert.equal(keepReporter('john doe', ['Amy', 'JOHN DOE']), 'john doe');
+  assert.equal(keepReporter('john doe', ['Amy']), null);
+  assert.equal(keepReporter(null, ['Amy']), null);
 });
 
 test('by status: closed groups are collapsed until opened, and a group counts what passes', () => {
@@ -120,6 +169,7 @@ const BOARD = {
     { project: 'A', cells: [['A-1', 'A-2', 'A-3'], ['A-4'], ['A-5']] },
     { project: 'B', cells: [['B-1'], [], ['B-2']] },
   ],
+  order: ['A-1', 'A-2', 'A-3', 'A-4', 'A-5', 'B-1', 'B-2'],
 };
 const BOARD_ROWS = rowsOf([['A-1'], ['A-2'], ['A-3'], ['A-4', 'in_review'], ['A-5', 'done'], ['B-1'], ['B-2', 'done']]);
 const cards = (input = {}) => visibleBoard({ board: BOARD, lanes: false, rows: BOARD_ROWS, passes: every, collapsed: {}, filtering: false, ...input });
@@ -181,25 +231,27 @@ test('cards: the arrow keys go through a column and to the one beside it', () =>
   assert.equal(go(lanes, 'A-5', 'ArrowDown'), 'B-2');
 });
 
-test('after an edit takes its row away, the keyboard goes to the next one left, else to the one before (SA-498)', () => {
-  const keys = ['A-1', 'A-2', 'A-3', 'A-4'];
-  const beside = (key, ...drawn) => besideEdited(keys, key, new Set(drawn));
-  assert.equal(beside('A-2', 'A-1', 'A-3', 'A-4'), 'A-3');
-  assert.equal(beside('A-2', 'A-1', 'A-4'), 'A-4', 'the next one still there');
-  assert.equal(beside('A-4', 'A-1', 'A-2'), 'A-2', 'the last one: the nearest before it');
-  assert.equal(beside('A-1', 'A-3'), 'A-3');
-  assert.equal(beside('A-2'), undefined, 'none left');
-  assert.equal(besideEdited(['A-1'], 'A-9', new Set()), undefined);
+test('dragging: only the columns the workflow allows take the card, and no other project\'s lane (SA-518)', () => {
+  const { TRANSITIONS: moves } = require('../vendor/vault/rules.cjs');
+  const on = (status, lane) => ['todo', 'in_progress', 'in_review', 'blocked', 'done', 'disregard'].map((to) => dropOn({ moves, card: { project: 'A', status }, status: to, lane }));
+  assert.deepEqual(on('todo'), ['own', 'drop', 'none', 'drop', 'drop', 'drop']);
+  assert.deepEqual(on('done'), ['drop', 'drop', 'none', 'none', 'own', 'drop']);
+  assert.deepEqual(on('todo', 'A'), on('todo'), 'its own lane takes what the headings do');
+  assert.deepEqual(new Set(on('todo', 'B')), new Set(['none']));
+  assert.deepEqual(new Set(on('someday').slice(0, 6)), new Set(['none']), 'a status the workflow does not know');
 });
 
-test('Shift+F10 opens the menu from the page on a Mac only, just under the row and inside the list (SA-498)', () => {
-  const key = (more = {}) => ({ key: 'F10', shiftKey: true, ctrlKey: false, metaKey: false, altKey: false, ...more });
-  assert.equal(opensMenuOnMac(key(), 'MacIntel'), true);
-  for (const platform of ['Win32', 'Linux x86_64', '']) assert.equal(opensMenuOnMac(key(), platform), false, `${platform}: the browser opens it`);
-  for (const other of [{ shiftKey: false }, { ctrlKey: true }, { metaKey: true }, { altKey: true }, { key: 'F9' }]) assert.equal(opensMenuOnMac(key(other), 'MacIntel'), false);
-
-  const list = { left: 10, right: 510, top: 100, bottom: 600 };
-  assert.deepEqual(menuPoint({ left: 20.4, bottom: 150.6 }, list), { clientX: 20, clientY: 151 });
-  assert.deepEqual(menuPoint({ left: -300, bottom: 40 }, list), { clientX: 10, clientY: 100 }, 'a row above the list');
-  assert.deepEqual(menuPoint({ left: 900, bottom: 5000 }, list), { clientX: 510, clientY: 600 }, 'a card below it and to the right');
+test('cards: one being saved shows where it was dropped, at its own place, and stays put when that column is collapsed (SA-518)', () => {
+  const saving = (list) => new Map(list);
+  const cells = (b) => b.lanes.map((l) => l.cells.map((c) => c.keys));
+  const one = cards({ saving: saving([['A-2', 'in_review']]) });
+  assert.deepEqual(cells(one), [[['A-1', 'A-3', 'B-1'], ['A-2', 'A-4'], []]]);
+  assert.deepEqual([one.columns.map((c) => c.count), one.total], [[3, 2, 2], 7], 'the counts go with it');
+  const shut = cards({ saving: saving([['A-2', 'done'], ['A-3', 'in_review']]) });
+  assert.deepEqual(cells(shut), [[['A-1', 'A-2', 'B-1'], ['A-3', 'A-4'], []]], 'Done is collapsed');
+  const open = cards({ lanes: true, collapsed: { [columnToggle('done')]: false }, saving: saving([['B-1', 'done'], ['A-1', 'done']]) });
+  assert.deepEqual(cells(open), [[['A-2', 'A-3'], ['A-4'], ['A-1', 'A-5']], [[], [], ['B-1', 'B-2']]], 'each in its own lane');
+  // The write is on disk before the answer comes: the same picture. A card deleted meanwhile is nowhere.
+  assert.deepEqual(cells(cards({ saving: saving([['A-4', 'in_review'], ['A-9', 'in_review']]) })), cells(cards()));
+  assert.deepEqual(cells(cards({ passes: only('A-1', 'A-4'), filtering: true, saving: saving([['A-2', 'in_review']]) })), [[['A-1'], ['A-4'], []]], 'a filter still hides it');
 });

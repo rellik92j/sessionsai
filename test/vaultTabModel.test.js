@@ -1,14 +1,13 @@
 // SA-496: the rows of the agent vault's editor tab and their order for every grouping and sort, with the bundled core's
-// own rules (vendor/vault), so the status groups and the parent order are core's. All items are synthetic.
+// own rules (vendor/vault), so the status groups and the parent order are core's. All items are synthetic. A vault of over
+// 1,000 items in the tab is tested in vaultOver500.test.js, which has one open.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
-const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
+const { BUNDLED_RULES_PATH } = require('../out/vaultHost');
 const { buildVaultView } = require('../out/vaultItems');
-const { arrange, buildBoard, buildTabBase, buildTabModel, DEFAULT_TAB_VIEW, editedWords, parseTabView, pickStart, TAB_COLUMNS, TAB_GROUPS, withItems } = require('../out/vaultTabModel');
+const { arrange, buildBoard, buildTabBase, buildTabModel, DEFAULT_TAB_VIEW, editedWords, parseTabView, pickStart, reportersOf, TAB_COLUMNS, typesOf, withItems } = require('../out/vaultTabModel');
 const { visibleRows, parentToggle } = require('../media/vaultTabRows.js');
-const { makeBigVault } = require('./helpers/bigVault');
 
 const EXT = path.join(__dirname, '..');
 const rules = require(path.join(EXT, BUNDLED_RULES_PATH));
@@ -40,7 +39,7 @@ const order = (items, group, column, dir) => keysOf(arrange(base(items), { group
 
 test('a row is the sidebar\'s row, with whether it is closed and when it was updated', () => {
   const items = [
-    item('AA-1', { status: 'in_progress', assignee: 'ext-worker@a-branch', category: 'ui', labels: ['one'], dependsOn: ['AA-2', 'AA-9'], updated: '2026-02-03T04:05:06.000Z' }),
+    item('AA-1', { status: 'in_progress', assignee: 'ext-worker@a-branch', category: 'ui', labels: ['one'], dependsOn: ['AA-2', 'AA-9'], updated: '2026-02-03T04:05:06.000Z', reporter: 'user', startDate: '2026-02-01', dueDate: '2026-03-01' }),
     item('AA-2', { type: 'bug', priority: 'high' }),
     item('AA-3', { status: 'done', updated: undefined }),
     item('ARC-1'),
@@ -62,7 +61,12 @@ test('a row is the sidebar\'s row, with whether it is closed and when it was upd
     ready: false,
     closed: false,
     updated: '2026-02-03T04:05:06.000Z',
+    reporter: 'user',
+    startDate: '2026-02-01',
+    dueDate: '2026-03-01',
   });
+  assert.ok(!['reporter', 'startDate', 'dueDate'].some((f) => f in model.rows[1]));
+  assert.deepEqual([model.types, model.reporters], [['task', 'bug'], ['user']]);
   assert.equal(model.rows[1].ready, true);
   assert.equal(model.rows[2].closed, true);
   assert.ok(!('updated' in model.rows[2]));
@@ -87,9 +91,9 @@ test('by status, unsorted, the groups and rows are the sidebar\'s', () => {
 
 test('every column sorts both ways', () => {
   const items = [
-    item('AA-10', { type: 'bug', summary: 'beta 10', status: 'done', priority: 'low', assignee: 'zed', category: 'ui', updated: '2026-03-01T00:00:00.000Z' }),
-    item('AA-9', { type: 'epic', summary: 'Beta 9', status: 'in_progress', priority: 'highest', assignee: 'Amy', category: 'data', updated: '2026-01-01T00:00:00.000Z' }),
-    item('BB-1', { type: 'subtask', summary: 'alpha', status: 'todo', priority: 'high', assignee: 'bob', category: 'docs', updated: '2026-02-01T00:00:00.000Z' }),
+    item('AA-10', { type: 'bug', summary: 'beta 10', status: 'done', priority: 'low', assignee: 'zed', category: 'ui', dueDate: '2027-01-02', updated: '2026-03-01T00:00:00.000Z' }),
+    item('AA-9', { type: 'epic', summary: 'Beta 9', status: 'in_progress', priority: 'highest', assignee: 'Amy', category: 'data', dueDate: '2026-02-10', updated: '2026-01-01T00:00:00.000Z' }),
+    item('BB-1', { type: 'subtask', summary: 'alpha', status: 'todo', priority: 'high', assignee: 'bob', category: 'docs', dueDate: '2026-11-09', updated: '2026-02-01T00:00:00.000Z' }),
   ];
   const expected = {
     key: ['AA-9', 'AA-10', 'BB-1'],
@@ -97,6 +101,7 @@ test('every column sorts both ways', () => {
     summary: ['BB-1', 'AA-9', 'AA-10'],
     status: ['AA-9', 'BB-1', 'AA-10'],
     priority: ['AA-9', 'BB-1', 'AA-10'],
+    due: ['AA-9', 'BB-1', 'AA-10'],
     assignee: ['AA-9', 'BB-1', 'AA-10'],
     category: ['AA-9', 'BB-1', 'AA-10'],
     updated: ['AA-9', 'BB-1', 'AA-10'],
@@ -115,7 +120,22 @@ test('empty values go last both ways, ties keep the unsorted order, unknown valu
   assert.deepEqual(order(items, 'none', 'assignee', 'desc'), ['AA-1', 'AA-4', 'AA-5', 'AA-3', 'AA-2']);
   const dates = [item('AA-1', { updated: undefined }), item('AA-2', { updated: 'not a date' }), item('AA-3')];
   assert.deepEqual(order(dates, 'none', 'updated', 'desc'), ['AA-3', 'AA-1', 'AA-2']);
+  const due = [item('AA-1'), item('AA-2', { dueDate: '2026-05-01' }), item('AA-3'), item('AA-4', { dueDate: '2026-04-30' })];
+  assert.deepEqual(order(due, 'none', 'due', 'asc'), ['AA-4', 'AA-2', 'AA-1', 'AA-3']);
+  assert.deepEqual(order(due, 'none', 'due', 'desc'), ['AA-2', 'AA-4', 'AA-1', 'AA-3']);
   assert.deepEqual(order([item('AA-1', { priority: 'someday' }), item('AA-2', { priority: 'lowest' })], 'none', 'priority', 'asc'), ['AA-2', 'AA-1']);
+});
+
+test('the filters offer the types and reporters the vault has (SA-521)', () => {
+  assert.deepEqual(typesOf([{ type: 'subtask' }, { type: 'spike' }, { type: 'epic' }, { type: 'subtask' }], rules), ['epic', 'subtask', 'spike'], "in core's order, an unknown one last");
+  assert.deepEqual(typesOf([], rules), []);
+  const names = (...list) => reportersOf(list.map((reporter) => ({ reporter })));
+  assert.deepEqual(names('user', 'Zed', undefined, '', '  ', 'amy'), ['amy', 'user', 'Zed']);
+  assert.deepEqual(names('john doe', 'John Doe', ' John Doe '), ['John Doe'], 'the spelling used most');
+  assert.deepEqual(names('Sam', 'sam'), ['sam', 'Sam'].sort((a, b) => a.localeCompare(b)).slice(0, 1), 'a tie: the first alphabetically');
+  // An archived project's are not offered: its items never show.
+  const model = buildTabModel(base([item('AA-1', { reporter: 'user' }), item('ARC-1', { type: 'epic', reporter: 'an-old-agent' })]), DEFAULT_TAB_VIEW);
+  assert.deepEqual([model.types, model.reporters], [['task'], ['user']]);
 });
 
 test('by status, a column sorts within each group, and Status turns the groups round', () => {
@@ -185,52 +205,27 @@ test('the cards are core\'s board, in its columns and order, together and by pro
   assert.deepEqual(buildTabModel(base(items), { group: 'none', sort: { column: 'key', dir: 'desc' } }).board, board);
 });
 
+test('the page gets the order a moved card goes by, and the workflow\'s moves (SA-518)', () => {
+  const items = [item('BB-1'), item('AA-10'), item('AA-9', { rank: 5, status: 'blocked' }), item('AA-2'), item('AA-3', { status: 'done', rank: 2 }), item('AA-4', { status: 'blocked' })];
+  const board = buildBoard(base(items));
+  assert.deepEqual(board.order, ['AA-3', 'AA-9', 'AA-2', 'AA-4', 'AA-10', 'BB-1']);
+  // Each item, moved to any column, lands where core then has it.
+  for (const moved of items) {
+    for (const { status } of board.columns) {
+      const after = buildBoard(base(items.map((i) => (i === moved ? { ...i, status } : i))));
+      for (const lane of [...after.together, ...after.byProject]) {
+        for (const keys of lane.cells) assert.deepEqual(keys, board.order.filter((k) => keys.includes(k)), `${moved.key} moved to ${status}`);
+      }
+    }
+  }
+  assert.deepEqual(board.moves, rules.TRANSITIONS);
+});
+
 test('an unknown grouping or sort falls back', () => {
   assert.deepEqual(parseTabView({ group: 'parent', sort: { column: 'updated', dir: 'desc', more: 1 } }), { group: 'parent', sort: { column: 'updated', dir: 'desc' } });
   for (const raw of [undefined, null, 'none', {}, { group: 'colour', sort: { column: 'rank', dir: 'asc' } }, { group: 7, sort: { column: 'key', dir: 'up' } }, { sort: { column: '__proto__', dir: 'asc' } }]) {
     assert.deepEqual(parseTabView(raw), DEFAULT_TAB_VIEW, JSON.stringify(raw));
   }
-});
-
-test('a vault of more than 1,000 items: each is in every grouping once, whatever the sort', async (t) => {
-  const READY = 510;
-  const items = [
-    ...Array.from({ length: READY }, (_, i) => ({ summary: `Ready ${i}`, status: 'todo' })),
-    ...Array.from({ length: 460 }, (_, i) => ({ summary: `Done ${i}`, status: 'done', priority: 'low' })),
-    ...Array.from({ length: 40 }, (_, i) => ({ summary: `Dropped ${i}`, status: 'disregard', priority: 'lowest' })),
-  ];
-  const root = await makeBigVault(items);
-  const host = new AgentVaultHost({
-    load: () => ({ host: require(path.join(EXT, BUNDLED_HOST_PATH)), rules }),
-    folder: () => root,
-    probe: {
-      isDirectory: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isDirectory(),
-      isFile: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isFile(),
-    },
-    personalOk: () => false,
-    log: () => undefined,
-    env: {},
-  });
-  t.after(async () => {
-    await host.dispose();
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  });
-  host.acquire();
-  assert.equal((await host.whenSettled()).kind, 'open');
-  const b = buildTabBase(root, await host.snapshot(), host.ready(), (k) => host.dependencies(k), host.rules());
-  const all = items.map((_, i) => `SA-${i + 1}`);
-  for (const group of TAB_GROUPS) {
-    for (const column of [undefined, ...TAB_COLUMNS]) {
-      const keys = keysOf(arrange(b, { group, sort: column ? { column, dir: 'desc' } : null }));
-      assert.equal(keys.length, items.length, `${group}, ${column}`);
-      assert.deepEqual(new Set(keys), new Set(all), `${group}, ${column}`);
-    }
-  }
-  assert.equal(b.rows.filter((r) => r.ready).length, READY);
-  assert.deepEqual(keysOf(arrange(b, { group: 'none', sort: { column: 'key', dir: 'asc' } })), all, 'keys sort by number');
-  // Closed ones wait to be asked for.
-  const found = visibleRows({ sections: arrange(b, { group: 'none', sort: null }), rows: new Map(b.rows.map((r) => [r.key, r])), passes: () => true, collapsed: {}, showClosed: false });
-  assert.deepEqual([found.sections[0].rows.length, found.closedMatches], [READY, 500]);
 });
 
 test('after an edit the model is what a read of the vault would give, and pickers open from it (SA-498)', () => {

@@ -6,14 +6,23 @@
 // cards' order with the rows, so nothing is asked for then. Both are drawn in #list, one at a time. A change on disk
 // never scrolls the cards; what the user does themselves (`renderForUser`) brings the card or heading they were on back.
 //
-// A right-click on a row or card, and Shift+F10 or the Menu key, open VS Code's own menu (SA-498), which package.json
-// contributes. `data-vscode-context` on the row says which item, and on #list which vault. The host makes the edit, and
-// its message then says which item was edited (`edited`).
+// A right-click on a row or card, and Shift+F10 or the Menu key, open VS Code's own menu (SA-498, vaultRowMenu.js), which
+// package.json contributes. `data-vscode-context` on the row says which item, and on #list which vault. The host makes the
+// edit, and its message then says which item was edited (`edited`).
+//
+// A card is dragged to another status column too (SA-518, vaultTabDrag.js). It is drawn there at once, marked "Saving…",
+// until the host says the write is over. What the host sends during a drag waits until the drag ends, so what is under
+// the pointer never changes.
+//
+// The filters by type, reporter and later start (SA-521) are this page's too. The host says which types and reporters the
+// vault has. What is overdue or starts later goes by this page's own day, so a new day draws the rows again.
 (function () {
   const vscode = acquireVsCodeApi();
   const F = window.SessionsVaultFilter;
   const R = window.SessionsVaultTabRows;
   const P = window.SessionsVaultPage;
+  const D = window.SessionsVaultTabDrag;
+  const M = window.SessionsVaultRowMenu;
   const { cap, esc } = P;
   const saved = vscode.getState() || {};
   /** A status, or a parent's `R.parentToggle(key)` -> true when collapsed, false when opened. */
@@ -21,6 +30,13 @@
   let query = saved.query || '';
   /** The projects shown, or null for every project. */
   let projects = Array.isArray(saved.projects) ? saved.projects : null;
+  /** The types shown, or null for every type; the reporter shown, as `R.foldName` has it, or null for any. */
+  let types = Array.isArray(saved.types) ? saved.types : null;
+  let reporter = typeof saved.reporter === 'string' ? saved.reporter : null;
+  /** Whether items to do that start after today are left out. */
+  let hideLater = !!saved.hideLater;
+  /** The day the rows were last drawn for. */
+  let drawnDay = '';
   /** Whether done and disregarded items show where they have no group of their own. */
   let showClosed = !!saved.showClosed;
   /** What shows: 'list', or 'cards' in status columns. */
@@ -39,6 +55,10 @@
   let rows = new Map();
   /** The cards as last drawn (`R.visibleBoard`), which the arrow keys go by. */
   let board = null;
+  /** The rows the cards were last drawn from. `rows` is newer while an order asked for is on its way (`receive`). */
+  let boardRows = rows;
+  /** The cards dropped on another column and not saved yet, and what the host sent during a drag. */
+  const moves = D.cardMoves({ dragging: () => drag.active(), receive });
   /** How many orders this page has asked for. The host's messages say how many it had seen, so an older one is not drawn. */
   let asked = 0;
 
@@ -48,6 +68,7 @@
     { key: 'summary', label: 'Summary' },
     { key: 'status', label: 'Status', icon: 'circle-large-outline' },
     { key: 'priority', label: 'Priority', icon: 'arrow-up' },
+    { key: 'due', label: 'Due', words: 'due date' },
     { key: 'assignee', label: 'Assignee' },
     { key: 'category', label: 'Category' },
     { key: 'updated', label: 'Updated' },
@@ -72,7 +93,7 @@
   const ROW = ':is(.item, .card)[data-key]';
   const HEADING = ':is(.group-header, .col-head)';
   /** What VS Code's right-click menu is told of a row or card. */
-  const menuContext = (key) => `data-vscode-context="${esc(JSON.stringify({ webviewSection: 'vaultItem', vaultItemKey: key, preventDefaultContextMenuItems: true }))}"`;
+  const menuContext = (key) => `data-vscode-context="${esc(M.rowContext(key))}"`;
 
   const app = document.getElementById('app');
   app.innerHTML = `
@@ -93,8 +114,16 @@
         <button class="chip" id="closed" aria-pressed="false" hidden></button>
         <button class="chip" id="lanes" aria-pressed="false" title="Show the cards of each project in a lane of their own" hidden>Lane per project</button>
       </div>
-      <div class="projects" id="projects" role="group" aria-label="Show items from" hidden></div>
-      <div class="summary" id="summary"></div>
+      <div class="bar filters">
+        <div class="projects" id="projects" role="group" aria-label="Show items from" hidden></div>
+        <div class="projects" id="types" role="group" aria-label="Filter by type" hidden></div>
+        <select class="reporter" id="reporter" aria-label="Filter by reporter" title="Show items one person or agent asked for" hidden></select>
+        <button class="chip" id="later" aria-pressed="false" title="Hide items to do whose start date is after today">Hide later</button>
+      </div>
+      <div class="bar found">
+        <div class="summary" id="summary"></div>
+        <button class="link" id="clearFilters" data-action="clearFilters" title="Show every item again: clears the text, projects, types, reporter and Hide later" hidden>Clear Filters</button>
+      </div>
       <div class="note" id="note" hidden></div>
       <div id="errors"></div>
     </header>
@@ -106,12 +135,16 @@
   const $list = $('list');
   const $toolbar = $('toolbar');
   const $projects = $('projects');
+  const $types = $('types');
+  const $reporter = $('reporter');
+  const $later = $('later');
+  const $clearFilters = $('clearFilters');
   const $closed = $('closed');
   const $lanes = $('lanes');
   const $note = $('note');
   $q.value = query;
 
-  const save = () => vscode.setState({ collapsed, query, projects, showClosed, layout, lanes, scrolls, view, current, focused });
+  const save = () => vscode.setState({ collapsed, query, projects, types, reporter, hideLater, showClosed, layout, lanes, scrolls, view, current, focused });
 
   const headHeight = () => $list.querySelector('.head')?.offsetHeight ?? 0;
   const place = P.keepPlace({
@@ -144,6 +177,14 @@
   function updatedCell(r) {
     const t = Date.parse(r.updated ?? '');
     return Number.isNaN(t) ? '' : `<time data-t="${t}" title="${esc(new Date(t).toLocaleString())}">${esc(ago(t))}</time>`;
+  }
+
+  /** An item's due date, or ''. An overdue one has a warning icon, and says so to a screen reader and in its tooltip. */
+  function dueHtml(r, icon = '') {
+    if (!r.dueDate) return '';
+    const overdue = R.isOverdue(r, drawnDay);
+    const i = overdue ? 'warning' : icon;
+    return `<span class="due${overdue ? ' overdue' : ''}" title="${esc(overdue ? `Overdue: was due ${r.dueDate}` : `Due ${r.dueDate}`)}">${i ? `<i class="codicon codicon-${i}" aria-hidden="true"></i>` : ''}<span class="date">${esc(r.dueDate)}</span>${overdue ? '<span class="sr-only"> overdue</span>' : ''}</span>`;
   }
 
   /** An icon and its word. A narrow tab shows the icon alone, whose tooltip is the word. */
@@ -181,6 +222,7 @@
       ),
       cell('status', iconAndWord(STATUS_ICONS[r.status] || 'circle-large-outline', state.model.statusLabels[r.status] || r.status, `status s-${esc(r.status)}`)),
       cell('priority', priorityHtml(r)),
+      cell('due', dueHtml(r)),
       cell('assignee', assigneeHtml(r)),
       cell('category', r.category ? `<span class="text" title="${esc(r.category)}">${esc(r.category)}</span>` : ''),
       cell('updated', updatedCell(r)),
@@ -208,7 +250,7 @@
       $list.innerHTML = `<div class="grid" aria-label="Agent vault items">
         <div class="head" role="rowgroup"><div class="head-row" role="row">${COLUMNS.map(
           (c) =>
-            `<div role="columnheader" class="c-${c.key}" data-column="${c.key}"><button class="sort" data-sort="${c.key}" title="${esc(`Sort by ${c.label.toLowerCase()}`)}">${c.icon ? `<i class="codicon codicon-${c.icon} col-icon" aria-hidden="true"></i>` : ''}<span class="word">${c.label}</span><i class="codicon dir" aria-hidden="true"></i></button></div>`,
+            `<div role="columnheader" class="c-${c.key}" data-column="${c.key}"><button class="sort" data-sort="${c.key}" title="${esc(`Sort by ${c.words ?? c.label.toLowerCase()}`)}">${c.icon ? `<i class="codicon codicon-${c.icon} col-icon" aria-hidden="true"></i>` : ''}<span class="word">${c.label}</span><i class="codicon dir" aria-hidden="true"></i></button></div>`,
         ).join('')}<div role="columnheader" class="c-start"><span class="sr-only">Start a Worker</span></div></div></div>
         <div class="body" role="none"></div>
       </div>`;
@@ -237,18 +279,22 @@
       .join('')}${more.length ? `<span class="label-chip more" title="${esc(`More labels: ${more.join(', ')}`)}">+${more.length}<span class="sr-only"> more labels: ${esc(more.join(', '))}</span></span>` : ''}`;
   }
 
+  /** On a card being saved. It goes in the card's first line, so the card keeps its height. */
+  const SAVING = '<span class="saving-mark"><i class="codicon codicon-loading codicon-modifier-spin" aria-hidden="true"></i>Saving…</span>';
+
   /** One card. Its height is set by how many lines it has (.lines-0 to .lines-2), never by its text. */
   function cardHtml(key) {
     const r = rows.get(key);
+    const unsaved = moves.saving(key);
     const people = `${r.ready ? '<span class="ready-chip" title="Ready to be picked up">Ready</span>' : ''}${assigneeHtml(r)}${P.waitingChip(r)}`;
-    const labels = labelsHtml(r.labels);
+    const labels = dueHtml(r, 'watch') + labelsHtml(r.labels);
     const lines = [people, labels].filter(Boolean);
-    return `<div class="card lines-${lines.length}${r.ready ? ' ready' : ''}" role="row" tabindex="-1" data-key="${esc(key)}" data-status="${esc(r.status)}" ${menuContext(key)}>
+    return `<div class="card lines-${lines.length}${r.ready ? ' ready' : ''}${unsaved ? ' saving' : ''}"${unsaved ? ' aria-busy="true"' : ''} role="row" tabindex="-1" data-key="${esc(key)}" data-status="${esc(r.status)}" ${menuContext(key)}>
       <div class="card-main" role="gridcell">
-        <div class="card-top"><span class="card-key">${esc(key)}</span>${typeHtml(r)}${priorityHtml(r)}</div>
+        <div class="card-top"><span class="card-key">${esc(key)}</span>${typeHtml(r)}${priorityHtml(r)}${unsaved ? SAVING : ''}</div>
         <div class="card-text" title="${esc(r.summary)}">${esc(r.summary)}</div>
         ${lines.map((l) => `<div class="card-line">${l}</div>`).join('')}
-      </div>${r.ready ? `<div class="card-start" role="gridcell">${P.startButton(r, ' tabindex="-1"')}</div>` : ''}</div>`;
+      </div>${r.ready && !unsaved ? `<div class="card-start" role="gridcell">${P.startButton(r, ' tabindex="-1"')}</div>` : ''}</div>`;
   }
 
   /** The columns' headings, then the cards lane by lane. In a lane of its own, a collapsed column says how many it holds there. */
@@ -258,7 +304,7 @@
     return `<div class="board" role="group" aria-label="Agent vault cards">
       <div class="head"><div class="cells">${b.columns
         .map(
-          (c) => `<div class="col-head s-${esc(c.status)}" role="button" tabindex="-1" data-toggle="${esc(R.columnToggle(c.status))}" aria-expanded="${c.open}" title="${esc(`${c.label}: ${items(c.count)}`)}">
+          (c) => `<div class="col-head s-${esc(c.status)}" role="button" tabindex="-1" data-column="${esc(c.status)}" data-toggle="${esc(R.columnToggle(c.status))}" aria-expanded="${c.open}" title="${esc(`${c.label}: ${items(c.count)}`)}">
           <i class="codicon codicon-chevron-${c.open ? 'down' : 'right'} twisty" aria-hidden="true"></i>
           <i class="codicon codicon-${STATUS_ICONS[c.status] || 'circle-large-outline'} status s-${esc(c.status)}" aria-hidden="true"></i>
           <span class="label">${esc(c.label)}</span>
@@ -286,6 +332,7 @@
   }
 
   function drawBoard(b) {
+    boardRows = rows;
     $list.innerHTML = boardHtml(b);
     // Set from here, since the page's CSP allows no style attribute.
     const open = b.columns.filter((c) => c.open).length;
@@ -306,49 +353,71 @@
     return el && (current.key ? el.dataset.key === current.key : el.dataset.toggle === current.toggle) ? el : null;
   }
 
-  /** Draws again for something the user did. A change on disk leaves the cards where they are; this brings theirs back. */
+  /** Whether something the user did during a drag is not drawn yet. */
+  let drawAfterDrag = false;
+
+  /**
+   * Draws again for something the user did. A change on disk leaves the cards where they are; this brings theirs back.
+   * During a drag it waits for the end: Ctrl+Z still undoes what was typed in the filter.
+   */
   function renderForUser() {
+    if (drag.active()) {
+      drawAfterDrag = true;
+      return;
+    }
     render();
     const el = layout === 'cards' && currentEl();
     if (el) place.reveal(el);
   }
 
-  /** The keys drawn in the group or column `el` is in, in every lane, and the key its heading is toggled by. */
-  function drawnBeside(el) {
+  /** The group or column `el` is in, in every lane, for `M.redrawEdited`. */
+  function sectionOf(el) {
     const column = el.closest('.cell')?.dataset.column;
     const group = el.closest('.group')?.dataset.group;
     const inside = column ? `.cell[data-column="${CSS.escape(column)}"]` : group ? `.group[data-group="${CSS.escape(group)}"]` : '.group';
-    return { inside, toggle: column ? R.columnToggle(column) : group, keys: [...$list.querySelectorAll(`${inside} ${ROW}`)].map((x) => x.dataset.key) };
+    return { inside, toggle: column ? R.columnToggle(column) : group };
   }
 
   /**
-   * Draws again after an edit of `key` made here. The row or card keeps the keyboard wherever it went, and a card is
-   * brought into view if it was in view before. When it is no longer drawn (its group is collapsed, or it left the
-   * filter), the keyboard goes to the one beside it, or to the group's heading, and nothing scrolls.
+   * Draws again after an edit of `key` made here (`M.redrawEdited`). A card that keeps the keyboard is brought into view if
+   * it was in view before. With `show`, it is brought into view wherever it was.
    */
-  function renderEdited(key) {
-    const drawn = () => $list.querySelector(`${ROW}[data-key="${CSS.escape(key)}"]`);
-    const was = drawn();
-    const beside = was && drawnBeside(was);
-    let follow = false;
-    place.redraw(draw, (mark) => {
-      if (mark.key !== key || !beside) return mark;
-      if (drawn()) {
-        follow = !!mark.seen;
-        return mark;
-      }
-      const now = new Set([...$list.querySelectorAll(`${beside.inside} ${ROW}`)].map((x) => x.dataset.key));
-      const next = R.besideEdited(beside.keys, key, now);
-      const el = next
-        ? $list.querySelector(`${beside.inside} ${ROW}[data-key="${CSS.escape(next)}"]`)
-        : beside.toggle && $list.querySelector(`[data-toggle="${CSS.escape(beside.toggle)}"]`);
-      if (!el) return { ...mark, seen: undefined };
-      const { top, ...to } = place.markOf(el);
-      current = to;
-      return { ...to, seen: undefined };
-    });
+  function renderEdited(key, show = false) {
+    const { kept, to } = M.redrawEdited({ list: $list, place, draw, row: ROW, key, section: sectionOf });
+    if (to) current = to;
     markCurrent();
-    if (follow && layout === 'cards') place.reveal(drawn());
+    const card = (show || kept?.seen) && layout === 'cards' && $list.querySelector(`${ROW}[data-key="${CSS.escape(key)}"]`);
+    if (card) place.reveal(card);
+  }
+
+  /** The type chips. Made again only when the vault's types change, so a redraw leaves the keyboard on one. */
+  function drawTypes(list) {
+    if ($types.dataset.list !== list.join()) {
+      const active = document.activeElement;
+      const on = document.hasFocus() && $types.contains(active) ? active.dataset.type : undefined;
+      $types.dataset.list = list.join();
+      $types.innerHTML = list.map((t) => `<button class="chip" data-type="${esc(t)}">${esc(cap(t))}</button>`).join('');
+      $types.hidden = list.length < 2;
+      if (on !== undefined) ($types.hidden ? $q : $types.querySelector(`[data-type="${CSS.escape(on)}"]`) || $types.firstElementChild).focus({ preventScroll: true });
+    }
+    for (const b of $types.children) {
+      const on = !!types?.includes(b.dataset.type);
+      b.setAttribute('aria-pressed', String(on));
+      b.title = !types ? 'Show only this type' : on ? 'Stop showing this type' : 'Show this type too';
+    }
+  }
+
+  /** The reporters to choose from. Made again only when they change, so a redraw leaves an open list alone. */
+  function drawReporters(names) {
+    const html = `<option value="">Any reporter</option>${names.map((n) => `<option value="${esc(R.foldName(n))}">${esc(n)}</option>`).join('')}`;
+    if ($reporter.dataset.names !== html) {
+      $reporter.dataset.names = html;
+      $reporter.innerHTML = html;
+    }
+    $reporter.value = reporter ?? '';
+    $reporter.classList.toggle('on', !!reporter);
+    // As the lanes button: one that has the keyboard stays until it has gone elsewhere.
+    $reporter.hidden = !names.length && document.activeElement !== $reporter;
   }
 
   let messageShown = '';
@@ -360,6 +429,7 @@
   }
 
   function draw() {
+    drawnDay = R.today();
     $('clear').hidden = !query;
     const open = state?.kind === 'open';
     $toolbar.hidden = !open;
@@ -368,19 +438,22 @@
       return;
     }
     const model = state.model;
-    $list.dataset.vscodeContext = JSON.stringify({ vaultRoot: state.root });
+    $list.dataset.vscodeContext = M.listContext(state.root);
     P.drawProjects($projects, model.projects, projects);
+    drawTypes(model.types);
+    drawReporters(model.reporters);
+    $later.setAttribute('aria-pressed', String(hideLater));
     $('errors').innerHTML = P.errorsLine(model.errors);
     for (const b of document.querySelectorAll('[data-layout]')) b.setAttribute('aria-pressed', String(b.dataset.layout === layout));
     for (const b of document.querySelectorAll('[data-group-by]')) b.setAttribute('aria-pressed', String(b.dataset.groupBy === model.view.group));
 
     const ws = F.words(query);
-    const filtering = !!ws.length || !!projects;
-    const passes = (r) => F.matches(r, ws, projects);
+    const filtering = !!ws.length || !!projects || !!types || !!reporter || hideLater;
+    const passes = (r) => F.matches(r, ws, projects) && R.passesFilters(r, { types, reporter, hideLater, day: drawnDay });
     const cards = layout === 'cards';
     // Among the cards, as grouped by status, Done and Disregard have a heading of their own to open.
     const byStatus = cards || model.view.group === 'status';
-    board = cards ? R.visibleBoard({ board: model.board, lanes: lanes && model.projects.length > 1, rows, passes, collapsed, filtering }) : null;
+    board = cards ? R.visibleBoard({ board: model.board, lanes: lanes && model.projects.length > 1, rows, passes, collapsed, filtering, saving: moves.columns() }) : null;
     const found = board ?? R.visibleRows({ sections: model.sections, rows, passes, collapsed, showClosed });
     $('groupBy').hidden = cards;
     // One that has the keyboard stays until it has gone elsewhere.
@@ -391,6 +464,7 @@
       filtering ? `${found.shown} of ${found.total} items` : `${found.total} item${found.total === 1 ? '' : 's'}`,
       ...(state.updating ? ['Updating…'] : []),
     ].join(' · ');
+    $clearFilters.hidden = !filtering && document.activeElement !== $clearFilters;
     // Grouped by status, Done and Disregard are groups to open; otherwise this chip shows them.
     $closed.hidden = byStatus;
     $closed.setAttribute('aria-pressed', String(showClosed));
@@ -407,7 +481,7 @@
           ? P.message(
               'search',
               'Nothing matches',
-              alsoMatch ? 'No open item matches this filter.' : 'No item matches this filter.',
+              alsoMatch ? 'No open item matches the filters.' : 'No item matches the filters.',
               '<button class="btn" data-action="clearFilters">Clear Filters</button>',
             )
           : found.closedMatches
@@ -469,9 +543,14 @@
 
   function sortWords(sort) {
     if (!sort) return 'Not sorted';
-    const { label } = COLUMNS.find((c) => c.key === sort.column);
-    const way = sort.column === 'updated' ? (sort.dir === 'desc' ? 'newest first' : 'oldest first') : sort.dir === 'asc' ? 'ascending' : 'descending';
-    return `Sorted by ${label.toLowerCase()}, ${way}`;
+    const { label, words } = COLUMNS.find((c) => c.key === sort.column);
+    const way =
+      sort.column === 'updated'
+        ? sort.dir === 'desc' ? 'newest first' : 'oldest first'
+        : sort.column === 'due'
+          ? sort.dir === 'asc' ? 'earliest first' : 'latest first'
+          : sort.dir === 'asc' ? 'ascending' : 'descending';
+    return `Sorted by ${words ?? label.toLowerCase()}, ${way}`;
   }
 
   /** Tells a screen reader what changed between two arrangements. */
@@ -559,6 +638,28 @@
     renderForUser();
   });
 
+  /** Draws with the filters as they now are. */
+  function filtersChanged() {
+    save();
+    renderForUser();
+  }
+
+  $types.addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-type]');
+    if (!chip || state?.kind !== 'open') return;
+    // The chips go as the project chips do: choosing every type is choosing none.
+    types = F.nextProjects(types, state.model.types, chip.dataset.type);
+    filtersChanged();
+  });
+  $reporter.addEventListener('change', () => {
+    reporter = $reporter.value || null;
+    filtersChanged();
+  });
+  $later.addEventListener('click', () => {
+    hideLater = !hideLater;
+    filtersChanged();
+  });
+
   /** What a click on a row, or Enter, does: opens the item, or opens and closes a group. */
   function activate(el) {
     if (el.dataset.key) vscode.postMessage({ type: 'open', key: el.dataset.key });
@@ -568,10 +669,12 @@
   app.addEventListener('click', (e) => {
     const action = e.target.closest('[data-action]')?.dataset.action;
     if (action === 'clearFilters') {
-      projects = null;
+      projects = types = reporter = null;
+      hideLater = false;
       $q.value = '';
-      setQuery('');
+      // First, since the button goes with the filters.
       $q.focus();
+      setQuery('');
     } else if (action === 'showClosed') {
       setShowClosed(true);
       $closed.focus();
@@ -618,11 +721,7 @@
 
   $list.addEventListener('keydown', (e) => {
     const el = e.target.closest(`${ROW}, ${HEADING}`);
-    if (el?.dataset.key && R.opensMenuOnMac(e, navigator.platform)) {
-      e.preventDefault();
-      el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, view: window, ...R.menuPoint(el.getBoundingClientRect(), $list.getBoundingClientRect()) }));
-      return;
-    }
+    if (el?.dataset.key && M.openOnMac(e, el, $list)) return;
     if (!el || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
     const onButton = e.target !== el;
     if (e.key === 'Enter' || e.key === ' ') {
@@ -674,6 +773,32 @@
     { passive: true },
   );
 
+  // ---------- dragging a card to another column (SA-518) ----------
+
+  const drag = D.install({
+    list: $list,
+    takes(key) {
+      // Newer rows have come and are drawn with the order asked for: until then no card is taken, since its status, its
+      // vault or a move of it just saved can differ from what shows. During a drag, what comes waits (`cardMoves`).
+      if (boardRows !== rows) return null;
+      const card = rows.get(key);
+      if (layout !== 'cards' || state?.kind !== 'open' || !card || moves.saving(key)) return null;
+      const allowed = state.model.board.moves;
+      return (status, lane) => R.dropOn({ moves: allowed, card, status, lane });
+    },
+    ended(key, to) {
+      if (to) {
+        const { root } = state;
+        vscode.postMessage({ type: 'move', id: moves.start(key, to, root), key, root, from: rows.get(key).status, to });
+        // Into a collapsed column, the card stays where it is until it is saved, which can be out of view by now.
+        if (board.columns.find((c) => c.status === to).open) renderEdited(key, true);
+        else render();
+      } else if (drawAfterDrag) renderForUser();
+      drawAfterDrag = false;
+      moves.release();
+    },
+  });
+
   // ---------- the host's messages ----------
 
   /** The edit whose rows have come but are not drawn yet, since an order asked for is still on its way. */
@@ -693,14 +818,32 @@
   window.addEventListener('message', (e) => {
     const msg = e.data;
     if (msg?.type === 'reduceMotion') P.reduceMotion(msg);
-    if (msg?.type !== 'state' && msg?.type !== 'order') return;
+    if (!['state', 'order', 'moveEnded'].includes(msg?.type)) return;
+    // The vault closed, or another one opened: the card being dragged is not in it.
+    if (msg.type === 'state' && msg.state.root !== state?.root) drag.cancel();
+    moves.message(msg);
+  });
+
+  /** A card's write is over. One that was saved has come with its rows before this, unless the host could not send them. */
+  function moveEnded({ id, key, ok }) {
+    if (!moves.over(key, id)) return;
+    if (state?.kind === 'open') renderEdited(key);
+    if (!ok) $('say').textContent = `${key} was not moved`;
+  }
+
+  function receive(msg) {
+    if (msg.type === 'moveEnded') return moveEnded(msg);
     const before = state?.kind === 'open' ? state.model.view : undefined;
     if (msg.type === 'state') {
       state = msg.state;
       edited = msg.edited ?? edited;
+      if (edited?.move) moves.over(edited.key, edited.move);
       if (state.kind === 'open') {
+        moves.keep(state.root);
         rows = new Map(state.model.rows.map((r) => [r.key, r]));
         projects = F.keepProjects(projects, state.model.projects.map((p) => p.key));
+        types = F.keepProjects(types, state.model.types);
+        reporter = R.keepReporter(reporter, state.model.reporters);
       }
     } else if (state?.kind === 'open') {
       state = { ...state, model: { ...state.model, view: msg.view, sections: msg.sections } };
@@ -718,7 +861,7 @@
     restore();
     if (done) $('say').textContent = done.say;
     else if (before) announce(before, view);
-  });
+  }
 
   // "3h ago" gets older with nothing else to redraw it.
   setInterval(() => {
@@ -726,6 +869,8 @@
       const text = ago(Number(el.dataset.t));
       if (el.textContent !== text) el.textContent = text;
     }
+    // A new day: other items are overdue, and others start later. Nothing is drawn during a drag; the next minute will do.
+    if (state?.kind === 'open' && R.today() !== drawnDay && !drag.active()) render();
   }, 60_000);
 
   render();

@@ -126,10 +126,34 @@ activation, and making it loads nothing.
   it). Before writing, `AgentVaultHost.fresh()` re-reads the vault (`snapshot()`), and the edit stops or asks if the
   field changed since the edit began: a stale status picker writes nothing and opens again from the new status;
   priority and assignee ask; summary and description ask Overwrite or Cancel, comparing text as core stores it (LF,
-  trimmed). The status picker offers `TRANSITIONS[status]` only, and core checks the move again when it writes.
+  trimmed). The pickers open from the item in memory, so at once, and may show a value the disk no longer has; that
+  is why the re-read comes after the choice, and why it also covers a choice marked as current. Labels need no
+  question. The status picker offers `TRANSITIONS[status]` only, and core checks the move again when it writes.
   Core's zod issue lists are shown as "field: message" (`coreErrorText`). An edit belongs to the vault open when it
   began: `checkVault()` refuses it after the re-read, and again right before the write, if the host's root differs,
   since another vault can have an item with the same key.
+- **Where an edit's time goes (SA-514).** Almost all of it is reading every file in the vault. From the choice to the
+  write done, an edit (or a comment) reads the whole vault twice, once in `fresh()` and once in `VaultService` before
+  it writes; a change of labels reads it once. The watcher then reads it twice more, and the next edit waits behind
+  those. At 620 items with history on, an edit took about 2 s: 0.8 s for each read, 0.15 s for `git add` and `git
+  commit`, 0.13 s for `fresh()`'s git status, 0.03 s for the item's file and a few milliseconds for the lock with
+  nobody else holding it. These times are from a busy machine (processors at 64%, other agents' tests running) and
+  were over twice as long at 94%; a quiet machine was never measured. The counts of reads do not depend on the
+  machine, and `test/vaultItemPanel.test.js` holds an edit to them. The reads are core's, so making them cheaper takes
+  a todo-vault release that reads only changed files (TV-105, then SA-526). `node scripts/measure-vault-edit.mjs`,
+  after `npm run compile`, times an edit on a synthetic vault it makes itself: run it before and after pinning one.
+- **An item's history (SA-520, `src/vaultHistory.ts`)** comes from `VaultService.getHistory({ key, limit })`, read only
+  while the panel's History section is open. It always starts at the newest change and asks for a larger `limit` (100 at
+  most, core's cap), never an `offset`: core passes it to `git log --follow` as `--skip`, which then counts every commit
+  in the vault, so a second page repeats most of the first. Core also gives an empty page when git fails, so an empty
+  one is followed by a `git log -1` of the item's file to tell no history, no changes and a failed read apart.
+  `--follow` follows copies too, so an item made with much the same text as another runs on into that one's commits; the
+  list ends where the `id` changes, which a changed key does not do. In a vault that is a folder inside a larger
+  repository, core does not know the item's file by its path from the repository's root and gives no fields: the section
+  then lists only the times, and says why. The
+  watcher can report another process's write before that write is committed; the panel then reads again, up to three
+  times. `node scripts/measure-vault-history.mjs 9000`, after `npm run compile`, took 0.7 s for an item with few
+  changes in a vault of 9,000 commits, and 0.1 s for one with many.
 - **What the re-read does not close.** There is no compare-and-set between SessionsAI's re-read and its write: a
   write to the same field from another process landing between them still wins or loses by order. Since v0.12.0
   (TV-79, the write lock) a write no longer reverts another process's write to a different field, as long as both
@@ -140,6 +164,24 @@ activation, and making it loads nothing.
   `AgentVaultHost.rules()` (`boardColumns`, `isClosed`) and posts them ready to draw. Its ready set comes from
   `AgentVaultHost.ready()` alone, so core's `VaultService.prime` (in the bundle since v0.11.0) can replace that one
   method.
+- **The item search orders its own rows (SA-519).** Open Agent Vault Item… (`src/vaultItemPicker.ts`, matching and
+  order in `src/vaultItemSearch.ts`) is a quick pick with every row `alwaysShow`. VS Code's own filter needs the typed
+  text in one piece, and as soon as something is typed it sorts the rows whose *label* matches by label text: with the
+  key and summary as the label, `sa-1` put SA-10 first. So the label is the key alone, and the picker sets
+  `sortByLabel = false`, which is not in the public API (the proposal `quickPickSortByLabel`) but works in VS Code
+  1.123.0 and 1.151.1 without declaring it. It is set inside a `try`. Without it a full key still comes first, and only
+  part of a key mixes open and closed items; the e2e scenario `vault-search-key` fails then. The rows come from
+  `AgentVaultHost.items()` and `projects()`, read once when the box opens and again on each change, never per key press:
+  at 2,000 items, listing them took about half a second on a busy machine.
+- **A quick pick reports a choice by its place in the list**, looked up in the rows the extension has set by then. So
+  when the list changes by itself, for a moment a choice counts only if it can mean one item alone, or is the item whose
+  full key is typed. Otherwise the box stays open and nothing opens. The moment lasts until 300 ms after VS Code has
+  drawn the new rows, not after they were set: with the extension host or the window stuck in between, an Enter on the
+  old rows comes in later than any fixed time. What says they are drawn is `onDidChangeActive`. VS Code 1.123.0 and
+  1.151.1 send it after every change: the first row, then the row the extension made active, if that is another one or
+  none. The row is looked up in the rows set by then, so if there are fewer of them it can come in as none. Without a
+  report that fits, the moment ends 5 s after the last change. So it can end too early only if either is stuck for longer than that, or
+  if the user, still on the old rows, moves to the very places it waits for.
 - **The item panel opens links through rules.cjs.** `src/vaultOpen.ts` sends a URL to `classifyOpen` alone, so the
   schemes allowed are core's `ALLOWED_EXTERNAL_SCHEMES`. A `file` or `folder` path first meets SessionsAI's own guard
   (a `:` anywhere but a leading drive letter, a relative path, or a network path is refused), then `classifyOpen`. The

@@ -224,6 +224,18 @@ button.rel:hover, button.link:hover { background: var(--vscode-list-hoverBackgro
 .tag.handoff { color: var(--purple); background: color-mix(in srgb, var(--purple) 14%, transparent); }
 .tag.handoff.earlier { color: var(--muted); background: var(--subtle-2); }
 
+/* ---------- history (SA-520) ---------- */
+
+.commits { margin: 0; padding: 0; list-style: none; }
+.commit { padding: 6px 0; border-bottom: 1px solid var(--hairline); }
+.commit:last-child { border-bottom: none; }
+.commit time { font-size: 12px; color: var(--muted); }
+.change { overflow-wrap: anywhere; }
+.change .cfield, .change .before, .change .codicon { color: var(--muted); }
+.change .codicon { font-size: 12px; vertical-align: middle; }
+.none.reading { display: flex; align-items: center; gap: 6px; }
+.tool-btn[aria-disabled="true"] { cursor: progress; }
+
 /* ---------- rendered markdown ---------- */
 
 .md { overflow-wrap: anywhere; }

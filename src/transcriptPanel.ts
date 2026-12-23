@@ -180,7 +180,7 @@ import { filePathOf } from './tools';
 import { AGENT_VAULT_SERVER, copilotAgentVaultStatus, copilotMcpConfigArgs, embedVersionLabel, mcpConfigArgs, VaultServerRecord } from './vaultServer';
 import type { WorkerSettingsHandle } from './vaultWorkerFiles';
 import { LatestHandoff, SessionChip, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
-import { OPEN_VAULT_ITEM_COMMAND as OPEN_VAULT_ITEM } from './vaultView';
+import { OPEN_VAULT_ITEM_COMMAND as OPEN_VAULT_ITEM } from './vaultRowMenu';
 import { SESSION_VAULT_ITEM_COMMAND } from './sidebarView';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;

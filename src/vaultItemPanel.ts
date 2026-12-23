@@ -5,6 +5,7 @@ import { e2eEnv, e2eRecord } from './e2eEnv';
 import { renderVaultMarkdown } from './markdown';
 import { reduceMotionClass, reduceMotionSetting } from './motion';
 import { hoverDelayAttr } from './tooltips';
+import { historyBehind, historyLimit, ItemHistory } from './vaultHistory';
 import type { AgentVaultHost, Disposable } from './vaultHost';
 import type { Item } from '../vendor/vault/host.cjs';
 import {
@@ -18,9 +19,10 @@ import {
 } from './vaultItemEdits';
 import { CANCELLED, EditOp, ItemEdit, Outcome, PickOp, SAVED, VaultItemEditor } from './vaultItemEditor';
 import { buildItemModel, ItemPanelModel, panelTitle, parseItemKey, sameModel } from './vaultItemModel';
+import { VaultItemPicker } from './vaultItemPicker';
 import { decideOpen, OpenKind } from './vaultOpen';
 import type { ItemSessionView } from './vaultSessionLinks';
-import { pageStateFor, VAULT_FOLDER_SETTING_ID, VaultPageState } from './vaultView';
+import { notOpenReason, pageStateFor, VAULT_FOLDER_SETTING_ID, VaultPageState } from './vaultView';
 import { START_WORKER_COMMAND } from './vaultWorker';
 
 /**
@@ -87,11 +89,14 @@ export interface ItemSessionsSource {
   onDidChange(listener: () => void): { dispose(): void };
 }
 
+/** How long after a history read that misses the item's latest save it is read again, each time once. */
+const HISTORY_RETRY_MS = [500, 1500, 4000];
+
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /**
  * The agent vault's item panels (SA-435): one editor panel per item, opened from a row of the Agent Vault view or
- * from the palette's Open Agent Vault Item…, and revealed when that item's panel is already open. Each holds the
+ * with Open Agent Vault Item… (vaultItemPicker.ts), and revealed when that item's panel is already open. Each holds the
  * vault (`AgentVaultHost.acquire()`) only while it is visible, or while an edit made in it is still running, and
  * redraws when its item, or anything it shows, changes on disk.
  *
@@ -104,13 +109,17 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  *
  * Drafts (SA-482): typed text outlives a change of the vault folder, and the new vault can have an item with the same
  * key. So the page sends the vault each text was started in, and text from another one is written only after a question.
+ *
+ * History (SA-520): read only while the page's History section is open, and again when the item changes.
  */
 export class VaultItemPanels {
   private readonly panels = new Map<string, ItemPanel>();
   private readonly editor: VaultItemEditor;
+  private readonly picker: VaultItemPicker;
 
   constructor(private readonly deps: VaultItemPanelsDeps) {
     this.editor = deps.editor ?? new VaultItemEditor(deps);
+    this.picker = new VaultItemPicker({ host: deps.host, log: deps.log, openItem: (key) => this.open(key) });
     deps.host.onDidChangeState(() => this.refresh());
     deps.host.onChanged(() => this.refresh());
     // The Sessions section (SA-437): the branch index is built after the vault opens, and sessions come and go.
@@ -135,25 +144,14 @@ export class VaultItemPanels {
   }
 
   /**
-   * The command: a key from a row (or another caller), or, with none, one typed into an input box. The key is
-   * checked against the vault first, so a key that names nothing opens no panel and says so.
+   * The command: a key from a row (or another caller), or, with none, an item found in a list of them all (SA-519). A
+   * key given is checked against the vault first, so one that names nothing opens no panel and says so.
    */
   async openCommand(arg: unknown): Promise<void> {
-    let key: string | undefined;
-    if (typeof arg === 'string' && arg) {
-      key = parseItemKey(arg) ?? arg;
-    } else {
-      const typed = await vscode.window.showInputBox({
-        title: 'Open Agent Vault Item',
-        prompt: 'The key of an item in the agent vault',
-        placeHolder: 'SA-123',
-        validateInput: (v) => (!v.trim() || parseItemKey(v) ? undefined : 'A key is a project key, a dash and a number, such as SA-123.'),
-      });
-      key = typed === undefined ? undefined : parseItemKey(typed);
+    if (typeof arg !== 'string' || !arg) {
+      return this.picker.open();
     }
-    if (!key) {
-      return;
-    }
+    const key = parseItemKey(arg) ?? arg;
     if (this.panels.has(key)) {
       this.open(key);
       return;
@@ -163,9 +161,7 @@ export class VaultItemPanels {
     try {
       const state = await this.deps.host.whenSettled();
       if (state.kind !== 'open') {
-        const page = pageStateFor(state);
-        const why = page.kind === 'failed' ? page.message : page.kind === 'none' || page.kind === 'refused' ? page.reason : 'it is still opening.';
-        void vscode.window.showWarningMessage(`Could not open ${key}: the agent vault is not open. ${why}`);
+        void vscode.window.showWarningMessage(`Could not open ${key}: the agent vault is not open. ${notOpenReason(state)}`);
         return;
       }
       if (!this.deps.host.item(key)) {
@@ -178,6 +174,11 @@ export class VaultItemPanels {
     } finally {
       hold.dispose();
     }
+  }
+
+  /** The vault folder setting changed: the item search closes, and forgets the items it last listed. */
+  folderChanged(): void {
+    this.picker.folderChanged();
   }
 
   /** The comment author setting changed: every open panel's composer says the new name, or why there is none. */
@@ -211,6 +212,13 @@ class ItemPanel {
   /** The model the page's link and attachment indexes refer to. */
   private model: ItemPanelModel | undefined;
   private disposed = false;
+  /** How many changes the page's History section shows; undefined while it is closed (SA-520). */
+  private historyShown: number | undefined;
+  /** Bumped by each history read and by whatever makes one's answer stale, which is then dropped. */
+  private historyReads = 0;
+  private historyRetry: ReturnType<typeof setTimeout> | undefined;
+  /** The item the history was last read for, as JSON: another change in the vault reads nothing. */
+  private historyItem: string | undefined;
 
   constructor(
     private readonly key: string,
@@ -241,12 +249,14 @@ class ItemPanel {
       // Hidden, the page is gone (no retainContextWhenHidden) and comes back with a new `ready`.
       if (!this.panel.visible) {
         this.pageReady = false;
+        this.closeHistory();
       }
       this.syncHold();
     });
     this.panel.onDidDispose(() => {
       this.disposed = true;
       this.pageReady = false;
+      this.closeHistory();
       this.syncHold();
       onDispose();
     });
@@ -306,14 +316,77 @@ class ItemPanel {
     } else {
       state = pageStateFor(host.state) as ItemPageState;
     }
-    if (n !== this.posts || sameModel(state, this.last)) {
+    if (n !== this.posts) {
       return;
     }
-    this.last = state;
-    if (state.kind === 'open') {
-      this.model = state.model;
+    if (!sameModel(state, this.last)) {
+      this.last = state;
+      if (state.kind === 'open') {
+        this.model = state.model;
+      }
+      void this.panel.webview.postMessage({ type: 'state', state });
     }
-    void this.panel.webview.postMessage({ type: 'state', state });
+    this.refreshHistory(state.kind === 'open');
+  }
+
+  // --------------------------------------------------------------- history (SA-520)
+
+  /** The page opened its History section, or asks for more of it, or for another try. */
+  private openHistory(limit: unknown): void {
+    this.historyShown = historyLimit(limit);
+    void this.readHistory();
+  }
+
+  private closeHistory(): void {
+    this.historyShown = undefined;
+    this.dropHistory();
+  }
+
+  /** Forgets the read under way and the one waiting to be made again. */
+  private dropHistory(): void {
+    this.historyReads++;
+    this.historyItem = undefined;
+    clearTimeout(this.historyRetry);
+  }
+
+  /** After each post: an open section is read again if the item changed, and an answer from a closed vault is dropped. */
+  private refreshHistory(open: boolean): void {
+    if (!open) {
+      this.dropHistory();
+    } else if (this.historyShown !== undefined && JSON.stringify(this.deps.host.item(this.key)) !== this.historyItem) {
+      void this.readHistory();
+    }
+  }
+
+  /** `told` is the answer the page has, when this read is made again after it. */
+  private async readHistory(attempt = 0, told?: ItemHistory): Promise<void> {
+    clearTimeout(this.historyRetry);
+    const n = ++this.historyReads;
+    const host = this.deps.host;
+    const limit = this.historyShown;
+    const item = limit !== undefined && host.state.kind === 'open' ? host.item(this.key) : undefined;
+    if (limit === undefined || !item) {
+      return;
+    }
+    this.historyItem = JSON.stringify(item);
+    let history: ItemHistory | undefined;
+    try {
+      history = await host.history(this.key, limit);
+    } catch (err) {
+      history = { kind: 'failed', message: `This item's history could not be read. ${message(err)}` };
+    }
+    if (n !== this.historyReads || !history) {
+      return;
+    }
+    if (history.kind === 'failed') {
+      this.deps.log(`Agent vault item ${this.key}: ${history.message}`);
+    }
+    if (!sameModel(history, told)) {
+      void this.panel.webview.postMessage({ type: 'history', history, limit });
+    }
+    if (attempt < HISTORY_RETRY_MS.length && historyBehind(item, history)) {
+      this.historyRetry = setTimeout(() => void this.readHistory(attempt + 1, history), HISTORY_RETRY_MS[attempt]);
+    }
   }
 
   private async onMessage(msg: any): Promise<void> {
@@ -333,8 +406,15 @@ class ItemPanel {
       case 'preview':
         this.preview(msg);
         break;
+      case 'openHistory':
+        this.openHistory(msg.limit);
+        break;
+      case 'closeHistory':
+        this.closeHistory();
+        break;
       case 'ready':
         this.pageReady = true;
+        this.closeHistory();
         this.last = undefined;
         await this.post();
         break;
@@ -388,7 +468,15 @@ class ItemPanel {
 
   /** Runs one edit of the panel's item, and tells the page how it ended. */
   private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>): Promise<void> {
-    this.postEdit(op, await this.editor.edit(this.key, op, run));
+    this.postEdit(op, await this.editor.edit(this.key, op, run, { focus: () => this.takeKeyboard() }));
+  }
+
+  /** After a question, if the panel is still the tab in front: see `EditFrom.focus`. */
+  private takeKeyboard(): void {
+    // A closed panel throws when it is asked whether it is active, which would fail the edit.
+    if (!this.disposed && this.panel.active) {
+      this.panel.reveal();
+    }
   }
 
   private postEdit(op: EditOp, result: Outcome): void {

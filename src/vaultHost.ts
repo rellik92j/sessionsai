@@ -4,6 +4,7 @@ import type {
   LinkRow,
   LinkType,
   Priority,
+  ProjectSummary,
   RelatedItems,
   Status,
   VaultService,
@@ -22,6 +23,7 @@ import type {
   TRANSITIONS,
   visibleBoardStatuses,
 } from '../vendor/vault/rules.cjs';
+import { ItemHistory, readItemHistory } from './vaultHistory';
 import { FolderProbe, vaultFolderProblem, vaultFolderState, VaultFolderState } from './vaultServer';
 import { buildLinkIndex, LinkIndex } from './vaultSessionLinks';
 
@@ -180,6 +182,10 @@ export class AgentVaultHost {
   /** Branch -> items, for the sessions' links (SA-437): built when the vault opens and on every change, dropped when it closes. */
   private linkIdx: LinkIndex | undefined;
   private readonly linkListeners = new Set<() => void>();
+  /** Reads of an item's history under way: each runs git in the vault's folder, so `stop()` waits for them. */
+  private readonly historyReads = new Set<Promise<unknown>>();
+  /** The projects of the snapshot last received, while the vault is open. */
+  private projectList: readonly ProjectSummary[] = [];
 
   constructor(private readonly deps: AgentVaultHostDeps) {}
 
@@ -305,6 +311,12 @@ export class AgentVaultHost {
     return listEvery(this.open());
   }
 
+  /** Every project, archived ones (`hidden`) included, as of the last change to the vault; nothing is read from disk. */
+  projects(): readonly ProjectSummary[] {
+    this.open();
+    return this.projectList;
+  }
+
   /** The item, or undefined for a key that names nothing. */
   item(key: string): Item | undefined {
     return this.open().read((v) => (v.hasItem(key) ? v.getItem(key) : undefined));
@@ -352,6 +364,25 @@ export class AgentVaultHost {
   async fresh(key: string): Promise<{ item: Item | undefined; items: Item[] }> {
     const snap = await this.snapshot();
     return { item: snap.items.find((i) => i.key === key), items: snap.items };
+  }
+
+  /**
+   * The item's latest `limit` changes from the vault's git history (SA-520), not queued behind writes. Undefined when
+   * the vault was closed, or another one opened, before the answer came, or when the key names nothing.
+   */
+  async history(key: string, limit: number): Promise<ItemHistory | undefined> {
+    const service = this.open();
+    const item = this.item(key);
+    if (this.current.kind !== 'open' || !item) {
+      return undefined;
+    }
+    const read = readItemHistory(service, this.current.root, item, limit, () => this.service === service);
+    this.historyReads.add(read);
+    try {
+      return await read;
+    } finally {
+      this.historyReads.delete(read);
+    }
   }
 
   /** An attachment's stored path as an absolute path (core resolves one stored inside the vault against its folder). */
@@ -447,6 +478,9 @@ export class AgentVaultHost {
 
   private setState(next: VaultHostState): void {
     this.current = next;
+    if (next.kind !== 'open') {
+      this.projectList = [];
+    }
     if (next.kind !== 'open' && this.linkIdx) {
       this.setLinks(undefined);
     }
@@ -476,6 +510,7 @@ export class AgentVaultHost {
     const service = this.service;
     this.service = undefined;
     await service?.close();
+    await Promise.allSettled([...this.historyReads]);
   }
 
   private async apply(reopen: boolean): Promise<void> {
@@ -511,6 +546,7 @@ export class AgentVaultHost {
       this.service = this.createService();
       const snapshot = await this.service.open(root);
       this.deps.log(`Agent vault: opened ${root}.`);
+      this.projectList = snapshot.projects;
       this.setState({ kind: 'open', root });
       this.setLinks(snapshot);
     } catch (err) {
@@ -543,6 +579,7 @@ export class AgentVaultHost {
       if (this.current.kind !== 'open') {
         return;
       }
+      this.projectList = snapshot.projects;
       this.setLinks(snapshot);
       for (const l of [...this.changeListeners]) {
         try {
