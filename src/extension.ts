@@ -57,6 +57,7 @@ import { WorkerStarter } from './vaultWorkerStart';
 import { discardUnusedWorktree } from './workerWorktrees';
 import { registerWorkerWorktrees } from './workerWorktreesWiring';
 import { menuWebview, OPEN_VAULT_ITEM_COMMAND, RowPickers, VAULT_ROW_MENU } from './vaultRowMenu';
+import { CREATE_VAULT_COMMAND, VaultCreator } from './vaultCreateCommand';
 import { OPEN_VAULT_TAB_COMMAND, VaultTab } from './vaultTab';
 import { revealVaultViewOnFirstFolder, VaultView } from './vaultView';
 import {
@@ -81,6 +82,7 @@ import {
   copilotMcpConfigArgs,
   copilotMcpConfigTyped,
   copilotResumeLineWithConfig,
+  FolderProbe,
   GIVE_TO_SESSIONS_SETTING,
   mcpConfigArgs,
   resumeLineWithConfig,
@@ -442,16 +444,18 @@ export function activate(context: vscode.ExtensionContext): void {
   const vault = new VaultInjection(context, logChat);
   // The agent vault for the vault views (SA-433): one per window. Creating it loads nothing; host.cjs is required from
   // the extension's folder on the first view's acquire(), and the vault is watched only while a view holds it.
+  const loadVaultHost = (): VaultModules['host'] => require(path.join(context.extensionUri.fsPath, BUNDLED_HOST_PATH));
+  const vaultProbe: FolderProbe = {
+    isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
+    isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
+  };
   agentVaultHost = new AgentVaultHost({
     load: (): VaultModules => ({
-      host: require(path.join(context.extensionUri.fsPath, BUNDLED_HOST_PATH)),
+      host: loadVaultHost(),
       rules: require(path.join(context.extensionUri.fsPath, BUNDLED_RULES_PATH)),
     }),
     folder: () => vscode.workspace.getConfiguration(CONFIG).get<string>(VAULT_FOLDER_SETTING, '') ?? '',
-    probe: {
-      isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
-      isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
-    },
+    probe: vaultProbe,
     personalOk: (folder) => personalVaultConfirmed(context.globalState, folder),
     log: logChat,
   });
@@ -665,6 +669,8 @@ export function activate(context: vscode.ExtensionContext): void {
     folder: () => vscode.workspace.getConfiguration(CONFIG).get<string>(VAULT_FOLDER_SETTING, '') ?? '',
     log: logChat,
   });
+  // Create Agent Vault… (SA-499), from the palette and from the page the view and the tab show while no folder is set.
+  const vaultCreator = new VaultCreator({ extensionRoot: context.extensionUri.fsPath, service: () => loadVaultHost().VaultService, probe: vaultProbe, log: logChat });
   // The item panels (SA-435): one per item, from a row or from the palette, each holding the vault while visible.
   const vaultItems = new VaultItemPanels({
     extensionUri: context.extensionUri,
@@ -695,6 +701,7 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(VaultView.viewId, vaultView),
     vscode.commands.registerCommand(OPEN_VAULT_TAB_COMMAND, () => vaultTab.open()),
+    vscode.commands.registerCommand(CREATE_VAULT_COMMAND, () => vaultCreator.run()),
     ...Object.entries(VAULT_ROW_MENU).map(([id, what]) => vscode.commands.registerCommand(id, (arg: unknown) => (menuWebview(arg) === VaultView.viewId ? vaultView : vaultTab).menuCommand(what, arg))),
     vscode.commands.registerCommand(OPEN_VAULT_ITEM_COMMAND, (key: unknown) => vaultItems.openCommand(key)),
     // A session's item (SA-437): from its row's tag or its transcript's chip ('primary'), from the "N items" tag

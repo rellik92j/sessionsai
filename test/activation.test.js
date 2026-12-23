@@ -1660,6 +1660,62 @@ test('SA-452: the Agent Vault view is revealed once when its folder is first set
   }
 });
 
+test('SA-499: Create Agent Vault… from the welcome and the palette makes a vault, sets its folder, and gives it to sessions only on a click', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-create-'));
+  const projectsDir = path.join(root, 'claude');
+  const noSources = path.join(root, 'none');
+  try {
+    fs.mkdirSync(projectsDir, { recursive: true });
+    const manifest = require('../package.json').contributes;
+    assert.ok(manifest.commands.some((c) => c.command === 'claudeSessions.vault.create' && c.title === 'Create Agent Vault…'));
+    assert.ok(!manifest.menus.commandPalette.some((m) => m.command === 'claudeSessions.vault.create'), 'the palette always has it');
+    const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [], memento: {}, reportUpdates: true, updates: [] };
+    const { vscode } = await activateWithSidebar(state);
+    const posted = [];
+    let send;
+    state.providers['claudeSessions.vault'].resolveWebviewView({
+      visible: true,
+      webview: { ...vscode._webview(posted), onDidReceiveMessage: (f) => ((send = f), { dispose() {} }) },
+      onDidChangeVisibility: () => ({ dispose() {} }),
+      onDidDispose: () => ({ dispose() {} }),
+      show() {},
+    });
+    send({ type: 'ready' });
+    await waitFor(() => posted.at(-1)?.state?.kind === 'none', 'the no-folder state');
+    let folder;
+    let turnOn;
+    const offers = [];
+    vscode.window.showOpenDialog = async () => [vscode.Uri.file(folder)];
+    state.input = (o) => o.value || 'Demo';
+    state.infoPick = (text, items) => {
+      if (/^Create an agent vault in /.test(text)) return 'Create Without History';
+      offers.push(text);
+      return turnOn && items[0];
+    };
+    for (const [name, start] of [
+      ['from-view', () => send({ type: 'createVault' })],
+      ['from-palette', () => state.commands['claudeSessions.vault.create']()],
+    ]) {
+      folder = path.join(root, name);
+      fs.mkdirSync(folder);
+      turnOn = name === 'from-palette';
+      start();
+      await waitFor(() => offers.length === (turnOn ? 2 : 1), `the vault ${name} to be made`, 30_000);
+      assert.ok(fs.existsSync(path.join(folder, 'projects', 'DEMO.md')) && fs.existsSync(path.join(folder, 'PROTOCOL.md')));
+      if (turnOn) await waitFor(() => state.updates.length === 3, 'the switch to be turned on');
+      assert.equal(state.config['agentVault.folder'], folder);
+      assert.equal(state.config['agentVault.giveToSessions'], turnOn ? true : undefined);
+      await waitFor(() => posted.at(-1)?.state?.kind === 'open' && posted.at(-1).state.root === folder, 'the view to show the new vault', 30_000);
+    }
+    assert.deepEqual(state.updates.map(([k]) => k), ['agentVault.folder', 'agentVault.folder', 'agentVault.giveToSessions']);
+    assert.ok(state.updateTargets.every((target) => target === vscode.ConfigurationTarget.Global));
+    assert.deepEqual(state.errors, []);
+  } finally {
+    await deactivateBundle();
+    await removeTempFolder(root, t);
+  }
+});
+
 test("the sidebar and the transcript follow VS Code's Reduce Motion setting, at load and on change", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-reduce-motion-'));
   const projectsDir = path.join(root, 'claude');
