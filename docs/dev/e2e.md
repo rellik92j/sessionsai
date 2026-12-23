@@ -1063,6 +1063,15 @@ Comments and the write lock (SA-454), in a block of their own after the edits, e
 | `vault-item-comment` | With `agentVault.commentAuthor` set to `e2e-reviewer`: the composer's button says "Comment as e2e-reviewer" and is disabled while the box is empty; a comment sent with Ctrl+Enter is on disk, exactly once, signed `e2e-reviewer` with its text, shows in Comments with that author, and the box empties. With the setting `me`: the composer says it names nobody, offers Open Setting and no send button, and Ctrl+Enter writes nothing. |
 | `vault-item-write-waits-on-lock` | A fresh `.write-lock/` folder in the seeded vault, as another writer would hold it; High picked in the priority picker waits for it. A "Still saving …" notification shows while the lock is still there; the lock is removed after about 3 s, the priority is high on disk, the notification closes and the chip says High. |
 
+Drafts and a change of vault (SA-482). Each scenario makes a second vault, `vault-view-other`, whose only item is DEMO-1,
+types in DEMO-1's panel on the seeded vault and then points the folder setting at the second one. The seeded DEMO-1's
+file must be unchanged at the end, and the second vault is deleted.
+
+| Name | What it checks |
+|---|---|
+| `vault-item-comment-other-vault` | The typed comment stays in the box, with a line naming the vault it was started in. Ctrl+Enter asks, naming the item it would go to: Cancel writes nothing and keeps the text, Add Here adds it and empties the box. A comment started after the change is added with no question. |
+| `vault-item-description-other-vault` | The description draft stays, with the line and the new vault's own description under it. Save asks: Cancel writes nothing and keeps the draft. With the folder set back, the line goes and the draft is still there; on the second vault again, Overwrite writes it. |
+
 Sessions and items, both ways (SA-437, the guide's "Sessions and items"), in a block of their own at the end of the area.
 The seed adds a project `LINK` whose seven to-do items (LINK-1 to LINK-7) each have an assignee `core-worker@<branch>`
 and a `branch` link, so their keys are known before the seed runs and none is ready, in progress or closed; LINK-1

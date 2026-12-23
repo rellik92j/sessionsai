@@ -1170,7 +1170,8 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     // answer is the signal; the longer deadline only says how long a stuck write gets before the test names it.
     const edit = async (msg) => {
       const before = results().length;
-      panel.onMessage(msg);
+      // The page sends the vault each text was started in (SA-482): the one its state named.
+      panel.onMessage({ root: itemState('DEMO-1').state.root, ...msg });
       await waitFor(() => results().slice(before).some((r) => r.op === opOf(msg.type)), `the answer to ${msg.type}`, VAULT_WAIT_MS);
     };
     let modal;

@@ -10,7 +10,7 @@
 // key, never by total counts.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { assert, clickCardAction, events, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor } from '../harness.mjs';
@@ -819,10 +819,166 @@ const scenarios = [
     },
   },
   ...commentScenarios(),
+  ...otherVaultScenarios(),
   ...sessionLinkScenarios(),
   ...startWorkerScenarios(),
   ...workerWorktreeScenarios(),
 ];
+
+// ---------- a draft and a change of vault (SA-482) ----------
+
+/**
+ * A second throwaway vault whose only item is DEMO-1, a key the seeded vault has too. Each call makes its own folder, so
+ * one that `removeOtherVault` had to leave behind is never in the way.
+ */
+const OTHER_SUMMARY = 'E2E other vault item';
+async function makeOtherVault(ctx) {
+  const { VaultService } = require(HOST);
+  const dir = mkdtempSync(path.join(ctx.s.dir, 'vault-view-other-'));
+  const svc = new VaultService({ log: () => undefined });
+  try {
+    await svc.init(dir);
+    await svc.createProject({ key: 'DEMO', name: 'Other vault' });
+    await svc.createItem({ project: 'DEMO', summary: OTHER_SUMMARY, description: 'The other vault\'s text' });
+  } finally {
+    await svc.stopWatching();
+  }
+  writeFileSync(path.join(dir, 'PROTOCOL.md'), '# Synthetic protocol for the end-to-end tests\n');
+  return dir;
+}
+
+/**
+ * Removes a second vault. The extension can still be using the folder just after the setting moves off it, and Windows
+ * then refuses with an EPERM that rmSync's own `maxRetries` does not wait out, so this tries for up to 10 seconds.
+ * It never throws: called from a `finally`, that would hide the scenario's own error.
+ */
+async function removeOtherVault(dir) {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch {
+      // Still in use. Past the deadline it stays; the sandbox goes at the end of the run.
+      if (Date.now() >= deadline) return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+}
+
+/** DEMO-1's file in a vault, as text. */
+const demoOne = (dir) => readFileSync(path.join(dir, 'items', 'DEMO-1.md'), 'utf8');
+
+/**
+ * Opens DEMO-1's panel on the seeded vault and runs `type(frame)`, then points the folder setting at the other vault
+ * and runs `then(frame, other)` once the panel shows its DEMO-1. The seeded DEMO-1 must be unchanged at the end.
+ */
+async function withDraftAcrossVaults(ctx, type, then) {
+  const other = await makeOtherVault(ctx);
+  const seeded = demoOne(vaultDir(ctx.s));
+  try {
+    await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+      await openItemFromPalette(ctx, 'DEMO-1');
+      const frame = await itemPanel(ctx, 'DEMO-1');
+      await type(frame);
+      await withSetting(ctx, FOLDER, other, async () => {
+        await waitFor('the panel to show the other vault\'s DEMO-1', async () => (await frame.$eval('h1.summary', (el) => el.textContent).catch(() => '')) === OTHER_SUMMARY, 20_000);
+        await then(frame, other);
+      });
+    });
+    assert(demoOne(vaultDir(ctx.s)) === seeded, 'the seeded DEMO-1 was changed');
+  } finally {
+    await removeOtherVault(other);
+  }
+}
+
+/** The line under an editor that says its text was started in another vault, or ''. */
+const vaultNote = (frame, field) => frame.$eval(`[data-other-vault="${field}"]`, (el) => el.textContent.trim()).catch(() => '');
+
+function otherVaultScenarios() {
+  return [
+    {
+      name: 'vault-item-comment-other-vault',
+      prompt: 'E2E vault item comment other vault',
+      async run(ctx) {
+        const body = 'Typed for the seeded vault';
+        await withDraftAcrossVaults(
+          ctx,
+          async (frame) => {
+            await frame.fill('.comment-input', body);
+            assert((await vaultNote(frame, 'comment')) === '', 'the box names another vault before the folder changed');
+          },
+          async (frame, other) => {
+            assert((await frame.inputValue('.comment-input')) === body, 'the typed comment was lost');
+            const before = demoOne(other);
+            const ask = async () => {
+              await frame.press('.comment-input', 'Control+Enter');
+              return modal(ctx, 'This comment was started for DEMO-1 in another vault').catch(() => {
+                throw new Error(`no question was asked; the other vault's item ${demoOne(other).includes(body) ? 'has' : 'does not have'} the comment`);
+              });
+            };
+            const box = await ask();
+            assert((await box.innerText()).includes(OTHER_SUMMARY), 'the question does not name the item the comment would go to');
+            await box.locator('.monaco-button', { hasText: /^Cancel$/ }).click();
+            await waitFor('the box to take typing again', () => frame.$eval('.comment-input', (el) => !el.readOnly), 10_000);
+            assert(demoOne(other) === before, 'Cancel added the comment');
+            assert((await frame.inputValue('.comment-input')) === body, 'Cancel lost the comment');
+            assert((await vaultNote(frame, 'comment')).includes(vaultDir(ctx.s)), `the note under the box says "${await vaultNote(frame, 'comment')}"`);
+
+            await (await ask()).locator('.monaco-button', { hasText: /^Add Here$/ }).click();
+            await waitFor('the comment in the other vault', () => demoOne(other).includes(body), 15_000);
+            await waitFor('the box to empty, and the note to go', async () => (await frame.inputValue('.comment-input')) === '' && (await vaultNote(frame, 'comment')) === '', 15_000);
+            // Text started now is this vault's.
+            await frame.fill('.comment-input', 'Typed for the other vault');
+            assert((await vaultNote(frame, 'comment')) === '', 'a comment started here is said to be another vault\'s');
+            await frame.press('.comment-input', 'Control+Enter');
+            await waitFor('the second comment, unasked', () => demoOne(other).includes('Typed for the other vault'), 15_000);
+          },
+        );
+      },
+    },
+    {
+      name: 'vault-item-description-other-vault',
+      prompt: 'E2E vault item description other vault',
+      async run(ctx) {
+        const draft = 'A draft for the seeded vault';
+        await withDraftAcrossVaults(
+          ctx,
+          async (frame) => {
+            await frame.click('[data-edit="description"]');
+            await frame.fill('.desc-input', draft);
+          },
+          async (frame, other) => {
+            assert((await frame.inputValue('.desc-input')) === draft, 'the draft was lost');
+            const before = demoOne(other);
+            const ask = async () => {
+              await frame.click('[data-editor="save-description"]');
+              return modal(ctx, 'This description was started for DEMO-1 in another vault');
+            };
+            await (await ask()).locator('.monaco-button', { hasText: /^Cancel$/ }).click();
+            await waitFor('the kept-draft note', async () => /your draft is kept/.test(await frame.$eval('.desc-editor .editor-note', (el) => el.textContent).catch(() => '')), 10_000);
+            assert(demoOne(other) === before, 'Cancel wrote the description');
+            assert((await frame.inputValue('.desc-input')) === draft, 'Cancel lost the draft');
+            assert((await vaultNote(frame, 'description')).includes(vaultDir(ctx.s)), `the note under the editor says "${await vaultNote(frame, 'description')}"`);
+            assert(/The other vault's text/.test(await frame.$eval('.on-disk', (el) => el.textContent).catch(() => '')), 'this vault\'s description does not show under the editor');
+
+            // Back on the seeded vault, the draft is that vault's again.
+            await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+              await waitFor('the note to go, back on the seeded vault', async () => (await frame.$('.desc-input')) && (await vaultNote(frame, 'description')) === '' && !(await frame.$('.on-disk')), 20_000);
+              assert((await frame.inputValue('.desc-input')) === draft, 'the draft was lost on the way back');
+            });
+            await withSetting(ctx, FOLDER, other, async () => {
+              await waitFor('the note to come back', async () => (await vaultNote(frame, 'description')) !== '', 20_000);
+              await (await ask()).locator('.monaco-button', { hasText: /^Overwrite$/ }).click();
+              await waitFor('the draft in the other vault', () => demoOne(other).includes(draft), 15_000);
+              await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 15_000);
+            });
+          },
+        );
+      },
+    },
+  ];
+}
 
 // ---------- comments and the write lock (SA-454) ----------
 // Each on a throwaway item (withThrowaway), so a comment, which cannot be removed, goes when the item does.
