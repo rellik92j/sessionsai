@@ -2,7 +2,7 @@
 // loaded by the page as is).
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { besideEdited, columnToggle, dropOn, menuPoint, nextOnBoard, nextSort, opensMenuOnMac, parentToggle, visibleBoard, visibleRows } = require('../media/vaultTabRows.js');
+const { besideEdited, columnToggle, dropOn, foldName, isLater, isOverdue, keepReporter, menuPoint, nextOnBoard, nextSort, opensMenuOnMac, parentToggle, passesFilters, today, visibleBoard, visibleRows } = require('../media/vaultTabRows.js');
 
 const CLOSED = new Set(['done', 'disregard']);
 /** key -> row, from [key, status] pairs. */
@@ -21,13 +21,62 @@ test('a heading goes one way, then the other, then unsorted', () => {
     for (let i = 0; i < 4; i++) seen.push((sort = nextSort(sort, column, group))?.dir ?? null);
     return seen;
   };
-  for (const c of ['key', 'type', 'summary', 'priority', 'assignee', 'category']) {
+  for (const c of ['key', 'type', 'summary', 'priority', 'due', 'assignee', 'category']) {
     assert.deepEqual(clicks(c, 'status'), ['asc', 'desc', null, 'asc'], c);
   }
   assert.deepEqual(clicks('updated', 'none'), ['desc', 'asc', null, 'desc'], 'Updated: newest first');
   assert.deepEqual(clicks('status', 'none'), ['asc', 'desc', null, 'asc']);
   assert.deepEqual(clicks('status', 'status'), ['desc', 'asc', null, 'desc'], 'the first click turns the groups round');
   assert.deepEqual(nextSort({ column: 'key', dir: 'desc' }, 'type', 'none'), { column: 'type', dir: 'asc' }, 'another column starts again');
+});
+
+// ---------- the filters and what is overdue (SA-521) ----------
+
+const DAY = '2026-05-10';
+
+test('today is the local day, written as the vault writes days', () => {
+  assert.equal(today(new Date(2026, 0, 5, 0, 1)), '2026-01-05');
+  assert.equal(today(new Date(2026, 11, 31, 23, 59)), '2026-12-31');
+});
+
+test('overdue: open and due before today', () => {
+  const due = (dueDate, closed = false) => isOverdue({ dueDate, closed }, DAY);
+  assert.equal(due('2026-05-09'), true);
+  assert.equal(due('2025-12-31'), true);
+  assert.equal(due(DAY), false, 'due today');
+  assert.equal(due('2026-05-11'), false);
+  assert.equal(due(undefined), false);
+  assert.equal(due('2026-05-09', true), false, 'done or disregarded');
+});
+
+test('later: still to do, with a start after today', () => {
+  const later = (startDate, status = 'todo') => isLater({ startDate, status }, DAY);
+  assert.equal(later('2026-05-11'), true);
+  assert.equal(later(DAY), false, 'starts today');
+  assert.equal(later('2026-05-09'), false);
+  assert.equal(later(undefined), false);
+  for (const status of ['in_progress', 'in_review', 'blocked', 'done', 'disregard']) assert.equal(later('2026-05-11', status), false, status);
+});
+
+test('the filters combine, and none of them on passes everything', () => {
+  const row = { type: 'bug', reporter: ' John Doe ', status: 'todo', startDate: '2026-06-01' };
+  const passes = (filters) => passesFilters(row, { types: null, reporter: null, hideLater: false, day: DAY, ...filters });
+  assert.equal(passes({}), true);
+  assert.equal(passesFilters({ type: 'task', status: 'todo' }, { types: null, reporter: null, hideLater: true, day: DAY }), true);
+  assert.equal(passes({ types: ['task', 'bug'] }), true);
+  assert.equal(passes({ types: ['task'] }), false);
+  assert.equal(passes({ reporter: foldName('JOHN doe') }), true, 'any case');
+  assert.equal(passes({ reporter: 'john' }), false, 'the whole name');
+  assert.equal(passesFilters({ type: 'bug', status: 'todo' }, { types: null, reporter: 'john doe', hideLater: false, day: DAY }), false, 'no reporter');
+  assert.equal(passes({ hideLater: true }), false);
+  assert.equal(passes({ types: ['bug'], reporter: 'john doe' }), true);
+  assert.equal(passes({ types: ['bug'], reporter: 'someone' }), false);
+});
+
+test('a chosen reporter stays while the vault has that person, however spelled', () => {
+  assert.equal(keepReporter('john doe', ['Amy', 'JOHN DOE']), 'john doe');
+  assert.equal(keepReporter('john doe', ['Amy']), null);
+  assert.equal(keepReporter(null, ['Amy']), null);
 });
 
 test('by status: closed groups are collapsed until opened, and a group counts what passes', () => {

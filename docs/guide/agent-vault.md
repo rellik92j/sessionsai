@@ -68,28 +68,38 @@ To see every item of the vault in one wide list, click the table icon in the **A
 
 The tab opens as a list. **List** and **Cards** at its top change between that and [the items as cards](#the-items-as-cards).
 
-The columns are **Key**, **Type**, **Summary**, **Status**, **Priority**, **Assignee**, **Category** and **Updated**, which says how long ago the item last changed. An item that waits on others has the **waiting on N** chip after its summary, and a ready item has **Start a Worker** at the end of its row.
+The columns are **Key**, **Type**, **Summary**, **Status**, **Priority**, **Due**, **Assignee**, **Category** and **Updated**, which says how long ago the item last changed. An open item whose due date has passed is overdue: its date is red, with a warning icon. A done or disregarded item never is. An item that waits on others has the **waiting on N** chip after its summary, and a ready item has **Start a Worker** at the end of its row.
 
-- **Sort:** click a column's heading to sort by it, click it again to sort the other way, and a third time to go back to the vault's own order. **Updated** starts with the newest. **Type**, **Status** and **Priority** sort in their usual order, such as highest to lowest, not alphabetically. Items with nothing in the column come last.
+- **Sort:** click a column's heading to sort by it, click it again to sort the other way, and a third time to go back to the vault's own order. **Updated** starts with the newest, and **Due** with the earliest date. **Type**, **Status** and **Priority** sort in their usual order, such as highest to lowest, not alphabetically. Items with nothing in the column come last, whichever way you sort.
 - **Group by:** the tab opens grouped by **Status**, like the view. Sorting then works inside each group, and sorting by **Status** turns the groups around. **Parent** puts each item under its parent, and sorts the items under one parent among themselves. **None** is one plain list.
 - **Done and disregarded items:** grouped by status, **Done** and **Disregard** start collapsed. Otherwise these items are hidden until you click **Show done and disregarded**. If a filter also matches hidden ones, a line says how many, with **Show**.
-- **Filter:** the filter box and the project chips work as they do in the view. Grouped by **Parent**, an item that shows keeps the parents above it. A parent that doesn't match the filter, or is done, is dimmed: it shows for context and isn't counted.
+- **Filter:** the filter box and the project chips work as they do in the view, and the tab has [more filters](#filtering-by-type-reporter-and-start-date). Grouped by **Parent**, an item that shows keeps the parents above it. A parent that doesn't match the filter, or is done, is dimmed: it shows for context and isn't counted.
 - **Open an item:** click its row, or press **Enter** on it. The arrow keys, **Home**, **End**, **Page Up** and **Page Down** move between rows. **Left** and **Right** close and open a group or a parent, and **Tab** goes from a ready row to its **Start a Worker** button.
 - **Change an item:** right-click its row. See [Changing an item from its row or card](#changing-an-item-from-its-row-or-card).
 
 In a narrow tab, Type, Status and Priority show only their icons, and Assignee only the role. Hover over one for its name. In a very narrow tab the list scrolls sideways.
 
-The tab follows the vault as agents write to it and keeps your place, sort and filter. It reads the vault only while it is showing. When you come back to it from another tab, it shows the rows it had, with "Updating…", until it has read the vault again. Closing the tab forgets the sort, grouping and filter. If there is no vault to show, the tab says why, with the same buttons as the view.
+The tab follows the vault as agents write to it and keeps your place, sort and filter. It reads the vault only while it is showing. When you come back to it from another tab, it shows the rows it had, with "Updating…", until it has read the vault again. Closing the tab forgets the sort, grouping and filters. If there is no vault to show, the tab says why, with the same buttons as the view.
+
+### Filtering by type, reporter and start date
+
+The vault's editor tab has these filters beside the project chips, for the list and the cards alike:
+
+- **Type:** click **Epic**, **Story**, **Task**, **Bug** or **Subtask** to show only that type, and another to show it too. Click one again to stop showing it. With none chosen, every type shows. Only the types your vault has are offered.
+- **Reporter:** pick a name to show only what that person or agent asked for. Names that differ only in capital letters count as one. The list isn't there if no item has a reporter.
+- **Hide later:** hides items in **To Do** whose start date is after today. They come back by themselves on that day. An item that is already in progress, in review or blocked still shows, whatever its start date.
+
+An item has to match every filter you set, the text and the projects included. While any is on, the count reads like "3 of 40 items", with **Clear Filters** beside it to clear them all. If nothing matches, the tab says the filters are why. If the last item of a type or reporter you chose goes from the vault, that choice is dropped.
 
 ### The items as cards
 
 Click **Cards** at the top of the vault's editor tab to see the items as cards, in one column per status: **To Do**, **In Progress**, **In Review**, **Blocked**, **Done** and **Disregard**. The columns and the order of the cards in them are the same as on the vault app's board.
 
-A card shows the item's key, type, priority, summary, assignee and labels, and the **waiting on N** chip if it waits on others. It names two labels; hover over the **+N** after them for the rest. A ready item's card has a green edge, a **Ready** chip and the **▷** button, which starts a worker on it.
+A card shows the item's key, type, priority, summary, assignee, due date and labels, and the **waiting on N** chip if it waits on others. An overdue item's date has a warning icon, as in the list. A card names two labels; hover over the **+N** after them for the rest. A ready item's card has a green edge, a **Ready** chip and the **▷** button, which starts a worker on it.
 
 - **Columns:** **Done** and **Disregard** start collapsed, showing how many items they hold. Click a column's heading to open or collapse it. The list's groups are not affected.
 - **Lane per project:** with more than one project, this button gives each project's cards a lane of their own, under the project's name. A collapsed column then says in each lane how many items it holds there.
-- **Filter:** the filter box and the project chips are the list's own, and keep what you chose when you change between the two. Each column's number counts the items that match.
+- **Filter:** the filters are the list's own, and keep what you chose when you change between the two. Each column's number counts the items that match.
 - **Open an item:** click its card, or press **Enter** on it. **Up** and **Down** move through a column, up to its heading, where **Enter** opens or collapses the column. **Left** and **Right** go to the column beside it: to the card level with yours, or to the heading if there is no card there. **Home**, **End**, **Page Up** and **Page Down** move within the column, and **Tab** goes from a ready card to its **▷** button.
 - **Change an item:** right-click its card. See [Changing an item from its row or card](#changing-an-item-from-its-row-or-card).
 - **Change its status:** drag its card to another column. See [Dragging a card to another column](#dragging-a-card-to-another-column).
