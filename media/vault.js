@@ -39,6 +39,12 @@
   const { focusables, redraw, reveal } = keepPlace({ list: $list, row: '.row[data-key]', header: '.group-header' });
   /** Redraws the list, keeping the focused row (or header) focused and its place on screen, and the scroll position. */
   const render = () => redraw(draw);
+  /** Moves the keyboard to a row or header for a key the user pressed, scrolling the list just far enough to show it. */
+  function focusRow(el) {
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    reveal(el);
+  }
 
   const isCollapsed = (key, closed) => (key in collapsed ? collapsed[key] : !!closed);
 
@@ -121,7 +127,7 @@
       setQuery('');
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
-      focusables()[0]?.focus({ preventScroll: true });
+      focusRow(focusables()[0]);
     }
   });
   document.getElementById('clear').addEventListener('click', () => {
@@ -193,17 +199,15 @@
       const open = header.getAttribute('aria-expanded') === 'true';
       e.preventDefault();
       if (el !== header) {
-        if (e.key === 'ArrowLeft') header.focus({ preventScroll: true });
+        if (e.key === 'ArrowLeft') focusRow(header);
       } else if ((e.key === 'ArrowLeft') === open) {
         header.click();
       }
       return;
     } else return;
     e.preventDefault();
-    if (next) {
-      next.focus({ preventScroll: true });
-      if (next !== $q) reveal(next);
-    }
+    if (next === $q) $q.focus({ preventScroll: true });
+    else focusRow(next);
   });
 
   $list.addEventListener(
