@@ -175,12 +175,13 @@ const firstLine = (err: unknown) => (err instanceof Error ? err.message : String
 export const isClosed = (status: string | undefined): boolean => status === 'done' || status === 'disregard';
 
 /**
- * The status of each item in `keys` as it is on disk now, undefined for one the vault does not have. Each is looked up
- * by its key after the re-read.
+ * The status of each item in `keys` as it is on disk now, undefined for one the vault does not have. The snapshot
+ * re-reads the vault and holds every item in it.
  */
-export async function freshStatuses(host: { snapshot(): Promise<unknown>; item(key: string): { status: string } | undefined }, keys: readonly string[]): Promise<Map<string, string | undefined>> {
-  await host.snapshot();
-  return new Map(keys.map((k) => [k, host.item(k)?.status]));
+export async function freshStatuses(host: { snapshot(): Promise<{ items: ReadonlyArray<{ key: string; status: string }> }> }, keys: readonly string[]): Promise<Map<string, string | undefined>> {
+  const { items } = await host.snapshot();
+  const statuses = new Map(items.map((i) => [i.key, i.status]));
+  return new Map(keys.map((k) => [k, statuses.get(k)]));
 }
 
 /** Branch names that finished work ends up in, beside each remote's default branch. */
