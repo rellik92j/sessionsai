@@ -160,7 +160,7 @@ async function withOutsideWriter(s, fn, dir = vaultDir(s)) {
 const coreReady = (s) => withOutsideWriter(s, async (svc) => svc.listItems({ ready: true, sort: 'work', limit: 500 }).items.map((i) => i.key));
 
 /** Shows the Agent Vault view (SessionsAI: Focus on Agent Vault View) and returns its webview frame. */
-async function vaultView(ctx) {
+export async function vaultView(ctx) {
   for (const f of ctx.page.frames()) {
     if (!f.isDetached() && (await f.$(PAGE).catch(() => null)) && (await f.evaluate(() => document.visibilityState === 'visible').catch(() => false))) return f;
   }
@@ -754,11 +754,12 @@ const scenarios = [
         const frame = await vaultView(ctx);
         await waitFor('the no-folder state', async () => /No agent vault folder is set/.test(await frame.$eval(PAGE, (el) => el.textContent)), 15_000);
         assert(!(await frame.isVisible('#q')), 'the filter shows with no vault');
-        // The welcome (SA-452): Pick Vault Folder… first. Not clicked: it opens the OS folder dialog, which the runner
-        // cannot drive; the activation test covers what it writes.
+        // The welcome (SA-452): Pick Vault Folder… first. Not clicked: it opens the OS folder dialog; the activation test
+        // covers what it writes. Create Agent Vault… beside it is the vault-create area's.
         const pick = await frame.$('[data-action="pickFolder"]');
         assert(pick && (await pick.isVisible()), 'no Pick Vault Folder… button');
         assert(/Pick Vault Folder…/.test(await pick.textContent()), `the pick button says ${await pick.textContent()}`);
+        assert(await frame.isVisible('[data-action="pickFolder"] + [data-action="createVault"]'), 'no Create Agent Vault… button beside it');
         await frame.click('[data-action="openSetting"]');
         const settings = ctx.page.locator('.settings-editor');
         await settings.waitFor({ state: 'visible', timeout: 10_000 });
@@ -1265,7 +1266,7 @@ async function makeOtherVault(ctx) {
  * then refuses with an EPERM that rmSync's own `maxRetries` does not wait out, so this tries for up to 10 seconds.
  * It never throws: called from a `finally`, that would hide the scenario's own error.
  */
-async function removeOtherVault(dir) {
+export async function removeOtherVault(dir) {
   const deadline = Date.now() + 10_000;
   for (;;) {
     try {
@@ -2913,6 +2914,7 @@ function vaultTabScenarios() {
           const none = await vaultTab(ctx, '[data-action="pickFolder"]', 'the no-folder state');
           assert(/No agent vault folder is set/.test(await none.$eval(TAB, (el) => el.textContent)), 'the welcome does not say no folder is set');
           assert(!(await none.isVisible('#q')) && (await tabKeys(none)).length === 0, 'the filter or rows show with no vault');
+          assert(await none.isVisible('[data-action="pickFolder"] + [data-action="createVault"]'), 'no Create Agent Vault… button');
           await withSetting(ctx, FOLDER, dir, async () => {
             const refused = await vaultTab(ctx, '.empty .codicon-warning', 'the not-a-vault state');
             const text = await refused.$eval(TAB, (el) => el.textContent);
@@ -3724,6 +3726,18 @@ async function viewKeyboardOn(ctx, frame, want, what) {
   await becomes(`the keyboard ${what}`, on, want);
 }
 
+/**
+ * The time a person takes to act on a row's menu or picker that just opened. When it closes within about 270 ms, VS Code
+ * now and then leaves the keyboard on the webview's outer frame (2 of 102 tries; none of 102 at 400 ms or more): SA-538.
+ */
+const asAPersonWould = () => new Promise((r) => setTimeout(r, 500));
+
+/** Escape in a row's picker, no sooner after it opened than a person would press it. */
+async function escapePicker(ctx) {
+  await asAPersonWould();
+  await ctx.page.keyboard.press('Escape');
+}
+
 /** Opens the menu with Shift+F10 on the row that has the keyboard, and picks `label`. */
 async function menuByKey(ctx, label) {
   await ctx.page.keyboard.press('Shift+F10');
@@ -3756,7 +3770,7 @@ function vaultRowEditScenarios() {
           await frame.focus(row);
           await menuByKey(ctx, 'Change Priority…');
           await pickerRows(ctx, 'Priority of SA-12');
-          await ctx.page.keyboard.press('Escape');
+          await escapePicker(ctx);
           await viewKeyboardOn(ctx, frame, 'ready/SA-12', 'after Escape in the picker');
           assert((await itemOf(write, 'SA-12')).priority === 'medium', 'a priority was written after Escape');
 
@@ -3812,7 +3826,7 @@ function vaultRowEditScenarios() {
           await pickerRows(ctx, 'Assignee of SA-3');
           await pickRow(ctx, 'Someone else…');
           await inputBox(ctx, 'Assignee of SA-3');
-          await ctx.page.keyboard.press('Escape');
+          await escapePicker(ctx);
           await viewKeyboardOn(ctx, frame, 'todo/SA-3', 'after the box was given up');
           await menuByKey(ctx, 'Assign…');
           await pickerRows(ctx, 'Assignee of SA-3');
@@ -3849,11 +3863,58 @@ function vaultRowEditScenarios() {
           await afterEdit(ctx, frame, 'SA-3 to say High', () => frame.$(`${row} .p-high`));
           await staysInEditor(ctx, frame, 'after a slow save');
 
+          // A late question: the item is read again, which waits for another item's change to be saved, and `meanwhile` runs.
+          const file = await write((svc) => svc.read((v) => v.itemPath('SA-3')));
+          const lateQuestion = async (saving, theirs, meanwhile) => {
+            mkdirSync(lock);
+            try {
+              await rightClick(ctx, frame, viewRow('todo', 'SA-4'), 'Change Priority…');
+              await pickerRows(ctx, 'Priority of SA-4');
+              await asAPersonWould();
+              await pickRow(ctx, saving);
+              await viewKeyboardOn(ctx, frame, 'todo/SA-4', 'while SA-4 is being saved');
+              await rightClick(ctx, frame, row, 'Change Priority…');
+              await pickerRows(ctx, 'Priority of SA-3');
+              writeFileSync(file, readFileSync(file, 'utf8').replace(/^priority: \w+$/m, `priority: ${theirs}`));
+              await asAPersonWould();
+              await pickRow(ctx, 'Highest');
+              await viewKeyboardOn(ctx, frame, 'todo/SA-3', 'while SA-3 is read again');
+              await meanwhile();
+            } finally {
+              rmSync(lock, { recursive: true, force: true });
+            }
+            await modal(ctx, `SA-3's priority changed to ${theirs[0].toUpperCase()}${theirs.slice(1)}`);
+            await asAPersonWould();
+            await ctx.page.keyboard.press('Escape');
+          };
+          await lateQuestion('High', 'low', async () => {
+            await clickEditor(ctx);
+            await waitFor('the editor to have the keyboard before the question', () => editorHasFocus(ctx), 5_000);
+          });
+          await staysInEditor(ctx, frame, 'after a late question');
+          assert((await itemOf(write, 'SA-3')).priority === 'low', 'a priority was written after Escape in the question');
+
+          // Still in the view, with another row's menu open, which the question closes.
+          await lateQuestion('Low', 'high', async () => {
+            await frame.click(viewRow('todo', 'SA-6'), { button: 'right' });
+            await openMenu(ctx);
+            await asAPersonWould();
+          });
+          await viewKeyboardOn(ctx, frame, 'todo/SA-6', "after a late question closed another row's menu");
+
+          // And with the Command Palette open, from the row.
+          const palette = async () => (await quickInput(ctx).isVisible()) && (await quickInput(ctx).locator('.quick-input-box input').first().inputValue()).startsWith('>');
+          await lateQuestion('High', 'low', async () => {
+            await ctx.page.keyboard.press('F1');
+            await waitFor('the Command Palette from the view', palette, 5_000);
+            await asAPersonWould();
+          });
+          await viewKeyboardOn(ctx, frame, 'todo/SA-3', 'after a late question closed the Command Palette');
+
           // The Command Palette over the picker stays open.
           await rightClick(ctx, frame, row, 'Change Priority…');
           await pickerRows(ctx, 'Priority of SA-3');
           await ctx.page.keyboard.press('F1');
-          const palette = async () => (await quickInput(ctx).isVisible()) && (await quickInput(ctx).locator('.quick-input-box input').first().inputValue()).startsWith('>');
           await waitFor('the Command Palette', palette, 5_000);
           await new Promise((r) => setTimeout(r, 1_200));
           assert((await palette()) && !(await frame.evaluate(() => document.hasFocus())), 'the view took the keyboard from the Command Palette');
@@ -3892,7 +3953,7 @@ function vaultRowEditScenarios() {
           await write((svc) => svc.transition('SA-8', 'blocked'));
           await pickRow(ctx, 'Done');
           await pickerRows(ctx, 'Move SA-8 from Blocked');
-          await ctx.page.keyboard.press('Escape');
+          await escapePicker(ctx);
           await viewKeyboardOn(ctx, frame, 'blocked/SA-8', 'on the row where the other writer moved it');
           assert((await itemOf(write, 'SA-8')).status === 'blocked', 'a move was written after the item moved');
 
@@ -4461,7 +4522,7 @@ async function inputBox(ctx, title) {
 /** The editor tabs whose label has `text`. */
 const tabs = (ctx, text) => ctx.page.locator('.part.editor .tabs-container .tab', { hasText: text });
 
-const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
+export const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
 
 /** The item panel's frame for `key`, once it shows the item. */
 function itemPanel(ctx, key) {
@@ -4469,7 +4530,7 @@ function itemPanel(ctx, key) {
 }
 
 /** Runs the palette command whose label has `label`. */
-async function runCommand(ctx, label) {
+export async function runCommand(ctx, label) {
   await openCommandPalette(ctx.page);
   await ctx.page.keyboard.type(label);
   const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: label }).first();

@@ -154,6 +154,11 @@
         "icon": "$(table)"
       },
       {
+        "command": "claudeSessions.vault.create",
+        "title": "Create Agent Vault…",
+        "category": "SessionsAI"
+      },
+      {
         "command": "claudeSessions.vault.openItem",
         "title": "Open Agent Vault Item…",
         "category": "SessionsAI"
