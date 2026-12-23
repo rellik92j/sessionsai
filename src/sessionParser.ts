@@ -1665,7 +1665,8 @@ export const chainParent = (r: any): string | undefined => {
  * task notification, a hand-back, another session's message or idle notice, a wakeup); undefined for a record that goes
  * on with the turn it is in (a reply, a tool result, a compact summary, a skill's load, a hook's feedback). Claude Code
  * marks a record that starts a turn with `turnOrigin` and `turnPosition`, and one that only goes with it with
- * `turnCompanion` (docs/dev/rewind-and-checkpoints.md section 7).
+ * `turnCompanion`. Before those fields, `promptSource: "system"` or a `wakeupSource` says that Claude Code, not the
+ * user, sent the record as a prompt (docs/dev/rewind-and-checkpoints.md section 7).
  */
 const startsTurn = (r: any): 'prompt' | 'other' | undefined => {
   if (r.type !== 'user' || r.isCompactSummary) {
@@ -1682,10 +1683,10 @@ const startsTurn = (r: any): 'prompt' | 'other' | undefined => {
     return undefined;
   }
   const origin = r.origin?.kind;
-  if (r.turnOrigin || r.turnPosition || (typeof origin === 'string' && origin !== 'human')) {
+  if (r.turnOrigin || r.turnPosition || r.promptSource === 'system' || r.wakeupSource || (typeof origin === 'string' && origin !== 'human')) {
     return 'other';
   }
-  // Older logs carry none of those fields: the text says what it is.
+  // A record with none of those fields: the text says what it is.
   if (r.isMeta) {
     return parsePeerRecord(r) || parseAgentMessage(r) ? 'other' : undefined;
   }

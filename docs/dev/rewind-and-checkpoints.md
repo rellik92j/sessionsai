@@ -335,11 +335,20 @@ Probed on `2.1.354` (haiku, a new throwaway folder per case, Chat here's flags, 
 
 So Code Only sends the dry run and the restore with the uuid of the record that started the turn (`turnPrompt`), found
 by following `parentUuid` (`logicalParentUuid` across a compact boundary), and never with an earlier prompt's. The local
-logs (2.1.28x to 2.1.354) mark which records start a turn:
+logs (2.1.219 to 2.1.354) mark which records start a turn:
 
 - A record that starts one has `turnOrigin` (`sdk`, `human`, `peer`, `task_notification`, `scheduled` for a wakeup,
   `system` for another session's idle notice) and `turnPosition`. A wakeup and an idle notice are `isMeta` records with
-  no `origin` and no snapshot, so `turnOrigin` is what tells that they start a turn.
+  no `origin` and no snapshot, so these fields are what tells that they start a turn.
+- Records before about 2.1.281, and some later task notifications (up to 2.1.347), have neither. `promptSource: "system"`
+  or a `wakeupSource` on a meta record then says the same: Claude Code sent it as a prompt, so it starts a turn with no
+  checkpoint. No local log has a wakeup or idle notice without `turnOrigin`, so this is a guard, tested on made-up
+  records. Of the local records that only go on with a turn (compact summaries, skill loads, reminders, a typed
+  command's text), none carries either field. The logs hold no hook feedback record, so that one is not checked.
+- With none of those fields, an `origin` other than `human` or the text itself (`<task-notification>`, `<bash-input>`,
+  another session's message, an agent's report) says that no prompt started the turn. A meta record with nothing to
+  go by goes on with the turn it follows. One such record was seen, the "Continue from where you left off." of a session
+  resumed after its turn was cut off (2.1.220), and that does carry on the cut turn.
 - A meta record that only goes with the turn it is in (a typed command's or skill's text, a reminder) has
   `turnCompanion: true`, or the `sourceToolUseID` of a skill Claude loaded.
 - A compact summary carries the running turn's `turnOrigin` and `turnPosition`, but starts none.

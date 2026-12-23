@@ -2856,7 +2856,7 @@ setInterval(() => {}, 1000);
       assert.ok(m, `no mid-turn Rewind button on "${text}"`);
       return { uuid: m[1], turnPrompt: m[2] ?? '' };
     };
-    const press = (b, turnPromptText) => panel.onMessage({ command: 'chatRewind', ...b, seen: '5a418000-0000-4000-8000-0000000000c8', prompt: 'the message', images: [], midTurn: true, turnPromptText });
+    const press = (b, turnPromptText) => panel.onMessage({ command: 'chatRewind', ...b, seen: '5a418000-0000-4000-8000-0000000000c9', prompt: 'the message', images: [], midTurn: true, turnPromptText });
 
     // Started by a slash command: its record's checkpoint is the one asked for, both times, and the conversation stays.
     const three = buttonOf('Mid-turn three');

@@ -496,14 +496,15 @@ test('SA-408 review: a queued prompt no record repeats still counts beside the t
 });
 
 // SA-418: Code Only on a message taken into a running turn restores the checkpoint of the prompt that started the turn.
-// Record shapes from Claude Code 2.1.354 logs; text, ids and paths made up. Eight messages, each in the turn its text
-// names; the file also has an earlier checkpointed prompt before every turn that no prompt started.
+// Record shapes from Claude Code 2.1.354 logs (the wakeup's from 2.1.341, the idle notice's from 2.1.288); text, ids and
+// paths made up. Nine messages, each in the turn its text names. Every turn that no prompt started comes straight after
+// a prompt's or a command's turn, so a starter the parser misses gives that earlier prompt and fails the test.
 const STARTERS = fixture('mid-turn-turn-starters.jsonl');
 const starts = (log, options) => parseTranscript(log, options).filter((e) => e.midTurn).map((e) => [textOf(e).split(':')[0], e.turnPrompt]);
 
 test('SA-418: a mid-turn message names the prompt or command that started its turn, and none when something else did', () => {
   const checkpoints = STARTERS.split('\n').filter((l) => l.includes('file-history-snapshot')).map((l) => JSON.parse(l).messageId);
-  assert.equal(checkpoints.length, 3);
+  assert.equal(checkpoints.length, 6);
   const [typed, command, compacted] = checkpoints;
   assert.deepEqual(starts(STARTERS), [
     ['Mid-turn one', typed],
@@ -514,20 +515,46 @@ test('SA-418: a mid-turn message names the prompt or command that started its tu
     ['Mid-turn six', undefined],
     ['Mid-turn seven', undefined],
     ['Mid-turn eight', undefined],
+    ['Mid-turn nine', undefined],
   ]);
   // Only a mid-turn message carries it, and never in a subagent's own log.
   assert.ok(parseTranscript(STARTERS).every((e) => e.midTurn || e.turnPrompt === undefined));
   assert.ok(parseTranscript(STARTERS, { sidechain: true }).every((e) => e.turnPrompt === undefined));
 });
 
-test('SA-418: older logs, with no turnOrigin, turnPosition or origin, give the same starting prompts', () => {
-  const older = jsonl(
-    ...STARTERS.trimEnd().split('\n').map((l) => {
-      const { turnOrigin, turnPosition, origin, promptSource, ...r } = JSON.parse(l);
-      return r;
-    }).filter((r) => !r.wakeupSource && !/Mid-turn eight/.test(JSON.stringify(r))),
-  );
-  assert.deepEqual(starts(older), starts(STARTERS).slice(0, 7));
+const without = (...fields) =>
+  jsonl(...STARTERS.trimEnd().split('\n').map((l) => Object.fromEntries(Object.entries(JSON.parse(l)).filter(([k]) => !fields.includes(k)))));
+
+test('SA-418: logs with no turnOrigin or turnPosition give the same starting prompts, wakeups and idle notices included', () => {
+  assert.deepEqual(starts(without('turnOrigin', 'turnPosition')), starts(STARTERS));
+});
+
+test('SA-418: with no field that says so, the text of a notification, a report or a peer message still does', () => {
+  // A wakeup's and an idle notice's text could be anything, so the last two messages have nothing to go by here.
+  const bare = without('turnOrigin', 'turnPosition', 'origin', 'promptSource', 'wakeupSource');
+  assert.deepEqual(starts(bare).slice(0, 7), starts(STARTERS).slice(0, 7));
+});
+
+test('SA-418: any one mark is enough to say a record starts a turn with no prompt, straight after a prompt\'s turn', () => {
+  const record = (content, extra) => ({ ...user('s1', 'r1', content), ...extra });
+  const marks = {
+    turnOrigin: record('Check again.', { isMeta: true, turnOrigin: 'scheduled' }),
+    turnPosition: record('Check again.', { isMeta: true, turnPosition: { promptIndex: 0, turnIndex: 2 } }),
+    promptSource: record('Check again.', { isMeta: true, promptSource: 'system' }),
+    wakeupSource: record('Check again.', { isMeta: true, wakeupSource: 'schedule_wakeup' }),
+    origin: record('Check again.', { isMeta: true, origin: { kind: 'peer' } }),
+    'peer text': record('Another Claude session sent a message:\n<cross-session-message from="uds:sample" name="Helper">\nPlease check.\n</cross-session-message>', { isMeta: true }),
+    'report text': record('Another Claude session sent a message:\n<agent-message from="asample0000000001">\nDone.\n</agent-message>', { isMeta: true }),
+    'notification text': record('<task-notification>\n<task-id>bsample1</task-id>\n<status>completed</status>\n</task-notification>', {}),
+    'terminal command text': record('<bash-input>ls</bash-input>', {}),
+  };
+  const queued = { type: 'attachment', uuid: 'q1', parentUuid: 'r2', attachment: { type: 'queued_command', commandMode: 'prompt', prompt: 'message', source_uuid: 'source-q1' } };
+  const log = (starter) => jsonl(user('u1', null, 'Start.'), reply('r1', 'u1', 'ok'), starter, reply('r2', 's1', 'working'), queued);
+  for (const [mark, starter] of Object.entries(marks)) {
+    assert.deepEqual(starts(log(starter)), [['message', undefined]], mark);
+  }
+  // The same record with no mark goes on with the prompt's turn, so each case above rests on its own mark.
+  assert.deepEqual(starts(log(record('Check again.', { isMeta: true }))), [['message', 'u1']]);
 });
 
 test('SA-418: a skill load or a hook feedback inside a turn does not start one; a record whose parent is unknown has none', () => {
