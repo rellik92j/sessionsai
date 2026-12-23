@@ -12,6 +12,12 @@ export interface VaultItemPickerDeps {
   log: (line: string) => void;
 }
 
+/** Rows the list showed, and the one of them the user was on. */
+interface Shown {
+  rows: SearchRow[];
+  on: SearchRow | undefined;
+}
+
 interface PickerRow extends vscode.QuickPickItem {
   row: SearchRow;
 }
@@ -21,6 +27,27 @@ interface PickerRow extends vscode.QuickPickItem {
  * extension the place of the chosen row, not which row it was.
  */
 const SWAP_MS = 300;
+
+/**
+ * Calls `done` once a choice made on the rows before those just set can no longer come in, and returns what cancels that.
+ * It is not timed from now by the clock: VS Code is sent the rows only when the extension host is next free, and hands
+ * over what was pressed meanwhile only after that. So SWAP_MS starts once the rows are sent, and once it is over, what
+ * already waits to be handled is let in first.
+ */
+function afterSwap(done: () => void): () => void {
+  let immediate: NodeJS.Immediate | undefined;
+  let timer = setTimeout(() => {
+    timer = setTimeout(() => {
+      immediate = setImmediate(() => {
+        timer = setTimeout(done, 0);
+      });
+    }, SWAP_MS);
+  }, 0);
+  return () => {
+    clearTimeout(timer);
+    clearImmediate(immediate);
+  };
+}
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -56,15 +83,19 @@ export class VaultItemPicker {
   open(): Promise<void> {
     this.close?.();
     const { host, openItem, log } = this.deps;
-    const hold = host.acquire();
     const qp = vscode.window.createQuickPick<PickerRow>();
+    const hold = host.acquire();
     let list = this.last;
     let reading = true;
     /** The full key Enter was pressed on while the vault was being read. */
     let waiting: string | undefined;
     let rows: SearchRow[] = [];
-    /** Set when the list changed by itself: the rows until then, the key of the one the user was on, and until when. */
-    let swapped: { rows: SearchRow[]; on: string | undefined; until: number } | undefined;
+    /**
+     * Set when the list changed by itself, until no choice made before that can come in: what it showed since, the
+     * newest last, and the places VS Code said the user moved to since.
+     */
+    let swapped: { shown: Shown[]; moves: Set<number> } | undefined;
+    let cancelSwap: (() => void) | undefined;
     /** The row the user had moved to went away, and no other has been moved to since. */
     let gone = false;
     let finished = false;
@@ -77,6 +108,7 @@ export class VaultItemPicker {
         return;
       }
       finished = true;
+      cancelSwap?.();
       if (this.close === finish) {
         this.close = undefined;
       }
@@ -103,7 +135,9 @@ export class VaultItemPicker {
       }
       const on = qp.activeItems[0]?.row;
       const moved = !typed && (gone || (on !== undefined && on.key !== rows[0]?.key));
-      swapped = typed || !rows.length ? undefined : { rows, on: on?.key, until: Date.now() + SWAP_MS };
+      cancelSwap?.();
+      // Within an earlier change, the place VS Code last named may be one in the rows before it: that is not taken over.
+      const before = typed || !rows.length ? undefined : (swapped ?? { shown: [{ rows, on }], moves: new Set<number>() });
       rows = next;
       const items = rows.map((row): PickerRow => ({
         label: row.label,
@@ -115,6 +149,8 @@ export class VaultItemPicker {
       }));
       const active = moved ? items.find((i) => i.row.key !== undefined && i.row.key === on?.key) : items[0];
       gone = moved && !active;
+      swapped = before && { shown: [...before.shown, { rows, on: active?.row }], moves: before.moves };
+      cancelSwap = swapped && afterSwap(() => (swapped = undefined));
       qp.items = items;
       // Always said, or VS Code would put the user on the first row when theirs is gone.
       qp.activeItems = active ? [active] : [];
@@ -123,17 +159,20 @@ export class VaultItemPicker {
     /** The row that was chosen; undefined when that is not certain, and nothing must open. */
     const chosen = (): SearchRow | undefined => {
       const row = qp.selectedItems[0]?.row;
-      if (!row || !swapped || Date.now() > swapped.until) {
+      if (!row || !swapped) {
         return row;
       }
-      // Made on the rows before the change, or on those after it? Certain only for the row the user was on, whichever
-      // of the two it was, and for the item whose full key is typed.
-      const { on } = swapped;
-      const before = swapped.rows[rows.indexOf(row)];
-      if (on !== undefined && (row.key === on || before?.key === on)) {
-        return rows.find((r) => r.key === on);
+      // Made on the rows before the change, or on those after it? It counts if that makes no difference, or if the full
+      // key of its item is typed.
+      const { shown, moves } = swapped;
+      const place = rows.indexOf(row);
+      if (row.key === undefined || row.key === parseItemKey(qp.value) || shown.every((s) => s.rows[place]?.key === row.key)) {
+        return row;
       }
-      return row.key === undefined || row.key === parseItemKey(qp.value) ? row : undefined;
+      // Otherwise only for the one item the user was on in this place. Not if they moved to the place since: that may
+      // have been in the rows before, where another item had it.
+      const on = new Set(shown.filter((s) => s.on && s.rows[place] === s.on).map((s) => s.on?.key));
+      return on.size === 1 && !moves.has(place) ? rows.find((r) => on.has(r.key)) : undefined;
     };
 
     const accept = (): void => {
@@ -189,6 +228,7 @@ export class VaultItemPicker {
       qp.onDidChangeActive((active) => {
         if (active.length) {
           gone = false;
+          swapped?.moves.add(rows.indexOf(active[0].row));
         }
       }),
       host.onDidChangeState((state) => {
@@ -230,7 +270,12 @@ export class VaultItemPicker {
       });
     }
     if (!finished) {
-      qp.show();
+      try {
+        qp.show();
+      } catch (err) {
+        finish();
+        throw err;
+      }
     }
     return closed;
   }

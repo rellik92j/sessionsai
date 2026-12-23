@@ -162,8 +162,10 @@ activation, and making it loads nothing.
   `AgentVaultHost.items()` and `projects()`, read once when the box opens and again on each change, never per key press:
   at 2,000 items, listing them took about half a second on a busy machine.
 - **A quick pick reports a choice by its place in the list**, looked up in the rows the extension has set by then. So
-  when the list changes by itself, a choice in the next 300 ms counts only if it is surely the row the user was on, or
-  the item whose full key is typed. Otherwise the box stays open and nothing opens.
+  when the list changes by itself, for a moment a choice counts only if it can mean one item alone, or is the item whose
+  full key is typed. Otherwise the box stays open and nothing opens. The moment is 300 ms from when VS Code is sent the
+  rows, which is when the extension host is next free, and it ends only after what was waiting has been handled: timed by
+  the clock from the change, it ran out while the host was busy, and an Enter pressed meanwhile opened another item.
 - **The item panel opens links through rules.cjs.** `src/vaultOpen.ts` sends a URL to `classifyOpen` alone, so the
   schemes allowed are core's `ALLOWED_EXTERNAL_SCHEMES`. A `file` or `folder` path first meets SessionsAI's own guard
   (a `:` anywhere but a leading drive letter, a relative path, or a network path is refused), then `classifyOpen`. The

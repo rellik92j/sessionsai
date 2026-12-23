@@ -85,6 +85,32 @@ async function waitFor(check, what, ms = 60_000) {
 }
 const labels = (qp) => qp.items.map((i) => i.label);
 const active = (qp) => qp.activeItems.map((i) => i.label);
+/** Keeps the thread busy for `ms`; `pressed` comes in after, as what VS Code sent meanwhile does. Resolves once it has. */
+function busyFor(ms, pressed) {
+  const { port1, port2 } = new MessageChannel();
+  const came = new Promise((resolve, reject) => {
+    port1.onmessage = () => {
+      port1.close();
+      try {
+        resolve(pressed());
+      } catch (err) {
+        reject(err);
+      }
+    };
+  });
+  port2.postMessage('');
+  const end = performance.now() + ms;
+  while (performance.now() < end);
+  return came;
+}
+/** The same, from when the vault's next change has been drawn. */
+const whileBusy = (s, ms, pressed) =>
+  new Promise((resolve, reject) => {
+    const sub = s.host.onChanged(() => {
+      sub.dispose();
+      busyFor(ms, pressed).then(resolve, reject);
+    });
+  });
 /** Past the moment after a change in which a choice may have been made on the old rows. */
 const settle = () => new Promise((r) => setTimeout(r, 350));
 
@@ -281,6 +307,98 @@ test('when the item the user moved to goes away, Enter opens nothing until anoth
   qp.enter();
   await closed;
   assert.deepEqual(s.opened, [['SA-2', 'open']]);
+});
+
+test('an Enter pressed while the extension host is busy past the guard, right after a change, opens no other item', async () => {
+  const s = setup(await vaultOf());
+  const { qp, closed } = await s.openRead();
+  qp.move(1);
+  // SA-4 moves to the top, and the host is busy as soon as the rows are set: VS Code still shows the ones before.
+  const busy = whileBusy(s, 600, () => qp.enter(1));
+  await s.host.updateItem('SA-4', { summary: 'Search sessions again' });
+  await busy;
+  assert.deepEqual(labels(qp).slice(0, 3), ['SA-4', 'SA-2', 'SA-3']);
+  await closed;
+  assert.deepEqual(s.opened, [['SA-3', 'open']]);
+
+  // The same with the item the user is on deleted: SA-4 is where it was.
+  const gone = await s.openRead();
+  gone.qp.type('sa-');
+  gone.qp.move(1);
+  const deleted = whileBusy(s, 600, () => gone.qp.enter(1));
+  await s.host.service.deleteItem('SA-3', false);
+  await deleted;
+  assert.equal(labels(gone.qp)[1], 'SA-4');
+  assert.equal(gone.qp.disposed, false);
+  assert.equal(s.opened.length, 1);
+  gone.qp.leave();
+});
+
+test('an Enter that waits while the extension host is busy as the guard ends opens no other item', async () => {
+  const s = setup(await vaultOf());
+  const { qp, closed } = await s.openRead();
+  qp.move(1);
+  await s.host.updateItem('SA-4', { summary: 'Search sessions again' });
+  await waitFor(() => labels(qp)[0] === 'SA-4', 'the item just changed to come first');
+  // The guard has begun, and runs out in here. From an immediate, so that its timer is up before the Enter is handled.
+  await new Promise((r) => setTimeout(r, 50));
+  await new Promise((resolve, reject) => setImmediate(() => busyFor(600, () => qp.enter(1)).then(resolve, reject)));
+  await closed;
+  assert.deepEqual(s.opened, [['SA-3', 'open']]);
+});
+
+test('Down and Enter pressed on the rows before a change open no other item', async () => {
+  const s = setup(await vaultOf());
+  const { qp } = await s.openRead();
+  qp.move(1);
+  assert.equal(labels(qp)[2], 'SA-4');
+  // The user goes from SA-3 down to SA-4, but SA-1 has come first: the place of SA-4 is SA-3's now.
+  const busy = whileBusy(s, 600, () => {
+    qp.move(2);
+    qp.enter(2);
+  });
+  await s.host.updateItem('SA-1', { status: 'todo', summary: 'Drag two cards' });
+  await busy;
+  assert.deepEqual(labels(qp), ['SA-1', 'SA-2', 'SA-3', 'SA-4']);
+  assert.deepEqual(s.opened, []);
+  assert.equal(qp.disposed, false);
+  qp.leave();
+});
+
+test('Enter on the first row as others come first opens none of them, until the change is over', async () => {
+  const s = setup(await vaultOf());
+  let change;
+  s.host.onChanged = (fn) => {
+    change = (key, updated) => fn({ items: s.host.items().map((i) => (i.key === key ? { ...i, updated } : i)) });
+    return { dispose: () => undefined };
+  };
+  const { qp, closed } = await s.openRead();
+  assert.deepEqual(active(qp), ['SA-2']);
+  // SA-2 is what the user saw first, SA-4 came between, and SA-3 is there now.
+  change('SA-4', '2098-01-01T00:00:00.000Z');
+  assert.deepEqual(active(qp), ['SA-4']);
+  change('SA-3', '2099-01-01T00:00:00.000Z');
+  assert.deepEqual(active(qp), ['SA-3']);
+  qp.enter(0);
+  assert.deepEqual(s.opened, []);
+  assert.equal(qp.disposed, false);
+  await settle();
+  qp.enter();
+  await closed;
+  assert.deepEqual(s.opened, [['SA-3', 'open']]);
+});
+
+test('a box that cannot be made or shown does not keep the vault open', async () => {
+  const s = setup(await vaultOf());
+  for (const what of ['failCreate', 'failShow']) {
+    ui[what] = true;
+    try {
+      assert.throws(() => s.picker.open(), /a synthetic failure/);
+    } finally {
+      ui[what] = false;
+    }
+    await s.letGo();
+  }
 });
 
 test('the last list shows at once the next time, and the new one replaces it under the row the user moved to', async () => {

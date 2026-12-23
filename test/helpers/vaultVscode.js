@@ -82,6 +82,9 @@ function fakeVscode(ui) {
  * rows it has set by then: `enter(n)` chooses the nth, `enter()` the one the user is on, or none.
  */
 function fakeQuickPick(ui) {
+  if (ui.failCreate) {
+    throw new Error('a synthetic failure');
+  }
   const on = { accept: [], hide: [], value: [], active: [] };
   const listen = (kind) => (fn) => {
     on[kind].push(fn);
@@ -99,7 +102,12 @@ function fakeQuickPick(ui) {
     onDidHide: listen('hide'),
     onDidChangeValue: listen('value'),
     onDidChangeActive: listen('active'),
-    show: () => void (qp.shown = true),
+    show() {
+      if (ui.failShow) {
+        throw new Error('a synthetic failure');
+      }
+      qp.shown = true;
+    },
     dispose() {
       if (!qp.disposed) {
         qp.disposed = true;
