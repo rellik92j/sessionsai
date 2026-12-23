@@ -2,6 +2,7 @@ import type { Item, Status, VaultSnapshot } from '../vendor/vault/host.cjs';
 import type { VaultRules } from './vaultHost';
 import type { PickOp, PickStart } from './vaultItemEditor';
 import { KnownValues, knownValues } from './vaultItemEdits';
+import { parseItemKey } from './vaultItemModel';
 import { rowBuilder, statusLabel, statusOrder, VaultProjectChip, VaultRow } from './vaultItems';
 
 /**
@@ -72,6 +73,10 @@ export interface TabBoard {
   together: TabLane[];
   /** One lane for each project that has items, in the projects' order. */
   byProject: TabLane[];
+  /** Every key in the order a column has its cards, which is the same in each, so a card being moved has a place (SA-518). */
+  order: string[];
+  /** The statuses the workflow lets an item move to, by the one it has. */
+  moves: VaultRules['TRANSITIONS'];
 }
 
 export interface VaultTabModel {
@@ -87,7 +92,7 @@ export interface VaultTabModel {
   board: TabBoard;
 }
 
-type TabRules = Pick<VaultRules, 'STATUSES' | 'PRIORITIES' | 'ITEM_TYPES' | 'boardColumns' | 'boardLanes' | 'visibleBoardStatuses' | 'backlogOrder' | 'isClosed'>;
+type TabRules = Pick<VaultRules, 'STATUSES' | 'PRIORITIES' | 'ITEM_TYPES' | 'TRANSITIONS' | 'boardColumns' | 'boardLanes' | 'visibleBoardStatuses' | 'backlogOrder' | 'isClosed'>;
 
 /**
  * The vault as last read, kept so that a new sort or grouping, and a tab shown again while the vault opens, need no read
@@ -122,6 +127,25 @@ export function parseTabView(raw: unknown): TabView {
   const column = TAB_COLUMNS.find((c) => c === v.sort?.column);
   const dir = v.sort?.dir;
   return { group, sort: column && (dir === 'asc' || dir === 'desc') ? { column, dir } : null };
+}
+
+/** A card dropped on another column (SA-518). */
+export interface CardMove {
+  /** The page's own name for the move, which the answer gives back. */
+  id: string;
+  key: string;
+  /** The folder of the vault the card was drawn from. */
+  root: string;
+  /** The status the card had when it was picked up, and the column's. */
+  from: string;
+  to: string;
+}
+
+/** A `move` message from the page; undefined when it is none. The edit checks the statuses (`ItemEdit.move`). */
+export function parseMove(raw: unknown): CardMove | undefined {
+  const { id, key: rawKey, root, from, to } = (raw ?? {}) as Record<string, unknown>;
+  const key = typeof rawKey === 'string' ? parseItemKey(rawKey) : undefined;
+  return key && typeof id === 'string' && typeof root === 'string' && typeof from === 'string' && typeof to === 'string' ? { id, key, root, from, to } : undefined;
 }
 
 /** Reads what the tab needs from a snapshot. The other arguments are as `buildVaultView` takes them. */
@@ -212,6 +236,9 @@ export function buildBoard(base: Pick<VaultTabBase, 'items' | 'projects' | 'rule
     columns: statuses.map((status) => ({ status, label: statusLabel(status), closed: rules.isClosed(status) })),
     together: lanes(false),
     byProject: lanes(true),
+    // Core's own order, by asking for every item as one column.
+    order: rules.boardColumns(items.map((i) => ({ ...i, status: statuses[0] })), order, [statuses[0]])[0].items.map((i) => i.key),
+    moves: rules.TRANSITIONS,
   };
 }
 

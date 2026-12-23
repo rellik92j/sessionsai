@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { e2eRecord } from './e2eEnv';
 import type { AgentVaultHost, Disposable } from './vaultHost';
 import type { Item, Status } from '../vendor/vault/host.cjs';
-import { checkAssignee, checkLabel, coreErrorText, isPriority, KnownValues, knownValues, labelDiff, legalMoves, withSlowNotice } from './vaultItemEdits';
+import { checkAssignee, checkLabel, coreErrorText, isPriority, KnownValues, knownValues, labelDiff, legalMoves, SLOW_MOVE_MS, SLOW_WRITE_MS, withSlowNotice } from './vaultItemEdits';
 
 /**
  * The edits of the agent vault's items (SA-436), apart from the panel they are asked for in (SA-498). Status, priority,
@@ -141,9 +141,9 @@ export class ItemEdit {
   /**
    * One write to the vault the edit began in: nothing is awaited between that check and the write. Core holds it
    * behind the vault's write lock while another process writes (up to 30 s, then a refusal naming the lock), so a write
-   * still running after a second shows a progress notification until it ends.
+   * still running after `noticeMs` shows a progress notification until it ends.
    */
-  write<T>(run: () => Promise<T>): Promise<T> {
+  write<T>(run: () => Promise<T>, noticeMs = SLOW_WRITE_MS): Promise<T> {
     const checked = () => {
       this.checkVault();
       return run();
@@ -153,7 +153,7 @@ export class ItemEdit {
         { location: vscode.ProgressLocation.Notification, title: `Still saving ${this.key} to the agent vault: another process may be writing to it…` },
         () => done,
       );
-    });
+    }, noticeMs);
   }
 
   /** The item, and what the vault has, as they are on disk now; throws when the item is gone, or the vault is another one. */
@@ -188,6 +188,22 @@ export class ItemEdit {
       default:
         return this.pickLabels(from);
     }
+  }
+
+  /**
+   * Moves the item from the status its card had when it was picked up to the one of the column it was dropped on
+   * (SA-518). If another writer has moved it since, nothing is written.
+   */
+  async move(from: string, to: string): Promise<Outcome> {
+    const { status } = (await this.current()).item;
+    if (status !== from) {
+      return { outcome: 'failed', error: `it moved to ${statusWord(status)} while you were dragging it. Nothing was changed.` };
+    }
+    const next = legalMoves(this.deps.host.rules().TRANSITIONS, status).find((s) => s === to);
+    if (!next) {
+      return { outcome: 'failed', error: `The vault's workflow has no move from ${statusWord(status)} to ${statusWord(to)}.` };
+    }
+    return { outcome: 'saved', item: await this.write(() => this.deps.host.transition(this.key, next), SLOW_MOVE_MS) };
   }
 
   /**

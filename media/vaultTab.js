@@ -9,11 +9,16 @@
 // A right-click on a row or card, and Shift+F10 or the Menu key, open VS Code's own menu (SA-498), which package.json
 // contributes. `data-vscode-context` on the row says which item, and on #list which vault. The host makes the edit, and
 // its message then says which item was edited (`edited`).
+//
+// A card is dragged to another status column too (SA-518, vaultTabDrag.js). It is drawn there at once, marked "Saving…",
+// until the host says the write is over. What the host sends during a drag waits until the drag ends, so what is under
+// the pointer never changes.
 (function () {
   const vscode = acquireVsCodeApi();
   const F = window.SessionsVaultFilter;
   const R = window.SessionsVaultTabRows;
   const P = window.SessionsVaultPage;
+  const D = window.SessionsVaultTabDrag;
   const { cap, esc } = P;
   const saved = vscode.getState() || {};
   /** A status, or a parent's `R.parentToggle(key)` -> true when collapsed, false when opened. */
@@ -39,6 +44,8 @@
   let rows = new Map();
   /** The cards as last drawn (`R.visibleBoard`), which the arrow keys go by. */
   let board = null;
+  /** The cards dropped on another column and not saved yet, and what the host sent during a drag. */
+  const moves = D.cardMoves({ dragging: () => drag.active(), receive });
   /** How many orders this page has asked for. The host's messages say how many it had seen, so an older one is not drawn. */
   let asked = 0;
 
@@ -237,18 +244,22 @@
       .join('')}${more.length ? `<span class="label-chip more" title="${esc(`More labels: ${more.join(', ')}`)}">+${more.length}<span class="sr-only"> more labels: ${esc(more.join(', '))}</span></span>` : ''}`;
   }
 
+  /** On a card being saved. It goes in the card's first line, so the card keeps its height. */
+  const SAVING = '<span class="saving-mark"><i class="codicon codicon-loading codicon-modifier-spin" aria-hidden="true"></i>Saving…</span>';
+
   /** One card. Its height is set by how many lines it has (.lines-0 to .lines-2), never by its text. */
   function cardHtml(key) {
     const r = rows.get(key);
+    const unsaved = moves.saving(key);
     const people = `${r.ready ? '<span class="ready-chip" title="Ready to be picked up">Ready</span>' : ''}${assigneeHtml(r)}${P.waitingChip(r)}`;
     const labels = labelsHtml(r.labels);
     const lines = [people, labels].filter(Boolean);
-    return `<div class="card lines-${lines.length}${r.ready ? ' ready' : ''}" role="row" tabindex="-1" data-key="${esc(key)}" data-status="${esc(r.status)}" ${menuContext(key)}>
+    return `<div class="card lines-${lines.length}${r.ready ? ' ready' : ''}${unsaved ? ' saving' : ''}"${unsaved ? ' aria-busy="true"' : ''} role="row" tabindex="-1" data-key="${esc(key)}" data-status="${esc(r.status)}" ${menuContext(key)}>
       <div class="card-main" role="gridcell">
-        <div class="card-top"><span class="card-key">${esc(key)}</span>${typeHtml(r)}${priorityHtml(r)}</div>
+        <div class="card-top"><span class="card-key">${esc(key)}</span>${typeHtml(r)}${priorityHtml(r)}${unsaved ? SAVING : ''}</div>
         <div class="card-text" title="${esc(r.summary)}">${esc(r.summary)}</div>
         ${lines.map((l) => `<div class="card-line">${l}</div>`).join('')}
-      </div>${r.ready ? `<div class="card-start" role="gridcell">${P.startButton(r, ' tabindex="-1"')}</div>` : ''}</div>`;
+      </div>${r.ready && !unsaved ? `<div class="card-start" role="gridcell">${P.startButton(r, ' tabindex="-1"')}</div>` : ''}</div>`;
   }
 
   /** The columns' headings, then the cards lane by lane. In a lane of its own, a collapsed column says how many it holds there. */
@@ -258,7 +269,7 @@
     return `<div class="board" role="group" aria-label="Agent vault cards">
       <div class="head"><div class="cells">${b.columns
         .map(
-          (c) => `<div class="col-head s-${esc(c.status)}" role="button" tabindex="-1" data-toggle="${esc(R.columnToggle(c.status))}" aria-expanded="${c.open}" title="${esc(`${c.label}: ${items(c.count)}`)}">
+          (c) => `<div class="col-head s-${esc(c.status)}" role="button" tabindex="-1" data-column="${esc(c.status)}" data-toggle="${esc(R.columnToggle(c.status))}" aria-expanded="${c.open}" title="${esc(`${c.label}: ${items(c.count)}`)}">
           <i class="codicon codicon-chevron-${c.open ? 'down' : 'right'} twisty" aria-hidden="true"></i>
           <i class="codicon codicon-${STATUS_ICONS[c.status] || 'circle-large-outline'} status s-${esc(c.status)}" aria-hidden="true"></i>
           <span class="label">${esc(c.label)}</span>
@@ -324,17 +335,18 @@
   /**
    * Draws again after an edit of `key` made here. The row or card keeps the keyboard wherever it went, and a card is
    * brought into view if it was in view before. When it is no longer drawn (its group is collapsed, or it left the
-   * filter), the keyboard goes to the one beside it, or to the group's heading, and nothing scrolls.
+   * filter), the keyboard goes to the one beside it, or to the group's heading, and nothing scrolls. With `show`, a card
+   * is brought into view wherever it was.
    */
-  function renderEdited(key) {
+  function renderEdited(key, show = false) {
     const drawn = () => $list.querySelector(`${ROW}[data-key="${CSS.escape(key)}"]`);
     const was = drawn();
     const beside = was && drawnBeside(was);
-    let follow = false;
+    let follow = show;
     place.redraw(draw, (mark) => {
       if (mark.key !== key || !beside) return mark;
       if (drawn()) {
-        follow = !!mark.seen;
+        follow ||= !!mark.seen;
         return mark;
       }
       const now = new Set([...$list.querySelectorAll(`${beside.inside} ${ROW}`)].map((x) => x.dataset.key));
@@ -348,7 +360,8 @@
       return { ...to, seen: undefined };
     });
     markCurrent();
-    if (follow && layout === 'cards') place.reveal(drawn());
+    const card = follow && layout === 'cards' && drawn();
+    if (card) place.reveal(card);
   }
 
   let messageShown = '';
@@ -380,7 +393,7 @@
     const cards = layout === 'cards';
     // Among the cards, as grouped by status, Done and Disregard have a heading of their own to open.
     const byStatus = cards || model.view.group === 'status';
-    board = cards ? R.visibleBoard({ board: model.board, lanes: lanes && model.projects.length > 1, rows, passes, collapsed, filtering }) : null;
+    board = cards ? R.visibleBoard({ board: model.board, lanes: lanes && model.projects.length > 1, rows, passes, collapsed, filtering, saving: moves.columns() }) : null;
     const found = board ?? R.visibleRows({ sections: model.sections, rows, passes, collapsed, showClosed });
     $('groupBy').hidden = cards;
     // One that has the keyboard stays until it has gone elsewhere.
@@ -674,6 +687,28 @@
     { passive: true },
   );
 
+  // ---------- dragging a card to another column (SA-518) ----------
+
+  const drag = D.install({
+    list: $list,
+    takes(key) {
+      const card = rows.get(key);
+      if (layout !== 'cards' || state?.kind !== 'open' || !card || moves.saving(key)) return null;
+      const allowed = state.model.board.moves;
+      return (status, lane) => R.dropOn({ moves: allowed, card, status, lane });
+    },
+    ended(key, to) {
+      if (to) {
+        const { root } = state;
+        vscode.postMessage({ type: 'move', id: moves.start(key, to, root), key, root, from: rows.get(key).status, to });
+        // Into a collapsed column, the card stays where it is until it is saved, which can be out of view by now.
+        if (board.columns.find((c) => c.status === to).open) renderEdited(key, true);
+        else render();
+      }
+      moves.release();
+    },
+  });
+
   // ---------- the host's messages ----------
 
   /** The edit whose rows have come but are not drawn yet, since an order asked for is still on its way. */
@@ -693,12 +728,28 @@
   window.addEventListener('message', (e) => {
     const msg = e.data;
     if (msg?.type === 'reduceMotion') P.reduceMotion(msg);
-    if (msg?.type !== 'state' && msg?.type !== 'order') return;
+    if (!['state', 'order', 'moveEnded'].includes(msg?.type)) return;
+    // The vault closed, or another one opened: the card being dragged is not in it.
+    if (msg.type === 'state' && msg.state.root !== state?.root) drag.cancel();
+    moves.message(msg);
+  });
+
+  /** A card's write is over. One that was saved has come with its rows before this, unless the host could not send them. */
+  function moveEnded({ id, key, ok }) {
+    if (!moves.over(key, id)) return;
+    if (state?.kind === 'open') renderEdited(key);
+    if (!ok) $('say').textContent = `${key} was not moved`;
+  }
+
+  function receive(msg) {
+    if (msg.type === 'moveEnded') return moveEnded(msg);
     const before = state?.kind === 'open' ? state.model.view : undefined;
     if (msg.type === 'state') {
       state = msg.state;
       edited = msg.edited ?? edited;
+      if (edited?.move) moves.over(edited.key, edited.move);
       if (state.kind === 'open') {
+        moves.keep(state.root);
         rows = new Map(state.model.rows.map((r) => [r.key, r]));
         projects = F.keepProjects(projects, state.model.projects.map((p) => p.key));
       }
@@ -718,7 +769,7 @@
     restore();
     if (done) $('say').textContent = done.say;
     else if (before) announce(before, view);
-  });
+  }
 
   // "3h ago" gets older with nothing else to redraw it.
   setInterval(() => {

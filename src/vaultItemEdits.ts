@@ -215,6 +215,8 @@ export function versionAtLeast(v: string | undefined, min: string): boolean {
 
 /** How long a write may take before the panel says it is still being made. */
 export const SLOW_WRITE_MS = 1000;
+/** The same for a dragged card, which says itself that it is being saved (SA-518). */
+export const SLOW_MOVE_MS = 5000;
 
 /**
  * Runs `write`, and calls `notice` with a promise that settles with it if it is still running after `afterMs`. A

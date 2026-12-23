@@ -52,6 +52,20 @@ vault again first. The page then knows it was the user's own edit, so a card may
 - macOS has no key for the right-click menu, so the page turns Shift+F10 into the same menu event there. Not tried on a Mac.
 - The sidebar's rows have no menu yet: after a picker VS Code leaves the keyboard in the editor area, not in the view.
 
+**Dragging a card to another column (SA-518; user, in chat, 2026-12-22).** Section 5.3's "if a board is wanted later" is
+now built, for the status only; ranking within a column is SA-527. The drag is `media/vaultTabDrag.js`, with pointer events
+rather than HTML5 drag and drop: a redraw during an HTML5 drag loses the event that ends it, and Playwright makes HTML5
+drag events itself, so the tests would not have run the real thing. What follows from that:
+
+- The page is told nothing once the pointer leaves it, even with the pointer captured. A release outside it is seen when the
+  pointer comes back with no button pressed, and scrolling at an edge stops 1.5 s after the last movement.
+- The host's messages wait while a card is dragged and are then drawn in order (`cardMoves`), so a drop lands on what was
+  shown. The host checks the status the card had when it was picked up against the disk (`ItemEdit.move`). The write itself
+  then loads the vault again, and a change in that gap is written over if the workflow allows the move, as with the menu.
+- A dropped card is drawn in its new column before it is saved, unlike an edit from the menu, but always marked as being
+  saved. Only the page knows it, so a page that loads again shows what is on disk. The host sends every key in core's order
+  (`TabBoard.order`), which gives the card the place it will keep.
+
 ## 1. Summary
 
 - **The desktop UI does not show what the user reviews most.** The React renderer has no ready set, no
@@ -179,7 +193,7 @@ or already covered by VS Code or the desktop app.
 |---|---|---|---|
 | Ready set (not in the desktop app) | none | **Must** | A section at the top of the items view: `sessionStart`'s ready rows in work order, with what each is waiting on hidden behind a count |
 | Items by status: board columns (`Board.tsx`) or the backlog table (`BacklogTable.tsx`, `App.tsx`) | 548, 145 | **Must** (the grouping), **nice** (the board's layout) | The items view groups rows by status (in progress, in review, blocked, todo; done and disregard collapsed), with a project filter and a text filter, as the sessions list does |
-| Board drag and drop (dnd-kit): status change across columns, rank within one | in `Board.tsx` | **Nice** | Status changes through a picker first; drag later if wanted (section 5.3) |
+| Board drag and drop (dnd-kit): status change across columns, rank within one | in `Board.tsx` | **Nice** | Status changes through a picker first; drag later if wanted (section 5.3). The status part was added in SA-518 |
 | Backlog tree (parent and child, collapse), bulk bar (`BulkBar.tsx`) | 261 | **Nice** | Children are shown in the item panel; bulk edit later |
 | Item detail, read (`ItemDetail.tsx`): summary, fields, description, children, linked from, attachments | 1,240 | **Must** | An editor panel per item: fields as chips, description through `markdown-it`, children and backlinks as rows that open their item |
 | Dependencies and dependents (not in the desktop app) | none | **Must** | Two rows of keys with status, in the panel and on the item's row as a "waiting on N" chip |
