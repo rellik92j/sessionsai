@@ -171,13 +171,31 @@ export class ItemEdit {
     return { item, known: knownValues(items) };
   }
 
+  /** The item, and what the vault has, as core last had them in memory; undefined when it has no such item. */
+  private inMemory(): PickStart | undefined {
+    this.checkVault();
+    const { host } = this.deps;
+    const item = host.item(this.key);
+    if (!item) {
+      return undefined;
+    }
+    return {
+      item,
+      // Going through every item takes a moment in a big vault, so only for the pickers that offer these.
+      get known() {
+        return knownValues(host.items());
+      },
+    };
+  }
+
   /**
-   * Shows the picker and writes the choice. It opens from `start` when given, so at once, and otherwise from a fresh
-   * read. Either way the item is read again after the choice, to ask about what another writer changed; labels need no
-   * question, since core adds and removes them on the item as it is on disk.
+   * Shows the picker and writes the choice. It opens at once, from `start` when given and otherwise from the item in
+   * memory (SA-514); only an item memory does not have is read from disk first, which says it is gone. Memory can be
+   * behind the disk, so the item is read again after the choice, to ask about what another writer changed; labels need
+   * no question, since core adds and removes them on the item as it is on disk.
    */
   async pick(op: PickOp, start?: PickStart): Promise<Outcome> {
-    const from = start ?? (await this.current());
+    const from = start ?? this.inMemory() ?? (await this.current());
     switch (op) {
       case 'status':
         return this.pickStatus(from);
@@ -243,10 +261,14 @@ export class ItemEdit {
       })),
       { title: `Priority of ${this.key}`, placeHolder: `Now ${cap(item.priority)}` },
     );
-    if (!picked || picked.priority === item.priority || !isPriority(priorities, picked.priority)) {
+    if (!picked || !isPriority(priorities, picked.priority)) {
       return CANCELLED;
     }
+    // Compared with the item on disk, not with the one the picker opened from: the one marked current may not be.
     const now = (await this.current()).item;
+    if (now.priority === picked.priority) {
+      return CANCELLED;
+    }
     if (now.priority !== item.priority && !(await this.confirm(`${this.key}'s priority changed to ${cap(now.priority)} while you were choosing. Set it to ${cap(picked.priority)} anyway?`, 'Set Anyway'))) {
       return CANCELLED;
     }
@@ -295,14 +317,14 @@ export class ItemEdit {
       }
       next = c.value;
     }
-    if (next === base) {
-      return CANCELLED;
-    }
-    if (base && !(await this.confirm(`${base} holds ${this.key}. ${next ? `Reassign it to ${next}` : 'Unassign it'}?`, next ? 'Reassign' : 'Unassign'))) {
+    if (base && next !== base && !(await this.confirm(`${base} holds ${this.key}. ${next ? `Reassign it to ${next}` : 'Unassign it'}?`, next ? 'Reassign' : 'Unassign'))) {
       return CANCELLED;
     }
     const now = (await this.current()).item;
     const nowAssignee = now.assignee || null;
+    if (nowAssignee === next) {
+      return CANCELLED;
+    }
     if (nowAssignee !== base && !(await this.confirm(`${this.key}'s assignee changed to ${nowAssignee ?? 'nobody'} while you were choosing. ${next ? `Assign it to ${next}` : 'Unassign it'} anyway?`, 'Change Anyway'))) {
       return CANCELLED;
     }

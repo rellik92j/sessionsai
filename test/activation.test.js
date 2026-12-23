@@ -1237,8 +1237,10 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     await first;
     assert.equal((await onDisk('DEMO-1')).priority, 'high');
 
-    // Labels: ticked and new ones become labels to add and remove.
+    // Labels: ticked and new ones become labels to add and remove. The picker opens from the item as the panel last heard
+    // of it (SA-514), so wait for the panel to show the label another writer set.
     await svc.updateItem('DEMO-1', { labels: ['old-label'] });
+    await waitFor(() => itemState('DEMO-1').state.model.fields.labels.includes('old-label'), 'the panel to show the new label', VAULT_WAIT_MS);
     state.pick = (items, options) => {
       assert.equal(options.canPickMany, true);
       assert.equal(items.find((i) => i.value === 'old-label').picked, true);

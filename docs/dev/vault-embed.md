@@ -126,10 +126,22 @@ activation, and making it loads nothing.
   it). Before writing, `AgentVaultHost.fresh()` re-reads the vault (`snapshot()`), and the edit stops or asks if the
   field changed since the edit began: a stale status picker writes nothing and opens again from the new status;
   priority and assignee ask; summary and description ask Overwrite or Cancel, comparing text as core stores it (LF,
-  trimmed). The status picker offers `TRANSITIONS[status]` only, and core checks the move again when it writes.
+  trimmed). The pickers open from the item in memory, so at once, and may show a value the disk no longer has; that
+  is why the re-read comes after the choice, and why it also covers a choice marked as current. Labels need no
+  question. The status picker offers `TRANSITIONS[status]` only, and core checks the move again when it writes.
   Core's zod issue lists are shown as "field: message" (`coreErrorText`). An edit belongs to the vault open when it
   began: `checkVault()` refuses it after the re-read, and again right before the write, if the host's root differs,
   since another vault can have an item with the same key.
+- **Where an edit's time goes (SA-514).** Almost all of it is reading every file in the vault. From the choice to the
+  write done, an edit (or a comment) reads the whole vault twice, once in `fresh()` and once in `VaultService` before
+  it writes; a change of labels reads it once. The watcher then reads it twice more, and the next edit waits behind
+  those. At 620 items with history on, an edit took about 2 s: 0.8 s for each read, 0.15 s for `git add` and `git
+  commit`, 0.13 s for `fresh()`'s git status, 0.03 s for the item's file and a few milliseconds for the lock with
+  nobody else holding it. These times are from a busy machine (processors at 64%, other agents' tests running) and
+  were over twice as long at 94%; a quiet machine was never measured. The counts of reads do not depend on the
+  machine, and `test/vaultItemPanel.test.js` holds an edit to them. The reads are core's, so making them cheaper takes
+  a todo-vault release that reads only changed files (TV-105, then SA-526). `node scripts/measure-vault-edit.mjs`,
+  after `npm run compile`, times an edit on a synthetic vault it makes itself: run it before and after pinning one.
 - **What the re-read does not close.** There is no compare-and-set between SessionsAI's re-read and its write: a
   write to the same field from another process landing between them still wins or loses by order. Since v0.12.0
   (TV-79, the write lock) a write no longer reverts another process's write to a different field, as long as both

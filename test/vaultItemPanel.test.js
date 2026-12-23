@@ -103,13 +103,16 @@ async function waitFor(check, what, ms = 30_000) {
 }
 
 const row = (match) => (rows) => rows.find(match);
-/** Every edit the panel makes: the page's message, the picker's and input box's answers, and what must be on disk after. */
+/**
+ * Every edit the panel makes: the page's message, the picker's and input box's answers, and what must be on disk after.
+ * `noRead` for one that writes with no fresh read of its own first.
+ */
 const EDITS = [
   { msg: { type: 'addComment', body: 'A synthetic comment' }, saved: (i) => i.comments?.at(-1)?.body === 'A synthetic comment' },
   { msg: { type: 'saveSummary', text: 'Renamed', base: 'Synthetic item' }, saved: (i) => i.summary === 'Renamed' },
   { msg: { type: 'saveDescription', text: 'New text', base: '' }, saved: (i) => i.description === 'New text' },
   { msg: { type: 'pickPriority' }, pick: row((r) => r.priority === 'high'), saved: (i) => i.priority === 'high' },
-  { msg: { type: 'pickLabels' }, pick: () => [], saved: (i) => !i.labels?.length },
+  { msg: { type: 'pickLabels' }, pick: () => [], noRead: true, saved: (i) => !i.labels?.length },
   { msg: { type: 'pickStatus' }, pick: row((r) => r.status === 'in_progress'), saved: (i) => i.status === 'in_progress' },
   { msg: { type: 'pickAssignee' }, pick: row((r) => r.value === 'other'), input: 'a-synthetic-agent', saved: (i) => i.assignee === 'a-synthetic-agent' },
 ];
@@ -121,11 +124,19 @@ for (const [how, leave] of [
   test(`every edit still lands when its panel is ${how} between the fresh read and the write (SA-469)`, async () => {
     const s = await setup();
     try {
-      for (const { msg, pick, input, saved } of EDITS) {
+      for (const { msg, pick, input, noRead, saved } of EDITS) {
         const p = await s.open();
         ui.pick = pick;
         ui.input = input;
-        s.betweenReadAndWrite(() => leave(p));
+        if (noRead) {
+          ui.pick = async (rows) => {
+            leave(p);
+            await new Promise((r) => setTimeout(r, 20));
+            return pick(rows);
+          };
+        } else {
+          s.betweenReadAndWrite(() => leave(p));
+        }
         p.send(msg);
         await waitFor(async () => ui.warnings.length || saved(await s.onDisk()), `${msg.type} to be written`);
         assert.deepEqual(ui.warnings, [], msg.type);
@@ -163,8 +174,11 @@ test('an edit that is cancelled or refused lets go of the vault too (SA-469)', a
   const s = await setup();
   try {
     let p = await s.open();
-    ui.pick = () => undefined;
-    s.betweenReadAndWrite(() => p.close());
+    ui.pick = async () => {
+      p.close();
+      await new Promise((r) => setTimeout(r, 20));
+      return undefined;
+    };
     p.send({ type: 'pickPriority' });
     assert.equal(s.host.state.kind, 'open');
     await waitFor(() => s.host.state.kind === 'closed', 'the cancelled edit to let go');
@@ -469,6 +483,159 @@ test('an item deleted while an edit of it was open is said to be gone, and nothi
     assert.deepEqual(ui.warnings, ['Could not change the priority of SA-1: SA-1 is no longer in the vault.']);
     assert.equal(p.posts.find((m) => m.type === 'editResult').outcome, 'failed');
     assert.equal(fs.existsSync(path.join(s.root, 'items', 'SA-1.md')), false);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+/** From here on, this window no longer hears of changes on disk: what it has in memory changes only by its own reads and writes. */
+function deafen(host) {
+  assert.equal(typeof host.service.emitSnapshot, 'function', 'core reloads through emitSnapshot');
+  host.service.emitSnapshot = async () => undefined;
+}
+
+/** Sends `type` from the page and returns how the edit ended. */
+async function edited(p, type) {
+  const n = p.posts.length;
+  p.send({ type });
+  const result = () => p.posts.slice(n).find((m) => m.type === 'editResult');
+  await waitFor(result, `${type} to be answered`);
+  return result().outcome;
+}
+
+test('each picker opens before anything is read, and an edit reads the whole vault twice at most (SA-514)', async (t) => {
+  const s = await setup();
+  try {
+    await byAnotherWriter(s.root, (svc) => svc.createItem({ project: 'SA', summary: 'Another synthetic item' }));
+    const p = await s.open();
+    // The watcher reloads the vault after each write: not part of the edit, and it would be counted in the next one.
+    deafen(s.host);
+    // Every read of the whole vault reads this item's file, and nothing else does.
+    const other = path.join(s.root, 'items', 'SA-2.md');
+    const readFile = fs.promises.readFile;
+    let loads = 0;
+    t.mock.method(fs.promises, 'readFile', (file, ...rest) => {
+      loads += path.normalize(String(file)) === other ? 1 : 0;
+      return readFile(file, ...rest);
+    });
+    let checks = 0;
+    const fresh = s.host.fresh.bind(s.host);
+    s.host.fresh = (key) => (checks++, fresh(key));
+    await s.host.snapshot();
+    assert.equal(loads, 1, 'a read of the whole vault is counted');
+    for (const { msg, pick, input, noRead, saved } of EDITS.filter((e) => e.pick)) {
+      loads = checks = 0;
+      ui.pick = (rows) => {
+        assert.deepEqual([loads, checks], [0, 0], `${msg.type}: the picker opened before any read`);
+        return pick(rows);
+      };
+      ui.input = input;
+      assert.equal(await edited(p, msg.type), 'saved', `${msg.type}: ${ui.warnings}`);
+      assert.equal(checks, noRead ? 0 : 1, `${msg.type}: read again after the choice, unless core works it out on disk`);
+      assert.ok(loads <= (noRead ? 1 : 2), `${msg.type}: ${loads} reads of the whole vault`);
+      assert.ok(saved(await s.onDisk()), `${msg.type} is on disk`);
+    }
+  } finally {
+    ui.input = undefined;
+    await s.host.dispose();
+  }
+});
+
+for (const [who, write] of [
+  ['another program made', (s, change) => byAnotherWriter(s.root, change)],
+  // Not awaited: the picker opens while the write is still running.
+  ['this window is still writing', (s, change) => void change(s.host)],
+]) {
+  test(`a picker opened from memory does not overwrite a change ${who} (SA-514)`, async () => {
+    const s = await setup();
+    try {
+      const p = await s.open();
+      deafen(s.host);
+      const asked = [];
+      ui.confirm = (action, m) => void asked.push(m);
+      ui.input = 'a-synthetic-agent';
+      const current = (rows) => rows.find((r) => r.description === 'current');
+
+      // Both a new value and the one the picker wrongly marks as current are asked about.
+      for (const [choice, other, word] of [['high', 'low', 'Low'], ['medium', 'lowest', 'Lowest']]) {
+        await s.host.updateItem('SA-1', { priority: 'medium' });
+        await write(s, (v) => v.updateItem('SA-1', { priority: other }));
+        ui.pick = (rows) => {
+          assert.equal(current(rows).priority, 'medium', 'the picker opened from before the change');
+          return rows.find((r) => r.priority === choice);
+        };
+        asked.length = 0;
+        assert.equal(await edited(p, 'pickPriority'), 'cancelled');
+        assert.equal(asked.length, 1, `${choice}: one question`);
+        assert.match(asked[0], new RegExp(`^SA-1's priority changed to ${word} while you were choosing\\.`));
+        assert.equal((await s.onDisk()).priority, other);
+      }
+
+      await write(s, (v) => v.updateItem('SA-1', { assignee: 'another-agent' }));
+      ui.pick = (rows) => (assert.equal(current(rows), undefined), rows.find((r) => r.value === 'other'));
+      asked.length = 0;
+      assert.equal(await edited(p, 'pickAssignee'), 'cancelled');
+      assert.deepEqual(asked, ["SA-1's assignee changed to another-agent while you were choosing. Assign it to a-synthetic-agent anyway?"]);
+      assert.equal((await s.onDisk()).assignee, 'another-agent');
+      // Marked current, held by someone else by now.
+      await write(s, (v) => v.updateItem('SA-1', { assignee: 'third-agent' }));
+      ui.pick = current;
+      asked.length = 0;
+      assert.equal(await edited(p, 'pickAssignee'), 'cancelled');
+      assert.deepEqual(asked, ["SA-1's assignee changed to third-agent while you were choosing. Assign it to another-agent anyway?"]);
+      assert.equal((await s.onDisk()).assignee, 'third-agent');
+
+      const { TRANSITIONS } = s.host.rules();
+      const offered = [];
+      await write(s, (v) => v.transition('SA-1', 'blocked'));
+      ui.pick = (rows) => (offered.push(rows.map((r) => r.status)), offered.length === 1 ? rows.find((r) => r.status === 'done') : undefined);
+      assert.equal(await edited(p, 'pickStatus'), 'cancelled');
+      assert.deepEqual(offered, [[...TRANSITIONS.todo], [...TRANSITIONS.blocked]], 'asked again, from the new status');
+      assert.equal((await s.onDisk()).status, 'blocked');
+
+      await write(s, (v) => v.updateItem('SA-1', { addLabels: ['theirs'] }));
+      ui.pick = (rows) => (assert.ok(!rows.some((r) => r.label === 'theirs')), []);
+      assert.equal(await edited(p, 'pickLabels'), 'saved');
+      assert.deepEqual((await s.onDisk()).labels, ['theirs'], 'only the label that was unticked goes');
+      assert.deepEqual(ui.warnings, []);
+    } finally {
+      ui.confirm = undefined;
+      ui.input = undefined;
+      await s.host.dispose();
+    }
+  });
+}
+
+test('choosing the value an item already has writes nothing and asks nothing (SA-514)', async () => {
+  const s = await setup();
+  try {
+    await byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', { assignee: 'an-agent' }));
+    const p = await s.open();
+    const before = itemFile(s.root);
+    ui.confirm = (_action, m) => assert.fail(m);
+    ui.pick = (rows) => rows.find((r) => r.description === 'current');
+    for (const type of ['pickPriority', 'pickAssignee']) {
+      assert.equal(await edited(p, type), 'cancelled', `${type}: ${ui.warnings}`);
+    }
+    assert.equal(itemFile(s.root), before);
+  } finally {
+    ui.confirm = undefined;
+    await s.host.dispose();
+  }
+});
+
+test('a picker asked for on an item already gone does not open, and says so (SA-514)', async () => {
+  const s = await setup();
+  try {
+    const p = await s.open();
+    await byAnotherWriter(s.root, (svc) => svc.deleteItem('SA-1'));
+    await waitFor(() => !s.host.item('SA-1'), 'the panel to hear of it');
+    ui.pick = () => assert.fail('a picker opened');
+    for (const [type, op] of [['pickStatus', 'status'], ['pickPriority', 'priority'], ['pickAssignee', 'assignee'], ['pickLabels', 'labels']]) {
+      ui.warnings.length = 0;
+      assert.equal(await edited(p, type), 'failed');
+      assert.deepEqual(ui.warnings, [`Could not change the ${op} of SA-1: SA-1 is no longer in the vault.`]);
+    }
   } finally {
     await s.host.dispose();
   }
