@@ -306,15 +306,12 @@ function checkedClaude(cwd: string | undefined, start: ClaudeStart & { message?:
 
 /**
  * The folder for a Claude Code terminal whose session's folder is gone, when finding `claude` depends on it (SA-532):
- * `terminal.integrated.cwd` as VS Code reads it, else the first workspace folder, else the home folder. A value with a
- * variable (`${…}`) is not followed, since only VS Code can resolve it; nor is a folder that does not exist.
+ * the first workspace folder, else the home folder. The `terminal.integrated.cwd` setting is not read, since VS Code
+ * ignores it for a terminal an extension makes.
  */
 function defaultTerminalFolder(): string {
-  const first = vscode.workspace.workspaceFolders?.find((f) => f.uri.scheme === 'file')?.uri;
-  const setting = vscode.workspace.getConfiguration('terminal.integrated', first).get<string>('cwd') || '';
-  const follow = setting && !setting.includes('${') && (first || path.isAbsolute(setting));
-  const folders = [follow ? path.resolve(first?.fsPath ?? '', setting) : undefined, first?.fsPath];
-  return launchFolder(folders.find((p) => p && existsSync(p)) ?? os.homedir());
+  const first = vscode.workspace.workspaceFolders?.find((f) => f.uri.scheme === 'file')?.uri.fsPath;
+  return launchFolder(first && existsSync(first) ? first : os.homedir());
 }
 
 function claudeCommandEnv(cwd: string | undefined): ClaudeCommandEnv {

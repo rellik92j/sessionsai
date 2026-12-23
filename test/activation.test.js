@@ -14048,18 +14048,16 @@ test("with the session's folder gone, the folder claude is looked up from is the
     }
     assert.deepEqual(state.infos, []);
 
-    // The folder the terminal gets is the one the script is found in, wherever that is.
+    // The folder the terminal gets is the one the script is found in. terminal.integrated.cwd does not move it: VS Code
+    // ignores that setting for an extension's terminal.
     process.env.PATH = `;${tools}`;
     const file = (d) => path.join(d, 'claude.cmd');
     const shim = handShim(process.execPath, 'stub.js');
     for (const [folders, setting, want] of [
       [[folder], undefined, first],
-      [[folder], own, own],
-      [[folder], '..\\own', own],
-      [[folder], '${workspaceFolder}\\..\\own', first],
-      [[folder], path.join(f.root, 'not there'), first],
+      [[folder], own, first],
       [[], undefined, home],
-      [[], '..\\own', home],
+      [[], own, home],
       [[{ uri: { scheme: 'file', fsPath: f.repo }, name: 'gone' }], undefined, home],
     ]) {
       vscode.workspace.workspaceFolders = folders;
