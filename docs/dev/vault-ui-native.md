@@ -57,6 +57,17 @@ says which one the menu was in. The shared parts are `src/vaultRowMenu.ts` and `
 - VS Code closes the menu before it opens the picker, so the picker has nothing to give the keyboard back to when it closes,
   and VS Code gives it to the editor area. In the tab that is the tab itself; from a side bar the keyboard is lost. So the
   view is focused once the user has chosen, before anything is asked or written, and again after a question.
+- Not after a question that came late, once the user had gone to the editor (SA-539): VS Code gives the keyboard back there by
+  itself (12 of 12 tries). It does not do so reliably for the view (lost in 24 of 60), so the call can't just go. The page says
+  when it gets and loses the keyboard, and `EditFrom.left` is asked just before the question shows.
+- The view's own menu and pickers take the keyboard from the page too, and that is not leaving: a question closes them, and
+  VS Code then gives the keyboard to nobody (`BODY`). The page says when it lost it to its menu, and `RowPickers.open` tells
+  of a picker. A picker closed by a click in the editor counts as leaving. A menu closed by one does not: nothing tells the
+  page or the extension, so the view takes the keyboard after the question.
+- The Command Palette and Go to File, opened from the view with F1, Ctrl+P or Ctrl+Shift+P (Cmd on a Mac), count as the menu
+  does: the page sees the key before it loses the keyboard. A user who goes to the editor from there is taken back to the view.
+- Not handled, and rare: the palette opened with a key the user has set, and pickers opened from the view's title menu or from
+  an item's panel. The page can't see those, so a late question that closes one leaves the keyboard on `BODY`.
 - An extension is not told why a picker closed. Focusing the view after every picker took the keyboard back from an editor
   the user had just clicked (6 of 6 tries), so Escape has a key binding instead: it closes the picker and focuses the view.
 - That binding goes by the context `claudeSessions.vaultRowPicker`, on only while such a picker or box shows (`RowPickers`).
