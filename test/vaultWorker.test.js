@@ -21,7 +21,7 @@ const { WorkerStarter } = require('../out/vaultWorkerStart');
 // ---------- texts ----------
 
 test('the prompt names the item and says to claim it, not the first ready one', () => {
-  const p = workerPrompt('DEMO-12', 'Add a "thing"', true);
+  const p = workerPrompt('DEMO-12', 'Add a "thing"', { hasAgent: true, protocol: '/v/PROTOCOL.md' });
   assert.match(p, /^Work DEMO-12: "Add a \\"thing\\""\./);
   assert.match(p, /Claim this item, not the first ready one\./);
   assert.match(p, /already assigned to another agent when you check, stop without changing anything/);
@@ -30,10 +30,37 @@ test('the prompt names the item and says to claim it, not the first ready one', 
   assert.doesNotMatch(p, /PROTOCOL\.md/);
 });
 
-test('with no agent the prompt points at the vault protocol instead of a role file', () => {
-  const p = workerPrompt('DEMO-1', 'x', false);
-  assert.match(p, /PROTOCOL\.md/);
-  assert.doesNotMatch(p, /role file/);
+const CLAIM = [
+  'Work DEMO-1: "x".',
+  'Claim this item, not the first ready one.',
+  'If it is already assigned to another agent when you check, stop without changing anything and report that.',
+  'If you lose the claim on verify, delete your branch and stop.',
+  'Do not pick another item.',
+].join(' ');
+const END = 'through to an open PR and in_review, then end with your final report.';
+
+test('with an agent the prompt says to follow the role file, word for word as before SA-530', () => {
+  assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: true }), `${CLAIM} Follow your role file ${END}`);
+});
+
+test("with no agent the prompt names the full path of the vault's PROTOCOL.md, unchanged (SA-530)", () => {
+  for (const file of [
+    '/home/me/vault/PROTOCOL.md',
+    'C:\\Users\\me\\agent vault\\PROTOCOL.md',
+    '\\\\server\\share\\vault\\PROTOCOL.md',
+    "/v/it's & (a) [b](c) #1 *x* _y_ $HOME %TEMP% ! ; <z>/PROTOCOL.md",
+  ]) {
+    assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: false, protocol: file }), `${CLAIM} Follow the agent vault's rules in \`${file}\` ${END}`);
+  }
+});
+
+test('a path with backticks is in a longer fence, so the code span still holds all of it', () => {
+  const p = workerPrompt('DEMO-1', 'x', { hasAgent: false, protocol: '/v/a`b``c/PROTOCOL.md' });
+  assert.ok(p.includes(' ```/v/a`b``c/PROTOCOL.md``` '), p);
+});
+
+test('with no agent and no PROTOCOL.md the prompt names no file', () => {
+  assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: false }), `${CLAIM} Take it ${END}`);
 });
 
 test('the session name is the key and summary, cut to 60 characters', () => {
@@ -144,6 +171,7 @@ test('a start is recent for 15 minutes', () => {
 // ---------- the flow ----------
 
 const REPO = path.resolve('/code/repo');
+const VAULT = path.resolve('/agent vaults/my vault');
 
 /** A WorkerStarter with fakes; `opts` changes what they answer. Returns it with what each fake was asked. */
 function harness(opts = {}) {
@@ -170,6 +198,8 @@ function harness(opts = {}) {
     setProjects: async (v) => void calls.setProjects.push(v),
     setGiveToSessions: async (on) => void calls.setGive.push(on),
     isDirectory: (p) => (opts.dirs ?? [REPO]).includes(p),
+    isFile: (p) => (opts.protocolFiles ?? [path.join(VAULT, 'PROTOCOL.md')]).includes(p),
+    vaultFolder: () => ('vault' in opts ? opts.vault : VAULT),
     readFile: (p) => files[p],
     folderCandidates: () => opts.candidates ?? [],
     agents: async (folder) => ((calls.agentsFor = [...(calls.agentsFor ?? []), folder]), opts.agents) ?? [{ name: 'demo-worker', scope: 'project' }, { name: 'reviewer', scope: 'project' }],
@@ -406,7 +436,32 @@ test('with no agents found the session starts with no agent', async () => {
   const { starter, calls } = harness({ agents: [], settings: { projects: { DEMO: { folder: REPO } } } });
   assert.equal(await starter.start('DEMO-2'), true);
   assert.equal(calls.start[0].agent, undefined);
-  assert.match(calls.start[0].prompt, /PROTOCOL\.md/);
+  assert.ok(calls.start[0].prompt.includes(`\`${path.join(VAULT, 'PROTOCOL.md')}\``), calls.start[0].prompt);
+});
+
+test("a worker with no agent is told the PROTOCOL.md's path in Chat here and in a terminal, and of no file when there is none (SA-530)", async () => {
+  const none = { projects: { DEMO: { folder: REPO } } };
+  for (const startIn of ['chatHere', 'terminal']) {
+    // Default (no agent), picked where the folder has agents.
+    let h = harness({ settings: { ...none, startIn }, pick: (rows) => rows.find((r) => r.value === undefined) });
+    assert.equal(await h.starter.start('DEMO-2'), true);
+    assert.equal(h.calls.start[0].how, startIn);
+    assert.equal(h.calls.start[0].agent, undefined);
+    assert.ok(h.calls.start[0].prompt.includes(`rules in \`${path.join(VAULT, 'PROTOCOL.md')}\` through`), h.calls.start[0].prompt);
+    // A vault with no PROTOCOL.md, and one that closed meanwhile.
+    for (const opts of [{ protocolFiles: [] }, { vault: undefined }]) {
+      h = harness({ agents: [], settings: { ...none, startIn }, ...opts });
+      assert.equal(await h.starter.start('DEMO-2'), true);
+      assert.doesNotMatch(h.calls.start[0].prompt, /PROTOCOL|rules in|undefined/);
+    }
+  }
+});
+
+test("a worker with an agent is not told of the vault's PROTOCOL.md", async () => {
+  const { starter, calls } = harness();
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.match(calls.start[0].prompt, /Follow your role file/);
+  assert.doesNotMatch(calls.start[0].prompt, /PROTOCOL/);
 });
 
 test('a folder that is not a git repo: Cancel starts nothing; Start in the Folder Itself starts there', async () => {

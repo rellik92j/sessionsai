@@ -1040,6 +1040,8 @@ export function activate(context: vscode.ExtensionContext): void {
     setProjects: (value) => Promise.resolve(config().update(WORKER_PROJECTS_SETTING, value, vscode.ConfigurationTarget.Global)),
     setGiveToSessions: (on) => Promise.resolve(config().update(GIVE_TO_SESSIONS_SETTING, on, vscode.ConfigurationTarget.Global)),
     isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
+    isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
+    vaultFolder: () => (workerHost.state.kind === 'open' ? workerHost.state.root : undefined),
     readFile: (p) => {
       try {
         return readFileSync(p, 'utf8');

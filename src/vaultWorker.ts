@@ -23,11 +23,25 @@ export const RECENT_START_MS = 15 * 60 * 1000;
 /** The most a session name (`--name`) is cut to. */
 const NAME_MAX = 60;
 
-/** The worker's first message: claim this item, not the first ready one, and stop if it is taken. */
-export function workerPrompt(key: string, summary: string, hasAgent: boolean): string {
-  const follow = hasAgent
-    ? 'Follow your role file through to an open PR and in_review, then end with your final report.'
-    : "Follow the agent vault's PROTOCOL.md (at the root of the agent vault folder) through to an open PR and in_review, then end with your final report.";
+/** `text` as a Markdown code span, so no character of it is read as Markdown and the model gets it as it is. */
+function codeSpan(text: string): string {
+  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = '`'.repeat(longest + 1);
+  return `${fence}${text}${fence}`;
+}
+
+/**
+ * The worker's first message: claim this item, not the first ready one, and stop if it is taken. A worker with an agent
+ * follows its role file; one with none follows the vault's PROTOCOL.md at `protocol`, its full path, or is told of no
+ * file when the vault has none (SA-530).
+ */
+export function workerPrompt(key: string, summary: string, opts: { hasAgent: boolean; protocol?: string }): string {
+  const end = 'through to an open PR and in_review, then end with your final report.';
+  const follow = opts.hasAgent
+    ? `Follow your role file ${end}`
+    : opts.protocol
+      ? `Follow the agent vault's rules in ${codeSpan(opts.protocol)} ${end}`
+      : `Take it ${end}`;
   return [
     `Work ${key}: ${JSON.stringify(summary)}.`,
     'Claim this item, not the first ready one.',

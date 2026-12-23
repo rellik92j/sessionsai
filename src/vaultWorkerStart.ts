@@ -65,6 +65,9 @@ export interface WorkerStartDeps {
   setProjects(value: Record<string, unknown>): Promise<void>;
   setGiveToSessions(on: boolean): Promise<void>;
   isDirectory(p: string): boolean;
+  isFile(p: string): boolean;
+  /** The root of the vault the item was read from; undefined when it is no longer open. */
+  vaultFolder(): string | undefined;
   /** The text of a file, or undefined when it cannot be read. */
   readFile(p: string): string | undefined;
   /** The workspace's folders, and the folders of loaded sessions that worked on the project's items, newest first. */
@@ -253,10 +256,13 @@ export class WorkerStarter {
     const carry = cwd !== where.repo;
     const relative = carry ? relativeHookCommands(merged()) : [];
     const how = settings.startIn;
+    // Only a worker with no agent is told of the vault's PROTOCOL.md, and only when there is one (SA-530).
+    const vault = agent ? undefined : d.vaultFolder();
+    const protocol = vault ? path.join(vault, 'PROTOCOL.md') : undefined;
     const ok = await d.start(how, {
       cwd,
       agent,
-      prompt: workerPrompt(key, item.summary, !!agent),
+      prompt: workerPrompt(key, item.summary, { hasAgent: !!agent, protocol: protocol && d.isFile(protocol) ? protocol : undefined }),
       name: workerName(key, item.summary),
       settings: () => {
         if (!carry) {
