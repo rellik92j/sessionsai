@@ -317,6 +317,7 @@ function fakeVscode(state) {
         const hide = [];
         const change = [];
         const qp = {
+          value: '',
           items: [],
           activeItems: [],
           selectedItems: [],
@@ -324,11 +325,15 @@ function fakeVscode(state) {
           onDidAccept: (f) => (accept.push(f), disposable),
           onDidHide: (f) => (hide.push(f), disposable),
           onDidChangeValue: (f) => (change.push(f), disposable),
+          onDidChangeActive: () => disposable,
           onDidTriggerItemButton: () => disposable,
+          // Enter on the row the user is on.
+          enter: () => ((qp.selectedItems = qp.activeItems.slice(0, 1)), accept.forEach((f) => f())),
           hide: () => hide.forEach((f) => f()),
           dispose() {},
+          // Where a test sets state.drive, it gets the quick pick instead, and drives it with type() and enter().
           show: () =>
-            void Promise.resolve(state.pick?.(qp.items, { title: qp.title, placeHolder: qp.placeholder, activeItems: qp.activeItems })).then((picked) => {
+            state.drive ? void state.drive(qp) : void Promise.resolve(state.pick?.(qp.items, { title: qp.title, placeHolder: qp.placeholder, activeItems: qp.activeItems })).then((picked) => {
               if (picked) {
                 qp.selectedItems = [picked];
                 accept.forEach((f) => f());
@@ -1339,8 +1344,9 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     vscode.window.showWarningMessage = async (m) => void warnings.push(m);
 
     // From the palette: a typed key in any case; a key that names nothing opens nothing and says so.
-    state.input = () => 'demo-2';
+    state.drive = (qp) => (qp.type('demo-2'), qp.enter());
     await state.commands['claudeSessions.vault.openItem']();
+    delete state.drive;
     assert.equal(state.panels.length, 3);
     await state.commands['claudeSessions.vault.openItem']('DEMO-99');
     assert.equal(state.panels.length, 3);
