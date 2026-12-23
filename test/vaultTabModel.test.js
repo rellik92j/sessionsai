@@ -185,6 +185,22 @@ test('the cards are core\'s board, in its columns and order, together and by pro
   assert.deepEqual(buildTabModel(base(items), { group: 'none', sort: { column: 'key', dir: 'desc' } }).board, board);
 });
 
+test('the page gets the order a moved card goes by, and the workflow\'s moves (SA-518)', () => {
+  const items = [item('BB-1'), item('AA-10'), item('AA-9', { rank: 5, status: 'blocked' }), item('AA-2'), item('AA-3', { status: 'done', rank: 2 }), item('AA-4', { status: 'blocked' })];
+  const board = buildBoard(base(items));
+  assert.deepEqual(board.order, ['AA-3', 'AA-9', 'AA-2', 'AA-4', 'AA-10', 'BB-1']);
+  // Each item, moved to any column, lands where core then has it.
+  for (const moved of items) {
+    for (const { status } of board.columns) {
+      const after = buildBoard(base(items.map((i) => (i === moved ? { ...i, status } : i))));
+      for (const lane of [...after.together, ...after.byProject]) {
+        for (const keys of lane.cells) assert.deepEqual(keys, board.order.filter((k) => keys.includes(k)), `${moved.key} moved to ${status}`);
+      }
+    }
+  }
+  assert.deepEqual(board.moves, rules.TRANSITIONS);
+});
+
 test('an unknown grouping or sort falls back', () => {
   assert.deepEqual(parseTabView({ group: 'parent', sort: { column: 'updated', dir: 'desc', more: 1 } }), { group: 'parent', sort: { column: 'updated', dir: 'desc' } });
   for (const raw of [undefined, null, 'none', {}, { group: 'colour', sort: { column: 'rank', dir: 'asc' } }, { group: 7, sort: { column: 'key', dir: 'up' } }, { sort: { column: '__proto__', dir: 'asc' } }]) {

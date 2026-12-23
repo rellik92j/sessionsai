@@ -237,6 +237,38 @@
 }
 .card-start { position: absolute; top: 4px; right: 4px; }
 
+/* ---------- dragging a card (SA-518) ---------- */
+
+.card.saving :is(.card-text, .card-line, .card-top > :not(.saving-mark)) { opacity: 0.55; }
+.card.saving { border-style: dashed; }
+.card.saving .card-top { padding-right: 0; }
+.saving-mark { flex: none; display: inline-flex; align-items: center; gap: 3px; margin-left: auto; }
+
+.dragging, .dragging * { cursor: grabbing !important; }
+.dragging.drag-refused, .dragging.drag-refused * { cursor: not-allowed !important; }
+/* What follows the pointer. The page moves it, and it is never what the pointer is on. */
+.card.drag-copy {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 20;
+  opacity: 0.85;
+  background: var(--page-bg);
+  box-shadow: 0 4px 14px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36));
+  pointer-events: none;
+}
+.card.drag-from { opacity: 0.4; }
+/* A lane's heading stays opaque, since the cards scroll under it. */
+.no-drop, .no-drop-lane .lane-name { opacity: 0.35; }
+.drop-here { outline: 2px solid var(--vscode-focusBorder); outline-offset: -2px; }
+.cell.drop-here { background: var(--vscode-list-dropBackground, var(--subtle-2)); }
+/* In high contrast, a column that takes no drop is told by its dotted edge and the line through its name, and the one a
+   drop would go to by a thick solid edge. */
+body.vscode-high-contrast .no-drop { outline: 1px dotted var(--vscode-contrastBorder, var(--vscode-foreground)); outline-offset: -1px; opacity: 0.6; }
+body.vscode-high-contrast .col-head.no-drop .label, body.vscode-high-contrast .no-drop-lane .lane-name { text-decoration: line-through; }
+body.vscode-high-contrast .drop-here { outline: 3px solid var(--vscode-contrastActiveBorder, var(--vscode-focusBorder)); outline-offset: -3px; }
+body.vscode-high-contrast .card.drag-copy { border: 2px solid var(--vscode-contrastActiveBorder, var(--vscode-foreground)); }
+
 /* ---------- a narrow tab ---------- */
 
 /* No column goes: Type, Status, Priority and "waiting on" show their icons alone, and the assignee only the role. */

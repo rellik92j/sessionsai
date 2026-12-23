@@ -92,10 +92,26 @@ A card shows the item's key, type, priority, summary, assignee and labels, and t
 - **Filter:** the filter box and the project chips are the list's own, and keep what you chose when you change between the two. Each column's number counts the items that match.
 - **Open an item:** click its card, or press **Enter** on it. **Up** and **Down** move through a column, up to its heading, where **Enter** opens or collapses the column. **Left** and **Right** go to the column beside it: to the card level with yours, or to the heading if there is no card there. **Home**, **End**, **Page Up** and **Page Down** move within the column, and **Tab** goes from a ready card to its **▷** button.
 - **Change an item:** right-click its card. See [Changing an item from its row or card](#changing-an-item-from-its-row-or-card).
+- **Change its status:** drag its card to another column. See [Dragging a card to another column](#dragging-a-card-to-another-column).
 
 In a narrow tab the columns keep their width and scroll sideways.
 
-When an agent changes an item, its card moves to its new column and the cards stay scrolled where you left them. The card you were on keeps the keyboard focus. Changing between **List** and **Cards**, filtering, or changing the lanes brings that card back into view. Cards can't be dragged: to change an item's status, right-click its card.
+When an agent changes an item, its card moves to its new column and the cards stay scrolled where you left them. The card you were on keeps the keyboard focus. Changing between **List** and **Cards**, filtering, or changing the lanes brings that card back into view.
+
+### Dragging a card to another column
+
+Drag a card to another column to change its item's status:
+
+- The column a drop would go to is outlined. The columns the vault's workflow doesn't allow from the item's status are dimmed and take no drop. With a lane per project, so are the other projects' lanes.
+- A column's heading takes a drop too, which is how you drop on a collapsed column.
+- To reach a column or heading that is out of view, hold the card near an edge of the cards and they scroll. They stop if you hold it still for a moment, and go on when you move it. The mouse wheel works as well.
+- Press **Escape** to cancel, or let go anywhere else. Nothing is changed.
+
+The card moves at once, faded and marked **Saving…** until the vault has the new status. If you drop it on a collapsed column, it stays where it was until then. You can drag other cards meanwhile. If saving takes more than five seconds, a notification says so. If the change can't be saved, the card goes back and a warning says why.
+
+Agents' changes that arrive while you drag show once you let go. If an agent changed the status of the very item you are dragging, nothing is written over it: the card goes to the agent's status, and a warning says so.
+
+You can't drag a card up or down to change its place in a column. From the keyboard, change the status with **Change Status…** in the card's menu.
 
 ### Changing an item from its row or card
 
