@@ -16,7 +16,7 @@ import {
   parseTextSave,
   unchangedSince,
 } from './vaultItemEdits';
-import { CANCELLED, EditOp, ItemEdit, Outcome, SAVED, VaultItemEditor } from './vaultItemEditor';
+import { CANCELLED, EditOp, ItemEdit, Outcome, PickOp, SAVED, VaultItemEditor } from './vaultItemEditor';
 import { buildItemModel, ItemPanelModel, panelTitle, parseItemKey, sameModel } from './vaultItemModel';
 import { decideOpen, OpenKind } from './vaultOpen';
 import type { ItemSessionView } from './vaultSessionLinks';
@@ -51,7 +51,7 @@ export function commentAsNow(): CommentAs {
 }
 
 /** The page's message that asks for each picker. */
-const PICKERS: Record<string, EditOp> = {
+const PICKERS: Record<string, PickOp> = {
   pickStatus: 'status',
   pickPriority: 'priority',
   pickAssignee: 'assignee',
@@ -393,7 +393,7 @@ class ItemPanel {
 
   private postEdit(op: EditOp, result: Outcome): void {
     if (!this.disposed) {
-      void this.panel.webview.postMessage({ type: 'editResult', op, ...result });
+      void this.panel.webview.postMessage({ type: 'editResult', op, outcome: result.outcome, ...(result.outcome === 'failed' ? { error: result.error } : {}) });
     }
   }
 

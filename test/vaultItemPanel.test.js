@@ -7,7 +7,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const Module = require('module');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 
 const EXT = path.join(__dirname, '..');
@@ -15,6 +14,7 @@ const HOST = path.join(EXT, BUNDLED_HOST_PATH);
 const RULES = path.join(EXT, BUNDLED_RULES_PATH);
 const { VaultService } = require(HOST);
 const { makeBigVault } = require('./helpers/bigVault');
+const { withFakeVscode } = require('./helpers/vaultVscode');
 
 const temps = [];
 test.after(() => {
@@ -23,75 +23,8 @@ test.after(() => {
   }
 });
 
-/**
- * What the panel uses of VS Code. `ui.pick` answers a picker from its rows, and `ui.confirm` a modal question from its
- * action; `ui.panels` are the panels made, and `ui.warnings` the warnings shown.
- */
-function fakeVscode(ui) {
-  class ThemeIcon {
-    constructor(id) {
-      this.id = id;
-    }
-  }
-  return {
-    ThemeIcon,
-    ViewColumn: { Active: -1 },
-    ProgressLocation: { Notification: 15 },
-    Uri: { joinPath: (base, ...parts) => ({ fsPath: path.join(base.fsPath, ...parts) }) },
-    workspace: { getConfiguration: () => ({ get: (_k, d) => d }) },
-    commands: { executeCommand: async () => undefined },
-    window: {
-      showWarningMessage: async (m, opts, action) => (opts?.modal ? ui.confirm?.(action, m) : void ui.warnings.push(m)),
-      showInformationMessage: async () => undefined,
-      showInputBox: async () => ui.input,
-      showQuickPick: async (rows) => ui.pick?.(rows),
-      withProgress: (_opts, fn) => fn(),
-      createWebviewPanel: () => {
-        const on = {};
-        const panel = {
-          visible: true,
-          posts: [],
-          webview: {
-            html: '',
-            cspSource: 'vscode-resource:',
-            asWebviewUri: (u) => u.fsPath,
-            onDidReceiveMessage: (fn) => void (on.message = fn),
-            postMessage: async (m) => void panel.posts.push(m),
-          },
-          onDidChangeViewState: (fn) => void (on.viewState = fn),
-          onDidDispose: (fn) => void (on.dispose = fn),
-          reveal() {},
-          // As the page does, with the vault the text was started in (SA-482): `ui.root`, unless the message says.
-          send: (msg) => on.message({ root: ui.root, ...msg }),
-          hide() {
-            panel.visible = false;
-            on.viewState();
-          },
-          close() {
-            panel.visible = false;
-            on.dispose();
-          },
-        };
-        ui.panels.push(panel);
-        return panel;
-      },
-    },
-  };
-}
-
 const ui = { panels: [], warnings: [], pick: undefined, input: undefined, confirm: undefined };
-const { VaultItemPanels } = (() => {
-  const vscode = fakeVscode(ui);
-  const originalLoad = Module._load;
-  Module._load = function (request, ...rest) {
-    return request === 'vscode' ? vscode : originalLoad.call(this, request, ...rest);
-  };
-  try {
-    return require('../out/vaultItemPanel');
-  } finally {
-    Module._load = originalLoad;
-  }
-})();
+const { VaultItemPanels } = withFakeVscode(ui, () => require('../out/vaultItemPanel'));
 
 async function makeVault() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-panel-'));

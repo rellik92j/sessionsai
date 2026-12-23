@@ -297,6 +297,14 @@ export class AgentVaultHost {
     return listEvery(this.open(), { ...(project ? { project } : {}), ready: true });
   }
 
+  /**
+   * Every item, in the order `snapshot()` has them, as core last had them in memory: this window's own writes included,
+   * and nothing read from disk.
+   */
+  items(): Item[] {
+    return listEvery(this.open());
+  }
+
   /** The item, or undefined for a key that names nothing. */
   item(key: string): Item | undefined {
     return this.open().read((v) => (v.hasItem(key) ? v.getItem(key) : undefined));

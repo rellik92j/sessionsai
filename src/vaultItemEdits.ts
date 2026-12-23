@@ -109,8 +109,14 @@ export function parseTextSave(msg: unknown): Checked<TextSave> {
   return checked.ok ? ok({ field, text: checked.value, base: m.base }) : no(checked.reason);
 }
 
+/** The assignees and labels a vault has, for the pickers. */
+export interface KnownValues {
+  assignees: string[];
+  labels: string[];
+}
+
 /** The vault's assignees and labels, each once and sorted, for the pickers. "me" is left out. */
-export function knownValues(items: readonly Pick<Item, 'assignee' | 'labels'>[]): { assignees: string[]; labels: string[] } {
+export function knownValues(items: readonly Pick<Item, 'assignee' | 'labels'>[]): KnownValues {
   const assignees = new Set<string>();
   const labels = new Set<string>();
   for (const i of items) {

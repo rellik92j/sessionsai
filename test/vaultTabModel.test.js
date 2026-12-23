@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 const { buildVaultView } = require('../out/vaultItems');
-const { arrange, buildBoard, buildTabBase, buildTabModel, DEFAULT_TAB_VIEW, parseTabView, TAB_COLUMNS, TAB_GROUPS } = require('../out/vaultTabModel');
+const { arrange, buildBoard, buildTabBase, buildTabModel, DEFAULT_TAB_VIEW, editedWords, parseTabView, pickStart, TAB_COLUMNS, TAB_GROUPS, withItems } = require('../out/vaultTabModel');
 const { visibleRows, parentToggle } = require('../media/vaultTabRows.js');
 const { makeBigVault } = require('./helpers/bigVault');
 
@@ -231,4 +231,33 @@ test('a vault of more than 1,000 items: each is in every grouping once, whatever
   // Closed ones wait to be asked for.
   const found = visibleRows({ sections: arrange(b, { group: 'none', sort: null }), rows: new Map(b.rows.map((r) => [r.key, r])), passes: () => true, collapsed: {}, showClosed: false });
   assert.deepEqual([found.sections[0].rows.length, found.closedMatches], [READY, 500]);
+});
+
+test('after an edit the model is what a read of the vault would give, and pickers open from it (SA-498)', () => {
+  const items = [item('AA-1', { labels: ['one'] }), item('AA-2', { dependsOn: ['AA-1'] }), item('BB-1', { assignee: 'an-agent' }), item('ARC-1', { labels: ['archived'], assignee: 'an-old-agent' })];
+  const projects = [{ ...PROJECTS[0], openItems: 2 }, { ...PROJECTS[1], openItems: 1 }, PROJECTS[2]];
+  const before = base(items, { projects, ready: [items[0], items[2]], errors: ['bad.md'] });
+  assert.deepEqual(pickStart(before, 'AA-1').known, { assignees: ['an-agent', 'an-old-agent'], labels: ['archived', 'one'] }, "an archived project's values are offered too");
+  assert.equal(pickStart(before, 'AA-9'), undefined);
+
+  const [one, ...rest] = items;
+  const after = [...rest, { ...one, status: 'done', labels: ['two'] }];
+  const deps = (key) => (after.find((i) => i.key === key)?.dependsOn ?? []).map((k) => ({ key: k, item: after.find((i) => i.key === k) }));
+  const edited = withItems(before, after, [rest[0], rest[1]], deps);
+  const read = base(after, { projects: [{ ...projects[0], openItems: 1 }, ...projects.slice(1)], ready: [rest[0], rest[1]], errors: ['bad.md'] });
+  assert.deepEqual(edited, read);
+  assert.equal(edited.rows.find((r) => r.key === 'AA-2').ready, true, 'what waited on it is ready');
+  assert.deepEqual(pickStart(edited, 'AA-1').item.labels, ['two']);
+  assert.equal(before.rows.find((r) => r.key === 'AA-1').status, 'todo', 'the old one is left as it was');
+});
+
+test('a screen reader hears what an edit made of the item (SA-498)', () => {
+  const say = (op, more) => editedWords(op, item('AA-1', more));
+  assert.equal(say('status', { status: 'in_progress' }), 'AA-1 is now In Progress');
+  assert.equal(say('priority', { priority: 'low' }), 'AA-1 now has low priority');
+  assert.equal(say('assignee', { assignee: 'an-agent' }), 'AA-1 is now assigned to an-agent');
+  assert.equal(say('assignee', {}), 'AA-1 is now unassigned');
+  assert.equal(say('labels', { labels: ['one'] }), 'AA-1 now has the label one');
+  assert.equal(say('labels', { labels: ['one', 'two'] }), 'AA-1 now has the labels one, two');
+  assert.equal(say('labels', {}), 'AA-1 now has no labels');
 });

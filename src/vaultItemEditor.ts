@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { e2eRecord } from './e2eEnv';
 import type { AgentVaultHost, Disposable } from './vaultHost';
 import type { Item, Status } from '../vendor/vault/host.cjs';
-import { checkAssignee, checkLabel, coreErrorText, isPriority, knownValues, labelDiff, legalMoves, withSlowNotice } from './vaultItemEdits';
+import { checkAssignee, checkLabel, coreErrorText, isPriority, KnownValues, knownValues, labelDiff, legalMoves, withSlowNotice } from './vaultItemEdits';
 
 /**
  * The edits of the agent vault's items (SA-436), apart from the panel they are asked for in (SA-498). Status, priority,
@@ -33,13 +33,35 @@ const PRIORITY_ICONS: Record<string, string> = { highest: 'arrow-up', high: 'che
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const statusWord = (s: string) => STATUS_WORDS[s] ?? cap(s.replace(/_/g, ' '));
 
-/** The edits a page can ask for. Pickers run here, in the extension host; saves carry their text. */
-export type EditOp = 'status' | 'priority' | 'assignee' | 'labels' | 'summary' | 'description' | 'comment';
+/** The edits made with a picker, which runs here, in the extension host. */
+export type PickOp = 'status' | 'priority' | 'assignee' | 'labels';
+/** Every edit a page can ask for. Those that are no pick carry their text. */
+export type EditOp = PickOp | 'summary' | 'description' | 'comment';
 
-/** How an edit ended: written (or nothing to write), given up by the user, or refused with a reason. */
-export type Outcome = { outcome: 'saved' } | { outcome: 'cancelled' } | { outcome: 'failed'; error: string };
+/**
+ * How an edit ended: written (or nothing to write), given up by the user, or refused with a reason. `item` is the item
+ * as a picker's write left it. `busy` when it was refused because another edit of the item is running.
+ */
+export type Outcome = { outcome: 'saved'; item?: Item } | { outcome: 'cancelled' } | { outcome: 'failed'; error: string; busy?: true };
 export const SAVED: Outcome = { outcome: 'saved' };
 export const CANCELLED: Outcome = { outcome: 'cancelled' };
+
+/** What a picker opens from: the item, and the assignees and labels the vault has. */
+export interface PickStart {
+  item: Pick<Item, 'status' | 'priority' | 'assignee' | 'labels'>;
+  known: KnownValues;
+}
+
+/** The list an edit was asked for in, whose rows can be older than the vault open now. */
+export interface EditFrom {
+  /** The folder of the vault the row was drawn from. */
+  root: string;
+  /**
+   * Gives the list the keyboard. Called when a question has been answered: one asked just after a picker closed can
+   * leave the keyboard on the webview's outer frame, where no key reaches the page.
+   */
+  focus: () => void;
+}
 
 /** Runs the edits, one at a time for each item, however many places ask for them. One per window. */
 export class VaultItemEditor {
@@ -53,21 +75,31 @@ export class VaultItemEditor {
    * item before it writes, and hiding or closing the panel in between would otherwise close the vault under it and lose
    * the save. The edit belongs to the vault open when it began: see `ItemEdit.checkVault()`. One refused because another
    * edit of the item is running shows no warning: its caller says so.
+   *
+   * `from` is for a list. The edit is refused when another vault than its rows' is open, which can have an item with the
+   * same key. It waits for a vault still opening, since a list shown again draws its rows before that.
    */
-  async edit(key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>): Promise<Outcome> {
+  async edit(key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, from?: EditFrom): Promise<Outcome> {
     if (this.editing.has(key)) {
-      return { outcome: 'failed', error: 'Another change to this item is still being made.' };
+      return { outcome: 'failed', error: 'Another change to this item is still being made.', busy: true };
     }
     this.editing.add(key);
     let result: Outcome;
     let hold: Disposable | undefined;
     try {
+      if (from) {
+        hold = this.deps.host.acquire();
+        await this.deps.host.whenSettled();
+      }
       const began = this.deps.host.state;
+      if (from && 'root' in began && began.root !== from.root) {
+        throw new Error('The agent vault folder changed since this item was shown. Nothing was changed.');
+      }
       if (began.kind !== 'open') {
         throw new Error('The agent vault was not open when this edit began. Nothing was changed.');
       }
-      hold = this.deps.host.acquire();
-      result = await run(new ItemEdit(key, began.root, this.deps));
+      hold ??= this.deps.host.acquire();
+      result = await run(new ItemEdit(key, began.root, this.deps, from?.focus));
     } catch (err) {
       result = { outcome: 'failed', error: coreErrorText(err) };
     } finally {
@@ -92,6 +124,7 @@ export class ItemEdit {
     private readonly key: string,
     readonly root: string,
     private readonly deps: { host: AgentVaultHost },
+    private readonly focus?: () => void,
   ) {}
 
   /**
@@ -123,8 +156,8 @@ export class ItemEdit {
     });
   }
 
-  /** The item and the vault as they are on disk now; throws when the item is gone, or the vault is another one. */
-  async current(): Promise<{ item: Item; items: Item[] }> {
+  /** The item, and what the vault has, as they are on disk now; throws when the item is gone, or the vault is another one. */
+  async current(): Promise<{ item: Item; known: KnownValues }> {
     this.checkVault();
     const { item, items } = await this.deps.host.fresh(this.key).catch((err) => {
       // A vault let go of during the read fails it: say the folder changed when that is why.
@@ -135,19 +168,25 @@ export class ItemEdit {
     if (!item) {
       throw new Error(`${this.key} is no longer in the vault.`);
     }
-    return { item, items };
+    return { item, known: knownValues(items) };
   }
 
-  pick(op: EditOp): Promise<Outcome> {
+  /**
+   * Shows the picker and writes the choice. It opens from `start` when given, so at once, and otherwise from a fresh
+   * read. Either way the item is read again after the choice, to ask about what another writer changed; labels need no
+   * question, since core adds and removes them on the item as it is on disk.
+   */
+  async pick(op: PickOp, start?: PickStart): Promise<Outcome> {
+    const from = start ?? (await this.current());
     switch (op) {
       case 'status':
-        return this.pickStatus();
+        return this.pickStatus(from);
       case 'priority':
-        return this.pickPriority();
+        return this.pickPriority(from);
       case 'assignee':
-        return this.pickAssignee();
+        return this.pickAssignee(from);
       default:
-        return this.pickLabels();
+        return this.pickLabels(from);
     }
   }
 
@@ -155,8 +194,7 @@ export class ItemEdit {
    * The moves the workflow allows from the item's status, and only those. If another writer moved the item while the
    * picker was open, nothing is written: the picker opens again from the new status.
    */
-  private async pickStatus(): Promise<Outcome> {
-    let { item } = await this.current();
+  private async pickStatus({ item }: PickStart): Promise<Outcome> {
     for (;;) {
       const moves = legalMoves(this.deps.host.rules().TRANSITIONS, item.status);
       if (!moves.length) {
@@ -175,13 +213,11 @@ export class ItemEdit {
         item = now;
         continue;
       }
-      await this.write(() => this.deps.host.transition(this.key, picked.status));
-      return SAVED;
+      return { outcome: 'saved', item: await this.write(() => this.deps.host.transition(this.key, picked.status)) };
     }
   }
 
-  private async pickPriority(): Promise<Outcome> {
-    const { item } = await this.current();
+  private async pickPriority({ item }: PickStart): Promise<Outcome> {
     const priorities = this.deps.host.rules().PRIORITIES;
     const picked = await vscode.window.showQuickPick(
       priorities.map((p) => ({
@@ -198,20 +234,18 @@ export class ItemEdit {
     if (now.priority !== item.priority && !(await this.confirm(`${this.key}'s priority changed to ${cap(now.priority)} while you were choosing. Set it to ${cap(picked.priority)} anyway?`, 'Set Anyway'))) {
       return CANCELLED;
     }
-    await this.write(() => this.deps.host.updateItem(this.key, { priority: picked.priority }));
-    return SAVED;
+    return { outcome: 'saved', item: await this.write(() => this.deps.host.updateItem(this.key, { priority: picked.priority })) };
   }
 
   /** Unassigned, a name already in the vault, or one typed. Replacing an assignee asks first. */
-  private async pickAssignee(): Promise<Outcome> {
-    const { item, items } = await this.current();
+  private async pickAssignee({ item, known }: PickStart): Promise<Outcome> {
     const base = item.assignee || null;
     const OTHER = 'other';
     const rows: Array<vscode.QuickPickItem & { value: string | null | typeof OTHER }> = [];
     if (base) {
       rows.push({ label: '$(circle-slash) Unassigned', value: null });
     }
-    for (const name of knownValues(items).assignees) {
+    for (const name of known.assignees) {
       rows.push({ label: `$(account) ${name}`, description: name === base ? 'current' : undefined, value: name });
     }
     rows.push({ label: '$(edit) Someone else…', value: OTHER });
@@ -256,18 +290,16 @@ export class ItemEdit {
     if (nowAssignee !== base && !(await this.confirm(`${this.key}'s assignee changed to ${nowAssignee ?? 'nobody'} while you were choosing. ${next ? `Assign it to ${next}` : 'Unassign it'} anyway?`, 'Change Anyway'))) {
       return CANCELLED;
     }
-    await this.write(() => this.deps.host.updateItem(this.key, { assignee: next }));
-    return SAVED;
+    return { outcome: 'saved', item: await this.write(() => this.deps.host.updateItem(this.key, { assignee: next })) };
   }
 
   /**
    * The vault's labels, the item's own ticked, and a new one typed. Written as labels to add and to remove, which core
    * applies to the item as it is on disk, so a label another writer added meanwhile is kept.
    */
-  private async pickLabels(): Promise<Outcome> {
-    const { item, items } = await this.current();
+  private async pickLabels({ item, known }: PickStart): Promise<Outcome> {
     const current = item.labels ?? [];
-    const all = [...new Set([...current, ...knownValues(items).labels])].sort((a, b) => a.localeCompare(b));
+    const all = [...new Set([...current, ...known.labels])].sort((a, b) => a.localeCompare(b));
     const NEW = '\u0000new';
     const rows: Array<vscode.QuickPickItem & { value: string }> = all.map((l) => ({
       label: l,
@@ -313,13 +345,13 @@ export class ItemEdit {
     if (!add.length && !remove.length) {
       return CANCELLED;
     }
-    await this.write(() => this.deps.host.updateItem(this.key, { ...(add.length ? { addLabels: add } : {}), ...(remove.length ? { removeLabels: remove } : {}) }));
-    return SAVED;
+    return { outcome: 'saved', item: await this.write(() => this.deps.host.updateItem(this.key, { ...(add.length ? { addLabels: add } : {}), ...(remove.length ? { removeLabels: remove } : {}) })) };
   }
 
   /** A modal question with one action besides Cancel; true when the action was chosen. */
   async confirm(message: string, action: string, detail?: string): Promise<boolean> {
     const answer = await vscode.window.showWarningMessage(message, { modal: true, ...(detail ? { detail } : {}) }, action);
+    this.focus?.();
     return answer === action;
   }
 }

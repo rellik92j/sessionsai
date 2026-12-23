@@ -41,6 +41,7 @@ import { debounceWithMaxWait } from './subagentProgress';
 import { itemSessionViews, SessionVaultLinks, vaultMark, VAULT_STATUS_ICONS, vaultRoleOf, vaultStatusWord } from './vaultSessionLinks';
 import { parseItemKey } from './vaultItemModel';
 import { COMMENT_AUTHOR_SETTING } from './vaultItemEdits';
+import { VaultItemEditor } from './vaultItemEditor';
 import { VaultItemPanels } from './vaultItemPanel';
 import {
   START_WORKER_COMMAND,
@@ -55,7 +56,7 @@ import { WorkerSettingsFiles } from './vaultWorkerFiles';
 import { WorkerStarter } from './vaultWorkerStart';
 import { discardUnusedWorktree } from './workerWorktrees';
 import { registerWorkerWorktrees } from './workerWorktreesWiring';
-import { OPEN_VAULT_TAB_COMMAND, VaultTab } from './vaultTab';
+import { OPEN_VAULT_TAB_COMMAND, VAULT_ROW_MENU, VaultTab } from './vaultTab';
 import { OPEN_VAULT_ITEM_COMMAND, revealVaultViewOnFirstFolder, VaultView } from './vaultView';
 import { terminalCommandParts } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
@@ -579,10 +580,13 @@ export function activate(context: vscode.ExtensionContext): void {
   );
   // The Agent Vault view (SA-434): it holds the vault only while visible, so a collapsed view loads nothing.
   const vaultView = new VaultView(context.extensionUri, agentVaultHost, logChat);
+  // One for the vault's tab and the item panels, so an item has one edit running at a time (SA-498).
+  const vaultEditor = new VaultItemEditor({ host: agentVaultHost, log: logChat });
   // The whole vault in an editor tab (SA-496): one per window, holding the vault while visible.
   const vaultTab = new VaultTab({
     extensionUri: context.extensionUri,
     host: agentVaultHost,
+    editor: vaultEditor,
     folder: () => vscode.workspace.getConfiguration(CONFIG).get<string>(VAULT_FOLDER_SETTING, '') ?? '',
     log: logChat,
   });
@@ -590,6 +594,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const vaultItems = new VaultItemPanels({
     extensionUri: context.extensionUri,
     host: agentVaultHost,
+    editor: vaultEditor,
     log: logChat,
     revealInOS,
     // Its Sessions section (SA-437): from the sessions already loaded, with no scan of its own.
@@ -615,6 +620,7 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(VaultView.viewId, vaultView),
     vscode.commands.registerCommand(OPEN_VAULT_TAB_COMMAND, () => vaultTab.open()),
+    ...Object.entries(VAULT_ROW_MENU).map(([id, what]) => vscode.commands.registerCommand(id, (arg: unknown) => vaultTab.menuCommand(what, arg))),
     vscode.commands.registerCommand(OPEN_VAULT_ITEM_COMMAND, (key: unknown) => vaultItems.openCommand(key)),
     // A session's item (SA-437): from its row's tag or its transcript's chip ('primary'), from the "N items" tag
     // ('pick'), or from the row's right-click Open Vault Item… (a picker when it has more than one).
