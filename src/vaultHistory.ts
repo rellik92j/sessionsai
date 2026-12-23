@@ -39,9 +39,9 @@ export interface HistoryRow {
   lines: HistoryLine[];
 }
 
-/** What the section shows. `none` and `off` (a vault that keeps no history) say so in `message`; `failed` says why. */
+/** What the section shows. `note` stands above the rows. `none` and `off` (a vault that keeps no history) say so in `message`; `failed` says why. */
 export type ItemHistory =
-  | { kind: 'entries'; rows: HistoryRow[]; more: boolean; capped: boolean }
+  | { kind: 'entries'; rows: HistoryRow[]; more: boolean; capped: boolean; note?: string }
   | { kind: 'none' | 'off' | 'failed'; message: string };
 
 /** The page's `limit`, as one this module serves. */
@@ -138,11 +138,34 @@ const KIND_TEXT: Partial<Record<FileChange['kind'], string>> = {
   restored: 'Restored from the trash',
 };
 
+/**
+ * Core reads git's paths from the repository's root, so in a vault that is a folder inside a larger repository it takes
+ * no file for an item and says nothing about what changed.
+ */
+const outsideCore = (file: FileChange) => file.subject === 'other' && /\/items\/[^/]+\.md$/.test(file.path);
+
+const NESTED_NOTE = "What changed can't be shown, because this vault is a folder inside a larger Git repository.";
+
+/**
+ * Whether the item starts at this change, so that everything older is another item's. Git follows copies as well as
+ * renames, so an item made with much the same text as another continues into that one's history. The `id` tells them
+ * apart: an item keeps it when its key changes. Where core could not read the ids, a copy counts as another item's; in
+ * a rename the old file went away in the same commit, as when a key changes.
+ */
+function startsItem(entry: HistoryEntry): boolean {
+  return entry.files.some(
+    (f) => f.fields.some((c) => c.field === 'id') || (f.kind === 'modified' && f.fromPath !== undefined && (f.unparsed !== undefined || f.subject === 'other')),
+  );
+}
+
 function fileLines(file: FileChange, at: string, comments: ItemComments): HistoryLine[] {
   const lines: HistoryLine[] = [];
   const kind = KIND_TEXT[file.kind];
   if (kind) {
     lines.push({ text: kind });
+  }
+  if (outsideCore(file)) {
+    return kind ? lines : [{ text: 'Changed' }];
   }
   if (file.unparsed) {
     lines.push({ text: file.unparsed === 'partial' ? 'Changed, but the change is too large to describe' : 'Changed, but the file could not be read as an item' });
@@ -166,6 +189,24 @@ export function historyRow(entry: HistoryEntry, comments: ItemComments = []): Hi
     lines.splice(LINES_MAX - 1, hidden, { text: `${hidden} more changes` });
   }
   return { id: entry.hash, at: entry.at, lines: lines.length ? lines : [{ text: 'Saved with no visible change' }] };
+}
+
+/** A page of commits as the section shows it, ending with the item's own first change. */
+function pageRows(page: HistoryPage, comments: ItemComments | undefined, limit: number): ItemHistory {
+  const start = page.entries.findIndex(startsItem);
+  const own = start < 0 ? page.entries : page.entries.slice(0, start);
+  const rows = own.map((e) => historyRow(e, comments));
+  if (start >= 0) {
+    rows.push({ id: page.entries[start].hash, at: page.entries[start].at, lines: [{ text: 'Created' }] });
+  }
+  const older = start < 0 && page.hasMore;
+  return {
+    kind: 'entries',
+    rows,
+    more: older && limit < HISTORY_MAX,
+    capped: older && limit >= HISTORY_MAX,
+    ...(own.some((e) => e.files.some(outsideCore)) ? { note: NESTED_NOTE } : {}),
+  };
 }
 
 // ------------------------------------------------------------------ reading
@@ -193,13 +234,13 @@ const failed = (why: string): ItemHistory => ({ kind: 'failed', message: `This i
  * Why core's page came back empty. Core answers a git command that failed the same way as an item with no commits, so
  * git is asked about this item's file.
  */
-async function whyEmpty(root: string, key: string, git: typeof runGit): Promise<ItemHistory> {
+async function whyEmpty(root: string, key: string, live: () => boolean, git: typeof runGit): Promise<ItemHistory> {
   const log = await git(root, ['log', '-1', '--format=%H', '--', `items/${key}.md`]);
   if (log.ok) {
     if (log.stdout.trim()) {
       return failed('');
     }
-    return (await git(root, ['check-ignore', '-q', '.'])).ok
+    return live() && (await git(root, ['check-ignore', '-q', '.'])).ok
       ? { kind: 'off', message: 'This vault keeps no history: the Git repository it is in ignores its folder.' }
       : NONE;
   }
@@ -233,14 +274,7 @@ export async function readItemHistory(
     if (!live()) {
       return undefined;
     }
-    result = page.entries.length
-      ? {
-          kind: 'entries',
-          rows: page.entries.map((e) => historyRow(e, item.comments)),
-          more: page.hasMore && limit < HISTORY_MAX,
-          capped: page.hasMore && limit >= HISTORY_MAX,
-        }
-      : await whyEmpty(root, item.key, git);
+    result = page.entries.length ? pageRows(page, item.comments, limit) : await whyEmpty(root, item.key, live, git);
   } catch (err) {
     result = failed(err instanceof Error ? err.message : String(err));
   }

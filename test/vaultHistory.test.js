@@ -190,6 +190,73 @@ test('a vault without git history, one its repository ignores, and an item with 
   assert.equal((await host.history('SA-3', 25)).kind, 'none');
 });
 
+// Long enough that git takes an item with it for a copy of another one, a comment and a new status notwithstanding.
+const TEXT = Array.from({ length: 20 }, (_, i) => `- a synthetic step, number ${i}`).join('\n');
+
+test("an item made with another's text starts at its own creation, not in the other's history", async () => {
+  const { host } = await openHost(await makeVault());
+  const { key: one } = await host.service.createItem({ project: 'SA', type: 'task', summary: 'Copied from', description: TEXT });
+  await host.addComment(one, "The other item's comment", 'reviewer');
+  await host.transition(one, 'in_progress');
+  const { key: two } = await host.service.createItem({ project: 'SA', type: 'task', summary: 'Copied to', description: TEXT });
+  await host.transition(two, 'in_progress');
+  // Core does run on into the other item; if it stops, the cut is no longer needed.
+  const page = await host.service.getHistory({ key: two, limit: 25 });
+  assert.ok(page.entries.length > 2, 'git did not follow the copy');
+  const history = await host.history(two, 25);
+  assert.deepEqual(texts(history).map((l) => l[0]), ['Status: To do > In progress', 'Created']);
+  assert.deepEqual([history.more, history.capped, history.note], [false, false, undefined]);
+  // More of the other item's changes than one read holds are not offered as older ones.
+  const short = await readItemHistory({ getHistory: async () => ({ entries: page.entries.slice(0, 2), hasMore: true }) }, 'x', { key: two }, 25, () => true);
+  assert.deepEqual([short.rows.length, short.more, short.capped], [2, false, false]);
+});
+
+test('an item whose key changed keeps its older changes, also beside items with the same text', async () => {
+  const root = await makeVault();
+  const { host } = await openHost(root);
+  const keys = [];
+  for (let i = 0; i < 3; i++) {
+    keys.push((await host.service.createItem({ project: 'SA', type: 'task', summary: `Alike ${i}`, description: TEXT })).key);
+    await host.updateItem(keys[i], { assignee: `agent@work-${i}` });
+  }
+  // The service has no call for this, so it is made on core's vault under it, as the MCP server does.
+  await host.service.requireVault().renameProject('SA', 'NEW');
+  for (const [i, key] of keys.entries()) {
+    const renamed = key.replace('SA', 'NEW');
+    await waitFor(() => host.item(renamed), `${renamed} to be read`);
+    const rows = texts(await host.history(renamed, 25));
+    assert.deepEqual(rows.slice(1), [[`Assignee: none > agent@work-${i}`], ['Created']], renamed);
+    assert.ok(rows[0].includes(`Key: ${key} > ${renamed}`), rows[0].join());
+  }
+});
+
+test('a vault in a folder of a larger repository says that what changed cannot be shown', async () => {
+  const outer = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-outer-repo-'));
+  temps.push(outer);
+  const git = (...args) => execFileSync('git', args, { cwd: outer, encoding: 'utf8' });
+  git('init', '--quiet');
+  git('config', 'user.name', 'Synthetic');
+  git('config', 'user.email', 's@example.com');
+  const inside = path.join(outer, 'vault');
+  fs.cpSync(await makeVault({ git: false }), inside, { recursive: true });
+  git('add', '.');
+  git('commit', '--quiet', '-m', 'x');
+  const { host } = await openHost(inside);
+  await host.transition('SA-1', 'in_progress');
+  await host.addComment('SA-1', 'A synthetic comment', 'reviewer');
+  const note = "What changed can't be shown, because this vault is a folder inside a larger Git repository.";
+  const history = await host.history('SA-1', 25);
+  assert.deepEqual([texts(history), history.note], [[['Changed'], ['Changed'], ['Created']], note]);
+
+  // Another item's changes stay out here too, where core gives no ids.
+  const { key: one } = await host.service.createItem({ project: 'SA', type: 'task', summary: 'Copied from', description: TEXT });
+  await host.transition(one, 'in_progress');
+  const { key: two } = await host.service.createItem({ project: 'SA', type: 'task', summary: 'Copied to', description: TEXT });
+  await host.transition(two, 'in_progress');
+  assert.ok((await host.service.getHistory({ key: two, limit: 25 })).entries.length > 2, 'git did not follow the copy');
+  assert.deepEqual(texts(await host.history(two, 25)), [['Changed'], ['Created']]);
+});
+
 test('a read git fails is a failure with its reason, not an item with no changes', async () => {
   const root = await makeVault();
   const { host } = await openHost(root);
@@ -216,6 +283,11 @@ test('a read the vault closes under gives no answer, and starts no more git', as
   const git = async () => void ran++;
   assert.equal(await readItemHistory({ getHistory: async () => ({ entries: [], hasMore: false }) }, 'x', { key: 'SA-1' }, 25, () => false, git), undefined);
   assert.equal(ran, 0);
+  // Let go of while git looks for the item's commits: whether its folder is ignored is not asked.
+  let live = true;
+  const log = async () => (ran++, (live = false), { ok: true, stdout: '', stderr: '' });
+  assert.equal(await readItemHistory({ getHistory: async () => ({ entries: [], hasMore: false }) }, 'x', { key: 'SA-1' }, 25, () => live, log), undefined);
+  assert.equal(ran, 1);
 });
 
 // ---------- the panel ----------

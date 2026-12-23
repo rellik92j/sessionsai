@@ -229,6 +229,7 @@
     past.limit = limit;
     past.loading = true;
     past.problem = '';
+    save();
     vscode.postMessage({ type: 'openHistory', limit });
   }
 
@@ -252,7 +253,7 @@
     if (!a) body = problem || HISTORY_READING;
     else if (a.kind !== 'entries') body = `<div class="none">${esc(a.message)}</div>${problem}`;
     else {
-      body = `<ol class="commits">${a.rows.map(historyRow).join('')}</ol>${problem}`;
+      body = `${a.note ? `<div class="none">${esc(a.note)}</div>` : ''}<ol class="commits">${a.rows.map(historyRow).join('')}</ol>${problem}`;
       if (a.more && !past.problem) {
         // Not the disabled attribute while it loads, which would drop the keyboard focus.
         body += `<button class="tool-btn" data-history="more" aria-disabled="${past.loading}">${past.loading ? '<i class="codicon codicon-loading codicon-modifier-spin"></i>Reading older changes…' : 'Show Older Changes'}</button>`;

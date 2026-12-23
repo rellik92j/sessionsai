@@ -146,7 +146,11 @@ activation, and making it loads nothing.
   while the panel's History section is open. It always starts at the newest change and asks for a larger `limit` (100 at
   most, core's cap), never an `offset`: core passes it to `git log --follow` as `--skip`, which then counts every commit
   in the vault, so a second page repeats most of the first. Core also gives an empty page when git fails, so an empty
-  one is followed by a `git log -1` of the item's file to tell no history, no changes and a failed read apart. The
+  one is followed by a `git log -1` of the item's file to tell no history, no changes and a failed read apart.
+  `--follow` follows copies too, so an item made with much the same text as another runs on into that one's commits; the
+  list ends where the `id` changes, which a changed key does not do. In a vault that is a folder inside a larger
+  repository, core does not know the item's file by its path from the repository's root and gives no fields: the section
+  then lists only the times, and says why. The
   watcher can report another process's write before that write is committed; the panel then reads again, up to three
   times. `node scripts/measure-vault-history.mjs 9000`, after `npm run compile`, took 0.7 s for an item with few
   changes in a vault of 9,000 commits, and 0.1 s for one with many.

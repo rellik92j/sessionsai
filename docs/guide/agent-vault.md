@@ -169,7 +169,7 @@ Click **History** at the bottom of the panel to see how the item has changed, ne
 - A new change appears at the top while the section is open, and what you were reading stays where it is.
 - An added comment names its author. Other changes don't say who made them, because the vault doesn't record it.
 
-The history comes from the vault's Git repository. If the vault isn't in one, or that repository ignores its folder, the section says that no history is kept. If the history can't be read, it says why and offers **Try Again**.
+The history comes from the vault's Git repository. If the vault isn't in one, or that repository ignores its folder, the section says that no history is kept. If the vault is a folder inside a larger Git repository, the section says when each change was made but not what changed. If the history can't be read, it says why and offers **Try Again**.
 
 ## Editing an item
 
