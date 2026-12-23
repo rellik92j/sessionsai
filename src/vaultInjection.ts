@@ -162,10 +162,15 @@ export class VaultInjection {
     return this.version ?? undefined;
   }
 
+  /** The path a session starts the server with, and the first of the files it needs that is missing, if any. */
+  private serverFiles(): { serverPath: string; missing?: string } {
+    const [serverPath, bundled] = [SERVER_MAIN_PATH, BUNDLED_SERVER_PATH].map((p) => path.join(this.context.extensionUri.fsPath, p));
+    return { serverPath, missing: [bundled, serverPath].find((p) => !probe.isFile(p)) };
+  }
+
   /** The value for `folder`, which has passed the checks; undefined, after saying why, when the bundle is missing. */
   private build(folder: string, quiet = false): VaultInjectionValue | undefined {
-    const [serverPath, bundled] = [SERVER_MAIN_PATH, BUNDLED_SERVER_PATH].map((p) => path.join(this.context.extensionUri.fsPath, p));
-    const missing = [bundled, serverPath].find((p) => !probe.isFile(p));
+    const { serverPath, missing } = this.serverFiles();
     if (missing) {
       this.sayOnce(`no-server`, `The bundled server is missing from the extension (${missing}).`, quiet);
       return undefined;
@@ -221,13 +226,16 @@ export class VaultInjection {
 
   /**
    * The folder file() would write in if a start now may get the server, for a check of the command line before anything
-   * is made (SA-535); undefined when it gets none. Asks, says and writes nothing.
+   * is made (SA-535); undefined when it gets none, by the same rules as resolve() and build(). Asks, says and writes
+   * nothing, so a vault whose personal-vault question has no answer yet counts as one the start may get: a command line
+   * this folder can't go on is then refused without asking, though the start could go ahead if the answer were no.
    */
   fileFolder(): string | undefined {
     const { on, folder } = this.settings();
     const state = on ? vaultFolderState(folder, probe) : 'empty';
-    const may = state === 'ok' || (state === 'no-protocol' && !this.declined.has(folderKey(folder)));
-    return may ? this.configDir() : undefined;
+    // A remembered Use It comes first, as in resolve(): another window may have given it after this one was told no.
+    const may = state === 'ok' || (state === 'no-protocol' && (this.personalOk(folder) || !this.declined.has(folderKey(folder))));
+    return may && !this.serverFiles().missing ? this.configDir() : undefined;
   }
 
   private configDir(): string | undefined {

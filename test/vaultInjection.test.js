@@ -45,9 +45,10 @@ function setup(settings = {}, modalAnswer) {
   const state = { settings, warnings: [], modalAnswer };
   const { VaultInjection } = load(state);
   const logs = [];
+  const extensionUri = { fsPath: EXT };
   const inj = new VaultInjection(
     {
-      extensionUri: { fsPath: EXT },
+      extensionUri,
       globalStorageUri: { fsPath: path.join(root, 'storage') },
       globalState: { get: (k) => memento[k], update: async (k, v) => void (memento[k] = v) },
     },
@@ -59,7 +60,7 @@ function setup(settings = {}, modalAnswer) {
     if (protocol) fs.writeFileSync(path.join(v, 'PROTOCOL.md'), '# Protocol\n');
     return v;
   };
-  return { root, inj, state, logs, memento, vault, done: () => fs.rmSync(root, { recursive: true, force: true }) };
+  return { root, inj, state, logs, memento, extensionUri, vault, done: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
 const flush = () => new Promise((r) => setImmediate(r));
@@ -359,8 +360,23 @@ test('fileFolder: the folder of the file a start may get, with nothing asked, sa
     assert.deepEqual([t.state.warnings, t.logs, fs.existsSync(dir)], [[], [], false]);
     assert.equal(await t.inj.file(), undefined);
     assert.equal(t.inj.fileFolder(), undefined, 'answered no');
+    // Use It in another window, which VS Code passes on: a start here gets the server again.
+    t.memento['agentVault.personalOk'] = [process.platform === 'win32' ? settings['agentVault.folder'].toLowerCase() : settings['agentVault.folder']];
+    assert.equal(path.dirname((await t.inj.file()).path), dir);
+    assert.equal(t.inj.fileFolder(), dir, 'answered no here, then Use It in another window');
     settings['agentVault.folder'] = t.vault(true);
     assert.equal(path.dirname((await t.inj.file()).path), t.inj.fileFolder());
+    // A damaged install, with either of the two files the server needs missing.
+    const files = ['vendor/vault/mcp-server.cjs', 'dist/vaultServerMain.js'];
+    for (const [i, only] of files.entries()) {
+      const ext = path.join(t.root, `ext${i}`);
+      fs.mkdirSync(path.dirname(path.join(ext, only)), { recursive: true });
+      fs.writeFileSync(path.join(ext, only), '');
+      t.extensionUri.fsPath = ext;
+      assert.equal(t.inj.fileFolder(), undefined, `only ${only} is there`);
+      assert.equal(await t.inj.file(), undefined);
+    }
+    t.extensionUri.fsPath = EXT;
     settings['agentVault.giveToSessions'] = false;
     assert.equal(t.inj.fileFolder(), undefined, 'off');
   } finally {
