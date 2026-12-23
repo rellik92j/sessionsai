@@ -167,7 +167,7 @@ activation, and making it loads nothing.
   drawn the new rows, not after they were set: with the extension host or the window stuck in between, an Enter on the
   old rows comes in later than any fixed time. What says they are drawn is `onDidChangeActive`. VS Code 1.123.0 and
   1.151.1 send it after every change: the first row, then the row the extension made active, if that is another one or
-  none. Without it the moment ends after 5 s. So it can end too early only if the window is stuck for longer than that, or
+  none. Without it the moment ends after 5 s. So it can end too early only if either is stuck for longer than that, or
   if the user, still on the old rows, moves to the very places it waits for.
 - **The item panel opens links through rules.cjs.** `src/vaultOpen.ts` sends a URL to `classifyOpen` alone, so the
   schemes allowed are core's `ALLOWED_EXTERNAL_SCHEMES`. A `file` or `folder` path first meets SessionsAI's own guard
