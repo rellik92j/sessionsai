@@ -7631,6 +7631,132 @@ const SCENARIOS = [
     },
   },
   {
+    // The same when the whole page is loaded again (SA-517), which the first tool call in a session's log does: here a
+    // new chat's first permission card. The later loads are the Reload button's, pressed without moving the keyboard.
+    name: 'card-focus-kept-page-load',
+    prompt: 'E2E the keyboard on a first permission card',
+    async run(ctx) {
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      const onPage = async (fn, arg) => (await transcript(ctx)).evaluate(fn, arg);
+      const allow = `${WAITING_CARD} button[data-perm="allow"]`;
+      const deny = `${WAITING_CARD} button[data-perm="deny"]`;
+      const noteText = `${WAITING_CARD} input[data-deny-text]`;
+      const keyboard = (sel) =>
+        onPage((s) => {
+          const f = document.activeElement;
+          return { on: f === document.body ? 'body' : `${f.tagName.toLowerCase()} "${(f.value || f.textContent).trim().slice(0, 40)}"`, is: f.matches(s), inPage: document.hasFocus(), fromEnd: Math.round(document.body.scrollHeight - document.body.clientHeight - document.body.scrollTop) };
+        }, sel);
+      const focusOn = async (sel, what) => {
+        await onPage((s) => document.querySelector(s).focus({ preventScroll: true }), sel);
+        const k = await keyboard(sel);
+        assert(k.is && k.inPage, `${what}: the keyboard could not be put on it, so this proves nothing: ${JSON.stringify(k)}`);
+      };
+      const loadedAgain = async (what, timeout) => {
+        await waitFor(`the whole page to be loaded again (${what})`, async () => onPage(() => !window.__e2eOld && !!document.querySelector('#chat-live .chat-permission.active')).catch(() => false), timeout);
+        await pause(500);
+      };
+      const mark = () => onPage(() => (window.__e2eOld = true));
+      const reload = async (what) => {
+        await mark();
+        await onPage(() => document.querySelector('.topbar [data-cmd="refresh"]').click());
+        await loadedAgain(what, 10_000);
+      };
+      const has = async (sel, what) => {
+        const k = await keyboard(sel);
+        assert(k.is && k.inPage, `${what}: the page loaded again took the keyboard from it: ${JSON.stringify(k)}`);
+        assert(k.fromEnd <= 2, `${what}: the page loaded again is ${k.fromEnd} px from its end`);
+      };
+
+      await chatHere(await openTranscript(ctx));
+      await mark();
+      await send(await transcript(ctx), 'Run a command that needs permission.');
+      await waitInTranscript(ctx, allow, 'the first permission card');
+      await focusOn(allow, 'Allow');
+      assert(await onPage(() => window.__e2eOld), 'the page was loaded again before Allow had the keyboard, so this proves nothing');
+      // The log is written once here. When this is the run's first scenario, VS Code's file watcher can start only after
+      // that: the log is touched until it is seen.
+      const touch = setInterval(() => utimesSync(logPath(ctx.s, ctx.id), new Date(), new Date()), 4_000);
+      try {
+        await loadedAgain("the log's first tool call", 20_000);
+      } finally {
+        clearInterval(touch);
+      }
+      await has(allow, "Allow, after the log's first tool call");
+
+      // Moved to Deny while the new page loads, out of sight: the keyboard is on Deny, not on Allow, where it was when
+      // the load began.
+      await mark();
+      const host = (await transcript(ctx)).parentFrame();
+      await host.evaluate((s) => {
+        document.body.dataset.e2eMoved = 'no page seen loading';
+        new MutationObserver((_, seen) => {
+          if (!document.getElementById('pending-frame')) return;
+          seen.disconnect();
+          const old = document.getElementById('active-frame').contentDocument;
+          old.querySelector(s).focus({ preventScroll: true });
+          document.body.dataset.e2eMoved = old.activeElement.matches(s) ? 'yes' : 'not focused';
+        }).observe(document.body, { childList: true });
+      }, deny);
+      await onPage(() => document.querySelector('.topbar [data-cmd="refresh"]').click());
+      await loadedAgain('the keyboard moved meanwhile', 10_000);
+      const moved = await host.evaluate(() => document.body.dataset.e2eMoved);
+      assert(moved === 'yes', `the keyboard was not moved while the page loaded, so this proves nothing: ${moved}`);
+      await has(deny, 'Deny, moved to while the page loaded');
+
+      // The note box, with what is typed in it and the caret.
+      await click(ctx, `${WAITING_CARD} button[data-deny-note="open"]`);
+      await (await transcript(ctx)).fill(noteText, 'Not now.');
+      await onPage((s) => document.querySelector(s).setSelectionRange(3, 3), noteText);
+      await reload('the note box');
+      await has(noteText, 'the note box');
+      const note = await onPage((s) => [document.querySelector(s).value, document.querySelector(s).selectionStart], noteText);
+      assert(note[0] === 'Not now.' && note[1] === 3, `the note box after the load: ${JSON.stringify(note)}`);
+      await click(ctx, `${WAITING_CARD} button[data-deny-note="cancel"]`);
+
+      // Another request's card had it: this one's Allow does not get it, and Enter answers nothing.
+      const from = eventMark(ctx);
+      const answers = () => events(ctx.s, ctx.id).filter((e) => e.i >= from && /-answered$/.test(e.event));
+      await focusOn(allow, 'Allow of another request');
+      await onPage(() => (document.querySelector('#chat-live .chat-permission.active').dataset.request = 'req-e2e-another'));
+      await reload('another request');
+      const other = await keyboard(allow);
+      assert(other.on === 'body', `another request's card: the keyboard is on ${other.on}`);
+      await ctx.page.keyboard.press('Enter');
+      await pause(500);
+      assert(!answers().length, `another request's card: Enter answered ${JSON.stringify(answers())}`);
+
+      // The keyboard gone to the activity bar stays there, and the page does not put it on Allow when it comes back.
+      await focusOn(allow, 'Allow before the activity bar');
+      assert(await focusActivityBar(ctx), 'the activity bar did not take the keyboard');
+      await reload('the keyboard in the activity bar');
+      assert(await ctx.page.evaluate(() => !!document.activeElement?.closest('.part.activitybar')), `the page loaded again took the keyboard out of the activity bar, to ${await workbenchActive(ctx)}`);
+      await onPage(() => window.focus());
+      await waitFor('the page to have the keyboard again', async () => (await keyboard(allow)).inPage, 5_000);
+      const back = await keyboard(allow);
+      assert(back.on === 'body', `the keyboard back in the page after the activity bar is on ${back.on}`);
+
+      // The control still works: Enter on it answers.
+      await focusOn(deny, 'Deny');
+      await reload('Deny');
+      await has(deny, 'Deny');
+      await ctx.page.keyboard.press('Enter');
+      const answer = await waitEvent(ctx.s, ctx.id, 'permission-answered', (e) => e.i >= from, 5_000);
+      assert(answer.behavior === 'deny', `Enter on Deny after the load answered ${answer.behavior}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
+
+      // A question card's Other box, typed in as the page is loaded again.
+      await askThreeAgain(ctx);
+      await pause(2_500);
+      const other0 = `${ASK_CARD} .ask-q[data-q="0"] input[data-ask-text]`;
+      await click(ctx, `${ASK_CARD} .ask-q[data-q="0"] input[data-ask-other]`);
+      await (await transcript(ctx)).fill(other0, 'Teal');
+      await focusOn(other0, 'the Other box');
+      await reload('the Other box');
+      await has(other0, 'the Other box');
+      assert((await onPage((s) => document.querySelector(s).value, other0)) === 'Teal', 'the Other text went with the page');
+    },
+  },
+  {
     // The same on a question card: Next, the pager, Skip and Send answers.
     name: 'card-focus-kept-question',
     prompt: 'E2E the keyboard on a question card drawn again',
