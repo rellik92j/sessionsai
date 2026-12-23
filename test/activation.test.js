@@ -9623,9 +9623,11 @@ setInterval(() => {}, 1000);
 /**
  * A Claude Code session last on Haiku 5.5 at `last`, open in its tab with nothing picked, for the SA-478 tests: `project`
  * is the folder's settings, `managed` what Claude Code reports as managed settings, and `late` holds its report until
- * `report()`. Its stand-in for claude.exe records its stdin, ends each turn with a result, answers `set_model` and
- * `apply_flag_settings`, and exits at once on a message "exit". It writes no log: `logged` does. Runs `body`, then
- * takes everything down.
+ * `report()`. Its stand-in for claude.exe records its stdin, ends each turn with a reply and a result, answers
+ * `set_model` and `apply_flag_settings`, and exits at once on a message "exit". A turn's reply has the ids
+ * `loggedReply(<the message>)` logs it under; after a message "agent", a turn of Claude Code's own follows (a background
+ * agent reporting back), with the reply "hand-back". It writes no log: `logged` does. Runs `body`, then takes
+ * everything down.
  */
 async function withEffortSession({ last, project, managed, late = false }, body) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-effort-held-'));
@@ -9648,10 +9650,20 @@ process.stdin.on('data', (d) => {
     buf = buf.slice(i + 1);
     fs.appendFileSync(stdinLog, line + '\\n');
     const msg = JSON.parse(line);
+    const answer = (id) => {
+      out({ type: 'assistant', message: { id: 'm-' + id, role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, uuid: 'he-' + id });
+      out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+    };
     if (msg.type === 'user' && msg.message.content === 'exit') {
       process.exit(0);
     } else if (msg.type === 'user') {
-      out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+      answer(msg.message.content);
+      if (msg.message.content === 'agent') {
+        setTimeout(() => {
+          out({ type: 'system', subtype: 'init' });
+          answer('hand-back');
+        }, 50);
+      }
     } else if (msg.type === 'control_request' && msg.request.subtype === 'set_model') {
       reply(msg, { model: msg.request.model === 'opus' ? 'claude-opus-5-6' : msg.request.model });
     } else if (msg.type === 'control_request' && msg.request.subtype === 'apply_flag_settings') {
@@ -9719,6 +9731,8 @@ setInterval(() => {}, 1000);
       state,
       panel,
       chip,
+      /** Asks for the session's transcript again, which draws its tab anew. */
+      reopen: () => state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` }),
       spawned,
       report: () => report(),
       /** What the nth Claude Code process was given as `--effort`. */
@@ -9866,7 +9880,7 @@ test('Chat here: the effort chip and the next --effort agree when a chat with a 
     assert.equal(given(0), 'high');
     await panel.onMessage({ command: 'chatModel', model: 'opus' });
     await waitFor(() => chip().modelId === 'claude-opus-5-6', 'the switch to Opus');
-    logged({ type: 'user', message: { content: 'hello' }, uuid: 'he-3' }, loggedReply('own', 'claude-opus-5-6', 'high'));
+    logged({ type: 'user', message: { content: 'hello' }, uuid: 'he-3' }, loggedReply('hello', 'claude-opus-5-6', 'high'));
 
     // Claude Code exits by itself: the tab keeps its chat, whose next process gets the same level. The log changing
     // after that with no new message in it (a rename) is not the session going on elsewhere.
@@ -9891,10 +9905,80 @@ test('Chat here: the effort chip and the next --effort agree when a chat with a 
   });
 });
 
+test("Chat here: a chat's own replies are never taken for another writer's once its process has exited (SA-478)", async () => {
+  // On Opus the managed level is what a chat taken off the tab would leave the chip on, so High says it was kept.
+  const session = { last: 'high', project: { model: 'haiku', effortLevel: 'medium' }, managed: OPUS_MANAGED_LOW };
+  await withEffortSession(session, async ({ state, panel, chip, given, exited, logged, turn }) => {
+    await waitFor(() => chip(), 'Claude Code to report');
+    await turn('hello', 0);
+    await panel.onMessage({ command: 'chatModel', model: 'opus' });
+    await waitFor(() => chip().modelId === 'claude-opus-5-6', 'the switch to Opus');
+    // Logged after its turn's result, while the chat is idle.
+    logged(loggedReply('hello', 'claude-opus-5-6', 'high'));
+    // A background agent reports back: Claude Code runs a turn the chat did not send.
+    state.panelPosts.length = 0;
+    await turn('agent', 0);
+    await waitFor(() => state.panelPosts.some((m) => m.type === 'chatLive' && m.html.split('Done.').length > 2), 'the turn of its own');
+    await waitFor(() => chip().busy === false, 'that turn to end');
+    logged(loggedReply('agent', 'claude-opus-5-6', 'high'), loggedReply('hand-back', 'claude-opus-5-6', 'max'));
+    await waitFor(() => chip().usedEffort === 'max', 'its reply to be read');
+
+    await panel.onMessage({ command: 'chatMode', mode: 'plan' });
+    await waitFor(() => exited(0) && chip().running === false, 'the process to exit');
+    state.panelPosts.length = 0;
+    logged({ type: 'custom-title', customTitle: 'Read once more', sessionId: 'x' });
+    await waitFor(() => panel.title === 'Read once more' && chip(), 'the log to be read after the exit');
+    assert.equal(chip().effort, 'high');
+    await turn('again', 1);
+    assert.equal(given(1), 'high');
+  });
+});
+
+for (const c of [
+  { name: 'a start that failed', failedStart: true, error: /needs the Claude Code executable/ },
+  { name: 'an exit in the middle of a turn', error: /Claude Code stopped in the middle of the turn/ },
+]) {
+  test(`Chat here: the error of ${c.name} stays until the next message once the session went on elsewhere (SA-478)`, async () => {
+    const session = { last: 'high', project: { model: 'haiku', effortLevel: 'medium' } };
+    await withEffortSession(session, async ({ state, panel, chip, reopen, spawned, given, exited, logged, turn }) => {
+      const live = () => state.panelPosts.filter((m) => m.type === 'chatLive').at(-1)?.html ?? '';
+      await waitFor(() => chip(), 'the chip');
+      if (c.failedStart) {
+        state.config.claudeCommand = path.join(state.projectsDir, 'no-claude-here.exe');
+        await panel.onMessage({ command: 'chatSend', text: 'hello' });
+      } else {
+        await panel.onMessage({ command: 'chatSend', text: 'exit' });
+        await waitFor(() => exited(0), 'the process to exit');
+      }
+      await waitFor(() => c.error.test(live()), 'the error');
+      const started = spawned.length;
+      // A reply from elsewhere is never stamped with the very millisecond the chat ended in.
+      await new Promise((r) => setTimeout(r, 20));
+      logged({ type: 'user', message: { content: 'elsewhere' }, uuid: 'he-3' }, loggedReply('elsewhere', 'claude-haiku-4-5', 'low'));
+      await waitFor(() => chip().effort === 'low' && chip().effortLastUsed, 'the chip to follow the reply from elsewhere');
+      assert.match(live(), c.error);
+      // The next log update leaves it, and a page drawn anew has it.
+      logged(loggedReply('later', 'claude-haiku-4-5', 'max'));
+      await waitFor(() => chip().effort === 'max', 'a later reply to be read');
+      assert.match(live(), c.error);
+      await reopen();
+      assert.match(panel.webview.html, c.error);
+
+      state.config.claudeCommand = process.execPath;
+      await turn('and here', started);
+      assert.equal(given(started), 'max');
+      await waitFor(() => /and here/.test(live()), 'the message');
+      assert.doesNotMatch(live(), c.error);
+    });
+  });
+}
+
 for (const c of [
   { name: 'in the terminal it was continued in, after a mode picked while idle ended its process', exit: 'plan', terminal: true },
   { name: 'in the terminal it was continued in, after its process exited by itself', exit: 'itself', terminal: true },
   { name: 'in a terminal the tab did not start, after a mode picked while idle ended its process', exit: 'plan', terminal: false },
+  { name: 'in a terminal the tab did not start, before a mode picked while idle ended its process', exit: 'plan', terminal: false, before: true },
+  { name: 'in a terminal the tab did not start, before its process was killed while idle', exit: 'killed', terminal: false, before: true },
 ]) {
   test(`Chat here: a chat whose process has exited gives way to what the session last ran with once the session went on ${c.name} (SA-478)`, async () => {
     const session = { last: 'high', project: { model: 'haiku', effortLevel: 'medium' } };
@@ -9902,13 +9986,26 @@ for (const c of [
       await waitFor(() => chip(), 'the chip');
       await turn('hello', 0);
       assert.equal(given(0), 'high');
+      logged({ type: 'user', message: { content: 'hello' }, uuid: 'he-0' }, loggedReply('hello', 'claude-haiku-5-5', 'high'));
+      const elsewhere = () =>
+        logged({ type: 'user', message: { content: 'in the terminal' }, uuid: 'he-3' }, loggedReply('elsewhere', 'claude-haiku-4-5', 'low'));
+      if (c.before) {
+        // The reply from elsewhere comes while the chat's process is up and idle: the process keeps its level.
+        elsewhere();
+        await waitFor(() => chip().usedEffort === 'low', 'the reply from elsewhere to be read');
+        assert.equal(chip().effort, 'high', 'the next message would run at it');
+      }
       if (c.exit === 'plan') {
         await panel.onMessage({ command: 'chatMode', mode: 'plan' });
+      } else if (c.exit === 'killed') {
+        spawned[0].child.kill();
       } else {
         await panel.onMessage({ command: 'chatSend', text: 'exit' });
       }
       await waitFor(() => exited(0) && chip().running === false, 'the process to exit');
-      assert.equal(chip().effort, 'high', 'the next process would get the same level');
+      if (!c.before) {
+        assert.equal(chip().effort, 'high', 'the next process would get the same level');
+      }
 
       const goOut = async (n) => {
         await panel.onMessage({ command: 'chatToTerminal' });
@@ -9924,9 +10021,11 @@ for (const c of [
       if (first) {
         assert.equal(effortOf(first.shellArgs), 'high');
       }
-      // A reply from elsewhere is never stamped with the very millisecond the process exited in.
-      await new Promise((r) => setTimeout(r, 20));
-      logged({ type: 'user', message: { content: 'in the terminal' }, uuid: 'he-3' }, loggedReply('elsewhere', 'claude-haiku-4-5', 'low'));
+      if (!c.before) {
+        // A reply from elsewhere is never stamped with the very millisecond the process exited in.
+        await new Promise((r) => setTimeout(r, 20));
+        elsewhere();
+      }
       if (first) {
         await comeBack(first);
       }

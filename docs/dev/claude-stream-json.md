@@ -379,6 +379,14 @@ host allow, `"user_reject"` for a host deny).
 **The `uuid` on `assistant` and `user` events is the `uuid` of the matching record in the session's `.jsonl`.** The
 live stream and the log file can be de-duplicated by it.
 
+**Every reply a process logs is on its stdout, under the same `message.id`.** Tested on 2026-12-22 against `2.1.354` on
+Windows with `haiku`, in a throwaway session deleted afterwards: a turn with a Bash call and a background agent, the turn
+Claude Code started when the agent reported back, and a turn interrupted while its text streamed. The log's main thread
+had four replies, and the stream had named each one in a `message_start`, which comes before anything of the reply is
+logged. So a reply in the log with an id the chat's processes never said came from another writer, a terminal say
+(`ClaudeChat.leftBehind`, SA-478). An error reply Claude Code writes itself (`"model":"<synthetic>"`) was not tried, and
+is not counted (`SessionInfo.lastReply`).
+
 **End of turn, with cost and usage:** a `result` event, always the last line of a turn.
 
 ```json

@@ -24,9 +24,11 @@ import {
   isPermissionMode,
   isPlanApproveMode,
   isRewindCommand,
+  LivePiece,
   MAX_IMAGE_BYTES,
   MAX_IMAGES,
   MAX_MESSAGE_IMAGE_BYTES,
+  NoticePiece,
   PermissionMode,
   PermissionPiece,
   pickerMode,
@@ -323,6 +325,11 @@ interface TranscriptTab {
    * Copilot CLI tab is never seeded (Auto refuses every level).
    */
   chatEffort?: string;
+  /**
+   * Claude Code only: the errors of a chat the session moved on from (dropLeftBehind). They show until the next message
+   * is sent, as they would in the chat; a new chat takes them over (tabChat).
+   */
+  keptErrors?: NoticePiece[];
   /** Streamed text arrives many times a second; the page is redrawn at most this often. */
   liveTimer?: NodeJS.Timeout;
   /** The background subagents and shells the log has no end for, as last read. */
@@ -1058,6 +1065,9 @@ export interface VaultServerHooks {
   /** What was remembered about session `id`, for Session details. */
   lookup(id: string): VaultServerRecord | undefined;
 }
+
+/** What shows below the logged conversation: the tab's chat's pending part, after any errors its last chat left. */
+const shownPieces = (tab: TranscriptTab): LivePiece[] => [...(tab.keptErrors ?? []), ...((tab.chat ?? tab.ending)?.live.pieces ?? [])];
 
 /** A chat's permission cards still waiting, oldest first: only the first can be answered. */
 function pendingCards(chat: SessionChat | undefined): PermissionPiece[] {
@@ -3466,6 +3476,10 @@ export class TranscriptPanels {
               onCommands: (commands) => this.gotCommands(tab, commands),
             });
       made = tab.chat;
+      if (tab.chat instanceof ClaudeChat && tab.keptErrors) {
+        tab.chat.live.addErrors(tab.keptErrors);
+        tab.keptErrors = undefined;
+      }
     }
     // The shared preview tab would otherwise be taken over by the next transcript opened.
     if (tab.preview) {
@@ -3802,6 +3816,8 @@ export class TranscriptPanels {
     }
     tab.liveTimer = setTimeout(() => {
       tab.liveTimer = undefined;
+      // Its process may have exited after a reply from elsewhere was read, and the log need not change again.
+      this.dropLeftBehind(tab);
       this.postChat(tab);
     }, LIVE_REDRAW_MS);
   }
@@ -3859,9 +3875,10 @@ export class TranscriptPanels {
     const status = chat?.status;
     const waiting = tab.waiting ?? [];
     const notice = this.tabNotice(tab);
+    const pieces = shownPieces(tab);
     panelPost(tab, {
       type: 'chatLive',
-      html: chat || waiting.length || notice.text ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), notice.text, notice.buttons, !!status?.sendNow, (rid) => this.diffs.state(tab, rid)) : '',
+      html: pieces.length || chat || waiting.length || notice.text ? renderLive(pieces, !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), notice.text, notice.buttons, !!status?.sendNow, (rid) => this.diffs.state(tab, rid)) : '',
       todos: chatTodos(tab),
     });
     // A card answered any way (or gone with its chat) takes its diff editors with it (SA-123).
@@ -4176,11 +4193,13 @@ export class TranscriptPanels {
    * Takes a chat whose process has exited off the tab once the session has moved on without it (SA-478), in a terminal
    * or another window: the pickers and the next chat then start on what the session last ran with, for anything not
    * picked in the tab (SA-312), and not on what the old chat held. Nothing waits in such a chat: what it could not send
-   * went back to the box as its process exited. One whose session did not move on stays, and its next process goes on
-   * as the last one did.
+   * went back to the box as its process exited. Its errors stay on the tab, since they may not have been read yet. One
+   * whose session did not move on stays, and its next process goes on as the last one did.
    */
   private dropLeftBehind(tab: TranscriptTab): void {
-    if (!tab.draft && !tab.run && tab.chat instanceof ClaudeChat && tab.chat.leftBehind(tab.session.lastTime)) {
+    if (!tab.draft && !tab.run && tab.chat instanceof ClaudeChat && tab.chat.leftBehind(tab.session)) {
+      const errors = tab.chat.live.takeErrors();
+      tab.keptErrors = errors.length ? errors : undefined;
       void this.retire(tab);
     }
   }
@@ -5106,8 +5125,8 @@ export class TranscriptPanels {
           ? {
               mode: tab.chatMode,
               live:
-                shownChat || tab.waiting?.length || this.tabNotice(tab).text
-                  ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), this.tabNotice(tab).text, this.tabNotice(tab).buttons, !!shownChat?.status.sendNow, (rid) => this.diffs.state(tab, rid))
+                shownChat || tab.keptErrors || tab.waiting?.length || this.tabNotice(tab).text
+                  ? renderLive(shownPieces(tab), !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), this.tabNotice(tab).text, this.tabNotice(tab).buttons, !!shownChat?.status.sendNow, (rid) => this.diffs.state(tab, rid))
                   : '',
               state: this.chatState(tab, shownChat?.status),
               todos: chatTodos(tab),

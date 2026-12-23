@@ -78,6 +78,11 @@ export interface SessionInfo {
   version?: string;
   model?: string;
   /**
+   * Claude Code only: the last reply a model wrote in the main conversation, by its API message id (the record's uuid
+   * without one), and when it was logged. A chat here tells by the id whether that reply was its own (SA-478).
+   */
+  lastReply?: { id: string; at: number };
+  /**
    * GitHub Copilot CLI only: the model the session was last set to run on, as picked (`auto` included), from its last
    * `session.model_change` (`newModel`), else `session.start` (`selectedModel`). Not `model`, which is the model that
    * answered (with `auto`, the one Copilot picked). Chat here's model picker starts on it (SA-334).
@@ -1181,6 +1186,9 @@ export function parseSession(
       const model = r.message?.model;
       if (typeof model === 'string' && !model.startsWith('<')) {
         info.model = model;
+        if (typeof msgId === 'string' && t !== undefined) {
+          info.lastReply = { id: msgId, at: t };
+        }
       }
       const content = r.message?.content;
       if (Array.isArray(content)) {

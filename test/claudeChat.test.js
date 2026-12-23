@@ -4126,17 +4126,61 @@ test('a chat is left behind once the log has a message from after its process ex
   await tick();
   spawns[0].child.say(result());
   t.mock.timers.tick(5_000);
-  assert.equal(chat.leftBehind(Date.now() + 1), false, 'its process is up');
+  assert.equal(chat.leftBehind({ lastTime: Date.now() + 1 }), false, 'its process is up');
   spawns[0].child.emit('exit', 0, null);
   assert.equal(chat.active, false);
-  assert.equal(chat.leftBehind(undefined), false);
-  assert.equal(chat.leftBehind(Date.now()), false, "its own process's last message");
-  assert.equal(chat.leftBehind(Date.now() + 1), true);
+  assert.equal(chat.leftBehind({}), false);
+  assert.equal(chat.leftBehind({ lastTime: Date.now() }), false, "its own process's last message");
+  assert.equal(chat.leftBehind({ lastTime: Date.now() + 1 }), true);
 
   const { chat: never } = makeChat({ launch: () => ({ error: 'No claude here.' }) });
   never.send('hello');
   await tick();
   assert.equal(never.active, false);
-  assert.equal(never.leftBehind(Date.now() - 1), false, 'the session as it was when the chat was made');
-  assert.equal(never.leftBehind(Date.now() + 1), true);
+  assert.equal(never.leftBehind({ lastTime: Date.now() - 1 }), false, 'the session as it was when the chat was made');
+  assert.equal(never.leftBehind({ lastTime: Date.now() + 1 }), true);
+});
+
+test('a chat is left behind once its process exited after a reply it never said was logged; its own replies never count (SA-478)', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const { chat, spawns } = makeChat();
+  // What the session's log says of its last reply, logged `ago` before now.
+  const log = (id, ago = 0) => ({ lastTime: Date.now() - ago, lastReply: { id, at: Date.now() - ago } });
+  const before = log('msg_before', 1);
+  chat.send('hello');
+  await tick();
+  const { child } = spawns[0];
+  t.mock.timers.tick(1_000);
+  child.say({ type: 'assistant', message: { id: 'msg_own', content: [{ type: 'text', text: 'Hi.' }] }, uuid: 'u-own' }, result());
+  // A turn Claude Code starts by itself, for a background agent that reports back.
+  child.say({ type: 'system', subtype: 'init' }, { type: 'assistant', message: { id: 'msg_handback', content: [] }, uuid: 'u-handback' }, result());
+  // A record without a message id goes by its uuid.
+  child.say({ type: 'system', subtype: 'init' }, { type: 'assistant', message: { content: [] }, uuid: 'u-no-id' }, result());
+  // A turn still running as the process ends: only its reply's start was said.
+  child.say({ type: 'system', subtype: 'init' }, { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg_cut', content: [] } } });
+  t.mock.timers.tick(1_000);
+  assert.equal(chat.leftBehind(log('msg_elsewhere')), false, 'its process is up');
+  child.emit('exit', 1, null);
+  assert.equal(chat.active, false);
+  for (const id of ['msg_own', 'msg_handback', 'u-no-id', 'msg_cut']) {
+    assert.equal(chat.leftBehind(log(id, 500)), false, id);
+  }
+  assert.equal(chat.leftBehind(before), false, 'from before the chat');
+  assert.equal(chat.leftBehind(log('msg_elsewhere', 500)), true);
+});
+
+test("a chat's errors can be taken to another chat, and go with its next message (SA-478)", async () => {
+  const { chat: failed } = makeChat({ launch: () => ({ error: 'No claude here.' }) });
+  failed.send('hello');
+  await tick();
+  failed.live.notice('Only a note.', 'info');
+  const errors = failed.live.takeErrors();
+  assert.deepEqual(errors.map((p) => p.text), ['No claude here.']);
+  assert.deepEqual(failed.live.pieces.map((p) => p.text), ['Only a note.']);
+
+  const { chat } = makeChat();
+  chat.live.addErrors(errors);
+  assert.match(renderLive(chat.live.pieces, false), /No claude here\./);
+  chat.send('again');
+  assert.deepEqual(chat.live.pieces.map((p) => p.text), ['again']);
 });
