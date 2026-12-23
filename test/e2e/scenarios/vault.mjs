@@ -1990,8 +1990,9 @@ function startWorkerScenarios() {
       : []),
     {
       // SA-460: at 1% for both windows, any figure warns: the stand-in's Check now answer (23% and 64%) when nothing is
-      // stored, or what an earlier scenario left. Cancel starts nothing. DEMO-2, which no scenario starts: a start on
-      // DEMO-5 (chat-here's) within 15 minutes would ask "Start another?" first.
+      // stored, or what an earlier scenario left. Cancel starts nothing. DEMO-2, which no scenario starts in this vault: a
+      // start on DEMO-5 (chat-here's) within 15 minutes would ask "Start another?" first. vault-worker-no-agent starts
+      // its own vault's DEMO-2, which must not ask here (SA-547).
       name: 'vault-start-worker-usage-warn',
       prompt: 'E2E vault start worker usage warn',
       async run(ctx) {
@@ -3348,7 +3349,7 @@ function vaultCardScenarios() {
             assert(same(row, ['done']), `a card with no row in the list left the Tab stop on ${JSON.stringify(row)}, not its group's heading`);
           });
         } finally {
-          rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+          await removeOtherVault(dir);
         }
       },
     },
@@ -4607,13 +4608,16 @@ const itemReport = (ctx, since, read) => ({
   edits: () => events(ctx.s).filter((e) => e.event === 'vault-edit' && e.t >= since).map((e) => ({ key: e.key, op: e.op, outcome: e.outcome })),
 });
 
-/** Waits for the quick pick titled `title` and returns its rows' text. */
+/**
+ * Waits for the quick pick titled `title` and returns its rows' labels: each row's first `.label-name`. VS Code reuses the
+ * row elements, and a row with no detail line keeps an earlier picker's in a second one, hidden (SA-547).
+ */
 async function pickerRows(ctx, title) {
   const box = ctx.page.locator('.quick-input-widget');
   await waitFor(`the picker "${title}"`, async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes(title), 10_000);
   const rows = box.locator('.quick-input-list .monaco-list-row');
   await rows.first().waitFor({ state: 'visible', timeout: 10_000 });
-  return (await rows.locator('.label-name').allTextContents()).map((t) => t.trim());
+  return rows.evaluateAll((els) => els.map((r) => (r.querySelector('.label-name')?.textContent ?? '').trim()));
 }
 
 /**
