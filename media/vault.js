@@ -268,8 +268,16 @@
   });
 
   // Whether the page has the keyboard. The extension can't ask VS Code, and it leaves the keyboard where the user took it.
-  window.addEventListener('focus', () => vscode.postMessage({ type: 'keyboard', on: true }));
-  window.addEventListener('blur', () => vscode.postMessage({ type: 'keyboard', on: false }));
+  // `menu`: it lost the keyboard to its own right-click menu, so the user is still here.
+  let menu = false;
+  const keyboard = (on) => {
+    vscode.postMessage({ type: 'keyboard', on, menu });
+    menu = false;
+  };
+  window.addEventListener('contextmenu', () => (menu = true));
+  window.addEventListener('focus', () => keyboard(true));
+  window.addEventListener('blur', () => keyboard(false));
+  keyboard(document.hasFocus());
 
   render();
   vscode.postMessage({ type: 'ready' });

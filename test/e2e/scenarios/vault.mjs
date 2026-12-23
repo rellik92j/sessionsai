@@ -3725,11 +3725,14 @@ async function viewKeyboardOn(ctx, frame, want, what) {
 }
 
 /**
- * Escape in a row's picker, no sooner after it opened than a person would press it. Within about 270 ms, VS Code now and
- * then leaves the keyboard on the webview's outer frame (2 of 102 tries; none of 102 at 400 ms or more): SA-538.
+ * The time a person takes to act on a row's menu or picker that just opened. When it closes within about 270 ms, VS Code
+ * now and then leaves the keyboard on the webview's outer frame (2 of 102 tries; none of 102 at 400 ms or more): SA-538.
  */
+const asAPersonWould = () => new Promise((r) => setTimeout(r, 500));
+
+/** Escape in a row's picker, no sooner after it opened than a person would press it. */
 async function escapePicker(ctx) {
-  await new Promise((r) => setTimeout(r, 500));
+  await asAPersonWould();
   await ctx.page.keyboard.press('Escape');
 }
 
@@ -3858,28 +3861,44 @@ function vaultRowEditScenarios() {
           await afterEdit(ctx, frame, 'SA-3 to say High', () => frame.$(`${row} .p-high`));
           await staysInEditor(ctx, frame, 'after a slow save');
 
-          // A click in it while the item is read again, which waits for another item's change to be saved, before a question.
+          // A late question: the item is read again, which waits for another item's change to be saved, and `meanwhile` runs.
           const file = await write((svc) => svc.read((v) => v.itemPath('SA-3')));
-          mkdirSync(lock);
-          try {
-            await rightClick(ctx, frame, viewRow('todo', 'SA-4'), 'Change Priority…');
-            await pickerRows(ctx, 'Priority of SA-4');
-            await pickRow(ctx, 'High');
-            await viewKeyboardOn(ctx, frame, 'todo/SA-4', 'while SA-4 is being saved');
-            await rightClick(ctx, frame, row, 'Change Priority…');
-            await pickerRows(ctx, 'Priority of SA-3');
-            writeFileSync(file, readFileSync(file, 'utf8').replace(/^priority: high$/m, 'priority: low'));
-            await pickRow(ctx, 'Highest');
-            await viewKeyboardOn(ctx, frame, 'todo/SA-3', 'while SA-3 is read again');
+          const lateQuestion = async (saving, theirs, meanwhile) => {
+            mkdirSync(lock);
+            try {
+              await rightClick(ctx, frame, viewRow('todo', 'SA-4'), 'Change Priority…');
+              await pickerRows(ctx, 'Priority of SA-4');
+              await asAPersonWould();
+              await pickRow(ctx, saving);
+              await viewKeyboardOn(ctx, frame, 'todo/SA-4', 'while SA-4 is being saved');
+              await rightClick(ctx, frame, row, 'Change Priority…');
+              await pickerRows(ctx, 'Priority of SA-3');
+              writeFileSync(file, readFileSync(file, 'utf8').replace(/^priority: \w+$/m, `priority: ${theirs}`));
+              await asAPersonWould();
+              await pickRow(ctx, 'Highest');
+              await viewKeyboardOn(ctx, frame, 'todo/SA-3', 'while SA-3 is read again');
+              await meanwhile();
+            } finally {
+              rmSync(lock, { recursive: true, force: true });
+            }
+            await modal(ctx, `SA-3's priority changed to ${theirs[0].toUpperCase()}${theirs.slice(1)}`);
+            await asAPersonWould();
+            await ctx.page.keyboard.press('Escape');
+          };
+          await lateQuestion('High', 'low', async () => {
             await clickEditor(ctx);
             await waitFor('the editor to have the keyboard before the question', () => editorHasFocus(ctx), 5_000);
-          } finally {
-            rmSync(lock, { recursive: true, force: true });
-          }
-          await modal(ctx, "SA-3's priority changed to Low");
-          await ctx.page.keyboard.press('Escape');
+          });
           await staysInEditor(ctx, frame, 'after a late question');
           assert((await itemOf(write, 'SA-3')).priority === 'low', 'a priority was written after Escape in the question');
+
+          // Still in the view, with another row's menu open, which the question closes.
+          await lateQuestion('Low', 'high', async () => {
+            await frame.click(viewRow('todo', 'SA-6'), { button: 'right' });
+            await openMenu(ctx);
+            await asAPersonWould();
+          });
+          await viewKeyboardOn(ctx, frame, 'todo/SA-6', "after a late question closed another row's menu");
 
           // The Command Palette over the picker stays open.
           await rightClick(ctx, frame, row, 'Change Priority…');

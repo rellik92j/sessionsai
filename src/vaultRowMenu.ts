@@ -37,6 +37,11 @@ export class RowPickers implements Disposable {
     void this.set(false);
   }
 
+  /** Whether one shows, or is about to. */
+  get open(): boolean {
+    return this.showing > 0;
+  }
+
   async while<T>(show: () => PromiseLike<T>): Promise<T> {
     this.showing++;
     try {

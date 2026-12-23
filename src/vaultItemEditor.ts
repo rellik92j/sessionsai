@@ -63,8 +63,9 @@ export interface EditFrom {
    */
   focus: () => unknown;
   /**
-   * Whether the user has taken the keyboard elsewhere since the last `focus` (SA-539). Asked just before a question shows,
-   * which takes the keyboard itself: VS Code gives it back to where the user was, so `focus` is not called after it.
+   * Whether the user has taken the keyboard elsewhere since the last `focus` (SA-539), which the list's own menu and
+   * pickers are not. Asked just before a question shows, which takes the keyboard itself: VS Code gives it back to where
+   * the user was, so `focus` is not called after it.
    */
   left?: () => boolean;
   /**
