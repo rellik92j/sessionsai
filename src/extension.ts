@@ -42,7 +42,7 @@ import { itemSessionViews, SessionVaultLinks, vaultMark, VAULT_STATUS_ICONS, vau
 import { parseItemKey } from './vaultItemModel';
 import { COMMENT_AUTHOR_SETTING } from './vaultItemEdits';
 import { VaultItemEditor } from './vaultItemEditor';
-import { VaultItemPanels } from './vaultItemPanel';
+import { FOCUS_ITEM_PANEL_COMMAND, focusEditor, VaultItemPanels } from './vaultItemPanel';
 import {
   START_WORKER_COMMAND,
   START_WORKER_IN_SETTING,
@@ -56,7 +56,7 @@ import { WorkerSettingsFiles } from './vaultWorkerFiles';
 import { WorkerStarter } from './vaultWorkerStart';
 import { discardUnusedWorktree } from './workerWorktrees';
 import { registerWorkerWorktrees } from './workerWorktreesWiring';
-import { menuWebview, OPEN_VAULT_ITEM_COMMAND, RowPickers, VAULT_ROW_MENU } from './vaultRowMenu';
+import { ITEM_PICKER_CONTEXT, menuWebview, OPEN_VAULT_ITEM_COMMAND, RowPickers, VAULT_ROW_MENU } from './vaultRowMenu';
 import { CREATE_VAULT_COMMAND, VaultCreator } from './vaultCreateCommand';
 import { OPEN_VAULT_TAB_COMMAND, VaultTab } from './vaultTab';
 import { revealVaultViewOnFirstFolder, VaultView } from './vaultView';
@@ -660,6 +660,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // One editor for the view, the vault's tab and the item panels, so an item has one edit running at a time (SA-498).
   const vaultEditor = new VaultItemEditor({ host: agentVaultHost, log: logChat });
   vaultRowPickers = new RowPickers();
+  vaultItemPickers = new RowPickers(ITEM_PICKER_CONTEXT);
   const vaultView = new VaultView(context.extensionUri, agentVaultHost, { editor: vaultEditor, pickers: vaultRowPickers }, logChat);
   // The whole vault in an editor tab (SA-496): one per window, holding the vault while visible.
   const vaultTab = new VaultTab({
@@ -676,6 +677,7 @@ export function activate(context: vscode.ExtensionContext): void {
     extensionUri: context.extensionUri,
     host: agentVaultHost,
     editor: vaultEditor,
+    pickers: vaultItemPickers,
     log: logChat,
     revealInOS,
     // Its Sessions section (SA-437): from the sessions already loaded, with no scan of its own.
@@ -704,6 +706,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand(CREATE_VAULT_COMMAND, () => vaultCreator.run()),
     ...Object.entries(VAULT_ROW_MENU).map(([id, what]) => vscode.commands.registerCommand(id, (arg: unknown) => (menuWebview(arg) === VaultView.viewId ? vaultView : vaultTab).menuCommand(what, arg))),
     vscode.commands.registerCommand(OPEN_VAULT_ITEM_COMMAND, (key: unknown) => vaultItems.openCommand(key)),
+    vscode.commands.registerCommand(FOCUS_ITEM_PANEL_COMMAND, focusEditor),
     // A session's item (SA-437): from its row's tag or its transcript's chip ('primary'), from the "N items" tag
     // ('pick'), or from the row's right-click Open Vault Item… (a picker when it has more than one).
     vscode.commands.registerCommand(SESSION_VAULT_ITEM_COMMAND, (arg: unknown, mode?: unknown) => openSessionVaultItem(toSession(arg), mode)),
@@ -2528,6 +2531,8 @@ let disposeChats: (() => Promise<void>) | undefined;
 let agentVaultHost: AgentVaultHost | undefined;
 /** What the Escape key binding of the Agent Vault view's pickers goes by (SA-513): off when the extension stops. */
 let vaultRowPickers: RowPickers | undefined;
+/** The same for the item panels' pickers (SA-525). */
+let vaultItemPickers: RowPickers | undefined;
 
 /** The window is closing: every chat process gets its stdin closed, and is killed if it does not exit in time. */
 export function deactivate(): Promise<void> | undefined {
@@ -2538,5 +2543,7 @@ export function deactivate(): Promise<void> | undefined {
   agentVaultHost = undefined;
   const pickers = vaultRowPickers?.dispose();
   vaultRowPickers = undefined;
-  return done || host || pickers ? Promise.all([done, host, pickers]).then(() => undefined) : undefined;
+  const itemPickers = vaultItemPickers?.dispose();
+  vaultItemPickers = undefined;
+  return done || host || pickers || itemPickers ? Promise.all([done, host, pickers, itemPickers]).then(() => undefined) : undefined;
 }

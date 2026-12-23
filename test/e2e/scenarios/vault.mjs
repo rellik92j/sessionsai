@@ -1245,6 +1245,30 @@ const scenarios = [
         await new Promise((r) => setTimeout(r, 500));
         assert(!(await frame.$('.summary-input:not([hidden])').then((e) => e && e.isVisible())), 'the summary editor stayed open');
         assert((await onDisk(ctx, key)).summary === 'E2E vault summary edited inline', 'Escape saved the summary');
+
+        // The user goes elsewhere, and the keyboard stays there. A click in the side bar closes the picker.
+        const view = await vaultView(ctx);
+        await frame.click('.chip.add-assignee');
+        await pickerRows(ctx, `Assignee of ${key}`);
+        await asAPersonWould();
+        await view.click('#q');
+        await waitFor('a click in the side bar to close the picker', async () => !(await quickInput(ctx).isVisible()), 5_000);
+        await new Promise((r) => setTimeout(r, 1_200));
+        assert(await hasKeyboardOn(view, '#q'), `the panel took the keyboard from the side bar: ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+
+        // So does a click in an editor beside the panel.
+        await runCommand(ctx, 'File: New Untitled Text File');
+        await textEditor(ctx).waitFor({ state: 'visible', timeout: 10_000 });
+        await runCommand(ctx, 'View: Move Editor into Right Group');
+        await waitFor('the editor beside the panel', async () => (await ctx.page.locator('.part.editor .editor-group-container').count()) === 2, 10_000);
+        // The new editor hid the panel for a moment, so its page is a new one.
+        const beside = await itemPanel(ctx, key);
+        await beside.click('.chip.add-assignee');
+        await pickerRows(ctx, `Assignee of ${key}`);
+        await asAPersonWould();
+        await clickEditor(ctx);
+        await waitFor('a click in the editor to close the picker', async () => !(await quickInput(ctx).isVisible()), 5_000);
+        await staysInEditor(ctx, beside, 'after a click in it closed the picker');
       });
     },
   },

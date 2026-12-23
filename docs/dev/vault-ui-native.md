@@ -47,8 +47,16 @@ value comes from core's memory once the write returns (`AgentVaultHost.items()`)
 vault again first. The page then knows it was the user's own edit, so a card may be scrolled to.
 
 - VS Code gives the keyboard back to a webview tab after a picker. After a modal question asked just as a picker closed, it
-  now and then gives it to the webview's outer frame, where no key reaches the page, so the tab is revealed again then
+  now and then gives it to the webview's outer frame, where no key reaches the page, so the tab takes it again then
   (`EditFrom.focus`).
+- The same happens after a picker closed within about 270 ms of opening (SA-525, VS Code 1.151.1). The outer frame checks
+  every 250 ms whether it has the keyboard. When it says "no" just before the picker closes, the message arrives after VS Code
+  has given the keyboard back, and stops it from being passed on to the page 50 ms later. Pickers closed around such a check
+  lost it in 10 of 96 tries.
+- So an item's panel takes the keyboard again once the user has chosen, and after Escape by a key binding on the context
+  `claudeSessions.vaultItemPicker`, as the sidebar's rows have (below). A picker closed any other way, such as by a click
+  elsewhere, brings nothing back. The binding runs a command of the extension: VS Code's own, run in the same instant, comes
+  before that message and still lost it (3 of 120 quick Escapes; then 0 of 120).
 - Chromium clears a page's focused element when an element outside the page takes the focus: a picker, a question, or a plain
   input added to the workbench by script, with no VS Code code involved. It stays cleared when the page gets the keyboard back.
   After a switch to another window and back it is kept. So `media/vaultPage.js` and `media/vaultItem.js` (SA-525) each
