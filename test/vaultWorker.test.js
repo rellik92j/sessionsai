@@ -200,6 +200,7 @@ function harness(opts = {}) {
     isDirectory: (p) => (opts.dirs ?? [REPO]).includes(p),
     isFile: (p) => (opts.protocolFiles ?? [path.join(VAULT, 'PROTOCOL.md')]).includes(p),
     vaultFolder: () => (typeof opts.vault === 'function' ? opts.vault(calls) : 'vault' in opts ? opts.vault : VAULT),
+    realFolder: (p) => (opts.realFolder ? opts.realFolder(p) : p),
     terminalRefusal: (agent, repo) => (assert.equal(repo, REPO), (calls.refusalFor = [...(calls.refusalFor ?? []), agent]), opts.refusal?.(agent)),
     readFile: (p) => files[p],
     folderCandidates: () => opts.candidates ?? [],
@@ -260,7 +261,7 @@ test('a ready item with a remembered folder and agent starts in a new worktree w
   assert.match(calls.inform[0].m, /Started a worker on DEMO-2 as demo-worker/);
   assert.match(calls.inform[0].m, /A hook .* with a relative command won't run there/);
   assert.deepEqual(calls.inform[0].actions, [], 'nothing to remember');
-  assert.deepEqual(calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }], 'the worktree is recorded (SA-459)');
+  assert.deepEqual(calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }], 'the worktree is recorded (SA-459), with the vault its item is in (SA-548)');
   assert.equal(calls.discarded, undefined);
 });
 
@@ -274,12 +275,12 @@ test('a start where nothing ran gives its worktree back; one whose message waits
   h = harness({ startOk: 'closed' });
   h.starter.deps.discardWorktree = async () => false;
   assert.equal(await h.starter.start('DEMO-2'), false);
-  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }]);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }]);
   // 'unsent': the tab is open with the first message in its box, so its worktree may still be used.
   h = harness({ startOk: false });
   assert.equal(await h.starter.start('DEMO-2'), false);
   assert.equal(h.calls.discarded, undefined);
-  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }]);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }]);
   // In the folder itself there is no worktree to give back or record.
   h = harness({ startOk: 'closed', settings: { worktree: false } });
   assert.equal(await h.starter.start('DEMO-2'), false);
@@ -623,8 +624,26 @@ test('a vault folder changed while the worktree was made stops the start, and th
   h.starter.deps.discardWorktree = async () => false;
   assert.equal(await h.starter.start('DEMO-2'), false);
   assert.deepEqual(h.calls.warn, [CHANGED, CHANGED]);
-  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }]);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }]);
   assert.deepEqual(h.calls.ask, [], 'no start was recorded');
+});
+
+test("a worktree is recorded with the vault's real folder as the start began, or as unresolved, never without one (SA-548)", async () => {
+  const wt = path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123');
+  const real = path.resolve('/agent vaults/real');
+  let leadsTo = real;
+  for (const kept of [false, true]) {
+    leadsTo = real;
+    // The link is pointed elsewhere while the start runs. `kept`: a start that ran nothing and could not give it back.
+    const h = harness({ realFolder: () => leadsTo, startOk: kept ? 'closed' : true, usage: () => ((leadsTo = path.resolve('/agent vaults/other')), { limits: undefined }) });
+    h.starter.deps.discardWorktree = async () => false;
+    await h.starter.start('DEMO-2');
+    assert.equal(h.calls.usage, 1);
+    assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: real }]);
+  }
+  const h = harness({ realFolder: () => undefined });
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT, vaultUnresolved: true }]);
 });
 
 test("a worker with an agent is not told of the vault's PROTOCOL.md", async () => {

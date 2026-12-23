@@ -1116,6 +1116,12 @@ Start a Worker in a terminal through a `.cmd` file (SA-532), on a vault of its o
 |---|---|
 | `vault-start-worker-cmd-shim` | An item whose summary has `"`, `&`, `%TEMP%` and `^`. Through npm's `.cmd`, the message, the session's name and an agent named `e2e&rem` arrive as they are. Through one written by hand, the message is in a file and the name has less in it; with the agent `e2e&rem` the start is refused, with no worktree and no terminal. |
 
+A worker's worktree and a change of vault (SA-548), with the second vault described below.
+
+| Name | What it checks |
+|---|---|
+| `vault-worker-worktree-other-vault` | A worker is started on a throwaway item of the seeded vault, and the second vault gets a finished item with the same key. With the second vault open, an offer pass does not look at the worktree, and Remove Finished Worker Worktrees… keeps it, saying its item is in another vault. Back in the seeded vault, closing the item offers it. |
+
 Drafts and a change of vault (SA-482). Each scenario makes a second vault, `vault-view-other`, whose only item is DEMO-1,
 types in DEMO-1's panel on the seeded vault and then points the folder setting at the second one. The seeded DEMO-1's
 file must be unchanged at the end, and the second vault is deleted.

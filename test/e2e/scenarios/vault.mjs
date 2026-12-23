@@ -2153,6 +2153,44 @@ function workerWorktreeScenarios() {
       },
     },
     {
+      // SA-548: another vault's finished item with the same key does not decide; the item's own vault does.
+      name: 'vault-worker-worktree-other-vault',
+      prompt: 'E2E vault worker worktree other vault',
+      async run(ctx) {
+        const other = await makeOtherVault(ctx);
+        try {
+          await withStartedWorker(ctx, 'E2E worktree two vaults item', async (repo, key, wt) => {
+            writeFileSync(path.join(other, 'items', `${key}.md`), demoOne(other).replace(/DEMO-1\b/g, key).replace(/^status: .*$/m, 'status: done'));
+            await withVault(
+              ctx,
+              async () => {
+                // A change to the open vault runs a pass, with `key` done in it.
+                const since = markNow(ctx);
+                await withOutsideWriter(ctx.s, (svc) => svc.updateItem('DEMO-1', { priority: 'low' }), other);
+                const pass = await waitFor('the offer pass in the other vault', () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktree-offer-pass'), 30_000);
+                assert(!pass.checked.includes(key) && !pass.offered.length, `the pass was ${JSON.stringify(pass)}`);
+                const v = await checkedVerdict(ctx, wt);
+                assert(!v.remove && v.reason.startsWith(`its item ${key} is in another agent vault, `), `the verdict was ${JSON.stringify(v)}`);
+                await waitFor('the message', async () => (await toastText(ctx)).includes('No worker worktree can be removed now.'), 10_000);
+                assert(!eventsSince(ctx, since).some((e) => e.event === 'vault-worker-worktree-offer'), 'the worktree was offered');
+                assert(existsSync(wt) && listsWorktree(repo, wt), 'the worktree was removed');
+              },
+              other,
+              'DEMO-1',
+            );
+            // withSetting left no folder set, so the first vault is opened again.
+            await withVault(ctx, async () => {
+              const back = markNow(ctx);
+              await closeItem(ctx, key);
+              await waitFor("the offer in the item's own vault", () => eventsSince(ctx, back).find((e) => e.event === 'vault-worker-worktree-offer' && e.keys.includes(key)), 30_000);
+            });
+          });
+        } finally {
+          await removeOtherVault(other);
+        }
+      },
+    },
+    {
       name: 'vault-worker-worktree-kept-dirty',
       prompt: 'E2E vault worker worktree kept dirty',
       async run(ctx) {

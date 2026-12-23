@@ -287,7 +287,11 @@ Claude Code finds the repo's agents from the worktree, but it doesn't load the r
 
 ### Removing a worker's worktree
 
-Once a worker's item is **Done** or **Disregard**, SessionsAI offers to remove the worktree it made for that worker. Click **Remove** in the message to remove it, **Review…** to choose which ones to remove, or **Don't Ask Again** to stop the offers, which turns `claudeSessions.agentVault.offerWorkerWorktreeRemoval` off. Each worktree is offered once per VS Code window, and only while the Agent Vault view is open. You can also remove them at any time with **SessionsAI: Remove Finished Worker Worktrees…**, from the Command Palette or the Agent Vault view's **…** menu. It lists the worktrees that can go, all ticked. Removing one with a large `node_modules` can take a few minutes; a notification stays up until it is done.
+Once a worker's item is **Done** or **Disregard**, SessionsAI offers to remove the worktree it made for that worker. Click **Remove** in the message to remove it, **Review…** to choose which ones to remove, or **Don't Ask Again** to stop the offers, which turns `claudeSessions.agentVault.offerWorkerWorktreeRemoval` off. Each worktree is offered once per VS Code window, and only while the Agent Vault view is open. You can also remove them at any time with **SessionsAI: Remove Finished Worker Worktrees…**, from the Command Palette or the Agent Vault view's **…** menu. It lists the worktrees that can go, ticked, except any made by an older version (see below). Removing one with a large `node_modules` can take a few minutes; a notification stays up until it is done.
+
+Only the item in the vault the worker was started from counts. If you switch to another vault folder, a worktree made for the first vault's item is kept until you switch back, even if the other vault has a finished item with the same key. SessionsAI knows a vault by its folder, so it can't tell if you put a different vault in the same folder. If you have moved or deleted that vault folder, remove the worktree yourself with `git worktree remove`.
+
+Older versions didn't note which vault a worktree was made for, so SessionsAI can't tell whether its item is finished. It never offers such a worktree in a message. **SessionsAI: Remove Finished Worker Worktrees…** lists it unticked, marked **status not known**, once it passes the checks below: check its item yourself, then tick it to remove it.
 
 Nothing is removed until you click. SessionsAI checks each worktree again just before it removes it, and keeps any worktree that:
 
