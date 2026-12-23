@@ -417,8 +417,10 @@ test('a priority or an assignee another writer changed while it was being chosen
         ui.pick = lateThan(other, match);
         ui.input = 'a-synthetic-agent';
         ui.confirm = (a, m) => (asked.push([a, m]), agree ? a : undefined);
+        p.revealed = 0;
         assert.equal(await send(type), agree ? 'saved' : 'cancelled', type);
         assert.equal(asked.length, 1, `${type}: one question`);
+        assert.equal(p.revealed, 1, `${type}: after the question the panel takes the keyboard back (SA-516)`);
         assert.equal(asked[0][0], action);
         assert.match(asked[0][1], question);
         assert.match(itemFile(s.root), agree ? saved : kept);
@@ -431,6 +433,28 @@ test('a priority or an assignee another writer changed while it was being chosen
     await s.host.dispose();
   }
 });
+
+for (const [how, leave] of [
+  ['hidden', (p) => p.hide()],
+  ['closed', (p) => p.close()],
+]) {
+  test(`a panel ${how} while its question is open does not take the keyboard, and the edit still lands (SA-516)`, async () => {
+    const s = await setup();
+    try {
+      await byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', { assignee: 'a-synthetic-agent' }));
+      const p = await s.open();
+      ui.pick = (rows) => rows.find((r) => r.value === null);
+      ui.confirm = (action) => (leave(p), action);
+      p.send({ type: 'pickAssignee' });
+      await waitFor(async () => ui.warnings.length || !(await s.onDisk()).assignee, 'the item to be unassigned');
+      assert.deepEqual(ui.warnings, []);
+      assert.equal(p.revealed, 0);
+    } finally {
+      ui.confirm = undefined;
+      await s.host.dispose();
+    }
+  });
+}
 
 test('an item deleted while an edit of it was open is said to be gone, and nothing is written (SA-498)', async () => {
   const s = await setup();
