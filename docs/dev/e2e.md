@@ -104,7 +104,7 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   sandbox's work folder. That is the window's one workspace folder, so no folder picker shows.
 - **The terminals** Resume, Continue, Send and New Claude Code Session open run `claudeSessions.claudeCommand` (or
   `copilotCommand` for a Copilot CLI session), which the sandbox sets to a stub (`terminal-stub.mjs`, run by a copy of
-  Node's own executable, since a `.cmd` file cannot take a multi-line argument). It appends a `terminal-resume` line to
+  Node's own executable, since a `.cmd` file cannot take a multi-line argument; `withCmdShim` puts one in front of it). It appends a `terminal-resume` line to
   the events file with `argv` (each argument, so a multi-line handoff arrives whole), `args` (the same joined by
   spaces) and `cwd` (the folder it started in), and does nothing else. Given `--mcp-config <file>` (the agent vault
   server, SA-430), it also reads that file and records it as `mcpConfig` (`file`, `servers`, `agentVault`), as the
@@ -956,6 +956,7 @@ Search Sessions… (whose rows have a Resume button).
 | `continue-chat-here-sidebar-menu`, `continue-chat-here-topbar-chevron` | Chat here from the sidebar's right-click "with Tool or Model…" (with agents on disk, so its agent step lists them and the pick becomes `--agent`) and from the top bar's ⌄ (no agents, no further step): the stand-in `claude` starts with no `--resume` and its first turn is the handoff, the new tab takes that session and shows the handoff as its first prompt, and no terminal or Claude Code chat opens. The ⌄ one also checks the source tab stays open. |
 | `send-to-chat-here-new-tab` | Send to New Chat here session: the same checks, with the handoff ending in the message; the box empties. The box is then sent to the CLI's same session, so the remembered target goes back to one that counts as no choice. |
 | `send-to-cli-resumes-session`, `send-to-cli-with-handoff` | The message box's Send menu to the Claude Code CLI: `--resume <id> <message>`, or with "A new session, with a handoff" a handoff that ends with the message. |
+| `send-to-cli-cmd-shim` | Windows only (SA-532). Send to the CLI with a message of two lines that has `"`, `&`, `%TEMP%` and `^`, with `claudeCommand` a `.cmd` file: through npm's it arrives whole; through one written by hand it is unchanged in a file in a folder of its own, which `--add-dir` gives the session, and a notification says so. |
 | `send-with-model-and-effort`, `send-with-model-effort-and-agent` | Send with a model and effort…: two steps for the same session (no agent), three for a handoff, and the flags come before the message. |
 | `send-with-model-cancel` | Cancelling either step opens nothing and leaves the message in the box. |
 | `send-to-claude-code-chat` | Send to the Claude Code chat: this session with the message in its input box, then a new chat with a handoff ending in it; the box empties each time. |
@@ -1098,6 +1099,13 @@ characters that a shell or Markdown acts on.
 | Name | What it checks |
 |---|---|
 | `vault-worker-no-agent` | Default (no agent) picked in the agent picker, once with the worker in Chat here and once in a terminal: no `--agent`, and the whole first message is as expected, with the full path of the vault's `PROTOCOL.md` unchanged. |
+
+Start a Worker in a terminal through a `.cmd` file (SA-532), on a vault of its own too. Windows only. Whatever follows an
+`&` in it is `rem`, which does nothing.
+
+| Name | What it checks |
+|---|---|
+| `vault-start-worker-cmd-shim` | An item whose summary has `"`, `&`, `%TEMP%` and `^`. Through npm's `.cmd`, the message, the session's name and an agent named `e2e&rem` arrive as they are. Through one written by hand, the message is in a file and the name has less in it; with the agent `e2e&rem` the start is refused, with no worktree and no terminal. |
 
 Drafts and a change of vault (SA-482). Each scenario makes a second vault, `vault-view-other`, whose only item is DEMO-1,
 types in DEMO-1's panel on the seeded vault and then points the folder setting at the second one. The seeded DEMO-1's

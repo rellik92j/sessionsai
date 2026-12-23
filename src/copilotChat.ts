@@ -265,11 +265,15 @@ export function copilotMessageNeedsFile(message: string): boolean {
   return false;
 }
 
+/** `ch` as a message names it: in quotes, or as its code point when it does not show by itself. */
+export function shownCharacter(ch: string): string {
+  return /^[\p{L}\p{M}\p{N}\p{P}\p{S}]$/u.test(ch) ? `"${ch}"` : `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
+}
+
 /** What Continue in Copilot CLI or Resume with a message says when unsafeShellPath refuses the temp folder `dir`. */
 export function unsafeHandoffFolder(dir: string, ch: string): string {
-  const shown = /^[\p{L}\p{M}\p{N}\p{P}\p{S}]$/u.test(ch) ? `"${ch}"` : `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
   return (
-    `The temporary folder ${dir} has ${shown}, which a shell could act on, so nothing is typed into a terminal and ` +
+    `The temporary folder ${dir} has ${shownCharacter(ch)}, which a shell could act on, so nothing is typed into a terminal and ` +
     `Copilot CLI is not started. The folder comes from the TEMP and TMP environment variables (TMPDIR on macOS and ` +
     `Linux): point them at a folder whose path has only letters, digits, spaces and . - _ ( ) to use it.`
   );
