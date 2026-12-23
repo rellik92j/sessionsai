@@ -241,6 +241,30 @@ async function keepsScrollWhenFocusIsOffScreen(frame, write, row) {
   assert(after.key === before.key && Math.abs(after.scrollTop - before.scrollTop) <= 1, `the list was at ${JSON.stringify(before)} and is at ${JSON.stringify(after)}`);
 }
 
+/**
+ * With the keyboard on `el` (a group's heading or a parent's row) and the list scrolled to `top`, away from it, `key`
+ * closes or opens it and brings it back on screen, still with the keyboard.
+ */
+async function comesBackWhenToggled(ctx, frame, el, key, top) {
+  const where = () =>
+    frame.$eval(el, (e) => {
+      const list = document.querySelector('main#list');
+      const view = list.getBoundingClientRect();
+      const r = e.getBoundingClientRect();
+      // The tab's column headings cover the top of its list.
+      const from = view.top + (list.querySelector('.head')?.offsetHeight ?? 0);
+      return { open: e.getAttribute('aria-expanded'), focused: e === document.activeElement, shown: r.top >= from - 1 && r.bottom <= view.bottom + 1, scrollTop: list.scrollTop };
+    });
+  await frame.focus(el);
+  await scrollListTo(frame, top);
+  const before = await where();
+  assert(before.focused && !before.shown, `${el} is not both focused and out of view: ${JSON.stringify(before)}`);
+  await ctx.page.keyboard.press(key);
+  await waitFor(`${key} on ${el} to work`, async () => (await where()).open !== before.open, 5_000);
+  const after = await where();
+  assert(after.focused && after.shown, `after ${key}, ${el} went from ${JSON.stringify(before)} to ${JSON.stringify(after)}`);
+}
+
 /** With the keyboard on a project chip, a change on disk leaves it there. */
 async function keepsFocusedChip(frame, write) {
   await frame.focus('[data-project="TWO"]');
@@ -554,6 +578,19 @@ const scenarios = [
         await waitFor('the focus back on SA-3', async () => (await listPlace(frame)).key === 'SA-3', 10_000);
         const after = await listPlace(frame);
         assert(Math.abs(after.scrollTop - AWAY) <= 1, `the list was scrolled to ${AWAY} and is at ${JSON.stringify(after)}`);
+
+        // Closing a group is the user's own doing: its heading comes back, from as far down as To Do's rows.
+        const ready = '[data-toggle="ready"]';
+        const inToDo = await frame.$eval('.group[data-group="todo"]', (g) => {
+          const list = document.querySelector('main#list');
+          return Math.round(g.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop) + 200;
+        });
+        try {
+          await comesBackWhenToggled(ctx, frame, ready, 'ArrowLeft', inToDo);
+        } finally {
+          // The view keeps what is closed for the scenarios after this one.
+          if ((await frame.getAttribute(ready, 'aria-expanded')) === 'false') await frame.click(ready);
+        }
       });
     },
   },
@@ -2120,6 +2157,16 @@ function vaultTabScenarios() {
 
           await keepsScrollWhenFocusIsOffScreen(frame, write, '.item[data-key="SA-7"]');
           await keepsFocusedChip(frame, write);
+
+          // Closing and opening are the user's own doing: a parent's row, or a group's heading, comes back.
+          const child = await write(async (svc) => (await svc.createItem({ project: 'SA', type: 'subtask', parent: 'SA-7', summary: 'Synthetic step' })).key);
+          await groupBy(frame, 'parent');
+          await waitFor(`${child} under SA-7`, async () => (await tabKeys(frame)).includes(child), 15_000);
+          await comesBackWhenToggled(ctx, frame, '.item[data-key="SA-7"]', 'ArrowLeft', AWAY);
+          await comesBackWhenToggled(ctx, frame, '.item[data-key="SA-7"]', 'ArrowRight', AWAY);
+          await typeFilter(frame, '');
+          await groupBy(frame, 'status');
+          await comesBackWhenToggled(ctx, frame, '[data-toggle="in_progress"]', 'ArrowLeft', AWAY);
         });
       },
     },

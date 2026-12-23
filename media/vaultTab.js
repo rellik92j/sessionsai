@@ -308,7 +308,11 @@
   /** Closes or opens a group's heading or a parent's row; nothing for a row with nothing under it. */
   function setOpen(el, open) {
     if (!el.hasAttribute('aria-expanded') || (el.getAttribute('aria-expanded') === 'true') === open) return false;
+    const mark = place.markOf(el);
     toggle(el.dataset.toggle ?? R.parentToggle(el.dataset.key), !open);
+    // The user asked for this redraw, unlike a change on disk: a heading or row scrolled out of view comes back into it.
+    const now = place.findMark(mark);
+    if (now) place.reveal(now);
     return true;
   }
 

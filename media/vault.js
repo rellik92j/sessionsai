@@ -159,7 +159,12 @@
       collapsed[key] = !isCollapsed(key, group?.closed);
       save();
       render();
-      $list.querySelector(`[data-toggle="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+      const header = $list.querySelector(`[data-toggle="${CSS.escape(key)}"]`);
+      if (header) {
+        header.focus({ preventScroll: true });
+        // The user asked for this redraw, unlike a change on disk: a heading scrolled out of view comes back into it.
+        reveal(header);
+      }
       return;
     }
     const start = e.target.closest('[data-start]');
