@@ -1,6 +1,6 @@
 // A synthetic agent vault with many items, written straight to its files: core makes a git commit per item it creates,
 // which takes minutes for a thousand. Core reads the files back as its own. Used by the tests of a vault past core's
-// 500-item limit (SA-481) and by scripts/measure-vault-view.mjs.
+// 500-item limit (SA-481), by scripts/measure-vault-view.mjs and by the e2e scenarios that need a list that scrolls.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -33,9 +33,9 @@ function itemFile({ n, summary, status, priority = 'medium', branch, comments = 
   ].join('\n');
 }
 
-/** Makes the vault in a new temp folder and returns its path: project SA, with `items[i]` as SA-(i+1). */
-async function makeBigVault(items) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-big-vault-'));
+/** Makes the vault in a new folder in `under` and returns its path: project SA, with `items[i]` as SA-(i+1). */
+async function makeBigVault(items, under = os.tmpdir()) {
+  const root = fs.mkdtempSync(path.join(under, 'sessionsai-big-vault-'));
   const svc = new VaultService({ log: () => undefined });
   try {
     await svc.init(root);
