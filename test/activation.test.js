@@ -2777,13 +2777,120 @@ test('SA-408: a prompt taken into a running turn renders a Rewind button on its 
     assert.equal(users.length, 3);
     const queued = users[2];
     assert.equal(queued[1], '5a332100-0000-4000-8000-0000000000cc');
-    assert.match(queued[2], /data-rewind="5a332100-0000-4000-8000-0000000000cc" data-mid-turn="1"/);
+    // With the prompt that started its turn, whose files Code Only puts back (SA-418).
+    assert.match(queued[2], /data-rewind="5a332100-0000-4000-8000-0000000000cc" data-mid-turn="1" data-turn-prompt="5a332100-0000-4000-8000-000000000003"/);
     assert.match(queued[2], /sent mid-turn/);
     // A typed prompt's button is not marked.
     assert.match(users[1][2], /data-rewind="5a332100-0000-4000-8000-000000000003" title=/);
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("SA-418: Code Only on a mid-turn message dry-runs and restores the starting prompt's checkpoint, never the message's own id", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-mid-turn-code-'));
+  const projectsDir = path.join(root, 'claude');
+  const ID = '5a418000-aaaa-4000-8000-000000000001';
+  // A stand-in for claude: every rewind_files answers with one changed file, and every request is written to a file.
+  const got = path.join(root, 'requests.jsonl');
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const m = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (m.type !== 'control_request') continue;
+    fs.appendFileSync(${JSON.stringify(got)}, JSON.stringify(m.request) + '\\n');
+    const response = m.request.subtype === 'rewind_files' ? { canRewind: true, filesChanged: ['notes.txt'], insertions: 0, deletions: 1 } : {};
+    process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response } }) + '\\n');
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 20));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || args[0] === standIn || args[0] === 'help') return realSpawn(exe, args, opts);
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  try {
+    fs.mkdirSync(path.join(projectsDir, 'C--work-sample'), { recursive: true });
+    const log = path.join(projectsDir, 'C--work-sample', `${ID}.jsonl`);
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'mid-turn-turn-starters.jsonl'), log);
+    relocate(projectsDir, 'C:\\work\\sample', path.join(root, 'sample'));
+    const old = new Date(Date.now() - 120_000);
+    fs.utimesSync(log, old, old);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const asked = [];
+    vscode.window.showWarningMessage = async (message, options, ...buttons) => {
+      asked.push({ message, detail: options?.detail, buttons });
+      return buttons.includes('Code Only') ? 'Code Only' : undefined;
+    };
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    const files = () => (fs.existsSync(got) ? fs.readFileSync(got, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []).filter((r) => /^rewind_/.test(r.subtype));
+    const buttonOf = (text) => {
+      const m = new RegExp(`<div class="msg-meta">(?:(?!</div>)[\\s\\S])*?data-rewind="([^"]*)" data-mid-turn="1"(?: data-turn-prompt="([^"]*)")?(?:(?!</div>)[\\s\\S])*</div><div class="bubble">(?:(?!</div>)[\\s\\S])*${text}`).exec(panel.webview.html);
+      assert.ok(m, `no mid-turn Rewind button on "${text}"`);
+      return { uuid: m[1], turnPrompt: m[2] ?? '' };
+    };
+    const press = (b, turnPromptText) => panel.onMessage({ command: 'chatRewind', ...b, seen: '5a418000-0000-4000-8000-0000000000c8', prompt: 'the message', images: [], midTurn: true, turnPromptText });
+
+    // Started by a slash command: its record's checkpoint is the one asked for, both times, and the conversation stays.
+    const three = buttonOf('Mid-turn three');
+    assert.equal(three.uuid, '5a418000-0000-4000-8000-0000000000c3');
+    assert.ok(three.turnPrompt);
+    await press(three, '/mk');
+    assert.deepEqual(asked.at(-1).buttons, ['Conversation Only', 'Code Only']);
+    assert.match(asked.at(-1).detail, /It puts back 1 file Claude changed since “\/mk”, in later turns too/);
+    assert.deepEqual(files().map((r) => [r.subtype, r.user_message_id, !!r.dry_run]), [
+      ['rewind_files', three.turnPrompt, true],
+      ['rewind_files', three.turnPrompt, false],
+    ]);
+
+    // The page does not show that prompt: it is named plainly, and Code Only still goes to it.
+    await press(three, '');
+    assert.match(asked.at(-1).detail, /since the prompt that started this turn, in later turns too/);
+    assert.deepEqual(files().slice(2).map((r) => [r.subtype, r.user_message_id, !!r.dry_run]), [
+      ['rewind_files', three.turnPrompt, true],
+      ['rewind_files', three.turnPrompt, false],
+    ]);
+
+    // Started by a task notification: nothing is asked of Claude Code, and only Conversation Only is offered.
+    const four = buttonOf('Mid-turn four');
+    assert.equal(four.turnPrompt, '');
+    await press(four, '');
+    assert.deepEqual(asked.at(-1).buttons, ['Conversation Only']);
+    assert.match(asked.at(-1).detail, /this turn wasn't started by one/);
+    assert.equal(files().length, 4);
+    assert.equal(asked.length, 3);
+    assert.deepEqual(state.errors, []);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
   }
 });
 

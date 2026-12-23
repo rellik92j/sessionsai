@@ -113,7 +113,12 @@ When the conversation goes back, the prompt leaves the transcript, which shows a
 - A prompt sent before SessionsAI turned file checkpoints on for Chat here, or in a terminal session that had them off, has no copy of the files to go back to. The dialog says why, and only **Conversation Only** is offered.
 - With file checkpoints turned off for Claude Code itself (`CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING`, or a managed policy), the same.
 
-A message you sent while Claude was working, which Claude read during that turn (marked **sent mid-turn**), has a Rewind button too. The conversation goes back to just before Claude read it, partway through that turn: what Claude did earlier in the turn stays. Only **Conversation Only** is offered, because Claude Code keeps a copy of the files only for the prompt that starts a turn, not for the moment a message was read.
+A message you sent while Claude was working, which Claude read during that turn (marked **sent mid-turn**), has a Rewind button too. Claude Code keeps a copy of the files only for the prompt that starts a turn, not for the moment a message was read, so the two choices go back to different points:
+
+- **Conversation Only**: the conversation goes back to just before Claude read the message, partway through that turn. What Claude did earlier in the turn stays.
+- **Code Only**: the files go back to before the whole turn, not just to before the message. That undoes every file change Claude made since the prompt that started the turn, in later turns too. The dialog names that prompt and lists the files, and the conversation stays as it is.
+
+**Conversation and Code** isn't offered there, because Claude would remember changes that are no longer in the files. To take back both when a typed prompt started the turn, use Rewind on that prompt. **Code Only** is left out, and the dialog says why, when no files changed since that prompt or it has no copy of the files, and when something other than a prompt started the turn: a background task finishing, a subagent's report or a message from another session.
 
 Rewind is greyed out, and its tooltip says why, while:
 

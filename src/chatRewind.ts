@@ -40,9 +40,21 @@ export interface RewindBackground {
 /** What the message box says when `/rewind` is typed in it (SA-330): Claude Code does not run it here. */
 export const REWIND_COMMAND_NOTICE = 'Use the Rewind button on a prompt to rewind here.';
 
-/** Why a prompt taken into a running turn offers no code rewind (SA-408). */
-export const MID_TURN_NO_CODE =
-  "Code can't be restored to that point: Claude Code keeps file checkpoints only for the prompt that starts a turn. Code Only on that prompt undoes the whole turn's file changes.";
+/** Why a message taken into a turn that no prompt started offers no code rewind (SA-418). */
+export const MID_TURN_NO_START =
+  "Code can't be restored to that point: Claude Code keeps file checkpoints only for the prompt that starts a turn, and this turn wasn't started by one. A background task's notification, an agent's report or a message from another session can start a turn too.";
+
+/** How the confirm names the prompt that started a mid-turn message's turn when it has no text to quote. */
+const TURN_START = 'the prompt that started this turn';
+
+/**
+ * A message taken into a running turn (SA-408). Claude Code keeps no file checkpoint for it, only for the prompt that
+ * started the turn, so Code Only goes back to that one (SA-418). `start`: that prompt's text, empty when the page does
+ * not show it; undefined when no prompt started the turn.
+ */
+export interface MidTurnRewind {
+  start: string | undefined;
+}
 
 /** The most files the confirm lists by name. */
 const MAX_LISTED_FILES = 10;
@@ -51,12 +63,12 @@ const MAX_QUOTE = 120;
 
 /**
  * Why the code half cannot go, in the user's words, from a `rewind_files` dry run's refusal: Claude Code's two known
- * texts are explained, any other is passed on as written.
+ * texts are explained, any other is passed on as written. `what`: the prompt the dry run was for.
  */
-export function noCodeReason(error: string | undefined): string {
+export function noCodeReason(error: string | undefined, what = 'this prompt'): string {
   const e = (error ?? '').trim();
   if (/no file checkpoint found/i.test(e)) {
-    return "Code can't be restored for this prompt: it was made before SessionsAI turned file checkpoints on, or in a terminal session that had them off.";
+    return `Code can't be restored for ${what}: it was made before SessionsAI turned file checkpoints on, or in a terminal session that had them off.`;
   }
   if (/file rewinding is not enabled/i.test(e)) {
     return "Code can't be restored: file checkpoints are off for this Claude Code (CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING, or a managed policy).";
@@ -73,6 +85,12 @@ function shownPath(file: string, folder: string | undefined): string {
   return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : file;
 }
 
+/** The first line of a prompt, in quotes and cut to MAX_QUOTE, or empty when it has no text. */
+function quoted(prompt: string): string {
+  const first = prompt.trim().split(/\r?\n/)[0];
+  return first && `“${first.length > MAX_QUOTE ? `${first.slice(0, MAX_QUOTE - 1)}…` : first}”`;
+}
+
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /**
@@ -82,35 +100,54 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
  * (SA-421): the detail says which Claude Code stops, which keep running, and where their results go. With shells
  * started in the cut turns, Stop Them and Rewind is offered last; it rewinds as the first button does (`stopThen`).
  *
- * `dry` undefined: a prompt taken into a running turn (SA-408). It has no file checkpoint of its own, so no dry run is
- * made and only Conversation Only is offered, with why.
+ * `midTurn`: a message taken into a running turn. `dry` is then the dry run for the prompt that started the turn, or
+ * undefined when none did. Code Only is offered when files changed since that prompt, and says it undoes the whole
+ * turn's changes and later turns' too. Conversation and Code never is: the conversation would go back to partway
+ * through the turn and the files to its start, so Claude would remember edits that are gone (SA-418).
  */
 export function rewindConfirm(
   prompt: string,
   dry: RewindFilesReply | undefined,
   folder: string | undefined,
   background: RewindBackground = { cutAgents: 0, cutShells: 0, kept: 0 },
+  midTurn?: MidTurnRewind,
 ): { message: string; detail: string; buttons: string[]; stopThen?: string } {
-  const first = prompt.trim().split(/\r?\n/)[0] ?? '';
-  const quote = first.length > MAX_QUOTE ? `${first.slice(0, MAX_QUOTE - 1)}…` : first;
+  const quote = quoted(prompt);
   const lines: string[] = [];
   if (quote) {
-    lines.push(`“${quote}”`, '');
+    lines.push(quote, '');
   }
   const code = !!dry && dry.canRewind && dry.filesChanged.length > 0;
-  if (!dry) {
+  const files = code
+    ? [
+        ...dry.filesChanged.slice(0, MAX_LISTED_FILES).map((f) => `  ${shownPath(f, folder)}`),
+        ...(dry.filesChanged.length > MAX_LISTED_FILES ? [`  and ${dry.filesChanged.length - MAX_LISTED_FILES} more`] : []),
+      ]
+    : [];
+  if (midTurn) {
+    const start = quoted(midTurn.start ?? '');
     lines.push(
       'This message was sent while Claude was working. The conversation goes back to just before Claude read it, partway through that turn: what Claude did earlier in the turn stays. The message goes back in the message box to edit and send again.',
       '',
-      MID_TURN_NO_CODE,
     );
+    if (!dry) {
+      lines.push(MID_TURN_NO_START);
+    } else if (code) {
+      lines.push(
+        "Code Only undoes the whole turn's file changes, not just those after this message: Claude Code keeps file checkpoints only for the prompt that starts a turn.",
+        `It puts back ${plural(dry.filesChanged.length, 'file')} Claude changed since ${start || TURN_START}, in later turns too (+${dry.insertions} −${dry.deletions} lines):`,
+        ...files,
+        'Changes made by shell commands are not undone. The conversation stays as it is.',
+      );
+    } else {
+      lines.push(dry.canRewind ? `Claude changed no files since ${start ? `${start}, ${TURN_START}` : TURN_START}.` : noCodeReason(dry.error, TURN_START));
+    }
   } else if (code) {
     lines.push(
       'The conversation goes back to before this prompt, and the prompt goes back in the message box to edit and send again.',
       '',
       `Conversation and Code also puts back ${plural(dry.filesChanged.length, 'file')} Claude changed since (+${dry.insertions} −${dry.deletions} lines):`,
-      ...dry.filesChanged.slice(0, MAX_LISTED_FILES).map((f) => `  ${shownPath(f, folder)}`),
-      ...(dry.filesChanged.length > MAX_LISTED_FILES ? [`  and ${dry.filesChanged.length - MAX_LISTED_FILES} more`] : []),
+      ...files,
       'Changes made by shell commands are not undone.',
       '',
       'Code Only puts back the files and leaves the conversation as it is.',
@@ -119,17 +156,17 @@ export function rewindConfirm(
     lines.push(
       'The conversation goes back to before this prompt, and the prompt goes back in the message box to edit and send again.',
       '',
-      dry.canRewind ? 'Claude changed no files since this prompt.' : noCodeReason(dry.error),
+      dry?.canRewind ? 'Claude changed no files since this prompt.' : noCodeReason(dry?.error),
     );
   }
-  const buttons = code ? [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE] : [REWIND_CONVERSATION];
+  const buttons = !code ? [REWIND_CONVERSATION] : midTurn ? [REWIND_CONVERSATION, REWIND_CODE] : [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE];
   const stopThen = background.cutShells > 0 ? buttons[0] : undefined;
-  lines.push(...backgroundLines(background, dry ? 'prompt' : 'message', code, stopThen));
+  lines.push(...backgroundLines(background, !!midTurn, code, stopThen));
   if (stopThen) {
     buttons.push(REWIND_STOP_FIRST);
   }
   return {
-    message: dry ? 'Rewind to before this prompt?' : 'Rewind to before this message?',
+    message: midTurn ? 'Rewind to before this message?' : 'Rewind to before this prompt?',
     detail: lines.join('\n'),
     buttons,
     ...(stopThen ? { stopThen } : {}),
@@ -140,16 +177,18 @@ export function rewindConfirm(
  * The confirm's lines about background tasks still running (SA-421), as the probe found Claude Code treats them
  * (docs/dev/rewind-and-checkpoints.md): agents started in the cut turns are stopped by the conversation rewind, shells
  * started there run on and report to a Claude that no longer knows them, and tasks started before the prompt run on and
- * report to the rewound conversation. `what`: "prompt", or "message" for one taken into a running turn; `code`: Code
- * Only is offered; `stopThen`: the rewind Stop Them and Rewind does, when it is offered.
+ * report to the rewound conversation. `midTurn`: the rewind is to a message taken into a running turn: the tasks are
+ * split at the message, but Code Only goes back to the turn's start, so its line covers those started earlier in the
+ * turn too (SA-418); `code`: Code Only is offered; `stopThen`: the rewind Stop Them and Rewind does, when it is offered.
  */
-function backgroundLines(b: RewindBackground, what: string, code: boolean, stopThen: string | undefined): string[] {
+function backgroundLines(b: RewindBackground, midTurn: boolean, code: boolean, stopThen: string | undefined): string[] {
+  const what = midTurn ? 'message' : 'prompt';
   const lines: string[] = [];
   const is = (n: number, one: string, many: string) => (n === 1 ? one : many);
   if (b.cutAgents > 0) {
     const it = is(b.cutAgents, 'it', 'them');
     lines.push(
-      `Claude Code stops the ${plural(b.cutAgents, 'background agent')} started since this ${what} when the conversation goes back.${code ? ` Code Only leaves ${it} running.` : ''}`,
+      `Claude Code stops the ${plural(b.cutAgents, 'background agent')} started since this ${what} when the conversation goes back.${code && !midTurn ? ` Code Only leaves ${it} running.` : ''}`,
     );
   }
   if (b.cutShells > 0) {
@@ -166,7 +205,11 @@ function backgroundLines(b: RewindBackground, what: string, code: boolean, stopT
     );
   }
   if (code && (b.cutShells > 0 || b.kept > 0 || b.cutAgents > 0)) {
-    lines.push('Files a background task changes after the rewind are not put back.');
+    lines.push(
+      midTurn
+        ? 'Code Only stops no background tasks, including any started earlier in this turn. Files they change after it are not put back.'
+        : 'Files a background task changes after the rewind are not put back.',
+    );
   }
   return lines.length ? ['', ...lines] : [];
 }
@@ -216,13 +259,14 @@ export async function rewindConversationAfterStops<R extends { rewound: boolean;
 
 /**
  * What the chat says once Code Only has gone (SA-330): the files restored, as many as the dry run listed, or why not.
- * The transcript and the message box are left as they were.
+ * The transcript and the message box are left as they were. `midTurn`: they went back to the start of the turn the
+ * message was taken into (SA-418).
  */
-export function rewindCodeNotice(files: RewindFilesReply, count: number): { text: string; tone: 'info' | 'error' } {
+export function rewindCodeNotice(files: RewindFilesReply, count: number, midTurn = false): { text: string; tone: 'info' | 'error' } {
   if (!files.canRewind) {
     return { text: `The files were not restored: ${(files.error ?? 'Claude Code gave no reason').replace(/\.?\s*$/, '.')}`, tone: 'error' };
   }
-  return { text: `Files restored to before this prompt (${plural(count, 'file')}).`, tone: 'info' };
+  return { text: `Files restored to before ${midTurn ? 'the turn this message was sent into' : 'this prompt'} (${plural(count, 'file')}).`, tone: 'info' };
 }
 
 /**

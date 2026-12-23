@@ -494,3 +494,52 @@ test('SA-408 review: a queued prompt no record repeats still counts beside the t
   assert.notEqual(log, REPEATED_QUEUED);
   assert.equal(shape(parseTranscript(log)).find(([role]) => role === 'system')[1], 'Rewound: 3 later prompts left out of the conversation');
 });
+
+// SA-418: Code Only on a message taken into a running turn restores the checkpoint of the prompt that started the turn.
+// Record shapes from Claude Code 2.1.354 logs; text, ids and paths made up. Eight messages, each in the turn its text
+// names; the file also has an earlier checkpointed prompt before every turn that no prompt started.
+const STARTERS = fixture('mid-turn-turn-starters.jsonl');
+const starts = (log, options) => parseTranscript(log, options).filter((e) => e.midTurn).map((e) => [textOf(e).split(':')[0], e.turnPrompt]);
+
+test('SA-418: a mid-turn message names the prompt or command that started its turn, and none when something else did', () => {
+  const checkpoints = STARTERS.split('\n').filter((l) => l.includes('file-history-snapshot')).map((l) => JSON.parse(l).messageId);
+  assert.equal(checkpoints.length, 3);
+  const [typed, command, compacted] = checkpoints;
+  assert.deepEqual(starts(STARTERS), [
+    ['Mid-turn one', typed],
+    ['Mid-turn two', typed],
+    ['Mid-turn three', command],
+    ['Mid-turn four', undefined],
+    ['Mid-turn five', compacted],
+    ['Mid-turn six', undefined],
+    ['Mid-turn seven', undefined],
+    ['Mid-turn eight', undefined],
+  ]);
+  // Only a mid-turn message carries it, and never in a subagent's own log.
+  assert.ok(parseTranscript(STARTERS).every((e) => e.midTurn || e.turnPrompt === undefined));
+  assert.ok(parseTranscript(STARTERS, { sidechain: true }).every((e) => e.turnPrompt === undefined));
+});
+
+test('SA-418: older logs, with no turnOrigin, turnPosition or origin, give the same starting prompts', () => {
+  const older = jsonl(
+    ...STARTERS.trimEnd().split('\n').map((l) => {
+      const { turnOrigin, turnPosition, origin, promptSource, ...r } = JSON.parse(l);
+      return r;
+    }).filter((r) => !r.wakeupSource && !/Mid-turn eight/.test(JSON.stringify(r))),
+  );
+  assert.deepEqual(starts(older), starts(STARTERS).slice(0, 7));
+});
+
+test('SA-418: a skill load or a hook feedback inside a turn does not start one; a record whose parent is unknown has none', () => {
+  const meta = (uuid, parentUuid, content, extra = {}) => ({ ...user(uuid, parentUuid, content), isMeta: true, ...extra });
+  const queued = (uuid, parentUuid) => ({ type: 'attachment', uuid, parentUuid, attachment: { type: 'queued_command', commandMode: 'prompt', prompt: `message ${uuid}`, source_uuid: `source-${uuid}` } });
+  const log = jsonl(
+    user('u1', null, 'Start.'),
+    reply('r1', 'u1', 'working'),
+    meta('m1', 'r1', 'Base directory for this skill: /x', { sourceToolUseID: 'toolu_1' }),
+    meta('m2', 'm1', 'Stop hook feedback: run the tests'),
+    queued('q1', 'm2'),
+    queued('q2', 'not-in-the-log'),
+  );
+  assert.deepEqual(starts(log), [['message q1', 'u1'], ['message q2', undefined]]);
+});

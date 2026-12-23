@@ -3858,9 +3858,13 @@
     const images = msg ? Array.from(msg.querySelectorAll('.prompt-image[data-image]'), (t) => t.dataset.image) : [];
     // Greyed out at once; the next chat state says whether it may be pressed again.
     syncRewind({ offered: true, why: 'A rewind is already under way' });
-    // A prompt taken into a running turn has no file checkpoint: the confirm offers only the conversation (SA-408).
+    // A message taken into a running turn has no file checkpoint of its own (SA-408): Code Only goes back to the prompt
+    // that started the turn, which the confirm names by its text (SA-418).
     const midTurn = b.dataset.midTurn === '1';
-    vscode.postMessage({ command: 'chatRewind', uuid: b.dataset.rewind, seen, prompt, images, midTurn });
+    const turnPrompt = midTurn ? b.dataset.turnPrompt || '' : '';
+    const start = turnPrompt ? Array.from(known).find((m) => m.dataset.seen === turnPrompt) : undefined;
+    const turnPromptText = start?.querySelector('.bubble')?.innerText || '';
+    vscode.postMessage({ command: 'chatRewind', uuid: b.dataset.rewind, seen, prompt, images, midTurn, turnPrompt, turnPromptText });
   });
 
   // ---------- live updates ----------
