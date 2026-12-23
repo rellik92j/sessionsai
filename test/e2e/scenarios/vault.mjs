@@ -1597,6 +1597,7 @@ function startWorkerScenarios() {
                 } finally {
                   await svc.stopWatching();
                 }
+                writeFileSync(path.join(dir, 'PROTOCOL.md'), '# Synthetic protocol for the end-to-end tests\n');
                 await withWorkerRepo(
                   ctx,
                   async (repo, frame) => {
