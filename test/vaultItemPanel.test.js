@@ -363,7 +363,7 @@ test('text started in one vault goes to another only when the user agrees, and i
   }
 });
 
-/** Changes the item on disk as another program would, and gives the item back. */
+/** Runs `change(svc)` on a vault as another program would. */
 async function byAnotherWriter(root, change) {
   const svc = new VaultService({ log: () => undefined });
   try {
