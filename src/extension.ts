@@ -31,6 +31,7 @@ import { liveLabel, LiveSessions, liveWarning, readRunningTasks, registryDirFor,
 import { GroupBy, projectName, projectPath, SessionModel, workspaceFolderPaths } from './model';
 import { NewChatModeItem, newChatModeItems, settingValueFor } from './newChatMode';
 import { isEmptyQuery, parseQuery, VaultRoleOf } from './query';
+import { menuWebview, ROW_PICKER_CONTEXT, RowPickers } from './rowPickers';
 import { SessionInfo, SessionSource } from './sessionParser';
 import { defaultCopilotDir, defaultProjectsDir, defaultVsCodeUserDirs, SessionStore, SourceRoots, sortTime, writeCustomTitle } from './sessionStore';
 import { canRename, canResumeIn, continueFolderWarning, CONTINUE_TARGETS, ContinueTarget, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
@@ -56,7 +57,7 @@ import { WorkerSettingsFiles } from './vaultWorkerFiles';
 import { WorkerStarter } from './vaultWorkerStart';
 import { discardUnusedWorktree } from './workerWorktrees';
 import { registerWorkerWorktrees } from './workerWorktreesWiring';
-import { menuWebview, OPEN_VAULT_ITEM_COMMAND, RowPickers, VAULT_ROW_MENU } from './vaultRowMenu';
+import { OPEN_VAULT_ITEM_COMMAND, VAULT_ROW_MENU } from './vaultRowMenu';
 import { CREATE_VAULT_COMMAND, VaultCreator } from './vaultCreateCommand';
 import { OPEN_VAULT_TAB_COMMAND, VaultTab } from './vaultTab';
 import { revealVaultViewOnFirstFolder, VaultView } from './vaultView';
@@ -659,7 +660,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // The Agent Vault view (SA-434): it holds the vault only while visible, so a collapsed view loads nothing.
   // One editor for the view, the vault's tab and the item panels, so an item has one edit running at a time (SA-498).
   const vaultEditor = new VaultItemEditor({ host: agentVaultHost, log: logChat });
-  vaultRowPickers = new RowPickers();
+  vaultRowPickers = new RowPickers(ROW_PICKER_CONTEXT);
   const vaultView = new VaultView(context.extensionUri, agentVaultHost, { editor: vaultEditor, pickers: vaultRowPickers }, logChat);
   // The whole vault in an editor tab (SA-496): one per window, holding the vault while visible.
   const vaultTab = new VaultTab({

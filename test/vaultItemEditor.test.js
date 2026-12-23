@@ -19,6 +19,7 @@ const rules = require(RULES);
 const ui = { panels: [], warnings: [], ran: [], pick: undefined, input: undefined, confirm: undefined };
 const { VaultTab, VaultView, VAULT_ROW_MENU, OPEN_VAULT_ITEM_COMMAND, ROW_PICKER_CONTEXT, RowPickers, menuWebview, VaultItemPanels, VaultItemEditor } = withFakeVscode(ui, () => ({
   ...require('../out/vaultTab'),
+  ...require('../out/rowPickers'),
   ...require('../out/vaultRowMenu'),
   ...require('../out/vaultView'),
   ...require('../out/vaultItemPanel'),
@@ -548,7 +549,7 @@ async function setupView() {
   let folder = root;
   const host = newHost(() => folder);
   resetUi();
-  const pickers = new RowPickers();
+  const pickers = new RowPickers(ROW_PICKER_CONTEXT);
   const view = new VaultView({ fsPath: EXT }, host, { editor: new VaultItemEditor({ host, log: () => undefined }), pickers }, () => undefined);
   const on = {};
   const posts = [];
@@ -765,7 +766,7 @@ test("Escape's key binding is off again however a picker from the sidebar ends",
 
 test('a picker that opens as another closes keeps its Escape key binding', async () => {
   resetUi();
-  const pickers = new RowPickers();
+  const pickers = new RowPickers(ROW_PICKER_CONTEXT);
   const ends = [];
   const open = () => pickers.while(() => new Promise((resolve) => ends.push(resolve)));
   const context = () => ui.ran.findLast(([id]) => id === 'setContext')[2];

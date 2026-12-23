@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import type { Item } from '../vendor/vault/host.cjs';
-import type { AgentVaultHost, Disposable } from './vaultHost';
+import type { AgentVaultHost } from './vaultHost';
 import type { EditFrom, ItemEdit, Outcome, PickOp, PickStart, VaultItemEditor } from './vaultItemEditor';
 import { parseItemKey } from './vaultItemModel';
 
@@ -15,62 +15,6 @@ export const VAULT_ROW_MENU: Record<string, PickOp | 'open'> = {
   'claudeSessions.vault.row.assignee': 'assignee',
   'claudeSessions.vault.row.labels': 'labels',
 };
-
-/** The webview a menu command came from: its view's id or its panel's type, which VS Code puts in the argument. */
-export const menuWebview = (arg: unknown): unknown => (arg as { webview?: unknown } | undefined | null)?.webview;
-
-/** On while a picker or box opened from a row of the Agent Vault view shows. package.json's Escape key binding goes by it. */
-export const ROW_PICKER_CONTEXT = 'claudeSessions.vaultRowPicker';
-
-/**
- * Keeps `ROW_PICKER_CONTEXT` (SA-513). An extension is not told why a picker closed, so Escape has a key binding that
- * closes it and gives the view the keyboard; a picker closed by a click elsewhere leaves the keyboard there. Left on, it
- * would change what Escape does in every picker of VS Code, so it goes off however a picker ends, when the extension
- * stops, and when it starts: VS Code keeps a context of an extension host that is gone.
- */
-export class RowPickers implements Disposable {
-  /** How many show or are about to: one can open just before the one it replaces is known to have closed. */
-  private showing = 0;
-  private disposed = false;
-
-  constructor() {
-    void this.set(false);
-  }
-
-  /** Whether one shows, or is about to. */
-  get open(): boolean {
-    return this.showing > 0;
-  }
-
-  async while<T>(show: () => PromiseLike<T>): Promise<T> {
-    this.showing++;
-    try {
-      await this.set(true);
-      return await show();
-    } finally {
-      if (--this.showing === 0) {
-        await this.set(false);
-      }
-    }
-  }
-
-  /** Off for good. */
-  dispose(): Promise<void> {
-    this.disposed = true;
-    return this.set(false);
-  }
-
-  private async set(on: boolean): Promise<void> {
-    if (on && this.disposed) {
-      return;
-    }
-    try {
-      await vscode.commands.executeCommand('setContext', ROW_PICKER_CONTEXT, on);
-    } catch {
-      // Without it the picker still works, and Escape leaves the keyboard in the editor area.
-    }
-  }
-}
 
 /** The list the menu's rows are in, and what it does for an edit made from one. */
 export interface RowMenuList extends Pick<EditFrom, 'focus' | 'left' | 'pickers'> {

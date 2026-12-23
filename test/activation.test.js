@@ -1102,7 +1102,7 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.doesNotMatch(html, /unsafe-inline/);
     assert.match(html, /codicon\.css/);
     assert.match(html, /tooltip\.css/);
-    assert.match(html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultFilter\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultPage\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultRowMenu\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vault\.js"/);
+    assert.match(html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultFilter\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultPage\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultRowMenu\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*viewKeyboard\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vault\.js"/);
     assert.match(html, /<body class="reduce-motion-[a-z]+"/);
 
     // Resolved while hidden (a collapsed view is never resolved at all): the vault is not opened.
