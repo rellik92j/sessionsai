@@ -536,9 +536,17 @@ export function unsafeInScript(arg: string, held?: 'word' | 'path'): string | un
   return [...arg].find((ch) => actsInQuotes(ch) || (bare && ACTS_BARE.test(ch))) ?? (held && actsInOtherScript(arg, held));
 }
 
-/** Whether `message` must go in a file for this start: only a script's command line cannot carry every message. */
+/**
+ * Whether `message` must go in a file for this start: only a script's command line cannot carry every message. One that
+ * starts with `-` always does for a script marked `other`. The `--` that claudeResumeArgs puts before it is for Claude
+ * Code, but such a script may look at the text itself and act on a `--continue`, or add options that `--` would switch off
+ * (SA-553). The text that names the file must not start with `-`.
+ */
 export function scriptMessageNeedsFile(command: ClaudeCommand, message: string): boolean {
-  return command.kind === 'script' && (copilotMessageNeedsFile(message, true, command.other) || unsafeInScript(message) !== undefined);
+  if (command.kind !== 'script') {
+    return false;
+  }
+  return (command.other === true && message.startsWith('-')) || copilotMessageNeedsFile(message, true, command.other) || unsafeInScript(message) !== undefined;
 }
 
 /**

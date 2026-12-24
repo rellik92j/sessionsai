@@ -152,9 +152,16 @@ export function claudeStartArgs(overrides: Overrides, lead: readonly string[] = 
   return [...lead, ...sessionIdArgs(sessionId), ...claudeOverrideArgs(overrides)];
 }
 
+/**
+ * `message` as it goes last on Claude Code's command line. One that starts with `-`, as a list does, would be read as an
+ * option, so `--` goes before it (SA-553). Not before every message: Claude Code ignores any option after `--`, so a
+ * wrapper that adds its own after ours (`claude "$@" --permission-mode plan`) would lose them. Checked with 2.1.357.
+ */
+const messageArgs = (message: string) => (message.startsWith('-') ? ['--', message] : [message]);
+
 /** Arguments that start a new Claude Code session named `name` with `prompt` as its first message. */
 export function claudeNewSessionArgs(overrides: Overrides, name: string, prompt: string, lead: readonly string[] = [], sessionId?: string): string[] {
-  return [...lead, ...sessionIdArgs(sessionId), ...claudeOverrideArgs(overrides), '--name', name, prompt];
+  return [...lead, ...sessionIdArgs(sessionId), ...claudeOverrideArgs(overrides), '--name', name, ...messageArgs(prompt)];
 }
 
 /**
@@ -163,5 +170,5 @@ export function claudeNewSessionArgs(overrides: Overrides, name: string, prompt:
  * ignores it (an unknown agent name isn't even rejected), so offering it would promise something that doesn't happen.
  */
 export function claudeResumeArgs(id: string, overrides: Overrides, message?: string, lead: readonly string[] = []): string[] {
-  return [...lead, '--resume', id, ...claudeOverrideArgs({ ...overrides, agent: undefined }), ...(message === undefined ? [] : [message])];
+  return [...lead, '--resume', id, ...claudeOverrideArgs({ ...overrides, agent: undefined }), ...(message === undefined ? [] : messageArgs(message))];
 }
