@@ -254,15 +254,12 @@ export const INLINE_MESSAGE_MAX = 500;
  * as unsafeShellPath explains, never chain a command. `?` does not glob inside double quotes, and is literal to cmd.
  */
 export function copilotMessageNeedsFile(message: string): boolean {
-  if (message.length > INLINE_MESSAGE_MAX) {
-    return true;
-  }
-  for (const ch of message) {
-    if (ANSI_BEST_FIT.test(ch) || OEM_BEST_FIT.test(ch) || !/^[\p{L}\p{M}\p{N} .,:;?\-_()[\]@#+=~']$/u.test(ch)) {
-      return true;
-    }
-  }
-  return false;
+  return message.length > INLINE_MESSAGE_MAX || [...message].some(characterNeedsFile);
+}
+
+/** Whether the one character `ch` puts a Copilot CLI message in a file, wherever it stands in it (copilotMessageNeedsFile). */
+export function characterNeedsFile(ch: string): boolean {
+  return ANSI_BEST_FIT.test(ch) || OEM_BEST_FIT.test(ch) || !/^[\p{L}\p{M}\p{N} .,:;?\-_()[\]@#+=~']$/u.test(ch);
 }
 
 /** `ch` as a message names it: in quotes, or as its code point when it does not show by itself. */
