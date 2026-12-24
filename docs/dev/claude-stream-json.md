@@ -59,6 +59,7 @@ replay has come by the `result`, the line runs as the next turn, so the chat sta
 that turn's `result`. If no `init` follows within 10 s, the chat takes the line as answered and drops its bubble at
 once, so the next queued message's replay cannot land on it (SA-143); a late replay of the line names no bubble. A log read matches a sent
 bubble to the `queued_command` attachment by its `source_uuid` (`claimLogged`, `forget`), so the prompt shows once.
+That goes for every sent bubble, not only one sent with Send now (SA-534, section 1a).
 Stop gives back the messages still queued but not a sent one, which runs next. A process that exits before taking it
 in hands it back to the box.
 
@@ -216,6 +217,18 @@ run an `init` and a `result` with nothing between them followed.
   log does: no record of the message means it never ran. For a message that starts with `/`, the log must also have the
   prompt of Claude Code's own turn, since `/context` is logged late. An image sent with no text is only judged by the
   replays.
+- When such a turn has a tool call, it can take in, at the tool result, a message sent the ordinary way. The log then
+  has the message only as a `queued_command`, as for Send now (section 1). Its bubble goes at the first log read after
+  its replay that has that record by its `source_uuid` (`inLog`, SA-534). It is never matched by text, since the record
+  can be another message's. Probed only in turns the chat started, not in one of Claude Code's own.
+- A replay whose text is no sent message's gives its uuid to the ordinary message that waits, as a guess (`user`). Such
+  a bubble does not go by a `source_uuid`, since that record can be of a message from elsewhere, taken in while the
+  chat's own still waits. It goes by a record's own `uuid`, or by a `user` record with its text, and the guess ends
+  there. If the turn takes it in as well, it has no such record, and it stays on screen below its logged copy.
+- **A limit that stays:** a message from elsewhere (Remote Control, for example) with the same text as a waiting one
+  can't be told from the chat's own. If such a turn takes it in and it is replayed as the chat's are, its
+  `queued_command` drops the waiting bubble, which until SA-534 only a `user` record did. Whether a message from Remote
+  Control is replayed that way is unknown (section 10).
 
 **A message behind such a turn (SA-533).** Probed on 2026-12-23 with Claude Code `2.1.357`, `haiku`, the chat's flags plus
 `--setting-sources project`, and a throwaway folder and sessions: two runs. Each had two `sleep 6` Bash calls with
