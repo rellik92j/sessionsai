@@ -19,7 +19,7 @@ const {
 const { actsInOtherScript, unsafeShellPath } = require('../out/copilotChat');
 const { claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs } = require('../out/agents');
 const { workerName, workerPrompt } = require('../out/vaultWorker');
-const { handBlockShim, handShim, npmExeShim, npmNodeShim, PACKAGE, packageShims, pnpmNodeShim, quotingShims } = require('./helpers/cmdShims');
+const { handBlockShim, handShim, npmExeShim, npmNodeShim, PACKAGE, packageShims, pnpmNodeShim, POWERSHELL, psFileShim, quotingShims } = require('./helpers/cmdShims');
 
 // A fake file system: only the paths listed are files.
 const env = (platform, pathEnv, files) => ({ platform, pathEnv, isFile: (p) => files.includes(p) });
@@ -690,12 +690,23 @@ test('only a script whose every line is one npm or pnpm writes is taken to pass 
   assert.ok(passes(handShim(NODE, 'C:\\s\\x.js')));
   assert.ok(passes(`@echo off\n${RUN} --flag=1 "x" %*\n`) === false, 'more than flags and a path');
   assert.ok(passes(`@echo off\n${RUN} %*\n`));
+  assert.ok(passes('@"C:\\Tools\\claude.exe" %*\r\n'), 'the line the guide gives');
   const others = {
     ...quotingShims(NODE, 'C:\\s\\x.js'),
     'an IF block of its own': handBlockShim(NODE, 'C:\\s\\x.js'),
     'set with no quotes': `@set args=%*\r\n@${RUN} %args%\r\n`,
     'text after it': `@${RUN} %* --x\r\n`,
     'a script behind it': '@"C:\\s\\mine.cmd" %*\r\n',
+    // Only node runs a file and leaves the arguments alone. PowerShell reads them as part of a command.
+    'a .ps1': psFileShim('C:\\s\\x.ps1'),
+    'a .ps1 after echo off': `@echo off\r\n${psFileShim('C:\\s\\x.ps1')}`,
+    'PowerShell in _prog': `@echo off\r\nset "_prog=${POWERSHELL}"\r\n"%_prog%" "C:\\s\\x.ps1" %*\r\n`,
+    'a file for another program': '@"C:\\s\\python.exe" "C:\\s\\x.py" %*\r\n',
+    'a file for a program with node in its name': '@"C:\\s\\notnode.exe" "C:\\s\\x.js" %*\r\n',
+    ...Object.fromEntries(['powershell', 'PwSh', 'cmd', 'wsl', 'bash', 'git-bash', 'sh'].map((shell) => [shell, `@"C:\\s\\${shell}.exe" %*\r\n`])),
+    'a shell by its name alone': '@"cmd.exe" %*\r\n',
+    'a shell beside the script': '@"%~dp0powershell.exe" %*\r\n',
+    'a shell in the folder npm finds': '@"%dp0%cmd.exe" %*\r\n',
     'something with no ending behind it': '@"C:\\s\\mine" %*\r\n',
     'a node.cmd': '@"C:\\s\\node.cmd" "x" %*\r\n',
     'an argument in the path': '@"C:\\s\\%1.exe" %*\r\n',
@@ -766,6 +777,7 @@ test('a typed command may reach another script unless every file by its name is 
   }
   assert.equal(other({ [`${cwd}\\bin\\copilot.cmd`]: GOOD }, '.\\bin\\copilot'), false);
   assert.equal(other({ 'C:\\tools\\cp.exe': '' }, 'C:\\tools\\cp.exe C:\\x\\cli.mjs --flag'), false, 'a program that runs a script file');
+  assert.equal(other({ [POWERSHELL]: '' }, `${POWERSHELL} C:\\x\\cli.js`), true, 'PowerShell reads that as a command');
   // Another program or a shell starts it, or the shell has more to read in it than a name.
   const all = { ...exe, 'C:\\tools\\npx.cmd': GOOD, 'C:\\tools\\pnpm.exe': '', 'C:\\tools\\cmd.exe': '', 'C:\\tools\\pwsh.exe': '' };
   for (const setting of ['npx copilot', 'pnpm dlx copilot', 'cmd /c copilot', 'pwsh -Command copilot', '$env:X\\copilot', '%X%\\copilot', '~/copilot', 'copilot; rem', 'copilot & rem', 'copilot | more', 'copilot --x $y', 'copilot --x "%y%"', '"copilot', 'copilot\ncopilot', 'copilot --x mine.cmd', 'copilot help']) {
@@ -852,8 +864,16 @@ test('through scripts that add quotes of their own, no message, name or agent fo
       set: [claudeResumeArgs('id', {}, 'x ) else echo HIT'), claudeNewSessionArgs({}, scriptSafeName('Continued: x ) else echo HIT ('), 'next'), claudeStartArgs({ agent: 'x ) else echo HIT (' })],
       eof: [claudeResumeArgs('id', {}, 'a NEQ b echo HIT')],
       ps: [claudeResumeArgs('id', {}, 'x ; echo HIT')],
+      psFile: [
+        ...['x ; echo HIT', 'x (Write-Host HIT) y'].map((message) => claudeResumeArgs('id', {}, message)),
+        ...['x ; echo HIT', 'x (Write-Host HIT)'].map((title) => claudeNewSessionArgs({}, scriptSafeName(`Continued: ${title}`), 'next')),
+      ],
     };
-    for (const [name, text] of Object.entries(quotingShims(process.execPath, path.join(root, 'stub.js')))) {
+    const ps1 = path.join(root, 'stub.ps1');
+    fs.writeFileSync(ps1, `& '${process.execPath}' '${path.join(root, 'stub.js')}' @args`);
+    // For the .ps1, which a machine may be set not to run.
+    const env = { ...process.env, PSExecutionPolicyPreference: 'Bypass' };
+    for (const [name, text] of Object.entries({ ...quotingShims(process.execPath, path.join(root, 'stub.js')), psFile: psFileShim(ps1) })) {
       const file = path.join(root, name, 'stub565.cmd');
       fs.mkdirSync(path.dirname(file));
       fs.writeFileSync(file, text);
@@ -861,7 +881,7 @@ test('through scripts that add quotes of their own, no message, name or agent fo
       assert.equal(command.other, true, name);
       const run = (args) => {
         fs.rmSync(got, { force: true });
-        const { stdout } = spawnSync(process.env.ComSpec, ['/d', '/s', '/c', `""${file}" ${windowsCommandLine(args)}"`], { cwd: root, encoding: 'utf8', windowsVerbatimArguments: true, windowsHide: true, timeout: 60_000 });
+        const { stdout } = spawnSync(process.env.ComSpec, ['/d', '/s', '/c', `""${file}" ${windowsCommandLine(args)}"`], { cwd: root, env, encoding: 'utf8', windowsVerbatimArguments: true, windowsHide: true, timeout: 60_000 });
         return { hit: /^HIT/m.test(stdout), args: fs.existsSync(got) ? JSON.parse(fs.readFileSync(got, 'utf8')) : undefined };
       };
       for (const args of runs[name]) {

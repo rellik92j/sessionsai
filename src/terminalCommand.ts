@@ -311,14 +311,21 @@ function shimProgram(file: string, env: ClaudeCommandEnv): string[] | undefined 
 
 /** A quoted path in a line npm's or pnpm's script writer makes: no `%`, but for the variables they use there. */
 const SHIM_PATH = String.raw`"(?:[^"%\r\n]|%dp0%|%~dp0|%NODE_PATH%|%PATH%|%%)*"`;
-const SHIM_EXE = String.raw`${SHIM_PATH.slice(0, -1)}\.exe"`;
+const SHIM_NODE = String.raw`${SHIM_PATH.slice(0, -1)}\\node\.exe"`;
+/** A shell, by its file's name without `.exe`. It reads what it is given as commands, however that is quoted. */
+const SHELL_NAME = String.raw`(?:cmd|wsl|powershell(?:_ise)?|[\w.-]*sh)`;
+const SHIM_EXE = String.raw`(?!"(?:[^"]*(?:[\\/%:]|%~dp0))?${SHELL_NAME}\.exe")${SHIM_PATH.slice(0, -1)}\.exe"`;
 const SHIM_PATHEXT = String.raw`set PATHEXT=%PATHEXT:;\.JS;=;%`;
 const unquoted = (quoted: string) => quoted.slice(1, -1);
 
 /**
  * Each line, without its indent, that npm's script writer (cmd-shim 2 to 9) or pnpm's (`@zkochan/cmd-shim` 5 to 9 and
- * `@pnpm/bins.cmd-shim`) puts in a `.cmd`. The one with `%*` starts node or an `.exe`, and `%*` is last on it, after a
- * space and outside quotes. `node` is taken to be node.exe there, as npm and pnpm take it.
+ * `@pnpm/bins.cmd-shim`) puts in a `.cmd`. The one with `%*` has it last, after a space and outside quotes, and starts one of
+ * two things:
+ * - A file, with `node` or a `node.exe`. No other program counts there: Windows PowerShell 5.1 reads
+ *   `powershell.exe "x.ps1" %*` as a command to run, and so also what is in the arguments. `node` is taken to be node.exe,
+ *   as npm and pnpm take it.
+ * - An `.exe` that is not a shell (SHELL_NAME). One that has a shell under another name is not seen.
  */
 const SHIM_LINES = [
   '',
@@ -335,11 +342,11 @@ const SHIM_LINES = [
   String.raw`if not defined NODE_PATH \(`,
   String.raw`\) else \(`,
   String.raw`\)`,
-  `set "_prog=(?:node|${unquoted(SHIM_EXE)})"`,
+  `set "_prog=(?:node|${unquoted(SHIM_NODE)})"`,
   `set "(?:NODE_PATH|PATH)=${unquoted(SHIM_PATH)}"`,
   SHIM_PATHEXT,
   String.raw`(?:endlocal & goto #_undefined_# 2>NUL \|\| title %COMSPEC% & (?:${SHIM_PATHEXT} & )?)?` +
-    String.raw`@?(?:(?:node|"%_prog%"|${SHIM_EXE}) +(?:--[a-z][a-z-]*(?:=\d+)? +)*${SHIM_PATH}|${SHIM_EXE}) +%\*`,
+    String.raw`@?(?:(?:node|"%_prog%"|${SHIM_NODE}) +(?:--[a-z][a-z-]*(?:=\d+)? +)*${SHIM_PATH}|${SHIM_EXE}) +%\*`,
   // What pnpm's has round it for a path that is not ASCII.
   'set "_PNPM_CODEPAGE="',
   String.raw`for /f "tokens=2 delims=:" %%a in \('"%SystemRoot%\\System32\\mode\.com" con cp'\) do @set "_PNPM_CODEPAGE=%%a"`,
@@ -351,24 +358,29 @@ const SHIM_LINES = [
 const SHIM_LINE = new RegExp(`^@?(?:${SHIM_LINES.join('|')})$`, 'i');
 
 /**
- * Whether `file` is a `.cmd` or `.bat` that certainly gives its program the arguments as they came. Every line of it must
- * be one npm's or pnpm's script writer makes (SHIM_LINES), so one written by hand counts only when it has nothing else,
- * and one that cannot be read does not. A line a later npm or pnpm writes has to be added here before its script counts;
- * until then only less goes on its command line.
+ * Whether `file` is a `.cmd` or `.bat` that gives node, or a program that is not a shell, the arguments as they came. Every
+ * line of it must be one npm's or pnpm's script writer makes (SHIM_LINES), so one written by hand counts only when it has
+ * nothing else, and one that cannot be read does not. One that hands `%*` to PowerShell or another shell doesn't count,
+ * wherever its quotes are. A line a later npm or pnpm writes has to be added here before its script counts; until then only
+ * less goes on its command line.
  */
 export function passesArgumentsOn(file: string, env: Pick<ClaudeCommandEnv, 'readText'>): boolean {
   const text = /\.(?:cmd|bat)$/i.test(file) ? env.readText(file) : undefined;
   return !!text && text.includes('%*') && text.split(/\r?\n/).every((line) => SHIM_LINE.test(line.replace(/^[ \t]+|[ \t]+$/g, '')));
 }
 
+/** A command's program that is a shell, by name or path. */
+const SHELL_PROGRAM = new RegExp(String.raw`(?:^|[\\/])${SHELL_NAME}(?:\.exe)?$`, 'i');
+
 /**
  * Whether `program` followed by `words`, from a command setting, starts `tool` (`claude`, `copilot`) itself, rather than a
  * program or shell that starts it (`npx claude`, `pnpm dlx claude`, `cmd /c claude`), maybe through a script not seen
- * here. Only options may follow the program, or a `.js` file it runs; they may have values when the program is named after
- * the tool or runs such a file.
+ * here. A shell never counts, not even with a `.js` file: Windows PowerShell 5.1 reads that as a command to run, with all
+ * that follows. Only options may follow the program, or a `.js` file it runs; they may have values when the program is
+ * named after the tool or runs such a file.
  */
 function startsTheTool(program: string, words: readonly string[], tool: string): boolean {
-  if (/(^|[\\/])cmd(\.exe)?$/i.test(program) || words.some(isCmdScript)) {
+  if (SHELL_PROGRAM.test(program) || words.some(isCmdScript)) {
     return false;
   }
   const runsFile = words.length > 0 && /\.[cm]?js$/i.test(words[0]);

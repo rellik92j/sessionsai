@@ -102,6 +102,15 @@ const quotingShims = (node, script) => {
   };
 };
 
+/** Windows PowerShell 5.1, which every Windows has. */
+const POWERSHELL = `${process.env.SystemRoot ?? 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+
+/**
+ * One someone could write for a `.ps1`. It looks like npm's line for a script node runs, but Windows PowerShell reads a file
+ * given without `-File` as a command, together with the arguments behind it (SA-565).
+ */
+const psFileShim = (file) => lines([`@"${POWERSHELL}" "${file}" %*`]);
+
 const PACKAGE = 'node_modules\\@anthropic-ai\\claude-code';
 
-module.exports = { handBlockShim, handShim, npmExeShim, npmNodeShim, PACKAGE, packageShims, pnpmNodeShim, quotingShims };
+module.exports = { handBlockShim, handShim, npmExeShim, npmNodeShim, PACKAGE, packageShims, pnpmNodeShim, POWERSHELL, psFileShim, quotingShims };

@@ -15058,6 +15058,13 @@ test('through a script that adds quotes of its own, Send and Continue put one wo
     assert.equal(r.t.sent, `${good} --resume ${f.ID} -i "${text}"`);
     r = await run(cont('copilot-cli'));
     assert.match(r.t.sent, / --name "Continued: /);
+    // The command typed is the one that was checked, also when the setting changes before the line is typed.
+    for (const start of [send('copilot-cli', text), cont('copilot-cli')]) {
+      let reads = 0;
+      Object.defineProperty(state.config, 'copilotCommand', { configurable: true, enumerable: true, get: () => (reads++ ? copilot : good) });
+      r = await run(start);
+      assert.ok(r.t.sent.startsWith(`${good} `), r.t.sent);
+    }
     assert.deepEqual(state.errors, []);
   } finally {
     // However the test ended: a vault host left open keeps this file's process running (SA-494).

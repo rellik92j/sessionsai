@@ -13,7 +13,7 @@ const { CopilotModelCatalog, parseCopilotModels } = require('../out/copilotModel
 const { parseCopilotSession } = require('../out/copilotCliParser');
 const { autoOnlyHolds } = require('../out/sessionParser');
 const { chatStateMessage } = require('../out/chatView');
-const { handBlockShim, npmNodeShim, pnpmNodeShim, quotingShims } = require('./helpers/cmdShims');
+const { handBlockShim, npmNodeShim, pnpmNodeShim, psFileShim, quotingShims } = require('./helpers/cmdShims');
 
 const fixtures = path.join(__dirname, 'fixtures');
 const read = (...p) => fs.readFileSync(path.join(fixtures, ...p), 'utf8');
@@ -370,13 +370,23 @@ test('for a script that may add quotes of its own, a Copilot CLI message or name
 });
 
 test('typed into PowerShell, no Copilot CLI message or title runs a command in a script that adds quotes of its own (SA-565)', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
-  const runs = { loop: 'a NEQ b echo HIT', set: 'x ) else echo HIT', eof: 'a NEQ b echo HIT', ps: 'x ; echo HIT' };
-  withTypedLines('bin', (stub) => quotingShims(process.execPath, stub), inPowerShell, (name, typed) => {
+  const runs = { loop: 'a NEQ b echo HIT', set: 'x ) else echo HIT', eof: 'a NEQ b echo HIT', ps: 'x ; echo HIT', psFile: 'x ; echo HIT' };
+  const shims = (stub) => ({ ...quotingShims(process.execPath, stub), psFile: psFileShim(path.join(path.dirname(stub), 'none.ps1')) });
+  withTypedLines('bin', shims, inPowerShell, (name, typed) => {
+    const asTitle = (sessionName) => typed(`--add-dir "C:\\T" --name "${sessionName}" -i "Read the handoff in C:\\T\\h.md: it is there."`).out;
     // Unchecked it runs echo; checked, it goes in a file, and the same text as a title is one word.
     assert.match(typed(`--resume id -i "${runs[name]}"`).out, /^HIT/m, name);
     assert.ok(copilotMessageNeedsFile(runs[name], true, true));
-    const checked = typed(`--add-dir "C:\\T" --name "${copilotSessionName(`${runs[name]} (`, true, true)}" -i "Read the handoff in C:\\T\\h.md: it is there."`);
-    assert.doesNotMatch(checked.out, /^HIT/m, name);
+    assert.doesNotMatch(asTitle(copilotSessionName(`${runs[name]} (`, true, true)), /^HIT/m, name);
+    if (name === 'psFile') {
+      // PowerShell also runs what is in a bracket, in a message and in a title.
+      assert.match(typed('--resume id -i "x (Write-Host HIT) y"').out, /^HIT/m);
+      assert.ok(copilotMessageNeedsFile('x (Write-Host HIT) y', true, true));
+      for (const title of ['x ; cmd /c echo HIT', 'x (Write-Host HIT)']) {
+        assert.match(asTitle(copilotSessionName(title, true)), /^HIT/m, title);
+      }
+      assert.doesNotMatch(asTitle(copilotSessionName('x (Write-Host HIT)', true, true)), /^HIT/m);
+    }
   });
 });
 
