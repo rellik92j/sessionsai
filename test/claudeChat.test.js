@@ -251,8 +251,15 @@ test('a prompt that starts with a skill leaves the pending part by the text its 
     rec('rec-1', { promptId: 'prompt-1', type: 'user', message: { role: 'user', content: echoed }, permissionMode: 'default', promptSource: 'sdk' }),
     rec('rec-2', { type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Base directory for this skill: C:\\work\\.claude\\skills\\intake-scaffold\n\nMake folders.' }] }, isMeta: true, sourceToolUseID: 'toolu-0' }),
   ].join('\n');
-  // Read before the replay: the record's text is not the text typed, so nothing matches it yet.
-  assert.equal(live.forget(log + '\n'), false);
+  // Read before the replay, on a chat of its own: the record's tags say which message it is, so it does not show twice
+  // until the replay (SA-533). The replay then names nothing else.
+  const early = new LiveChat();
+  early.addUser(typed, false);
+  early.addUser(typed, true);
+  assert.equal(early.forget(log + '\n'), true);
+  assert.deepEqual(early.pieces.map((p) => p.queued), [true], 'the queued one stays');
+  early.apply({ type: 'user', message: { role: 'user', content: echoed }, session_id: sessionId, parent_tool_use_id: null, uuid: 'rec-1', timestamp: new Date().toISOString(), isReplay: true });
+  assert.equal(early.pieces[0].uuid, undefined);
   // The replay echoes the record's text, and names a uuid the log does not have.
   live.apply({ type: 'user', message: { role: 'user', content: echoed }, session_id: sessionId, parent_tool_use_id: null, uuid: 'replay-1', timestamp: new Date().toISOString(), isReplay: true });
   const message = { id: 'msg-1', role: 'assistant', content: [{ type: 'text', text: 'Folders made.' }] };

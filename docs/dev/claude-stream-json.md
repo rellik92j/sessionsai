@@ -139,10 +139,11 @@ sessions, and two or three lines written while a turn ran. Most cases were run o
 So neither the order written nor the text alone says which message a replay is of. The chat takes a command's tags for the
 message typed with that name and those arguments (a plugin's skill may be typed without its plugin's name). It takes any
 other text for the first messages, in the order written, whose texts make up all of it. They all get the replay's
-`uuid`. A log read before the replay matches a record the same way, except a command's. A text that matches nothing is
-taken for the message sent the ordinary way, never for one sent with Send now. When the process dies, the chat gives back
-each message sent with Send now that no replay or record has named. That can include one that ran but has no replay, such
-as `/context`.
+`uuid`. A log read before the replay matches a record the same way, a command's by its tags too. A text that matches
+nothing is taken for the message sent the ordinary way, never for one sent with Send now. When the process dies, the
+chat gives back each message sent with Send now that no replay or record has named. That can include one that ran but
+has no replay, such as `/context`. A message sent the ordinary way comes back too when it never ran, because it waited
+behind a turn of Claude Code's own (section 1a).
 
 So a line written mid-turn reaches Claude at the next tool-result boundary inside the turn if there is one, and
 after the `result` otherwise. Writing a queued message early would get it to Claude sooner during tool work. Once it
@@ -200,10 +201,45 @@ run an `init` and a `result` with nothing between them followed.
   since no log record has the report's uuid.
 - An `init` while the chat is idle counts the turn as running, whatever started it (before, only with Remote Control
   on, section 10). So Stop shows, and a message typed meanwhile is queued behind it, not written into it.
-- A message the chat writes just as such a turn starts may run after it, as its own turn (section 1). A `result` whose
-  turn replayed only Claude Code's own message, and not the one the chat sent, is that other turn's. The chat stays
-  busy, as it does for Send now, until the message's own `result`, or until no `init` has come within 10 s. A failed
-  or stopped turn, or one with no replay at all (a local command), still ends the chat's turn as before.
+- A message the chat writes just as such a turn starts runs after it, as its own turn, also when that turn was stopped
+  or failed (below). A `result` whose turn replayed only Claude Code's own message, and not the one the chat sent, is
+  that other turn's. The chat stays busy, as it does for Send now, until the message's own `result`, or until no `init`
+  has come within 10 s. When the end of the log (`src/logTail.ts`) has the message as a `queued_command`, that turn took it
+  in though its replay never came, and nothing is left to wait for. A `user` record of the message there is no such sign:
+  its own turn has then begun before this `result` was read.
+- A `result` with no replay at all can be a local command's, so the chat's own, or a task notification's turn's. The
+  chat then reads the end of the log too: the turn is Claude Code's own when the log has that turn's prompt and no record
+  of the message. With neither there yet, or no log to read, the turn is the chat's.
+- When the process dies, or End chat now ends it, a message still waiting behind such a turn comes back to the box
+  (`takeBackWaiting`, SA-533). A record of it in the log, a `user` or a `queued_command` one, means that it was taken in,
+  and it stays out of the box. Otherwise the turn's replays tell, or the turn that has just ended. Where they don't, the
+  log does: no record of the message means it never ran. For a message that starts with `/`, the log must also have the
+  prompt of Claude Code's own turn, since `/context` is logged late. An image sent with no text is only judged by the
+  replays.
+
+**A message behind such a turn (SA-533).** Probed on 2026-12-23 with Claude Code `2.1.357`, `haiku`, the chat's flags plus
+`--setting-sources project`, and a throwaway folder and sessions: two runs. Each had two `sleep 6` Bash calls with
+`run_in_background: true`, and a message written the moment the notification's own turn sent its `init`.
+
+| Claude Code's own turn | What the waiting message did |
+|---|---|
+| Ended by itself | Ran next: its `init` 0.1 s after the `result` |
+| Interrupted 40 ms after its `init`, before any text | Ran next, `init` 0.3 s after |
+| Interrupted 1.3 s after its `init`, mid-reply | Ran next, `init` 15 ms after |
+| Process killed 0.3 s after its `init` | Never ran. The log has a `queue-operation` `enqueue` for it and no `user` record |
+
+- **A task notification's turn had no replay,** also in the two that got as far as reply text. Nothing on stdout between
+  its `init` and its `result` then says whose turn it is.
+- **Its prompt is a `user` record with an `origin`,** timestamped before the turn's `init`:
+
+  ```json
+  {"type":"user","message":{"role":"user","content":"<task-notification>\n<task-id>…</task-id>\n…</task-notification>"},"origin":{"kind":"task-notification","producer":"session-task","runId":"…"},"uuid":"<uuid>","timestamp":"…"}
+  ```
+
+- **A record reaches the file 80 to 450 ms after its timestamp.** The file did not have it at the `init`. So a log read
+  at a quick turn's `result` may find neither its prompt nor anything else of it.
+- **`/context` does leave a record,** `<command-name>/context</command-name>` and then its message and args tags, with no
+  replay. Its `result` comes about 2 ms after its `init`, before that record is in the file.
 
 ## 1b. A message for a running subagent, and stopping one (SA-279, SA-280)
 

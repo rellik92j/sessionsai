@@ -4444,6 +4444,29 @@ const QUEUED_SCENARIOS = [
     },
   },
   {
+    // A message that waits behind a turn of Claude Code's own when the process dies (SA-533): it never ran.
+    name: 'message-behind-own-turn-comes-back',
+    prompt: 'E2E a message waits behind a turn of Claude Code itself',
+    async run(ctx) {
+      const typed = 'Answer this behind a task notification.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, typed);
+      await waitEvent(ctx.s, ctx.id, 'notified-turn-start', undefined, 15_000);
+      await waitEvent(ctx.s, ctx.id, 'reply-held', undefined, 5_000);
+      await waitFor('the message to show in the chat', async () => (await liveText(ctx)).includes(typed), 5_000);
+      assert(/working…/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
+      assert((await composerText(ctx)) === '', 'the box still has the message');
+      await releaseReply(ctx);
+      await waitEvent(ctx.s, ctx.id, 'exit', (e) => e.code === 1, 10_000);
+      await waitFor('the message to be back in the box', async () => (await composerText(ctx)) === typed, 10_000);
+      await waitFor('the error to show', async () => /Claude Code stopped in the middle of the turn \(exit code 1\)/.test(await liveText(ctx)), 5_000);
+      assert((await userBubbles(ctx, typed)) === 0, 'the message shows in the chat as well');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the message ran');
+      assert(!logText(ctx.s, ctx.id).includes(typed), 'the message is in the log');
+    },
+  },
+  {
     // Send now (SA-136) during a tool call: the message joins the running turn, one reply answers both, and it shows once.
     name: 'send-now-during-tool-call',
     prompt: 'E2E send a queued message now during a tool call',

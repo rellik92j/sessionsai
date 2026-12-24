@@ -220,13 +220,18 @@ test("a hand-back's own turn that ends before the chat's message ran keeps the c
   assert.deepEqual(child.users().slice(1), [SECOND, THIRD], 'now the next one goes');
 });
 
-test('a turn with no replay of the chat\'s ends its message as before: a failed one, or one with no replay at all', async () => {
-  // A failed turn after a hand-back's replay is the chat's turn failing, not someone else's.
+test('a hand-back\'s own turn that failed leaves the chat\'s message to run next; a turn with no replay at all ends it', async () => {
+  // Only the hand-back was replayed, so its turn failed and not the chat's: a message's own replay comes before any other
+  // in its turn (SA-533).
   const a = makeChat();
   a.chat.send(FIRST);
   await tick();
   const ca = a.spawns[0].child;
   ca.say(ownTurn[0], ownTurn.find((e) => e.isSynthetic), { type: 'result', subtype: 'success', is_error: true, result: 'API error', session_id: 's' });
+  await tick();
+  assert.equal(a.chat.status.busy, true);
+  // Once it has been replayed, a hand-back later in the same turn changes nothing: the failure is the chat's.
+  ca.say(ownTurn[0], replayOf(FIRST, 'u-first'), ownTurn.find((e) => e.isSynthetic), { type: 'result', subtype: 'success', is_error: true, result: 'API error', session_id: 's' });
   await tick();
   assert.equal(a.chat.status.busy, false);
   // A local command makes no replay: its result ends the turn.
