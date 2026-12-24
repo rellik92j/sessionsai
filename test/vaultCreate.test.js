@@ -324,6 +324,24 @@ test('the PROTOCOL.md text names no person, machine path or private project', ()
   }
 });
 
+test('the server tells a session where the rules are, and gives their text, for a vault that has them', async () => {
+  const dir = folder();
+  await create(dir);
+  const file = path.join(dir, 'PROTOCOL.md');
+  for (const has of [true, false]) {
+    if (!has) fs.rmSync(file);
+    const server = await serve(dir);
+    try {
+      assert.equal(server.instructions.includes(`read ${file}`), has);
+      const [reply] = (await server.call('vault_get_protocol', {})).content;
+      if (has) assert.equal(reply.text, TEMPLATE);
+      else assert.match(reply.text, /^This vault has no PROTOCOL\.md/);
+    } finally {
+      await server.close();
+    }
+  }
+});
+
 test('a session can create and claim an item in the new vault, and is told whether its writes are committed', async () => {
   for (const history of [true, false]) {
     const dir = folder();

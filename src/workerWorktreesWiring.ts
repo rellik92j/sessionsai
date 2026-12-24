@@ -96,7 +96,7 @@ export function registerWorkerWorktrees(context: vscode.ExtensionContext, w: Wor
     exists: (p) => existsSync(p),
     vault: () => (w.host.state.kind === 'open' ? w.host.state.root : undefined),
     realFolder,
-    itemStatus: async (key) => (await freshStatuses(w.host, [key])).get(key),
+    itemStatus: async (key) => (await w.host.fresh(key)).item?.status,
     inUse: (p) => inUse(p, w),
     records,
     save: (list) => Promise.resolve(context.globalState?.update(WORKER_WORKTREES_STATE, list)),

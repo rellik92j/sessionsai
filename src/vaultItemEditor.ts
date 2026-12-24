@@ -52,6 +52,14 @@ export interface PickStart {
   known: KnownValues;
 }
 
+/** `item`, with what the vault in memory has. That is worked out only when read, since going through a big vault takes a moment. */
+const withKnown = (item: Item, host: AgentVaultHost): { item: Item; known: KnownValues } => ({
+  item,
+  get known() {
+    return knownValues(host.items());
+  },
+});
+
 /** The panel or list an edit was asked for in. */
 export interface EditFrom {
   /** For a list, whose rows can be older than the vault open now: the folder of the vault the row was drawn from. */
@@ -188,7 +196,8 @@ export class ItemEdit {
   /** The item, and what the vault has, as they are on disk now; throws when the item is gone, or the vault is another one. */
   async current(): Promise<{ item: Item; known: KnownValues }> {
     this.checkVault();
-    const { item, items } = await this.deps.host.fresh(this.key).catch((err) => {
+    const { host } = this.deps;
+    const { item } = await host.fresh(this.key).catch((err) => {
       // A vault let go of during the read fails it: say the folder changed when that is why.
       this.checkVault();
       throw err;
@@ -197,7 +206,7 @@ export class ItemEdit {
     if (!item) {
       throw new Error(`${this.key} is no longer in the vault.`);
     }
-    return { item, known: knownValues(items) };
+    return withKnown(item, host);
   }
 
   /** The item, and what the vault has, as core last had them in memory; undefined when it has no such item. */
@@ -208,13 +217,7 @@ export class ItemEdit {
     if (!item) {
       return undefined;
     }
-    return {
-      item,
-      // Going through every item takes a moment in a big vault, so only for the pickers that offer these.
-      get known() {
-        return knownValues(host.items());
-      },
-    };
+    return withKnown(item, host);
   }
 
   /**

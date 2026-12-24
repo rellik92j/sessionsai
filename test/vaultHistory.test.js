@@ -215,15 +215,12 @@ test("an item made with another's text starts at its own creation, not in the ot
   await host.transition(one, 'in_progress');
   const { key: two } = await host.service.createItem({ project: 'SA', type: 'task', summary: 'Copied to', description: TEXT });
   await host.transition(two, 'in_progress');
-  // Core does run on into the other item; if it stops, the cut is no longer needed.
+  // Core stops there itself since v0.14.0.
   const page = await host.service.getHistory({ key: two, limit: 25 });
-  assert.ok(page.entries.length > 2, 'git did not follow the copy');
+  assert.deepEqual([page.entries.length, page.hasMore], [2, false]);
   const history = await host.history(two, 25);
   assert.deepEqual(texts(history).map((l) => l[0]), ['Status: To do > In progress', 'Created']);
   assert.deepEqual([history.more, history.capped, history.note], [false, false, undefined]);
-  // More of the other item's changes than one read holds are not offered as older ones.
-  const short = await readItemHistory({ getHistory: async () => ({ entries: page.entries.slice(0, 2), hasMore: true }) }, 'x', { key: two }, 25, () => true);
-  assert.deepEqual([short.rows.length, short.more, short.capped], [2, false, false]);
 });
 
 test('an item whose key changed keeps its older changes, also beside items with the same text', async () => {
@@ -245,22 +242,20 @@ test('an item whose key changed keeps its older changes, also beside items with 
   }
 });
 
-test('a vault in a folder of a larger repository says that what changed cannot be shown', async () => {
+test('a vault in a folder of a larger repository says what changed, as any other does', async () => {
   const inside = await makeNestedVault();
   const { host } = await openHost(inside);
   await host.transition('SA-1', 'in_progress');
   await host.addComment('SA-1', 'A synthetic comment', 'reviewer');
-  const note = "What changed can't be shown, because this vault is a folder inside a larger Git repository.";
   const history = await host.history('SA-1', 25);
-  assert.deepEqual([texts(history), history.note], [[['Changed'], ['Changed'], ['Created']], note]);
+  assert.deepEqual([texts(history).map((l) => l[0]), history.note], [['Comment added by reviewer: A synthetic comment', 'Status: To do > In progress', 'Created'], undefined]);
 
-  // Another item's changes stay out here too, where core gives no ids.
+  // Another item's changes stay out here too.
   const { key: one } = await host.service.createItem({ project: 'SA', type: 'task', summary: 'Copied from', description: TEXT });
   await host.transition(one, 'in_progress');
   const { key: two } = await host.service.createItem({ project: 'SA', type: 'task', summary: 'Copied to', description: TEXT });
   await host.transition(two, 'in_progress');
-  assert.ok((await host.service.getHistory({ key: two, limit: 25 })).entries.length > 2, 'git did not follow the copy');
-  assert.deepEqual(texts(await host.history(two, 25)), [['Changed'], ['Created']]);
+  assert.deepEqual(texts(await host.history(two, 25)).map((l) => l[0]), ['Status: To do > In progress', 'Created']);
 });
 
 /** Changes an item's file as a person would, in an editor. */
@@ -296,7 +291,6 @@ test("a file copied by hand under a new key, with the same id, leaves out the ot
   editFile(root, 'SA-1', 'SA-9', (t) => t.replace('key: SA-1', 'key: SA-9'));
   commitAll(root, 'By hand');
   await waitFor(() => host.item('SA-9'), 'the copy');
-  assert.ok((await host.service.getHistory({ key: 'SA-9', limit: 25 })).entries.length > 1, 'git did not follow the copy');
   const history = await host.history('SA-9', 25);
   assert.deepEqual([texts(history), history.more, history.capped], [[['Created']], false, false]);
 });
@@ -312,8 +306,6 @@ for (const [where, make] of [['a vault', makeVault], ['a folder of a larger repo
     editFile(root, 'SA-9', 'SA-9', (t) => t.replace('key: SA-1', 'key: SA-9'));
     commitAll(root, 'By hand');
     await waitFor(() => host.item('SA-9'), 'the copy');
-    const page = await host.service.getHistory({ key: 'SA-9', limit: 25 });
-    assert.deepEqual([page.entries.length, page.entries[1].files[0].path], [5, ''], 'git did not follow the copy');
     const history = await host.history('SA-9', 25);
     assert.deepEqual([history.rows.length, texts(history)[1], history.more, history.capped], [2, ['Created'], false, false]);
   });
@@ -326,14 +318,13 @@ for (const [where, make] of [['a vault', makeVault], ['a folder of a larger repo
     execFileSync('git', ['update-index', '--chmod=+x', 'items/SA-1.md'], { cwd: root });
     execFileSync('git', ['commit', '--quiet', '-m', 'By hand'], { cwd: root });
     await host.addComment('SA-1', 'A synthetic comment', 'reviewer');
-    assert.equal((await host.service.getHistory({ key: 'SA-1', limit: 25 })).entries[1].files[0].path, '');
     const rows = texts(await host.history('SA-1', 25));
     assert.equal(rows.length, 4);
     assert.deepEqual([rows[1], rows[3]], [['Saved with no visible change'], ['Created']]);
   });
 }
 
-test('a byte-for-byte copy on the last row of a page is put right by the older changes', async () => {
+test('a byte-for-byte copy on the last row of a page is where the item starts', async () => {
   const root = await makeVault();
   editFile(root, 'SA-1', 'SA-9', (t) => t);
   commitAll(root, 'By hand');
@@ -341,10 +332,10 @@ test('a byte-for-byte copy on the last row of a page is put right by the older c
   commitAll(root, 'By hand');
   addCommits(root, 23, () => 9);
   const { host } = await openHost(root);
-  const first = await host.history('SA-9', 25);
-  assert.deepEqual([first.rows.length, texts(first)[24], first.more], [25, ['Saved with no visible change'], true]);
-  const more = await host.history('SA-9', 50);
-  assert.deepEqual([more.rows.length, texts(more)[24], more.more, more.capped], [25, ['Created'], false, false]);
+  for (const limit of [25, 50]) {
+    const history = await host.history('SA-9', limit);
+    assert.deepEqual([history.rows.length, texts(history)[24], history.more, history.capped], [25, ['Created'], false, false]);
+  }
 });
 
 test('in a folder of a larger repository, an item made in the commit that trashed one like it starts there', async () => {
@@ -357,8 +348,6 @@ test('in a folder of a larger repository, an item made in the commit that trashe
   fs.renameSync(path.join(inside, 'items', 'SA-1.md'), path.join(inside, '.trash', 'items', 'SA-1-2026-01-02T03-04-05-678Z.md'));
   commitAll(inside, 'By hand');
   await waitFor(() => host.item('SA-9'), 'the new item');
-  const page = await host.service.getHistory({ key: 'SA-9', limit: 25 });
-  assert.deepEqual([page.entries.length, page.entries[0].files[0].kind], [4, 'renamed'], 'git did not call it a rename');
   const history = await host.history('SA-9', 25);
   assert.deepEqual([texts(history), history.more, history.capped], [[['Created']], false, false]);
 });

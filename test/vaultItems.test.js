@@ -6,7 +6,12 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
-const { buildVaultView, STATUS_ORDER, statusOrder, statusLabel } = require('../out/vaultItems');
+const { buildVaultView, snapshotWith, STATUS_ORDER, statusOrder, statusLabel } = require('../out/vaultItems');
+const { buildItemModel } = require('../out/vaultItemModel');
+const { knownValues } = require('../out/vaultItemEdits');
+const { buildSearchList } = require('../out/vaultItemSearch');
+const { buildLinkIndex } = require('../out/vaultSessionLinks');
+const { buildTabBase, buildTabModel } = require('../out/vaultTabModel');
 
 const EXT = path.join(__dirname, '..');
 const HOST = path.join(EXT, BUNDLED_HOST_PATH);
@@ -82,6 +87,38 @@ async function openHost(root) {
   assert.equal((await host.whenSettled()).kind, 'open');
   return host;
 }
+
+/** `o` and all in it made read-only: a change in place then throws, since every module here is strict. */
+function freeze(o) {
+  if (o && typeof o === 'object' && !Object.isFrozen(o)) {
+    Object.freeze(o);
+    Object.values(o).forEach(freeze);
+  }
+  return o;
+}
+
+test('nothing the views are built with changes an item in place, since later snapshots hold the same one (SA-526)', async () => {
+  const host = await openHost(await makeVault());
+  await host.updateItem('DEMO-4', { labels: ['z', 'a'], description: 'Text' });
+  await host.addComment('DEMO-4', 'HANDOFF\nState: synthetic', 'reviewer');
+  const snapshot = freeze(await host.snapshot());
+  assert.equal(snapshot.items.find((i) => i.key === 'DEMO-4'), host.item('DEMO-4'), 'the item in memory is the one in the snapshot');
+  const dependencies = (k) => host.dependencies(k);
+  const ready = freeze(host.ready());
+  buildVaultView(snapshot, ready, dependencies, host.rules());
+  buildVaultView(snapshotWith(snapshot, freeze(host.items()), host.rules()), ready, dependencies, host.rules());
+  const base = buildTabBase(snapshot.root, snapshot, ready, dependencies, host.rules());
+  for (const group of ['status', 'parent', 'none']) {
+    for (const dir of ['asc', 'desc']) buildTabModel(base, { group, sort: { column: 'status', dir } });
+  }
+  buildSearchList(snapshot.items, snapshot.projects, host.rules().isClosed);
+  buildLinkIndex(snapshot.items);
+  assert.deepEqual(knownValues(snapshot.items).labels, ['a', 'parsers', 'z']);
+  for (const item of snapshot.items) {
+    buildItemModel(item, { dependencies: host.dependencies(item.key), dependents: host.dependents(item.key), related: host.related(item.key), rules: host.rules(), render: (s) => s });
+  }
+  assert.deepEqual(host.item('DEMO-4').labels, ['z', 'a']);
+});
 
 const viewOf = async (host) => buildVaultView(await host.snapshot(), host.ready(), (k) => host.dependencies(k), host.rules());
 const keys = (rows) => rows.map((r) => r.key);

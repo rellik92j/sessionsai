@@ -138,8 +138,8 @@ export function syncedRootsFromEnv(env: NodeJS.ProcessEnv): string[] {
   return roots;
 }
 
-/** What the host calls that older todo-vault releases lack (both came in v0.13.0). */
-const NEEDED_METHODS = ['close', 'getDependencies'] as const;
+/** What the host calls that older todo-vault releases lack (`refresh` came in v0.14.0, the others in v0.13.0). */
+const NEEDED_METHODS = ['close', 'getDependencies', 'refresh'] as const;
 
 /** The most items one `VaultService.listItems` call returns; core refuses a larger limit. */
 const PAGE = 500;
@@ -161,6 +161,12 @@ function listEvery(service: VaultService, filter: { project?: string; ready?: bo
 }
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/**
+ * Of the `errors` a snapshot or a refresh reports, the one that says `items/` itself could not be listed, if any. Core
+ * then keeps the items it had, so none of them is known to be as it is on disk.
+ */
+export const itemsUnlisted = (errors: readonly string[]): string | undefined => errors.find((e) => e.startsWith('items:'));
 
 /**
  * One per window. A view holds it with `acquire()` while it needs the vault and disposes that when it stops; the
@@ -280,19 +286,25 @@ export class AgentVaultHost {
   // ------------------------------------------------------------------ reads
 
   /**
-   * The whole vault, every item in it (todo-vault 0.13.1 on; before, core stopped at 500), re-read from disk, queued
-   * behind any write in flight. Fails if the vault is let go of meanwhile, so it never answers for one no longer open.
+   * The whole vault, every item in it (todo-vault 0.13.1 on; before, core stopped at 500), as it is on disk, queued
+   * behind any write in flight. Core reads again only the files that changed (0.14.0), and an unchanged item is the same
+   * object in every snapshot, so nothing in one may be changed in place. Fails if the vault is let go of meanwhile, so
+   * it never answers for one no longer open.
    */
   snapshot(): Promise<VaultSnapshot> {
     const service = this.open();
-    return service.snapshot().then((snapshot) => {
-      if (this.service !== service) {
-        // `open()` says why, if none is open.
-        this.open();
-        throw new Error('The agent vault was closed while it was being read.');
-      }
-      return snapshot;
-    });
+    return this.whileOpen(service, service.snapshot());
+  }
+
+  /** What `read`, a read of `service`, gives, unless that vault was let go of meanwhile. */
+  private async whileOpen<T>(service: VaultService, read: Promise<T>): Promise<T> {
+    const result = await read;
+    if (this.service !== service) {
+      // `open()` says why, if none is open.
+      this.open();
+      throw new Error('The agent vault was closed while it was being read.');
+    }
+    return result;
   }
 
   /**
@@ -357,13 +369,24 @@ export class AgentVaultHost {
   }
 
   /**
-   * The item as it is on disk now, with the whole vault: `snapshot()` re-reads every file, queued behind any write in
-   * flight. The item panel's edits (SA-436) check against this just before they write. `item` is undefined for a key
-   * that names nothing.
+   * The item as it is on disk now, for the check just before a write (SA-436). Brings the whole vault in memory up to
+   * date with the disk, queued behind any write in flight, without the git status a snapshot asks for (SA-526). `item` is
+   * undefined for a key that names nothing. Core reports most of what it could not read rather than failing: this fails
+   * then, so an item that could not be read is never taken for a deleted one, nor an old copy for the one on disk.
    */
-  async fresh(key: string): Promise<{ item: Item | undefined; items: Item[] }> {
-    const snap = await this.snapshot();
-    return { item: snap.items.find((i) => i.key === key), items: snap.items };
+  async fresh(key: string): Promise<{ item: Item | undefined }> {
+    const service = this.open();
+    const { errors } = await this.whileOpen(service, service.refresh());
+    const unlisted = itemsUnlisted(errors);
+    if (unlisted) {
+      throw new Error(`The agent vault could not be read. ${unlisted}`);
+    }
+    const own = `${path.join('items', `${key}.md`)}: `;
+    const unread = errors.find((e) => e.startsWith(own));
+    if (unread) {
+      throw new Error(`${key} is in the agent vault, but its file could not be read. ${unread}`);
+    }
+    return { item: this.item(key) };
   }
 
   /**

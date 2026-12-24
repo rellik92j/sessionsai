@@ -516,6 +516,25 @@ test('a picker or box given up leaves the keyboard where the user went, and a pa
   }
 });
 
+test('an item whose file cannot be read is not said to be gone, and nothing is written (SA-526)', async () => {
+  const s = await setup();
+  try {
+    const p = await s.open();
+    const broken = '---\nthis: [is not: valid\n---\n';
+    ui.pick = (rows) => {
+      fs.writeFileSync(path.join(s.root, 'items', 'SA-1.md'), broken);
+      return rows.find((r) => r.priority === 'high');
+    };
+    p.send({ type: 'pickPriority' });
+    await waitFor(() => ui.warnings.length, 'the refusal');
+    assert.match(ui.warnings[0], /^Could not change the priority of SA-1: SA-1 is in the agent vault, but its file could not be read\. items.SA-1\.md: /);
+    assert.equal(p.posts.find((m) => m.type === 'editResult').outcome, 'failed');
+    assert.equal(itemFile(s.root), broken);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
 test('an item deleted while an edit of it was open is said to be gone, and nothing is written (SA-498)', async () => {
   const s = await setup();
   try {
@@ -536,8 +555,11 @@ test('an item deleted while an edit of it was open is said to be gone, and nothi
 
 /** From here on, this window no longer hears of changes on disk: what it has in memory changes only by its own reads and writes. */
 function deafen(host) {
-  assert.equal(typeof host.service.emitSnapshot, 'function', 'core reloads through emitSnapshot');
-  host.service.emitSnapshot = async () => undefined;
+  // On a change, and once when the watcher is ready.
+  for (const name of ['emitSnapshot', 'checkOnceWatching']) {
+    assert.equal(typeof host.service[name], 'function', `core reloads through ${name}`);
+    host.service[name] = async () => undefined;
+  }
 }
 
 /** Sends `type` from the page and returns how the edit ended. */
@@ -549,36 +571,50 @@ async function edited(p, type) {
   return result().outcome;
 }
 
-test('each picker opens before anything is read, and an edit reads the whole vault twice at most (SA-514)', async (t) => {
+test('each picker opens before anything is read, and an edit looks through the vault twice at most and reads only changed files (SA-514, SA-526)', async (t) => {
   const s = await setup();
   try {
     await byAnotherWriter(s.root, (svc) => svc.createItem({ project: 'SA', summary: 'Another synthetic item' }));
     const p = await s.open();
     // The watcher reloads the vault after each write: not part of the edit, and it would be counted in the next one.
     deafen(s.host);
-    // Every read of the whole vault reads this item's file, and nothing else does.
-    const other = path.join(s.root, 'items', 'SA-2.md');
+    // The vault's own files that are read, the items' and the projects'.
+    const read = new Set();
     const readFile = fs.promises.readFile;
-    let loads = 0;
     t.mock.method(fs.promises, 'readFile', (file, ...rest) => {
-      loads += path.normalize(String(file)) === other ? 1 : 0;
+      const [folder, name] = path.relative(s.root, String(file)).split(path.sep);
+      if (name && ['items', 'projects'].includes(folder)) read.add(name);
       return readFile(file, ...rest);
     });
+    // Each look through the vault: what core reads again of it is up to core.
+    let loads = 0;
+    const vault = s.host.service.requireVault();
+    const load = vault.load.bind(vault);
+    vault.load = (...args) => (loads++, load(...args));
     let checks = 0;
     const fresh = s.host.fresh.bind(s.host);
     s.host.fresh = (key) => (checks++, fresh(key));
-    await s.host.snapshot();
-    assert.equal(loads, 1, 'a read of the whole vault is counted');
+    await s.host.service.reload();
+    assert.deepEqual([loads, [...read].sort()], [1, ['SA-1.md', 'SA-2.md', 'SA.md']], 'a read of the whole vault is counted');
+    // Core reads a file again for the first few seconds after it changed, whatever its stat says.
+    await waitFor(async () => (read.clear(), await s.host.snapshot(), !read.size), 'a look through the vault that reads no file');
+    await byAnotherWriter(s.root, (svc) => svc.updateItem('SA-2', { priority: 'low' }));
+    read.clear();
+    await s.host.fresh('SA-2');
+    assert.deepEqual([...read], ['SA-2.md'], 'a changed file is read again, and no other');
+    await waitFor(async () => (read.clear(), await s.host.snapshot(), !read.size), 'that file to settle too');
     for (const { msg, pick, input, noRead, saved } of EDITS.filter((e) => e.pick)) {
       loads = checks = 0;
+      read.clear();
       ui.pick = (rows) => {
-        assert.deepEqual([loads, checks], [0, 0], `${msg.type}: the picker opened before any read`);
+        assert.deepEqual([loads, checks, read.size], [0, 0, 0], `${msg.type}: the picker opened before any read`);
         return pick(rows);
       };
       ui.input = input;
       assert.equal(await edited(p, msg.type), 'saved', `${msg.type}: ${ui.warnings}`);
       assert.equal(checks, noRead ? 0 : 1, `${msg.type}: read again after the choice, unless core works it out on disk`);
-      assert.ok(loads <= (noRead ? 1 : 2), `${msg.type}: ${loads} reads of the whole vault`);
+      assert.ok(loads <= (noRead ? 1 : 2), `${msg.type}: ${loads} looks through the vault`);
+      assert.deepEqual([...read], ['SA-1.md'], `${msg.type}: only the item's own file is read`);
       assert.ok(saved(await s.onDisk()), `${msg.type} is on disk`);
     }
   } finally {
