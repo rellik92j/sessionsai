@@ -4,6 +4,46 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.6.102](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.102) - 2026-12-24 (preview)
+
+The agent vault gets an editor tab of its own, and SessionsAI can now create a vault for you. Claude's questions in Chat here come one at a time, and there are many fixes to Chat here and to messages sent to a terminal.
+
+### Added
+- **Create an agent vault from SessionsAI.** **SessionsAI: Create Agent Vault…**, in the Command Palette and in the Agent Vault view while no folder is set, asks for a folder, a first project and its key, and makes the vault with a `PROTOCOL.md`: the rules agents follow in it. Nothing is made before you click **Create**. (#527)
+- **The whole vault in an editor tab.** The table icon in the Agent Vault view's title, or **SessionsAI: Open Agent Vault in an Editor Tab**, opens every item as a list you can sort by any column and group by status or parent. **Cards** shows the items in a column per status, as a board. (#489, #501)
+- **Filters and due dates in the vault's tab.** Filter by type and reporter as well as by text and project, and use **Hide later** to leave out items that start after today. Overdue items are marked. (#516)
+- **Drag a card to another column** to change its item's status. Columns the vault's workflow doesn't allow are dimmed. If an agent changed the item's status meanwhile, its change is kept and a warning says so. This is new: it has been tested with a simulated mouse on Windows only. (#512, #517)
+- **Change an item from its row or card.** Right-click it, in the Agent Vault view or the vault's tab, for **Change Status…**, **Change Priority…**, **Assign…** and **Labels…**. **Shift+F10** opens the same menu from the keyboard. (#508, #520, #524)
+- **Search every vault item by words.** **SessionsAI: Open Agent Vault Item…** now lists the items and narrows them as you type words from a key or summary. It used to take only an exact key. (#513)
+- **An item's history.** **History**, at the bottom of an item's panel, lists what changed and when, newest first. It needs a vault kept in Git. (#515)
+- **Code Only for a message sent mid-turn.** Its **Rewind** button now offers to put the files back too. That undoes the file changes of the whole turn, not just those after the message, and the dialog says so. (#492)
+
+### Changed
+- **Claude's questions show one at a time.** When Claude asks several at once, the card says **1 of 3** and has arrows, **Next**, and **Skip** for just the question shown. Set `claudeSessions.chatQuestionLayout` to `stacked` to see them all at once, as before. (#483)
+- **Vault edits save much faster**, and an item's lists open at once. In a test vault of 620 items, a change was written in under 0.2 seconds instead of almost 3. (#511, #544)
+- **Sessions given the agent vault server are told to read the vault's `PROTOCOL.md`** before they first write to the vault, in Claude Code and Copilot CLI. A worker started with **Default (no agent)** gets the file's full path in its first message. (#514, #544, #546)
+- **`opus` and `sonnet` stand for Opus 5.6 and Sonnet 5.6**, as in Claude Code 2.1.354, so the effort chip shows the level or limit set for those models. If your Claude Code still runs these names on the 5.5 models, use the full model name in your Claude Code settings. (#491)
+
+### Fixed
+- **Text from a session, a vault item or a message can no longer run a command** when `claude` or `copilot` is a script on Windows, such as the `claude.cmd` that npm installs. Messages also arrive whole, where an `&`, a `%`, a quote or a line break could cut them short. With a script you wrote yourself, most messages go in a file that the session is told to read, and a few starts are refused with the reason. The guide has a section on it, with one case SessionsAI can't see. (#519, #529, #538, #541)
+- **Copy Resume Command leaves out a folder whose path a shell could act on**, such as one with a `$` or `!`, and says so. (#536)
+- **A message to a terminal that starts with a dash**, such as a list, reaches Claude Code as text. It used to end with "unknown option". (#543)
+- **Messages Claude Code never ran come back to the message box** when its process ends. With **Send now**, or when Claude Code was in a turn of its own, such as for a background task's result, one could be lost, or one that had run could come back. (#518, #537)
+- **A message no longer shows twice** when Claude Code takes it in during a turn of its own. (#540)
+- **The last reply stays on screen after End chat.** It used to disappear for a moment. (#509)
+- **Logged messages no longer flicker.** Your prompt and Claude's reply stay still when they are written to the session's log. (#493)
+- **A subagent that the session resumes shows as running again**, in the Live notice and in Session details. (#542)
+- **The effort chip keeps the level a running chat was started at** when you switch models. A chat you carry on in a terminal picks up from there when you come back to the tab. (#497)
+- **Transcripts, the sidebar and the Overview keep up while another session is writing.** They could stop updating until that session paused; now they update within about 5 seconds. (#503)
+- **The keyboard stays on a waiting card.** Allow, Deny and the other buttons keep it when the card or the page is drawn again, a Deny note you are typing is kept, and the message box no longer covers the button you Tab to. (#496, #506, #525, #534)
+- **The keyboard returns to the session's card** after a list or box opened from its right-click menu. (#531)
+- **A menu opened while a new transcript tab is loading stays open.** (#499)
+- **The keyboard in the Agent Vault view and item panels.** The arrow keys no longer move to a heading or row you can't see, and after a list or question the keyboard is back on the control you opened it from. (#500, #505, #510, #528)
+- **Text typed for one vault's item asks before it goes to another vault.** After a change of vault folder, a comment could be added to a different item with the same key. (#488)
+- **Workers and their worktrees go by vault, not just by item key.** After a change of vault folder, SessionsAI could offer to remove the worktree of an item that was still open in the first vault. Worktrees made by older versions are listed unticked, as **status not known**. (#526, #530)
+- **Removing a worker's worktree says more**: when an interrupted removal left a folder behind, and when a removal is slow. (#487)
+- **Vault edits stay out of your other Git repositories** when Git itself started VS Code, such as to write a commit message. (#533, #535)
+
 ## [0.6.101](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.101) - 2026-12-21 (preview)
 
 An agent vault is a folder where agents track their work items. SessionsAI can now show and edit those items, and start sessions on them. It is off until you set `claudeSessions.agentVault.folder`. It also needs a newer VS Code: 1.123 or later.
