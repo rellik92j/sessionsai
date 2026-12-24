@@ -1801,6 +1801,12 @@ test('Copy Resume Command leaves out a folder a shell could act on, for both too
   const ORDINARY = `${base}R&D [caf\u00e9] (new) u\u0308ber`;
   const BAD = `${base}$(echo HIT)`;
   const sessions = { ok: ORDINARY, bad: BAD };
+  // Each of these is copied with its cd. A `\` at the end would escape the closing quote in Git Bash; a bare root keeps it.
+  const kept = { ok: ORDINARY };
+  if (process.platform === 'win32') {
+    Object.assign(sessions, { slash: `${base}a;echo HIT;\\`, root: 'C:\\' });
+    Object.assign(kept, { slash: `${base}a;echo HIT;`, root: 'C:\\' });
+  }
   try {
     fs.mkdirSync(path.join(vault, 'items'), { recursive: true });
     fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
@@ -1838,9 +1844,17 @@ test('Copy Resume Command leaves out a folder a shell could act on, for both too
       state.config['agentVault.giveToSessions'] = server;
       for (const [source, tool] of [['claude', 'claude'], ['copilot-cli', 'copilot']]) {
         const what = `${tool}, server ${server ? 'on' : 'off'}`;
-        await state.commands['claudeSessions.copyResumeCommand']({ sessionKey: `${source}:${tool}-ok` });
-        assert.deepEqual(copied.splice(0), [`cd "${ORDINARY}" && ${tool} --resume ${tool}-ok`], what);
-        assert.deepEqual(warnings, [], what);
+        for (const [id, folder] of Object.entries(kept)) {
+          const line = `cd "${folder}" && ${tool} --resume ${tool}-${id}`;
+          await state.commands['claudeSessions.copyResumeCommand']({ sessionKey: `${source}:${tool}-${id}` });
+          assert.deepEqual(copied.splice(0), [line], what);
+          await state.commands['claudeSessions.openTranscript']({ sessionKey: `${source}:${tool}-${id}` });
+          let shown;
+          state.pick = (items) => void (shown = items.find((i) => i.label === '$(terminal) Copy resume command').description);
+          await state.panels.at(-1).onMessage({ command: 'continueInNewSessionWithModel' });
+          assert.equal(shown, line, what);
+          assert.deepEqual(warnings, [], what);
+        }
 
         await state.commands['claudeSessions.copyResumeCommand']({ sessionKey: `${source}:${tool}-bad` });
         assert.deepEqual(copied.splice(0), [`${tool} --resume ${tool}-bad`], what);

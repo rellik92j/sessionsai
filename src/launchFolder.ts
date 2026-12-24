@@ -29,9 +29,20 @@ export function launchFolder(folder: string, platform: NodeJS.Platform = process
  * - `!`: an earlier command from the history, in bash and zsh.
  * - Control characters: a line break runs what comes before it.
  * - On Windows, a `%` with another after it, which cmd reads as a variable. One alone is literal.
- * - Elsewhere, a `\` before another or at the end, where it escapes what follows. On Windows it is the separator.
+ * - Elsewhere, a `\` before another or at the end, where it escapes what follows. On Windows it is the separator,
+ *   and copiedFolder drops one at the end.
  */
 export function unsafeInCopiedFolder(folder: string, platform: NodeJS.Platform = process.platform): string | undefined {
   const acts = platform === 'win32' ? /[\p{Cc}"\u201C-\u201E$`!]|%(?=[^]*%)/u : /[\p{Cc}"\u201C-\u201E$`!]|\\(?=\\|$)/u;
   return acts.exec(folder)?.[0];
+}
+
+/**
+ * `folder` as the copied line's `cd "<folder>"` writes it: as launchFolder gives it, and on Windows without a `\` at
+ * the end. In Git Bash that one escapes the closing quote, so what follows in the path can run once the line is pasted
+ * again. It is the same folder without it, except for a bare root (`C:\`), which stays: it has no text to run.
+ */
+export function copiedFolder(folder: string, platform: NodeJS.Platform = process.platform): string {
+  const cwd = launchFolder(folder, platform);
+  return platform === 'win32' && !/^(?:[A-Z]:)?\\+$/i.test(cwd) ? cwd.replace(/\\+$/, '') : cwd;
 }

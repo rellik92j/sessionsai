@@ -27,7 +27,7 @@ import {
 import { chatReplyingRenameMessage, chatStepBeforeRename, copilotSessionDir, CopilotSessionOpenError, renameCopilotSession } from './copilotRename';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
-import { launchFolder, unsafeInCopiedFolder } from './launchFolder';
+import { copiedFolder, launchFolder, unsafeInCopiedFolder } from './launchFolder';
 import { liveLabel, LiveSessions, liveWarning, readRunningTasks, registryDirFor, tasksOf } from './liveSessions';
 import { GroupBy, projectName, projectPath, SessionModel, workspaceFolderPaths } from './model';
 import { NewChatModeItem, newChatModeItems, settingValueFor } from './newChatMode';
@@ -171,11 +171,12 @@ function resumeCommand(session: SessionInfo): string {
 /**
  * What Copy Resume Command puts on the clipboard, and what the transcript's ⌄ menu shows beside it: the resume command
  * after a `cd` to the session's folder. The folder's drive letter is upper-cased on Windows: cmd.exe keeps
- * `cd "c:\..."` as typed, so `claude` would start in `c:\...` (see launchFolder). A folder a shell could
- * act on (unsafeInCopiedFolder) is left out with its `cd`, and Copy Resume Command says so.
+ * `cd "c:\..."` as typed, so `claude` would start in `c:\...` (see launchFolder), and a `\` at its
+ * end is dropped (see copiedFolder). A folder a shell could act on (unsafeInCopiedFolder) is left out with its `cd`,
+ * and Copy Resume Command says so.
  */
 function copyableResumeCommand(session: SessionInfo): string {
-  const cwd = launchFolder(projectPath(session));
+  const cwd = copiedFolder(projectPath(session));
   return cwd && unsafeInCopiedFolder(cwd) === undefined ? `cd "${cwd}" && ${resumeCommand(session)}` : resumeCommand(session);
 }
 

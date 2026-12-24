@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { launchFolder, unsafeInCopiedFolder } = require('../out/launchFolder');
+const { copiedFolder, launchFolder, unsafeInCopiedFolder } = require('../out/launchFolder');
 
 test('the copied cd keeps every folder whose name is literal in double quotes', () => {
   const names = ['demo', 'with space', '[ab] (c) {d}', 'R&D', 'a;b', 'a,b', 'a=b', 'a^b', "it's", '\u2018a\u2019', '#a', '@a', '~a', '100% done'];
@@ -24,6 +24,25 @@ test('the copied cd leaves out a folder a shell could act on in double quotes', 
   assert.equal(unsafeInCopiedFolder('C:\\work\\%x%', 'win32'), '%');
   assert.equal(unsafeInCopiedFolder('/work/a\\', 'linux'), '\\');
   assert.equal(unsafeInCopiedFolder('/work/a\\\\b', 'darwin'), '\\');
+});
+
+test('the copied cd drops a backslash at the end of a Windows folder, but not from a bare root', () => {
+  // In Git Bash it escapes the closing quote, and the rest of the path can run when the line is pasted again.
+  for (const [folder, want] of [
+    ['C:\\work\\a;echo HIT;\\', 'C:\\work\\a;echo HIT;'],
+    ['c:\\work\\demo\\\\\\', 'C:\\work\\demo'],
+    ['C:\\;echo HIT;:\\', 'C:\\;echo HIT;:'],
+    ['\\\\server\\share\\', '\\\\server\\share'],
+    ['C:\\work\\demo', 'C:\\work\\demo'],
+    ['C:\\', 'C:\\'],
+    ['c:\\', 'C:\\'],
+    ['\\', '\\'],
+    ['', ''],
+  ]) {
+    assert.equal(copiedFolder(folder, 'win32'), want, folder);
+  }
+  // Elsewhere it is part of the name, and unsafeInCopiedFolder refuses it.
+  assert.equal(copiedFolder('/work/a\\', 'linux'), '/work/a\\');
 });
 
 test('a lowercase drive letter becomes uppercase on Windows', () => {
