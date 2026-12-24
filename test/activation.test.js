@@ -2446,7 +2446,8 @@ test('Continue in Copilot CLI: shell syntax in the session title never reaches t
   // A renamed session (user_named) keeps its name as typed, so the title is exactly this. Quoted in the YAML, where an
   // unquoted " #" would start a comment.
   for (const [name, expected] of [
-    ['a $(calc) b 50% `x` Fix #1 & more', 'Continued: a (calc) b 50 x Fix #1 & more'],
+    // On Windows & goes too: a .cmd script in a folder with a space can lose the quotes (SA-541).
+    ['a $(calc) b 50% `x` Fix #1 & more', `Continued: a (calc) b 50 x Fix #1 ${process.platform === 'win32' ? '' : '& '}more`],
     ['$`%!', 'Continued'],
   ]) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-name-'));
@@ -7406,6 +7407,22 @@ test('a Copilot CLI model id is checked before Send (resume with a message) or C
     assert.equal(shown.length, 2, 'the tool and model steps only');
     assert.match(r.t.sent, / --model "auto" --name "Continued: /);
     assert.doesNotMatch(r.t.sent, /--reasoning-effort/);
+    // SA-541: one word with a bracket is typed with quotes that PowerShell and Git Bash drop again before a .cmd script
+    // gets it, and cmd acts on it there. So on Windows it goes in a file, and elsewhere on the line as before.
+    const word = 'x)else,rem';
+    const files = written();
+    r = await run(() => state.commands['claudeSessions.sendMessage'](session, word, 'copilot-cli', 'same', true), [undefined, undefined]);
+    assert.equal(r.ok, true);
+    if (process.platform === 'win32') {
+      assert.equal(written(), files + 1, 'the message file');
+      assert.ok(!r.t.sent.includes(word), r.t.sent);
+      const file = / -i "My next message is in (.+?\.md)\. Read it and do what it asks\."$/.exec(r.t.sent);
+      assert.ok(file, r.t.sent);
+      assert.equal(fs.readFileSync(file[1], 'utf8'), word);
+    } else {
+      assert.equal(written(), files, 'no message file');
+      assert.equal(r.t.sent, `copilot --resume ${ID} -i "${word}"`);
+    }
     // Claude Code keeps its own levels.
     r = await run(() => state.commands['claudeSessions.continueInNewSessionWithModel']({ sessionKey: `claude:${CLAUDE_ID}` }), ['claude', undefined, undefined, undefined]);
     assert.deepEqual(shown[2].map((i) => i.value), [undefined, 'low', 'medium', 'high', 'xhigh', 'max']);

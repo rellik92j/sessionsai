@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { copilotMessageNeedsFile, SESSION_NAME_MAX, shownCharacter, unsafeShellPath } from './copilotChat';
+import { ACTS_BARE, characterNeedsFile, copilotMessageNeedsFile, SESSION_NAME_MAX, shownCharacter, unsafeShellPath } from './copilotChat';
 
 /** What terminalCommandParts looks at: the platform, the PATH, and whether a path is a file. */
 export interface CommandEnv {
@@ -379,14 +379,14 @@ function scriptPaths(command: ClaudeCommand): string[] {
   return [command.file ?? command.exe, ...command.args.filter(isCmdScript)];
 }
 
-/** What cmd.exe acts on in any argument: all but what one of the Copilot CLI allowlists has. */
-const actsInQuotes = (ch: string) => unsafeShellPath(ch, true) !== undefined && copilotMessageNeedsFile(ch);
-/** What it also acts on outside quotes: it splits at `, ; =`, and a `)` ends an `IF ( … )` block, so an `else` can follow. */
-const ACTS_BARE = /[(),;=]/;
+/** What cmd.exe acts on in any argument, in quotes or not: all but what one of the Copilot CLI allowlists has. */
+const actsInQuotes = (ch: string) => unsafeShellPath(ch, true) !== undefined && characterNeedsFile(ch);
 
 /**
  * The first character of `arg`, one whole argument, that cmd.exe could act on in a script's command line, or undefined.
- * VS Code puts quotes only around an argument with a space (one with a tab is refused here), so any other is held to more.
+ * VS Code puts quotes only around an argument with a space (one with a tab is refused here), so any other is held to more
+ * (ACTS_BARE). This holds for a script that passes `%*` on as it is. One that puts its own quotes round `%*` or `%1` can
+ * leave an argument with a space outside them, and nothing here covers that (SA-565).
  */
 export function unsafeInScript(arg: string): string | undefined {
   const bare = !arg.includes(' ');

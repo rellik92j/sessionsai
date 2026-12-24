@@ -526,6 +526,23 @@ test('an argument that gets no quotes is held to more: no bracket and nothing cm
   assert.equal(unsafeInScript(scriptSafeName(`a)${'x'.repeat(130)} b`)), undefined);
 });
 
+test("what goes on a Claude Code script's line is the same whatever Copilot CLI's checks refuse (SA-541)", () => {
+  // Every ASCII character, and those Windows turns into one cmd acts on, by what each check says of it.
+  const BEST_FIT = '\u0300\u0302\u0306\u0308\u030C\u030E\u0327\u01C0\u01C3\u02BA\u02C6\u02CB\u20DD\u3007';
+  const controls = Array.from({ length: 32 }, (_, i) => String.fromCharCode(i)).join('');
+  const chars = [...Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)), ...BEST_FIT, ...'\u201C\u2019\u00e9\u{1F680}'];
+  const always = `${controls}\x7f!"$%&*<>^\`{|}${BEST_FIT}\u201C\u2019\u{1F680}`;
+  const same = (refused, want, what) => assert.deepEqual(chars.filter(refused).sort(), [...want].sort(), what);
+  same((ch) => unsafeInScript(`a ${ch}b`) !== undefined, always, 'in quotes');
+  same((ch) => unsafeInScript(`a${ch}b`) !== undefined, `${always}(),;=`, 'with no quotes');
+  // A message also goes in a file for a slash.
+  same((ch) => scriptMessageNeedsFile(script, `a ${ch}b`), `${always}/\\`, 'a message in quotes');
+  same((ch) => scriptMessageNeedsFile(script, `a${ch}b`), `${always}(),;=/\\`, 'a message with no quotes');
+  same((ch) => !scriptSafeName(`a -${ch}- b`).includes(ch), always, 'a name');
+  assert.equal(scriptMessageNeedsFile(script, `a ${'x'.repeat(498)}`), false);
+  assert.equal(scriptMessageNeedsFile(script, `a ${'x'.repeat(499)}`), true);
+});
+
 test('a script is given only text cmd cannot act on; anything else throws rather than runs (SA-532)', () => {
   assert.deepEqual(claudeShell({ ...script, exe: 'cmd', args: ['/c', 'claude'] }, ['--resume', 'id', 'Go on, please.']), { shellPath: 'cmd', shellArgs: ['/c', 'claude', '--resume', 'id', 'Go on, please.'] });
   for (const text of ['a&rem', '"a"', '%TEMP%', '^a', 'a|b', 'a>b', 'one\ntwo', 'a!b']) {
