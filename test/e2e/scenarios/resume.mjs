@@ -270,7 +270,9 @@ export function assertVaultEntry(config, dir, what) {
 export function assertVaultRules(ctx, dirs, what, own) {
   const lead = own === undefined ? '' : `${own},`;
   const dir = dirs?.slice(lead.length) ?? '';
-  assert(dirs?.startsWith(lead) && dir.startsWith(ctx.s.userData) && path.basename(dir) === 'copilot-instructions', `${what}: the instructions folders were ${JSON.stringify(dirs)}`);
+  // VS Code writes its drive letter in lower case.
+  const inside = path.relative(ctx.s.userData, dir);
+  assert(dirs?.startsWith(lead) && path.isAbsolute(dir) && !/^\.\.|^[A-Za-z]:/.test(inside) && path.basename(dir) === 'copilot-instructions', `${what}: the instructions folders were ${JSON.stringify(dirs)}`);
   const text = readFileSync(path.join(dir, '.github', 'instructions', 'agent-vault.instructions.md'), 'utf8');
   assert(/^---\napplyTo: '\*\*'\n---\nIf you have the agent-vault tools/.test(text) && text.includes('vault_get_protocol'), `${what}: the instructions were ${text}`);
 }
