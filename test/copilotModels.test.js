@@ -13,7 +13,7 @@ const { CopilotModelCatalog, parseCopilotModels } = require('../out/copilotModel
 const { parseCopilotSession } = require('../out/copilotCliParser');
 const { autoOnlyHolds } = require('../out/sessionParser');
 const { chatStateMessage } = require('../out/chatView');
-const { handBlockShim, npmNodeShim, pnpmNodeShim } = require('./helpers/cmdShims');
+const { handBlockShim, npmNodeShim, pnpmNodeShim, quotingShims } = require('./helpers/cmdShims');
 
 const fixtures = path.join(__dirname, 'fixtures');
 const read = (...p) => fs.readFileSync(path.join(fixtures, ...p), 'utf8');
@@ -353,6 +353,30 @@ test('typed into Git Bash, no title or message runs a command in a script in a f
     }
     // The one line that starts a script there has no text in quotes, so a word goes to it as it is.
     assert.deepEqual(typed('--resume id -i "next"'), { out: '', args: ['--resume', 'id', '-i', 'next'] }, name);
+  });
+});
+
+test('for a script that may add quotes of its own, a Copilot CLI message or name goes on the line only as one word (SA-565)', () => {
+  for (const m of ['a NEQ b echo HIT', 'x ) else echo HIT', 'x (echo) y', 'x ; echo HIT', 'Go on, please.', 'go on']) {
+    assert.equal(copilotMessageNeedsFile(m, true, true), true, m);
+  }
+  assert.equal(copilotMessageNeedsFile('next', true, true), false);
+  assert.equal(copilotMessageNeedsFile('a)b', true, true), true);
+  assert.equal(copilotSessionName('Fix the login', true, true), 'Continued-Fix-the-login');
+  assert.equal(copilotSessionName('x ) else echo HIT (', true, true), 'Continued-x-else-echo-HIT');
+  assert.equal(copilotSessionName('/x a=/b', true, true), 'Continued-x-a-b', 'nothing Git Bash reads as a path');
+  assert.equal(copilotSessionName('&', true, true), 'Continued');
+  assert.ok(Array.from(copilotSessionName('\u{20000} '.repeat(200), true, true)).length <= 120);
+});
+
+test('typed into PowerShell, no Copilot CLI message or title runs a command in a script that adds quotes of its own (SA-565)', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
+  const runs = { loop: 'a NEQ b echo HIT', set: 'x ) else echo HIT', eof: 'a NEQ b echo HIT', ps: 'x ; echo HIT' };
+  withTypedLines('bin', (stub) => quotingShims(process.execPath, stub), inPowerShell, (name, typed) => {
+    // Unchecked it runs echo; checked, it goes in a file, and the same text as a title is one word.
+    assert.match(typed(`--resume id -i "${runs[name]}"`).out, /^HIT/m, name);
+    assert.ok(copilotMessageNeedsFile(runs[name], true, true));
+    const checked = typed(`--add-dir "C:\\T" --name "${copilotSessionName(`${runs[name]} (`, true, true)}" -i "Read the handoff in C:\\T\\h.md: it is there."`);
+    assert.doesNotMatch(checked.out, /^HIT/m, name);
   });
 });
 

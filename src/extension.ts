@@ -74,6 +74,7 @@ import {
   scriptMessageNeedsFile,
   scriptSafeName,
   terminalCommandParts,
+  typedThroughOtherScript,
   unsafeInScript,
 } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
@@ -213,14 +214,16 @@ const handoffDir = () => path.join(os.tmpdir(), 'claude-sessions-handoffs');
 
 /**
  * The folder Continue in Copilot CLI and Resume with a message put a file in, for the line typed into a shell to name;
- * or undefined, after saying why, when its path has a character a shell could act on (unsafeShellPath). Nothing is
- * written, read or started then: there is no fallback folder, since any other one sits under the same profile.
+ * or undefined, after saying why, when its path has a character a shell could act on (unsafeShellPath), or with `other`
+ * (typedThroughOther) one that a script could. Nothing is written, read or started then: there is no fallback folder, since
+ * any other one sits under the same profile.
  */
-function copilotHandoffDir(): string | undefined {
+function copilotHandoffDir(other: boolean): string | undefined {
   const dir = handoffDir();
-  const unsafe = unsafeShellPath(dir);
+  const inShell = unsafeShellPath(dir);
+  const unsafe = inShell ?? unsafeShellPath(dir, undefined, other);
   if (unsafe !== undefined) {
-    vscode.window.showErrorMessage(unsafeHandoffFolder(dir, unsafe));
+    vscode.window.showErrorMessage(unsafeHandoffFolder(dir, unsafe, inShell === undefined));
     return undefined;
   }
   return dir;
@@ -336,6 +339,15 @@ function claudeCommandEnv(cwd: string | undefined): ClaudeCommandEnv {
  */
 function copilotCommandParts(): string[] {
   return terminalCommandParts(config().get<string>('copilotCommand', 'copilot'), 'copilot', commandEnv(), true);
+}
+
+/**
+ * Whether the line typed into a terminal in `cwd` for `tool` may reach a script that puts quotes of its own round its
+ * arguments (typedThroughOtherScript, SA-565), so that less may go on it. Asked once per start, before the start asks,
+ * makes or ends anything, and handed on from there.
+ */
+function typedThroughOther(tool: 'claude' | 'copilot', cwd: string | undefined): boolean {
+  return typedThroughOtherScript(config().get<string>(`${tool}Command`, tool), tool, claudeCommandEnv(cwd));
 }
 
 /** A session's folder, or undefined when it is gone. */
@@ -963,6 +975,8 @@ export function activate(context: vscode.ExtensionContext): void {
     if (refusesUnsafeId(session)) {
       return false;
     }
+    // Only the agent vault server's file is more than fixed text on Resume's line.
+    const other = vault.fileFolder() !== undefined && typedThroughOther(isClaude(session) ? 'claude' : 'copilot', existingFolder(session));
     if (!(await freeFromChat(session, true, view))) {
       return false;
     }
@@ -984,7 +998,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const cwd = resumeFolder(session);
     // The agent vault server's config file, whose path is typed into the shell too (SA-430). Copy Resume Command does
     // not get it: a copied line runs with the user's own config.
-    const line = await vaultResumeLine(session);
+    const line = await vaultResumeLine(session, other);
     const terminal = vscode.window.createTerminal(
       claudeTerminalOptions(
         `${tool} · ${session.title.slice(0, 40)}`,
@@ -1003,7 +1017,7 @@ export function activate(context: vscode.ExtensionContext): void {
    * shim that cmd.exe runs (SA-430, SA-431); undefined while the server is off, or when the file's path has a character
    * a shell could act on (`unsafeIn`), which is said once and logged.
    */
-  const vaultShellFile = async (unsafeIn: (p: string) => string | undefined = unsafeShellPath): Promise<VaultConfigFile | undefined> => {
+  const vaultShellFile = async (unsafeIn: (p: string) => string | undefined): Promise<VaultConfigFile | undefined> => {
     const file = await vault.file();
     if (!file) {
       return undefined;
@@ -1016,16 +1030,19 @@ export function activate(context: vscode.ExtensionContext): void {
     return file;
   };
 
+  /** vaultShellFile's check for a typed line; `other` is what typedThroughOther said of it. */
+  const typedPath = (other: boolean) => (p: string) => unsafeShellPath(p, undefined, other);
+
   /**
    * The line Resume types for a Claude Code (SA-430) or Copilot CLI (SA-431) session given the agent vault server, after
    * recording it; or undefined for the plain resume command (see vaultShellFile).
    */
-  const vaultResumeLine = async (session: SessionInfo): Promise<string | undefined> => {
+  const vaultResumeLine = async (session: SessionInfo, other: boolean): Promise<string | undefined> => {
     const claude = isClaude(session);
     if (!claude && sourceOf(session) !== 'copilot-cli') {
       return undefined;
     }
-    const file = await vaultShellFile();
+    const file = await vaultShellFile(typedPath(other));
     if (!file) {
       return undefined;
     }
@@ -1044,7 +1061,7 @@ export function activate(context: vscode.ExtensionContext): void {
    * there is.
    */
   const vaultTerminalArgs = async (command: ClaudeCommand, sessionId?: string): Promise<{ lead: string[]; sessionId?: string }> => {
-    const file = await (command.kind === 'script' ? vaultShellFile(unsafeInScript) : vault.file());
+    const file = await (command.kind === 'script' ? vaultShellFile((p) => unsafeInScript(p, command.other && 'path')) : vault.file());
     if (!file) {
       return { lead: [] };
     }
@@ -1083,8 +1100,8 @@ export function activate(context: vscode.ExtensionContext): void {
    * `sessionId`, or [] while the server is off. Copilot CLI is often an npm .cmd shim that cmd.exe runs, so the path is
    * checked as for a typed line (vaultShellFile); the terminal quotes an argument with a space itself.
    */
-  const vaultCopilotTerminalArgs = async (sessionId: string): Promise<string[]> => {
-    const file = await vaultShellFile();
+  const vaultCopilotTerminalArgs = async (sessionId: string, other: boolean): Promise<string[]> => {
+    const file = await vaultShellFile(typedPath(other));
     if (!file) {
       return [];
     }
@@ -1097,8 +1114,9 @@ export function activate(context: vscode.ExtensionContext): void {
    * its line, goes through here. `args` puts the command line together from the options that go first (the agent vault
    * server's, then `lead`), the new session's id, and the name and message as they can go on it. Through a script
    * (SA-532) the name keeps only safe characters, and a message with others goes in a file, in a new folder of its own
-   * that `--add-dir` lets the session read without asking; the user is told. `--add-dir` is variadic, so it stays among
-   * the first options. Undefined, after saying why, when that file cannot be written, or before anything is made when the
+   * that `--add-dir` lets the session read without asking; the user is told. Through one that may add quotes of its own
+   * (ClaudeCommand.other, SA-565) both have to be one word for that. `--add-dir` is variadic, so it stays among the first
+   * options. Undefined, after saying why, when that file cannot be written, or before anything is made when the
    * name or message cannot go with the setting (claudeStartRefusal): a handoff is only known by now. The same when
    * claudeShell, the last check, throws. The file is left in the temporary folder, as Copilot CLI's are. Spread what it
    * gives after claudeTerminalOptions, since it may name the folder.
@@ -1116,7 +1134,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const added: string[] = [];
     if (command.kind === 'script') {
-      name = scriptSafeName(name);
+      name = scriptSafeName(name, command.other);
       if (scriptMessageNeedsFile(command, message)) {
         let dir: string;
         let file: string;
@@ -1361,10 +1379,11 @@ export function activate(context: vscode.ExtensionContext): void {
       const t = sessionTerminals.get(key);
       return !!t && t.exitStatus === undefined;
     };
-    const needsFile = !isClaude(session) && copilotMessageNeedsFile(message);
+    const other = !isClaude(session) && typedThroughOther('copilot', existingFolder(session));
+    const needsFile = !isClaude(session) && copilotMessageNeedsFile(message, undefined, other);
     let messageDir: string | undefined;
     if (needsFile && !isOpen()) {
-      messageDir = copilotHandoffDir();
+      messageDir = copilotHandoffDir(other);
       if (!messageDir) {
         return false;
       }
@@ -1388,7 +1407,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     // The terminal that was open above closed while freeFromChat asked: the folder has not been checked yet.
     if (needsFile && !messageDir) {
-      messageDir = copilotHandoffDir();
+      messageDir = copilotHandoffDir(other);
       if (!messageDir) {
         return false;
       }
@@ -1425,7 +1444,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       const command = config().get<string>('copilotCommand', 'copilot') || 'copilot';
       // The agent vault server (SA-431), first: Copilot CLI's --allow-tool and friends are variadic.
-      const vaultFile = await vaultShellFile();
+      const vaultFile = await vaultShellFile(typedPath(other));
       if (vaultFile) {
         void vault.record(session.id, vaultFile.record);
       }
@@ -1476,6 +1495,8 @@ export function activate(context: vscode.ExtensionContext): void {
     if (claude && !command) {
       return undefined;
     }
+    // Copilot CLI's line has only fixed text but for the agent vault server's file.
+    const other = !claude && vault.fileFolder() !== undefined && typedThroughOther('copilot', existingFolder(session));
     if (!(await freeFromChat(session, false))) {
       return undefined;
     }
@@ -1491,7 +1512,7 @@ export function activate(context: vscode.ExtensionContext): void {
       shell = await claudeTerminal(command, { resumes: session.id }, (l) => claudeResumeArgs(session.id, overrides, undefined, l.lead));
     } else {
       const [shellPath, ...shellArgs] = copilotCommandParts();
-      shell = { shellPath, shellArgs: [...shellArgs, ...(await vaultCopilotTerminalArgs(session.id)), ...copilotTerminalArgs(session.id, overrides.model)] };
+      shell = { shellPath, shellArgs: [...shellArgs, ...(await vaultCopilotTerminalArgs(session.id, other)), ...copilotTerminalArgs(session.id, overrides.model)] };
     }
     if (!shell) {
       return undefined;
@@ -1578,8 +1599,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     // The handoff's folder is typed into a shell as well, so a temp folder a shell would act on is refused just as early.
     let copilotDir: string | undefined;
+    const other = target === 'copilot-cli' && typedThroughOther('copilot', existingFolder(session));
     if (target === 'copilot-cli') {
-      copilotDir = copilotHandoffDir();
+      copilotDir = copilotHandoffDir(other);
       if (!copilotDir) {
         return false;
       }
@@ -1622,8 +1644,9 @@ export function activate(context: vscode.ExtensionContext): void {
     // The Claude Code chat, and Chat here, are the same assistant as its CLI, so they get the same handoff.
     const tool: SessionSource = target === 'claude-chat' || target === 'chat-here' ? 'claude' : target;
     const handoff = buildHandoff(session, facts, cwd || undefined, hasCwd ? await gitStatus(cwd) : undefined, tool, request);
-    // Continuing a continued session keeps one "Continued: " rather than stacking them.
-    const title = session.title.replace(/^(Continued: )+/, '');
+    // Continuing a continued session keeps one "Continued: " rather than stacking them. A name that had to be one word
+    // (oneWordName) starts with "Continued-" instead, which only counts in a title with no space.
+    const title = session.title.replace(/^(Continued: )+/, '').replace(/^(?:Continued-)+(?=\S+$)/, '');
     if (chatHere) {
       // Sent at once, as the CLIs send theirs: the session starts, and Claude summarises and waits (or takes the request).
       // Named as the terminal path names its session (claudeNewSessionArgs): one "Continued: " prefix.
@@ -1649,7 +1672,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!copilotDir) {
         return false;
       }
-      return continueInCopilot(handoff, title, hasCwd ? cwd : undefined, overrides, copilotDir);
+      return continueInCopilot(handoff, title, hasCwd ? cwd : undefined, overrides, copilotDir, other);
     }
     if (!command) {
       return false;
@@ -1736,7 +1759,8 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * Copilot CLI is often a .bat or .ps1 shim on Windows, which would split a multi-line argument, so the handoff goes
    * in a file the CLI is given access to, and the one-line prompt typed into the shell points at it. `dir` is the folder
-   * copilotHandoffDir already checked: the caller checks it before any log is read, so this takes no unchecked one.
+   * copilotHandoffDir already checked: the caller checks it before any log is read, so this takes no unchecked one. `other`
+   * is what typedThroughOther said then.
    */
   const continueInCopilot = async (
     handoff: string,
@@ -1744,6 +1768,7 @@ export function activate(context: vscode.ExtensionContext): void {
     cwd: string | undefined,
     overrides: Overrides,
     dir: string,
+    other: boolean,
   ): Promise<boolean> => {
     // continueInNewSession checks first; this guards any other caller, since the model is typed into a shell.
     if (refusesUnsafeCopilotModel(overrides.model)) {
@@ -1763,7 +1788,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const command = config().get<string>('copilotCommand', 'copilot') || 'copilot';
     // The agent vault server (SA-431). The new session is given its id (`--session-id <uuid>`, which 1.0.123 documents as
     // setting a new session's UUID), so Session details can name the server it was started with.
-    const vaultFile = await vaultShellFile();
+    const vaultFile = await vaultShellFile(typedPath(other));
     const newId = vaultFile ? randomUUID() : undefined;
     if (vaultFile && newId) {
       void vault.record(newId, vaultFile.record);
@@ -1776,9 +1801,9 @@ export function activate(context: vscode.ExtensionContext): void {
       ...copilotEffortArgs(overrides.model, overrides.effort),
       // The title comes from session data, so it is cut down to characters no shell acts on (copilotSessionName). It
       // keeps `/`, which Git Bash rewrites in an argument that looks like a path; the name is safe only because it
-      // always starts with "Continued: " (SESSION_NAME_PREFIX, pinned by a unit test).
+      // always starts with "Continued: " (SESSION_NAME_PREFIX, pinned by a unit test), or is one word with no `/`.
       '--name',
-      quote(copilotSessionName(title)),
+      quote(copilotSessionName(title, undefined, other)),
       '-i',
       quote(`Read the handoff in ${file}: it describes where an earlier session left off. Then do what its last paragraph asks.`),
     ];

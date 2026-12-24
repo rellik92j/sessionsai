@@ -22,6 +22,20 @@ test.after(() => {
   fs.rmSync(emptyConfigDir, { recursive: true, force: true });
 });
 
+// On Windows a line typed for `copilot` depends on every file by that name on the PATH (SA-565). So every test starts with
+// one good one there, an empty file that is only looked at, and without the folders on this machine that have another.
+const savedPathEnv = process.env.PATH;
+const copilotOnPath = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-path-'));
+if (process.platform === 'win32') {
+  fs.writeFileSync(path.join(copilotOnPath, 'copilot.exe'), '');
+  const has = (dir) => ['.exe', '.cmd', '.bat'].some((ending) => fs.existsSync(path.join(dir, `copilot${ending}`)));
+  process.env.PATH = [copilotOnPath, ...savedPathEnv.split(';').filter((dir) => !dir || !has(dir))].join(';');
+}
+test.after(() => {
+  process.env.PATH = savedPathEnv;
+  fs.rmSync(copilotOnPath, { recursive: true, force: true });
+});
+
 // SA-266: a Claude Code tab's chips ask Claude Code what it applies where no settings file decides, with one short
 // process (src/defaultsProbe.ts) started in the background as the tab is drawn. The tests below count the processes
 // their own cp.spawn sees, so a defaults probe is set aside here by its args and never reaches them: it is answered by
@@ -14941,6 +14955,161 @@ test('through a script, a path of SessionsAI\'s own with a bracket and no space 
     assert.deepEqual(state.errors, []);
   } finally {
     await deactivateBundle();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('through a script that adds quotes of its own, Send and Continue put one word or fixed text on the line, for both tools (SA-565)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const { quotingShims, npmNodeShim } = require('./helpers/cmdShims');
+  const f = vaultFlagFixture('claude-sessions-quoting-', 'storage');
+  const undoTmp = useTmpDir(f.tmp);
+  try {
+    const { state } = f;
+    state.config['agentVault.giveToSessions'] = false;
+    const claude = path.join(f.root, 'by hand', 'claude565.cmd');
+    const copilot = path.join(f.root, 'cp', 'copilot565.cmd');
+    const good = path.join(f.root, 'cp', 'copilot565-npm.cmd');
+    const { set } = quotingShims(process.execPath, 'stub.js');
+    for (const [file, text] of [[claude, set], [copilot, set], [good, npmNodeShim('stub.js')]]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text);
+    }
+    Object.assign(state.config, { claudeCommand: claude, copilotCommand: copilot });
+    // A session such a start named, continued again.
+    const AGAIN = 'aaaa-5650';
+    writeSession(path.join(f.root, 'claude', 'repo'), AGAIN, [{ type: 'user', message: { content: 'Continued-Fix-the-login' }, cwd: f.repo, timestamp: new Date(Date.now() - 600_000).toISOString() }]);
+    const { vscode } = await activateWithSidebar(state);
+    vscode.workspace.workspaceFolders = [{ uri: { scheme: 'file', fsPath: f.repo }, name: 'repo' }];
+    const handoffs = path.join(f.tmp, 'claude-sessions-handoffs');
+    const written = () => (fs.existsSync(handoffs) ? fs.readdirSync(handoffs).length : 0);
+    const run = async (start) => {
+      const before = state.terminals.length;
+      const ok = await start();
+      const t = state.terminals.length > before ? state.terminals.at(-1) : undefined;
+      if (t) t.terminal.exitStatus = { code: 0 };
+      return { ok, t };
+    };
+    const pickWith = (tool, agent) => {
+      state.pick = (items, options) => items.find((i) => i.value === (/tool$/.test(options.title) ? tool : /agent$/.test(options.title) ? agent : undefined));
+    };
+    const at = { claude: { sessionKey: `claude:${f.CLAUDE_ID}` }, 'copilot-cli': { sessionKey: `copilot-cli:${f.ID}` } };
+    const send = (tool, text) => () => state.commands['claudeSessions.sendMessage'](at[tool], text, tool, 'same', false);
+    const cont = (tool) => () => state.commands['claudeSessions.continueInNewSessionWithModel'](at[tool]);
+    const text = 'x ) else rem';
+
+    // Claude Code: the message in a file, one word on the line, and the name as one word.
+    let r = await run(send('claude', text));
+    const file = /^My next message is in (.+\.md)\. Read it and do what it asks\.$/.exec(r.t.shellArgs.at(-1));
+    assert.ok(file, r.t.shellArgs.at(-1));
+    assert.equal(fs.readFileSync(file[1], 'utf8'), text);
+    assert.ok(state.infos.pop().includes(file[1]));
+    r = await run(send('claude', 'next'));
+    assert.deepEqual(r.t.shellArgs, ['--resume', f.CLAUDE_ID, 'next']);
+    pickWith('claude', undefined);
+    r = await run(cont('claude'));
+    assert.equal(r.t.shellArgs[r.t.shellArgs.indexOf('--name') + 1], 'Continued-A-Claude-Code-session');
+    state.infos.length = 0;
+
+    // Copilot CLI: the same, on a typed line.
+    r = await run(send('copilot-cli', text));
+    const typed = / --add-dir "([^"]+)" -i "My next message is in (.+?\.md)\. Read it and do what it asks\."$/.exec(r.t.sent);
+    assert.ok(typed, r.t.sent);
+    assert.equal(fs.readFileSync(typed[2], 'utf8'), text);
+    r = await run(send('copilot-cli', 'next'));
+    assert.equal(r.t.sent, `${copilot} --resume ${f.ID} -i "next"`);
+    pickWith('copilot-cli');
+    r = await run(cont('copilot-cli'));
+    assert.match(r.t.sent, / --name "Continued-[^ "]+" -i "Read the handoff in /);
+    assert.deepEqual(state.errors, []);
+
+    // An agent with a space, or a temporary folder with a space and a bracket, starts and writes nothing.
+    const agents = path.join(f.repo, '.claude', 'agents');
+    fs.mkdirSync(agents, { recursive: true });
+    fs.writeFileSync(path.join(agents, 'spaced.md'), '---\nname: my agent\ndescription: Synthetic.\n---\n');
+    const files = written();
+    pickWith('claude', 'my agent');
+    r = await run(cont('claude'));
+    assert.deepEqual([r.ok, r.t], [false, undefined]);
+    assert.match(state.errors.pop(), /the agent name, "my agent", has a space\. SessionsAI doesn't recognise this script/);
+    assert.equal(written(), files);
+    const odd = path.join(f.root, 'tmp (x) y');
+    fs.mkdirSync(odd);
+    process.env.TMPDIR = process.env.TEMP = process.env.TMP = odd;
+    for (const [tool, why] of [['claude', /the path of the temporary folder, .* has "\("/], ['copilot-cli', /^The temporary folder .* has "\("\..* set claudeSessions\.copilotCommand to the full path of copilot\.exe/]]) {
+      pickWith(tool, undefined);
+      for (const start of [send(tool, text), cont(tool)]) {
+        r = await run(start);
+        assert.deepEqual([r.ok, r.t], [false, undefined]);
+        assert.match(state.errors.pop(), why);
+      }
+      assert.ok((await run(send(tool, 'next'))).t, 'a word needs no file');
+    }
+    assert.deepEqual(fs.readdirSync(odd), []);
+
+    // A script npm writes keeps its line: the message, the name and that folder as before.
+    Object.assign(state.config, { claudeCommand: good, copilotCommand: good });
+    process.env.TMPDIR = process.env.TEMP = process.env.TMP = f.tmp;
+    pickWith('claude', undefined);
+    r = await run(() => state.commands['claudeSessions.continueInNewSessionWithModel']({ sessionKey: `claude:${AGAIN}` }));
+    assert.equal(r.t.shellArgs[r.t.shellArgs.indexOf('--name') + 1], 'Continued: Fix-the-login', 'one "Continued"');
+    process.env.TMPDIR = process.env.TEMP = process.env.TMP = odd;
+    pickWith('copilot-cli');
+    r = await run(send('copilot-cli', text));
+    assert.equal(r.t.sent, `${good} --resume ${f.ID} -i "${text}"`);
+    r = await run(cont('copilot-cli'));
+    assert.match(r.t.sent, / --name "Continued: /);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    // However the test ended: a vault host left open keeps this file's process running (SA-494).
+    await deactivateBundle();
+    undoTmp();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('through a script that adds quotes of its own, a path of SessionsAI\'s own with a space and a bracket leaves the vault server out (SA-565)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const { quotingShims, npmNodeShim } = require('./helpers/cmdShims');
+  const f = vaultFlagFixture('claude-sessions-quoting-path-', 'sto (r) age');
+  const undoTmp = useTmpDir(f.tmp);
+  try {
+    const { state } = f;
+    const shim = path.join(f.root, 'stub565.cmd');
+    Object.assign(state.config, { claudeCommand: shim, copilotCommand: shim });
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    const claude = { sessionKey: `claude:${f.CLAUDE_ID}` };
+    const copilot = { sessionKey: `copilot-cli:${f.ID}` };
+    const starts = [
+      () => state.commands['claudeSessions.resume'](claude),
+      () => state.commands['claudeSessions.resume'](copilot),
+      () => state.commands['claudeSessions.sendMessage'](claude, 'next', 'claude', 'same', false),
+      () => state.commands['claudeSessions.sendMessage'](copilot, 'next', 'copilot-cli', 'same', false),
+    ];
+    const lines = async () => {
+      const out = [];
+      for (const start of starts) {
+        await start();
+        const t = state.terminals.at(-1);
+        t.terminal.exitStatus = { code: 0 };
+        out.push(t.sent ?? t.shellArgs.join(' '));
+      }
+      return out;
+    };
+    fs.writeFileSync(shim, npmNodeShim('stub.js'));
+    for (const line of await lines()) {
+      assert.match(line, /mcp-config "?@?.*sto \(r\) age/);
+    }
+    assert.deepEqual(warnings, []);
+    fs.writeFileSync(shim, quotingShims(process.execPath, 'stub.js').set);
+    for (const line of await lines()) {
+      assert.doesNotMatch(line, /mcp-config/);
+    }
+    assert.equal(warnings.filter((m) => /config file's path, .* has "\(", which a shell could act on/.test(m)).length, 1, warnings.join('\n'));
+    assert.deepEqual(state.errors, []);
+  } finally {
+    await deactivateBundle();
+    undoTmp();
     fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
