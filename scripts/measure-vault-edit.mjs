@@ -90,12 +90,14 @@ try {
     const keep = i >= 0;
     if (i === 0) start = cpu();
     const key = `SA-${2 + (((i + 1) * 7) % (count - 1))}`;
-    let heard;
-    const changed = new Promise((resolve) => (heard = host.onChanged(resolve)));
     const { priority } = await timed('assignee picker opens', () => (knownValues(host.items()), host.item(key)), keep);
+    const next = priority === 'high' ? 'low' : 'high';
+    // The update that has this edit: another can come first, such as the one core may send once its watcher is ready.
+    let heard;
+    const changed = new Promise((resolve) => (heard = host.onChanged((s) => s.items.find((i) => i.key === key)?.priority === next && resolve())));
     const [began, filesBefore] = [performance.now(), files];
     await timed('fresh read', () => host.fresh(key), keep);
-    await timed('write', () => host.updateItem(key, { priority: priority === 'high' ? 'low' : 'high' }), keep);
+    await timed('write', () => host.updateItem(key, { priority: next }), keep);
     if (keep) {
       add('from the choice to the write done', performance.now() - began);
       add('from the choice to the write done: files read', files - filesBefore);

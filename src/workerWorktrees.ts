@@ -1,6 +1,7 @@
 import { existsSync } from 'fs';
 import * as path from 'path';
 import { isInside, normalizePath } from './format';
+import { itemsUnlisted } from './vaultHost';
 
 /**
  * The worktrees Start a Worker makes (SA-438), and when one may go (SA-459). No vscode import, so the tests drive it
@@ -209,10 +210,17 @@ export const isClosed = (status: string | undefined): boolean => status === 'don
 
 /**
  * The status of each item in `keys` as it is on disk now, undefined for one the vault does not have. The snapshot
- * re-reads the vault and holds every item in it.
+ * holds every item in the vault. Fails when the items could not be listed: core then gives the ones it had before.
  */
-export async function freshStatuses(host: { snapshot(): Promise<{ items: ReadonlyArray<{ key: string; status: string }> }> }, keys: readonly string[]): Promise<Map<string, string | undefined>> {
-  const { items } = await host.snapshot();
+export async function freshStatuses(
+  host: { snapshot(): Promise<{ items: ReadonlyArray<{ key: string; status: string }>; errors: readonly string[] }> },
+  keys: readonly string[],
+): Promise<Map<string, string | undefined>> {
+  const { items, errors } = await host.snapshot();
+  const unlisted = itemsUnlisted(errors);
+  if (unlisted) {
+    throw new Error(unlisted);
+  }
   const statuses = new Map(items.map((i) => [i.key, i.status]));
   return new Map(keys.map((k) => [k, statuses.get(k)]));
 }

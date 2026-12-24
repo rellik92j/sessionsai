@@ -3263,8 +3263,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path6) {
-      let input2 = path6;
+    function removeDotSegments(path7) {
+      let input2 = path7;
       const output2 = [];
       let nextSlash = -1;
       let len = 0;
@@ -3338,11 +3338,11 @@ var require_utils = __commonJS({
       }
       return output2.join("");
     }
-    function removeDotSegmentsRelative(path6) {
-      if (path6 === "" || path6[0] === "/") {
-        return removeDotSegments(path6);
+    function removeDotSegmentsRelative(path7) {
+      if (path7 === "" || path7[0] === "/") {
+        return removeDotSegments(path7);
       }
-      const segments = path6.split("/");
+      const segments = path7.split("/");
       const last = segments.length - 1;
       const output2 = [];
       let trailingDirectory = false;
@@ -3705,8 +3705,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path6 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path6 && path6 !== "/" ? path6 : void 0;
+        const path7 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path7 && path7 !== "/" ? path7 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -7243,12 +7243,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f;
     };
-    function addFormats(ajv, list, fs6, exportName) {
+    function addFormats(ajv, list, fs7, exportName) {
       var _a3;
       var _b;
       (_a3 = (_b = ajv.opts.code).formats) !== null && _a3 !== void 0 ? _a3 : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f of list)
-        ajv.addFormat(f, fs6[f]);
+        ajv.addFormat(f, fs7[f]);
     }
     module2.exports = exports2 = formatsPlugin;
     Object.defineProperty(exports2, "__esModule", { value: true });
@@ -7333,17 +7333,17 @@ var require_visit = __commonJS({
     visit2.BREAK = BREAK;
     visit2.SKIP = SKIP;
     visit2.REMOVE = REMOVE;
-    function visit_(key, node2, visitor, path6) {
-      const ctrl = callVisitor(key, node2, visitor, path6);
+    function visit_(key, node2, visitor, path7) {
+      const ctrl = callVisitor(key, node2, visitor, path7);
       if (identity.isNode(ctrl) || identity.isPair(ctrl)) {
-        replaceNode(key, path6, ctrl);
-        return visit_(key, ctrl, visitor, path6);
+        replaceNode(key, path7, ctrl);
+        return visit_(key, ctrl, visitor, path7);
       }
       if (typeof ctrl !== "symbol") {
         if (identity.isCollection(node2)) {
-          path6 = Object.freeze(path6.concat(node2));
+          path7 = Object.freeze(path7.concat(node2));
           for (let i = 0; i < node2.items.length; ++i) {
-            const ci = visit_(i, node2.items[i], visitor, path6);
+            const ci = visit_(i, node2.items[i], visitor, path7);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -7354,13 +7354,13 @@ var require_visit = __commonJS({
             }
           }
         } else if (identity.isPair(node2)) {
-          path6 = Object.freeze(path6.concat(node2));
-          const ck = visit_("key", node2.key, visitor, path6);
+          path7 = Object.freeze(path7.concat(node2));
+          const ck = visit_("key", node2.key, visitor, path7);
           if (ck === BREAK)
             return BREAK;
           else if (ck === REMOVE)
             node2.key = null;
-          const cv = visit_("value", node2.value, visitor, path6);
+          const cv = visit_("value", node2.value, visitor, path7);
           if (cv === BREAK)
             return BREAK;
           else if (cv === REMOVE)
@@ -7381,17 +7381,17 @@ var require_visit = __commonJS({
     visitAsync.BREAK = BREAK;
     visitAsync.SKIP = SKIP;
     visitAsync.REMOVE = REMOVE;
-    async function visitAsync_(key, node2, visitor, path6) {
-      const ctrl = await callVisitor(key, node2, visitor, path6);
+    async function visitAsync_(key, node2, visitor, path7) {
+      const ctrl = await callVisitor(key, node2, visitor, path7);
       if (identity.isNode(ctrl) || identity.isPair(ctrl)) {
-        replaceNode(key, path6, ctrl);
-        return visitAsync_(key, ctrl, visitor, path6);
+        replaceNode(key, path7, ctrl);
+        return visitAsync_(key, ctrl, visitor, path7);
       }
       if (typeof ctrl !== "symbol") {
         if (identity.isCollection(node2)) {
-          path6 = Object.freeze(path6.concat(node2));
+          path7 = Object.freeze(path7.concat(node2));
           for (let i = 0; i < node2.items.length; ++i) {
-            const ci = await visitAsync_(i, node2.items[i], visitor, path6);
+            const ci = await visitAsync_(i, node2.items[i], visitor, path7);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -7402,13 +7402,13 @@ var require_visit = __commonJS({
             }
           }
         } else if (identity.isPair(node2)) {
-          path6 = Object.freeze(path6.concat(node2));
-          const ck = await visitAsync_("key", node2.key, visitor, path6);
+          path7 = Object.freeze(path7.concat(node2));
+          const ck = await visitAsync_("key", node2.key, visitor, path7);
           if (ck === BREAK)
             return BREAK;
           else if (ck === REMOVE)
             node2.key = null;
-          const cv = await visitAsync_("value", node2.value, visitor, path6);
+          const cv = await visitAsync_("value", node2.value, visitor, path7);
           if (cv === BREAK)
             return BREAK;
           else if (cv === REMOVE)
@@ -7435,23 +7435,23 @@ var require_visit = __commonJS({
       }
       return visitor;
     }
-    function callVisitor(key, node2, visitor, path6) {
+    function callVisitor(key, node2, visitor, path7) {
       if (typeof visitor === "function")
-        return visitor(key, node2, path6);
+        return visitor(key, node2, path7);
       if (identity.isMap(node2))
-        return visitor.Map?.(key, node2, path6);
+        return visitor.Map?.(key, node2, path7);
       if (identity.isSeq(node2))
-        return visitor.Seq?.(key, node2, path6);
+        return visitor.Seq?.(key, node2, path7);
       if (identity.isPair(node2))
-        return visitor.Pair?.(key, node2, path6);
+        return visitor.Pair?.(key, node2, path7);
       if (identity.isScalar(node2))
-        return visitor.Scalar?.(key, node2, path6);
+        return visitor.Scalar?.(key, node2, path7);
       if (identity.isAlias(node2))
-        return visitor.Alias?.(key, node2, path6);
+        return visitor.Alias?.(key, node2, path7);
       return void 0;
     }
-    function replaceNode(key, path6, node2) {
-      const parent = path6[path6.length - 1];
+    function replaceNode(key, path7, node2) {
+      const parent = path7[path7.length - 1];
       if (identity.isCollection(parent)) {
         parent.items[key] = node2;
       } else if (identity.isPair(parent)) {
@@ -8063,10 +8063,10 @@ var require_Collection = __commonJS({
     var createNode = require_createNode();
     var identity = require_identity();
     var Node = require_Node();
-    function collectionFromPath(schema, path6, value) {
+    function collectionFromPath(schema, path7, value) {
       let v = value;
-      for (let i = path6.length - 1; i >= 0; --i) {
-        const k = path6[i];
+      for (let i = path7.length - 1; i >= 0; --i) {
+        const k = path7[i];
         if (typeof k === "number" && Number.isInteger(k) && k >= 0) {
           const a = [];
           a[k] = v;
@@ -8085,7 +8085,7 @@ var require_Collection = __commonJS({
         sourceObjects: /* @__PURE__ */ new Map()
       });
     }
-    var isEmptyPath = (path6) => path6 == null || typeof path6 === "object" && !!path6[Symbol.iterator]().next().done;
+    var isEmptyPath = (path7) => path7 == null || typeof path7 === "object" && !!path7[Symbol.iterator]().next().done;
     var Collection = class extends Node.NodeBase {
       constructor(type, schema) {
         super(type);
@@ -8115,11 +8115,11 @@ var require_Collection = __commonJS({
        * be a Pair instance or a `{ key, value }` object, which may not have a key
        * that already exists in the map.
        */
-      addIn(path6, value) {
-        if (isEmptyPath(path6))
+      addIn(path7, value) {
+        if (isEmptyPath(path7))
           this.add(value);
         else {
-          const [key, ...rest] = path6;
+          const [key, ...rest] = path7;
           const node2 = this.get(key, true);
           if (identity.isCollection(node2))
             node2.addIn(rest, value);
@@ -8133,8 +8133,8 @@ var require_Collection = __commonJS({
        * Removes a value from the collection.
        * @returns `true` if the item was found and removed.
        */
-      deleteIn(path6) {
-        const [key, ...rest] = path6;
+      deleteIn(path7) {
+        const [key, ...rest] = path7;
         if (rest.length === 0)
           return this.delete(key);
         const node2 = this.get(key, true);
@@ -8148,8 +8148,8 @@ var require_Collection = __commonJS({
        * scalar values from their surrounding node; to disable set `keepScalar` to
        * `true` (collections are always returned intact).
        */
-      getIn(path6, keepScalar) {
-        const [key, ...rest] = path6;
+      getIn(path7, keepScalar) {
+        const [key, ...rest] = path7;
         const node2 = this.get(key, true);
         if (rest.length === 0)
           return !keepScalar && identity.isScalar(node2) ? node2.value : node2;
@@ -8167,8 +8167,8 @@ var require_Collection = __commonJS({
       /**
        * Checks if the collection includes a value with the key `key`.
        */
-      hasIn(path6) {
-        const [key, ...rest] = path6;
+      hasIn(path7) {
+        const [key, ...rest] = path7;
         if (rest.length === 0)
           return this.has(key);
         const node2 = this.get(key, true);
@@ -8178,8 +8178,8 @@ var require_Collection = __commonJS({
        * Sets a value in this collection. For `!!set`, `value` needs to be a
        * boolean to add/remove the item from the set.
        */
-      setIn(path6, value) {
-        const [key, ...rest] = path6;
+      setIn(path7, value) {
+        const [key, ...rest] = path7;
         if (rest.length === 0) {
           this.set(key, value);
         } else {
@@ -10694,9 +10694,9 @@ var require_Document = __commonJS({
           this.contents.add(value);
       }
       /** Adds a value to the document. */
-      addIn(path6, value) {
+      addIn(path7, value) {
         if (assertCollection(this.contents))
-          this.contents.addIn(path6, value);
+          this.contents.addIn(path7, value);
       }
       /**
        * Create a new `Alias` node, ensuring that the target `node` has the required anchor.
@@ -10771,14 +10771,14 @@ var require_Document = __commonJS({
        * Removes a value from the document.
        * @returns `true` if the item was found and removed.
        */
-      deleteIn(path6) {
-        if (Collection.isEmptyPath(path6)) {
+      deleteIn(path7) {
+        if (Collection.isEmptyPath(path7)) {
           if (this.contents == null)
             return false;
           this.contents = null;
           return true;
         }
-        return assertCollection(this.contents) ? this.contents.deleteIn(path6) : false;
+        return assertCollection(this.contents) ? this.contents.deleteIn(path7) : false;
       }
       /**
        * Returns item at `key`, or `undefined` if not found. By default unwraps
@@ -10793,10 +10793,10 @@ var require_Document = __commonJS({
        * scalar values from their surrounding node; to disable set `keepScalar` to
        * `true` (collections are always returned intact).
        */
-      getIn(path6, keepScalar) {
-        if (Collection.isEmptyPath(path6))
+      getIn(path7, keepScalar) {
+        if (Collection.isEmptyPath(path7))
           return !keepScalar && identity.isScalar(this.contents) ? this.contents.value : this.contents;
-        return identity.isCollection(this.contents) ? this.contents.getIn(path6, keepScalar) : void 0;
+        return identity.isCollection(this.contents) ? this.contents.getIn(path7, keepScalar) : void 0;
       }
       /**
        * Checks if the document includes a value with the key `key`.
@@ -10807,10 +10807,10 @@ var require_Document = __commonJS({
       /**
        * Checks if the document includes a value at `path`.
        */
-      hasIn(path6) {
-        if (Collection.isEmptyPath(path6))
+      hasIn(path7) {
+        if (Collection.isEmptyPath(path7))
           return this.contents !== void 0;
-        return identity.isCollection(this.contents) ? this.contents.hasIn(path6) : false;
+        return identity.isCollection(this.contents) ? this.contents.hasIn(path7) : false;
       }
       /**
        * Sets a value in this document. For `!!set`, `value` needs to be a
@@ -10827,13 +10827,13 @@ var require_Document = __commonJS({
        * Sets a value in this document. For `!!set`, `value` needs to be a
        * boolean to add/remove the item from the set.
        */
-      setIn(path6, value) {
-        if (Collection.isEmptyPath(path6)) {
+      setIn(path7, value) {
+        if (Collection.isEmptyPath(path7)) {
           this.contents = value;
         } else if (this.contents == null) {
-          this.contents = Collection.collectionFromPath(this.schema, Array.from(path6), value);
+          this.contents = Collection.collectionFromPath(this.schema, Array.from(path7), value);
         } else if (assertCollection(this.contents)) {
-          this.contents.setIn(path6, value);
+          this.contents.setIn(path7, value);
         }
       }
       /**
@@ -12794,9 +12794,9 @@ var require_cst_visit = __commonJS({
     visit2.BREAK = BREAK;
     visit2.SKIP = SKIP;
     visit2.REMOVE = REMOVE;
-    visit2.itemAtPath = (cst, path6) => {
+    visit2.itemAtPath = (cst, path7) => {
       let item = cst;
-      for (const [field, index] of path6) {
+      for (const [field, index] of path7) {
         const tok = item?.[field];
         if (tok && "items" in tok) {
           item = tok.items[index];
@@ -12805,23 +12805,23 @@ var require_cst_visit = __commonJS({
       }
       return item;
     };
-    visit2.parentCollection = (cst, path6) => {
-      const parent = visit2.itemAtPath(cst, path6.slice(0, -1));
-      const field = path6[path6.length - 1][0];
+    visit2.parentCollection = (cst, path7) => {
+      const parent = visit2.itemAtPath(cst, path7.slice(0, -1));
+      const field = path7[path7.length - 1][0];
       const coll = parent?.[field];
       if (coll && "items" in coll)
         return coll;
       throw new Error("Parent collection not found");
     };
-    function _visit(path6, item, visitor) {
-      let ctrl = visitor(item, path6);
+    function _visit(path7, item, visitor) {
+      let ctrl = visitor(item, path7);
       if (typeof ctrl === "symbol")
         return ctrl;
       for (const field of ["key", "value"]) {
         const token = item[field];
         if (token && "items" in token) {
           for (let i = 0; i < token.items.length; ++i) {
-            const ci = _visit(Object.freeze(path6.concat([[field, i]])), token.items[i], visitor);
+            const ci = _visit(Object.freeze(path7.concat([[field, i]])), token.items[i], visitor);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -12832,10 +12832,10 @@ var require_cst_visit = __commonJS({
             }
           }
           if (typeof ctrl === "function" && field === "key")
-            ctrl = ctrl(item, path6);
+            ctrl = ctrl(item, path7);
         }
       }
-      return typeof ctrl === "function" ? ctrl(item, path6) : ctrl;
+      return typeof ctrl === "function" ? ctrl(item, path7) : ctrl;
     }
     exports2.visit = visit2;
   }
@@ -14137,14 +14137,14 @@ var require_parser = __commonJS({
             case "scalar":
             case "single-quoted-scalar":
             case "double-quoted-scalar": {
-              const fs6 = this.flowScalar(this.type);
+              const fs7 = this.flowScalar(this.type);
               if (atNextItem || it.value) {
-                map2.items.push({ start, key: fs6, sep: [] });
+                map2.items.push({ start, key: fs7, sep: [] });
                 this.onKeyLine = true;
               } else if (it.sep) {
-                this.stack.push(fs6);
+                this.stack.push(fs7);
               } else {
-                Object.assign(it, { key: fs6, sep: [] });
+                Object.assign(it, { key: fs7, sep: [] });
                 this.onKeyLine = true;
               }
               return;
@@ -14272,13 +14272,13 @@ var require_parser = __commonJS({
             case "scalar":
             case "single-quoted-scalar":
             case "double-quoted-scalar": {
-              const fs6 = this.flowScalar(this.type);
+              const fs7 = this.flowScalar(this.type);
               if (!it || it.value)
-                fc.items.push({ start: [], key: fs6, sep: [] });
+                fc.items.push({ start: [], key: fs7, sep: [] });
               else if (it.sep)
-                this.stack.push(fs6);
+                this.stack.push(fs7);
               else
-                Object.assign(it, { key: fs6, sep: [] });
+                Object.assign(it, { key: fs7, sep: [] });
               return;
             }
             case "flow-map-end":
@@ -14960,8 +14960,8 @@ function getErrorMap() {
 
 // node_modules/zod/v3/helpers/parseUtil.js
 var makeIssue = (params) => {
-  const { data, path: path6, errorMaps, issueData } = params;
-  const fullPath = [...path6, ...issueData.path || []];
+  const { data, path: path7, errorMaps, issueData } = params;
+  const fullPath = [...path7, ...issueData.path || []];
   const fullIssue = {
     ...issueData,
     path: fullPath
@@ -15076,11 +15076,11 @@ var errorUtil;
 
 // node_modules/zod/v3/types.js
 var ParseInputLazyPath = class {
-  constructor(parent, value, path6, key) {
+  constructor(parent, value, path7, key) {
     this._cachedPath = [];
     this.parent = parent;
     this.data = value;
-    this._path = path6;
+    this._path = path7;
     this._key = key;
   }
   get path() {
@@ -19035,10 +19035,10 @@ function mergeDefs(...defs) {
 function cloneDef(schema) {
   return mergeDefs(schema._zod.def);
 }
-function getElementAtPath(obj, path6) {
-  if (!path6)
+function getElementAtPath(obj, path7) {
+  if (!path7)
     return obj;
-  return path6.reduce((acc, key) => acc?.[key], obj);
+  return path7.reduce((acc, key) => acc?.[key], obj);
 }
 function promiseAllObject(promisesObj) {
   const keys = Object.keys(promisesObj);
@@ -19378,11 +19378,11 @@ function explicitlyAborted(x, startIndex = 0) {
   }
   return false;
 }
-function prefixIssues(path6, issues) {
+function prefixIssues(path7, issues) {
   return issues.map((iss) => {
     var _a3;
     (_a3 = iss).path ?? (_a3.path = []);
-    iss.path.unshift(path6);
+    iss.path.unshift(path7);
     return iss;
   });
 }
@@ -19844,16 +19844,16 @@ function flattenError(error2, mapper = (issue2) => issue2.message) {
 }
 function formatError(error2, mapper = (issue2) => issue2.message) {
   const fieldErrors = { _errors: [] };
-  const processError = (error3, path6 = []) => {
+  const processError = (error3, path7 = []) => {
     for (const issue2 of error3.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path6, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path7, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path6, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path6, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
       } else {
-        const fullpath = [...path6, ...issue2.path];
+        const fullpath = [...path7, ...issue2.path];
         if (fullpath.length === 0) {
           fieldErrors._errors.push(mapper(issue2));
         } else {
@@ -19892,17 +19892,17 @@ function formatError(error2, mapper = (issue2) => issue2.message) {
 }
 function treeifyError(error2, mapper = (issue2) => issue2.message) {
   const result = { errors: [] };
-  const processError = (error3, path6 = []) => {
+  const processError = (error3, path7 = []) => {
     var _a3;
     for (const issue2 of error3.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path6, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path7, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path6, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path6, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
       } else {
-        const fullpath = [...path6, ...issue2.path];
+        const fullpath = [...path7, ...issue2.path];
         if (fullpath.length === 0) {
           result.errors.push(mapper(issue2));
           continue;
@@ -19941,8 +19941,8 @@ function treeifyError(error2, mapper = (issue2) => issue2.message) {
 }
 function toDotPath(_path) {
   const segs = [];
-  const path6 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
-  for (const seg of path6) {
+  const path7 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
+  for (const seg of path7) {
     if (typeof seg === "number")
       segs.push(`[${seg}]`);
     else if (typeof seg === "symbol")
@@ -28057,11 +28057,11 @@ function normalizeObjectSchema(schema) {
   }
   return void 0;
 }
-function getDotPath(path6) {
-  if (path6.length === 0) {
+function getDotPath(path7) {
+  if (path7.length === 0) {
     return "object root";
   }
-  return path6.reduce((acc, seg, index) => {
+  return path7.reduce((acc, seg, index) => {
     if (index === 0) {
       return String(seg);
     }
@@ -30288,13 +30288,13 @@ function resolveRef(ref, ctx) {
   if (!ref.startsWith("#")) {
     throw new Error("External $ref is not supported, only local refs (#/...) are allowed");
   }
-  const path6 = ref.slice(1).split("/").filter(Boolean);
-  if (path6.length === 0) {
+  const path7 = ref.slice(1).split("/").filter(Boolean);
+  if (path7.length === 0) {
     return ctx.rootSchema;
   }
   const defsKey = ctx.version === "draft-2020-12" ? "$defs" : "definitions";
-  if (path6[0] === defsKey) {
-    const key = path6[1] === void 0 ? void 0 : decodeJSONPointerSegment(path6[1]);
+  if (path7[0] === defsKey) {
+    const key = path7[1] === void 0 ? void 0 : decodeJSONPointerSegment(path7[1]);
     if (!key || !ctx.defs[key]) {
       throw new Error(`Reference not found: ${ref}`);
     }
@@ -36551,8 +36551,8 @@ var StdioServerTransport = class {
 
 // packages/core/src/vault.ts
 var import_node_async_hooks = require("node:async_hooks");
-var import_node_fs4 = require("node:fs");
-var import_node_path4 = __toESM(require("node:path"), 1);
+var import_node_fs5 = require("node:fs");
+var import_node_path5 = __toESM(require("node:path"), 1);
 var import_node_child_process = require("node:child_process");
 var import_node_util = require("node:util");
 
@@ -36757,6 +36757,7 @@ function lcsDiff(before, after) {
 
 // packages/core/src/history.ts
 var HISTORY_LOG_FORMAT = "%x00%H%x00%an%x00%cI%x00%s";
+var HISTORY_RAW_FORMAT = "%x00%H";
 var HIDDEN_FIELDS = /* @__PURE__ */ new Set(["updated", "sync.contentHash"]);
 var TRASH_STAMP_RE = /-\d{4}-\d{2}-\d{2}T[\d-]+Z\.md$/;
 var FULL_HASH_RE = /^[0-9a-f]{40}$/;
@@ -36783,6 +36784,64 @@ function keyFromPath(p) {
 }
 function isTrashPath(p) {
   return p.startsWith(".trash/");
+}
+function parseRawLog(stdout) {
+  const out = [];
+  const parts = stdout.split("\0");
+  let hash2 = "";
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i].replace(/^\n/, "");
+    const change = /^:\d+ \d+ ([0-9a-f]+) ([0-9a-f]+) ([A-Z])\d*$/.exec(part);
+    if (change) {
+      const [, before, after, status] = change;
+      i += 1;
+      out.push({ hash: hash2, status, before, after, path: parts[i] ?? "" });
+    } else if (FULL_HASH_RE.test(part)) {
+      hash2 = part;
+    }
+  }
+  return out;
+}
+function splitItemPath(path7) {
+  const m = /^((?:[^]*?\/)??)((?:\.trash\/)?items\/[^/]+\.md)$/.exec(path7);
+  return m ? { folder: m[1], file: m[2] } : void 0;
+}
+function parseBlobBatch(bytes) {
+  const decoder = new TextDecoder();
+  const out = /* @__PURE__ */ new Map();
+  let at = 0;
+  while (at < bytes.length) {
+    const eol = bytes.indexOf(10, at);
+    if (eol === -1) break;
+    const [hash2, , size] = decoder.decode(bytes.subarray(at, eol)).split(" ");
+    if (size === void 0) {
+      at = eol + 1;
+      continue;
+    }
+    const end = eol + 1 + Number(size);
+    out.set(hash2, bytes.subarray(eol + 1, end));
+    at = end + 1;
+  }
+  return out;
+}
+function itemIdOf(text) {
+  try {
+    const { id } = parseFrontmatter(text).data;
+    return typeof id === "string" || typeof id === "number" ? String(id) : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function likeliestFirst(path7, changes) {
+  const keyOf = (p) => keyFromPath(splitItemPath(p)?.file ?? p).key ?? "";
+  const key = keyOf(path7);
+  const number4 = key.slice(key.lastIndexOf("-"));
+  const rank = (change) => {
+    const other = keyOf(change.path);
+    if (other === key) return 0;
+    return other.slice(other.lastIndexOf("-")) === number4 ? 1 : 2;
+  };
+  return [...changes].sort((a, b) => rank(a) - rank(b));
 }
 function isScalar(v) {
   return v === null || typeof v !== "object" && typeof v !== "function";
@@ -36908,7 +36967,7 @@ function diffFrontmatter(before, after, order) {
   }
   return out;
 }
-function parseGitLog(stdout) {
+function parseGitLog(stdout, toVaultPath = (path7) => path7) {
   const parts = stdout.split("\0");
   const entries = [];
   const raw = [];
@@ -36932,27 +36991,56 @@ function parseGitLog(stdout) {
     raw.push(cut === -1 ? "" : tail.slice(cut + 1));
     i += 4;
   }
-  return entries.map((entry, n) => ({ ...entry, files: parseDiff(raw[n] ?? "") }));
+  return entries.map((entry, n) => ({
+    ...entry,
+    files: parseDiff(raw[n] ?? "", (path7) => toVaultPath(path7, entry.hash))
+  }));
 }
-function parseDiff(patch) {
+function parseDiff(patch, toVaultPath) {
   if (!patch.trim()) return [];
-  return patch.split(/^(?=diff --git )/m).filter((block) => block.startsWith("diff --git ")).map(parseFileBlock);
+  return patch.split(/^(?=diff --git )/m).filter((block) => block.startsWith("diff --git ")).map((block) => parseFileBlock(block, toVaultPath));
 }
 function parseHunkHeader(line) {
   const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
   if (!m) return void 0;
   return { beforeStart: Number(m[1]), afterStart: Number(m[2]) };
 }
-function stripPrefix(p) {
+function stripPrefix(name) {
+  const p = unquote(name.replace(/\t$/, ""));
   if (p === "/dev/null") return "";
   return p.replace(/^[ab]\//, "");
 }
-function parseFileBlock(block) {
+var ESCAPES = {
+  a: "\x07",
+  b: "\b",
+  t: "	",
+  n: "\n",
+  v: "\v",
+  f: "\f",
+  r: "\r"
+};
+function unquote(name) {
+  if (!/^"[^]*"$/.test(name)) return name;
+  return name.slice(1, -1).replace(/((?:\\[0-7]{3})+)|\\(.)/g, (_, octal, char) => {
+    if (!octal) return ESCAPES[char] ?? char;
+    const bytes = octal.slice(1).split("\\").map((n) => Number.parseInt(n, 8));
+    return new TextDecoder().decode(new Uint8Array(bytes));
+  });
+}
+function headerPath(line) {
+  const names = line.slice("diff --git ".length);
+  const half = (names.length - 1) / 2;
+  const before = stripPrefix(names.slice(0, half));
+  return before === stripPrefix(names.slice(half + 1)) ? before : void 0;
+}
+function parseFileBlock(block, toVaultPath) {
   const lines = block.split("\n");
   let isNew = false;
   let isDeleted = false;
   let renameFrom;
   let renameTo;
+  let copyFrom;
+  let copyTo;
   let minusPath;
   let plusPath;
   let binary = false;
@@ -36965,8 +37053,10 @@ function parseFileBlock(block) {
     }
     if (line.startsWith("new file mode")) isNew = true;
     else if (line.startsWith("deleted file mode")) isDeleted = true;
-    else if (line.startsWith("rename from ")) renameFrom = line.slice("rename from ".length);
-    else if (line.startsWith("rename to ")) renameTo = line.slice("rename to ".length);
+    else if (line.startsWith("rename from ")) renameFrom = unquote(line.slice("rename from ".length));
+    else if (line.startsWith("rename to ")) renameTo = unquote(line.slice("rename to ".length));
+    else if (line.startsWith("copy from ")) copyFrom = unquote(line.slice("copy from ".length));
+    else if (line.startsWith("copy to ")) copyTo = unquote(line.slice("copy to ".length));
     else if (line.startsWith("--- ")) minusPath = stripPrefix(line.slice(4));
     else if (line.startsWith("+++ ")) plusPath = stripPrefix(line.slice(4));
     else if (line.startsWith("Binary files ") || line.startsWith("GIT binary patch")) {
@@ -36974,24 +37064,26 @@ function parseFileBlock(block) {
     }
   }
   const isRename = renameFrom !== void 0 && renameTo !== void 0;
-  const fromPath = isRename ? renameFrom : minusPath;
-  const toPath = isRename ? renameTo : plusPath;
-  const path6 = toPath || fromPath || "";
+  const isCopy = copyFrom !== void 0 && copyTo !== void 0;
+  const located = (p) => p ? toVaultPath(p) : p;
+  const fromPath = located(isRename ? renameFrom : isCopy ? copyFrom : minusPath);
+  const toPath = located(isRename ? renameTo : isCopy ? copyTo : plusPath);
+  const path7 = toPath || fromPath || located(headerPath(lines[0])) || "";
   let kind = "modified";
-  if (isNew) kind = "added";
+  if (isNew || isCopy) kind = "added";
   else if (isDeleted) kind = "deleted";
   else if (isRename) {
-    const from = renameFrom;
-    const to = renameTo;
+    const from = fromPath;
+    const to = toPath;
     if (!isTrashPath(from) && isTrashPath(to)) kind = "trashed";
     else if (isTrashPath(from) && !isTrashPath(to)) kind = "restored";
     else kind = "renamed";
   }
-  const { subject, key: pathKey } = keyFromPath(path6);
+  const { subject, key: pathKey } = keyFromPath(path7);
   const base = {
     kind,
-    path: path6,
-    ...isRename || fromPath && toPath && fromPath !== toPath ? { fromPath } : {},
+    path: path7,
+    ...isRename || isCopy || fromPath && toPath && fromPath !== toPath ? { fromPath } : {},
     subject,
     ...pathKey ? { key: pathKey } : {},
     fields: [],
@@ -37076,6 +37168,230 @@ function normalize(p) {
   const resolved = import_node_path.default.resolve(p);
   const trimmed = resolved.length > 1 && resolved.endsWith(import_node_path.default.sep) ? resolved.slice(0, -1) : resolved;
   return trimmed.toLowerCase();
+}
+
+// packages/core/src/load-cache.ts
+var import_node_fs2 = require("node:fs");
+var import_node_path3 = __toESM(require("node:path"), 1);
+
+// packages/core/src/util.ts
+var import_node_crypto = require("node:crypto");
+var import_node_fs = require("node:fs");
+var import_node_path2 = __toESM(require("node:path"), 1);
+var import_promises = require("node:timers/promises");
+
+// packages/core/src/recurrence.ts
+function todayIso(d = /* @__PURE__ */ new Date()) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+function addDays(dateIso, days) {
+  const d = /* @__PURE__ */ new Date(`${dateIso}T00:00:00`);
+  d.setDate(d.getDate() + days);
+  return todayIso(d);
+}
+function startOfWeek(dateIso) {
+  const d = /* @__PURE__ */ new Date(`${dateIso}T00:00:00`);
+  const offset = (d.getDay() + 6) % 7;
+  return addDays(dateIso, -offset);
+}
+function startOfMonth(dateIso) {
+  return `${dateIso.slice(0, 7)}-01`;
+}
+function endOfMonth(dateIso) {
+  const d = /* @__PURE__ */ new Date(`${dateIso}T00:00:00`);
+  const last = new Date(d.getFullYear(), d.getMonth() + 1, 0);
+  return todayIso(last);
+}
+function startOfQuarter(dateIso) {
+  const d = /* @__PURE__ */ new Date(`${dateIso}T00:00:00`);
+  return todayIso(new Date(d.getFullYear(), Math.floor(d.getMonth() / 3) * 3, 1));
+}
+function endOfQuarter(dateIso) {
+  const d = /* @__PURE__ */ new Date(`${dateIso}T00:00:00`);
+  return todayIso(new Date(d.getFullYear(), Math.floor(d.getMonth() / 3) * 3 + 3, 0));
+}
+function cadencePeriod(cadence, reference) {
+  switch (cadence) {
+    case "daily":
+      return { from: reference, to: reference };
+    case "weekly": {
+      const from = startOfWeek(reference);
+      return { from, to: addDays(from, 6) };
+    }
+    case "monthly":
+      return { from: startOfMonth(reference), to: endOfMonth(reference) };
+    case "quarterly":
+      return { from: startOfQuarter(reference), to: endOfQuarter(reference) };
+    case "none":
+      return null;
+  }
+}
+function isTickedFor(item, reference) {
+  const period = cadencePeriod(item.cadence, reference);
+  if (!period) return false;
+  return item.completions.some((done) => done >= period.from && done <= period.to);
+}
+function isSettledForWindow(item, reference, windowEnd) {
+  const period = cadencePeriod(item.cadence, reference);
+  if (!period) return false;
+  return isTickedFor(item, reference) && period.to >= windowEnd;
+}
+
+// packages/core/src/util.ts
+function nowIso() {
+  return (/* @__PURE__ */ new Date()).toISOString();
+}
+function toPosixPath(p) {
+  return p.replace(/\\/g, "/");
+}
+function fromPosixPath(p) {
+  return p.split("/").join(import_node_path2.default.sep);
+}
+var RANK_GAP = 1e3;
+function rankBetween(lower, upper) {
+  if (lower === void 0 && upper === void 0) return RANK_GAP;
+  if (lower === void 0) return upper > 0 ? Math.floor(upper / 2) : void 0;
+  if (upper === void 0) return lower + RANK_GAP;
+  if (upper - lower < 2) return void 0;
+  return lower + Math.floor((upper - lower) / 2);
+}
+function contentHash(input2) {
+  const canonical = JSON.stringify(input2, Object.keys(input2).sort());
+  return (0, import_node_crypto.createHash)("sha256").update(canonical).digest("hex").slice(0, 16);
+}
+function isTransientRenameError(err) {
+  if (!(err instanceof Error)) return false;
+  const code = err.code;
+  return code === "EPERM" || code === "EACCES" || code === "EBUSY";
+}
+var RENAME_RETRY_DELAYS_MS = [10, 40, 100, 200, 400];
+async function renameWithRetry(from, to) {
+  await retryTransient(() => import_node_fs.promises.rename(from, to));
+}
+async function retryTransient(op) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await op();
+      return;
+    } catch (err) {
+      if (attempt >= RENAME_RETRY_DELAYS_MS.length || !isTransientRenameError(err)) throw err;
+      await (0, import_promises.setTimeout)(RENAME_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
+async function writeFileAtomic(filePath, contents) {
+  await import_node_fs.promises.mkdir(import_node_path2.default.dirname(filePath), { recursive: true });
+  const tmp = tempPathFor(filePath);
+  try {
+    await import_node_fs.promises.writeFile(tmp, contents, "utf8");
+    await renameWithRetry(tmp, filePath);
+  } catch (err) {
+    await import_node_fs.promises.rm(tmp, { force: true }).catch(() => {
+    });
+    throw err;
+  }
+}
+function tempPathFor(filePath) {
+  return `${filePath}.tmp-${process.pid}-${Date.now()}-${(0, import_node_crypto.randomUUID)().slice(0, 8)}`;
+}
+async function createFileExclusive(filePath, contents) {
+  await import_node_fs.promises.mkdir(import_node_path2.default.dirname(filePath), { recursive: true });
+  const tmp = tempPathFor(filePath);
+  try {
+    await import_node_fs.promises.writeFile(tmp, contents, "utf8");
+    try {
+      await import_node_fs.promises.link(tmp, filePath);
+    } catch (err) {
+      const code = err.code;
+      if (code === "EEXIST" || !NO_HARD_LINKS.has(code ?? "")) throw err;
+      await import_node_fs.promises.writeFile(filePath, contents, { encoding: "utf8", flag: "wx" });
+    }
+  } finally {
+    await import_node_fs.promises.rm(tmp, { force: true }).catch(() => {
+    });
+  }
+}
+var NO_HARD_LINKS = /* @__PURE__ */ new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EINVAL"]);
+function hasErrorCode(err, code) {
+  return err instanceof Error && err.code === code;
+}
+async function pathExists(p) {
+  try {
+    await import_node_fs.promises.stat(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function formatZodError(err) {
+  if (typeof err === "object" && err !== null && "issues" in err) {
+    const issues = err.issues;
+    return issues.map((i) => i.path.length ? `${i.path.join(".")}: ${i.message}` : i.message).join("; ");
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+// packages/core/src/load-cache.ts
+var RECENT_MS = 3e3;
+var PARALLEL = 32;
+function stampOf(stat, nowMs) {
+  if (stat.ino === 0n || stat.ctimeNs <= 0n) return void 0;
+  const settledBefore = BigInt(nowMs - RECENT_MS) * 1000000n;
+  if (stat.mtimeNs > settledBefore || stat.ctimeNs > settledBefore) return void 0;
+  return `${stat.ino}/${stat.size}/${stat.mtimeNs}/${stat.ctimeNs}`;
+}
+async function readFolder(dir, parse3, reuse) {
+  const kept = /* @__PURE__ */ new Map();
+  let names;
+  try {
+    names = (await import_node_fs2.promises.readdir(dir)).filter((name) => name.endsWith(".md"));
+  } catch (err) {
+    return { files: [], kept, ...hasErrorCode(err, "ENOENT") ? {} : { unlisted: err } };
+  }
+  const files = new Array(names.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < names.length) {
+      const at = next++;
+      const name = names[at];
+      const file2 = import_node_path3.default.join(dir, name);
+      try {
+        let stamp;
+        if (reuse) {
+          const now = Date.now();
+          const stat = await import_node_fs2.promises.stat(file2, { bigint: true }).catch(() => void 0);
+          stamp = stat && stampOf(stat, now);
+          const before = reuse.get(name);
+          if (stamp !== void 0 && before?.stamp === stamp) {
+            kept.set(name, before);
+            files[at] = { name, parsed: before.parsed };
+            continue;
+          }
+        }
+        const parsed = parse3(await import_node_fs2.promises.readFile(file2, "utf8"));
+        if (stamp !== void 0) kept.set(name, { stamp, parsed });
+        files[at] = { name, parsed };
+      } catch (error2) {
+        files[at] = { name, error: error2 };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(PARALLEL, names.length) }, worker));
+  return { files, kept };
+}
+async function statsAreTrusted(dir) {
+  try {
+    return !isNetworkPath(await import_node_fs2.promises.realpath(dir));
+  } catch {
+    return false;
+  }
+}
+function isNetworkPath(real) {
+  if (/^\\\\[?.]\\/.test(real)) return /^\\\\[?.]\\UNC\\/i.test(real);
+  return real.startsWith("\\\\");
 }
 
 // packages/core/src/ordering.ts
@@ -37404,169 +37720,9 @@ var ItemFilter = external_exports.object({
   offset: anyInteger().min(0).default(0)
 }).strict();
 
-// packages/core/src/util.ts
-var import_node_crypto = require("node:crypto");
-var import_node_fs = require("node:fs");
-var import_node_path2 = __toESM(require("node:path"), 1);
-var import_promises = require("node:timers/promises");
-
-// packages/core/src/recurrence.ts
-function todayIso(d = /* @__PURE__ */ new Date()) {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-function addDays(dateIso, days) {
-  const d = /* @__PURE__ */ new Date(`${dateIso}T00:00:00`);
-  d.setDate(d.getDate() + days);
-  return todayIso(d);
-}
-function startOfWeek(dateIso) {
-  const d = /* @__PURE__ */ new Date(`${dateIso}T00:00:00`);
-  const offset = (d.getDay() + 6) % 7;
-  return addDays(dateIso, -offset);
-}
-function startOfMonth(dateIso) {
-  return `${dateIso.slice(0, 7)}-01`;
-}
-function endOfMonth(dateIso) {
-  const d = /* @__PURE__ */ new Date(`${dateIso}T00:00:00`);
-  const last = new Date(d.getFullYear(), d.getMonth() + 1, 0);
-  return todayIso(last);
-}
-function startOfQuarter(dateIso) {
-  const d = /* @__PURE__ */ new Date(`${dateIso}T00:00:00`);
-  return todayIso(new Date(d.getFullYear(), Math.floor(d.getMonth() / 3) * 3, 1));
-}
-function endOfQuarter(dateIso) {
-  const d = /* @__PURE__ */ new Date(`${dateIso}T00:00:00`);
-  return todayIso(new Date(d.getFullYear(), Math.floor(d.getMonth() / 3) * 3 + 3, 0));
-}
-function cadencePeriod(cadence, reference) {
-  switch (cadence) {
-    case "daily":
-      return { from: reference, to: reference };
-    case "weekly": {
-      const from = startOfWeek(reference);
-      return { from, to: addDays(from, 6) };
-    }
-    case "monthly":
-      return { from: startOfMonth(reference), to: endOfMonth(reference) };
-    case "quarterly":
-      return { from: startOfQuarter(reference), to: endOfQuarter(reference) };
-    case "none":
-      return null;
-  }
-}
-function isTickedFor(item, reference) {
-  const period = cadencePeriod(item.cadence, reference);
-  if (!period) return false;
-  return item.completions.some((done) => done >= period.from && done <= period.to);
-}
-function isSettledForWindow(item, reference, windowEnd) {
-  const period = cadencePeriod(item.cadence, reference);
-  if (!period) return false;
-  return isTickedFor(item, reference) && period.to >= windowEnd;
-}
-
-// packages/core/src/util.ts
-function nowIso() {
-  return (/* @__PURE__ */ new Date()).toISOString();
-}
-function toPosixPath(p) {
-  return p.replace(/\\/g, "/");
-}
-function fromPosixPath(p) {
-  return p.split("/").join(import_node_path2.default.sep);
-}
-var RANK_GAP = 1e3;
-function rankBetween(lower, upper) {
-  if (lower === void 0 && upper === void 0) return RANK_GAP;
-  if (lower === void 0) return upper > 0 ? Math.floor(upper / 2) : void 0;
-  if (upper === void 0) return lower + RANK_GAP;
-  if (upper - lower < 2) return void 0;
-  return lower + Math.floor((upper - lower) / 2);
-}
-function contentHash(input2) {
-  const canonical = JSON.stringify(input2, Object.keys(input2).sort());
-  return (0, import_node_crypto.createHash)("sha256").update(canonical).digest("hex").slice(0, 16);
-}
-function isTransientRenameError(err) {
-  if (!(err instanceof Error)) return false;
-  const code = err.code;
-  return code === "EPERM" || code === "EACCES" || code === "EBUSY";
-}
-var RENAME_RETRY_DELAYS_MS = [10, 40, 100, 200, 400];
-async function renameWithRetry(from, to) {
-  await retryTransient(() => import_node_fs.promises.rename(from, to));
-}
-async function retryTransient(op) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      await op();
-      return;
-    } catch (err) {
-      if (attempt >= RENAME_RETRY_DELAYS_MS.length || !isTransientRenameError(err)) throw err;
-      await (0, import_promises.setTimeout)(RENAME_RETRY_DELAYS_MS[attempt]);
-    }
-  }
-}
-async function writeFileAtomic(filePath, contents) {
-  await import_node_fs.promises.mkdir(import_node_path2.default.dirname(filePath), { recursive: true });
-  const tmp = tempPathFor(filePath);
-  try {
-    await import_node_fs.promises.writeFile(tmp, contents, "utf8");
-    await renameWithRetry(tmp, filePath);
-  } catch (err) {
-    await import_node_fs.promises.rm(tmp, { force: true }).catch(() => {
-    });
-    throw err;
-  }
-}
-function tempPathFor(filePath) {
-  return `${filePath}.tmp-${process.pid}-${Date.now()}-${(0, import_node_crypto.randomUUID)().slice(0, 8)}`;
-}
-async function createFileExclusive(filePath, contents) {
-  await import_node_fs.promises.mkdir(import_node_path2.default.dirname(filePath), { recursive: true });
-  const tmp = tempPathFor(filePath);
-  try {
-    await import_node_fs.promises.writeFile(tmp, contents, "utf8");
-    try {
-      await import_node_fs.promises.link(tmp, filePath);
-    } catch (err) {
-      const code = err.code;
-      if (code === "EEXIST" || !NO_HARD_LINKS.has(code ?? "")) throw err;
-      await import_node_fs.promises.writeFile(filePath, contents, { encoding: "utf8", flag: "wx" });
-    }
-  } finally {
-    await import_node_fs.promises.rm(tmp, { force: true }).catch(() => {
-    });
-  }
-}
-var NO_HARD_LINKS = /* @__PURE__ */ new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EINVAL"]);
-function hasErrorCode(err, code) {
-  return err instanceof Error && err.code === code;
-}
-async function pathExists(p) {
-  try {
-    await import_node_fs.promises.stat(p);
-    return true;
-  } catch {
-    return false;
-  }
-}
-function formatZodError(err) {
-  if (typeof err === "object" && err !== null && "issues" in err) {
-    const issues = err.issues;
-    return issues.map((i) => i.path.length ? `${i.path.join(".")}: ${i.message}` : i.message).join("; ");
-  }
-  return err instanceof Error ? err.message : String(err);
-}
-
 // packages/core/src/undo-log.ts
-var import_node_fs2 = require("node:fs");
-var import_node_path3 = __toESM(require("node:path"), 1);
+var import_node_fs3 = require("node:fs");
+var import_node_path4 = __toESM(require("node:path"), 1);
 var UndoLog = class {
   constructor(root) {
     this.root = root;
@@ -37579,7 +37735,7 @@ var UndoLog = class {
       ...leftover,
       path: filePath,
       failure: "could not be removed",
-      undo: () => retryTransient(() => import_node_fs2.promises.rm(filePath, { force: true }))
+      undo: () => retryTransient(() => import_node_fs3.promises.rm(filePath, { force: true }))
     });
   }
   /**
@@ -37590,7 +37746,7 @@ var UndoLog = class {
   async change(filePath, change, leftover = {}) {
     let before;
     try {
-      before = await import_node_fs2.promises.readFile(filePath);
+      before = await import_node_fs3.promises.readFile(filePath);
     } catch (err) {
       if (!hasErrorCode(err, "ENOENT")) throw err;
     }
@@ -37639,13 +37795,13 @@ var UndoLog = class {
     return report;
   }
   relative(p) {
-    return import_node_path3.default.relative(this.root, p).split(import_node_path3.default.sep).join("/");
+    return import_node_path4.default.relative(this.root, p).split(import_node_path4.default.sep).join("/");
   }
 };
 
 // packages/core/src/write-lock.ts
 var import_node_crypto2 = require("node:crypto");
-var import_node_fs3 = require("node:fs");
+var import_node_fs4 = require("node:fs");
 var WRITE_LOCK_DIR = ".write-lock";
 var WRITE_LOCK_STALE_MS = 15e3;
 var WRITE_LOCK_HEARTBEAT_MS = 5e3;
@@ -37671,7 +37827,7 @@ async function acquireWriteLock(lockPath, opts = {}) {
   let mkdirErrors = 0;
   for (let attempt = 0; ; attempt++) {
     try {
-      await import_node_fs3.promises.mkdir(lockPath);
+      await import_node_fs4.promises.mkdir(lockPath);
       const ino = await inodeOf(lockPath);
       return holdWithHeartbeat(lockPath, ino, heartbeatMs);
     } catch (err) {
@@ -37698,7 +37854,7 @@ function holdWithHeartbeat(lockPath, ino, heartbeatMs) {
   let touches = Promise.resolve();
   const timer = setInterval(() => {
     const now = /* @__PURE__ */ new Date();
-    touches = Promise.all([touches, import_node_fs3.promises.utimes(lockPath, now, now).catch(() => {
+    touches = Promise.all([touches, import_node_fs4.promises.utimes(lockPath, now, now).catch(() => {
     })]);
   }, heartbeatMs);
   timer.unref();
@@ -37714,7 +37870,7 @@ function holdWithHeartbeat(lockPath, ino, heartbeatMs) {
 async function inodeOf(target) {
   for (let attempt = 0; ; attempt++) {
     try {
-      return (await import_node_fs3.promises.stat(target, { bigint: true })).ino;
+      return (await import_node_fs4.promises.stat(target, { bigint: true })).ino;
     } catch (err) {
       if (!isPermissionError(err) || attempt >= RELEASE_RETRY_DELAYS_MS.length) return void 0;
       await sleep(RELEASE_RETRY_DELAYS_MS[attempt]);
@@ -37725,9 +37881,9 @@ async function release(lockPath, ino) {
   if (ino === void 0) return;
   for (let attempt = 0; ; attempt++) {
     try {
-      const current = (await import_node_fs3.promises.stat(lockPath, { bigint: true })).ino;
+      const current = (await import_node_fs4.promises.stat(lockPath, { bigint: true })).ino;
       if (ino !== 0n && current !== ino) return;
-      await import_node_fs3.promises.rmdir(lockPath);
+      await import_node_fs4.promises.rmdir(lockPath);
       return;
     } catch (err) {
       if (hasCode(err, "ENOENT")) return;
@@ -37745,30 +37901,31 @@ function isPermissionError(err) {
 async function breakIfStale(lockPath, staleMs) {
   let stat;
   try {
-    stat = await import_node_fs3.promises.stat(lockPath, { bigint: true });
+    stat = await import_node_fs4.promises.stat(lockPath, { bigint: true });
   } catch {
     return "broken";
   }
   if (Date.now() - Number(stat.mtimeMs) < staleMs) return "held";
   const aside = `${lockPath}.stale-${process.pid}-${(0, import_node_crypto2.randomUUID)().slice(0, 8)}`;
   try {
-    await import_node_fs3.promises.rename(lockPath, aside);
+    await import_node_fs4.promises.rename(lockPath, aside);
   } catch {
     return "held";
   }
-  const moved = await import_node_fs3.promises.stat(aside, { bigint: true }).catch(() => void 0);
+  const moved = await import_node_fs4.promises.stat(aside, { bigint: true }).catch(() => void 0);
   if (moved && moved.ino !== 0n && moved.ino !== stat.ino) {
-    await import_node_fs3.promises.rename(aside, lockPath).catch(() => {
+    await import_node_fs4.promises.rename(aside, lockPath).catch(() => {
     });
     return "held";
   }
-  await import_node_fs3.promises.rm(aside, { recursive: true, force: true }).catch(() => {
+  await import_node_fs4.promises.rm(aside, { recursive: true, force: true }).catch(() => {
   });
   return "broken";
 }
 
 // packages/core/src/vault.ts
 var execFileAsync = (0, import_node_util.promisify)(import_node_child_process.execFile);
+var MAX_FILES_NAMED = 10;
 var VaultError = class extends Error {
   constructor(message) {
     super(message);
@@ -37786,12 +37943,26 @@ var KeyTakenError = class extends VaultError {
 };
 var SCRATCH_MAX_CHARS = 1e5;
 var TURN_ON_HISTORY_SUBJECT = "Turn on history";
+var HISTORY_CONFIG = [
+  ...["-c", "core.quotepath=false"],
+  ...["-c", "log.showRoot=true"],
+  ...["-c", "diff.relative=false"]
+];
+var ID_BATCH = 100;
 var Vault = class _Vault {
   root;
   options;
   items = /* @__PURE__ */ new Map();
   projects = /* @__PURE__ */ new Map();
   loaded = false;
+  lastResult = { items: 0, projects: 0, errors: [], notices: [] };
+  /**
+   * What `load()` last parsed each file to, by filename, for the next one to
+   * reuse where the file's stat has not changed (load-cache.ts). The objects in
+   * it are the ones in the index, so nothing may change an item in place.
+   */
+  keptItems = /* @__PURE__ */ new Map();
+  keptProjects = /* @__PURE__ */ new Map();
   lastCommitError;
   /** Set inside freshWrite, so a nested write knows the lock is already held. */
   writing = new import_node_async_hooks.AsyncLocalStorage();
@@ -37806,33 +37977,33 @@ var Vault = class _Vault {
   /** Resolved when activeWrites drops to 0; load() waits on it. */
   writesIdle;
   constructor(root, options = {}) {
-    this.root = import_node_path4.default.resolve(root);
+    this.root = import_node_path5.default.resolve(root);
     this.options = options;
   }
   // ---------------------------------------------------------------- paths
   get itemsDir() {
-    return import_node_path4.default.join(this.root, "items");
+    return import_node_path5.default.join(this.root, "items");
   }
   get projectsDir() {
-    return import_node_path4.default.join(this.root, "projects");
+    return import_node_path5.default.join(this.root, "projects");
   }
   get attachmentsDir() {
-    return import_node_path4.default.join(this.root, "attachments");
+    return import_node_path5.default.join(this.root, "attachments");
   }
   get countersPath() {
-    return import_node_path4.default.join(this.root, ".counters.json");
+    return import_node_path5.default.join(this.root, ".counters.json");
   }
   itemPath(key) {
-    return import_node_path4.default.join(this.itemsDir, `${key}.md`);
+    return import_node_path5.default.join(this.itemsDir, `${key}.md`);
   }
   projectPath(key) {
-    return import_node_path4.default.join(this.projectsDir, `${key}.md`);
+    return import_node_path5.default.join(this.projectsDir, `${key}.md`);
   }
   attachmentDir(key) {
-    return import_node_path4.default.join(this.attachmentsDir, key);
+    return import_node_path5.default.join(this.attachmentsDir, key);
   }
   get trashDir() {
-    return import_node_path4.default.join(this.root, ".trash");
+    return import_node_path5.default.join(this.root, ".trash");
   }
   /**
    * Items and projects are trashed into separate folders. A project trashed
@@ -37840,33 +38011,33 @@ var Vault = class _Vault {
    * item key "ACME-2026" to anything parsing those filenames.
    */
   get itemTrashDir() {
-    return import_node_path4.default.join(this.trashDir, "items");
+    return import_node_path5.default.join(this.trashDir, "items");
   }
   get projectTrashDir() {
-    return import_node_path4.default.join(this.trashDir, "projects");
+    return import_node_path5.default.join(this.trashDir, "projects");
   }
   get scratchDir() {
-    return import_node_path4.default.join(this.root, SCRATCH_DIR);
+    return import_node_path5.default.join(this.root, SCRATCH_DIR);
   }
   get scratchTrashDir() {
-    return import_node_path4.default.join(this.trashDir, SCRATCH_DIR);
+    return import_node_path5.default.join(this.trashDir, SCRATCH_DIR);
   }
   scratchPath(id) {
-    return import_node_path4.default.join(this.scratchDir, `${id}.md`);
+    return import_node_path5.default.join(this.scratchDir, `${id}.md`);
   }
   /**
    * Absolute path for a stored attachment. Accepts either separator, so
    * attachments written by an older build — or on another OS — still resolve.
    */
   resolveAttachment(storedPath) {
-    return import_node_path4.default.resolve(this.root, fromPosixPath(toPosixPath(storedPath)));
+    return import_node_path5.default.resolve(this.root, fromPosixPath(toPosixPath(storedPath)));
   }
   // --------------------------------------------------------------- loading
   static async init(root, options = {}) {
     const vault2 = new _Vault(root, options);
-    await import_node_fs4.promises.mkdir(vault2.itemsDir, { recursive: true });
-    await import_node_fs4.promises.mkdir(vault2.projectsDir, { recursive: true });
-    await import_node_fs4.promises.mkdir(vault2.attachmentsDir, { recursive: true });
+    await import_node_fs5.promises.mkdir(vault2.itemsDir, { recursive: true });
+    await import_node_fs5.promises.mkdir(vault2.projectsDir, { recursive: true });
+    await import_node_fs5.promises.mkdir(vault2.attachmentsDir, { recursive: true });
     if (!await pathExists(vault2.countersPath)) {
       await writeFileAtomic(vault2.countersPath, "{}\n");
     }
@@ -37885,6 +38056,16 @@ var Vault = class _Vault {
   }
   /**
    * Rebuilds the in-memory index from disk. Cheap enough to call on any file change.
+   *
+   * It lists both folders and stats every file, and reads the ones that are
+   * new or whose stat has changed since the last load (TV-105). load-cache.ts
+   * has the rules, which fall back to reading wherever a stat proves nothing.
+   * `full` reads every file whatever its stat says, for a refresh the user
+   * asked for. A load inside a write reads every file too.
+   *
+   * A folder that exists and cannot be listed is reported in `errors`, and the
+   * index keeps what it had from it. Emptying it would tell every caller that
+   * the items had been deleted.
    *
    * Built into fresh maps and swapped in at the end, rather than clearing the
    * live ones first. Clearing up front left the vault genuinely empty across
@@ -37915,14 +38096,14 @@ var Vault = class _Vault {
    * (which holds the lock) swaps at once, since waiting there would wait on
    * itself.
    */
-  async load() {
+  async load(options = {}) {
     const nested = Boolean(this.writing.getStore());
     let read;
     for (let attempt = 1; ; attempt++) {
       if (!nested) await this.writesSettled();
       const generation = this.writeGeneration;
       const before = !nested && attempt >= MAX_LOAD_ATTEMPTS ? { items: new Map(this.items), projects: new Map(this.projects) } : void 0;
-      read = await this.readIndex();
+      read = await this.readIndex({ from: nested ? "disk" : options.full ? "disk, keeping" : "changed" });
       if (nested || generation === this.writeGeneration) {
         this.swapIndex(read);
         break;
@@ -37939,7 +38120,17 @@ var Vault = class _Vault {
         break;
       }
     }
-    return { items: this.items.size, projects: this.projects.size, errors: read.errors, notices: read.notices };
+    this.lastResult = {
+      items: this.items.size,
+      projects: this.projects.size,
+      errors: read.errors,
+      notices: read.notices
+    };
+    return this.lastResult;
+  }
+  /** What the most recent `load()` returned, for a caller that was handed an open vault. */
+  get lastLoad() {
+    return this.lastResult;
   }
   /**
    * load()'s last attempt: the entries a write in this process replaced while
@@ -37963,7 +38154,9 @@ var Vault = class _Vault {
   async rereadReplaced(itemKeys, projects) {
     try {
       await this.freshWrite(itemKeys, async () => {
-        if (projects) this.projects = (await this.readIndex(true)).projects;
+        if (!projects) return;
+        const read = await this.readIndex({ projectsOnly: true });
+        if (!read.unlisted.projects) this.projects = read.projects;
       });
       return void 0;
     } catch (err) {
@@ -37978,52 +38171,69 @@ var Vault = class _Vault {
   async writesSettled() {
     while (this.activeWrites > 0 && this.writesIdle) await this.writesIdle.promise;
   }
-  /** Swapped in synchronously, so no `await` falls between it and a caller's next step. */
+  /**
+   * Swapped in synchronously, so no `await` falls between it and a caller's
+   * next step. A folder that could not be listed leaves its half as it was.
+   */
   swapIndex(read) {
-    this.items = read.items;
-    this.projects = read.projects;
+    if (!read.unlisted.items) this.items = read.items;
+    if (!read.unlisted.projects) this.projects = read.projects;
     this.loaded = true;
   }
-  /** `projectsOnly` skips the items folder, for a write that reads no item (freshWrite "projects"). */
-  async readIndex(projectsOnly = false) {
-    const errors = [];
-    const notices = [];
-    const items = /* @__PURE__ */ new Map();
-    const projects = /* @__PURE__ */ new Map();
-    const dirs = [[this.projectsDir, true]];
-    if (!projectsOnly) dirs.push([this.itemsDir, false]);
-    for (const [dir, isProject] of dirs) {
-      let entries = [];
-      try {
-        entries = await import_node_fs4.promises.readdir(dir);
-      } catch {
+  /**
+   * Every item and project on disk.
+   *
+   * `from` is where a file whose stat has not changed comes from. `"disk"`, the
+   * default, reads every file and is what everything under the write lock uses:
+   * a write must not start from what an earlier load saw, however sure the stat
+   * is. Only `load()` passes the others, which keep what they read for the next
+   * load: `"changed"` reuses what the last one kept, and `"disk, keeping"` does
+   * not.
+   *
+   * `projectsOnly` skips the items folder, for a write that reads no item
+   * (freshWrite "projects").
+   */
+  async readIndex(options = {}) {
+    const from = options.from ?? "disk";
+    const reuse = async (dir, kept) => {
+      if (from === "disk" || !await statsAreTrusted(dir)) return void 0;
+      return from === "changed" ? kept : /* @__PURE__ */ new Map();
+    };
+    const projectFiles = await readFolder(
+      this.projectsDir,
+      parseProjectFile,
+      await reuse(this.projectsDir, this.keptProjects)
+    );
+    const itemFiles = options.projectsOnly ? { files: [], kept: /* @__PURE__ */ new Map() } : await readFolder(this.itemsDir, parseItemFile, await reuse(this.itemsDir, this.keptItems));
+    if (from !== "disk") {
+      if (!projectFiles.unlisted) this.keptProjects = projectFiles.kept;
+      if (!itemFiles.unlisted) this.keptItems = itemFiles.kept;
+    }
+    const read = { items: /* @__PURE__ */ new Map(), projects: /* @__PURE__ */ new Map(), errors: [], notices: [], unlisted: {} };
+    this.collect("projects", projectFiles, read.projects, read);
+    this.collect("items", itemFiles, read.items, read);
+    return read;
+  }
+  /** One folder's files into `into`, by key, with its errors and notices added to `read`. */
+  collect(folder, found, into, read) {
+    if (found.unlisted !== void 0) {
+      const reason = formatZodError(found.unlisted);
+      read.unlisted[folder] = reason;
+      const left = this[folder].size ? "what was loaded from it before still stands" : "nothing in it is loaded";
+      read.errors.push(`${folder}: the folder could not be listed, so ${left}: ${reason}`);
+    }
+    for (const file2 of found.files) {
+      const where = import_node_path5.default.join(folder, file2.name);
+      if ("error" in file2) {
+        read.errors.push(`${where}: ${formatZodError(file2.error)}`);
         continue;
       }
-      for (const entry of entries) {
-        if (!entry.endsWith(".md")) continue;
-        const filePath = import_node_path4.default.join(dir, entry);
-        try {
-          const raw = await import_node_fs4.promises.readFile(filePath, "utf8");
-          const { data, body } = parseFrontmatter(raw);
-          if (isProject) {
-            const parsed = ProjectSchema.parse(data);
-            projects.set(parsed.key, { ...parsed, description: body });
-          } else {
-            const parsed = ItemFrontmatterSchema.parse(data);
-            items.set(parsed.key, { ...parsed, description: body });
-          }
-          const unknown2 = unknownFrontmatterKeys(isProject ? "project" : "item", data);
-          if (unknown2.length) {
-            notices.push(
-              `${import_node_path4.default.relative(this.root, filePath)}: field(s) this build does not know: ${unknown2.join(", ")}`
-            );
-          }
-        } catch (err) {
-          errors.push(`${import_node_path4.default.relative(this.root, filePath)}: ${formatZodError(err)}`);
-        }
+      const { value, unknown: unknown2 } = file2.parsed;
+      into.set(value.key, value);
+      if (unknown2.length) {
+        read.notices.push(`${where}: field(s) this build does not know: ${unknown2.join(", ")}`);
       }
     }
-    return { items, projects, errors, notices };
   }
   /**
    * Run one read-modify-write of existing items under the vault's write lock,
@@ -38031,9 +38241,9 @@ var Vault = class _Vault {
    *
    * Every item write builds the whole item from the copy in `this.items` and
    * writes all of it back. That copy is as old as this process's last
-   * `load()`: the MCP server reloads before each call, but a full load reads
-   * every file in the vault, and on a vault of a few hundred items that takes
-   * long enough for another process to write one of them after it was read.
+   * `load()`: the MCP server reloads before each call, but a load goes through
+   * every file in the vault, which leaves time for another process to write
+   * one of them after it was looked at.
    * The write then put back the old values of every field it did not mean to
    * touch. That is how a comment on SA-436 undid a claim made 0.3s earlier.
    *
@@ -38054,6 +38264,8 @@ var Vault = class _Vault {
    * backlinks or a project's open work and rewrite whatever references it.
    * `"projects"` re-reads only the project files, for a write that touches
    * projects and reads no item (update, unhide, reorder, restore a project).
+   * Both refuse the write if a folder they need cannot be listed, since the
+   * index would then be older than the lock, or empty.
    * An empty list takes the lock and re-reads nothing, for the scratch pad,
    * whose writes read their note from disk already and need only to not
    * interleave with each other.
@@ -38069,7 +38281,7 @@ var Vault = class _Vault {
       this.writeStarted();
       let release2;
       try {
-        release2 = await acquireWriteLock(import_node_path4.default.join(this.root, WRITE_LOCK_DIR));
+        release2 = await acquireWriteLock(import_node_path5.default.join(this.root, WRITE_LOCK_DIR));
       } catch (err) {
         this.writeEnded();
         if (err instanceof WriteLockTimeoutError) throw new VaultError(err.message);
@@ -38077,7 +38289,13 @@ var Vault = class _Vault {
       }
       try {
         if (keys === "all" || keys === "projects") {
-          const read = await this.readIndex(keys === "projects");
+          const read = await this.readIndex({ projectsOnly: keys === "projects" });
+          for (const folder of ["items", "projects"]) {
+            const reason = read.unlisted[folder];
+            if (reason) {
+              throw new VaultError(`Nothing was changed: the ${folder} folder could not be listed (${reason}).`);
+            }
+          }
           if (keys === "all") this.swapIndex(read);
           else this.projects = read.projects;
           return await fn();
@@ -38135,7 +38353,7 @@ var Vault = class _Vault {
     for (const n of neighbours) if (n) keys.add(n);
     let files = [];
     try {
-      files = await import_node_fs4.promises.readdir(this.itemsDir);
+      files = await import_node_fs5.promises.readdir(this.itemsDir);
     } catch {
     }
     for (const file2 of files) {
@@ -38159,7 +38377,7 @@ var Vault = class _Vault {
       [...new Set(keys)].filter((key) => ITEM_KEY_RE.test(key)).map(async (key) => {
         let raw;
         try {
-          raw = await import_node_fs4.promises.readFile(this.itemPath(key), "utf8");
+          raw = await import_node_fs5.promises.readFile(this.itemPath(key), "utf8");
         } catch (err) {
           if (hasErrorCode(err, "ENOENT")) fresh.set(key, null);
           return;
@@ -38491,7 +38709,7 @@ var Vault = class _Vault {
    */
   async projectFileTaken(key) {
     try {
-      const { data } = parseFrontmatter(await import_node_fs4.promises.readFile(this.projectPath(key), "utf8"));
+      const { data } = parseFrontmatter(await import_node_fs5.promises.readFile(this.projectPath(key), "utf8"));
       const declared = ProjectSchema.parse(data).key;
       if (declared !== key) {
         return new VaultError(
@@ -39131,10 +39349,10 @@ var Vault = class _Vault {
   async addAttachment(key, sourcePath, opts = {}) {
     this.getItem(key);
     const copy = opts.copy ?? true;
-    const absSource = import_node_path4.default.resolve(sourcePath);
+    const absSource = import_node_path5.default.resolve(sourcePath);
     let stat;
     try {
-      stat = await import_node_fs4.promises.stat(absSource);
+      stat = await import_node_fs5.promises.stat(absSource);
     } catch {
       throw new VaultError(`Cannot read ${absSource} \u2014 check the path exists`);
     }
@@ -39145,7 +39363,7 @@ var Vault = class _Vault {
       const syncedRoot = syncedRootFor(absSource, this.options.syncedRoots ?? []);
       if (syncedRoot) {
         throw new VaultError(
-          `${import_node_path4.default.basename(absSource)} is inside a synced folder (${syncedRoot}), where it already has one authoritative version. Copying it into the vault would create a second one that diverges \u2014 attach it without copying to link it where it lives.`
+          `${import_node_path5.default.basename(absSource)} is inside a synced folder (${syncedRoot}), where it already has one authoritative version. Copying it into the vault would create a second one that diverges \u2014 attach it without copying to link it where it lives.`
         );
       }
     }
@@ -39153,14 +39371,14 @@ var Vault = class _Vault {
       return this.addLink(key, {
         type: "file",
         target: absSource,
-        label: opts.title ?? import_node_path4.default.basename(absSource)
+        label: opts.title ?? import_node_path5.default.basename(absSource)
       });
     }
     const destDir = this.attachmentDir(key);
-    await import_node_fs4.promises.mkdir(destDir, { recursive: true });
-    const destPath = import_node_path4.default.join(destDir, import_node_path4.default.basename(absSource));
-    await import_node_fs4.promises.copyFile(absSource, destPath);
-    const relative = toPosixPath(import_node_path4.default.relative(this.root, destPath));
+    await import_node_fs5.promises.mkdir(destDir, { recursive: true });
+    const destPath = import_node_path5.default.join(destDir, import_node_path5.default.basename(absSource));
+    await import_node_fs5.promises.copyFile(absSource, destPath);
+    const relative = toPosixPath(import_node_path5.default.relative(this.root, destPath));
     return this.freshWrite([key], async () => {
       const existing = this.getItem(key);
       const replaced = existing.attachments.find((a) => a.path === relative);
@@ -39172,14 +39390,14 @@ var Vault = class _Vault {
             {
               ...replaced,
               path: relative,
-              title: opts.title ?? import_node_path4.default.basename(absSource),
+              title: opts.title ?? import_node_path5.default.basename(absSource),
               bytes: stat.size,
               addedAt: nowIso()
             }
           ],
           updated: nowIso()
         },
-        `Attach ${import_node_path4.default.basename(absSource)} to ${key}`
+        `Attach ${import_node_path5.default.basename(absSource)} to ${key}`
       );
     });
   }
@@ -39328,16 +39546,16 @@ var Vault = class _Vault {
     return out;
   }
   async trashOne(item) {
-    await import_node_fs4.promises.mkdir(this.itemTrashDir, { recursive: true });
+    await import_node_fs5.promises.mkdir(this.itemTrashDir, { recursive: true });
     const stamp = nowIso().replace(/[:.]/g, "-");
     const danglingBacklinks = this.backlinks(item.key).map((i) => i.key);
     const trashName = `${item.key}-${stamp}.md`;
-    await import_node_fs4.promises.rename(this.itemPath(item.key), import_node_path4.default.join(this.itemTrashDir, trashName));
+    await import_node_fs5.promises.rename(this.itemPath(item.key), import_node_path5.default.join(this.itemTrashDir, trashName));
     let attachmentsTrashedTo;
     const attachDir = this.attachmentDir(item.key);
     if (await pathExists(attachDir)) {
       const dirName = `${item.key}-${stamp}-attachments`;
-      await import_node_fs4.promises.rename(attachDir, import_node_path4.default.join(this.itemTrashDir, dirName));
+      await import_node_fs5.promises.rename(attachDir, import_node_path5.default.join(this.itemTrashDir, dirName));
       attachmentsTrashedTo = `.trash/items/${dirName}`;
     }
     this.items.delete(item.key);
@@ -39351,7 +39569,7 @@ var Vault = class _Vault {
   async listTrash() {
     let entries = [];
     try {
-      entries = await import_node_fs4.promises.readdir(this.itemTrashDir);
+      entries = await import_node_fs5.promises.readdir(this.itemTrashDir);
     } catch {
       return [];
     }
@@ -39362,7 +39580,7 @@ var Vault = class _Vault {
       if (!match) continue;
       let summary;
       try {
-        const raw = await import_node_fs4.promises.readFile(import_node_path4.default.join(this.itemTrashDir, file2), "utf8");
+        const raw = await import_node_fs5.promises.readFile(import_node_path5.default.join(this.itemTrashDir, file2), "utf8");
         const { data } = parseFrontmatter(raw);
         const value = data.summary;
         if (typeof value === "string") summary = value;
@@ -39384,10 +39602,10 @@ var Vault = class _Vault {
       if (file2.includes("/") || file2.includes("\\") || file2.includes("..")) {
         throw new VaultError(`Expected a filename from listTrash(), got a path: ${file2}`);
       }
-      const source = import_node_path4.default.join(this.itemTrashDir, file2);
+      const source = import_node_path5.default.join(this.itemTrashDir, file2);
       let raw;
       try {
-        raw = await import_node_fs4.promises.readFile(source, "utf8");
+        raw = await import_node_fs5.promises.readFile(source, "utf8");
       } catch {
         throw new VaultError(`Nothing called ${file2} in the trash`);
       }
@@ -39408,11 +39626,11 @@ var Vault = class _Vault {
           `${frontmatter.key} hangs off ${frontmatter.parent}, which is not in the vault. Restore that first.`
         );
       }
-      await import_node_fs4.promises.rename(source, this.itemPath(frontmatter.key));
+      await import_node_fs5.promises.rename(source, this.itemPath(frontmatter.key));
       const stamp = file2.slice(frontmatter.key.length + 1, -3);
-      const attachSource = import_node_path4.default.join(this.itemTrashDir, `${frontmatter.key}-${stamp}-attachments`);
+      const attachSource = import_node_path5.default.join(this.itemTrashDir, `${frontmatter.key}-${stamp}-attachments`);
       if (await pathExists(attachSource)) {
-        await import_node_fs4.promises.rename(attachSource, this.attachmentDir(frontmatter.key));
+        await import_node_fs5.promises.rename(attachSource, this.attachmentDir(frontmatter.key));
       }
       const item = { ...frontmatter, description: body };
       this.items.set(item.key, item);
@@ -39439,7 +39657,7 @@ var Vault = class _Vault {
    * folder, and the desktop calls this before pointing its file watcher there.
    */
   async ensureScratchDir() {
-    await import_node_fs4.promises.mkdir(this.scratchDir, { recursive: true });
+    await import_node_fs5.promises.mkdir(this.scratchDir, { recursive: true });
   }
   /**
    * Every note, newest first. A file that will not parse is skipped and named in
@@ -39448,7 +39666,7 @@ var Vault = class _Vault {
   async listScratch() {
     let entries;
     try {
-      entries = await import_node_fs4.promises.readdir(this.scratchDir);
+      entries = await import_node_fs5.promises.readdir(this.scratchDir);
     } catch (err) {
       if (hasErrorCode(err, "ENOENT")) return { notes: [], errors: [] };
       throw err;
@@ -39457,12 +39675,12 @@ var Vault = class _Vault {
     const errors = [];
     for (const entry of entries) {
       if (!entry.endsWith(".md")) continue;
-      const filePath = import_node_path4.default.join(this.scratchDir, entry);
+      const filePath = import_node_path5.default.join(this.scratchDir, entry);
       try {
-        notes.push(parseScratch(await import_node_fs4.promises.readFile(filePath, "utf8"), entry.slice(0, -3)));
+        notes.push(parseScratch(await import_node_fs5.promises.readFile(filePath, "utf8"), entry.slice(0, -3)));
       } catch (err) {
         if (hasErrorCode(err, "ENOENT")) continue;
-        errors.push(`${toPosixPath(import_node_path4.default.relative(this.root, filePath))}: ${formatZodError(err)}`);
+        errors.push(`${toPosixPath(import_node_path5.default.relative(this.root, filePath))}: ${formatZodError(err)}`);
       }
     }
     notes.sort((a, b) => b.created.localeCompare(a.created) || a.id.localeCompare(b.id));
@@ -39505,7 +39723,7 @@ var Vault = class _Vault {
       const filePath = this.scratchPath(id);
       let raw;
       try {
-        raw = await import_node_fs4.promises.readFile(filePath, "utf8");
+        raw = await import_node_fs5.promises.readFile(filePath, "utf8");
       } catch (err) {
         if (hasErrorCode(err, "ENOENT")) throw new VaultError(`No scratch note ${id}`);
         throw err;
@@ -39580,9 +39798,9 @@ ${text}
   async trashScratchFile(id) {
     const stamp = nowIso().replace(/[:.]/g, "-");
     const file2 = `${id}-${stamp}.md`;
-    await import_node_fs4.promises.mkdir(this.scratchTrashDir, { recursive: true });
+    await import_node_fs5.promises.mkdir(this.scratchTrashDir, { recursive: true });
     try {
-      await import_node_fs4.promises.rename(this.scratchPath(id), import_node_path4.default.join(this.scratchTrashDir, file2));
+      await import_node_fs5.promises.rename(this.scratchPath(id), import_node_path5.default.join(this.scratchTrashDir, file2));
     } catch (err) {
       if (hasErrorCode(err, "ENOENT")) return void 0;
       throw err;
@@ -39592,7 +39810,7 @@ ${text}
   async listTrashedScratch() {
     let entries;
     try {
-      entries = await import_node_fs4.promises.readdir(this.scratchTrashDir);
+      entries = await import_node_fs5.promises.readdir(this.scratchTrashDir);
     } catch {
       return [];
     }
@@ -39603,7 +39821,7 @@ ${text}
       let preview;
       try {
         const note = parseScratch(
-          await import_node_fs4.promises.readFile(import_node_path4.default.join(this.scratchTrashDir, file2), "utf8"),
+          await import_node_fs5.promises.readFile(import_node_path5.default.join(this.scratchTrashDir, file2), "utf8"),
           match[1]
         );
         preview = firstLine(note.text);
@@ -39620,10 +39838,10 @@ ${text}
       if (!match) {
         throw new VaultError(`Expected a filename from listTrashedScratch(), got: ${file2}`);
       }
-      const source = import_node_path4.default.join(this.scratchTrashDir, file2);
+      const source = import_node_path5.default.join(this.scratchTrashDir, file2);
       let note;
       try {
-        note = parseScratch(await import_node_fs4.promises.readFile(source, "utf8"), match[1]);
+        note = parseScratch(await import_node_fs5.promises.readFile(source, "utf8"), match[1]);
       } catch (err) {
         if (hasErrorCode(err, "ENOENT")) throw new VaultError(`Nothing called ${file2} in the scratch trash`);
         throw new VaultError(`${file2} no longer reads as a scratch note: ${formatZodError(err)}`);
@@ -39632,8 +39850,8 @@ ${text}
       if (await pathExists(target)) {
         throw new VaultError(`Scratch note ${note.id} is already on the pad`);
       }
-      await import_node_fs4.promises.mkdir(this.scratchDir, { recursive: true });
-      await import_node_fs4.promises.rename(source, target);
+      await import_node_fs5.promises.mkdir(this.scratchDir, { recursive: true });
+      await import_node_fs5.promises.rename(source, target);
       await this.commit("Restore scratch note from trash");
       return note;
     });
@@ -39790,6 +40008,9 @@ ${text}
    * identity survives even though the human-facing key does not. Anything
    * outside the vault that quoted the old key (an email, a Jira issue) will not
    * be updated; `sync.jiraKey` is left alone because that one is Jira's.
+   *
+   * Refused, before anything is written, while `items/` has a file named for
+   * the project that does not read as one of the items being re-keyed (TV-101).
    */
   async renameProject(oldKey, newKey) {
     return this.freshWrite("all", async () => {
@@ -39813,6 +40034,7 @@ ${text}
           mapping.set(item.key, `${newKey}-${item.key.split("-")[1]}`);
         }
       }
+      await this.assertNoFileLeftBehind(oldKey, mapping);
       await this.allOrNothing(async (undo) => {
         try {
           await this.writeProject(renamed, true);
@@ -39826,7 +40048,7 @@ ${text}
         });
         await this.rekeyItems(mapping, undo);
         const oldPath = this.projectPath(oldKey);
-        await undo.change(oldPath, () => import_node_fs4.promises.rm(oldPath, { force: true }), {
+        await undo.change(oldPath, () => import_node_fs5.promises.rm(oldPath, { force: true }), {
           stop: true,
           stuck: `so nothing else was undone: project ${newKey} holds every item, reference and attachment, and only .counters.json still counts under ${oldKey}, so numbers of items deleted earlier can be handed out again under ${newKey}`
         });
@@ -39842,6 +40064,61 @@ ${text}
       await this.commit(`Rename project ${oldKey} to ${newKey}`);
       return renamed;
     });
+  }
+  /**
+   * Throw if `items/` has a `<PROJECT>-*.md` file, in any case, that does not
+   * itself read as one of the items in `mapping` (TV-101). Most often that is
+   * an item that could not be read or parsed, so the index does not have it. A
+   * rename would leave it under a project that no longer exists, and nothing
+   * would say so. The same goes for a file that declares another key than its
+   * filename, such as a sync client's conflict copy.
+   *
+   * Every such file is read again and compared with what the index holds.
+   * That its key is in the index is not enough: another file may have supplied
+   * it (a readable "Copy of ACME-2.md" beside an ACME-2.md that will not
+   * parse), and the rename would write the copy's text and delete this file.
+   */
+  async assertNoFileLeftBehind(projectKey2, mapping) {
+    let files;
+    try {
+      files = await import_node_fs5.promises.readdir(this.itemsDir);
+    } catch (err) {
+      if (hasErrorCode(err, "ENOENT")) return;
+      throw new VaultError(
+        `Project ${projectKey2} was not renamed, and nothing was changed: the items folder could not be listed, so its items cannot be found (${formatZodError(err)}).`
+      );
+    }
+    const left = [];
+    for (const file2 of files.sort()) {
+      const fileKey = file2.slice(0, -3).toUpperCase();
+      if (!fileKey.startsWith(`${projectKey2}-`) || !file2.endsWith(".md")) continue;
+      try {
+        const { data, body } = parseFrontmatter(await import_node_fs5.promises.readFile(import_node_path5.default.join(this.itemsDir, file2), "utf8"));
+        const parsed = ItemFrontmatterSchema.parse(data);
+        if (parsed.key !== fileKey) {
+          left.push(`items/${file2}: it declares key: ${parsed.key}`);
+        } else if (!mapping.has(fileKey)) {
+          left.push(`items/${file2}: it could not be read at first, but can be now, so try again`);
+        } else if (!(0, import_node_util.isDeepStrictEqual)({ ...parsed, description: body }, this.items.get(fileKey))) {
+          left.push(
+            `items/${file2}: ${fileKey} was loaded with other content, so either another file declares the same key, or this one changed just now and you can try again`
+          );
+        }
+      } catch (err) {
+        if (hasErrorCode(err, "ENOENT")) continue;
+        const [reason] = formatZodError(err).split(/\r?\n/);
+        left.push(`items/${file2}: ${reason.replace(/:$/, "")}`);
+      }
+    }
+    if (!left.length) return;
+    const more = left.length - MAX_FILES_NAMED;
+    throw new VaultError(
+      [
+        `Project ${projectKey2} was not renamed, and nothing was changed. ${left.length} file(s) named for it do not read as its items, and would be lost or left behind. Fix or move each one first, unless it says to try again:`,
+        ...left.slice(0, MAX_FILES_NAMED),
+        ...more > 0 ? [`and ${more} more`] : []
+      ].join("\n")
+    );
   }
   /**
    * Move an item, and everything beneath it, into another project.
@@ -39947,10 +40224,10 @@ ${text}
       for (const member of byDepth) {
         items.push(await this.trashOne(member));
       }
-      await import_node_fs4.promises.mkdir(this.projectTrashDir, { recursive: true });
+      await import_node_fs5.promises.mkdir(this.projectTrashDir, { recursive: true });
       const stamp = nowIso().replace(/[:.]/g, "-");
       const trashName = `${key}-${stamp}.md`;
-      await import_node_fs4.promises.rename(this.projectPath(key), import_node_path4.default.join(this.projectTrashDir, trashName));
+      await import_node_fs5.promises.rename(this.projectPath(key), import_node_path5.default.join(this.projectTrashDir, trashName));
       this.projects.delete(key);
       await this.commit(
         `Trash project ${key}` + (items.length ? ` and ${items.length} item(s)` : "")
@@ -39965,7 +40242,7 @@ ${text}
   async listTrashedProjects() {
     let entries = [];
     try {
-      entries = await import_node_fs4.promises.readdir(this.projectTrashDir);
+      entries = await import_node_fs5.promises.readdir(this.projectTrashDir);
     } catch {
       return [];
     }
@@ -39976,7 +40253,7 @@ ${text}
       if (!match) continue;
       let summary;
       try {
-        const raw = await import_node_fs4.promises.readFile(import_node_path4.default.join(this.projectTrashDir, file2), "utf8");
+        const raw = await import_node_fs5.promises.readFile(import_node_path5.default.join(this.projectTrashDir, file2), "utf8");
         const value = parseFrontmatter(raw).data.name;
         if (typeof value === "string") summary = value;
       } catch {
@@ -39994,10 +40271,10 @@ ${text}
       if (file2.includes("/") || file2.includes("\\") || file2.includes("..")) {
         throw new VaultError(`Expected a filename from listTrashedProjects(), got a path: ${file2}`);
       }
-      const source = import_node_path4.default.join(this.projectTrashDir, file2);
+      const source = import_node_path5.default.join(this.projectTrashDir, file2);
       let raw;
       try {
-        raw = await import_node_fs4.promises.readFile(source, "utf8");
+        raw = await import_node_fs5.promises.readFile(source, "utf8");
       } catch {
         throw new VaultError(`Nothing called ${file2} in the project trash`);
       }
@@ -40011,7 +40288,7 @@ ${text}
       if (this.projects.has(frontmatter.key)) {
         throw new VaultError(`Project ${frontmatter.key} exists again \u2014 restoring would overwrite it`);
       }
-      await import_node_fs4.promises.rename(source, this.projectPath(frontmatter.key));
+      await import_node_fs5.promises.rename(source, this.projectPath(frontmatter.key));
       const project = { ...frontmatter, description: body };
       this.projects.set(project.key, project);
       await this.commit(`Restore project ${project.key} from trash`);
@@ -40188,18 +40465,18 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
     }
     for (const move of attachMoves) {
       if (await pathExists(move.from)) {
-        await import_node_fs4.promises.mkdir(import_node_path4.default.dirname(move.to), { recursive: true });
-        await import_node_fs4.promises.rename(move.from, move.to);
+        await import_node_fs5.promises.mkdir(import_node_path5.default.dirname(move.to), { recursive: true });
+        await import_node_fs5.promises.rename(move.from, move.to);
         undo.moved(move.from, move.to, {
           keepIfLeft: [move.oldPath],
-          kept: `with the attachments of ${import_node_path4.default.basename(move.to)}`,
-          stuck: `where ${import_node_path4.default.basename(move.from)} looks for its attachments`
+          kept: `with the attachments of ${import_node_path5.default.basename(move.to)}`,
+          stuck: `where ${import_node_path5.default.basename(move.from)} looks for its attachments`
         });
       }
     }
     const live = new Set(rewritten.map((i) => this.itemPath(i.key)));
     for (const filePath of vacated) {
-      if (!live.has(filePath)) await undo.change(filePath, () => import_node_fs4.promises.rm(filePath, { force: true }));
+      if (!live.has(filePath)) await undo.change(filePath, () => import_node_fs5.promises.rm(filePath, { force: true }));
     }
     for (const from of mapping.keys()) {
       if (!rewritten.some((i) => i.key === from)) this.items.delete(from);
@@ -40231,7 +40508,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
       const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
         cwd: this.root
       });
-      repoRoot = import_node_path4.default.resolve(stdout.trim());
+      repoRoot = import_node_path5.default.resolve(stdout.trim());
       isRepo = true;
     } catch {
       isRepo = false;
@@ -40311,7 +40588,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
       return { outcome: "needs-identity" };
     }
     try {
-      const attributes = import_node_path4.default.join(this.root, ".gitattributes");
+      const attributes = import_node_path5.default.join(this.root, ".gitattributes");
       if (!await pathExists(attributes)) await writeFileAtomic(attributes, "* text eol=lf\n");
       if (!status.isRepo || nested) await git(["init", "-q"]);
       if (identity) {
@@ -40365,23 +40642,309 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
     if (query.project && !PROJECT_KEY_RE.test(query.project)) {
       return { entries: [], hasMore: false };
     }
-    const paths = query.key ? [`items/${query.key}.md`] : query.project ? [
-      `items/${query.project}-*.md`,
-      `projects/${query.project}.md`,
-      `.trash/items/${query.project}-*.md`
-    ] : ["items", "projects", ".trash/items", SCRATCH_DIR, `.trash/${SCRATCH_DIR}`];
-    const args = [
-      "-c",
-      "core.quotepath=false",
+    try {
+      if (query.key) return await this.itemHistory(query.key, offset, limit);
+      const paths = query.project ? [
+        `items/${query.project}-*.md`,
+        `projects/${query.project}.md`,
+        `.trash/items/${query.project}-*.md`
+      ] : ["items", "projects", ".trash/items", SCRATCH_DIR, `.trash/${SCRATCH_DIR}`];
+      const stdout = await this.readPatches([
+        // Paths from the vault's folder, not from the top of the repository it
+        // may be a folder in. Otherwise no path in a nested vault is an item's.
+        "--relative",
+        // Git's default 50% rename threshold, deliberately not tightened. Trash
+        // and restore show up as R100 pairs between items/ and .trash/items/,
+        // but a project rename scores only 57–75% because the key is rewritten
+        // inside the file too.
+        "-M",
+        `--skip=${offset}`,
+        // The +1 is how hasMore is learned, with no second rev-list --count.
+        "-n",
+        String(limit + 1),
+        "--",
+        ...paths
+      ]);
+      const entries = parseGitLog(stdout);
+      return { entries: entries.slice(0, limit), hasMore: entries.length > limit };
+    } catch {
+      return { entries: [], hasMore: false };
+    }
+  }
+  /**
+   * One item's page: find its commits, then read the patches of the page only.
+   *
+   * Not `git log --follow`, which cannot do this. It follows copies as well as
+   * renames, so it lists a similar item's changes; it counts every commit in
+   * the vault for `--skip`, so pages repeat; and it loses an item whose re-key
+   * rewrote more than half the file (TV-112).
+   */
+  async itemHistory(key, offset, limit) {
+    const commits = await this.itemCommits(key, offset + limit + 1);
+    const page = commits.slice(offset, offset + limit);
+    if (page.length === 0) return { entries: [], hasMore: false };
+    for (const commit of page) {
+      if (commit.status !== "D") continue;
+      const added = await this.itemFilesIn(commit.hash, "A", commit.path);
+      const to = await this.sameItem(
+        commit.before,
+        added.map((c) => ({ blob: c.after, path: c.path }))
+      );
+      if (to) commit.to = to.path;
+    }
+    return { entries: await this.readItemPatches(page), hasMore: commits.length > offset + limit };
+  }
+  /**
+   * The commits that changed one item, newest first, until there are `want` of
+   * them or the item starts.
+   *
+   * Takes a `git log` of the item's path for each path it has had. Where that
+   * path was added, the item either starts or came from a file the same commit
+   * deleted, and the `id` in the two files says which. The `id` is the one
+   * field that survives a re-key, and the vault gives every item its own.
+   *
+   * There is no limit on this but `want`: each path adds at least one commit
+   * to the list and costs two git runs, plus one for every ID_BATCH item files
+   * deleted in the commit that moved it. One more finds the file as it is now.
+   *
+   * It throws when any git run fails. A short list would say that the item
+   * starts where the reading stopped.
+   */
+  async itemCommits(key, want) {
+    const commits = [];
+    let file2 = `items/${key}.md`;
+    let since = [];
+    let tip;
+    while (file2 !== void 0) {
+      const pathspec = file2;
+      file2 = void 0;
+      const log = await this.itemLog(pathspec, since, tip, want - commits.length);
+      for (const [i, change] of log.entries()) {
+        const { hash: hash2, status, before, path: at } = change;
+        const commit = { hash: hash2, status, before, path: at };
+        commits.push(commit);
+        if (commits.length === want) return commits;
+        if (status !== "A") continue;
+        const deleted = (await this.itemFilesIn(hash2, "D", at)).map((c) => ({
+          blob: c.before,
+          path: c.path
+        }));
+        const older = log[i + 1];
+        const source = await this.sameItem(change.after, [
+          ...deleted,
+          // The same item under the same path before that: removed and put
+          // back by a later commit, or added on two branches since merged, as a
+          // squash merge or a cherry-pick does.
+          ...older ? [{ blob: older.status === "D" ? older.before : older.after, path: at }] : []
+        ]);
+        if (source?.path === at || !source && older?.own) continue;
+        if (!source) return commits;
+        commit.from = source.path;
+        file2 = `:(top,literal)${source.path}`;
+        since = [`${hash2}^`];
+        tip = source.blob;
+        break;
+      }
+    }
+    return commits;
+  }
+  /**
+   * The commits that changed the file at one path, newest first, at least
+   * `want` of them if there are that many, without those of another item that
+   * had the same path. Two branches that each create an item can give both the
+   * same key, and after a merge the log of that path holds both.
+   *
+   * `own` is set on a commit whose file holds an `id` known to be the item's.
+   *
+   * `tip` is the file's blob where the log starts. Not given for the first
+   * path, where it is looked up, and stays undefined for a key that is not live.
+   */
+  async itemLog(pathspec, since, tip, want) {
+    for (const limit of [["-n", String(want)], []]) {
+      const stdout = await this.readGit([
+        "log",
+        "--no-color",
+        "--no-follow",
+        "--no-renames",
+        "--no-merges",
+        "--full-history",
+        // Not by date, git's default: a clock that was behind on one of two
+        // merged branches would list an edit after the item's creation, where
+        // the reading stops.
+        "--topo-order",
+        "--raw",
+        "-z",
+        "--no-abbrev",
+        `--format=${HISTORY_RAW_FORMAT}`,
+        ...limit,
+        ...since,
+        "--",
+        pathspec
+      ]);
+      const log = parseRawLog(stdout.toString("utf8"));
+      if (log.length === 0) return log;
+      if (since.length === 0 && tip === void 0) {
+        const now = await this.readGit(["ls-tree", "-z", "HEAD", "--", pathspec]);
+        tip = /^\d+ blob ([0-9a-f]+)\t/.exec(now.toString("utf8"))?.[1];
+      }
+      const newest = log[0];
+      const oneLine = (tip === void 0 ? newest.status === "D" : newest.after === tip) && log.every((c, i) => {
+        const older = log[i + 1];
+        return !older || c.status !== "A" && c.before === older.after;
+      });
+      if (oneLine) return log;
+      const whole = limit.length === 0 || log.length < want;
+      const item = tip ?? log.find((c) => c.status === "D")?.before;
+      if (item === void 0 && !whole) continue;
+      const ids = await this.itemIds([
+        ...item === void 0 ? [] : [item],
+        ...log.flatMap((c) => [c.before, c.after]).filter((blob) => !/^0+$/.test(blob))
+      ]);
+      const idOf = (c) => ids.get(c.status === "D" ? c.before : c.after);
+      const id = item === void 0 ? idOf(newest) : ids.get(item);
+      if (id === void 0) return log;
+      const own2 = /* @__PURE__ */ new Set([id]);
+      for (let size = 0; size !== own2.size; ) {
+        size = own2.size;
+        for (const c of log) {
+          const [was, is] = [ids.get(c.before), ids.get(c.after)];
+          if (was === void 0 || is === void 0) continue;
+          if (own2.has(was) || own2.has(is)) own2.add(was).add(is);
+        }
+      }
+      const marked = log.map((c) => ({ ...c, own: own2.has(idOf(c) ?? "") }));
+      const mine = marked.filter((c) => c.own || idOf(c) === void 0);
+      if (!whole) {
+        if (mine.length === log.length) return mine;
+        continue;
+      }
+      return mine.some((c) => c.status === "A") ? mine : log.map((c) => ({ ...c, own: idOf(c) !== void 0 }));
+    }
+    return [];
+  }
+  /** The `id` in each of these item files, undefined where none can be read. */
+  async itemIds(blobs) {
+    const decoder = new TextDecoder();
+    const ids = /* @__PURE__ */ new Map();
+    const all = [...new Set(blobs)];
+    for (let at = 0; at < all.length; at += ID_BATCH) {
+      const batch = all.slice(at, at + ID_BATCH);
+      const files = parseBlobBatch(
+        await this.readGit(["cat-file", "--batch"], { input: `${batch.join("\n")}
+` })
+      );
+      for (const blob of batch) {
+        const bytes = files.get(blob);
+        if (bytes === void 0) throw new VaultError(`git has no blob ${blob}`);
+        ids.set(blob, itemIdOf(decoder.decode(bytes)));
+      }
+    }
+    return ids;
+  }
+  /**
+   * The item files, live or in the trash, that one commit added or deleted, the
+   * likeliest other end of a move from or to `path` first.
+   *
+   * From the whole repository, those in the same vault folder first. The folder
+   * itself can move, and then an item's file goes from one to the other.
+   */
+  async itemFilesIn(hash2, status, path7) {
+    const stdout = await this.readGit([
+      "diff-tree",
+      "--root",
+      "-r",
+      "--no-commit-id",
+      "--no-renames",
+      "--no-abbrev",
+      "--raw",
+      "-z",
+      `--diff-filter=${status}`,
+      hash2
+    ]);
+    const files = parseRawLog(stdout.toString("utf8")).filter((c) => splitItemPath(c.path));
+    const folder = splitItemPath(path7)?.folder;
+    const here = (c) => splitItemPath(c.path)?.folder === folder;
+    return [
+      ...likeliestFirst(path7, files.filter(here)),
+      ...likeliestFirst(path7, files.filter((c) => !here(c)))
+    ];
+  }
+  /** The first of `candidates` holding the same `id` as the item file `blob`. */
+  async sameItem(blob, candidates) {
+    const decoder = new TextDecoder();
+    let id;
+    let unread;
+    for (let at = 0; at < candidates.length; at += ID_BATCH) {
+      const batch = candidates.slice(at, at + ID_BATCH);
+      const blobs = [...at === 0 ? [blob] : [], ...batch.map((c) => c.blob)];
+      const files = parseBlobBatch(
+        await this.readGit(["cat-file", "--batch"], { input: `${blobs.join("\n")}
+` })
+      );
+      if (at === 0) {
+        const own2 = files.get(blob);
+        if (own2 === void 0) throw new VaultError(`git has no blob ${blob}`);
+        id = itemIdOf(decoder.decode(own2));
+      }
+      const wanted = id;
+      if (!wanted) return void 0;
+      const found = batch.find((c) => {
+        const bytes = files.get(c.blob);
+        if (bytes === void 0) {
+          unread = c.blob;
+          return false;
+        }
+        const text = decoder.decode(bytes);
+        return text.includes(wanted) && itemIdOf(text) === wanted;
+      });
+      if (found) return found;
+    }
+    if (unread) throw new VaultError(`git has no blob ${unread}`);
+    return void 0;
+  }
+  /** The patches of these commits, in this order, each with the item's file only. */
+  async readItemPatches(commits) {
+    const paths = new Set(commits.flatMap((c) => [c.path, c.from ?? c.path, c.to ?? c.path]));
+    const stdout = await this.readPatches([
+      "--no-walk=unsorted",
+      "--no-follow",
+      // As good as "always a rename". Which file became which is already known
+      // from the id, and only those paths are given, so a re-key that rewrote
+      // most of the file still reads as one.
+      "-M01%",
+      ...commits.map((c) => c.hash),
+      "--",
+      ...[...paths].map((p) => `:(top,literal)${p}`)
+    ]);
+    const folders = new Map(commits.map((c) => [c.hash, splitItemPath(c.path)?.folder ?? ""]));
+    const toVaultPath = (p, hash2) => {
+      const folder = folders.get(hash2) ?? "";
+      return p.startsWith(folder) ? p.slice(folder.length) : import_node_path5.default.posix.relative(folder, p);
+    };
+    const byHash = new Map(parseGitLog(stdout, toVaultPath).map((entry) => [entry.hash, entry]));
+    const entries = [];
+    for (const commit of commits) {
+      const entry = byHash.get(commit.hash);
+      if (!entry) throw new VaultError(`git did not return commit ${commit.hash}`);
+      const [now, from] = (commit.to ? [commit.to, commit.path] : [commit.path, commit.from]).map((p) => p && toVaultPath(p, commit.hash));
+      const own2 = entry.files.find((f) => f.path === now && f.fromPath === from);
+      if (own2) entries.push({ ...entry, files: [own2] });
+      else if (commits.length > 1) entries.push(...await this.readItemPatches([commit]));
+      else entries.push(entry);
+    }
+    return entries;
+  }
+  /** Run `git log --patch` with these arguments, for `parseGitLog` to read. */
+  async readPatches(args) {
+    const read = [
       "log",
       "--no-color",
       "--no-ext-diff",
       "--no-textconv",
-      // Git's default 50% rename threshold, deliberately not tightened. Trash
-      // and restore show up as R100 pairs between items/ and .trash/items/, but
-      // a project rename scores only 57–75% because the key is rewritten inside
-      // the file too — and that is the one operation --follow most needs to see.
-      "-M",
+      // The prefixes history.ts takes off again, whatever the user's own
+      // diff.srcPrefix or diff.noprefix says.
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
       // With this much context the single hunk spans the whole file, so
       // history.ts can rebuild both sides byte-for-byte and run the real
       // frontmatter parser over them. Exact for multi-line YAML and the nested
@@ -40390,28 +40953,30 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
       "--patch",
       "--unified=1000",
       `--format=${HISTORY_LOG_FORMAT}`,
-      `--skip=${offset}`,
-      // The +1 is how hasMore is learned, with no second rev-list --count.
-      "-n",
-      String(limit + 1),
-      // --follow needs exactly one pathspec, so it is only available per item.
-      ...query.key ? ["--follow"] : [],
-      "--",
-      ...paths
+      ...args
     ];
-    try {
-      const { stdout } = await execFileAsync("git", args, {
-        cwd: this.root,
-        // execFile defaults to 1 MB and fails as a silent truncation rather
-        // than an error. Cheap insurance the measurements say we will not need.
-        maxBuffer: 32 * 1024 * 1024,
-        windowsHide: true
-      });
-      const entries = parseGitLog(stdout);
-      return { entries: entries.slice(0, limit), hasMore: entries.length > limit };
-    } catch {
-      return { entries: [], hasMore: false };
+    return (await this.readGit(read, { maxBuffer: 32 * 1024 * 1024 })).toString("utf8");
+  }
+  /**
+   * Run one git command that only reads, and return what it printed. Throws
+   * when it fails: `history()` decides what a failed read looks like, so that
+   * several runs behind one page cannot fail in different ways.
+   */
+  async readGit(args, { input: input2, maxBuffer = Number.POSITIVE_INFINITY } = {}) {
+    const running = execFileAsync("git", [...HISTORY_CONFIG, ...args], {
+      cwd: this.root,
+      encoding: "buffer",
+      // execFile's own default is 1 MB, and a read that passes the limit fails.
+      // None by default: these are lists of files, and at most ID_BATCH item
+      // files at a time, however large each of them is.
+      maxBuffer,
+      windowsHide: true
+    });
+    if (input2 !== void 0) {
+      running.child.stdin?.on("error", () => void 0);
+      running.child.stdin?.end(input2);
     }
+    return (await running).stdout;
   }
   // ------------------------------------------------------------ validation
   assertParentValid(childType, parentKey, selfKey) {
@@ -40642,7 +41207,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
    */
   async readCounters() {
     try {
-      return JSON.parse(await import_node_fs4.promises.readFile(this.countersPath, "utf8"));
+      return JSON.parse(await import_node_fs5.promises.readFile(this.countersPath, "utf8"));
     } catch {
       return {};
     }
@@ -40735,6 +41300,16 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
 };
 var MAX_KEY_ATTEMPTS = 20;
 var MAX_LOAD_ATTEMPTS = 3;
+function parseItemFile(raw) {
+  const { data, body } = parseFrontmatter(raw);
+  const value = { ...ItemFrontmatterSchema.parse(data), description: body };
+  return { value, unknown: unknownFrontmatterKeys("item", data) };
+}
+function parseProjectFile(raw) {
+  const { data, body } = parseFrontmatter(raw);
+  const value = { ...ProjectSchema.parse(data), description: body };
+  return { value, unknown: unknownFrontmatterKeys("project", data) };
+}
 function replacedKeys(before, now) {
   const keys = [];
   for (const key of /* @__PURE__ */ new Set([...before.keys(), ...now.keys()])) {
@@ -40944,7 +41519,7 @@ function listEveryItem(vault2, filter = {}) {
 }
 
 // packages/core/src/jira.ts
-var import_node_fs5 = require("node:fs");
+var import_node_fs6 = require("node:fs");
 var import_yaml2 = __toESM(require_dist2(), 1);
 
 // packages/core/src/description.ts
@@ -41655,7 +42230,7 @@ var JiraMapSchema = external_exports.object({
 async function loadJiraMap(filePath) {
   let raw;
   try {
-    raw = await import_node_fs5.promises.readFile(filePath, "utf8");
+    raw = await import_node_fs6.promises.readFile(filePath, "utf8");
   } catch {
     throw new Error(
       `No Jira mapping found at ${filePath}. Copy jira-map.example.yaml and fill in your instance's field IDs.`
@@ -41986,19 +42561,38 @@ function itemDependencies(vault2, key) {
 }
 
 // packages/core/src/version.generated.ts
-var VERSION = "0.13.1";
+var VERSION = "0.14.0";
 
 // packages/core/src/mcp-server.ts
-var import_node_path5 = __toESM(require("node:path"), 1);
+var import_node_buffer = require("node:buffer");
+var import_node_fs7 = require("node:fs");
+var import_node_path6 = __toESM(require("node:path"), 1);
 var VAULT_DIR = process.env.VAULT_DIR ?? process.argv[2] ?? "./vault";
+var PROTOCOL_PATH = import_node_path6.default.resolve(VAULT_DIR, "PROTOCOL.md");
 var CHARACTER_LIMIT = 24e3;
 var BULK_MAX = 200;
 var linkType = external_exports.enum(["url", "file", "folder", "item", "outlook", "note"]);
+function readProtocol() {
+  if (!(0, import_node_fs7.lstatSync)(PROTOCOL_PATH, { throwIfNoEntry: false })) return void 0;
+  if (!(0, import_node_fs7.statSync)(PROTOCOL_PATH).isFile()) return void 0;
+  const bytes = (0, import_node_fs7.readFileSync)(PROTOCOL_PATH);
+  if (!(0, import_node_buffer.isUtf8)(bytes)) throw new Error("the file is not valid UTF-8. Save it as UTF-8.");
+  return bytes.toString("utf8");
+}
+function protocolParagraph() {
+  try {
+    if (!readProtocol()?.trim()) return "";
+  } catch {
+  }
+  return `This vault has rules for agents. Before you first write to it, read ${PROTOCOL_PATH}, unless its text is already in this conversation. If you cannot read that file, vault_get_protocol returns the same text.
+
+`;
+}
 function buildInstructions() {
   const git = process.env.VAULT_GIT === "1";
   return `A local todo vault of markdown files, one per item, grouped into projects.
 
-Read before you write. Keys are assigned by the vault, never chosen; projects must exist before an item can go in one; parent items are type-checked. Call vault_list_projects first when you do not already know the shape of the vault.
+${protocolParagraph()}Read before you write. Keys are assigned by the vault, never chosen; projects must exist before an item can go in one; parent items are type-checked. Call vault_list_projects first when you do not already know the shape of the vault.
 
 A good item. A summary in the imperative naming the outcome, not the activity. A category reused from the vocabulary already in the vault rather than a new one invented for this item. A reporter whenever the request names who asked. And one of: a dueDate, a cadence, or an explicit decision that it has no deadline \u2014 an item with none of the three tends to be one nobody meant.
 
@@ -42345,6 +42939,41 @@ Don't use when: you already know your item \u2014 vault_get_item it.`,
       }
     };
     return ok2(payload, primeLine(start));
+  })
+);
+server.registerTool(
+  "vault_get_protocol",
+  {
+    title: "Read the vault's rules for agents",
+    description: `Return the text of PROTOCOL.md at the top of the vault: this vault's own rules for agents, such as how to claim, comment and hand off. It reads only that file, from disk on each call, and writes nothing.
+
+Args: none
+
+Returns: the file's exact text and nothing else. When the vault has no PROTOCOL.md, or it is empty, a sentence saying so (not an error). When the file is there but cannot be read as UTF-8 text, an error with the reason.
+
+Use when: you are about to write to this vault for the first time and its rules are not already in the conversation.
+Don't use when: you have already read PROTOCOL.md.`,
+    inputSchema: strictArgs({}),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  guard(async () => {
+    const reply = (text2) => ({ content: [{ type: "text", text: text2 }] });
+    let text;
+    try {
+      text = readProtocol();
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new VaultError(
+        `This vault has a PROTOCOL.md, but it could not be read, so its rules for agents are unknown. ${PROTOCOL_PATH}: ${reason}`
+      );
+    }
+    if (text === void 0) {
+      return reply(`This vault has no PROTOCOL.md (looked for ${PROTOCOL_PATH}), so it sets no rules of its own for agents.`);
+    }
+    if (!text.trim()) {
+      return reply(`This vault's PROTOCOL.md is empty (${PROTOCOL_PATH}), so it sets no rules of its own for agents.`);
+    }
+    return reply(text);
   })
 );
 function primeLine(start) {
@@ -43014,6 +43643,8 @@ server.registerTool(
 
 This is the one operation that changes item keys, which are otherwise issued once and never reused. Item numbers and every item's stable 'id' are preserved, and sync.jiraKey is untouched. Anything OUTSIDE the vault that quoted an old key \u2014 an email, a Jira issue, a document \u2014 will not be updated. Say so when reporting the result.
 
+Refused, with nothing changed, while the project has an item file that cannot be read. The error names each file; fix those first.
+
 Args:
   - from (string, required): current project key
   - to (string, required): new key, 2-10 uppercase letters/digits
@@ -43451,7 +44082,7 @@ Don't use when: you want the items themselves \u2014 use vault_list_items.`,
   },
   guard(async ({ project, includeDone, mapPath }) => {
     await vault.load();
-    const map2 = await loadJiraMap(mapPath ?? import_node_path5.default.join(vault.root, "jira-map.yaml"));
+    const map2 = await loadJiraMap(mapPath ?? import_node_path6.default.join(vault.root, "jira-map.yaml"));
     const items = listEveryItem(vault, { project, open: includeDone ? void 0 : true });
     const plan = buildPushPlan(items, map2, vault);
     return ok2(plan, `${plan.drafts.length} issue(s) would be created in ${plan.jiraProjectKey}.`);

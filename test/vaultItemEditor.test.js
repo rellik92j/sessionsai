@@ -17,7 +17,7 @@ const { VaultService } = require(HOST);
 const rules = require(RULES);
 
 const ui = { panels: [], warnings: [], ran: [], pick: undefined, input: undefined, confirm: undefined };
-const { VaultTab, VaultView, VAULT_ROW_MENU, OPEN_VAULT_ITEM_COMMAND, ROW_PICKER_CONTEXT, SESSION_PICKER_CONTEXT, ITEM_PICKER_CONTEXT, FOCUS_ITEM_PANEL_COMMAND, RowPickers, menuWebview, VaultItemPanels, VaultItemEditor } = withFakeVscode(ui, () => ({
+const { VaultTab, VaultView, VAULT_ROW_MENU, OPEN_VAULT_ITEM_COMMAND, ROW_PICKER_CONTEXT, SESSION_PICKER_CONTEXT, ITEM_PICKER_CONTEXT, FOCUS_ITEM_PANEL_COMMAND, RowPickers, menuWebview, VaultItemPanels, VaultItemEditor, KEYBOARD_SETTLES_MS } = withFakeVscode(ui, () => ({
   ...require('../out/vaultTab'),
   ...require('../out/rowPickers'),
   ...require('../out/vaultRowMenu'),
@@ -619,8 +619,8 @@ test('from the sidebar, the keyboard is asked for once the user has chosen and a
       ['a name typed, then a question', 'assignee', 'SA-3', { pick: other, input: did('box', 'second-agent'), confirm: yes }, [...picker, ...box, 'keyboard', 'question', 'keyboard', 'read', 'write']],
       ['the question given up', 'assignee', 'SA-3', { pick: pick((r) => r.value === null), confirm: did('question') }, [...picker, 'keyboard', 'question', 'keyboard']],
       ['the labels given up', 'labels', 'SA-1', { pick: did('picker') }, picker],
-      ['labels ticked', 'labels', 'SA-1', { pick: did('picker', () => []) }, [...picker, 'keyboard', 'write']],
-      ['a new label', 'labels', 'SA-1', { pick: newLabel, input: did('box', 'fresh') }, [...picker, ...box, 'keyboard', 'write']],
+      ['labels ticked', 'labels', 'SA-1', { pick: did('picker', () => []) }, [...picker, 'keyboard', 'read', 'write']],
+      ['a new label', 'labels', 'SA-1', { pick: newLabel, input: did('box', 'fresh') }, [...picker, ...box, 'keyboard', 'read', 'write']],
       ['a new label given up', 'labels', 'SA-1', { pick: newLabel, input: did('box') }, [...picker, ...box]],
       ['a status', 'status', 'SA-1', { pick: pick((r) => r.status === 'in_progress') }, [...picker, 'keyboard', 'read', 'write']],
     ]) {
@@ -631,13 +631,23 @@ test('from the sidebar, the keyboard is asked for once the user has chosen and a
     assert.deepEqual(ui.warnings, []);
 
     // Another writer moves the item while the status picker is open: the picker that asks again is one more.
+    // It waits until the page has the keyboard VS Code is still handing on, which would close it (SA-526).
     let asked = 0;
+    let gaveBack;
+    ui.run = (id) => void (id === 'claudeSessions.vault.focus' && (gaveBack = performance.now()));
     ui.pick = did('picker', async (rows) => {
-      if (asked++) return undefined;
+      if (asked++) {
+        const waited = performance.now() - gaveBack;
+        assert.ok(waited >= KEYBOARD_SETTLES_MS - 20, `the picker opened again after ${waited} ms`);
+        return undefined;
+      }
       await byAnotherWriter(s.root, (svc) => svc.transition('SA-1', 'blocked'));
       return rows.find((r) => r.status === 'done');
     });
     await s.menu('status', 'SA-1');
+    assert.equal(asked, 2);
+    assert.deepEqual(ui.warnings, []);
+    ui.run = undefined;
     assert.deepEqual(s.steps(), [...picker, 'keyboard', 'read', ...picker]);
 
     // Hidden while the picker was open: asking for the keyboard would show the view again.

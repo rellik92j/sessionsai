@@ -46,11 +46,25 @@ export type Outcome = { outcome: 'saved'; item?: Item } | { outcome: 'cancelled'
 export const SAVED: Outcome = { outcome: 'saved' };
 export const CANCELLED: Outcome = { outcome: 'cancelled' };
 
+/**
+ * How long after a webview was given the keyboard a picker may open. VS Code hands the keyboard on to the page about 50 ms
+ * after the command that asked for it is done, and a picker closes when the page takes the keyboard from it.
+ */
+export const KEYBOARD_SETTLES_MS = 250;
+
 /** What a picker opens from: the item, and the assignees and labels the vault has. */
 export interface PickStart {
   item: Pick<Item, 'status' | 'priority' | 'assignee' | 'labels'>;
   known: KnownValues;
 }
+
+/** `item`, with what the vault in memory has. That is worked out only when read, since going through a big vault takes a moment. */
+const withKnown = (item: Item, host: AgentVaultHost): { item: Item; known: KnownValues } => ({
+  item,
+  get known() {
+    return knownValues(host.items());
+  },
+});
 
 /** The panel or list an edit was asked for in. */
 export interface EditFrom {
@@ -133,6 +147,9 @@ export class VaultItemEditor {
 
 /** One edit of one item, from its start to its write. */
 export class ItemEdit {
+  /** When `chosen()` last gave the keyboard back, on `performance.now()`'s clock. */
+  private focusedAt = -Infinity;
+
   /** `root` is the folder of the vault the edit began in, the only one it may write to. */
   constructor(
     private readonly key: string,
@@ -153,6 +170,15 @@ export class ItemEdit {
   private async chosen(): Promise<void> {
     if (this.from?.pickers) {
       await this.from.focus();
+      this.focusedAt = performance.now();
+    }
+  }
+
+  /** Before a picker that follows `chosen()`: waits until the page can't take the keyboard from it any more. */
+  private async keyboardSettled(): Promise<void> {
+    const left = this.focusedAt + KEYBOARD_SETTLES_MS - performance.now();
+    if (left > 0) {
+      await new Promise((resolve) => setTimeout(resolve, left));
     }
   }
 
@@ -188,7 +214,8 @@ export class ItemEdit {
   /** The item, and what the vault has, as they are on disk now; throws when the item is gone, or the vault is another one. */
   async current(): Promise<{ item: Item; known: KnownValues }> {
     this.checkVault();
-    const { item, items } = await this.deps.host.fresh(this.key).catch((err) => {
+    const { host } = this.deps;
+    const { item } = await host.fresh(this.key).catch((err) => {
       // A vault let go of during the read fails it: say the folder changed when that is why.
       this.checkVault();
       throw err;
@@ -197,7 +224,7 @@ export class ItemEdit {
     if (!item) {
       throw new Error(`${this.key} is no longer in the vault.`);
     }
-    return { item, known: knownValues(items) };
+    return withKnown(item, host);
   }
 
   /** The item, and what the vault has, as core last had them in memory; undefined when it has no such item. */
@@ -208,20 +235,14 @@ export class ItemEdit {
     if (!item) {
       return undefined;
     }
-    return {
-      item,
-      // Going through every item takes a moment in a big vault, so only for the pickers that offer these.
-      get known() {
-        return knownValues(host.items());
-      },
-    };
+    return withKnown(item, host);
   }
 
   /**
    * Shows the picker and writes the choice. It opens at once, from `start` when given and otherwise from the item in
    * memory (SA-514); only an item memory does not have is read from disk first, which says it is gone. Memory can be
-   * behind the disk, so the item is read again after the choice, to ask about what another writer changed; labels need
-   * no question, since core adds and removes them on the item as it is on disk.
+   * behind the disk, so the item is read again after the choice, to ask about what another writer changed. Labels need
+   * no question, since core adds and removes them on the item as it is on disk, but are not written unless it can be read.
    */
   async pick(op: PickOp, start?: PickStart): Promise<Outcome> {
     const from = start ?? this.inMemory() ?? (await this.current());
@@ -278,6 +299,7 @@ export class ItemEdit {
       if (now.status !== item.status) {
         void vscode.window.showInformationMessage(`${this.key} moved to ${statusWord(now.status)} while the picker was open. Nothing was changed: pick again.`);
         item = now;
+        await this.keyboardSettled();
         continue;
       }
       return { outcome: 'saved', item: await this.write(() => this.deps.host.transition(this.key, picked.status)) };
@@ -357,7 +379,7 @@ export class ItemEdit {
       }
       next = c.value;
     }
-    if (base && next !== base && !(await this.confirm(`${base} holds ${this.key}. ${next ? `Reassign it to ${next}` : 'Unassign it'}?`, next ? 'Reassign' : 'Unassign'))) {
+    if (base && next !== base && !(await this.ask(`${base} holds ${this.key}. ${next ? `Reassign it to ${next}` : 'Unassign it'}?`, next ? 'Reassign' : 'Unassign'))) {
       return CANCELLED;
     }
     const now = (await this.current()).item;
@@ -430,11 +452,25 @@ export class ItemEdit {
     if (!add.length && !remove.length) {
       return CANCELLED;
     }
+    // Nothing to compare: this refuses an item that is gone or can't be read, which core would write from its old copy.
+    await this.current();
     return { outcome: 'saved', item: await this.write(() => this.deps.host.updateItem(this.key, { ...(add.length ? { addLabels: add } : {}), ...(remove.length ? { removeLabels: remove } : {}) })) };
   }
 
-  /** A modal question with one action besides Cancel; true when the action was chosen. */
+  /**
+   * A question whose answer is followed by the write, see `ask()`. The item is read again once it is agreed to, since the
+   * question can have been open for any time: an item gone or unreadable by now is refused, not written from an old copy.
+   */
   async confirm(message: string, action: string, detail?: string): Promise<boolean> {
+    if (!(await this.ask(message, action, detail))) {
+      return false;
+    }
+    await this.current();
+    return true;
+  }
+
+  /** A modal question with one action besides Cancel; true when the action was chosen. */
+  private async ask(message: string, action: string, detail?: string): Promise<boolean> {
     const left = this.from?.left?.() ?? false;
     const answer = await vscode.window.showWarningMessage(message, { modal: true, ...(detail ? { detail } : {}) }, action);
     if (!left) {

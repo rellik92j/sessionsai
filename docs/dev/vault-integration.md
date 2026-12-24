@@ -117,8 +117,8 @@ The Electron-specific part is small and has a VS Code counterpart for each piece
 
 `packages/core/src/mcp-server.ts` is a stdio MCP server (`McpServer` from `@modelcontextprotocol/sdk`). It opens the
 vault named by `VAULT_DIR` (or its first argument, or `./vault`), commits each write when `VAULT_GIT=1`, and
-registers 36 `vault_*` tools and an item resource. Its `instructions` block is built at start-up because it reports
-whether git is on. Stdio is deliberate: a comment there warns that an HTTP transport would bring the SDK's `hono`
+registers 36 `vault_*` tools (37 since v0.14.0, with `vault_get_protocol`) and an item resource. Its `instructions` block
+is built at start-up because it reports whether git is on and, since v0.14.0, names the vault's `PROTOCOL.md` if it has one. Stdio is deliberate: a comment there warns that an HTTP transport would bring the SDK's `hono`
 dependencies into the running code.
 
 It is started by each client, once per session. On this machine the user's Claude Code config (`~/.claude.json`)

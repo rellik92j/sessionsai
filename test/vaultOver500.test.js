@@ -81,9 +81,8 @@ test('every item is in the snapshot, the fresh read, the ready set and the group
   assertEveryItem((await host.service.snapshot()).items, "core's snapshot()");
   const snapshot = await firstSnapshot();
   assertEveryItem(snapshot.items, 'snapshot()');
-  const fresh = await host.fresh(LAST);
-  assert.equal(fresh.item?.key, LAST);
-  assertEveryItem(fresh.items, 'fresh()');
+  assert.equal((await host.fresh(LAST)).item?.key, LAST);
+  assertEveryItem(host.items(), 'items() after a fresh read');
 
   const view = buildVaultView(snapshot, host.ready(), (k) => host.dependencies(k), host.rules());
   const counts = Object.fromEntries(view.groups.map((g) => [g.status, g.rows.length]));
