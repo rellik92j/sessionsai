@@ -993,7 +993,8 @@ export type LivePiece =
       /**
        * Sent with Send now while a turn ran (SA-136): written to the process at once, out of the chat's queue. Claude Code
        * takes it into the running turn at the next tool result, or runs it as a turn of its own after the `result` (doc
-       * section 1). It can no longer be edited or removed. Until it has a uuid, Claude has not taken it in yet.
+       * section 1). It can no longer be edited or removed. Until it has a uuid, Claude has not taken it in yet. Also set on
+       * one sent the ordinary way that the log showed a running turn took in (claimLogged).
        */
       early?: boolean;
       expire?: boolean;
@@ -1661,16 +1662,22 @@ export class LiveChat {
 
   /**
    * The process is gone: takes back the message last sent the ordinary way when it never ran, and says whether it did
-   * (SA-533). It then waited behind a turn Claude Code started by itself (doc section 1a). What the running turn
-   * replayed tells, or the one that just ended. With no replay yet, the log does (notLogged): a prompt is logged as
-   * its turn starts. When that cannot tell either, the message is taken to have run.
+   * (SA-533). It then waited behind a turn Claude Code started by itself (doc section 1a). A record of it in the log
+   * says that it was taken in, though the process died before its replay or its turn's `init` was read. Without one,
+   * what the running turn replayed tells, or the turn that just ended. With no replay yet, that the log lacks it does: a
+   * prompt is logged as its turn starts. When none of these can tell, the message is taken to have run.
    *
    * A process that died before its prompt's record was written also gives the prompt back: the session does not have it.
    */
   takeBackWaiting(readLog?: LogReader): boolean {
     const p = this.waiting();
+    if (!p || this.turnReplays.ordinary) {
+      return false;
+    }
+    const log = this.lookUp(p, readLog);
     // A command may leave no record (or a late one), so for one the log must show Claude Code's own turn as well.
-    if (!p || this.turnReplays.ordinary || !(this.turnReplays.other || this.afterOther || this.notLogged(p, p.text.trim().startsWith('/'), readLog))) {
+    const unlogged = !!log && (!p.text.trim().startsWith('/') || log.otherTurn);
+    if (log?.record || !(this.turnReplays.other || this.afterOther || unlogged)) {
       return false;
     }
     this.pieces = this.pieces.filter((x) => x !== p);
@@ -1679,18 +1686,19 @@ export class LiveChat {
   }
 
   /**
-   * Whether the log says that a message written to the process has not run: it has no record of it. With `otherTurn` it
-   * must also have the prompt of a turn Claude Code started by itself since the last turn that ended. False when the
-   * log cannot tell: it was not read, or the message has no text to find its record by (an image alone).
+   * What the log has of a message written to the process: the `prompt` of a turn of its own, or a queued command, when a
+   * running turn took it in (`takenIn`). `otherTurn`: it has the prompt of a turn Claude Code started by itself since
+   * the last turn that ended. Undefined when the log cannot tell: it was not read, or the message has no text to find
+   * its record by (an image alone).
    */
-  private notLogged(p: UserPiece, otherTurn: boolean, readLog?: LogReader): boolean {
+  private lookUp(p: UserPiece, readLog?: LogReader): { record?: 'prompt' | 'takenIn'; otherTurn: boolean } | undefined {
     const since = (p.sentAt ?? 0) - CLAIM_SLACK_MS;
     const log = p.text.trim() ? readLog?.(since) : undefined;
     if (log === undefined) {
-      return false;
+      return undefined;
     }
-    this.claimLogged(log, true);
-    return !p.uuid && (!otherTurn || this.otherTurnLogged(log, since));
+    this.claimLogged(log, p);
+    return { record: p.uuid ? (p.early ? 'takenIn' : 'prompt') : undefined, otherTurn: !p.uuid && this.otherTurnLogged(log, since) };
   }
 
   /** Whether the log has the prompt of a turn Claude Code started by itself after `since` and the last turn that ended. */
@@ -1738,7 +1746,7 @@ export class LiveChat {
 
   /**
    * Applies one parsed stdout line. Unknown types and shapes are skipped. `readLog` is read only at the end of a turn
-   * that replayed nothing while a message waits (result).
+   * that did not replay the message waiting (result).
    */
   apply(line: unknown, readLog?: LogReader): ApplyResult {
     const ev = obj(line);
@@ -2127,12 +2135,15 @@ export class LiveChat {
     // Only a turn that replayed Claude Code's own message and none of the chat's is taken for another's. While the
     // message sent the ordinary way waits for its replay, so is one that also took in a message sent with Send now
     // (SA-529), and one that was stopped or failed (SA-533): that message runs next, so its bubble stays and nothing
-    // queued goes ahead of it. A turn with no replay at all may be a local command's, so the chat's, or a task
-    // notification's (doc section 1a): it is another's only when the log has that turn's prompt and not the message. The
-    // message's record alone cannot tell, since a quick turn's may be written only after its result.
+    // queued goes ahead of it. But not when the log shows that the turn took that message in too, though its replay never
+    // came. The message's own prompt there does not say so: its turn has then begun after this one, before this result was
+    // read. A turn with no replay at all may be a local command's, so the chat's, or a task notification's (doc section
+    // 1a): it is another's only when the log has that turn's prompt and not the message. The message's record alone cannot
+    // tell, since a quick turn's may be written only after its result.
     const waiting = this.waiting();
     const { own, other, ordinary } = this.turnReplays;
-    const foreign = other ? (waiting ? !ordinary : !own && !isError) : !!waiting && !ordinary && this.notLogged(waiting, true, readLog);
+    const log = waiting && !ordinary ? this.lookUp(waiting, readLog) : undefined;
+    const foreign = !waiting ? !!other && !own && !isError : !ordinary && (other ? log?.record !== 'takenIn' : !!log && !log.record && log.otherTurn);
     this.turnReplays = {};
     this.afterOther = foreign;
     this.judgedAt = Math.max(this.judgedAt, this.turnAt);
@@ -2307,16 +2318,17 @@ export class LiveChat {
    * One record can be of several messages that ran as one turn (joinedAs): all of them take its uuid (SA-529). A skill or
    * command with no replay yet is matched by its tags (commandAs), as its replay is.
    *
-   * `settle`: whether a message ran hangs on this read (notLogged), so it goes through all of `logText`, a part of the
-   * log that is short enough.
+   * `decide`: whether this message ran hangs on this read (lookUp), so it goes through all of `logText`, a part of the
+   * log that is short enough. A queued command that no message sent with Send now claims can then be this one's.
    */
-  private claimLogged(logText: string, settle = false): void {
+  private claimLogged(logText: string, decide?: UserPiece): void {
     if (this.logKey !== 'uuid') {
       return;
     }
     const waiting = this.pieces.filter(
-      // A message sent with Send now keeps its own rules (forget): its record is a queued command, logged later.
-      (p): p is UserPiece => p.kind === 'user' && !p.queued && p.sentAt !== undefined && (!p.uuid || (!p.early && !this.inLog(p.uuid, false, logText))),
+      // A message sent with Send now keeps its own rules (forget): its record is a queued command, logged later. When a
+      // message's fate hangs on this read, one the log has as a queued command must not take that message's record too.
+      (p): p is UserPiece => p.kind === 'user' && !p.queued && p.sentAt !== undefined && (!p.uuid || (!p.early && !this.inLog(p.uuid, !!decide, logText))),
     );
     if (!waiting.length) {
       return;
@@ -2329,11 +2341,11 @@ export class LiveChat {
         taken.add(p.uuid);
       }
     }
-    // `queued`: a queued command, which only a message sent with Send now can be (SA-136): one the turn took in has no
-    // user record (doc section 1). Its uuid is the replay's, `source_uuid`, so that replay names no other bubble.
+    // `queued`: a queued command, a message that a running turn took in: one sent with Send now (SA-136), or `decide`. It
+    // has no user record (doc section 1). Its uuid is the replay's, `source_uuid`, so that replay names no other bubble.
     const records: { uuid: string; text: string; at: number; queued?: boolean }[] = [];
     let end = logText.length;
-    for (let n = 0; end > 0 && (settle || n < CLAIM_MAX_LINES); n++) {
+    for (let n = 0; end > 0 && (decide || n < CLAIM_MAX_LINES); n++) {
       const start = logText.lastIndexOf('\n', end - 1) + 1;
       const line = logText.slice(start, end).trim();
       end = start - 1;
@@ -2342,7 +2354,7 @@ export class LiveChat {
         continue;
       }
       if (at < since) {
-        if (settle) {
+        if (decide) {
           continue;
         }
         break;
@@ -2406,6 +2418,11 @@ export class LiveChat {
         const named = shown.length ? shown : joinedAs(r.text, sent);
         this.nameSent(named, r.uuid);
         if (r.queued && named.length) {
+          this.takenIn.add(r.uuid);
+        } else if (r.queued && decide && !decide.uuid && r.at >= decide.sentAt! - CLAIM_SLACK_MS && r.text === decide.text.trim()) {
+          // From here on it goes by the rules of one sent with Send now that a turn took in.
+          decide.uuid = r.uuid;
+          decide.early = true;
           this.takenIn.add(r.uuid);
         }
       }

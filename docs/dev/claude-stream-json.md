@@ -204,14 +204,18 @@ run an `init` and a `result` with nothing between them followed.
 - A message the chat writes just as such a turn starts runs after it, as its own turn, also when that turn was stopped
   or failed (below). A `result` whose turn replayed only Claude Code's own message, and not the one the chat sent, is
   that other turn's. The chat stays busy, as it does for Send now, until the message's own `result`, or until no `init`
-  has come within 10 s.
+  has come within 10 s. When the end of the log (`src/logTail.ts`) has the message as a `queued_command`, that turn took it
+  in though its replay never came, and nothing is left to wait for. A `user` record of the message there is no such sign:
+  its own turn has then begun before this `result` was read.
 - A `result` with no replay at all can be a local command's, so the chat's own, or a task notification's turn's. The
-  chat then reads the end of the log (`src/logTail.ts`): the turn is Claude Code's own when the log has that turn's
-  prompt and no record of the message. With neither there yet, or no log to read, the turn is the chat's.
+  chat then reads the end of the log too: the turn is Claude Code's own when the log has that turn's prompt and no record
+  of the message. With neither there yet, or no log to read, the turn is the chat's.
 - When the process dies, or End chat now ends it, a message still waiting behind such a turn comes back to the box
-  (`takeBackWaiting`, SA-533). The turn's replays tell, or the turn that has just ended. Where they don't, the log does:
-  no record of the message means it never ran. For a message that starts with `/`, the log must also have the prompt of
-  Claude Code's own turn, since `/context` is logged late. An image sent with no text is only judged by the replays.
+  (`takeBackWaiting`, SA-533). A record of it in the log, a `user` or a `queued_command` one, means that it was taken in,
+  and it stays out of the box. Otherwise the turn's replays tell, or the turn that has just ended. Where they don't, the
+  log does: no record of the message means it never ran. For a message that starts with `/`, the log must also have the
+  prompt of Claude Code's own turn, since `/context` is logged late. An image sent with no text is only judged by the
+  replays.
 
 **A message behind such a turn (SA-533).** Probed on 2026-12-23 with Claude Code `2.1.357`, `haiku`, the chat's flags plus
 `--setting-sources project`, and a throwaway folder and sessions: two runs. Each had two `sleep 6` Bash calls with
