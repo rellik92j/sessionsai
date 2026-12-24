@@ -828,6 +828,23 @@ export default {
       },
     },
     {
+      // SA-553: a list. The stand-in only records its arguments: that "--" keeps Claude Code from reading the message as an
+      // option was checked with the real CLI.
+      name: 'send-to-cli-message-with-a-dash',
+      prompt: 'E2E send to the CLI a message that starts with a dash',
+      async run(ctx) {
+        const frame = await openTranscript(ctx);
+        const text = '- fix the first thing\n- then the second';
+        const since = mark(ctx);
+        await routeTo(frame, text, 'claude');
+        await frame.click('#composer-send');
+        const ev = await terminalSince(ctx, since);
+        assert(same(ev.argv, ['--resume', ctx.id, '--', text]), `the terminal ran ${JSON.stringify(ev.argv)}`);
+        assertInWorkFolder(ctx, ev);
+        await waitFor('the message box to empty', async () => (await (await transcript(ctx)).inputValue('#composer-input')) === '', 10_000);
+      },
+    },
+    {
       // SA-535: VS Code's own terminal puts no quotes round a message that starts and ends with one, and fills in
       // ${/} in any argument, whose backslash would end the quotes round this agent's name.
       name: 'send-to-cli-message-in-quotes',

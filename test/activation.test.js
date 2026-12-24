@@ -14764,6 +14764,34 @@ test('a message or an agent in double quotes reaches Claude Code as one argument
   }
 });
 
+test('Send gives Claude Code a message that starts with a dash after "--", behind every option (SA-553)', async () => {
+  const f = vaultFlagFixture('claude-sessions-dash-', 'storage');
+  try {
+    const { state } = f;
+    // A name that is on no PATH, so it is started as a program is.
+    state.config.claudeCommand = 'demo-claude';
+    await activateWithSidebar(state);
+    const session = { sessionKey: `claude:${f.CLAUDE_ID}` };
+    const send = async (text) => {
+      assert.notEqual(await state.commands['claudeSessions.sendMessage'](session, text, 'claude', 'same', false), false);
+      const t = state.terminals.pop();
+      t.terminal.exitStatus = { code: 0 };
+      assert.equal(t.sent, undefined, 'never typed');
+      return t.shellArgs;
+    };
+    for (const text of ['- fix this', '- one\n- two', '--dangerously-skip-permissions']) {
+      const args = await send(text);
+      assert.deepEqual(args, ['--mcp-config', f.configFile(), '--resume', f.CLAUDE_ID, '--', text]);
+    }
+    assert.deepEqual(await send('fix - this'), ['--mcp-config', f.configFile(), '--resume', f.CLAUDE_ID, 'fix - this']);
+    assert.deepEqual(state.errors, []);
+    assert.deepEqual(state.infos, [], 'no file');
+  } finally {
+    await deactivateBundle();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test('a variable in claudeCommand is filled in for a line quoted here, or the start is refused before anything is made (SA-535)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
   const { execFileSync } = require('child_process');
   const f = vaultFlagFixture('claude-sessions-setting-variable-', 'storage');
@@ -15010,6 +15038,16 @@ test('through a script that adds quotes of its own, Send and Continue put one wo
     assert.equal(r.t.shellArgs[r.t.shellArgs.indexOf('--name') + 1], 'Continued-A-Claude-Code-session');
     state.infos.length = 0;
 
+    // One word that starts with a dash too (SA-553). What the line has instead starts with none, so it needs no "--".
+    for (const dashed of ['--continue', '- one\n- two']) {
+      r = await run(send('claude', dashed));
+      assert.deepEqual([r.t.shellArgs[0], ...r.t.shellArgs.slice(2, -1)], ['--add-dir', '--resume', f.CLAUDE_ID]);
+      const own = path.join(r.t.shellArgs[1], 'message.md');
+      assert.equal(r.t.shellArgs.at(-1), `My next message is in ${own}. Read it and do what it asks.`);
+      assert.equal(fs.readFileSync(own, 'utf8'), dashed);
+      assert.ok(state.infos.pop().includes(own));
+    }
+
     // Copilot CLI: the same, on a typed line.
     r = await run(send('copilot-cli', text));
     const typed = / --add-dir "([^"]+)" -i "My next message is in (.+?\.md)\. Read it and do what it asks\."$/.exec(r.t.sent);
@@ -15037,7 +15075,7 @@ test('through a script that adds quotes of its own, Send and Continue put one wo
     process.env.TMPDIR = process.env.TEMP = process.env.TMP = odd;
     for (const [tool, why] of [['claude', /the path of the temporary folder, .* has "\("/], ['copilot-cli', /^The temporary folder .* has "\("\..* set claudeSessions\.copilotCommand to the full path of copilot\.exe/]]) {
       pickWith(tool, undefined);
-      for (const start of [send(tool, text), cont(tool)]) {
+      for (const start of [send(tool, text), ...(tool === 'claude' ? [send(tool, '--continue')] : []), cont(tool)]) {
         r = await run(start);
         assert.deepEqual([r.ok, r.t], [false, undefined]);
         assert.match(state.errors.pop(), why);

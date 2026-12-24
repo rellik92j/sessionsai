@@ -248,6 +248,32 @@ test('off Windows nothing changes, whatever the command is called (SA-532)', () 
   }
 });
 
+test('a message that starts with a dash goes after "--" on the line, or in a file for a script that is not recognised (SA-553)', () => {
+  const texts = ['- fix this', '--continue', '--dangerously-skip-permissions', '-', '--'];
+  // A program, on every platform: two arguments of their own.
+  for (const platform of ['win32', 'linux', 'darwin']) {
+    const command = claudeCommand('claude', windows({ 'C:\\tools\\claude.exe': '' }, { platform }));
+    assert.equal(command.kind, 'direct');
+    for (const text of [...texts, '- one\n- two']) {
+      assert.equal(scriptMessageNeedsFile(command, text), false);
+      assert.deepEqual(claudeShell(command, claudeResumeArgs('id', {}, text), platform).shellArgs, ['--resume', 'id', '--', text], platform);
+    }
+  }
+  // A line quoted here, for npm's shim or for a message the terminal would split.
+  assert.equal(claudeShell(npm, claudeResumeArgs('id', {}, '- one\n- "two"'), 'win32').shellArgs, '--resume id -- "- one\n- \\"two\\""');
+  assert.equal(claudeShell(npm, claudeResumeArgs('id', {}, '--continue'), 'win32').shellArgs, '--resume id -- --continue');
+  assert.equal(claudeShell(exe, claudeResumeArgs('id', { model: '"a b"' }, '- x'), 'win32').shellArgs, '--resume id --model "\\"a b\\"" -- "- x"');
+  // A script that only passes its arguments on takes it like any message.
+  for (const text of texts) {
+    assert.equal(scriptMessageNeedsFile(script, text), false, text);
+    assert.deepEqual(claudeShell(script, claudeResumeArgs('id', {}, text), 'win32').shellArgs, ['--resume', 'id', '--', text]);
+    // Any other may look at the text itself, so one word goes in a file too.
+    assert.equal(scriptMessageNeedsFile({ ...script, other: true }, text), true, text);
+  }
+  assert.equal(scriptMessageNeedsFile(script, '- a & b'), true);
+  assert.equal(scriptMessageNeedsFile({ ...script, other: true }, 'a-b'), false, 'a dash later on is no option');
+});
+
 test("a command line for npm's shim is quoted as a C runtime reads it (SA-532)", () => {
   assert.equal(windowsCommandLine(['--name', 'a b', '', 'x&y', 'say "hi"', 'C:\\a b\\', 'C:\\a\\', 'a\\"b', 'one\ntwo']), '--name "a b" "" x&y "say \\"hi\\"" "C:\\a b\\\\" C:\\a\\ "a\\\\\\"b" "one\ntwo"');
 });
@@ -621,6 +647,13 @@ test('through real shims every message, name and agent arrives whole or is not s
     const plain = claudeResumeArgs('id', { model: 'opus' }, "Go on, please: it's fine (1).");
     assert.equal(scriptMessageNeedsFile(commands.hand, plain.at(-1)), false);
     assert.deepEqual(start(commands.hand, plain), plain);
+    // One that starts with a dash gets there with the "--" before it (SA-553).
+    for (const args of ['- fix this', '--continue'].map((text) => claudeResumeArgs('id', { model: 'opus' }, text))) {
+      assert.equal(args.at(-2), '--');
+      assert.equal(scriptMessageNeedsFile(commands.hand, args.at(-1)), false);
+      assert.deepEqual(start(commands.npm, args), args);
+      assert.deepEqual(start(commands.hand, args), args);
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
@@ -794,7 +827,7 @@ test('through a script that may add quotes of its own only one word, or fixed te
     assert.equal(scriptMessageNeedsFile(otherScript, text), true, text);
   }
   // No message at all is no file either (New Claude Code Session).
-  for (const text of ['', 'next', "it's", 'NEQ', '-x', 'v1.2_b']) {
+  for (const text of ['', 'next', "it's", 'NEQ', 'v1.2_b']) {
     assert.equal(scriptMessageNeedsFile(otherScript, text), false, text);
   }
   assert.equal(scriptMessageNeedsFile(otherScript, 'a)b'), true, 'what goes in a file for any script still does');
@@ -850,6 +883,31 @@ test('through a script that may add quotes of its own only one word, or fixed te
   // With no space too: PowerShell runs what is in a bracket.
   assert.equal(unsafeShellPath('C:\\a(b)\\T', true, true), '(');
   assert.equal(unsafeShellPath('C:\\a(b)\\T', true), undefined);
+});
+
+test('a script that looks for an option itself does not get a message that is one (SA-553)', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'looking-shim-'));
+  try {
+    const got = path.join(root, 'got.json');
+    fs.writeFileSync(path.join(root, 'stub.js'), `require('fs').writeFileSync(${JSON.stringify(got)}, JSON.stringify(process.argv.slice(2)));`);
+    const file = path.join(root, 'stub553.cmd');
+    fs.writeFileSync(file, `@echo off\r\nfor %%a in (%*) do if "%%~a"=="--continue" echo HIT\r\n"${process.execPath}" "${path.join(root, 'stub.js')}" %*\r\n`);
+    const command = claudeCommand(file, { platform: 'win32', pathEnv: '', cwd: root, isFile: (p) => fs.existsSync(p), readText: (p) => fs.readFileSync(p, 'utf8'), realPath: (p) => p });
+    assert.equal(command.other, true);
+    const run = (args) => {
+      fs.rmSync(got, { force: true });
+      const { stdout } = spawnSync(process.env.ComSpec, ['/d', '/s', '/c', `""${file}" ${windowsCommandLine(args)}"`], { cwd: root, encoding: 'utf8', windowsVerbatimArguments: true, windowsHide: true, timeout: 60_000 });
+      return { hit: /^HIT/m.test(stdout), args: fs.existsSync(got) ? JSON.parse(fs.readFileSync(got, 'utf8')) : undefined };
+    };
+    // The "--" does not stop it, so the message goes in a file, and the text that names the file is left alone.
+    const onLine = claudeResumeArgs('id', {}, '--continue');
+    assert.deepEqual(run(onLine), { hit: true, args: onLine });
+    assert.equal(scriptMessageNeedsFile(command, '--continue'), true);
+    const inFile = claudeResumeArgs('id', {}, `My next message is in ${root}\\message.md. Read it and do what it asks.`);
+    assert.deepEqual(run(inFile), { hit: false, args: inFile });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
 });
 
 test('through scripts that add quotes of their own, no message, name or agent for Claude Code runs a command (SA-565)', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
