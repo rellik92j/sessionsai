@@ -114,16 +114,13 @@ async function waitFor(check, what, ms = 30_000) {
 }
 
 const row = (match) => (rows) => rows.find(match);
-/**
- * Every edit the panel makes: the page's message, the picker's and input box's answers, and what must be on disk after.
- * `noRead` for one that writes with no fresh read of its own first.
- */
+/** Every edit the panel makes: the page's message, the picker's and input box's answers, and what must be on disk after. */
 const EDITS = [
   { msg: { type: 'addComment', body: 'A synthetic comment' }, saved: (i) => i.comments?.at(-1)?.body === 'A synthetic comment' },
   { msg: { type: 'saveSummary', text: 'Renamed', base: 'Synthetic item' }, saved: (i) => i.summary === 'Renamed' },
   { msg: { type: 'saveDescription', text: 'New text', base: '' }, saved: (i) => i.description === 'New text' },
   { msg: { type: 'pickPriority' }, pick: row((r) => r.priority === 'high'), saved: (i) => i.priority === 'high' },
-  { msg: { type: 'pickLabels' }, pick: () => [], noRead: true, saved: (i) => !i.labels?.length },
+  { msg: { type: 'pickLabels' }, pick: () => [], saved: (i) => !i.labels?.length },
   { msg: { type: 'pickStatus' }, pick: row((r) => r.status === 'in_progress'), saved: (i) => i.status === 'in_progress' },
   { msg: { type: 'pickAssignee' }, pick: row((r) => r.value === 'other'), input: 'a-synthetic-agent', saved: (i) => i.assignee === 'a-synthetic-agent' },
 ];
@@ -135,19 +132,11 @@ for (const [how, leave] of [
   test(`every edit still lands when its panel is ${how} between the fresh read and the write (SA-469)`, async () => {
     const s = await setup();
     try {
-      for (const { msg, pick, input, noRead, saved } of EDITS) {
+      for (const { msg, pick, input, saved } of EDITS) {
         const p = await s.open();
         ui.pick = pick;
         ui.input = input;
-        if (noRead) {
-          ui.pick = async (rows) => {
-            leave(p);
-            await new Promise((r) => setTimeout(r, 20));
-            return pick(rows);
-          };
-        } else {
-          s.betweenReadAndWrite(() => leave(p));
-        }
+        s.betweenReadAndWrite(() => leave(p));
         p.send(msg);
         await waitFor(async () => ui.warnings.length || saved(await s.onDisk()), `${msg.type} to be written`);
         assert.deepEqual(ui.warnings, [], msg.type);
@@ -535,6 +524,85 @@ test('an item whose file cannot be read is not said to be gone, and nothing is w
   }
 });
 
+/**
+ * From `on()`, `items/` cannot be listed, so core keeps the items it has, and the item's own file cannot be read, so it
+ * keeps the old copy of that too. Another writer has changed the file just before.
+ */
+function unreadable(t, root) {
+  const items = path.join(root, 'items');
+  const own = path.join(items, 'SA-1.md');
+  let refused;
+  for (const [name, target] of [['readdir', items], ['readFile', own]]) {
+    const real = fs.promises[name];
+    t.mock.method(fs.promises, name, (p, ...rest) => (refused && String(p) === target ? (refused.add(name), Promise.reject(new Error('EBUSY: a synthetic refusal'))) : real(p, ...rest)));
+  }
+  return {
+    on() {
+      fs.appendFileSync(own, "\nAnother writer's text\n");
+      refused = new Set();
+    },
+    /** Lets both be read again; whether the folder was refused meanwhile. */
+    off() {
+      const was = refused?.has('readdir') ?? false;
+      refused = undefined;
+      return was;
+    },
+  };
+}
+
+test('no edit is written over an item that could not be read again after the choice or the answer (SA-526)', async (t) => {
+  const s = await setup();
+  const disk = unreadable(t, s.root);
+  try {
+    const p = await s.open();
+    deafen(s.host);
+    const high = row((r) => r.priority === 'high');
+    const someone = row((r) => r.value === 'other');
+    const change = (patch) => byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', patch));
+    for (const { what, msg, pick, meanwhile, asks } of [
+      // It fails while the picker is open.
+      ...EDITS.filter((e) => e.pick).map((e) => ({ what: e.msg.type, ...e })),
+      // It fails while a question is open.
+      { what: 'priority, asked about', msg: { type: 'pickPriority' }, pick: high, meanwhile: { priority: 'low' }, asks: true },
+      { what: 'assignee, asked about', msg: { type: 'pickAssignee' }, pick: someone, meanwhile: { assignee: 'another-agent' }, asks: true },
+      { what: 'summary, asked about', msg: { type: 'saveSummary', text: 'Renamed', base: 'An older summary' }, asks: true },
+      { what: 'description, asked about', msg: { type: 'saveDescription', text: 'New text', base: 'An older text' }, asks: true },
+      { what: 'comment, asked about', msg: { type: 'addComment', body: 'A synthetic comment', root: 'another vault' }, asks: true },
+    ]) {
+      await change({ priority: 'medium', assignee: null, labels: ['old'] });
+      await s.host.snapshot();
+      ui.warnings.length = p.posts.length = 0;
+      let before;
+      const fail = () => {
+        disk.on();
+        before = itemFile(s.root);
+      };
+      ui.input = 'a-synthetic-agent';
+      ui.pick = async (rows) => {
+        if (meanwhile) {
+          await change(meanwhile);
+        }
+        if (!asks) {
+          fail();
+        }
+        return pick(rows);
+      };
+      ui.confirm = (action) => (fail(), action);
+      p.send(msg);
+      const result = () => p.posts.find((m) => m.type === 'editResult');
+      await waitFor(result, `${what} to be answered`);
+      assert.ok(disk.off(), `${what}: the folder was looked at after the choice`);
+      assert.equal(itemFile(s.root), before, `${what}: the file is as the other writer left it`);
+      assert.equal(result().outcome, 'failed', what);
+      assert.match(ui.warnings.join(), /The agent vault could not be read\. items: .*a synthetic refusal/, what);
+    }
+  } finally {
+    disk.off();
+    ui.input = ui.confirm = undefined;
+    await s.host.dispose();
+  }
+});
+
 test('an item deleted while an edit of it was open is said to be gone, and nothing is written (SA-498)', async () => {
   const s = await setup();
   try {
@@ -603,7 +671,7 @@ test('each picker opens before anything is read, and an edit looks through the v
     await s.host.fresh('SA-2');
     assert.deepEqual([...read], ['SA-2.md'], 'a changed file is read again, and no other');
     await waitFor(async () => (read.clear(), await s.host.snapshot(), !read.size), 'that file to settle too');
-    for (const { msg, pick, input, noRead, saved } of EDITS.filter((e) => e.pick)) {
+    for (const { msg, pick, input, saved } of EDITS.filter((e) => e.pick)) {
       loads = checks = 0;
       read.clear();
       ui.pick = (rows) => {
@@ -612,8 +680,8 @@ test('each picker opens before anything is read, and an edit looks through the v
       };
       ui.input = input;
       assert.equal(await edited(p, msg.type), 'saved', `${msg.type}: ${ui.warnings}`);
-      assert.equal(checks, noRead ? 0 : 1, `${msg.type}: read again after the choice, unless core works it out on disk`);
-      assert.ok(loads <= (noRead ? 1 : 2), `${msg.type}: ${loads} looks through the vault`);
+      assert.equal(checks, 1, `${msg.type}: read again after the choice`);
+      assert.ok(loads <= 2, `${msg.type}: ${loads} looks through the vault`);
       assert.deepEqual([...read], ['SA-1.md'], `${msg.type}: only the item's own file is read`);
       assert.ok(saved(await s.onDisk()), `${msg.type} is on disk`);
     }

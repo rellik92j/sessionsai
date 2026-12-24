@@ -116,8 +116,10 @@ activation, and making it loads nothing.
   before the watcher was ready, and one can carry several changes. The listeners here redraw from the snapshot they get.
 - **What could not be read (SA-526).** Core mostly says so in `errors` and goes on. A file that failed leaves its item out;
   an `items/` folder that could not be listed leaves every item as it was. So `AgentVaultHost.fresh()`, the check before a
-  write, fails on either for its item, rather than call it gone or take an old copy for the one on disk. Removing a
-  worker's worktree reads its item's status the same way, and the offer to remove some looks for the folder error itself.
+  write, fails when the folder could not be listed or `items/<key>.md` could not be read, rather than call the item gone or
+  take an old copy for the one on disk. The one it misses is an item whose file is not named after its key: if that file
+  can't be read, the item is said to be gone. Nothing is written then either. Removing a worker's worktree reads its
+  item's status the same way, and the offer to remove some looks for the folder error itself.
 - **The snapshot never goes to a webview.** It grows with the vault, descriptions and comments included. The Agent
   Vault view gets a row per item without them (`buildVaultView`), and an item panel gets its own item
   (`buildItemModel`). `scripts/measure-vault-view.mjs` times a refresh of the view on a synthetic vault and prints the
@@ -154,16 +156,20 @@ activation, and making it loads nothing.
   priority and assignee ask; summary and description ask Overwrite or Cancel, comparing text as core stores it (LF,
   trimmed). The pickers open from the item in memory, so at once, and may show a value the disk no longer has; that
   is why the re-read comes after the choice, and why it also covers a choice marked as current. Labels need no
-  question. The status picker offers `TRANSITIONS[status]` only, and core checks the move again when it writes.
+  question, but the item is re-read for them too, and again once a question about a changed field or another vault is
+  agreed to: when neither the folder nor the item's file can be read, core writes from the copy it has, which would undo
+  another writer's change. The status picker offers `TRANSITIONS[status]` only, and core checks the move again when it
+  writes.
   Core's zod issue lists are shown as "field: message" (`coreErrorText`). An edit belongs to the vault open when it
   began: `checkVault()` refuses it after the re-read, and again right before the write, if the host's root differs,
   since another vault can have an item with the same key.
 - **Where an edit's time goes (SA-514, SA-526).** From the choice to the write done, an edit (or a comment) looks through
-  the whole vault twice, once in `fresh()` and once in `VaultService` before it writes; a change of labels does so once.
-  The watcher then does it once more. Since v0.14.0 a look lists the folders and stats every file, but reads only those
-  that changed; core also reads again a file changed in the last 3 s, and every file of a vault on a network path. Before,
-  each look read every file, the watcher looked twice, and `fresh()` asked for git's status too. Medians from `node
-  scripts/measure-vault-edit.mjs`, in ms, on a machine other agents were using:
+  the whole vault twice, once in `fresh()` and once in `VaultService` before it writes. One that asked about a changed
+  field or another vault looks once more after the answer. The watcher then does it once more. Since v0.14.0 a look
+  lists the folders and stats every file, but reads only those that changed; core also reads again a file changed in the
+  last 3 s, and every file of a vault on a network path. Before, each look read every file, the watcher looked twice,
+  and `fresh()` asked for git's status too.
+  Medians from `node scripts/measure-vault-edit.mjs`, in ms, on a machine other agents were using:
 
   | | v0.13.1, 620 items | v0.14.0, 620 items | v0.13.1, 2,000 items | v0.14.0, 2,000 items |
   | --- | --- | --- | --- | --- |

@@ -372,7 +372,9 @@ export class AgentVaultHost {
    * The item as it is on disk now, for the check just before a write (SA-436). Brings the whole vault in memory up to
    * date with the disk, queued behind any write in flight, without the git status a snapshot asks for (SA-526). `item` is
    * undefined for a key that names nothing. Core reports most of what it could not read rather than failing: this fails
-   * then, so an item that could not be read is never taken for a deleted one, nor an old copy for the one on disk.
+   * when `items/` could not be listed or `<key>.md` could not be read, so such an item is not taken for a deleted one, nor
+   * an old copy for the one on disk. An item in a file of another name (`foo.md`) that can't be read does come back
+   * undefined, as if deleted: its key is not known then.
    */
   async fresh(key: string): Promise<{ item: Item | undefined }> {
     const service = this.open();

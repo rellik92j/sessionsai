@@ -619,8 +619,8 @@ test('from the sidebar, the keyboard is asked for once the user has chosen and a
       ['a name typed, then a question', 'assignee', 'SA-3', { pick: other, input: did('box', 'second-agent'), confirm: yes }, [...picker, ...box, 'keyboard', 'question', 'keyboard', 'read', 'write']],
       ['the question given up', 'assignee', 'SA-3', { pick: pick((r) => r.value === null), confirm: did('question') }, [...picker, 'keyboard', 'question', 'keyboard']],
       ['the labels given up', 'labels', 'SA-1', { pick: did('picker') }, picker],
-      ['labels ticked', 'labels', 'SA-1', { pick: did('picker', () => []) }, [...picker, 'keyboard', 'write']],
-      ['a new label', 'labels', 'SA-1', { pick: newLabel, input: did('box', 'fresh') }, [...picker, ...box, 'keyboard', 'write']],
+      ['labels ticked', 'labels', 'SA-1', { pick: did('picker', () => []) }, [...picker, 'keyboard', 'read', 'write']],
+      ['a new label', 'labels', 'SA-1', { pick: newLabel, input: did('box', 'fresh') }, [...picker, ...box, 'keyboard', 'read', 'write']],
       ['a new label given up', 'labels', 'SA-1', { pick: newLabel, input: did('box') }, [...picker, ...box]],
       ['a status', 'status', 'SA-1', { pick: pick((r) => r.status === 'in_progress') }, [...picker, 'keyboard', 'read', 'write']],
     ]) {

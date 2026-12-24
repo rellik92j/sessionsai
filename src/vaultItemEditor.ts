@@ -241,8 +241,8 @@ export class ItemEdit {
   /**
    * Shows the picker and writes the choice. It opens at once, from `start` when given and otherwise from the item in
    * memory (SA-514); only an item memory does not have is read from disk first, which says it is gone. Memory can be
-   * behind the disk, so the item is read again after the choice, to ask about what another writer changed; labels need
-   * no question, since core adds and removes them on the item as it is on disk.
+   * behind the disk, so the item is read again after the choice, to ask about what another writer changed. Labels need
+   * no question, since core adds and removes them on the item as it is on disk, but are not written unless it can be read.
    */
   async pick(op: PickOp, start?: PickStart): Promise<Outcome> {
     const from = start ?? this.inMemory() ?? (await this.current());
@@ -379,7 +379,7 @@ export class ItemEdit {
       }
       next = c.value;
     }
-    if (base && next !== base && !(await this.confirm(`${base} holds ${this.key}. ${next ? `Reassign it to ${next}` : 'Unassign it'}?`, next ? 'Reassign' : 'Unassign'))) {
+    if (base && next !== base && !(await this.ask(`${base} holds ${this.key}. ${next ? `Reassign it to ${next}` : 'Unassign it'}?`, next ? 'Reassign' : 'Unassign'))) {
       return CANCELLED;
     }
     const now = (await this.current()).item;
@@ -452,11 +452,25 @@ export class ItemEdit {
     if (!add.length && !remove.length) {
       return CANCELLED;
     }
+    // Nothing to compare: this refuses an item that is gone or can't be read, which core would write from its old copy.
+    await this.current();
     return { outcome: 'saved', item: await this.write(() => this.deps.host.updateItem(this.key, { ...(add.length ? { addLabels: add } : {}), ...(remove.length ? { removeLabels: remove } : {}) })) };
   }
 
-  /** A modal question with one action besides Cancel; true when the action was chosen. */
+  /**
+   * A question whose answer is followed by the write, see `ask()`. The item is read again once it is agreed to, since the
+   * question can have been open for any time: an item gone or unreadable by now is refused, not written from an old copy.
+   */
   async confirm(message: string, action: string, detail?: string): Promise<boolean> {
+    if (!(await this.ask(message, action, detail))) {
+      return false;
+    }
+    await this.current();
+    return true;
+  }
+
+  /** A modal question with one action besides Cancel; true when the action was chosen. */
+  private async ask(message: string, action: string, detail?: string): Promise<boolean> {
     const left = this.from?.left?.() ?? false;
     const answer = await vscode.window.showWarningMessage(message, { modal: true, ...(detail ? { detail } : {}) }, action);
     if (!left) {
