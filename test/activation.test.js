@@ -7699,7 +7699,7 @@ test('Continue in Copilot CLI without a checked folder returns false rather than
   const launch = body.indexOf('await claudeTerminal(command');
   assert.ok(launch >= 0, 'the Claude Code launch is in continueInNewSession');
   assert.doesNotMatch(body, /target === 'copilot-cli' && copilotDir/, 'the Copilot dispatch does not depend on the folder, so it cannot be skipped');
-  const dispatch = /if \(target === 'copilot-cli'\) \{\s*(?:\/\/[^\n]*\s*)*if \(!copilotDir\) \{\s*return false;\s*\}\s*return continueInCopilot\(/.exec(body);
+  const dispatch = /if \(target === 'copilot-cli'\) \{\s*(?:\/\/[^\n]*\s*)*if \(!copilot \|\| !copilotDir\) \{\s*return false;\s*\}\s*return continueInCopilot\(/.exec(body);
   assert.ok(dispatch, 'a Copilot CLI target with no folder returns false before continueInCopilot');
   assert.ok(dispatch.index < launch, 'and before the Claude Code launch');
 });
