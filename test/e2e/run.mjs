@@ -13,7 +13,7 @@
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { OUT, events, failureReporter, launch, makeSandbox, recordToasts, removeSandbox, resetOut, resetWorkbench, seededFiles, sessionIdFor } from './harness.mjs';
+import { OUT, events, failureReporter, launch, makeSandbox, realProfileCheck, recordToasts, removeSandbox, resetOut, resetWorkbench, seededFiles, sessionIdFor } from './harness.mjs';
 
 const SCENARIO_TIMEOUT_MS = 90_000;
 const RESET_TIMEOUT_MS = 20_000;
@@ -118,6 +118,7 @@ function dumpEvents(s, sc) {
     .sort((a, b) => a.i - b.i);
 }
 
+const checkRealProfile = realProfileCheck(s);
 let app;
 let page;
 const results = [];
@@ -169,6 +170,11 @@ try {
     const closed = app.close().catch(() => undefined);
     const timedOut = await Promise.race([closed.then(() => false), new Promise((r) => setTimeout(() => r(true), 20_000))]);
     if (timedOut) app.process()?.kill();
+    // Whether this VS Code left anything of the user's own pointing at it (SA-574).
+    const { error, note } = checkRealProfile();
+    results.push({ area: 'harness', name: 'real-profile', ok: !error, ...(error ? { error } : {}) });
+    console.log(error ? `FAIL harness/real-profile: ${error}` : 'ok   harness/real-profile');
+    if (note) console.log(`     note: ${note}`);
   }
   if (process.env.E2E_KEEP) {
     console.log(`Kept the sandbox: ${s.dir}`);

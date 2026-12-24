@@ -78,9 +78,24 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
 
 ## What keeps it isolated
 
-- **VS Code** is the copy in the shared cache folder above, started with a throwaway `--user-data-dir` and `--extensions-dir` in a
-  sandbox folder of the run's own, so the user's own VS Code, settings and extensions are never touched. Environment
-  variables starting `VSCODE_` or `ELECTRON_` are dropped, so it cannot attach to a VS Code that is already running.
+- **VS Code** is the copy in the shared cache folder above, started with a throwaway `--user-data-dir` and
+  `--extensions-dir` in a sandbox folder of the run's own, and in VS Code's portable mode on that folder
+  (`VSCODE_PORTABLE`, set by `vscodeEnv`). So the user's own VS Code, settings and extensions are not touched.
+  Environment variables starting `VSCODE_` or `ELECTRON_` are dropped, so it cannot attach to a VS Code that is already
+  running.
+- **Portable mode is what `--user-data-dir` leaves out** (SA-574). Without it, VS Code rewrites two things of the user's
+  at every start on Windows, with its own `Code.exe` and no `--user-data-dir`: the taskbar's list of recent folders,
+  which the downloaded copy shares with the installed one, and the handler for `vscode:` links. A click on either then
+  opened the downloaded copy on the user's real profile. It also kept its recent folders in `~/.vscode-shared`, which
+  that switch does not move. In portable mode it writes neither, and keeps the shared data and `argv.json` in the
+  sandbox. Read in the code of 1.123.0 and 1.151.1, and checked in runs of 1.123.0, 1.151.0 and 1.151.1. Portable mode
+  reads its settings from `user-data` in the folder it is given, over `--user-data-dir`, so the sandbox's folder must
+  keep that name.
+- **Each run checks that** and ends with a `harness/real-profile` result (`realProfileCheck` in `harness.mjs`; the
+  screenshot script does the same). On Windows it reads the list and the handler before and after, and fails when
+  either names a downloaded copy it did not name before. It only reads: it never puts them back. A `note:` line says
+  when they already named one before the run, which does not fail it. On every system it fails when the sandbox has no
+  `shared-data`. A run going on at the same time from an old checkout, without portable mode, can fail it too.
 - **Sessions** come from a sandbox `CLAUDE_CONFIG_DIR` holding one synthetic session per scenario. The settings point
   `claudeSessions.projectsDir`, `copilotDir` and `vscodeUserDir` into the sandbox, so the real `~/.claude`, `~/.copilot`
   and VS Code chat folders are never read.
@@ -176,6 +191,24 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   itself and off again.
 - `window.dialogStyle`, `window.titleBarStyle` and `window.menuStyle` are `custom`, so the modals and the sidebar's
   context menu are drawn in the page, where Playwright can see and click them.
+
+## Is this window the test copy?
+
+An e2e run from a checkout without portable mode (above) can leave the taskbar's VS Code list and `vscode:` links
+opening the downloaded VS Code on your real profile. It looks like your own VS Code: same settings, same extensions.
+Two versions on one profile can go wrong in ways that look like a fault in an extension. On Windows, to tell:
+
+- **Help > About** shows the version. It is the test copy if that is not the version you installed. The two can be the
+  same version, so a match proves nothing.
+- **Task Manager > Details**, right-click a `Code.exe`, **Open file location**. The test copy is in
+  `sessionsai-e2e\vscode`. The installed one is usually in `Programs\Microsoft VS Code`.
+
+If it is the test copy, and no e2e run is going on:
+
+1. Save your work and close that window.
+2. Open VS Code from the Start menu, whose shortcut names the installed copy. If it was already running, close all its
+   windows first, since it writes the list and the handler when it starts.
+3. Both now open the installed copy. The next e2e run prints no `note:` about them.
 
 ## Before the first scenario
 

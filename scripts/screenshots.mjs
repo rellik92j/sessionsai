@@ -20,6 +20,7 @@ import {
   frameWith,
   launch,
   makeSandbox,
+  realProfileCheck,
   removeSandbox,
   resetWorkbench,
   send,
@@ -434,6 +435,7 @@ console.log(`Sandbox: ${s.dir}`);
 console.log(`Sample sessions: ${sessions.counts.claude} Claude Code, ${sessions.counts.copilot} Copilot CLI, ${sessions.counts.vscodeChat} VS Code Chat`);
 console.log(`Guards for claude and copilot first on PATH; ${guard.left} folder(s) holding either left off it`);
 
+const checkRealProfile = realProfileCheck(s);
 let app;
 let failed = 0;
 try {
@@ -495,6 +497,12 @@ try {
   if (app) {
     const closed = app.close().catch(() => undefined);
     if (await Promise.race([closed.then(() => false), sleep(20_000).then(() => true)])) app.process()?.kill();
+    const { error, note } = checkRealProfile();
+    if (error) {
+      failed++;
+      console.log(`FAIL real-profile: ${error}`);
+    }
+    if (note) console.log(`note: ${note}`);
   }
   if (process.env.SCREENSHOTS_KEEP) console.log(`Kept the sandbox: ${s.dir}`);
   else await removeSandbox(s);
