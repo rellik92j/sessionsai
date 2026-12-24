@@ -2304,10 +2304,11 @@ export class LiveChat {
    * The log's record is what the page shows, so it decides, whatever the replay named. The text matched is the one typed
    * or, once the replay came, the one it echoed: a message that starts with a skill is logged as its echo, not as typed.
    *
-   * One record can be of several messages that ran as one turn (joinedAs): all of them take its uuid (SA-529).
+   * One record can be of several messages that ran as one turn (joinedAs): all of them take its uuid (SA-529). A skill or
+   * command with no replay yet is matched by its tags (commandAs), as its replay is.
    *
    * `settle`: whether a message ran hangs on this read (notLogged), so it goes through all of `logText`, a part of the
-   * log that is short enough, and matches a skill or command to its record by its tags.
+   * log that is short enough.
    */
   private claimLogged(logText: string, settle = false): void {
     if (this.logKey !== 'uuid') {
@@ -2400,7 +2401,7 @@ export class LiveChat {
         const sent = this.sent().filter((m) => (!r.queued || m.early) && r.at >= m.at - CLAIM_SLACK_MS);
         // The bubbles shown first: one taken as answered may have no record at all, and must not take a bubble's.
         const bubbles = sent.filter((m) => m.bubble);
-        const command = settle ? commandAs(r.text, bubbles) : undefined;
+        const command = commandAs(r.text, bubbles);
         const shown = command ? [command] : joinedAs(r.text, bubbles);
         const named = shown.length ? shown : joinedAs(r.text, sent);
         this.nameSent(named, r.uuid);

@@ -139,11 +139,11 @@ sessions, and two or three lines written while a turn ran. Most cases were run o
 So neither the order written nor the text alone says which message a replay is of. The chat takes a command's tags for the
 message typed with that name and those arguments (a plugin's skill may be typed without its plugin's name). It takes any
 other text for the first messages, in the order written, whose texts make up all of it. They all get the replay's
-`uuid`. A log read before the replay matches a record the same way, except a command's. A text that matches nothing is
-taken for the message sent the ordinary way, never for one sent with Send now. When the process dies, the chat gives back
-each message sent with Send now that no replay or record has named. That can include one that ran but has no replay, such
-as `/context`. A message sent the ordinary way comes back too when it never ran, because it waited behind a turn of Claude
-Code's own (section 1a).
+`uuid`. A log read before the replay matches a record the same way, a command's by its tags too. A text that matches
+nothing is taken for the message sent the ordinary way, never for one sent with Send now. When the process dies, the
+chat gives back each message sent with Send now that no replay or record has named. That can include one that ran but
+has no replay, such as `/context`. A message sent the ordinary way comes back too when it never ran, because it waited
+behind a turn of Claude Code's own (section 1a).
 
 So a line written mid-turn reaches Claude at the next tool-result boundary inside the turn if there is one, and
 after the `result` otherwise. Writing a queued message early would get it to Claude sooner during tool work. Once it
