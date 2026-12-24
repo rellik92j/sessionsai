@@ -179,7 +179,7 @@ import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } fro
 import { spendLimit, SpendView, spendView } from './apiSpend';
 import { openTextDiff } from './textDiff';
 import { filePathOf } from './tools';
-import { AGENT_VAULT_SERVER, copilotAgentVaultStatus, copilotMcpConfigArgs, embedVersionLabel, mcpConfigArgs, VaultServerRecord } from './vaultServer';
+import { AGENT_VAULT_SERVER, copilotAgentVaultStatus, copilotMcpConfigArgs, embedVersionLabel, mcpConfigArgs, VaultServerRecord, withEnv } from './vaultServer';
 import type { WorkerSettingsHandle } from './vaultWorkerFiles';
 import { LatestHandoff, SessionChip, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
 import { OPEN_VAULT_ITEM_COMMAND as OPEN_VAULT_ITEM } from './vaultRowMenu';
@@ -1067,6 +1067,8 @@ export interface VaultServerHooks {
    * `--additional-mcp-config @<file>`, and what to remember about it; undefined as for inline.
    */
   fileNow?(): { path: string; record: Omit<VaultServerRecord, 'status'> } | undefined;
+  /** The variables for a Copilot CLI process that gets that file, which tell its sessions to read the vault's rules (SA-523). */
+  copilotEnv?(file: { path: string; record: Omit<VaultServerRecord, 'status'> }): Record<string, string> | undefined;
   /** The config file's path has `ch`, which a shell could act on, so it is not put on a command line: said once. */
   unsafePath?(file: string, ch: string): void;
   /** Remembers that session `id` was started with the server, or the server's status its chat's `init` reported. */
@@ -3369,25 +3371,25 @@ export class TranscriptPanels {
                 }
               },
               // SA-431: the runtime and each process per message get the agent vault server, as Claude's do (SA-430).
-              startArgs: (shell) => {
+              startWith: (shell) => {
                 const file = this.hooks.vaultServer?.fileNow?.();
                 vaultStart = undefined;
                 vaultStatus = undefined;
                 if (!file) {
-                  return [];
+                  return { args: [] };
                 }
                 // Through cmd.exe the path is one argument only in double quotes, and only if cmd.exe acts on nothing in it.
                 const unsafe = shell ? unsafeShellPath(file.path) : undefined;
                 if (unsafe !== undefined) {
                   this.hooks.vaultServer?.unsafePath?.(file.path, unsafe);
-                  return [];
+                  return { args: [] };
                 }
                 vaultStart = file.record;
                 const id = chatSessionId();
                 if (id) {
                   this.hooks.vaultServer?.record(id, { ...file.record, status: undefined });
                 }
-                return copilotMcpConfigArgs(file.path, { quoted: shell });
+                return { args: copilotMcpConfigArgs(file.path, { quoted: shell }), env: this.hooks.vaultServer?.copilotEnv?.(file) };
               },
               onMcpStatus: (ev) => {
                 const status = copilotAgentVaultStatus(ev);
@@ -5583,15 +5585,17 @@ function e2eSkillsClock(): (() => number) | undefined {
  * Starts one Copilot CLI turn: copilot.exe without a shell, or an npm .cmd shim through cmd.exe (its arguments are
  * fixed flags and the session id; the message goes on stdin). Stop kills the whole process tree (taskkill /T on
  * Windows, the turn's own process group on macOS and Linux), so a shim's copilot and the commands it runs go with it.
- * The folder goes through launchFolder here, as in spawnChat.
+ * The folder goes through launchFolder here, as in spawnChat. `extra` holds variables to set in the environment it
+ * inherits, whatever they were there (SA-523); without it the environment is inherited unchanged.
  */
-function spawnCopilot(exe: string, args: string[], cwd: string | undefined, shell: boolean): ChatChild {
+function spawnCopilot(exe: string, args: string[], cwd: string | undefined, shell: boolean, extra?: Readonly<Record<string, string>>): ChatChild {
   cwd = cwd && launchFolder(cwd);
+  const env = extra && withEnv(process.env, extra);
   const standIn = e2eEnv(COPILOT_STAND_IN_ENV);
   const child =
     standIn && exe === standIn
-      ? spawn(process.execPath, [standIn, ...args], turnSpawnOptions({ cwd, shell: false, windowsHide: true, stdio: 'pipe', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }))
-      : spawn(shell ? `"${exe}"` : exe, args, turnSpawnOptions({ cwd, shell, windowsHide: true, stdio: 'pipe' }));
+      ? spawn(process.execPath, [standIn, ...args], turnSpawnOptions({ cwd, shell: false, windowsHide: true, stdio: 'pipe', env: { ...(env ?? process.env), ELECTRON_RUN_AS_NODE: '1' } }))
+      : spawn(shell ? `"${exe}"` : exe, args, turnSpawnOptions({ cwd, shell, windowsHide: true, stdio: 'pipe', ...(env ? { env } : {}) }));
   const kill = () => killTurnTree(child);
   return {
     stdin: child.stdin,

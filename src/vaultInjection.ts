@@ -7,6 +7,10 @@ import {
   agentVaultEntry,
   BUNDLED_MANIFEST_PATH,
   BUNDLED_SERVER_PATH,
+  COPILOT_INSTRUCTIONS_DIRS,
+  COPILOT_INSTRUCTIONS_FILE,
+  COPILOT_INSTRUCTIONS_TEXT,
+  copilotInstructionsDirs,
   EmbedVersion,
   GIVE_TO_SESSIONS_SETTING,
   gitRepoOf,
@@ -333,6 +337,59 @@ export class VaultInjection {
       }
       return done;
     })();
+  }
+
+  /**
+   * The variables for a Copilot CLI process given `file`'s server, which tell its sessions to read the vault's rules
+   * (SA-523): COPILOT_INSTRUCTIONS_DIRS, with a folder under the extension's global storage after `own`, the value the
+   * process would have had. Undefined for a vault with no PROTOCOL.md, as the server's own instructions then say nothing
+   * of one either, and, logged, when the folder can't be given: the process still gets the server.
+   */
+  copilotEnv(file: VaultConfigFile, own: string | undefined): Record<string, string> | undefined {
+    const storage = this.context.globalStorageUri?.fsPath;
+    if (!storage || !probe.isFile(path.join(file.record.folder, 'PROTOCOL.md'))) {
+      return undefined;
+    }
+    const not = 'Agent vault server: this Copilot CLI process is not told of the vault\'s PROTOCOL.md.';
+    const dir = path.join(storage, 'copilot-instructions');
+    const dirs = copilotInstructionsDirs(own, dir);
+    if (dirs === undefined) {
+      this.log(`${not} The path ${dir} has a comma, which separates folders in ${COPILOT_INSTRUCTIONS_DIRS}.`);
+      return undefined;
+    }
+    try {
+      this.writeInstructions(path.join(dir, COPILOT_INSTRUCTIONS_FILE));
+    } catch (err) {
+      this.log(`${not} Its instructions file could not be written: ${(err as Error).message}`);
+      return undefined;
+    }
+    return { [COPILOT_INSTRUCTIONS_DIRS]: dirs };
+  }
+
+  /** Writes the instructions file unless it is there as it should be. Renamed into place, so no session reads half of it. */
+  private writeInstructions(file: string): void {
+    const current = () => {
+      try {
+        return readFileSync(file, 'utf8') === COPILOT_INSTRUCTIONS_TEXT;
+      } catch {
+        return false;
+      }
+    };
+    if (current()) {
+      return;
+    }
+    mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
+    try {
+      writeFileSync(tmp, COPILOT_INSTRUCTIONS_TEXT, 'utf8');
+      renameSync(tmp, file);
+    } catch (err) {
+      rmSync(tmp, { force: true });
+      // Another window may have written it first.
+      if (!current()) {
+        throw err;
+      }
+    }
   }
 
   /** Removes older config files: the server's path or the folder changed since they were written. */
