@@ -16,7 +16,8 @@
 // with Copilot CLI's plain-text refusal on stderr, noting `effort-refused`.
 //
 // `--additional-mcp-config @<file>` (SA-431, the agent vault server) is read and noted as `mcpConfig` on `start` and
-// `runtime-start`, and its agent-vault server is reported pending, then connected, as Copilot CLI reports it.
+// `runtime-start`, and its agent-vault server is reported pending, then connected, as Copilot CLI reports it. So is
+// COPILOT_CUSTOM_INSTRUCTIONS_DIRS (SA-523), as `instructionsDirs`, when it is set.
 //
 // With no `--resume=` (New Session, Chat Here, SA-336) it starts a new session, as Copilot CLI 1.0.123 does in prompt
 // mode: a new id, its session-state folder, and a `session.start` naming it (with `selectedModel`, the --model passed
@@ -85,7 +86,10 @@ const MCP_CONFIG = (() => {
     return { raw, error: err.message };
   }
 })();
-const mcpNote = MCP_CONFIG ? { mcpConfig: MCP_CONFIG } : {};
+const mcpNote = {
+  ...(MCP_CONFIG ? { mcpConfig: MCP_CONFIG } : {}),
+  ...(process.env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS === undefined ? {} : { instructionsDirs: process.env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS }),
+};
 
 /**
  * As Copilot CLI 1.0.123 reports a server from --additional-mcp-config once the session starts it (SA-431's probe):

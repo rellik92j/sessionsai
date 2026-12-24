@@ -83,6 +83,7 @@ import { requireOnOwnRepo } from './vaultGitEnv';
 import { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH, VaultModules } from './vaultHost';
 import { personalVaultConfirmed, VaultConfigFile, VaultInjection } from './vaultInjection';
 import {
+  COPILOT_INSTRUCTIONS_DIRS,
   copilotMcpConfigArgs,
   copilotMcpConfigTyped,
   copilotResumeLineWithConfig,
@@ -91,6 +92,7 @@ import {
   mcpConfigArgs,
   realFolder,
   resumeLineWithConfig,
+  terminalInstructionsDirs,
   VAULT_FOLDER_SETTING,
 } from './vaultServer';
 
@@ -389,7 +391,7 @@ function resumeFolder(session: SessionInfo): string | undefined {
 function resumeTerminal(
   session: SessionInfo,
   cwd: string | undefined,
-  shell: Pick<vscode.TerminalOptions, 'shellPath' | 'shellArgs' | 'cwd'>,
+  shell: Pick<vscode.TerminalOptions, 'shellPath' | 'shellArgs' | 'cwd' | 'env'>,
   editorLocation?: vscode.TerminalEditorLocationOptions,
 ): vscode.Terminal {
   const options = claudeTerminalOptions(
@@ -484,6 +486,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vaultServer: {
       inline: (opts) => vault.inline(opts),
       fileNow: () => vault.fileNow(),
+      copilotEnv: (file) => vault.copilotEnv(file, process.env[COPILOT_INSTRUCTIONS_DIRS]),
       unsafePath: (file, ch) => vault.unsafePath(file, ch),
       record: (id, rec) => void vault.record(id, rec),
       lookup: (id) => vault.lookup(id),
@@ -1007,17 +1010,18 @@ export function activate(context: vscode.ExtensionContext): void {
     const cwd = resumeFolder(session);
     // The agent vault server's config file, whose path is typed into the shell too (SA-430). Copy Resume Command does
     // not get it: a copied line runs with the user's own config.
-    const line = await vaultResumeLine(session, other);
-    const terminal = vscode.window.createTerminal(
-      claudeTerminalOptions(
+    const vaultLine = await vaultResumeLine(session, other);
+    const terminal = vscode.window.createTerminal({
+      ...claudeTerminalOptions(
         `${tool} · ${session.title.slice(0, 40)}`,
         cwd,
         isClaude(session) ? undefined : new vscode.ThemeIcon(SOURCES[sourceOf(session)].icon),
       ),
-    );
+      ...vaultLine?.options,
+    });
     sessionTerminals.set(key, terminal);
     terminal.show();
-    terminal.sendText(line ?? resumeCommand(session));
+    terminal.sendText(vaultLine?.line ?? resumeCommand(session));
     return true;
   };
 
@@ -1043,10 +1047,21 @@ export function activate(context: vscode.ExtensionContext): void {
   const typedPath = (other: boolean) => (p: string) => unsafeShellPath(p, undefined, other);
 
   /**
-   * The line Resume types for a Claude Code (SA-430) or Copilot CLI (SA-431) session given the agent vault server, after
-   * recording it; or undefined for the plain resume command (see vaultShellFile).
+   * The variables that tell a Copilot CLI given `file`'s server to read the vault's rules (SA-523), as terminal options;
+   * none with no file. They win over the user's `terminal.integrated.env.*` setting, so its value is passed on.
    */
-  const vaultResumeLine = async (session: SessionInfo, other: boolean): Promise<string | undefined> => {
+  const copilotTerminalEnv = (file: VaultConfigFile | undefined): Pick<vscode.TerminalOptions, 'env'> => {
+    const platform = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'osx' : 'linux';
+    const setting = vscode.workspace.getConfiguration('terminal.integrated.env').get(platform);
+    const env = file && vault.copilotEnv(file, terminalInstructionsDirs(setting, process.env));
+    return env ? { env } : {};
+  };
+
+  /**
+   * The line Resume types for a Claude Code (SA-430) or Copilot CLI (SA-431) session given the agent vault server, after
+   * recording it, and what its terminal needs with it; or undefined for the plain resume command (see vaultShellFile).
+   */
+  const vaultResumeLine = async (session: SessionInfo, other: boolean): Promise<{ line: string; options?: Pick<vscode.TerminalOptions, 'env'> } | undefined> => {
     const claude = isClaude(session);
     if (!claude && sourceOf(session) !== 'copilot-cli') {
       return undefined;
@@ -1057,10 +1072,11 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     void vault.record(session.id, file.record);
     if (!claude) {
-      return copilotResumeLineWithConfig(config().get<string>('copilotCommand', 'copilot') || 'copilot', file.path, session.id);
+      const command = config().get<string>('copilotCommand', 'copilot') || 'copilot';
+      return { line: copilotResumeLineWithConfig(command, file.path, session.id), options: copilotTerminalEnv(file) };
     }
     const command = config().get<string>('claudeCommand', 'claude') || 'claude';
-    return resumeLineWithConfig(command, file.path, session.id);
+    return { line: resumeLineWithConfig(command, file.path, session.id) };
   };
 
   /**
@@ -1106,16 +1122,17 @@ export function activate(context: vscode.ExtensionContext): void {
 
   /**
    * `--additional-mcp-config @<file>` for a Copilot CLI terminal started as its own process (SA-431), recorded under
-   * `sessionId`, or [] while the server is off. Copilot CLI is often an npm .cmd shim that cmd.exe runs, so the path is
-   * checked as for a typed line (vaultShellFile); the terminal quotes an argument with a space itself.
+   * `sessionId`, with the terminal's variables for it (copilotTerminalEnv); no arguments while the server is off. Copilot
+   * CLI is often an npm .cmd shim that cmd.exe runs, so the path is checked as for a typed line (vaultShellFile); the
+   * terminal quotes an argument with a space itself.
    */
-  const vaultCopilotTerminalArgs = async (sessionId: string, other: boolean): Promise<string[]> => {
+  const vaultCopilotTerminal = async (sessionId: string, other: boolean): Promise<{ args: string[]; options?: Pick<vscode.TerminalOptions, 'env'> }> => {
     const file = await vaultShellFile(typedPath(other));
     if (!file) {
-      return [];
+      return { args: [] };
     }
     void vault.record(sessionId, file.record);
-    return copilotMcpConfigArgs(file.path);
+    return { args: copilotMcpConfigArgs(file.path), options: copilotTerminalEnv(file) };
   };
 
   /**
@@ -1466,9 +1483,10 @@ export function activate(context: vscode.ExtensionContext): void {
         '-i',
         quote(prompt),
       ];
-      terminal = vscode.window.createTerminal(
-        claudeTerminalOptions(name, cwd, new vscode.ThemeIcon(SOURCES['copilot-cli'].icon)),
-      );
+      terminal = vscode.window.createTerminal({
+        ...claudeTerminalOptions(name, cwd, new vscode.ThemeIcon(SOURCES['copilot-cli'].icon)),
+        ...copilotTerminalEnv(vaultFile),
+      });
       terminal.sendText(`${copilot.command} ${args.join(' ')}`);
     } else {
       return false;
@@ -1517,12 +1535,13 @@ export function activate(context: vscode.ExtensionContext): void {
     const cwd = resumeFolder(session);
     // Copilot CLI gets the model only when the tab has one picked, and only an id that is safe on a command line
     // (copilotTerminalArgs); it has no effort to pass yet.
-    let shell: Pick<vscode.TerminalOptions, 'shellPath' | 'shellArgs' | 'cwd'> | undefined;
+    let shell: Pick<vscode.TerminalOptions, 'shellPath' | 'shellArgs' | 'cwd' | 'env'> | undefined;
     if (command) {
       shell = await claudeTerminal(command, { resumes: session.id }, (l) => claudeResumeArgs(session.id, overrides, undefined, l.lead));
     } else {
       const [shellPath, ...shellArgs] = copilotCommandParts();
-      shell = { shellPath, shellArgs: [...shellArgs, ...(await vaultCopilotTerminalArgs(session.id, other)), ...copilotTerminalArgs(session.id, overrides.model)] };
+      const lead = await vaultCopilotTerminal(session.id, other);
+      shell = { shellPath, shellArgs: [...shellArgs, ...lead.args, ...copilotTerminalArgs(session.id, overrides.model)], ...lead.options };
     }
     if (!shell) {
       return undefined;
@@ -1816,9 +1835,10 @@ export function activate(context: vscode.ExtensionContext): void {
       '-i',
       quote(`Read the handoff in ${file}: it describes where an earlier session left off. Then do what its last paragraph asks.`),
     ];
-    const terminal = vscode.window.createTerminal(
-      claudeTerminalOptions(`GitHub Copilot CLI · Continued: ${title.slice(0, 30)}`, cwd, new vscode.ThemeIcon(SOURCES['copilot-cli'].icon)),
-    );
+    const terminal = vscode.window.createTerminal({
+      ...claudeTerminalOptions(`GitHub Copilot CLI · Continued: ${title.slice(0, 30)}`, cwd, new vscode.ThemeIcon(SOURCES['copilot-cli'].icon)),
+      ...copilotTerminalEnv(vaultFile),
+    });
     terminal.show();
     terminal.sendText(`${copilot.command} ${args.join(' ')}`);
     return true;

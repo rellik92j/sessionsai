@@ -703,8 +703,22 @@ export class CopilotLive extends LiveChat {
   }
 }
 
-/** One turn's process; `shell` when the executable is a Windows script shim. */
-export type CopilotSpawner = (exe: string, args: string[], cwd: string | undefined, shell: boolean) => ChatChild;
+/** What a process starting now gets besides the chat's own arguments (CopilotChatOptions.startWith). */
+export interface CopilotStart {
+  /** Arguments that go first. */
+  args: string[];
+  /** Variables for its environment, each in place of the one it would inherit. */
+  env?: Readonly<Record<string, string>>;
+}
+
+/** One turn's process; `shell` when the executable is a Windows script shim, `env` as in CopilotStart. */
+export type CopilotSpawner = (
+  exe: string,
+  args: string[],
+  cwd: string | undefined,
+  shell: boolean,
+  env?: Readonly<Record<string, string>>,
+) => ChatChild;
 
 export interface CopilotChatOptions {
   /**
@@ -758,11 +772,12 @@ export interface CopilotChatOptions {
    */
   onSkillsLoaded?: (data: unknown) => void;
   /**
-   * Arguments that go first on every process the chat starts, the runtime and each process per message alike (SA-431:
-   * the agent vault server's `--additional-mcp-config`). Asked at each start, so a changed setting applies to the next
-   * process; `shell` says the process starts through cmd.exe, which quotes nothing.
+   * What every process the chat starts gets, the runtime and each process per message alike: the agent vault server's
+   * `--additional-mcp-config` (SA-431), and the variable that has the session read the vault's rules (SA-523). Asked at
+   * each start, so a changed setting applies to the next process; `shell` says the process starts through cmd.exe,
+   * which quotes nothing.
    */
-  startArgs?: (shell: boolean) => string[];
+  startWith?: (shell: boolean) => CopilotStart;
   /** A `session.mcp_server_status_changed` record (SA-431), with its `data` as written: an MCP server's status. */
   onMcpStatus?: (ev: unknown) => void;
   spawn: CopilotSpawner;
@@ -1294,13 +1309,13 @@ export class CopilotChat implements SessionChat {
     this.live.markSent();
   }
 
-  /** startArgs for a process starting now; [] when there are none, or when asking for them failed (logged). */
-  private leadArgs(shell: boolean): string[] {
+  /** startWith for a process starting now; no arguments when there is none, or when asking for it failed (logged). */
+  private lead(shell: boolean): CopilotStart {
     try {
-      return this.opts.startArgs?.(shell) ?? [];
+      return this.opts.startWith?.(shell) ?? { args: [] };
     } catch (err) {
-      this.opts.log(`startArgs: ${err instanceof Error ? err.message : String(err)}`);
-      return [];
+      this.opts.log(`startWith: ${err instanceof Error ? err.message : String(err)}`);
+      return { args: [] };
     }
   }
 
@@ -1325,11 +1340,12 @@ export class CopilotChat implements SessionChat {
     }
     const text = this.queue.shift()!;
     this.beginTurn(text);
-    const args = [...this.leadArgs(!!where.shell), ...copilotChatArgs(this.sessionId, this.mode, this.turnModel, this.turnEffort)];
+    const lead = this.lead(!!where.shell);
+    const args = [...lead.args, ...copilotChatArgs(this.sessionId, this.mode, this.turnModel, this.turnEffort)];
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
     try {
-      child = this.opts.spawn(where.exe, args, where.cwd, !!where.shell);
+      child = this.opts.spawn(where.exe, args, where.cwd, !!where.shell, lead.env);
     } catch (err) {
       this.failStart((err as Error).message);
       return;
@@ -1692,11 +1708,12 @@ export class CopilotChat implements SessionChat {
       this.failStart(where.error, false);
       return;
     }
-    const args = [...this.leadArgs(!!where.shell), ...RUNTIME_ARGS];
+    const lead = this.lead(!!where.shell);
+    const args = [...lead.args, ...RUNTIME_ARGS];
     this.opts.log(`Starting the runtime: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
     try {
-      child = this.opts.spawn(where.exe, args, where.cwd, !!where.shell);
+      child = this.opts.spawn(where.exe, args, where.cwd, !!where.shell, lead.env);
     } catch (err) {
       this.failStart((err as Error).message);
       return;

@@ -8,6 +8,7 @@ const {
   agentVaultEntry,
   agentVaultStatus,
   copilotAgentVaultStatus,
+  copilotInstructionsDirs,
   copilotMcpConfigArgs,
   copilotMcpConfigTyped,
   copilotResumeLineWithConfig,
@@ -18,9 +19,11 @@ const {
   mcpConfigJson,
   readEmbedVersion,
   resumeLineWithConfig,
+  terminalInstructionsDirs,
   vaultFolderProblem,
   vaultFolderState,
   VAULT_RECORDS_MAX,
+  withEnv,
   withVaultRecord,
 } = require('../out/vaultServer');
 const { claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs } = require('../out/agents');
@@ -115,6 +118,40 @@ test('Copilot CLI: --additional-mcp-config @<file> first, quoted only through a 
   assert.deepEqual([...copilotMcpConfigArgs(file), ...copilotTerminalArgs('id-1', 'gpt-x')], ['--additional-mcp-config', `@${file}`, '--resume', 'id-1', '--model', 'gpt-x']);
   // No flag that would drop the user's other servers.
   assert.ok(!perMessage.some((a) => /disable-mcp|strict/.test(a)));
+});
+
+// SA-523: Copilot CLI hears of the vault's rules from an instructions folder, named in a variable the user may set too.
+test("Copilot CLI's instructions folders: the user's own value first and unchanged, ours once, and none with a comma in it", () => {
+  const dir = 'C:\\Users\\a b\\storage\\copilot-instructions';
+  assert.equal(copilotInstructionsDirs(undefined, dir), dir);
+  assert.equal(copilotInstructionsDirs('  ', dir), dir);
+  assert.equal(copilotInstructionsDirs('D:\\mine, D:\\more', dir), `D:\\mine, D:\\more,${dir}`);
+  // VS Code started from one of the terminals given the variable.
+  assert.equal(copilotInstructionsDirs(`D:\\mine, ${dir}`, dir), `D:\\mine, ${dir}`);
+  // Only the whole folder counts as there.
+  assert.equal(copilotInstructionsDirs(`${dir}-old`, dir), `${dir}-old,${dir}`);
+  assert.equal(copilotInstructionsDirs('D:\\mine', 'C:\\a,b\\copilot-instructions'), undefined);
+});
+
+test("a terminal's own COPILOT_CUSTOM_INSTRUCTIONS_DIRS: the terminal setting's, else VS Code's", () => {
+  const NAME = 'COPILOT_CUSTOM_INSTRUCTIONS_DIRS';
+  const env = { PATH: 'p', [NAME]: '/from-env' };
+  for (const none of [undefined, null, {}, { OTHER: 'x' }, 'x']) assert.equal(terminalInstructionsDirs(none, env, 'linux'), '/from-env');
+  assert.equal(terminalInstructionsDirs({ [NAME]: '${env:HOME}/mine' }, env, 'linux'), '${env:HOME}/mine', 'VS Code fills it in');
+  assert.equal(terminalInstructionsDirs({ [NAME]: null }, env, 'linux'), undefined, 'null takes the variable away');
+  assert.equal(terminalInstructionsDirs({}, {}, 'linux'), undefined);
+  // Case only matters off Windows.
+  const lower = NAME.toLowerCase();
+  assert.equal(terminalInstructionsDirs({ [lower]: '/mine' }, env, 'win32'), '/mine');
+  assert.equal(terminalInstructionsDirs({ [lower]: '/mine' }, env, 'linux'), '/from-env');
+  assert.equal(terminalInstructionsDirs({}, { [lower]: '/low' }, 'win32'), '/low');
+});
+
+test('withEnv sets a variable over the inherited one, whatever its case on Windows, and changes nothing it was given', () => {
+  const base = { Path: 'p', Copilot_Dirs: 'old', COPILOT_dirs: 'older' };
+  assert.deepEqual(withEnv(base, { COPILOT_DIRS: 'new' }, 'win32'), { Path: 'p', COPILOT_DIRS: 'new' });
+  assert.deepEqual(withEnv(base, { COPILOT_DIRS: 'new' }, 'linux'), { ...base, COPILOT_DIRS: 'new' });
+  assert.deepEqual(base, { Path: 'p', Copilot_Dirs: 'old', COPILOT_dirs: 'older' });
 });
 
 test("Copilot CLI's server status records: agent-vault's status, and nothing for other servers or shapes", () => {

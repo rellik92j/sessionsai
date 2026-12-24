@@ -1010,7 +1010,7 @@ server as `agent-vault`, as Claude Code's do (SA-430): `--additional-mcp-config 
 naming the same content-addressed config file under the extension's global storage (`src/vaultServer.ts`,
 `src/vaultInjection.ts`). The `@` form keeps JSON off a command line a shell shim could rewrite.
 
-- **Where:** the Chat here runtime and each process per message (`CopilotChatOptions.startArgs`, asked at every start);
+- **Where:** the Chat here runtime and each process per message (`CopilotChatOptions.startWith`, asked at every start);
   Resume, Send to a terminal and Continue in New Session in Copilot CLI (typed lines); Continue in terminal (the
   terminal's own process). Not Copy Resume Command, `help config` or `skill list`.
 - **Quoting:** through an npm `.cmd` shim (`shell: true`) Node joins the arguments with spaces and quotes nothing, so the
@@ -1019,6 +1019,17 @@ naming the same content-addressed config file under the extension's global stora
   (a `.cmd` shim runs through cmd.exe) and the terminal quotes a path with a space itself.
 - **New sessions** from Continue in New Session get `--session-id <uuid>` with the flag, so the server is recorded
   under the id the session will have.
+- **The vault's rules (SA-523):** each of these processes also gets `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`, when the vault has
+  a `PROTOCOL.md`. It names `copilot-instructions` under the extension's global storage, whose one file,
+  `.github/instructions/agent-vault.instructions.md` (`applyTo: '**'`), tells the session to call `vault_get_protocol`
+  before it first writes to the vault. Copilot CLI 1.0.123 adds it to the system prompt of new and resumed sessions, which
+  it builds again at each resume: a resumed session's cached prompt is lost once when the text appears, changes or goes.
+  - The variable is a comma-separated list. The user's own value goes first, and a storage path with a comma is skipped
+    and logged. `TerminalOptions.env` wins over `terminal.integrated.env.*`, which wins over VS Code's own environment, so
+    a terminal gets the setting's value with ours after it; VS Code fills in its `${env:...}` there too.
+  - What a shell profile, or a terminal profile's own `env`, sets wins over all of these.
+  - A terminal that Resume or Send typed into keeps the variable for whatever runs there next, so the text starts "If you
+    have the agent-vault tools" and stays true for a vault without rules.
 - **Status:** `session.mcp_server_status_changed` records (`copilotAgentVaultStatus`) set the Session details row's
   status, as Claude Code's `init` does.
 

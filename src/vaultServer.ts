@@ -198,6 +198,73 @@ export function copilotMcpConfigTyped(file: string): string {
 }
 
 /**
+ * The variable that names more folders for Copilot CLI to read instructions from, separated by commas. Copilot CLI never
+ * shows the model an MCP server's own instructions, so this is how its sessions hear of the vault's rules (SA-523).
+ */
+export const COPILOT_INSTRUCTIONS_DIRS = 'COPILOT_CUSTOM_INSTRUCTIONS_DIRS';
+/** Our file in such a folder: Copilot CLI reads every `*.instructions.md` under the folder's `.github/instructions`. */
+export const COPILOT_INSTRUCTIONS_FILE = '.github/instructions/agent-vault.instructions.md';
+/**
+ * What that file says. It points at the rules and never holds them. A terminal keeps the variable for whatever runs in it
+ * next, so the text also has to be true for a session with no vault, and for a vault that has lost its PROTOCOL.md: the
+ * tool says so then. It names the tools by the start of Copilot CLI's names for them, since the tools of the user's
+ * personal vault server have `vault_` in theirs too.
+ */
+export const COPILOT_INSTRUCTIONS_TEXT = `---
+applyTo: '**'
+---
+If you have the agent-vault tools (their names start with agent-vault-), the vault may have rules for agents, such as how to claim an item and hand it off. Before you first write to it, call the agent-vault server's vault_get_protocol tool and follow the rules it returns, unless their text is already in this conversation. If it says that the vault has none, go on without them.
+`;
+
+/**
+ * COPILOT_INSTRUCTIONS_DIRS with `dir` in it, after the user's `own` value. Undefined for a `dir` with a comma, which
+ * Copilot CLI would read as two folders.
+ */
+export function copilotInstructionsDirs(own: string | undefined, dir: string): string | undefined {
+  if (dir.includes(',')) {
+    return undefined;
+  }
+  if (!own?.trim()) {
+    return dir;
+  }
+  // VS Code started from a terminal that had the variable has it too.
+  return own.split(',').some((d) => d.trim() === dir) ? own : `${own},${dir}`;
+}
+
+/** `name` as `env` has it, if it does; Windows variable names ignore case. */
+const envKey = (env: object, name: string, platform: string): string | undefined =>
+  Object.keys(env).find((k) => (platform === 'win32' ? k.toUpperCase() === name.toUpperCase() : k === name));
+
+/**
+ * The user's own COPILOT_INSTRUCTIONS_DIRS in a VS Code terminal: the one in `settingEnv` (the
+ * `terminal.integrated.env.*` setting), which wins over VS Code's own environment, `env`. A terminal's `env` option wins
+ * over both, so what is set there has to carry it on. VS Code fills in a setting's `${...}` in that option too, and null
+ * in the setting takes the variable away.
+ */
+export function terminalInstructionsDirs(settingEnv: unknown, env: NodeJS.ProcessEnv, platform: string = process.platform): string | undefined {
+  const set = settingEnv && typeof settingEnv === 'object' ? (settingEnv as Record<string, unknown>) : {};
+  const key = envKey(set, COPILOT_INSTRUCTIONS_DIRS, platform);
+  if (key !== undefined) {
+    return typeof set[key] === 'string' ? (set[key] as string) : undefined;
+  }
+  const inherited = envKey(env, COPILOT_INSTRUCTIONS_DIRS, platform);
+  return inherited === undefined ? undefined : env[inherited];
+}
+
+/** A copy of `base` with `extra`'s variables in it, each in place of the one `base` has. */
+export function withEnv(base: NodeJS.ProcessEnv, extra: Readonly<Record<string, string>>, platform: string = process.platform): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const [name, value] of Object.entries(extra)) {
+    // Two names that differ only in case would leave Windows to pick one.
+    for (let k = envKey(env, name, platform); k !== undefined; k = envKey(env, name, platform)) {
+      delete env[k];
+    }
+    env[name] = value;
+  }
+  return env;
+}
+
+/**
  * The agent-vault server's status in one Copilot CLI session record, or undefined when the record is not about it.
  * Copilot CLI 1.0.123 reports each server's state as an ephemeral `session.mcp_server_status_changed` record (on a
  * turn's stdout and as a runtime `session.event`): `{ serverName, status }`, status `pending`, then `connected` or

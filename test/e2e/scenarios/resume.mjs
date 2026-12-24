@@ -262,6 +262,21 @@ export function assertVaultEntry(config, dir, what) {
   );
 }
 
+/**
+ * Checks what a Copilot CLI given the agent vault server has in COPILOT_CUSTOM_INSTRUCTIONS_DIRS (SA-523), as the
+ * stand-in or the terminal stub noted it: the user's `own` value, if any, then the extension's folder, whose
+ * instructions file points at the vault's rules.
+ */
+export function assertVaultRules(ctx, dirs, what, own) {
+  const lead = own === undefined ? '' : `${own},`;
+  const dir = dirs?.slice(lead.length) ?? '';
+  // VS Code writes its drive letter in lower case.
+  const inside = path.relative(ctx.s.userData, dir);
+  assert(dirs?.startsWith(lead) && path.isAbsolute(dir) && !/^\.\.|^[A-Za-z]:/.test(inside) && path.basename(dir) === 'copilot-instructions', `${what}: the instructions folders were ${JSON.stringify(dirs)}`);
+  const text = readFileSync(path.join(dir, '.github', 'instructions', 'agent-vault.instructions.md'), 'utf8');
+  assert(/^---\napplyTo: '\*\*'\n---\nIf you have the agent-vault tools/.test(text) && text.includes('vault_get_protocol'), `${what}: the instructions were ${text}`);
+}
+
 /** The session's own transcript tab, not the new Chat here tab, whose title ("Continued: <title>") names it too. */
 const sourceTab = (ctx) => transcriptTab(ctx).filter({ hasNotText: 'Continued: ' });
 

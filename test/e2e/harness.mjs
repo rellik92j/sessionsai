@@ -160,7 +160,9 @@ export function makeSandbox(sessions) {
       `const mcpAt = mcpFlag ? argv.indexOf(mcpFlag) : -1;\n` +
       `let mcpConfig;\n` +
       `if (mcpAt >= 0) { const raw = argv[mcpAt + 1] ?? ''; const file = mcpFlag === '--additional-mcp-config' ? raw.replace(/^@/, '') : raw; try { const c = JSON.parse(readFileSync(file, 'utf8')); mcpConfig = { flag: mcpFlag, raw, file, servers: Object.keys(c.mcpServers ?? {}), agentVault: c.mcpServers?.['agent-vault'] }; } catch (err) { mcpConfig = { flag: mcpFlag, raw, file, error: err.message }; } }\n` +
-      `record({ event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd(), ...(mcpConfig ? { mcpConfig } : {}) });\n` +
+      // And the folders a Copilot CLI would read instructions from, if any (SA-523).
+      `const instructionsDirs = process.env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS;\n` +
+      `record({ event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd(), ...(mcpConfig ? { mcpConfig } : {}), ...(instructionsDirs === undefined ? {} : { instructionsDirs }) });\n` +
       `console.log('stand-in claude terminal', argv.join(' ').slice(0, 200));\n` +
       `const resumeAt = argv.indexOf('--resume');\n` +
       `if (resumeAt >= 0 && existsSync(${JSON.stringify(s.terminalStayUp)})) {\n` +
@@ -252,7 +254,8 @@ export function makeSandbox(sessions) {
 export function vscodeEnv(s) {
   const env = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (!/^(VSCODE_|ELECTRON_)/i.test(k)) env[k] = v;
+    // The last is the developer's own Copilot CLI instructions, which a scenario checks the extension's go after (SA-523).
+    if (!/^(VSCODE_|ELECTRON_|COPILOT_CUSTOM_INSTRUCTIONS_DIRS$)/i.test(k)) env[k] = v;
   }
   return {
     ...env,

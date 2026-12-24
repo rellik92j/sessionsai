@@ -484,9 +484,23 @@ UI or a second process came up. What matters in practice:
 
 | | Options 1 and 2 | Option 3 |
 |---|---|---|
-| `PROTOCOL.md` | Stays in the vault folder. The extension can print it into sessions it starts (`--append-system-prompt`) instead of a hook, or the MCP server can serve it as a resource. | Unchanged |
+| `PROTOCOL.md` | Stays in the vault folder. Sessions given the server are told to read it (SA-523, below), with no hook. | Unchanged |
 | Role files and skills | Stay repo-specific and gitignored for SA and TV. For a new user: a "Set up the agent workflow in this folder" command that writes generic role files from templates, or option 4's plugin. | Unchanged |
 | Hooks | Usage check and protocol print move into SessionsAI where they apply to sessions it starts; `vault-server-status` is no longer needed once the server ships in the `.vsix`. | Unchanged |
+
+**How a session hears of `PROTOCOL.md` (SA-523).** Nothing goes on a command line, and nothing widens what a session may
+read.
+
+- **Claude Code:** from the server's own `instructions`, which name the file's full path when it exists (v0.14.0). A
+  resumed session that has had the server keeps the system prompt it was started with, so it isn't told of a change
+  until, by `claude --help`, the conversation is compacted (2.1.354; compaction itself was not tried).
+- **Copilot CLI:** it doesn't show the model a server's `instructions`, so SessionsAI points it at `vault_get_protocol`
+  through an instructions folder ([`copilot-chat.md`](copilot-chat.md), "The agent vault server"). The path alone is not
+  enough: in Chat here a file outside the session's folder is refused with no question, and a session told only the path
+  went on to claim an item without the rules.
+- **Rejected:** `--append-system-prompt-file` for Claude Code, which a resumed session given the server for the first time
+  ignores; the whole text for Copilot CLI, which every session would pay for; and `--add-dir <vault>`, which opens the
+  whole vault folder.
 
 **Decided (user, in chat, 2026-12-09): the workflow is for anyone who installs SessionsAI**, not only this machine.
 Shipping it means generic templates of today's roles, without SA's and TV's paths, the protocol, and the vault server,
