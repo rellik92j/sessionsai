@@ -71,7 +71,7 @@ const EXE = `${PACKAGE}\\bin\\claude.exe`;
 const CLI = `${PACKAGE}\\cli.js`;
 
 /** A fake Windows: `files` maps a path to its text, in any case; `links` maps a path to where it really is. */
-const windows = (files, { pathEnv = `C:\\Windows;${NPM};C:\\tools`, links = {}, platform = 'win32', pathExt, cwd, chooseCwd = () => assert.fail('no folder has to be chosen') } = {}) => {
+const windows = (files, { pathEnv = `C:\\Windows;${NPM};C:\\tools`, links = {}, platform = 'win32', pathExt, cwd, chooseCwd = () => assert.fail('no folder has to be chosen'), vars = {}, folders = [] } = {}) => {
   const all = new Map(Object.entries(files).map(([p, text]) => [p.toLowerCase(), text]));
   const real = (p) => {
     const link = Object.entries(links).find(([from]) => p.toLowerCase().startsWith(from.toLowerCase()));
@@ -85,6 +85,8 @@ const windows = (files, { pathEnv = `C:\\Windows;${NPM};C:\\tools`, links = {}, 
     chooseCwd,
     isFile: (p) => all.has(p.toLowerCase()),
     readText: (p) => all.get(p.toLowerCase()),
+    env: vars,
+    folders,
     realPath: (p) => ([...all.keys()].some((f) => f.startsWith(real(p).toLowerCase())) ? real(p) : undefined),
   };
 };
@@ -245,6 +247,227 @@ test('off Windows nothing changes, whatever the command is called (SA-532)', () 
 
 test("a command line for npm's shim is quoted as a C runtime reads it (SA-532)", () => {
   assert.equal(windowsCommandLine(['--name', 'a b', '', 'x&y', 'say "hi"', 'C:\\a b\\', 'C:\\a\\', 'a\\"b', 'one\ntwo']), '--name "a b" "" x&y "say \\"hi\\"" "C:\\a b\\\\" C:\\a\\ "a\\\\\\"b" "one\ntwo"');
+});
+
+// What VS Code's terminal splits: it puts no quotes round text that has a space or tab and already starts and ends with one.
+const SPLIT = [
+  ['"one two"', '"\\"one two\\""'],
+  ['"one two" and "three"', '"\\"one two\\" and \\"three\\""'],
+  ['"C:\\a b\\" or "x\\"', '"\\"C:\\a b\\\\\\" or \\"x\\\\\\""'],
+  ['"one\ttwo"', '"\\"one\ttwo\\""'],
+  ['"one two\nthree"', '"\\"one two\nthree\\""'],
+  ['"x --model haiku y"', '"\\"x --model haiku y\\""'],
+];
+const exe = { kind: 'direct', exe: 'C:\\tools\\claude.exe', args: [] };
+const npm = { kind: 'npm', exe: 'C:\\npm\\claude.exe', args: [] };
+
+// What VS Code changes: it fills in variables before it quotes an array, and in a string too. The first two are agent
+// names that would add an option: nothing is left of the unset variable, so node-pty sees a quote at both ends; and the
+// backslash of ${/} makes the quote after it, which was escaped, end the quotes.
+const VARIABLES = [
+  ['${env:SA535_NOT_SET}"x --model haiku y"', '""$"{env:SA535_NOT_SET}\\"x --model haiku y\\""'],
+  ['"x ${/}" --model haiku y"', '"\\"x "$"{/}\\" --model haiku y\\""'],
+  ['${env:SA535_SET}', '""$"{env:SA535_SET}"'],
+  ['Read ${HOME} and $${/}', '"Read "$"{HOME} and $"$"{/}"'],
+  ['C:\\${/}\\', '"C:\\\\"$"{/}\\\\"'],
+  ['not closed "${', '"not closed \\""$"{"'],
+];
+
+/** VS Code's step (ConfigurationResolverExpression, 1.151.1): each ${…} with its braces in pairs, a value's own as well. */
+function vscodeFills(text, env, inside = []) {
+  const ids = [];
+  for (let at = text.indexOf('${'); at >= 0; ) {
+    let end = at + 2;
+    for (let open = 1; end < text.length && (open += { '{': 1, '}': -1 }[text[end]] ?? 0); end++);
+    if (end < text.length) ids.push(text.slice(at, end + 1));
+    at = text.indexOf('${', end < text.length ? end + 1 : at + 2);
+  }
+  for (const id of ids.filter((i) => !inside.includes(i))) {
+    const name = id.slice(2, -1);
+    const value = name === '/' ? '\\' : name.startsWith('env:') && name.length > 4 ? (env[name.slice(4)] ?? '') : id;
+    text = text.replaceAll(id, () => vscodeFills(value, env, [...inside, id]));
+  }
+  return text;
+}
+
+test('on Windows an argument the terminal would split makes the whole command line a quoted string (SA-535)', () => {
+  for (const [text, quoted] of SPLIT) {
+    const line = (command, args) => claudeShell(command, args, 'win32').shellArgs;
+    assert.equal(line(exe, claudeResumeArgs('id', {}, text)), `--resume id ${quoted}`);
+    assert.equal(line(exe, claudeStartArgs({ agent: text })), `--agent ${quoted}`);
+    assert.equal(line(exe, claudeStartArgs({ model: text })), `--model ${quoted}`);
+    // The rest of the line is quoted too: the setting's own words, a name, and a path that ends with a backslash.
+    assert.equal(
+      line({ ...exe, exe: 'npx', args: ['claude'] }, ['--add-dir', 'C:\\a b\\', ...claudeNewSessionArgs({ agent: text }, 'Continued: A b', 'Say "hi"')]),
+      `claude --add-dir "C:\\a b\\\\" --agent ${quoted} --name "Continued: A b" "Say \\"hi\\""`,
+    );
+  }
+});
+
+test('on Windows no ${…} in an argument reaches VS Code as a variable (SA-535)', () => {
+  for (const command of [exe, npm]) {
+    for (const [text, quoted] of VARIABLES) {
+      const line = (args) => claudeShell(command, args, 'win32').shellArgs;
+      assert.equal(line(claudeStartArgs({ agent: text })), `--agent ${quoted}`);
+      assert.equal(line(claudeStartArgs({ model: text })), `--model ${quoted}`);
+      assert.equal(line(claudeResumeArgs('id', {}, text)), `--resume id ${quoted}`);
+      assert.equal(vscodeFills(line([text]), { SA535_SET: 'filled in' }), quoted);
+    }
+  }
+});
+
+// The setting's own words, on both paths that quote here. `folders` are paths, or as VS Code gives them.
+const withSetting = (kind, words, { vars = {}, folders = ['c:\\work\\my code'] } = {}) =>
+  claudeCommand(`claude ${words}`, windows(kind === 'npm' ? npmInstall() : { 'C:\\tools\\claude.exe': '' }, {
+    vars,
+    folders: folders.map((f) => (typeof f === 'string' ? { name: path.win32.basename(f), path: f } : f)),
+  }));
+const lineOf = (kind, words, args, opts) => claudeShell(withSetting(kind, words, opts), args, 'win32').shellArgs;
+
+test("a variable in the claudeCommand setting's own words is filled in before the line is quoted (SA-535)", () => {
+  const message = '"one two"';
+  const quoted = '"\\"one two\\""';
+  const vars = { DIR: 'C:\\a b\\', PLAIN: 'x', NESTED: '${/}" --model ${env:PLAIN}' };
+  // VS Code gets an array as before, and fills it in.
+  assert.deepEqual(lineOf('direct', '--add-dir ${env:DIR} ${file}', ['Go on'], { vars }), ['--add-dir', '${env:DIR}', '${file}', 'Go on']);
+  for (const kind of ['direct', 'npm']) {
+    for (const [words, line, opts] of [
+      ['--add-dir ${env:DIR}', '--add-dir "C:\\a b\\\\"'],
+      ['--x=${env:PLAIN}-${env:PLAIN} ${env:NOT_SET}', '--x=x-x ""'],
+      // A value is not filled in again, and stays one word.
+      ['${env:NESTED}', '""$"{/}\\" --model "$"{env:PLAIN}"'],
+      ['${workspaceFolder} ${workspaceRoot} ${cwd}', '"C:\\work\\my code" "C:\\work\\my code" "C:\\work\\my code"'],
+      ['${workspaceFolderBasename}${/}${pathSeparator}${:}${pathListSeparator}', '"my code\\\\;;"'],
+      ['${workspaceFolder}', 'D:\\', { folders: ['d:\\'] }],
+      // One of several, by its name: the last that has it.
+      ['${workspaceFolder:b}', 'C:\\2\\b', { folders: ['c:\\1\\b', 'c:\\2\\b', 'c:\\a'] }],
+      // VS Code has an error for these, and leaves the whole word as it was written.
+      ['${userHome}${/}', '""$"{userHome}"$"{/}"'],
+      ['${workspaceFolder}${/}', '""$"{workspaceFolder}"$"{/}"', { folders: [] }],
+      ['${workspaceFolder}', '""$"{workspaceFolder}"', { folders: [{ name: 'virtual' }] }],
+      ['${workspaceFolder:other}', '""$"{workspaceFolder:other}"'],
+      // Not closed, so no variable.
+      ['${env:', '""$"{env:"'],
+    ]) {
+      assert.equal(lineOf(kind, words, [message], { vars, ...opts }), `${line} ${quoted}`, `${kind}: ${words}`);
+    }
+  }
+  // npm's older shim has a script's path before the setting's words: that is no text of the setting.
+  const odd = 'C:\\${x}';
+  const older = { [`${odd}\\claude.cmd`]: npmNodeShim(CLI, ''), [`${odd}\\${CLI}`]: '', [`${odd}\\node.exe`]: '' };
+  const command = claudeCommand('claude ${/}', windows(older, { pathEnv: odd }));
+  assert.equal(claudeShell(command, [], 'win32').shellArgs, `"C:\\\\"$"{x}\\${CLI}" \\`);
+});
+
+test('a variable that cannot be filled in refuses a line quoted here, and no other start (SA-535)', () => {
+  const several = { folders: ['c:\\a', 'c:\\b'] };
+  for (const [words, named, opts] of [
+    ['--x=${fileBasename}', '${fileBasename}'],
+    ['${selectedText}', '${selectedText}'],
+    ['${config:editor.fontFamily}', '${config:editor.fontFamily}'],
+    ['${NAME}', '${NAME}'],
+    ['${env:${/}}', '${env:${/}}'],
+    ['${/} ${file} ${lineNumber}', '${file}'],
+    ['--add-dir ${workspaceFolder}', '${workspaceFolder}', several],
+    ['${workspaceFolderBasename}', '${workspaceFolderBasename}', several],
+    ['${cwd}', '${cwd}', { folders: [] }],
+    // Several folders, but a name would not help.
+    ['${file}', '${file}', { ...several }],
+  ]) {
+    const direct = withSetting('direct', words, opts);
+    const npmShim = withSetting('npm', words, opts);
+    // What to write instead: the folder's name when that is all that is missing, else an environment variable.
+    const put = opts === several ? `Several folders are open, so name the one you mean: ${named.slice(0, -1)}:name}. If its name has a space, put` : 'Put';
+    const why = `Claude Code was not started. The claudeSessions.claudeCommand setting has ${named}. SessionsAI has to fill it in itself for this start, and can't tell what VS Code would put there. ${put} the value in an environment variable, write \${env:NAME} in the setting instead, and restart VS Code.`;
+    for (const start of [{ message: 'Why is ${name} empty?' }, { agent: '"a b"' }, { model: 'a${b}' }, { name: 'SA-1 worker: ${x}' }, { mcpConfigDir: 'C:\\st${x}y\\mcp' }]) {
+      assert.equal(claudeStartRefusal(direct, start, TEMP), why);
+      const args = Object.values(start);
+      assert.throws(() => claudeShell(direct, args, 'win32'), { message: why });
+    }
+    // Nothing on the line needs quoting: the array, as before. npm's is always quoted here.
+    const plain = { agent: 'x-worker', model: 'opus', name: 'Continued: A b', message: 'Say "hi"', settingsDir: 'C:\\a b', mcpConfigDir: 'C:\\a b\\mcp' };
+    assert.equal(claudeStartRefusal(direct, plain, TEMP), undefined);
+    assert.deepEqual(claudeShell(direct, ['Say "hi"'], 'win32').shellArgs, [...words.split(' '), 'Say "hi"']);
+    assert.equal(claudeStartRefusal(npmShim, {}, TEMP), why);
+    assert.throws(() => claudeShell(npmShim, [], 'win32'), { message: why });
+  }
+  // Off Windows the setting is never read for variables.
+  const linux = claudeCommand('claude ${file}', windows({}, { platform: 'linux' }));
+  assert.deepEqual(linux, { kind: 'direct', exe: 'claude', args: ['${file}'] });
+  assert.equal(claudeStartRefusal(linux, { message: '${x}' }, '/tmp'), undefined);
+});
+
+test("a real program gets the setting's filled-in words and the text after them whole (SA-535)", { skip: process.platform !== 'win32' && 'Windows only' }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-setting-'));
+  try {
+    const got = path.join(root, 'got.json');
+    const stub = path.join(root, 'stub.js');
+    fs.writeFileSync(stub, `require('fs').writeFileSync(${JSON.stringify(got)}, JSON.stringify(process.argv.slice(2)));`);
+    const spaced = 'C:\\Users\\x\\my code';
+    const text = 'Why is ${name} empty?';
+    const add = '--add-dir=${workspaceFolder}${/}${env:SUB}';
+    // The setting's words, its folder and SUB, what a start adds, and what the setting's words have to arrive as.
+    for (const [words, folder, SUB, args, own] of [
+      ['--add-dir ${workspaceFolder}', spaced, undefined, ['--resume', 'id', text], ['--add-dir', spaced]],
+      ['--add-dir ${workspaceFolder}', 'C:\\x --model haiku', undefined, ['--agent', 'a${b}'], ['--add-dir', 'C:\\x --model haiku']],
+      ['--add-dir ${workspaceFolder}', 'D:\\', undefined, ['--resume', 'id', text], ['--add-dir', 'D:\\']],
+      [add, spaced, undefined, ['--resume', 'id', 'read ${x} --model haiku y'], [`--add-dir=${spaced}\\`]],
+      [add, spaced, 'a b', ['--resume', 'id', 'read ${x} --model haiku y'], [`--add-dir=${spaced}\\a b`]],
+      [add, spaced, undefined, ['--agent', 'x --model haiku y'], [`--add-dir=${spaced}\\`]],
+      [add, spaced, 'a b', ['--agent', 'x --model haiku y'], [`--add-dir=${spaced}\\a b`]],
+      ['--add-dir=${workspaceFolder}${env:SUB}', 'D:\\', undefined, ['--agent', '"x --model haiku y"'], ['--add-dir=D:\\']],
+      ['${env:SUB}', spaced, '${/}" --model haiku "', ['--resume', 'id', text], ['${/}" --model haiku "']],
+      ['${env:SUB}', spaced, '\\" ${', ['--resume', 'id', '} x'], ['\\" ${']],
+    ]) {
+      for (const kind of ['direct', 'npm']) {
+        const vars = { SUB };
+        const command = withSetting(kind, words, { vars, folders: [folder] });
+        const { shellArgs } = claudeShell(command, args, 'win32');
+        const what = `${kind}: ${words} in ${folder}, SUB ${SUB}: ${args.at(-1)}`;
+        // VS Code's own step, with the variables it could still find.
+        const fill = (s) => vscodeFills(s, vars).replaceAll('${workspaceFolder}', () => folder);
+        const line = typeof shellArgs === 'string' ? fill(shellArgs) : windowsCommandLine(shellArgs.map(fill));
+        fs.rmSync(got, { force: true });
+        spawnSync(process.execPath, [`"${stub}" ${line}`], { cwd: root, argv0: `"${process.execPath}"`, windowsVerbatimArguments: true, windowsHide: true, timeout: 60_000 });
+        assert.deepEqual(JSON.parse(fs.readFileSync(got, 'utf8')), [...own, ...args], what);
+      }
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test('an argument that arrives whole today keeps the array, and so does everything off Windows (SA-535)', () => {
+  for (const text of ['Go on, please.', '', '"', '" "x', '"one"', '"one\ntwo"', '"x y" is it', 'is it "x y"', 'Say "x" and "y" now', 'C:\\a b\\', 'a \\"b c', 'one two\nthree', '%NAME% ^ & |']) {
+    assert.deepEqual(claudeShell(exe, ['--resume', 'id', text], 'win32').shellArgs, ['--resume', 'id', text], text);
+  }
+  for (const platform of ['linux', 'darwin']) {
+    for (const [text] of [...SPLIT, ...VARIABLES]) {
+      assert.deepEqual(claudeShell({ ...exe, exe: 'claude' }, ['--agent', text, text], platform), { shellPath: 'claude', shellArgs: ['--agent', text, text] }, text);
+    }
+  }
+});
+
+test('a real program gets a message, an agent and a model with quotes or variables whole (SA-535)', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-quoted-'));
+  try {
+    const got = path.join(root, 'got.json');
+    const stub = path.join(root, 'stub.js');
+    fs.writeFileSync(stub, `require('fs').writeFileSync(${JSON.stringify(got)}, JSON.stringify(process.argv.slice(2)));`);
+    for (const text of [...[...SPLIT, ...VARIABLES].map(([t]) => t), '"ends with \\\\"', `"${'word '.repeat(1800)}end"`]) {
+      const args = claudeNewSessionArgs({ agent: text, model: text }, 'Continued: A b', text);
+      for (const kind of ['direct', 'npm']) {
+        const { shellPath, shellArgs } = claudeShell({ kind, exe: process.execPath, args: [stub] }, args);
+        assert.equal(typeof shellArgs, 'string', text.slice(0, 40));
+        fs.rmSync(got, { force: true });
+        const line = vscodeFills(shellArgs, { SA535_SET: 'filled in' });
+        spawnSync(shellPath, [line], { cwd: root, argv0: `"${shellPath}"`, windowsVerbatimArguments: true, windowsHide: true, timeout: 60_000 });
+        assert.deepEqual(JSON.parse(fs.readFileSync(got, 'utf8')), args, `${kind}: ${text.slice(0, 40)}`);
+      }
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
 });
 
 const script = { kind: 'script', exe: 'claude', args: [], file: 'C:\\tools\\claude.cmd' };

@@ -60,6 +60,10 @@ export interface ClaudeCommandEnv extends CommandEnv {
   readText: (p: string) => string | undefined;
   /** A path with links and `..` resolved, or undefined when it does not exist. */
   realPath: (p: string) => string | undefined;
+  /** The environment variables, for `${env:NAME}` in the setting. */
+  env: NodeJS.ProcessEnv;
+  /** The window's folders, in order, for `${workspaceFolder}` in the setting; `path` only for one on disk (`file:`). */
+  folders: ReadonlyArray<{ name: string; path?: string }>;
 }
 
 /**
@@ -72,6 +76,11 @@ export interface ClaudeCommandEnv extends CommandEnv {
  *
  * `cwd` is set only when the lookup had to choose the terminal's folder (ClaudeCommandEnv.chooseCwd). The terminal must
  * then start there, or VS Code could find another file than the one checked.
+ *
+ * `filled` and `unfilled` are for a line quoted here (claudeShell), and there on Windows only, when the setting's words
+ * after the first have a `${`: `filled` is `args` with VS Code's variables filled in, or `unfilled` the first variable
+ * whose value is not certain here, with which no line can be quoted. `several` is set when naming the folder would make it
+ * certain: a folder variable with no name, and several folders open.
  */
 export interface ClaudeCommand {
   kind: 'direct' | 'npm' | 'script';
@@ -79,6 +88,8 @@ export interface ClaudeCommand {
   args: string[];
   file?: string;
   cwd?: string;
+  filled?: string[];
+  unfilled?: { variable: string; several?: true };
 }
 
 export function claudeCommand(setting: string | undefined, env: ClaudeCommandEnv): ClaudeCommand {
@@ -92,10 +103,120 @@ export function claudeCommand(setting: string | undefined, env: ClaudeCommandEnv
   const program = found && shimProgram(found, look);
   const cwd = chosen === undefined ? {} : { cwd: chosen };
   if (program) {
-    return { kind: 'npm', exe: program[0], args: [...program.slice(1), ...args], ...cwd };
+    return { kind: 'npm', exe: program[0], args: [...program.slice(1), ...args], ...cwd, ...fillWords(args, env, program.slice(1)) };
   }
   const file = found ?? exe;
-  return [exe, file, ...args].some(isCmdScript) ? { kind: 'script', exe, args, file, ...cwd } : { kind: 'direct', exe, args, ...cwd };
+  return [exe, file, ...args].some(isCmdScript) ? { kind: 'script', exe, args, file, ...cwd } : { kind: 'direct', exe, args, ...cwd, ...fillWords(args, env) };
+}
+
+/** claudeCommand's `filled` or `unfilled` for the setting's `words`, after `lead`, which has none of its own to fill in. */
+function fillWords(words: readonly string[], env: ClaudeCommandEnv, lead: readonly string[] = []): Pick<ClaudeCommand, 'filled' | 'unfilled'> {
+  if (!words.some((w) => w.includes('${'))) {
+    return {};
+  }
+  const filled = [...lead];
+  for (const word of words) {
+    const got = fillWord(word, env);
+    if (typeof got !== 'string') {
+      return got;
+    }
+    filled.push(got);
+  }
+  return { filled };
+}
+
+/**
+ * One word of the setting with its variables filled in as VS Code does it for an argument in an array on Windows (read in
+ * 1.151.1), or the first one whose value is not certain here. A variable runs from `${` to the `}` that closes it, with
+ * braces in pairs. When VS Code has an error for one, it leaves the whole word as it was written. A value is taken as it
+ * is: a `${` in it is text.
+ */
+function fillWord(word: string, env: ClaudeCommandEnv): string | Required<Pick<ClaudeCommand, 'unfilled'>> {
+  let text = '';
+  let unfilled: ClaudeCommand['unfilled'];
+  for (let at = 0; at < word.length; ) {
+    const end = variableEnd(word, at);
+    if (end === undefined) {
+      text += word[at++];
+      continue;
+    }
+    const value = variableValue(word.slice(at + 2, end - 1), env);
+    if (value === null) {
+      return word;
+    }
+    if (value === undefined) {
+      const variable = word.slice(at, end);
+      unfilled ??= { variable, ...(env.folders.length > 1 && FOLDER_UNNAMED.test(variable) ? { several: true } : {}) };
+    }
+    text += value ?? '';
+    at = end;
+  }
+  return unfilled === undefined ? text : { unfilled };
+}
+
+/** A variable for the window's folder that does not say which one. */
+const FOLDER_UNNAMED = /^\$\{(?:workspaceFolder|workspaceRoot|cwd|workspaceFolderBasename|workspaceRootFolderName):?\}$/;
+
+/** Where the variable that starts at `at` ends, or undefined when none does. */
+function variableEnd(word: string, at: number): number | undefined {
+  if (!word.startsWith('${', at)) {
+    return undefined;
+  }
+  let open = 0;
+  for (let i = at + 1; i < word.length; i++) {
+    open += word[i] === '{' ? 1 : word[i] === '}' ? -1 : 0;
+    if (open === 0) {
+      return i + 1;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The value VS Code gives the variable `inner` (`name` or `name:argument`) in a terminal's arguments on Windows; null when
+ * it has an error for it, and undefined when its value is not certain here.
+ * - The folder is the window's only one. With several, VS Code takes the one of the file it had open last, which an
+ *   extension cannot see, unless the variable names it. With none, or one not on disk, it is an error (`${cwd}` is then
+ *   VS Code's own folder).
+ * - `${userHome}` is always an error in a terminal.
+ */
+function variableValue(inner: string, env: ClaudeCommandEnv): string | null | undefined {
+  if (inner.includes('${')) {
+    return undefined;
+  }
+  const colon = inner === ':' ? -1 : inner.indexOf(':');
+  const name = colon < 0 ? inner : inner.slice(0, colon);
+  const arg = colon < 0 ? '' : inner.slice(colon + 1);
+  switch (name) {
+    case 'env': {
+      const value: unknown = env.env[arg];
+      return !arg ? null : typeof value === 'string' ? value : '';
+    }
+    case 'userHome':
+      return null;
+    case '/':
+    case 'pathSeparator':
+      return '\\';
+    case ':':
+    case 'pathListSeparator':
+      return ';';
+    case 'workspaceFolder':
+    case 'workspaceRoot':
+    case 'cwd':
+    case 'workspaceFolderBasename':
+    case 'workspaceRootFolderName': {
+      if (!arg && (env.folders.length > 1 || (name === 'cwd' && env.folders[0]?.path === undefined))) {
+        return undefined;
+      }
+      const folder = arg ? env.folders.filter((f) => f.name === arg).pop() : env.folders[0];
+      if (folder?.path === undefined) {
+        return arg && folder ? undefined : null;
+      }
+      return name.endsWith('ame') ? path.win32.basename(folder.path) : folder.path.replace(/^[a-z]:/, (d) => d.toUpperCase());
+    }
+    default:
+      return undefined;
+  }
 }
 
 /** Whether a word of a command is cmd.exe, or a script it runs. Windows drops dots and spaces at a name's end. */
@@ -178,9 +299,46 @@ function shimProgram(file: string, env: ClaudeCommandEnv): string[] | undefined 
   return /\.[cm]?js$/i.test(real) && node && /\.exe$/i.test(node) ? [node, ...flags.split(' ').filter(Boolean), real] : undefined;
 }
 
-/** `args` as one Windows command line, quoted by the rules a program's C runtime splits it by. */
+/**
+ * `args` as one Windows command line, quoted by the rules a program's C runtime splits it by. VS Code fills in variables
+ * such as `${env:X}` and `${/}` in a terminal's arguments after this, and a value can end the quotes it is put in. So no
+ * `${` is left on the line: a quote goes on each side of the `$`, which the program drops again.
+ */
 export function windowsCommandLine(args: readonly string[]): string {
-  return args.map((a) => (/^[^\s"]+$/.test(a) ? a : `"${a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`)).join(' ');
+  return args
+    .map((a) => {
+      if (/^[^\s"]+$/.test(a) && !a.includes('${')) {
+        return a;
+      }
+      const escaped = a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)\$\{/g, (_, slashes: string) => `${slashes}${slashes}"$"{`);
+      return `"${escaped.replace(/(\\+)$/, '$1$1')}"`;
+    })
+    .join(' ');
+}
+
+/**
+ * Whether `arg` must be quoted here on Windows, since VS Code's terminal would split or change it. Two things happen to
+ * an argument in an array, in this order (read in VS Code 1.151.1):
+ * - VS Code fills in variables (`${…}`), so what is checked here is not yet what is quoted: any `${` counts.
+ * - Its library, node-pty (argsToCommandLine), puts quotes round an argument with a space or tab, except when it already
+ *   starts and ends with one.
+ * The e2e scenario send-to-cli-message-in-quotes notices if either changes.
+ */
+function needsQuotingHere(arg: string): boolean {
+  return arg.includes('${') || (arg.startsWith('"') && arg.endsWith('"') && /[ \t]/.test(arg));
+}
+
+/**
+ * Why a start whose line must be quoted here cannot have this variable in the setting (ClaudeCommand.unfilled), and what
+ * to write instead. The setting is split at spaces, quotes or not, so a value that may have one goes in `${env:NAME}`.
+ */
+function unfilledRefusal({ variable, several }: NonNullable<ClaudeCommand['unfilled']>): string {
+  return (
+    `Claude Code was not started. The claudeSessions.claudeCommand setting has ${variable}. ` +
+    "SessionsAI has to fill it in itself for this start, and can't tell what VS Code would put there. " +
+    (several ? `Several folders are open, so name the one you mean: ${variable.replace(/:?\}$/, ':name}')}. If its name has a space, put` : 'Put') +
+    ' the value in an environment variable, write ${env:NAME} in the setting instead, and restart VS Code.'
+  );
 }
 
 /** The terminal options claudeShell gives. */
@@ -191,19 +349,27 @@ export interface ClaudeShell {
 }
 
 /**
- * What a terminal starts for `command` with `args` after its own. For npm's shim the command line is quoted here and
- * passed as a string, which VS Code takes as it is on Windows. For a script this is the last check on every start: its own
- * path and each argument must be text cmd.exe cannot act on, so one that a caller did not clear throws rather than runs.
- * `cwd` is there only when the lookup chose the folder, and then goes before the caller's own.
+ * What a terminal starts for `command` with `args` after its own. For npm's shim, and on Windows when VS Code would split
+ * or change one of `args` (a message, or an agent's name from a repo, which could then add options), the command line is
+ * quoted here and passed as a string. VS Code takes a string on Windows only, and there too it fills in variables first.
+ * A value it puts in can end the quotes round it and undo those of everything after it, so none is left for it on the
+ * line, not even one in the setting's own words: those are filled in before the quoting (ClaudeCommand.filled).
+ * This is also the last check on every start, and one that a caller did not clear (claudeStartRefusal) throws rather than
+ * runs: a line quoted here with a variable that could not be filled in, and for a script, a path of its own or an
+ * argument that has text cmd.exe could act on. `cwd` is there only when the lookup chose the folder, and then goes before
+ * the caller's own.
  */
-export function claudeShell(command: ClaudeCommand, args: readonly string[]): ClaudeShell {
+export function claudeShell(command: ClaudeCommand, args: readonly string[], platform: NodeJS.Platform = process.platform): ClaudeShell {
   if (command.kind === 'script' && [...scriptPaths(command), ...args].some((a) => unsafeInScript(a) !== undefined)) {
     throw new Error('Claude Code was not started: its command line has a character the Windows command prompt could act on.');
   }
-  const all = [...command.args, ...args];
+  const quoteHere = command.kind === 'npm' || (platform === 'win32' && args.some(needsQuotingHere));
+  if (quoteHere && command.unfilled !== undefined) {
+    throw new Error(unfilledRefusal(command.unfilled));
+  }
   return {
     shellPath: command.exe,
-    shellArgs: command.kind === 'npm' ? windowsCommandLine(all) : all,
+    shellArgs: quoteHere ? windowsCommandLine([...(command.filled ?? command.args), ...args]) : [...command.args, ...args],
     ...(command.cwd === undefined ? {} : { cwd: command.cwd }),
   };
 }
@@ -245,19 +411,27 @@ export interface ClaudeStart {
   agent?: string;
   model?: string;
   effort?: string;
+  /** The session's name, and the first message; for a script they are made safe instead (scriptSafeName, messageFile). */
+  name?: string;
+  message?: string;
   /** The first message goes in a file (scriptMessageNeedsFile), so the temporary folder's path is on the line. */
   messageFile?: boolean;
   /** The folder of the `--settings` file, for a worker. */
   settingsDir?: string;
+  /** The folder of the `--mcp-config` file, when the start may get the agent vault server. A script then goes without it. */
+  mcpConfigDir?: string;
 }
 
 /**
- * Why Claude Code cannot start with `start` through a script, or undefined when it can. A message has a file to go in, and
- * a name can lose a character, but an agent, a model or a path has to arrive as it is.
+ * Why Claude Code cannot start with `start`, or undefined when it can. Through a script a message has a file to go in, and
+ * a name can lose a character, but an agent, a model or a path has to arrive as it is. Otherwise only a line that must be
+ * quoted here is refused, and only for a variable in the setting that cannot be filled in (ClaudeCommand.unfilled).
  */
 export function claudeStartRefusal(command: ClaudeCommand, start: ClaudeStart, tempDir: string): string | undefined {
   if (command.kind !== 'script') {
-    return undefined;
+    const given = [start.agent, start.model, start.effort, start.name, start.message, start.settingsDir, start.mcpConfigDir];
+    const quoteHere = command.kind === 'npm' || given.some((a) => a !== undefined && needsQuotingHere(a));
+    return quoteHere && command.unfilled !== undefined ? unfilledRefusal(command.unfilled) : undefined;
   }
   const file = command.file ?? command.exe;
   const parts: Array<[string, string | undefined]> = [

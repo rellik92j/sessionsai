@@ -9,6 +9,7 @@ const path = require('node:path');
 const Module = require('module');
 const { connect } = require('./helpers/mcpClient');
 const { checkFolder, createVault, CreateError, emailProblem, gitSetup, keyProblem, nameProblem, PROTOCOL_TEMPLATE_PATH, startHistory, suggestKey } = require('../out/vaultCreate');
+const { requireOnOwnRepo } = require('../out/vaultGitEnv');
 const { agentVaultEntry, gitRepoOf, SERVER_MAIN_PATH } = require('../out/vaultServer');
 
 const EXT = path.join(__dirname, '..');
@@ -624,6 +625,35 @@ test("VS Code started with one of Git's own repository variables: nothing is ask
     assert.ok(ui.errors.length === 1 && ui.errors[0].includes(name), `${name}: ${ui.errors}`);
   }
   assert.deepEqual(everything(other), [['a.txt', 'x']]);
+});
+
+test('VS Code started with only what Git sets for a commit of its own: the vault is made, and its first commit is as with none of it (SA-570)', async () => {
+  const hooks = folder();
+  const ran = path.join(folder(), 'ran');
+  fs.writeFileSync(path.join(hooks, 'post-commit'), `#!/bin/sh\necho ran > "${ran.replace(/\\/g, '/')}"\n`, { mode: 0o755 });
+  const dir = folder();
+  const from = Math.floor(Date.now() / 1000);
+  // As the extension loads it.
+  const { VaultService: Service } = requireOnOwnRepo(path.join(EXT, 'vendor', 'vault', 'host.cjs'));
+  const vars = {
+    GIT_AUTHOR_NAME: 'Someone Else',
+    GIT_AUTHOR_EMAIL: 'else@example.com',
+    GIT_AUTHOR_DATE: '@978307200 +0000',
+    GIT_COMMITTER_DATE: '@978307200 +0000',
+    GIT_CONFIG_PARAMETERS: `'core.hooksPath'='${hooks.replace(/\\/g, '/')}' 'user.name'='Set With C'`,
+    GIT_QUARANTINE_PATH: path.join(hooks, 'incoming'),
+  };
+  const ui = { folders: [dir], inputs: ['Demo', 'DEMO'], answers: ['Create'] };
+  await withEnv(vars, async () => {
+    assert.deepEqual(await gitSetup(dir), { found: true, signer: 'Synthetic Person <person@example.com>' }, 'the name the user is told');
+    await creator(ui, { Service }).run();
+  });
+  assert.deepEqual([ui.errors, ui.updates], [[], [['agentVault.folder', dir, 1]]]);
+  const [by, ...times] = git(dir, 'log', '--format=%an <%ae>%n%at%n%ct').split('\n');
+  assert.equal(by, 'Synthetic Person <person@example.com>');
+  assert.equal(times.length, 2);
+  for (const time of times) assert.ok(Number(time) >= from, time);
+  assert.ok(!fs.existsSync(ran), "another repository's hook ran");
 });
 
 test('a failure is said with what was made, and the setting is left alone; one that only hits the setting names the folder', async () => {

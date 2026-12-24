@@ -74,10 +74,19 @@ activation, and making it loads nothing.
 - **Git stays in the vault's repository (SA-554).** Core runs `git` with the environment of the process it is in, so a
   variable that names another repository, such as the `GIT_INDEX_FILE` Git gives its editor, would send the vault's
   commits there. `requireOnOwnRepo` (`src/vaultGitEnv.ts`) loads `host.cjs` with an `execFile` that leaves those
-  variables (`REPO_VARS`) out. The extension host's `process.env` is every extension's and is never changed. For the
+  variables (`REPO_VARS`) out, and the ones in the next point. The extension host's `process.env` is every extension's and is never changed. For the
   server, a session's entry starts `dist/vaultServerMain.js`, which removes them from its own process and then loads
   `mcp-server.cjs`: an entry's `env` can set a variable but not take one out, and Git fails on an empty one.
   `test/vaultGitEnv.test.js` tries every variable on both, and fails when a pin starts processes some other way.
+- **Its commits keep the vault's own author, time and hooks (SA-570).** Git 2.55 gives the editor and the hooks of a
+  `git commit` `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL` and `GIT_AUTHOR_DATE`, always all three; those of a command run as
+  `git -c …` `GIT_CONFIG_PARAMETERS`; and those of `git rebase --committer-date-is-author-date` `GIT_COMMITTER_DATE`,
+  the time an item's history shows. A `pre-receive` hook gets `GIT_QUARANTINE_PATH`, with which every commit fails; no
+  editor was seen to get it. All are left out, except that a name and email with no `GIT_AUTHOR_DATE` are the user's own
+  and are kept. So is what a user sets for all of their Git use (`GIT_COMMITTER_NAME`, `GIT_CONFIG_COUNT`,
+  `GIT_CONFIG_GLOBAL`), and what Git sets but changes no commit (`GIT_PREFIX`, `GIT_REFLOG_ACTION`, which only words the
+  reflog). Creating a vault is refused with a repository variable set, but not with these: they name no repository,
+  so leaving them out is enough.
 - **The folder.** The same `claudeSessions.agentVault.folder` setting and check as the vault server. A folder with no
   `PROTOCOL.md` opens only if the user already chose Use It for it; nothing here asks. A refused folder leaves the host
   in state `refused`, with the reason the views show.

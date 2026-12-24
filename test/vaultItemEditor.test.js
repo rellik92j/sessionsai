@@ -17,8 +17,9 @@ const { VaultService } = require(HOST);
 const rules = require(RULES);
 
 const ui = { panels: [], warnings: [], ran: [], pick: undefined, input: undefined, confirm: undefined };
-const { VaultTab, VaultView, VAULT_ROW_MENU, OPEN_VAULT_ITEM_COMMAND, ROW_PICKER_CONTEXT, ITEM_PICKER_CONTEXT, FOCUS_ITEM_PANEL_COMMAND, RowPickers, menuWebview, VaultItemPanels, VaultItemEditor } = withFakeVscode(ui, () => ({
+const { VaultTab, VaultView, VAULT_ROW_MENU, OPEN_VAULT_ITEM_COMMAND, ROW_PICKER_CONTEXT, SESSION_PICKER_CONTEXT, ITEM_PICKER_CONTEXT, FOCUS_ITEM_PANEL_COMMAND, RowPickers, menuWebview, VaultItemPanels, VaultItemEditor } = withFakeVscode(ui, () => ({
   ...require('../out/vaultTab'),
+  ...require('../out/rowPickers'),
   ...require('../out/vaultRowMenu'),
   ...require('../out/vaultView'),
   ...require('../out/vaultItemPanel'),
@@ -875,7 +876,7 @@ test('an edit from the sidebar is refused for a row of another vault, and still 
   }
 });
 
-test("Escape's key bindings hold only in a picker of the sidebar's rows, while the view shows, and in one of an item's panel", () => {
+test("Escape's key bindings hold only in a picker of a side bar view's rows, while that view shows, and in one of an item's panel", () => {
   const { contributes } = require('../package.json');
   const escape = contributes.keybindings.filter((k) => k.key === 'escape');
   assert.deepEqual(escape, [
@@ -884,6 +885,12 @@ test("Escape's key bindings hold only in a picker of the sidebar's rows, while t
       key: 'escape',
       when: `inQuickInput && ${ROW_PICKER_CONTEXT} && view.claudeSessions.vault.visible`,
       args: { commands: ['workbench.action.closeQuickOpen', 'claudeSessions.vault.focus'] },
+    },
+    {
+      command: 'runCommands',
+      key: 'escape',
+      when: `inQuickInput && ${SESSION_PICKER_CONTEXT} && view.claudeSessions.list.visible`,
+      args: { commands: ['workbench.action.closeQuickOpen', 'claudeSessions.list.focus'] },
     },
     {
       command: 'runCommands',

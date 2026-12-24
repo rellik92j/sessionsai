@@ -7,6 +7,8 @@ import path from 'node:path';
 import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
 import { leaveWindowAndReturn, sendChecked, workbenchActive } from '../harness.mjs';
 import { assertVaultEntry, withAgentVault } from './resume.mjs';
+import { cardKeyboard, openTextEditor, pickInCardMenu } from './sidebar.mjs';
+import { asAPersonWould } from './vault.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -1321,6 +1323,31 @@ const LIVE_SCENARIOS = [
         await liveModal(ctx, 'Resuming it here as well');
         await sidebarMenu(ctx, 'Open in Claude Code Chat');
         await liveModal(ctx, 'Opening it in the Claude Code chat as well');
+        await nothingOpened(ctx);
+      } finally {
+        live.exit();
+      }
+    },
+  },
+  {
+    name: 'sidebar-menu-question-keyboard',
+    prompt: 'E2E live elsewhere, the keyboard after the question',
+    async run(ctx) {
+      await openTextEditor(ctx);
+      const live = goLive(ctx);
+      try {
+        const frame = await sidebar(ctx);
+        await waitFor('the sidebar card to say the session is live', async () => (await cardLive(ctx)).includes(LIVE_LABEL), 20_000);
+        await pickInCardMenu(ctx, frame, 'Resume Session');
+        await modal(ctx, 'is live in a terminal');
+        await asAPersonWould();
+        await ctx.page.keyboard.press('Escape');
+        await cardKeyboard(ctx, frame, 'after Escape in the question from Resume');
+        await pickInCardMenu(ctx, frame, 'Open in Claude Code Chat');
+        await modal(ctx, 'is live in a terminal');
+        await asAPersonWould();
+        await liveModal(ctx, 'Opening it in the Claude Code chat as well');
+        await cardKeyboard(ctx, frame, 'after Cancel in the question from Open in Claude Code Chat');
         await nothingOpened(ctx);
       } finally {
         live.exit();
@@ -7684,23 +7711,31 @@ const SCENARIOS = [
       await has(allow, "Allow, after the log's first tool call");
 
       // Moved to Deny while the new page loads, out of sight: the keyboard is on Deny, not on Allow, where it was when
-      // the load began.
-      await mark();
-      const host = (await transcript(ctx)).parentFrame();
-      await host.evaluate((s) => {
-        document.body.dataset.e2eMoved = 'no page seen loading';
-        new MutationObserver((_, seen) => {
-          if (!document.getElementById('pending-frame')) return;
-          seen.disconnect();
-          const old = document.getElementById('active-frame').contentDocument;
-          old.querySelector(s).focus({ preventScroll: true });
-          document.body.dataset.e2eMoved = old.activeElement.matches(s) ? 'yes' : 'not focused';
-        }).observe(document.body, { childList: true });
-      }, deny);
-      await onPage(() => document.querySelector('.topbar [data-cmd="refresh"]').click());
-      await loadedAgain('the keyboard moved meanwhile', 10_000);
-      const moved = await host.evaluate(() => document.body.dataset.e2eMoved);
-      assert(moved === 'yes', `the keyboard was not moved while the page loaded, so this proves nothing: ${moved}`);
+      // the load began. `typed` goes at the end of a text input's text.
+      const reloadMeanwhile = async (sel, typed, what) => {
+        await mark();
+        const host = (await transcript(ctx)).parentFrame();
+        await host.evaluate(([s, text]) => {
+          document.body.dataset.e2eMoved = 'no page seen loading';
+          new MutationObserver((_, seen) => {
+            if (!document.getElementById('pending-frame')) return;
+            seen.disconnect();
+            const old = document.getElementById('active-frame').contentDocument;
+            const el = old.querySelector(s);
+            el.focus({ preventScroll: true });
+            if (text) {
+              el.setRangeText(text, el.value.length, el.value.length, 'end');
+              el.dispatchEvent(new (old.defaultView.Event)('input', { bubbles: true }));
+            }
+            document.body.dataset.e2eMoved = old.activeElement.matches(s) ? 'yes' : 'not focused';
+          }).observe(document.body, { childList: true });
+        }, [sel, typed]);
+        await onPage(() => document.querySelector('.topbar [data-cmd="refresh"]').click());
+        await loadedAgain(what, 10_000);
+        const moved = await host.evaluate(() => document.body.dataset.e2eMoved);
+        assert(moved === 'yes', `${what}: the keyboard was not moved while the page loaded, so this proves nothing: ${moved}`);
+      };
+      await reloadMeanwhile(deny, '', 'the keyboard moved meanwhile');
       await has(deny, 'Deny, moved to while the page loaded');
 
       // The note box, with what is typed in it and the caret.
@@ -7711,6 +7746,10 @@ const SCENARIOS = [
       await has(noteText, 'the note box');
       const note = await onPage((s) => [document.querySelector(s).value, document.querySelector(s).selectionStart], noteText);
       assert(note[0] === 'Not now.' && note[1] === 3, `the note box after the load: ${JSON.stringify(note)}`);
+      await reloadMeanwhile(noteText, ' Later.', 'typing in the note box meanwhile');
+      await has(noteText, 'the note box, typed in while the page loaded');
+      const typedOn = await onPage((s) => document.querySelector(s).value, noteText);
+      assert(typedOn === 'Not now. Later.', `what was typed in the note box while the page loaded: ${JSON.stringify(typedOn)}`);
       await click(ctx, `${WAITING_CARD} button[data-deny-note="cancel"]`);
 
       // Another request's card had it: this one's Allow does not get it, and Enter answers nothing.
@@ -7754,6 +7793,171 @@ const SCENARIOS = [
       await reload('the Other box');
       await has(other0, 'the Other box');
       assert((await onPage((s) => document.querySelector(s).value, other0)) === 'Teal', 'the Other text went with the page');
+    },
+  },
+  {
+    // An open Deny with note box, with the keyboard elsewhere as the whole page is loaded again, is still open with its
+    // text, and the keyboard stays where it was (SA-550). It comes back for the same waiting request only.
+    name: 'deny-note-kept-page-load',
+    prompt: 'E2E an open deny note and a page load',
+    async run(ctx) {
+      const onPage = async (fn, arg) => (await transcript(ctx)).evaluate(fn, arg);
+      const noteText = `${WAITING_CARD} input[data-deny-text]`;
+      const noteOpen = `${WAITING_CARD} button[data-deny-note="open"]`;
+      const reload = async (what) => {
+        await onPage(() => {
+          window.__e2eOld = true;
+          document.querySelector('.topbar [data-cmd="refresh"]').click();
+        });
+        await waitFor(`the whole page to be loaded again (${what})`, async () => onPage((s) => !window.__e2eOld && !!document.querySelector(s), WAITING_CARD).catch(() => false), 10_000);
+        await new Promise((r) => setTimeout(r, 500));
+      };
+      const note = () =>
+        onPage((s) => {
+          const card = document.querySelector(s);
+          const text = card.querySelector('input[data-deny-text]');
+          return {
+            open: !card.querySelector('.perm-note').hidden,
+            value: text.value,
+            canSend: !card.querySelector('button[data-deny-note="send"]').disabled,
+            keyboard: card.contains(document.activeElement),
+            caret: text.selectionStart,
+            fromEnd: Math.round(document.body.scrollHeight - document.body.clientHeight - document.body.scrollTop),
+          };
+        }, WAITING_CARD);
+      const kept = async (value, what) => {
+        const n = await note();
+        assert(n.open && n.value === value && n.canSend === !!value, `${what}: the note box after the load: ${JSON.stringify(n)}`);
+        assert(!n.keyboard, `${what}: the page loaded again put the keyboard in the card: ${JSON.stringify(n)}`);
+        assert(n.fromEnd <= 2, `${what}: the page loaded again is ${n.fromEnd} px from its end`);
+      };
+      const closed = async (what) => {
+        const n = await note();
+        assert(!n.open && !n.value, `${what}: the note box after the load: ${JSON.stringify(n)}`);
+      };
+
+      await chatHere(await openTranscript(ctx));
+      await send(await transcript(ctx), 'Run a command that needs permission.');
+      await waitInTranscript(ctx, noteOpen, 'the permission card');
+      await new Promise((r) => setTimeout(r, 2_500));
+      await click(ctx, noteOpen);
+      await (await transcript(ctx)).fill(noteText, 'Not now.');
+      await (await transcript(ctx)).focus('#composer-input');
+      await reload('the keyboard in the message box');
+      await kept('Not now.', 'the keyboard in the message box');
+      assert(await focusActivityBar(ctx), 'the activity bar did not take the keyboard');
+      await reload('the keyboard in the activity bar');
+      await kept('Not now.', 'the keyboard in the activity bar');
+      assert(await ctx.page.evaluate(() => !!document.activeElement?.closest('.part.activitybar')), `the page loaded again took the keyboard out of the activity bar, to ${await workbenchActive(ctx)}`);
+
+      // The keyboard in the box, and the page that goes finds no page waiting, as when the new one is slow to load: what
+      // was typed is still there, from the tab's saved state, with the keyboard and the caret.
+      await onPage((s) => {
+        window.focus();
+        document.querySelector(s).focus();
+        document.querySelector(s).setSelectionRange(3, 3);
+        const getItem = Storage.prototype.getItem;
+        Storage.prototype.getItem = function (key) {
+          return key === 'sessionsai.cardFocusWaiting' ? null : getItem.call(this, key);
+        };
+      }, noteText);
+      await waitFor('the page to have the keyboard', () => onPage(() => document.hasFocus()), 5_000);
+      await reload('no page waiting');
+      const slow = await note();
+      assert(slow.open && slow.value === 'Not now.' && slow.keyboard && slow.caret === 3, `no page waiting: the note box after the load: ${JSON.stringify(slow)}`);
+
+      // Closed, it stays closed. Another request's card does not get the note.
+      await click(ctx, `${WAITING_CARD} button[data-deny-note="cancel"]`);
+      await (await transcript(ctx)).focus('#composer-input');
+      await reload('the note cancelled');
+      await closed('the note cancelled');
+      await click(ctx, noteOpen);
+      await onPage((s) => (document.querySelector(s).dataset.request = 'req-e2e-another'), WAITING_CARD);
+      await (await transcript(ctx)).fill(noteText, 'For another request.');
+      await (await transcript(ctx)).focus('#composer-input');
+      await reload('another request');
+      await closed('another request');
+
+      // The note that came back is sent as any is.
+      await click(ctx, noteOpen);
+      await (await transcript(ctx)).fill(noteText, 'Use the scratch folder instead.');
+      await (await transcript(ctx)).focus('#composer-input');
+      await reload('before the note is sent');
+      await kept('Use the scratch folder instead.', 'before the note is sent');
+      await click(ctx, `${WAITING_CARD} button[data-deny-note="send"]`);
+      const answer = await waitEvent(ctx.s, ctx.id, 'permission-answered', undefined, 5_000);
+      assert(answer.behavior === 'deny' && answer.message.endsWith('said: Use the scratch folder instead.'), `the stand-in got ${JSON.stringify(answer)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+    },
+  },
+  {
+    // Every transcript tab of a window shares the storage a page leaves its card's keyboard in (SA-551). A tab closed with
+    // the keyboard on its card leaves it for no other session, here one whose card has the same request id, and leaves
+    // nothing of what was typed.
+    name: 'card-focus-note-own-session',
+    prompt: 'E2E the keyboard on a card of a tab that is closed',
+    async run(ctx) {
+      const since = eventMark(ctx);
+      const allow = `${WAITING_CARD} button[data-perm="allow"]`;
+      const noteText = `${WAITING_CARD} input[data-deny-text]`;
+      const active = (frame) => frame.evaluate(() => (document.activeElement === document.body ? 'body' : document.activeElement.outerHTML.slice(0, 120)));
+      await sidebar(ctx);
+      await ctx.page.locator(`.part.sidebar .action-label[aria-label^="${NEW_CHAT_TITLE}"]`).first().click();
+      const draft = await newSessionTab(ctx);
+      await send(draft, 'Run a command that needs permission.');
+      const start = await waitFor('the new session to start', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+      const other = { ...ctx, id: start.session, title: 'the new session' };
+      // As in card-focus-kept-page-load: the log is touched until the file watcher sees it.
+      const touch = setInterval(() => existsSync(logPath(ctx.s, other.id)) && utimesSync(logPath(ctx.s, other.id), new Date(), new Date()), 4_000);
+      try {
+        await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="claude:${other.id}"] ${allow}`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
+      } finally {
+        clearInterval(touch);
+      }
+      await new Promise((r) => setTimeout(r, 2_500));
+
+      // Its page loaded again with the keyboard elsewhere: it has not had the keyboard yet, and takes a note when it does.
+      assert(await focusActivityBar(ctx), 'the activity bar did not take the keyboard');
+      await (await transcript(other)).evaluate(() => {
+        window.__e2eOld = true;
+        document.querySelector('.topbar [data-cmd="refresh"]').click();
+      });
+      await waitFor("the new session's page to be loaded again", async () => (await transcript(other)).evaluate((s) => !window.__e2eOld && !!document.querySelector(s), allow).catch(() => false), 10_000);
+      const waiting = await transcript(other);
+      await waiting.evaluate(() => {
+        // What is in the storage as the page first looks there.
+        const getItem = Storage.prototype.getItem;
+        Storage.prototype.getItem = function (key) {
+          window.__e2eLeft ??= Object.entries(sessionStorage).map(([k, v]) => `${k}: ${v}`).join('\n');
+          return getItem.call(this, key);
+        };
+      });
+
+      // This session's tab, closed from the keyboard with the keyboard in its card's note box.
+      await chatHere(await openTranscript(ctx));
+      await send(await transcript(ctx), 'Run a command that needs permission.');
+      await waitInTranscript(ctx, allow, 'the permission card');
+      await new Promise((r) => setTimeout(r, 2_500));
+      await click(ctx, `${WAITING_CARD} button[data-deny-note="open"]`);
+      await (await transcript(ctx)).fill(noteText, 'Typed and left.');
+      const request = (frame) => frame.evaluate((s) => document.querySelector(s).dataset.request, WAITING_CARD);
+      assert((await request(await transcript(ctx))) === (await request(waiting)), 'the two cards have different request ids, so this proves nothing');
+      assert(await (await transcript(ctx)).evaluate((s) => document.hasFocus() && document.activeElement.matches(s), noteText), 'the note box does not have the keyboard, so this proves nothing');
+      assert((await waiting.evaluate(() => window.__e2eLeft)) === undefined, 'the other tab had the keyboard before this one closed, so this proves nothing');
+      await ctx.page.keyboard.press('Control+F4');
+      await waitFor('the tab to close', async () => (await tab(ctx).count()) === 0, 5_000);
+      await waiting.evaluate(() => window.focus());
+      const left = await waitFor("the new session's page to have the keyboard", async () => ((await waiting.evaluate(() => document.hasFocus())) ? { is: await waiting.evaluate(() => window.__e2eLeft) } : undefined), 5_000);
+      assert(left.is?.includes('sessionsai.cardFocus:'), `the closed tab left no note, so this proves nothing: ${left.is}`);
+      assert(!left.is.includes('Typed and left.'), `what was typed is still there after its tab closed: ${left.is}`);
+      await new Promise((r) => setTimeout(r, 300));
+      assert((await active(waiting)) === 'body', `the closed tab's note put the keyboard on another session's card: ${await active(waiting)}`);
+      assert(await waiting.$eval(`${WAITING_CARD} .perm-note`, (el) => el.hidden), "the closed tab's note opened another session's note box");
+      assert(!(await waiting.evaluate(() => Object.keys(sessionStorage).some((k) => k.startsWith('sessionsai.cardFocus')))), 'the note was not dropped');
+      const from = eventMark(ctx);
+      await ctx.page.keyboard.press('Enter');
+      await new Promise((r) => setTimeout(r, 500));
+      assert(!events(ctx.s, other.id).some((e) => e.i >= from && /-answered$/.test(e.event)), "Enter answered the other session's card");
     },
   },
   {

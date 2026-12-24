@@ -9,6 +9,7 @@ import { sortTime } from './sessionStore';
 import { oneClickContinueTitle, sessionKey, SessionSource, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
 import { hoverDelayAttr } from './tooltips';
 import { reduceMotionClass, reduceMotionSetting } from './motion';
+import { RowPickers, ViewKeyboard } from './rowPickers';
 import type { KeepWarmCard } from './transcriptPanel';
 import { CardVault, cardVault, SessionChip, vaultRoleOf } from './vaultSessionLinks';
 
@@ -129,6 +130,8 @@ export class SidebarView implements vscode.WebviewViewProvider {
   private view: vscode.WebviewView | undefined;
   private ready = false;
   private pendingQuery: string | undefined;
+  /** Gives the view the keyboard back after what was opened from a session's right-click menu (SA-528). */
+  readonly keyboard: ViewKeyboard;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -142,8 +145,12 @@ export class SidebarView implements vscode.WebviewViewProvider {
     /** The reader clicked or pressed a key in the sidebar, so the keyboard is here now. */
     private readonly onInput: () => void = () => undefined,
     /** The agent vault items on the rows (SA-437); none without it. */
-    private readonly vault?: SidebarVault,
+    private readonly vault: SidebarVault | undefined,
+    /** What the Escape key binding of the pickers opened from a session's menu goes by. */
+    pickers: RowPickers,
+    log: (line: string) => void,
   ) {
+    this.keyboard = new ViewKeyboard({ id: SidebarView.viewId, visible: () => this.visible, pickers, log: (line) => log(`Sessions view: ${line}`) });
     model.onDidChange(() => this.postState());
   }
 
@@ -286,6 +293,9 @@ export class SidebarView implements vscode.WebviewViewProvider {
       case 'input':
         this.onInput();
         break;
+      case 'keyboard':
+        this.keyboard.onMessage(msg);
+        break;
       case 'search': {
         // Searching happens in the extension host (transcript text never goes to the webview); it gets back the
         // matching ids, snippets for transcript-only matches, and the words to highlight.
@@ -334,6 +344,7 @@ export class SidebarView implements vscode.WebviewViewProvider {
 <body class="${reduceMotionClass()}"${hoverDelayAttr()}>
 <div id="app"></div>
 <script nonce="${nonce}" src="${uri(media, 'tooltip.js')}"></script>
+<script nonce="${nonce}" src="${uri(media, 'viewKeyboard.js')}"></script>
 <script nonce="${nonce}" src="${uri(media, 'sidebar.js')}"></script>
 </body>
 </html>`;

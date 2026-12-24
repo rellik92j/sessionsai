@@ -10,7 +10,8 @@
 
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, centreCard, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, clickMenuItem, copied, events, frameWith, logPath, openCommandPalette, projectDirName, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assert, centreCard, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, clickMenuItem, copied, events, focusState, frameWith, logPath, openCommandPalette, projectDirName, scrolledWebviews, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
+import { asAPersonWould, clickEditor, editorHasFocus, runCommand, textEditor } from './vault.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MIN = 60_000;
@@ -327,6 +328,45 @@ async function expectTabs(page, titles, what) {
 }
 
 const cardOf = (ctx, key) => ({ page: ctx.page, id: ctx.fixtures[key].id, title: ctx.fixtures[key].title });
+
+// ---------- the keyboard after a card's right-click menu (SA-528) ----------
+
+/** Opens an empty text editor. Without one the keyboard has nowhere else to go, and losing it could not show. */
+export async function openTextEditor(ctx) {
+  await runCommand(ctx, 'File: New Untitled Text File');
+  await textEditor(ctx).waitFor({ state: 'visible', timeout: 10_000 });
+}
+
+/**
+ * Picks `label` in the menu of the scenario's card, opened by a right-click or, with `byKey`, by Shift+F10 on the card with
+ * the keyboard. No sooner than a person would: with the menu closed again after 200 ms the keyboard now and then stays on the
+ * webview's outer frame, whatever is done next (SA-538).
+ */
+export async function pickInCardMenu(ctx, frame, label, byKey = false) {
+  if (byKey) await ctx.page.keyboard.press('Shift+F10');
+  else await frame.click(cardSel(ctx.id), { button: 'right' });
+  const item = ctx.page.locator('.monaco-menu .action-item', { hasText: label }).first();
+  await item.waitFor({ state: 'visible', timeout: 10_000 }).catch(async () => {
+    const page = await frame.evaluate(() => ({ has: document.hasFocus(), on: document.activeElement?.className, listAt: document.getElementById('list').scrollTop }));
+    throw new Error(`the card's menu with "${label}" never showed after ${byKey ? 'Shift+F10' : 'a right-click'}: ${JSON.stringify({ page, ...(await focusState(ctx, Date.now())) })}`);
+  });
+  await asAPersonWould();
+  await clickMenuItem(item, { what: `"${label}" in the card's menu` });
+}
+
+/** The scenario's card has the keyboard, and still has it `later` ms on. */
+export async function cardKeyboard(ctx, frame, what, later = 1_200) {
+  await waitForKeyboard(ctx, () => frame, `the Sessions view to have the keyboard back ${what}`, Date.now(), 10_000);
+  const on = () => frame.evaluate(() => (document.hasFocus() ? (document.activeElement?.closest('.card')?.dataset.id ?? document.activeElement?.tagName) : 'not in the view'));
+  const mine = async () => String(await on()).endsWith(`:${ctx.id}`);
+  await waitFor(`the card to have the keyboard ${what}`, mine, 5_000).catch(async (err) => {
+    throw new Error(`${err.message}: it is on ${await on()}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+  });
+  await sleep(later);
+  assert(await mine(), `the card lost the keyboard ${what}: it is on ${await on()}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+}
+
+const MENU_KEYBOARD_PROMPT = 'E2E sidebar menu keyboard';
 
 // ---------- keep-warm ----------
 
@@ -939,6 +979,108 @@ const scenarios = [
           assertNoPing(ctx, [ctx.id]);
         } finally {
           if (await quickInput(page).isVisible()) await page.keyboard.press('Escape');
+        }
+      },
+    },
+    {
+      name: 'sidebar-menu-keyboard',
+      prompt: MENU_KEYBOARD_PROMPT,
+      log: warmLog(MENU_KEYBOARD_PROMPT),
+      async run(ctx) {
+        const { page } = ctx;
+        const frame = await sidebar(ctx);
+        const box = quickInput(page);
+        const closed = (what) => waitFor(`${what} to close`, async () => !(await box.isVisible()), 10_000);
+        /** Escape, no sooner than a person would press it: SA-538 (see asAPersonWould). */
+        const escape = async (what) => {
+          await asAPersonWould();
+          await page.keyboard.press('Escape');
+          await closed(what);
+        };
+        const renameBox = async () => {
+          await waitFor('the Rename Session box', async () => (await box.isVisible()) && (await box.locator('.quick-input-title').first().innerText()).includes('Rename Session'), 10_000);
+          await asAPersonWould();
+        };
+        const rename = async (byKey) => {
+          await pickInCardMenu(ctx, frame, 'Rename Session…', byKey);
+          await renameBox();
+        };
+        const renameTo = async (name) => {
+          await box.locator('.quick-input-box input').fill(name);
+          await page.keyboard.press('Enter');
+          await closed('the Rename Session box');
+          await waitFor('the card to show the new name', async () => (await frame.textContent(`${cardSel(ctx.id)} .title`)).includes(name), 10_000);
+        };
+        const inEditor = async (what) => {
+          await waitFor(`the editor to have the keyboard ${what}`, () => editorHasFocus(ctx), 5_000);
+          await sleep(1_200);
+          assert(await editorHasFocus(ctx), `the Sessions view took the keyboard from the editor ${what}: ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+        };
+        await openTextEditor(ctx);
+        try {
+          // Rename, given up: from a right-click, and from Shift+F10 on the card.
+          await rename();
+          await escape('the Rename Session box');
+          await cardKeyboard(ctx, frame, 'after a rename given up');
+          await rename(true);
+          await escape('the Rename Session box');
+          await cardKeyboard(ctx, frame, 'after a rename given up from Shift+F10');
+          // Saved. Then with a search on, whose results draw the list again a second or two after the new name.
+          await rename();
+          await renameTo(`${MENU_KEYBOARD_PROMPT} renamed`);
+          await cardKeyboard(ctx, frame, 'after a rename');
+          await frame.fill('#q', 'menu keyboard');
+          await waitFor('the search to find the card', async () => /^\d+ of \d+ sessions$/.test((await frame.textContent('#summary')).trim()) && (await frame.$(cardSel(ctx.id))), 10_000);
+          await rename();
+          await renameTo(`${MENU_KEYBOARD_PROMPT} renamed in a search`);
+          await cardKeyboard(ctx, frame, 'after a rename with a search on', 4_000);
+          await frame.fill('#q', '');
+
+          // The user goes elsewhere while the box is open: the keyboard stays there.
+          await rename();
+          await clickEditor(ctx);
+          await closed('the Rename Session box');
+          await inEditor('after a click there closed the box');
+          await rename();
+          await openCommandPalette(page);
+          await sleep(1_200);
+          assert((await box.isVisible()) && (await box.locator('.quick-input-box input').inputValue()).startsWith('>'), 'the Command Palette did not stay open over the Rename Session box');
+          await page.keyboard.press('Escape');
+          await closed('the Command Palette');
+          await sleep(1_200);
+          assert(!(await frame.evaluate(() => document.hasFocus())), "the Command Palette's own Escape gave the Sessions view the keyboard");
+
+          // Keep Prompt Cache Warm…, given up and started.
+          await pickInCardMenu(ctx, frame, 'Keep Prompt Cache Warm…');
+          await atPicker(page, KEEP_WARM_TITLE);
+          await escape('the keep-warm menu');
+          await cardKeyboard(ctx, frame, 'after the keep-warm menu given up');
+          await pickInCardMenu(ctx, frame, 'Keep Prompt Cache Warm…');
+          await atPicker(page, KEEP_WARM_TITLE);
+          await asAPersonWould();
+          await page.keyboard.press('Enter');
+          await waitFor('the card to show it is kept warm', async () => (await cacheTag(frame, ctx.id)).kept);
+          await cardKeyboard(ctx, frame, 'after keep-warm started');
+          // Nothing opens, so only VS Code gives the keyboard back. Now and then it does not (3 of 48 tries, SA-538), which is
+          // no fault of the page's; when it does, the card has it.
+          await pickInCardMenu(ctx, frame, 'Stop Keeping Warm');
+          await waitFor('the card to stop showing it kept warm', async () => !(await cacheTag(frame, ctx.id)).kept);
+          await sleep(1_200);
+          const on = await frame.evaluate(() => (document.hasFocus() ? (document.activeElement?.closest('.card')?.dataset.id ?? document.activeElement?.tagName) : 'not in the view'));
+          assert(on === 'not in the view' || on.endsWith(`:${ctx.id}`), `after Stop Keeping Warm the keyboard is in the page, on ${on}`);
+
+          // Continue in New Session with Tool or Model…, given up at its second step.
+          await pickInCardMenu(ctx, frame, 'Continue in New Session with Tool or Model…');
+          await atPicker(page, 'Continue in New Session: tool');
+          await asAPersonWould();
+          await pick(page, 'Continue in New Session: tool', 'Claude Code CLI');
+          await atPicker(page, 'Continue in New Session (1/3): model');
+          await escape('the model step');
+          await cardKeyboard(ctx, frame, 'after the model step given up');
+          assertNoPing(ctx, [ctx.id]);
+        } finally {
+          if (await box.isVisible()) await page.keyboard.press('Escape');
+          await clearSearch(frame);
         }
       },
     },
