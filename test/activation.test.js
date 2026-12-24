@@ -12004,6 +12004,197 @@ test("a foreground subagent still running shows as running on its card and Agent
   }
 });
 
+test("a subagent resumed by the session: a foreground one's card keeps its reply while its Agents row runs, a background one's cards stay as they were, and the run's own Stop comes on (SA-581)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-resumed-card-'));
+  const projectsDir = path.join(root, 'claude');
+  const registry = path.join(root, 'sessions');
+  const repo = path.join(root, 'repo');
+  const noSources = path.join(root, 'none');
+  const id = '5b5b5b5b-1111-4222-8333-958155556666';
+  const FG = 'a5810000000000011';
+  const BG = 'a5810000000000012';
+  const HALTED = 'a5810000000000013';
+  // A stand-in for claude.exe that answers each message and stays up until its stdin closes.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    try {
+      if (JSON.parse(line).type === 'user') process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 }) + '\\n');
+    } catch {}
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  try {
+    const dir = path.join(projectsDir, 'C--repo');
+    let n = 0;
+    const t0 = Date.parse('2026-10-05T10:00:00.000Z');
+    /** The next record, a second after the last. */
+    const rec = (r) => ({ sessionId: id, cwd: 'C:\\repo', version: '2.1.357', isSidechain: false, uuid: `r${++n}`, timestamp: new Date(t0 + n * 1000).toISOString(), ...r });
+    const said = (content, stop_reason = 'tool_use') => ({ type: 'assistant', message: { id: `msg_${n}`, role: 'assistant', model: 'claude-opus-4-1', content, stop_reason, usage: { input_tokens: 3, output_tokens: 5 } } });
+    const call = (callId, name, input) => rec(said([{ type: 'tool_use', id: callId, name, input }]));
+    const result = (callId, text, toolUseResult) => rec({ type: 'user', message: { role: 'user', content: [{ tool_use_id: callId, type: 'tool_result', content: [{ type: 'text', text }] }] }, toolUseResult });
+    const agent = (callId, description, more) => call(callId, 'Agent', { subagent_type: 'general-purpose', description, prompt: `${description}, please.`, ...more });
+    const handback = `<agent-message from="${BG}">\n[Subagent hand-back] The text below is the final report of a subagent this session delegated to. The report follows:\n  THE BACKGROUND REPLY.\n</agent-message>`;
+    const note = (agentId, callId, more) => rec({ type: 'queue-operation', operation: 'enqueue', content: `<task-notification>\n<task-id>${agentId}</task-id>\n${callId ? `<tool-use-id>${callId}</tool-use-id>\n` : ''}${more}\n</task-notification>` });
+    const ENDED = '<status>completed</status>\n<summary>Agent finished</summary>';
+    const send = (callId, to) => [
+      call(callId, 'SendMessage', { to, summary: 'One more', message: 'One more file.' }),
+      result(callId, '{"success":true}', { success: true, message: `Resuming agent ${to.slice(0, 7)}`, resumedAgentId: to, revivedAgentId: to, pin: { id: to, name: to, ref: 'e58100' } }),
+    ];
+    writeSession(dir, id, [
+      rec({ type: 'user', message: { role: 'user', content: 'Review the change.' } }),
+      agent('toolu_fg', 'Read the change'),
+      result('toolu_fg', 'THE FIRST REPLY.', { status: 'completed', agentId: FG, agentType: 'general-purpose' }),
+      agent('toolu_halted', 'Read the tests'),
+      result('toolu_halted', '[Request interrupted by user for tool use]', { status: 'completed', agentId: HALTED, agentType: 'general-purpose' }),
+      agent('toolu_bg', 'Check the docs', { run_in_background: true }),
+      result('toolu_bg', `Async agent launched successfully.\nagentId: ${BG}`, { isAsync: true, status: 'async_launched', agentId: BG, description: 'Check the docs' }),
+      rec({ type: 'user', isMeta: true, message: { role: 'user', content: `Another Claude session sent a message:\n${handback}` }, origin: { kind: 'peer', from: BG, body: 'THE BACKGROUND REPLY.', handback: true, handbackReportText: 'THE BACKGROUND REPLY.' } }),
+      note(BG, 'toolu_bg', ENDED),
+    ]);
+    const mainLog = path.join(dir, `${id}.jsonl`);
+    const sub = path.join(dir, id, 'subagents');
+    fs.mkdirSync(sub, { recursive: true });
+    const runLog = (agentId) => path.join(sub, `agent-${agentId}.jsonl`);
+    const append = (file, ...recs) => fs.appendFileSync(file, recs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    const own = (agentId, r) => rec({ isSidechain: true, agentId, ...r });
+    const works = (agentId) => own(agentId, said([{ type: 'tool_use', id: `toolu_own_${n}`, name: 'Bash', input: { command: 'git show' } }]));
+    const start = (agentId, callId, description, ...rest) => {
+      append(runLog(agentId), own(agentId, { type: 'user', message: { role: 'user', content: `${description}, please.` } }), ...rest);
+      fs.writeFileSync(path.join(sub, `agent-${agentId}.meta.json`), JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, description, toolUseId: callId, requestShape: agentId === BG ? 'background' : 'foreground' }));
+    };
+    start(FG, 'toolu_fg', 'Read the change', own(FG, said([{ type: 'text', text: 'THE FIRST REPLY.' }], 'end_turn')));
+    start(HALTED, 'toolu_halted', 'Read the tests', works(HALTED), own(HALTED, { type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] } }));
+    start(BG, 'toolu_bg', 'Check the docs', own(BG, said([{ type: 'tool_use', id: 'toolu_back', name: 'SubagentHandback', input: { message: 'THE BACKGROUND REPLY.' } }])));
+    /** What a resumed run's own log gets: the message, by the main session or the user, and its next call. */
+    const takesUp = (agentId, kind) => append(runLog(agentId), own(agentId, { type: 'user', isMeta: true, origin: { kind }, message: { role: 'user', content: 'One more file.' } }), works(agentId));
+    relocate(dir, 'C:\\repo', repo);
+    // Old enough that Chat here does not take the log for one being written elsewhere.
+    const old = new Date(Date.now() - 600_000);
+    fs.utimesSync(mainLog, old, old);
+    fs.mkdirSync(registry, { recursive: true });
+    const regFile = path.join(registry, `${process.pid}.json`);
+    const state = {
+      projectsDir,
+      config: { copilotDir: noSources, vscodeUserDir: noSources, claudeCommand: process.execPath },
+      extensions: { 'anthropic.claude-code': { extensionUri: { fsPath: noSources } } },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const postsOf = new Map();
+    state.onPanel = (p) => {
+      const list = [];
+      postsOf.set(p, list);
+      const post = p.webview.postMessage;
+      p.webview.postMessage = async (m) => (list.push(m), post(m));
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const main = state.panels[0];
+    /** The last card with this description in `html`, without its Stop. */
+    const cardOf = (html, desc) => {
+      const at = html.indexOf(`<span class="subagent-desc">${desc}</span>`);
+      if (at < 0) return '';
+      const from = html.lastIndexOf('<div class="msg subagent', at);
+      return html.slice(from, html.indexOf('</details>\n      </div>\n    </div>', at));
+    };
+    const STOP = /<button class="subagent-stop[\s\S]*?<\/button>/;
+    /** The card as the page shows it now: its page, then what was posted to it since. */
+    const card = (desc) => {
+      const patched = postsOf.get(main).filter((m) => m.type === 'update' && m.patch).flatMap((m) => m.patch.blocks.map((b) => cardOf(b.html, desc))).filter(Boolean);
+      return patched.at(-1) ?? cardOf(main.webview.html, desc);
+    };
+    const plain = (desc) => card(desc).replace(STOP, '');
+    const rowRuns = (agentId) => {
+      const side = postsOf.get(main).filter((m) => m.type === 'update' && m.side).at(-1)?.side ?? main.webview.html;
+      return new RegExp(`class="side-row subagent-row running"[^>]*data-agent="${agentId}"`).test(side);
+    };
+    const mainChanged = () => state.watchers.filter((w) => !w.disposed && w.pattern.pattern === '*/*.jsonl').forEach((w) => w.change.forEach((f) => f()));
+    const logs = async (...recs) => {
+      append(mainLog, ...recs);
+      mainChanged();
+    };
+
+    // A chat here with the session, and the foreground run's view beside it.
+    const handled = main.onMessage({ command: 'chatSend', text: 'hello' });
+    await waitFor(() => postsOf.get(main).some((m) => m.type === 'sent' || m.type === 'sendFailed'), 'the message to be sent');
+    await handled;
+    assert.ok(postsOf.get(main).some((m) => m.type === 'sent'), 'the chat started');
+    await main.onMessage({ command: 'openSubagent', arg: FG });
+    const run = state.panels.at(-1);
+    assert.notEqual(run, main);
+    const runStop = () => {
+      const stop = postsOf.get(run).filter((m) => m.type === 'runStopState').at(-1);
+      return stop ? stop.blocked : /id="run-stop"[^>]*data-blocked="([^"]*)"/.exec(run.webview.html)?.[1];
+    };
+    assert.match(runStop(), /has finished/);
+    const first = Object.fromEntries(['Read the change', 'Read the tests', 'Check the docs', 'Reply: Check the docs'].map((d) => [d, plain(d)]));
+    assert.match(first['Read the change'], /<div class="pane-label">Reply<\/div>[\s\S]*THE FIRST REPLY\./);
+    assert.match(first['Read the tests'], /Stopped before it replied\./);
+    assert.match(first['Check the docs'], /Started in the background\./);
+    assert.match(first['Reply: Check the docs'], /THE BACKGROUND REPLY\./);
+
+    // The session resumes both foreground runs: their rows run, and their cards still say what their calls returned.
+    takesUp(FG, 'coordinator');
+    takesUp(HALTED, 'coordinator');
+    await logs(...send('toolu_send1', FG), ...send('toolu_send2', HALTED));
+    await waitFor(() => rowRuns(FG) && rowRuns(HALTED), "the resumed runs' rows to run");
+    await waitFor(() => runStop() === '', "the run's own Stop to come on");
+    await waitFor(() => STOP.test(card('Read the change')), "the card's Stop to come on");
+    assert.equal(plain('Read the change'), first['Read the change']);
+    assert.equal(plain('Read the tests'), first['Read the tests']);
+    // Its end takes them back.
+    append(runLog(FG), own(FG, said([{ type: 'tool_use', id: 'toolu_back2', name: 'SubagentHandback', input: { message: 'THE SECOND REPLY.' } }])));
+    await logs(note(FG, 'toolu_send1', ENDED), note(HALTED, 'toolu_send2', ENDED));
+    await waitFor(() => !rowRuns(FG) && !rowRuns(HALTED), 'their rows to stop running');
+    await waitFor(() => /has finished/.test(runStop()), "the run's own Stop to go off");
+
+    // A background run: its launch and its reply read the same while it runs again, resumed by the session or the user.
+    takesUp(BG, 'coordinator');
+    await logs(...send('toolu_send3', BG));
+    await waitFor(() => rowRuns(BG), "the background run's row to run");
+    assert.equal(plain('Check the docs'), first['Check the docs']);
+    assert.equal(plain('Reply: Check the docs'), first['Reply: Check the docs']);
+    await logs(note(BG, 'toolu_send3', ENDED));
+    await waitFor(() => !rowRuns(BG), 'its row to stop running');
+    takesUp(BG, 'human');
+    await logs(note(BG, undefined, '<summary>Agent "Check the docs" was resumed by the user</summary>'));
+    await waitFor(() => rowRuns(BG), 'its row to run once the user resumed it');
+    assert.equal(plain('Check the docs'), first['Check the docs']);
+    assert.equal(plain('Reply: Check the docs'), first['Reply: Check the docs']);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 test("a run's view offers no Stop, its own or its nested run's, without this window's chat or while another process has the session; its nested card follows its log (SA-302)", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-nested-stop-'));
   const projectsDir = path.join(root, 'claude');

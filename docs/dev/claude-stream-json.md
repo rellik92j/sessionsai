@@ -559,7 +559,42 @@ How it is read:
 - `ProgressTracker` (src/subagentProgress.ts) takes a `human` or `coordinator` meta record as a new turn, so a run that
   had handed back or ended reads as working until that turn ends.
 
-The shapes are in `test/fixtures/claude-code/subagent-resumed-*.jsonl`.
+The shapes are in `test/fixtures/claude-code/subagent-resumed-by-user*.jsonl` and `subagent-resumed-while-waiting.jsonl`.
+
+### Resumed by the main session's SendMessage (SA-581)
+
+Read on 2026-12-23 from this machine's own logs of 2.1.331 to 2.1.357: 64 resumes and 22 queued messages. The main
+session's model can resume an agent that has ended by sending it a message. No "was resumed" notice is written. The only
+word of it in the main log is the call's result, a `user` record whose `toolUseResult` is one of these:
+
+```json
+{"success":true,"message":"Resuming agent <short id>","resumedAgentId":"<agent-id>","revivedAgentId":"<agent-id>","pin":{"id":"<agent-id>","name":"…","ref":"…"}}
+{"success":true,"message":"Message queued for delivery to <agent-id> at its next tool round. If it finishes first, it is resumed with the message and notifies again, …","queuedForAgent":true,"pin":{"…":"…"}}
+{"success":false,"message":"Agent \"…\" could not be resumed: …"}
+```
+
+The second is for an agent still running, and 2.1.332 wrote it without `queuedForAgent`. A refused call has a string there
+and `is_error` on the result.
+
+- **The resumed run's end notice has the SendMessage call's id** as its `<tool-use-id>`, not the launch's.
+- **The last run's own notice can come after the resume, with a later time.** An agent resumed between its hand-back and
+  that notice had it logged 1 s after the resume. Only its `<tool-use-id>`, the last run's, tells it apart. The file is
+  not in time order either: a call's result can come just after a `queue-operation` with a later time (15 and 55 ms, in
+  2 of 407 SendMessage results), so that notice could also be written before the result.
+- **An agent that ran in the foreground** can be resumed too, and then runs in the background.
+- **An agent that finishes before a queued message reaches it** is resumed with it, and **the main log says nothing**. In
+  the one case found, the hand-back and the end notice were logged 4 s after the message was queued, and 0.3 s later
+  the agent's own log got the message as a `user` record with `isMeta` and `origin: {"kind": "coordinator"}`. That run's
+  end notice has no `<tool-use-id>`. A second message to it was answered with "queued", so it was running.
+
+How `trackTasks` reads it: a "Resuming" result lists the agent again from the result's time, whether it had ended, was
+still listed, or ran in the foreground, unless a notice with that call's own id came first: then the resumed run has
+ended already. A notice with the id of an earlier run is ignored, and so is a hand-back queued before the resume,
+whenever it is delivered. A "queued" result changes nothing for a listed agent; for one the log has
+the end of, it lists it again. Until such a second message, a run started by a queued message is not listed (SA-583).
+
+The shapes are in `test/fixtures/claude-code/subagent-resumed-by-session.jsonl`, `subagent-message-queued.jsonl` and
+`subagent-foreground-resumed.jsonl`.
 
 ## 4. Interrupting a turn
 

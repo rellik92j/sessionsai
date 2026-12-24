@@ -1267,6 +1267,61 @@ const LIVE_SCENARIOS = [
     },
   },
   {
+    // SA-581: the main session's SendMessage resumes the subagent after it handed back. The log's only word of it is
+    // that call's result.
+    name: 'live-subagent-resumed-by-session',
+    prompt: 'E2E live elsewhere, a subagent resumed by the session',
+    files: liveRunFiles,
+    async run(ctx) {
+      const live = goLive(ctx);
+      const log = logPath(ctx.s, ctx.id);
+      const runLog = path.join(path.dirname(log), `${ctx.id}/subagents/agent-${LIVE_AGENT}.jsonl`);
+      let n = 0;
+      const append = (file, rec) =>
+        appendFileSync(file, JSON.stringify({ isSidechain: file === runLog, sessionId: ctx.id, cwd: ctx.s.work, uuid: `${ctx.id}-r${++n}`, timestamp: new Date().toISOString(), ...rec }) + '\n');
+      const said = (content) => ({ type: 'assistant', message: { id: `msg_resumed_${n}`, type: 'message', role: 'assistant', model: 'claude-stand-in', content, stop_reason: 'tool_use', usage: { input_tokens: 5, output_tokens: 5 } } });
+      const agentRow = async () =>
+        (await transcript(ctx)).$eval(`#side-body details[data-section="agents"] [data-agent="${LIVE_AGENT}"]`, (el) => ({ running: el.classList.contains('running'), step: el.querySelector('.side-step')?.textContent || '' })).catch(() => undefined);
+      /** Waits until the notice lists the subagent and its Agents row runs, both at `step`; or neither, with no step. */
+      const shows = async (what, step) => {
+        let seen;
+        await waitFor(what, async () => {
+          seen = { notice: await noticeText(ctx), row: await agentRow() };
+          return seen.notice.includes(SHELL) && seen.notice.includes(SUBAGENT) === !!step && seen.row?.running === !!step && (!step || (seen.notice.includes(step) && seen.row.step === step));
+        }, 20_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(seen)}`);
+        });
+      };
+      try {
+        await openTranscript(ctx);
+        await waitFor('the transcript notice to list the subagent', async () => (await noticeText(ctx)).includes(SUBAGENT), 20_000);
+        const frame = await transcript(ctx);
+        if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+        append(runLog, { agentId: LIVE_AGENT, ...said([{ type: 'tool_use', id: 'toolu_resumed_back', name: 'SubagentHandback', input: { message: 'Reviewed.' } }]) });
+        live.endSubagent();
+        await shows('the finished subagent to leave the notice and stop running in its row');
+        // The session resumes it, and it starts on the message.
+        const call = 'toolu_resumed_send';
+        append(log, said([{ type: 'tool_use', id: call, name: 'SendMessage', input: { to: LIVE_AGENT, summary: 'One more file', message: 'Read one more file.' } }]));
+        const toolUseResult = { success: true, message: `Resuming agent ${LIVE_AGENT.slice(0, 7)}`, resumedAgentId: LIVE_AGENT, revivedAgentId: LIVE_AGENT, pin: { id: LIVE_AGENT, name: LIVE_AGENT, ref: 'e58100' } };
+        append(runLog, { agentId: LIVE_AGENT, type: 'user', isMeta: true, origin: { kind: 'coordinator' }, message: { role: 'user', content: 'The coordinator sent a message while you were working:\nRead one more file.' } });
+        append(runLog, { agentId: LIVE_AGENT, ...said([{ type: 'tool_use', id: 'toolu_resumed_bash', name: 'Bash', input: { command: 'git show' } }]) });
+        append(log, { type: 'user', message: { role: 'user', content: [{ tool_use_id: call, type: 'tool_result', content: [{ type: 'text', text: JSON.stringify(toolUseResult) }] }] }, toolUseResult });
+        await shows('the resumed subagent to be back in the notice and running in its row', 'Bash: git show');
+        // The warning before opening the session a second time counts it again.
+        await click(ctx, '[data-cmd="resume"]');
+        await liveModal(ctx, 'Resuming it here as well');
+        // The resumed run ends: its notice carries the SendMessage call's id.
+        append(runLog, { agentId: LIVE_AGENT, ...said([{ type: 'tool_use', id: 'toolu_resumed_back2', name: 'SubagentHandback', input: { message: 'Read it.' } }]) });
+        const note = `<task-notification>\n<task-id>${LIVE_AGENT}</task-id>\n<tool-use-id>${call}</tool-use-id>\n<status>completed</status>\n<summary>Agent "${SUBAGENT}" finished</summary>\n</task-notification>`;
+        append(log, { type: 'user', message: { role: 'user', content: note }, origin: { kind: 'task-notification' } });
+        await shows('the resumed subagent to leave again when it ends');
+      } finally {
+        live.exit();
+      }
+    },
+  },
+  {
     name: 'live-open-run',
     prompt: 'E2E live elsewhere, Open run from the notice',
     // The subagent has written its own log by the time the session goes live.
