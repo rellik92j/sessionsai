@@ -145,11 +145,21 @@ export function isAutoModel(model: string): boolean {
 
 /**
  * The `--name` Continue in Copilot CLI gives the new session: `Continued: <title>` with the title reduced to characters
- * that are literal inside double quotes in PowerShell, cmd (and an npm .cmd shim's `%*`) and POSIX shells. The title
+ * that are literal inside double quotes in PowerShell, cmd (and a .cmd script's `%*`) and POSIX shells. The title
  * comes from session data (a first prompt, a summary, a rename) and is typed into a terminal, so `$(…)`, a backtick,
  * `%VAR%` or `!` would be acted on by the shell. Letters, marks, digits, spaces and `. , : ; - _ ( ) [ ] / + = ? @ ' # &`
- * are kept; curly quotes (which close a string in PowerShell) become `'`, en and em dashes `-`, and anything else,
- * line breaks included, a space. A title with nothing left gives a bare `Continued`.
+ * are kept, `&` not on Windows; curly quotes (which close a string in PowerShell) become `'`, en and em dashes `-`, and
+ * anything else, line breaks included, a space. A title with nothing left gives a bare `Continued`.
+ *
+ * On Windows the quotes round the name do not always hold (SA-541). Git Bash starts a .cmd script, npm's shim too, with
+ * `cmd /c`. When the script's folder has a space, its path is in quotes as well, and cmd then drops the first and the
+ * last quote of the whole line. That moves every quoted text on the line out of its quotes, and what follows a `&` runs.
+ * It is the only kept character that matters there: cmd finds no script at the cut path, so no `IF` block is open for a
+ * `)` to end, and `, ; =` only split arguments. A message with `&` goes in a file (copilotMessageNeedsFile), and a path
+ * with one is refused (unsafeShellPath).
+ *
+ * `( ) , ; =` are kept because the name always has a space, after `Continued:`: PowerShell and Git Bash give a script its
+ * quotes back only round text with one, and without them a `)` can run a command (see ACTS_BARE).
  *
  * Some letters and marks look like shell characters and become them when Windows "best-fits" Unicode to an ANSI code
  * page (U+02BA and U+030E to `"`, U+02CB and U+0300 to a backtick, U+01C3 to `!`, U+02C6 and U+0302 to `^`, U+01C0 to
@@ -171,7 +181,7 @@ export function isAutoModel(model: string): boolean {
  * kept letter can be 0x5C (`\`) or 0x60 (a backtick). VS Code terminals are UTF-8, where every byte of a non-ASCII
  * character is 0x80 or above and so can never be a shell character.
  */
-export function copilotSessionName(title: string): string {
+export function copilotSessionName(title: string, windows = process.platform === 'win32'): string {
   const safe = title
     .normalize('NFC')
     .replace(/[‘’‚‛“”„‟]/g, "'")
@@ -180,12 +190,13 @@ export function copilotSessionName(title: string): string {
     .replace(/[ǀǃʹ-ʿ˂-ˏ̀-̂̎]/g, ' ')
     .replace(/[︀-️‍]/g, '')
     .replace(/[^\p{L}\p{M}\p{N} .,:;\-_()[\]/+=?@'#&]/gu, ' ')
+    .replace(/&/g, windows ? ' ' : '&')
     .replace(/\s+/g, ' ')
     .trim();
   return safe ? capSessionName(`${SESSION_NAME_PREFIX}${safe}`) : 'Continued';
 }
 
-/** What every copilotSessionName with a title starts with. It keeps a `/` in the title safe from Git Bash (see there). */
+/** What every copilotSessionName with a title starts with. It keeps a `/` and a `)` in the title safe (see there). */
 export const SESSION_NAME_PREFIX = 'Continued: ';
 
 /**
@@ -208,9 +219,10 @@ export const SESSION_NAME_PREFIX = 'Continued: ';
  * letters pass, such as the ʻokina U+02BB in a Hawaiian name. The acute accent U+0301 is kept, unlike in
  * copilotSessionName: a path cannot be NFC-normalized, and a decomposed `é` (as macOS may store it) must still pass.
  *
- * `(` and `)` are allowed. Current npm .cmd shims expand `%*` outside any `IF ( … )` block; in an old shim that put it
- * inside one, a bare `)` could only end the block early (a parse error or wrong arguments), never chain a command,
- * since `& | < > ^` are refused.
+ * `(` and `)` are allowed, though a path with no space reaches a script bare and a `)` there ends an `IF ( … )` block
+ * that has `%*` in it, as in pnpm's template and npm's old shim (npm's shim now has none). For a command to follow, cmd
+ * must also split the text, at `, ; =` or a space: the first three are refused here, and a path with a space gets quotes.
+ * So such a path runs nothing (SA-541), but it can stop such a script from starting, with a syntax error in the terminal.
  */
 export function unsafeShellPath(p: string, windows = process.platform === 'win32'): string | undefined {
   for (const ch of p) {
@@ -230,15 +242,24 @@ const ANSI_BEST_FIT = /[\u01C0\u01C3\u02BA\u02C6\u02CB\u0300\u0302\u030E]/;
 /** Letters and marks only the Windows OEM code pages (437, 857, 862) best-fit to `"`, `^`, `,` or a tab. */
 const OEM_BEST_FIT = /[\u0306\u0308\u030C\u0327\u20DD\u3007]/;
 
+/**
+ * What cmd.exe acts on in a .cmd or .bat script's argument that has no quotes round it, beyond what it acts on in any: it
+ * splits at `, ; =`, and a `)` ends an `IF ( … )` block that has `%*` in it, so an `else` and a command can follow, as in
+ * `x)else,calc`. An argument with no space gets there without quotes, even when it was typed with them: PowerShell, Git
+ * Bash and VS Code's terminal put them only round one with a space.
+ */
+export const ACTS_BARE = /[(),;=]/;
+
 /** The longest Copilot CLI message typed inline, in UTF-16 code units; a longer one goes through a file. */
 export const INLINE_MESSAGE_MAX = 500;
 
 /**
  * Whether Resume with a message must put a Copilot CLI message in a file rather than type it on the shell line as
  * `-i "<message>"`. The terminal may run PowerShell, cmd, bash or zsh on any platform (Git Bash on Windows), so the
- * rule is the same everywhere: a message goes inline only when it is at most INLINE_MESSAGE_MAX long and every
- * character is on an allowlist that no shell acts on inside double quotes, nor cmd.exe on a space-free argument that
- * PowerShell passes bare to an npm .cmd shim. The file carries anything else unchanged.
+ * allowlist is the same everywhere: a message goes inline only when it is at most INLINE_MESSAGE_MAX long and has only
+ * characters that no shell acts on inside double quotes. On Windows, where `copilot` can be a .cmd script, one with no
+ * space is held to more, since it reaches the script without its quotes (ACTS_BARE). The file carries anything else
+ * unchanged.
  *
  * Inline: letters, marks and digits in any script, space, and `. , : ; ? - _ ( ) [ ] @ # + = ~ '`. Everything else
  * goes through the file, notably `/` (Git Bash rewrites an argument that looks like a POSIX path before node sees it:
@@ -249,12 +270,13 @@ export const INLINE_MESSAGE_MAX = 500;
  * redirect in cmd), tabs, control characters and line breaks. The letters and marks Windows best-fits to a shell
  * character go through the file too, both the ANSI and the OEM sets unsafeShellPath refuses, whatever the platform.
  *
- * `, ; =` are argument separators to cmd, but only for `%1`-style arguments: an npm shim passes `%*`, which keeps
- * them, and node splits its command line on whitespace only. `( )` can at worst end an old shim's `IF` block early,
- * as unsafeShellPath explains, never chain a command. `?` does not glob inside double quotes, and is literal to cmd.
+ * `( ) , ; =` are literal to cmd in a message with a space: it is in quotes there, or, from Git Bash with a script in a
+ * folder with a space, no script starts for them to matter in (see copilotSessionName). A script that reads its arguments
+ * one by one, as `"%1"`, is not covered (SA-565). `?` does not glob inside double quotes, and is literal to cmd.
  */
-export function copilotMessageNeedsFile(message: string): boolean {
-  return message.length > INLINE_MESSAGE_MAX || [...message].some(characterNeedsFile);
+export function copilotMessageNeedsFile(message: string, windows = process.platform === 'win32'): boolean {
+  const bare = windows && !message.includes(' ');
+  return message.length > INLINE_MESSAGE_MAX || (bare && ACTS_BARE.test(message)) || [...message].some(characterNeedsFile);
 }
 
 /** Whether the one character `ch` puts a Copilot CLI message in a file, wherever it stands in it (copilotMessageNeedsFile). */

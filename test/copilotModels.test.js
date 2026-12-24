@@ -5,12 +5,15 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
+const { spawnSync } = require('child_process');
 const { EventEmitter } = require('events');
 const { CopilotChat, copilotChatArgs, copilotMessageNeedsFile, copilotSessionName, INLINE_MESSAGE_MAX, SESSION_NAME_PREFIX, copilotTerminalArgs, isCopilotModel, refusesModel, unsafeCopilotModel, unsafeHandoffFolder, unsafeShellPath } = require('../out/copilotChat');
 const { CopilotModelCatalog, parseCopilotModels } = require('../out/copilotModels');
 const { parseCopilotSession } = require('../out/copilotCliParser');
 const { autoOnlyHolds } = require('../out/sessionParser');
 const { chatStateMessage } = require('../out/chatView');
+const { handBlockShim, npmNodeShim, pnpmNodeShim } = require('./helpers/cmdShims');
 
 const fixtures = path.join(__dirname, 'fixtures');
 const read = (...p) => fs.readFileSync(path.join(fixtures, ...p), 'utf8');
@@ -208,13 +211,13 @@ test('a short Copilot CLI message is typed inline only when every character is o
     "it's done (mostly) - see a.ts [line 3] @alex #12 a+b=c ~ok_x: yes.",
     'Überprüfe café naïve',
     'Владимир データ 中文 ١٢٣',
-    'fix,me',
     'Jose\u0301',
     'Ka\u02BBiulani',
     'x'.repeat(INLINE_MESSAGE_MAX),
   ];
   for (const m of inline) {
-    assert.equal(copilotMessageNeedsFile(m), false, m);
+    assert.equal(copilotMessageNeedsFile(m, false), false, m);
+    assert.equal(copilotMessageNeedsFile(m, true), false, `${m} on Windows`);
   }
   const viaFile = [
     'hi!', '!!', 'echo !$', 'a!b',
@@ -231,13 +234,35 @@ test('a short Copilot CLI message is typed inline only when every character is o
     'x'.repeat(INLINE_MESSAGE_MAX + 1),
   ];
   for (const m of viaFile) {
-    assert.equal(copilotMessageNeedsFile(m), true, JSON.stringify(m));
+    assert.equal(copilotMessageNeedsFile(m, false), true, JSON.stringify(m));
+    assert.equal(copilotMessageNeedsFile(m, true), true, `${JSON.stringify(m)} on Windows`);
   }
+});
+
+test('on Windows a one-word Copilot CLI message with a character a .cmd script acts on outside quotes goes in a file (SA-541)', () => {
+  for (const ch of ['(', ')', ',', ';', '=']) {
+    for (const m of [`fix${ch}me`, ch, `${ch}x`, `x${ch}`]) {
+      assert.equal(copilotMessageNeedsFile(m, true), true, m);
+      assert.equal(copilotMessageNeedsFile(m, false), false, `${m} off Windows`);
+      // With a space it is in quotes.
+      assert.equal(copilotMessageNeedsFile(`${m} now`, true), false, `${m} now`);
+    }
+  }
+  assert.equal(copilotMessageNeedsFile('x)else,calc', true), true);
+  assert.equal(copilotMessageNeedsFile("it's.a:one-word_[message]@#+~?", true), false);
+  assert.equal(copilotMessageNeedsFile('fix,me'), process.platform === 'win32', 'the platform is the one it runs on');
 });
 
 test('Continue in Copilot CLI names the session with only characters no shell acts on', () => {
   assert.equal(copilotSessionName('Create Chat Session'), 'Continued: Create Chat Session', 'a plain title is unchanged');
-  assert.equal(copilotSessionName('Fix #12 & more'), 'Continued: Fix #12 & more', '# and & are literal inside double quotes');
+  // & is literal inside double quotes, but on Windows a .cmd script in a folder with a space can lose them (SA-541).
+  assert.equal(copilotSessionName('Fix #12 & more', false), 'Continued: Fix #12 & more');
+  assert.equal(copilotSessionName('Fix #12 & more', true), 'Continued: Fix #12 more');
+  assert.equal(copilotSessionName('a&&b&', true), 'Continued: a b');
+  assert.equal(copilotSessionName('&', true), 'Continued');
+  assert.equal(copilotSessionName('a & b'), process.platform === 'win32' ? 'Continued: a b' : 'Continued: a & b', 'the platform is the one it runs on');
+  // The rest stays: the name always has a space, so it is in quotes.
+  assert.equal(copilotSessionName('x)else,(y);z=1', true), 'Continued: x)else,(y);z=1');
   assert.equal(copilotSessionName('a $(calc) b'), 'Continued: a (calc) b');
   assert.equal(copilotSessionName('50% `x`'), 'Continued: 50 x');
   assert.equal(copilotSessionName('%PATH%!x'), 'Continued: PATH x');
@@ -258,6 +283,77 @@ test('Continue in Copilot CLI names the session with only characters no shell ac
   for (const title of risky) {
     assert.doesNotMatch(copilotSessionName(title), /[$`%!^|<>"\\\r\n\t“”„‟]/, JSON.stringify(title));
   }
+});
+
+/** Git Bash, or undefined where Git for Windows is not in its usual folder. */
+const GIT_BASH = [process.env.ProgramFiles, process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs')]
+  .map((dir) => dir && path.join(dir, 'Git', 'bin', 'bash.exe'))
+  .find((file) => file && fs.existsSync(file));
+
+/**
+ * Runs lines in a real shell as if typed there, where `stub541.cmd` is each of `shims` in turn, in a folder called
+ * `folder`: a stand-in, so nothing here is or starts Copilot CLI. `use` gets a function that gives what a line printed,
+ * and the arguments the script passed on (undefined when it never started).
+ */
+function withTypedLines(folder, shims, start, use) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-typed-'));
+  try {
+    const got = path.join(root, 'got.json');
+    const stub = path.join(root, 'stub.js');
+    fs.writeFileSync(stub, `require('fs').writeFileSync(${JSON.stringify(got)}, JSON.stringify(process.argv.slice(2)));`);
+    for (const [name, text] of Object.entries(shims(stub))) {
+      const dir = path.join(root, name, folder);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'stub541.cmd'), text);
+      const env = { ...process.env, PATH: `${dir};${path.dirname(process.execPath)};${process.env.PATH}` };
+      use(name, (args) => {
+        fs.rmSync(got, { force: true });
+        const [exe, ...before] = start(`stub541.cmd ${args}`);
+        const run = spawnSync(exe, before, { cwd: root, env, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+        assert.equal(run.error, undefined);
+        return { out: run.stdout, args: fs.existsSync(got) ? JSON.parse(fs.readFileSync(got, 'utf8')) : undefined };
+      });
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+}
+const inPowerShell = (line) => ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(`$ProgressPreference = 'SilentlyContinue'; ${line}`, 'utf16le').toString('base64')];
+const inGitBash = (line) => [GIT_BASH, '--noprofile', '--norc', '-c', line];
+
+test('typed into PowerShell, no Copilot CLI message runs a command in a script with an IF block (SA-541)', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
+  const shims = (stub) => ({ pnpm: pnpmNodeShim('..\\..\\stub.js'), hand: handBlockShim(process.execPath, stub) });
+  withTypedLines('bin', shims, inPowerShell, (name, typed) => {
+    // Unchecked, this one word runs echo: it is what the check is for.
+    const odd = 'x)else,echo,HIT';
+    assert.match(typed(`--resume id -i "${odd}"`).out, /^HIT/m, name);
+    assert.ok(copilotMessageNeedsFile(odd, true));
+    // What is typed instead, and the same characters in a message that goes on the line.
+    const inFile = 'My next message is in C:\\T\\message-1.md. Read it and do what it asks.';
+    assert.deepEqual(typed(`--resume id --add-dir "C:\\T" -i "${inFile}"`), { out: '', args: ['--resume', 'id', '--add-dir', 'C:\\T', '-i', inFile] }, name);
+    const spaced = 'so ) else echo HIT, (or; not) a=b?';
+    assert.equal(copilotMessageNeedsFile(spaced, true), false);
+    assert.deepEqual(typed(`--resume id -i "${spaced}"`), { out: '', args: ['--resume', 'id', '-i', spaced] }, name);
+  });
+});
+
+test('typed into Git Bash, no title or message runs a command in a script in a folder with a space (SA-541)', { skip: !(process.platform === 'win32' && GIT_BASH) && 'Windows with Git Bash only' }, () => {
+  const shims = () => ({ npm: npmNodeShim('..\\..\\stub.js'), pnpm: pnpmNodeShim('..\\..\\stub.js') });
+  withTypedLines('a b', shims, inGitBash, (name, typed) => {
+    const asTitle = (sessionName) => typed(`--add-dir "C:\\T" --name "${sessionName}" -i "Read the handoff in C:\\T\\h.md: it is there."`);
+    // With the & left in, echo runs. Without it nothing does; the script does not start there, whatever the text.
+    const title = 'a & echo HIT x';
+    assert.match(asTitle(copilotSessionName(title, false)).out, /^HIT/m, name);
+    const nothing = { out: '', args: undefined };
+    assert.deepEqual(asTitle(copilotSessionName(title, true)), nothing, name);
+    for (const text of ['x ) else echo HIT', 'x , echo HIT', 'x ; echo HIT', 'x = echo HIT', ') else, echo; HIT = (y']) {
+      assert.equal(copilotMessageNeedsFile(text, true), false, text);
+      assert.deepEqual(typed(`--resume id -i "${text}"`), nothing, `${name}, message: ${text}`);
+      assert.deepEqual(asTitle(copilotSessionName(text, true)), nothing, `${name}, title: ${text}`);
+    }
+    // The one line that starts a script there has no text in quotes, so a word goes to it as it is.
+    assert.deepEqual(typed('--resume id -i "next"'), { out: '', args: ['--resume', 'id', '-i', 'next'] }, name);
+  });
 });
 
 test('Continue in Copilot CLI: letters that best-fit to shell characters on an ANSI code page become spaces', () => {
