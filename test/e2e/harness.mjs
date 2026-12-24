@@ -3,10 +3,13 @@
 //
 // Isolation: a VS Code downloaded once into a shared folder outside the checkout (see cacheDir), a throwaway user-data and extensions folder, a throwaway
 // CLAUDE_CONFIG_DIR holding synthetic sessions, and settings that point every source of sessions into that sandbox.
+// VS Code runs in portable mode on the sandbox folder (vscodeEnv), so it leaves the taskbar's list, the vscode: link
+// handler and ~/.vscode-shared alone; realProfileCheck looks after each run.
 // The user's own VS Code, settings and ~/.claude are never read or written, and the real claude CLI is never run: the
 // chat starts the stand-in (SESSIONSAI_E2E_CLAUDE) and Resume's terminal runs a stub that only records it was called.
 
 import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -239,14 +242,22 @@ export function makeSandbox(sessions) {
   return s;
 }
 
-/** The environment VS Code starts with: this process's, minus anything that would tie it to a running VS Code. */
-function vscodeEnv(s) {
+/**
+ * The environment VS Code starts with: this process's, minus anything that would tie it to a running VS Code, and with
+ * portable mode on. `--user-data-dir` alone does not keep a VS Code to itself: at every start it also rewrites the
+ * taskbar's jump list and the `vscode:` link handler with its own exe and no `--user-data-dir`, and keeps its recent
+ * folders in `~/.vscode-shared`. A click on either then opened the test copy on the user's real profile (SA-574). In
+ * portable mode it does neither, and keeps that shared data, argv.json and the user data under the folder named here.
+ */
+export function vscodeEnv(s) {
   const env = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (!/^(VSCODE_|ELECTRON_)/i.test(k)) env[k] = v;
   }
   return {
     ...env,
+    // VS Code reads `<this>/user-data`, which is s.userData, and goes on using it over --user-data-dir.
+    VSCODE_PORTABLE: s.dir,
     CLAUDE_CONFIG_DIR: s.claudeConfig,
     COPILOT_HOME: s.copilot,
     SESSIONSAI_E2E_CLAUDE: STAND_IN,
@@ -419,6 +430,92 @@ export async function launch(s, { args = [] } = {}) {
   await page.waitForSelector('.monaco-workbench', { timeout: 90_000 });
   await waitForExtensionHost(s);
   return { app, page };
+}
+
+/**
+ * The installed VS Code's jump list: the file's name is a hash of the taskbar id `Microsoft.VisualStudioCode`, which the
+ * downloaded copy has too.
+ */
+const JUMP_LIST = ['Microsoft', 'Windows', 'Recent', 'CustomDestinations', '1ced32d74a95c7bc.customDestinations-ms'];
+const LINK_HANDLER = 'HKCU\\Software\\Classes\\vscode\\shell\\open\\command';
+
+/**
+ * The downloaded copies (`vscode-win32-x64-archive-1.151.1`) that `bytes` names a Code.exe of, sorted: the folder names
+ * directly under `cache`. A jump list holds its paths both as UTF-16, at odd and even offsets, and in the system's
+ * 8-bit text, some with `%USERPROFILE%` for the home folder.
+ */
+export function testCopiesNamed(bytes, cache = cacheDir(), home = os.homedir()) {
+  const buf = Buffer.from(bytes);
+  const text = [buf.toString('latin1'), buf.toString('utf16le'), buf.subarray(1).toString('utf16le')].join('\n').toLowerCase();
+  const roots = [cache.toLowerCase()];
+  if (roots[0].startsWith(home.toLowerCase() + '\\')) roots.push('%userprofile%' + roots[0].slice(home.length));
+  const found = new Set();
+  for (const root of roots) {
+    for (let at = text.indexOf(root + '\\'); at >= 0; at = text.indexOf(root + '\\', at + 1)) {
+      const m = /^([^\\/:*?"<>|\0\r\n]+)\\(?:[^:*?"<>|\0\r\n]*\\)?code\.exe/.exec(text.slice(at + root.length + 1, at + root.length + 600));
+      if (m) found.add(m[1]);
+    }
+  }
+  return [...found].sort();
+}
+
+/** What on this machine starts a downloaded copy of VS Code: `{ jumpList, linkHandler }`, each as testCopiesNamed gives it. Only read. */
+export function launchersNow() {
+  let list = '';
+  let handler = '';
+  try {
+    list = readFileSync(path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), ...JUMP_LIST));
+  } catch {
+    // No list: VS Code was never on this taskbar.
+  }
+  try {
+    handler = execFileSync('reg', ['query', LINK_HANDLER, '/ve'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  } catch {
+    // No handler.
+  }
+  return { jumpList: testCopiesNamed(list), linkHandler: testCopiesNamed(handler) };
+}
+
+const LAUNCHERS = { jumpList: "the taskbar's VS Code list", linkHandler: 'the vscode: link handler' };
+const PUT_BACK = 'Restarting the installed VS Code (from the Start menu) puts both back. See docs/dev/e2e.md, under "Is this window the test copy?".';
+
+/**
+ * Compares launchersNow() from before and after a run. `error` when one names a downloaded copy it did not name before;
+ * `note` when one still names a copy from an earlier run, which this run neither caused nor repairs. Any other change is
+ * the installed VS Code's own and does not count.
+ */
+export function compareLaunchers(before, after) {
+  const say = (which) => which.map(([k, names]) => `${LAUNCHERS[k]} (${names.join(', ')})`).join(' and ');
+  const added = [];
+  const kept = [];
+  for (const k of Object.keys(LAUNCHERS)) {
+    const fresh = after[k].filter((n) => !before[k].includes(n));
+    if (fresh.length) added.push([k, fresh]);
+    else if (after[k].length) kept.push([k, after[k]]);
+  }
+  return {
+    error: added.length
+      ? `during this run ${say(added)} came to start the downloaded VS Code, on the real profile. An e2e run going on at the same time from a checkout without SA-574's fix does this too. ${PUT_BACK}`
+      : undefined,
+    note: kept.length ? `${say(kept)} already started the downloaded VS Code before this run, on the real profile. ${PUT_BACK}` : undefined,
+  };
+}
+
+/**
+ * Call before VS Code starts; call the function it returns once VS Code has closed and before the sandbox is removed.
+ * That gives `{ error, note }`: whether the run left anything that starts the downloaded VS Code on the user's real
+ * profile (Windows only), and whether VS Code kept its shared data in the sandbox, not in `~/.vscode-shared`.
+ */
+export function realProfileCheck(s) {
+  const windows = process.platform === 'win32';
+  const before = windows ? launchersNow() : undefined;
+  return () => {
+    const { error, note } = windows ? compareLaunchers(before, launchersNow()) : {};
+    const shared = existsSync(path.join(s.dir, 'shared-data'))
+      ? undefined
+      : 'VS Code kept no shared-data folder in the sandbox, so it was not in portable mode and wrote to ~/.vscode-shared';
+    return { error: [shared, error].filter(Boolean).join('; ') || undefined, note };
+  };
 }
 
 /** The text of every main.log under a user-data folder, or '' (VS Code writes one per start, in logs/<time>/). */

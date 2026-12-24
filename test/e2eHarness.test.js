@@ -41,3 +41,91 @@ test('other start failures are left as they are', async () => {
   assert.equal(updateMutexError(''), null);
   assert.equal(updateMutexError('[error] Extension host terminated unexpectedly\n'), null);
 });
+
+// ---------- the test copy keeps off the user's real profile (SA-574) ----------
+
+const fs = require('node:fs');
+const os = require('node:os');
+
+const CACHE = 'C:\\Users\\sam\\AppData\\Local\\sessionsai-e2e\\vscode';
+const HOME = 'C:\\Users\\sam';
+const COPY = 'vscode-win32-x64-archive-1.151.1';
+const INSTALLED = 'C:\\Users\\sam\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe';
+/** Bytes as a jump list has them: a header, one 8-bit path, then UTF-16 text that starts at an odd or even offset. */
+const listBytes = (ansi, wide, pad = 0) =>
+  Buffer.concat([Buffer.from([2, 0, 0, 0]), Buffer.from(`${ansi}\0`, 'latin1'), Buffer.alloc(pad), Buffer.from(`${wide}\0`, 'utf16le')]);
+
+test('VS Code starts in portable mode on the sandbox, whose user-data is the one the harness fills', async () => {
+  const { makeSandbox, vscodeEnv } = await load();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-harness-'));
+  const saved = { LOCALAPPDATA: process.env.LOCALAPPDATA, HOME: process.env.HOME, VSCODE_PORTABLE: process.env.VSCODE_PORTABLE, VSCODE_PID: process.env.VSCODE_PID };
+  Object.assign(process.env, { LOCALAPPDATA: home, HOME: home, VSCODE_PORTABLE: 'C:\\someone-elses', VSCODE_PID: '1' });
+  try {
+    const s = makeSandbox([]);
+    assert.ok(s.dir.startsWith(home), s.dir);
+    const env = vscodeEnv(s);
+    assert.equal(env.VSCODE_PORTABLE, s.dir);
+    assert.equal(env.VSCODE_PID, undefined);
+    // VS Code reads its settings from <portable folder>/user-data, over --user-data-dir.
+    assert.equal(s.userData, path.join(env.VSCODE_PORTABLE, 'user-data'));
+    assert.ok(fs.existsSync(path.join(env.VSCODE_PORTABLE, 'user-data', 'User', 'settings.json')));
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a jump list or link handler that names a downloaded VS Code is told from one that names the installed copy', async () => {
+  const { testCopiesNamed } = await load();
+  const named = (bytes) => testCopiesNamed(bytes, CACHE, HOME);
+  const exe = `${CACHE}\\${COPY}\\Code.exe`;
+  assert.deepEqual(named(listBytes(exe, '')), [COPY]);
+  assert.deepEqual(named(listBytes('', exe, 0)), [COPY]);
+  assert.deepEqual(named(listBytes('', exe, 1)), [COPY]);
+  assert.deepEqual(named(listBytes('', `%USERPROFILE%\\AppData\\Local\\sessionsai-e2e\\vscode\\${COPY}\\Code.exe`, 1)), [COPY]);
+  assert.deepEqual(named(listBytes(exe, exe.replace('1.151.1', '1.123.0').toUpperCase())), ['vscode-win32-x64-archive-1.123.0', COPY]);
+  assert.deepEqual(named(`    (Default)    REG_SZ    "${exe}" "--open-url" "--" "%1"\r\n`), [COPY]);
+  // The installed copy opening a folder in the cache is not a test copy, and neither is another program there.
+  assert.deepEqual(named(listBytes(INSTALLED, `--folder-uri "file:///c%3A/Users/sam/AppData/Local/sessionsai-e2e/vscode"`)), []);
+  assert.deepEqual(named(listBytes(INSTALLED, `${CACHE}\\${COPY}\\notes.txt`)), []);
+  assert.deepEqual(named(''), []);
+});
+
+test('a run fails only when it left the list or the handler naming a copy they did not name before', async () => {
+  const { compareLaunchers } = await load();
+  const clean = { jumpList: [], linkHandler: [] };
+  const old = { jumpList: [COPY], linkHandler: [COPY] };
+  assert.deepEqual(compareLaunchers(clean, clean), { error: undefined, note: undefined });
+
+  const left = compareLaunchers(clean, { jumpList: [COPY], linkHandler: [] });
+  assert.match(left.error, /taskbar's VS Code list \(vscode-win32-x64-archive-1\.151\.1\)/);
+  assert.match(left.error, /Restarting the installed VS Code/);
+  assert.match(left.error, /checkout without SA-574's fix/);
+  assert.doesNotMatch(left.error, /link handler \(/);
+  assert.match(compareLaunchers(clean, { jumpList: [], linkHandler: [COPY] }).error, /vscode: link handler \(/);
+  assert.match(compareLaunchers(old, { ...old, jumpList: ['vscode-win32-x64-archive-1.123.0'] }).error, /1\.123\.0/);
+
+  // Left by an earlier run: a note, not a failure.
+  const stale = compareLaunchers(old, old);
+  assert.equal(stale.error, undefined);
+  assert.match(stale.note, /before this run/);
+  assert.match(stale.note, /Restarting the installed VS Code/);
+  // The installed VS Code was restarted during the run and took both back.
+  assert.deepEqual(compareLaunchers(old, clean), { error: undefined, note: undefined });
+});
+
+test('a VS Code that kept no shared data in the sandbox fails the run', async () => {
+  const { realProfileCheck } = await load();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-harness-'));
+  try {
+    const check = realProfileCheck({ dir });
+    assert.match(check().error, /shared-data.*not in portable mode/);
+    fs.mkdirSync(path.join(dir, 'shared-data'));
+    assert.doesNotMatch(check().error ?? '', /shared-data/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
