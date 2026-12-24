@@ -46,6 +46,12 @@ export type Outcome = { outcome: 'saved'; item?: Item } | { outcome: 'cancelled'
 export const SAVED: Outcome = { outcome: 'saved' };
 export const CANCELLED: Outcome = { outcome: 'cancelled' };
 
+/**
+ * How long after a webview was given the keyboard a picker may open. VS Code hands the keyboard on to the page about 50 ms
+ * after the command that asked for it is done, and a picker closes when the page takes the keyboard from it.
+ */
+export const KEYBOARD_SETTLES_MS = 250;
+
 /** What a picker opens from: the item, and the assignees and labels the vault has. */
 export interface PickStart {
   item: Pick<Item, 'status' | 'priority' | 'assignee' | 'labels'>;
@@ -141,6 +147,9 @@ export class VaultItemEditor {
 
 /** One edit of one item, from its start to its write. */
 export class ItemEdit {
+  /** When `chosen()` last gave the keyboard back, on `performance.now()`'s clock. */
+  private focusedAt = -Infinity;
+
   /** `root` is the folder of the vault the edit began in, the only one it may write to. */
   constructor(
     private readonly key: string,
@@ -161,6 +170,15 @@ export class ItemEdit {
   private async chosen(): Promise<void> {
     if (this.from?.pickers) {
       await this.from.focus();
+      this.focusedAt = performance.now();
+    }
+  }
+
+  /** Before a picker that follows `chosen()`: waits until the page can't take the keyboard from it any more. */
+  private async keyboardSettled(): Promise<void> {
+    const left = this.focusedAt + KEYBOARD_SETTLES_MS - performance.now();
+    if (left > 0) {
+      await new Promise((resolve) => setTimeout(resolve, left));
     }
   }
 
@@ -281,6 +299,7 @@ export class ItemEdit {
       if (now.status !== item.status) {
         void vscode.window.showInformationMessage(`${this.key} moved to ${statusWord(now.status)} while the picker was open. Nothing was changed: pick again.`);
         item = now;
+        await this.keyboardSettled();
         continue;
       }
       return { outcome: 'saved', item: await this.write(() => this.deps.host.transition(this.key, picked.status)) };
