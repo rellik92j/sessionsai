@@ -39,7 +39,7 @@ function load(state) {
   }
 }
 
-function setup(settings = {}, modalAnswer) {
+function setup(settings = {}, modalAnswer, storage = 'storage') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa430-inject-'));
   const memento = {};
   const state = { settings, warnings: [], modalAnswer };
@@ -49,7 +49,7 @@ function setup(settings = {}, modalAnswer) {
   const inj = new VaultInjection(
     {
       extensionUri,
-      globalStorageUri: { fsPath: path.join(root, 'storage') },
+      globalStorageUri: { fsPath: path.join(root, storage) },
       globalState: { get: (k) => memento[k], update: async (k, v) => void (memento[k] = v) },
     },
     (l) => logs.push(l),
@@ -345,6 +345,71 @@ test('fileNow: the same content-addressed file as file(), written at once; nothi
     assert.match(u.state.warnings[0].text, /Give it to sessions anyway\?/);
   } finally {
     u.done();
+  }
+});
+
+// SA-523: Copilot CLI's sessions are pointed at the vault's rules by an instructions file SessionsAI writes.
+test('copilotEnv: the instructions folder after the own value, with a file that points at vault_get_protocol; only for a vault with rules', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    const NAME = 'COPILOT_CUSTOM_INSTRUCTIONS_DIRS';
+    const v = t.vault(true);
+    t.state.settings['agentVault.folder'] = v;
+    const dir = path.join(t.root, 'storage', 'copilot-instructions');
+    const file = path.join(dir, '.github', 'instructions', 'agent-vault.instructions.md');
+    const given = t.inj.fileNow();
+    assert.equal(fs.existsSync(dir), false, 'nothing is written for a process that is not a Copilot CLI');
+    assert.deepEqual(t.inj.copilotEnv(given, undefined), { [NAME]: dir });
+    assert.deepEqual(t.inj.copilotEnv(given, '/mine,/more'), { [NAME]: `/mine,/more,${dir}` });
+    assert.deepEqual(fs.readdirSync(path.dirname(file)), ['agent-vault.instructions.md']);
+
+    // It applies to every session, is conditional on the tools, and points at the rules without holding or naming them.
+    const text = fs.readFileSync(file, 'utf8');
+    assert.match(text, /^---\napplyTo: '\*\*'\n---\nIf you have the agent-vault tools /);
+    assert.match(text, /vault_get_protocol/);
+    assert.ok(!text.includes(v) && text.length < 600, text);
+
+    // Left alone while it is as it should be, and put right when it is not (another version's text, say).
+    const old = new Date(Date.now() - 3600_000);
+    fs.utimesSync(file, old, old);
+    const at = fs.statSync(file).mtimeMs;
+    t.inj.copilotEnv(given, undefined);
+    assert.equal(fs.statSync(file).mtimeMs, at);
+    fs.writeFileSync(file, 'other');
+    t.inj.copilotEnv(given, undefined);
+    assert.equal(fs.readFileSync(file, 'utf8'), text);
+    assert.deepEqual(t.logs, []);
+
+    // A file that can't be written: said in the log, and the process still gets the server.
+    fs.rmSync(dir, { recursive: true });
+    fs.writeFileSync(dir, 'in the way');
+    assert.equal(t.inj.copilotEnv(given, '/mine'), undefined);
+    assert.equal(t.logs.length, 1);
+    assert.match(t.logs[0], /not told of the vault's PROTOCOL\.md\. Its instructions file could not be written/);
+    fs.rmSync(dir);
+
+    // A vault with no PROTOCOL.md that the user chose Use It for gets the server and no word of rules.
+    fs.rmSync(path.join(v, 'PROTOCOL.md'));
+    t.state.modalAnswer = 'Use It';
+    const personal = await t.inj.file();
+    assert.ok(personal, 'given the server');
+    assert.equal(t.inj.copilotEnv(personal, '/mine'), undefined);
+    assert.equal(fs.existsSync(dir), false);
+    assert.deepEqual(t.logs.length, 1, 'nothing to say about it');
+  } finally {
+    t.done();
+  }
+  // A storage path with a comma would be read as two folders.
+  const c = setup({ 'agentVault.giveToSessions': true }, undefined, 'stor,age');
+  try {
+    c.state.settings['agentVault.folder'] = c.vault(true);
+    const given = c.inj.fileNow();
+    assert.ok(given);
+    assert.equal(c.inj.copilotEnv(given, '/mine'), undefined);
+    assert.match(c.logs.at(-1), /has a comma, which separates folders in COPILOT_CUSTOM_INSTRUCTIONS_DIRS/);
+    assert.deepEqual(c.state.warnings, [], 'logged only');
+  } finally {
+    c.done();
   }
 });
 

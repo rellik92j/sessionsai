@@ -14589,6 +14589,7 @@ test('a config file path a shell could act on drops --additional-mcp-config: Cha
       t.terminal.exitStatus = { code: 0 };
       const line = t.sent ?? t.shellArgs.join(' ');
       assert.doesNotMatch(line, /--additional-mcp-config|--mcp-config/);
+      assert.equal(t.env, undefined, 'and with no server it is told of no rules (SA-523)');
       assert.ok(!line.includes(file), 'the path is not on the command line');
       return t;
     };
@@ -14628,6 +14629,122 @@ test('a config file path a shell could act on drops --additional-mcp-config: Cha
     await deactivateBundle();
     cp.spawn = realSpawn;
     undoTmp();
+    await stopStandInsAndRemove(f.root, chats.map((c) => c.child));
+  }
+});
+
+test("Copilot CLI processes given the agent vault server are pointed at its rules, after the user's own instructions folders; nothing else is (SA-523)", async () => {
+  const NAME = 'COPILOT_CUSTOM_INSTRUCTIONS_DIRS';
+  const f = vaultFlagFixture('claude-sessions-copilot-vault-rules-', 'storage');
+  const undoTmp = useTmpDir(f.tmp);
+  const saved = process.env[NAME];
+  process.env[NAME] = '/from-vscode';
+  const exitAtOnce = path.join(f.root, 'exit.js');
+  fs.writeFileSync(exitAtOnce, 'process.exit(1);\n');
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const chats = [];
+  cp.spawn = (exe, args, opts) => {
+    const chat = exe === process.execPath && Array.isArray(args) && (args.includes('--headless') || args.some((a) => String(a).startsWith('--resume=')));
+    if (!chat) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [exitAtOnce], opts);
+    chats.push({ args, env: opts.env, child });
+    return child;
+  };
+  try {
+    const { config, commands } = f.state;
+    config.copilotCommand = process.execPath;
+    const { vscode } = await activateWithSidebar(f.state);
+    const copied = [];
+    vscode.env.clipboard.writeText = async (t) => copied.push(t);
+    const dir = path.join(f.storage, 'copilot-instructions');
+    const written = path.join(dir, '.github', 'instructions', 'agent-vault.instructions.md');
+
+    // Chat here: the runtime, and the process per message it falls back to here, both given the server.
+    await commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${f.CHAT_ID}` });
+    const panel = f.state.panels.at(-1);
+    const chatSend = async (text) => {
+      const before = chats.length;
+      f.state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text, permissionMode: 'read' });
+      await waitFor(() => chats.length > before, 'a Chat here process');
+      await waitFor(() => chats.every((c) => c.child.exitCode !== null || c.child.signalCode !== null), 'the Chat here processes to exit');
+      await waitFor(() => f.state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false, 'the turn to end');
+      return chats.slice(before);
+    };
+    for (const c of await chatSend('hello')) {
+      assert.equal(c.args[0], '--additional-mcp-config');
+      assert.equal(c.env[NAME], `/from-vscode,${dir}`);
+      const rest = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => k !== NAME));
+      assert.deepEqual(rest(c.env), rest(process.env), 'the rest of the environment is inherited');
+    }
+    assert.match(fs.readFileSync(written, 'utf8'), /vault_get_protocol/);
+    // The next process, with the switch off, gets no server and isn't told.
+    config['agentVault.giveToSessions'] = false;
+    for (const c of await chatSend('again')) {
+      assert.ok(!c.args.includes('--additional-mcp-config'));
+      assert.equal(c.env, undefined, 'the environment as it is');
+    }
+    config['agentVault.giveToSessions'] = true;
+
+    // The terminals. Their variables win over the user's terminal setting, so its value is what ours goes after.
+    const setting = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'osx' : 'linux';
+    const session = { sessionKey: `copilot-cli:${f.ID}` };
+    const newTerminal = async (run) => {
+      const before = f.state.terminals.length;
+      assert.ok(await run(), 'started');
+      assert.equal(f.state.terminals.length, before + 1, 'a new terminal');
+      const t = f.state.terminals.at(-1);
+      t.terminal.exitStatus = { code: 0 };
+      return t;
+    };
+    const starts = {
+      Resume: () => newTerminal(() => commands['claudeSessions.resume'](session)),
+      Send: () => newTerminal(() => commands['claudeSessions.sendMessage'](session, 'next step', 'copilot-cli', 'same', false)),
+      'Continue in New Session': () => {
+        const answers = ['copilot-cli', undefined, undefined];
+        f.state.pick = (items) => {
+          const value = answers.shift();
+          return items.find((i) => i.value === value);
+        };
+        return newTerminal(() => commands['claudeSessions.continueInNewSessionWithModel'](session));
+      },
+      'Continue in terminal': async () => {
+        config.copilotCommand = process.execPath;
+        try {
+          return await newTerminal(async () => (await panel.onMessage({ command: 'chatToTerminal' }), true));
+        } finally {
+          config.copilotCommand = 'copilot';
+        }
+      },
+    };
+    config.copilotCommand = 'copilot';
+    for (const [name, start] of Object.entries(starts)) {
+      delete config[setting];
+      assert.deepEqual((await start()).env, { [NAME]: `/from-vscode,${dir}` }, name);
+      config[setting] = { [NAME]: '/from-the-setting' };
+      assert.deepEqual((await start()).env, { [NAME]: `/from-the-setting,${dir}` }, name);
+    }
+
+    // A Claude Code session hears of the rules from the server itself, and a copied command is the user's own.
+    assert.equal((await newTerminal(() => commands['claudeSessions.resume']({ sessionKey: `claude:${f.CLAUDE_ID}` }))).env, undefined);
+    await commands['claudeSessions.copyResumeCommand'](session);
+    assert.ok(copied.at(-1).includes(`copilot --resume ${f.ID}`) && !copied.at(-1).includes(NAME), copied.at(-1));
+
+    // The switch off: no terminal is told either.
+    config['agentVault.giveToSessions'] = false;
+    for (const [name, start] of Object.entries(starts)) {
+      assert.equal((await start()).env, undefined, name);
+    }
+    assert.deepEqual(f.state.errors, []);
+  } finally {
+    await deactivateBundle();
+    cp.spawn = realSpawn;
+    undoTmp();
+    if (saved === undefined) delete process.env[NAME];
+    else process.env[NAME] = saved;
     await stopStandInsAndRemove(f.root, chats.map((c) => c.child));
   }
 });
