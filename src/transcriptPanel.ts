@@ -1730,7 +1730,8 @@ export class TranscriptPanels {
       if (!p) {
         continue;
       }
-      const open = a.background ? tasks.some((t) => t.kind === 'agent' && t.id === a.agentId) : !!a.pending;
+      // One that ran in the foreground is a background task once SendMessage resumes it (SA-581).
+      const open = tasks.some((t) => t.kind === 'agent' && t.id === a.agentId) || (!a.background && !!a.pending);
       const running = live && open && !p.finished;
       if (!running) {
         // A stop on its way has landed: its logs say it ended.
