@@ -2209,7 +2209,7 @@ export class LiveChat {
       }
       if (p.uuid) {
         const early = p.kind === 'user' && p.early === true;
-        const gone = this.inLog(p.uuid, early, logText) || (early && !!p.expire);
+        const gone = this.inLog(p.uuid, logText) || (early && !!p.expire);
         if (gone && p.kind === 'user') {
           this.logged.add(p.uuid);
         }
@@ -2247,7 +2247,7 @@ export class LiveChat {
    */
   private reportUnlogged(logText: string): void {
     for (const [uuid, u] of this.unlogged) {
-      if (this.inLog(uuid, false, logText)) {
+      if (this.inLog(uuid, logText)) {
         this.unlogged.delete(uuid);
       } else if (this.results > u.results) {
         this.unlogged.delete(uuid);
@@ -2257,11 +2257,12 @@ export class LiveChat {
   }
 
   /**
-   * Whether the log records a piece by its uuid. A message sent with Send now that the turn took in is logged as a
-   * queued command whose `source_uuid` is the uuid its replay named (doc section 1), with no user record of its own.
+   * Whether the log records a piece by its uuid. A message that a running turn took in at a tool result is logged as a
+   * queued command whose `source_uuid` is the uuid its replay named (doc section 1), with no user record of its own. That
+   * is one sent with Send now, or one sent the ordinary way that a turn of Claude Code's own took in (section 1a, SA-534).
    */
-  private inLog(uuid: string, early: boolean, logText: string): boolean {
-    return logText.includes(`"${this.logKey}":"${uuid}"`) || (early && logText.includes(`"source_uuid":"${uuid}"`));
+  private inLog(uuid: string, logText: string): boolean {
+    return logText.includes(`"${this.logKey}":"${uuid}"`) || logText.includes(`"source_uuid":"${uuid}"`);
   }
 
   /**
@@ -2326,9 +2327,9 @@ export class LiveChat {
       return;
     }
     const waiting = this.pieces.filter(
-      // A message sent with Send now keeps its own rules (forget): its record is a queued command, logged later. When a
-      // message's fate hangs on this read, one the log has as a queued command must not take that message's record too.
-      (p): p is UserPiece => p.kind === 'user' && !p.queued && p.sentAt !== undefined && (!p.uuid || (!p.early && !this.inLog(p.uuid, !!decide, logText))),
+      // A message sent with Send now keeps its own rules (forget): its record is a queued command, logged later. One sent
+      // the ordinary way can have such a record too (inLog); it must not take the record of a later one with its text.
+      (p): p is UserPiece => p.kind === 'user' && !p.queued && p.sentAt !== undefined && (!p.uuid || (!p.early && !this.inLog(p.uuid, logText))),
     );
     if (!waiting.length) {
       return;

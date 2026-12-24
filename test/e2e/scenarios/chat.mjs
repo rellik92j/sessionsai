@@ -4467,6 +4467,32 @@ const QUEUED_SCENARIOS = [
     },
   },
   {
+    // A message that a turn of Claude Code's own takes in at a tool result (SA-534): logged only as a queued command.
+    name: 'message-taken-in-by-own-turn-shows-once',
+    prompt: 'E2E a turn of Claude Code itself takes a message in',
+    async run(ctx) {
+      const typed = 'Answer this during a task notification.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, typed);
+      await waitEvent(ctx.s, ctx.id, 'notified-turn-start', undefined, 15_000);
+      await waitEvent(ctx.s, ctx.id, 'reply-held', undefined, 5_000);
+      await waitFor('the message to show in the chat', async () => (await liveText(ctx)).includes(typed), 5_000);
+      assert(/working…/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
+      await releaseReply(ctx);
+      await waitEvent(ctx.s, ctx.id, 'joined-turn', (e) => e.text === typed, 5_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 15_000);
+      // Idle at once, without the 10 s wait for a turn of the message's own.
+      await chatIdle(ctx, 8_000);
+      const logged = async () => (await transcript(ctx)).evaluate((t) => [...document.querySelectorAll('.msg.user:not(.chat-pending)')].filter((m) => (m.textContent || '').includes(t)).map((m) => m.textContent), typed);
+      await waitFor('the message to show from the log', async () => (await logged()).length === 1, 10_000);
+      assert(/sent mid-turn/.test((await logged())[0]), `the logged message has no "sent mid-turn" pill: "${(await logged())[0]}"`);
+      await waitFor('the message to show once', async () => (await userBubbles(ctx, typed)) === 1 && !(await liveText(ctx)).includes(typed), 10_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the message ran as a turn of its own');
+      assert((await composerText(ctx)) === '', 'the message came back to the box');
+    },
+  },
+  {
     // Send now (SA-136) during a tool call: the message joins the running turn, one reply answers both, and it shows once.
     name: 'send-now-during-tool-call',
     prompt: 'E2E send a queued message now during a tool call',

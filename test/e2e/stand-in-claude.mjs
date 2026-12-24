@@ -83,6 +83,8 @@
 // before its first turn (sessionStartHooks, SA-417).
 // "behind a task notification" in a message makes the stand-in run a turn of its own first, for a background task's
 // notification: it holds until released, and then the process exits with code 1, before the message ran (SA-533).
+// "during a task notification" makes it run such a turn with a Bash call in it, which runs until released: the message
+// joins that turn at the tool result and never has one of its own (SA-534).
 // "until released" in a slow reply's message makes it hold after HELD_LINES lines, in a "long tool" message makes
 // its tool run, in a "background agent" message makes the report's own turn hold after its first line (SA-466), and
 // in a "todo" message makes the turn hold after each TodoWrite (SA-470),
@@ -1949,13 +1951,28 @@ async function stoppedTurn({ agentId, toolUseId, description }) {
  * The turn Claude Code runs by itself for a background task that has finished, ahead of the message that waits (SA-533),
  * in the real 2.1.357 shape (doc section 1a): the notification's user record and an `init`, with no replay. It holds until
  * released, and then the process dies in it. Noted as `notified-turn-start`, then `exit` with code 1.
+ *
+ * `joins` ("during a task notification", SA-534): the turn makes a Bash call that runs until released, takes that message
+ * in at the tool result (absorbJoined), and ends with one reply and one result: `joined-turn`, then `turn-end`.
  */
-async function notifiedTurn() {
-  turn = { interrupted: false };
+async function notifiedTurn(joins) {
+  const started = Date.now();
+  turn = { interrupted: false, joined: joins ? [joins] : [] };
   const text = '<task-notification>\n<task-id>be2enotes</task-id>\n<status>completed</status>\n<summary>Background command "Count the notes" completed (exit code 0)</summary>\n</task-notification>';
   logRecord({ type: 'user', message: { role: 'user', content: text }, origin: { kind: 'task-notification' } });
   note('notified-turn-start');
   out({ type: 'system', subtype: 'init', session_id: sessionId, model, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
+  if (joins) {
+    const n = ++turnSeq;
+    const toolUseId = `toolu_e2e_${n}`;
+    const finish = toolCall(`msg_e2e_${n}a`, toolUseId, 'Bash', { command: 'wc -l notes.txt', description: 'Count the notes' }, { type: 'tool_result', tool_use_id: toolUseId, content: '3 notes.txt', is_error: false });
+    await holdUntilReleased();
+    finish();
+    absorbJoined();
+    await closingText(started, `msg_e2e_${n}b`, ['The background count is done.', `You also said: ${joins.text}`]);
+    turn = undefined;
+    return;
+  }
   await holdUntilReleased();
   note('exit', { code: 1 });
   process.exit(1);
@@ -2209,7 +2226,7 @@ async function relayReply(started, n, text) {
   return closingText(started, `msg_e2e_${n}b`, ['Passed it on.']);
 }
 
-/** Lines written while a tool call ran join the turn at its result (longToolReply, subagentReply's hand-back). */
+/** Lines written while a tool call ran join the turn at its result (subagentReply's hand-back, notifiedTurn), as in longToolReply. */
 function absorbJoined() {
   for (const j of turn.joined ?? []) {
     const deliveryId = randomUUID();
@@ -2384,7 +2401,7 @@ async function pump() {
     } else if (next.shellReport) {
       await shellReportTurn(next.shellReport);
     } else if (next.notified) {
-      await notifiedTurn();
+      await notifiedTurn(next.joins);
     } else {
       await runTurn(next.text, next.content, next.composed);
     }
@@ -2421,6 +2438,13 @@ function onLine(line) {
     }
     if (/\bbehind a task notification\b/i.test(text)) {
       queue.push({ notified: true });
+    }
+    if (/\bduring a task notification\b/i.test(text)) {
+      const at = now();
+      appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: at, sessionId, content: text }) + '\n');
+      queue.push({ notified: true, joins: { text, content: Array.isArray(c) ? c : undefined, uuid: randomUUID(), at } });
+      void pump();
+      return;
     }
     queue.push({ text, content: Array.isArray(c) ? c : undefined, composed: msg.client_composed === true });
     void pump();
