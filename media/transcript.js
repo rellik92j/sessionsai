@@ -1062,6 +1062,7 @@
       noteRestore(noted);
       cardControlRestore(control);
       if (saved.asks && !chatLive.querySelector('.chat-ask.pending')) askSave();
+      if (saved.denyNote && !noteKeep()) noteSave();
       syncAskCards();
       if (following) scrollPageTo(pageHeight());
       const now = was === undefined ? undefined : focusedTop();
@@ -1343,6 +1344,9 @@
       if (card) cardControlsLike(card, kept.tag, kept.key)[kept.nth]?.focus({ preventScroll: true });
     }
 
+    /** What this tab's session goes by. A new session's first page has another key than the pages after it. */
+    const tabSessions = [document.body.dataset.session, document.body.dataset.adoptedFrom].filter(Boolean);
+
     // ---------- Deny with note on a permission card (SA-118) ----------
 
     /** The open note box of the waiting card, what is typed in it and whether it has the focus, kept across redraws. */
@@ -1368,46 +1372,87 @@
       }
     }
 
+    /**
+     * Keeps the open note box in the tab's saved state, as askSave does a question card's picks: a page loaded again has
+     * it wherever the keyboard is (SA-550).
+     */
+    function noteSave() {
+      const note = noteKeep();
+      if (note) saved.denyNote = { sessions: tabSessions, request: note.request, value: note.value };
+      else if (saved.denyNote) delete saved.denyNote;
+      else return;
+      vscode.setState({ ...saved });
+    }
+
     // ---------- the keyboard on a waiting card when the whole page is loaded again (SA-517) ----------
 
     // The first tool call in a session's log does that. The page that goes writes down which control had the keyboard as
     // it goes, and not when the load began: the reader can move on while the new page loads out of sight, and Allow must
     // not get the keyboard they had put on Deny. It is in sessionStorage, which the new page, on the same origin, reads at
     // once; what setState keeps reaches a page only as it was when its load began.
+    // Every transcript tab of the window shares that storage, and a page that goes cannot tell a load from its tab being
+    // closed (SA-551). So each note names its session and when it was written, and what was typed goes in it only when a
+    // page waiting to take this one's place has said so: a closed tab leaves none of it behind.
     const CARD_FOCUS = 'sessionsai.cardFocus';
+    const CARD_FOCUS_WAITING = 'sessionsai.cardFocusWaiting';
 
-    function cardFocusLeave() {
+    /** Takes a note out of the storage. Undefined unless this tab's own session left it, a moment ago. */
+    function handoverTake(name) {
       try {
-        sessionStorage.removeItem(CARD_FOCUS);
-        // The keyboard is elsewhere in VS Code, or in another window: it stays there.
-        if (!document.hasFocus()) return;
-        const ask = askKeep();
-        const note = noteKeep();
-        const control = cardControlKeep();
-        if (!control && !ask.focus && !note?.focused) return;
-        sessionStorage.setItem(CARD_FOCUS, JSON.stringify({ control, note, ask: { ...ask, inputs: [...ask.inputs] } }));
+        const note = JSON.parse(sessionStorage.getItem(name));
+        return window.SessionsAskState.isHandover(note, tabSessions, Date.now()) ? note : undefined;
+      } catch {
+        return undefined;
+      } finally {
+        try {
+          sessionStorage.removeItem(name);
+        } catch {
+          // No storage: nothing to take out.
+        }
+      }
+    }
+
+    function handoverLeave(name, note) {
+      try {
+        sessionStorage.setItem(name, JSON.stringify({ ...note, sessions: tabSessions, at: Date.now() }));
       } catch {
         // No storage: the keyboard goes to the page's body.
       }
     }
 
+    function cardFocusLeave() {
+      const waiting = !!handoverTake(CARD_FOCUS_WAITING);
+      handoverTake(CARD_FOCUS);
+      // The keyboard is elsewhere in VS Code, or in another window: it stays there.
+      if (!document.hasFocus()) return;
+      const ask = askKeep();
+      const note = noteKeep();
+      const control = cardControlKeep();
+      if (!control && !ask.focus && !note?.focused) return;
+      // No page waiting: the tab is being closed, or its new page is so slow to load that the host did not wait for it.
+      handoverLeave(CARD_FOCUS, {
+        control,
+        note: note && { ...note, value: waiting ? note.value : undefined },
+        ask: { focus: ask.focus, inputs: waiting ? [...ask.inputs] : undefined },
+      });
+    }
+
     /**
      * Run once, as this page first gets the keyboard. The webview host takes the old page out and then focuses this one,
-     * if the old one had the keyboard; at any later time there is nothing written down. The rule is cardControlRestore's:
-     * the same control of the same waiting request, or none.
+     * if the old one had the keyboard. When this page gets it at any later time, no note is used: the page before it
+     * wrote none, and one left by a closed tab is another session's or too old, or its request is no longer waiting. The
+     * rule is cardControlRestore's: the same control of the same waiting request, or none.
      */
     function cardFocusTake() {
-      let kept;
-      try {
-        kept = JSON.parse(sessionStorage.getItem(CARD_FOCUS));
-        sessionStorage.removeItem(CARD_FOCUS);
-      } catch {
-        return;
-      }
+      handoverTake(CARD_FOCUS_WAITING);
+      const kept = handoverTake(CARD_FOCUS);
       if (!kept || document.activeElement !== document.body) return;
       const following = pageHeight() - (pageTop() + pageView()) <= 80;
-      askRestore({ ...kept.ask, inputs: new Map(kept.ask.inputs) });
-      noteRestore(kept.note);
+      // What was typed is not in every note: then it is what this page has already, from the tab's saved state.
+      askRestore({ focus: kept.ask.focus, inputs: kept.ask.inputs ? new Map(kept.ask.inputs) : askKeep().inputs });
+      const note = noteKeep();
+      noteRestore(kept.note && { value: note?.request === kept.note.request ? note.value : '', ...kept.note });
+      noteSave();
       cardControlRestore(kept.control);
       if (following) scrollPageTo(pageHeight());
     }
@@ -1429,6 +1474,7 @@
       const i = box.querySelector('input[data-deny-text]');
       if (i) i.value = '';
       noteUpdate(card);
+      noteSave();
       card.querySelector('button[data-deny-note="open"]')?.focus();
     }
 
@@ -1448,6 +1494,8 @@
       liveTouched(card);
       keepKeyboardInChat();
       b.dataset.sent = '1';
+      delete saved.denyNote;
+      vscode.setState({ ...saved });
       vscode.postMessage({ command: 'chatDenyNote', requestId: card.dataset.request, note });
     }
 
@@ -1507,13 +1555,17 @@
         const b = e.target.closest('button[data-deny-note]');
         const card = b?.closest('.chat-permission.active');
         if (!card || b.disabled) return;
-        if (b.dataset.denyNote === 'open') noteOpen(card, true);
-        else if (b.dataset.denyNote === 'cancel') noteClose(card);
+        if (b.dataset.denyNote === 'open') {
+          noteOpen(card, true);
+          noteSave();
+        } else if (b.dataset.denyNote === 'cancel') noteClose(card);
         else noteSend(card);
       });
       chatLive?.addEventListener('input', (e) => {
         const card = e.target.matches('input[data-deny-text]') && e.target.closest('.chat-permission.active');
-        if (card) noteUpdate(card);
+        if (!card) return;
+        noteUpdate(card);
+        noteSave();
       });
       chatLive?.addEventListener('keydown', (e) => {
         if (e.isComposing || !e.target.matches('.chat-permission.active input[data-deny-text]')) return;
@@ -1608,9 +1660,14 @@
       if (chatLive) {
         patchLive(chat.live || '');
         askRestore({ inputs: askSaved.inputs });
+        noteRestore(window.SessionsAskState.readDenyNote(saved.denyNote, tabSessions));
+        noteSave();
         window.addEventListener('pagehide', cardFocusLeave);
         if (document.hasFocus()) cardFocusTake();
-        else window.addEventListener('focus', cardFocusTake, { once: true });
+        else {
+          handoverLeave(CARD_FOCUS_WAITING);
+          window.addEventListener('focus', cardFocusTake, { once: true });
+        }
       }
       renderTodos(chat.todos || '');
     }
