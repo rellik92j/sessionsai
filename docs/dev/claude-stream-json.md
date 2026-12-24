@@ -221,6 +221,14 @@ run an `init` and a `result` with nothing between them followed.
   has the message only as a `queued_command`, as for Send now (section 1). Its bubble goes at the first log read after
   its replay that has that record by its `source_uuid` (`inLog`, SA-534). It is never matched by text, since the record
   can be another message's. Probed only in turns the chat started, not in one of Claude Code's own.
+- A replay whose text is no sent message's gives its uuid to the ordinary message that waits, as a guess (`user`). Such
+  a bubble does not go by a `source_uuid`, since that record can be of a message from elsewhere, taken in while the
+  chat's own still waits. It goes by a record's own `uuid`, or by a `user` record with its text, and the guess ends
+  there. If the turn takes it in as well, it has no such record, and it stays on screen below its logged copy.
+- **A limit that stays:** a message from elsewhere (Remote Control, for example) with the same text as a waiting one
+  can't be told from the chat's own. If such a turn takes it in and it is replayed as the chat's are, its
+  `queued_command` drops the waiting bubble, which until SA-534 only a `user` record did. Whether a message from Remote
+  Control is replayed that way is unknown (section 10).
 
 **A message behind such a turn (SA-533).** Probed on 2026-12-23 with Claude Code `2.1.357`, `haiku`, the chat's flags plus
 `--setting-sources project`, and a throwaway folder and sessions: two runs. Each had two `sleep 6` Bash calls with

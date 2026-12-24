@@ -1320,3 +1320,56 @@ test('nothing is said of a replay\'s uuid that the log has as a queued command\'
   l.forget(other + takenIn(FIRST, 'u-1'));
   assert.deepEqual(notes, []);
 });
+
+/** FIRST waits while a turn of Claude Code's own takes in a message from elsewhere: its replay, `u-r`, names FIRST's bubble. */
+async function namedByAnother() {
+  const c = await waiting();
+  c.child.say(INIT, NOTE, TOOL_CALL, TOOL_RESULT, replay('Another text', 'u-r'));
+  c.log = ownTurn() + takenIn('Another text', 'u-r');
+  assert.equal(users(c.chat)[0].uuid, 'u-r');
+  return c;
+}
+
+test('a waiting message named by another text\'s replay stays when the log has that text as a queued command', async () => {
+  const c = await namedByAnother();
+  c.chat.live.forget(c.log);
+  assert.deepEqual(shown(c), [FIRST]);
+  // The process dies before it runs: its text must still be somewhere.
+  await c.die();
+  c.chat.live.forget(c.log);
+  assert.deepEqual([...shown(c), ...c.unsent], [FIRST]);
+});
+
+test('a message named by another text\'s replay leaves with its own record, and its uuid is then no guess', async () => {
+  const c = await namedByAnother();
+  c.chat.live.forget(c.log);
+  c.child.say(RESULT, INIT);
+  c.log += record(FIRST, 'u-1');
+  const [p] = users(c.chat);
+  assert.equal(p.guessed, true);
+  c.chat.live.claimLogged(c.log);
+  assert.equal(p.uuid, 'u-1');
+  assert.equal(p.guessed, undefined);
+  c.chat.live.forget(c.log);
+  assert.deepEqual(shown(c), []);
+  c.child.say(replay(FIRST, 'u-1'), RESULT);
+  await tick();
+  assert.equal(c.chat.status.busy, false);
+});
+
+test('a message named by another text\'s replay does not take the record of the same text sent again when the process dies', async () => {
+  const c = await namedByAnother();
+  // That turn took FIRST in as well.
+  c.child.say(replay(FIRST, 'u-1'), RESULT);
+  c.log += takenIn(FIRST, 'u-1');
+  await tick();
+  // All that was a minute ago, so the message sent now can't be the one taken in then.
+  users(c.chat)[0].sentAt -= 60_000;
+  c.log = c.log.replace(/"timestamp":"[^"]+"/g, `"timestamp":"${new Date(Date.now() - 55_000).toISOString()}"`);
+  c.chat.send(FIRST);
+  await tick();
+  assert.deepEqual(c.child.users(), [FIRST, FIRST]);
+  c.child.say(INIT);
+  c.log += record(FIRST, 'u-2');
+  assert.deepEqual(await c.die(), []);
+});
