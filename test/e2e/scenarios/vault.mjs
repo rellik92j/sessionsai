@@ -1961,10 +1961,11 @@ function startWorkerScenarios() {
                       assertVaultEntry(ev.mcpConfig, dir, 'the worker terminal');
                       assertWorktree(repo, ev.cwd, 'DEMO-1');
                     });
-                    // Another .cmd: the message is in a file, and the name has only what cmd cannot act on.
+                    // Another .cmd, which may put quotes of its own round its arguments (this one's program is not node.exe): the
+                    // message is in a file, and the name is one word, without what cmd can act on (SA-565).
                     await withCmdShim(ctx, 'hand', async () => {
                       const ev = await start('DEMO-2', WORKER_AGENT, 'terminal-resume');
-                      check(ev.argv, WORKER_AGENT, 'DEMO-2 worker: Make 6 rem wide, TEMP up', ['--add-dir']);
+                      check(ev.argv, WORKER_AGENT, 'DEMO-2-worker-Make-6-rem-wide-TEMP-up', ['--add-dir']);
                       const sent = messageFile(ev.argv, 'first');
                       assert(sent.startsWith(prompt('DEMO-2')) && sent.endsWith('final report.'), `the message file holds ${sent}`);
                       assertVaultEntry(ev.mcpConfig, dir, 'the worker terminal');
