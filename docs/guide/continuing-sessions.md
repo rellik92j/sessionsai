@@ -84,7 +84,7 @@ To see which you have, run `where.exe claude` in a terminal: the first line that
 
 ## Copy the resume command or the log
 
-- **Copy Resume Command** copies the line that resumes the session in a terminal of your own, such as `cd "<folder>" && claude --resume <id>` (or the Copilot CLI one). It runs with your own Claude Code or Copilot CLI config, without the [agent vault server](agent-vault.md) SessionsAI gives the sessions it starts.
+- **Copy Resume Command** copies the line that resumes the session in a terminal of your own, such as `cd "<folder>" && claude --resume <id>` (or the Copilot CLI one). It runs with your own Claude Code or Copilot CLI config, without the [agent vault server](agent-vault.md) SessionsAI gives the sessions it starts. If the folder's path has a character a shell could act on, such as `$` or `!`, the command is copied without the `cd`, and a message says so. Go to the folder yourself before you paste it.
 - **Copy Log Path** copies the full path of the session's log file.
 - **Reveal Log in File Explorer** shows that file in your system's file manager.
 
