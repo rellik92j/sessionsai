@@ -6,7 +6,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSyn
 import path from 'node:path';
 import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
 import { leaveWindowAndReturn, sendChecked, workbenchActive } from '../harness.mjs';
-import { assertVaultEntry, withAgentVault } from './resume.mjs';
+import { assertVaultEntry, assertVaultRules, withAgentVault } from './resume.mjs';
 import { cardKeyboard, openTextEditor, pickInCardMenu } from './sidebar.mjs';
 import { asAPersonWould } from './vault.mjs';
 
@@ -3920,6 +3920,7 @@ const COPILOT_SCENARIOS = [
         assert(rt.args[0] === '--additional-mcp-config' && /^@.*agent-vault-[0-9a-f]{12}\.json$/.test(rt.args[1] ?? ''), `the runtime started with ${JSON.stringify(rt.args)}`);
         assert(JSON.stringify(rt.args.slice(2)) === JSON.stringify(['--headless', '--no-auto-update', '--stdio']), `the runtime started with ${JSON.stringify(rt.args)}`);
         assertVaultEntry(rt.mcpConfig, dir, 'Copilot Chat here');
+        assertVaultRules(ctx, rt.instructionsDirs, 'Copilot Chat here');
         await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
         const manifest = JSON.parse(readFileSync(path.join(import.meta.dirname, '..', '..', '..', 'vendor', 'vault', 'embed-manifest.json'), 'utf8'));
         await openSide(ctx);
@@ -3945,6 +3946,7 @@ const COPILOT_SCENARIOS = [
           const first = await waitEvent(ctx.s, ctx.id, 'start', (e) => !e.runtime, 15_000);
           assert(first.args[0] === '--additional-mcp-config' && first.args[1]?.startsWith('@') && first.args[2] === `--resume=${ctx.id}`, `the turn started with ${JSON.stringify(first.args)}`);
           assertVaultEntry(first.mcpConfig, dir, 'Copilot Chat here, a process per message');
+          assertVaultRules(ctx, first.instructionsDirs, 'Copilot Chat here, a process per message');
           await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
         }),
       ),
@@ -3963,6 +3965,7 @@ const COPILOT_SCENARIOS = [
           await send(frame, 'Say ok quickly.');
           const rt = await waitFor('the runtime to start', () => events(ctx.s).find((e) => e.i >= since && e.event === 'runtime-start'), 15_000);
           assert(!rt.args.includes('--additional-mcp-config') && !rt.mcpConfig, `the runtime got the server with the switch off: ${JSON.stringify(rt.args)}`);
+          assert(rt.instructionsDirs === undefined, `the runtime was told of the vault's rules with the switch off: ${rt.instructionsDirs}`);
           await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
           // Resume from the sidebar types the plain line, once the tab's chat has ended.
           await sidebarMenu(ctx, 'Resume Session');
@@ -3970,23 +3973,26 @@ const COPILOT_SCENARIOS = [
           await box.locator('.monaco-button', { hasText: 'End Chat and Resume' }).click();
           const term = await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
           assert(JSON.stringify(term.argv) === JSON.stringify(['--resume', ctx.id]), `the terminal ran ${JSON.stringify(term.argv)}`);
+          assert(term.instructionsDirs === undefined, `the terminal was told of the vault's rules with the switch off: ${term.instructionsDirs}`);
         },
         { on: false },
       ),
   },
   {
     // Resume from the sidebar types `copilot --additional-mcp-config "@<file>" --resume <id>`: the shell takes the quotes.
+    // The user's terminal setting has instructions folders of its own, with a variable VS Code fills in (SA-523).
     name: 'vault-server-copilot-terminal-resume',
     source: COPILOT,
     prompt: 'E2E Copilot resume with the agent vault server',
     run: (ctx) =>
-      withAgentVault(ctx, async (dir) => {
+      withOwnInstructions(ctx, (own) => withAgentVault(ctx, async (dir) => {
         await sidebarMenu(ctx, 'Resume Session');
         const term = await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
         assert(term.argv[0] === '--additional-mcp-config' && /^@.*agent-vault-[0-9a-f]{12}\.json$/.test(term.argv[1] ?? ''), `the terminal ran ${JSON.stringify(term.argv)}`);
         assert(JSON.stringify(term.argv.slice(2)) === JSON.stringify(['--resume', ctx.id]), `the terminal ran ${JSON.stringify(term.argv)}`);
         assertVaultEntry(term.mcpConfig, dir, 'Copilot Resume');
-      }),
+        assertVaultRules(ctx, term.instructionsDirs, 'Copilot Resume', own);
+      })),
   },
   {
     // Continue in terminal (the ⌃ menu): Copilot CLI is the terminal's own process, with the flag first.
@@ -4001,6 +4007,7 @@ const COPILOT_SCENARIOS = [
           const resumed = await copilotToTerminal(ctx);
           assert(resumed.argv[0] === '--additional-mcp-config' && /^@.*agent-vault-[0-9a-f]{12}\.json$/.test(resumed.argv[1] ?? ''), `the terminal ran ${JSON.stringify(resumed.argv)}`);
           assertVaultEntry(resumed.mcpConfig, dir, 'Copilot Continue in terminal');
+          assertVaultRules(ctx, resumed.instructionsDirs, 'Copilot Continue in terminal');
           await click(ctx, BACK_BUTTON);
           await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
           await backInChat(ctx);
@@ -4008,6 +4015,27 @@ const COPILOT_SCENARIOS = [
       ),
   },
 ];
+
+/**
+ * Runs `fn(own)` with a Copilot CLI instructions folder of the user's own in VS Code's terminal environment setting, then
+ * takes the setting away. `own` is the value a terminal gets. Nothing here waits for VS Code to read the setting, so
+ * `fn` has to change one through withSetting before it opens a terminal.
+ */
+async function withOwnInstructions(ctx, fn) {
+  const file = path.join(ctx.s.userData, 'User', 'settings.json');
+  const key = `terminal.integrated.env.${{ win32: 'windows', darwin: 'osx' }[process.platform] ?? 'linux'}`;
+  const change = (value) => {
+    const settings = JSON.parse(readFileSync(file, 'utf8'));
+    settings[key] = value;
+    writeFileSync(file, JSON.stringify(settings, null, 2));
+  };
+  change({ COPILOT_CUSTOM_INSTRUCTIONS_DIRS: '${env:COPILOT_HOME}/own-instructions' });
+  try {
+    return await fn(`${ctx.s.copilot}/own-instructions`);
+  } finally {
+    change(undefined);
+  }
+}
 
 /** copilot-effort-refused's body, run in the per-message fallback. */
 async function effortRefused(ctx) {

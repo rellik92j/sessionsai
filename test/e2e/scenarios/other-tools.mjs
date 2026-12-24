@@ -14,7 +14,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { assert, clickCardAction, clickMenuItem, copied, events, frameWith, isExtensionTrace, logPath, selectText, waitFor, sidebar } from '../harness.mjs';
-import { assertVaultEntry, CHAT_HERE_CONTINUE_TIP, withAgentVault, withSetting } from './resume.mjs';
+import { assertVaultEntry, assertVaultRules, CHAT_HERE_CONTINUE_TIP, withAgentVault, withSetting } from './resume.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DAY = 24 * 3600 * 1000;
@@ -1148,6 +1148,7 @@ const scenarios = [
           assert(call.argv[2] === '--session-id' && /^[0-9a-f-]{36}$/.test(call.argv[3] ?? ''), `the new session was not given its id: ${shown}`);
           assert(!call.argv.includes('--resume'), `Continue resumed the session instead of starting a new one: ${shown}`);
           assertVaultEntry(call.mcpConfig, dir, 'Continue in New Session in Copilot CLI');
+          assertVaultRules(ctx, call.instructionsDirs, 'Continue in New Session in Copilot CLI');
         })),
       );
     },
