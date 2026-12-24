@@ -1676,7 +1676,7 @@ export const chainParent = (r: any): string | undefined => {
  * `turnCompanion`. Before those fields, `promptSource: "system"` or a `wakeupSource` says that Claude Code, not the
  * user, sent the record as a prompt (docs/dev/rewind-and-checkpoints.md section 7).
  */
-const startsTurn = (r: any): 'prompt' | 'other' | undefined => {
+export const startsTurn = (r: any): 'prompt' | 'other' | undefined => {
   if (r.type !== 'user' || r.isCompactSummary) {
     return undefined;
   }

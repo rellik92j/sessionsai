@@ -81,6 +81,8 @@
 // as a meta record, as Claude Code does.
 // While <CLAUDE_CONFIG_DIR>/e2e-session-start-hooks lists hooks, each process runs them as its SessionStart hooks
 // before its first turn (sessionStartHooks, SA-417).
+// "behind a task notification" in a message makes the stand-in run a turn of its own first, for a background task's
+// notification: it holds until released, and then the process exits with code 1, before the message ran (SA-533).
 // "until released" in a slow reply's message makes it hold after HELD_LINES lines, in a "long tool" message makes
 // its tool run, in a "background agent" message makes the report's own turn hold after its first line (SA-466), and
 // in a "todo" message makes the turn hold after each TodoWrite (SA-470),
@@ -1943,6 +1945,22 @@ async function stoppedTurn({ agentId, toolUseId, description }) {
   turn = undefined;
 }
 
+/**
+ * The turn Claude Code runs by itself for a background task that has finished, ahead of the message that waits (SA-533),
+ * in the real 2.1.357 shape (doc section 1a): the notification's user record and an `init`, with no replay. It holds until
+ * released, and then the process dies in it. Noted as `notified-turn-start`, then `exit` with code 1.
+ */
+async function notifiedTurn() {
+  turn = { interrupted: false };
+  const text = '<task-notification>\n<task-id>be2enotes</task-id>\n<status>completed</status>\n<summary>Background command "Count the notes" completed (exit code 0)</summary>\n</task-notification>';
+  logRecord({ type: 'user', message: { role: 'user', content: text }, origin: { kind: 'task-notification' } });
+  note('notified-turn-start');
+  out({ type: 'system', subtype: 'init', session_id: sessionId, model, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
+  await holdUntilReleased();
+  note('exit', { code: 1 });
+  process.exit(1);
+}
+
 /** When this process started, as its registry entry says. */
 const STARTED_AT = Date.now();
 let registryFile;
@@ -2365,6 +2383,8 @@ async function pump() {
       await stoppedTurn(next.stoppedNote);
     } else if (next.shellReport) {
       await shellReportTurn(next.shellReport);
+    } else if (next.notified) {
+      await notifiedTurn();
     } else {
       await runTurn(next.text, next.content, next.composed);
     }
@@ -2398,6 +2418,9 @@ function onLine(line) {
       turn.joined.push({ text, content: Array.isArray(c) ? c : undefined, uuid: randomUUID(), at });
       note('enqueued-mid-turn', { text });
       return;
+    }
+    if (/\bbehind a task notification\b/i.test(text)) {
+      queue.push({ notified: true });
     }
     queue.push({ text, content: Array.isArray(c) ? c : undefined, composed: msg.client_composed === true });
     void pump();

@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
-const { ClaudeChat, LiveChat } = require('../out/claudeChat');
+const { ClaudeChat, LiveChat, resetHookEventsSupport } = require('../out/claudeChat');
 const { CopilotChat } = require('../out/copilotChat');
 const { renderLive, chatStateMessage, SEND_NOW_TITLE } = require('../out/chatView');
 const { parseSession, parseTranscript, imageFromLogLine } = require('../out/sessionParser');
@@ -753,4 +753,361 @@ test('a log read before the replay gives the record to the message shown, not to
   l.addUser('Another.', false);
   l.apply(replay('go', 'u-2'));
   assert.equal(l.pieces[0].uuid, undefined);
+});
+
+// ---------- a message waiting behind a turn of Claude Code's own (SA-533) ----------
+// The order of events and the log records are the real 2.1.357 ones (docs/dev/claude-stream-json.md section 1a).
+
+const NOTE_TEXT = '<task-notification>\n<task-id>b0000001</task-id>\n<status>completed</status>\n</task-notification>';
+const NOTE = { ...replay(NOTE_TEXT, 'u-note'), isSynthetic: true };
+const STOPPED = { type: 'result', subtype: 'error_during_execution', is_error: true, stop_reason: null, terminal_reason: 'aborted_streaming', duration_ms: 5 };
+const FAILED = { type: 'result', subtype: 'success', is_error: true, result: 'API Error: 529 overloaded', stop_reason: 'stop_sequence', duration_ms: 5 };
+/** The log's record of the prompt Claude Code's own turn runs, a moment after now (the process has just started). A hand-back's has `isMeta`. */
+const ownTurn = (extra = {}) =>
+  JSON.stringify({ type: 'user', message: { role: 'user', content: NOTE_TEXT }, origin: { kind: 'task-notification' }, uuid: 'l-note', timestamp: new Date(Date.now() + 5).toISOString(), ...extra }) + '\n';
+/** The log's record of a message a tool call took in. */
+const takenIn = (text, uuid) =>
+  JSON.stringify({ type: 'attachment', uuid: `a-${uuid}`, attachment: { type: 'queued_command', prompt: text, source_uuid: uuid, commandMode: 'prompt' }, timestamp: new Date().toISOString() }) + '\n';
+const CONTEXT = '<command-name>/context</command-name>\n            <command-message>context</command-message>\n            <command-args></command-args>';
+
+/** A chat with `message` written to its process and `queued` behind it; `c.log` is what the session's log holds. */
+async function waiting(message = FIRST, queued = [], overrides = {}) {
+  const c = makeChat({ readLog: () => c.log, ...overrides });
+  c.log = '';
+  c.chat.send(...(Array.isArray(message) ? message : [message]));
+  await tick();
+  queued.forEach((q) => c.chat.send(q));
+  c.child = c.spawns[0].child;
+  c.die = async () => {
+    c.child.emit('exit', 1, null);
+    await tick();
+    return c.unsent;
+  };
+  return c;
+}
+
+test('a process that dies during or after a turn of Claude Code\'s own gives back the message that waited behind it', async () => {
+  for (const [name, events, log] of [
+    ['before that turn replays anything', [INIT], ''],
+    ['the same, with its prompt logged', [INIT], () => ownTurn()],
+    ['after its replay', [INIT, NOTE], undefined],
+    ['after its result', [INIT, NOTE, RESULT], undefined],
+    ['after it was stopped', [INIT, NOTE, STOPPED], undefined],
+    ['after it failed', [INIT, NOTE, FAILED], undefined],
+    ['after it ended with no replay', [INIT, RESULT], () => ownTurn()],
+    ['after it was stopped with no replay', [INIT, STOPPED], () => ownTurn()],
+    ['as the next turn starts, before its prompt is logged', [INIT, NOTE, RESULT, INIT], ''],
+    ['before any turn, once it has printed something', [{ type: 'system', subtype: 'hook_started' }], ''],
+  ]) {
+    const c = await waiting();
+    c.log = typeof log === 'function' ? log() : log;
+    c.child.say(...events);
+    assert.deepEqual(await c.die(), [FIRST], name);
+    assert.equal(bubble(c.chat, FIRST), undefined, `${name}: it is in the box, not in the chat`);
+    assert.equal(c.chat.status.busy, false);
+  }
+  // With another one queued, both come back, and the next message starts a new process that is sent only that.
+  const c = await waiting(FIRST, [SECOND]);
+  c.child.say(INIT, NOTE);
+  assert.deepEqual(await c.die(), [FIRST, SECOND]);
+  c.chat.send(THIRD);
+  await tick();
+  assert.deepEqual(c.spawns[1].child.users(), [THIRD]);
+});
+
+test('a turn of Claude Code\'s own that was stopped or failed, or had no replay, leaves the message behind it to run next', async () => {
+  for (const [name, events, log] of [
+    ['stopped', [INIT, NOTE, STOPPED], undefined],
+    ['failed', [INIT, NOTE, FAILED], undefined],
+    ['no replay', [INIT, RESULT], () => ownTurn()],
+    ['a hand-back, no replay', [INIT, RESULT], () => ownTurn({ isMeta: true, origin: { kind: 'peer' } })],
+    ['stopped, no replay', [INIT, STOPPED], () => ownTurn()],
+  ]) {
+    const c = await waiting(FIRST, [SECOND]);
+    c.log = typeof log === 'function' ? log() : log;
+    c.child.say(...events);
+    await tick();
+    assert.equal(c.chat.status.busy, true, name);
+    assert.deepEqual(c.child.users(), [FIRST], `${name}: nothing queued goes ahead of it`);
+    c.chat.live.forget(c.log ?? '');
+    assert.ok(bubble(c.chat, FIRST), `${name}: it still shows`);
+    c.child.say(INIT, replay(FIRST, 'u-first'), RESULT);
+    await tick();
+    assert.deepEqual(c.child.users(), [FIRST, SECOND], name);
+    c.child.say(INIT, replay(SECOND, 'u-second'));
+    assert.deepEqual(await c.die(), [], `${name}: both ran`);
+  }
+});
+
+test('a Send now message beside the one that waits: each that never ran comes back, and one that ran does not', async () => {
+  // Two different texts, and the same one twice.
+  for (const other of [SECOND, FIRST]) {
+    const box = [];
+    const start = async () => {
+      const c = await waiting(FIRST, [other]);
+      c.child.say(INIT, NOTE);
+      c.chat.sendNow(users(c.chat)[1].id);
+      return c;
+    };
+    // Neither ran. The page puts what comes back above what the box holds, so the first one written ends up first.
+    let c = await waiting(FIRST, [other], { onUnsent: (t) => box.unshift(...t) });
+    c.child.say(INIT, NOTE);
+    c.chat.sendNow(users(c.chat)[1].id);
+    await c.die();
+    assert.deepEqual(box, [FIRST, other]);
+    // Claude Code's own turn took in the one sent with Send now, and may have ended, been stopped or failed since.
+    for (const end of [[], [RESULT], [STOPPED], [FAILED]]) {
+      c = await start();
+      c.child.say(replay(other, 'u-other'), ...end);
+      assert.equal(c.chat.status.busy, true);
+      assert.deepEqual(await c.die(), [FIRST]);
+    }
+    // Stopped, and then the two ran together: neither comes back.
+    for (const end of [[], [RESULT]]) {
+      c = await start();
+      c.child.say(STOPPED, INIT, replay(`${FIRST}\n${other}`, 'u-both'), ...end);
+      assert.equal(c.chat.status.busy, !end.length);
+      assert.deepEqual(await c.die(), []);
+    }
+    // The same, dying before that turn's replay: the log has its record.
+    c = await start();
+    c.child.say(STOPPED, INIT);
+    c.log = ownTurn() + record(`${FIRST}\n${other}`, 'u-both');
+    assert.deepEqual(await c.die(), []);
+  }
+});
+
+test('a message whose own turn was running is not given back, whatever kind it is', async () => {
+  const image = { mediaType: 'image/png', data: 'AA==' };
+  const imageBlock = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } };
+  const ctx = { blocks: ['<ide_opened_file>The user opened the file /work/demo/a.ts in the IDE. This may or may not be related to the current task.</ide_opened_file>'], label: 'a.ts' };
+  for (const [name, message, content] of [
+    ['text', FIRST, FIRST],
+    ['several lines', 'One.\n\n  Two.\n', 'One.\n\n  Two.\n'],
+    ['an image alone', ['', [image]], [imageBlock]],
+    ['an image with text', [FIRST, [image]], [{ type: 'text', text: FIRST }, imageBlock]],
+    ['with editor context', [FIRST, [], ctx], [{ type: 'text', text: `${FIRST}\n` }, { type: 'text', text: ctx.blocks[0] }]],
+    ['a skill', '/tidy the notes', tags('tidy', 'the notes')],
+    ['/context', '/context', CONTEXT],
+  ]) {
+    // Before its replay: only the log has it. Nor when that turn took in a hand-back.
+    let c = await waiting(message);
+    c.child.say(INIT);
+    c.log = record(content, 'u-own');
+    assert.deepEqual(await c.die(), [], `${name}, before its replay`);
+    // After it, with no log to read.
+    c = await waiting(message);
+    c.log = undefined;
+    c.child.say(INIT, replay(content, 'u-own'), NOTE);
+    assert.deepEqual(await c.die(), [], `${name}, after its replay`);
+    // It ran right after a turn of Claude Code's own, and dies before its replay.
+    c = await waiting(message);
+    c.log = ownTurn();
+    c.child.say(INIT, NOTE, STOPPED, INIT);
+    c.log += record(content, 'u-own');
+    assert.deepEqual(await c.die(), [], `${name}, after a turn of Claude Code's own`);
+  }
+});
+
+test('"no record" says a message never ran only when its record could be found', async () => {
+  const image = { mediaType: 'image/png', data: 'AA==' };
+  const cases = async (message, events, log) => {
+    const c = await waiting(message);
+    c.log = log;
+    c.child.say(...events);
+    return (await c.die()).length;
+  };
+  // An image alone has no text to find its record by: only what Claude Code replayed, or a turn just ended, tells.
+  assert.equal(await cases(['', [image]], [INIT], ''), 0);
+  assert.equal(await cases(['', [image]], [INIT, NOTE], ''), 1);
+  assert.equal(await cases(['', [image]], [INIT, NOTE, RESULT], ''), 1);
+  // A command may leave no record: the log must show Claude Code's own turn too.
+  assert.equal(await cases('/context', [INIT], ''), 0);
+  assert.equal(await cases('/context', [INIT], ownTurn()), 1);
+  assert.equal(await cases('/context', [INIT], ownTurn({ timestamp: new Date(Date.now() - 60_000).toISOString() })), 0, 'one from before is not this turn');
+  assert.equal(await cases('/context', [INIT], record('Something else.', 'u-x') + '{"type":"user", torn\n'), 0);
+  // The log cannot be read, or does not reach back far enough: as if it had run.
+  assert.equal(await cases(FIRST, [INIT], undefined), 0);
+  // How far back it must reach.
+  let since;
+  const sent = Date.now();
+  const c = await waiting(FIRST, [], { readLog: (s) => void (since = s) });
+  c.child.say(INIT);
+  await c.die();
+  assert.ok(since <= sent && since > sent - 5000);
+  // A log longer than an ordinary read looks through (CLAIM_MAX_LINES) is read whole.
+  assert.equal(await cases(FIRST, [INIT], record(FIRST, 'u-own') + record('More.', 'u-x').repeat(2100)), 0);
+});
+
+test('a turn with no replay is the chat\'s own unless the log has the prompt of Claude Code\'s own turn and not the message', async () => {
+  const image = { mediaType: 'image/png', data: 'AA==' };
+  for (const [name, message, log] of [
+    // A quick turn's record is written after its result: neither is there yet.
+    ['nothing logged yet', FIRST, ''],
+    ['/context, nothing logged yet', '/context', ''],
+    ['no log', FIRST, undefined],
+    ['the message is logged', FIRST, ownTurn() + record(FIRST, 'u-first')],
+    ['an image alone', ['', [image]], ownTurn()],
+  ]) {
+    const c = await waiting(message, [SECOND]);
+    c.log = log;
+    c.child.say(INIT, RESULT);
+    await tick();
+    assert.equal(c.child.users().length, 2, `${name}: the queued one goes`);
+  }
+  // Claude Code's own turn ended before; what follows is /context's, whose record is still to come.
+  const c = await waiting('/context', [SECOND]);
+  c.log = ownTurn();
+  await new Promise((r) => setTimeout(r, 20));
+  c.child.say(INIT, RESULT);
+  await tick();
+  assert.equal(c.chat.status.busy, true, 'that turn was not its own');
+  c.child.say(INIT, RESULT);
+  await tick();
+  assert.deepEqual(c.child.users(), ['/context', SECOND], 'this one was');
+  // The log is not read when the replay tells.
+  const d = await waiting(FIRST, [], { readLog: () => assert.fail('read') });
+  d.child.say(INIT, replay(FIRST, 'u-first'), RESULT);
+  await tick();
+  assert.equal(d.chat.status.busy, false);
+});
+
+test('ending the chat gives back a message that waited behind a turn of Claude Code\'s own and never ran', async () => {
+  // End chat now: that turn is stopped and stdin closes; the process exits without running the message.
+  for (const events of [[], [STOPPED]]) {
+    const c = await waiting(FIRST, [SECOND]);
+    c.child.say(INIT, NOTE);
+    const done = c.chat.stopNow();
+    assert.deepEqual(c.unsent, [SECOND]);
+    c.child.say(...events);
+    await done;
+    assert.deepEqual(c.unsent, [SECOND, FIRST]);
+    assert.equal(bubble(c.chat, FIRST), undefined);
+    assert.equal(c.chat.status.busy, false);
+  }
+  // Claude Code runs it before it exits.
+  let c = await waiting();
+  c.child.say(INIT, NOTE);
+  let done = c.chat.stopNow();
+  c.child.say(STOPPED, INIT, replay(FIRST, 'u-first'));
+  await done;
+  assert.deepEqual(c.unsent, []);
+  // End chat, letting the reply finish: the message runs as well, and stdin closes only then.
+  c = await waiting();
+  let closed = false;
+  c.child.stdin.end = () => {
+    closed = true;
+    c.child.emit('exit', 0, null);
+  };
+  c.child.say(INIT, NOTE);
+  done = c.chat.end();
+  c.child.say(RESULT);
+  await tick();
+  assert.equal(closed, false);
+  c.child.say(INIT, replay(FIRST, 'u-first'), RESULT);
+  await done;
+  assert.equal(closed, true);
+  assert.deepEqual(c.unsent, []);
+});
+
+test('a process let go of without its exit: the ended chat gives the message back once; a restart neither gives back nor sends it again', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const hang = (child) => {
+    child.stdin.end = () => {};
+    child.kill = () => {};
+  };
+  const outwait = async () => {
+    for (const ms of [3000, 1000]) {
+      t.mock.timers.tick(ms);
+      await tick();
+      await tick();
+    }
+  };
+  const c = await waiting();
+  hang(c.child);
+  c.child.say(INIT, NOTE);
+  const done = c.chat.stopNow();
+  await outwait();
+  await done;
+  assert.deepEqual(c.unsent, [FIRST]);
+  // Its late output and exit change nothing.
+  c.child.say(STOPPED, INIT, replay(FIRST, 'u-first'), RESULT);
+  c.child.emit('exit', 0, null);
+  await tick();
+  assert.deepEqual(c.unsent, [FIRST]);
+
+  // A mode picked meanwhile restarts the process once the message has run.
+  const d = await waiting(FIRST, [SECOND]);
+  hang(d.child);
+  d.child.say(INIT, NOTE);
+  d.chat.setMode('plan');
+  d.child.say(STOPPED);
+  await tick();
+  assert.equal(d.spawns.length, 1, 'not while it waits');
+  d.child.say(INIT, replay(FIRST, 'u-first'), RESULT);
+  await tick();
+  await outwait();
+  assert.equal(d.spawns.length, 2);
+  assert.deepEqual(d.child.users(), [FIRST]);
+  assert.deepEqual(d.spawns[1].child.users(), [SECOND]);
+  d.child.emit('exit', 0, null);
+  await tick();
+  assert.deepEqual(d.unsent, []);
+});
+
+test('a message for a subagent that waited behind a turn of Claude Code\'s own goes back to its run, never to the box', async () => {
+  for (const [end, why] of [[(c) => c.die(), 'exit'], [(c) => c.chat.stopNow(), 'end']]) {
+    const relays = [];
+    const c = makeChat({ onRelayUnsent: (r) => relays.push(...r) });
+    c.chat.sendToSubagent('a0123456789abcdef', 'Subagent', 'Check the docs too.');
+    await tick();
+    c.child = c.spawns[0].child;
+    c.die = async () => c.child.emit('exit', 1, null);
+    c.child.say(INIT, NOTE);
+    await end(c);
+    await tick();
+    assert.deepEqual(relays, [{ agentId: 'a0123456789abcdef', text: 'Check the docs too.', why }]);
+    assert.deepEqual(c.unsent, []);
+    assert.deepEqual(users(c.chat), []);
+  }
+});
+
+test('a Claude Code that refuses the hook events flag gets the message again, and it is not given back as well', async () => {
+  resetHookEventsSupport();
+  const c = await waiting();
+  c.child.stderr.emit('data', "error: unknown option '--include-hook-events'\n");
+  assert.deepEqual(await c.die(), []);
+  assert.equal(c.spawns.length, 2);
+  assert.deepEqual(c.spawns[1].child.users(), [FIRST]);
+  // The new process runs its own turn first, and dies in it: back once, as from any other.
+  c.spawns[1].child.say(INIT, NOTE);
+  c.spawns[1].child.emit('exit', 1, null);
+  await tick();
+  assert.deepEqual(c.unsent, [FIRST]);
+  resetHookEventsSupport();
+});
+
+test('a log read between a taken-in message\'s record and its replay leaves the one that waits to run next', async () => {
+  const c = await waiting(FIRST, [SECOND, THIRD]);
+  c.child.say(INIT, NOTE);
+  c.chat.sendNow(bubble(c.chat, SECOND).id);
+  c.chat.live.forget(ownTurn() + takenIn(SECOND, 'u-second'));
+  assert.deepEqual(users(c.chat).map((p) => p.text), [FIRST, THIRD]);
+  c.child.say(replay(SECOND, 'u-second'), RESULT);
+  await tick();
+  assert.equal(c.chat.status.busy, true);
+  assert.deepEqual(c.child.users(), [FIRST, SECOND], 'THIRD does not go ahead of FIRST');
+  c.chat.live.forget('');
+  assert.ok(bubble(c.chat, FIRST));
+  assert.deepEqual(await c.die(), [FIRST, THIRD]);
+});
+
+test('a log read finds the record of a message that ran together with one taken as answered', () => {
+  const l = sentLive([SECOND]);
+  l.settleEarly();
+  l.addUser(THIRD, true);
+  l.sendEarly(l.pieces[0].id, 1);
+  l.forget(record(`${SECOND}\n${THIRD}`, 'u-1'));
+  assert.deepEqual(texts(l), []);
+  assert.deepEqual(l.pendingEarly(), []);
 });

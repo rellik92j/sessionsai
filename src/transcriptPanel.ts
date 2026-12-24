@@ -138,6 +138,7 @@ import { launchFolder } from './launchFolder';
 import { changeCounts, editChange, renderChange } from './lineDiff';
 import { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, readEditSides, readWholeChange, readWholeChanges, wholeChangeTitle } from './loggedEdits';
 import { fixImageRanges, readLoggedImages } from './loggedImages';
+import { readLogTail } from './logTail';
 import { renderLoggedAsk } from './loggedQuestions';
 import { renderLoggedPlan } from './loggedPlans';
 import { renderStartHooks } from './loggedHooks';
@@ -3491,6 +3492,8 @@ export class TranscriptPanels {
               // its error says how to send the one-click to the session's own tool instead.
               launch: () => chatLaunch(tab.session, !!tab.draft, !!tab.draft?.oneClick),
               spawn: spawnChat,
+              // A new session's tab has no log to read until it has taken its session (adopt).
+              readLog: (since) => (tab.draft ? undefined : readLogTail(tab.session.filePath, since)),
               onLimits: (limits) => this.gotLimits(limits),
               onBilling: (billing) => this.gotBilling(billing),
               onNoApiKey: () => this.gotNoApiKey(),

@@ -9742,7 +9742,8 @@ setInterval(() => {}, 1000);
  * A Claude Code session last on Haiku 5.5 at `last`, open in its tab with nothing picked, for the SA-478 tests: `project`
  * is the folder's settings, `managed` what Claude Code reports as managed settings, and `late` holds its report until
  * `report()`. Its stand-in for claude.exe records its stdin, ends each turn with a reply and a result, answers
- * `set_model` and `apply_flag_settings`, and exits at once on a message "exit". A turn's reply has the ids
+ * `set_model` and `apply_flag_settings`, exits at once on a message "exit", and starts a turn that says nothing more on a
+ * message starting "hold". A turn's reply has the ids
  * `loggedReply(<the message>)` logs it under; after a message "agent", a turn of Claude Code's own follows (a background
  * agent reporting back), with the reply "hand-back". It writes no log: `logged` does. Runs `body`, then takes
  * everything down.
@@ -9774,6 +9775,8 @@ process.stdin.on('data', (d) => {
     };
     if (msg.type === 'user' && msg.message.content === 'exit') {
       process.exit(0);
+    } else if (msg.type === 'user' && msg.message.content.startsWith('hold')) {
+      out({ type: 'system', subtype: 'init' });
     } else if (msg.type === 'user') {
       answer(msg.message.content);
       if (msg.message.content === 'agent') {
@@ -9801,7 +9804,8 @@ setInterval(() => {}, 1000);
       return realSpawn(exe, args, opts);
     }
     const child = realSpawn(process.execPath, [standIn], opts);
-    spawned.push({ args, child });
+    // `said`: it has printed something, and the chat has read it.
+    spawned.push({ args, child, said: new Promise((resolve) => child.stdout.once('data', resolve)) });
     return child;
   };
   const names = ['ANTHROPIC_MODEL', 'CLAUDE_CODE_EFFORT_LEVEL'];
@@ -10049,6 +10053,31 @@ test("Chat here: a chat's own replies are never taken for another writer's once 
     assert.equal(chip().effort, 'high');
     await turn('again', 1);
     assert.equal(given(1), 'high');
+  });
+});
+
+test('Chat here: a message whose process died before it ran is back in the box, and one the log has a record of is not (SA-533)', async () => {
+  await withEffortSession({ last: 'high' }, async ({ state, panel, exited, spawned, logged }) => {
+    const box = () => state.panelPosts.filter((m) => m.type === 'chatRestore').map((m) => m.text);
+    const live = () => state.panelPosts.filter((m) => m.type === 'chatLive').at(-1)?.html ?? '';
+    // Sends `text` and ends the process once a turn has started; `log` writes what the log has by then.
+    const die = async (text, i, log = () => {}) => {
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text });
+      await waitFor(() => spawned[i], 'the process');
+      await spawned[i].said;
+      log();
+      spawned[i].child.kill();
+      await waitFor(() => exited(i) && /Claude Code stopped in the middle of the turn/.test(live()), 'the exit to show');
+      await new Promise((r) => setTimeout(r, 20));
+    };
+    // Nothing in the log: the turn that had started was not its own.
+    await die('hold this one', 0);
+    assert.deepEqual(box(), ['hold this one']);
+    assert.doesNotMatch(live(), /hold this one/, 'not in the chat as well');
+    // The log has it: it ran.
+    await die('hold that one', 1, () => logged({ type: 'user', message: { role: 'user', content: 'hold that one' }, uuid: 'he-9' }));
+    assert.deepEqual(box(), []);
   });
 });
 
