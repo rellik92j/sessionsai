@@ -578,7 +578,9 @@ and `is_error` on the result.
 
 - **The resumed run's end notice has the SendMessage call's id** as its `<tool-use-id>`, not the launch's.
 - **The last run's own notice can come after the resume, with a later time.** An agent resumed between its hand-back and
-  that notice had it logged 1 s after the resume. Only its `<tool-use-id>`, the last run's, tells it apart.
+  that notice had it logged 1 s after the resume. Only its `<tool-use-id>`, the last run's, tells it apart. The file is
+  not in time order either: a call's result can come just after a `queue-operation` with a later time (15 and 55 ms, in
+  2 of 407 SendMessage results), so that notice could also be written before the result.
 - **An agent that ran in the foreground** can be resumed too, and then runs in the background.
 - **An agent that finishes before a queued message reaches it** is resumed with it, and **the main log says nothing**. In
   the one case found, the hand-back and the end notice were logged 4 s after the message was queued, and 0.3 s later
@@ -586,8 +588,9 @@ and `is_error` on the result.
   end notice has no `<tool-use-id>`. A second message to it was answered with "queued", so it was running.
 
 How `trackTasks` reads it: a "Resuming" result lists the agent again from the result's time, whether it had ended, was
-still listed, or ran in the foreground. A notice with the id of an earlier run is ignored, and so is a hand-back queued
-before the resume, whenever it is delivered. A "queued" result changes nothing for a listed agent; for one the log has
+still listed, or ran in the foreground, unless a notice with that call's own id came first: then the resumed run has
+ended already. A notice with the id of an earlier run is ignored, and so is a hand-back queued before the resume,
+whenever it is delivered. A "queued" result changes nothing for a listed agent; for one the log has
 the end of, it lists it again. Until such a second message, a run started by a queued message is not listed (SA-583).
 
 The shapes are in `test/fixtures/claude-code/subagent-resumed-by-session.jsonl`, `subagent-message-queued.jsonl` and

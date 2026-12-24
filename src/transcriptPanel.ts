@@ -456,9 +456,10 @@ export async function loadPromptImages(file: string, byId: ReadonlyMap<string, L
 
 /**
  * A subagent's progress (its own log's counts and step) and whether it runs now, for its card, row and notice line. `stop`: it can be stopped from here
- * (`can`, SA-280), or a stop is on its way (`stopping`); none when it cannot be.
+ * (`can`, SA-280), or a stop is on its way (`stopping`); none when it cannot be. `answered`: a foreground run whose
+ * call has its result; one running all the same was resumed since (SA-581).
  */
-export type RowProgress = SubagentProgress & { running: boolean; stop?: 'can' | 'stopping' };
+export type RowProgress = SubagentProgress & { running: boolean; answered?: true; stop?: 'can' | 'stopping' };
 
 /** How long a subagent run's log must be quiet before its tab updates; runs write in bursts. */
 const RUN_UPDATE_DELAY = 500;
@@ -1738,7 +1739,7 @@ export class TranscriptPanels {
         this.stopping.delete(`${key}#${a.agentId}`);
       }
       const stop = running && stopper ? (this.stopping.has(`${key}#${a.agentId}`) ? 'stopping' : 'can') : undefined;
-      out.set(a.agentId, { ...p, running, ...(stop ? { stop } : {}) });
+      out.set(a.agentId, { ...p, running, ...(!a.background && !a.pending ? { answered: true as const } : {}), ...(stop ? { stop } : {}) });
       if (running && (p.step || p.latestTokens || stop)) {
         runProgress.set(a.agentId, { step: p.step, tokens: p.latestTokens || undefined, model: p.model, effort: p.effort, earlier: p.earlier, stop, name: stopName(a.type, a.description) });
       }
@@ -4354,8 +4355,10 @@ export class TranscriptPanels {
       running: parent?.tasks ? unorphaned(parent.tasks, this.holders(tab.session)).some((t) => t.kind === 'agent' && t.id === run.agentId) : undefined,
       cutByRewind: !!parent?.rewoundAgents?.has(run.agentId),
     });
-    // A foreground run whose call has its result in the main log has ended too.
-    const returned = !!known && !known.background && !known.pending;
+    // A foreground run whose call has its result in the main log has ended too, unless SendMessage resumed it since: then
+    // it is one of the tasks that run now, as its Agents row counts them (SA-581).
+    const resumed = !!parent?.tasks && liveTasks(this.sessionLive(tab.session), parent.tasks).some((t) => t.kind === 'agent' && t.id === run.agentId);
+    const returned = !!known && !known.background && !known.pending && !resumed;
     // While the main session's chat rewinds, a message passed on now would be a turn the rewind cuts (SA-439).
     const key = sessionKey(tab.session);
     const rewinding = this.tabs().some((t) => !t.run && !t.disposed && sessionKey(t.session) === key && !!t.rewinding);
@@ -6582,7 +6585,8 @@ type RunningCalls = Map<string, string | undefined>;
 /**
  * The foreground subagent entries whose run is running by the rule the details panel's rows use (subagentProgress):
  * no result for its call, no end in its own log, and a process with the session open. A background launch and a
- * hand-back are left out: each says what it is already.
+ * hand-back are left out: each says what it is already. So is a call with its result whose run SendMessage resumed
+ * (SA-581): its card keeps the reply, and only its Agents row runs.
  */
 function runningCalls(entries: readonly TranscriptEntry[], progress: ReadonlyMap<string, RowProgress> | undefined): RunningCalls {
   const out: RunningCalls = new Map();
@@ -6592,7 +6596,7 @@ function runningCalls(entries: readonly TranscriptEntry[], progress: ReadonlyMap
   for (const e of entries) {
     const s = e.role === 'subagent' ? e.subagent : undefined;
     const p = s?.agentId ? progress.get(s.agentId) : undefined;
-    if (s?.toolUseId && !s.background && !s.handback && p?.running) {
+    if (s?.toolUseId && !s.background && !s.handback && p?.running && !p.answered) {
       out.set(s.toolUseId, p.step);
     }
   }
@@ -6648,8 +6652,9 @@ function renderSubagent(e: TranscriptEntry, running?: RunningCalls, progress?: R
   // Still running: what its log holds so far is not its reply yet, so the card says it runs instead.
   const isRunning = !!s.toolUseId && !!running?.has(s.toolUseId);
   const p = s.agentId ? progress?.get(s.agentId) : undefined;
-  // Stopped before it replied (SA-280): the main log or its own says so, and it is not running again.
-  const stopped = !s.handback && !isRunning && !p?.running && (!!s.stopped || !!p?.stopped);
+  // Stopped before it replied (SA-280): the main log or its own says so, and it is not running again. A foreground
+  // call's card keeps what its result said while a resumed run goes on.
+  const stopped = !s.handback && !isRunning && !(p?.running && !p.answered) && (!!s.stopped || !!p?.stopped);
   const reply = isRunning || stopped ? '' : e.parts.map((p) => (p.kind === 'text' ? p.text : '')).join('\n\n');
   const open = reply.length <= SUBAGENT_OPEN_CHARS && lineCount(reply) <= SUBAGENT_OPEN_LINES;
   // A card the user closed still says, in its summary, that the run goes on.

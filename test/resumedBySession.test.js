@@ -60,6 +60,46 @@ test("the last run's own notice, written after the resume with a later time, doe
   assert.equal(track([...second, { ...late, timestamp: '2026-12-20T10:06:03.000Z' }]).tasks.length, 1);
 });
 
+test("the last run's end written just before the SendMessage result, with a later time, does not hide the resume", () => {
+  const n = past(log, 'toolu_RS2');
+  const result = log[n - 1];
+  const running = [{ ...DOCS, since: ts('10:02:10.500') }];
+  const note = { ...log[queued(log, '10:02:12.000') - 1], timestamp: '2026-12-20T10:02:10.540Z' };
+  const copy = { ...log.find((r) => r.uuid === 'rs-8'), timestamp: note.timestamp };
+  assert.deepEqual(track([...log.slice(0, n - 1), note, result]).tasks, running, 'the notice first');
+  assert.deepEqual(track([...log.slice(0, n - 1), result, note]).tasks, running, 'the result first');
+  const swapped = [...log.slice(0, n - 1), note, result, copy];
+  assert.deepEqual(track(swapped).tasks, running, 'and its delivered copy after both');
+  // The resumed run then ends as any other.
+  assert.deepEqual(track([...swapped, log[queued(log, '10:05:00.100') - 1]]).tasks, []);
+  // The same with its hand-back: queued just before the result with a later time, delivered after it.
+  const handed = log.find((r) => r.type === 'user' && r.isMeta);
+  const back = log[queued(log, '10:02:00.000') - 1];
+  const before = log.slice(0, n - 1).filter((r) => r !== handed && r !== back);
+  const late = [{ ...back, timestamp: note.timestamp }, result, { ...handed, timestamp: '2026-12-20T10:02:20.000Z' }];
+  assert.deepEqual(track([...before, ...late]).tasks, running);
+});
+
+test("the resumed run's own end notice written before the SendMessage result keeps it off the list", () => {
+  const n = past(log, 'toolu_RS2');
+  const result = log[n - 1];
+  const own = log[queued(log, '10:05:00.100') - 1];
+  assert.match(own.content, /<tool-use-id>toolu_RS2</);
+  // Its time can be before the result's or after it, in either order of the two records.
+  for (const timestamp of ['2026-12-20T10:02:10.490Z', '2026-12-20T10:02:10.540Z']) {
+    assert.deepEqual(track([...log.slice(0, n - 1), { ...own, timestamp }, result]).tasks, [], `the notice first, ${timestamp}`);
+    assert.deepEqual(track([...log.slice(0, n - 1), result, { ...own, timestamp }]).tasks, [], `the result first, ${timestamp}`);
+  }
+});
+
+test('a SendMessage result logged twice resumes the agent once', () => {
+  const n = past(log, 'toolu_RS2');
+  const running = track(log.slice(0, n)).tasks;
+  assert.deepEqual(track([...log.slice(0, n), log[n - 1]]).tasks, running);
+  const ended = log.slice(0, queued(log, '10:05:00.100'));
+  assert.deepEqual(track([...ended, { ...log[n - 1], timestamp: '2026-12-20T10:05:30.000Z' }]).tasks, []);
+});
+
 test('a hand-back queued before the resume and delivered after it does not end the resumed run; the next one does', () => {
   // The resume comes before the delivery: the agent is still listed then, and runs from the resume.
   const handed = log.find((r) => r.type === 'user' && r.isMeta);

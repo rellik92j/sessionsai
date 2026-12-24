@@ -383,6 +383,8 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
   const queuedMessages = new Map<string, { text: string; at: number | undefined }[]>();
   /** When each task's latest notice or end was logged: a resume notice no later than that is a copy delivered late. */
   const lastWord = new Map<string, number>();
+  /** The SendMessage calls whose resume has been taken in, and every call whose run a notice said ended. */
+  const settledCalls = new Set<string>();
   let ended = 0;
   /** The agents a rewind ended (cutByRewind). */
   const cutAgents = new Set<string>();
@@ -411,10 +413,19 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
    * `sent`: the main session's SendMessage resumed it instead (SA-581). That run's end notice carries the call's id,
    * `sent.toolUseId`, or none when the agent took a queued message in after it had finished; the ids of the runs
    * before it are kept, to tell their late notices apart. Such a run hands back again, so it can be waiting.
+   *
+   * The last run's end can be written just before that call's result and still have a later time, so the call's id, not
+   * the time, says whether the resumed run has ended already. All that was logged or queued before the result is of the
+   * runs before it, whatever its time.
    */
   const resume = (id: string, at: number | undefined, sent?: { toolUseId?: string }) => {
     const last = lastWord.get(id);
-    if (at !== undefined && last !== undefined && at <= last) {
+    if (sent?.toolUseId) {
+      if (settledCalls.has(sent.toolUseId)) {
+        return;
+      }
+      settledCalls.add(sent.toolUseId);
+    } else if (at !== undefined && last !== undefined && at <= last) {
       return;
     }
     const listed = tasks.get(id);
@@ -434,7 +445,7 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
       again.afterHandback = true;
     }
     if (at !== undefined) {
-      again.resumedAt = at;
+      again.resumedAt = sent ? Math.max(at, last ?? at, ...(queuedMessages.get(id) ?? []).map((m) => m.at ?? at)) : at;
     }
     tasks.set(id, again);
     heard(id, at);
@@ -527,8 +538,14 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
         }
         return;
       }
+      const waits = /\bis waiting on\b/i.test(tag(note, 'summary') ?? '');
+      if (toolUseId && !waits) {
+        settledCalls.add(toolUseId);
+      }
       const task = (id && tasks.get(id)) || [...tasks.values()].find((t) => toolUseId && t.toolUseId === toolUseId);
-      if (task && (predatesResume(task, at) || (toolUseId && task.pastRuns?.includes(toolUseId)))) {
+      // The id of the SendMessage call that resumed it: the resumed run's own word, whatever its time.
+      const own = !!task?.pastRuns && !!toolUseId && task.toolUseId === toolUseId;
+      if (task && !own && (predatesResume(task, at) || (toolUseId && task.pastRuns?.includes(toolUseId)))) {
         // A copy of a notice from before the resume, delivered after it (a waiting agent's "is waiting on" user record
         // or queued_command), or the last run's own notice, which can be written a second after SendMessage resumed the
         // agent: the resumed run has not said anything yet.
@@ -537,7 +554,7 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
       if (task) {
         // "Agent "x" is waiting on its own background work": it stopped, but what it started still runs. Not for one
         // resumed after its hand-back: it delivered its report, and before the resume the same notice did not list it.
-        if (/\bis waiting on\b/i.test(tag(note, 'summary') ?? '') && !task.afterHandback) {
+        if (waits && !task.afterHandback) {
           // The same notice comes again when it is delivered (a queued_command or user record after its enqueue):
           // the agent has waited since the first. A notice with other text is a new wait, after it resumed.
           const again = task.waiting && task.waitingNote === note;
