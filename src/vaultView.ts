@@ -3,12 +3,13 @@ import * as vscode from 'vscode';
 import type { Item, VaultSnapshot } from '../vendor/vault/host.cjs';
 import { e2eRecord } from './e2eEnv';
 import { reduceMotionClass, reduceMotionSetting } from './motion';
+import { RowPickers, ViewKeyboard } from './rowPickers';
 import { hoverDelayAttr } from './tooltips';
 import type { AgentVaultHost, Disposable, VaultHostState } from './vaultHost';
 import type { PickOp, VaultItemEditor } from './vaultItemEditor';
 import { buildVaultView, snapshotWith, VaultViewModel, ViewSnapshot } from './vaultItems';
 import { CREATE_VAULT_COMMAND } from './vaultCreateCommand';
-import { OPEN_VAULT_ITEM_COMMAND, RowPickers, VaultRowMenu } from './vaultRowMenu';
+import { OPEN_VAULT_ITEM_COMMAND, VaultRowMenu } from './vaultRowMenu';
 import { VAULT_FOLDER_SETTING } from './vaultServer';
 import { editedWords } from './vaultTabModel';
 import { START_WORKER_COMMAND } from './vaultWorker';
@@ -181,13 +182,7 @@ export class VaultView implements vscode.WebviewViewProvider {
   private posts = 0;
   /** The vault as the page shows it now, and its folder; undefined when it shows none. */
   private shown: { root: string; snapshot: ViewSnapshot } | undefined;
-  /**
-   * Where the page last said the keyboard is: in it, in its right-click menu ('menu', which the Command Palette and Go to
-   * File opened from it with their keys count as too), or elsewhere, which can be a picker opened from a row. A user who
-   * goes elsewhere from a menu still counts as in it, since VS Code tells neither the page nor the extension: a late
-   * question then gives the view the keyboard, rather than leave it nowhere.
-   */
-  private keyboard: 'page' | 'menu' | 'elsewhere' = 'page';
+  private readonly keyboard: ViewKeyboard;
   private readonly menu: VaultRowMenu;
 
   constructor(
@@ -197,23 +192,20 @@ export class VaultView implements vscode.WebviewViewProvider {
     edits: { editor: VaultItemEditor; pickers: RowPickers },
     private readonly log: (line: string) => void = () => undefined,
   ) {
-    const { pickers } = edits;
+    this.keyboard = new ViewKeyboard({
+      id: VaultView.viewId,
+      visible: () => !!this.view?.visible,
+      pickers: edits.pickers,
+      log: (line) => log(`Agent vault view: ${line}`),
+    });
     this.menu = new VaultRowMenu({
       host,
       editor: edits.editor,
       list: {
         showEdited: (root, op, item) => this.showEdited(root, op, item),
-        focus: () => this.focus(),
-        // A page also loses the keyboard to the pickers of its rows, which a question closes, and when the user goes to
-        // another program. Then the view should have it back.
-        left: () => this.keyboard === 'elsewhere' && !pickers.open && vscode.window.state.focused,
-        pickers: {
-          while: (show) =>
-            pickers.while(() => {
-              this.menuClosed();
-              return show();
-            }),
-        },
+        focus: () => this.keyboard.focus(),
+        left: () => this.keyboard.left(),
+        pickers: this.keyboard,
       },
     });
     host.onDidChangeState(() => void this.post());
@@ -224,7 +216,7 @@ export class VaultView implements vscode.WebviewViewProvider {
     this.view = view;
     this.pageReady = false;
     view.webview.options = { enableScripts: true, localResourceRoots: vaultPageRoots(this.extensionUri) };
-    view.webview.html = vaultPageHtml(view.webview, this.extensionUri, { styles: [], scripts: ['vault.js'] });
+    view.webview.html = vaultPageHtml(view.webview, this.extensionUri, { styles: [], scripts: ['viewKeyboard.js', 'vault.js'] });
     view.webview.onDidReceiveMessage((msg) => this.onMessage(msg));
     view.onDidChangeVisibility(() => {
       // Hidden, the page is gone (no retainContextWhenHidden) and comes back with a new `ready`.
@@ -261,29 +253,9 @@ export class VaultView implements vscode.WebviewViewProvider {
   /** One of `VAULT_ROW_MENU`'s commands, on a row here. */
   menuCommand(what: PickOp | 'open', arg: unknown): Promise<void> {
     if (what === 'open') {
-      this.menuClosed();
+      this.keyboard.menuClosed();
     }
     return this.menu.command(what, arg);
-  }
-
-  /** What was chosen in the page's menu has taken the keyboard from it, and the page, without it already, will not say so. */
-  private menuClosed(): void {
-    if (this.keyboard === 'menu') {
-      this.keyboard = 'elsewhere';
-    }
-  }
-
-  /** Gives the view the keyboard. Not while it is hidden, which would show it again. */
-  private async focus(): Promise<void> {
-    if (!this.view?.visible) {
-      return;
-    }
-    this.keyboard = 'page';
-    try {
-      await vscode.commands.executeCommand(`${VaultView.viewId}.focus`);
-    } catch (err) {
-      this.log(`Agent vault view: ${message(err)}`);
-    }
   }
 
   /** The page's state for the open vault in `root`, as it is in `snapshot`. */
@@ -352,7 +324,7 @@ export class VaultView implements vscode.WebviewViewProvider {
         void this.post();
         break;
       case 'keyboard':
-        this.keyboard = msg.on === true ? 'page' : msg.menu === true ? 'menu' : 'elsewhere';
+        this.keyboard.onMessage(msg);
         break;
       default:
         handleVaultPageMessage(msg, this.host, this.log);

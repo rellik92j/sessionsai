@@ -333,6 +333,17 @@
       {
         "command": "runCommands",
         "key": "escape",
+        "when": "inQuickInput && claudeSessions.sessionRowPicker && view.claudeSessions.list.visible",
+        "args": {
+          "commands": [
+            "workbench.action.closeQuickOpen",
+            "claudeSessions.list.focus"
+          ]
+        }
+      },
+      {
+        "command": "runCommands",
+        "key": "escape",
         "when": "inQuickInput && claudeSessions.vaultItemPicker",
         "args": {
           "commands": [

@@ -7,6 +7,8 @@ import path from 'node:path';
 import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
 import { leaveWindowAndReturn, sendChecked, workbenchActive } from '../harness.mjs';
 import { assertVaultEntry, withAgentVault } from './resume.mjs';
+import { cardKeyboard, openTextEditor, pickInCardMenu } from './sidebar.mjs';
+import { asAPersonWould } from './vault.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -1321,6 +1323,31 @@ const LIVE_SCENARIOS = [
         await liveModal(ctx, 'Resuming it here as well');
         await sidebarMenu(ctx, 'Open in Claude Code Chat');
         await liveModal(ctx, 'Opening it in the Claude Code chat as well');
+        await nothingOpened(ctx);
+      } finally {
+        live.exit();
+      }
+    },
+  },
+  {
+    name: 'sidebar-menu-question-keyboard',
+    prompt: 'E2E live elsewhere, the keyboard after the question',
+    async run(ctx) {
+      await openTextEditor(ctx);
+      const live = goLive(ctx);
+      try {
+        const frame = await sidebar(ctx);
+        await waitFor('the sidebar card to say the session is live', async () => (await cardLive(ctx)).includes(LIVE_LABEL), 20_000);
+        await pickInCardMenu(ctx, frame, 'Resume Session');
+        await modal(ctx, 'is live in a terminal');
+        await asAPersonWould();
+        await ctx.page.keyboard.press('Escape');
+        await cardKeyboard(ctx, frame, 'after Escape in the question from Resume');
+        await pickInCardMenu(ctx, frame, 'Open in Claude Code Chat');
+        await modal(ctx, 'is live in a terminal');
+        await asAPersonWould();
+        await liveModal(ctx, 'Opening it in the Claude Code chat as well');
+        await cardKeyboard(ctx, frame, 'after Cancel in the question from Open in Claude Code Chat');
         await nothingOpened(ctx);
       } finally {
         live.exit();

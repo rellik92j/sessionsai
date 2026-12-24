@@ -24,7 +24,7 @@ test.after(() => {
 });
 
 const ui = { panels: [], warnings: [], ran: [], pick: undefined, input: undefined, confirm: undefined };
-const { VaultItemPanels, RowPickers, ITEM_PICKER_CONTEXT } = withFakeVscode(ui, () => ({ ...require('../out/vaultItemPanel'), ...require('../out/vaultRowMenu') }));
+const { VaultItemPanels, RowPickers, ITEM_PICKER_CONTEXT } = withFakeVscode(ui, () => ({ ...require('../out/vaultItemPanel'), ...require('../out/rowPickers') }));
 
 /** What the panels did about the keyboard since the last call: 'on' and 'off' for the Escape binding's context, 'keyboard' when one took it. */
 const steps = () =>

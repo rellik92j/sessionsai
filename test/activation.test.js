@@ -507,7 +507,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.match(view.webview.html, /codicon\.css/);
     // The shared tooltips (SA-289): their stylesheet, and their script before the page's own, which writes the titles.
     assert.match(view.webview.html, /tooltip\.css/);
-    assert.match(view.webview.html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*sidebar\.js"/);
+    assert.match(view.webview.html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*viewKeyboard\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*sidebar\.js"/);
 
     handler({ type: 'ready' });
     const msg = await waitForLoadedState(posted);
@@ -1110,7 +1110,7 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.doesNotMatch(html, /unsafe-inline/);
     assert.match(html, /codicon\.css/);
     assert.match(html, /tooltip\.css/);
-    assert.match(html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultFilter\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultPage\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultRowMenu\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vault\.js"/);
+    assert.match(html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultFilter\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultPage\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultRowMenu\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*viewKeyboard\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vault\.js"/);
     assert.match(html, /<body class="reduce-motion-[a-z]+"/);
 
     // Resolved while hidden (a collapsed view is never resolved at all): the vault is not opened.
@@ -7706,8 +7706,12 @@ setInterval(() => {}, 1000);
     await new Promise((r) => setTimeout(r, 100));
     assert.ok(alive(child), 'the reply carries on after the tab closed');
     assert.ok(!interrupted(child), 'no interrupt line on stdin');
-    // Cancel: nothing happens.
-    assert.equal(await state.commands['claudeSessions.resume'](session), false);
+    // Cancel: nothing happens. Asked from the sidebar's right-click menu, the sidebar has the keyboard again (SA-528).
+    let keyboards = 0;
+    state.commands['claudeSessions.list.focus'] = () => void keyboards++;
+    const fromMenu = { ...session, webview: 'claudeSessions.list' };
+    assert.equal(await state.commands['claudeSessions.resume'](fromMenu), false);
+    assert.equal(keyboards, 1);
     const asked = warnings.pop();
     assert.match(asked.m, replying);
     assert.deepEqual(asked.buttons, ['Wait for the Reply', 'Stop It Now']);
@@ -7721,9 +7725,10 @@ setInterval(() => {}, 1000);
     assert.ok(alive(child) && !interrupted(child));
     // Wait: the action goes ahead only once the reply is in and the process has exited.
     let done = false;
-    const waiting = state.commands['claudeSessions.openInClaudeCode'](session).then((r) => ((done = true), r));
+    const waiting = state.commands['claudeSessions.openInClaudeCode'](fromMenu).then((r) => ((done = true), r));
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(done, false, 'waits for the reply');
+    assert.equal(keyboards, 2, 'the sidebar has the keyboard while it waits');
     assert.match(state.progress.at(-1).title, /Waiting for Claude to finish replying/);
     assert.equal(state.progress.at(-1).cancellable, true);
     fs.writeFileSync(release, '');
@@ -7731,6 +7736,7 @@ setInterval(() => {}, 1000);
     assert.ok(!alive(child), 'exited before the session opened elsewhere');
     assert.ok(!interrupted(child), 'the reply was never interrupted');
     assert.equal(opened.length, 1);
+    assert.equal(keyboards, 2, 'and the chat keeps it when it opens');
 
     // 2. End chat mid-reply, with the tab open: the reply finishes there. Stop It Now interrupts it.
     ({ child } = await openChat('slow two'));
@@ -15021,6 +15027,135 @@ test('SA-461: vault:KEY in the Search Sessions quick pick lists the sidebar\'s s
   } finally {
     await svc.stopWatching().catch(() => undefined);
     // SA-464: the window closes however the test ended, so no watcher outlives it; the folder goes once the vault lets go.
+    await deactivateBundle();
+    await removeTempFolder(root, t);
+  }
+});
+
+test("SA-528: what a session's right-click menu opens gives the sidebar the keyboard back when it is given up or stays there, and from anywhere else asks for nothing", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-menu-keyboard-'));
+  const projectsDir = path.join(root, 'claude');
+  const registry = path.join(root, 'sessions');
+  const noSources = path.join(root, 'none');
+  const vault = path.join(root, 'vault');
+  const id = 'f6f6f6f6-1111-4222-8333-944455556666';
+  const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = path.join(root, 'config');
+  const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+  const svc = new VaultService({ log: () => undefined });
+  try {
+    await svc.init(vault);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    for (const summary of ['One synthetic thing', 'Another synthetic thing']) {
+      await svc.createItem({ project: 'DEMO', summary, status: 'in_progress', assignee: 'ext-worker@synthetic-branch' });
+    }
+    await svc.stopWatching();
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    const cwd = path.join(root, 'repo');
+    fs.mkdirSync(cwd);
+    const common = { cwd, gitBranch: 'synthetic-branch', timestamp: new Date(Date.now() - 2 * 60_000).toISOString() };
+    const usage = { input_tokens: 10, cache_creation_input_tokens: 120_000, cache_creation: { ephemeral_1h_input_tokens: 120_000 }, cache_read_input_tokens: 0, output_tokens: 50 };
+    writeSession(path.join(projectsDir, 'C--repo'), id, [
+      { ...common, type: 'user', message: { content: 'Build the synthetic thing' }, uuid: 'm-1' },
+      { ...common, type: 'assistant', message: { id: 'm-a', model: 'claude-opus-5-6', content: [{ type: 'text', text: 'Done.' }], usage }, uuid: 'm-2' },
+    ]);
+    const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
+    // This test's own process stands in for a terminal's Claude Code with the session open.
+    fs.mkdirSync(registry);
+    fs.writeFileSync(path.join(registry, `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: id, cwd, startedAt: Date.now() - 60_000, kind: 'interactive', entrypoint: 'cli', status: 'idle' }));
+
+    const steps = [];
+    const state = {
+      projectsDir,
+      config: { copilotDir: noSources, vscodeUserDir: noSources, 'agentVault.folder': vault },
+      extensions: { 'anthropic.claude-code': { extensionUri: { fsPath: noSources } } },
+      providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [], infos: [], memento: {},
+    };
+    let written;
+    state.commands.setContext = (key, on) => void (key === 'claudeSessions.sessionRowPicker' && steps.push(on ? 'on' : 'off'));
+    state.commands['claudeSessions.list.focus'] = () => void steps.push(fs.statSync(log).size === written ? 'keyboard' : 'keyboard, after the write');
+    const { vscode, last, send } = await activateWithSidebar(state);
+    assert.deepEqual(steps, ['off'], 'off when the extension starts');
+    const card = () => last('state').groups.flatMap((g) => g.sessions).find((c) => c.id === `claude:${id}`);
+    await waitFor(() => card()?.vault?.more === 1 && card().live, "the card's two items and its live tag", 15_000);
+
+    let answers = [];
+    const next = (kind) => (items, options) => {
+      steps.push(kind);
+      const answer = answers.shift();
+      return typeof answer === 'function' ? answer(items, options) : answer;
+    };
+    state.pick = next('picker');
+    state.input = next('box');
+    vscode.window.showWarningMessage = async (m, options, ...buttons) => (options?.modal ? next('question')(buttons) : undefined);
+    const row = (label) => (items) => items.find((i) => i.label?.includes(label)) ?? assert.fail(`no "${label}" in ${items.map((i) => i.label)}`);
+    const first = (items) => items[0];
+
+    /** Runs `command` on the session from `webview`'s menu (or with none), and says what happened. */
+    const run = async (command, webview, given) => {
+      steps.length = 0;
+      answers = [...given];
+      written = fs.statSync(log).size;
+      // As the page says when its menu opens.
+      send({ type: 'keyboard', on: false, menu: true });
+      await state.commands[`claudeSessions.${command}`]({ webviewSection: 'session', sessionKey: `claude:${id}`, sessionSource: 'claude', ...(webview ? { webview } : {}) });
+      assert.deepEqual(answers, [], `${command}: every answer was asked for`);
+      // A session whose terminal is open is only shown again, with no question.
+      state.terminals.splice(0).forEach((x) => x.terminal.dispose());
+      return [...steps];
+    };
+    const picker = ['on', 'picker', 'off'];
+    const box = ['on', 'box', 'off'];
+    const cases = [
+      ['rename', 'given up', [undefined], box],
+      ['rename', 'saved', ['A new name'], [...box, 'keyboard']],
+      ['keepWarm', 'given up', [undefined], picker],
+      ['keepWarm', 'custom hours given up', [row('custom time'), undefined], [...picker, ...box]],
+      ['keepWarm', 'custom hours', [row('custom time'), '1.5'], [...picker, ...box, 'keyboard']],
+      ['keepWarm', 'started', [row('Keep warm for 1 hour')], [...picker, 'keyboard']],
+      ['keepWarm', 'stopped', [row('Stop keeping')], [...picker, 'keyboard']],
+      ['continueInNewSessionWithModel', 'given up', [undefined], picker],
+      ['continueInNewSessionWithModel', 'given up at the model', [row('CLI'), undefined], [...picker, ...picker]],
+      ['continueInNewSessionWithModel', "another model's name given up", [row('CLI'), row('Other model'), undefined], [...picker, ...picker, ...box]],
+      ['continueInNewSessionWithModel', 'given up at the effort', [row('CLI'), row('Sonnet'), undefined], [...picker, ...picker, ...picker]],
+      ['continueInNewSessionWithModel', "an agent's name given up, then the agent", [row('CLI'), row('Sonnet'), row('Low'), row('Enter an agent name'), undefined, undefined], [...picker, ...picker, ...picker, ...picker, ...box, ...picker]],
+      ['continueInNewSessionWithModel', 'gone ahead', [row('CLI'), row('Sonnet'), row('Low'), row('Default')], [...picker, ...picker, ...picker, ...picker]],
+      ['openSessionVaultItem', 'given up', [undefined], picker],
+      ['openSessionVaultItem', 'chosen', [first], picker],
+      ['resume', 'given up', [undefined], ['question', 'keyboard']],
+      ['resume', 'gone ahead', [first], ['question']],
+      ['openInClaudeCode', 'given up', [undefined], ['question', 'keyboard']],
+    ];
+    for (const [command, what, given, expected] of cases) {
+      assert.deepEqual(await run(command, 'claudeSessions.list', given), expected, `${command}, ${what}, from the sidebar's menu`);
+    }
+    // As a transcript's menu and the card's own buttons run them, with no sidebar menu: only what is asked, as before.
+    for (const [command, what, given, expected] of cases) {
+      const asked = expected.filter((s) => ['picker', 'box', 'question'].includes(s));
+      const named = given.map((g) => (g === 'A new name' ? 'Another name' : g));
+      assert.deepEqual(await run(command, command === 'rename' ? 'claudeSessions.transcript' : undefined, named), asked, `${command}, ${what}, from elsewhere`);
+    }
+    // From the palette, which asks for the session first.
+    steps.length = 0;
+    answers = [first, undefined];
+    await state.commands['claudeSessions.rename']();
+    assert.deepEqual(steps, ['picker', 'box']);
+
+    // The system's folder dialog, the only way with no folder open and the session's own gone.
+    fs.rmSync(cwd, { recursive: true });
+    let dialogs = 0;
+    vscode.window.showOpenDialog = async () => void dialogs++;
+    assert.deepEqual(await run('continueInNewSessionWithModel', 'claudeSessions.list', [row('Chat here')]), [...picker, 'keyboard'], 'the folder dialog given up');
+    assert.equal(dialogs, 1);
+    assert.deepEqual(state.errors, []);
+
+    steps.length = 0;
+    await deactivateBundle();
+    assert.deepEqual(steps, ['off'], 'off when the extension stops');
+  } finally {
+    if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+    await svc.stopWatching().catch(() => undefined);
     await deactivateBundle();
     await removeTempFolder(root, t);
   }
