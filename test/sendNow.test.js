@@ -1208,3 +1208,168 @@ test('a log read finds the record of a message that ran together with one taken 
   assert.deepEqual(texts(l), []);
   assert.deepEqual(l.pendingEarly(), []);
 });
+
+// ---------- an ordinary message that a turn of Claude Code's own took in at a tool result (SA-534) ----------
+// The log has it only as a queued command, whose `source_uuid` is its replay's uuid (docs/dev/claude-stream-json.md sections 1 and 1a).
+
+const TOOL_CALL = { type: 'assistant', uuid: 'a-1', message: { id: 'm-1', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'sleep 1' } }] } };
+const TOOL_RESULT = { type: 'user', uuid: 't-1', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: '' }] } };
+const shown = (c) => users(c.chat).map((p) => p.text);
+
+/** FIRST, taken in at the tool result of a turn of Claude Code's own that still runs: replayed, and logged as `u-1`. */
+async function takenInByOwnTurn() {
+  const c = await waiting();
+  c.child.say(INIT, NOTE, TOOL_CALL, TOOL_RESULT, replay(FIRST, 'u-1'));
+  c.log = ownTurn() + takenIn(FIRST, 'u-1');
+  return c;
+}
+
+test('a message a turn of Claude Code\'s own took in at a tool result leaves at the log read that has it', async () => {
+  // While that turn runs, and after it ended, was stopped or failed.
+  for (const end of [undefined, RESULT, STOPPED, FAILED]) {
+    const c = await takenInByOwnTurn();
+    if (end) {
+      c.child.say(end);
+      await tick();
+      assert.equal(c.chat.status.busy, false, 'it has no turn of its own to wait for');
+    }
+    c.chat.live.forget(ownTurn());
+    assert.deepEqual(shown(c), [FIRST], 'the log does not have it yet');
+    c.chat.live.forget(c.log);
+    assert.deepEqual(shown(c), []);
+  }
+});
+
+test('a log read between a taken-in message\'s record and its replay leaves it to the next read', async () => {
+  const c = await waiting();
+  c.child.say(INIT, NOTE);
+  const log = ownTurn() + takenIn(FIRST, 'u-1');
+  c.chat.live.forget(log);
+  assert.deepEqual(shown(c), [FIRST], 'only its replay tells that the record is its own');
+  c.child.say(replay(FIRST, 'u-1'));
+  c.chat.live.forget(log);
+  assert.deepEqual(shown(c), []);
+});
+
+test('a queued command of the same text that belongs to another message drops no ordinary bubble', async () => {
+  const c = await waiting();
+  c.child.say(INIT, NOTE);
+  const other = ownTurn() + takenIn(FIRST, 'u-other');
+  c.chat.live.forget(other);
+  assert.deepEqual(shown(c), [FIRST], 'before its replay');
+  c.child.say(RESULT, INIT, replay(FIRST, 'u-1'));
+  c.chat.live.forget(other);
+  assert.deepEqual(shown(c), [FIRST], 'after its replay');
+  assert.equal(users(c.chat)[0].uuid, 'u-1');
+  c.chat.live.forget(other + record(FIRST, 'u-1'));
+  assert.deepEqual(shown(c), []);
+});
+
+test('the same text sent the ordinary way and with Send now: each record of it drops one bubble', async () => {
+  const c = await waiting(FIRST, [FIRST]);
+  c.child.say(INIT, NOTE);
+  c.chat.sendNow(users(c.chat)[1].id);
+  c.child.say(replay(FIRST, 'u-1'));
+  const log = ownTurn() + takenIn(FIRST, 'u-1');
+  c.chat.live.forget(log);
+  assert.deepEqual(shown(c), [FIRST]);
+  c.child.say(replay(FIRST, 'u-2'));
+  c.chat.live.forget(log + takenIn(FIRST, 'u-2'));
+  assert.deepEqual(shown(c), []);
+});
+
+test('the same text sent again after one was taken in is not given back once its own turn has begun', async () => {
+  // With a log read before it is sent again, and with none until its own record is there.
+  for (const readBetween of [true, false]) {
+    for (const how of ['the process dies', 'the chat is ended']) {
+      const name = `${how}, ${readBetween ? 'a' : 'no'} read between`;
+      const c = await takenInByOwnTurn();
+      c.child.say(RESULT);
+      await tick();
+      if (readBetween) {
+        c.chat.live.forget(c.log);
+      }
+      c.chat.send(FIRST);
+      await tick();
+      assert.deepEqual(c.child.users(), [FIRST, FIRST], name);
+      c.child.say(INIT);
+      c.log += record(FIRST, 'u-2');
+      c.chat.live.forget(c.log);
+      assert.deepEqual(shown(c), [], `${name}: the log shows both`);
+      if (how === 'the process dies') {
+        await c.die();
+      } else {
+        await c.chat.stopNow();
+      }
+      assert.deepEqual(c.unsent, [], name);
+    }
+  }
+});
+
+test('nothing is said of a replay\'s uuid that the log has as a queued command\'s source', () => {
+  const l = new LiveChat();
+  const notes = [];
+  l.log = (x) => notes.push(x);
+  l.addUser(FIRST, false);
+  l.apply(replay(FIRST, 'u-1'));
+  // The read comes before its record, and another message's record of the same text stands in for it.
+  const other = record(FIRST, 'u-other');
+  l.forget(other);
+  assert.deepEqual(texts(l), []);
+  l.apply(RESULT);
+  l.forget(other + takenIn(FIRST, 'u-1'));
+  assert.deepEqual(notes, []);
+});
+
+/** FIRST waits while a turn of Claude Code's own takes in a message from elsewhere: its replay, `u-r`, names FIRST's bubble. */
+async function namedByAnother() {
+  const c = await waiting();
+  c.child.say(INIT, NOTE, TOOL_CALL, TOOL_RESULT, replay('Another text', 'u-r'));
+  c.log = ownTurn() + takenIn('Another text', 'u-r');
+  assert.equal(users(c.chat)[0].uuid, 'u-r');
+  return c;
+}
+
+test('a waiting message named by another text\'s replay stays when the log has that text as a queued command', async () => {
+  const c = await namedByAnother();
+  c.chat.live.forget(c.log);
+  assert.deepEqual(shown(c), [FIRST]);
+  // The process dies before it runs: its text must still be somewhere.
+  await c.die();
+  c.chat.live.forget(c.log);
+  assert.deepEqual([...shown(c), ...c.unsent], [FIRST]);
+});
+
+test('a message named by another text\'s replay leaves with its own record, and its uuid is then no guess', async () => {
+  const c = await namedByAnother();
+  c.chat.live.forget(c.log);
+  c.child.say(RESULT, INIT);
+  c.log += record(FIRST, 'u-1');
+  const [p] = users(c.chat);
+  assert.equal(p.guessed, true);
+  c.chat.live.claimLogged(c.log);
+  assert.equal(p.uuid, 'u-1');
+  assert.equal(p.guessed, undefined);
+  c.chat.live.forget(c.log);
+  assert.deepEqual(shown(c), []);
+  c.child.say(replay(FIRST, 'u-1'), RESULT);
+  await tick();
+  assert.equal(c.chat.status.busy, false);
+});
+
+test('a message named by another text\'s replay does not take the record of the same text sent again when the process dies', async () => {
+  const c = await namedByAnother();
+  // That turn took FIRST in as well.
+  c.child.say(replay(FIRST, 'u-1'), RESULT);
+  c.log += takenIn(FIRST, 'u-1');
+  await tick();
+  // All that was a minute ago, so the message sent now can't be the one taken in then.
+  users(c.chat)[0].sentAt -= 60_000;
+  c.log = c.log.replace(/"timestamp":"[^"]+"/g, `"timestamp":"${new Date(Date.now() - 55_000).toISOString()}"`);
+  c.chat.send(FIRST);
+  await tick();
+  assert.deepEqual(c.child.users(), [FIRST, FIRST]);
+  c.child.say(INIT);
+  c.log += record(FIRST, 'u-2');
+  assert.deepEqual(await c.die(), []);
+});
