@@ -56,7 +56,7 @@ Sessions you continue in the Claude Code extension's own chat, or in VS Code Cha
 
 ## The vault's rules
 
-If the vault has a `PROTOCOL.md`, every session given the server is told to read it before it first writes to the vault. Sessions not given the server are told nothing, and neither is a session given a vault with no `PROTOCOL.md`.
+If the vault has a `PROTOCOL.md`, every session given the server is told to read it before it first writes to the vault. Sessions not given the server are told nothing, and neither is a session given a vault with no `PROTOCOL.md`. One exception: a `copilot` you type later in a terminal that SessionsAI opened with the server is told as well, though it doesn't have the server.
 
 - **Claude Code** gets the file's full path from the vault server. The file is usually outside the session's folder, so in **Ask me** and **Accept edits** Claude asks before it reads it. In **Plan** and **Auto** it reads it without asking, and with **Decline prompts** the read is refused unless your Claude Code settings allow it.
 - **Copilot CLI** is told to get the text from the vault server, with its `vault_get_protocol` tool, since in Chat here Copilot can't read a file outside the session's folder. In Chat here it can use the server's tools, this one included, only with **Allow all tools**.

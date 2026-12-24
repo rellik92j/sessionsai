@@ -366,7 +366,8 @@ test('copilotEnv: the instructions folder after the own value, with a file that 
     // It applies to every session, is conditional on the tools, and points at the rules without holding or naming them.
     const text = fs.readFileSync(file, 'utf8');
     assert.match(text, /^---\napplyTo: '\*\*'\n---\nIf you have the agent-vault tools /);
-    assert.match(text, /vault_get_protocol/);
+    // By the start of the name: a personal vault server's tools have `vault_` in their names too.
+    assert.ok(text.includes('(their names start with agent-vault-)') && text.includes("the agent-vault server's vault_get_protocol tool"), text);
     assert.ok(!text.includes(v) && text.length < 600, text);
 
     // Left alone while it is as it should be, and put right when it is not (another version's text, say).

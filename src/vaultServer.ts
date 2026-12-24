@@ -207,12 +207,13 @@ export const COPILOT_INSTRUCTIONS_FILE = '.github/instructions/agent-vault.instr
 /**
  * What that file says. It points at the rules and never holds them. A terminal keeps the variable for whatever runs in it
  * next, so the text also has to be true for a session with no vault, and for a vault that has lost its PROTOCOL.md: the
- * tool says so then.
+ * tool says so then. It names the tools by the start of Copilot CLI's names for them, since the tools of the user's
+ * personal vault server have `vault_` in theirs too.
  */
 export const COPILOT_INSTRUCTIONS_TEXT = `---
 applyTo: '**'
 ---
-If you have the agent-vault tools (their names contain vault_), the vault may have rules for agents, such as how to claim an item and hand it off. Before you first write to it, call its vault_get_protocol tool and follow the rules it returns, unless their text is already in this conversation. If it says that the vault has none, go on without them.
+If you have the agent-vault tools (their names start with agent-vault-), the vault may have rules for agents, such as how to claim an item and hand it off. Before you first write to it, call the agent-vault server's vault_get_protocol tool and follow the rules it returns, unless their text is already in this conversation. If it says that the vault has none, go on without them.
 `;
 
 /**
