@@ -145,7 +145,7 @@ export function isAutoModel(model: string): boolean {
 
 /**
  * The `--name` Continue in Copilot CLI gives the new session: `Continued: <title>` with the title reduced to characters
- * that are literal inside double quotes in PowerShell, cmd (and a .cmd script's `%*`) and POSIX shells. The title
+ * that are literal inside double quotes in PowerShell, cmd (and a .cmd script's plain `%*`) and POSIX shells. The title
  * comes from session data (a first prompt, a summary, a rename) and is typed into a terminal, so `$(…)`, a backtick,
  * `%VAR%` or `!` would be acted on by the shell. Letters, marks, digits, spaces and `. , : ; - _ ( ) [ ] / + = ? @ ' # &`
  * are kept, `&` not on Windows; curly quotes (which close a string in PowerShell) become `'`, en and em dashes `-`, and
@@ -159,7 +159,9 @@ export function isAutoModel(model: string): boolean {
  * with one is refused (unsafeShellPath).
  *
  * `( ) , ; =` are kept because the name always has a space, after `Continued:`: PowerShell and Git Bash give a script its
- * quotes back only round text with one, and without them a `)` can run a command (see ACTS_BARE).
+ * quotes back only round text with one, and without them a `)` can run a command (see ACTS_BARE). That is enough for a
+ * script that passes `%*` on as it is, as npm's and pnpm's do. It is not for one that puts its own quotes round `%*` or
+ * `%1`: with `set "args=%*"` in an `IF` block, a title such as `x ) else calc (` can still run a command (SA-565).
  *
  * Some letters and marks look like shell characters and become them when Windows "best-fits" Unicode to an ANSI code
  * page (U+02BA and U+030E to `"`, U+02CB and U+0300 to a backtick, U+01C3 to `!`, U+02C6 and U+0302 to `^`, U+01C0 to
@@ -196,7 +198,7 @@ export function copilotSessionName(title: string, windows = process.platform ===
   return safe ? capSessionName(`${SESSION_NAME_PREFIX}${safe}`) : 'Continued';
 }
 
-/** What every copilotSessionName with a title starts with. It keeps a `/` and a `)` in the title safe (see there). */
+/** What every copilotSessionName with a title starts with. It keeps a `/` and, in most scripts, a `)` in it safe (see there). */
 export const SESSION_NAME_PREFIX = 'Continued: ';
 
 /**
@@ -222,7 +224,8 @@ export const SESSION_NAME_PREFIX = 'Continued: ';
  * `(` and `)` are allowed, though a path with no space reaches a script bare and a `)` there ends an `IF ( … )` block
  * that has `%*` in it, as in pnpm's template and npm's old shim (npm's shim now has none). For a command to follow, cmd
  * must also split the text, at `, ; =` or a space: the first three are refused here, and a path with a space gets quotes.
- * So such a path runs nothing (SA-541), but it can stop such a script from starting, with a syntax error in the terminal.
+ * So such a path runs nothing there (SA-541), but it can stop such a script from starting, with a syntax error in the
+ * terminal. In a script that puts its own quotes round `%*` or `%1`, a path with a space may not be in quotes (SA-565).
  */
 export function unsafeShellPath(p: string, windows = process.platform === 'win32'): string | undefined {
   for (const ch of p) {
@@ -247,6 +250,11 @@ const OEM_BEST_FIT = /[\u0306\u0308\u030C\u0327\u20DD\u3007]/;
  * splits at `, ; =`, and a `)` ends an `IF ( … )` block that has `%*` in it, so an `else` and a command can follow, as in
  * `x)else,calc`. An argument with no space gets there without quotes, even when it was typed with them: PowerShell, Git
  * Bash and VS Code's terminal put them only round one with a space.
+ *
+ * One with a space is in quotes only in a script that passes `%*` on as it is, as npm's and pnpm's do. A script written by
+ * hand may put its own quotes round it, as in `set "args=%*"` or `if "%1"==""`. Those pair with the ones already there and
+ * leave the text outside, where a `)`, or plain words after an `if`, can still run a command. No check here covers that
+ * (SA-565).
  */
 export const ACTS_BARE = /[(),;=]/;
 
@@ -270,9 +278,11 @@ export const INLINE_MESSAGE_MAX = 500;
  * redirect in cmd), tabs, control characters and line breaks. The letters and marks Windows best-fits to a shell
  * character go through the file too, both the ANSI and the OEM sets unsafeShellPath refuses, whatever the platform.
  *
- * `( ) , ; =` are literal to cmd in a message with a space: it is in quotes there, or, from Git Bash with a script in a
- * folder with a space, no script starts for them to matter in (see copilotSessionName). A script that reads its arguments
- * one by one, as `"%1"`, is not covered (SA-565). `?` does not glob inside double quotes, and is literal to cmd.
+ * `( ) , ; =` are literal to cmd in a message with a space when the script passes `%*` on as it is: the message is in
+ * quotes there, or, from Git Bash with a script in a folder with a space, no script starts for them to matter in (see
+ * copilotSessionName). A script that puts its own quotes round `%*` or `%1` is not covered: with `set "args=%*"` in an
+ * `IF` block, `x ) else calc` can run a command (SA-565, see ACTS_BARE). `?` does not glob inside double quotes, and is
+ * literal to cmd.
  */
 export function copilotMessageNeedsFile(message: string, windows = process.platform === 'win32'): boolean {
   const bare = windows && !message.includes(' ');

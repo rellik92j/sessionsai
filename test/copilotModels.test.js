@@ -244,7 +244,7 @@ test('on Windows a one-word Copilot CLI message with a character a .cmd script a
     for (const m of [`fix${ch}me`, ch, `${ch}x`, `x${ch}`]) {
       assert.equal(copilotMessageNeedsFile(m, true), true, m);
       assert.equal(copilotMessageNeedsFile(m, false), false, `${m} off Windows`);
-      // With a space it is in quotes.
+      // With a space it is in quotes, in a script that passes %* on as it is.
       assert.equal(copilotMessageNeedsFile(`${m} now`, true), false, `${m} now`);
     }
   }
@@ -261,7 +261,7 @@ test('Continue in Copilot CLI names the session with only characters no shell ac
   assert.equal(copilotSessionName('a&&b&', true), 'Continued: a b');
   assert.equal(copilotSessionName('&', true), 'Continued');
   assert.equal(copilotSessionName('a & b'), process.platform === 'win32' ? 'Continued: a b' : 'Continued: a & b', 'the platform is the one it runs on');
-  // The rest stays: the name always has a space, so it is in quotes.
+  // The rest stays: the name always has a space, so a script that passes %* on as it is gets it in quotes.
   assert.equal(copilotSessionName('x)else,(y);z=1', true), 'Continued: x)else,(y);z=1');
   assert.equal(copilotSessionName('a $(calc) b'), 'Continued: a (calc) b');
   assert.equal(copilotSessionName('50% `x`'), 'Continued: 50 x');
