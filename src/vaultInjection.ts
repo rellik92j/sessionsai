@@ -82,6 +82,8 @@ export class VaultInjection {
   private readonly said = new Set<string>();
   /** The personal-vault question for a folder, asked once per window: its answer. */
   private readonly asked = new Map<string, Promise<boolean>>();
+  /** The folders that question was answered no for: they get no server in this window. */
+  private readonly declined = new Set<string>();
   private version?: EmbedVersion | null;
 
   constructor(
@@ -136,6 +138,7 @@ export class VaultInjection {
         ),
       ).then(async (choice) => {
         if (choice !== USE) {
+          this.declined.add(key);
           this.log(`Agent vault server: ${folder} was not confirmed, so no session gets it in this window.`);
           return false;
         }
@@ -159,10 +162,15 @@ export class VaultInjection {
     return this.version ?? undefined;
   }
 
+  /** The path a session starts the server with, and the first of the files it needs that is missing, if any. */
+  private serverFiles(): { serverPath: string; missing?: string } {
+    const [serverPath, bundled] = [SERVER_MAIN_PATH, BUNDLED_SERVER_PATH].map((p) => path.join(this.context.extensionUri.fsPath, p));
+    return { serverPath, missing: [bundled, serverPath].find((p) => !probe.isFile(p)) };
+  }
+
   /** The value for `folder`, which has passed the checks; undefined, after saying why, when the bundle is missing. */
   private build(folder: string, quiet = false): VaultInjectionValue | undefined {
-    const [serverPath, bundled] = [SERVER_MAIN_PATH, BUNDLED_SERVER_PATH].map((p) => path.join(this.context.extensionUri.fsPath, p));
-    const missing = [bundled, serverPath].find((p) => !probe.isFile(p));
+    const { serverPath, missing } = this.serverFiles();
     if (missing) {
       this.sayOnce(`no-server`, `The bundled server is missing from the extension (${missing}).`, quiet);
       return undefined;
@@ -217,6 +225,25 @@ export class VaultInjection {
   }
 
   /**
+   * The folder file() would write in if a start now may get the server, for a check of the command line before anything
+   * is made (SA-535); undefined when it gets none, by the same rules as resolve() and build(). Asks, says and writes
+   * nothing, so a vault whose personal-vault question has no answer yet counts as one the start may get: a command line
+   * this folder can't go on is then refused without asking, though the start could go ahead if the answer were no.
+   */
+  fileFolder(): string | undefined {
+    const { on, folder } = this.settings();
+    const state = on ? vaultFolderState(folder, probe) : 'empty';
+    // A remembered Use It comes first, as in resolve(): another window may have given it after this one was told no.
+    const may = state === 'ok' || (state === 'no-protocol' && (this.personalOk(folder) || !this.declined.has(folderKey(folder))));
+    return may && !this.serverFiles().missing ? this.configDir() : undefined;
+  }
+
+  private configDir(): string | undefined {
+    const storage = this.context.globalStorageUri?.fsPath;
+    return storage ? path.join(storage, 'mcp') : undefined;
+  }
+
+  /**
    * For the terminal commands: the config written to a file under the extension's global storage (content-addressed,
    * so two windows never half-write one file a starting claude reads), after the personal-vault question if it is
    * due. Undefined when nothing is to be given.
@@ -247,12 +274,11 @@ export class VaultInjection {
   private write(r: VaultInjectionValue, sync: true): VaultConfigFile | undefined;
   private write(r: VaultInjectionValue): Promise<VaultConfigFile | undefined>;
   private write(r: VaultInjectionValue, sync = false): VaultConfigFile | undefined | Promise<VaultConfigFile | undefined> {
-    const storage = this.context.globalStorageUri?.fsPath;
-    if (!storage) {
+    const dir = this.configDir();
+    if (!dir) {
       this.log('Agent vault server: no global storage folder to write its config in.');
       return sync ? undefined : Promise.resolve(undefined);
     }
-    const dir = path.join(storage, 'mcp');
     const file = path.join(dir, mcpConfigFileName(r.json));
     const failed = (err: unknown) => {
       this.sayOnce('write', `Its config file could not be written: ${(err as Error).message}`);
