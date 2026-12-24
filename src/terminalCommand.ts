@@ -77,6 +77,9 @@ export interface ClaudeCommandEnv extends CommandEnv {
  * `cwd` is set only when the lookup had to choose the terminal's folder (ClaudeCommandEnv.chooseCwd). The terminal must
  * then start there, or VS Code could find another file than the one checked.
  *
+ * `other` is set for a `script` that is not certain to pass its arguments on as they are (passesArgumentsOn): it may put
+ * quotes of its own round them (SA-565).
+ *
  * `filled` and `unfilled` are for a line quoted here (claudeShell), and there on Windows only, when the setting's words
  * after the first have a `${`: `filled` is `args` with VS Code's variables filled in, or `unfilled` the first variable
  * whose value is not certain here, with which no line can be quoted. `several` is set when naming the folder would make it
@@ -87,6 +90,7 @@ export interface ClaudeCommand {
   exe: string;
   args: string[];
   file?: string;
+  other?: true;
   cwd?: string;
   filled?: string[];
   unfilled?: { variable: string; several?: true };
@@ -106,7 +110,11 @@ export function claudeCommand(setting: string | undefined, env: ClaudeCommandEnv
     return { kind: 'npm', exe: program[0], args: [...program.slice(1), ...args], ...cwd, ...fillWords(args, env, program.slice(1)) };
   }
   const file = found ?? exe;
-  return [exe, file, ...args].some(isCmdScript) ? { kind: 'script', exe, args, file, ...cwd } : { kind: 'direct', exe, args, ...cwd, ...fillWords(args, env) };
+  if (![exe, file, ...args].some(isCmdScript)) {
+    return { kind: 'direct', exe, args, ...cwd, ...fillWords(args, env) };
+  }
+  const known = found !== undefined && passesArgumentsOn(found, env) && startsTheTool(exe, args, 'claude');
+  return { kind: 'script', exe, args, file, ...(known ? {} : { other: true }), ...cwd };
 }
 
 /** claudeCommand's `filled` or `unfilled` for the setting's `words`, after `lead`, which has none of its own to fill in. */
@@ -297,6 +305,125 @@ function shimProgram(file: string, env: ClaudeCommandEnv): string[] | undefined 
   const own = path.win32.join(dir, 'node.exe');
   const node = env.isFile(own) ? own : asTerminalFinds('node', env);
   return /\.[cm]?js$/i.test(real) && node && /\.exe$/i.test(node) ? [node, ...flags.split(' ').filter(Boolean), real] : undefined;
+}
+
+// ---------- Which other scripts pass their arguments on as they are (SA-565) ----------
+
+/** A quoted path in a line npm's or pnpm's script writer makes: no `%`, but for the variables they use there. */
+const SHIM_PATH = String.raw`"(?:[^"%\r\n]|%dp0%|%~dp0|%NODE_PATH%|%PATH%|%%)*"`;
+const SHIM_EXE = String.raw`${SHIM_PATH.slice(0, -1)}\.exe"`;
+const SHIM_PATHEXT = String.raw`set PATHEXT=%PATHEXT:;\.JS;=;%`;
+const unquoted = (quoted: string) => quoted.slice(1, -1);
+
+/**
+ * Each line, without its indent, that npm's script writer (cmd-shim 2 to 9) or pnpm's (`@zkochan/cmd-shim` 5 to 9 and
+ * `@pnpm/bins.cmd-shim`) puts in a `.cmd`. The one with `%*` starts node or an `.exe`, and `%*` is last on it, after a
+ * space and outside quotes. `node` is taken to be node.exe there, as npm and pnpm take it.
+ */
+const SHIM_LINES = [
+  '',
+  'echo off',
+  'goto start',
+  ':start',
+  ':find_dp0',
+  'set dp0=%~dp0',
+  'exit /b(?: %errorlevel%)?',
+  'setlocal',
+  'endlocal',
+  'call :find_dp0',
+  String.raw`if exist ${SHIM_PATH} \(`,
+  String.raw`if not defined NODE_PATH \(`,
+  String.raw`\) else \(`,
+  String.raw`\)`,
+  `set "_prog=(?:node|${unquoted(SHIM_EXE)})"`,
+  `set "(?:NODE_PATH|PATH)=${unquoted(SHIM_PATH)}"`,
+  SHIM_PATHEXT,
+  String.raw`(?:endlocal & goto #_undefined_# 2>NUL \|\| title %COMSPEC% & (?:${SHIM_PATHEXT} & )?)?` +
+    String.raw`@?(?:(?:node|"%_prog%"|${SHIM_EXE}) +(?:--[a-z][a-z-]*(?:=\d+)? +)*${SHIM_PATH}|${SHIM_EXE}) +%\*`,
+  // What pnpm's has round it for a path that is not ASCII.
+  'set "_PNPM_CODEPAGE="',
+  String.raw`for /f "tokens=2 delims=:" %%a in \('"%SystemRoot%\\System32\\mode\.com" con cp'\) do @set "_PNPM_CODEPAGE=%%a"`,
+  String.raw`(?:if defined _PNPM_CODEPAGE @)?"%SystemRoot%\\System32\\mode\.com" con cp select=(?:65001|%_PNPM_CODEPAGE: =%) >NUL`,
+  'set "ERRORLEVEL="',
+  'set "_PNPM_EXIT_CODE=%ERRORLEVEL%"',
+  'exit /b %_PNPM_EXIT_CODE%',
+];
+const SHIM_LINE = new RegExp(`^@?(?:${SHIM_LINES.join('|')})$`, 'i');
+
+/**
+ * Whether `file` is a `.cmd` or `.bat` that certainly gives its program the arguments as they came. Every line of it must
+ * be one npm's or pnpm's script writer makes (SHIM_LINES), so one written by hand counts only when it has nothing else,
+ * and one that cannot be read does not. A line a later npm or pnpm writes has to be added here before its script counts;
+ * until then only less goes on its command line.
+ */
+export function passesArgumentsOn(file: string, env: Pick<ClaudeCommandEnv, 'readText'>): boolean {
+  const text = /\.(?:cmd|bat)$/i.test(file) ? env.readText(file) : undefined;
+  return !!text && text.includes('%*') && text.split(/\r?\n/).every((line) => SHIM_LINE.test(line.replace(/^[ \t]+|[ \t]+$/g, '')));
+}
+
+/**
+ * Whether `program` followed by `words`, from a command setting, starts `tool` (`claude`, `copilot`) itself, rather than a
+ * program or shell that starts it (`npx claude`, `pnpm dlx claude`, `cmd /c claude`), maybe through a script not seen
+ * here. Only options may follow the program, or a `.js` file it runs; they may have values when the program is named after
+ * the tool or runs such a file.
+ */
+function startsTheTool(program: string, words: readonly string[], tool: string): boolean {
+  if (/(^|[\\/])cmd(\.exe)?$/i.test(program) || words.some(isCmdScript)) {
+    return false;
+  }
+  const runsFile = words.length > 0 && /\.[cm]?js$/i.test(words[0]);
+  const valuesToo = runsFile || path.win32.basename(program).toLowerCase().includes(tool);
+  return words.slice(runsFile ? 1 : 0).every((word, i) => word.startsWith('-') || (valuesToo && i > 0));
+}
+
+/** One word of a typed command: plain characters, or text in quotes with nothing in it that a shell expands. */
+const TYPED_WORD = String.raw`(?:[\p{L}\p{M}\p{N}.\-_:/\\+@~=,]|"[^"$%!${'`'}\r\n]*"|'[^'\r\n]*')+`;
+/** A typed command that is one program, by name or path, and words. */
+const TYPED_COMMAND = new RegExp(String.raw`^(?:&[ \t]*)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"'(){}]+))((?:[ \t]+${TYPED_WORD})*)$`, 'u');
+
+/**
+ * Whether a line that starts with a command setting (claudeCommand, copilotCommand) and is typed into a terminal in
+ * env.cwd may reach a script that is not certain to pass its arguments on as they are (SA-565). Never off Windows.
+ *
+ * The shell picks the file, and each shell picks another: PowerShell a `.ps1` before a `.cmd`, Git Bash one with no
+ * ending, cmd.exe the first of PATHEXT, and one in the folder first. So their order is not guessed. The setting must be
+ * one program that starts the tool (startsTheTool). A program file, or a script that passes its arguments on
+ * (passesArgumentsOn), must be found by that name on the PATH or in the folder, and so must every `.cmd` and `.bat` found
+ * there. That also covers a program that starts a `.cmd` by itself, as the `copilot.exe` that VS Code adds to a terminal's
+ * PATH does.
+ *
+ * Not seen, when a good file is found as well: a script that only the terminal's shell knows (an alias, a function, a
+ * folder that its profile, VS Code's terminal settings or another extension adds to the PATH), and a `.ps1` or shell script
+ * that starts a `.cmd`. The user has accepted that limit.
+ */
+export function typedThroughOtherScript(setting: string | undefined, tool: string, env: ClaudeCommandEnv): boolean {
+  if (env.platform !== 'win32') {
+    return false;
+  }
+  const { isAbsolute, join } = path.win32;
+  const command = (setting || tool).trim() || tool;
+  // A path that exists is kept whole, as terminalCommandParts does.
+  const whole = isAbsolute(command) && env.isFile(command);
+  const typed = whole ? null : TYPED_COMMAND.exec(command);
+  const program = whole ? command : (typed?.[1] ?? typed?.[2] ?? typed?.[3]);
+  if (program === undefined || unsafeShellPath(program, true) !== undefined) {
+    return true;
+  }
+  const words = (typed?.[4].match(new RegExp(TYPED_WORD, 'gu')) ?? []).map((w) => w.replace(/["']/g, ''));
+  if (!startsTheTool(program, words, tool)) {
+    return true;
+  }
+  let bases = [program];
+  if (!isAbsolute(program)) {
+    const cwd = env.cwd ?? env.chooseCwd();
+    const entries = /[\\/]/.test(program) ? [] : env.pathEnv.split(';').map((d) => d.trim().replace(/^"(.*)"$/, '$1'));
+    bases = ['', ...entries].map((dir) => (isAbsolute(dir) ? join(dir, program) : join(cwd, dir, program)));
+  }
+  const programs = (env.pathExt || '.COM;.EXE').split(';').filter((ending) => /^\.(?:com|exe)$/i.test(ending));
+  const found = bases
+    .flatMap((base) => ['', ...programs, '.cmd', '.bat'].map((ending) => base + ending))
+    .filter((p) => /\.(?:com|exe|cmd|bat)$/i.test(p) && env.isFile(p));
+  return !found.length || found.some((p) => isCmdScript(p) && !passesArgumentsOn(p, env));
 }
 
 /**

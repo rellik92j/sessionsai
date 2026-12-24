@@ -8,15 +8,17 @@ const {
   claudeCommand,
   claudeShell,
   claudeStartRefusal,
+  passesArgumentsOn,
   scriptMessageNeedsFile,
   scriptSafeName,
   terminalCommandParts,
+  typedThroughOtherScript,
   unsafeInScript,
   windowsCommandLine,
 } = require('../out/terminalCommand');
 const { claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs } = require('../out/agents');
 const { workerName, workerPrompt } = require('../out/vaultWorker');
-const { handBlockShim, handShim, npmExeShim, npmNodeShim, PACKAGE, pnpmNodeShim } = require('./helpers/cmdShims');
+const { handBlockShim, handShim, npmExeShim, npmNodeShim, PACKAGE, packageShims, pnpmNodeShim, quotingShims } = require('./helpers/cmdShims');
 
 // A fake file system: only the paths listed are files.
 const env = (platform, pathEnv, files) => ({ platform, pathEnv, isFile: (p) => files.includes(p) });
@@ -174,7 +176,7 @@ test("a relative or empty PATH entry is read from the terminal's folder, as VS C
   const cwd = 'C:\\work\\demo';
   const bin = `${cwd}\\node_modules\\.bin`;
   const start = (files, pathEnv, folder = cwd, setting = 'claude') => claudeCommand(setting, windows(files, { pathEnv, cwd: folder, pathExt: '.exe;.bat;.cmd' }));
-  const script = (file) => ({ kind: 'script', exe: 'claude', args: [], file });
+  const script = (file) => ({ kind: 'script', exe: 'claude', args: [], file, other: true });
   const direct = { kind: 'direct', exe: 'claude', args: [] };
   const exe = { 'C:\\tools\\claude.exe': '' };
   // A PATH that ends in ";" has an empty entry: the folder itself.
@@ -662,4 +664,107 @@ test('text that could close an IF block in a script runs nothing, through a hand
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
+});
+
+// ---------- Scripts that may put quotes of their own round their arguments (SA-565) ----------
+
+const passes = (text, file = 'C:\\tools\\stub.cmd') => passesArgumentsOn(file, { readText: () => text });
+
+test('only a script whose every line is one npm or pnpm writes is taken to pass its arguments on as they are (SA-565)', () => {
+  const NODE = 'C:\\n v\\node.exe';
+  const RUN = `"${NODE}" "C:\\s\\x.js"`;
+  for (const [name, text] of Object.entries(packageShims('node_modules\\pkg\\x.js', 'node_modules\\pkg\\x.exe'))) {
+    assert.ok(passes(text), name);
+    assert.ok(passes(text, 'C:\\tools\\stub.BAT'), name);
+    assert.ok(!passes(text, 'C:\\tools\\stub'), 'not by a name that is no script');
+    // Any line of someone's own makes it another script.
+    assert.ok(!passes(`${text}set "a=%*"\r\n`), `${name}, with a line added`);
+    assert.ok(!passes(text.replace('%*', '"%*"')), `${name}, with quotes round it`);
+  }
+  // By hand, but with nothing else in it.
+  assert.ok(passes(handShim(NODE, 'C:\\s\\x.js')));
+  assert.ok(passes(`@echo off\n${RUN} --flag=1 "x" %*\n`) === false, 'more than flags and a path');
+  assert.ok(passes(`@echo off\n${RUN} %*\n`));
+  const others = {
+    ...quotingShims(NODE, 'C:\\s\\x.js'),
+    'an IF block of its own': handBlockShim(NODE, 'C:\\s\\x.js'),
+    'set with no quotes': `@set args=%*\r\n@${RUN} %args%\r\n`,
+    'text after it': `@${RUN} %* --x\r\n`,
+    'a script behind it': '@"C:\\s\\mine.cmd" %*\r\n',
+    'something with no ending behind it': '@"C:\\s\\mine" %*\r\n',
+    'a node.cmd': '@"C:\\s\\node.cmd" "x" %*\r\n',
+    'an argument in the path': '@"C:\\s\\%1.exe" %*\r\n',
+    'call': `@call ${RUN} %*\r\n`,
+    'cmd': `@cmd /c "${RUN} %*"\r\n`,
+    'two commands': `@${RUN} %* & rem %*\r\n`,
+    'a space cmd does not split at': `\u00a0@${RUN} %*\r\n`,
+    'no arguments': '@echo off\r\n',
+    'nothing in it': '',
+    'one that cannot be read': undefined,
+  };
+  for (const [name, text] of Object.entries(others)) {
+    assert.equal(passes(text), false, name);
+  }
+});
+
+test('a script Claude Code runs through is marked unless it certainly passes its arguments on (SA-565)', () => {
+  const NODE = 'C:\\n v\\node.exe';
+  const at = 'C:\\tools\\claude.cmd';
+  const other = (setting, files, opts) => claudeCommand(setting, windows(files, opts)).other;
+  const good = { [at]: npmNodeShim('x.js') };
+  for (const setting of ['claude', 'claude.cmd', at, 'claude --verbose', 'claude --model opus']) {
+    assert.deepEqual([claudeCommand(setting, windows(good)).kind, other(setting, good)], ['script', undefined], setting);
+  }
+  assert.equal(other('claude', { [at]: quotingShims(NODE, 'x.js').set }), true);
+  assert.equal(other('claude', { [at]: undefined }), true, 'it cannot be read');
+  assert.equal(other('claude.cmd', {}), true, 'found nowhere');
+  // Something else starts Claude Code, maybe through a script of its own. pnpm's own script is one npm writes.
+  const pnpm = { 'C:\\tools\\pnpm.cmd': npmNodeShim('x.js') };
+  for (const setting of ['pnpm dlx claude', 'pnpm --silent dlx claude', 'npx claude', 'cmd /c claude', 'winpty claude.cmd']) {
+    assert.equal(other(setting, { ...good, ...pnpm, 'C:\\tools\\npx.cmd': npmNodeShim('x.js') }), true, setting);
+  }
+  assert.equal(other('claude --x mine.cmd', good), true);
+  // Never for what is not a script, and never off Windows.
+  assert.equal('other' in claudeCommand('claude', windows(npmInstall())), false);
+  assert.equal('other' in claudeCommand('claude', windows({ 'C:\\tools\\claude.exe': '' })), false);
+  assert.equal('other' in claudeCommand('claude', windows({ [at]: '' }, { platform: 'linux' })), false);
+});
+
+test('a typed command may reach another script unless every file by its name is good (SA-565)', () => {
+  const GOOD = npmNodeShim('x.js');
+  const BAD = quotingShims('C:\\n v\\node.exe', 'x.js').set;
+  const cwd = 'C:\\work\\demo';
+  const other = (files, setting = 'copilot', opts = {}) => typedThroughOtherScript(setting, 'copilot', windows(files, { cwd, ...opts }));
+  const exe = { 'C:\\tools\\copilot.exe': '' };
+  const cmd = { [`${NPM}\\copilot.cmd`]: GOOD };
+  assert.equal(other(exe), false);
+  assert.equal(other(cmd), false);
+  assert.equal(other({ ...cmd, [`${NPM}\\copilot`]: '#!/bin/sh', [`${NPM}\\copilot.ps1`]: '' }), false, "npm's other two files");
+  assert.equal(other(exe, ''), false, 'unset');
+  assert.equal(other({}), true, 'found nowhere');
+  assert.equal(other({ [`${NPM}\\copilot.ps1`]: '' }), true, 'only a file that is not looked into');
+  // Each shell picks another file, so one that is not good is enough, wherever it is.
+  assert.equal(other({ ...exe, 'C:\\Windows\\copilot.bat': BAD }), true);
+  assert.equal(other({ ...exe, 'C:\\tools\\copilot.cmd': BAD }), true);
+  assert.equal(other({ ...cmd, [`${cwd}\\copilot.cmd`]: BAD }), true, 'cmd.exe looks in the folder first');
+  assert.equal(other({ ...cmd, [`${cwd}\\bin\\copilot.cmd`]: BAD }, 'copilot', { pathEnv: `${NPM};bin` }), true, 'a relative PATH entry');
+  assert.equal(other({ ...cmd, 'C:\\q d\\copilot.cmd': BAD }, 'copilot', { pathEnv: `${NPM};"C:\\q d"` }), true, 'one in quotes');
+  assert.equal(other({ ...exe, 'C:\\tools\\copilot.cmd': undefined }), true, 'one that cannot be read');
+  assert.equal(other({ ...exe, 'C:\\elsewhere\\copilot.cmd': BAD }), false, 'not on the PATH');
+  // With the session's folder gone, the terminal's is chosen.
+  assert.equal(other({ ...exe, 'C:\\home\\copilot.cmd': BAD }, 'copilot', { cwd: undefined, chooseCwd: () => 'C:\\home' }), true);
+  // By a path, with or without its ending, in quotes or not, and with options.
+  const spaced = { 'C:\\a (b)\\copilot.cmd': GOOD };
+  for (const setting of ['C:\\a (b)\\copilot.cmd', '"C:\\a (b)\\copilot.cmd"', '& "C:\\a (b)\\copilot"', "& 'C:\\a (b)\\copilot.cmd' --no-color --model x"]) {
+    assert.equal(other(spaced, setting), false, setting);
+    assert.equal(other({ 'C:\\a (b)\\copilot.cmd': BAD }, setting), true, setting);
+  }
+  assert.equal(other({ [`${cwd}\\bin\\copilot.cmd`]: GOOD }, '.\\bin\\copilot'), false);
+  assert.equal(other({ 'C:\\tools\\cp.exe': '' }, 'C:\\tools\\cp.exe C:\\x\\cli.mjs --flag'), false, 'a program that runs a script file');
+  // Another program or a shell starts it, or the shell has more to read in it than a name.
+  const all = { ...exe, 'C:\\tools\\npx.cmd': GOOD, 'C:\\tools\\pnpm.exe': '', 'C:\\tools\\cmd.exe': '', 'C:\\tools\\pwsh.exe': '' };
+  for (const setting of ['npx copilot', 'pnpm dlx copilot', 'cmd /c copilot', 'pwsh -Command copilot', '$env:X\\copilot', '%X%\\copilot', '~/copilot', 'copilot; rem', 'copilot & rem', 'copilot | more', 'copilot --x $y', 'copilot --x "%y%"', '"copilot', 'copilot\ncopilot', 'copilot --x mine.cmd', 'copilot help']) {
+    assert.equal(other(all, setting), true, setting);
+  }
+  assert.equal(other({}, 'npx copilot', { platform: 'linux' }), false, 'never off Windows');
 });
