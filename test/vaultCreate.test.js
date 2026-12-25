@@ -317,6 +317,48 @@ test('the PROTOCOL.md text matches the bundled server: its tools, their argument
   assert.ok(isHandoff({ body: handoff, author: 'a', at: '' }) || isHandoff(handoff), "core doesn't take the shape for a handoff");
 });
 
+test('the bundled server refuses and allows what the PROTOCOL.md text says it does', async () => {
+  const dir = folder();
+  await create(dir);
+  const server = await serve(dir);
+  try {
+    const call = async (name, args) => {
+      const r = await server.call(name, args);
+      return { ok: !r.isError, text: r.content[0].text, data: r.structuredContent };
+    };
+    const done = async (name, args) => {
+      const r = await call(name, args);
+      assert.ok(r.ok, `${name} ${JSON.stringify(args)}: ${r.text}`);
+      return r;
+    };
+    const agent = 'worker@x';
+    const move = (key, status) => call('vault_update_item', { key, status });
+    /** A new item `agent` has claimed and then moved to `status`. */
+    const held = async (status) => {
+      const { created } = (await done('vault_create_item', { project: 'DEMO', summary: 'Synthetic work' })).data;
+      await done('vault_claim', { key: created.key, agent });
+      await done('vault_update_item', { key: created.key, status });
+      return created.key;
+    };
+    for (const status of ['blocked', 'in_review']) {
+      const key = await held(status);
+      assert.ok(!(await call('vault_claim', { key, agent })).ok, `its holder claimed a ${status} item`);
+      assert.ok((await move(key, 'in_progress')).ok, `${status} can't be resumed`);
+    }
+    for (const [from, to] of [['blocked', 'done'], ['in_review', 'todo']]) {
+      const key = await held(from);
+      assert.ok(!(await move(key, to)).ok, `${from} went straight to ${to}`);
+      assert.ok((await move(key, 'in_progress')).ok && (await move(key, to)).ok, `${from} to ${to} by in_progress`);
+    }
+    assert.ok((await move(await held('in_review'), 'done')).ok, "an item in review can't be closed after its merge");
+    const { key } = (await done('vault_create_item', { project: 'DEMO', summary: 'Synthetic chore', cadence: 'weekly' })).data.created;
+    await done('vault_tick_item', { key });
+    assert.equal((await done('vault_get_item', { key })).data.item.status, 'todo', 'a tick retired the item');
+  } finally {
+    await server.close();
+  }
+});
+
 test('the PROTOCOL.md text names no person, machine path or private project', () => {
   assert.match(TEMPLATE.split('\n')[0], /^<!-- SessionsAI agent vault protocol, template \d+\./);
   for (const bad of [/[A-Za-z]:[\\/]/, /\/(Users|home)\//, /\bSA-|\bTV\b|\bSA\b/, /todo-vault/, new RegExp(`\\b${os.userInfo().username}\\b`, 'i')]) {
