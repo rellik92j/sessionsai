@@ -2785,7 +2785,9 @@ export default {
         assert(last.height > start.height + 80, `the short records are not over 80 px, so this proves nothing: ${JSON.stringify({ start, last })}`);
 
         // A new message after them is followed too.
+        let openCall;
         const next = await more('An answer in a new message.', () => {
+          openCall = log.tool(348, 'Bash', { command: 'npm run slow', description: 'Not answered yet' });
           log.user(350, 'One more question.');
           log.text(355, 'An answer in a new message.');
         });
@@ -2807,13 +2809,85 @@ export default {
         // Scrolled up, the reader is not moved: well up the page, and just past what counts as its end, in the message that
         // grows.
         await more('The last message is tall now.', () => log.text(360, `${filler(20)}\n\nThe last message is tall now.`));
+        const dot = () => onPage(() => document.getElementById('jump').classList.contains('has-new'));
+        /** Goes to the end, which clears the dot, then `by` px up from it. */
+        const readFrom = async (by) => {
+          await scrollUp(0);
+          await waitFor('the dot to clear at the end', async () => !(await dot()), 5_000);
+          await scrollUp(by);
+          assert(!(await dot()), 'scrolling up gave the new-messages dot');
+        };
         for (const back of [1500, 150]) {
-          await scrollUp(back);
+          await readFrom(back);
           const words = `Written with the reader ${back} px up.`;
           const r = await more(words, () => log.text(370, `${filler(5)}\n\n${words}`));
           sameMessage(r, 'the record');
           assert(r.now.top === r.before.top, `a growing reply moved a reader ${back} px from the end: ${JSON.stringify(r)}`);
+          assert(await dot(), `no new-messages dot for a text added ${back} px below the reader`);
         }
+
+        // A tool call added there gives the dot too. Its result filling in doesn't, nor does one in an earlier message,
+        // though both rows are open and get taller.
+        await readFrom(1500);
+        let lastCall;
+        const called = await more('List what is left', () => (lastCall = log.tool(380, 'Bash', { command: 'npm run left', description: 'List what is left' })));
+        sameMessage(called, 'the tool call');
+        assert(await dot(), 'no new-messages dot for a tool call added to the last message');
+        await readFrom(1500);
+        await onPage(() =>
+          document.querySelectorAll('.conversation details.tool:has(.status.pending)').forEach((d) => {
+            d.open = true;
+            d.dataset.touched = '';
+          }),
+        );
+        for (const [what, call] of [['the last message', lastCall], ['an earlier message', openCall]]) {
+          const words = `The result in ${what}.`;
+          const r = await more(words, () => log.result(385, call, words));
+          sameMessage(r, `a result in ${what}`);
+          assert(!(await dot()), `a result in ${what} gave the new-messages dot`);
+        }
+        // Nor does a call the reader has hidden.
+        await onPage(() => document.body.classList.add('hide-tools'));
+        await readFrom(1500);
+        await more('A call out of sight', () => log.tool(390, 'Bash', { command: 'npm run hidden', description: 'A call out of sight' }));
+        assert(!(await dot()), 'a tool call gave the new-messages dot while tool calls are hidden');
+        await onPage(() => document.body.classList.remove('hide-tools'));
+
+        // A reply whose thinking is logged first, and not shown, has an empty block until its first text or tool call,
+        // which gives the dot. The thinking alone doesn't.
+        const blocks = () => onPage(() => [...document.querySelectorAll('.conversation > .block')].map((b) => b.childElementCount));
+        for (const [what, words, first] of [
+          ['text', 'The whole answer.', () => log.text(410, 'The whole answer.')],
+          ['tool call', 'Look before answering', () => log.tool(410, 'Bash', { command: 'npm run look', description: 'Look before answering' })],
+        ]) {
+          await more(`Think first, then a ${what}.`, () => log.user(400, `Think first, then a ${what}.`));
+          await readFrom(1500);
+          const was = await blocks();
+          const from = log.lines.length;
+          log.assistant(405, [{ type: 'thinking', thinking: 'A thought that is not shown.', signature: '' }]);
+          log.flush(ctx.s, from);
+          await waitFor('the block of the hidden thinking', async () => (await blocks()).length > was.length, 20_000);
+          await pause(300);
+          const thought = await blocks();
+          assert(thought.length === was.length + 1 && thought.at(-1) === 0, `the thinking did not make one empty block, so this proves nothing: ${JSON.stringify({ was, thought })}`);
+          assert(!(await dot()), 'hidden thinking gave the new-messages dot');
+          await more(words, first);
+          assert((await blocks()).length === thought.length, `the ${what} did not go in the block of its thinking, so this proves nothing`);
+          assert(await dot(), `no new-messages dot for a reply's first ${what} after its hidden thinking`);
+        }
+
+        // A list drawn with other line breaks, as a blank line and a second item do, is still more of the same text. Claude
+        // Code's log never makes a text longer (VS Code Chat's does), so the page is sent the drawings itself.
+        const lastText = (md) =>
+          onPage((md) => {
+            const index = Number([...document.querySelectorAll('.conversation > .block')].at(-1).dataset.block);
+            const html = `<div class="msg assistant"><div class="msg-main"><div class="md">${md}</div></div></div>`;
+            window.dispatchEvent(new MessageEvent('message', { data: { type: 'update', patch: { blocks: [{ index, html }], length: index + 1 } } }));
+          }, md);
+        await lastText('<ul>\n<li>One</li>\n</ul>\n');
+        await readFrom(1500);
+        await lastText('<ul>\n<li>\n<p>One</p>\n</li>\n<li>\n<p>Two</p>\n</li>\n</ul>\n');
+        assert(await dot(), 'no new-messages dot for a second item after a blank line in a list');
 
         // A subagent run's tab, where the whole run is one reply, does the same.
         await (await page(ctx)).click(`.conversation .subagent-open[data-arg="${AGENT}"]`);
@@ -2843,6 +2917,7 @@ export default {
         const runUp = await runMore('The run goes on again.');
         sameMessage(runUp, "the run's next record");
         assert(runUp.now.top === runUp.before.top, `the growing run moved a reader 150 px from its end: ${JSON.stringify(runUp)}`);
+        assert(await dot(), "no new-messages dot in the run's tab");
       },
     },
     {

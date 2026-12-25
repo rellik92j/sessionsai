@@ -4169,6 +4169,7 @@
     const following = followsEnd();
     const talk = document.querySelector('.conversation');
     const height = talk?.getBoundingClientRect().height;
+    const last = u.patch && !following ? lastReply() : undefined;
     const added = u.patch ? patchBlocks(u.patch, u.fromLive) : 0;
     if (u.patch) {
       keepHooksOpen(document.body);
@@ -4201,10 +4202,48 @@
     // The header's own height doesn't count. A card's focused control that the reader could see stays in view.
     if (following) {
       if (added || Math.abs(talk?.getBoundingClientRect().height - height) >= 1) followToEnd(!!focusSeen && focusSeen === liveFocus());
-    } else if (added) {
+    } else if (added || (last && replyGrew(last))) {
       setNewBelow(true);
     }
     onScroll();
+  }
+
+  /** What a reply is made of, in order: its texts and tool calls (question and plan cards among them), and its other rows. */
+  function replyPieces(msg) {
+    const kinds = ['md', 'tool', 'logged-ask', 'logged-plan'];
+    return [...msg.querySelectorAll(':scope > .msg-main > :not(.msg-meta, .tool-group), :scope > .msg-main > .tool-group > .tool')].map((el) => {
+      const kind = kinds.find((k) => el.classList.contains(k)) ?? '';
+      // A call is known by its tool alone: its input and state can change once its result is in.
+      // White space counts as one space: a list is drawn with other line breaks once it has a blank line in it.
+      const text = kind === 'md' ? el.textContent.replace(/\s+/g, ' ').trimEnd() : kind === 'tool' ? el.querySelector('.tool-name')?.textContent : '';
+      return { el, kind, text };
+    });
+  }
+
+  /**
+   * The last message, when it is a reply: the block it is in, and its pieces. A last block with nothing in it is a reply
+   * with none yet: only its thinking is logged, which is hidden, and its first text or tool call goes in that block.
+   */
+  function lastReply() {
+    const block = [...document.querySelectorAll('.conversation > .block')].pop();
+    if (block && !block.querySelector(':scope > .msg, :scope > .divider.system')) return { index: block.dataset.block, pieces: [] };
+    const msg = [...document.querySelectorAll('.conversation > .block > .msg')].pop();
+    return msg?.matches('.assistant') ? { index: msg.parentElement.dataset.block, pieces: replyPieces(msg) } : undefined;
+  }
+
+  /**
+   * Whether an update added a text or a tool call at the end of `last` (a lastReply from before it), or more of its last
+   * text, that the reader can see. All it had must still be there, in order, so neither a result filling in nor another
+   * message taking its block counts. Nor does a tool call while tool calls are hidden.
+   */
+  function replyGrew({ index, pieces }) {
+    const msg = document.querySelector(`.conversation > .block[data-block="${index}"] > .msg.assistant`);
+    if (!msg) return false;
+    const now = replyPieces(msg);
+    const end = pieces.length - 1;
+    const more = (was, is) => was.kind === 'md' && is.text.length > was.text.length && is.text.startsWith(was.text);
+    const kept = pieces.every((p, i) => p.kind === now[i]?.kind && (p.text === now[i].text || (i === end && more(p, now[i]))));
+    return kept && now.some((p, i) => p.kind && p.el.getClientRects().length > 0 && (i > end || (i === end && more(pieces[i], p))));
   }
 
   /** Draws Session details afresh from `html`, keeping what the user had there: expanded lists, the keyboard, and rows held still. */
