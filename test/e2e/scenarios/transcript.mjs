@@ -2785,7 +2785,9 @@ export default {
         assert(last.height > start.height + 80, `the short records are not over 80 px, so this proves nothing: ${JSON.stringify({ start, last })}`);
 
         // A new message after them is followed too.
+        let openCall;
         const next = await more('An answer in a new message.', () => {
+          openCall = log.tool(348, 'Bash', { command: 'npm run slow', description: 'Not answered yet' });
           log.user(350, 'One more question.');
           log.text(355, 'An answer in a new message.');
         });
@@ -2807,13 +2809,49 @@ export default {
         // Scrolled up, the reader is not moved: well up the page, and just past what counts as its end, in the message that
         // grows.
         await more('The last message is tall now.', () => log.text(360, `${filler(20)}\n\nThe last message is tall now.`));
+        const dot = () => onPage(() => document.getElementById('jump').classList.contains('has-new'));
+        /** Goes to the end, which clears the dot, then `by` px up from it. */
+        const readFrom = async (by) => {
+          await scrollUp(0);
+          await waitFor('the dot to clear at the end', async () => !(await dot()), 5_000);
+          await scrollUp(by);
+          assert(!(await dot()), 'scrolling up gave the new-messages dot');
+        };
         for (const back of [1500, 150]) {
-          await scrollUp(back);
+          await readFrom(back);
           const words = `Written with the reader ${back} px up.`;
           const r = await more(words, () => log.text(370, `${filler(5)}\n\n${words}`));
           sameMessage(r, 'the record');
           assert(r.now.top === r.before.top, `a growing reply moved a reader ${back} px from the end: ${JSON.stringify(r)}`);
+          assert(await dot(), `no new-messages dot for a text added ${back} px below the reader`);
         }
+
+        // A tool call added there gives the dot too. Its result filling in doesn't, nor does one in an earlier message,
+        // though both rows are open and get taller.
+        await readFrom(1500);
+        let lastCall;
+        const called = await more('List what is left', () => (lastCall = log.tool(380, 'Bash', { command: 'npm run left', description: 'List what is left' })));
+        sameMessage(called, 'the tool call');
+        assert(await dot(), 'no new-messages dot for a tool call added to the last message');
+        await readFrom(1500);
+        await onPage(() =>
+          document.querySelectorAll('.conversation details.tool:has(.status.pending)').forEach((d) => {
+            d.open = true;
+            d.dataset.touched = '';
+          }),
+        );
+        for (const [what, call] of [['the last message', lastCall], ['an earlier message', openCall]]) {
+          const words = `The result in ${what}.`;
+          const r = await more(words, () => log.result(385, call, words));
+          sameMessage(r, `a result in ${what}`);
+          assert(!(await dot()), `a result in ${what} gave the new-messages dot`);
+        }
+        // Nor does a call the reader has hidden.
+        await onPage(() => document.body.classList.add('hide-tools'));
+        await readFrom(1500);
+        await more('A call out of sight', () => log.tool(390, 'Bash', { command: 'npm run hidden', description: 'A call out of sight' }));
+        assert(!(await dot()), 'a tool call gave the new-messages dot while tool calls are hidden');
+        await onPage(() => document.body.classList.remove('hide-tools'));
 
         // A subagent run's tab, where the whole run is one reply, does the same.
         await (await page(ctx)).click(`.conversation .subagent-open[data-arg="${AGENT}"]`);
@@ -2843,6 +2881,7 @@ export default {
         const runUp = await runMore('The run goes on again.');
         sameMessage(runUp, "the run's next record");
         assert(runUp.now.top === runUp.before.top, `the growing run moved a reader 150 px from its end: ${JSON.stringify(runUp)}`);
+        assert(await dot(), "no new-messages dot in the run's tab");
       },
     },
     {
