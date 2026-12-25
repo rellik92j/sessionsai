@@ -269,8 +269,8 @@ it back themselves.
 
 Nor does it collapse a view. The first scenario to set a vault folder while the extension is active opens the
 Agent Vault view, and it stays open for the scenarios after it. In a window 480 px high that leaves the list of sessions
-43 px, 40 of them under the project's sticky header, and no card can be clicked (SA-579). So a scenario that makes the
-window short calls `collapseVaultView` (in `chat.mjs`) first.
+43 px, less than one card, and the cards sat under the project's sticky header there until SA-595 (SA-579). So a scenario
+that makes the window short calls `collapseVaultView` (in `chat.mjs`) first.
 
 The reset also scrolls the workbench's box around each webview back to the top (`unscrollWebviews`). VS Code lays each
 webview's iframe in a `.webview-overlay-content` box over its view, and that box can scroll by a few pixels (4 in the
@@ -976,6 +976,7 @@ not count it.
 | `sidebar-search-filters` | `source:`, `file:`, `skill:`, `has:commits`, `has:pr`, `has:edits` and their `-` forms, and a filter with a word. |
 | `sidebar-search-help` | The ? button lists the filters, clicking one adds it to the box; Escape, the clear button and `/` behave. |
 | `sidebar-arrow-keys-scroll-the-list` | ArrowDown from the first header through up to 40 headers and cards, then ArrowUp back: the list scrolls to keep the focused one in view, and neither the sidebar page itself nor any box around a webview is left scrolled. Then `alpha-api` is opened and closed again by clicks, and ArrowDown on its header moves to the next item and ArrowUp comes back: a closed group leaves no hidden cards to step on (SA-102). |
+| `sidebar-short-window-cards` | In a window 480 px high (SA-595). With the Agent Vault view collapsed, the project's header sticks to the top of the list, as in the full window. With it open, the list is under 60 px: six ArrowDowns from the header and five ArrowUps each leave the focused card inside the list with nothing over it, a card scrolled to the top fills the list, and a mouse click on it opens its transcript. No box around a webview is left scrolled. |
 | `sidebar-click-opens-preview-tab` | A click opens a transcript in the preview tab (which offers Keep open) and the next click replaces it. |
 | `sidebar-double-click-keeps-tab` | A double-click gives the session a tab of its own; the next clicks use one preview tab beside it. |
 | `sidebar-keep-open-button` | Keep open in the transcript does the same. |

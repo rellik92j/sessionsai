@@ -298,7 +298,7 @@ async function typeFilter(frame, text) {
 
 /** The Agent Vault pane's header in the SessionsAI sidebar, and whether it says it is expanded. */
 export const vaultHeader = (ctx) => ctx.page.locator('.pane-header', { hasText: 'Agent Vault' }).first();
-const vaultExpanded = async (ctx) => (await vaultHeader(ctx).getAttribute('aria-expanded').catch(() => null)) === 'true';
+export const vaultExpanded = async (ctx) => (await vaultHeader(ctx).getAttribute('aria-expanded').catch(() => null)) === 'true';
 /**
  * Runs `fn()` with the Sessions view collapsed, so the Agent Vault view has the side bar's height. Beside it, the view
  * starts at VS Code's smallest height, where the long vault's list is too short for a heading and a whole row.
