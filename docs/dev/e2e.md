@@ -58,9 +58,16 @@ notification since the scenario began, with those already hidden, whether the wi
 keyboard, the tabs and any dialog. The vault's item scenarios add the item as its file has it (`onDisk`) and the
 edits the extension finished (`edits`). The screenshot and the line are from before the scenario's cleanup when it
 fails inside `withSetting`. A new helper whose `finally` changes what is on screen should do the same: call
-`await ctx.failed?.(err)` in a `catch` and throw the error again. The first call is the one kept. (SA-479.) The empty pane at the right of every screenshot, with
-only a maximize and a close button, is VS Code's secondary side bar, not an editor group. `E2E_KEEP=1` keeps the
-sandbox folder (settings, session logs, the events file) and prints its path.
+`await ctx.failed?.(err)` in a `catch` and throw the error again. The first call is the one kept. (SA-479.) The `FAIL`
+and `showed:` lines say `<sandbox>` for the run's sandbox folder, whose path holds the user's name. The other lines,
+the screenshot and the events file can still have it, so check those before sharing them. The empty pane at the right
+of every screenshot, with only a maximize and a close button, is VS Code's secondary side bar, not an editor group.
+`E2E_KEEP=1` keeps the sandbox folder (settings, session logs, the events file) and prints its path.
+
+A workbench page that stops answering cannot hold the run. The notification recorder and the reset before a scenario
+have 20 seconds each, the scenario 90, and the Escape press after a failure 20 more. A scenario that finds the page
+like that fails by name. When the Escape press gets no answer either, the run stops there with a failing
+`harness/page-answers` result that names the scenario and says how many were not run. (SA-549.)
 
 Each run's sandbox is a `run-*` folder in `%LOCALAPPDATA%\sessionsai-e2e\sandboxes` on Windows and
 `~/.cache/sessionsai-e2e/sandboxes` elsewhere, beside the VS Code download, and the run removes it when it ends. It is
