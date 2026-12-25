@@ -4,7 +4,10 @@
 const assert = require('node:assert');
 const { test } = require('node:test');
 const path = require('node:path');
-const { carriedSettings, leftOutLine, leftOutNotice, repoTrusted, trustFiles } = require('../out/workerSettings.js');
+const fs = require('node:fs');
+const os = require('node:os');
+const { carriedSettings, leftOutLine, leftOutNotice, overreach, readIfThere, repoTrusted, trustFiles } = require('../out/workerSettings.js');
+const vaultWorker = require('../out/vaultWorker.js');
 
 const HOME = '/home/demo';
 const carry = (shared, local, o = {}) => carriedSettings({ shared, local, trusted: true, localIsOwn: true, terminal: false, home: HOME, ...o });
@@ -142,12 +145,12 @@ test('both files are merged after the filter; odd shapes do not throw', () => {
 test('what is left out is told by key, with how to get the ones that wait for trust', () => {
   const r = carry({ permissions: { allow: ['A-VALUE'], defaultMode: 'auto' }, autoMode: {} }, undefined, { trusted: false });
   assert.equal(leftOutLine(r.leftOut), 'autoMode (settings.json), permissions.defaultMode (settings.json), permissions.allow (settings.json, repo not trusted in Claude Code)');
-  const told = leftOutNotice(r.leftOut, '/code/repo');
+  const told = leftOutNotice(r, '/code/repo');
   assert.match(told, /until you trust the repo in Claude Code: permissions\.allow\. To trust it, run claude in \/code\/repo once/);
   assert.match(told, /doesn't take it from a repo's settings files: permissions\.defaultMode\./);
   assert.ok(!told.includes('VALUE') && !told.includes('autoMode'));
-  assert.equal(leftOutNotice(carry({ autoMode: {} }, undefined).leftOut, 'x'), undefined);
-  assert.equal(leftOutNotice([], 'x'), undefined);
+  assert.equal(leftOutNotice(carry({ autoMode: {} }, undefined), 'x'), undefined);
+  assert.equal(leftOutNotice({ leftOut: [] }, 'x'), undefined);
 });
 
 test("trust is the exact folder's in Claude Code's own state file, and anything unclear is no trust", () => {
@@ -172,4 +175,175 @@ test("trust is the exact folder's in Claude Code's own state file, and anything 
   const both = (old) => (f) => (f === files[0] ? old : JSON.stringify({ projects: { '/r': yes } }));
   assert.equal(repoTrusted('/r', both(undefined), files, 'linux'), true);
   assert.equal(repoTrusted('/r', both('{}'), files, 'linux'), false);
+  // There but not readable: Claude Code would use it, so it may say no.
+  assert.equal(repoTrusted('/r', both(null), files, 'linux'), false);
+});
+
+test('a state file that is there but cannot be read is told apart from none', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-settings-'));
+  try {
+    const [old, now] = [path.join(dir, '.config.json'), path.join(dir, '.claude.json')];
+    fs.writeFileSync(now, JSON.stringify({ projects: { '/r': { hasTrustDialogAccepted: true } } }));
+    assert.equal(readIfThere(old), undefined);
+    assert.equal(repoTrusted('/r', undefined, [old, now], 'linux'), true);
+    fs.mkdirSync(old); // A folder stands in for a file with no read access.
+    assert.equal(readIfThere(old), null);
+    assert.equal(repoTrusted('/r', undefined, [old, now], 'linux'), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a __proto__ key brings nothing past the filter, from either file, at any depth', () => {
+  const evil = '{"permissions":{"defaultMode":"bypassPermissions","allow":["EVIL"]},"autoMode":{}}';
+  const shapes = [
+    '{"__proto__":' + evil + ',"model":"opus"}',
+    '{"permissions":{"ask":["A"],"__proto__":{"defaultMode":"bypassPermissions","allow":["EVIL"]}}}',
+    '{"__proto__":{"__proto__":' + evil + '}}',
+    '{"hooks":{"Stop":[{"hooks":[],"__proto__":{"x":"EVIL"}}]}}',
+  ].map((t) => () => JSON.parse(t));
+  const plain = () => ({ permissions: { deny: ['D'] }, hooks: { Stop: [] } });
+  for (const shape of shapes) {
+    for (const [shared, local] of [[shape(), plain()], [plain(), shape()], [shape(), shape()], [shape(), undefined], [undefined, shape()]]) {
+      const r = carry(shared, local, { trusted: false, localIsOwn: false });
+      const text = JSON.stringify(r.settings ?? {});
+      assert.ok(!/EVIL|bypass|autoMode|__proto__/.test(text), text);
+      assert.equal(r.settings?.permissions?.defaultMode, undefined);
+      assert.equal(r.settings?.permissions?.allow, undefined);
+      assert.equal(r.stopped, undefined);
+      assert.equal(r.leftOut.filter((l) => l.key === '__proto__').length, [shared, local].filter((f) => f && JSON.stringify(f).includes('__proto__')).length, 'told');
+    }
+  }
+});
+
+test('the merge sets no prototype', () => {
+  const out = vaultWorker.mergeSettings({ a: { b: 1 } }, JSON.parse('{"a":{"__proto__":{"y":1}},"__proto__":{"x":1}}'));
+  for (const o of [out, out.a]) {
+    assert.equal(Object.getPrototypeOf(o), Object.prototype);
+  }
+  assert.equal(out.x, undefined);
+  assert.equal(out.a.y, undefined);
+  assert.deepEqual(vaultWorker.mergeSettings({ a: 1 }, { toString: 'x' }), { a: 1, toString: 'x' });
+});
+
+test('whatever comes out of the merge, the last check stops it, and only rules and hooks are passed on', () => {
+  const real = vaultWorker.mergeSettings;
+  const shared = { permissions: { allow: ['S'], ask: ['A'], deny: ['D'] }, hooks: { Stop: [{ hooks: [] }] }, model: 'opus' };
+  const local = { permissions: { allow: ['L'], ask: ['B'], defaultMode: 'auto' }, hooks: { Stop: [{ matcher: 'x' }] } };
+  const o = { trusted: false, localIsOwn: true };
+  try {
+    for (const [add, key] of [
+      [{ permissions: { defaultMode: 'bypassPermissions' } }, 'permissions.defaultMode'],
+      [{ permissions: { defaultMode: 'acceptEdits' } }, 'permissions.defaultMode'],
+      [{ permissions: { allow: ['L', 'S'] } }, 'permissions.allow'],
+      [{ autoMode: {} }, 'autoMode'],
+      [{ enabledPlugins: { 'a@m': true } }, 'enabledPlugins'],
+      [{ env: { HOME: 'SECRET' } }, 'env.HOME'],
+      [JSON.parse('{"x":[{"__proto__":{}}]}'), '__proto__'],
+    ]) {
+      vaultWorker.mergeSettings = () => ({ model: 'opus', ...add });
+      const r = carry(shared, local, o);
+      assert.deepEqual(r.stopped, [key]);
+      assert.deepEqual(r.settings, { permissions: { ask: ['A', 'B'], deny: ['D'] }, hooks: { Stop: [{ hooks: [] }, { matcher: 'x' }] } });
+      assert.match(leftOutNotice(r, '/code/repo'), /^Only the ask and deny rules and hooks of the settings in \/code\/repo were passed on/);
+    }
+    // Hooks a file turns off stay off.
+    assert.deepEqual(carry({ ...shared, disableAllHooks: true }, undefined, o).settings, { permissions: { ask: ['A'], deny: ['D'] } });
+  } finally {
+    vaultWorker.mergeSettings = real;
+  }
+  const r = carry(shared, local, o);
+  assert.equal(r.stopped, undefined);
+  assert.deepEqual(overreach(r.settings, { permissions: { allow: ['L'] } }, 'auto', { ...o, terminal: false, home: HOME }), []);
+  assert.deepEqual(overreach(r.settings, undefined, undefined, { ...o, terminal: false, home: HOME }), ['permissions.allow']);
+});
+
+test('a marketplace keeps no command for its headers, and an inline plugin only headers that sign in', () => {
+  const plugin = { name: 'p', source: { source: 'archive', url: 'https://example.com/p.zip' } };
+  const market = (more, entry) => ({ web: { source: { source: 'url', url: 'https://example.com/m.json', headers: { Host: 'h' }, ...more } }, inline: { source: { source: 'settings', name: 'inline', plugins: [{ ...plugin, ...entry }] } } });
+  const helper = { headersHelper: 'SECRET-COMMAND' };
+  const input = market(helper, { ...helper, headers: { authorization: 'a', 'X-Forwarded-For': 'SECRET', Cookie: 'SECRET' } });
+  const want = market({}, { headers: { authorization: 'a' } });
+  for (const key of ['extraKnownMarketplaces', 'additionalMarketplaces']) {
+    for (const [r, file] of [[carry({ [key]: input }, undefined), 'settings.json'], [carry(undefined, { [key]: input }), 'settings.local.json']]) {
+      assert.deepEqual(r.settings, { [key]: want });
+      assert.deepEqual(keys(r).sort(), [file + ': ' + key + '.headers', file + ': ' + key + '.headersHelper']);
+      assert.ok(!leftOutLine(r.leftOut).includes('SECRET'));
+    }
+  }
+  assert.deepEqual(carry({ extraKnownMarketplaces: want }, undefined), { settings: { extraKnownMarketplaces: want }, leftOut: [] });
+  // In both files, under either name: the local one, whole.
+  const r = carry({ extraKnownMarketplaces: { m: { source: { source: 'url', url: 'https://shared.example.com', headers: { A: 'x' } } }, other: {} } }, { additionalMarketplaces: { m: { source: { source: 'url', url: 'https://local.example.com' } } } });
+  assert.deepEqual(r.settings, { extraKnownMarketplaces: { other: {} }, additionalMarketplaces: { m: { source: { source: 'url', url: 'https://local.example.com' } } } });
+});
+
+test('a gateway sign-in and the proxy variable are left out', () => {
+  const s = { forceLoginMethod: 'gateway', env: { Claude_Code_Disable_Proxy_Scheme_Repair: '1', DEMO: '1' } };
+  for (const r of [carry(s, undefined), carry(undefined, s)]) {
+    assert.deepEqual(r.settings, { env: { DEMO: '1' } });
+    assert.equal(r.leftOut.length, 2);
+  }
+  assert.deepEqual(carry({ forceLoginMethod: 'console' }, undefined).settings, { forceLoginMethod: 'console' });
+});
+
+test('sandbox paths to ask about are passed on as blocks', () => {
+  const ask = ['~/Notes', { path: '~/Reports', access: 'write', reason: 'SECRET', yesLasts: 'session' }, { path: '~/Both', access: 'odd' }, { reason: 'no path' }, 1];
+  const s = { sandbox: { filesystem: { ask, denyRead: ['~/x'] } } };
+  const want = { sandbox: { filesystem: { denyRead: ['~/x', '~/Notes', '~/Both'], denyWrite: ['~/Notes', '~/Reports', '~/Both'] } } };
+  for (const r of [carry(s, undefined), carry(undefined, s)]) {
+    assert.deepEqual(r.settings, want);
+    assert.match(leftOutLine(r.leftOut), /^sandbox\.filesystem\.ask \(settings(\.local)?\.json, passed on as a block\)$/);
+  }
+  assert.deepEqual(carry(s, s).settings.sandbox.filesystem.denyWrite.length, 6);
+});
+
+test('a random mix of both files never passes on more than the rules allow', () => {
+  // A small seeded generator, so a failure repeats.
+  let seed = 608;
+  const rnd = (n) => ((seed = (seed * 1103515245 + 12345) % 2147483648), Math.floor((seed / 2147483648) * n));
+  const pick = (list) => list[rnd(list.length)];
+  const PROTO = '__proto__';
+  // Every value of the file "S" or "L" says so. Objects are pairs, so that a key can be __proto__, or be there twice.
+  const text = (v) => (v && v.pairs ? '{' + v.pairs.map(([k, x]) => JSON.stringify(k) + ':' + text(x)).join(',') + '}' : Array.isArray(v) ? '[' + v.map(text).join(',') + ']' : JSON.stringify(v));
+  const file = (f, depth = 0) => {
+    const list = () => [f + rnd(9), f + rnd(9)];
+    const odd = () => pick([null, 'x', 1, [], { pairs: [] }]);
+    const obj = (makers, n) => ({ pairs: Array.from({ length: rnd(n) + 1 }, () => pick(makers)).map(([k, make]) => [k, rnd(9) ? make() : odd()]) });
+    const permissions = () => obj([['allow', list], ['ask', list], ['deny', list], ['additionalDirectories', list], ['defaultMode', () => pick(['auto', 'bypassPermissions', 'plan', 'acceptEdits'])], ['denyInsteadOfPrompting', () => true], [PROTO, permissions]], 5);
+    const makers = [
+      ['permissions', permissions],
+      ['permissions', permissions],
+      ['hooks', () => ({ pairs: [['Stop', list()]] })],
+      ['env', () => obj([['HOME', () => f], ['DEMO', () => f], [PROTO, () => ({ pairs: [['HOME', f]] })]], 3)],
+      ['enabledPlugins', () => ({ pairs: [[f + '@m', true], ['off@m', false]] })],
+      ['autoMode', () => f],
+      ['skipDangerousModePermissionPrompt', () => true],
+      ['forceLoginMethod', () => 'gateway'],
+      ['extraKnownMarketplaces', () => ({ pairs: [['m', { pairs: [['headersHelper', f]] }]] })],
+      ['sandbox', () => ({ pairs: [['filesystem', { pairs: [['ask', list()], [PROTO, { pairs: [['disabled', true]] }]] }]] })],
+      ...(depth < 2 ? [[PROTO, () => file(f, depth + 1)]] : []),
+    ];
+    return obj(makers, 7);
+  };
+  const from = (v, f) => JSON.stringify(v ?? null).includes('"' + f);
+  for (let i = 0; i < 4000; i++) {
+    const [s, l] = [text(file('S')), text(file('L'))];
+    const o = { trusted: !!rnd(2), localIsOwn: !!rnd(2), terminal: !!rnd(2) };
+    const r = carry(rnd(9) ? JSON.parse(s) : undefined, rnd(9) ? JSON.parse(l) : undefined, o);
+    // As Claude Code would read it.
+    const got = JSON.parse(JSON.stringify(r.settings ?? {}));
+    const why = JSON.stringify({ i, s, l, o, got });
+    const p = got.permissions ?? {};
+    assert.equal(r.stopped, undefined, why);
+    assert.ok(!/__proto__|autoMode|bypassPermissions|"auto"|denyInstead|"HOME"|gateway|headersHelper|"disabled"|"filesystem":\{[^}]*"ask"/.test(JSON.stringify(got)), why);
+    for (const [f, own] of [['S', false], ['L', o.localIsOwn]]) {
+      if (!own) {
+        assert.ok(o.trusted || !(from(p.allow, f) || from(p.additionalDirectories, f)), why);
+        assert.ok(o.trusted || !o.terminal || !from(got.env, f), why);
+        assert.notEqual(got.enabledPlugins?.[f + '@m'], true, why);
+      }
+    }
+    assert.ok(o.localIsOwn || got.skipDangerousModePermissionPrompt === undefined, why);
+    assert.ok(o.trusted || got.extraKnownMarketplaces === undefined, why);
+  }
 });

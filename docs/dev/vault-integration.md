@@ -581,6 +581,11 @@ Worker passes them with `--settings`. It takes more from there than from the fil
 (`src/workerSettings.ts`) leaves out first what it would not take from the files. It is the only way from the two files to
 `--settings`; a new start must go through it.
 
+It works in three steps: `__proto__` keys go from both files, each file is filtered, and the merged JSON is checked against
+the same rules (`overreach`), with the user's own `settings.local.json` as the only source for what only that file can
+give. If the check finds anything, only `ask` and `deny` rules and hooks are passed. So a new rule belongs in the tables or in
+`filtered`, which both steps use.
+
 Run with Claude Code 2.1.357 on Windows on 2026-12-25 (`initialize` and `get_settings` only, an empty
 `CLAUDE_CONFIG_DIR`, throwaway repos, no login, no turn). `current_permission_mode`:
 
@@ -595,10 +600,18 @@ Run with Claude Code 2.1.357 on Windows on 2026-12-25 (`initialize` and `get_set
   `C:/Real/Case` counts: not backslashes, a small drive letter, another case or a parent folder. A `.config.json` in
   Claude Code's config folder is read instead when it is there.
 - **`settings.local.json`** needs no trust, unless Git tracks it: then its allow rules are held as `settings.json`'s are.
+  Git is asked in the repo and in `.claude`, which can be a repo of its own. The answer holds for the text it was asked
+  about; changed text counts as the repo's until Git has answered again. Not covered: a pull that is writing the file at the
+  moment of the question, before Git's index has it.
 - **`env`.** With `--debug-file`, Claude Code names each variable it ignores in a repo's file, also ones its docs leave out.
   The names in `workerSettings.ts` are those, from a file with every variable in its environment variables reference, and
   the documented families. Update them the same way.
-- **From the docs only:** every other key (the Scope column of its settings reference).
+- **From the docs only:** every other key (the Scope column of its settings reference, and the text under a key).
+- **`sandbox.filesystem.ask`** goes as `denyRead` and `denyWrite`. Approving an entry of `--settings` also gives write access,
+  one of a repo's file doesn't, and no field of an entry says which. Claude Code can't ask in Chat here anyway.
+- **Marketplaces.** The docs name only examples of the headers dropped from a repo's inline plugin entries, so the ones that
+  sign in are listed instead. A `headersHelper` of a repo's file runs without credential variables, one of `--settings` with
+  them, so none is passed.
 
 Still passed on, since whether Claude Code ignores it in a repo's file depends on the user's or the organization's other
 settings: the sandbox entries it drops under `network.strictAllowlist`, `network.allowManagedDomainsOnly` or a managed

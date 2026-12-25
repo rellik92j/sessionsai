@@ -13,7 +13,7 @@ import {
   worktreeName,
 } from './vaultWorker';
 import { normalizePath } from './format';
-import { carriedSettings, LeftOut, leftOutLine, leftOutNotice } from './workerSettings';
+import { carriedSettings, Carried, leftOutLine, leftOutNotice } from './workerSettings';
 import type { UsageLimits } from './usageLimits';
 import { withSlowNotice } from './vaultItemEdits';
 import { recordedVault, RecordedVault } from './workerWorktrees';
@@ -325,11 +325,13 @@ export class WorkerStarter {
     // In the repo itself Claude Code reads its own settings; only a worktree needs them passed.
     const carry = cwd !== where.repo;
     const how = settings.startIn;
-    const localIsOwn = carry && (await this.localIsOwn(where.repo));
+    // Whether settings.local.json is the user's own is known only for the text git was asked about: a pull can put another
+    // file in its place while the tab is open. Other text counts as the repo's, and git is asked for the next process.
+    let asked = carry ? await this.askLocal(where.repo) : { own: false };
+    let asking = false;
     let logged = '';
-    const carried = (): { settings: Record<string, unknown> | undefined; leftOut: LeftOut[] } => {
-      const read = (f: string) => {
-        const text = d.readFile(path.join(settingsDir, f));
+    const carried = (): Carried => {
+      const read = (f: string, text: string | undefined) => {
         if (text === undefined) {
           return undefined;
         }
@@ -340,17 +342,29 @@ export class WorkerStarter {
           return undefined;
         }
       };
+      const texts = ['settings.json', 'settings.local.json'].map((f) => d.readFile(path.join(settingsDir, f)));
+      const known = texts[1] === asked.text;
+      if (!known && !asking) {
+        asking = true;
+        void this.askLocal(where.repo).then((a) => {
+          asked = a;
+          asking = false;
+        });
+      }
       // Trust is read each time too: the user may give it, or take it back, between two processes.
       const got = carriedSettings({
-        shared: read('settings.json'),
-        local: read('settings.local.json'),
+        shared: read('settings.json', texts[0]),
+        local: read('settings.local.json', texts[1]),
         trusted: d.trusted(where.repo),
-        localIsOwn,
+        localIsOwn: known && asked.own,
         terminal: how === 'terminal',
       });
-      const line = leftOutLine(got.leftOut);
+      const line = [
+        got.leftOut.length ? `left out of the settings of ${where.repo}: ${leftOutLine(got.leftOut)}.` : '',
+        got.stopped ? `only ask and deny rules and hooks of ${where.repo} are passed on, since the last check found: ${got.stopped.join(', ')}.` : '',
+      ].filter(Boolean).join(' ');
       if (line && line !== logged) {
-        d.log(`Start a worker on ${key}: left out of the settings of ${where.repo}: ${line}.`);
+        d.log(`Start a worker on ${key}: ${line}`);
       }
       logged = line;
       return got;
@@ -408,7 +422,7 @@ export class WorkerStarter {
     if (relative.length) {
       parts.push(`${relative.length === 1 ? 'A hook' : `${relative.length} hooks`} in ${settingsDir} with a relative command won't run there.`);
     }
-    const notice = first && leftOutNotice(first.leftOut, where.repo);
+    const notice = first && leftOutNotice(first, where.repo);
     if (notice && !this.toldLeftOut.has(notice)) {
       this.toldLeftOut.add(notice);
       parts.push(notice);
@@ -439,25 +453,31 @@ export class WorkerStarter {
   }
 
   /**
-   * Whether `repo`'s `.claude/settings.local.json` is the user's own, which git does not track and no link leads to:
-   * Claude Code takes any other for the repo's (SA-608). Asked once per start, so one that is not there yet, and could
-   * come with a pull, is not.
+   * The text of `repo`'s `.claude/settings.local.json`, and whether it is the user's own, which git does not track and no
+   * link leads to: Claude Code takes any other for the repo's (SA-608). The text is read before git is asked, so the
+   * answer is never for a file that came later. Git is asked in the repo and in `.claude`, which can be a repo of its own (a
+   * submodule, a nested clone). There it is told to use neither a bare repo nor a file watcher, since the repo's files
+   * could make up both, and git would run the watcher they name.
    */
-  private async localIsOwn(repo: string): Promise<boolean> {
+  private async askLocal(repo: string): Promise<{ text?: string; own: boolean }> {
     const d = this.deps;
     const dir = path.join(repo, '.claude');
-    if (d.readFile(path.join(dir, 'settings.local.json')) === undefined) {
-      return false;
+    const text = d.readFile(path.join(dir, 'settings.local.json'));
+    if (text === undefined) {
+      return { own: false };
     }
     const [root, real] = [d.realFolder(repo), d.realFolder(dir)];
     if (!root || !real || normalizePath(real) !== normalizePath(path.join(root, '.claude'))) {
-      return false;
+      return { text, own: false };
     }
     try {
-      return !(await d.git(['ls-files', '--', ':(top,icase).claude/settings.local.json'], repo)).trim();
+      const tracked =
+        (await d.git(['ls-files', '--', ':(top,icase).claude/settings.local.json'], repo)) +
+        (await d.git(['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', 'ls-files', '--', ':(icase)settings.local.json'], dir));
+      return { text, own: !tracked.trim() };
     } catch (err) {
       d.log(`Start a worker: git could not say whether it tracks settings.local.json, so it counts as the repo's: ${message(err)}`);
-      return false;
+      return { text, own: false };
     }
   }
 

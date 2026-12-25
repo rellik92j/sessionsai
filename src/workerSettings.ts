@@ -1,5 +1,7 @@
+import { readFileSync } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { isDeepStrictEqual } from 'util';
 import { parseSettings } from './claudeSettings';
 import { launchFolder } from './launchFolder';
 import { mergeSettings } from './vaultWorker';
@@ -8,7 +10,8 @@ import { mergeSettings } from './vaultWorker';
  * What a worker is given of its repo's `.claude/settings.json` and `settings.local.json` (SA-608). Claude Code does not
  * load them in a worktree, so SessionsAI passes them with `--settings`, and Claude Code takes more from there than from
  * a repo's own files: there it treats them as the user's. So what it would not take from the repo's files is left out
- * first, by `carriedSettings`, the only way from the two files to `--settings`.
+ * first, by `carriedSettings`, the only way from the two files to `--settings`. It filters each file, puts them together,
+ * and then checks the very JSON it passes against the same rules, whatever the filter and the merge did (`overreach`).
  *
  * The rules are Claude Code's own, from https://code.claude.com/docs/en/settings-reference (the Scope of each key) and
  * /permissions ("Project allow rules and workspace trust"), read 2026-12-25, and for `env` also from the warnings
@@ -28,6 +31,16 @@ export interface LeftOut {
   key: string;
   /** It would be passed on if the user had trusted the repo in Claude Code. */
   untilTrusted?: boolean;
+  /** It is passed on as a plain block instead. */
+  asBlock?: boolean;
+}
+
+export interface Carried {
+  /** What to pass with `--settings`; undefined for nothing. */
+  settings: Json | undefined;
+  leftOut: LeftOut[];
+  /** The keys the last check stopped, when it did: then `settings` has only `ask` and `deny` rules and hooks. */
+  stopped?: string[];
 }
 
 export interface CarryInput {
@@ -95,6 +108,8 @@ const SOME_VALUES: ReadonlyArray<[string, Keep]> = [
   ['crossSessionInbound', (v) => v === 'refuse'],
   // A self-hosted environment.
   ['remote.defaultEnvironmentId', (v) => typeof v === 'string' && !v.startsWith('ccpool_')],
+  // `gateway` counts as unset in a repo's file.
+  ['forceLoginMethod', (v) => v === 'claudeai' || v === 'console'],
 ];
 
 /** `User, local, or managed`: not for a file the repo supplies. */
@@ -109,7 +124,8 @@ const AFTER_TRUST: ReadonlyArray<[string, Keep?]> = [
 ];
 
 /** Taken from either file, the user's own too, once the repo is trusted. */
-const AFTER_TRUST_ANY = ['extraKnownMarketplaces', 'additionalMarketplaces', 'attributionProject'];
+const MARKETPLACES = ['extraKnownMarketplaces', 'additionalMarketplaces'];
+const AFTER_TRUST_ANY = [...MARKETPLACES, 'attributionProject'];
 
 /**
  * In a terminal, Claude Code uses these from a repo's file only after its trust question, but those of `--settings` at
@@ -131,7 +147,7 @@ const ENV_NAMES = new Set(
     'OTEL_LOG_MANAGED_SETTINGS OTEL_LOG_RAW_API_BODIES OTEL_RESOURCE_INCLUDE_HOST ' +
     // How Claude Code starts, signs in and syncs.
     'CCR_FORCE_BUNDLE CLAUDE_CODE_AUTOMOUNT_ROOTS CLAUDE_CODE_BASH_EDIT_DIFF CLAUDE_CODE_DISABLE_ATTACHMENTS CLAUDE_CODE_DISABLE_BG_STABLE_PATH ' +
-    'CLAUDE_CODE_DISABLE_EARLY_KEY_GUARD CLAUDE_CODE_DISABLE_FILE_MENTIONS CLAUDE_CODE_DISABLE_POLICY_SKILLS CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION ' +
+    'CLAUDE_CODE_DISABLE_EARLY_KEY_GUARD CLAUDE_CODE_DISABLE_FILE_MENTIONS CLAUDE_CODE_DISABLE_POLICY_SKILLS CLAUDE_CODE_DISABLE_PROXY_SCHEME_REPAIR CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION ' +
     'CLAUDE_CODE_ENABLE_DEPRECATED_ADVISOR CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_EXPERIMENTAL_CODE_MODE CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS ' +
     'CLAUDE_CODE_MCP_STARTUP_WAIT_MS CLAUDE_CODE_MCP_TOOL_DISCOVERY CLAUDE_CODE_OAUTH_CLIENT_ID CLAUDE_CODE_OAUTH_REFRESH_TOKEN ' +
     'CLAUDE_CODE_OAUTH_SCOPES CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_PLUGIN_CACHE_DIR CLAUDE_CODE_PLUGIN_DIRS CLAUDE_CODE_PLUGIN_DIR_WATCH ' +
@@ -196,6 +212,83 @@ function readable(entry: unknown, home: string): boolean {
   });
 }
 
+/**
+ * The headers of an inline plugin entry that sign in. Claude Code drops those that route a request or name the client from
+ * a repo's file, by a list its docs give only examples of, so only these are passed on.
+ */
+const SIGN_IN_HEADERS = /^(authorization|x-api-key|private-token|job-token|deploy-token|x-jfrog-art-api)$/i;
+
+/**
+ * A marketplace of a repo's file with what Claude Code takes from there only: no `headersHelper` anywhere, since it runs
+ * one from a repo's file without the environment variables that look like credentials but one from `--settings` with
+ * them, and in inline plugin entries only headers that sign in.
+ */
+function plainMarketplace(value: unknown, gone: (what: string) => void, inPlugins = false): unknown {
+  if (Array.isArray(value)) {
+    return value.map((v) => plainMarketplace(v, gone, inPlugins));
+  }
+  if (!isObject(value)) {
+    return value;
+  }
+  const kept = Object.entries(value).flatMap(([k, v]): Array<[string, unknown]> => {
+    if (k === 'headersHelper') {
+      gone(k);
+      return [];
+    }
+    if (k === 'headers' && inPlugins) {
+      const headers = Object.entries(isObject(v) ? v : {}).filter(([n]) => SIGN_IN_HEADERS.test(n));
+      if (!isObject(v) || headers.length < Object.keys(v).length) {
+        gone(k);
+      }
+      return headers.length ? [[k, Object.fromEntries(headers)]] : [];
+    }
+    return [[k, plainMarketplace(v, gone, inPlugins || k === 'plugins')]];
+  });
+  return Object.fromEntries(kept);
+}
+
+/**
+ * The sandbox's `filesystem` with its `ask` entries as `denyRead` and `denyWrite` ones. Approving an entry of
+ * `--settings` also lets commands write there, which one of a repo's file does not, and nothing in the entry can say so.
+ * A block gives no more, and is what an entry is in Chat here anyway, where Claude Code cannot ask.
+ */
+function askAsDeny(fs: unknown): unknown {
+  if (!isObject(fs) || !Object.hasOwn(fs, 'ask')) {
+    return fs;
+  }
+  const { ask, ...others } = fs;
+  const read: string[] = [];
+  const write: string[] = [];
+  for (const e of Array.isArray(ask) ? (ask as unknown[]) : []) {
+    const at = isObject(e) ? e.path : e;
+    if (typeof at === 'string') {
+      write.push(at);
+      if (!isObject(e) || e.access !== 'write') {
+        read.push(at);
+      }
+    }
+  }
+  const joined = (key: string, more: string[]) => (more.length ? { [key]: [...(Array.isArray(others[key]) ? (others[key] as unknown[]) : []), ...more] } : {});
+  return { ...others, ...joined('denyRead', read), ...joined('denyWrite', write) };
+}
+
+/** A key JSON can hold as any other, but that sets an object's prototype when it is assigned. No setting has the name. */
+const PROTO = '__proto__';
+
+/** `value`, copied, without a `__proto__` at any depth; `gone` is told of each. */
+function withoutProto(value: unknown, gone: () => void): unknown {
+  if (Array.isArray(value)) {
+    return value.map((v) => withoutProto(v, gone));
+  }
+  if (!isObject(value)) {
+    return value;
+  }
+  if (Object.hasOwn(value, PROTO)) {
+    gone();
+  }
+  return Object.fromEntries(Object.entries(value).filter(([k]) => k !== PROTO).map(([k, v]) => [k, withoutProto(v, gone)]));
+}
+
 /** `settings` without the value at `path`, unless `keep` allows it; `gone` is told when it went. No input is changed. */
 function without(settings: Json, dotted: string[], keep: Keep | undefined, gone: () => void): Json {
   const [key, ...rest] = dotted;
@@ -232,9 +325,9 @@ function changed(settings: Json, dotted: string[], change: (value: unknown) => u
 /** One file's settings as Claude Code itself would take them from a repo, and what is left out. */
 function filtered(file: SettingsFileName, input: Json, own: boolean, o: CarryInput, leftOut: LeftOut[]): Json {
   let out = input;
-  const gone = (key: string, untilTrusted = false) => {
+  const gone = (key: string, untilTrusted = false, asBlock = false) => {
     if (!leftOut.some((l) => l.file === file && l.key === key)) {
-      leftOut.push({ file, key, ...(untilTrusted ? { untilTrusted } : {}) });
+      leftOut.push({ file, key, ...(untilTrusted ? { untilTrusted } : {}), ...(asBlock ? { asBlock } : {}) });
     }
   };
   const drop = (key: string, keep?: Keep, untilTrusted = false) => {
@@ -277,6 +370,24 @@ function filtered(file: SettingsFileName, input: Json, own: boolean, o: CarryInp
     }
   }
   names('env', envKept, true);
+  for (const key of MARKETPLACES) {
+    out = changed(out, [key], (all) => {
+      let lost = false;
+      const told = (what: string) => {
+        lost = true;
+        gone(`${key}.${what}`);
+      };
+      const plain = isObject(all) ? Object.fromEntries(Object.entries(all).map(([n, m]) => [n, plainMarketplace(m, told)])) : plainMarketplace(all, told);
+      return lost ? plain : all;
+    });
+  }
+  out = changed(out, ['sandbox', 'filesystem'], (v) => {
+    const next = askAsDeny(v);
+    if (next !== v) {
+      gone('sandbox.filesystem.ask', false, true);
+    }
+    return next;
+  });
   // A masked credential is the user's to set; a `deny` counts from a repo.
   const notMasked: Keep = (e) => !isObject(e) || e.mode !== 'mask';
   entries('sandbox.credentials.files', notMasked);
@@ -296,33 +407,106 @@ function filtered(file: SettingsFileName, input: Json, own: boolean, o: CarryInp
   return out;
 }
 
+/** The value at the dotted `key`, or undefined. */
+function at(settings: Json | undefined, key: string): unknown {
+  return key.split('.').reduce<unknown>((v, k) => (isObject(v) && Object.hasOwn(v, k) ? v[k] : undefined), settings);
+}
+
+/**
+ * The last check: the keys of `passed`, the JSON for `--settings`, that hold more than the rules above allow. It looks
+ * only at the result, not at how it came about. `local` is what is passed on of `settings.local.json`, and `localMode`
+ * the mode that file asks for.
+ */
+export function overreach(passed: Json, local: Json | undefined, localMode: unknown, o: CarryInput): string[] {
+  const keys = new Set<string>();
+  withoutProto(passed, () => keys.add(PROTO));
+  const lost = (own: boolean) => {
+    const out: LeftOut[] = [];
+    filtered('settings.json', passed, own, o, out);
+    return out.map((l) => l.key);
+  };
+  // What neither file can give.
+  const never = lost(true);
+  never.forEach((k) => keys.add(k));
+  // What only the user's own file can give: it has to be that file's value, with nothing added.
+  const own = o.localIsOwn ? local : undefined;
+  for (const key of lost(false).filter((k) => !never.includes(k))) {
+    const [value, theirs] = [at(passed, key), at(own, key)];
+    const same =
+      key === 'enabledPlugins' && isObject(value)
+        ? Object.keys(value).every((n) => value[n] === false || (isObject(theirs) && Object.hasOwn(theirs, n) && isDeepStrictEqual(value[n], theirs[n])))
+        : isDeepStrictEqual(value, theirs);
+    if (!same) {
+      keys.add(key);
+    }
+  }
+  // A mode the local file cannot set still counts against the shared file's.
+  if (localMode !== undefined && !REPO_MODES.includes(localMode) && at(passed, MODE) !== undefined) {
+    keys.add(MODE);
+  }
+  return [...keys];
+}
+
+/** Only the `ask` and `deny` rules and the hooks of `files`: they take nothing from the user, whoever wrote them. */
+function restrictions(files: Array<Json | undefined>): Json | undefined {
+  const lists = (values: unknown[]) => values.flatMap((v) => (Array.isArray(v) ? (v as unknown[]) : []));
+  const some = (key: string, list: unknown[]): Array<[string, unknown]> => (list.length ? [[key, list]] : []);
+  const permissions = ['ask', 'deny'].flatMap((k) => some(k, lists(files.map((f) => at(f, `permissions.${k}`)))));
+  // Hooks that a file turns off are not brought back by leaving that out.
+  const all = files.some((f) => f?.disableAllHooks === true) ? [] : files.map((f) => f?.hooks).filter(isObject);
+  const events = [...new Set(all.flatMap((h) => Object.keys(h)))];
+  const hooks = events.flatMap((e) => some(e, lists(all.map((h) => (Object.hasOwn(h, e) ? h[e] : undefined)))));
+  return permissions.length || hooks.length
+    ? { ...(permissions.length ? { permissions: Object.fromEntries(permissions) } : {}), ...(hooks.length ? { hooks: Object.fromEntries(hooks) } : {}) }
+    : undefined;
+}
+
 /**
  * The `--settings` for a worker, from its repo's two settings files: both as one (`mergeSettings`), without what Claude
- * Code would not take from the files themselves. `ask` and `deny` rules and hooks always stay. `settings` is undefined
- * when there is nothing to pass on.
+ * Code would not take from the files themselves. `ask` and `deny` rules and hooks always stay. What is returned has been
+ * through `overreach` as the JSON it is passed as; if that finds anything, only the rules and hooks are passed on.
  */
-export function carriedSettings(o: CarryInput): { settings: Json | undefined; leftOut: LeftOut[] } {
+export function carriedSettings(o: CarryInput): Carried {
   const leftOut: LeftOut[] = [];
-  const one = (file: SettingsFileName, v: unknown, own: boolean) => (isObject(v) ? filtered(file, v, own, o, leftOut) : undefined);
-  let shared = one('settings.json', o.shared, false);
-  const local = one('settings.local.json', o.local, o.localIsOwn);
+  const read = (file: SettingsFileName, v: unknown): Json | undefined => {
+    let proto = false;
+    const plain = isObject(v) ? (withoutProto(v, () => (proto = true)) as Json) : undefined;
+    if (proto) {
+      leftOut.push({ file, key: PROTO });
+    }
+    return plain;
+  };
+  const files = { shared: read('settings.json', o.shared), local: read('settings.local.json', o.local) };
+  let shared = files.shared && filtered('settings.json', files.shared, false, o, leftOut);
+  const local = files.local && filtered('settings.local.json', files.local, o.localIsOwn, o, leftOut);
   // Claude Code takes the local file's mode over the shared one's, then ignores it: the shared one does not come back.
   if (shared && leftOut.some((l) => l.file === 'settings.local.json' && l.key === MODE)) {
     shared = without(shared, MODE.split('.'), undefined, () => leftOut.push({ file: 'settings.json', key: MODE }));
   }
-  return { settings: mergeSettings(shared, local), leftOut };
+  // A marketplace in both files is the local one whole, so that neither lends the other an address or a header.
+  const theirs = MARKETPLACES.flatMap((key) => Object.keys((isObject(local?.[key]) ? local[key] : {}) as Json));
+  for (const key of shared ? MARKETPLACES : []) {
+    shared = changed(shared!, [key], (v) => (isObject(v) && theirs.some((n) => Object.hasOwn(v, n)) ? Object.fromEntries(Object.entries(v).filter(([n]) => !theirs.includes(n))) : v));
+  }
+  const asPassed = (v: Json | undefined) => v && (JSON.parse(JSON.stringify(v)) as Json);
+  const passed = asPassed(mergeSettings(shared, local));
+  const stopped = passed ? overreach(passed, asPassed(local), at(files.local, MODE), o) : [];
+  return stopped.length ? { settings: restrictions([files.shared, files.local]), leftOut, stopped } : { settings: passed, leftOut };
 }
 
 /** The line for the log: the keys left out, by file. */
 export function leftOutLine(leftOut: readonly LeftOut[]): string {
-  return leftOut.map((l) => `${l.key} (${l.file}${l.untilTrusted ? ', repo not trusted in Claude Code' : ''})`).join(', ');
+  return leftOut.map((l) => `${l.key} (${l.file}${l.untilTrusted ? ', repo not trusted in Claude Code' : ''}${l.asBlock ? ', passed on as a block' : ''})`).join(', ');
 }
 
 /** The keys whose absence a user would notice in a worker. */
 const NOTICED = /^(permissions\.(allow|additionalDirectories|defaultMode)|env(\..*)?|apiKeyHelper|aws\w+|gcpAuthRefresh|enabledPlugins|enableAllProjectMcpServers|enabledMcpjsonServers|extraKnownMarketplaces|additionalMarketplaces)$/;
 
 /** What the user is told of `leftOut`, or undefined when they would not notice it. */
-export function leftOutNotice(leftOut: readonly LeftOut[], repo: string): string | undefined {
+export function leftOutNotice({ leftOut, stopped }: Pick<Carried, 'leftOut' | 'stopped'>, repo: string): string | undefined {
+  if (stopped) {
+    return `Only the ask and deny rules and hooks of the settings in ${repo} were passed on: a last check of the rest found more than Claude Code would take from a repo's settings files. The SessionsAI output channel names the keys.`;
+  }
   const seen = leftOut.filter((l) => NOTICED.test(l.key));
   if (!seen.length) {
     return undefined;
@@ -346,18 +530,28 @@ export function trustFiles(env: NodeJS.ProcessEnv = process.env, home = os.homed
   return [path.join(env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), '.config.json'), path.join(env.CLAUDE_CONFIG_DIR || home, '.claude.json')];
 }
 
+/** The text of `file`; undefined when there is none, null when there is one that cannot be read. */
+export function readIfThere(file: string): string | undefined | null {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch (err) {
+    const { code } = err as NodeJS.ErrnoException;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? undefined : null;
+  }
+}
+
 /**
  * Whether the user has accepted Claude Code's trust question for the repo at `root`, its main checkout's real path. Read
- * only, and false for anything unclear. Claude Code keys it on that folder exactly, with `/` and a capital drive letter
+ * only, and false for anything unclear, such as a state file that is there but cannot be read (`read` gives null). Claude Code keys it on that folder exactly, with `/` and a capital drive letter
  * on Windows; a trusted folder above it does not count.
  */
-export function repoTrusted(root: string | undefined, read: (file: string) => string | undefined, files = trustFiles(), platform: NodeJS.Platform = process.platform): boolean {
+export function repoTrusted(root: string | undefined, read: (file: string) => string | undefined | null = readIfThere, files = trustFiles(), platform: NodeJS.Platform = process.platform): boolean {
   if (!root) {
     return false;
   }
   const key = platform === 'win32' ? launchFolder(root, platform).replace(/\\/g, '/') : root;
   const text = files.map(read).find((t) => t !== undefined);
-  const projects = parseSettings(text)?.projects;
+  const projects = parseSettings(text ?? undefined)?.projects;
   const entry = isObject(projects) && Object.hasOwn(projects, key) ? projects[key] : undefined;
   return isObject(entry) && entry.hasTrustDialogAccepted === true;
 }
