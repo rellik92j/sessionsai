@@ -201,10 +201,12 @@ async function withLongVault(ctx, fn) {
       await svc.createItem({ project: 'TWO', summary: 'Synthetic other item' });
     });
     const since = Date.now();
+    // For the first report of a failure, here or in a helper inside `fn` that cleans up first (withTallVaultView). Only the
+    // items written since the scenario began, by it or by the extension: the vault has 81.
+    ctx.failedMore = itemReport(ctx, since, () => write((svc) => svc.listItems({ limit: 500 }).items.filter((i) => Date.parse(i.updated) >= since)));
     return await withSetting(ctx, FOLDER, dir, () =>
       fn(write, dir).catch(async (err) => {
-        // Only the items written since the scenario began, by it or by the extension: the vault has 81.
-        await ctx.failed(err, itemReport(ctx, since, () => write((svc) => svc.listItems({ limit: 500 }).items.filter((i) => Date.parse(i.updated) >= since))));
+        await ctx.failed(err, ctx.failedMore);
         throw err;
       }),
     );
@@ -314,6 +316,10 @@ async function withTallVaultView(ctx, frame, fn) {
   try {
     await waitFor('the Agent Vault list to grow', () => frame.$eval('main#list', (l) => l.clientHeight > 200), 5_000);
     return await fn();
+  } catch (err) {
+    // Before the click on the Sessions view, which takes the keyboard from wherever the failure left it (SA-621).
+    await ctx.failed(err, ctx.failedMore);
+    throw err;
   } finally {
     await expand(true);
   }
@@ -2691,10 +2697,12 @@ function sessionLinkScenarios() {
           assert(rows.some((r) => r.includes(LINKED.runOne)) && rows.some((r) => r.includes(LINKED.runTwo)), `the picker lists ${JSON.stringify(rows)}`);
           await pickRow(ctx, LINKED.runOne, { prefix: true });
           const panel = await itemPanel(ctx, LINKED.runOne);
-          await waitFor('the run in the Sessions section', () => panel.$('[data-section="sessions"] .session-row').catch(() => null), 15_000);
-          const row = await panel.$eval('[data-section="sessions"] .session-row', (el) => el.textContent.replace(/\s+/g, ' ').trim());
-          assert(row.includes(`core-worker run in ${runsPrompt}`) && row.includes('claimed'), `the Sessions row says ${row}`);
-          await panel.click('[data-section="sessions"] .session-row');
+          // vault-session-items-keyboard's run claimed the same item within a few ms of this one, so either row can be first.
+          const mine = panel.locator('[data-section="sessions"] .session-row', { hasText: `core-worker run in ${runsPrompt}` });
+          await mine.first().waitFor({ state: 'visible', timeout: 15_000 });
+          const row = (await mine.first().textContent()).replace(/\s+/g, ' ').trim();
+          assert(row.includes('claimed'), `the Sessions row says ${row}`);
+          await mine.first().click();
           const run = await runTab(ctx, LINKED.runOne);
           assert(!(await run.$(chipFor(LINKED.runTwo))), "the run's tab shows the other run's item");
         });

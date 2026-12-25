@@ -18,6 +18,8 @@ import { OUT, events, failureReporter, hideSandbox, killApp, launch, makeSandbox
 const SCENARIO_TIMEOUT_MS = 90_000;
 const RESET_TIMEOUT_MS = 20_000;
 const ESCAPE_TIMEOUT_MS = 20_000;
+/** How many new windows a run opens in place of ones it gave up on before it stops. */
+const MAX_NEW_WINDOWS = 5;
 const AREAS_DIR = fileURLToPath(new URL('./scenarios/', import.meta.url));
 
 /** Splits `--flag a,b`, `--flag=a,b` and repeats of them into one list; everything else is a positional word. */
@@ -92,17 +94,13 @@ const sandboxSessions = [
   ...chosenAreas.filter((p) => chosen.some((sc) => sc.area === p.area.name)).flatMap((p) => p.fixtureSessions),
   ...chosen,
 ].map((x) => ({ id: x.id, prompt: x.prompt, log: x.log, files: x.files, source: x.source }));
-const s = makeSandbox(sandboxSessions);
-// An area that needs sessions richer than the two-record default writes them here, into the sandbox, before VS Code starts.
-for (const p of chosenAreas.filter((p) => chosen.some((sc) => sc.area === p.area.name))) await p.area.seed?.(s);
-console.log(`Sandbox: ${s.dir}`);
 
 // Every seeded session file, checked after each scenario: a seeded log that vanishes mid-run (SA-182: Windows' temp
 // cleanup took the back-dated ones when the sandbox was in %TEMP%) fails the run by name, not as a dozen scenarios
 // that cannot find their sessions.
-const seeded = seededFiles(s);
+let seededCount = 0;
 const lost = [];
-function checkSeeded(after) {
+function checkSeeded({ s, seeded }, after) {
   const gone = seeded.filter((f) => !lost.some((l) => l.file === f) && !existsSync(f));
   if (!gone.length) return;
   for (const file of gone) lost.push({ file, after });
@@ -119,18 +117,53 @@ function dumpEvents(s, sc) {
     .sort((a, b) => a.i - b.i);
 }
 
-const checkRealProfile = realProfileCheck(s);
-let app;
-let page;
+/** Every sandbox this run made, removed when it ends. */
+const sandboxes = [];
+/** What each closed window left of itself on the user's real profile (SA-574): an error or undefined for each. */
+const profileChecks = [];
+
+/** A VS Code on a sandbox of its own, with the chosen areas' sessions in it. */
+async function openWindow() {
+  const s = makeSandbox(sandboxSessions);
+  sandboxes.push(s);
+  // An area that needs sessions richer than the two-record default writes them here, into the sandbox, before VS Code starts.
+  for (const p of chosenAreas.filter((p) => chosen.some((sc) => sc.area === p.area.name))) await p.area.seed?.(s);
+  console.log(`Sandbox: ${s.dir}`);
+  const seeded = seededFiles(s);
+  seededCount += seeded.length;
+  const checkRealProfile = realProfileCheck(s);
+  return { s, seeded, checkRealProfile, ...(await launch(s)) };
+}
+
+/** Closes a window, by force when it has not closed in 20 s, and checks what it left on the user's real profile. */
+async function closeWindow({ app, checkRealProfile }) {
+  const closed = app.close().catch(() => undefined);
+  const timedOut = await Promise.race([closed.then(() => false), new Promise((r) => setTimeout(() => r(true), 20_000))]);
+  if (timedOut) killApp(app);
+  const { error, note } = checkRealProfile();
+  profileChecks.push(error);
+  if (note) console.log(`     note: ${note}`);
+}
+
+let win;
 const results = [];
 try {
-  ({ app, page } = await launch(s));
-  for (const sc of chosen) {
+  let givenUp = 0;
+  for (const [nth, sc] of chosen.entries()) {
+    if (givenUp > MAX_NEW_WINDOWS) {
+      const left = chosen.length - nth;
+      const error = `${givenUp} windows were given up, the last after ${chosen[nth - 1].area}/${chosen[nth - 1].name}; ${left} scenario${left === 1 ? '' : 's'} not run`;
+      results.push({ area: 'harness', name: 'windows', ok: false, error });
+      console.log(`FAIL harness/windows: ${error}`);
+      break;
+    }
+    win ??= await openWindow();
+    const { s, app, page } = win;
     const started = Date.now();
     const ctx = { page, app, s, id: sc.id, title: sc.title, fixtures: sc.fixtures };
     const shot = path.join(OUT, `${sc.name}.png`);
     ctx.failed = failureReporter(ctx, shot);
-    let stuck;
+    let giveUp;
     try {
       // The notification recorder and the reset each have a limit of their own, so one that hangs says so rather than
       // counting against the scenario.
@@ -148,47 +181,48 @@ try {
       const message = hideSandbox(err.message, s.dir);
       const at = error === message ? '' : ` when ${error}`;
       writeFileSync(path.join(OUT, `${sc.name}.events.json`), JSON.stringify(dumpEvents(s, sc), null, 2));
-      results.push({ area: sc.area, name: sc.name, ok: false, error: message, shows, ...(at ? { firstError: error } : {}) });
+      results.push({ area: sc.area, name: sc.name, ok: false, ms: Date.now() - started, error: message, shows, ...(at ? { firstError: error } : {}) });
       console.log(`FAIL ${sc.area}/${sc.name}: ${message}\n     showed${at}: ${JSON.stringify(shows)}\n     screenshot: ${shot}`);
-      // Close whatever the failure left open (a menu, a dialog) so the next scenario starts clean.
-      await within(ESCAPE_TIMEOUT_MS, `the Escape press after the failure of ${sc.area}/${sc.name}`, () => page.keyboard.press('Escape').catch(() => undefined)).catch((late) => (stuck = late.message));
+      if (err.late) giveUp = message;
+      else {
+        // Close whatever the failure left open (a menu, a dialog) so the next scenario starts clean.
+        await within(ESCAPE_TIMEOUT_MS, 'the Escape press after the failure', () => page.keyboard.press('Escape').catch(() => undefined)).catch((late) => (giveUp = late.message));
+      }
     }
-    checkSeeded(`${sc.area}/${sc.name}`);
-    // By now the page has answered nothing for the failure's report either, so every later scenario would only time out.
-    if (stuck) {
-      const left = chosen.length - chosen.indexOf(sc) - 1;
-      const error = `${stuck}, so the workbench page no longer answers; ${left} scenario${left === 1 ? '' : 's'} not run`;
-      results.push({ area: 'harness', name: 'page-answers', ok: false, error });
-      console.log(`FAIL harness/page-answers: ${error}`);
-      break;
+    checkSeeded(win, `${sc.area}/${sc.name}`);
+    // What ran out of its time was not stopped and goes on in the background: its next key press, or its cleanup, which
+    // takes the vault folder setting away, landed in the scenario after it (SA-555). So the next one gets a new window
+    // on a new sandbox, and what still runs has only a closed window and a folder nothing reads any more.
+    if (giveUp) {
+      console.log(`     closing this window: ${giveUp}${nth < chosen.length - 1 ? '; the next scenario gets a new one' : ''}`);
+      const old = win;
+      win = undefined;
+      givenUp++;
+      await closeWindow(old);
     }
   }
   results.push({
     area: 'harness',
     name: 'seeded-logs',
     ok: !lost.length,
-    ...(lost.length ? { error: `${lost.length} of ${seeded.length} seeded files went missing during the run, first after ${lost[0].after}`, lost } : {}),
+    ...(lost.length ? { error: `${lost.length} of ${seededCount} seeded files went missing during the run, first after ${lost[0].after}`, lost } : {}),
   });
-  console.log(lost.length ? `FAIL harness/seeded-logs: ${lost.length} of ${seeded.length} seeded files went missing` : `ok   harness/seeded-logs (${seeded.length} files kept)`);
+  console.log(lost.length ? `FAIL harness/seeded-logs: ${lost.length} of ${seededCount} seeded files went missing` : `ok   harness/seeded-logs (${seededCount} files kept)`);
 } catch (err) {
   console.error(`The harness could not run: ${err.stack || err.message}`);
-  if (page) await page.screenshot({ path: path.join(OUT, 'harness.png') }).catch(() => undefined);
+  if (win) await win.page.screenshot({ path: path.join(OUT, 'harness.png') }).catch(() => undefined);
   results.push({ area: 'harness', name: 'harness', ok: false, error: err.message });
 } finally {
-  if (app) {
-    const closed = app.close().catch(() => undefined);
-    const timedOut = await Promise.race([closed.then(() => false), new Promise((r) => setTimeout(() => r(true), 20_000))]);
-    if (timedOut) killApp(app);
-    // Whether this VS Code left anything of the user's own pointing at it (SA-574).
-    const { error, note } = checkRealProfile();
+  if (win) await closeWindow(win);
+  // Whether any VS Code of this run left anything of the user's own pointing at it (SA-574).
+  if (profileChecks.length) {
+    const error = [...new Set(profileChecks.filter(Boolean))].join('; ');
     results.push({ area: 'harness', name: 'real-profile', ok: !error, ...(error ? { error } : {}) });
     console.log(error ? `FAIL harness/real-profile: ${error}` : 'ok   harness/real-profile');
-    if (note) console.log(`     note: ${note}`);
   }
-  if (process.env.E2E_KEEP) {
-    console.log(`Kept the sandbox: ${s.dir}`);
-  } else {
-    await removeSandbox(s);
+  for (const s of sandboxes) {
+    if (process.env.E2E_KEEP) console.log(`Kept the sandbox: ${s.dir}`);
+    else await removeSandbox(s);
   }
 }
 

@@ -38,9 +38,10 @@ test('a failure is reported once, from its first call, even when the window answ
 
 test('work that never answers is given up at its limit, by name', async () => {
   const { within } = await load();
-  await assert.rejects(within(50, 'the reset', () => new Promise(() => {})), { message: 'the reset took over 0.05s' });
+  await assert.rejects(within(50, 'the reset', () => new Promise(() => {})), { message: 'the reset took over 0.05s', late: true });
   assert.equal(await within(5_000, 'the reset', async () => 'done'), 'done');
-  await assert.rejects(within(5_000, 'the reset', () => Promise.reject(new Error('page closed'))), { message: 'page closed' });
+  // A failure of the work's own is not late: the runner keeps the window then.
+  await assert.rejects(within(5_000, 'the reset', () => Promise.reject(new Error('page closed'))), (err) => err.message === 'page closed' && !err.late);
 });
 
 test("a failure's report has <sandbox> for the sandbox folder, however its path is written", async () => {
