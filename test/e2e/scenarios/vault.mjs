@@ -201,10 +201,12 @@ async function withLongVault(ctx, fn) {
       await svc.createItem({ project: 'TWO', summary: 'Synthetic other item' });
     });
     const since = Date.now();
+    // For the first report of a failure, here or in a helper inside `fn` that cleans up first (withTallVaultView). Only the
+    // items written since the scenario began, by it or by the extension: the vault has 81.
+    ctx.failedMore = itemReport(ctx, since, () => write((svc) => svc.listItems({ limit: 500 }).items.filter((i) => Date.parse(i.updated) >= since)));
     return await withSetting(ctx, FOLDER, dir, () =>
       fn(write, dir).catch(async (err) => {
-        // Only the items written since the scenario began, by it or by the extension: the vault has 81.
-        await ctx.failed(err, itemReport(ctx, since, () => write((svc) => svc.listItems({ limit: 500 }).items.filter((i) => Date.parse(i.updated) >= since))));
+        await ctx.failed(err, ctx.failedMore);
         throw err;
       }),
     );
@@ -314,6 +316,10 @@ async function withTallVaultView(ctx, frame, fn) {
   try {
     await waitFor('the Agent Vault list to grow', () => frame.$eval('main#list', (l) => l.clientHeight > 200), 5_000);
     return await fn();
+  } catch (err) {
+    // Before the click on the Sessions view, which takes the keyboard from wherever the failure left it (SA-621).
+    await ctx.failed(err, ctx.failedMore);
+    throw err;
   } finally {
     await expand(true);
   }
