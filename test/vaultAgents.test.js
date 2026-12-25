@@ -424,6 +424,20 @@ function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh
     Module._load = originalLoad;
   }
 }
+/**
+ * Waits until `check` holds. The command's last message, and the setting its click saves, come after run() has resolved,
+ * and a loaded machine can take longer over them than any fixed pause. The limit's error says what was missing.
+ */
+async function waitFor(ui, check, what, ms = 60_000) {
+  const end = Date.now() + ms;
+  while (!check()) {
+    assert.ok(Date.now() < end, `timed out after ${ms} ms waiting for ${what}. Steps so far: ${JSON.stringify(ui.asked)}. Log: ${JSON.stringify(ui.logs)}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+/** Waits for a message whose text matches `text`. */
+const said = (ui, text) => waitFor(ui, () => ui.asked.some((a) => text.test(a.text ?? '')), `a message like ${text}`);
+/** A fixed pause, only for a check that nothing happens: there is nothing to wait for then. */
 const settle = () => new Promise((r) => setTimeout(r, 100));
 const last = (ui) => ui.asked.at(-1);
 const theFirst = () => true;
@@ -436,7 +450,7 @@ test('the command: project, folder, branch and tests, a confirmation that says i
   const second = repoWith();
   const ui = { picks: [(r) => r.label === 'WEB', (r) => r.value === repo], inputs: [KEEP, KEEP], answers: ['Add', "Use for WEB's Workers"] };
   await adder(ui, { vault, candidates: [second, repo], settings: { 'agentVault.projects': { APP: { folder: second, agent: 'other' }, WEB: { folder: repo, agent: 'builder' } } } }).run();
-  await settle();
+  await waitFor(ui, () => ui.updates.length, 'the setting to be saved');
   assert.deepEqual(ui.asked[0].rows.map((r) => r.label), ['APP', 'WEB'], 'an archived project is offered');
   assert.deepEqual(ui.asked[1].rows.slice(0, 2).map((r) => r.value), [repo, second], "the project's saved folder is not first, or is there twice");
   assert.deepEqual(ui.asked.slice(2, 4), [{ box: 'Add Agents to a Repo: base branch', value: 'main' }, { box: 'Add Agents to a Repo: test command', value: 'npm test' }]);
@@ -466,7 +480,8 @@ test('the confirmation says what stands in the way: ignored files, agents in Git
   const asked = [];
   const ui = { picks: [theFirst], inputs: [KEEP, ''], answers: ['Add'] };
   await adder(ui, { vault, candidates: [repo], settings: { 'agentVault.giveToSessions': false }, gh: async (args) => (asked.push(args), Promise.reject(new Error('none'))) }).run();
-  await settle();
+  await said(ui, /^Added /);
+  await settle(); // Nothing is saved without a click.
   assert.equal(ui.asked[0].pick, 'Add Agents to a Repo: folder', 'the only project was asked for');
   assert.deepEqual(asked, [['--version']]);
   const { detail } = confirmed(ui);
@@ -497,7 +512,7 @@ test('leaving any step writes nothing and sets nothing', async () => {
   };
   for (const [what, ui] of Object.entries(steps)) {
     await adder(ui, { vault, candidates: [repo] }).run();
-    await settle();
+    await settle(); // Nothing is written or saved.
     assert.deepEqual([everything(repo), ui.updates], [before, []], `leaving ${what}`);
     assert.ok(!ui.asked.some((a) => a.kind === 'error'), JSON.stringify(ui.asked));
   }
@@ -509,7 +524,7 @@ test('a refused folder is left as it was, and another can be picked', async () =
   const repo = repoWith();
   const ui = { picks: [theFirst, choose], folders: [repo], inputs: [KEEP, KEEP], answers: ['Pick Another Folder', 'Add'] };
   await adder(ui, { vault, candidates: [none] }).run();
-  await settle();
+  await said(ui, /^Added /);
   const refused = ui.asked.find((a) => a.kind === 'warning');
   assert.equal(refused.text, `${none} can't be used.`);
   assert.match(refused.detail, /in no Git repository.+Nothing was changed\.$/);
@@ -523,7 +538,7 @@ test('what changes while the boxes are open: a new file is kept, and another vau
     const repo = repoWith();
     const ui = { picks: [theFirst], inputs: [KEEP, KEEP], answers: [() => (change(repo, ui), 'Add')] };
     await adder(ui, { vault, candidates: [repo] }).run();
-    await settle();
+    await said(ui, /^Added |Nothing was added/);
     return { ui, repo, dir: path.join(repo, '.claude', 'agents') };
   };
   const file = await run((repo) => put(repo, { '.claude/agents/worker.md': agentFile('someone') }));
@@ -538,6 +553,7 @@ test('what changes while the boxes are open: a new file is kept, and another vau
     (repo) => fs.symlinkSync(elsewhere, path.join(repo, '.claude'), 'junction'),
   ]) {
     const { ui, dir } = await run(change);
+    await settle(); // Nothing is added, and nothing more is said.
     assert.match(last(ui).text, /changed in the meantime\. Nothing was added/);
     assert.ok(!fs.existsSync(dir));
   }
@@ -549,12 +565,13 @@ test("Use for APP's Workers: not offered when saved already, and nothing saved o
   const repo = repoWith();
   const saved = { picks: [theFirst], inputs: [KEEP, KEEP], answers: ['Add'] };
   await adder(saved, { vault, settings: { 'agentVault.projects': { APP: { folder: repo, agent: 'worker' } } } }).run();
-  await settle();
+  await said(saved, /^Added /);
   assert.deepEqual([last(saved).buttons, last(saved).kind], [[], 'info']);
 
   const moved = { picks: [theFirst], inputs: [KEEP, KEEP], answers: ['Add', () => ((moved.settings['agentVault.folder'] = 'another'), "Use for APP's Workers")] };
   await adder(moved, { vault, candidates: [repoWith()] }).run();
-  await settle();
+  await said(moved, /^Nothing was saved/);
+  await settle(); // Nothing is saved after that either.
   assert.deepEqual(moved.updates, []);
   assert.match(last(moved).text, /^Nothing was saved/);
 });
@@ -595,7 +612,7 @@ test('the command run again while it asks something does nothing', async () => {
   const ui = { picks: [theFirst], inputs: [() => new Promise((r) => (release = r))] };
   const command = adder(ui, { vault, candidates: [repoWith()] });
   const first = command.run();
-  while (!release) await settle();
+  await waitFor(ui, () => release, 'the base branch box');
   const asked = ui.asked.length;
   await command.run();
   assert.equal(ui.asked.length, asked);
