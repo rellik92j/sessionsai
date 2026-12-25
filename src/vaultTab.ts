@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import type { Item, VaultSnapshot } from '../vendor/vault/host.cjs';
 import { reduceMotionSetting } from './motion';
 import type { AgentVaultHost, Disposable } from './vaultHost';
-import type { PickOp, VaultItemEditor } from './vaultItemEditor';
+import type { ItemEdit, Outcome, PickOp, RowOp, VaultItemEditor } from './vaultItemEditor';
 import { sameModel } from './vaultItemModel';
 import { VaultRowMenu } from './vaultRowMenu';
 import {
@@ -13,6 +13,7 @@ import {
   DEFAULT_TAB_VIEW,
   editedWords,
   parseMove,
+  parseRank,
   parseTabView,
   pickStart,
   TabView,
@@ -31,7 +32,7 @@ export const OPEN_VAULT_TAB_COMMAND = 'claudeSessions.vault.openTab';
  */
 export type VaultTabState = Exclude<VaultPageState, { kind: 'open' }> | { kind: 'open'; root: string; model: VaultTabModel; updating?: true };
 
-/** An edit made in the tab, sent with the rows it changed: its item, what a screen reader hears, and a drag's `CardMove.id`. */
+/** An edit made in the tab, sent with the rows it changed: its item, what a screen reader hears, and the id of a card's move or ranking. */
 interface Edited {
   key: string;
   say: string;
@@ -60,8 +61,8 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  *
  * Edits (SA-498) come from the menu of a row or card (vaultRowMenu.ts), through vaultItemEditor.ts. The row changes when
  * the write has returned, never before, and from what core then has in memory rather than from another read of the vault.
- * A card dragged to another column (SA-518) is drawn there at once, by the page alone and marked as being saved, until
- * `moveEnded`.
+ * A card dragged to another column (SA-518), or ranked within its own (SA-527), is drawn there at once, by the page alone
+ * and marked as being saved, until `moveEnded`.
  */
 export class VaultTab {
   private panel: vscode.WebviewPanel | undefined;
@@ -205,14 +206,25 @@ export class VaultTab {
     return this.menu.command(what, arg);
   }
 
-  /** A card dropped on another column (SA-518). `moveEnded` tells the page that its write is over, saved or not. */
+  /** A card dropped on another column (SA-518). */
   private async move(msg: unknown): Promise<void> {
     const move = parseMove(msg);
-    if (!move) {
-      return;
+    if (move) {
+      await this.saveCard('status', move, (edit) => edit.move(move.from, move.to));
     }
-    const { id, key, root, from, to } = move;
-    const { outcome } = await this.menu.edit(key, 'status', root, (edit) => edit.move(from, to), id);
+  }
+
+  /** A card ranked within its column, by a drag or from the keyboard (SA-527). */
+  private async rank(msg: unknown): Promise<void> {
+    const rank = parseRank(msg);
+    if (rank) {
+      await this.saveCard('rank', rank, (edit) => edit.rank(rank.status, rank.place));
+    }
+  }
+
+  /** Runs the edit of a card the page shows as being saved. `moveEnded` tells the page that it is over, saved or not. */
+  private async saveCard(op: RowOp, { id, key, root }: { id: string; key: string; root: string }, run: (edit: ItemEdit) => Promise<Outcome>): Promise<void> {
+    const { outcome } = await this.menu.edit(key, op, root, run, id);
     if (this.panel && this.pageReady) {
       void this.panel.webview.postMessage({ type: 'moveEnded', id, key, ok: outcome === 'saved' });
     }
@@ -222,7 +234,7 @@ export class VaultTab {
    * Shows the vault as an edit left it. Called while the edit still holds the vault, so core answers from memory. A
    * hidden tab keeps it for when it shows again.
    */
-  private showEdited(root: string, op: PickOp, item: Item, move?: string): void {
+  private showEdited(root: string, op: RowOp, item: Item, move?: string): void {
     const { host } = this.deps;
     if (this.base?.root !== root || host.state.kind !== 'open' || host.state.root !== root) {
       return;
@@ -260,6 +272,9 @@ export class VaultTab {
         break;
       case 'move':
         void this.move(msg);
+        break;
+      case 'rank':
+        void this.rank(msg);
         break;
       default:
         handleVaultPageMessage(msg, this.deps.host, this.deps.log);

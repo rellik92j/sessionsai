@@ -15,6 +15,7 @@ import type {
   boardColumns,
   boardLanes,
   classifyOpen,
+  compareByManualRank,
   isClosed,
   isHandoff,
   ITEM_TYPES,
@@ -56,6 +57,8 @@ export interface VaultRules {
   boardLanes: typeof boardLanes;
   visibleBoardStatuses: typeof visibleBoardStatuses;
   isClosed: typeof isClosed;
+  /** The order of one project's items in a column, which ranking a card goes by (SA-527). */
+  compareByManualRank: typeof compareByManualRank;
   /**
    * Whether a comment is a HANDOFF, by core's own rule (the item panel's pinned handoff, the transcript's vault chip).
    * Typed from rules.d.cts, so a pinned release whose rules.cjs lacks the export fails to compile.
@@ -374,19 +377,21 @@ export class AgentVaultHost {
    * undefined for a key that names nothing. Core reports most of what it could not read rather than failing: this fails
    * when `items/` could not be listed or `<key>.md` could not be read, so such an item is not taken for a deleted one, nor
    * an old copy for the one on disk. An item in a file of another name (`foo.md`) that can't be read does come back
-   * undefined, as if deleted: its key is not known then.
+   * undefined, as if deleted: its key is not known then. `others` are keys whose files must be readable too.
    */
-  async fresh(key: string): Promise<{ item: Item | undefined }> {
+  async fresh(key: string, others: readonly string[] = []): Promise<{ item: Item | undefined }> {
     const service = this.open();
     const { errors } = await this.whileOpen(service, service.refresh());
     const unlisted = itemsUnlisted(errors);
     if (unlisted) {
       throw new Error(`The agent vault could not be read. ${unlisted}`);
     }
-    const own = `${path.join('items', `${key}.md`)}: `;
-    const unread = errors.find((e) => e.startsWith(own));
-    if (unread) {
-      throw new Error(`${key} is in the agent vault, but its file could not be read. ${unread}`);
+    for (const k of [key, ...others]) {
+      const own = `${path.join('items', `${k}.md`)}: `;
+      const unread = errors.find((e) => e.startsWith(own));
+      if (unread) {
+        throw new Error(`${k} is in the agent vault, but its file could not be read. ${unread}`);
+      }
     }
     return { item: this.item(key) };
   }
@@ -438,6 +443,14 @@ export class AgentVaultHost {
 
   transition(key: string, status: Status): Promise<Item> {
     return this.open().transition(key, status);
+  }
+
+  /**
+   * Ranks the item between two of its project (SA-527); with neither named, last. Core also ranks the items before that
+   * place that have no rank yet, and gives only the moved one a new `updated` (0.15.0).
+   */
+  moveItem(key: string, position: { after?: string; before?: string }): Promise<Item> {
+    return this.open().moveItem(key, position);
   }
 
   updateItem(key: string, patch: ItemPatch): Promise<Item> {

@@ -1,5 +1,5 @@
 // The agent vault's editor tab: the filters only it has, which rows and cards show, what a click on a column's heading asks for, where the arrow
-// keys go among the cards, and which columns take a dragged one. No DOM here: the
+// keys go among the cards, which columns take a dragged one, and where in its own column a card is ranked. No DOM here: the
 // page loads it before vaultTab.js (as `window.SessionsVaultTabRows`), and test/vaultTabRows.test.js requires it as a module.
 // The order of the rows is the extension host's (src/vaultTabModel.ts); nothing here changes it.
 (function (root, factory) {
@@ -130,6 +130,72 @@
     return moves[card.status]?.includes(status) ? 'drop' : 'none';
   }
 
+  // ---------- ranking a card within its column (SA-527) ----------
+
+  /** The cell of `board` (from `visibleBoard`) that shows `key`, as `{ status, keys }`; undefined when none does. */
+  function cellOf(board, key) {
+    for (const { cells } of board.lanes) {
+      const i = cells.findIndex((c) => c.keys.includes(key));
+      if (i >= 0) return { status: board.columns[i].status, keys: cells[i].keys };
+    }
+    return undefined;
+  }
+
+  /**
+   * Where `key` goes when it takes the place of `to`, another card of `own`, the cards of its project that its column
+   * shows: after one further down, before one further up, as on the desktop app's board. Returns
+   * - `place`: `{ after }` or `{ before }`, the card it goes next to. One being saved (`busy(key)`) can't be that, since
+   *   where it ends up is not known yet, so the one on the other side is named then.
+   * - `to` and `below`: the card it shows next to, and whether under it.
+   * - `at` and `of`: its place in `own` then, from 1, and how many there are.
+   *
+   * Null when it stays where it is, or neither can be named.
+   */
+  function rankAt(own, key, to, busy) {
+    const from = own.indexOf(key);
+    const i = own.indexOf(to);
+    if (from < 0 || i < 0 || i === from) return null;
+    const below = i > from;
+    const beyond = own[below ? i + 1 : i - 1];
+    const place = !busy(to) ? (below ? { after: to } : { before: to }) : beyond !== undefined && !busy(beyond) ? (below ? { before: beyond } : { after: beyond }) : null;
+    return place && { place, to, below, at: i + 1, of: own.length };
+  }
+
+  /** The cards of `key`'s project among `keys`: ranks are per project. */
+  const ownCards = (keys, rows, key) => keys.filter((k) => rows.get(k).project === rows.get(key).project);
+
+  /**
+   * Where a drop of `key` on `over`, both among a cell's `keys`, ranks it, as `rankAt` has it. Over another project's card
+   * it is the nearest of its own on the way there; null when there is none.
+   */
+  function rankOver({ keys, rows, key, over, busy }) {
+    const from = keys.indexOf(key);
+    const at = keys.indexOf(over);
+    if (from < 0 || at < 0) return null;
+    const passed = at > from ? keys.slice(from + 1, at + 1).reverse() : keys.slice(at, from);
+    const to = passed.find((k) => rows.get(k).project === rows.get(key).project);
+    return to === undefined ? null : rankAt(ownCards(keys, rows, key), key, to, busy);
+  }
+
+  /** One place down (`way` 1) or up (-1) for `key` among a cell's `keys`, as `rankAt` has it. Null at the end. */
+  function rankStep({ keys, rows, key, way, busy }) {
+    const own = ownCards(keys, rows, key);
+    return rankAt(own, key, own[own.indexOf(key) + way], busy);
+  }
+
+  /** `order` with each card of `places` (key -> `{ after }` or `{ before }`) next to the one it names, in turn. */
+  function placed(order, places) {
+    if (!places.size) return order;
+    const out = [...order];
+    for (const [key, { after, before }] of places) {
+      const from = out.indexOf(key);
+      if (from < 0 || !out.includes(after ?? before)) continue;
+      out.splice(from, 1);
+      out.splice(after === undefined ? out.indexOf(before) : out.indexOf(after) + 1, 0, key);
+    }
+    return out;
+  }
+
   /**
    * A lane's `cells` with each card being saved in the column it was dropped on, at its place in `order`, so it stays
    * there once saved. One on its way into a collapsed column stays where it is, since it would be gone before it is saved.
@@ -156,19 +222,21 @@
    * - `rows`, `passes`, `collapsed`: as `visibleRows` takes them, a column's state under `columnToggle(status)`. A closed
    *   status's column starts collapsed.
    * - `filtering`: whether a filter is on. A lane with no card that passes is then left out.
-   * - `saving`: the cards dropped on another column and not saved yet, as key -> that column's status.
+   * - `saving`: the cards moved and not saved yet, as key -> the status of the column they go in. `places`: those of them
+   *   that were ranked, as `placed` takes them.
    *
    * Returns `columns` (each with `open` and `count`, the cards that pass in every lane), `lanes` (each `{ project, count,
    * cells: [{ count, keys }] }`, with no keys in a collapsed column), and `shown` and `total` as `visibleRows` has them.
    */
-  function visibleBoard({ board, lanes, rows, passes, collapsed, filtering, saving = new Map() }) {
+  function visibleBoard({ board, lanes, rows, passes, collapsed, filtering, saving = new Map(), places = new Map() }) {
     const columns = board.columns.map((c) => {
       const toggle = columnToggle(c.status);
       return { ...c, open: !(toggle in collapsed ? collapsed[toggle] : c.closed), count: 0 };
     });
     let total = 0;
+    const order = placed(board.order, places);
     const drawn = (lanes ? board.byProject : board.together).map((lane) => {
-      const cells = withSaving(lane.cells, columns, board.order, saving).map((keys, i) => {
+      const cells = withSaving(lane.cells, columns, order, saving).map((keys, i) => {
         const known = keys.filter((k) => rows.has(k));
         const passing = known.filter((k) => passes(rows.get(k)));
         total += known.length;
@@ -213,5 +281,5 @@
     return all[to] === undefined ? undefined : { key: all[to] };
   }
 
-  return { today, isLater, isOverdue, foldName, passesFilters, keepReporter, nextSort, parentToggle, columnToggle, visibleRows, dropOn, visibleBoard, nextOnBoard };
+  return { today, isLater, isOverdue, foldName, passesFilters, keepReporter, nextSort, parentToggle, columnToggle, visibleRows, dropOn, cellOf, rankOver, rankStep, visibleBoard, nextOnBoard };
 });

@@ -1,7 +1,7 @@
 import type { Item, Status, VaultSnapshot } from '../vendor/vault/host.cjs';
 import type { VaultRules } from './vaultHost';
-import type { PickOp, PickStart } from './vaultItemEditor';
-import { KnownValues, knownValues } from './vaultItemEdits';
+import type { PickStart, RowOp } from './vaultItemEditor';
+import { KnownValues, knownValues, RankPlace } from './vaultItemEdits';
 import { parseItemKey } from './vaultItemModel';
 import { openItems, rowBuilder, statusLabel, statusOrder, VaultProjectChip, VaultRow } from './vaultItems';
 
@@ -190,6 +190,27 @@ export function parseMove(raw: unknown): CardMove | undefined {
   return key && typeof id === 'string' && typeof root === 'string' && typeof from === 'string' && typeof to === 'string' ? { id, key, root, from, to } : undefined;
 }
 
+/** A card ranked within its column (SA-527), as `CardMove` has the same fields. `status` is the column's. */
+export interface CardRank {
+  id: string;
+  key: string;
+  root: string;
+  status: string;
+  place: RankPlace;
+}
+
+/** A `rank` message from the page, which names one card to go next to; undefined when it is none. */
+export function parseRank(raw: unknown): CardRank | undefined {
+  const { id, key: rawKey, root, status, after: rawAfter, before: rawBefore } = (raw ?? {}) as Record<string, unknown>;
+  const keyOf = (v: unknown) => (typeof v === 'string' ? parseItemKey(v) : undefined);
+  const [key, after, before] = [rawKey, rawAfter, rawBefore].map(keyOf);
+  if (!key || typeof id !== 'string' || typeof root !== 'string' || typeof status !== 'string' || (rawAfter === undefined) === (rawBefore === undefined)) {
+    return undefined;
+  }
+  const place: RankPlace | undefined = after ? { after } : before ? { before } : undefined;
+  return place && (after ?? before) !== key ? { id, key, root, status, place } : undefined;
+}
+
 /** Reads what the tab needs from a snapshot. The other arguments are as `buildVaultView` takes them. */
 export function buildTabBase(
   root: string,
@@ -236,12 +257,14 @@ export function pickStart(base: VaultTabBase, key: string): PickStart | undefine
 }
 
 /** What a screen reader hears after an edit. */
-export function editedWords(op: PickOp, item: Pick<Item, 'key' | 'status' | 'priority' | 'assignee' | 'labels'>): string {
+export function editedWords(op: RowOp, item: Pick<Item, 'key' | 'status' | 'priority' | 'assignee' | 'labels'>): string {
   switch (op) {
     case 'status':
       return `${item.key} is now ${statusLabel(item.status)}`;
     case 'priority':
       return `${item.key} now has ${item.priority} priority`;
+    case 'rank':
+      return `${item.key} is saved in its new place`;
     case 'assignee':
       return item.assignee ? `${item.key} is now assigned to ${item.assignee}` : `${item.key} is now unassigned`;
     default:

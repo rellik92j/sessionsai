@@ -195,7 +195,7 @@
 .lane-name { position: sticky; left: 0; display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 16px; }
 .lane + .lane { margin-top: 8px; border-top: 1px solid var(--hairline); }
 
-.cell { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 6px 0; border-radius: var(--radius); background: var(--subtle); }
+.cell { position: relative; display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 6px 0; border-radius: var(--radius); background: var(--subtle); }
 .cell:not(.shut) { padding: 6px; }
 .cell.shut { align-items: center; }
 
@@ -246,7 +246,7 @@
 }
 .card-start { position: absolute; top: 4px; right: 4px; }
 
-/* ---------- dragging a card (SA-518) ---------- */
+/* ---------- dragging a card (SA-518, SA-527) ---------- */
 
 .card.saving :is(.card-text, .card-line, .card-top > :not(.saving-mark)) { opacity: 0.55; }
 .card.saving { border-style: dashed; }
@@ -271,11 +271,14 @@
 .no-drop, .no-drop-lane .lane-name { opacity: 0.35; }
 .drop-here { outline: 2px solid var(--vscode-focusBorder); outline-offset: -2px; }
 .cell.drop-here { background: var(--vscode-list-dropBackground, var(--subtle-2)); }
+/* Where a card dropped in its own column goes. It lies in the gap between two cards, which is 6px, and moves neither. */
+.rank-line { position: absolute; left: 6px; right: 6px; z-index: 1; height: 2px; border-radius: 1px; background: var(--vscode-focusBorder); pointer-events: none; }
 /* In high contrast, a column that takes no drop is told by its dotted edge and the line through its name, and the one a
    drop would go to by a thick solid edge. */
 body.vscode-high-contrast .no-drop { outline: 1px dotted var(--vscode-contrastBorder, var(--vscode-foreground)); outline-offset: -1px; opacity: 0.6; }
 body.vscode-high-contrast .col-head.no-drop .label, body.vscode-high-contrast .no-drop-lane .lane-name { text-decoration: line-through; }
 body.vscode-high-contrast .drop-here { outline: 3px solid var(--vscode-contrastActiveBorder, var(--vscode-focusBorder)); outline-offset: -3px; }
+body.vscode-high-contrast .rank-line { height: 4px; margin-top: -1px; background: var(--vscode-contrastActiveBorder, var(--vscode-foreground)); }
 body.vscode-high-contrast .card.drag-copy { border: 2px solid var(--vscode-contrastActiveBorder, var(--vscode-foreground)); }
 
 /* ---------- a narrow tab ---------- */

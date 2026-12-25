@@ -3,7 +3,7 @@
 // The page's own part, with the real pointer, is in the e2e scenarios vault-cards-drag-*.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { cardMoves, dragger, EDGE, edgeScroll, REST, SLOP } = require('../media/vaultTabDrag.js');
+const { cardMoves, dragger, EDGE, edgeScroll, PRESSES_END, REST, SLOP } = require('../media/vaultTabDrag.js');
 const { visibleBoard } = require('../media/vaultTabRows.js');
 
 const BOX = { left: 0, right: 1000, head: 100, top: 130, bottom: 700 };
@@ -217,4 +217,98 @@ test("another vault's card with the same key is not marked", () => {
   p.moves.start('A-1', 'blocked', '/vault');
   p.moves.message(vault({ 'A-1': 'todo' }, { root: '/other' }));
   assert.deepEqual(p.cards(), ['A-1', '', '']);
+});
+
+// ---------- a card ranked from the keyboard (SA-527) ----------
+
+/** `cardMoves` with a clock moved by hand. `sent` is what was to be saved, as 'A-1 >A-2'; `move.id` the last write's name. */
+function presses() {
+  const s = { sent: [], timers: new Map(), moves: undefined };
+  let n = 0;
+  s.moves = cardMoves({
+    dragging: () => false,
+    receive: (msg) => s.moves.over(msg.key, msg.id, msg.ok),
+    rank(key, { to, root, next }) {
+      s.id = s.moves.start(key, to, root, next);
+      s.sent.push(`${key} ${next.after ? `>${next.after}` : `<${next.before}`}`);
+    },
+    later: (fn, ms) => (s.timers.set(++n, { fn, ms }), n),
+    stop: (timer) => s.timers.delete(timer),
+  });
+  s.press = (key, place) => s.moves.press(key, 'todo', '/vault', place);
+  s.fire = () => {
+    const [[id, { fn, ms }]] = s.timers;
+    s.timers.delete(id);
+    fn();
+    return ms;
+  };
+  s.ended = (ok, key = 'A-1', id = s.id) => s.moves.message({ type: 'moveEnded', key, id, ok });
+  return s;
+}
+
+test('presses on a card are saved once, when they end: Alt let go, the page left, or a pause', () => {
+  const s = presses();
+  s.press('A-1', { after: 'A-2' });
+  s.press('A-1', { after: 'A-3' });
+  assert.deepEqual([s.sent, s.timers.size], [[], 1], 'nothing yet, and one timer');
+  assert.ok(s.moves.saving('A-1'), 'but it is marked');
+  assert.deepEqual([...s.moves.places()], [['A-1', { after: 'A-3' }]]);
+  s.moves.flush();
+  assert.deepEqual(s.sent, ['A-1 >A-3']);
+  assert.equal(s.timers.size, 0);
+  s.moves.flush();
+  assert.equal(s.sent.length, 1, 'once');
+  s.ended(true);
+  assert.equal(s.moves.saving('A-1'), false);
+
+  s.press('A-1', { before: 'A-2' });
+  assert.equal(s.fire(), PRESSES_END);
+  s.moves.flush();
+  assert.deepEqual(s.sent, ['A-1 >A-3', 'A-1 <A-2']);
+  s.ended(true);
+
+  // Another card: the first one's presses are over.
+  s.press('A-1', { after: 'A-2' });
+  s.press('B-1', { after: 'B-2' });
+  assert.deepEqual(s.sent.slice(2), ['A-1 >A-2']);
+  s.moves.flush();
+  assert.deepEqual(s.sent.slice(3), ['B-1 >B-2']);
+});
+
+test('presses while the card is being saved wait for that, and are dropped when it fails', () => {
+  const s = presses();
+  s.press('A-1', { after: 'A-2' });
+  s.moves.flush();
+  const first = s.id;
+  s.press('A-1', { after: 'A-3' });
+  s.moves.flush();
+  assert.deepEqual(s.sent, ['A-1 >A-2'], 'one write at a time');
+  s.ended(true, 'A-1', 'another');
+  assert.equal(s.sent.length, 1);
+  s.ended(true, 'A-1', first);
+  assert.deepEqual(s.sent, ['A-1 >A-2', 'A-1 >A-3']);
+  assert.ok(s.moves.saving('A-1'));
+
+  // Alt is still down when the write is over: the presses have not ended.
+  s.press('A-1', { after: 'A-4' });
+  s.ended(true);
+  assert.equal(s.sent.length, 2);
+  assert.deepEqual([...s.moves.places()], [['A-1', { after: 'A-4' }]]);
+  s.moves.flush();
+  assert.equal(s.sent.at(-1), 'A-1 >A-4');
+
+  s.press('A-1', { after: 'A-5' });
+  s.moves.flush();
+  s.ended(false);
+  assert.equal(s.sent.length, 3, 'where the card is now is not where those presses began');
+  assert.equal(s.moves.saving('A-1'), false);
+  assert.equal(s.moves.places().size, 0);
+});
+
+test('presses in a vault that is no longer shown are dropped', () => {
+  const s = presses();
+  s.press('A-1', { after: 'A-2' });
+  s.moves.keep('/other');
+  s.moves.flush();
+  assert.deepEqual(s.sent, []);
 });

@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import type { Item } from '../vendor/vault/host.cjs';
 import type { AgentVaultHost } from './vaultHost';
-import type { EditFrom, ItemEdit, Outcome, PickOp, PickStart, VaultItemEditor } from './vaultItemEditor';
+import type { EditFrom, ItemEdit, Outcome, PickOp, PickStart, RowOp, VaultItemEditor } from './vaultItemEditor';
 import { parseItemKey } from './vaultItemModel';
 
 /** Opens an item's panel (SA-435): a row's key, or with none, a key typed into an input box. */
@@ -20,8 +20,8 @@ export const VAULT_ROW_MENU: Record<string, PickOp | 'open'> = {
 export interface RowMenuList extends Pick<EditFrom, 'focus' | 'left' | 'pickers'> {
   /** What a picker opens from: the item as the list, drawn from the vault in `root`, has it. As core has it when left out. */
   pickStart?: (root: string, key: string) => PickStart | undefined;
-  /** Shows the vault as an edit left it. Called while the edit still holds the vault. `move` is a drag's `CardMove.id`. */
-  showEdited: (root: string, op: PickOp, item: Item, move?: string) => void;
+  /** Shows the vault as an edit left it. Called while the edit still holds the vault. `move` is the id of a card's move or ranking. */
+  showEdited: (root: string, op: RowOp, item: Item, move?: string) => void;
 }
 
 /** The menu of a list's rows, and the edits made from it. */
@@ -47,8 +47,8 @@ export class VaultRowMenu {
     await this.edit(key, what, vaultRoot, (edit) => edit.pick(what, list.pickStart?.(edit.root, key)));
   }
 
-  /** Runs one edit of an item drawn from the vault in `root`, and shows what it wrote. `move` is a drag's `CardMove.id`. */
-  async edit(key: string, what: PickOp, root: string, run: (edit: ItemEdit) => Promise<Outcome>, move?: string): Promise<Outcome> {
+  /** Runs one edit of an item drawn from the vault in `root`, and shows what it wrote. `move` is the id of a card's move or ranking. */
+  async edit(key: string, what: RowOp, root: string, run: (edit: ItemEdit) => Promise<Outcome>, move?: string): Promise<Outcome> {
     const { editor, list } = this.deps;
     const result = await editor.edit(
       key,
