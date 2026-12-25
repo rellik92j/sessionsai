@@ -574,6 +574,37 @@ agents were all there already. They go in the repo's `.claude/settings.json` (us
 | Effort | About 8 to 11 PRs for the UI on route 2, plus the non-UI work (4.1); 16 to 22 PRs in all on the renderer route with Jira | 11 to 15 PRs, TV's share since put higher (4.2) | 4 to 7 PRs |
 | Main risk | On route 2, a second UI that follows TV's new features; on the renderer route, SA owns a 13,000-line React UI it did not write | Second publish pipeline and e2e harness in TV | Does not meet "contained within SessionsAI" |
 
+### What a worker is given of its repo's settings (SA-608)
+
+Claude Code doesn't load `.claude/settings.json` and `settings.local.json` of the main checkout in a worktree, so Start a
+Worker passes them with `--settings`. It takes more from there than from the files, so `carriedSettings`
+(`src/workerSettings.ts`) leaves out first what it would not take from the files. It is the only way from the two files to
+`--settings`; a new start must go through it.
+
+Run with Claude Code 2.1.357 on Windows on 2026-12-25 (`initialize` and `get_settings` only, an empty
+`CLAUDE_CONFIG_DIR`, throwaway repos, no login, no turn). `current_permission_mode`:
+
+| `defaultMode` | In the repo's file | With `--settings` | As SessionsAI passes it now |
+|---|---|---|---|
+| `bypassPermissions` | `default` | `bypassPermissions` | `default` |
+| `auto` | `default` | `auto` | `default` |
+| `acceptEdits`, `plan`, `dontAsk` | the same | the same | the same |
+| `acceptEdits` shared, `auto` or `bypassPermissions` local | `default` | not run | `default` |
+
+- **Trust** is `projects["<main checkout>"].hasTrustDialogAccepted` in `.claude.json`, for a worktree too. On Windows only
+  `C:/Real/Case` counts: not backslashes, a small drive letter, another case or a parent folder. A `.config.json` in
+  Claude Code's config folder is read instead when it is there.
+- **`settings.local.json`** needs no trust, unless Git tracks it: then its allow rules are held as `settings.json`'s are.
+- **`env`.** With `--debug-file`, Claude Code names each variable it ignores in a repo's file, also ones its docs leave out.
+  The names in `workerSettings.ts` are those, from a file with every variable in its environment variables reference, and
+  the documented families. Update them the same way.
+- **From the docs only:** every other key (the Scope column of its settings reference).
+
+Still passed on, since whether Claude Code ignores it in a repo's file depends on the user's or the organization's other
+settings: the sandbox entries it drops under `network.strictAllowlist`, `network.allowManagedDomainsOnly` or a managed
+`allowUnsandboxedCommands: false` (`excludedCommands`, `allowedDomains`, `allowWrite`, the proxy ports and more), and
+`additionalDirectories` of a trusted repo under `permissions.blockReadsOutsideWorkingDirectories`.
+
 ## 5. What the integration adds beyond moving the UI
 
 | Idea | Needs the integration? |

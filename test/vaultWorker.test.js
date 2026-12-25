@@ -214,6 +214,7 @@ function harness(opts = {}) {
     vaultFolder: () => (typeof opts.vault === 'function' ? opts.vault(calls) : 'vault' in opts ? opts.vault : VAULT),
     realFolder: (p) => (opts.realFolder ? opts.realFolder(p) : p),
     terminalRefusal: (agent, repo, text) => (assert.equal(repo, REPO), (calls.refusalFor = [...(calls.refusalFor ?? []), agent]), (calls.refusalText = text), opts.refusal?.(agent)),
+    trusted: () => (typeof opts.trusted === 'function' ? opts.trusted() : (opts.trusted ?? true)),
     readFile: (p) => files[p],
     folderCandidates: () => opts.candidates ?? [],
     agents: async (folder) => ((calls.agentsFor = [...(calls.agentsFor ?? []), folder]), opts.agents) ?? [{ name: 'demo-worker', scope: 'project' }, { name: 'reviewer', scope: 'project' }],
@@ -221,6 +222,10 @@ function harness(opts = {}) {
       calls.git.push({ args, cwd });
       if (opts.notGit && args[0] === 'rev-parse') throw new Error('not a git repository');
       if (opts.noGit) throw Object.assign(new Error('spawn git ENOENT'), { notRun: true });
+      if (args[0] === 'ls-files') {
+        if (opts.lsFails) throw new Error('synthetic git failure');
+        return opts.localTracked ? '.claude/settings.local.json\n' : '';
+      }
       return args[0] === 'rev-parse' ? (opts.revParse ?? `${path.join(REPO, '.git')}\n${cwd}\n`) : '';
     },
     start: async (how, o) => {
@@ -258,6 +263,7 @@ test('a ready item with a remembered folder and agent starts in a new worktree w
   assert.deepEqual(calls.git, [
     { args: ['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'], cwd: REPO },
     { args: ['worktree', 'add', '--detach', wt, 'HEAD'], cwd: REPO },
+    { args: ['ls-files', '--', ':(top,icase).claude/settings.local.json'], cwd: REPO },
   ]);
   assert.equal(calls.start.length, 1);
   const s = calls.start[0];
@@ -275,6 +281,45 @@ test('a ready item with a remembered folder and agent starts in a new worktree w
   assert.deepEqual(calls.inform[0].actions, [], 'nothing to remember');
   assert.deepEqual(calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }], 'the worktree is recorded (SA-459), with the vault its item is in (SA-548)');
   assert.equal(calls.discarded, undefined);
+});
+
+test('a repo not trusted in Claude Code keeps its allow rules to itself, which is logged and told once (SA-608)', async () => {
+  const files = {
+    [path.join(REPO, '.claude', 'settings.json')]: JSON.stringify({ permissions: { allow: ['SHARED'], ask: ['ASK'], defaultMode: 'bypassPermissions' } }),
+    [path.join(REPO, '.claude', 'settings.local.json')]: JSON.stringify({ permissions: { allow: ['LOCAL'] } }),
+  };
+  let trusted = false;
+  const { starter, calls, setItem } = harness({ files, trusted: () => trusted });
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.deepEqual(JSON.parse(calls.start[0].settingsJson), { permissions: { ask: ['ASK'], allow: ['LOCAL'] } });
+  const lines = calls.log.filter((l) => l.includes('left out of the settings'));
+  assert.equal(lines.length, 1, 'once for the start, however many processes');
+  assert.match(lines[0], /permissions\.defaultMode \(settings\.json\), permissions\.allow \(settings\.json, repo not trusted/);
+  assert.ok(!/SHARED|bypassPermissions/.test(calls.log.join() + calls.inform[0].m), 'never a value');
+  assert.match(calls.inform[0].m, /until you trust the repo in Claude Code: permissions\.allow\./);
+  // Trust is read at each process start.
+  trusted = true;
+  assert.deepEqual(JSON.parse(calls.start[0].settings()), { permissions: { ask: ['ASK'], allow: ['SHARED', 'LOCAL'] } });
+  trusted = false;
+  setItem({ key: 'DEMO-3', project: 'DEMO', summary: 's', type: 'task', status: 'todo' });
+  assert.equal(await starter.start('DEMO-3'), true);
+  assert.ok(!calls.inform[1].m.includes('trust the repo'), 'told once');
+});
+
+test("a local settings file git tracks, or may track, or behind a link, is the repo's (SA-608)", async () => {
+  const files = { [path.join(REPO, '.claude', 'settings.local.json')]: JSON.stringify({ permissions: { allow: ['LOCAL'], deny: ['D'] } }) };
+  const linked = (p) => (p === path.join(REPO, '.claude') ? path.resolve('/elsewhere') : p);
+  for (const opts of [{ localTracked: true }, { lsFails: true }, { realFolder: linked }, { realFolder: () => undefined }]) {
+    const { starter, calls } = harness({ files, trusted: false, ...opts });
+    assert.equal(await starter.start('DEMO-2'), true);
+    assert.deepEqual(JSON.parse(calls.start[0].settingsJson), { permissions: { deny: ['D'] } });
+  }
+  // In the folder itself Claude Code reads the files: nothing is passed, asked or told.
+  const { starter, calls } = harness({ files, trusted: false, settings: { worktree: false } });
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.equal(calls.start[0].settingsJson, undefined);
+  assert.equal(calls.git.length, 0);
+  assert.ok(!calls.inform[0].m.includes('Left out'));
 });
 
 test('a start where nothing ran gives its worktree back; one whose message waits in the tab keeps it, recorded (SA-459)', async () => {

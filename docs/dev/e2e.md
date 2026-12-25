@@ -1166,6 +1166,14 @@ Start a Worker with a project agent that is not committed (SA-594).
 |---|---|
 | `vault-worker-agent-not-committed` | The repo has one committed agent, and the project's saved agent is a new, uncommitted file whose name differs from the agent's. The start is refused with a message naming the agent and its file; the worktree is gone, from git's list too, and no session started. Once the file is committed, the same item starts as that agent. |
 
+What a worker is given of its repo's settings files (SA-608). The repo's `settings.json` has an allow rule, an ask rule and
+`bypassPermissions`; its `settings.local.json` has a hook.
+
+| Name | What it checks |
+|---|---|
+| `vault-start-worker-chat-here` | With the repo trusted in the sandbox's `.claude.json`, the worker gets both rules and the hook, not the mode, and the message says so. |
+| `vault-start-worker-terminal` | With the repo not trusted, it gets the ask rule and the hook only, and the message says how to trust the repo. |
+
 Start a Worker in a terminal through a `.cmd` file (SA-532), on a vault of its own too. Windows only. Whatever follows an
 `&` in it is `rem`, which does nothing.
 

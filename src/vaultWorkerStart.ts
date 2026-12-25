@@ -3,7 +3,6 @@ import {
   defaultAgent,
   mainCheckoutFrom,
   mainCheckoutOf,
-  mergeSettings,
   projectEntry,
   recentStart,
   relativeHookCommands,
@@ -14,6 +13,7 @@ import {
   worktreeName,
 } from './vaultWorker';
 import { normalizePath } from './format';
+import { carriedSettings, LeftOut, leftOutLine, leftOutNotice } from './workerSettings';
 import type { UsageLimits } from './usageLimits';
 import { withSlowNotice } from './vaultItemEdits';
 import { recordedVault, RecordedVault } from './workerWorktrees';
@@ -31,7 +31,8 @@ import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAG
  * 3. The folder: the projects setting's, else a picker. The agent: the setting's, else a picker of the agents found.
  * 4. With `agentVault.giveToSessions` off, a modal: turn it on, start anyway, or cancel.
  * 5. The item is read fresh again (the pickers took time), then a git worktree is made for the worker (by default),
- *    and the session starts there with the folder's `.claude` settings passed in, read fresh at each process start.
+ *    and the session starts there with the folder's `.claude` settings passed in, read fresh at each process start,
+ *    without what Claude Code would not take from the files themselves (workerSettings.ts, SA-608).
  *    A project agent missing from a `.claude/agents` of the worktree's own refuses the start (SA-594).
  *
  * The start belongs to the vault open when it began: both reads, and a last check just before the session starts,
@@ -82,6 +83,8 @@ export interface WorkerStartDeps {
    * Windows not safe to give it (SA-532), or a variable in the claudeCommand setting that can't be filled in (SA-535).
    */
   terminalRefusal(agent: string | undefined, repo: string, text: { name: string; prompt: string }): string | undefined;
+  /** Whether the user has trusted `repo`, a main checkout, in Claude Code (`repoTrusted`); false when it can't be told. */
+  trusted(repo: string): boolean;
   /** The text of a file, or undefined when it cannot be read. */
   readFile(p: string): string | undefined;
   /** The workspace's folders, and the folders of loaded sessions that worked on the project's items, newest first. */
@@ -156,6 +159,8 @@ export class WorkerStarter {
   private readonly starts = new Map<string, number>();
   /** The `startId`s being started now, so a double click starts one. */
   private readonly busy = new Set<string>();
+  /** What of a repo's settings the user was told is left out, each once in this window (SA-608). */
+  private readonly toldLeftOut = new Set<string>();
 
   constructor(private readonly deps: WorkerStartDeps) {}
 
@@ -317,7 +322,12 @@ export class WorkerStarter {
       return false;
     }
     const settingsDir = path.join(where.repo, '.claude');
-    const merged = () => {
+    // In the repo itself Claude Code reads its own settings; only a worktree needs them passed.
+    const carry = cwd !== where.repo;
+    const how = settings.startIn;
+    const localIsOwn = carry && (await this.localIsOwn(where.repo));
+    let logged = '';
+    const carried = (): { settings: Record<string, unknown> | undefined; leftOut: LeftOut[] } => {
       const read = (f: string) => {
         const text = d.readFile(path.join(settingsDir, f));
         if (text === undefined) {
@@ -330,12 +340,23 @@ export class WorkerStarter {
           return undefined;
         }
       };
-      return mergeSettings(read('settings.json'), read('settings.local.json'));
+      // Trust is read each time too: the user may give it, or take it back, between two processes.
+      const got = carriedSettings({
+        shared: read('settings.json'),
+        local: read('settings.local.json'),
+        trusted: d.trusted(where.repo),
+        localIsOwn,
+        terminal: how === 'terminal',
+      });
+      const line = leftOutLine(got.leftOut);
+      if (line && line !== logged) {
+        d.log(`Start a worker on ${key}: left out of the settings of ${where.repo}: ${line}.`);
+      }
+      logged = line;
+      return got;
     };
-    // In the repo itself Claude Code reads its own settings; only a worktree needs them passed.
-    const carry = cwd !== where.repo;
-    const relative = carry ? relativeHookCommands(merged()) : [];
-    const how = settings.startIn;
+    const first = carry ? carried() : undefined;
+    const relative = relativeHookCommands(first?.settings);
     const made = cwd !== where.repo;
     const chosen = agents.find((a) => a.name === agent);
     if (made && chosen?.scope === 'project' && (await this.agentMissing(chosen.name, cwd))) {
@@ -363,7 +384,7 @@ export class WorkerStarter {
         if (!carry) {
           return undefined;
         }
-        const m = merged();
+        const m = carried().settings;
         return m ? JSON.stringify(m) : undefined;
       },
     });
@@ -386,6 +407,11 @@ export class WorkerStarter {
     const parts = [`Started a worker on ${key}${agent ? ` as ${agent}` : ''}${how === 'terminal' ? ' in a terminal' : ''}, in ${cwd}.`];
     if (relative.length) {
       parts.push(`${relative.length === 1 ? 'A hook' : `${relative.length} hooks`} in ${settingsDir} with a relative command won't run there.`);
+    }
+    const notice = first && leftOutNotice(first.leftOut, where.repo);
+    if (notice && !this.toldLeftOut.has(notice)) {
+      this.toldLeftOut.add(notice);
+      parts.push(notice);
     }
     const REMEMBER = 'Remember';
     const offer = !fromSetting || (!!agent && !agentFromSetting);
@@ -410,6 +436,29 @@ export class WorkerStarter {
       return false;
     }
     return !(await this.deps.agents(dir)).some((a) => a.scope === 'project' && a.name === name);
+  }
+
+  /**
+   * Whether `repo`'s `.claude/settings.local.json` is the user's own, which git does not track and no link leads to:
+   * Claude Code takes any other for the repo's (SA-608). Asked once per start, so one that is not there yet, and could
+   * come with a pull, is not.
+   */
+  private async localIsOwn(repo: string): Promise<boolean> {
+    const d = this.deps;
+    const dir = path.join(repo, '.claude');
+    if (d.readFile(path.join(dir, 'settings.local.json')) === undefined) {
+      return false;
+    }
+    const [root, real] = [d.realFolder(repo), d.realFolder(dir)];
+    if (!root || !real || normalizePath(real) !== normalizePath(path.join(root, '.claude'))) {
+      return false;
+    }
+    try {
+      return !(await d.git(['ls-files', '--', ':(top,icase).claude/settings.local.json'], repo)).trim();
+    } catch (err) {
+      d.log(`Start a worker: git could not say whether it tracks settings.local.json, so it counts as the repo's: ${message(err)}`);
+      return false;
+    }
   }
 
   /**

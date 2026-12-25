@@ -57,6 +57,7 @@ import { threshold, WORKER_USAGE_MAX_AGE_MS, WORKER_USAGE_WARN_DEFAULTS } from '
 import { WorkerSettingsFiles } from './vaultWorkerFiles';
 import { WorkerStarter } from './vaultWorkerStart';
 import { discardUnusedWorktree } from './workerWorktrees';
+import { repoTrusted } from './workerSettings';
 import { gh, registerWorkerWorktrees } from './workerWorktreesWiring';
 import { OPEN_VAULT_ITEM_COMMAND, VAULT_ROW_MENU } from './vaultRowMenu';
 import { ADD_AGENTS_COMMAND, AgentAdder } from './vaultAgentsCommand';
@@ -1251,6 +1252,13 @@ export function activate(context: vscode.ExtensionContext): void {
     log: logChat,
   });
   context.subscriptions.push(vscode.commands.registerCommand(ADD_AGENTS_COMMAND, () => agentAdder.run()));
+  const readWorkerFile = (p: string): string | undefined => {
+    try {
+      return readFileSync(p, 'utf8');
+    } catch {
+      return undefined;
+    }
+  };
   const workers = new WorkerStarter({
     fresh: async (key) => {
       const { item } = await workerHost.fresh(key);
@@ -1289,13 +1297,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vaultFolder: () => ('root' in workerHost.state ? workerHost.state.root : undefined),
     realFolder,
     terminalRefusal: (agent, repo, text) => checkedClaude(repo, workerStart(agent, text)).refusal,
-    readFile: (p) => {
-      try {
-        return readFileSync(p, 'utf8');
-      } catch {
-        return undefined;
-      }
-    },
+    trusted: (repo) => repoTrusted(realFolder(repo), readWorkerFile),
+    readFile: readWorkerFile,
     folderCandidates: projectFolders,
     agents: (folder) => agentsIn(folder),
     git: workerGit,
