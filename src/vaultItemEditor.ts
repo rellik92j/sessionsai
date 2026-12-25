@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { e2eRecord } from './e2eEnv';
 import type { AgentVaultHost, Disposable } from './vaultHost';
 import type { Item, Status } from '../vendor/vault/host.cjs';
-import { checkAssignee, checkLabel, coreErrorText, isPriority, KnownValues, knownValues, labelDiff, legalMoves, SLOW_MOVE_MS, SLOW_WRITE_MS, withSlowNotice } from './vaultItemEdits';
+import { checkAssignee, checkLabel, coreErrorText, isPriority, KnownValues, knownValues, labelDiff, legalMoves, rankBetween, RankPlace, SLOW_MOVE_MS, SLOW_WRITE_MS, withSlowNotice } from './vaultItemEdits';
 
 /**
  * The edits of the agent vault's items (SA-436), apart from the panel they are asked for in (SA-498). Status, priority,
@@ -35,8 +35,10 @@ const statusWord = (s: string) => STATUS_WORDS[s] ?? cap(s.replace(/_/g, ' '));
 
 /** The edits made with a picker, which runs here, in the extension host. */
 export type PickOp = 'status' | 'priority' | 'assignee' | 'labels';
-/** Every edit a page can ask for. Those that are no pick carry their text. */
-export type EditOp = PickOp | 'summary' | 'description' | 'comment';
+/** The edits made from a row or card: a picker's, or the card's own rank (SA-527). */
+export type RowOp = PickOp | 'rank';
+/** Every edit a page can ask for. The item panel's own carry their text. */
+export type EditOp = RowOp | 'summary' | 'description' | 'comment';
 
 /**
  * How an edit ended: written (or nothing to write), given up by the user, or refused with a reason. `item` is the item
@@ -45,6 +47,7 @@ export type EditOp = PickOp | 'summary' | 'description' | 'comment';
 export type Outcome = { outcome: 'saved'; item?: Item } | { outcome: 'cancelled' } | { outcome: 'failed'; error: string; busy?: true };
 export const SAVED: Outcome = { outcome: 'saved' };
 export const CANCELLED: Outcome = { outcome: 'cancelled' };
+const BUSY: Outcome = { outcome: 'failed', error: 'Another change to this item is still being made.', busy: true };
 
 /**
  * How long after a webview was given the keyboard a picker may open. VS Code hands the keyboard on to the page about 50 ms
@@ -95,6 +98,10 @@ export interface EditFrom {
 export class VaultItemEditor {
   /** The keys of the items being edited now. */
   private readonly editing = new Set<string>();
+  /** Settles when the last edit of `editInTurn` is over. */
+  private turn: Promise<unknown> = Promise.resolve();
+  /** The last edit of each item in `editInTurn` that is not over yet. */
+  private readonly inTurn = new Map<string, { op: EditOp; page: number; result: Promise<Outcome> }>();
 
   constructor(private readonly deps: { host: AgentVaultHost; log: (line: string) => void }) {}
 
@@ -108,8 +115,56 @@ export class VaultItemEditor {
    * with the same key. It waits for a vault still opening, since a list shown again draws its rows before that.
    */
   async edit(key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, from?: EditFrom): Promise<Outcome> {
+    return this.inTurn.has(key) ? BUSY : this.start(key, op, run, from);
+  }
+
+  /**
+   * As `edit()`, for a card moved in the vault tab (SA-518, SA-527): it begins once the one asked for before it is over,
+   * whatever its item and however it ended. A card is ranked by its neighbours, so each ranking has to read the order that
+   * the one before it wrote.
+   *
+   * An edit asked for while an earlier one of the same item had yet to end is given up when that one fails. The warning
+   * for that one covers it if it is of the same kind and from the same page, as the keyboard's presses are: the user made
+   * it from where that one was to put the card. Otherwise it gets its own: a page that has loaded since (`page` counts
+   * them) shows the card where it was.
+   */
+  async editInTurn(key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, from: EditFrom, page: number): Promise<Outcome> {
+    const { host } = this.deps;
+    if (host.closing) {
+      return this.refused(key, op, 'The window is closing. Nothing was changed.');
+    }
+    // The vault stays open while this waits, also when the tab or the window is closed meanwhile.
+    const hold = host.acquire();
+    const before = this.inTurn.get(key);
+    const result = this.turn
+      .then(async () => {
+        if (!before || (await before.result).outcome === 'saved') {
+          return this.start(key, op, run, from);
+        }
+        return before.op === op && before.page === page ? CANCELLED : this.refused(key, op, 'its move before this one was not saved, so this one was not made.');
+      })
+      .finally(() => {
+        hold.dispose();
+        if (this.inTurn.get(key)?.result === result) {
+          this.inTurn.delete(key);
+        }
+      });
+    this.inTurn.set(key, { op, page, result });
+    this.turn = result.catch(() => undefined);
+    host.finishFirst(this.turn);
+    return result;
+  }
+
+  /** Says why an edit was not made. */
+  private refused(key: string, op: EditOp, error: string): Outcome {
+    this.deps.log(`Agent vault item ${key}: ${op} not changed. ${error}`);
+    void vscode.window.showWarningMessage(op === 'comment' ? `Could not add the comment to ${key}: ${error}` : `Could not change the ${op} of ${key}: ${error}`);
+    return { outcome: 'failed', error };
+  }
+
+  private async start(key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, from?: EditFrom): Promise<Outcome> {
     if (this.editing.has(key)) {
-      return { outcome: 'failed', error: 'Another change to this item is still being made.', busy: true };
+      return BUSY;
     }
     this.editing.add(key);
     let result: Outcome;
@@ -135,10 +190,7 @@ export class VaultItemEditor {
       this.editing.delete(key);
     }
     if (result.outcome === 'failed') {
-      this.deps.log(`Agent vault item ${key}: ${op} not changed. ${result.error}`);
-      void vscode.window.showWarningMessage(
-        op === 'comment' ? `Could not add the comment to ${key}: ${result.error}` : `Could not change the ${op} of ${key}: ${result.error}`,
-      );
+      this.refused(key, op, result.error);
     }
     e2eRecord({ event: 'vault-edit', key, op, outcome: result.outcome });
     return result;
@@ -212,11 +264,14 @@ export class ItemEdit {
     }, noticeMs);
   }
 
-  /** The item, and what the vault has, as they are on disk now; throws when the item is gone, or the vault is another one. */
-  async current(): Promise<{ item: Item; known: KnownValues }> {
+  /**
+   * The item, and what the vault has, as they are on disk now; throws when the item is gone, or the vault is another one.
+   * Also when a file of `others` can't be read.
+   */
+  async current(others?: readonly string[]): Promise<{ item: Item; known: KnownValues }> {
     this.checkVault();
     const { host } = this.deps;
-    const { item } = await host.fresh(this.key).catch((err) => {
+    const { item } = await host.fresh(this.key, others).catch((err) => {
       // A vault let go of during the read fails it: say the folder changed when that is why.
       this.checkVault();
       throw err;
@@ -273,6 +328,38 @@ export class ItemEdit {
       return { outcome: 'failed', error: `The vault's workflow has no move from ${statusWord(status)} to ${statusWord(to)}.` };
     }
     return { outcome: 'saved', item: await this.write(() => this.deps.host.transition(this.key, next), SLOW_MOVE_MS) };
+  }
+
+  /**
+   * Ranks the item next to another card of its column (SA-527). `status` is the column's. If either has left the column by
+   * now, nothing is written.
+   *
+   * Core has no way yet to check a status under its write lock (TV-115), so another program can still move the item
+   * between this read and the write. The item then has that program's status and also the rank, and a warning says so.
+   */
+  async rank(status: string, place: RankPlace): Promise<Outcome> {
+    const { host } = this.deps;
+    const beside = place.after ?? place.before;
+    const { item } = await this.current([beside]);
+    if (item.status !== status) {
+      return { outcome: 'failed', error: `it moved to ${statusWord(item.status)} before its new place was saved. Nothing was changed.` };
+    }
+    const other = host.item(beside);
+    if (!other || other.project !== item.project) {
+      return { outcome: 'failed', error: `${beside}, which it was to go next to, is no longer in ${other ? 'its project' : 'the vault'}. Nothing was changed.` };
+    }
+    if (other.status !== status) {
+      return { outcome: 'failed', error: `${beside}, which it was to go next to, moved to ${statusWord(other.status)}. Nothing was changed.` };
+    }
+    const between = rankBetween(host.items(), item, place, host.rules());
+    if (!between) {
+      return { outcome: 'saved', item };
+    }
+    const ranked = await this.write(() => host.moveItem(this.key, between), SLOW_MOVE_MS);
+    if (ranked.status !== status) {
+      void vscode.window.showWarningMessage(`${this.key} was ranked, but another program had just moved it to ${statusWord(ranked.status)}. It keeps that status.`);
+    }
+    return { outcome: 'saved', item: ranked };
   }
 
   /**

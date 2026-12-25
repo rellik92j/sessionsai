@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
+const { makeBigVault } = require('./helpers/bigVault');
 const { withFakeVscode } = require('./helpers/vaultVscode');
 
 const EXT = path.join(__dirname, '..');
@@ -87,8 +88,8 @@ const newHost = (folder) =>
     env: {},
   });
 
-async function setup() {
-  const root = await makeVault();
+async function setup(make = makeVault) {
+  const root = await make();
   let folder = root;
   const host = newHost(() => folder);
   const log = () => undefined;
@@ -451,7 +452,7 @@ test('a dropped card is refused, with a warning and nothing written, when it can
   }
 });
 
-test('a card still being saved is not moved again, and another one is', async () => {
+test('a card dropped while another is being saved waits for it, and so does the same card', async () => {
   const s = await setup();
   try {
     let go;
@@ -459,18 +460,328 @@ test('a card still being saved is not moved again, and another one is', async ()
     s.host.transition = (...args) => new Promise((resolve) => (go = () => resolve(transition(...args))));
     const first = drop(s);
     await waitFor(() => go, 'the first write to start');
-    const finish = go;
-    assert.equal((await drop(s, { to: 'blocked' })).ok, false);
-    assert.deepEqual(ui.warnings, ['Could not change the status of SA-1: Another change to this item is still being made.']);
     s.host.transition = transition;
-    assert.equal((await drop(s, { key: 'SA-2', to: 'blocked' })).ok, true);
-    finish();
-    assert.equal((await first).ok, true);
+    // From a page that loaded again since, and shows the card where it was.
+    const again = drop(s, { to: 'blocked' });
+    const other = drop(s, { key: 'SA-2', to: 'blocked' });
+    // Any other change to a card that is being saved, or waits to be, is refused.
+    await s.menu('priority', 'SA-1');
+    await s.menu('priority', 'SA-2');
+    assert.deepEqual(ui.warnings.splice(0), ['SA-1', 'SA-2'].map((key) => `Could not change the priority of ${key}: Another change to this item is still being made.`));
+    assert.match(file(s.root, 'SA-2'), /^status: todo$/m);
+    go();
+    assert.deepEqual([(await first).ok, (await again).ok, (await other).ok], [true, false, true]);
+    assert.deepEqual(ui.warnings, ['Could not change the status of SA-1: it moved to In progress while you were dragging it. Nothing was changed.']);
     assert.match(file(s.root, 'SA-1'), /^status: in_progress$/m);
     assert.match(file(s.root, 'SA-2'), /^status: blocked$/m);
-    assert.equal(ui.warnings.length, 1);
   } finally {
     await s.host.dispose();
+  }
+});
+
+// ---------- a card ranked within its column (SA-527) ----------
+
+/** What the page sends when a card is ranked, by a drop or from the keyboard, and the answer to it. */
+async function rank(s, key, place, more = {}) {
+  const msg = { type: 'rank', id: String(++moves), key, root: s.root, status: 'todo', ...place, ...more };
+  s.page.send(msg);
+  await waitFor(() => s.page.posts.some((m) => m.type === 'moveEnded' && m.id === msg.id), 'the answer to the ranking');
+  return s.page.posts.find((m) => m.type === 'moveEnded' && m.id === msg.id).ok;
+}
+
+/** SA-1 to SA-10, some of them ranked: to do 5 2 | 1 3 4 6, in progress 8 | 7, done 9 | 10, as `|` ends the ranked ones. */
+async function makeRanked() {
+  const ranks = { 5: 1024, 8: 2048, 2: 3072, 9: 4096 };
+  const statuses = { 7: 'in_progress', 8: 'in_progress', 9: 'done', 10: 'done' };
+  const root = await makeBigVault(Array.from({ length: 10 }, (_, i) => ({ summary: `Synthetic item ${i + 1}`, status: statuses[i + 1] ?? 'todo', rank: ranks[i + 1] })));
+  temps.push(root);
+  return root;
+}
+const updatedOf = (text) => /^updated: (.*)$/m.exec(text)[1];
+const filesOf = (root) => Object.fromEntries(fs.readdirSync(path.join(root, 'items')).map((f) => [f.slice(0, -3), fs.readFileSync(path.join(root, 'items', f), 'utf8')]));
+/** Each column's keys as numbers, in the order of the desktop app's board, from the vault as another program reads it. */
+const boardOf = (root) =>
+  byAnotherWriter(root, async (svc) => {
+    const [{ columns }] = rules.boardLanes(svc.listItems({ limit: 500 }).items, ['SA'], false);
+    return Object.fromEntries(columns.map((c) => [c.status, c.items.map((i) => Number(i.key.slice(3))).join(' ')]));
+  });
+
+test('a ranked card goes where it was dropped, writing only the items that need a rank', async () => {
+  const s = await setup(makeRanked);
+  try {
+    const between = [];
+    const { moveItem } = s.host;
+    s.host.moveItem = (key, position) => (between.push(position), moveItem.call(s.host, key, position));
+    let board = await boardOf(s.root);
+    assert.deepEqual([board.todo, board.in_progress, board.done], ['5 2 1 3 4 6', '8 7', '9 10']);
+    // Each: the card, where, the column after, the files written, and what core was asked for.
+    for (const [key, place, status, want, written, position] of [
+      ['SA-6', { after: 'SA-5' }, 'todo', '5 6 2 1 3 4', ['SA-6'], { after: 'SA-5', before: 'SA-8' }],
+      ['SA-3', { before: 'SA-5' }, 'todo', '3 5 6 2 1 4', ['SA-3'], { before: 'SA-5' }],
+      ['SA-5', { after: 'SA-1' }, 'todo', '3 6 2 1 5 4', ['SA-1', 'SA-5'], { after: 'SA-1', before: 'SA-4' }],
+      ['SA-3', { after: 'SA-4' }, 'todo', '6 2 1 5 4 3', ['SA-3', 'SA-4'], { after: 'SA-4', before: 'SA-7' }],
+      ['SA-8', { after: 'SA-7' }, 'in_progress', '7 8', ['SA-7', 'SA-8'], {}],
+      ['SA-10', { before: 'SA-9' }, 'done', '10 9', ['SA-10'], { before: 'SA-9' }],
+    ]) {
+      const what = `${key} ${JSON.stringify(place)}`;
+      const before = filesOf(s.root);
+      const n = s.page.posts.length;
+      assert.equal(await rank(s, key, place, { status }), true, what);
+      const after = filesOf(s.root);
+      const changed = Object.keys(after).filter((k) => after[k] !== before[k]);
+      assert.deepEqual(changed.sort(), written, what);
+      assert.deepEqual(changed.filter((k) => updatedOf(after[k]) !== updatedOf(before[k])), [key], `${what}: Updated`);
+      assert.deepEqual(between.at(-1), position, what);
+      const was = board;
+      board = await boardOf(s.root);
+      assert.deepEqual(board, { ...was, [status]: want }, what);
+      // The page has the new order, with every rank just given, before it hears that the write is over.
+      const posts = s.page.posts.slice(n);
+      const at = posts.findIndex((m) => m.edited);
+      assert.deepEqual(posts[at].edited, { key, say: `${key} is saved in its new place`, move: String(moves) });
+      assert.ok(at < posts.findIndex((m) => m.type === 'moveEnded'));
+      const { columns, together } = posts[at].state.model.board;
+      for (const [i, c] of columns.entries()) assert.equal(together[0].cells[i].map((k) => k.slice(3)).join(' '), board[c.status], `${what}: ${c.status}`);
+    }
+    // Where it is already: nothing is written, but the page is told, since the cards it shows can be older.
+    const before = filesOf(s.root);
+    const n = between.length;
+    assert.equal(await rank(s, 'SA-2', { after: 'SA-6' }), true);
+    assert.equal(await rank(s, 'SA-2', { before: 'SA-1' }), true);
+    assert.equal(between.length, n);
+    assert.deepEqual(filesOf(s.root), before);
+    assert.deepEqual(ui.warnings, []);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test('a card is not ranked, and nothing is written, once it or the card beside it has left the column', async () => {
+  const s = await setup(makeRanked);
+  const other = await makeRanked();
+  try {
+    const refused = async (place, warning, more) => {
+      const before = [s.root, other].map(filesOf);
+      ui.warnings.length = 0;
+      assert.equal(await rank(s, 'SA-1', place, more), false);
+      assert.equal(ui.warnings.length, 1);
+      assert.match(ui.warnings[0], warning);
+      assert.deepEqual([s.root, other].map(filesOf), before);
+    };
+    await byAnotherWriter(s.root, async (svc) => {
+      await svc.transition('SA-3', 'blocked');
+      await svc.transition('SA-4', 'done');
+      await svc.deleteItem('SA-6');
+    });
+    await refused({ after: 'SA-3' }, /^Could not change the rank of SA-1: SA-3, which it was to go next to, moved to Blocked\. Nothing was changed\.$/);
+    await refused({ before: 'SA-4' }, /SA-4, which it was to go next to, moved to Done\. Nothing was changed\.$/);
+    await refused({ after: 'SA-6' }, /SA-6, which it was to go next to, is no longer in the vault\. Nothing was changed\.$/);
+    await refused({ after: 'SA-5' }, /The agent vault folder changed since this item was shown\. Nothing was changed\.$/, { root: other });
+    fs.writeFileSync(path.join(s.root, 'items', 'SA-2.md'), 'not an item');
+    await refused({ after: 'SA-2' }, /SA-2 is in the agent vault, but its file could not be read/);
+    // The write itself fails.
+    const { moveItem } = s.host;
+    s.host.moveItem = async () => {
+      throw new Error('the write lock is held');
+    };
+    await refused({ before: 'SA-5' }, /^Could not change the rank of SA-1: the write lock is held$/);
+    s.host.moveItem = moveItem;
+    await byAnotherWriter(s.root, (svc) => svc.transition('SA-1', 'in_progress'));
+    await refused({ after: 'SA-5' }, /^Could not change the rank of SA-1: it moved to In progress before its new place was saved\. Nothing was changed\.$/);
+    await byAnotherWriter(s.root, (svc) => svc.deleteItem('SA-1'));
+    await refused({ after: 'SA-5' }, /SA-1 is no longer in the vault/);
+
+    // A message that does not name one card and one other beside it is none.
+    const n = s.page.posts.length;
+    ui.warnings.length = 0;
+    const good = { type: 'rank', id: 'x', key: 'SA-5', root: s.root, status: 'todo' };
+    for (const bad of [{}, { after: 'SA-5' }, { after: 'SA-2', before: 'SA-3' }, { after: '../SA-2' }, { before: 2 }, { before: null }, { after: 'SA-2', key: 1 }, { after: 'SA-2', root: null }, { after: 'SA-2', status: 7 }, { after: 'SA-2', id: 3 }]) s.page.send({ ...good, ...bad });
+    await settle();
+    assert.equal(s.page.posts.slice(n).filter((m) => m.type === 'moveEnded').length, 0);
+    assert.deepEqual(ui.warnings, []);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test('cards ranked while another is being saved end up in the order they were ranked in, whatever becomes of the others', async () => {
+  // Each: what is asked for without waiting for an answer, then the answers and the columns they lead to.
+  const rankOf = (key, place, more) => ({ type: 'rank', key: `SA-${key}`, status: 'todo', ...place, ...more });
+  const [after, before] = [(n) => ({ after: `SA-${n}` }), (n) => ({ before: `SA-${n}` })];
+  for (const [what, asked, oks, todo, warnings = [], failing] of [
+    ['down, between two', [rankOf(2, after(1)), rankOf(5, after(3)), rankOf(2, after(3))], [true, true, true], '1 3 2 5 4 6'],
+    ['down, to the end', [rankOf(5, after(2)), rankOf(1, after(6)), rankOf(3, after(6))], [true, true, true], '2 5 4 6 3 1'],
+    ['up', [rankOf(5, after(2)), rankOf(6, before(1)), rankOf(4, before(1))], [true, true, true], '2 5 6 4 1 3'],
+    ['up, to the top', [rankOf(1, after(3)), rankOf(6, before(5)), rankOf(4, before(5))], [true, true, true], '6 4 5 2 3 1'],
+    ['one that fails', [rankOf(5, after(2)), rankOf(1, after(6)), rankOf(3, after(6))], [false, true, true], '5 2 4 6 3 1', [/^Could not change the rank of SA-5: the write lock is held$/], 'SA-5'],
+    ['the same card twice', [rankOf(5, after(1)), rankOf(4, after(1)), rankOf(5, after(4))], [true, true, true], '2 1 4 5 3 6'],
+    ['the same card twice, the first one failing', [rankOf(5, after(1)), rankOf(4, after(1)), rankOf(5, after(4))], [false, true, false], '5 2 1 4 3 6', [/^Could not change the rank of SA-5: the write lock is held$/], 'SA-5'],
+    ['its neighbour then moved to another column', [rankOf(5, after(2)), rankOf(6, after(1)), { type: 'move', key: 'SA-1', from: 'todo', to: 'in_progress' }], [true, true, true], '2 5 6 3 4'],
+  ]) {
+    const s = await setup(makeRanked);
+    try {
+      const { moveItem } = s.host;
+      s.host.moveItem = async (...args) => {
+        if (args[0] === failing) throw new Error('the write lock is held');
+        return moveItem.apply(s.host, args);
+      };
+      const n = s.page.posts.length;
+      const ids = asked.map((msg) => {
+        const id = String(++moves);
+        s.page.send({ id, root: s.root, ...msg });
+        return id;
+      });
+      const ended = () => s.page.posts.slice(n).filter((m) => m.type === 'moveEnded');
+      await waitFor(() => ended().length === ids.length, `the answers: ${what}`);
+      assert.deepEqual(ended().map((m) => [m.id, m.ok]), ids.map((id, i) => [id, oks[i]]), what);
+      assert.equal((await boardOf(s.root)).todo, todo, what);
+      assert.equal(ui.warnings.length, warnings.length, what);
+      warnings.forEach((w, i) => assert.match(ui.warnings[i], w));
+    } finally {
+      await s.host.dispose();
+    }
+  }
+});
+
+test('cards that wait to be saved are saved all the same when the tab is closed', async () => {
+  const s = await setup(makeRanked);
+  try {
+    for (const [key, after] of [['SA-5', 'SA-2'], ['SA-1', 'SA-6'], ['SA-3', 'SA-6']]) s.page.send({ type: 'rank', id: String(++moves), key, root: s.root, status: 'todo', after });
+    s.page.close();
+    await waitFor(() => !s.tab.deps.editor.inTurn.size, 'the rankings to end');
+    assert.equal((await boardOf(s.root)).todo, '2 5 4 6 3 1');
+    assert.deepEqual(ui.warnings, []);
+    assert.deepEqual(await s.host.whenSettled(), { kind: 'closed' }, 'the vault is let go of after the last one');
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+/** Three cards moved one right after the other, as the page asks for them, and what the vault has once all are saved. */
+const THREE = [
+  ['drops', [['SA-1', 'in_progress'], ['SA-3', 'blocked'], ['SA-4', 'done']].map(([key, to]) => ({ type: 'move', key, from: 'todo', to })), { todo: '5 2 6', blocked: '3' }],
+  ['rankings', [['SA-5', 'SA-2'], ['SA-1', 'SA-6'], ['SA-3', 'SA-6']].map(([key, after]) => ({ type: 'rank', key, status: 'todo', after })), { todo: '2 5 4 6 3 1' }],
+];
+const ask = (s, asked) => asked.forEach((msg) => s.page.send({ id: String(++moves), root: s.root, ...msg }));
+
+for (const [what, asked, want] of THREE) {
+  test(`${what} that wait their turn are saved when the window closes, before dispose returns`, async () => {
+    for (const locked of [false, true]) {
+      const s = await setup(makeRanked);
+      // Another program holds the vault's write lock for a while.
+      const lock = path.join(s.root, '.write-lock');
+      if (locked) fs.mkdirSync(lock);
+      ask(s, asked);
+      const disposing = s.host.dispose();
+      // Asked for once the window is closing: not begun.
+      ask(s, [{ type: 'move', key: 'SA-2', from: 'todo', to: 'blocked' }]);
+      if (locked) {
+        await settle(500);
+        fs.rmdirSync(lock);
+      }
+      await disposing;
+      const board = await boardOf(s.root);
+      for (const [status, keys] of Object.entries(want)) assert.equal(board[status], keys, `${status}, ${locked ? 'locked' : 'not locked'}`);
+      assert.deepEqual(ui.warnings, ['Could not change the status of SA-2: The window is closing. Nothing was changed.']);
+      assert.deepEqual(s.host.state, { kind: 'closed' });
+      assert.throws(() => s.host.acquire(), /disposed/);
+    }
+  });
+}
+
+test('a move that hangs does not hold up the closing window for ever, and the moves after it are not begun', async () => {
+  const s = await setup(makeRanked);
+  let fail;
+  let begun = 0;
+  s.host.transition = () => (begun++, new Promise((_, reject) => (fail = reject)));
+  const before = filesOf(s.root);
+  ask(s, THREE[0][1]);
+  await waitFor(() => begun, 'the first write to start');
+  await s.host.dispose(100);
+  assert.deepEqual(s.host.state, { kind: 'closed' });
+  fail(new Error('a synthetic end'));
+  await waitFor(() => !s.tab.deps.editor.inTurn.size, 'the moves to end');
+  assert.equal(begun, 1);
+  assert.deepEqual(ui.warnings.map((w) => /^Could not change the status of (SA-\d+): /.exec(w)[1]), ['SA-1', 'SA-3', 'SA-4']);
+  assert.deepEqual(filesOf(s.root), before);
+});
+
+test('a move given up since the one before it of the same card failed says so, unless the first warning covers it', async () => {
+  const rankAfter = (n) => ({ type: 'rank', key: 'SA-5', status: 'todo', after: `SA-${n}` });
+  const dropOn = (to) => ({ type: 'move', key: 'SA-5', from: 'todo', to });
+  const RELOAD = 'the page loads again';
+  const failed = (op) => `Could not change the ${op} of SA-5: the write lock is held`;
+  const givenUp = (op) => `Could not change the ${op} of SA-5: its move before this one was not saved, so this one was not made.`;
+  for (const [asked, warnings] of [
+    // Presses that follow each other in one page.
+    [[rankAfter(1), rankAfter(3), rankAfter(4)], [failed('rank')]],
+    // The page that loaded since shows the card where it was.
+    [[rankAfter(1), RELOAD, dropOn('blocked')], [failed('rank'), givenUp('status')]],
+    [[rankAfter(1), RELOAD, rankAfter(3)], [failed('rank'), givenUp('rank')]],
+    [[rankAfter(1), RELOAD, rankAfter(3), rankAfter(4)], [failed('rank'), givenUp('rank')]],
+    [[dropOn('in_progress'), RELOAD, dropOn('blocked')], [failed('status'), givenUp('status')]],
+    // Dropped on another column, then ranked in it.
+    [[dropOn('in_progress'), { ...rankAfter(7), status: 'in_progress' }], [failed('status'), givenUp('rank')]],
+  ]) {
+    const s = await setup(makeRanked);
+    const what = JSON.stringify(asked);
+    try {
+      const before = filesOf(s.root);
+      let fail;
+      let begun = 0;
+      s.host.moveItem = s.host.transition = () => (begun++, new Promise((_, reject) => (fail = () => reject(new Error('the write lock is held')))));
+      for (const msg of asked) {
+        if (msg === RELOAD) {
+          await waitFor(() => fail, 'the first write to start');
+          await s.shows();
+        } else ask(s, [msg]);
+      }
+      const n = s.page.posts.length;
+      await waitFor(() => fail, 'the first write to start');
+      fail();
+      const count = asked.filter((msg) => msg !== RELOAD).length;
+      const ended = () => s.page.posts.slice(n).filter((m) => m.type === 'moveEnded');
+      await waitFor(() => ended().length === count, `the answers: ${what}`);
+      assert.deepEqual(ended().map((m) => m.ok), Array(count).fill(false), what);
+      assert.deepEqual(ui.warnings, warnings, what);
+      assert.equal(begun, 1, what);
+      assert.deepEqual(filesOf(s.root), before, what);
+    } finally {
+      await s.host.dispose();
+    }
+  }
+});
+
+test('another program that moves a card just before the write is not written over, and no card lands in the wrong place', async () => {
+  // Each: what moves between the host's read and its write, then what the ranking of SA-6 between SA-1 and SA-3 leads to.
+  for (const [key, status, ok, warning, column] of [
+    ['SA-6', 'in_review', true, /^SA-6 was ranked, but another program had just moved it to In review\. It keeps that status\.$/, '5 2 1 3 4'],
+    ['SA-1', 'done', false, /^Could not change the rank of SA-6: Cannot place SA-6 after SA-1 and before SA-3/, '5 2 3 4 6'],
+    ['SA-1', 'in_review', true, undefined, '5 2 6 3 4'],
+    ['SA-3', 'done', true, undefined, '5 2 1 6 4'],
+  ]) {
+    const s = await setup(makeRanked);
+    try {
+      const { moveItem } = s.host;
+      let moved;
+      s.host.moveItem = async (...args) => {
+        await byAnotherWriter(s.root, async (svc) => {
+          if (status === 'in_review') await svc.transition(key, 'in_progress');
+          await svc.transition(key, status);
+        });
+        moved = filesOf(s.root);
+        return moveItem.apply(s.host, args);
+      };
+      const what = `${key} to ${status}`;
+      assert.equal(await rank(s, 'SA-6', { after: 'SA-1' }), ok, what);
+      assert.equal(ui.warnings.length, warning ? 1 : 0, what);
+      if (warning) assert.match(ui.warnings[0], warning);
+      if (!ok) assert.deepEqual(filesOf(s.root), moved, `${what}: nothing written`);
+      assert.match(file(s.root, key), new RegExp(`^status: ${status}$`, 'm'), what);
+      assert.equal((await boardOf(s.root)).todo, column, what);
+    } finally {
+      await s.host.dispose();
+    }
   }
 });
 
