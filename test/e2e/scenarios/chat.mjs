@@ -376,7 +376,7 @@ const sessionsHeader = (page) => page.locator('.part.sidebar .pane-header').filt
 /**
  * Shows the sidebar with the Agent Vault view collapsed, as in a new window, for a scenario that makes the window short.
  * The first scenario to set a vault folder leaves that view open. Beside it, in a window 480 px high, the list of sessions
- * gets 43 px and the project's sticky header takes 40 of them, so no card can be clicked (SA-579).
+ * gets 43 px, less than one card (SA-579).
  */
 async function collapseVaultView(ctx) {
   await sidebar(ctx);
