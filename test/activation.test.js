@@ -15806,7 +15806,24 @@ test("SA-528: what a session's right-click menu opens gives the sidebar the keyb
     for (const [command, what, given, expected] of cases) {
       assert.deepEqual(await run(command, 'claudeSessions.list', given), expected, `${command}, ${what}, from the sidebar's menu`);
     }
-    // As a transcript's menu and the card's own buttons run them, with no sidebar menu: only what is asked, as before.
+    // From the card's own buttons and Ctrl+Enter (SA-542), which the page asks for while it has the keyboard.
+    const click = async (command, given, expected, what) => {
+      steps.length = 0;
+      answers = [...given];
+      send({ type: 'keyboard', on: true });
+      send({ type: 'run', command, id: `claude:${id}` });
+      await waitFor(() => steps.length >= expected.length, `${command}, ${what}, from the card: ${expected.join(', ')}`);
+      await new Promise((res) => setTimeout(res, 100));
+      assert.deepEqual(steps, expected, `${command}, ${what}, from the card`);
+      assert.deepEqual(answers, []);
+      state.terminals.splice(0).forEach((x) => x.terminal.dispose());
+    };
+    await click('pickVaultItem', [undefined], picker, 'given up');
+    await click('pickVaultItem', [first], picker, 'chosen');
+    await click('resume', [undefined], ['question', 'keyboard'], 'given up');
+    await click('resume', [first], ['question'], 'gone ahead');
+    await click('openInClaudeCode', [undefined], ['question', 'keyboard'], 'given up');
+    // As a transcript's menu runs them, with no sidebar: only what is asked, as before.
     for (const [command, what, given, expected] of cases) {
       const asked = expected.filter((s) => ['picker', 'box', 'question'].includes(s));
       const named = given.map((g) => (g === 'A new name' ? 'Another name' : g));
@@ -15824,6 +15841,8 @@ test("SA-528: what a session's right-click menu opens gives the sidebar the keyb
     vscode.window.showOpenDialog = async () => void dialogs++;
     assert.deepEqual(await run('continueInNewSessionWithModel', 'claudeSessions.list', [row('Chat here')]), [...picker, 'keyboard'], 'the folder dialog given up');
     assert.equal(dialogs, 1);
+    await click('continueInNewSession', [], ['keyboard'], 'the folder dialog given up');
+    assert.equal(dialogs, 2);
     assert.deepEqual(state.errors, []);
 
     steps.length = 0;

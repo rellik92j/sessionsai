@@ -6,7 +6,7 @@ export const menuWebview = (arg: unknown): unknown => (arg as { webview?: unknow
 
 /** On while a picker or box opened from a row of the Agent Vault view shows. package.json's Escape key binding goes by it. */
 export const ROW_PICKER_CONTEXT = 'claudeSessions.vaultRowPicker';
-/** The same for the pickers and boxes opened from a session's right-click menu in the Sessions view (SA-528). */
+/** The same for the pickers and boxes opened from a session's card in the Sessions view: its right-click menu (SA-528) or its own buttons (SA-542). */
 export const SESSION_PICKER_CONTEXT = 'claudeSessions.sessionRowPicker';
 /** The same for one opened from an item's panel (SA-525), whose Escape key binding gives the panel the keyboard. */
 export const ITEM_PICKER_CONTEXT = 'claudeSessions.vaultItemPicker';
@@ -98,7 +98,15 @@ export class ViewKeyboard {
     return this.at === 'elsewhere' && !this.view.pickers.open && vscode.window.state.focused;
   }
 
-  /** Shows a picker or box opened from the page's menu. */
+  /**
+   * A question asked from the page was answered, and what it was about goes on. The question took the keyboard, not the
+   * user, and the page may not get it back before a second question, which must not count the user as gone (SA-542).
+   */
+  wentAhead(): void {
+    this.at = 'page';
+  }
+
+  /** Shows a picker or box opened from the page. */
   while<T>(show: () => PromiseLike<T>): Promise<T> {
     return this.view.pickers.while(() => {
       this.menuClosed();
@@ -121,10 +129,11 @@ export class ViewKeyboard {
 }
 
 /**
- * The view whose right-click menu a command came from, passed down to what the command opens (SA-528). An argument and
- * not a shared flag: a command from the palette can run while a menu's still waits. Left out, nothing here is done.
+ * The view whose right-click menu, or row's own button or key, a command came from, passed down to what the command opens
+ * (SA-528, SA-542). An argument and not a shared flag: a command from the palette can run while a menu's still waits. Left
+ * out, nothing here is done.
  */
-export type MenuView = Pick<ViewKeyboard, 'while' | 'focus' | 'left'>;
+export type MenuView = Pick<ViewKeyboard, 'while' | 'focus' | 'left' | 'wentAhead'>;
 
 /** Shows a picker or box. */
 export const showFrom = <T>(view: MenuView | undefined, show: () => PromiseLike<T>): PromiseLike<T> => (view ? view.while(show) : show());
@@ -136,8 +145,12 @@ export const showFrom = <T>(view: MenuView | undefined, show: () => PromiseLike<
 export async function askFrom<T>(view: MenuView | undefined, ask: () => PromiseLike<T>, stays: (answer: T) => boolean): Promise<T> {
   const left = view?.left();
   const answer = await ask();
-  if (view && !left && stays(answer)) {
-    await view.focus();
+  if (view && !left) {
+    if (stays(answer)) {
+      await view.focus();
+    } else {
+      view.wentAhead();
+    }
   }
   return answer;
 }

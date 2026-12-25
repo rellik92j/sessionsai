@@ -15,6 +15,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { assert, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, toastsSince, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
 import { assertVaultEntry, messageFile, withCmdShim, withSetting } from './resume.mjs';
+import { cardKeyboard, openTextEditor } from './sidebar.mjs';
 
 const require = createRequire(import.meta.url);
 const HOST = path.join(ROOT, 'vendor', 'vault', 'host.cjs');
@@ -2437,6 +2438,7 @@ function sessionLinkScenarios() {
   const rowPrompt = 'E2E vault session row chip';
   const transcriptPrompt = 'E2E vault transcript chip and handoff';
   const runsPrompt = 'E2E vault session runs items';
+  const runsKeyboardPrompt = 'E2E vault session items keyboard';
   const panelPrompt = 'E2E vault item sessions';
   const noFolderPrompt = 'E2E vault session no folder';
   const searchPrompt = 'E2E vault session search';
@@ -2619,6 +2621,43 @@ function sessionLinkScenarios() {
           await panel.click('[data-section="sessions"] .session-row');
           const run = await runTab(ctx, LINKED.runOne);
           assert(!(await run.$(chipFor(LINKED.runTwo))), "the run's tab shows the other run's item");
+        });
+      },
+    },
+    {
+      // The same row's "2 items" tag: its picker given up gives the card the keyboard back (SA-542).
+      name: 'vault-session-items-keyboard',
+      prompt: runsKeyboardPrompt,
+      log: (x) => linkedLog(x, { prompt: runsKeyboardPrompt, branch: 'main' }),
+      files: ({ id }) => ({
+        ...runFiles(id, { agentId: 'e2erunone000000003', key: LINKED.runOne, agent: `core-worker@${LINK_BRANCH.runOne}`, hoursAgo: 23 }),
+        ...runFiles(id, { agentId: 'e2eruntwo000000004', key: LINKED.runTwo, agent: `core-worker@${LINK_BRANCH.runTwo}`, hoursAgo: 22 }),
+      }),
+      async run(ctx) {
+        await withLinks(ctx, async (side) => {
+          await openTextEditor(ctx);
+          const card = `.card[data-id$=":${ctx.id}"]`;
+          await waitFor('the "2 items" tag', async () => /2 items/.test((await side.$eval(`${card} .tag.vault-runs`, (el) => el.textContent).catch(() => '')) || ''), 20_000);
+          const closed = () => waitFor('the picker to close', async () => !(await quickInput(ctx).isVisible()), 10_000);
+          await clickCardAction(side, card, 'pickVaultItem');
+          await pickerRows(ctx, 'Agent vault items of');
+          await escapePicker(ctx);
+          await closed();
+          await cardKeyboard(ctx, side, 'after the picker of the "2 items" tag given up');
+          // The same by key.
+          await side.focus(`${card} .tag.vault-runs`);
+          await ctx.page.keyboard.press('Enter');
+          await pickerRows(ctx, 'Agent vault items of');
+          await escapePicker(ctx);
+          await closed();
+          await cardKeyboard(ctx, side, 'after the picker given up again, opened with Enter');
+          // The user goes elsewhere while the picker is open: the keyboard stays there.
+          await clickCardAction(side, card, 'pickVaultItem');
+          await pickerRows(ctx, 'Agent vault items of');
+          await asAPersonWould();
+          await clickEditor(ctx);
+          await closed();
+          await staysInEditor(ctx, side, 'after a click there closed the picker');
         });
       },
     },

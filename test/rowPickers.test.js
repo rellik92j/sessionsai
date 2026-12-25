@@ -61,6 +61,17 @@ test('the view gets the keyboard after an answer that stays in it, unless the us
   ui.elsewhere = false;
   assert.deepEqual(ran(), back, 'the user had gone to another program');
 
+  // Two questions in a row, asked while the page had the keyboard, as from a card's own button (SA-542): the first took it,
+  // and VS Code need not give it back before the second.
+  view.onMessage({ on: true });
+  await ask('Go', () => view.onMessage({ on: false }));
+  await ask(undefined);
+  assert.deepEqual(ran(), ['question', ...back], 'the first answer did not send the user away');
+  view.onMessage({ on: false });
+  await ask('Go');
+  await ask(undefined);
+  assert.deepEqual(ran(), ['question', 'question'], 'a user who had gone to the editor is still there after the first');
+
   // A picker from the menu is not leaving while it shows, and is once it was closed by a click elsewhere.
   view.onMessage({ on: false, menu: true });
   await showFrom(view, async () => assert.equal(view.left(), false));

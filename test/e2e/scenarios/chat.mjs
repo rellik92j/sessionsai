@@ -4,7 +4,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
+import { assert, clickCardAction, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
 import { leaveWindowAndReturn, sendChecked, workbenchActive } from '../harness.mjs';
 import { assertVaultEntry, assertVaultRules, withAgentVault } from './resume.mjs';
 import { cardKeyboard, openTextEditor, pickInCardMenu } from './sidebar.mjs';
@@ -1438,6 +1438,58 @@ const LIVE_SCENARIOS = [
         await liveModal(ctx, 'Opening it in the Claude Code chat as well');
         await cardKeyboard(ctx, frame, 'after Cancel in the question from Open in Claude Code Chat');
         await nothingOpened(ctx);
+      } finally {
+        live.exit();
+      }
+    },
+  },
+  {
+    // The same questions from the card's own buttons and Ctrl+Enter (SA-542).
+    name: 'sidebar-card-question-keyboard',
+    prompt: 'E2E live elsewhere, the keyboard after a card button',
+    async run(ctx) {
+      const { page } = ctx;
+      await openTextEditor(ctx);
+      const card = `.card[data-id$=":${ctx.id}"]`;
+      const frame = await sidebar(ctx);
+      const giveUp = async (question, what) => {
+        await modal(ctx, question);
+        await asAPersonWould();
+        await page.keyboard.press('Escape');
+        await cardKeyboard(ctx, frame, what);
+      };
+      const CHATTING = 'is being chatted with in its transcript tab';
+      const LIVE = 'is live in a terminal';
+      let live = goLive(ctx);
+      try {
+        await waitFor('the sidebar card to say the session is live', async () => (await cardLive(ctx)).includes(LIVE_LABEL), 20_000);
+        await clickCardAction(frame, card, 'resume');
+        await giveUp(LIVE, "after Escape in the question from the card's Resume button");
+        await frame.focus(card);
+        await page.keyboard.press('Control+Enter');
+        await giveUp(LIVE, 'after Escape in the question from Ctrl+Enter');
+        await clickCardAction(frame, card, 'openInClaudeCode');
+        await modal(ctx, LIVE);
+        await asAPersonWould();
+        await liveModal(ctx, 'Opening it in the Claude Code chat as well');
+        await cardKeyboard(ctx, frame, "after Cancel in the question from the card's Open in Claude Code Chat button");
+        await nothingOpened(ctx);
+
+        // Two questions in a row, the first answered and the second given up: a chat in a tab, then live in a terminal.
+        live.exit();
+        await waitFor('the card tag to go', async () => !(await cardLive(ctx)), 20_000);
+        const chat = await openTranscript(ctx);
+        await chatHere(chat);
+        await send(chat, 'Say ok quickly.');
+        await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        live = goLive(ctx);
+        await waitFor('the card to say the session is live again', async () => (await cardLive(ctx)).includes(LIVE_LABEL), 20_000);
+        await clickCardAction(frame, card, 'resume');
+        const box = await modal(ctx, CHATTING);
+        await asAPersonWould();
+        await box.locator('.monaco-button', { hasText: 'End Chat and Resume' }).click();
+        await giveUp(LIVE, 'after End Chat and Resume, then Escape in the second question');
+        assert(!events(ctx.s, ctx.id).some((e) => e.event === 'terminal-resume'), 'the session was resumed after all');
       } finally {
         live.exit();
       }

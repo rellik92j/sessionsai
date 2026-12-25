@@ -651,7 +651,7 @@ export function activate(context: vscode.ExtensionContext): void {
     sessionPickers,
     logChat,
   );
-  /** The sidebar, when a command's argument says it came from a session's right-click menu there (SA-528). */
+  /** The sidebar, when a command's argument says it came from a session's right-click menu (SA-528) or card (SA-542) there. */
   const menuView = (arg: unknown): MenuView | undefined => (menuWebview(arg) === SidebarView.viewId ? sidebar.keyboard : undefined);
   // The vault opened, closed or changed: the rows' item tags follow.
   context.subscriptions.push(vaultLinks.onDidChange(() => sidebar.postState()));

@@ -91,7 +91,11 @@ says which one the menu was in. The shared parts are `src/vaultRowMenu.ts` and `
   (`src/rowPickers.ts`) and `media/viewKeyboard.js`, each with its own context and key binding, since the command a binding runs
   is fixed in `package.json`. The view goes down to the pickers as an optional argument (`MenuView`), so the same pickers opened
   from the palette or a transcript do nothing of this. VS Code's menu takes the focus off the card, so `media/sidebar.js`
-  remembers the card (`menuOf`) and focuses it when the page gets the keyboard back.
+  remembers the card (`returnTo`) and focuses it when the page gets the keyboard back.
+- A session card's own buttons and Ctrl+Enter do the same (SA-542): `SidebarView` runs their commands with the argument the
+  menu's have, and the page remembers the card, since a picker or question clears the page's focus too. Here the page has
+  the keyboard when a first question takes it, and VS Code does not give it back before a second one. So an answer that goes
+  ahead counts as still in the page (`wentAhead`), or the second question would take the user as gone.
 - Which of a ready item's two rows has the keyboard: the one in the section the menu was opened in, else the one in its status
   group, else the one in Ready, else the row beside it as in the tab. A change on disk goes by the same order.
 
