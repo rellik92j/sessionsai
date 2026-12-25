@@ -4815,6 +4815,12 @@ interface DeleteProjectResult {
 	trashedTo: string;
 	/** Items trashed alongside it, each restorable on its own. */
 	items: DeleteResult[];
+	/**
+	 * Item files that could not be read and that nothing ties to a project, each
+	 * with the reason. Any of them may have belonged to this one. At most ten,
+	 * then "and N more". Set only when there are any.
+	 */
+	passedOver?: string[];
 }
 interface MoveProjectResult {
 	/** Every key that changed, old to new. */
@@ -4824,6 +4830,12 @@ interface MoveProjectResult {
 	}>;
 	/** Set when the moved item's parent stayed behind and the link was dropped. */
 	parentDropped?: string;
+	/**
+	 * Item files that could not be read and may name an old key, each with the
+	 * reason. A reference in one was not updated. At most ten, then "and N
+	 * more". Set only when there are any.
+	 */
+	passedOver?: string[];
 }
 interface BulkUpdateResult {
 	updated: Item[];
@@ -4932,6 +4944,7 @@ declare class Vault {
 	private readonly options;
 	private items;
 	private projects;
+	private itemFiles;
 	private loaded;
 	private lastResult;
 	/**
@@ -4942,7 +4955,7 @@ declare class Vault {
 	private keptItems;
 	private keptProjects;
 	private lastCommitError?;
-	/** Set inside freshWrite, so a nested write knows the lock is already held. */
+	/** Set inside freshWrite, so a nested write knows the lock is already held, and what could not be read under it. */
 	private readonly writing;
 	/**
 	 * Bumped when an outermost freshWrite starts and again when it ends, so a
@@ -5090,7 +5103,7 @@ declare class Vault {
 	 *
 	 * `keys` may instead be a function that lists them once the lock is held,
 	 * for a write whose set of items is itself something another process can
-	 * change (`moveItem` may respace every item in a project, including one
+	 * change (`moveItem` may have to rank any item of a project, including one
 	 * created a moment ago).
 	 *
 	 * Two more forms cover the writes that read more than a known set of items
@@ -5105,6 +5118,12 @@ declare class Vault {
 	 * whose writes read their note from disk already and need only to not
 	 * interleave with each other.
 	 *
+	 * An item whose own file is there but cannot be read, or declares another
+	 * key, keeps the copy the index had, and is noted in the WriteScope (TV-127).
+	 * That copy may be older than the file, so it is good enough to read (a
+	 * neighbour's rank, a link's target) and never to write: `itemToWrite`
+	 * refuses, and `writeAndIndex` does if a caller forgot to ask.
+	 *
 	 * Re-entrant within one call chain (transition calls updateItem, addComment
 	 * calls addComments), so an inner write runs inside the outer one's lock
 	 * rather than waiting on it forever. Two unrelated calls in one process are
@@ -5116,7 +5135,7 @@ declare class Vault {
 	/**
 	 * Every item `moveItem` can read or write for `key`: the item, the named
 	 * neighbours (checked to be in its project), and every item of its project,
-	 * since `renumber` may respace them all and `bounds` reads all their ranks.
+	 * since `planRanking` reads all their ranks and may have to rank any of them.
 	 * Listed under the lock, so an item another process created there a moment
 	 * ago is included.
 	 *
@@ -5130,10 +5149,21 @@ declare class Vault {
 	private projectItemKeys;
 	/**
 	 * The current file of each key, or `null` for one that is no longer on disk
-	 * (deleted or re-keyed by another process). A file that will not parse is
-	 * left out, so the index keeps whatever it had, as `load()` would have.
+	 * (deleted or re-keyed by another process), or an `UnreadFile` for one that
+	 * is there and cannot be opened, will not parse, or declares another key. A
+	 * file that another program holds open for a moment is tried again first.
 	 */
 	private readItemFiles;
+	/**
+	 * `getItem` for an item this write is about to replace. Refuses when its file
+	 * could not be read under the lock, since the index then has an older copy,
+	 * or none, and writing it would lose what is in the file (TV-127).
+	 */
+	private itemToWrite;
+	/** The lines of the files, of those `keys` name, that this write could not read. */
+	private unreadAmong;
+	/** Why `key` is missing from the index although it has a file, if that is so. */
+	private unreadLine;
 	private assertLoaded;
 	getItem(key: string): Item;
 	hasItem(key: string): boolean;
@@ -5482,17 +5512,20 @@ declare class Vault {
 	 * the end of its project.
 	 *
 	 * `after` and `before` are list positions — the item after another has the
-	 * higher rank.
+	 * higher rank. Naming one side is enough: "before X" means *immediately*
+	 * before X. Two that are in the wrong order are refused. Next to an item that
+	 * is closed when this one is open, or the other way round, it takes its place
+	 * when its status changes to match (see `planRanking`).
+	 *
+	 * Writes the moved item, and any other the new place cannot be had without:
+	 * `planRanking` says which. Those get a rank and keep their `updated`.
+	 * Refused, with nothing written, if the file of one of them cannot be read.
+	 * One that is only passed over does not stop the move (TV-127).
 	 */
 	moveItem(key: string, position?: {
 		after?: string;
 		before?: string;
 	}): Promise<Item>;
-	/**
-	 * Respace every rank in a project to multiples of RANK_GAP, preserving the
-	 * current order. One commit for the lot rather than one per item.
-	 */
-	private renumber;
 	/**
 	 * Move an item to `.trash/` instead of unlinking it.
 	 *
@@ -5626,24 +5659,58 @@ declare class Vault {
 	 * outside the vault that quoted the old key (an email, a Jira issue) will not
 	 * be updated; `sync.jiraKey` is left alone because that one is Jira's.
 	 *
-	 * Refused, before anything is written, while `items/` has a file named for
-	 * the project that does not read as one of the items being re-keyed (TV-101).
+	 * Refused, before anything is written, while `items/` has a file that belongs
+	 * to the project and does not read as one of the items being re-keyed
+	 * (TV-101). `onPassedOver` is given the unreadable files that do not stop the
+	 * rename but may name an old key, as in `MoveProjectResult.passedOver`. It is
+	 * called after the rename, and only when there are any.
 	 */
-	renameProject(oldKey: string, newKey: string): Promise<Project>;
+	renameProject(oldKey: string, newKey: string, opts?: {
+		onPassedOver?: (files: string[]) => void;
+	}): Promise<Project>;
 	/**
-	 * Throw if `items/` has a `<PROJECT>-*.md` file, in any case, that does not
-	 * itself read as one of the items in `mapping` (TV-101). Most often that is
-	 * an item that could not be read or parsed, so the index does not have it. A
-	 * rename would leave it under a project that no longer exists, and nothing
-	 * would say so. The same goes for a file that declares another key than its
-	 * filename, such as a sync client's conflict copy.
+	 * Throw if `items/` has a file that belongs to the project but does not read
+	 * as one of its items, or not as the only copy of one (TV-101, TV-119). The
+	 * index does not have such a file, or has its key from another one, so a
+	 * rename or a delete would leave it under a project that no longer exists, or
+	 * act on one file with what another says.
 	 *
-	 * Every such file is read again and compared with what the index holds.
-	 * That its key is in the index is not enough: another file may have supplied
-	 * it (a readable "Copy of ACME-2.md" beside an ACME-2.md that will not
-	 * parse), and the rename would write the copy's text and delete this file.
+	 * A file belongs to the project if its name, its `key` or its `project` says
+	 * so, in any case. Returned are the unreadable files that none of those ties
+	 * to it, for the caller to name.
+	 *
+	 * It goes by what the read under the lock found in each file, so only the
+	 * files that failed then are read again. The folder is listed again, for a
+	 * file that has appeared since. One changed since is caught as it is replaced
+	 * or removed (`rekeyItems`).
 	 */
 	private assertNoFileLeftBehind;
+	/**
+	 * The same check for moving `subtree`, whose first item is the one asked for
+	 * (TV-119). Throws if a file could be a child of an item that moves, or is a
+	 * second file for one, and returns the other unreadable files.
+	 *
+	 * A file that fails only the schema shows its parent, and stops the move only
+	 * if that is one of the items. For one that shows no frontmatter the parent
+	 * is unknown. It stops the move when its name or what can be read of it puts
+	 * it in a project the items come from. A child may be in another project, but
+	 * refusing for every broken file in the vault would stop moves that have
+	 * nothing to do with it, so those are returned to be named.
+	 */
+	private assertNoChildLeftBehind;
+	/**
+	 * Throw if updating the references to `keys` would write over a file that is
+	 * not the one the index read, or would miss a reference in a healthy file
+	 * (TV-119). Otherwise returns those of `unread` that may name one of them.
+	 *
+	 * An item loaded from `Copy of OPS-1.md` is written to OPS-1.md, so a file
+	 * there that could not be read would lose its text to the copy's.
+	 */
+	private assertReferencesWritable;
+	/** The files that declare `key` but are not its own. `acme-2.md` is ACME-2's if no other file declares it. */
+	private straysOf;
+	/** The files the read under the lock could not read, with what can be told about each now. */
+	private unreadItems;
 	/**
 	 * Move an item, and everything beneath it, into another project.
 	 *
@@ -5651,13 +5718,17 @@ declare class Vault {
 	 * key belongs to a project, so ACME-5 cannot stay ACME-5 once it lives in OPS.
 	 * The subtree moves together, because an epic without its stories is rarely
 	 * what anyone means.
+	 *
+	 * Refused, before anything is written, while a file that cannot be read could
+	 * be part of that subtree (TV-119).
 	 */
 	moveItemsToProject(key: string, targetProject: string, opts?: {
 		parent?: string | null;
 	}): Promise<MoveProjectResult>;
 	/**
 	 * Trash a project. Its items are trashed alongside it but as separate entries,
-	 * so they can be restored one at a time.
+	 * so they can be restored one at a time. Refused, with `cascade` or without,
+	 * while the project has an item file that cannot be read (TV-119).
 	 */
 	deleteProject(key: string, opts?: {
 		cascade?: boolean;
@@ -5697,6 +5768,10 @@ declare class Vault {
 	 * - An attachment folder: the item is back under its old key, but its files
 	 *   are in the folder named after the new one.
 	 * - An item that refers to a re-keyed one: it still names the new key.
+	 *
+	 * The same is left, and named, by a file that was edited after `fn` wrote or
+	 * removed it, since undoing would lose the edit. Only for the old project
+	 * file is the rest still undone, as there is a project for the items then.
 	 *
 	 * No item or attachment is lost in any of these. The index is read again
 	 * from disk, so it shows what is there. The next write in the vault commits
@@ -6103,6 +6178,14 @@ export interface ProjectSummary extends Project {
  */
 export interface VaultSnapshot {
 	root: string;
+	/**
+	 * Which opening of a vault this is a snapshot of: 1 for the first vault the
+	 * service opened, and higher each time it opens one, the same folder again
+	 * included. A snapshot with a lower number than one already shown is of a
+	 * vault that has been left (TV-128). `VaultService` always sets it; it is
+	 * optional because an older host did not.
+	 */
+	opening?: number;
 	projects: ProjectSummary[];
 	items: Item[];
 	/**
@@ -6185,6 +6268,25 @@ export declare class VaultService extends EventEmitter {
 	 * `getHistory`'s `git log`, and an `open` or `init` part-way through.
 	 */
 	private readonly inflight;
+	/** How many times a vault has been made the open one. Never goes back. */
+	private openings;
+	/**
+	 * Which opening each vault came from, for `VaultSnapshot.opening`. Kept per
+	 * Vault, since a snapshot of one that has been left can still be under way.
+	 */
+	private readonly openingOf;
+	/**
+	 * Writes finished, whichever vault they went to. One count and not one per
+	 * folder, because a folder can be spelled several ways: another letter case,
+	 * or a junction to it.
+	 */
+	private writesDone;
+	/** The value `writesDone` had when each vault last read its folder from outside a write of its own. */
+	private readonly caughtUpTo;
+	/** The end of each vault's last `catchUp`, so that they run one at a time. */
+	private readonly catchingUp;
+	/** Vaults an `open()` has loaded and not yet answered with, taken over or not. */
+	private readonly arriving;
 	constructor(options?: VaultServiceOptions);
 	/**
 	 * Subscribe to the snapshot sent after a change on disk, and get back the
@@ -6236,6 +6338,16 @@ export declare class VaultService extends EventEmitter {
 	init(root: string): Promise<VaultSnapshot>;
 	private openWith;
 	/**
+	 * Load `vault` again if a write has finished since it last read its folder
+	 * (TV-128). A write queued for a folder's last opening runs on that opening's
+	 * Vault, so the next opening of the same folder does not have it. For another
+	 * folder the load finds nothing new, and goes by each file's stat.
+	 *
+	 * One at a time per vault: of two loads at once, the one that read first can
+	 * end last and put the older state back.
+	 */
+	private catchUp;
+	/**
 	 * Make `vault` the open one, and answer with a snapshot of what its own load
 	 * just read, rather than loading again (TV-105). The watcher starts last: its
 	 * first scan competes with anything else reading the folder, and at 2,000
@@ -6265,15 +6377,29 @@ export declare class VaultService extends EventEmitter {
 	 *
 	 * Resolves to what core's `load()` found: how many items and projects, the
 	 * files that would not parse (`errors`), and `notices`.
+	 *
+	 * Like `snapshot()` and `reload()`, it is for whichever vault is open when
+	 * its turn comes, since `read()` afterwards is too.
 	 */
 	refresh(): Promise<RefreshResult>;
 	private requireVault;
 	/**
 	 * `requireVault` for the public synchronous readers, which refuse once the
-	 * service is closed. Queued work uses `requireVault` itself, since work
-	 * accepted before `close()` still runs while close waits for it.
+	 * service is closed, and for work about to be queued (`onOpenVault`). Work
+	 * already accepted uses `requireVault` itself, since it still runs while
+	 * `close()` waits for it.
 	 */
 	private openVault;
+	/**
+	 * Queue `fn` for the vault that is open now, at the call, and not whichever
+	 * is open when its turn comes. `open()` replaces the vault without waiting
+	 * for the queue, so work that looked it up late ran in the wrong one: a
+	 * comment queued for one vault was written to the next one's item with the
+	 * same key (TV-128).
+	 *
+	 * `async`, so that no vault, or a closed service, rejects rather than throws.
+	 */
+	private onOpenVault;
 	private assertOpen;
 	/** Remember `p` until it settles, so `close()` can wait for it. */
 	private track;
@@ -6357,6 +6483,9 @@ export declare class VaultService extends EventEmitter {
 	/**
 	 * The queued entry point. Callers outside this class use this one, so a
 	 * snapshot can never be read out of the middle of a half-finished write.
+	 *
+	 * It is of the vault open when its turn comes, which after an `open()` is
+	 * not the one a write before it went to. `root` and `opening` say which.
 	 */
 	snapshot(): Promise<VaultSnapshot>;
 	/** The body of `snapshot`, for callers that already hold the queue slot. */
@@ -6453,6 +6582,12 @@ export declare class VaultService extends EventEmitter {
 	 * may have changed a file since this process last read it, and writing back
 	 * stale state would clobber it. Last-write-wins is the accepted trade, but
 	 * only over state that was fresh a moment ago.
+	 *
+	 * It goes to the vault that was open when it was called, even if another has
+	 * been opened by the time it runs (see `onOpenVault`). That one may be the
+	 * same folder opened again, so before the write settles, the open vault and
+	 * any that is about to take over read what it wrote. A `read()` after an
+	 * awaited write then has it.
 	 */
 	private write;
 	/**

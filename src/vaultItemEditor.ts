@@ -184,7 +184,8 @@ export class ItemEdit {
 
   /**
    * Refuses the running edit when the vault folder changed since it began, while a picker or question was open, say:
-   * the new vault can have an item with the same key, which the user never meant to change.
+   * the new vault can have an item with the same key, which the user never meant to change. Core keeps a write in the
+   * vault that is open when it is asked for (0.15.0), and can't know that the user chose in another.
    */
   private checkVault(): void {
     const s = this.deps.host.state;
@@ -452,14 +453,15 @@ export class ItemEdit {
     if (!add.length && !remove.length) {
       return CANCELLED;
     }
-    // Nothing to compare: this refuses an item that is gone or can't be read, which core would write from its old copy.
+    // Nothing to compare: this says an item is gone or can't be read before the write waits for the vault's lock. Core
+    // checks both again under it.
     await this.current();
     return { outcome: 'saved', item: await this.write(() => this.deps.host.updateItem(this.key, { ...(add.length ? { addLabels: add } : {}), ...(remove.length ? { removeLabels: remove } : {}) })) };
   }
 
   /**
    * A question whose answer is followed by the write, see `ask()`. The item is read again once it is agreed to, since the
-   * question can have been open for any time: an item gone or unreadable by now is refused, not written from an old copy.
+   * question can have been open for any time: an item gone or unreadable by now is refused before the write is queued.
    */
   async confirm(message: string, action: string, detail?: string): Promise<boolean> {
     if (!(await this.ask(message, action, detail))) {

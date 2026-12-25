@@ -433,7 +433,8 @@ export class AgentVaultHost {
   // ----------------------------------------------------------------- writes
   // Each goes through VaultService's queue and takes the vault's cross-process write lock (todo-vault 0.12.0), which
   // re-reads the item from disk under the lock before it writes. A write can wait up to 30 s for another process to
-  // let go, then fails with a VaultError that names the lock folder.
+  // let go, then fails with a VaultError that names the lock folder. One whose item's file can't be read then is refused
+  // with a VaultError that names the file and why (0.15.0).
 
   transition(key: string, status: Status): Promise<Item> {
     return this.open().transition(key, status);

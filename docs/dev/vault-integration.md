@@ -140,10 +140,11 @@ watch: it reloads before each tool call.
 ### 2.7 Git commits and several writers
 
 When git is on, each write ends with `git add -A` and `git commit --no-verify`, run with `execFile` (no shell). A
-commit is best effort: a failure is recorded for the history banner and never fails the write. Nothing serializes
-writers across processes. What keeps several of them safe is in the core:
+commit is best effort: a failure is recorded for the history banner and never fails the write. When this was
+written nothing serialized writers across processes; the write lock of v0.12.0 does. What keeps several of them safe is in the core:
 
-- every writer reloads from disk before it writes, so the rule is last write wins over fresh state;
+- every writer reloads from disk before it writes, so the rule is last write wins over fresh state. Since v0.12.0 it does
+  so under a write lock all processes share, and since v0.15.0 it refuses to write an item whose file it can't read then;
 - a new item claims its key by creating its file exclusively (`createFileExclusive`: a hard link, or `wx` where
   hard links are missing), and a lost race takes the next key;
 - `.counters.json` only ever moves up, with a jittered retry.

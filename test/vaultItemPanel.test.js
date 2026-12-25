@@ -266,6 +266,56 @@ test('a folder changed during the fresh read stops the edit, saying so, and writ
   }
 });
 
+test('a write already queued when the folder changes goes to its own vault, never to the next one (SA-598)', async () => {
+  const s = await setup();
+  const other = await makeVault();
+  const lock = path.join(s.root, '.write-lock');
+  try {
+    for (const { msg, pick, input, saved } of EDITS) {
+      const p = await s.open();
+      ui.warnings.length = 0;
+      ui.pick = pick;
+      ui.input = input;
+      const before = itemFile(other);
+      // As the edit writes, another process holds the lock and a write of this window is ahead of it in the queue.
+      let ahead;
+      let queued = false;
+      const real = {};
+      for (const name of ['transition', 'updateItem', 'addComment']) {
+        real[name] = s.host[name].bind(s.host);
+        s.host[name] = (...args) => {
+          fs.mkdirSync(lock);
+          ahead = real.updateItem('SA-1', { addLabels: ['ahead'] });
+          queued = true;
+          return real[name](...args);
+        };
+      }
+      p.send(msg);
+      await waitFor(() => queued || ui.warnings.length, `${msg.type} to be queued`);
+      Object.assign(s.host, real);
+      const switched = s.switchTo(other);
+      await waitFor(() => s.host.state.kind === 'opening', 'the switch to start');
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(s.host.state.kind, 'opening', `${msg.type}: the next vault waits for the writes`);
+      fs.rmdirSync(lock);
+      await Promise.all([ahead, switched]);
+      assert.deepEqual(ui.warnings, [], msg.type);
+      const item = await s.onDisk();
+      assert.ok(saved({ ...item, labels: item.labels.filter((l) => l !== 'ahead') }), `${msg.type} is in the vault it was made in`);
+      assert.ok(item.labels.includes('ahead'), `${msg.type}: so is the write before it`);
+      assert.equal(itemFile(other), before, `${msg.type}: the next vault's item is as it was`);
+      await byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', { removeLabels: ['ahead'] }));
+      p.close();
+      assert.deepEqual(await s.host.whenSettled(), { kind: 'closed' });
+      s.setFolder(s.root);
+    }
+  } finally {
+    ui.input = undefined;
+    fs.rmSync(lock, { recursive: true, force: true });
+    await s.host.dispose();
+  }
+});
+
 test('a closed item past the first 500 of a vault can be edited, moved and commented on (SA-481)', { timeout: 5 * 60_000 }, async (t) => {
   const items = Array.from({ length: 505 }, (_, i) => ({ summary: `Synthetic ${i}`, status: i < 20 ? 'todo' : 'done' }));
   items.push({ summary: 'Synthetic item', status: 'done', priority: 'lowest' });
@@ -599,6 +649,42 @@ test('no edit is written over an item that could not be read again after the cho
   } finally {
     disk.off();
     ui.input = ui.confirm = undefined;
+    await s.host.dispose();
+  }
+});
+
+test("a file that breaks after the edit's re-read is not written over, and core's reason is shown (SA-598)", async () => {
+  const s = await setup();
+  try {
+    const p = await s.open();
+    deafen(s.host);
+    const good = itemFile(s.root);
+    const broken = '---\nthis: [is not: valid\n---\nText another program left\n';
+    for (const { msg, pick, input } of EDITS) {
+      fs.writeFileSync(path.join(s.root, 'items', 'SA-1.md'), good);
+      await s.host.fresh('SA-1');
+      ui.warnings.length = p.posts.length = 0;
+      ui.pick = pick;
+      ui.input = input;
+      const fresh = s.host.fresh.bind(s.host);
+      s.host.fresh = async (key) => {
+        s.host.fresh = fresh;
+        const got = await fresh(key);
+        fs.writeFileSync(path.join(s.root, 'items', 'SA-1.md'), broken);
+        return got;
+      };
+      p.send(msg);
+      const result = () => p.posts.find((m) => m.type === 'editResult');
+      await waitFor(result, `${msg.type} to be answered`);
+      assert.equal(itemFile(s.root), broken, `${msg.type}: the file is as it was left`);
+      assert.equal(result().outcome, 'failed', msg.type);
+      const reason = /SA-1 was not changed, because its file cannot be read\. .*items\/SA-1\.md: Frontmatter is not valid YAML/;
+      assert.match(result().error, reason, `${msg.type}: the page has the reason`);
+      assert.equal(ui.warnings.length, 1, msg.type);
+      assert.match(ui.warnings[0], reason, `${msg.type}: so does the notification`);
+    }
+  } finally {
+    ui.input = undefined;
     await s.host.dispose();
   }
 });

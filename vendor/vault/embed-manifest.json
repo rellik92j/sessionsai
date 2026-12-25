@@ -1,9 +1,9 @@
 {
   "manifestVersion": 1,
-  "version": "0.14.0",
-  "sha": "46a9e0eeb9cc839aea86c766d5d680d46ec30b31",
+  "version": "0.15.0",
+  "sha": "781b79e6db65514295f3a45e0031cfd81e67bab7",
   "dirty": false,
-  "builtAt": "2026-12-24T18:31:31.578Z",
+  "builtAt": "2026-12-25T01:35:47.472Z",
   "node": "node24",
   "files": [
     {
@@ -13,18 +13,18 @@
     },
     {
       "name": "host.cjs",
-      "bytes": 958169,
-      "sha256": "25561dfcaa27dbd7fd5548f4c60f0a9726e8bb8ed84e8208d247537bc9e3da03"
+      "bytes": 979553,
+      "sha256": "9709cb69478f9dd0cdd9eb43d45f114b88a6f8190970be53f8a6569166f193fa"
     },
     {
       "name": "host.d.cts",
-      "bytes": 339671,
-      "sha256": "54c52c8aa165c9c9dc4defd28ef92fb97866a2c1433e41f1f6dc08584b7e39da"
+      "bytes": 346546,
+      "sha256": "08027ce450fc22f49c88f8a3842341b407bbca7c9324b3111d1db7ab349c8808"
     },
     {
       "name": "mcp-server.cjs",
-      "bytes": 1591312,
-      "sha256": "e225c7e98012c7a6af42be85e67098ff634a1f20845162f387ab414e8f7f4be4"
+      "bytes": 1610950,
+      "sha256": "1850f2d71450d9082fbec2ada52f1ff06a6fc988f766a603f22114331124ea78"
     },
     {
       "name": "rules.cjs",
@@ -33,8 +33,8 @@
     },
     {
       "name": "rules.d.cts",
-      "bytes": 274798,
-      "sha256": "5c2d8ce4fbcb1e03af22a235cc879d639edcd91ac231e80632264e766ece9b0c"
+      "bytes": 274811,
+      "sha256": "a8e0dec186cade7fd870f70f00bddd47d8013a3714d232e514a5b343153b9d68"
     }
   ]
 }
