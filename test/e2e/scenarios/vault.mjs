@@ -10,14 +10,16 @@
 // key, never by total counts.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, clickCardAction, events, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor } from '../harness.mjs';
-import { assertVaultEntry, withSetting } from './resume.mjs';
+import { assert, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
+import { assertVaultEntry, messageFile, withCmdShim, withSetting } from './resume.mjs';
 
 const require = createRequire(import.meta.url);
 const HOST = path.join(ROOT, 'vendor', 'vault', 'host.cjs');
+const { makeBigVault } = require(path.join(ROOT, 'test', 'helpers', 'bigVault.js'));
+const { addCommits, turnOnHistory } = require(path.join(ROOT, 'test', 'helpers', 'vaultHistory.js'));
 
 /** The seeded vault's folder; not `agent-vault`, which the resume area's `withAgentVault` deletes. */
 const vaultDir = (s) => path.join(s.dir, 'vault-view');
@@ -142,11 +144,11 @@ async function seedItemPanel(s, svc) {
 /** DEMO-4's links, by index, as the seed adds them. */
 const LINK = { url: 0, command: 1, notes: 2, exe: 3, stream: 4, folder: 5, item: 6, missing: 7, note: 8, outlook: 9 };
 
-/** Runs `fn(svc)` with a second VaultService on the seeded vault, as an agent writing it from outside VS Code. */
-async function withOutsideWriter(s, fn) {
+/** Runs `fn(svc)` with a second VaultService on the seeded vault (or `dir`), as an agent writing it from outside VS Code. */
+async function withOutsideWriter(s, fn, dir = vaultDir(s)) {
   const { VaultService } = require(HOST);
   const svc = new VaultService({ log: () => undefined });
-  await svc.open(vaultDir(s));
+  await svc.open(dir);
   try {
     return await fn(svc);
   } finally {
@@ -158,7 +160,7 @@ async function withOutsideWriter(s, fn) {
 const coreReady = (s) => withOutsideWriter(s, async (svc) => svc.listItems({ ready: true, sort: 'work', limit: 500 }).items.map((i) => i.key));
 
 /** Shows the Agent Vault view (SessionsAI: Focus on Agent Vault View) and returns its webview frame. */
-async function vaultView(ctx) {
+export async function vaultView(ctx) {
   for (const f of ctx.page.frames()) {
     if (!f.isDetached() && (await f.$(PAGE).catch(() => null)) && (await f.evaluate(() => document.visibilityState === 'visible').catch(() => false))) return f;
   }
@@ -170,13 +172,114 @@ async function vaultView(ctx) {
   return frameWith(ctx.page, PAGE, 'the Agent Vault view');
 }
 
-/** Runs `fn(frame)` with the view on the seeded vault, once it shows its rows. */
-function withVault(ctx, fn) {
-  return withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+/** Runs `fn(frame)` with the view on the seeded vault, or the one in `dir`, once it shows its rows (`key`'s among them). */
+function withVault(ctx, fn, dir = vaultDir(ctx.s), key = 'DEMO-4') {
+  return withSetting(ctx, FOLDER, dir, async () => {
     const frame = await vaultView(ctx);
-    await waitFor('the view to show the vault\'s rows', () => frame.$('.row[data-key="DEMO-4"]').catch(() => null), 20_000);
+    await waitFor('the view to show the vault\'s rows', () => frame.$(`.row[data-key="${key}"]`).catch(() => null), 20_000);
     return fn(frame);
   });
+}
+
+// ---------- a vault long enough to scroll ----------
+
+/** A scroll position that leaves the first rows out of view. */
+const AWAY = 500;
+
+/**
+ * Runs `fn(write)` with the folder setting on a throwaway vault whose list is longer than any window here: SA-1 to
+ * SA-80, all to do, and TWO-1, so the project chips show. `write(fn)` runs `fn(svc)` on it from outside VS Code, and
+ * `fn` gets the vault's folder too.
+ */
+async function withLongVault(ctx, fn) {
+  const dir = await makeBigVault(Array.from({ length: 80 }, (_, i) => ({ summary: `Synthetic item ${i + 1}`, status: 'todo' })), ctx.s.dir);
+  const write = (change) => withOutsideWriter(ctx.s, change, dir);
+  try {
+    await write(async (svc) => {
+      await svc.createProject({ key: 'TWO', name: 'Second' });
+      await svc.createItem({ project: 'TWO', summary: 'Synthetic other item' });
+    });
+    const since = Date.now();
+    return await withSetting(ctx, FOLDER, dir, () =>
+      fn(write, dir).catch(async (err) => {
+        // Only the items written since the scenario began, by it or by the extension: the vault has 81.
+        await ctx.failed(err, itemReport(ctx, since, () => write((svc) => svc.listItems({ limit: 500 }).items.filter((i) => Date.parse(i.updated) >= since))));
+        throw err;
+      }),
+    );
+  } finally {
+    await removeOtherVault(dir);
+  }
+}
+
+/** Scrolls the page's list to `top`, and fails when the list is too short to go there with room left. */
+async function scrollListTo(frame, top) {
+  const at = await frame.evaluate((y) => {
+    const list = document.querySelector('main#list');
+    list.scrollTop = y;
+    return { scrollTop: list.scrollTop, max: list.scrollHeight - list.clientHeight };
+  }, top);
+  assert(Math.abs(at.scrollTop - top) <= 1 && at.max >= top + 100, `the list cannot scroll to ${top} with room left: ${JSON.stringify(at)}`);
+}
+
+/** What has the focus in the page, how far its list is scrolled, and whether the focused row is out of view (`off`). */
+const listPlace = (frame) =>
+  frame.evaluate(() => {
+    const el = document.activeElement;
+    const list = document.querySelector('main#list');
+    const view = list.getBoundingClientRect();
+    const r = el?.dataset?.key ? el.getBoundingClientRect() : null;
+    return { key: el?.dataset?.key ?? null, chip: el?.dataset?.project ?? null, on: el?.tagName, scrollTop: list.scrollTop, off: !!r && (r.bottom <= view.top || r.top >= view.bottom) };
+  });
+
+/** Changes SA-2's summary from outside VS Code and waits for the page to show it. */
+async function changeOnDisk(frame, write) {
+  const summary = `Synthetic change ${Date.now()}`;
+  await write((svc) => svc.updateItem('SA-2', { summary }));
+  await waitFor('the change on disk to show', () => frame.$eval('main#list', (el, text) => el.textContent.includes(text), summary), 15_000);
+}
+
+/** With the keyboard on `row` and the list scrolled away from it, a change on disk moves neither. */
+async function keepsScrollWhenFocusIsOffScreen(ctx, frame, write, row) {
+  await frame.focus(row);
+  await scrollListTo(frame, AWAY);
+  const before = await listPlace(frame);
+  assert(before.key && before.off, `the focused row is still on screen: ${JSON.stringify(before)}`);
+  await changeOnDisk(frame, write);
+  const after = await listPlace(frame);
+  assert(after.key === before.key && Math.abs(after.scrollTop - before.scrollTop) <= 1, `the list was at ${JSON.stringify(before)} and is at ${JSON.stringify(after)}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+}
+
+/**
+ * With the keyboard on `el` (a group's heading or a parent's row) and the list scrolled to `top`, away from it, `key`
+ * closes or opens it and brings it back on screen, still with the keyboard.
+ */
+async function comesBackWhenToggled(ctx, frame, el, key, top) {
+  const where = () =>
+    frame.$eval(el, (e) => {
+      const list = document.querySelector('main#list');
+      const view = list.getBoundingClientRect();
+      const r = e.getBoundingClientRect();
+      // The tab's column headings cover the top of its list.
+      const from = view.top + (list.querySelector('.head')?.offsetHeight ?? 0);
+      return { open: e.getAttribute('aria-expanded'), focused: e === document.activeElement, shown: r.top >= from - 1 && r.bottom <= view.bottom + 1, scrollTop: list.scrollTop };
+    });
+  await frame.focus(el);
+  await scrollListTo(frame, top);
+  const before = await where();
+  assert(before.focused && !before.shown, `${el} is not both focused and out of view: ${JSON.stringify(before)}`);
+  await ctx.page.keyboard.press(key);
+  await waitFor(`${key} on ${el} to work`, async () => (await where()).open !== before.open, 5_000);
+  const after = await where();
+  assert(after.focused && after.shown, `after ${key}, ${el} went from ${JSON.stringify(before)} to ${JSON.stringify(after)}`);
+}
+
+/** With the keyboard on a project chip, a change on disk leaves it there. */
+async function keepsFocusedChip(ctx, frame, write) {
+  await frame.focus('[data-project="TWO"]');
+  await changeOnDisk(frame, write);
+  const after = await listPlace(frame);
+  assert(after.chip === 'TWO', `the keyboard went from the TWO chip to ${JSON.stringify(after)}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
 }
 
 /** The keys of the rows in a group ('ready' or a status), in the order shown. */
@@ -196,8 +299,26 @@ async function typeFilter(frame, text) {
 /** The Agent Vault pane's header in the SessionsAI sidebar, and whether it says it is expanded. */
 const vaultHeader = (ctx) => ctx.page.locator('.pane-header', { hasText: 'Agent Vault' }).first();
 const vaultExpanded = async (ctx) => (await vaultHeader(ctx).getAttribute('aria-expanded').catch(() => null)) === 'true';
+/**
+ * Runs `fn()` with the Sessions view collapsed, so the Agent Vault view has the side bar's height. Beside it, the view
+ * starts at VS Code's smallest height, where the long vault's list is too short for a heading and a whole row.
+ */
+async function withTallVaultView(ctx, frame, fn) {
+  const sessions = ctx.page.locator('.part.sidebar .pane-header').filter({ has: ctx.page.locator('h3.title', { hasText: /^\s*Sessions\s*$/ }) }).first();
+  const expand = async (on) => {
+    if ((await sessions.getAttribute('aria-expanded')) !== String(on)) await sessions.click();
+    await waitFor(`the Sessions view to be ${on ? 'open' : 'collapsed'}`, async () => (await sessions.getAttribute('aria-expanded')) === String(on), 5_000);
+  };
+  await expand(false);
+  try {
+    await waitFor('the Agent Vault list to grow', () => frame.$eval('main#list', (l) => l.clientHeight > 200), 5_000);
+    return await fn();
+  } finally {
+    await expand(true);
+  }
+}
 /** Whether the keyboard is in a text editor (not in a view or a webview). */
-const editorHasFocus = (ctx) => ctx.page.evaluate(() => !!document.activeElement?.closest('.editor-group-container .monaco-editor'));
+export const editorHasFocus = (ctx) => ctx.page.evaluate(() => !!document.activeElement?.closest('.editor-group-container .monaco-editor'));
 
 const scenarios = [
   {
@@ -460,6 +581,172 @@ const scenarios = [
     },
   },
   {
+    // SA-496: a vault change never scrolls the list back to a focused row the user has scrolled away from, and leaves
+    // the keyboard on a project chip.
+    name: 'vault-scroll-and-chip-kept',
+    prompt: 'E2E vault scroll and chip kept',
+    async run(ctx) {
+      await withLongVault(ctx, async (write) => {
+        const frame = await vaultView(ctx);
+        const row = '.group[data-group="ready"] .row[data-key="SA-3"]';
+        await waitFor("the long vault's rows", () => frame.$(row).catch(() => null), 20_000);
+        await frame.click('#q');
+        await keepsScrollWhenFocusIsOffScreen(ctx, frame, write, row);
+        await keepsFocusedChip(ctx, frame, write);
+
+        // The row's item panel has the keyboard when the vault changes, then the list is scrolled: focus put back on
+        // the view goes to the row, and the list stays where it was scrolled to.
+        await scrollListTo(frame, 0);
+        await frame.click(row);
+        await itemPanel(ctx, 'SA-3');
+        await changeOnDisk(frame, write);
+        await scrollListTo(frame, AWAY);
+        await runCommand(ctx, 'Focus on Agent Vault View');
+        await waitFor('the focus back on SA-3', async () => (await listPlace(frame)).key === 'SA-3', 10_000);
+        const after = await listPlace(frame);
+        assert(Math.abs(after.scrollTop - AWAY) <= 1, `the list was scrolled to ${AWAY} and is at ${JSON.stringify(after)}`);
+
+        // Closing a group is the user's own doing: its heading comes back, from as far down as To Do's rows.
+        const ready = '[data-toggle="ready"]';
+        const inToDo = await frame.$eval('.group[data-group="todo"]', (g) => {
+          const list = document.querySelector('main#list');
+          return Math.round(g.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop) + 200;
+        });
+        try {
+          await comesBackWhenToggled(ctx, frame, ready, 'ArrowLeft', inToDo);
+        } finally {
+          // The view keeps what is closed for the scenarios after this one.
+          if ((await frame.getAttribute(ready, 'aria-expanded')) === 'false') await frame.click(ready);
+        }
+      });
+    },
+  },
+  {
+    // SA-504: Down from the filter box and Left on a row show the heading they move the keyboard to.
+    name: 'vault-arrow-keys-show-heading',
+    prompt: 'E2E vault arrow keys show heading',
+    async run(ctx) {
+      await withLongVault(ctx, async (write) => {
+        const frame = await vaultView(ctx);
+        const row = '.group[data-group="ready"] .row[data-key="SA-3"]';
+        await waitFor("the long vault's rows", () => frame.$(row).catch(() => null), 20_000);
+        const heading = () =>
+          frame.$eval('[data-toggle="ready"]', (h) => {
+            const list = document.querySelector('main#list');
+            const view = list.getBoundingClientRect();
+            const r = h.getBoundingClientRect();
+            return { focused: h === document.activeElement, shown: r.top >= view.top - 1 && r.bottom <= view.bottom + 1, open: h.getAttribute('aria-expanded'), scrollTop: list.scrollTop };
+          });
+        // Ready is the first group, so from To Do's rows its heading is well above what shows.
+        const inToDo = await frame.$eval('.group[data-group="todo"]', (g) => {
+          const list = document.querySelector('main#list');
+          return Math.round(g.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop) + 200;
+        });
+        for (const [from, key] of [['#q', 'ArrowDown'], [row, 'ArrowLeft']]) {
+          await frame.click('#q');
+          await frame.focus(from);
+          await scrollListTo(frame, inToDo);
+          const before = await heading();
+          assert(!before.focused && !before.shown, `before ${key}, Ready's heading is at ${JSON.stringify(before)}`);
+          await ctx.page.keyboard.press(key);
+          await waitFor(`${key} to reach Ready's heading`, async () => (await heading()).focused, 5_000);
+          const after = await heading();
+          assert(after.shown && after.open === 'true', `${key} left Ready's heading at ${JSON.stringify(after)}`);
+        }
+        // Only the key scrolls: with the heading focused and scrolled away from again, a change on disk does not.
+        await scrollListTo(frame, inToDo);
+        await changeOnDisk(frame, write);
+        const kept = await heading();
+        assert(kept.focused && Math.abs(kept.scrollTop - inToDo) <= 1, `the list was at ${inToDo} and Ready's heading is at ${JSON.stringify(kept)}`);
+      });
+    },
+  },
+  {
+    // SA-506: the row a key moves the keyboard to is clear of its group's heading, which stays at the list's top.
+    name: 'vault-arrow-keys-clear-heading',
+    prompt: 'E2E vault arrow keys clear heading',
+    async run(ctx) {
+      await withLongVault(ctx, async (write) => {
+        const frame = await vaultView(ctx);
+        const inReady = (key) => `.group[data-group="ready"] .row[data-key="${key}"]`;
+        await waitFor("the long vault's rows", () => frame.$(inReady('SA-40')).catch(() => null), 20_000);
+        /** What has the keyboard, and whether all of it shows: in the list, and not under its group's heading. */
+        const place = () =>
+          frame.evaluate(() => {
+            const el = document.activeElement;
+            const list = document.querySelector('main#list');
+            const view = list.getBoundingClientRect();
+            const r = el.getBoundingClientRect();
+            const heading = el.closest('.group')?.querySelector('.group-header');
+            const under = heading && heading !== el ? heading.getBoundingClientRect().bottom : view.top;
+            const over = (y) => el.contains(document.elementFromPoint(r.left + r.width / 2, y));
+            return {
+              on: el.dataset.key ?? el.dataset.toggle ?? el.id,
+              top: r.top,
+              bottom: r.bottom,
+              under,
+              listBottom: view.bottom,
+              clear: r.top >= under - 1 && r.bottom <= view.bottom + 1 && over(r.top + 2) && over((r.top + r.bottom) / 2) && over(r.bottom - 2),
+              scrollTop: list.scrollTop,
+              max: list.scrollHeight - list.clientHeight,
+            };
+          });
+        const press = async (key, on) => {
+          await ctx.page.keyboard.press(key);
+          await waitFor(`${key} to reach ${on}`, async () => (await place()).on === on, 5_000).catch(async () => {
+            throw new Error(`${key} did not reach ${on}: ${JSON.stringify(await place())}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+          });
+          const now = await place();
+          assert(now.clear, `${key} left ${on} at ${JSON.stringify(now)}`);
+          return now;
+        };
+        /** Scrolls the list so the focused row's top is `below` px under the bottom of its group's heading. */
+        const putUnderHeading = async (below) => {
+          const now = await place();
+          await scrollListTo(frame, Math.round(now.scrollTop + now.top - now.under - below));
+        };
+        const staysOnChange = async (what) => {
+          const before = await place();
+          await changeOnDisk(frame, write);
+          const after = await place();
+          assert(after.on === before.on && Math.abs(after.scrollTop - before.scrollTop) <= 1, `${what}: the list was at ${JSON.stringify(before)} and is at ${JSON.stringify(after)}`);
+        };
+
+        await withTallVaultView(ctx, frame, async () => {
+          await frame.click('#q');
+          await waitForKeyboard(ctx, () => frame, 'the view to have the keyboard', Date.now());
+          // Up from the first row that shows, twice.
+          await frame.focus(inReady('SA-40'));
+          await scrollListTo(frame, AWAY);
+          await putUnderHeading(0);
+          await press('ArrowUp', 'SA-39');
+          await press('ArrowUp', 'SA-38');
+          // Only a key scrolls: a change on disk leaves the row there, partly under the heading, and wholly under it.
+          await staysOnChange('SA-38 just under the heading');
+          await putUnderHeading(-10);
+          assert(!(await place()).clear, 'SA-38 is not partly under the heading');
+          await staysOnChange('SA-38 partly under the heading');
+          await putUnderHeading(-25);
+          await staysOnChange('SA-38 under the heading');
+          // Down onto a row under the heading, and onto Ready's first row from its heading, both scrolled away from.
+          await press('ArrowDown', 'SA-39');
+          await frame.focus('[data-toggle="ready"]');
+          await scrollListTo(frame, AWAY);
+          await press('ArrowDown', 'SA-1');
+          // Down past the bottom edge.
+          await frame.focus(inReady('SA-40'));
+          const low = await place();
+          await scrollListTo(frame, Math.round(low.scrollTop + low.bottom - low.listBottom));
+          await press('ArrowDown', 'SA-41');
+          // Home and End reach the first and last headings.
+          await press('Home', 'ready');
+          const last = await frame.$$eval('.group-header, .row[data-key]', (els) => els.at(-1).dataset.key ?? els.at(-1).dataset.toggle);
+          await press('End', last);
+        });
+      });
+    },
+  },
+  {
     name: 'vault-no-folder',
     prompt: 'E2E vault no folder',
     async run(ctx) {
@@ -467,11 +754,12 @@ const scenarios = [
         const frame = await vaultView(ctx);
         await waitFor('the no-folder state', async () => /No agent vault folder is set/.test(await frame.$eval(PAGE, (el) => el.textContent)), 15_000);
         assert(!(await frame.isVisible('#q')), 'the filter shows with no vault');
-        // The welcome (SA-452): Pick Vault Folder… first. Not clicked: it opens the OS folder dialog, which the runner
-        // cannot drive; the activation test covers what it writes.
+        // The welcome (SA-452): Pick Vault Folder… first. Not clicked: it opens the OS folder dialog; the activation test
+        // covers what it writes. Create Agent Vault… beside it is the vault-create area's.
         const pick = await frame.$('[data-action="pickFolder"]');
         assert(pick && (await pick.isVisible()), 'no Pick Vault Folder… button');
         assert(/Pick Vault Folder…/.test(await pick.textContent()), `the pick button says ${await pick.textContent()}`);
+        assert(await frame.isVisible('[data-action="pickFolder"] + [data-action="createVault"]'), 'no Create Agent Vault… button beside it');
         await frame.click('[data-action="openSetting"]');
         const settings = ctx.page.locator('.settings-editor');
         await settings.waitFor({ state: 'visible', timeout: 10_000 });
@@ -537,6 +825,123 @@ const scenarios = [
           throw new Error(`the toasts say: ${await toastText(ctx)}`);
         });
         assert((await tabs(ctx, 'DEMO-99').count()) === 0, 'a panel opened for DEMO-99');
+      });
+    },
+  },
+  {
+    name: 'vault-search-words',
+    prompt: 'E2E vault search words',
+    async run(ctx) {
+      await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+        const input = await openItemSearch(ctx);
+        // Words out of order: the open item comes before the closed one that has the lower key.
+        await input.fill('thing FINISHED vault');
+        await becomes('the items with every word', () => searchKeys(ctx), ['DEMO-2', 'DEMO-1']);
+        const [first] = await searchList(ctx);
+        for (const part of ['E2E vault follows the finished thing', 'To do', 'Demo work']) assert(first.text.includes(part), `DEMO-2's row says "${first.text}", without "${part}"`);
+        await input.press('Enter');
+        const frame = await itemPanel(ctx, 'DEMO-2');
+        assert((await frame.$eval('.summary', (el) => el.textContent)) === 'E2E vault follows the finished thing', "DEMO-2's panel shows another summary");
+        await waitForKeyboard(ctx, () => frame, "DEMO-2's panel to have the keyboard", Date.now(), 10_000);
+      });
+    },
+  },
+  {
+    name: 'vault-search-key',
+    prompt: 'E2E vault search key',
+    async run(ctx) {
+      await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+        // The full key first, though DEMO-1 is done and longer keys start with it.
+        let input = await openItemSearch(ctx);
+        await input.fill('demo-1');
+        await waitFor('DEMO-1 first, then DEMO-10', async () => same((await searchKeys(ctx)).slice(0, 2), ['DEMO-1', 'DEMO-10']), 15_000).catch(async () => {
+          throw new Error(`the rows are ${JSON.stringify(await searchKeys(ctx))}`);
+        });
+        // Part of a key: by number, with no closed item before an open one. VS Code's own sort would put DEMO-1 first.
+        await input.fill('demo-');
+        await waitFor('DEMO-2 first', async () => (await searchKeys(ctx))[0] === 'DEMO-2', 10_000).catch(async () => {
+          throw new Error(`the rows are ${JSON.stringify(await searchKeys(ctx))}`);
+        });
+        const shown = await searchList(ctx);
+        const open = shown.filter((r) => !/Done|Disregarded/.test(r.text)).map((r) => r.key);
+        assert(open.length > 3 && same(shown.slice(0, open.length).map((r) => r.key), open), `a closed item is among the open ones: ${JSON.stringify(shown)}`);
+        assert(same(open, [...open].sort(byNumber)), `the open items are not by number: ${JSON.stringify(open)}`);
+        await input.fill('demo-1');
+        await input.press('Enter');
+        await itemPanel(ctx, 'DEMO-1');
+        // With another item in front, choosing it again brings its tab back.
+        await openItemFromPalette(ctx, 'DEMO-7');
+        await itemPanel(ctx, 'DEMO-7');
+        input = await openItemSearch(ctx);
+        await input.fill('demo-1');
+        await input.press('Enter');
+        await itemPanel(ctx, 'DEMO-1');
+        assert((await tabs(ctx, 'DEMO-1').count()) === 1, 'choosing DEMO-1 again opened a second tab');
+      });
+    },
+  },
+  {
+    name: 'vault-search-list-changes',
+    prompt: 'E2E vault search list changes',
+    async run(ctx) {
+      const write = (fn) => withOutsideWriter(ctx.s, fn);
+      const keys = [];
+      try {
+        await write(async (svc) => {
+          for (const n of ['one', 'two', 'three']) keys.push((await svc.createItem({ project: 'DEMO', summary: `E2E vault kept row ${n}` })).key);
+        });
+        const [one, two, three] = keys;
+        const on = async () => (await searchList(ctx)).filter((r) => r.focused).map((r) => r.key);
+        await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+          const input = await openItemSearch(ctx);
+          await input.fill('kept row');
+          await becomes('the three items, the last made first', () => searchKeys(ctx), [three, two, one]);
+          await input.press('ArrowDown');
+          await becomes('the second row to be the one', on, [two]);
+          // Another item changes and moves up: the user stays on theirs.
+          await write((svc) => svc.updateItem(one, { summary: 'E2E vault kept row one again' }));
+          await becomes('the changed item first', () => searchKeys(ctx), [one, three, two], 15_000);
+          await becomes('the user to stay on their row', on, [two]);
+          // Theirs goes: they are on none, and Enter opens nothing.
+          await write((svc) => svc.deleteItem(two, false));
+          await becomes('the deleted item to go', () => searchKeys(ctx), [one, three], 15_000);
+          await becomes('no row to be the one', on, []);
+          await input.press('Enter');
+          await new Promise((r) => setTimeout(r, 1_000));
+          assert(await input.isVisible(), 'Enter on no row closed the box');
+          assert((await tabs(ctx, 'E2E vault kept row').count()) === 0, 'Enter on no row opened an item');
+          await pickRow(ctx, three);
+          await itemPanel(ctx, three);
+        });
+      } finally {
+        await write(async (svc) => {
+          for (const k of keys) if (svc.read((v) => v.hasItem(k))) await svc.deleteItem(k, false);
+        });
+      }
+    },
+  },
+  {
+    name: 'vault-search-closed-and-archived',
+    prompt: 'E2E vault search closed and archived',
+    async run(ctx) {
+      await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+        let input = await openItemSearch(ctx);
+        await input.fill('dropped');
+        await becomes('the disregarded item', () => searchKeys(ctx), ['DEMO-6']);
+        assert((await searchList(ctx))[0].text.includes('Disregarded'), "DEMO-6's row does not say it is disregarded");
+        await pickRow(ctx, 'DEMO-6');
+        await itemPanel(ctx, 'DEMO-6');
+        // An archived project's item is not found by its words, only by its key.
+        input = await openItemSearch(ctx);
+        await input.fill('archived thing');
+        await becomes('nothing found', () => searchKeys(ctx), ['No item matches "archived thing"']);
+        await input.press('Enter');
+        await input.fill('arc-1');
+        await becomes("the archived project's item", () => searchKeys(ctx), ['ARC-1']);
+        const [row] = await searchList(ctx);
+        assert(/archived project/.test(row.text), `ARC-1's row says "${row.text}"`);
+        await input.press('Enter');
+        await itemPanel(ctx, 'ARC-1');
       });
     },
   },
@@ -707,6 +1112,7 @@ const scenarios = [
         assert(JSON.stringify(rows) === JSON.stringify(['In progress', 'Blocked', 'Done', 'Disregarded']), `the moves from To do are ${JSON.stringify(rows)}`);
         await pickRow(ctx, 'In progress');
         await waitFor('the chip and the file to say in progress', async () => (await chipText(frame, 'status')) === 'In progress' && (await onDisk(ctx, key)).status === 'in_progress', 15_000);
+        await panelKeyboardOn(ctx, frame, '.chip.status', 'after a status was picked');
 
         // Another writer moves it while the picker is open: Done writes nothing, and the picker opens from Blocked.
         await frame.click('.chip.status');
@@ -721,6 +1127,26 @@ const scenarios = [
         await ctx.page.keyboard.press('Escape');
         await new Promise((r) => setTimeout(r, 500));
         assert((await onDisk(ctx, key)).status === 'blocked', 'a move was written after the item moved');
+        await panelKeyboardOn(ctx, frame, '.chip.status', 'after Escape in the picker');
+
+        // Enter still down when the chip has the keyboard again picks nothing more.
+        const since = Date.now();
+        await ctx.page.keyboard.press('Enter');
+        await pickerRows(ctx, `Move ${key} from Blocked`);
+        await ctx.page.keyboard.press('ArrowDown');
+        await holdKey(ctx, 'Enter', 'the chip to say In progress', async () => (await chipText(frame, 'status')) === 'In progress');
+        await panelKeyboardOn(ctx, frame, '.chip.status', 'after a pick with Enter held down');
+        const edits = itemReport(ctx, since, async () => []).edits();
+        assert(edits.length === 1 && (await onDisk(ctx, key)).status === 'in_progress', `with Enter held down the edits were ${JSON.stringify(edits)}`);
+        assert(!(await ctx.page.locator('.quick-input-widget').isVisible()), 'Enter held down opened the picker again');
+
+        // A click on another control closes the picker, and the keyboard stays there.
+        await frame.click('.chip.status');
+        await pickerRows(ctx, `Move ${key} from In progress`);
+        await frame.click('[data-toggle="comments"]');
+        await waitFor('the picker to close', async () => !(await ctx.page.locator('.quick-input-widget').isVisible()), 10_000);
+        await new Promise((r) => setTimeout(r, 500));
+        await panelKeyboardOn(ctx, frame, '[data-toggle="comments"]', 'after a click on another control');
       });
     },
   },
@@ -728,15 +1154,36 @@ const scenarios = [
     name: 'vault-item-priority-and-labels',
     prompt: 'E2E vault item priority and labels',
     async run(ctx) {
-      await withThrowaway(ctx, 'E2E vault priority and labels edit', { labels: ['e2e-old'] }, async (frame, key) => {
+      await withThrowaway(ctx, 'E2E vault priority and labels edit', { labels: ['e2e-keep', 'e2e-old'], description: 'A synthetic line.\n\n'.repeat(80) }, async (frame, key) => {
         await frame.click('.chip.prio');
         await pickerRows(ctx, `Priority of ${key}`);
         await pickRow(ctx, 'High');
         await waitFor('the file to say high', async () => (await onDisk(ctx, key)).priority === 'high', 15_000);
         await waitFor('the chip to say High', async () => (await chipText(frame, 'prio')) === 'High', 15_000);
 
-        // Untick the old label, tick New label…, and type the new one.
-        await frame.click('.chip.add-label');
+        await panelKeyboardOn(ctx, frame, '.chip.prio', 'after a priority was picked');
+
+        // A press on the page's scrollbar leaves the keyboard on the chip, so the next picker gives it back too.
+        const page = await (await frame.$('html')).boundingBox();
+        const { inner, client } = await frame.evaluate(() => ({ inner: window.innerWidth, client: document.documentElement.clientWidth }));
+        assert(inner > client, 'the page has no scrollbar to press');
+        await ctx.page.mouse.click(page.x + (client + inner) / 2, page.y + 20);
+        await panelKeyboardOn(ctx, frame, '.chip.prio', 'after a press on the scrollbar');
+        await ctx.page.keyboard.press('Enter');
+        await pickerRows(ctx, `Priority of ${key}`);
+        await ctx.page.keyboard.press('Escape');
+        await panelKeyboardOn(ctx, frame, '.chip.prio', 'after a press on the scrollbar and Escape in the picker');
+
+        // Given up, the keyboard is back on the label's own chip, not on the first label's.
+        await frame.focus('[data-label="e2e-old"]');
+        await ctx.page.keyboard.press('Enter');
+        await pickerRows(ctx, `Labels of ${key}`);
+        await new Promise((r) => setTimeout(r, 500));
+        await ctx.page.keyboard.press('Escape');
+        await panelKeyboardOn(ctx, frame, '[data-label="e2e-old"]', 'after Escape in the labels picker');
+
+        // From that chip: untick its label, tick New label…, and type the new one.
+        await ctx.page.keyboard.press('Enter');
         await pickerRows(ctx, `Labels of ${key}`);
         await pickRow(ctx, 'e2e-old');
         await pickRow(ctx, 'New label', { prefix: true });
@@ -744,10 +1191,11 @@ const scenarios = [
         const box = await inputBox(ctx, `New label for ${key}`);
         await box.fill('e2e-new');
         await box.press('Enter');
-        await waitFor('the file to have e2e-new and not e2e-old', async () => JSON.stringify((await onDisk(ctx, key)).labels) === '["e2e-new"]', 15_000).catch(async () => {
+        await waitFor('the file to have e2e-new and not e2e-old', async () => JSON.stringify((await onDisk(ctx, key)).labels) === '["e2e-keep","e2e-new"]', 15_000).catch(async () => {
           throw new Error(`the labels on disk are ${JSON.stringify((await onDisk(ctx, key)).labels)}`);
         });
-        await waitFor('the label chips to follow', async () => JSON.stringify(await frame.$$eval('.chip.label', (els) => els.map((e) => e.textContent.trim()))) === '["e2e-new"]', 15_000);
+        await waitFor('the label chips to follow', async () => JSON.stringify(await frame.$$eval('.chip.label', (els) => els.map((e) => e.textContent.trim()))) === '["e2e-keep","e2e-new"]', 15_000);
+        await panelKeyboardOn(ctx, frame, '.chip.add-label', 'after the label whose chip opened the picker was removed');
       });
     },
   },
@@ -766,13 +1214,24 @@ const scenarios = [
         await waitFor('the file to name e2e-assignee', async () => (await onDisk(ctx, key)).assignee === 'e2e-assignee', 15_000);
         await waitFor('the assignee chip', async () => (await chipText(frame, 'assignee')) === 'e2e-assignee', 15_000);
 
-        // Unassigned: replacing an assignee asks first.
+        // Unassigned: replacing an assignee asks first. Cancel with Space, still down when the chip has the keyboard again.
+        await frame.click('.chip.assignee');
+        await pickerRows(ctx, `Assignee of ${key}`);
+        await pickRow(ctx, 'Unassigned');
+        await (await modal(ctx, `e2e-assignee holds ${key}`)).locator('.monaco-button', { hasText: /^Cancel$/ }).focus();
+        await holdKey(ctx, 'Space', 'the assignee chip to have the keyboard', () => hasKeyboardOn(frame, '.chip.assignee'));
+        await new Promise((r) => setTimeout(r, 500));
+        assert(!(await ctx.page.locator('.quick-input-widget').isVisible()), 'Space held down opened the picker again');
+
         await frame.click('.chip.assignee');
         await pickerRows(ctx, `Assignee of ${key}`);
         await pickRow(ctx, 'Unassigned');
         const ask = await modal(ctx, `e2e-assignee holds ${key}`);
         await ask.locator('.monaco-button', { hasText: /^Unassign$/ }).click();
         await waitFor('the file to have no assignee', async () => (await onDisk(ctx, key)).assignee === undefined, 15_000);
+        // A question asked just after a picker closed can leave the keyboard on the webview's outer frame (SA-516).
+        await waitForKeyboard(ctx, () => frame, 'the panel to have the keyboard back after the question', Date.now(), 10_000);
+        await panelKeyboardOn(ctx, frame, '.chip.add-assignee', 'after the item was unassigned');
 
         // The summary, inline: Enter saves; a second edit, Escape, saves nothing.
         await frame.dblclick('h1.summary');
@@ -786,6 +1245,30 @@ const scenarios = [
         await new Promise((r) => setTimeout(r, 500));
         assert(!(await frame.$('.summary-input:not([hidden])').then((e) => e && e.isVisible())), 'the summary editor stayed open');
         assert((await onDisk(ctx, key)).summary === 'E2E vault summary edited inline', 'Escape saved the summary');
+
+        // The user goes elsewhere, and the keyboard stays there. A click in the side bar closes the picker.
+        const view = await vaultView(ctx);
+        await frame.click('.chip.add-assignee');
+        await pickerRows(ctx, `Assignee of ${key}`);
+        await asAPersonWould();
+        await view.click('#q');
+        await waitFor('a click in the side bar to close the picker', async () => !(await quickInput(ctx).isVisible()), 5_000);
+        await new Promise((r) => setTimeout(r, 1_200));
+        assert(await hasKeyboardOn(view, '#q'), `the panel took the keyboard from the side bar: ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+
+        // So does a click in an editor beside the panel.
+        await runCommand(ctx, 'File: New Untitled Text File');
+        await textEditor(ctx).waitFor({ state: 'visible', timeout: 10_000 });
+        await runCommand(ctx, 'View: Move Editor into Right Group');
+        await waitFor('the editor beside the panel', async () => (await ctx.page.locator('.part.editor .editor-group-container').count()) === 2, 10_000);
+        // The new editor hid the panel for a moment, so its page is a new one.
+        const beside = await itemPanel(ctx, key);
+        await beside.click('.chip.add-assignee');
+        await pickerRows(ctx, `Assignee of ${key}`);
+        await asAPersonWould();
+        await clickEditor(ctx);
+        await waitFor('a click in the editor to close the picker', async () => !(await quickInput(ctx).isVisible()), 5_000);
+        await staysInEditor(ctx, beside, 'after a click in it closed the picker');
       });
     },
   },
@@ -800,7 +1283,12 @@ const scenarios = [
         assert((await frame.inputValue('.desc-input')) === 'The first synthetic text', 'the editor did not start from the description');
         await frame.fill('.desc-input', '## E2E heading\n\nSome synthetic text.');
         await waitFor('the preview to draw the heading', async () => (await frame.$eval('.desc-preview h2', (el) => el.textContent).catch(() => '')) === 'E2E heading', 10_000);
-        await frame.click('[data-editor="save-description"]');
+        // Save with Enter held down: it types nothing in the box, and does not open the editor again.
+        await frame.$eval('.desc-input', (el) => el.addEventListener('input', () => (el.dataset.e2eTyped = 'yes')));
+        const box = await frame.$('.desc-input');
+        await frame.focus('[data-editor="save-description"]');
+        await holdKey(ctx, 'Enter', 'the description to be saved', async () => (await onDisk(ctx, key)).description.startsWith('## E2E heading'));
+        assert(!(await box.evaluate((el) => el.dataset.e2eTyped)), 'Enter held down on Save typed in the text box');
         await waitFor('the file to have the new description', async () => (await onDisk(ctx, key)).description === '## E2E heading\n\nSome synthetic text.', 15_000);
         await waitFor('the editor to close and the description to show', async () => !(await frame.$('.desc-editor')) && (await frame.$eval('[data-section="description"] .md h2', (el) => el.textContent).catch(() => '')) === 'E2E heading', 15_000);
 
@@ -811,18 +1299,303 @@ const scenarios = [
         await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: 'Written by a synthetic agent' }));
         await waitFor('the text on disk to show under the editor', async () => /Written by a synthetic agent/.test(await frame.$eval('.on-disk', (el) => el.textContent).catch(() => '')), 15_000);
         assert((await frame.inputValue('.desc-input')) === 'My synthetic draft', 'the live update lost the draft');
+        // Cancel gives the keyboard back to the text box, whether Save was a key or the button.
+        const question = () => modal(ctx, `${key}'s description changed on disk while you were editing it`);
+        for (const [how, press] of [['Ctrl+Enter', () => frame.press('.desc-input', 'Control+Enter')], ['Save', () => frame.click('[data-editor="save-description"]')]]) {
+          await press();
+          const asked = await question();
+          await asked.locator('.monaco-button', { hasText: /^Cancel$/ }).click();
+          await asked.waitFor({ state: 'hidden', timeout: 10_000 });
+          await panelKeyboardOn(ctx, frame, '.desc-input', `after ${how} and Cancel`);
+        }
+        // The key that chose Cancel, still down when the box has the keyboard again, types nothing.
+        for (const held of ['Enter', 'Space']) {
+          await frame.click('[data-editor="save-description"]');
+          await (await question()).locator('.monaco-button', { hasText: /^Cancel$/ }).focus();
+          await holdKey(ctx, held, 'the text box to have the keyboard', () => hasKeyboardOn(frame, '.desc-input'));
+          const draft = await frame.inputValue('.desc-input');
+          assert(draft === 'My synthetic draft', `${held} held down on Cancel made the draft ${JSON.stringify(draft)}`);
+        }
+        await ctx.page.keyboard.press('Control+End');
+        await ctx.page.keyboard.type('!');
+        await waitFor('the typing to land in the draft', async () => (await frame.inputValue('.desc-input')) === 'My synthetic draft!', 5_000);
         await frame.click('[data-editor="save-description"]');
-        const ask = await modal(ctx, `${key}'s description changed on disk while you were editing it`);
+        const ask = await question();
         await ask.locator('.monaco-button', { hasText: /^Overwrite$/ }).click();
-        await waitFor('the file to have the draft', async () => (await onDisk(ctx, key)).description === 'My synthetic draft', 15_000);
+        await waitFor('the file to have the draft', async () => (await onDisk(ctx, key)).description === 'My synthetic draft!', 15_000);
+        await panelKeyboardOn(ctx, frame, '[data-edit="description"]', 'after the draft was saved');
+
+        // Escape still down after it closed the Command Palette does not throw a summary's draft away.
+        await frame.dblclick('h1.summary');
+        await frame.fill('.summary-input', 'E2E vault summary draft');
+        await ctx.page.keyboard.press('F1');
+        const palette = ctx.page.locator('.quick-input-widget');
+        await palette.waitFor({ state: 'visible', timeout: 10_000 });
+        await waitFor('the panel to lose the keyboard', () => frame.evaluate(() => !document.hasFocus()), 5_000);
+        await holdKey(ctx, 'Escape', 'the panel to have the keyboard', () => frame.evaluate(() => document.hasFocus()));
+        const kept = await frame.$eval('.summary-input', (el) => el.value).catch(() => null);
+        assert(kept === 'E2E vault summary draft', `Escape held down on the Command Palette left the draft as ${JSON.stringify(kept)}`);
       });
     },
   },
   ...commentScenarios(),
+  ...otherVaultScenarios(),
   ...sessionLinkScenarios(),
   ...startWorkerScenarios(),
   ...workerWorktreeScenarios(),
+  ...vaultTabScenarios(),
+  ...vaultCardScenarios(),
+  ...vaultEditScenarios(),
+  ...historyScenarios(),
+  ...vaultRowEditScenarios(),
+  ...vaultDragScenarios(),
+  ...vaultFilterScenarios(),
 ];
+
+// ---------- a draft and a change of vault (SA-482) ----------
+
+/**
+ * A second throwaway vault whose only item is DEMO-1, a key the seeded vault has too. Each call makes its own folder, so
+ * one that `removeOtherVault` had to leave behind is never in the way.
+ */
+const OTHER_SUMMARY = 'E2E other vault item';
+async function makeOtherVault(ctx) {
+  const { VaultService } = require(HOST);
+  const dir = mkdtempSync(path.join(ctx.s.dir, 'vault-view-other-'));
+  const svc = new VaultService({ log: () => undefined });
+  try {
+    await svc.init(dir);
+    await svc.createProject({ key: 'DEMO', name: 'Other vault' });
+    await svc.createItem({ project: 'DEMO', summary: OTHER_SUMMARY, description: 'The other vault\'s text' });
+  } finally {
+    await svc.stopWatching();
+  }
+  writeFileSync(path.join(dir, 'PROTOCOL.md'), '# Synthetic protocol for the end-to-end tests\n');
+  return dir;
+}
+
+/**
+ * Removes a second vault. The extension can still be using the folder just after the setting moves off it, and Windows
+ * then refuses with an EPERM that rmSync's own `maxRetries` does not wait out, so this tries for up to 10 seconds.
+ * It never throws: called from a `finally`, that would hide the scenario's own error.
+ */
+export async function removeOtherVault(dir) {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch {
+      // Still in use. Past the deadline it stays; the sandbox goes at the end of the run.
+      if (Date.now() >= deadline) return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+}
+
+/** DEMO-1's file in a vault, as text. */
+const demoOne = (dir) => readFileSync(path.join(dir, 'items', 'DEMO-1.md'), 'utf8');
+
+/**
+ * Opens DEMO-1's panel on the seeded vault and runs `type(frame)`, then points the folder setting at the other vault
+ * and runs `then(frame, other)` once the panel shows its DEMO-1. The seeded DEMO-1 must be unchanged at the end.
+ */
+async function withDraftAcrossVaults(ctx, type, then) {
+  const other = await makeOtherVault(ctx);
+  const seeded = demoOne(vaultDir(ctx.s));
+  try {
+    await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+      await openItemFromPalette(ctx, 'DEMO-1');
+      const frame = await itemPanel(ctx, 'DEMO-1');
+      await type(frame);
+      await withSetting(ctx, FOLDER, other, async () => {
+        await waitFor('the panel to show the other vault\'s DEMO-1', async () => (await frame.$eval('h1.summary', (el) => el.textContent).catch(() => '')) === OTHER_SUMMARY, 20_000);
+        await then(frame, other);
+      });
+    });
+    assert(demoOne(vaultDir(ctx.s)) === seeded, 'the seeded DEMO-1 was changed');
+  } finally {
+    await removeOtherVault(other);
+  }
+}
+
+/** The line under an editor that says its text was started in another vault, or ''. */
+const vaultNote = (frame, field) => frame.$eval(`[data-other-vault="${field}"]`, (el) => el.textContent.trim()).catch(() => '');
+
+function otherVaultScenarios() {
+  return [
+    {
+      name: 'vault-item-comment-other-vault',
+      prompt: 'E2E vault item comment other vault',
+      async run(ctx) {
+        const body = 'Typed for the seeded vault';
+        await withDraftAcrossVaults(
+          ctx,
+          async (frame) => {
+            await frame.fill('.comment-input', body);
+            assert((await vaultNote(frame, 'comment')) === '', 'the box names another vault before the folder changed');
+          },
+          async (frame, other) => {
+            assert((await frame.inputValue('.comment-input')) === body, 'the typed comment was lost');
+            const before = demoOne(other);
+            const ask = async () => {
+              await frame.press('.comment-input', 'Control+Enter');
+              return modal(ctx, 'This comment was started for DEMO-1 in another vault').catch(() => {
+                throw new Error(`no question was asked; the other vault's item ${demoOne(other).includes(body) ? 'has' : 'does not have'} the comment`);
+              });
+            };
+            const box = await ask();
+            assert((await box.innerText()).includes(OTHER_SUMMARY), 'the question does not name the item the comment would go to');
+            await box.locator('.monaco-button', { hasText: /^Cancel$/ }).click();
+            await waitFor('the box to take typing again', () => frame.$eval('.comment-input', (el) => !el.readOnly), 10_000);
+            assert(demoOne(other) === before, 'Cancel added the comment');
+            await panelKeyboardOn(ctx, frame, '.comment-input', 'after Cancel');
+            assert((await frame.inputValue('.comment-input')) === body, 'Cancel lost the comment');
+            assert((await vaultNote(frame, 'comment')).includes(vaultDir(ctx.s)), `the note under the box says "${await vaultNote(frame, 'comment')}"`);
+
+            await (await ask()).locator('.monaco-button', { hasText: /^Add Here$/ }).click();
+            await waitFor('the comment in the other vault', () => demoOne(other).includes(body), 15_000);
+            await waitFor('the box to empty, and the note to go', async () => (await frame.inputValue('.comment-input')) === '' && (await vaultNote(frame, 'comment')) === '', 15_000);
+            // Text started now is this vault's.
+            await frame.fill('.comment-input', 'Typed for the other vault');
+            assert((await vaultNote(frame, 'comment')) === '', 'a comment started here is said to be another vault\'s');
+            await frame.press('.comment-input', 'Control+Enter');
+            await waitFor('the second comment, unasked', () => demoOne(other).includes('Typed for the other vault'), 15_000);
+          },
+        );
+      },
+    },
+    {
+      name: 'vault-item-description-other-vault',
+      prompt: 'E2E vault item description other vault',
+      async run(ctx) {
+        const draft = 'A draft for the seeded vault';
+        await withDraftAcrossVaults(
+          ctx,
+          async (frame) => {
+            await frame.click('[data-edit="description"]');
+            await frame.fill('.desc-input', draft);
+          },
+          async (frame, other) => {
+            assert((await frame.inputValue('.desc-input')) === draft, 'the draft was lost');
+            const before = demoOne(other);
+            const ask = async () => {
+              await frame.click('[data-editor="save-description"]');
+              return modal(ctx, 'This description was started for DEMO-1 in another vault');
+            };
+            await (await ask()).locator('.monaco-button', { hasText: /^Cancel$/ }).click();
+            await waitFor('the kept-draft note', async () => /your draft is kept/.test(await frame.$eval('.desc-editor .editor-note', (el) => el.textContent).catch(() => '')), 10_000);
+            assert(demoOne(other) === before, 'Cancel wrote the description');
+            assert((await frame.inputValue('.desc-input')) === draft, 'Cancel lost the draft');
+            assert((await vaultNote(frame, 'description')).includes(vaultDir(ctx.s)), `the note under the editor says "${await vaultNote(frame, 'description')}"`);
+            assert(/The other vault's text/.test(await frame.$eval('.on-disk', (el) => el.textContent).catch(() => '')), 'this vault\'s description does not show under the editor');
+
+            // Back on the seeded vault, the draft is that vault's again.
+            await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+              await waitFor('the note to go, back on the seeded vault', async () => (await frame.$('.desc-input')) && (await vaultNote(frame, 'description')) === '' && !(await frame.$('.on-disk')), 20_000);
+              assert((await frame.inputValue('.desc-input')) === draft, 'the draft was lost on the way back');
+            });
+            await withSetting(ctx, FOLDER, other, async () => {
+              await waitFor('the note to come back', async () => (await vaultNote(frame, 'description')) !== '', 20_000);
+              await (await ask()).locator('.monaco-button', { hasText: /^Overwrite$/ }).click();
+              await waitFor('the draft in the other vault', () => demoOne(other).includes(draft), 15_000);
+              await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 15_000);
+            });
+          },
+        );
+      },
+    },
+  ];
+}
+
+// ---------- an item's history of changes (SA-520) ----------
+
+/** The History section's title, which opens and closes it. */
+const HISTORY = '[data-toggle="history"]';
+
+/** The changes listed in the History section, as text, newest first. */
+const historyRows = (frame) => frame.$$eval('.commit .changes', (els) => els.map((e) => e.textContent.replace(/\s+/g, ' ').trim())).catch(() => []);
+
+/** Where the change `id` is in the window, or null when it is not drawn. */
+const changeTop = (frame, id) => frame.evaluate((c) => document.querySelector(`[data-commit="${c}"]`)?.getBoundingClientRect().top ?? null, id).catch(() => null);
+
+function historyScenarios() {
+  return [
+    {
+      // Closed at first; opening it lists the newest changes, Show Older Changes adds more, and a change from outside
+      // arrives without moving the one being read. The tab comes back with the section open, at the same place.
+      name: 'vault-item-history',
+      prompt: 'E2E vault item history',
+      async run(ctx) {
+        const dir = await makeBigVault([{ summary: 'Synthetic item 1', status: 'todo' }, { summary: 'Synthetic item 2', status: 'todo' }], ctx.s.dir);
+        try {
+          await turnOnHistory(dir);
+          // Every other commit is SA-1's, so its 60 are not the vault's newest 60.
+          addCommits(dir, 120, (i) => (i % 2 ? 2 : 1));
+          await withSetting(ctx, FOLDER, dir, async () => {
+            await openItemFromPalette(ctx, 'SA-1');
+            let frame = await itemPanel(ctx, 'SA-1');
+            assert((await frame.getAttribute(HISTORY, 'aria-expanded')) === 'false', 'History is open at first');
+            await frame.click(HISTORY);
+            await waitFor('the newest 25 changes', async () => (await historyRows(frame)).length === 25, 15_000);
+            const newest = (await historyRows(frame))[0];
+            assert(newest === 'Summary: Change 118 Change 120', `the newest change says "${newest}"`);
+            assert(!/Synthetic Person/.test(await frame.$eval('[data-section="history"]', (el) => el.textContent)), "git's author is shown");
+
+            await frame.click('[data-history="more"]');
+            await waitFor('25 older changes', async () => (await historyRows(frame)).length === 50, 15_000);
+            assert((await historyRows(frame))[49] === 'Summary: Change 20 Change 22', `the 50th change says "${(await historyRows(frame))[49]}"`);
+            assert((await frame.evaluate(() => document.activeElement?.dataset?.history)) === 'more', 'Show Older Changes lost the keyboard');
+
+            const read = await frame.evaluate(() => {
+              const row = document.querySelectorAll('.commit')[20];
+              window.scrollTo(0, window.scrollY + row.getBoundingClientRect().top + 5);
+              return row.dataset.commit;
+            });
+            const before = await changeTop(frame, read);
+            assert(before !== null && Math.abs(before + 5) <= 1, `the page did not scroll to the 21st change: it is at ${before}`);
+            await withOutsideWriter(ctx.s, (svc) => svc.transition('SA-1', 'in_progress'), dir);
+            await waitFor('the new change', async () => /^Status: To do In progress/.test((await historyRows(frame))[0] ?? ''), 15_000);
+            const after = await changeTop(frame, read);
+            assert(after !== null && Math.abs(after - before) <= 1, `the change being read moved from ${before} to ${after}`);
+
+            await openItemFromPalette(ctx, 'SA-2');
+            await itemPanel(ctx, 'SA-2');
+            await openItemFromPalette(ctx, 'SA-1');
+            frame = await itemPanel(ctx, 'SA-1');
+            await waitFor('the changes again, where they were', async () => {
+              const top = await changeTop(frame, read);
+              return top !== null && Math.abs(top - after) <= 1;
+            }, 15_000).catch(async () => {
+              throw new Error(`the tab came back with ${(await historyRows(frame)).length} changes, the one being read at ${await changeTop(frame, read)}, not ${after}`);
+            });
+            await frame.click(HISTORY);
+            assert(!(await frame.$('.commits')), 'History did not close');
+          });
+        } finally {
+          await removeOtherVault(dir);
+        }
+      },
+    },
+    {
+      // The seeded vault is in no Git repository.
+      name: 'vault-item-history-off',
+      prompt: 'E2E vault item history off',
+      async run(ctx) {
+        await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+          await openItemFromPalette(ctx, 'DEMO-4');
+          const frame = await itemPanel(ctx, 'DEMO-4');
+          await frame.click(HISTORY);
+          const said = () => frame.$eval('[data-section="history"] .sec-body', (el) => el.textContent.trim()).catch(() => '');
+          await waitFor('the section to say there is no history', async () => (await said()) === 'This vault keeps no history: its folder is not in a Git repository.', 15_000).catch(async () => {
+            throw new Error(`the section says "${await said()}"`);
+          });
+          assert(!(await frame.$('[data-history]')), 'the section offers more');
+        });
+      },
+    },
+  ];
+}
 
 // ---------- comments and the write lock (SA-454) ----------
 // Each on a throwaway item (withThrowaway), so a comment, which cannot be removed, goes when the item does.
@@ -887,12 +1660,14 @@ function commentScenarios() {
               throw new Error(`the toasts say: ${await toastText(ctx)}`);
             });
             assert(existsSync(lock), 'the notice came only after the lock was gone');
+            await frame.focus('[data-toggle="comments"]');
             await waitFor('the lock to be removed', () => !existsSync(lock), 10_000);
             await waitFor('the edit on disk', async () => (await onDisk(ctx, key)).priority === 'high', 15_000);
             await waitFor('the still-saving notice to close', async () => !(await toastText(ctx)).includes(notice), 10_000).catch(async () => {
               throw new Error(`the toasts still say: ${await toastText(ctx)}`);
             });
             await waitFor('the chip to say High', async () => (await chipText(frame, 'prio')) === 'High', 15_000);
+            await panelKeyboardOn(ctx, frame, '[data-toggle="comments"]', 'on the control moved to while the edit was saved');
           });
         } finally {
           clearTimeout(timer);
@@ -934,14 +1709,16 @@ function makeWorkerRepo(s, id) {
  * Runs `fn(repo)` with the repo made, named for DEMO and OTHER, the vault server on, and the view on the seeded vault.
  * The usage warning's thresholds (SA-460) are 100% unless `settings.usageWarn` says otherwise: the start still reads the
  * plan's usage, through the stand-in's Check now answer when none is stored, but no figure a scenario leaves stored
- * (the chat's 86%, say) makes it ask.
+ * (the chat's 86%, say) makes it ask. `settings.agent: null` remembers no agent, so the start asks for one;
+ * `settings.vault` is another vault's folder, with a DEMO-1.
  */
 function withWorkerRepo(ctx, fn, settings = {}) {
   const repo = makeWorkerRepo(ctx.s, ctx.id);
-  const projects = { DEMO: { folder: repo, agent: WORKER_AGENT }, OTHER: { folder: repo, agent: WORKER_AGENT } };
+  const entry = settings.agent === null ? { folder: repo } : { folder: repo, agent: WORKER_AGENT };
+  const projects = { DEMO: entry, OTHER: entry };
   const warn = { fiveHour: 100, weekly: 100, ...settings.usageWarn };
-  const view = () =>
-    settings.startWorkerIn ? withSetting(ctx, 'agentVault.startWorkerIn', settings.startWorkerIn, () => withVault(ctx, (frame) => fn(repo, frame))) : withVault(ctx, (frame) => fn(repo, frame));
+  const onVault = () => (settings.vault ? withVault(ctx, (frame) => fn(repo, frame), settings.vault, 'DEMO-1') : withVault(ctx, (frame) => fn(repo, frame)));
+  const view = () => (settings.startWorkerIn ? withSetting(ctx, 'agentVault.startWorkerIn', settings.startWorkerIn, onVault) : onVault());
   const inner = () =>
     withSetting(ctx, 'agentVault.projects', projects, () =>
       withSetting(ctx, 'agentVault.giveToSessions', true, () =>
@@ -1080,9 +1857,143 @@ function startWorkerScenarios() {
       },
     },
     {
+      // SA-530: Default (no agent) picked for each start. The vault is one of its own, in a folder whose name has spaces
+      // and characters a shell or Markdown acts on, so the path must arrive as it is in Chat here and in a terminal.
+      name: 'vault-worker-no-agent',
+      prompt: 'E2E vault worker no agent',
+      async run(ctx) {
+        const { VaultService } = require(HOST);
+        const dir = mkdtempSync(path.join(ctx.s.dir, "vault no agent & it's (a) #1 _x_ $HOME %TEMP% "));
+        const svc = new VaultService({ log: () => undefined });
+        try {
+          try {
+            await svc.init(dir);
+            await svc.createProject({ key: 'DEMO', name: 'No agent vault' });
+            for (const where of ['chat here', 'terminal']) await svc.createItem({ project: 'DEMO', summary: `E2E no agent ${where}` });
+          } finally {
+            await svc.stopWatching();
+          }
+          const protocol = path.join(dir, 'PROTOCOL.md');
+          writeFileSync(protocol, '# Synthetic protocol for the end-to-end tests\n');
+          const message = (key, where) =>
+            `Work ${key}: "E2E no agent ${where}". Claim this item, not the first ready one. If it is already assigned to another agent when you check, stop without changing anything and report that. If you lose the claim on verify, delete your branch and stop. Do not pick another item. Follow the agent vault's rules in \`${protocol}\` through to an open PR and in_review, then end with your final report.`;
+          /** Starts a worker on `key` with no agent, and returns what `event` recorded of its process. */
+          const start = async (frame, key, event) => {
+            const since = markNow(ctx);
+            await clickStart(frame, key);
+            await pickerTitled(ctx, `Start a Worker on ${key}: agent`);
+            await ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'Default (no agent)' }).first().click();
+            const started = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === key), 30_000);
+            assert(started.agent === null, `it started as ${started.agent}`);
+            return waitFor('its process', () => eventsSince(ctx, since).find((e) => e.event === event), 30_000);
+          };
+          await withWorkerRepo(
+            ctx,
+            async (_repo, frame) => {
+              const chat = await start(frame, 'DEMO-1', 'start');
+              assert(!chat.args.includes('--agent'), `Chat here ran ${JSON.stringify(chat.args)}`);
+              const log = await logWith(ctx, chat.session, 'Claim this item');
+              const want = message('DEMO-1', 'chat here');
+              const sent = log.split('\n').filter((l) => l.includes('Claim this item'));
+              assert(sent.some((l) => l.includes(JSON.stringify(want).slice(1, -1))), `the first message was ${sent[0]}`);
+              await withSetting(ctx, 'agentVault.startWorkerIn', 'terminal', async () => {
+                const { argv } = await start(frame, 'DEMO-2', 'terminal-resume');
+                assert(!argv.includes('--agent'), `the terminal ran ${JSON.stringify(argv)}`);
+                assert(argv.at(-1) === message('DEMO-2', 'terminal'), `the prompt was ${argv.at(-1)}`);
+              });
+            },
+            { agent: null, vault: dir },
+          );
+        } finally {
+          await removeOtherVault(dir);
+        }
+      },
+    },
+    // SA-532: a worker in a terminal whose `claude` is a .cmd file, on a vault of its own. What follows each "&" does
+    // nothing, should cmd ever run it.
+    ...(process.platform === 'win32'
+      ? [
+          {
+            name: 'vault-start-worker-cmd-shim',
+            prompt: 'E2E vault start worker through a cmd file',
+            async run(ctx) {
+              const { VaultService } = require(HOST);
+              const dir = mkdtempSync(path.join(ctx.s.dir, 'vault cmd shim '));
+              const svc = new VaultService({ log: () => undefined });
+              const summary = 'Make 6" & rem wide, %TEMP% ^up';
+              const odd = 'e2e&rem';
+              try {
+                try {
+                  await svc.init(dir);
+                  await svc.createProject({ key: 'DEMO', name: 'Cmd shim vault' });
+                  for (let i = 0; i < 3; i++) await svc.createItem({ project: 'DEMO', summary });
+                } finally {
+                  await svc.stopWatching();
+                }
+                writeFileSync(path.join(dir, 'PROTOCOL.md'), '# Synthetic protocol for the end-to-end tests\n');
+                await withWorkerRepo(
+                  ctx,
+                  async (repo, frame) => {
+                    writeFileSync(path.join(repo, '.claude', 'agents', 'odd.md'), `---\nname: ${odd}\ndescription: Synthetic agent with an odd name.\n---\n\nSynthetic.\n`);
+                    const worktrees = () => (existsSync(path.join(repo, '.claude', 'worktrees')) ? readdirSync(path.join(repo, '.claude', 'worktrees')).length : 0);
+                    /** Starts a worker on `key` as `agent`, picked, and returns the event `event`. */
+                    const start = async (key, agent, event) => {
+                      const since = markNow(ctx);
+                      await clickStart(frame, key);
+                      await pickerTitled(ctx, `Start a Worker on ${key}: agent`);
+                      await ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: agent }).first().click();
+                      return waitFor(`"${event}" for ${key}`, () => eventsSince(ctx, since).find((e) => e.event === event), 30_000);
+                    };
+                    const prompt = (key) => `Work ${key}: ${JSON.stringify(summary)}. Claim this item, not the first ready one.`;
+                    // The options before the message, without the values that differ each time.
+                    const check = (argv, agent, name, extra) => {
+                      const flags = ['--mcp-config', '--settings', ...extra, '--session-id', '--agent', '--name'];
+                      assert(JSON.stringify(argv.filter((_a, i) => i % 2 === 0).slice(0, -1)) === JSON.stringify(flags) && argv.length === flags.length * 2 + 1, `the terminal ran ${JSON.stringify(argv)}`);
+                      assert(argv[argv.indexOf('--agent') + 1] === agent && argv[argv.indexOf('--name') + 1] === name, `the terminal ran ${JSON.stringify(argv)}`);
+                      assertSettings(argv[3], 'the worker terminal');
+                    };
+
+                    // npm's .cmd is left out, so everything arrives as it is, the agent's name too.
+                    await withCmdShim(ctx, 'npm', async () => {
+                      const ev = await start('DEMO-1', odd, 'terminal-resume');
+                      check(ev.argv, odd, `DEMO-1 worker: ${summary}`, []);
+                      assert(ev.argv.at(-1).startsWith(prompt('DEMO-1')) && ev.argv.at(-1).endsWith('final report.'), `the prompt was ${ev.argv.at(-1)}`);
+                      assertVaultEntry(ev.mcpConfig, dir, 'the worker terminal');
+                      assertWorktree(repo, ev.cwd, 'DEMO-1');
+                    });
+                    // Another .cmd, which may put quotes of its own round its arguments (this one's program is not node.exe): the
+                    // message is in a file, and the name is one word, without what cmd can act on (SA-565).
+                    await withCmdShim(ctx, 'hand', async () => {
+                      const ev = await start('DEMO-2', WORKER_AGENT, 'terminal-resume');
+                      check(ev.argv, WORKER_AGENT, 'DEMO-2-worker-Make-6-rem-wide-TEMP-up', ['--add-dir']);
+                      const sent = messageFile(ev.argv, 'first');
+                      assert(sent.startsWith(prompt('DEMO-2')) && sent.endsWith('final report.'), `the message file holds ${sent}`);
+                      assertVaultEntry(ev.mcpConfig, dir, 'the worker terminal');
+                      assertWorktree(repo, ev.cwd, 'DEMO-2');
+                      // An agent's name has to arrive as it is, so this one starts nothing and makes no worktree.
+                      const before = worktrees();
+                      const since = markNow(ctx);
+                      const refused = await start('DEMO-3', odd, 'vault-start-worker-refused');
+                      assert(refused.reason.includes(`the agent name, "${odd}", has "&"`), `it was refused with ${refused.reason}`);
+                      await waitFor('the refusal to be told', async () => (await toastText(ctx)).includes('Claude Code was not started'), 10_000);
+                      assert(worktrees() === before, 'a worktree was made for a worker that was refused');
+                      assert(!eventsSince(ctx, since).some((e) => e.event === 'terminal-resume'), 'a terminal started for a worker that was refused');
+                    });
+                  },
+                  { agent: null, vault: dir, startWorkerIn: 'terminal' },
+                );
+              } finally {
+                await removeOtherVault(dir);
+              }
+            },
+          },
+        ]
+      : []),
+    {
       // SA-460: at 1% for both windows, any figure warns: the stand-in's Check now answer (23% and 64%) when nothing is
-      // stored, or what an earlier scenario left. Cancel starts nothing. DEMO-2, which no scenario starts: a start on
-      // DEMO-5 (chat-here's) within 15 minutes would ask "Start another?" first.
+      // stored, or what an earlier scenario left. Cancel starts nothing. DEMO-2, which no scenario starts in this vault: a
+      // start on DEMO-5 (chat-here's) within 15 minutes would ask "Start another?" first. vault-worker-no-agent starts
+      // its own vault's DEMO-2, which must not ask here (SA-547).
       name: 'vault-start-worker-usage-warn',
       prompt: 'E2E vault start worker usage warn',
       async run(ctx) {
@@ -1240,6 +2151,44 @@ function workerWorktreeScenarios() {
           assert(!listsWorktree(repo, wt), 'git still lists the worktree');
           await waitFor('the result', async () => (await toastText(ctx)).includes('Removed 1 worker worktree.'), 10_000);
         });
+      },
+    },
+    {
+      // SA-548: another vault's finished item with the same key does not decide; the item's own vault does.
+      name: 'vault-worker-worktree-other-vault',
+      prompt: 'E2E vault worker worktree other vault',
+      async run(ctx) {
+        const other = await makeOtherVault(ctx);
+        try {
+          await withStartedWorker(ctx, 'E2E worktree two vaults item', async (repo, key, wt) => {
+            writeFileSync(path.join(other, 'items', `${key}.md`), demoOne(other).replace(/DEMO-1\b/g, key).replace(/^status: .*$/m, 'status: done'));
+            await withVault(
+              ctx,
+              async () => {
+                // A change to the open vault runs a pass, with `key` done in it.
+                const since = markNow(ctx);
+                await withOutsideWriter(ctx.s, (svc) => svc.updateItem('DEMO-1', { priority: 'low' }), other);
+                const pass = await waitFor('the offer pass in the other vault', () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktree-offer-pass'), 30_000);
+                assert(!pass.checked.includes(key) && !pass.offered.length, `the pass was ${JSON.stringify(pass)}`);
+                const v = await checkedVerdict(ctx, wt);
+                assert(!v.remove && v.reason.startsWith(`its item ${key} is in another agent vault, `), `the verdict was ${JSON.stringify(v)}`);
+                await waitFor('the message', async () => (await toastText(ctx)).includes('No worker worktree can be removed now.'), 10_000);
+                assert(!eventsSince(ctx, since).some((e) => e.event === 'vault-worker-worktree-offer'), 'the worktree was offered');
+                assert(existsSync(wt) && listsWorktree(repo, wt), 'the worktree was removed');
+              },
+              other,
+              'DEMO-1',
+            );
+            // withSetting left no folder set, so the first vault is opened again.
+            await withVault(ctx, async () => {
+              const back = markNow(ctx);
+              await closeItem(ctx, key);
+              await waitFor("the offer in the item's own vault", () => eventsSince(ctx, back).find((e) => e.event === 'vault-worker-worktree-offer' && e.keys.includes(key)), 30_000);
+            });
+          });
+        } finally {
+          await removeOtherVault(other);
+        }
       },
     },
     {
@@ -1721,37 +2670,1993 @@ function sessionLinkScenarios() {
   ];
 }
 
+// ---------- the whole vault in an editor tab (SA-496) ----------
+// Each scenario opens a tab of its own (the tabs are closed between scenarios), so it starts grouped by status, with no
+// sort and no filter. What a scenario changes in the vault it puts back.
+
+const TAB = 'main[aria-label="Agent vault list"]';
+const TAB_COMMAND = 'Open Agent Vault in an Editor Tab';
+/** The tab's page once it shows `selector`. A hidden tab has no page, so only one showing is found. */
+const vaultTab = (ctx, selector = '.item[data-key="DEMO-4"]', what = 'its rows') => frameWith(ctx.page, `${TAB} ${selector}`, `the Agent Vault tab with ${what}`, 30_000);
+
+/** Runs `fn(frame)` with the tab opened from the palette on the seeded vault, once it shows its rows. */
+function withTab(ctx, fn) {
+  return withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+    await runCommand(ctx, TAB_COMMAND);
+    return fn(await vaultTab(ctx));
+  });
+}
+
+/** The tab's rows in the order shown, as keys; `group` for one status's. */
+const tabKeys = (frame, group) => frame.$$eval(`${group ? `.group[data-group="${group}"] ` : ''}.item[data-key]`, (els) => els.map((e) => e.dataset.key));
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** Waits for `read()` to be `want`, and says what it was if it never is. */
+async function becomes(what, read, want, timeout = 10_000) {
+  await waitFor(what, async () => same(await read(), want), timeout).catch(async () => {
+    throw new Error(`${what}: it is ${JSON.stringify(await read())}, not ${JSON.stringify(want)}`);
+  });
+}
+/** The sorted column and its direction, as a screen reader is told them. */
+const ariaSort = (frame) => frame.$$eval('[role="columnheader"][aria-sort]', (els) => els.map((e) => [e.dataset.column, e.getAttribute('aria-sort')]));
+const groupBy = async (frame, group) => {
+  await frame.click(`[data-group-by="${group}"]`);
+  await waitFor(`the list grouped by ${group}`, async () => (await frame.getAttribute(`[data-group-by="${group}"]`, 'aria-pressed')) === 'true', 5_000);
+};
+/** Where the keyboard is in the tab, and how far its row is from the list's top. */
+const tabFocus = (frame) =>
+  frame.evaluate(() => {
+    const el = document.activeElement;
+    const list = document.querySelector('main#list');
+    const row = el?.closest?.('.item, .group-header');
+    return {
+      key: row?.dataset.key ?? row?.dataset.toggle ?? null,
+      on: el?.dataset?.start ? 'start' : row ? 'row' : (el?.id || el?.dataset?.sort || el?.tagName),
+      top: row ? row.getBoundingClientRect().top - list.getBoundingClientRect().top : null,
+      scrollTop: list.scrollTop,
+      maxScroll: list.scrollHeight - list.clientHeight,
+    };
+  });
+const byNumber = (a, b) => a.localeCompare(b, undefined, { numeric: true });
+
+function vaultTabScenarios() {
+  return [
+    {
+      name: 'vault-tab-title-icon',
+      prompt: 'E2E vault tab title icon',
+      async run(ctx) {
+        const icon = () => vaultHeader(ctx).locator(`.actions [aria-label^="${TAB_COMMAND}"]`);
+        await withVault(ctx, async () => {
+          await vaultHeader(ctx).hover();
+          await icon().first().click({ timeout: 10_000 });
+          const frame = await vaultTab(ctx);
+          assert((await tabs(ctx, 'Agent Vault').count()) === 1, 'there is no single Agent Vault tab');
+          const heads = await frame.$$eval('[role="columnheader"] .word', (els) => els.map((e) => e.textContent));
+          assert(same(heads, ['Key', 'Type', 'Summary', 'Status', 'Priority', 'Due', 'Assignee', 'Category', 'Updated']), `the columns are ${JSON.stringify(heads)}`);
+          // A row says what the vault says.
+          const four = await frame.$$eval('.item[data-key="DEMO-4"] > [role="gridcell"]', (els) => els.map((e) => e.textContent.trim()));
+          assert(same(four.toSpliced(5, 1).slice(0, 7), ['DEMO-4', 'Task', 'E2E vault open work', 'In Progress', 'High', 'ext-worker@e2e-branch', 'ui']) && four[5].startsWith('2027-01-15'), `DEMO-4 shows ${JSON.stringify(four)}`);
+          assert(/ago$|^just now$/.test(four[8]), `DEMO-4 was updated "${four[8]}"`);
+          // The same groups as the view beside it, each with the same rows.
+          const view = await vaultView(ctx);
+          for (const g of ['in_progress', 'in_review', 'blocked', 'todo']) assert(same(await tabKeys(frame, g), await groupKeys(view, g)), `${g} is not the same in the view and the tab`);
+          assert(!(await tabKeys(frame)).some((k) => k.startsWith('ARC-')), 'an archived project shows');
+        });
+        await waitFor('the icon to go with the folder setting', async () => (await icon().count()) === 0, 10_000);
+      },
+    },
+    {
+      name: 'vault-tab-command',
+      prompt: 'E2E vault tab command',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          // Another editor in front, then the command again: the same tab comes back, as it was.
+          await groupBy(frame, 'none');
+          await openItemFromPalette(ctx, 'DEMO-7');
+          await itemPanel(ctx, 'DEMO-7');
+          await runCommand(ctx, TAB_COMMAND);
+          const again = await vaultTab(ctx);
+          assert((await tabs(ctx, 'Agent Vault').count()) === 1, 'the command opened a second tab');
+          assert((await again.getAttribute('[data-group-by="none"]', 'aria-pressed')) === 'true', 'the tab came back grouped another way');
+        });
+        // With no folder set the command is not in the palette.
+        await openCommandPalette(ctx.page);
+        await ctx.page.keyboard.type(TAB_COMMAND);
+        await new Promise((r) => setTimeout(r, 1_000));
+        const listed = await ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: TAB_COMMAND }).count();
+        await ctx.page.keyboard.press('Escape');
+        assert(listed === 0, 'the command is in the palette with no vault folder');
+      },
+    },
+    {
+      name: 'vault-tab-sort',
+      prompt: 'E2E vault tab sort',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          const demo = async () => (await tabKeys(frame)).filter((k) => k.startsWith('DEMO-'));
+          await groupBy(frame, 'none');
+          const unsorted = await tabKeys(frame);
+          const sorted = [...unsorted].sort(byNumber);
+          assert(same(await ariaSort(frame), []), 'a column says it is sorted at first');
+
+          // Up, down, unsorted; the heading keeps the keyboard.
+          await frame.click('[data-sort="key"]');
+          await becomes('the rows sorted by key', () => tabKeys(frame), sorted);
+          assert(same(await ariaSort(frame), [['key', 'ascending']]), `aria-sort is ${JSON.stringify(await ariaSort(frame))}`);
+          assert((await demo()).indexOf('DEMO-2') < (await demo()).indexOf('DEMO-10'), 'DEMO-10 sorts before DEMO-2');
+          assert((await tabFocus(frame)).on === 'key', `the keyboard went to ${JSON.stringify(await tabFocus(frame))}`);
+          await becomes('the announcement', () => frame.$eval('#say', (el) => el.textContent), 'Sorted by key, ascending');
+          await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard before Enter', Date.now());
+          await ctx.page.keyboard.press('Enter');
+          await becomes('the rows the other way', () => tabKeys(frame), [...sorted].reverse());
+          assert(same(await ariaSort(frame), [['key', 'descending']]), `aria-sort is ${JSON.stringify(await ariaSort(frame))}`);
+          await ctx.page.keyboard.press('Enter');
+          await becomes('the rows unsorted again', () => tabKeys(frame), unsorted);
+          assert(same(await ariaSort(frame), []), 'aria-sort stays once unsorted');
+
+          // Updated goes newest first.
+          await frame.click('[data-sort="updated"]');
+          await waitFor('Updated to be sorted', async () => same(await ariaSort(frame), [['updated', 'descending']]), 5_000);
+          const times = await frame.$$eval('.item time', (els) => els.map((e) => Number(e.dataset.t)));
+          assert(times.length > 5 && times.every((t, i) => !i || t <= times[i - 1]), 'the rows are not newest first');
+
+          // By status: sorted inside each group, and Status turns the groups round, with the closed ones still closed.
+          await groupBy(frame, 'status');
+          await frame.click('[data-sort="priority"]');
+          await waitFor('Priority to be sorted', async () => same(await ariaSort(frame), [['priority', 'ascending']]), 5_000);
+          assert((await tabKeys(frame, 'todo'))[0] === 'DEMO-5', `To Do starts with ${(await tabKeys(frame, 'todo'))[0]}, not the highest priority`);
+          const groups = () => frame.$$eval('.group', (els) => els.map((e) => e.dataset.group));
+          const order = await groups();
+          await frame.click('[data-sort="status"]');
+          await becomes('the groups the other way round', groups, [...order].reverse());
+          assert((await tabKeys(frame, 'done')).length === 0 && (await tabKeys(frame, 'disregard')).length === 0, 'Done or Disregard opened');
+        });
+      },
+    },
+    {
+      name: 'vault-tab-group-by-parent',
+      prompt: 'E2E vault tab group by parent',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          await groupBy(frame, 'parent');
+          const row = (key) => frame.$eval(`.item[data-key="${key}"]`, (e) => ({ level: e.getAttribute('aria-level'), expanded: e.getAttribute('aria-expanded'), context: e.classList.contains('context'), next: e.nextElementSibling?.dataset.key }));
+          assert(same(await row('DEMO-4'), { level: '1', expanded: 'true', context: false, next: 'DEMO-14' }), `DEMO-4 is ${JSON.stringify(await row('DEMO-4'))}`);
+          assert((await row('DEMO-14')).level === '2' && (await row('DEMO-14')).expanded === null, `DEMO-14 is ${JSON.stringify(await row('DEMO-14'))}`);
+          assert((await frame.getAttribute('.grid', 'role')) === 'treegrid', 'it is not a treegrid');
+
+          // Left on the child goes to its parent, Left again closes it, Right opens it.
+          await frame.focus('.item[data-key="DEMO-14"]');
+          await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard before the arrows', Date.now());
+          await ctx.page.keyboard.press('ArrowLeft');
+          await waitFor('Left to go to the parent', async () => (await tabFocus(frame)).key === 'DEMO-4', 5_000);
+          await ctx.page.keyboard.press('ArrowLeft');
+          await waitFor('Left to close the parent', async () => !(await tabKeys(frame)).includes('DEMO-14'), 5_000);
+          assert((await row('DEMO-4')).expanded === 'false' && (await tabFocus(frame)).key === 'DEMO-4', 'the closed parent lost the keyboard');
+          assert((await frame.$eval('.item[data-key="DEMO-4"] .inside', (e) => e.textContent)) === '1', 'the closed parent does not say it has 1 item');
+          await ctx.page.keyboard.press('ArrowRight');
+          await waitFor('Right to open the parent', async () => (await tabKeys(frame)).includes('DEMO-14'), 5_000);
+
+          // A filter that matches only the child keeps its parent, dimmed and not counted.
+          await typeFilter(frame, 'child of open');
+          await becomes('the child under its parent', () => tabKeys(frame), ['DEMO-4', 'DEMO-14']);
+          assert((await row('DEMO-4')).context && !(await row('DEMO-14')).context, 'the parent is not dimmed, or the child is');
+          assert(/^1 of \d+ items$/.test(await frame.$eval('#summary', (e) => e.textContent)), `the count says ${await frame.$eval('#summary', (e) => e.textContent)}`);
+        });
+      },
+    },
+    {
+      name: 'vault-tab-filter-and-closed',
+      prompt: 'E2E vault tab filter and closed',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          // By status, Done is closed until it is opened.
+          assert((await tabKeys(frame, 'done')).length === 0 && (await frame.getAttribute('[data-toggle="done"]', 'aria-expanded')) === 'false', 'Done is open at first');
+          await frame.click('[data-toggle="done"]');
+          await waitFor('Done to open', async () => (await tabKeys(frame, 'done')).includes('DEMO-1'), 5_000);
+
+          // The same filters as the view's: any case, every word, in any of the fields.
+          await typeFilter(frame, 'EXT-WORKER');
+          await becomes('the ext-worker items', () => tabKeys(frame), ['DEMO-4', 'DEMO-10']);
+          await typeFilter(frame, 'parsers follows');
+          await becomes('a label and a summary word', () => tabKeys(frame), ['DEMO-2']);
+
+          // In one list, done and disregarded items wait to be asked for.
+          await groupBy(frame, 'none');
+          await typeFilter(frame, 'finished thing');
+          await becomes('the open match only', () => tabKeys(frame), ['DEMO-2']);
+          assert(/^1 done or disregarded item also matches\. Show$/.test(await frame.$eval('#note', (e) => e.textContent.trim())), `the note says ${await frame.$eval('#note', (e) => e.textContent)}`);
+          await frame.click('#note [data-action="showClosed"]');
+          await waitFor('the done match too', async () => same([...(await tabKeys(frame))].sort(byNumber), ['DEMO-1', 'DEMO-2']), 5_000);
+          assert((await frame.getAttribute('#closed', 'aria-pressed')) === 'true', 'the chip is not pressed');
+          await frame.click('#closed');
+          await becomes('the open match only, again', () => tabKeys(frame), ['DEMO-2']);
+
+          await typeFilter(frame, 'nothing-like-this');
+          await waitFor('Nothing matches', async () => /Nothing matches/.test(await frame.$eval(TAB, (el) => el.textContent)), 5_000);
+          await frame.click('[data-action="clearFilters"]');
+          await waitFor('every row back', async () => (await frame.inputValue('#q')) === '' && (await tabKeys(frame)).includes('DEMO-4'), 5_000);
+
+          await frame.click('[data-project="OTHER"]');
+          await waitFor('only OTHER to show', async () => {
+            const keys = await tabKeys(frame);
+            return keys.length > 0 && keys.every((k) => k.startsWith('OTHER-'));
+          }, 5_000);
+          await frame.click('[data-project="*"]');
+          await waitFor('every project again', async () => (await tabKeys(frame)).includes('DEMO-4'), 5_000);
+        });
+      },
+    },
+    {
+      name: 'vault-tab-open-item',
+      prompt: 'E2E vault tab open item',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          await frame.click('.item[data-key="DEMO-7"] .text');
+          await itemPanel(ctx, 'DEMO-7');
+          // Back on the tab, the row it was opened from has the keyboard, and the arrows and Enter open the one before.
+          await tabs(ctx, 'Agent Vault').first().click();
+          let again = await vaultTab(ctx);
+          await waitForKeyboard(ctx, () => again, 'the tab to get the keyboard back', Date.now(), 10_000);
+          await waitFor('the keyboard back on DEMO-7', async () => (await tabFocus(again)).key === 'DEMO-7', 10_000).catch(async () => {
+            throw new Error(`the keyboard is on ${JSON.stringify(await tabFocus(again))}`);
+          });
+          await ctx.page.keyboard.press('ArrowUp');
+          await waitFor("Up to go to the group's heading", async () => (await tabFocus(again)).key === 'blocked', 5_000);
+          await ctx.page.keyboard.press('ArrowUp');
+          await waitFor('Up to go to DEMO-8', async () => (await tabFocus(again)).key === 'DEMO-8', 5_000);
+          // One Tab stop: the row with the keyboard, and no other.
+          const stops = await again.$$eval('main#list [tabindex="0"]', (els) => els.map((e) => e.dataset.key ?? e.dataset.toggle ?? e.dataset.start));
+          assert(same(stops, ['DEMO-8']), `the Tab stops are ${JSON.stringify(stops)}`);
+          await ctx.page.keyboard.press('Enter');
+          await itemPanel(ctx, 'DEMO-8');
+          await tabs(ctx, 'Agent Vault').first().click();
+          again = await vaultTab(ctx);
+          await waitForKeyboard(ctx, () => again, 'the tab to get the keyboard back again', Date.now(), 10_000);
+          await again.focus('.item[data-key="DEMO-7"]');
+          await ctx.page.keyboard.press('Home');
+          await waitFor('Home to go to the first heading', async () => (await tabFocus(again)).key === 'in_progress', 5_000);
+          await ctx.page.keyboard.press('End');
+          await waitFor('End to go to the last heading', async () => (await tabFocus(again)).key === 'disregard', 5_000);
+        });
+      },
+    },
+    {
+      name: 'vault-tab-start-worker',
+      prompt: 'E2E vault tab start worker',
+      async run(ctx) {
+        // An item of its own: a second start on an item within 15 minutes asks first.
+        const key = await withOutsideWriter(ctx.s, async (svc) => (await svc.createItem({ project: 'DEMO', summary: 'E2E vault tab ready thing' })).key);
+        await withWorkerRepo(ctx, async (repo) => {
+          await runCommand(ctx, TAB_COMMAND);
+          const frame = await vaultTab(ctx, `.item[data-key="${key}"]`, key);
+          const ready = await coreReady(ctx.s);
+          const starts = await frame.$$eval('[data-start]', (els) => els.map((e) => e.dataset.start));
+          assert(same([...starts].sort(), ready.filter((k) => !k.startsWith('ARC-')).sort()), `Start a Worker is on ${JSON.stringify(starts)}, ready are ${JSON.stringify(ready)}`);
+          // From the row, Tab goes to its button, and Enter there starts a worker rather than opening the item.
+          const since = markNow(ctx);
+          await frame.focus(`.item[data-key="${key}"]`);
+          await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard before Tab', Date.now());
+          await ctx.page.keyboard.press('Tab');
+          await waitFor("Tab to go to the row's button", async () => same([(await tabFocus(frame)).key, (await tabFocus(frame)).on], [key, 'start']), 5_000);
+          await ctx.page.keyboard.press('Enter');
+          const started = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === key), 30_000);
+          assertWorktree(repo, started.cwd, key);
+          assert((await tabs(ctx, `${key} E2E`).count()) === 0, 'the item opened too');
+          await waitFor('the start to be told', async () => (await toastText(ctx)).includes(`Started a worker on ${key}`), 15_000);
+        }).finally(() => withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false)));
+      },
+    },
+    {
+      // On a vault long enough to scroll, so the place kept is a real one.
+      name: 'vault-tab-live-update',
+      prompt: 'E2E vault tab live update',
+      async run(ctx) {
+        await withLongVault(ctx, async (write) => {
+          await runCommand(ctx, TAB_COMMAND);
+          const frame = await vaultTab(ctx, '.item[data-key="SA-7"]');
+          await groupBy(frame, 'none');
+          await frame.click('[data-sort="updated"]');
+          await waitFor('Updated to be sorted', async () => (await ariaSort(frame)).length === 1, 5_000);
+          await typeFilter(frame, 'synthetic');
+          await frame.focus('.item[data-key="SA-7"]');
+          await scrollListTo(frame, 30);
+          const before = await tabFocus(frame);
+          const atPlace = async (what) => {
+            const now = await tabFocus(frame);
+            assert(now.key === 'SA-7' && Math.abs(now.top - before.top) <= 1, `${what}: the keyboard was at ${JSON.stringify(before)} and is at ${JSON.stringify(now)}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+          };
+          const keyboardBefore = (what) => waitForKeyboard(ctx, () => frame, `the tab to have the keyboard before ${what}`, Date.now());
+          await keyboardBefore('a row more above SA-7');
+          const created = await write(async (svc) => (await svc.createItem({ project: 'SA', summary: 'Synthetic item written while the tab shows' })).key);
+          await waitFor(`${created} first, with no reload`, async () => (await tabKeys(frame))[0] === created, 15_000);
+          await atPlace('with a row more above it');
+          assert(same(await ariaSort(frame), [['updated', 'descending']]) && (await frame.inputValue('#q')) === 'synthetic', 'the sort or the filter went');
+          // One leaving the filter goes; the rest stay.
+          await keyboardBefore('a row fewer above SA-7');
+          await write((svc) => svc.updateItem(created, { summary: 'Renamed' }));
+          await waitFor(`${created} to leave the filter`, async () => !(await tabKeys(frame)).includes(created), 15_000);
+          await atPlace('with a row fewer above it');
+
+          await keyboardBefore('a change with SA-7 off screen');
+          await keepsScrollWhenFocusIsOffScreen(ctx, frame, write, '.item[data-key="SA-7"]');
+          await keyboardBefore('a change with the keyboard on a chip');
+          await keepsFocusedChip(ctx, frame, write);
+
+          // Closing and opening are the user's own doing: a parent's row, or a group's heading, comes back.
+          const child = await write(async (svc) => (await svc.createItem({ project: 'SA', type: 'subtask', parent: 'SA-7', summary: 'Synthetic step' })).key);
+          await groupBy(frame, 'parent');
+          await waitFor(`${child} under SA-7`, async () => (await tabKeys(frame)).includes(child), 15_000);
+          await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard before closing and opening', Date.now());
+          await comesBackWhenToggled(ctx, frame, '.item[data-key="SA-7"]', 'ArrowLeft', AWAY);
+          await comesBackWhenToggled(ctx, frame, '.item[data-key="SA-7"]', 'ArrowRight', AWAY);
+          await typeFilter(frame, '');
+          await groupBy(frame, 'status');
+          await comesBackWhenToggled(ctx, frame, '[data-toggle="in_progress"]', 'ArrowLeft', AWAY);
+        });
+      },
+    },
+    {
+      name: 'vault-tab-hidden-and-back',
+      prompt: 'E2E vault tab hidden and back',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          await groupBy(frame, 'parent');
+          await frame.click('[data-sort="summary"]');
+          await waitFor('Summary to be sorted', async () => (await ariaSort(frame)).length === 1, 5_000);
+          await frame.click('#closed');
+          await typeFilter(frame, 'demo');
+          await frame.focus('.item[data-key="DEMO-4"]');
+          await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard before Left', Date.now());
+          await ctx.page.keyboard.press('ArrowLeft');
+          await waitFor('DEMO-4 to close', async () => !(await tabKeys(frame)).includes('DEMO-14'), 5_000);
+          await frame.focus('.item[data-key="DEMO-7"]');
+          await frame.evaluate(() => (document.querySelector('main#list').scrollTop = 24));
+          await waitFor('the scroll position to be kept', () => frame.evaluate(() => document.querySelector('main#list').scrollTop > 0 || document.querySelector('main#list').scrollHeight <= document.querySelector('main#list').clientHeight), 2_000);
+          await new Promise((r) => setTimeout(r, 200));
+          const keys = await tabKeys(frame);
+          const before = await tabFocus(frame);
+
+          await openItemFromPalette(ctx, 'DEMO-8');
+          await itemPanel(ctx, 'DEMO-8');
+          await waitFor("the tab's page to go", () => frame.isDetached(), 10_000);
+          await tabs(ctx, 'Agent Vault').first().click();
+          const again = await vaultTab(ctx);
+          await becomes('the same rows in the same order', () => tabKeys(again), keys);
+          assert(same(await ariaSort(again), [['summary', 'ascending']]), `the sort came back as ${JSON.stringify(await ariaSort(again))}`);
+          assert((await again.inputValue('#q')) === 'demo' && (await again.getAttribute('#closed', 'aria-pressed')) === 'true', 'the filter or the closed items did not come back');
+          assert((await again.getAttribute('.item[data-key="DEMO-4"]', 'aria-expanded')) === 'false', 'DEMO-4 came back open');
+          await waitForKeyboard(ctx, () => again, 'the tab to get the keyboard back', Date.now(), 10_000);
+          await waitFor('the keyboard back on DEMO-7', async () => (await tabFocus(again)).key === 'DEMO-7', 10_000);
+          const after = await tabFocus(again);
+          assert(Math.abs(after.scrollTop - before.scrollTop) <= 1, `the list came back scrolled to ${after.scrollTop}, not ${before.scrollTop}`);
+          await waitFor('the update to end', async () => !/Updating/.test(await again.$eval('#summary', (e) => e.textContent)), 15_000);
+        });
+      },
+    },
+    {
+      name: 'vault-tab-hidden-and-back-scrolled',
+      prompt: 'E2E vault tab hidden and back scrolled',
+      async run(ctx) {
+        await withLongVault(ctx, async () => {
+          await runCommand(ctx, TAB_COMMAND);
+          const frame = await vaultTab(ctx, '.item[data-key="SA-3"]');
+          await groupBy(frame, 'none');
+          await frame.focus('.item[data-key="SA-3"]');
+          await scrollListTo(frame, AWAY);
+          assert((await listPlace(frame)).off, 'SA-3 is still on screen');
+          // The page saves its place on the scroll event.
+          await new Promise((r) => setTimeout(r, 300));
+          await openItemFromPalette(ctx, 'SA-5');
+          await itemPanel(ctx, 'SA-5');
+          await waitFor("the tab's page to go", () => frame.isDetached(), 10_000);
+          await tabs(ctx, 'Agent Vault').first().click();
+          const again = await vaultTab(ctx, '.item[data-key="SA-3"]');
+          await waitForKeyboard(ctx, () => again, 'the tab to get the keyboard back', Date.now(), 10_000);
+          await waitFor('the keyboard back on SA-3', async () => (await listPlace(again)).key === 'SA-3', 10_000);
+          await waitFor('the update to end', async () => !/Updating/.test(await again.$eval('#summary', (e) => e.textContent)), 15_000);
+          const after = await listPlace(again);
+          assert(after.key === 'SA-3' && Math.abs(after.scrollTop - AWAY) <= 1, `the list came back at ${JSON.stringify(after)}, not scrolled to ${AWAY}`);
+        });
+      },
+    },
+    {
+      name: 'vault-tab-not-open',
+      prompt: 'E2E vault tab not open',
+      async run(ctx) {
+        const dir = path.join(ctx.s.dir, 'vault-tab-not-a-vault');
+        mkdirSync(dir, { recursive: true });
+        try {
+          await withTab(ctx, async () => undefined);
+          // The folder setting cleared with the tab open: the welcome, in place of the rows.
+          const none = await vaultTab(ctx, '[data-action="pickFolder"]', 'the no-folder state');
+          assert(/No agent vault folder is set/.test(await none.$eval(TAB, (el) => el.textContent)), 'the welcome does not say no folder is set');
+          assert(!(await none.isVisible('#q')) && (await tabKeys(none)).length === 0, 'the filter or rows show with no vault');
+          assert(await none.isVisible('[data-action="pickFolder"] + [data-action="createVault"]'), 'no Create Agent Vault… button');
+          await withSetting(ctx, FOLDER, dir, async () => {
+            const refused = await vaultTab(ctx, '.empty .codicon-warning', 'the not-a-vault state');
+            const text = await refused.$eval(TAB, (el) => el.textContent);
+            assert(/The agent vault is not open/.test(text) && text.includes('is not a vault: it has no items folder'), `the tab says ${text.replace(/\s+/g, ' ').trim()}`);
+            await refused.click('[data-action="openSetting"]');
+            const settings = ctx.page.locator('.settings-editor');
+            await settings.waitFor({ state: 'visible', timeout: 10_000 });
+            // VS Code may show the Settings editor over the window; Escape closes it there.
+            await ctx.page.keyboard.press('Escape');
+          });
+          // A vault again: its rows, in the same tab.
+          await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+            if (await ctx.page.locator('.monaco-modal-editor-block').isVisible()) await ctx.page.keyboard.press('Escape');
+            await tabs(ctx, 'Agent Vault').first().click();
+            await vaultTab(ctx);
+          });
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    },
+    {
+      name: 'vault-tab-narrow',
+      prompt: 'E2E vault tab narrow',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          const drawn = () =>
+            frame.evaluate(() => {
+              const list = document.querySelector('main#list');
+              const row = document.querySelector('.item[data-key="DEMO-4"]');
+              const shows = (sel) => {
+                const r = row.querySelector(sel)?.getBoundingClientRect();
+                return !!r && r.width > 2 && r.height > 2;
+              };
+              return {
+                width: innerWidth,
+                columns: [...document.querySelectorAll('[role="columnheader"]')].filter((e) => e.getBoundingClientRect().width > 8).length,
+                typeWord: shows('.c-type .word'),
+                statusIcon: shows('.c-status .codicon'),
+                branch: shows('.branch'),
+                summary: Math.round(row.querySelector('.c-summary').getBoundingClientRect().width),
+                sideways: list.scrollWidth > list.clientWidth,
+                cells: [...row.querySelectorAll('[role="gridcell"]')].map((e) => e.textContent.trim()).slice(0, 5),
+              };
+            });
+          const check = (d, wide) => {
+            const where = JSON.stringify(d);
+            assert(d.columns === 10 && d.statusIcon && d.summary >= 60, `a column is gone or the summary has no room: ${where}`);
+            assert(d.typeWord === wide && d.branch === wide, `the words are ${wide ? 'not ' : ''}shown: ${where}`);
+            // Hidden or not, the words are there for a screen reader.
+            assert(same(d.cells, ['DEMO-4', 'Task', 'E2E vault open work', 'In Progress', 'High']), `the cells say ${where}`);
+          };
+          // As wide as the window gives it, then with editor groups beside it.
+          await runCommand(ctx, 'View: Close Primary Side Bar');
+          try {
+            await waitFor('the tab to be wide', async () => (await drawn()).width > 950, 10_000).catch(async () => {
+              throw new Error(`the tab is ${JSON.stringify(await drawn())}`);
+            });
+            const wide = await drawn();
+            check(wide, true);
+            assert(!wide.sideways, `a wide tab scrolls sideways: ${JSON.stringify(wide)}`);
+            await runCommand(ctx, 'View: New Editor Group to the Right');
+            await waitFor('the tab to narrow', async () => (await drawn()).width < wide.width - 200, 10_000);
+            const half = await drawn();
+            check(half, half.width > 950);
+            await runCommand(ctx, 'View: New Editor Group to the Right');
+            await waitFor('the tab to narrow again', async () => (await drawn()).width < 560, 10_000).catch(async () => {
+              throw new Error(`the tab is ${JSON.stringify(await drawn())}`);
+            });
+            const third = await drawn();
+            check(third, false);
+            assert(third.sideways, `a very narrow tab does not scroll sideways: ${JSON.stringify(third)}`);
+          } finally {
+            await runCommand(ctx, 'Focus on Sessions View');
+          }
+        });
+      },
+    },
+  ];
+}
+
+// ---------- the vault as cards, in the same tab (SA-497) ----------
+
+/** The status columns, in the order of core's board. */
+const COLUMN_ORDER = require(path.join(ROOT, 'vendor', 'vault', 'rules.cjs')).visibleBoardStatuses(false, 'all');
+
+/** A scroll position that leaves the first cards out of view: they are taller than the list's rows. */
+const CARDS_AWAY = 900;
+
+const layoutIs = async (frame, layout) => (await frame.getAttribute(`[data-layout="${layout}"]`, 'aria-pressed')) === 'true';
+async function showAs(frame, layout) {
+  await frame.click(`[data-layout="${layout}"]`);
+  await waitFor(`the vault shown as ${layout}`, async () => (await layoutIs(frame, layout)) && !!(await frame.$(layout === 'cards' ? '.board' : '.grid')), 5_000);
+}
+
+/** Runs `fn(frame)` with the tab showing cards on the seeded vault. */
+const withCards = (ctx, fn) =>
+  withTab(ctx, async (frame) => {
+    await showAs(frame, 'cards');
+    return fn(frame);
+  });
+
+/** Runs `fn(frame, write, dir)` with the tab showing cards on the long vault (withLongVault). */
+const withLongCards = (ctx, fn) =>
+  withLongVault(ctx, async (write, dir) => {
+    await runCommand(ctx, TAB_COMMAND);
+    const frame = await vaultTab(ctx, '.item[data-key="SA-7"]');
+    await showAs(frame, 'cards');
+    return fn(frame, write, dir);
+  });
+
+/** The cards in a status's column, in the order shown; `lane` for one project's. */
+const cardKeys = (frame, status, lane) => frame.$$eval(`${lane ? `[data-lane="${lane}"] ` : ''}.cell[data-column="${status}"] .card`, (els) => els.map((e) => e.dataset.key));
+const heading = (status) => `[data-toggle="column:${status}"]`;
+/** A card, or a column's heading, as `cardPlace` names what has the keyboard. */
+const at = (name) => (name.includes('-') ? `.card[data-key="${name}"]` : heading(name));
+
+/** What has the keyboard, whether it is whole on screen, clear of the headings, and where the cards are scrolled to. */
+const cardPlace = (frame) =>
+  frame.evaluate(() => {
+    const el = document.activeElement;
+    const list = document.querySelector('main#list');
+    const view = list.getBoundingClientRect();
+    const own = el?.closest?.('.card, .col-head');
+    const r = own?.getBoundingClientRect();
+    const head = document.querySelector('.head')?.offsetHeight ?? 0;
+    const top = view.top + (own?.matches('.card') ? head + (own.closest('.lane').querySelector('.lane-head')?.offsetHeight ?? 0) : 0);
+    return {
+      on: own?.dataset.key ?? own?.dataset.toggle?.replace('column:', '') ?? el?.dataset?.project ?? (el?.id || el?.dataset?.layout || el?.tagName),
+      shown: !!r && r.top >= top - 1 && r.bottom <= view.top + list.clientHeight + 1 && r.left >= view.left - 1 && r.right <= view.left + list.clientWidth + 1,
+      top: list.scrollTop,
+      left: list.scrollLeft,
+      maxTop: list.scrollHeight - list.clientHeight,
+      maxLeft: list.scrollWidth - list.clientWidth,
+    };
+  });
+
+/** Presses `key` and waits for the keyboard to be on `want`, whole on screen. */
+async function pressTo(ctx, frame, key, want) {
+  await ctx.page.keyboard.press(key);
+  await waitFor(`${key} to go to ${want}`, async () => {
+    const p = await cardPlace(frame);
+    return p.on === want && p.shown;
+  }, 5_000).catch(async () => {
+    throw new Error(`${key} did not go to ${want}, on screen: ${JSON.stringify(await cardPlace(frame))}`);
+  });
+}
+
+/** Scrolls the cards to `top` and `left`, and fails when they cannot go there. */
+async function scrollCardsTo(frame, top, left = 0) {
+  await frame.evaluate(([t, l]) => Object.assign(document.querySelector('main#list'), { scrollTop: t, scrollLeft: l }), [top, left]);
+  const p = await cardPlace(frame);
+  assert(Math.abs(p.top - top) <= 1 && Math.abs(p.left - left) <= 1, `the cards cannot scroll to ${top}, ${left}: ${JSON.stringify(p)}`);
+}
+
+const samePlace = (a, b) => a.on === b.on && Math.abs(a.top - b.top) <= 1 && Math.abs(a.left - b.left) <= 1;
+
+/** Runs `change()`, which waits for what it did to show, and fails if the keyboard or either scroll position moved. */
+async function staysPut(ctx, frame, what, change) {
+  await waitForKeyboard(ctx, () => frame, `the tab to have the keyboard before ${what}`, Date.now());
+  const before = await cardPlace(frame);
+  await change();
+  const after = await cardPlace(frame);
+  assert(samePlace(before, after), `${what}: the cards were at ${JSON.stringify(before)} and are at ${JSON.stringify(after)}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+}
+
+function vaultCardScenarios() {
+  return [
+    {
+      name: 'vault-cards-switch',
+      prompt: 'E2E vault cards switch',
+      async run(ctx) {
+        await withTab(ctx, async (frame) => {
+          assert(await layoutIs(frame, 'list'), 'the tab does not start as a list');
+          const listed = Object.fromEntries(await Promise.all(COLUMN_ORDER.map(async (s) => [s, await tabKeys(frame, s)])));
+          await showAs(frame, 'cards');
+          assert((await tabKeys(frame)).length === 0, 'rows of the list are left');
+          const heads = await frame.$$eval('.col-head', (els) => els.map((e) => [e.dataset.toggle.replace('column:', ''), e.getAttribute('aria-expanded'), Number(e.querySelector('.n').textContent)]));
+          assert(same(heads.map((h) => h[0]), COLUMN_ORDER), `the columns are ${JSON.stringify(heads)}`);
+          for (const [status, open, count] of heads) {
+            const closed = status === 'done' || status === 'disregard';
+            assert(open === String(!closed) && (closed ? count > 0 : count === listed[status].length), `${status}'s heading is ${open} with ${count}`);
+            // The list's groups are core's board columns too.
+            assert(same(await cardKeys(frame, status), listed[status]), `${status} has ${JSON.stringify(await cardKeys(frame, status))}, the list has ${JSON.stringify(listed[status])}`);
+          }
+          assert(!(await frame.isVisible('#groupBy')) && !(await frame.isVisible('#closed')), "the list's own controls show with the cards");
+
+          const text = (key) => frame.$eval(at(key), (e) => e.textContent.replace(/\s+/g, ' '));
+          const four = await text('DEMO-4');
+          for (const part of ['DEMO-4', 'Task', 'High', 'E2E vault open work', 'ext-worker@e2e-branch', 'e2e-label']) assert(four.includes(part), `DEMO-4's card has no "${part}": ${four}`);
+          assert(/waiting on 1/.test(await text('DEMO-3')), "DEMO-3's card does not say it waits");
+          const ready = (await coreReady(ctx.s)).filter((k) => !k.startsWith('ARC-')).sort();
+          for (const sel of ['.card.ready', '.card:has(.ready-chip)', '.card:has([data-start])']) {
+            const keys = await frame.$$eval(sel, (els) => els.map((e) => e.dataset.key));
+            assert(same([...keys].sort(), ready), `${sel} is ${JSON.stringify(keys)}, ready are ${JSON.stringify(ready)}`);
+          }
+          // Nothing is cut off at the bottom of a card.
+          const cut = await frame.$$eval('.card', (els) => els.filter((e) => e.querySelector('.card-main').getBoundingClientRect().bottom > e.getBoundingClientRect().bottom + 1).map((e) => e.dataset.key));
+          assert(!cut.length, `these cards are too short for what they say: ${cut}`);
+
+          // The filters are the list's, and go with the switch.
+          await typeFilter(frame, 'EXT-WORKER');
+          await waitFor('the ext-worker cards only', async () => same([...(await frame.$$eval('.card', (els) => els.map((e) => e.dataset.key)))].sort(byNumber), ['DEMO-4', 'DEMO-10']), 5_000);
+          await showAs(frame, 'list');
+          await becomes('the same filter on the list', () => tabKeys(frame), ['DEMO-4', 'DEMO-10']);
+          await showAs(frame, 'cards');
+          await typeFilter(frame, 'nothing-like-this');
+          await waitFor('Nothing matches', async () => /Nothing matches/.test(await frame.$eval(TAB, (el) => el.textContent)), 5_000);
+          await frame.click('[data-action="clearFilters"]');
+          await waitFor('every card back', async () => (await cardKeys(frame, 'in_progress')).includes('DEMO-4'), 5_000);
+          await frame.click('[data-project="OTHER"]');
+          await waitFor('only OTHER to show', async () => {
+            const keys = await frame.$$eval('.card', (els) => els.map((e) => e.dataset.key));
+            return keys.length > 0 && keys.every((k) => k.startsWith('OTHER-'));
+          }, 5_000);
+        });
+      },
+    },
+    {
+      name: 'vault-cards-open-item',
+      prompt: 'E2E vault cards open item',
+      async run(ctx) {
+        await withCards(ctx, async (frame) => {
+          await frame.click(`${at('DEMO-7')} .card-text`);
+          await itemPanel(ctx, 'DEMO-7');
+          await tabs(ctx, 'Agent Vault').first().click();
+          const again = await vaultTab(ctx, at('DEMO-7'), 'its cards again');
+          await waitForKeyboard(ctx, () => again, 'the tab to get the keyboard back', Date.now());
+          await waitFor('the keyboard back on DEMO-7', async () => (await cardPlace(again)).on === 'DEMO-7', 10_000).catch(async () => {
+            throw new Error(`the keyboard is on ${JSON.stringify(await cardPlace(again))}`);
+          });
+          // Up to the heading, across to a card, back over it, and down a column.
+          await pressTo(ctx, again, 'ArrowUp', 'blocked');
+          await pressTo(ctx, again, 'ArrowDown', 'DEMO-7');
+          await pressTo(ctx, again, 'ArrowLeft', 'DEMO-8');
+          await pressTo(ctx, again, 'ArrowRight', 'DEMO-7');
+          await pressTo(ctx, again, 'ArrowRight', 'done');
+          const todo = await cardKeys(again, 'todo');
+          await again.focus(at(todo[0]));
+          await pressTo(ctx, again, 'ArrowDown', todo[1]);
+          await pressTo(ctx, again, 'End', todo.at(-1));
+          await pressTo(ctx, again, 'Home', todo[0]);
+          const stops = await again.$$eval('main#list :is(.card, .col-head)[tabindex="0"]', (els) => els.map((e) => e.dataset.key ?? e.dataset.toggle));
+          assert(same(stops, [todo[0]]), `the Tab stops are ${JSON.stringify(stops)}`);
+          await again.focus(at('DEMO-8'));
+          await ctx.page.keyboard.press('Enter');
+          await itemPanel(ctx, 'DEMO-8');
+        });
+      },
+    },
+    {
+      name: 'vault-cards-start-worker',
+      prompt: 'E2E vault cards start worker',
+      async run(ctx) {
+        // An item of its own: a second start on an item within 15 minutes asks first.
+        const key = await withOutsideWriter(ctx.s, async (svc) => (await svc.createItem({ project: 'DEMO', summary: 'E2E vault cards ready thing' })).key);
+        await withWorkerRepo(ctx, async (repo) => {
+          await runCommand(ctx, TAB_COMMAND);
+          const frame = await vaultTab(ctx, `.item[data-key="${key}"]`, key);
+          await showAs(frame, 'cards');
+          const since = markNow(ctx);
+          await frame.focus(at(key));
+          await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard before Tab', Date.now());
+          await ctx.page.keyboard.press('Tab');
+          await waitFor("Tab to go to the card's button", () => frame.evaluate((k) => document.activeElement?.dataset?.start === k, key), 5_000);
+          await ctx.page.keyboard.press('Enter');
+          const started = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === key), 30_000);
+          assertWorktree(repo, started.cwd, key);
+          assert((await tabs(ctx, `${key} E2E`).count()) === 0, 'the item opened too');
+          await waitFor('the start to be told', async () => (await toastText(ctx)).includes(`Started a worker on ${key}`), 15_000);
+        }).finally(() => withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false)));
+      },
+    },
+    {
+      // Several hundred finished items, as an agent vault has after some months.
+      name: 'vault-cards-collapsed-columns',
+      prompt: 'E2E vault cards collapsed columns',
+      async run(ctx) {
+        const DONE = 600;
+        const items = Array.from({ length: DONE + 30 }, (_, i) => ({ summary: `Synthetic item ${i + 1}`, status: i < 30 ? 'todo' : 'done' }));
+        const dir = await makeBigVault(items, ctx.s.dir);
+        try {
+          await withSetting(ctx, FOLDER, dir, async () => {
+            await runCommand(ctx, TAB_COMMAND);
+            const frame = await vaultTab(ctx, '.item[data-key="SA-7"]');
+            await showAs(frame, 'cards');
+            assert((await cardKeys(frame, 'done')).length === 0, 'Done is open at first');
+            assert((await frame.$eval(`${heading('done')} .n`, (e) => e.textContent)) === String(DONE), 'Done does not show its count');
+            // The click and the two frames after it: the cards are drawn and on screen by then.
+            const ms = await frame.$eval(heading('done'), (el) => {
+              const from = performance.now();
+              el.click();
+              return new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(performance.now() - from))));
+            });
+            assert((await cardKeys(frame, 'done')).length === DONE, 'Done did not open');
+            console.log(`      opening a column of ${DONE} cards took ${Math.round(ms)} ms`);
+            assert(ms < 1_500, `opening a column of ${DONE} cards took ${Math.round(ms)} ms`);
+
+            // Down the long column, the heading is still there, and closing it leaves the keyboard on it.
+            await frame.focus(at('SA-31'));
+            await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard before End', Date.now());
+            await pressTo(ctx, frame, 'End', `SA-${DONE + 30}`);
+            await pressTo(ctx, frame, 'Home', 'SA-31');
+            await pressTo(ctx, frame, 'ArrowUp', 'done');
+            await ctx.page.keyboard.press('Enter');
+            await waitFor('Done to close', async () => (await frame.getAttribute(heading('done'), 'aria-expanded')) === 'false', 5_000);
+            assert((await cardPlace(frame)).on === 'done', `the keyboard left the heading: ${JSON.stringify(await cardPlace(frame))}`);
+            // The list's Done group is its own.
+            await ctx.page.keyboard.press(' ');
+            await waitFor('Done to open again', async () => (await cardKeys(frame, 'done')).length === DONE, 5_000);
+            await frame.focus(at('SA-31'));
+            await showAs(frame, 'list');
+            assert((await tabKeys(frame, 'done')).length === 0, "opening the column opened the list's group");
+            const row = await frame.$$eval('main#list [tabindex="0"]', (els) => els.map((e) => e.dataset.key ?? e.dataset.toggle ?? e.dataset.start));
+            assert(same(row, ['done']), `a card with no row in the list left the Tab stop on ${JSON.stringify(row)}, not its group's heading`);
+          });
+        } finally {
+          await removeOtherVault(dir);
+        }
+      },
+    },
+    {
+      name: 'vault-cards-lanes',
+      prompt: 'E2E vault cards lanes',
+      async run(ctx) {
+        await withCards(ctx, async (frame) => {
+          const lanes = () => frame.$$eval('.lane', (els) => els.map((e) => e.dataset.lane ?? null));
+          assert(same(await lanes(), [null]), `the cards start in the lanes ${JSON.stringify(await lanes())}`);
+          const together = await cardKeys(frame, 'todo');
+          await frame.focus(at('DEMO-4'));
+          await frame.click('#lanes');
+          await waitFor('a lane per project', async () => (await lanes()).includes('OTHER'), 5_000);
+          const shown = await lanes();
+          assert(shown.indexOf('DEMO') >= 0 && !shown.includes('ARC'), `the lanes are ${JSON.stringify(shown)}`);
+          const apart = await Promise.all(shown.map((l) => cardKeys(frame, 'todo', l)));
+          assert(apart.every((keys, i) => keys.every((k) => k.startsWith(`${shown[i]}-`))) && same(apart.flat(), together), `To Do is ${JSON.stringify(apart)} by lane, ${JSON.stringify(together)} together`);
+          assert((await frame.$$('.col-head')).length === COLUMN_ORDER.length, 'the headings are repeated');
+          assert(/\d/.test(await frame.$eval('[data-lane="DEMO"] .cell[data-column="done"]', (e) => e.textContent)), "DEMO's lane does not say how many are done");
+          // Down goes on into the next lane.
+          const next = shown.findIndex((_, i) => i > 0 && apart[i].length && apart[i - 1].length);
+          await frame.focus(at(apart[next - 1].at(-1)));
+          await pressTo(ctx, frame, 'ArrowDown', apart[next][0]);
+          // A lane with nothing that matches goes.
+          await typeFilter(frame, 'other project');
+          await waitFor('OTHER to be the only lane', async () => same(await lanes(), ['OTHER']), 5_000);
+          await typeFilter(frame, '');
+          await frame.click('#lanes');
+          await waitFor('one lane again', async () => same(await lanes(), [null]), 5_000);
+        });
+      },
+    },
+    {
+      // On a vault long enough to scroll, so a place kept is a real one.
+      name: 'vault-cards-live-update',
+      prompt: 'E2E vault cards live update',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write) => {
+          const update = (key, change) => write((svc) => svc.updateItem(key, change));
+          const inColumn = (key, status) => waitFor(`${key} in ${status}`, async () => (await cardKeys(frame, status)).includes(key), 15_000);
+
+          // The card with the keyboard changes column: it keeps the keyboard, and nothing scrolls.
+          await scrollCardsTo(frame, 60);
+          await frame.evaluate((sel) => document.querySelector(sel).focus({ preventScroll: true }), at('SA-7'));
+          await staysPut(ctx, frame, 'its card moved to In Progress', async () => {
+            await update('SA-7', { status: 'in_progress' });
+            await inColumn('SA-7', 'in_progress');
+          });
+          await update('SA-7', { status: 'todo' });
+          await inColumn('SA-7', 'todo');
+
+          // Scrolled away from it, a change on disk scrolls nothing back, a move of that very card included.
+          await scrollCardsTo(frame, CARDS_AWAY);
+          assert(!(await cardPlace(frame)).shown, 'SA-7 is still on screen');
+          await staysPut(ctx, frame, 'a change elsewhere', () => changeOnDisk(frame, write));
+          await staysPut(ctx, frame, 'its card moved while out of view', async () => {
+            await update('SA-7', { status: 'blocked' });
+            await inColumn('SA-7', 'blocked');
+          });
+          // Into a collapsed column, its card goes: the keyboard is still among the cards.
+          await update('SA-9', { status: 'in_progress' });
+          await inColumn('SA-9', 'in_progress');
+          await frame.evaluate((sel) => document.querySelector(sel).focus({ preventScroll: true }), at('SA-9'));
+          const { top } = await cardPlace(frame);
+          await update('SA-9', { status: 'done' });
+          await waitFor('SA-9 to be counted in Done', async () => (await frame.$eval(`${heading('done')} .n`, (e) => e.textContent)) === '1', 15_000);
+          const after = await cardPlace(frame);
+          assert(/^(SA|TWO)-\d+$/.test(after.on) && Math.abs(after.top - top) <= 1, `with its card gone the keyboard is at ${JSON.stringify(after)}`);
+
+          // A control with the keyboard keeps it.
+          for (const [sel, on] of [['[data-project="TWO"]', 'TWO'], ['[data-layout="cards"]', 'cards'], ['#lanes', 'lanes'], [heading('blocked'), 'blocked']]) {
+            await frame.focus(sel);
+            assert((await cardPlace(frame)).on === on, `${sel} did not take the keyboard`);
+            await staysPut(ctx, frame, `the keyboard on ${sel}`, () => changeOnDisk(frame, write));
+          }
+
+          // What the user does brings their card back: a filter, a lane per project, a project chip, another layout.
+          const back = async (what, act) => {
+            await frame.focus(at('SA-3'));
+            await scrollCardsTo(frame, CARDS_AWAY);
+            assert(!(await cardPlace(frame)).shown, `SA-3 is still on screen before ${what}`);
+            await act();
+            await waitFor(`${what} to bring SA-3 back`, () =>
+              frame.$eval(at('SA-3'), (e) => {
+                const list = document.querySelector('main#list').getBoundingClientRect();
+                const r = e.getBoundingClientRect();
+                return r.top >= list.top + document.querySelector('.head').offsetHeight - 1 && r.bottom <= list.bottom + 1;
+              }), 5_000);
+          };
+          await back('a filter', () => typeFilter(frame, 'synthetic'));
+          await back('a lane per project', () => frame.click('#lanes'));
+          await back('one lane', () => frame.click('#lanes'));
+          await back('a project chip', () => frame.click('[data-project="SA"]'));
+          await back('the list and the cards again', async () => {
+            await showAs(frame, 'list');
+            assert(await frame.$eval('.item[data-key="SA-3"]', (e) => e.getBoundingClientRect().top < innerHeight && e.tabIndex === 0), "the list is not at SA-3's row");
+            await showAs(frame, 'cards');
+          });
+        });
+      },
+    },
+    {
+      name: 'vault-cards-hidden-and-back',
+      prompt: 'E2E vault cards hidden and back',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame) => {
+          await frame.click('#lanes');
+          await frame.click(heading('done'));
+          await typeFilter(frame, 'synthetic');
+          await frame.focus(at('SA-3'));
+          await scrollCardsTo(frame, CARDS_AWAY);
+          assert(!(await cardPlace(frame)).shown, 'SA-3 is still on screen');
+          // The page saves its place on the scroll event.
+          await new Promise((r) => setTimeout(r, 300));
+          await openItemFromPalette(ctx, 'SA-5');
+          await itemPanel(ctx, 'SA-5');
+          await waitFor("the tab's page to go", () => frame.isDetached(), 10_000);
+          await tabs(ctx, 'Agent Vault').first().click();
+          const again = await vaultTab(ctx, at('SA-3'), 'its cards');
+          await waitForKeyboard(ctx, () => again, 'the tab to get the keyboard back', Date.now());
+          await waitFor('the keyboard back on SA-3', async () => (await cardPlace(again)).on === 'SA-3', 10_000);
+          await waitFor('the update to end', async () => !/Updating/.test(await again.$eval('#summary', (e) => e.textContent)), 15_000);
+          const after = await cardPlace(again);
+          assert(Math.abs(after.top - CARDS_AWAY) <= 1, `the cards came back at ${JSON.stringify(after)}, not scrolled to ${CARDS_AWAY}`);
+          assert((await again.inputValue('#q')) === 'synthetic' && (await again.getAttribute('#lanes', 'aria-pressed')) === 'true', 'the filter or the lanes did not come back');
+          assert((await again.getAttribute(heading('done'), 'aria-expanded')) === 'true', 'Done came back collapsed');
+        });
+      },
+    },
+    {
+      name: 'vault-cards-narrow',
+      prompt: 'E2E vault cards narrow',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write) => {
+          await write((svc) => svc.updateItem('SA-8', { status: 'blocked' }));
+          await waitFor('SA-8 in Blocked', async () => (await cardKeys(frame, 'blocked')).includes('SA-8'), 15_000);
+          await runCommand(ctx, 'View: New Editor Group to the Right');
+          await waitFor('the columns to need scrolling', async () => (await cardPlace(frame)).maxLeft > 300, 10_000).catch(async () => {
+            throw new Error(`the cards are at ${JSON.stringify(await cardPlace(frame))}`);
+          });
+          const widths = await frame.$$eval('.col-head', (els) => els.map((e) => [e.getAttribute('aria-expanded'), Math.round(e.getBoundingClientRect().width)]));
+          assert(widths.every(([open, w]) => w >= (open === 'true' ? 220 : 132)), `the columns are ${JSON.stringify(widths)} wide`);
+          const cutHeads = await frame.$$eval('.col-head .label', (els) => els.filter((e) => e.scrollWidth > e.clientWidth).map((e) => e.textContent));
+          assert(!cutHeads.length, `these headings are cut off: ${cutHeads}`);
+
+          // The arrow keys bring the next column in; the cards stay under their headings.
+          await frame.focus(at('SA-1'));
+          await scrollCardsTo(frame, 0);
+          await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard before the arrows', Date.now());
+          await pressTo(ctx, frame, 'ArrowRight', 'in_progress');
+          await pressTo(ctx, frame, 'ArrowRight', 'in_review');
+          await pressTo(ctx, frame, 'ArrowRight', 'blocked');
+          await pressTo(ctx, frame, 'ArrowDown', 'SA-8');
+          const lined = await frame.evaluate(([card, head]) => Math.abs(document.querySelector(card).closest('.cell').getBoundingClientRect().left - document.querySelector(head).getBoundingClientRect().left), [at('SA-8'), heading('blocked')]);
+          assert(lined <= 1, `the cards are ${lined}px off their heading`);
+
+          // A change on disk scrolls sideways no more than it does down, with the card in view or not.
+          await staysPut(ctx, frame, 'a change with SA-8 in view', () => changeOnDisk(frame, write));
+          await scrollCardsTo(frame, 100, 40);
+          await staysPut(ctx, frame, 'a change with SA-8 off to the side', () => changeOnDisk(frame, write));
+
+          // Opening a column off to the side brings it in.
+          await frame.focus(heading('disregard'));
+          await scrollCardsTo(frame, 0, 0);
+          assert(!(await cardPlace(frame)).shown, 'Disregard is still on screen');
+          await ctx.page.keyboard.press('Enter');
+          await waitFor('Disregard to open, on screen', async () => (await frame.getAttribute(heading('disregard'), 'aria-expanded')) === 'true' && (await cardPlace(frame)).shown, 5_000).catch(async () => {
+            throw new Error(`Disregard is at ${JSON.stringify(await cardPlace(frame))}`);
+          });
+        });
+      },
+    },
+  ];
+}
+
 /** The item as it is on disk now, read by the runner's own VaultService. */
 const onDisk = (ctx, key) => withOutsideWriter(ctx.s, async (svc) => svc.read((v) => v.getItem(key)));
 
 /** A header chip's text ('status', 'prio', 'assignee'). */
 const chipText = (frame, cls) => frame.$eval(`.chip.${cls}`, (el) => el.textContent.trim()).catch(() => '');
 
+// ---------- changing an item from its row or card (SA-498) ----------
+// Each on a throwaway vault, or on a throwaway item of the seeded one, since a status cannot always be put back.
+
+/** The labels of VS Code's menu, once it is open. */
+async function openMenu(ctx) {
+  const items = ctx.page.locator('.monaco-menu .action-item .action-label');
+  await items.first().waitFor({ state: 'visible', timeout: 10_000 });
+  return (await items.allTextContents()).map((t) => t.trim()).filter(Boolean);
+}
+const ROW_MENU = ['Open Item', 'Change Status…', 'Change Priority…', 'Assign…', 'Labels…'];
+
+/** Picks `label` from the open menu, which must be a row's or a card's. */
+async function pickFromMenu(ctx, label) {
+  const labels = await openMenu(ctx);
+  assert(same(labels, ROW_MENU), `the menu is ${JSON.stringify(labels)}`);
+  const item = ctx.page.locator('.monaco-menu .action-item', { hasText: label }).first();
+  await clickMenuItem(item, { what: `"${label}" in the row's menu` });
+}
+
+/** Right-clicks `el`, a row or card, and picks `label`. */
+async function rightClick(ctx, frame, el, label) {
+  await frame.click(el, { button: 'right' });
+  await pickFromMenu(ctx, label);
+}
+
+/** Waits for `check()`, and says what VS Code shows if it never holds: a picker left open, a warning, where the focus is. */
+async function afterEdit(ctx, frame, what, check, timeout = 20_000) {
+  const since = Date.now();
+  await waitFor(what, check, timeout).catch(async (err) => {
+    const picker = ctx.page.locator('.quick-input-widget');
+    const shows = {
+      picker: (await picker.isVisible()) ? await picker.locator('.quick-input-title').first().innerText().catch(() => '?') : null,
+      toasts: await toastText(ctx),
+      tab: await frame.evaluate(() => ({ on: document.activeElement?.dataset?.key ?? document.activeElement?.id ?? document.activeElement?.tagName, hasFocus: document.hasFocus(), say: document.getElementById('say').textContent })).catch((e) => e.message),
+      focus: await focusState(ctx, since),
+    };
+    throw new Error(`${err.message}; ${JSON.stringify(shows)}`);
+  });
+}
+
+/** Waits for the tab to have the keyboard back after a picker, on `want`: a key, a group's toggle or an id. */
+async function keyboardOn(ctx, frame, want, what) {
+  await waitForKeyboard(ctx, () => frame, `the tab to have the keyboard back ${what}`, Date.now(), 10_000);
+  const on = () => frame.evaluate(() => {
+    const el = document.activeElement;
+    const own = el?.closest?.('.item, .card, .group-header, .col-head');
+    return own?.dataset.key ?? own?.dataset.toggle ?? (el?.id || el?.dataset?.project || el?.tagName);
+  });
+  await becomes(`the keyboard ${what}`, on, want);
+}
+
+const itemOf = (write, key) => write((svc) => svc.read((v) => v.getItem(key)));
+const said = (frame) => frame.$eval('#say', (e) => e.textContent);
+
+function vaultEditScenarios() {
+  return [
+    {
+      name: 'vault-tab-row-menu',
+      prompt: 'E2E vault tab row menu',
+      async run(ctx) {
+        await withLongVault(ctx, async (write) => {
+          await runCommand(ctx, TAB_COMMAND);
+          const row = '.item[data-key="SA-12"]';
+          const frame = await vaultTab(ctx, row);
+          // A right-click takes the keyboard to its row; Escape closes the menu and gives it back.
+          await frame.click(row, { button: 'right' });
+          assert(same(await openMenu(ctx), ROW_MENU), `the menu is ${JSON.stringify(await openMenu(ctx))}`);
+          await ctx.page.keyboard.press('Escape');
+          await ctx.page.locator('.monaco-menu').first().waitFor({ state: 'hidden', timeout: 10_000 });
+          await keyboardOn(ctx, frame, 'SA-12', 'after Escape');
+
+          // By keyboard: the status's legal moves only, and the row moves group with the keyboard on it.
+          await ctx.page.keyboard.press('Shift+F10');
+          await pickFromMenu(ctx, 'Change Status…');
+          const moves = await pickerRows(ctx, 'Move SA-12 from To do');
+          assert(same(moves, ['In progress', 'Blocked', 'Done', 'Disregarded']), `the moves are ${JSON.stringify(moves)}`);
+          await pickRow(ctx, 'In progress');
+          await afterEdit(ctx, frame, 'SA-12 in In Progress', async () => (await tabKeys(frame, 'in_progress')).includes('SA-12'));
+          await keyboardOn(ctx, frame, 'SA-12', 'on the row that moved');
+          assert((await itemOf(write, 'SA-12')).status === 'in_progress', 'the vault does not have the new status');
+          assert((await said(frame)) === 'SA-12 is now In Progress', `a screen reader hears "${await said(frame)}"`);
+
+          // Back, further down the list: the row stays at the same height on screen.
+          const before = await tabFocus(frame);
+          await rightClick(ctx, frame, row, 'Change Status…');
+          await pickerRows(ctx, 'Move SA-12 from In progress');
+          await pickRow(ctx, 'To do');
+          await afterEdit(ctx, frame, 'SA-12 in To Do', async () => (await tabKeys(frame, 'todo')).includes('SA-12'));
+          await keyboardOn(ctx, frame, 'SA-12', 'on the row that moved back');
+          const after = await tabFocus(frame);
+          assert(Math.abs(after.top - before.top) <= 1, `the row was at ${JSON.stringify(before)} and is at ${JSON.stringify(after)}`);
+
+          await rightClick(ctx, frame, row, 'Open Item');
+          await itemPanel(ctx, 'SA-12');
+        });
+      },
+    },
+    {
+      name: 'vault-cards-menu',
+      prompt: 'E2E vault cards menu',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write) => {
+          await frame.focus(at('SA-4'));
+          await ctx.page.keyboard.press('ContextMenu');
+          await pickFromMenu(ctx, 'Change Priority…');
+          await pickerRows(ctx, 'Priority of SA-4');
+          await pickRow(ctx, 'High');
+          await afterEdit(ctx, frame, 'the card to say High', () => frame.$(`${at('SA-4')} .p-high`));
+          await keyboardOn(ctx, frame, 'SA-4', 'on the card with the new priority');
+          assert((await itemOf(write, 'SA-4')).priority === 'high', 'the vault does not have the new priority');
+
+          const move = async (key, from, to) => {
+            await rightClick(ctx, frame, at(key), 'Change Status…');
+            await pickerRows(ctx, `Move ${key} from ${from}`);
+            await pickRow(ctx, to);
+          };
+          // Another open column: the card keeps the keyboard, whole on screen.
+          await move('SA-4', 'To do', 'In progress');
+          await afterEdit(ctx, frame, 'SA-4 in In Progress', async () => (await cardKeys(frame, 'in_progress')).includes('SA-4'));
+          await keyboardOn(ctx, frame, 'SA-4', 'on the card that moved');
+          assert((await cardPlace(frame)).shown, `the card that moved is not whole on screen: ${JSON.stringify(await cardPlace(frame))}`);
+
+          // Done is collapsed. The last card of its column leaves the keyboard on the column's heading.
+          await move('SA-4', 'In progress', 'Done');
+          await afterEdit(ctx, frame, 'SA-4 to be counted in Done', async () => (await frame.$eval(`${heading('done')} .n`, (e) => e.textContent)) === '1');
+          await keyboardOn(ctx, frame, 'column:in_progress', 'on the heading of the column left empty');
+          // Any other leaves it on the card after it, and nothing scrolls.
+          await scrollCardsTo(frame, 60);
+          await frame.click(at('SA-7'), { button: 'right' });
+          const { top } = await cardPlace(frame);
+          await pickFromMenu(ctx, 'Change Status…');
+          await pickerRows(ctx, 'Move SA-7 from To do');
+          await pickRow(ctx, 'Done');
+          await afterEdit(ctx, frame, 'SA-7 to be counted in Done', async () => (await frame.$eval(`${heading('done')} .n`, (e) => e.textContent)) === '2');
+          await keyboardOn(ctx, frame, 'SA-8', 'on the card after the one that went');
+          assert(Math.abs((await cardPlace(frame)).top - top) <= 1, `the cards were scrolled to ${top} and are at ${JSON.stringify(await cardPlace(frame))}`);
+        });
+      },
+    },
+    {
+      name: 'vault-tab-edit-refused',
+      prompt: 'E2E vault tab edit refused',
+      async run(ctx) {
+        const write = (change) => withOutsideWriter(ctx.s, change);
+        const other = await makeOtherVault(ctx);
+        let key;
+        try {
+          await withTab(ctx, async (frame) => {
+            key = await write(async (svc) => (await svc.createItem({ project: 'DEMO', summary: 'E2E vault refused edit', status: 'in_progress' })).key);
+            const row = `.item[data-key="${key}"]`;
+            await waitFor(`${key} in the tab`, () => frame.$(row), 15_000);
+
+            // Another writer moves it while the picker is open: nothing is written, and the picker asks again.
+            await rightClick(ctx, frame, row, 'Change Status…');
+            let moves = await pickerRows(ctx, `Move ${key} from In progress`);
+            assert(!moves.includes('In progress'), `the moves are ${JSON.stringify(moves)}`);
+            await write((svc) => svc.transition(key, 'blocked'));
+            await pickRow(ctx, 'Done');
+            moves = await pickerRows(ctx, `Move ${key} from Blocked`).catch(async (err) => {
+              throw new Error(`${err.message}; the toasts say: ${await toastText(ctx)}`);
+            });
+            assert(same(moves, ['To do', 'In progress', 'Disregarded']), `the moves from Blocked are ${JSON.stringify(moves)}`);
+            await ctx.page.keyboard.press('Escape');
+            await keyboardOn(ctx, frame, key, 'after the picker was given up');
+            assert((await itemOf(write, key)).status === 'blocked', 'a move was written after the item moved');
+
+            // The folder changes while a picker is open. The other vault has a DEMO-1 too.
+            const seeded = demoOne(vaultDir(ctx.s));
+            const others = demoOne(other);
+            await frame.click('[data-toggle="done"]');
+            await rightClick(ctx, frame, '.item[data-key="DEMO-1"]', 'Change Priority…');
+            await pickerRows(ctx, 'Priority of DEMO-1');
+            await withSetting(ctx, FOLDER, other, async () => {
+              await waitFor("the other vault's rows", async () => (await frame.$eval('.item[data-key="DEMO-1"]', (e) => e.textContent).catch(() => '')).includes(OTHER_SUMMARY), 20_000);
+              await pickRow(ctx, 'High');
+              await afterEdit(ctx, frame, 'the refusal', async () => /Could not change the priority of DEMO-1: The agent vault folder changed/.test(await toastText(ctx)));
+              assert(demoOne(vaultDir(ctx.s)) === seeded && demoOne(other) === others, 'a vault was written');
+            });
+          });
+        } finally {
+          if (key) await write((svc) => svc.deleteItem(key, false)).catch(() => undefined);
+          await removeOtherVault(other);
+        }
+      },
+    },
+    {
+      name: 'vault-tab-edit-leaves-filter',
+      prompt: 'E2E vault tab edit leaves filter',
+      async run(ctx) {
+        await withLongVault(ctx, async (write) => {
+          await write(async (svc) => {
+            await svc.updateItem('SA-3', { assignee: 'e2e-holder' });
+            await svc.updateItem('SA-6', { assignee: 'e2e-holder', labels: ['e2e-kept'] });
+          });
+          await runCommand(ctx, TAB_COMMAND);
+          const frame = await vaultTab(ctx, '.item[data-key="SA-6"]');
+          await typeFilter(frame, 'e2e-holder');
+          await becomes('the two rows held', () => tabKeys(frame), ['SA-3', 'SA-6']);
+
+          // Taking the assignee off asks first. The row then leaves the filter, and the one after it has the keyboard.
+          await rightClick(ctx, frame, '.item[data-key="SA-3"]', 'Assign…');
+          await pickerRows(ctx, 'Assignee of SA-3');
+          await pickRow(ctx, 'Unassigned');
+          const ask = await modal(ctx, 'e2e-holder holds SA-3');
+          await ask.locator('.monaco-button', { hasText: /^Unassign$/ }).click();
+          await afterEdit(ctx, frame, 'SA-3 to leave the filter', async () => same(await tabKeys(frame), ['SA-6']));
+          await keyboardOn(ctx, frame, 'SA-6', 'on the row after the one that left');
+          assert((await itemOf(write, 'SA-3')).assignee === undefined, 'SA-3 is still assigned');
+
+          // The last match leaves: the keyboard goes to the filter box.
+          await typeFilter(frame, 'e2e-kept');
+          await becomes('the one labelled row', () => tabKeys(frame), ['SA-6']);
+          await rightClick(ctx, frame, '.item[data-key="SA-6"]', 'Labels…');
+          await pickerRows(ctx, 'Labels of SA-6');
+          await pickRow(ctx, 'e2e-kept');
+          await ctx.page.locator('.quick-input-widget .quick-input-box input').first().press('Enter');
+          await afterEdit(ctx, frame, 'nothing to match', async () => /Nothing matches/.test(await frame.$eval(TAB, (el) => el.textContent)));
+          await keyboardOn(ctx, frame, 'q', 'in the filter box');
+          assert(!(await itemOf(write, 'SA-6')).labels.length, 'SA-6 still has its label');
+          await ctx.page.keyboard.press('Escape');
+          await waitFor('every row back', async () => (await tabKeys(frame, 'todo')).includes('SA-6'), 5_000);
+        });
+      },
+    },
+    {
+      // SA-509.
+      name: 'vault-tab-nothing-matches-keyboard',
+      prompt: 'E2E vault tab nothing matches keyboard',
+      async run(ctx) {
+        await withLongVault(ctx, async (write) => {
+          const word = 'zebra';
+          const rename = (key, summary) => write((svc) => svc.updateItem(key, { summary }));
+          await runCommand(ctx, TAB_COMMAND);
+          const frame = await vaultTab(ctx, '.item[data-key="SA-7"]');
+          const keys = () => frame.$$eval(':is(.item, .card)[data-key]', (els) => els.map((e) => e.dataset.key));
+          const empty = () => waitFor('Nothing matches', async () => /Nothing matches/.test(await frame.$eval(TAB, (el) => el.textContent)), 15_000);
+          for (const [layout, changed, deleted, held] of [['list', 'SA-7', 'SA-8', 'SA-9'], ['cards', 'SA-17', 'SA-18', 'SA-19']]) {
+            await showAs(frame, layout);
+            const only = async (key) => {
+              await rename(key, `Synthetic ${word}`);
+              await becomes(`only ${key} in the ${layout}`, keys, [key], 15_000);
+            };
+            await typeFilter(frame, word);
+            await only(changed);
+            await frame.focus(`:is(.item, .card)[data-key="${changed}"]`);
+            await rename(changed, 'Synthetic no more');
+            await empty();
+            await keyboardOn(ctx, frame, 'q', `in the filter box, with the only match changed in the ${layout}`);
+            // A match comes back: the keyboard stays where it can be used.
+            await only(deleted);
+            await keyboardOn(ctx, frame, 'q', `still in the filter box in the ${layout}`);
+            await frame.focus(`:is(.item, .card)[data-key="${deleted}"]`);
+            await write((svc) => svc.deleteItem(deleted, false));
+            await empty();
+            await keyboardOn(ctx, frame, 'q', `in the filter box, with the only match deleted in the ${layout}`);
+            // Elsewhere in the tab, it stays there.
+            await only(held);
+            await frame.focus('[data-project="TWO"]');
+            await rename(held, 'Synthetic no more');
+            await empty();
+            await keyboardOn(ctx, frame, 'TWO', `on the project chip in the ${layout}`);
+            // On the message's button, it stays through a change on disk that leaves the message as it was (SA-510).
+            const total = async () => Number(/of (\d+) items/.exec(await frame.$eval('#summary', (e) => e.textContent))?.[1]);
+            const were = await total();
+            await frame.focus('.empty [data-action="clearFilters"]');
+            await waitForKeyboard(ctx, () => frame, `the tab to have the keyboard on the message's button in the ${layout}`, Date.now());
+            await write((svc) => svc.createItem({ project: 'SA', summary: 'Synthetic bystander' }));
+            await waitFor('the new item to be counted', async () => (await total()) === were + 1, 15_000);
+            const on = await frame.evaluate(() => document.activeElement?.dataset?.action || document.activeElement?.id || document.activeElement?.tagName);
+            assert(on === 'clearFilters', `with the message unchanged in the ${layout} the keyboard went from its button to ${on}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+            await typeFilter(frame, '');
+          }
+        });
+      },
+    },
+  ];
+}
+
+// ---------- changing an item from its row in the Agent Vault view (SA-513) ----------
+
+const viewRow = (group, key) => `.group[data-group="${group}"] .row[data-key="${key}"]`;
+export const textEditor = (ctx) => ctx.page.locator('.part.editor .monaco-editor .view-lines').first();
+/** Clicks in the text editor, below where a picker opens over it. */
+export const clickEditor = (ctx) => textEditor(ctx).click({ position: { x: 5, y: 400 }, force: true });
+
+/**
+ * Runs `fn(frame, write, dir)` with the view on the long vault, tall enough for its menus, beside an open text editor.
+ * Without one, the keyboard has nowhere to go when VS Code gives it to the editor area, and the fault could not show.
+ */
+function withEditableView(ctx, fn) {
+  return withLongVault(ctx, async (write, dir) => {
+    await runCommand(ctx, 'File: New Untitled Text File');
+    await textEditor(ctx).waitFor({ state: 'visible', timeout: 10_000 });
+    const frame = await vaultView(ctx);
+    await waitFor("the long vault's rows", () => frame.$(viewRow('ready', 'SA-12')).catch(() => null), 20_000);
+    const done = '[data-toggle="done"]';
+    if ((await frame.getAttribute(done, 'aria-expanded')) === 'true') await frame.click(done);
+    await withTallVaultView(ctx, frame, () => fn(frame, write, dir));
+  });
+}
+
+/** Waits for the view to have the keyboard, on `want`: 'group/key' for a row, the group for its heading, or an id. */
+async function viewKeyboardOn(ctx, frame, want, what) {
+  await waitForKeyboard(ctx, () => frame, `the view to have the keyboard back ${what}`, Date.now(), 10_000);
+  const on = () => frame.evaluate(() => {
+    const el = document.activeElement;
+    return el?.dataset.key ? `${el.closest('.group').dataset.group}/${el.dataset.key}` : (el?.dataset.toggle ?? (el?.id || el?.tagName));
+  });
+  await becomes(`the keyboard ${what}`, on, want);
+}
+
+/**
+ * The time a person takes to act on a row's menu or picker that just opened. When it closes within about 270 ms, VS Code
+ * now and then leaves the keyboard on the webview's outer frame (2 of 102 tries; none of 102 at 400 ms or more): SA-538.
+ */
+export const asAPersonWould = () => new Promise((r) => setTimeout(r, 500));
+
+/** Escape in a row's picker, no sooner after it opened than a person would press it. */
+async function escapePicker(ctx) {
+  await asAPersonWould();
+  await ctx.page.keyboard.press('Escape');
+}
+
+/** Opens the menu with Shift+F10 on the row that has the keyboard, and picks `label`. */
+async function menuByKey(ctx, label) {
+  await ctx.page.keyboard.press('Shift+F10');
+  await pickFromMenu(ctx, label);
+}
+
+/** The keyboard is in the text editor, and still is a while later. */
+async function staysInEditor(ctx, frame, what) {
+  await waitFor(`the editor to have the keyboard ${what}`, () => editorHasFocus(ctx), 5_000);
+  await new Promise((r) => setTimeout(r, 1_200));
+  assert((await editorHasFocus(ctx)) && !(await frame.evaluate(() => document.hasFocus())), `the view took the keyboard from the editor ${what}: ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+}
+
+function vaultRowEditScenarios() {
+  return [
+    {
+      name: 'vault-row-menu',
+      prompt: 'E2E vault row menu',
+      async run(ctx) {
+        await withEditableView(ctx, async (frame, write) => {
+          const row = viewRow('ready', 'SA-12');
+          await frame.click(row, { button: 'right' });
+          const labels = await openMenu(ctx);
+          assert(same(labels, ROW_MENU), `the menu is ${JSON.stringify(labels)}`);
+          await ctx.page.keyboard.press('Escape');
+          await ctx.page.locator('.monaco-menu').first().waitFor({ state: 'hidden', timeout: 10_000 });
+          // Where the keyboard is now is not checked: VS Code sometimes leaves it on the webview's outer frame when Escape
+          // closes a menu opened with the mouse, in the Sessions view too, and tells the extension nothing.
+          await frame.click('#q');
+          await frame.focus(row);
+          await menuByKey(ctx, 'Change Priority…');
+          await pickerRows(ctx, 'Priority of SA-12');
+          await escapePicker(ctx);
+          await viewKeyboardOn(ctx, frame, 'ready/SA-12', 'after Escape in the picker');
+          assert((await itemOf(write, 'SA-12')).priority === 'medium', 'a priority was written after Escape');
+
+          // On the row's Start a Worker button: the same menu, and the keyboard goes to the row.
+          await rightClick(ctx, frame, '.group[data-group="ready"] [data-start="SA-12"]', 'Change Priority…');
+          await pickerRows(ctx, 'Priority of SA-12');
+          await pickRow(ctx, 'High');
+          await afterEdit(ctx, frame, 'both rows of SA-12 to say High', async () => (await frame.$(`${row} .p-high`)) && (await frame.$(`${viewRow('todo', 'SA-12')} .p-high`)));
+          await viewKeyboardOn(ctx, frame, 'ready/SA-12', 'on the row in Ready with the new priority');
+          assert((await itemOf(write, 'SA-12')).priority === 'high', 'the vault does not have the new priority');
+          assert((await said(frame)) === 'SA-12 now has high priority', `a screen reader hears "${await said(frame)}"`);
+
+          // Started, it leaves Ready: the keyboard goes with it. Back to do, it is in Ready too, and the keyboard is not.
+          await menuByKey(ctx, 'Change Status…');
+          const moves = await pickerRows(ctx, 'Move SA-12 from To do');
+          assert(same(moves, ['In progress', 'Blocked', 'Done', 'Disregarded']), `the moves are ${JSON.stringify(moves)}`);
+          await pickRow(ctx, 'In progress');
+          await afterEdit(ctx, frame, 'SA-12 in In Progress', async () => (await groupKeys(frame, 'in_progress')).includes('SA-12'));
+          await viewKeyboardOn(ctx, frame, 'in_progress/SA-12', 'on the row that moved');
+          assert(!(await groupKeys(frame, 'ready')).includes('SA-12'), 'SA-12 is still in Ready');
+          await rightClick(ctx, frame, viewRow('in_progress', 'SA-12'), 'Change Status…');
+          await pickerRows(ctx, 'Move SA-12 from In progress');
+          await pickRow(ctx, 'To do');
+          await afterEdit(ctx, frame, 'SA-12 in To Do and Ready', async () => (await groupKeys(frame, 'todo')).includes('SA-12') && (await groupKeys(frame, 'ready')).includes('SA-12'));
+          await viewKeyboardOn(ctx, frame, 'todo/SA-12', 'on the row that moved back');
+
+          await menuByKey(ctx, 'Open Item');
+          await itemPanel(ctx, 'SA-12');
+        });
+      },
+    },
+    {
+      name: 'vault-row-edit-keyboard',
+      prompt: 'E2E vault row edit keyboard',
+      async run(ctx) {
+        await withEditableView(ctx, async (frame, write, dir) => {
+          await write((svc) => svc.updateItem('SA-3', { assignee: 'e2e-holder' }));
+          const row = viewRow('todo', 'SA-3');
+          await waitFor('SA-3 to be held', () => frame.$(`${row} .assignee`), 15_000);
+          const assignee = async () => (await itemOf(write, 'SA-3')).assignee;
+
+          // A question after the picker, given up.
+          await rightClick(ctx, frame, row, 'Assign…');
+          await pickerRows(ctx, 'Assignee of SA-3');
+          await pickRow(ctx, 'Unassigned');
+          await modal(ctx, 'e2e-holder holds SA-3');
+          await ctx.page.keyboard.press('Escape');
+          await viewKeyboardOn(ctx, frame, 'todo/SA-3', 'after the question was given up');
+          assert((await assignee()) === 'e2e-holder', 'SA-3 was reassigned after Escape');
+
+          // The box, given up, then filled in, with its question answered.
+          await menuByKey(ctx, 'Assign…');
+          await pickerRows(ctx, 'Assignee of SA-3');
+          await pickRow(ctx, 'Someone else…');
+          await inputBox(ctx, 'Assignee of SA-3');
+          await escapePicker(ctx);
+          await viewKeyboardOn(ctx, frame, 'todo/SA-3', 'after the box was given up');
+          await menuByKey(ctx, 'Assign…');
+          await pickerRows(ctx, 'Assignee of SA-3');
+          await pickRow(ctx, 'Someone else…');
+          const box = await inputBox(ctx, 'Assignee of SA-3');
+          await box.fill('e2e-second');
+          await box.press('Enter');
+          const ask = await modal(ctx, 'Reassign it to e2e-second');
+          await ask.locator('.monaco-button', { hasText: /^Reassign$/ }).click();
+          await afterEdit(ctx, frame, 'the new assignee', async () => /e2e-second/.test(await frame.$eval(`${row} .assignee`, (e) => e.textContent)));
+          await viewKeyboardOn(ctx, frame, 'todo/SA-3', 'after the question was answered');
+          assert((await assignee()) === 'e2e-second', `SA-3 is assigned to ${await assignee()}`);
+
+          // The user goes elsewhere: the keyboard stays there. A click in the editor closes the picker.
+          await rightClick(ctx, frame, row, 'Change Priority…');
+          await pickerRows(ctx, 'Priority of SA-3');
+          await clickEditor(ctx);
+          await waitFor('a click in the editor to close the picker', async () => !(await quickInput(ctx).isVisible()), 5_000);
+          await staysInEditor(ctx, frame, 'after a click in it closed the picker');
+
+          // A click in it while another program holds the vault's write lock, so the write is still running.
+          const lock = path.join(dir, '.write-lock');
+          mkdirSync(lock);
+          try {
+            await rightClick(ctx, frame, row, 'Change Priority…');
+            await pickerRows(ctx, 'Priority of SA-3');
+            await pickRow(ctx, 'High');
+            await viewKeyboardOn(ctx, frame, 'todo/SA-3', 'while the change is being saved');
+            assert(!(await frame.$(`${row} .p-high`)), 'the row shows High before it is saved');
+            await clickEditor(ctx);
+          } finally {
+            rmSync(lock, { recursive: true, force: true });
+          }
+          await afterEdit(ctx, frame, 'SA-3 to say High', () => frame.$(`${row} .p-high`));
+          await staysInEditor(ctx, frame, 'after a slow save');
+
+          // A late question: the item is read again, which waits for another item's change to be saved, and `meanwhile` runs.
+          const file = await write((svc) => svc.read((v) => v.itemPath('SA-3')));
+          const lateQuestion = async (saving, theirs, meanwhile) => {
+            mkdirSync(lock);
+            try {
+              await rightClick(ctx, frame, viewRow('todo', 'SA-4'), 'Change Priority…');
+              await pickerRows(ctx, 'Priority of SA-4');
+              await asAPersonWould();
+              await pickRow(ctx, saving);
+              await viewKeyboardOn(ctx, frame, 'todo/SA-4', 'while SA-4 is being saved');
+              await rightClick(ctx, frame, row, 'Change Priority…');
+              await pickerRows(ctx, 'Priority of SA-3');
+              writeFileSync(file, readFileSync(file, 'utf8').replace(/^priority: \w+$/m, `priority: ${theirs}`));
+              await asAPersonWould();
+              await pickRow(ctx, 'Highest');
+              await viewKeyboardOn(ctx, frame, 'todo/SA-3', 'while SA-3 is read again');
+              await meanwhile();
+            } finally {
+              rmSync(lock, { recursive: true, force: true });
+            }
+            await modal(ctx, `SA-3's priority changed to ${theirs[0].toUpperCase()}${theirs.slice(1)}`);
+            await asAPersonWould();
+            await ctx.page.keyboard.press('Escape');
+          };
+          await lateQuestion('High', 'low', async () => {
+            await clickEditor(ctx);
+            await waitFor('the editor to have the keyboard before the question', () => editorHasFocus(ctx), 5_000);
+          });
+          await staysInEditor(ctx, frame, 'after a late question');
+          assert((await itemOf(write, 'SA-3')).priority === 'low', 'a priority was written after Escape in the question');
+
+          // Still in the view, with another row's menu open, which the question closes.
+          await lateQuestion('Low', 'high', async () => {
+            await frame.click(viewRow('todo', 'SA-6'), { button: 'right' });
+            await openMenu(ctx);
+            await asAPersonWould();
+          });
+          await viewKeyboardOn(ctx, frame, 'todo/SA-6', "after a late question closed another row's menu");
+
+          // And with the Command Palette open, from the row.
+          const palette = async () => (await quickInput(ctx).isVisible()) && (await quickInput(ctx).locator('.quick-input-box input').first().inputValue()).startsWith('>');
+          await lateQuestion('High', 'low', async () => {
+            await ctx.page.keyboard.press('F1');
+            await waitFor('the Command Palette from the view', palette, 5_000);
+            await asAPersonWould();
+          });
+          await viewKeyboardOn(ctx, frame, 'todo/SA-3', 'after a late question closed the Command Palette');
+
+          // The Command Palette over the picker stays open.
+          await rightClick(ctx, frame, row, 'Change Priority…');
+          await pickerRows(ctx, 'Priority of SA-3');
+          await ctx.page.keyboard.press('F1');
+          await waitFor('the Command Palette', palette, 5_000);
+          await new Promise((r) => setTimeout(r, 1_200));
+          assert((await palette()) && !(await frame.evaluate(() => document.hasFocus())), 'the view took the keyboard from the Command Palette');
+          await ctx.page.keyboard.press('Escape');
+          await waitFor('Escape to close the Command Palette', async () => !(await quickInput(ctx).isVisible()), 5_000);
+        });
+      },
+    },
+    {
+      name: 'vault-row-edit-leaves-list',
+      prompt: 'E2E vault row edit leaves list',
+      async run(ctx) {
+        await withEditableView(ctx, async (frame, write) => {
+          const inDone = (n) => async () => (await frame.$eval('[data-toggle="done"] .n', (e) => e.textContent)) === String(n);
+          const start = async (key) => {
+            await write((svc) => svc.transition(key, 'in_progress'));
+            await waitFor(`${key} in In Progress`, async () => (await groupKeys(frame, 'in_progress')).includes(key), 15_000);
+          };
+          // Into the collapsed Done: the next row in Ready, or the heading when it was the only one.
+          await rightClick(ctx, frame, viewRow('ready', 'SA-5'), 'Change Status…');
+          await pickerRows(ctx, 'Move SA-5 from To do');
+          await pickRow(ctx, 'Done');
+          await afterEdit(ctx, frame, 'SA-5 to be counted in Done', inDone(1));
+          await viewKeyboardOn(ctx, frame, 'ready/SA-6', 'on the row after the one that went');
+          await start('SA-7');
+          await rightClick(ctx, frame, viewRow('in_progress', 'SA-7'), 'Change Status…');
+          await pickerRows(ctx, 'Move SA-7 from In progress');
+          await pickRow(ctx, 'Done');
+          await afterEdit(ctx, frame, 'SA-7 to be counted in Done', inDone(2));
+          await viewKeyboardOn(ctx, frame, 'in_progress', 'on the heading of the group left empty');
+
+          // Another writer moves the item while the picker is open: nothing is written, and the picker asks again.
+          await start('SA-8');
+          await rightClick(ctx, frame, viewRow('in_progress', 'SA-8'), 'Change Status…');
+          await pickerRows(ctx, 'Move SA-8 from In progress');
+          await write((svc) => svc.transition('SA-8', 'blocked'));
+          await pickRow(ctx, 'Done');
+          await pickerRows(ctx, 'Move SA-8 from Blocked');
+          await escapePicker(ctx);
+          await viewKeyboardOn(ctx, frame, 'blocked/SA-8', 'on the row where the other writer moved it');
+          assert((await itemOf(write, 'SA-8')).status === 'blocked', 'a move was written after the item moved');
+
+          // Out of the filter: the next row in Ready, then the filter box when nothing is left.
+          await write(async (svc) => {
+            for (const key of ['SA-9', 'SA-10']) await svc.updateItem(key, { labels: ['e2e-kept'] });
+          });
+          await typeFilter(frame, 'e2e-kept');
+          await becomes('the two labelled rows in Ready', () => groupKeys(frame, 'ready'), ['SA-9', 'SA-10'], 15_000);
+          const untick = async (key) => {
+            await rightClick(ctx, frame, viewRow('ready', key), 'Labels…');
+            await pickerRows(ctx, `Labels of ${key}`);
+            await pickRow(ctx, 'e2e-kept');
+            await ctx.page.locator('.quick-input-widget .quick-input-box input').first().press('Enter');
+          };
+          await untick('SA-9');
+          await afterEdit(ctx, frame, 'SA-9 to leave the filter', async () => same(await groupKeys(frame, 'ready'), ['SA-10']));
+          await viewKeyboardOn(ctx, frame, 'ready/SA-10', 'on the row after the one that left the filter');
+          await untick('SA-10');
+          await afterEdit(ctx, frame, 'nothing to match', async () => /Nothing matches/.test(await frame.$eval(PAGE, (el) => el.textContent)));
+          await viewKeyboardOn(ctx, frame, 'q', 'in the filter box');
+          await ctx.page.keyboard.press('Escape');
+          await waitFor('every row back', async () => (await groupKeys(frame, 'ready')).includes('SA-10'), 5_000);
+        });
+      },
+    },
+  ];
+}
+
+// ---------- dragging a card to another column (SA-518) ----------
+// On the long vault, with Playwright's mouse, which makes the page's own pointer events.
+
+/** The columns as a drag shows them, as statuses: those that take no drop, the one a drop goes to, and what else shows. */
+const dragState = (frame) =>
+  frame.evaluate(() => {
+    const statuses = (sel) => [...new Set([...document.querySelectorAll(sel)].map((e) => e.dataset.column))];
+    return {
+      copy: document.querySelector('.drag-copy .card-key')?.textContent ?? null,
+      refused: statuses('.col-head.no-drop'),
+      here: statuses('.drop-here'),
+      tip: !document.querySelector('.sessions-tip').hidden,
+    };
+  });
+
+/** Presses on a card and moves far enough for it to be a drag. */
+async function pickUp(ctx, frame, key) {
+  const box = await frame.locator(`${at(key)} .card-text`).boundingBox();
+  await ctx.page.mouse.move(box.x + 30, box.y + box.height / 2);
+  await ctx.page.mouse.down();
+  await ctx.page.mouse.move(box.x + 50, box.y + box.height / 2 + 8, { steps: 4 });
+  await waitFor(`${key} to be picked up`, async () => (await dragState(frame)).copy === key, 5_000);
+}
+
+/**
+ * Moves the pointer over a column's heading, or `down` pixels under it, among its cards. A column out of view is brought
+ * in as a person would, by holding the card at that edge of the cards.
+ */
+async function moveOver(ctx, frame, status, down = 0) {
+  // Clear of where the cards scroll by themselves.
+  const EDGE = 45;
+  for (let i = 0; i < 80; i++) {
+    const list = await frame.locator('main#list').boundingBox();
+    const box = await frame.locator(heading(status)).boundingBox();
+    const y = box.y + box.height / 2 + down;
+    const left = Math.max(box.x, list.x + EDGE);
+    const right = Math.min(box.x + box.width, list.x + list.width - EDGE);
+    if (right - left > 40) {
+      const x = (left + right) / 2;
+      await ctx.page.mouse.move(x, y, { steps: 8 });
+      // The cards were still scrolling until then.
+      const now = await frame.locator(heading(status)).boundingBox();
+      if (x > now.x && x < now.x + now.width) return;
+      continue;
+    }
+    const wiggle = i % 2;
+    await ctx.page.mouse.move(box.x < list.x + EDGE ? list.x + 15 + wiggle : list.x + list.width - 15 - wiggle, y);
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  throw new Error(`${status} did not come into view: ${JSON.stringify(await cardPlace(frame))}`);
+}
+
+/** Drags a card to a column and lets go there. */
+async function dragCard(ctx, frame, key, status, down = 0) {
+  await pickUp(ctx, frame, key);
+  await moveOver(ctx, frame, status, down);
+  await becomes(`${status} to take the drop`, async () => (await dragState(frame)).here, [status], 5_000);
+  await ctx.page.mouse.up();
+}
+
+const inColumn = async (frame, key, status) => (await cardKeys(frame, status)).includes(key);
+const savingCards = (frame) => frame.$$eval('.card.saving', (els) => els.map((e) => e.dataset.key));
+const itemTabs = (ctx) => tabs(ctx, /^\s*SA-\d+/).count();
+
+function vaultDragScenarios() {
+  return [
+    {
+      name: 'vault-cards-drag-status',
+      prompt: 'E2E vault cards drag status',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write, dir) => {
+          const lock = path.join(dir, '.write-lock');
+          try {
+            // Another program holds the vault's write lock, so the first two moves wait.
+            mkdirSync(lock);
+            await pickUp(ctx, frame, 'SA-4');
+            let now = await dragState(frame);
+            assert(same(now.refused, ['in_review']) && same(now.here, []), `over its own column a card to do shows ${JSON.stringify(now)}`);
+            await moveOver(ctx, frame, 'in_progress', 200);
+            await becomes('In Progress to be marked', async () => (await dragState(frame)).here, ['in_progress'], 5_000);
+            now = await dragState(frame);
+            assert(!now.tip, 'a tooltip shows during the drag');
+            await ctx.page.mouse.up();
+            await waitFor('SA-4 to show in In Progress, being saved', async () => (await inColumn(frame, 'SA-4', 'in_progress')) && same(await savingCards(frame), ['SA-4']), 2_000);
+            assert(same(await dragState(frame), { copy: null, refused: [], here: [], tip: false }), `the drag left ${JSON.stringify(await dragState(frame))}`);
+            const mark = await frame.$eval(`${at('SA-4')} .saving-mark`, (e) => {
+              const [r, card] = [e.getBoundingClientRect(), e.closest('.card').getBoundingClientRect()];
+              return { text: e.textContent.trim(), inside: r.left >= card.left && r.right <= card.right && r.bottom <= card.bottom, busy: e.closest('.card').getAttribute('aria-busy') };
+            });
+            assert(same(mark, { text: 'Saving…', inside: true, busy: 'true' }), `the card's mark is ${JSON.stringify(mark)}`);
+            await keyboardOn(ctx, frame, 'SA-4', 'on the dropped card');
+            assert(/^status: todo$/m.test(readFileSync(path.join(dir, 'items', 'SA-4.md'), 'utf8')), 'the item was written while the vault was locked');
+
+            // It can't be picked up again yet, and another card can.
+            const box = await frame.locator(at('SA-4')).boundingBox();
+            await ctx.page.mouse.move(box.x + 30, box.y + 40);
+            await ctx.page.mouse.down();
+            await ctx.page.mouse.move(box.x + 30, box.y + 160, { steps: 5 });
+            assert((await dragState(frame)).copy === null, 'a card being saved was picked up');
+            await ctx.page.mouse.up();
+            await dragCard(ctx, frame, 'SA-5', 'blocked', 200);
+            await becomes('the cards being saved', async () => (await savingCards(frame)).sort(), ['SA-4', 'SA-5'], 2_000);
+          } finally {
+            rmSync(lock, { recursive: true, force: true });
+          }
+          await afterEdit(ctx, frame, 'both cards to be saved', async () => same(await savingCards(frame), []), 30_000);
+          assert((await inColumn(frame, 'SA-4', 'in_progress')) && (await inColumn(frame, 'SA-5', 'blocked')), 'a saved card is not where it was dropped');
+          assert((await itemOf(write, 'SA-4')).status === 'in_progress' && (await itemOf(write, 'SA-5')).status === 'blocked', 'the vault does not have both statuses');
+          assert((await said(frame)) === 'SA-5 is now Blocked', `a screen reader hears "${await said(frame)}"`);
+          await keyboardOn(ctx, frame, 'SA-5', 'on the card saved last');
+          assert((await cardPlace(frame)).shown, `it is not whole on screen: ${JSON.stringify(await cardPlace(frame))}`);
+
+          // Done is collapsed: the card goes there once it is saved, and the keyboard to the one after it. The drag
+          // scrolls the cards sideways, and what follows scrolls nothing.
+          await scrollCardsTo(frame, 0);
+          await dragCard(ctx, frame, 'SA-6', 'done');
+          const { top, left } = await cardPlace(frame);
+          assert(left > 0 || (await cardPlace(frame)).maxLeft === 0, 'Done was in view already');
+          await afterEdit(ctx, frame, 'SA-6 to be counted in Done', async () => (await frame.$eval(`${heading('done')} .n`, (e) => e.textContent)) === '1' && !(await frame.$(at('SA-6'))));
+          await keyboardOn(ctx, frame, 'SA-7', 'on the card after the one that went');
+          const after = await cardPlace(frame);
+          assert(Math.abs(after.top - top) <= 1 && Math.abs(after.left - left) <= 1, `the cards were at ${top}, ${left} and are at ${JSON.stringify(after)}`);
+          assert((await itemOf(write, 'SA-6')).status === 'done', 'the vault does not have SA-6 done');
+          assert((await itemTabs(ctx)) === 0, 'a drag opened an item');
+        });
+      },
+    },
+    {
+      name: 'vault-cards-drag-refused',
+      prompt: 'E2E vault cards drag refused',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write) => {
+          // Two lanes of one card each, both on screen.
+          await write(async (svc) => {
+            for (const key of ['SA-3', 'TWO-1']) await svc.updateItem(key, { category: 'e2e-dragged' });
+          });
+          await typeFilter(frame, 'e2e-dragged');
+          await frame.click('#lanes');
+          await becomes('a lane for each project', () => frame.$$eval('.lane', (els) => els.map((e) => e.dataset.lane)), ['SA', 'TWO'], 15_000);
+          const over = async (sel) => {
+            const box = await frame.locator(sel).boundingBox();
+            await ctx.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 8 });
+          };
+          const text = () => write((svc) => svc.read((v) => JSON.stringify([v.getItem('SA-3'), v.getItem('TWO-1')])));
+          const before = await text();
+          const refusedHere = () => frame.evaluate(() => document.body.classList.contains('drag-refused'));
+          for (const [what, sel] of [
+            ['In Review', '[data-lane="SA"] .cell[data-column="in_review"]'],
+            ["In Review's heading", heading('in_review')],
+            ["the other project's In Progress", '[data-lane="TWO"] .cell[data-column="in_progress"]'],
+          ]) {
+            await pickUp(ctx, frame, 'SA-3');
+            const dim = await frame.$eval('[data-lane="TWO"] .cell[data-column="in_progress"]', (e) => Number(getComputedStyle(e).opacity));
+            assert(dim < 1, "the other project's lane is not dimmed");
+            await over('[data-lane="SA"] .cell[data-column="in_progress"]');
+            await becomes('its own In Progress to take it', async () => (await dragState(frame)).here, ['in_progress'], 5_000);
+            await over(sel);
+            await waitFor(`${what} to refuse it`, async () => (await refusedHere()) && !(await dragState(frame)).here.length, 5_000);
+            await ctx.page.mouse.up();
+            assert((await dragState(frame)).copy === null && same(await savingCards(frame), []), `a drop on ${what} did something`);
+          }
+          assert((await text()) === before, 'a refused drop was written');
+
+          // Another writer moves it during the drag. The cards don't change until it ends, and nothing is written over it.
+          await pickUp(ctx, frame, 'SA-3');
+          await over('[data-lane="SA"] .cell[data-column="in_progress"]');
+          await write((svc) => svc.transition('SA-3', 'blocked'));
+          await new Promise((r) => setTimeout(r, 3_000));
+          assert((await dragState(frame)).copy === 'SA-3' && (await inColumn(frame, 'SA-3', 'todo')), 'the cards changed during the drag');
+          await ctx.page.mouse.up();
+          await afterEdit(ctx, frame, 'the refusal', async () => /Could not change the status of SA-3: it moved to Blocked while you were dragging it\. Nothing was changed\./.test(await toastText(ctx)));
+          await afterEdit(ctx, frame, 'SA-3 in Blocked, unmarked', async () => (await inColumn(frame, 'SA-3', 'blocked')) && same(await savingCards(frame), []));
+          await keyboardOn(ctx, frame, 'SA-3', 'on the card that was refused');
+          assert((await itemOf(write, 'SA-3')).status === 'blocked', "the other writer's status was written over");
+        });
+      },
+    },
+    {
+      name: 'vault-cards-drag-cancel',
+      prompt: 'E2E vault cards drag cancel',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write, dir) => {
+          const file = () => readFileSync(path.join(dir, 'items', 'SA-3.md'), 'utf8');
+          const before = file();
+          const over = async () => {
+            await pickUp(ctx, frame, 'SA-3');
+            await moveOver(ctx, frame, 'in_progress', 200);
+            await becomes('In Progress to take it', async () => (await dragState(frame)).here, ['in_progress'], 5_000);
+          };
+          const ended = (what) => waitFor(`${what} to end the drag`, async () => same(await dragState(frame), { copy: null, refused: [], here: [], tip: false }), 5_000);
+
+          await over();
+          await ctx.page.keyboard.press('Escape');
+          await ended('Escape');
+          await ctx.page.mouse.up();
+          await keyboardOn(ctx, frame, 'SA-3', 'on the card after Escape');
+
+          // Back over its own card before Escape: the release is then a click on it, which must open nothing.
+          await over();
+          const card = await frame.locator(at('SA-3')).boundingBox();
+          await ctx.page.mouse.move(card.x + 40, card.y + 40, { steps: 8 });
+          await ctx.page.keyboard.press('Escape');
+          await ended('Escape over the card');
+          await ctx.page.mouse.up();
+
+          // Out of the page and back with the button held, the drag goes on. Let go outside it, over the side bar, the
+          // drag is over by the time the pointer is back.
+          await over();
+          const side = await ctx.page.locator('.part.sidebar').boundingBox();
+          const leave = () => ctx.page.mouse.move(side.x + side.width / 2, side.y + side.height / 2, { steps: 12 });
+          await leave();
+          await moveOver(ctx, frame, 'in_progress', 200);
+          assert(same((await dragState(frame)).here, ['in_progress']), `after leaving the page and coming back the drag is ${JSON.stringify(await dragState(frame))}`);
+          await leave();
+          await ctx.page.mouse.up();
+          await moveOver(ctx, frame, 'blocked', 200);
+          await ended('coming back');
+
+          await new Promise((r) => setTimeout(r, 1_000));
+          assert((await inColumn(frame, 'SA-3', 'todo')) && same(await savingCards(frame), []) && file() === before, 'a cancelled drag changed the item');
+          assert((await itemTabs(ctx)) === 0, 'a cancelled drag opened the item');
+          // A click still opens it.
+          await frame.click(`${at('SA-3')} .card-text`);
+          await itemPanel(ctx, 'SA-3');
+        });
+      },
+    },
+    {
+      name: 'vault-cards-drag-scroll-and-update',
+      prompt: 'E2E vault cards drag scroll and update',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write) => {
+          await runCommand(ctx, 'View: New Editor Group to the Right');
+          await waitFor('the columns to need scrolling', async () => (await cardPlace(frame)).maxLeft > 300, 10_000);
+          await frame.focus(at('SA-2'));
+          await scrollCardsTo(frame, 0);
+          const list = await frame.locator('main#list').boundingBox();
+          await pickUp(ctx, frame, 'SA-2');
+
+          // Held still at the bottom, the cards scroll on, and stop by themselves.
+          await ctx.page.mouse.move(list.x + 120, list.y + list.height - 25, { steps: 6 });
+          await waitFor('the cards to scroll down', async () => (await cardPlace(frame)).top > 300, 5_000);
+          const stopped = async () => {
+            const { top, left } = await cardPlace(frame);
+            await new Promise((r) => setTimeout(r, 300));
+            const p = await cardPlace(frame);
+            return p.top === top && p.left === left ? p : undefined;
+          };
+          const down = await waitFor('the scrolling to stop', stopped, 6_000);
+          assert(down.top < down.maxTop - 100, `the cards scrolled on to the end: ${JSON.stringify(down)}`);
+
+          // The vault changes: what is under the pointer does not, until the drop.
+          const summary = `Synthetic change ${Date.now()}`;
+          await write((svc) => svc.updateItem('SA-9', { summary, status: 'in_progress' }));
+          await new Promise((r) => setTimeout(r, 3_000));
+          assert((await inColumn(frame, 'SA-9', 'todo')) && (await dragState(frame)).copy === 'SA-2', 'the cards changed during the drag');
+
+          // Sideways too, to a column that was out of view.
+          const right = await frame.$eval(heading('blocked'), (e) => e.getBoundingClientRect().left - document.querySelector('main#list').clientWidth);
+          assert(right > 0, 'Blocked is in view already');
+          await moveOver(ctx, frame, 'blocked', 200);
+          assert((await cardPlace(frame)).left > 0, 'the cards did not scroll sideways');
+          await becomes('Blocked to take it', async () => (await dragState(frame)).here, ['blocked'], 5_000);
+          await ctx.page.mouse.up();
+          await becomes('In Progress once the drag is over', () => cardKeys(frame, 'in_progress'), ['SA-9'], 3_000);
+          assert((await frame.$eval(at('SA-9'), (e) => e.textContent)).includes(summary), 'the held change does not show');
+          await afterEdit(ctx, frame, 'SA-2 to be saved in Blocked', async () => (await inColumn(frame, 'SA-2', 'blocked')) && same(await savingCards(frame), []), 30_000);
+          await keyboardOn(ctx, frame, 'SA-2', 'on the dropped card');
+          assert((await cardPlace(frame)).shown, `the dropped card is not whole on screen: ${JSON.stringify(await cardPlace(frame))}`);
+          assert((await itemOf(write, 'SA-2')).status === 'blocked', 'the vault does not have the new status');
+        });
+      },
+    },
+  ];
+}
+
+// ---------- the filters by type, reporter and later start, and due dates (SA-521) ----------
+
+/** The day `n` days from today here, as the vault writes days. */
+function dayFromNow(n) {
+  const d = new Date();
+  d.setDate(d.getDate() + n);
+  return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-');
+}
+
+/**
+ * Runs `fn(frame, write)` with the tab on a throwaway vault, as one list: SA-1 a task, overdue, asked for by User; SA-2 a
+ * bug due later and SA-3 a bug starting later, both by user; SA-4 an epic in progress with a later start, by an-agent;
+ * SA-5 done, due longest ago, by an-agent; SA-6 with none of it.
+ */
+async function withPlannedVault(ctx, fn) {
+  const dir = await makeBigVault(['todo', 'todo', 'todo', 'in_progress', 'done', 'todo'].map((status, i) => ({ summary: `Synthetic plan ${i + 1}`, status })), ctx.s.dir);
+  const write = (change) => withOutsideWriter(ctx.s, change, dir);
+  try {
+    await write(async (svc) => {
+      await svc.updateItem('SA-1', { reporter: 'User', dueDate: dayFromNow(-10), labels: ['a-long-label', 'another-long-label', 'third'], assignee: 'an-agent' });
+      await svc.updateItem('SA-2', { type: 'bug', reporter: 'user', dueDate: dayFromNow(10) });
+      await svc.updateItem('SA-3', { type: 'bug', reporter: 'user', startDate: dayFromNow(5) });
+      await svc.updateItem('SA-4', { type: 'epic', reporter: 'an-agent', startDate: dayFromNow(5) });
+      await svc.updateItem('SA-5', { reporter: 'an-agent', dueDate: dayFromNow(-20) });
+    });
+    return await withSetting(ctx, FOLDER, dir, async () => {
+      await runCommand(ctx, TAB_COMMAND);
+      const frame = await vaultTab(ctx, '.item[data-key="SA-1"]');
+      await groupBy(frame, 'none');
+      return fn(frame, write);
+    });
+  } finally {
+    await removeOtherVault(dir);
+  }
+}
+
+/** The keys of the rows or cards that show, by number. */
+const keysShown = async (frame) => (await frame.$$eval(':is(.item, .card)[data-key]', (els) => els.map((e) => e.dataset.key))).sort(byNumber);
+/** What the filters are set to, as the page shows them, and whether Clear Filters shows. */
+const filtersOn = (frame) =>
+  frame.evaluate(() => ({
+    types: [...document.querySelectorAll('#types [aria-pressed="true"]')].map((e) => e.dataset.type),
+    reporter: document.querySelector('#reporter').value,
+    later: document.querySelector('#later').getAttribute('aria-pressed') === 'true',
+    text: document.querySelector('#q').value,
+    clear: !document.querySelector('#clearFilters').hidden,
+  }));
+const NO_FILTER = { types: [], reporter: '', later: false, text: '', clear: false };
+
+function vaultFilterScenarios() {
+  return [
+    {
+      name: 'vault-tab-filter-type-reporter-later',
+      prompt: 'E2E vault tab filter type reporter later',
+      async run(ctx) {
+        await withPlannedVault(ctx, async (frame, write) => {
+          const open = ['SA-1', 'SA-2', 'SA-3', 'SA-4', 'SA-6'];
+          await becomes('the open items', () => keysShown(frame), open);
+          assert(same(await filtersOn(frame), NO_FILTER), `the filters start as ${JSON.stringify(await filtersOn(frame))}`);
+          assert(same(await frame.$$eval('#types .chip', (els) => els.map((e) => e.textContent)), ['Epic', 'Task', 'Bug']), 'the type chips are not the types the vault has');
+          assert(same(await frame.$$eval('#reporter option', (els) => els.map((e) => e.textContent)), ['Any reporter', 'an-agent', 'user']), `the reporters are ${JSON.stringify(await frame.$$eval('#reporter option', (els) => els.map((e) => e.textContent)))}`);
+
+          // One at a time.
+          await frame.click('#later');
+          await becomes('no item to do that starts later', () => keysShown(frame), ['SA-1', 'SA-2', 'SA-4', 'SA-6']);
+          await frame.click('#later');
+          await frame.selectOption('#reporter', 'user');
+          await becomes("user's items, however it is spelled", () => keysShown(frame), ['SA-1', 'SA-2', 'SA-3']);
+          await frame.selectOption('#reporter', '');
+          await frame.click('[data-type="bug"]');
+          await becomes('the bugs', () => keysShown(frame), ['SA-2', 'SA-3']);
+          await frame.click('[data-type="epic"]');
+          await becomes('the bugs and epics', () => keysShown(frame), ['SA-2', 'SA-3', 'SA-4']);
+
+          // Together, with the text, on both layouts.
+          await frame.selectOption('#reporter', 'user');
+          await becomes('the bugs and epics user asked for', () => keysShown(frame), ['SA-2', 'SA-3']);
+          await frame.click('#later');
+          await typeFilter(frame, 'plan');
+          await becomes('the one that all of them match', () => keysShown(frame), ['SA-2']);
+          const on = { types: ['epic', 'bug'], reporter: 'user', later: true, text: 'plan', clear: true };
+          assert(same(await filtersOn(frame), on), `the filters are ${JSON.stringify(await filtersOn(frame))}`);
+          assert(/^1 of 5 items$/.test(await frame.$eval('#summary', (e) => e.textContent)), `the count says ${await frame.$eval('#summary', (e) => e.textContent)}`);
+          await showAs(frame, 'cards');
+          await becomes('the same card', () => keysShown(frame), ['SA-2']);
+          assert(same(await filtersOn(frame), on), `with the cards the filters are ${JSON.stringify(await filtersOn(frame))}`);
+          await showAs(frame, 'list');
+          await becomes('the same row', () => keysShown(frame), ['SA-2']);
+
+          // They come back with the tab.
+          await openItemFromPalette(ctx, 'SA-6');
+          await itemPanel(ctx, 'SA-6');
+          await waitFor("the tab's page to go", () => frame.isDetached(), 10_000);
+          await tabs(ctx, 'Agent Vault').first().click();
+          const again = await vaultTab(ctx, '.item[data-key="SA-2"]');
+          await becomes('the same filters in the tab shown again', () => filtersOn(again), on);
+          await waitFor('the update to end', async () => !/Updating/.test(await again.$eval('#summary', (e) => e.textContent)), 15_000);
+
+          // One button clears them all, and the keyboard goes to the filter box.
+          await again.click('#clearFilters');
+          await becomes('every open item', () => keysShown(again), open);
+          await becomes('no filter', () => filtersOn(again), NO_FILTER);
+          await keyboardOn(ctx, again, 'q', 'in the filter box');
+
+          // Nothing matches: the message says the filters are why.
+          await again.click('[data-type="epic"]');
+          await again.selectOption('#reporter', 'user');
+          await waitFor('Nothing matches', async () => /Nothing matches\s*No item matches the filters\./.test(await again.$eval(TAB, (el) => el.textContent)), 5_000);
+          await again.click('.empty [data-action="clearFilters"]');
+          await becomes('every open item again', () => keysShown(again), open);
+
+          // The chosen reporter goes from the vault: back to any, not an empty list.
+          await again.selectOption('#reporter', 'an-agent');
+          await becomes("an-agent's open item", () => keysShown(again), ['SA-4']);
+          await write(async (svc) => {
+            await svc.updateItem('SA-4', { reporter: 'user' });
+            await svc.updateItem('SA-5', { reporter: 'user' });
+          });
+          await becomes('every open item once an-agent is gone', () => keysShown(again), open, 15_000);
+          await becomes('no filter by reporter', () => filtersOn(again), NO_FILTER);
+        });
+      },
+    },
+    {
+      name: 'vault-tab-due',
+      prompt: 'E2E vault tab due',
+      async run(ctx) {
+        await withPlannedVault(ctx, async (frame) => {
+          await frame.click('#closed');
+          await waitFor('the done item too', async () => (await tabKeys(frame)).includes('SA-5'), 5_000);
+          const unsorted = await tabKeys(frame);
+          const none = unsorted.filter((k) => ['SA-3', 'SA-4', 'SA-6'].includes(k));
+          await frame.click('[data-sort="due"]');
+          await becomes('the earliest due first, and none last', () => tabKeys(frame), ['SA-5', 'SA-1', 'SA-2', ...none]);
+          assert(same(await ariaSort(frame), [['due', 'ascending']]), `aria-sort is ${JSON.stringify(await ariaSort(frame))}`);
+          assert((await said(frame)) === 'Sorted by due date, earliest first', `a screen reader hears "${await said(frame)}"`);
+          await frame.click('[data-sort="due"]');
+          await becomes('the latest due first, and none last', () => tabKeys(frame), ['SA-2', 'SA-1', 'SA-5', ...none]);
+
+          /** An item's due date as it shows: its text, its warning icon, and whether it is all on screen. */
+          const due = (key) =>
+            frame.$eval(`:is(.item, .card)[data-key="${key}"]`, (row) => {
+              const el = row.querySelector('.due');
+              if (!el) return null;
+              const [r, box] = [el.getBoundingClientRect(), (el.closest('.c-due') ?? row).getBoundingClientRect()];
+              return { text: el.textContent.trim(), warns: !!el.querySelector('.codicon-warning'), whole: r.left >= box.left - 1 && r.right <= box.right + 1 && r.bottom <= box.bottom + 1 };
+            });
+          const check = async (where) => {
+            const want = {
+              'SA-1': { text: `${dayFromNow(-10)} overdue`, warns: true, whole: true },
+              'SA-2': { text: dayFromNow(10), warns: false, whole: true },
+              'SA-5': { text: dayFromNow(-20), warns: false, whole: true },
+              'SA-6': null,
+            };
+            for (const [key, w] of Object.entries(want)) assert(same(await due(key), w), `${key} ${where} says ${JSON.stringify(await due(key))}, not ${JSON.stringify(w)}`);
+          };
+          await check('in the list');
+          await showAs(frame, 'cards');
+          await frame.click(heading('done'));
+          await waitFor('Done to open', async () => (await cardKeys(frame, 'done')).includes('SA-5'), 5_000);
+          await check('on its card');
+          const cut = await frame.$$eval('.card', (els) => els.filter((e) => e.querySelector('.card-main').getBoundingClientRect().bottom > e.getBoundingClientRect().bottom + 1).map((e) => e.dataset.key));
+          assert(!cut.length, `these cards are too short for what they say: ${cut}`);
+        });
+      },
+    },
+    {
+      name: 'vault-cards-filter-while-saving',
+      prompt: 'E2E vault cards filter while saving',
+      async run(ctx) {
+        await withLongCards(ctx, async (frame, write, dir) => {
+          await write(async (svc) => {
+            await svc.updateItem('SA-4', { reporter: 'e2e-one' });
+            await svc.updateItem('SA-5', { reporter: 'e2e-two' });
+          });
+          await waitFor('both reporters', async () => (await frame.$$('#reporter option')).length === 3, 15_000);
+          const lock = path.join(dir, '.write-lock');
+          try {
+            // Another program holds the vault's write lock, so the move waits.
+            mkdirSync(lock);
+            await frame.selectOption('#reporter', 'e2e-one');
+            await becomes('the one card', () => keysShown(frame), ['SA-4']);
+            await dragCard(ctx, frame, 'SA-4', 'in_progress', 60);
+            await becomes('SA-4 being saved', () => savingCards(frame), ['SA-4'], 2_000);
+            await frame.selectOption('#reporter', 'e2e-two');
+            await becomes('the other card', () => keysShown(frame), ['SA-5']);
+            await frame.click('#clearFilters');
+            await waitFor('SA-4 where it was dropped, still being saved', async () => (await inColumn(frame, 'SA-4', 'in_progress')) && same(await savingCards(frame), ['SA-4']), 2_000);
+          } finally {
+            rmSync(lock, { recursive: true, force: true });
+          }
+          await afterEdit(ctx, frame, 'SA-4 to be saved', async () => same(await savingCards(frame), []) && (await inColumn(frame, 'SA-4', 'in_progress')), 30_000);
+          assert((await itemOf(write, 'SA-4')).status === 'in_progress', 'the vault does not have the new status');
+        });
+      },
+    },
+  ];
+}
+
 /**
  * Runs `fn(frame, key)` on a throwaway item made by the outside writer and opened from the view, then deletes it, so
  * the seeded items and the other scenarios' rows never change, and the edits (which cannot all be undone) go with it.
  */
 async function withThrowaway(ctx, summary, more, fn) {
+  const since = Date.now();
   let key;
   try {
     await withVault(ctx, async (view) => {
       key = await withOutsideWriter(ctx.s, async (svc) => (await svc.createItem({ project: 'DEMO', summary, ...more })).key);
       await waitFor(`${key} in the view`, () => view.$(`.row[data-key="${key}"]`).catch(() => null), 15_000);
       await view.click(`.row[data-key="${key}"]`);
-      await fn(await itemPanel(ctx, key), key);
+      await fn(await itemPanel(ctx, key), key).catch(async (err) => {
+        await ctx.failed(err, itemReport(ctx, since, async () => [await onDisk(ctx, key)]));
+        throw err;
+      });
     });
   } finally {
     if (key) await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false)).catch(() => undefined);
   }
 }
 
-/** Waits for the quick pick titled `title` and returns its rows' text. */
+/**
+ * For `ctx.failed`: the items `read` gives as their files have them, and the edits the extension finished since `since`.
+ * With what is on screen that tells a pick or a text that never landed, a write still running (no edit, no picker) and
+ * one refused (its outcome) apart.
+ */
+const itemReport = (ctx, since, read) => ({
+  onDisk: async () =>
+    (await read()).map(({ key, status, priority, assignee, labels, summary, description, comments }) => ({ key, status, priority, assignee: assignee ?? null, labels, summary, description: (description ?? '').slice(0, 200), comments: (comments ?? []).length })),
+  edits: () => events(ctx.s).filter((e) => e.event === 'vault-edit' && e.t >= since).map((e) => ({ key: e.key, op: e.op, outcome: e.outcome })),
+});
+
+/**
+ * Waits for the quick pick titled `title` and returns its rows' labels: each row's first `.label-name`. VS Code reuses the
+ * row elements, and a row with no detail line keeps an earlier picker's in a second one, hidden (SA-547).
+ */
 async function pickerRows(ctx, title) {
   const box = ctx.page.locator('.quick-input-widget');
   await waitFor(`the picker "${title}"`, async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes(title), 10_000);
   const rows = box.locator('.quick-input-list .monaco-list-row');
   await rows.first().waitFor({ state: 'visible', timeout: 10_000 });
-  return (await rows.locator('.label-name').allTextContents()).map((t) => t.trim());
+  return rows.evaluateAll((els) => els.map((r) => (r.querySelector('.label-name')?.textContent ?? '').trim()));
 }
 
 /**
@@ -1773,10 +4678,35 @@ async function inputBox(ctx, title) {
   return box.locator('.quick-input-box input').first();
 }
 
+/** Waits until the item panel has the keyboard, on the control `sel` names. */
+async function panelKeyboardOn(ctx, frame, sel, when) {
+  await waitForKeyboard(ctx, () => frame, `the panel to have the keyboard ${when}`, Date.now(), 10_000);
+  await waitFor(`the keyboard on ${sel} ${when}`, () => frame.evaluate((q) => !!document.activeElement?.matches(q), sel), 5_000).catch(async (err) => {
+    throw new Error(`${err.message}; it is on ${await frame.evaluate(() => document.activeElement?.outerHTML.slice(0, 160))}`);
+  });
+}
+
+const hasKeyboardOn = (frame, sel) => frame.evaluate((q) => document.hasFocus() && !!document.activeElement?.matches(q), sel);
+
+/** Holds `key` down, repeating as the OS does, until `done`, for half a second more, and lets go. */
+async function holdKey(ctx, key, what, done) {
+  const { keyboard } = ctx.page;
+  try {
+    await keyboard.down(key);
+    await waitFor(`${what}, with ${key} held down`, async () => (await keyboard.down(key), done()), 15_000, 30);
+    for (let i = 0; i < 15; i++) {
+      await keyboard.down(key);
+      await new Promise((r) => setTimeout(r, 33));
+    }
+  } finally {
+    await keyboard.up(key);
+  }
+}
+
 /** The editor tabs whose label has `text`. */
 const tabs = (ctx, text) => ctx.page.locator('.part.editor .tabs-container .tab', { hasText: text });
 
-const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
+export const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
 
 /** The item panel's frame for `key`, once it shows the item. */
 function itemPanel(ctx, key) {
@@ -1784,7 +4714,7 @@ function itemPanel(ctx, key) {
 }
 
 /** Runs the palette command whose label has `label`. */
-async function runCommand(ctx, label) {
+export async function runCommand(ctx, label) {
   await openCommandPalette(ctx.page);
   await ctx.page.keyboard.type(label);
   const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: label }).first();
@@ -1792,18 +4722,33 @@ async function runCommand(ctx, label) {
   await row.click();
 }
 
-/** Runs SessionsAI: Open Agent Vault Item… from the palette and types `key` into its box. */
-async function openItemFromPalette(ctx, key) {
+/** Runs SessionsAI: Open Agent Vault Item… from the palette and returns its box's input. */
+async function openItemSearch(ctx) {
   await openCommandPalette(ctx.page);
   await ctx.page.keyboard.type('Open Agent Vault Item');
   const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'Open Agent Vault Item' }).first();
   await row.waitFor({ state: 'visible', timeout: 10_000 });
   await row.click();
   const box = ctx.page.locator('.quick-input-widget');
-  await waitFor('the key box', async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes('Open Agent Vault Item'), 10_000);
-  await box.locator('.quick-input-box input').fill(key);
-  await box.locator('.quick-input-box input').press('Enter');
+  await waitFor('the item search', async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes('Open Agent Vault Item'), 10_000);
+  return box.locator('.quick-input-box input').first();
 }
+
+/** Runs the same command, types `key` and presses Enter. */
+async function openItemFromPalette(ctx, key) {
+  const input = await openItemSearch(ctx);
+  await input.fill(key);
+  await input.press('Enter');
+}
+
+/** The item search's rows that are drawn, in the order shown: each one's label (an item's key), all its text, and whether the user is on it. */
+async function searchList(ctx) {
+  const rows = await ctx.page.locator('.quick-input-widget .quick-input-list .monaco-list-row').evaluateAll((els) =>
+    els.map((el) => ({ index: Number(el.dataset.index), key: el.querySelector('.label-name')?.textContent.trim(), text: el.textContent, focused: el.classList.contains('focused') })),
+  );
+  return rows.sort((a, b) => a.index - b.index);
+}
+const searchKeys = async (ctx) => (await searchList(ctx)).map((r) => r.key);
 
 export default {
   name: 'vault',

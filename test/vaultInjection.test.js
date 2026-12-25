@@ -39,16 +39,17 @@ function load(state) {
   }
 }
 
-function setup(settings = {}, modalAnswer) {
+function setup(settings = {}, modalAnswer, storage = 'storage') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa430-inject-'));
   const memento = {};
   const state = { settings, warnings: [], modalAnswer };
   const { VaultInjection } = load(state);
   const logs = [];
+  const extensionUri = { fsPath: EXT };
   const inj = new VaultInjection(
     {
-      extensionUri: { fsPath: EXT },
-      globalStorageUri: { fsPath: path.join(root, 'storage') },
+      extensionUri,
+      globalStorageUri: { fsPath: path.join(root, storage) },
       globalState: { get: (k) => memento[k], update: async (k, v) => void (memento[k] = v) },
     },
     (l) => logs.push(l),
@@ -59,7 +60,7 @@ function setup(settings = {}, modalAnswer) {
     if (protocol) fs.writeFileSync(path.join(v, 'PROTOCOL.md'), '# Protocol\n');
     return v;
   };
-  return { root, inj, state, logs, memento, vault, done: () => fs.rmSync(root, { recursive: true, force: true }) };
+  return { root, inj, state, logs, memento, extensionUri, vault, done: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
 const flush = () => new Promise((r) => setImmediate(r));
@@ -87,8 +88,9 @@ test('on, with an agent vault: the inline entry and a content-addressed config f
     const inline = t.inj.inline();
     const entry = JSON.parse(inline.json).mcpServers['agent-vault'];
     assert.equal(entry.command, process.execPath);
-    assert.deepEqual(entry.args, [path.join(EXT, 'vendor', 'vault', 'mcp-server.cjs')]);
-    assert.deepEqual(entry.env, { VAULT_DIR: v, VAULT_GIT: '1', ELECTRON_RUN_AS_NODE: '1' });
+    assert.deepEqual(entry.args, [path.join(EXT, 'dist', 'vaultServerMain.js')]);
+    // The vault is in no Git repository, so the server isn't told that its writes are committed (SA-499).
+    assert.deepEqual(entry.env, { VAULT_DIR: v, VAULT_GIT: '0', ELECTRON_RUN_AS_NODE: '1' });
     const manifest = JSON.parse(fs.readFileSync(path.join(EXT, 'vendor', 'vault', 'embed-manifest.json'), 'utf8'));
     assert.equal(inline.record.version, manifest.version);
     assert.equal(inline.record.sha, manifest.sha);
@@ -112,6 +114,44 @@ test('on, with an agent vault: the inline entry and a content-addressed config f
     assert.ok(fs.existsSync(other), 'only its own files are pruned');
     assert.deepEqual(t.state.warnings, []);
   } finally {
+    t.done();
+  }
+});
+
+test('VAULT_GIT is 1 for a vault in a Git repository: its own, one above it, a worktree, through a link or a drive letter of its own; not one GIT_DIR names', (ctx) => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    const v = t.vault(true);
+    t.state.settings['agentVault.folder'] = v;
+    const git = () => JSON.parse(t.inj.inline().json).mcpServers['agent-vault'].env.VAULT_GIT;
+    assert.equal(git(), '0');
+    // A worktree's or a submodule's `.git` is a file.
+    fs.writeFileSync(path.join(v, '.git'), 'gitdir: elsewhere');
+    assert.equal(git(), '1');
+    fs.rmSync(path.join(v, '.git'));
+    assert.equal(git(), '0');
+    const repo = path.join(t.root, 'repo');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.cpSync(v, path.join(repo, 'docs', 'vault'), { recursive: true });
+    t.state.settings['agentVault.folder'] = path.join(repo, 'docs', 'vault');
+    assert.equal(git(), '1');
+    // Git goes by the folder a link leads to. A junction on Windows, which needs no rights.
+    const link = path.join(t.root, 'link');
+    fs.symlinkSync(path.join(repo, 'docs', 'vault'), link, 'junction');
+    t.state.settings['agentVault.folder'] = link;
+    assert.equal(git(), '1');
+    // A `subst` drive onto the vault: only `realpathSync.native` says where it leads, so its answer is given here.
+    t.state.settings['agentVault.folder'] = v;
+    assert.equal(git(), '0');
+    const native = ctx.mock.method(fs.realpathSync, 'native', () => path.join(repo, 'docs', 'vault'));
+    assert.equal(git(), '1');
+    native.mock.restore();
+    assert.equal(git(), '0');
+    // The server's Git never sees GIT_DIR (SA-554), so its writes are not committed there.
+    process.env.GIT_DIR = path.join(repo, '.git');
+    assert.equal(git(), '0');
+  } finally {
+    delete process.env.GIT_DIR;
     t.done();
   }
 });
@@ -305,6 +345,108 @@ test('fileNow: the same content-addressed file as file(), written at once; nothi
     assert.match(u.state.warnings[0].text, /Give it to sessions anyway\?/);
   } finally {
     u.done();
+  }
+});
+
+// SA-523: Copilot CLI's sessions are pointed at the vault's rules by an instructions file SessionsAI writes.
+test('copilotEnv: the instructions folder after the own value, with a file that points at vault_get_protocol; only for a vault with rules', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    const NAME = 'COPILOT_CUSTOM_INSTRUCTIONS_DIRS';
+    const v = t.vault(true);
+    t.state.settings['agentVault.folder'] = v;
+    const dir = path.join(t.root, 'storage', 'copilot-instructions');
+    const file = path.join(dir, '.github', 'instructions', 'agent-vault.instructions.md');
+    const given = t.inj.fileNow();
+    assert.equal(fs.existsSync(dir), false, 'nothing is written for a process that is not a Copilot CLI');
+    assert.deepEqual(t.inj.copilotEnv(given, undefined), { [NAME]: dir });
+    assert.deepEqual(t.inj.copilotEnv(given, '/mine,/more'), { [NAME]: `/mine,/more,${dir}` });
+    assert.deepEqual(fs.readdirSync(path.dirname(file)), ['agent-vault.instructions.md']);
+
+    // It applies to every session, is conditional on the tools, and points at the rules without holding or naming them.
+    const text = fs.readFileSync(file, 'utf8');
+    assert.match(text, /^---\napplyTo: '\*\*'\n---\nIf you have the agent-vault tools /);
+    // By the start of the name: a personal vault server's tools have `vault_` in their names too.
+    assert.ok(text.includes('(their names start with agent-vault-)') && text.includes("the agent-vault server's vault_get_protocol tool"), text);
+    assert.ok(!text.includes(v) && text.length < 600, text);
+
+    // Left alone while it is as it should be, and put right when it is not (another version's text, say).
+    const old = new Date(Date.now() - 3600_000);
+    fs.utimesSync(file, old, old);
+    const at = fs.statSync(file).mtimeMs;
+    t.inj.copilotEnv(given, undefined);
+    assert.equal(fs.statSync(file).mtimeMs, at);
+    fs.writeFileSync(file, 'other');
+    t.inj.copilotEnv(given, undefined);
+    assert.equal(fs.readFileSync(file, 'utf8'), text);
+    assert.deepEqual(t.logs, []);
+
+    // A file that can't be written: said in the log, and the process still gets the server.
+    fs.rmSync(dir, { recursive: true });
+    fs.writeFileSync(dir, 'in the way');
+    assert.equal(t.inj.copilotEnv(given, '/mine'), undefined);
+    assert.equal(t.logs.length, 1);
+    assert.match(t.logs[0], /not told of the vault's PROTOCOL\.md\. Its instructions file could not be written/);
+    fs.rmSync(dir);
+
+    // A vault with no PROTOCOL.md that the user chose Use It for gets the server and no word of rules.
+    fs.rmSync(path.join(v, 'PROTOCOL.md'));
+    t.state.modalAnswer = 'Use It';
+    const personal = await t.inj.file();
+    assert.ok(personal, 'given the server');
+    assert.equal(t.inj.copilotEnv(personal, '/mine'), undefined);
+    assert.equal(fs.existsSync(dir), false);
+    assert.deepEqual(t.logs.length, 1, 'nothing to say about it');
+  } finally {
+    t.done();
+  }
+  // A storage path with a comma would be read as two folders.
+  const c = setup({ 'agentVault.giveToSessions': true }, undefined, 'stor,age');
+  try {
+    c.state.settings['agentVault.folder'] = c.vault(true);
+    const given = c.inj.fileNow();
+    assert.ok(given);
+    assert.equal(c.inj.copilotEnv(given, '/mine'), undefined);
+    assert.match(c.logs.at(-1), /has a comma, which separates folders in COPILOT_CUSTOM_INSTRUCTIONS_DIRS/);
+    assert.deepEqual(c.state.warnings, [], 'logged only');
+  } finally {
+    c.done();
+  }
+});
+
+test('fileFolder: the folder of the file a start may get, with nothing asked, said or written; none when it gets none (SA-535)', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    const { settings } = t.state;
+    settings['agentVault.folder'] = path.join(t.root, 'gone');
+    assert.equal(t.inj.fileFolder(), undefined, 'not a vault');
+    settings['agentVault.folder'] = t.vault(false);
+    const dir = path.join(t.root, 'storage', 'mcp');
+    assert.equal(t.inj.fileFolder(), dir, 'it may, once the question is answered');
+    assert.deepEqual([t.state.warnings, t.logs, fs.existsSync(dir)], [[], [], false]);
+    assert.equal(await t.inj.file(), undefined);
+    assert.equal(t.inj.fileFolder(), undefined, 'answered no');
+    // Use It in another window, which VS Code passes on: a start here gets the server again.
+    t.memento['agentVault.personalOk'] = [process.platform === 'win32' ? settings['agentVault.folder'].toLowerCase() : settings['agentVault.folder']];
+    assert.equal(path.dirname((await t.inj.file()).path), dir);
+    assert.equal(t.inj.fileFolder(), dir, 'answered no here, then Use It in another window');
+    settings['agentVault.folder'] = t.vault(true);
+    assert.equal(path.dirname((await t.inj.file()).path), t.inj.fileFolder());
+    // A damaged install, with either of the two files the server needs missing.
+    const files = ['vendor/vault/mcp-server.cjs', 'dist/vaultServerMain.js'];
+    for (const [i, only] of files.entries()) {
+      const ext = path.join(t.root, `ext${i}`);
+      fs.mkdirSync(path.dirname(path.join(ext, only)), { recursive: true });
+      fs.writeFileSync(path.join(ext, only), '');
+      t.extensionUri.fsPath = ext;
+      assert.equal(t.inj.fileFolder(), undefined, `only ${only} is there`);
+      assert.equal(await t.inj.file(), undefined);
+    }
+    t.extensionUri.fsPath = EXT;
+    settings['agentVault.giveToSessions'] = false;
+    assert.equal(t.inj.fileFolder(), undefined, 'off');
+  } finally {
+    t.done();
   }
 });
 

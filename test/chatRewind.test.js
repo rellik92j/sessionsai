@@ -247,17 +247,79 @@ test('with no files changed, or no checkpoint, only Conversation Only is offered
   assert.equal(noCodeReason('Something new'), "Code can't be restored: Something new.");
 });
 
-test('SA-408: a message taken into a running turn offers only Conversation Only, and says why code cannot go back', () => {
-  const ask = rewindConfirm('Edit notes.txt to two.', undefined, '/w');
+const CHANGED = { canRewind: true, filesChanged: ['/w/notes.txt', '/w/extra.txt'], insertions: 0, deletions: 2 };
+const NO_TASKS = { cutAgents: 0, cutShells: 0, kept: 0 };
+
+test('SA-418: a message taken into a running turn offers Conversation Only, then Code Only for the whole turn', () => {
+  const ask = rewindConfirm('Edit notes.txt to two.', CHANGED, '/w', NO_TASKS, { start: 'Write notes.txt.\nThen wait.' });
+  // Never Conversation and Code: Claude would remember edits that are gone.
+  assert.deepEqual(ask.buttons, [REWIND_CONVERSATION, REWIND_CODE]);
+  assert.equal(ask.message, 'Rewind to before this message?');
+  assert.equal(
+    ask.detail,
+    [
+      '“Edit notes.txt to two.”',
+      '',
+      'This message was sent while Claude was working. The conversation goes back to just before Claude read it, partway through that turn: what Claude did earlier in the turn stays. The message goes back in the message box to edit and send again.',
+      '',
+      "Code Only undoes the whole turn's file changes, not just those after this message: Claude Code keeps file checkpoints only for the prompt that starts a turn.",
+      'It puts back 2 files Claude changed since “Write notes.txt.”, in later turns too (+0 −2 lines):',
+      '  notes.txt',
+      '  extra.txt',
+      'Changes made by shell commands are not undone. The conversation stays as it is.',
+    ].join('\n'),
+  );
+  const many = rewindConfirm('p', { canRewind: true, filesChanged: Array.from({ length: 13 }, (_, i) => `/w/f${i}.txt`), insertions: 13, deletions: 0 }, '/w', NO_TASKS, { start: 's' });
+  assert.match(many.detail, /f9\.txt\n  and 3 more\n/);
+  assert.doesNotMatch(many.detail, /f10\.txt/);
+});
+
+test('SA-418: with no text for the prompt that started the turn, the confirm names it plainly and still offers Code Only', () => {
+  for (const start of ['', '  \n']) {
+    const ask = rewindConfirm('p', CHANGED, '/w', NO_TASKS, { start });
+    assert.deepEqual(ask.buttons, [REWIND_CONVERSATION, REWIND_CODE]);
+    assert.match(ask.detail, /It puts back 2 files Claude changed since the prompt that started this turn, in later turns too \(/);
+    assert.doesNotMatch(ask.detail, /“”/);
+  }
+});
+
+test('SA-418: no Code Only on a mid-turn message when nothing changed or its turn has no checkpoint, with why', () => {
+  const none = { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 };
+  const unchanged = rewindConfirm('p', none, '/w', NO_TASKS, { start: 'Look around.' });
+  assert.deepEqual(unchanged.buttons, [REWIND_CONVERSATION]);
+  assert.match(unchanged.detail, /Claude changed no files since “Look around\.”, the prompt that started this turn\.$/);
+  assert.match(rewindConfirm('p', none, '/w', NO_TASKS, { start: '' }).detail, /Claude changed no files since the prompt that started this turn\.$/);
+  const old = rewindConfirm('p', { canRewind: false, filesChanged: [], insertions: 0, deletions: 0, error: 'No file checkpoint found for this message.' }, '/w', NO_TASKS, { start: 's' });
+  assert.deepEqual(old.buttons, [REWIND_CONVERSATION]);
+  assert.match(old.detail, /Code can't be restored for the prompt that started this turn: it was made before SessionsAI turned file checkpoints on/);
+  for (const ask of [unchanged, old]) assert.doesNotMatch(ask.detail, /Code Only/);
+});
+
+test('SA-418: background tasks on a mid-turn message: split at the message, while Code Only goes back to the turn start', () => {
+  const ask = rewindConfirm('p', CHANGED, '/w', { cutAgents: 1, cutShells: 1, kept: 1 }, { start: 's' });
+  assert.deepEqual(ask.buttons, [REWIND_CONVERSATION, REWIND_CODE, REWIND_STOP_FIRST]);
+  assert.equal(ask.stopThen, REWIND_CONVERSATION);
+  assert.deepEqual(ask.detail.split('\n').slice(-5), [
+    '',
+    'Claude Code stops the 1 background agent started since this message when the conversation goes back.',
+    '1 background shell started since this message keeps running after the rewind, and reports to a Claude that no longer knows about it. Stop Them and Rewind stops it first, then rewinds the conversation.',
+    '1 background task started before this message keeps running, and its result goes to the rewound conversation.',
+    'Code Only stops no background tasks, including any started earlier in this turn. Files they change after it are not put back.',
+  ]);
+});
+
+test('SA-408, SA-418: a message in a turn no prompt started offers only Conversation Only, and says why code cannot go back', () => {
+  const ask = rewindConfirm('Edit notes.txt to two.', undefined, '/w', NO_TASKS, { start: undefined });
   assert.deepEqual(ask.buttons, [REWIND_CONVERSATION]);
   assert.equal(ask.message, 'Rewind to before this message?');
   assert.match(ask.detail, /^“Edit notes\.txt to two\.”/);
   assert.match(ask.detail, /sent while Claude was working/);
   assert.match(ask.detail, /what Claude did earlier in the turn stays/);
   assert.match(ask.detail, /Claude Code keeps file checkpoints only for the prompt that starts a turn/);
-  assert.doesNotMatch(ask.detail, /Claude changed no files|made before SessionsAI/);
+  assert.match(ask.detail, /this turn wasn't started by one\. A background task's notification, an agent's report or a message from another session can start a turn too\./);
+  assert.doesNotMatch(ask.detail, /Claude changed no files|made before SessionsAI|Code Only/);
   // Background tasks are still named, as of this message (SA-421).
-  const bg = rewindConfirm('p', undefined, '/w', { cutAgents: 0, cutShells: 1, kept: 1 });
+  const bg = rewindConfirm('p', undefined, '/w', { cutAgents: 0, cutShells: 1, kept: 1 }, { start: undefined });
   assert.match(bg.detail, /1 background shell started since this message keeps running after the rewind/);
   assert.match(bg.detail, /1 background task started before this message keeps running, and its result goes to the rewound conversation\./);
   assert.deepEqual(bg.buttons, [REWIND_CONVERSATION, REWIND_STOP_FIRST]);
@@ -265,8 +327,8 @@ test('SA-408: a message taken into a running turn offers only Conversation Only,
 });
 
 test('SA-421: with no background tasks the confirm says nothing of them and offers no Stop Them and Rewind', () => {
-  for (const dry of [undefined, { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, { canRewind: true, filesChanged: ['/w/a'], insertions: 1, deletions: 0 }]) {
-    for (const ask of [rewindConfirm('p', dry, '/w'), rewindConfirm('p', dry, '/w', { cutAgents: 0, cutShells: 0, kept: 0 })]) {
+  for (const dry of [{ canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, { canRewind: true, filesChanged: ['/w/a'], insertions: 1, deletions: 0 }]) {
+    for (const ask of [rewindConfirm('p', dry, '/w'), rewindConfirm('p', dry, '/w', NO_TASKS), rewindConfirm('p', dry, '/w', NO_TASKS, { start: 's' })]) {
       assert.doesNotMatch(ask.detail, /background/);
       assert.ok(!ask.buttons.includes(REWIND_STOP_FIRST));
       assert.equal(ask.stopThen, undefined);
@@ -444,6 +506,7 @@ test('SA-330: what the chat says after Code Only, and after a rewind that put im
     tone: 'info',
   });
   assert.equal(rewindCodeNotice({ canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, 1).text, 'Files restored to before this prompt (1 file).');
+  assert.equal(rewindCodeNotice({ canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, 2, true).text, 'Files restored to before the turn this message was sent into (2 files).');
   const failed = rewindCodeNotice({ canRewind: false, filesChanged: [], insertions: 0, deletions: 0, error: 'Disk full' }, 1);
   assert.equal(failed.tone, 'error');
   assert.equal(failed.text, 'The files were not restored: Disk full.');
@@ -559,7 +622,14 @@ test('SA-332: a queued prompt repeated by a user record that starts its own turn
   assert.equal(again.seen, '5a332200-0000-4000-8000-000000000006');
   // It starts a turn, with a checkpoint of its own: a full Rewind, not a mid-turn one (SA-408).
   assert.equal(again.midTurn, undefined);
+  assert.equal(again.turnPrompt, undefined);
   assert.ok(again.turn, 'it still has the turn it started');
+  // Before its own record is written it is a mid-turn message of the first prompt's turn.
+  const log = readFixture('queued-then-own-turn.jsonl').trimEnd().split('\n');
+  const own = log.findIndex((l) => l.includes('"uuid":"5a332200-0000-4000-8000-000000000006"'));
+  const early = parseTranscript(log.slice(0, own).join('\n') + '\n').filter((e) => e.role === 'user');
+  assert.equal(early[1].midTurn, true);
+  assert.equal(early[1].turnPrompt, early[0].uuid);
 });
 
 test('SA-332: hand-backs, peer messages and a subagent log carry no seen id', () => {

@@ -4,9 +4,12 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const { SessionStore, defaultProjectsDir } = require('../out/sessionStore');
 const { parseTranscript } = require('../out/sessionParser');
+const { readLargestSession } = require('./helpers/largestSession');
 
 const dir = defaultProjectsDir();
-test('loads real sessions', { skip: !fs.existsSync(dir) }, async () => {
+// The first load reads every log on this computer, which takes over a minute on a busy machine and grows with the logs:
+// hence a limit above the 3 minutes other tests get, and below the 6 a test file gets (helpers/fileLimit.cjs).
+test('loads real sessions', { skip: !fs.existsSync(dir), timeout: 5 * 60_000 }, async () => {
   const store = new SessionStore(dir);
   let t = Date.now();
   const sessions = await store.load();
@@ -22,9 +25,14 @@ test('loads real sessions', { skip: !fs.existsSync(dir) }, async () => {
   for (let i = 1; i < sessions.length; i++) {
     assert.ok((sessions[i - 1].lastTime ?? 0) >= (sessions[i].lastTime ?? 0), 'sorted newest first');
   }
-  const biggest = sessions.reduce((a, b) => (fs.statSync(a.filePath).size > fs.statSync(b.filePath).size ? a : b));
+  assert.ok(sessions.length > 0, 'found at least one session');
+  const text = readLargestSession(sessions);
+  if (text === undefined) {
+    console.log('every session was deleted while the test ran; no transcript to parse');
+    return;
+  }
   t = Date.now();
-  const tr = parseTranscript(fs.readFileSync(biggest.filePath, 'utf8'));
+  const tr = parseTranscript(text);
   console.log(`transcript of largest session: ${tr.length} entries in ${Date.now() - t}ms`);
   assert.ok(tr.length > 0);
 });

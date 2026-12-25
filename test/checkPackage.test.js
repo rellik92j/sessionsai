@@ -12,6 +12,8 @@ const GOOD = [
   'CHANGELOG.md',
   'media/icon.png',
   'dist/extension.js',
+  'dist/vaultServerMain.js',
+  'templates/agent-vault/PROTOCOL.md',
   'node_modules/@vscode/codicons/dist/codicon.ttf',
   'node_modules/@vscode/codicons/dist/codicon.css',
 ];

@@ -33,7 +33,7 @@ Without `--base dev`, `gh pr create` and the GitHub website open the pull reques
 
 ## How the code is laid out
 
-Everything the extension runs is bundled into `dist/extension.js` by esbuild. The webviews' scripts and styles are in `media/`.
+Everything the extension runs is bundled into `dist/extension.js` by esbuild, except the agent vault's files in `vendor/vault/` and `dist/vaultServerMain.js`, which starts its MCP server for a session. The webviews' scripts and styles are in `media/`.
 
 | Path | What it does |
 | --- | --- |
@@ -47,6 +47,7 @@ Everything the extension runs is bundled into `dist/extension.js` by esbuild. Th
 | `src/usage.ts` | Tokens, API-priced cost (also by day and model), context fill and prompt-cache state |
 | `src/prices.json`, `scripts/sync-prices.mjs` | Claude API prices per model; the script refreshes them from LiteLLM's price map, and a weekly workflow opens a pull request when they change |
 | `vendor/vault/`, `scripts/sync-vault.mjs` | The agent vault's MCP server, host and rules, pre-built by todo-vault and copied from a pinned release; not bundled into `dist/extension.js` (see `docs/dev/vault-embed.md`) |
+| `templates/agent-vault/` | The `PROTOCOL.md` a vault made with Create Agent Vault… starts with, read at run time |
 | `src/model.ts`, `src/query.ts` | Loaded sessions, grouping and filters, and the search syntax |
 | `src/format.ts` | Small shared helpers: relative times, date groups, paths, tokens and dollar amounts, HTML escaping |
 | `src/sidebarView.ts`, `media/sidebar.*` | The sidebar webview |
@@ -76,7 +77,7 @@ When an update is applied with **Restart Extensions** and the window is not relo
 
 ## Tests
 
-`npm test` compiles to `out/`, bundles `dist/extension.js` and runs `test/*.test.js` with Node's test runner.
+`npm test` compiles to `out/`, bundles `dist/extension.js` and runs `test/*.test.js` with Node's test runner. A test that takes over 3 minutes fails, unless it sets a longer `timeout` of its own, and so does a test file whose process is still running after 6 (`test/helpers/fileLimit.cjs`), naming what keeps it open.
 
 - Only `extension`, `model`, `sidebarView`, `transcriptPanel` and `overviewPanel` import VS Code. Every other file in `src/` is unit tested from `out/` with plain Node, directly or through the files that use it.
 - `test/activation.test.js` loads the bundled extension against a fake VS Code API and drives the webviews' messages. A new runtime dependency has to survive bundling, so this test must stay green.
@@ -169,14 +170,21 @@ Every pull request to `dev` or `main`, and every push to either, runs `.github/w
   - The run's summary page (the workflow run's **Summary** in the Actions tab) shows the overall line, branch and function coverage, then a table per file with its uncovered lines. It is shown even when a test failed, with a note that the figures are partial.
   - `coverage/lcov.info` is uploaded as the run artifact `coverage-lcov`, kept for 14 days. Its paths are rewritten with forward slashes, so tools on any OS can read it. No outside service is involved.
   - The check fails when a test fails, never on a coverage figure: there is no threshold, and the summary and upload steps cannot fail the job.
-- On Ubuntu and macOS: only `test/copilotProcess.test.js`, because stopping a Copilot CLI turn kills its process group there, which Windows can't exercise.
-  - The macOS leg never fails the run (`continue-on-error`). GitHub cancels it after 15 minutes when no hosted macOS runner is free, so a red `process-tree (macos-latest)` with 0 steps run means a missing runner, not a failure. A real macOS failure shows only on that check, so look at it before a release.
+- On Ubuntu: only `test/copilotProcess.test.js`, because stopping a Copilot CLI turn kills its process group on Linux and macOS, which Windows can't exercise.
+
+macOS runs that same test file in a workflow of its own, `test-macos.yml`, not on pull requests into `dev`. A macOS-only failure can therefore show up after its pull request has merged. The workflow runs:
+
+- on every pull request into `main`, so macOS is checked before every release and hotfix. Look at its `process-tree-macos` check before merging one;
+- weekly, on `dev`;
+- by hand: Actions, **Test on macOS**, **Run workflow**, then pick the branch.
+
+GitHub cancels a macOS job after 15 minutes when no hosted macOS runner is free. A run cancelled with no steps run means a missing runner, not a failure: rerun it. A failed step is a real macOS failure.
 
 Two more workflows run outside pull requests:
 
 - `sync-prices.yml` runs weekly, refreshes `src/prices.json` and opens a pull request into `dev` when prices changed.
 - `publish-marketplace.yml` publishes a GitHub release's `.vsix` to the Marketplace once a maintainer approves the run, a GitHub pre-release to the Marketplace's pre-release channel. See [`docs/dev/release.md`](docs/dev/release.md).
 
-The file-list check is `scripts/check-package.mjs`, and it also runs on every local `vsce package` or `npm run package` (through `vscode:prepublish`). Packaging stops if a required file is missing (`README.md`, the bundle, the codicon font and stylesheet, any file in `media/` that git tracks, or a vault embed file that `vendor/vault/embed-manifest.json` lists, its notices included), or if type declarations, sources, tests, scripts, docs, source maps, `.claude/`, `.tmp/` or any other gitignored local-only file would ship. CI's clean checkout never has those local-only folders, so there it only catches a `.vscodeignore` rule going missing. Files actually sitting in them are caught only by the local run, on the machine where releases are packaged.
+The file-list check is `scripts/check-package.mjs`, and it also runs on every local `vsce package` or `npm run package` (through `vscode:prepublish`). Packaging stops if a required file is missing (`README.md`, the bundle, the new vault's `PROTOCOL.md`, the codicon font and stylesheet, any file in `media/` that git tracks, or a vault embed file that `vendor/vault/embed-manifest.json` lists, its notices included), or if type declarations, sources, tests, scripts, docs, source maps, `.claude/`, `.tmp/` or any other gitignored local-only file would ship. CI's clean checkout never has those local-only folders, so there it only catches a `.vscodeignore` rule going missing. Files actually sitting in them are caught only by the local run, on the machine where releases are packaged.
 
 If you change `package.json` or `.vscodeignore`, run `npx vsce ls` and check that nothing from `src/`, `test/`, `docs/`, `.claude/` or source maps would ship.

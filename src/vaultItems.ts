@@ -81,21 +81,16 @@ export const statusLabel = (status: string): string =>
   STATUS_LABELS[status] ?? status.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
 
 /**
- * Builds the view. `ready` is the ready set as `AgentVaultHost.ready()` gives it; `dependencies(key)` each key in an
- * item's `dependsOn` with the item it names (undefined for a key that names nothing), as `AgentVaultHost.dependencies`
- * gives it. A dependency is unmet when its item is missing or not closed, the rule `vault_get_item` uses. Items in
- * archived (hidden) projects are left out, and so are their project chips.
+ * Makes a row of an item, for the view and for the vault's editor tab (vaultTabModel.ts), so both say the same of it.
+ * `ready` and `dependencies` are as `buildVaultView` takes them.
  */
-export function buildVaultView(
-  snapshot: Pick<VaultSnapshot, 'projects' | 'items' | 'errors'>,
+export function rowBuilder(
   ready: readonly Item[],
   dependencies: (key: string) => Array<{ key: string; item: Item | undefined }>,
-  rules: Pick<VaultRules, 'STATUSES' | 'boardColumns' | 'isClosed'>,
-): VaultViewModel {
-  const hidden = new Set(snapshot.projects.filter((p) => p.hidden).map((p) => p.key));
-  const shown = (i: Item) => !hidden.has(i.project);
+  rules: Pick<VaultRules, 'isClosed'>,
+): (item: Item) => VaultRow {
   const readyKeys = new Set(ready.map((i) => i.key));
-  const toRow = (i: Item): VaultRow => {
+  return (i) => {
     const waitingOn = rules.isClosed(i.status)
       ? []
       : (i.dependsOn?.length ? dependencies(i.key) : [])
@@ -115,6 +110,44 @@ export function buildVaultView(
       ready: readyKeys.has(i.key),
     };
   };
+}
+
+/** How many of `items` are open in each of `projects`, by its key, as core counts them. */
+export function openItems(projects: ReadonlyArray<{ key: string }>, items: readonly Item[], rules: Pick<VaultRules, 'isClosed'>): Map<string, number> {
+  const open = new Map(projects.map((p) => [p.key, 0]));
+  for (const i of items) {
+    const n = open.get(i.project);
+    if (n !== undefined && !rules.isClosed(i.status)) {
+      open.set(i.project, n + 1);
+    }
+  }
+  return open;
+}
+
+/** What of a snapshot the view is built from. */
+export type ViewSnapshot = Pick<VaultSnapshot, 'projects' | 'items' | 'errors'>;
+
+/** `snapshot` with the vault's items as they are after an edit, so the view shows it without another read from disk. */
+export function snapshotWith(snapshot: ViewSnapshot, items: Item[], rules: Pick<VaultRules, 'isClosed'>): ViewSnapshot {
+  const open = openItems(snapshot.projects, items, rules);
+  return { projects: snapshot.projects.map((p) => ({ ...p, openItems: open.get(p.key) ?? 0 })), items, errors: snapshot.errors };
+}
+
+/**
+ * Builds the view. `ready` is the ready set as `AgentVaultHost.ready()` gives it; `dependencies(key)` each key in an
+ * item's `dependsOn` with the item it names (undefined for a key that names nothing), as `AgentVaultHost.dependencies`
+ * gives it. A dependency is unmet when its item is missing or not closed, the rule `vault_get_item` uses. Items in
+ * archived (hidden) projects are left out, and so are their project chips.
+ */
+export function buildVaultView(
+  snapshot: ViewSnapshot,
+  ready: readonly Item[],
+  dependencies: (key: string) => Array<{ key: string; item: Item | undefined }>,
+  rules: Pick<VaultRules, 'STATUSES' | 'boardColumns' | 'isClosed'>,
+): VaultViewModel {
+  const hidden = new Set(snapshot.projects.filter((p) => p.hidden).map((p) => p.key));
+  const shown = (i: Item) => !hidden.has(i.project);
+  const toRow = rowBuilder(ready, dependencies, rules);
   const projects = snapshot.projects.filter((p) => !p.hidden);
   const items = snapshot.items.filter(shown);
   const columns = rules.boardColumns(

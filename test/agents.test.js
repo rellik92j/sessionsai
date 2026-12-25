@@ -111,6 +111,23 @@ test('Claude Code arguments with and without an agent', () => {
   assert.deepEqual(claudeResumeArgs('id-1', {}, ''), ['--resume', 'id-1', '']);
 });
 
+test('a message that starts with a dash goes after "--", so Claude Code does not read it as an option (SA-553)', () => {
+  const lead = ['--mcp-config', 'mcp.json', '--settings', 'set.json', '--add-dir', 'a dir'];
+  const all = { model: 'opus', effort: 'high' };
+  for (const text of ['- fix this', '- one\n- two', '--dangerously-skip-permissions', '--version', '-p', '-', '--']) {
+    assert.deepEqual(claudeResumeArgs('id-1', {}, text), ['--resume', 'id-1', '--', text]);
+    // Every option comes before it: Claude Code ignores one that comes after.
+    assert.deepEqual(claudeResumeArgs('id-1', all, text, lead), [...lead, '--resume', 'id-1', '--model', 'opus', '--effort', 'high', '--', text]);
+    assert.deepEqual(claudeNewSessionArgs({ ...all, agent: 'a' }, 'N', text, lead, 'id-2'), [...lead, '--session-id', 'id-2', '--model', 'opus', '--effort', 'high', '--agent', 'a', '--name', 'N', '--', text]);
+  }
+  // Any other message has none: a wrapper that adds options after ours keeps them.
+  for (const text of ['fix this', 'fix - this', 'a\n- b', ' - fix this', '\n--version', '\u2013 fix this', '']) {
+    assert.deepEqual(claudeResumeArgs('id-1', all, text, lead), [...lead, '--resume', 'id-1', '--model', 'opus', '--effort', 'high', text]);
+    assert.deepEqual(claudeNewSessionArgs({}, 'N', text), ['--name', 'N', text]);
+  }
+  assert.ok(!claudeResumeArgs('id-1', all, undefined, lead).includes('--'), 'nor does a start with no message');
+});
+
 test('a blank Claude Code session: only the chosen overrides, in model, effort, agent order, no name or prompt', () => {
   const cases = [
     [{}, []],

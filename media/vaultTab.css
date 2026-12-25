@@ -1,0 +1,299 @@
+/* The agent vault's editor tab (SA-496), on top of vault.css: the list's columns, its headings and a narrow tab, and the
+   same items as cards in status columns (SA-497). */
+:root {
+  --page-bg: var(--vscode-editor-background);
+  --row-height: 26px;
+  /* Key, Type, Summary, Status, Priority, Due, Assignee, Category, Updated, Start a Worker. */
+  --columns: 70px 80px minmax(0, 1fr) 100px 80px 84px minmax(80px, 0.35fr) 80px 84px 28px;
+  /* The narrowest an open column of cards gets, and a collapsed one. */
+  --card-width: 220px;
+  --shut-width: 132px;
+}
+
+/* ---------- toolbar ---------- */
+
+.toolbar { padding: 10px 14px 8px; }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.views { display: flex; align-items: center; gap: 4px; }
+.views .codicon { font-size: 12px; }
+.bar .search { flex: 1 1 220px; max-width: 420px; }
+.group-by { display: flex; align-items: center; gap: 4px; }
+.group-by[hidden] { display: none; }
+.group-by-label { margin-right: 2px; font-size: 11px; color: var(--muted); }
+.chip[hidden] { display: none; }
+.filters { gap: 6px 14px; }
+.reporter {
+  max-width: 180px;
+  height: 22px;
+  padding: 0 4px;
+  border: 1px solid var(--vscode-dropdown-border, var(--hairline));
+  border-radius: 6px;
+  background: var(--vscode-dropdown-background);
+  color: var(--vscode-dropdown-foreground);
+  font: inherit;
+  font-size: 11px;
+}
+.reporter.on { border-color: var(--accent); }
+.reporter[hidden] { display: none; }
+.found { gap: 4px 10px; }
+.found .link { font-size: 11px; }
+.found .link[hidden] { display: none; }
+.note { padding: 0 2px; font-size: 12px; color: var(--muted); }
+.note[hidden] { display: none; }
+.link { padding: 0; border: none; background: none; color: var(--vscode-textLink-foreground); cursor: pointer; }
+.link:hover { text-decoration: underline; }
+.toolbar .errors { margin: 0 2px; }
+
+/* ---------- list ---------- */
+
+/* Its rows are replaced whole, and vaultPage.js keeps the place. */
+.list { overflow: auto; overflow-anchor: none; padding: 0 0 16px; }
+
+.head { position: sticky; top: 0; z-index: 3; background: var(--page-bg); border-bottom: 1px solid var(--hairline); }
+.head-row, .item {
+  display: grid;
+  grid-template-columns: var(--columns);
+  align-items: center;
+  column-gap: 6px;
+  height: var(--row-height);
+  padding: 0 10px 0 14px;
+}
+.head-row > *, .item > * { min-width: 0; overflow: hidden; }
+
+.sort {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  width: 100%;
+  height: 22px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+}
+.sort:hover, [aria-sort] .sort { color: var(--vscode-foreground); }
+.sort .word { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sort .codicon { flex: none; font-size: 12px; }
+.sort .col-icon { display: none; }
+
+.group-header { top: calc(var(--row-height) + 1px); }
+.group-cell { display: flex; align-items: center; gap: 6px; width: 100%; }
+.group-header .n { margin-left: 2px; }
+
+.item {
+  /* Rows out of view cost nothing to lay out. Their height is fixed, so the scroll bar and the place kept hold. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto var(--row-height);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.item:hover { background: var(--vscode-list-hoverBackground, var(--subtle)); }
+.item:focus-visible, .item:focus-within { background: var(--vscode-list-focusBackground, var(--subtle-2)); }
+.item > * { display: flex; align-items: center; gap: 5px; height: 100%; }
+.item .codicon { flex: none; }
+.item .word, .item .text, .item .who, .item time { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.c-key, .c-due, .c-updated { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.c-type, .c-status, .c-priority, .c-assignee, .c-category { font-size: 12px; }
+:is(.item, .card) .branch { color: var(--muted); }
+
+:is(.item, .card) .due { flex: none; display: inline-flex; align-items: center; gap: 3px; color: var(--muted); font-variant-numeric: tabular-nums; }
+:is(.item, .card) .due .codicon { font-size: 12px; }
+:is(.item, .card) .due.overdue { color: var(--vscode-charts-red, #f14c4c); }
+
+:is(.item, .card) .type { color: var(--muted); }
+:is(.item, .card) .type.t-bug { color: var(--vscode-charts-red, #f14c4c); }
+:is(.item, .card) .type.t-epic { color: var(--vscode-charts-purple, #b180d7); }
+:is(.item, .card) .type.t-story { color: var(--vscode-charts-green, #89d185); }
+:is(.item, .card) .prio { color: var(--muted); }
+:is(.item, .card) .prio.p-highest, :is(.item, .card) .prio.p-high { color: var(--vscode-charts-red, #f14c4c); }
+:is(.item, .card) .prio.p-low, :is(.item, .card) .prio.p-lowest { color: var(--vscode-charts-blue, #3794ff); }
+/* Beats vault.css's own colour for a group's icon. */
+:is(.grid, .board) .status { color: var(--muted); }
+:is(.grid, .board) .status.s-in_progress { color: var(--vscode-charts-blue, #3794ff); }
+:is(.grid, .board) .status.s-in_review { color: var(--vscode-charts-purple, #b180d7); }
+:is(.grid, .board) .status.s-blocked { color: var(--vscode-charts-orange, #d18616); }
+:is(.grid, .board) .status.s-done { color: var(--vscode-charts-green, #89d185); }
+
+:is(.item, .card) .waiting {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--vscode-charts-orange, #d18616);
+  background: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 14%, transparent);
+}
+:is(.item, .card) .waiting .codicon { font-size: 12px; }
+.item .inside { flex: none; padding: 0 6px; border-radius: 999px; background: var(--subtle-2); color: var(--muted); font-size: 11px; line-height: 16px; }
+:is(.item, .card) .start-worker { color: var(--vscode-charts-green, #89d185); }
+
+/* Grouped by parent: a row sits further in for each parent above it, and one shown only for the rows under it is dim. */
+.item .twisty { flex: none; width: 14px; font-size: 12px; color: var(--muted); }
+.item .d1 { padding-left: 18px; }
+.item .d2 { padding-left: 36px; }
+.item .d3 { padding-left: 54px; }
+.item .d4 { padding-left: 72px; }
+.item .d5 { padding-left: 90px; }
+.item .d6 { padding-left: 108px; }
+.item.context > * { opacity: 0.6; }
+
+/* ---------- cards ---------- */
+
+.board {
+  --gap: 8px;
+  /* As wide as its columns need, so the headings and the lanes' names stay in place all the way across. */
+  min-width: calc(var(--open) * var(--card-width) + var(--shut) * var(--shut-width) + (var(--open) + var(--shut) - 1) * var(--gap) + 20px);
+}
+.cells { display: grid; grid-template-columns: var(--board-columns); column-gap: var(--gap); padding: 0 10px; }
+.col-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+.col-head:hover { color: var(--vscode-foreground); }
+.col-head .codicon { flex: none; }
+.col-head .twisty { font-size: 12px; }
+.col-head .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:is(.col-head, .lane-head) .n, .cell .inside {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--subtle-2);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: normal;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lane-head {
+  position: sticky;
+  top: 31px;
+  z-index: 2;
+  height: 26px;
+  margin: 0;
+  background: var(--page-bg);
+  font-size: 12px;
+  font-weight: 600;
+}
+.lane-name { position: sticky; left: 0; display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 16px; }
+.lane + .lane { margin-top: 8px; border-top: 1px solid var(--hairline); }
+
+.cell { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 6px 0; border-radius: var(--radius); background: var(--subtle); }
+.cell:not(.shut) { padding: 6px; }
+.cell.shut { align-items: center; }
+
+.card {
+  position: relative;
+  flex: none;
+  /* As the list's rows: one out of view costs nothing to lay out, and its height is known, so nothing moves. */
+  height: 72px;
+  content-visibility: auto;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: var(--page-bg);
+  cursor: pointer;
+  user-select: none;
+}
+.card.lines-1 { height: 94px; }
+.card.lines-2 { height: 116px; }
+.card.ready { border-left: 3px solid var(--vscode-charts-green, #89d185); }
+.card:hover { background: var(--vscode-list-hoverBackground, var(--subtle)); }
+.card:focus-visible, .card:focus-within { background: var(--vscode-list-focusBackground, var(--subtle-2)); }
+.card-main { padding: 6px 8px; }
+.card-top { display: flex; align-items: center; gap: 5px; height: 18px; font-size: 11px; white-space: nowrap; }
+.card.ready .card-top { padding-right: 22px; }
+.card-top .codicon { flex: none; font-size: 13px; }
+.card-top .word { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+.card-key { flex: none; margin-right: 3px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.card-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  height: 34px;
+  margin-top: 3px;
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 17px;
+  overflow-wrap: anywhere;
+}
+.card-line { display: flex; align-items: center; gap: 5px; height: 18px; margin-top: 4px; font-size: 11px; white-space: nowrap; }
+.card .who { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.label-chip, .ready-chip { min-width: 0; overflow: hidden; text-overflow: ellipsis; padding: 0 6px; border-radius: 999px; line-height: 16px; }
+.label-chip { color: var(--muted); background: var(--subtle-2); }
+.label-chip.more { flex: none; }
+.ready-chip {
+  flex: none;
+  color: var(--vscode-charts-green, #89d185);
+  background: color-mix(in srgb, var(--vscode-charts-green, #89d185) 14%, transparent);
+}
+.card-start { position: absolute; top: 4px; right: 4px; }
+
+/* ---------- dragging a card (SA-518) ---------- */
+
+.card.saving :is(.card-text, .card-line, .card-top > :not(.saving-mark)) { opacity: 0.55; }
+.card.saving { border-style: dashed; }
+.card.saving .card-top { padding-right: 0; }
+.saving-mark { flex: none; display: inline-flex; align-items: center; gap: 3px; margin-left: auto; }
+
+.dragging, .dragging * { cursor: grabbing !important; }
+.dragging.drag-refused, .dragging.drag-refused * { cursor: not-allowed !important; }
+/* What follows the pointer. The page moves it, and it is never what the pointer is on. */
+.card.drag-copy {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 20;
+  opacity: 0.85;
+  background: var(--page-bg);
+  box-shadow: 0 4px 14px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36));
+  pointer-events: none;
+}
+.card.drag-from { opacity: 0.4; }
+/* A lane's heading stays opaque, since the cards scroll under it. */
+.no-drop, .no-drop-lane .lane-name { opacity: 0.35; }
+.drop-here { outline: 2px solid var(--vscode-focusBorder); outline-offset: -2px; }
+.cell.drop-here { background: var(--vscode-list-dropBackground, var(--subtle-2)); }
+/* In high contrast, a column that takes no drop is told by its dotted edge and the line through its name, and the one a
+   drop would go to by a thick solid edge. */
+body.vscode-high-contrast .no-drop { outline: 1px dotted var(--vscode-contrastBorder, var(--vscode-foreground)); outline-offset: -1px; opacity: 0.6; }
+body.vscode-high-contrast .col-head.no-drop .label, body.vscode-high-contrast .no-drop-lane .lane-name { text-decoration: line-through; }
+body.vscode-high-contrast .drop-here { outline: 3px solid var(--vscode-contrastActiveBorder, var(--vscode-focusBorder)); outline-offset: -3px; }
+body.vscode-high-contrast .card.drag-copy { border: 2px solid var(--vscode-contrastActiveBorder, var(--vscode-foreground)); }
+
+/* ---------- a narrow tab ---------- */
+
+/* No column goes: Type, Status, Priority and "waiting on" show their icons alone, and the assignee only the role. */
+@media (max-width: 950px) {
+  :root { --columns: 74px 32px minmax(0, 1fr) 32px 32px 84px 92px 74px 74px 24px; }
+  .c-type .word, .c-status .word, .c-priority .word, .item .waiting span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .sort .col-icon { display: inline-block; }
+  .item .waiting { gap: 0; padding: 0 3px; }
+  .c-type .sort, .c-status .sort, .c-priority .sort { gap: 1px; }
+  .item .branch { display: none; }
+  /* Under this the list scrolls sideways. */
+  .grid { min-width: 680px; }
+}

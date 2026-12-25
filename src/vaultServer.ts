@@ -1,9 +1,10 @@
 import { createHash } from 'crypto';
+import { existsSync, realpathSync } from 'fs';
 import * as path from 'path';
 
 /**
  * The agent vault's MCP server for the Claude Code (SA-430) and GitHub Copilot CLI (SA-431) processes SessionsAI starts
- * (option 5 of docs/dev/vault-integration.md). Pure: no vscode import, so the tests run it as it is. SA-433 (the vault
+ * (option 5 of docs/dev/vault-integration.md). No vscode import, so the tests run it as it is. SA-433 (the vault
  * views) builds on these names, so keep them stable.
  */
 
@@ -12,6 +13,8 @@ export const AGENT_VAULT_SERVER = 'agent-vault';
 
 /** Where the bundled server is, relative to the extension's folder (synced by scripts/sync-vault.mjs). */
 export const BUNDLED_SERVER_PATH = 'vendor/vault/mcp-server.cjs';
+/** What an entry starts: it takes Git's repository variables out of its environment, then runs that server (vaultServerMain.ts). */
+export const SERVER_MAIN_PATH = 'dist/vaultServerMain.js';
 /** The bundled files' manifest, which names the server's version and build. */
 export const BUNDLED_MANIFEST_PATH = 'vendor/vault/embed-manifest.json';
 
@@ -88,17 +91,72 @@ export interface McpStdioEntry {
 }
 
 /**
+ * `dir` as it is written, then as the folder it really is, which is the one Git goes by. Only `realpathSync.native` sees
+ * through a `subst` drive; the other one still answers on a drive Windows can't resolve.
+ */
+export function realPaths(dir: string): string[] {
+  const start = path.resolve(dir);
+  const real = [realpathSync, realpathSync.native].flatMap((resolve) => {
+    try {
+      return [resolve(start)];
+    } catch {
+      return [];
+    }
+  });
+  return [...new Set([start, ...real])];
+}
+
+/**
+ * The folder `dir` really is, whatever junction, symlink or `subst` drive it is named through; undefined when that can't
+ * be told. A link can be pointed at another folder later, so what tells one vault from another is this, not the path as
+ * typed (SA-548).
+ */
+export function realFolder(dir: string): string | undefined {
+  try {
+    return realpathSync.native(path.resolve(dir));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The Git repository `dir` is in or at the root of: the nearest folder with a `.git`, which is a file in a worktree or a
+ * submodule. Undefined when there is none.
+ */
+export function gitRepoOf(dir: string): string | undefined {
+  const above = (from: string): string | undefined => {
+    if (existsSync(path.join(from, '.git'))) {
+      return from;
+    }
+    const up = path.dirname(from);
+    return up === from ? undefined : above(up);
+  };
+  for (const p of realPaths(dir)) {
+    const found = above(p);
+    if (found) {
+      return found;
+    }
+  }
+  return undefined;
+}
+
+/**
  * The `agent-vault` entry: VS Code's own executable (`process.execPath`) running the bundled server as Node. Every
  * variable the server needs is here, since Claude Code merges nothing from a same-named entry in the user's config
- * (vault-mcp-spike.md section 3): `VAULT_DIR`, `VAULT_GIT=1` (always, TV's review of SA-423: every write is committed),
- * and `ELECTRON_RUN_AS_NODE=1`, without which Code.exe starts the editor (spike section 4).
+ * (vault-mcp-spike.md section 3): `VAULT_DIR`, `VAULT_GIT`, and `ELECTRON_RUN_AS_NODE=1`, without which Code.exe starts
+ * the editor (spike section 4).
+ *
+ * `VAULT_GIT` is 1 for every vault in a Git repository (TV's review of SA-423: every write is committed). For one in none
+ * it is 0 (SA-499): there is nothing to commit to, and with 1 the server tells agents that every write is committed. It
+ * is always given, so one in the user's environment never decides. A repository a `GIT_DIR` names doesn't count: the
+ * server's Git never sees that variable (SERVER_MAIN_PATH, SA-554).
  */
-export function agentVaultEntry(o: { execPath: string; serverPath: string; vaultDir: string }): McpStdioEntry {
+export function agentVaultEntry(o: { execPath: string; serverPath: string; vaultDir: string; history: boolean }): McpStdioEntry {
   return {
     type: 'stdio',
     command: o.execPath,
     args: [o.serverPath],
-    env: { VAULT_DIR: o.vaultDir, VAULT_GIT: '1', ELECTRON_RUN_AS_NODE: '1' },
+    env: { VAULT_DIR: o.vaultDir, VAULT_GIT: o.history ? '1' : '0', ELECTRON_RUN_AS_NODE: '1' },
   };
 }
 
@@ -137,6 +195,73 @@ export function copilotMcpConfigArgs(file: string, opts?: { quoted?: boolean }):
  */
 export function copilotMcpConfigTyped(file: string): string {
   return `--additional-mcp-config "@${file}"`;
+}
+
+/**
+ * The variable that names more folders for Copilot CLI to read instructions from, separated by commas. Copilot CLI never
+ * shows the model an MCP server's own instructions, so this is how its sessions hear of the vault's rules (SA-523).
+ */
+export const COPILOT_INSTRUCTIONS_DIRS = 'COPILOT_CUSTOM_INSTRUCTIONS_DIRS';
+/** Our file in such a folder: Copilot CLI reads every `*.instructions.md` under the folder's `.github/instructions`. */
+export const COPILOT_INSTRUCTIONS_FILE = '.github/instructions/agent-vault.instructions.md';
+/**
+ * What that file says. It points at the rules and never holds them. A terminal keeps the variable for whatever runs in it
+ * next, so the text also has to be true for a session with no vault, and for a vault that has lost its PROTOCOL.md: the
+ * tool says so then. It names the tools by the start of Copilot CLI's names for them, since the tools of the user's
+ * personal vault server have `vault_` in theirs too.
+ */
+export const COPILOT_INSTRUCTIONS_TEXT = `---
+applyTo: '**'
+---
+If you have the agent-vault tools (their names start with agent-vault-), the vault may have rules for agents, such as how to claim an item and hand it off. Before you first write to it, call the agent-vault server's vault_get_protocol tool and follow the rules it returns, unless their text is already in this conversation. If it says that the vault has none, go on without them.
+`;
+
+/**
+ * COPILOT_INSTRUCTIONS_DIRS with `dir` in it, after the user's `own` value. Undefined for a `dir` with a comma, which
+ * Copilot CLI would read as two folders.
+ */
+export function copilotInstructionsDirs(own: string | undefined, dir: string): string | undefined {
+  if (dir.includes(',')) {
+    return undefined;
+  }
+  if (!own?.trim()) {
+    return dir;
+  }
+  // VS Code started from a terminal that had the variable has it too.
+  return own.split(',').some((d) => d.trim() === dir) ? own : `${own},${dir}`;
+}
+
+/** `name` as `env` has it, if it does; Windows variable names ignore case. */
+const envKey = (env: object, name: string, platform: string): string | undefined =>
+  Object.keys(env).find((k) => (platform === 'win32' ? k.toUpperCase() === name.toUpperCase() : k === name));
+
+/**
+ * The user's own COPILOT_INSTRUCTIONS_DIRS in a VS Code terminal: the one in `settingEnv` (the
+ * `terminal.integrated.env.*` setting), which wins over VS Code's own environment, `env`. A terminal's `env` option wins
+ * over both, so what is set there has to carry it on. VS Code fills in a setting's `${...}` in that option too, and null
+ * in the setting takes the variable away.
+ */
+export function terminalInstructionsDirs(settingEnv: unknown, env: NodeJS.ProcessEnv, platform: string = process.platform): string | undefined {
+  const set = settingEnv && typeof settingEnv === 'object' ? (settingEnv as Record<string, unknown>) : {};
+  const key = envKey(set, COPILOT_INSTRUCTIONS_DIRS, platform);
+  if (key !== undefined) {
+    return typeof set[key] === 'string' ? (set[key] as string) : undefined;
+  }
+  const inherited = envKey(env, COPILOT_INSTRUCTIONS_DIRS, platform);
+  return inherited === undefined ? undefined : env[inherited];
+}
+
+/** A copy of `base` with `extra`'s variables in it, each in place of the one `base` has. */
+export function withEnv(base: NodeJS.ProcessEnv, extra: Readonly<Record<string, string>>, platform: string = process.platform): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const [name, value] of Object.entries(extra)) {
+    // Two names that differ only in case would leave Windows to pick one.
+    for (let k = envKey(env, name, platform); k !== undefined; k = envKey(env, name, platform)) {
+      delete env[k];
+    }
+    env[name] = value;
+  }
+  return env;
 }
 
 /**

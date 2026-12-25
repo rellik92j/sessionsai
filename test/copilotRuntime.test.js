@@ -174,8 +174,8 @@ function makeChat(child, extra = {}) {
     mode: 'read',
     runtime: true,
     launch: () => ({ exe: 'copilot', cwd: path.resolve('/w/proj') }),
-    spawn: (exe, args, cwd, shell) => {
-      calls.spawned.push({ exe, args, cwd, shell });
+    spawn: (exe, args, cwd, shell, env) => {
+      calls.spawned.push({ exe, args, cwd, shell, env });
       return typeof child === 'function' ? child(args) : child;
     },
     onChange: () => undefined,
@@ -292,20 +292,23 @@ test('an untested protocol version, or a runtime that fails its handshake, falls
   }
 });
 
-// SA-431: the agent vault server's --additional-mcp-config goes first on every process, the runtime and per message.
-test('startArgs go first on the runtime and on each process per message, asked again at each start with whether a shell runs it', async () => {
+// SA-431: the agent vault server's --additional-mcp-config goes first on every process, the runtime and per message; its
+// variables go with it (SA-523).
+test('startWith arguments go first on the runtime and on each process per message, asked again at each start with whether a shell runs it', async () => {
   const lead = ['--additional-mcp-config', '@C:\\s\\agent-vault-0123456789ab.json'];
   const asked = [];
-  const startArgs = (shell) => {
+  const env = { SYNTHETIC: 'x' };
+  const startWith = (shell) => {
     asked.push(shell);
-    return lead;
+    return { args: lead, env };
   };
   // The runtime.
   const child = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {} });
-  const { chat, calls } = makeChat(child, { startArgs, launch: () => ({ exe: 'copilot.cmd', cwd: path.resolve('/w/proj'), shell: true }) });
+  const { chat, calls } = makeChat(child, { startWith, launch: () => ({ exe: 'copilot.cmd', cwd: path.resolve('/w/proj'), shell: true }) });
   chat.send('one');
   await settle();
   assert.deepEqual(calls.spawned.map((s) => s.args), [[...lead, ...RUNTIME_ARGS]]);
+  assert.deepEqual(calls.spawned.map((s) => s.env), [env]);
   assert.deepEqual(asked, [true]);
   assert.ok(calls.log.some((l) => l.includes(`${lead.join(' ')} --headless`)), 'the log names them');
   // A runtime that falls back: the per-message process gets them too.
@@ -324,22 +327,23 @@ test('startArgs go first on the runtime and on each process per message, asked a
     return c;
   };
   asked.length = 0;
-  const fb = makeChat(spawn, { startArgs });
+  const fb = makeChat(spawn, { startWith });
   fb.chat.send('hello');
   await settle();
   assert.equal(turns.length, 1);
   assert.deepEqual(turns[0].slice(0, 3), [...lead, '--resume=sess-1']);
+  assert.deepEqual(fb.calls.spawned.map((s) => s.env), [env, env]);
   assert.deepEqual(asked, [false, false], 'asked for the runtime, then for the process');
   // None, or a hook that throws: the lines are as before.
   const plain = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {} });
   const p = makeChat(plain, {
-    startArgs: () => {
+    startWith: () => {
       throw new Error('no');
     },
   });
   p.chat.send('x');
   await settle();
-  assert.deepEqual(p.calls.spawned.map((s) => s.args), [[...RUNTIME_ARGS]]);
+  assert.deepEqual(p.calls.spawned.map((s) => [s.args, s.env]), [[[...RUNTIME_ARGS], undefined]]);
 });
 
 test("onMcpStatus gets each server's status record, during a turn and between turns", async () => {

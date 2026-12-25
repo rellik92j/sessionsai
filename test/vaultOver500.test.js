@@ -1,5 +1,6 @@
 // SA-481: a vault with more items than one core `listItems` call returns (500). Every item must be listed, linked to
-// its sessions and open to edits, the closed low-priority ones that core lists last included. All items are synthetic.
+// its sessions and open to edits, the closed low-priority ones that core lists last included. The snapshot's items are
+// core's own (todo-vault 0.13.1 on, SA-487); the ready set is read page by page. All items are synthetic.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -7,6 +8,8 @@ const path = require('node:path');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 const { buildVaultView } = require('../out/vaultItems');
 const { SessionVaultLinks } = require('../out/vaultSessionLinks');
+const { arrange, buildTabBase, TAB_COLUMNS, TAB_GROUPS } = require('../out/vaultTabModel');
+const { visibleRows } = require('../media/vaultTabRows.js');
 const { makeBigVault } = require('./helpers/bigVault');
 
 const EXT = path.join(__dirname, '..');
@@ -37,9 +40,9 @@ test.after(async () => {
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
-async function openHost(Service = VaultService) {
+async function openHost() {
   const host = new AgentVaultHost({
-    load: () => ({ host: { VaultService: Service }, rules }),
+    load: () => ({ host: { VaultService }, rules }),
     folder: () => root,
     probe: {
       isDirectory: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isDirectory(),
@@ -59,6 +62,10 @@ async function openHost(Service = VaultService) {
 let shared;
 const sharedHost = () => (shared ??= openHost());
 
+/** The vault as first read, for the tests that only look at it: each `snapshot()` reads every file again. */
+let firstRead;
+const firstSnapshot = () => (firstRead ??= sharedHost().then((host) => host.snapshot()));
+
 /** Every key of the vault, once. */
 function assertEveryItem(items, what) {
   const keys = items.map((i) => i.key);
@@ -66,44 +73,43 @@ function assertEveryItem(items, what) {
   assert.equal(new Set(keys).size, TOTAL, `${what}: no item twice`);
 }
 
-/** A todo-vault whose snapshot holds every item (TV-102), as a later pinned release will. */
-class UncappedService extends VaultService {
-  async readSnapshot() {
-    const snapshot = await super.readSnapshot();
-    return { ...snapshot, items: this.requireVault().listProjects().flatMap((p) => this.everyItem(p.key)) };
-  }
-  everyItem(project) {
-    const vault = this.requireVault();
-    return [0, 500, 1000].flatMap((offset) => vault.listItems({ project, limit: 500, offset }).items);
-  }
-}
-
-test("core's own snapshot still stops at 500, the reason the host lists the items itself", async () => {
-  // When this fails, the pinned todo-vault has TV-102: `withEveryItem` in src/vaultHost.ts can go.
+// Also opens the vault the tests here share, which took over 2 minutes in all on a busy machine: hence a limit above the 3
+// minutes other tests get, and below the 6 a test file gets (helpers/fileLimit.cjs).
+test('every item is in the snapshot, the fresh read, the ready set and the groups, once each', { timeout: 5 * 60_000 }, async () => {
   const host = await sharedHost();
-  assert.equal((await host.service.snapshot()).items.length, 500);
+  // Core's own list, which the host hands on as it is: a pinned release that stops at 500 again fails here.
+  assertEveryItem((await host.service.snapshot()).items, "core's snapshot()");
+  const snapshot = await firstSnapshot();
+  assertEveryItem(snapshot.items, 'snapshot()');
+  assert.equal((await host.fresh(LAST)).item?.key, LAST);
+  assertEveryItem(host.items(), 'items() after a fresh read');
+
+  const view = buildVaultView(snapshot, host.ready(), (k) => host.dependencies(k), host.rules());
+  const counts = Object.fromEntries(view.groups.map((g) => [g.status, g.rows.length]));
+  assert.deepEqual(counts, { in_progress: 0, in_review: 0, blocked: 0, todo: READY, done: DONE, disregard: DISREGARD });
+  assert.equal(view.ready.length, READY);
+  assert.equal(new Set(view.ready.map((r) => r.key)).size, READY);
+  assert.ok(view.groups.find((g) => g.status === 'todo').rows.every((r) => r.ready), 'every ready row can start a worker');
 });
 
-for (const [name, hostOf] of [
-  ['as pinned', sharedHost],
-  ['whose snapshot has every item', () => openHost(UncappedService)],
-]) {
-  test(`every item is in the snapshot, the fresh read, the ready set and the groups, once each, with a core ${name}`, async () => {
-    const host = await hostOf();
-    const snapshot = await host.snapshot();
-    assertEveryItem(snapshot.items, 'snapshot()');
-    const fresh = await host.fresh(LAST);
-    assert.equal(fresh.item?.key, LAST);
-    assertEveryItem(fresh.items, 'fresh()');
-
-    const view = buildVaultView(snapshot, host.ready(), (k) => host.dependencies(k), host.rules());
-    const counts = Object.fromEntries(view.groups.map((g) => [g.status, g.rows.length]));
-    assert.deepEqual(counts, { in_progress: 0, in_review: 0, blocked: 0, todo: READY, done: DONE, disregard: DISREGARD });
-    assert.equal(view.ready.length, READY);
-    assert.equal(new Set(view.ready.map((r) => r.key)).size, READY);
-    assert.ok(view.groups.find((g) => g.status === 'todo').rows.every((r) => r.ready), 'every ready row can start a worker');
-  });
-}
+test('the vault tab has each item in every grouping once, whatever the sort', async () => {
+  const host = await sharedHost();
+  const b = buildTabBase(root, await firstSnapshot(), host.ready(), (k) => host.dependencies(k), host.rules());
+  const all = ITEMS.map((_, i) => `SA-${i + 1}`);
+  const keysOf = (sections) => sections.flatMap((s) => s.entries.map((e) => e.key));
+  for (const group of TAB_GROUPS) {
+    for (const column of [undefined, ...TAB_COLUMNS]) {
+      const keys = keysOf(arrange(b, { group, sort: column ? { column, dir: 'desc' } : null }));
+      assert.equal(keys.length, TOTAL, `${group}, ${column}`);
+      assert.deepEqual(new Set(keys), new Set(all), `${group}, ${column}`);
+    }
+  }
+  assert.equal(b.rows.filter((r) => r.ready).length, READY);
+  assert.deepEqual(keysOf(arrange(b, { group: 'none', sort: { column: 'key', dir: 'asc' } })), all, 'keys sort by number');
+  // Closed ones wait to be asked for.
+  const found = visibleRows({ sections: arrange(b, { group: 'none', sort: null }), rows: new Map(b.rows.map((r) => [r.key, r])), passes: () => true, collapsed: {}, showClosed: false });
+  assert.deepEqual([found.sections[0].rows.length, found.closedMatches], [READY, DONE + DISREGARD]);
+});
 
 test('a session links to an item past the first 500, when the vault opens and after a change', async () => {
   const host = await sharedHost();
@@ -121,7 +127,7 @@ test('a session links to an item past the first 500, when the vault opens and af
   linked();
 });
 
-test('nothing can change the vault between two pages', async () => {
+test('nothing can change the vault between two pages of the ready set', async () => {
   const host = await sharedHost();
   const service = host.service;
   const listItems = service.listItems.bind(service);
@@ -129,26 +135,30 @@ test('nothing can change the vault between two pages', async () => {
   let changes = 0;
   service.listItems = (filter) => {
     const page = listItems(filter);
-    if (++pages < 3) {
-      // The earliest another job could run: any await before the next page lets it in. Losing SA-1, on the first page,
-      // would move every later item up by one, so the next page would skip one.
-      queueMicrotask(() => {
-        changes++;
-        service.read((v) => v.items.delete('SA-1'));
-      });
-    }
+    pages++;
+    // The earliest another job could run: any await before the next page lets it in. Losing SA-1, on the first page,
+    // would move every later item up by one, so the next page would skip one.
+    queueMicrotask(() => {
+      changes++;
+      service.read((v) => v.items.delete('SA-1'));
+    });
     return page;
   };
+  let ready;
   try {
-    assertEveryItem((await host.snapshot()).items, 'snapshot()');
+    ready = await host.ready();
   } finally {
     service.listItems = listItems;
   }
-  assert.equal(pages, 3);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(new Set(ready.map((i) => i.key)).size, READY);
+  assert.equal(pages, 2);
   assert.equal(changes, 2, 'the change was tried, and landed after the last page');
+  // Read from disk again, so the item is back for the next test.
+  assertEveryItem((await host.snapshot()).items, 'snapshot()');
 });
 
-test('a read whose vault is let go of fails, rather than answer with only the first 500', async () => {
+test('a read whose vault is let go of fails, rather than answer for a vault no longer open', async () => {
   const host = await sharedHost();
   const read = host.snapshot();
   host.folderChanged();

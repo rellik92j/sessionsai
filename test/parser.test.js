@@ -55,6 +55,7 @@ test('metadata: cwd, branch, times, counts, model, PR, agent', () => {
   assert.equal(s.startTime, Date.parse('2026-10-01T09:00:00.000Z'));
   assert.equal(s.lastTime, Date.parse('2026-10-01T11:00:00.000Z'));
   assert.equal(s.model, 'claude-opus-5-5');
+  assert.deepEqual(s.lastReply, { id: 'm2', at: Date.parse('2026-10-01T11:00:00.000Z') });
   assert.equal(s.prNumber, 7);
   assert.equal(s.agentName, 'Lead');
 });

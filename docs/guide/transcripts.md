@@ -149,7 +149,7 @@ Each subagent or shell is one line, like Claude Code's own agent list:
 - how long it has been running (hover for when it started);
 - for a subagent, its tokens as Claude Code counts them (`↓ 27.4k`, the size of its latest request).
 
-If you resume a subagent from its transcript view in Claude Code, even one that had already finished, it is back on the list while it runs again, and its time counts from when you resumed it.
+If you resume a subagent from its transcript view in Claude Code, even one that had already finished, it is back on the list while it runs again, and its time counts from when you resumed it. The same goes for one Claude resumes by sending it a message.
 
 Click **Open run** beside a subagent in the notice to open its run, even after the place where Claude started it has scrolled far up.
 

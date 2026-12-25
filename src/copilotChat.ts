@@ -145,11 +145,24 @@ export function isAutoModel(model: string): boolean {
 
 /**
  * The `--name` Continue in Copilot CLI gives the new session: `Continued: <title>` with the title reduced to characters
- * that are literal inside double quotes in PowerShell, cmd (and an npm .cmd shim's `%*`) and POSIX shells. The title
+ * that are literal inside double quotes in PowerShell, cmd (and a .cmd script's plain `%*`) and POSIX shells. The title
  * comes from session data (a first prompt, a summary, a rename) and is typed into a terminal, so `$(…)`, a backtick,
  * `%VAR%` or `!` would be acted on by the shell. Letters, marks, digits, spaces and `. , : ; - _ ( ) [ ] / + = ? @ ' # &`
- * are kept; curly quotes (which close a string in PowerShell) become `'`, en and em dashes `-`, and anything else,
- * line breaks included, a space. A title with nothing left gives a bare `Continued`.
+ * are kept, `&` not on Windows; curly quotes (which close a string in PowerShell) become `'`, en and em dashes `-`, and
+ * anything else, line breaks included, a space. A title with nothing left gives a bare `Continued`.
+ *
+ * On Windows the quotes round the name do not always hold (SA-541). Git Bash starts a .cmd script, npm's shim too, with
+ * `cmd /c`. When the script's folder has a space, its path is in quotes as well, and cmd then drops the first and the
+ * last quote of the whole line. That moves every quoted text on the line out of its quotes, and what follows a `&` runs.
+ * It is the only kept character that matters there: cmd finds no script at the cut path, so no `IF` block is open for a
+ * `)` to end, and `, ; =` only split arguments. A message with `&` goes in a file (copilotMessageNeedsFile), and a path
+ * with one is refused (unsafeShellPath).
+ *
+ * `( ) , ; =` are kept because the name always has a space, after `Continued:`: PowerShell and Git Bash give a script its
+ * quotes back only round text with one, and without them a `)` can run a command (see ACTS_BARE). That is enough for a
+ * script that passes `%*` on as it is, as npm's and pnpm's do. It is not for one that puts its own quotes round `%*` or
+ * `%1`: with `set "args=%*"` in an `IF` block, a title such as `x ) else calc (` would run a command. So with `other`, for
+ * a script that may do that, the name is one word, `Continued-Fix-the-login` (oneWordName, SA-565).
  *
  * Some letters and marks look like shell characters and become them when Windows "best-fits" Unicode to an ANSI code
  * page (U+02BA and U+030E to `"`, U+02CB and U+0300 to a backtick, U+01C3 to `!`, U+02C6 and U+0302 to `^`, U+01C0 to
@@ -164,14 +177,14 @@ export function isAutoModel(model: string): boolean {
  * `/` is kept, although Git Bash rewrites an argument that looks like a POSIX path (`"/x"` or `"a=/b"` reaches node as
  * a Windows path; see copilotMessageNeedsFile). The name is safe from that only because it always starts with the
  * plain words `Continued: ` (SESSION_NAME_PREFIX), which Git Bash never reads as a path, so `Continued: /x` and
- * `Continued: a=/b` come through unchanged. A name that could start with the title, or with `/`, `-` or `=`, would
- * have to drop `/`.
+ * `Continued: a=/b` come through unchanged (one word keeps no `/`). A name that could start with the title, or with `/`,
+ * `-` or `=`, would have to drop `/`.
  *
  * Out of scope: a terminal running a legacy double-byte code page (Shift-JIS, GBK, Big5), where the second byte of a
  * kept letter can be 0x5C (`\`) or 0x60 (a backtick). VS Code terminals are UTF-8, where every byte of a non-ASCII
  * character is 0x80 or above and so can never be a shell character.
  */
-export function copilotSessionName(title: string): string {
+export function copilotSessionName(title: string, windows = process.platform === 'win32', other = false): string {
   const safe = title
     .normalize('NFC')
     .replace(/[‘’‚‛“”„‟]/g, "'")
@@ -180,12 +193,14 @@ export function copilotSessionName(title: string): string {
     .replace(/[ǀǃʹ-ʿ˂-ˏ̀-̂̎]/g, ' ')
     .replace(/[︀-️‍]/g, '')
     .replace(/[^\p{L}\p{M}\p{N} .,:;\-_()[\]/+=?@'#&]/gu, ' ')
+    .replace(/&/g, windows ? ' ' : '&')
     .replace(/\s+/g, ' ')
     .trim();
-  return safe ? capSessionName(`${SESSION_NAME_PREFIX}${safe}`) : 'Continued';
+  const name = safe ? capSessionName(`${SESSION_NAME_PREFIX}${safe}`) : 'Continued';
+  return other ? oneWordName(name) : name;
 }
 
-/** What every copilotSessionName with a title starts with. It keeps a `/` in the title safe from Git Bash (see there). */
+/** What every copilotSessionName with a title starts with. It keeps a `/` and a `)` in it safe (see there). */
 export const SESSION_NAME_PREFIX = 'Continued: ';
 
 /**
@@ -208,11 +223,15 @@ export const SESSION_NAME_PREFIX = 'Continued: ';
  * letters pass, such as the ʻokina U+02BB in a Hawaiian name. The acute accent U+0301 is kept, unlike in
  * copilotSessionName: a path cannot be NFC-normalized, and a decomposed `é` (as macOS may store it) must still pass.
  *
- * `(` and `)` are allowed. Current npm .cmd shims expand `%*` outside any `IF ( … )` block; in an old shim that put it
- * inside one, a bare `)` could only end the block early (a parse error or wrong arguments), never chain a command,
- * since `& | < > ^` are refused.
+ * `(` and `)` are allowed, though a path with no space reaches a script bare and a `)` there ends an `IF ( … )` block
+ * that has `%*` in it, as in pnpm's template and npm's old shim (npm's shim now has none). For a command to follow, cmd
+ * must also split the text, at `, ; =` or a space: the first three are refused here, and a path with a space gets quotes.
+ * So such a path runs nothing there (SA-541), but it can stop such a script from starting, with a syntax error in the
+ * terminal. A script that puts its own quotes round `%*` or `%1` can leave a path with a space outside them, and one that
+ * hands its arguments to PowerShell runs what is in a bracket. So with `other`, for a script that may do either, a path is
+ * held to more (actsInOtherScript, SA-565). What is given back is then a character or a word.
  */
-export function unsafeShellPath(p: string, windows = process.platform === 'win32'): string | undefined {
+export function unsafeShellPath(p: string, windows = process.platform === 'win32', other = false): string | undefined {
   for (const ch of p) {
     const refused =
       ch === '\\'
@@ -222,7 +241,7 @@ export function unsafeShellPath(p: string, windows = process.platform === 'win32
       return ch;
     }
   }
-  return undefined;
+  return other ? actsInOtherScript(p, 'path') : undefined;
 }
 
 /** Letters and marks the Windows ANSI code pages best-fit to a shell character (see unsafeShellPath). */
@@ -230,15 +249,59 @@ const ANSI_BEST_FIT = /[\u01C0\u01C3\u02BA\u02C6\u02CB\u0300\u0302\u030E]/;
 /** Letters and marks only the Windows OEM code pages (437, 857, 862) best-fit to `"`, `^`, `,` or a tab. */
 const OEM_BEST_FIT = /[\u0306\u0308\u030C\u0327\u20DD\u3007]/;
 
+/**
+ * What cmd.exe acts on in a .cmd or .bat script's argument that has no quotes round it, beyond what it acts on in any: it
+ * splits at `, ; =`, and a `)` ends an `IF ( … )` block that has `%*` in it, so an `else` and a command can follow, as in
+ * `x)else,calc`. An argument with no space gets there without quotes, even when it was typed with them: PowerShell, Git
+ * Bash and VS Code's terminal put them only round one with a space.
+ *
+ * One with a space is in quotes only in a script that passes `%*` on as it is, as npm's and pnpm's do. A script written by
+ * hand may put its own quotes round it, as in `set "args=%*"` or `if "%1"==""`. Those pair with the ones already there and
+ * leave the text outside, where a `)`, or plain words after an `if`, can still run a command. actsInOtherScript is for that.
+ */
+export const ACTS_BARE = /[(),;=]/;
+
+/**
+ * What goes on the line of a Windows script that may put quotes of its own round its arguments (SA-565), decided here for
+ * both Claude Code and Copilot CLI: a character or word of `arg` that keeps it off, or undefined. This comes on top of what
+ * any script's argument is held to (unsafeShellPath, copilotMessageNeedsFile, unsafeInScript). Which scripts these are is
+ * for claudeCommand and typedThroughOtherScript to say.
+ *
+ * - A `word` is anything SessionsAI did not write itself and that is no path: a message, a name, an agent, a model, an
+ *   effort level. It may have no space. A word with no space, bracket, quote or other character that cmd.exe or PowerShell
+ *   acts on is harmless wherever a script puts its quotes, so this needs no list of the ways a script can do it.
+ * - A `path` has to name the real folder, so it may have a space, but nothing that could act outside quotes: a bracket
+ *   (PowerShell runs what is in it), what cmd.exe splits at (a `;` ends a command in PowerShell, and `==` compares), or
+ *   next to a space a word an `if` compares with, as in `C:\a NEQ b calc`. The fixed text that names a file is held to the
+ *   same.
+ *
+ * A message that is kept off goes in a file, a name becomes one word (oneWordName), and an agent, a model or a path is
+ * refused.
+ */
+export function actsInOtherScript(arg: string, kind: 'word' | 'path'): string | undefined {
+  const space = /\s/.exec(arg)?.[0];
+  if (kind === 'word') {
+    return space;
+  }
+  return (ACTS_BARE.exec(arg) ?? (space === undefined ? null : /\b(?:EQU|NEQ|LSS|LEQ|GTR|GEQ)\b/i.exec(arg)))?.[0];
+}
+
+/** `name` as one word for such a script's line: its letters, marks, digits, `.` and `_`, and a `-` for the rest. */
+export function oneWordName(name: string): string {
+  const kept = [...name].map((ch) => (/[\p{L}\p{M}\p{N}._]/u.test(ch) && !characterNeedsFile(ch) ? ch : '-')).join('');
+  return kept.replace(/-+/g, '-').replace(/^-|-$/g, '') || 'Session';
+}
+
 /** The longest Copilot CLI message typed inline, in UTF-16 code units; a longer one goes through a file. */
 export const INLINE_MESSAGE_MAX = 500;
 
 /**
  * Whether Resume with a message must put a Copilot CLI message in a file rather than type it on the shell line as
  * `-i "<message>"`. The terminal may run PowerShell, cmd, bash or zsh on any platform (Git Bash on Windows), so the
- * rule is the same everywhere: a message goes inline only when it is at most INLINE_MESSAGE_MAX long and every
- * character is on an allowlist that no shell acts on inside double quotes, nor cmd.exe on a space-free argument that
- * PowerShell passes bare to an npm .cmd shim. The file carries anything else unchanged.
+ * allowlist is the same everywhere: a message goes inline only when it is at most INLINE_MESSAGE_MAX long and has only
+ * characters that no shell acts on inside double quotes. On Windows, where `copilot` can be a .cmd script, one with no
+ * space is held to more, since it reaches the script without its quotes (ACTS_BARE). The file carries anything else
+ * unchanged.
  *
  * Inline: letters, marks and digits in any script, space, and `. , : ; ? - _ ( ) [ ] @ # + = ~ '`. Everything else
  * goes through the file, notably `/` (Git Bash rewrites an argument that looks like a POSIX path before node sees it:
@@ -249,27 +312,50 @@ export const INLINE_MESSAGE_MAX = 500;
  * redirect in cmd), tabs, control characters and line breaks. The letters and marks Windows best-fits to a shell
  * character go through the file too, both the ANSI and the OEM sets unsafeShellPath refuses, whatever the platform.
  *
- * `, ; =` are argument separators to cmd, but only for `%1`-style arguments: an npm shim passes `%*`, which keeps
- * them, and node splits its command line on whitespace only. `( )` can at worst end an old shim's `IF` block early,
- * as unsafeShellPath explains, never chain a command. `?` does not glob inside double quotes, and is literal to cmd.
+ * `( ) , ; =` are literal to cmd in a message with a space when the script passes `%*` on as it is: the message is in
+ * quotes there, or, from Git Bash with a script in a folder with a space, no script starts for them to matter in (see
+ * copilotSessionName). In a script that puts its own quotes round `%*` or `%1` they are not: with `set "args=%*"` in an
+ * `IF` block, `x ) else calc` would run a command. So with `other`, for a script that may do that, only a message of one
+ * word goes inline (actsInOtherScript, SA-565). `?` does not glob inside double quotes, and is literal to cmd.
  */
-export function copilotMessageNeedsFile(message: string): boolean {
-  if (message.length > INLINE_MESSAGE_MAX) {
+export function copilotMessageNeedsFile(message: string, windows = process.platform === 'win32', other = false): boolean {
+  if (other && actsInOtherScript(message, 'word') !== undefined) {
     return true;
   }
-  for (const ch of message) {
-    if (ANSI_BEST_FIT.test(ch) || OEM_BEST_FIT.test(ch) || !/^[\p{L}\p{M}\p{N} .,:;?\-_()[\]@#+=~']$/u.test(ch)) {
-      return true;
-    }
-  }
-  return false;
+  const bare = windows && !message.includes(' ');
+  return message.length > INLINE_MESSAGE_MAX || (bare && ACTS_BARE.test(message)) || [...message].some(characterNeedsFile);
 }
 
-/** What Continue in Copilot CLI or Resume with a message says when unsafeShellPath refuses the temp folder `dir`. */
-export function unsafeHandoffFolder(dir: string, ch: string): string {
-  const shown = /^[\p{L}\p{M}\p{N}\p{P}\p{S}]$/u.test(ch) ? `"${ch}"` : `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
+/** Whether the one character `ch` puts a Copilot CLI message in a file, wherever it stands in it (copilotMessageNeedsFile). */
+export function characterNeedsFile(ch: string): boolean {
+  return ANSI_BEST_FIT.test(ch) || OEM_BEST_FIT.test(ch) || !/^[\p{L}\p{M}\p{N} .,:;?\-_()[\]@#+=~']$/u.test(ch);
+}
+
+/** `ch`, a character or a word, as a message names it: in quotes, or as its code point when it does not show by itself. */
+export function shownCharacter(ch: string): string {
+  if (ch === ' ') {
+    return 'a space';
+  }
+  if (ch.length > 1 && /^\w+$/.test(ch)) {
+    return `the word "${ch}"`;
+  }
+  return /^[\p{L}\p{M}\p{N}\p{P}\p{S}]$/u.test(ch) ? `"${ch}"` : `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
+}
+
+/**
+ * What Continue in Copilot CLI or Resume with a message says when unsafeShellPath refuses the temp folder `dir`; with
+ * `other`, when it does so only because of the script `copilot` may be.
+ */
+export function unsafeHandoffFolder(dir: string, ch: string, other = false): string {
+  if (other) {
+    return (
+      `The temporary folder ${dir} has ${shownCharacter(ch)}. Copilot CLI may run through a script here that SessionsAI doesn't ` +
+      'recognise, where part of that path could run as a command, so nothing is typed into a terminal and Copilot CLI is not started. ' +
+      'To start it, set claudeSessions.copilotCommand to the full path of copilot.exe, or point the TEMP and TMP environment variables at another folder.'
+    );
+  }
   return (
-    `The temporary folder ${dir} has ${shown}, which a shell could act on, so nothing is typed into a terminal and ` +
+    `The temporary folder ${dir} has ${shownCharacter(ch)}, which a shell could act on, so nothing is typed into a terminal and ` +
     `Copilot CLI is not started. The folder comes from the TEMP and TMP environment variables (TMPDIR on macOS and ` +
     `Linux): point them at a folder whose path has only letters, digits, spaces and . - _ ( ) to use it.`
   );
@@ -617,8 +703,22 @@ export class CopilotLive extends LiveChat {
   }
 }
 
-/** One turn's process; `shell` when the executable is a Windows script shim. */
-export type CopilotSpawner = (exe: string, args: string[], cwd: string | undefined, shell: boolean) => ChatChild;
+/** What a process starting now gets besides the chat's own arguments (CopilotChatOptions.startWith). */
+export interface CopilotStart {
+  /** Arguments that go first. */
+  args: string[];
+  /** Variables for its environment, each in place of the one it would inherit. */
+  env?: Readonly<Record<string, string>>;
+}
+
+/** One turn's process; `shell` when the executable is a Windows script shim, `env` as in CopilotStart. */
+export type CopilotSpawner = (
+  exe: string,
+  args: string[],
+  cwd: string | undefined,
+  shell: boolean,
+  env?: Readonly<Record<string, string>>,
+) => ChatChild;
 
 export interface CopilotChatOptions {
   /**
@@ -672,11 +772,12 @@ export interface CopilotChatOptions {
    */
   onSkillsLoaded?: (data: unknown) => void;
   /**
-   * Arguments that go first on every process the chat starts, the runtime and each process per message alike (SA-431:
-   * the agent vault server's `--additional-mcp-config`). Asked at each start, so a changed setting applies to the next
-   * process; `shell` says the process starts through cmd.exe, which quotes nothing.
+   * What every process the chat starts gets, the runtime and each process per message alike: the agent vault server's
+   * `--additional-mcp-config` (SA-431), and the variable that has the session read the vault's rules (SA-523). Asked at
+   * each start, so a changed setting applies to the next process; `shell` says the process starts through cmd.exe,
+   * which quotes nothing.
    */
-  startArgs?: (shell: boolean) => string[];
+  startWith?: (shell: boolean) => CopilotStart;
   /** A `session.mcp_server_status_changed` record (SA-431), with its `data` as written: an MCP server's status. */
   onMcpStatus?: (ev: unknown) => void;
   spawn: CopilotSpawner;
@@ -1208,13 +1309,13 @@ export class CopilotChat implements SessionChat {
     this.live.markSent();
   }
 
-  /** startArgs for a process starting now; [] when there are none, or when asking for them failed (logged). */
-  private leadArgs(shell: boolean): string[] {
+  /** startWith for a process starting now; no arguments when there is none, or when asking for it failed (logged). */
+  private lead(shell: boolean): CopilotStart {
     try {
-      return this.opts.startArgs?.(shell) ?? [];
+      return this.opts.startWith?.(shell) ?? { args: [] };
     } catch (err) {
-      this.opts.log(`startArgs: ${err instanceof Error ? err.message : String(err)}`);
-      return [];
+      this.opts.log(`startWith: ${err instanceof Error ? err.message : String(err)}`);
+      return { args: [] };
     }
   }
 
@@ -1239,11 +1340,12 @@ export class CopilotChat implements SessionChat {
     }
     const text = this.queue.shift()!;
     this.beginTurn(text);
-    const args = [...this.leadArgs(!!where.shell), ...copilotChatArgs(this.sessionId, this.mode, this.turnModel, this.turnEffort)];
+    const lead = this.lead(!!where.shell);
+    const args = [...lead.args, ...copilotChatArgs(this.sessionId, this.mode, this.turnModel, this.turnEffort)];
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
     try {
-      child = this.opts.spawn(where.exe, args, where.cwd, !!where.shell);
+      child = this.opts.spawn(where.exe, args, where.cwd, !!where.shell, lead.env);
     } catch (err) {
       this.failStart((err as Error).message);
       return;
@@ -1606,11 +1708,12 @@ export class CopilotChat implements SessionChat {
       this.failStart(where.error, false);
       return;
     }
-    const args = [...this.leadArgs(!!where.shell), ...RUNTIME_ARGS];
+    const lead = this.lead(!!where.shell);
+    const args = [...lead.args, ...RUNTIME_ARGS];
     this.opts.log(`Starting the runtime: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
     try {
-      child = this.opts.spawn(where.exe, args, where.cwd, !!where.shell);
+      child = this.opts.spawn(where.exe, args, where.cwd, !!where.shell, lead.env);
     } catch (err) {
       this.failStart((err as Error).message);
       return;

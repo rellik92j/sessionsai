@@ -12,9 +12,11 @@
 // palette (`when: false`), so the palette reaches this area only through New Claude Code Session and Search Sessions
 // (whose rows have a Resume button). Those are the palette scenarios below.
 
-import { mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, clickCardAction, click, events, frameWith, openCommandPalette, openTranscript, projectDirName, sidebar, sidebarMenu, transcript, waitFor } from '../harness.mjs';
+import { pathToFileURL } from 'node:url';
+import { assert, clickCardAction, click, events, frameWith, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, sidebarMenu, transcript, waitFor } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -174,8 +176,54 @@ export async function withSetting(ctx, key, value, fn) {
   await set(value);
   try {
     return await fn();
+  } catch (err) {
+    // Before the setting goes: without the vault folder, say, the window no longer shows what failed (SA-479).
+    await ctx.failed?.(err);
+    throw err;
   } finally {
     await set(undefined);
+  }
+}
+
+/**
+ * Runs `fn(command)` with `claudeSessions.claudeCommand` naming a `claude.cmd` in a folder of its own that runs the
+ * terminal stub (SA-532), then puts the sandbox's own command back. `npm`: as npm installs an older Claude Code, a
+ * script of the package that the folder's own node.exe runs. `hand`: one line someone wrote. Windows only.
+ */
+export async function withCmdShim(ctx, kind, fn) {
+  const { handShim, npmNodeShim, PACKAGE } = createRequire(import.meta.url)(path.join(ROOT, 'test', 'helpers', 'cmdShims.js'));
+  // claude-terminal.exe, a copy of node.exe, and the stub it runs: neither path has a space (makeSandbox).
+  const [exe, stub] = ctx.s.terminalStub.split(' ');
+  const dir = path.join(ctx.s.dir, `${kind} shim`);
+  const command = path.join(dir, 'claude.cmd');
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(path.join(dir, PACKAGE), { recursive: true });
+  if (kind === 'npm') {
+    linkSync(exe, path.join(dir, 'node.exe'));
+    writeFileSync(path.join(dir, PACKAGE, 'cli.js'), `import(${JSON.stringify(pathToFileURL(stub).href)});\n`);
+  }
+  writeFileSync(command, kind === 'npm' ? npmNodeShim(`${PACKAGE}\\cli.js`) : handShim(exe, stub));
+  try {
+    return await withSetting(ctx, 'claudeCommand', command, () => fn(command));
+  } finally {
+    // withSetting takes the setting away; the sandbox's own value goes back in its place.
+    const file = path.join(ctx.s.userData, 'User', 'settings.json');
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), 'claudeSessions.claudeCommand': ctx.s.terminalStub }, null, 2));
+    await waitFor('VS Code to pick up the stub again', () => events(ctx.s).filter((e) => e.event === 'settings').at(-1)?.values.claudeCommand === ctx.s.terminalStub, 10_000);
+  }
+}
+
+/** The text of the one message file `argv` names, in a folder of its own that `--add-dir` gives (SA-532). */
+export function messageFile(argv, which) {
+  const dir = argv[argv.indexOf('--add-dir') + 1];
+  assert(/claude-sessions-handoffs[\\/]message-[^\\/]+$/.test(dir ?? ''), `no folder for the message: ${JSON.stringify(argv)}`);
+  const file = path.join(dir, 'message.md');
+  try {
+    assert(same(readdirSync(dir), ['message.md']), `${dir} holds ${readdirSync(dir).join(', ')}`);
+    assert(argv.at(-1) === `My ${which} message is in ${file}. Read it and do what it asks.`, `the message was ${argv.at(-1)}`);
+    return readFileSync(file, 'utf8');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -199,18 +247,34 @@ export async function withAgentVault(ctx, fn, { vault = true, on = true } = {}) 
 
 /**
  * Checks the agent vault server's config as the stand-in or the terminal stub parsed it (`mcpConfig`): one server,
- * `agent-vault`, run by VS Code's executable with the bundled server and every variable it needs, for `dir`.
+ * `agent-vault`, run by VS Code's executable with the bundled server's launcher and every variable it needs, for `dir`. The
+ * throwaway vaults are in no Git repository unless a scenario makes one there, and `VAULT_GIT` says which (SA-499).
  */
 export function assertVaultEntry(config, dir, what) {
   assert(config && !config.error, `${what}: no --mcp-config, or one that would not parse: ${JSON.stringify(config)}`);
   assert(JSON.stringify(config.servers) === JSON.stringify(['agent-vault']), `${what}: the servers were ${JSON.stringify(config.servers)}`);
   const e = config.agentVault;
   assert(e?.type === 'stdio' && typeof e.command === 'string' && e.command.length > 0, `${what}: the entry was ${JSON.stringify(e)}`);
-  assert(e.args?.length === 1 && /[\\/]vendor[\\/]vault[\\/]mcp-server\.cjs$/.test(e.args[0]), `${what}: the server was ${JSON.stringify(e.args)}`);
+  assert(e.args?.length === 1 && /[\\/]dist[\\/]vaultServerMain\.js$/.test(e.args[0]), `${what}: the server was ${JSON.stringify(e.args)}`);
   assert(
-    JSON.stringify(e.env) === JSON.stringify({ VAULT_DIR: dir, VAULT_GIT: '1', ELECTRON_RUN_AS_NODE: '1' }),
+    JSON.stringify(e.env) === JSON.stringify({ VAULT_DIR: dir, VAULT_GIT: existsSync(path.join(dir, '.git')) ? '1' : '0', ELECTRON_RUN_AS_NODE: '1' }),
     `${what}: the server's env was ${JSON.stringify(e.env)}`,
   );
+}
+
+/**
+ * Checks what a Copilot CLI given the agent vault server has in COPILOT_CUSTOM_INSTRUCTIONS_DIRS (SA-523), as the
+ * stand-in or the terminal stub noted it: the user's `own` value, if any, then the extension's folder, whose
+ * instructions file points at the vault's rules.
+ */
+export function assertVaultRules(ctx, dirs, what, own) {
+  const lead = own === undefined ? '' : `${own},`;
+  const dir = dirs?.slice(lead.length) ?? '';
+  // VS Code writes its drive letter in lower case.
+  const inside = path.relative(ctx.s.userData, dir);
+  assert(dirs?.startsWith(lead) && path.isAbsolute(dir) && !/^\.\.|^[A-Za-z]:/.test(inside) && path.basename(dir) === 'copilot-instructions', `${what}: the instructions folders were ${JSON.stringify(dirs)}`);
+  const text = readFileSync(path.join(dir, '.github', 'instructions', 'agent-vault.instructions.md'), 'utf8');
+  assert(/^---\napplyTo: '\*\*'\n---\nIf you have the agent-vault tools/.test(text) && text.includes('vault_get_protocol'), `${what}: the instructions were ${text}`);
 }
 
 /** The session's own transcript tab, not the new Chat here tab, whose title ("Continued: <title>") names it too. */
@@ -778,6 +842,89 @@ export default {
         assert(ev.argv[2].trimEnd().endsWith(text), `the handoff does not end with the message: ...${ev.argv[2].slice(-120)}`);
       },
     },
+    {
+      // SA-553: a list. The stand-in only records its arguments: that "--" keeps Claude Code from reading the message as an
+      // option was checked with the real CLI.
+      name: 'send-to-cli-message-with-a-dash',
+      prompt: 'E2E send to the CLI a message that starts with a dash',
+      async run(ctx) {
+        const frame = await openTranscript(ctx);
+        const text = '- fix the first thing\n- then the second';
+        const since = mark(ctx);
+        await routeTo(frame, text, 'claude');
+        await frame.click('#composer-send');
+        const ev = await terminalSince(ctx, since);
+        assert(same(ev.argv, ['--resume', ctx.id, '--', text]), `the terminal ran ${JSON.stringify(ev.argv)}`);
+        assertInWorkFolder(ctx, ev);
+        await waitFor('the message box to empty', async () => (await (await transcript(ctx)).inputValue('#composer-input')) === '', 10_000);
+      },
+    },
+    {
+      // SA-535: VS Code's own terminal puts no quotes round a message that starts and ends with one, and fills in
+      // ${/} in any argument, whose backslash would end the quotes round this agent's name.
+      name: 'send-to-cli-message-in-quotes',
+      prompt: 'E2E send to the CLI a message in quotes',
+      async run(ctx) {
+        const frame = await openTranscript(ctx);
+        const text = '"one two" and "three"';
+        const since = mark(ctx);
+        await routeTo(frame, text, 'claude');
+        await frame.click('#composer-send');
+        const ev = await terminalSince(ctx, since);
+        assert(same(ev.argv, ['--resume', ctx.id, text]), `the terminal ran ${JSON.stringify(ev.argv)}`);
+        // Off Windows VS Code still fills it in (SA-558).
+        if (process.platform !== 'win32') return;
+        const agent = '"x ${/}" --model haiku y"';
+        const file = path.join(ctx.s.work, '.claude', 'agents', 'e2e-quoted.md');
+        mkdirSync(path.dirname(file), { recursive: true });
+        writeFileSync(file, `---\nname: '${agent}'\ndescription: A synthetic agent.\n---\n`);
+        try {
+          const next = mark(ctx);
+          await sidebarPlus(ctx);
+          await choose(ctx, `${NEW_TITLE}: folder`, 'demo');
+          await choose(ctx, `${NEW_TITLE} (1/3): model`, 'Default');
+          await choose(ctx, `${NEW_TITLE} (2/3): effort`, 'Default');
+          await choose(ctx, `${NEW_TITLE} (3/3): agent`, agent);
+          const started = await terminalSince(ctx, next);
+          assert(same(started.argv, ['--agent', agent]), `the terminal ran ${JSON.stringify(started.argv)}`);
+        } finally {
+          rmSync(file, { force: true });
+        }
+      },
+    },
+    // SA-532: what follows each "&" does nothing, should cmd ever run it.
+    ...(process.platform === 'win32'
+      ? [
+          {
+            name: 'send-to-cli-cmd-shim',
+            prompt: 'E2E send to the CLI through a cmd file',
+            async run(ctx) {
+              const text = 'First line & rem one\nSecond "line" & rem two, %TEMP% and ^caret';
+              await openTranscript(ctx);
+              for (const kind of ['npm', 'hand']) {
+                await withCmdShim(ctx, kind, async () => {
+                  const frame = await transcript(ctx);
+                  const since = mark(ctx);
+                  await routeTo(frame, text, 'claude');
+                  await frame.click('#composer-send');
+                  const { argv } = await terminalSince(ctx, since);
+                  if (kind === 'npm') {
+                    assert(same(argv, ['--resume', ctx.id, text]), `the terminal ran ${JSON.stringify(argv)}`);
+                  } else {
+                    assert(same([argv[0], ...argv.slice(2, -1)], ['--add-dir', '--resume', ctx.id]), `the terminal ran ${JSON.stringify(argv)}`);
+                    const sent = messageFile(argv, 'next');
+                    assert(sent === text, `the message file holds ${JSON.stringify(sent)}`);
+                    const toasts = () => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents();
+                    await waitFor('the file to be told', async () => (await toasts()).some((t) => t.includes('may read that folder')), 10_000);
+                  }
+                  // The next Send needs the terminal gone, or it would put the message on the clipboard.
+                  await waitFor('the terminal to close', async () => (await ctx.page.locator('.tabs-container .tab', { hasText: 'Claude Code ·' }).count()) === 0, 15_000);
+                });
+              }
+            },
+          },
+        ]
+      : []),
     {
       name: 'send-with-model-and-effort',
       prompt: 'E2E send with a model and effort',

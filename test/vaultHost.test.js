@@ -8,6 +8,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH, syncedRootsFromEnv } = require('../out/vaultHost');
 
+const { freshStatuses } = require('../out/workerWorktrees');
+
 const EXT = path.join(__dirname, '..');
 const HOST = path.join(EXT, BUNDLED_HOST_PATH);
 const RULES = path.join(EXT, BUNDLED_RULES_PATH);
@@ -332,6 +334,31 @@ test('the branch index is built when the vault opens, again on a change from out
   assert.equal(s.host.links, undefined, 'the index outlived the vault');
 });
 
+test('the projects come with their names and which are archived, follow a change from outside, and go with the vault (SA-519)', async () => {
+  const root = await makeVault();
+  const other = new VaultService({ log: () => undefined });
+  await other.open(root);
+  await other.stopWatching();
+  await other.createProject({ key: 'ARC', name: 'Old work' });
+  await other.hideProject('ARC');
+  const s = makeHost(root);
+  assert.throws(() => s.host.projects(), /not open/);
+  // Known to a listener told that the vault opened.
+  let atOpen;
+  s.host.onDidChangeState((state) => state.kind === 'open' && (atOpen = s.host.projects()));
+  const hold = s.host.acquire();
+  await s.host.whenSettled();
+  const brief = (projects) => projects.map((p) => [p.key, p.name, p.hidden]).sort();
+  assert.deepEqual(brief(atOpen), [['ARC', 'Old work', true], ['SA', 'Synthetic', false]]);
+
+  await other.unhideProject('ARC');
+  await waitFor(() => s.host.projects().every((p) => !p.hidden), 'the project taken out of the archive');
+  await other.close();
+  hold.dispose();
+  await s.host.whenSettled();
+  assert.throws(() => s.host.projects(), /not open/);
+});
+
 test('fresh() re-reads the item from disk, so an edit checks against what another writer just wrote (SA-436)', async () => {
   const root = await makeVault();
   const s = makeHost(root);
@@ -342,12 +369,56 @@ test('fresh() re-reads the item from disk, so an edit checks against what anothe
   await other.open(root);
   await other.stopWatching();
   await other.updateItem('SA-2', { description: 'Written elsewhere' });
-  const { item, items } = await s.host.fresh('SA-2');
+  // Only the items are read again: git's status is no part of the check (SA-526).
+  const vault = s.host.service.requireVault();
+  vault.gitStatus = () => assert.fail('git status was asked for');
+  const { item } = await s.host.fresh('SA-2');
   assert.equal(item.description, 'Written elsewhere');
-  assert.ok(items.some((i) => i.key === 'SA-4'));
+  assert.equal(s.host.item('SA-2'), item, 'what is in memory is up to date too');
   assert.equal((await s.host.fresh('SA-99')).item, undefined);
   assert.deepEqual([...s.host.rules().PRIORITIES], ['highest', 'high', 'medium', 'low', 'lowest']);
   await s.host.dispose();
+});
+
+test('fresh() fails for an item it could not read, and never takes it for a deleted one or an old copy for the one on disk (SA-526)', async (t) => {
+  const root = await makeVault();
+  const s = makeHost(root);
+  s.host.acquire();
+  await s.host.whenSettled();
+  // The refreshes below are the only reads.
+  await s.host.service.stopWatching();
+  const items = path.join(root, 'items');
+
+  // The folder can't be listed: core keeps what it had, which another writer has changed meanwhile.
+  const other = new VaultService({ log: () => undefined });
+  await other.open(root);
+  await other.updateItem('SA-2', { priority: 'high' });
+  await other.close();
+  const readdir = fs.promises.readdir;
+  const locked = t.mock.method(fs.promises, 'readdir', async (dir, ...rest) => {
+    if (path.normalize(String(dir)) === items) throw Object.assign(new Error('EPERM: a synthetic refusal'), { code: 'EPERM' });
+    return readdir(dir, ...rest);
+  });
+  await assert.rejects(s.host.fresh('SA-2'), /^Error: The agent vault could not be read\. items: .*a synthetic refusal/);
+  assert.equal(s.host.item('SA-2').priority, 'medium', 'the old copy');
+  await assert.rejects(freshStatuses(s.host, ['SA-1']), /items: .*a synthetic refusal/, 'nor does a worktree go by an old status');
+  locked.mock.restore();
+  assert.equal((await s.host.fresh('SA-2')).item.priority, 'high');
+
+  // One file can't be read: the others can, and a key with no file is still said to name nothing.
+  const file = path.join(items, 'SA-2.md');
+  const text = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, '---\nthis: [is not: valid\n---\n');
+  await assert.rejects(s.host.fresh('SA-2'), /^Error: SA-2 is in the agent vault, but its file could not be read\. items.SA-2\.md: /);
+  // Also when a copy of the file, as a sync client leaves, still gives the item under that key.
+  fs.writeFileSync(path.join(items, 'SA-2 (copy).md'), text);
+  await assert.rejects(s.host.fresh('SA-2'), /its file could not be read/);
+  assert.equal(s.host.item('SA-2')?.key, 'SA-2', 'the copy');
+  assert.equal((await s.host.fresh('SA-4')).item.key, 'SA-4');
+  assert.equal((await s.host.fresh('SA-99')).item, undefined);
+  fs.rmSync(path.join(items, 'SA-2 (copy).md'));
+  fs.rmSync(file);
+  assert.equal((await s.host.fresh('SA-2')).item, undefined, 'deleted');
 });
 
 test('the last release stops the watcher; the next acquire opens and watches again', async () => {
@@ -539,14 +610,14 @@ test('listeners told of a stop find the vault not open, never a closed service (
   assert.deepEqual(s.logs.filter((l) => /listener failed/.test(l)), []);
 });
 
-test('a host.cjs without close() or getDependencies() is refused, naming what it lacks', async () => {
+test('a host.cjs without close(), getDependencies() or refresh() is refused, naming what it lacks', async () => {
   const root = await makeVault();
   class Older {}
   const s = makeHost(root, { load: () => ({ host: { VaultService: Older }, rules: require(RULES) }) });
   s.host.acquire();
   const state = await s.host.whenSettled();
   assert.equal(state.kind, 'failed');
-  assert.match(state.message, /close or getDependencies/);
+  assert.match(state.message, /close or getDependencies or refresh/);
   await s.host.dispose();
 });
 

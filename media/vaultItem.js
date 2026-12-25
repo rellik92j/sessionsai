@@ -6,22 +6,28 @@
 // Edits (SA-436): the status, priority, assignee and label chips ask the host for its pickers; the summary and the
 // description are edited here and sent with the text they started from, so the host can tell whether another writer
 // changed them meanwhile. The editors are kept as DOM nodes outside render()'s string and put back after each redraw,
-// so a live update never loses what is being typed; their drafts are saved with setState too.
+// so a live update never loses what is being typed; their drafts are saved with setState too. Each draft keeps the
+// folder of the vault it was started in (SA-482) and is sent with it: after a change of the folder setting the same key
+// can name another item, so the editor says where the text came from and the host asks before it writes it there.
 (function () {
   const vscode = acquireVsCodeApi();
   const saved = vscode.getState() || {};
-  /** Section key -> true when collapsed. */
-  const collapsed = saved.collapsed || {};
+  /** Section key -> true when collapsed. History starts closed, since it is read only while open (SA-520). */
+  const collapsed = { history: true, ...saved.collapsed };
   let scroll = saved.scroll || 0;
+  /** The History section: the host's last answer, how many changes were asked for, and whether an answer is due. */
+  const past = { answer: null, problem: '', limit: saved.historyLimit || 0, loading: false };
   let state = null;
   /** The last item drawn, kept under the "no longer in the vault" notice. */
   let lastModel = null;
-  /** The drafts being edited: { text, base } for the summary and the description, or null. */
+  /** The drafts being edited: { text, base, root } for the summary and the description, or null. */
   // The comment being written (SA-454) is a plain string: comments only append, so it has no text to start from.
   const drafts = {
     summary: saved.drafts?.summary || null,
     description: saved.drafts?.description || null,
     comment: typeof saved.drafts?.comment === 'string' ? saved.drafts.comment : '',
+    /** The vault the comment was started in; null while the box is empty. */
+    commentRoot: saved.drafts?.commentRoot || null,
   };
   /** Edits waiting for the host's answer: op -> true. */
   const busy = {};
@@ -46,7 +52,7 @@
   const statusWord = (s) => STATUS_WORDS[s] || cap(String(s).replace(/_/g, ' '));
 
   const app = document.getElementById('app');
-  const save = () => vscode.setState({ collapsed, scroll, drafts, showTouched });
+  const save = () => vscode.setState({ collapsed, scroll, drafts, showTouched, historyLimit: past.limit });
 
   const esc = (s) =>
     String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -66,9 +72,9 @@
   }
 
   /** A chip that opens one of the host's pickers (`op`), or a plain chip when the item can't be edited now. */
-  function editChip(live, op, cls, icon, text, tip, label) {
+  function editChip(live, op, cls, icon, text, tip, label, attrs = '') {
     if (!live) return chip(cls, icon, text, tip);
-    return `<button class="chip editable ${cls}${busy[op] ? ' busy' : ''}" data-edit="${esc(op)}" title="${esc(tip)}" aria-label="${esc(label)}">${icon ? `<i class="codicon codicon-${icon}"></i>` : ''}<span>${esc(text)}</span><i class="codicon codicon-edit edit-hint" aria-hidden="true"></i></button>`;
+    return `<button class="chip editable ${cls}${busy[op] ? ' busy' : ''}" data-edit="${esc(op)}"${attrs} title="${esc(tip)}" aria-label="${esc(label)}">${icon ? `<i class="codicon codicon-${icon}"></i>` : ''}<span>${esc(text)}</span><i class="codicon codicon-edit edit-hint" aria-hidden="true"></i></button>`;
   }
 
   function header(m, live) {
@@ -82,7 +88,7 @@
     else if (live) chips.push(editChip(live, 'assignee', 'add-assignee', 'person-add', 'Assign…', 'Unassigned. Assign it', 'Assign it'));
     if (f.reporter) chips.push(chip('reporter', 'person', f.reporter, `Reporter: ${f.reporter}`));
     if (f.category) chips.push(chip('category', 'folder-library', f.category, `Category: ${f.category}`));
-    for (const l of f.labels) chips.push(editChip(live, 'labels', 'label', 'tag', l, `Label: ${l}`, `Label: ${l}. Change the labels`));
+    for (const l of f.labels) chips.push(editChip(live, 'labels', 'label', 'tag', l, `Label: ${l}`, `Label: ${l}. Change the labels`, ` data-label="${esc(l)}"`));
     if (live) chips.push(editChip(live, 'labels', 'add-label', 'add', f.labels.length ? 'Labels…' : 'Add label…', 'Add or remove labels', 'Add or remove labels'));
     if (f.parent) {
       const p = f.parent;
@@ -216,6 +222,68 @@
     return section('sessions', 'Sessions', 'history', owned.length, body);
   }
 
+  // ---------- history (SA-520) ----------
+
+  /** Asks the host for the item's latest changes; a limit it does not serve is rounded there. */
+  function askHistory(limit) {
+    past.limit = limit;
+    past.loading = true;
+    past.problem = '';
+    save();
+    vscode.postMessage({ type: 'openHistory', limit });
+  }
+
+  function historyLine(l) {
+    if (l.text !== undefined) return `<div class="change">${esc(l.text)}</div>`;
+    return `<div class="change"><span class="cfield">${esc(l.field)}:</span> <span class="before">${esc(l.before)}</span> <i class="codicon codicon-arrow-right" role="img" aria-label="changed to"></i> <span class="after">${esc(l.after)}</span></div>`;
+  }
+
+  function historyRow(r) {
+    return `<li class="commit" data-commit="${esc(r.id)}">${when(r.at)}<div class="changes">${r.lines.map(historyLine).join('')}</div></li>`;
+  }
+
+  const HISTORY_READING = '<div class="none reading" role="status"><i class="codicon codicon-loading codicon-modifier-spin"></i>Reading the item\'s history…</div>';
+
+  function renderHistory() {
+    const a = past.answer;
+    const problem = past.problem
+      ? `<div class="edit-error" role="alert"><i class="codicon codicon-error"></i><span>${esc(past.problem)}</span></div><button class="tool-btn" data-history="retry"><i class="codicon codicon-refresh"></i>Try Again</button>`
+      : '';
+    let body;
+    if (!a) body = problem || HISTORY_READING;
+    else if (a.kind !== 'entries') body = `<div class="none">${esc(a.message)}</div>${problem}`;
+    else {
+      body = `${a.note ? `<div class="none">${esc(a.note)}</div>` : ''}<ol class="commits">${a.rows.map(historyRow).join('')}</ol>${problem}`;
+      if (a.more && !past.problem) {
+        // Not the disabled attribute while it loads, which would drop the keyboard focus.
+        body += `<button class="tool-btn" data-history="more" aria-disabled="${past.loading}">${past.loading ? '<i class="codicon codicon-loading codicon-modifier-spin"></i>Reading older changes…' : 'Show Older Changes'}</button>`;
+      } else if (a.capped) body += `<div class="none">Only the latest ${a.rows.length} changes are shown.</div>`;
+    }
+    return section('history', 'History', 'git-commit', null, body);
+  }
+
+  /**
+   * The change at the top of the window, when the reader has scrolled into History: a new change is added above it, so
+   * it, and not the scroll position, is what must stay put. Null anywhere else.
+   */
+  function historyPlace() {
+    const list = app.querySelector('.commits');
+    if (!list || list.getBoundingClientRect().top >= 0) return null;
+    const row = [...list.children].find((r) => r.getBoundingClientRect().bottom > 0);
+    return row ? { id: row.dataset.commit, top: row.getBoundingClientRect().top } : null;
+  }
+
+  /** Runs `redraw`, then puts the focus and the reader's place back. */
+  function keepPlace(redraw) {
+    const y = window.scrollY;
+    const at = historyPlace();
+    const focused = focusKeys(document.activeElement);
+    redraw();
+    findFocus(focused)?.focus({ preventScroll: true });
+    const row = at && app.querySelector(`[data-commit="${CSS.escape(at.id)}"]`);
+    window.scrollTo(0, row ? window.scrollY + row.getBoundingClientRect().top - at.top : y);
+  }
+
   function bytes(n) {
     if (n < 1024) return `${n} B`;
     if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
@@ -243,6 +311,9 @@
   function descriptionBody(m, live) {
     const rendered = m.descriptionHtml ? `<div class="md">${m.descriptionHtml}</div>` : '<div class="none">No description.</div>';
     if (!live) return rendered;
+    if (drafts.description && fromOtherVault(drafts.description.root)) {
+      return `<div class="slot" data-slot="description"></div><div class="on-disk"><div class="on-disk-head"><i class="codicon codicon-warning"></i>The description in the vault open now:</div>${rendered}</div>`;
+    }
     if (drafts.description) {
       // The editor; under it, when the description changed on disk since the editor opened, the text there now.
       const changed = norm(m.descriptionSource) !== norm(drafts.description.base);
@@ -273,6 +344,7 @@
           (live ? '<div class="slot" data-slot="composer"></div>' : ''),
       ),
     );
+    if (live) parts.push(renderHistory());
     return parts.join('');
   }
 
@@ -327,6 +399,15 @@
   /** Text as core stores it, for "changed on disk" checks: LF line endings and no surrounding whitespace. */
   const norm = (s) => String(s ?? '').replace(/\r\n?/g, '\n').trim();
 
+  /** Whether text started in the vault at `root` is now shown on another vault's item. */
+  const fromOtherVault = (root) => state?.kind === 'open' && root !== state.root;
+
+  /** The line under an editor whose text was started in another vault, or ''. */
+  const otherVaultLine = (field, root) =>
+    fromOtherVault(root)
+      ? `<div class="other-vault" role="status" data-other-vault="${field}"><i class="codicon codicon-warning"></i><span>You started this in another vault${root ? ` (${esc(root)})` : ''}. The panel now shows ${esc(state.model.key)} in ${esc(state.root)}.</span></div>`
+      : '';
+
   const el = (tag, attrs, html) => {
     const e = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
@@ -374,11 +455,12 @@
       node.querySelectorAll('[data-editor^="save"]').forEach((b) => (b.disabled = saving));
       node.classList.toggle('busy', saving);
       const note = field === 'summary' ? summaryNote : descNote;
-      note.innerHTML = errors[field]
+      const said = errors[field]
         ? `<span class="edit-error" role="alert" data-error="${field}"><i class="codicon codicon-error"></i>${esc(errors[field])}</span>`
         : notes[field]
           ? `<span class="note-text">${esc(notes[field])}</span>`
           : '';
+      note.innerHTML = otherVaultLine(field, drafts[field].root) + said;
       if (hadFocus) {
         input.focus({ preventScroll: true });
         try {
@@ -418,7 +500,8 @@
     if (composerActions.innerHTML !== html) composerActions.innerHTML = html;
     commentInput.readOnly = sending;
     composer.classList.toggle('busy', sending);
-    const note = errors.comment ? `<span class="edit-error" role="alert" data-error="comment"><i class="codicon codicon-error"></i>${esc(errors.comment)}</span>` : '';
+    const refused = errors.comment ? `<span class="edit-error" role="alert" data-error="comment"><i class="codicon codicon-error"></i>${esc(errors.comment)}</span>` : '';
+    const note = (commentInput.value.trim() ? otherVaultLine('comment', drafts.commentRoot) : '') + refused;
     if (composerNote.innerHTML !== note) composerNote.innerHTML = note;
   }
 
@@ -443,13 +526,17 @@
   function sendComment() {
     const body = commentInput.value;
     if (busy.comment || state?.kind !== 'open' || !commentAuthorNow() || !body.trim()) return;
+    keepInBox(composer, commentInput);
     busy.comment = true;
     errors.comment = '';
     drawComposer();
-    vscode.postMessage({ type: 'addComment', body });
+    vscode.postMessage({ type: 'addComment', body, root: drafts.commentRoot });
   }
 
   commentInput.addEventListener('input', () => {
+    // The first text in an empty box ties it to the vault shown now; more typing does not move it to another.
+    if (!commentInput.value.trim()) drafts.commentRoot = null;
+    else if (!drafts.comment.trim()) drafts.commentRoot = state?.root ?? null;
     drafts.comment = commentInput.value;
     save();
     drawComposer();
@@ -465,7 +552,7 @@
     if (state?.kind !== 'open' || drafts[field]) return;
     const m = state.model;
     const base = field === 'summary' ? m.summary : m.descriptionSource;
-    drafts[field] = { text: base, base };
+    drafts[field] = { text: base, base, root: state.root };
     errors[field] = '';
     notes[field] = '';
     save();
@@ -486,14 +573,21 @@
     app.querySelector(field === 'summary' ? '[data-edit="summary"]' : '[data-edit="description"]')?.focus({ preventScroll: true });
   }
 
+  /** Before a save disables its button, which would leave the keyboard nowhere: from the button to the text it saves. */
+  function keepInBox(editor, input) {
+    if (editor.contains(document.activeElement)) input.focus({ preventScroll: true });
+  }
+
   function saveEdit(field) {
     const d = drafts[field];
     if (!d || busy[field] || state?.kind !== 'open') return;
+    if (field === 'summary') keepInBox(summaryEditor, summaryInput);
+    else keepInBox(descEditor, descInput);
     busy[field] = true;
     errors[field] = '';
     notes[field] = '';
     render();
-    vscode.postMessage({ type: field === 'summary' ? 'saveSummary' : 'saveDescription', text: d.text, base: d.base });
+    vscode.postMessage({ type: field === 'summary' ? 'saveSummary' : 'saveDescription', text: d.text, base: d.base, root: d.root });
   }
 
   let previewN = 0;
@@ -545,6 +639,7 @@
       if (msg.outcome === 'saved') {
         commentInput.value = '';
         drafts.comment = '';
+        drafts.commentRoot = null;
         errors.comment = '';
         save();
       } else if (msg.outcome === 'failed') {
@@ -601,6 +696,11 @@
     if (toggle) {
       const key = toggle.dataset.toggle;
       collapsed[key] = !collapsed[key];
+      if (key === 'history') {
+        past.answer = null;
+        if (collapsed.history) vscode.postMessage({ type: 'closeHistory' });
+        else askHistory(0);
+      }
       save();
       render();
       app.querySelector(`[data-toggle="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
@@ -645,6 +745,16 @@
       vscode.postMessage({ type: 'openSession', i: Number(session.dataset.session) });
       return;
     }
+    const older = e.target.closest('[data-history]');
+    if (older) {
+      if (past.loading) return;
+      const retry = older.dataset.history === 'retry';
+      keepPlace(() => {
+        askHistory(retry ? past.limit : past.answer.rows.length + 1);
+        render();
+      });
+      return;
+    }
     const link = e.target.closest('button[data-link]');
     if (link) {
       vscode.postMessage({ type: 'openLink', i: Number(link.dataset.link) });
@@ -667,29 +777,93 @@
     { passive: true },
   );
 
-  /** A selector that finds the focused control again after a redraw, or null. */
-  function focusKey(el) {
-    if (!el || el === document.body) return null;
+  /** Selectors that find a control again after a redraw, the first that matches being the one; none for no control. */
+  function focusKeys(el) {
+    if (!el || el === document.body) return [];
+    // Every label's chip opens the same picker. One whose label is gone leaves it to the chip that is always there.
+    if (el.dataset?.edit === 'labels') return [...(el.dataset.label === undefined ? [] : [`[data-label="${CSS.escape(el.dataset.label)}"]`]), '.chip.add-label'];
+    // A History button can go with its own click (the last page, a retry): the section's title takes the keyboard then.
+    if (el.dataset?.history) return [`[data-history="${CSS.escape(el.dataset.history)}"]`, '[data-toggle="history"]'];
     for (const attr of ['data-toggle', 'data-link', 'data-attachment', 'data-copy', 'data-edit', 'data-editor', 'data-session', 'data-touched']) {
-      if (el.hasAttribute?.(attr)) return `[${attr}="${CSS.escape(el.getAttribute(attr))}"]`;
+      if (el.hasAttribute?.(attr)) return [`[${attr}="${CSS.escape(el.getAttribute(attr))}"]`];
     }
     if (el.hasAttribute?.('data-rel')) {
       const sec = el.closest('[data-section]')?.dataset.section;
-      return `[data-section="${CSS.escape(sec || '')}"] [data-rel="${CSS.escape(el.getAttribute('data-rel'))}"]`;
+      return [`[data-section="${CSS.escape(sec || '')}"] [data-rel="${CSS.escape(el.getAttribute('data-rel'))}"]`];
     }
-    if (el.classList?.contains('parent')) return '.chip.parent';
+    if (el.classList?.contains('parent')) return ['.chip.parent'];
+    return [];
+  }
+
+  function findFocus(keys) {
+    for (const key of keys) {
+      const el = app.querySelector(key);
+      if (el) return el;
+    }
     return null;
   }
 
+  // Chromium takes the focus off a page's control when anything outside the page gets it, such as a picker, a question or
+  // the side bar, and does not put it back. So the page remembers the control, and puts it back when it has the keyboard
+  // again (SA-525). The pickers and questions are the host's, so this goes by the focus and not by the edit.
+  /** The control the keyboard was last on, and its `focusKeys`; null when the user put it on none. */
+  let lastFocus = null;
+  const rememberFocus = (el) => (lastFocus = el ? { el, keys: focusKeys(el) } : null);
+  document.addEventListener('focusin', (e) => rememberFocus(e.target));
+  // A press puts the keyboard where it lands, or nowhere. It comes before the window's focus event when it brings the
+  // keyboard back, and gives no focusin on a control that has it already. Capture, to be before anything that stops it.
+  window.addEventListener(
+    'pointerdown',
+    (e) => {
+      // The page's own scrollbar takes the keyboard from nothing.
+      const root = document.documentElement;
+      if (e.target === root && (e.clientX >= root.clientWidth || e.clientY >= root.clientHeight)) return;
+      rememberFocus(e.target.closest?.('button, input, textarea, a[href]'));
+    },
+    true,
+  );
+  // A key can still be down when the keyboard comes to a control, from a picker or from another control here. It repeats
+  // there, where the user did not press it: Enter would open the picker again and pick from it, Escape drop a draft.
+  /** The last key pressed since the page got the keyboard, and the control it was pressed on; null for none. */
+  let pressed = null;
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (!e.repeat) pressed = { code: e.code, el: e.target };
+      else if (['Enter', ' ', 'Escape'].includes(e.key) && !(pressed?.code === e.code && pressed.el === e.target)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    },
+    true,
+  );
+  window.addEventListener('focus', () => {
+    pressed = null;
+    if (!lastFocus || (document.activeElement && document.activeElement !== document.body)) return;
+    const el = lastFocus.el.isConnected ? lastFocus.el : findFocus(lastFocus.keys);
+    el?.focus({ preventScroll: true });
+  });
+
   let restored = false;
+  /** Where the reader was before the tab was hidden, and how far down the page could go without its history; or null. */
+  let scrollBack = null;
   window.addEventListener('message', (e) => {
     const msg = e.data;
     if (msg?.type === 'editResult') {
-      const y = window.scrollY;
-      const focused = focusKey(document.activeElement);
-      onEditResult(msg);
-      if (focused) app.querySelector(focused)?.focus({ preventScroll: true });
-      window.scrollTo(0, y);
+      keepPlace(() => onEditResult(msg));
+      return;
+    }
+    if (msg?.type === 'history') {
+      if (collapsed.history || state?.kind !== 'open') return;
+      const first = !past.answer;
+      past.loading = false;
+      past.limit = msg.limit;
+      past.problem = msg.history.kind === 'failed' ? msg.history.message : '';
+      if (!past.problem) past.answer = msg.history;
+      keepPlace(render);
+      // Shown again with the section open, the page is only now long enough to go back to where the reader was.
+      if (first && scrollBack !== null && window.scrollY === scrollBack.at) window.scrollTo(0, scrollBack.to);
+      scrollBack = null;
       return;
     }
     if (msg?.type === 'preview') {
@@ -698,17 +872,25 @@
       return;
     }
     if (msg?.type === 'state') {
-      const y = window.scrollY;
-      const focused = focusKey(document.activeElement);
-      state = msg.state;
-      render();
-      if (focused) app.querySelector(focused)?.focus({ preventScroll: true });
+      const root = state?.root;
+      keepPlace(() => {
+        state = msg.state;
+        // Another vault's history, or one from before this vault was closed: the host reads it again by itself.
+        if (state.root !== root) {
+          past.answer = null;
+          past.problem = '';
+        }
+        render();
+      });
       // A live redraw keeps the reader where they were; the saved position comes back once, with the first item.
       if (!restored && state.kind === 'open') {
         restored = true;
-        window.scrollTo(0, scroll);
-      } else {
-        window.scrollTo(0, y);
+        const to = scroll;
+        window.scrollTo(0, to);
+        if (!collapsed.history) {
+          scrollBack = { to, at: window.scrollY };
+          askHistory(past.limit);
+        }
       }
     } else if (msg?.type === 'reduceMotion') {
       const value = msg.value === 'on' || msg.value === 'off' ? msg.value : 'auto';

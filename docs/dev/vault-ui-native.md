@@ -20,6 +20,95 @@ on an item). Sections 1 to 7 below are the analysis as written, with the TV revi
 3.2, 5.6 and 5.7; the questions in section 7 are answered in [`vault-integration.md`](vault-integration.md)
 sections 6 and 8.
 
+**Added (user, in chat, 2026-12-22): the whole vault in an editor tab, as a list and then as cards.** The sidebar view is
+too narrow for columns, sorting or parents with their children. SA-496 adds the list: one tab per window, sortable columns,
+grouped by status or by parent. SA-497 adds the items as cards in status columns, in the same tab, which replaces "no
+board for now" above. The list's rows and order are worked out in the extension host (`src/vaultTabModel.ts`), since
+`backlogOrder` and `boardColumns` are in rules.cjs, which the page can't load. Closed rows are not drawn until asked
+for, and rows out of view are skipped with `content-visibility` rather than a virtual list, so find, screen readers and
+focus work as usual. Reading the vault from disk is the slow part (`scripts/measure-vault-view.mjs`), so a tab shown again
+draws the last rows it had while the vault opens.
+
+The cards (SA-497) are core's `boardLanes` over `visibleBoardStatuses`, so their columns and order are the desktop app's
+board. The host sends both layouts, together and by project, as keys with every model: they don't depend on the list's sort,
+and the page can then change between list, cards and lanes with nothing to wait for. All the columns share one scroller, so
+`keepPlace` (`media/vaultPage.js`) treats them apart from a list: a list follows its focused row when rows come or go above
+it, but following one card would move every other column, so a redraw of the cards never scrolls. What the user does brings
+their card back into view instead (`renderForUser` and `setLayout` in `media/vaultTab.js`). A card's height comes from how
+many lines it has, never from its text, so cards that `content-visibility` skips still have their real height.
+
+**Editing from a row or card (SA-498).** The pickers and their checks are in `src/vaultItemEditor.ts`, used by the item panel,
+the tab and the sidebar view; an item has one edit running at a time across them. The menu is VS Code's own (`webview/context`), so its look,
+keyboard and screen reader support come with it. Each row and card names its item in `data-vscode-context`, and the list
+around them names the vault the rows are from, so a menu left open while the folder setting changes can't edit the same key
+in the new vault. Two things differ from the panel. The picker opens from the rows the tab has, since a read of a vault of
+600 items takes about a second; the item is still read again before a status, priority or assignee is written. And the new
+value comes from core's memory once the write returns (`AgentVaultHost.items()`), not from the watcher, which reads the
+vault again first. The page then knows it was the user's own edit, so a card may be scrolled to.
+
+- VS Code gives the keyboard back to a webview tab after a picker. After a modal question asked just as a picker closed, it
+  now and then gives it to the webview's outer frame, where no key reaches the page, so the tab takes it again then
+  (`EditFrom.focus`).
+- The same happens after a picker closed within about 270 ms of opening (SA-525, VS Code 1.151.1). The outer frame checks
+  every 250 ms whether it has the keyboard. When it says "no" just before the picker closes, the message arrives after VS Code
+  has given the keyboard back, and stops it from being passed on to the page 50 ms later. Pickers closed around such a check
+  lost it in 10 of 96 tries.
+- So an item's panel takes the keyboard again once the user has chosen, and after Escape by a key binding on the context
+  `claudeSessions.vaultItemPicker`, as the sidebar's rows have (below). A picker closed any other way, such as by a click
+  elsewhere, brings nothing back. The binding runs a command of the extension: VS Code's own, run in the same instant, comes
+  before that message and still lost it (3 of 120 quick Escapes; then 0 of 120).
+- Chromium clears a page's focused element when an element outside the page takes the focus: a picker, a question, or a plain
+  input added to the workbench by script, with no VS Code code involved. It stays cleared when the page gets the keyboard back.
+  After a switch to another window and back it is kept. So `media/vaultPage.js` and `media/vaultItem.js` (SA-525) each
+  remember their last control and focus it again on the window's `focus` event.
+- A key that closed a picker or question can still be down then, and its repeats go to that control. So the item panel ignores
+  a repeated Enter, Space or Escape on a control it was not pressed on.
+- macOS has no key for the right-click menu, so the page turns Shift+F10 into the same menu event there. Not tried on a Mac.
+
+**The same menu on the sidebar's rows (SA-513).** One set of commands serves both lists: the `webview` in a command's argument
+says which one the menu was in. The shared parts are `src/vaultRowMenu.ts` and `media/vaultRowMenu.js`.
+
+- VS Code closes the menu before it opens the picker, so the picker has nothing to give the keyboard back to when it closes,
+  and VS Code gives it to the editor area. In the tab that is the tab itself; from a side bar the keyboard is lost. So the
+  view is focused once the user has chosen, before anything is asked or written, and again after a question.
+- Not after a question that came late, once the user had gone to the editor (SA-539): VS Code gives the keyboard back there by
+  itself (12 of 12 tries). It does not do so reliably for the view (lost in 24 of 60), so the call can't just go. The page says
+  when it gets and loses the keyboard, and `EditFrom.left` is asked just before the question shows.
+- The view's own menu and pickers take the keyboard from the page too, and that is not leaving: a question closes them, and
+  VS Code then gives the keyboard to nobody (`BODY`). The page says when it lost it to its menu, and `RowPickers.open` tells
+  of a picker. A picker closed by a click in the editor counts as leaving. A menu closed by one does not: nothing tells the
+  page or the extension, so the view takes the keyboard after the question.
+- The Command Palette and Go to File, opened from the view with F1, Ctrl+P or Ctrl+Shift+P (Cmd on a Mac), count as the menu
+  does: the page sees the key before it loses the keyboard. A user who goes to the editor from there is taken back to the view.
+- Not handled, and rare: the palette opened with a key the user has set, and pickers opened from the view's title menu or from
+  an item's panel. The page can't see those, so a late question that closes one leaves the keyboard on `BODY`.
+- An extension is not told why a picker closed. Focusing the view after every picker took the keyboard back from an editor
+  the user had just clicked (6 of 6 tries), so Escape has a key binding instead: it closes the picker and focuses the view.
+- That binding goes by the context `claudeSessions.vaultRowPicker`, on only while such a picker or box shows (`RowPickers`).
+  VS Code keeps a context after the extension host is gone, so it is also switched off when the extension stops and starts.
+- Only Escape is bound. Shift+Escape, or a key the user bound to close pickers, leaves the keyboard in the editor area.
+- The Sessions view does the same for what its cards' menu opens (SA-528). Both views use `ViewKeyboard` and `RowPickers`
+  (`src/rowPickers.ts`) and `media/viewKeyboard.js`, each with its own context and key binding, since the command a binding runs
+  is fixed in `package.json`. The view goes down to the pickers as an optional argument (`MenuView`), so the same pickers opened
+  from the palette or a transcript do nothing of this. VS Code's menu takes the focus off the card, so `media/sidebar.js`
+  remembers the card (`menuOf`) and focuses it when the page gets the keyboard back.
+- Which of a ready item's two rows has the keyboard: the one in the section the menu was opened in, else the one in its status
+  group, else the one in Ready, else the row beside it as in the tab. A change on disk goes by the same order.
+
+**Dragging a card to another column (SA-518; user, in chat, 2026-12-22).** Section 5.3's "if a board is wanted later" is
+now built, for the status only; ranking within a column is SA-527. The drag is `media/vaultTabDrag.js`, with pointer events
+rather than HTML5 drag and drop: a redraw during an HTML5 drag loses the event that ends it, and Playwright makes HTML5
+drag events itself, so the tests would not have run the real thing. What follows from that:
+
+- The page is told nothing once the pointer leaves it, even with the pointer captured. A release outside it is seen when the
+  pointer comes back with no button pressed, and scrolling at an edge stops 1.5 s after the last movement.
+- The host's messages wait while a card is dragged and are then drawn in order (`cardMoves`), so a drop lands on what was
+  shown. The host checks the status the card had when it was picked up against the disk (`ItemEdit.move`). The write itself
+  then loads the vault again, and a change in that gap is written over if the workflow allows the move, as with the menu.
+- A dropped card is drawn in its new column before it is saved, unlike an edit from the menu, but always marked as being
+  saved. Only the page knows it, so a page that loads again shows what is on disk. The host sends every key in core's order
+  (`TabBoard.order`), which gives the card the place it will keep.
+
 ## 1. Summary
 
 - **The desktop UI does not show what the user reviews most.** The React renderer has no ready set, no
@@ -147,7 +236,7 @@ or already covered by VS Code or the desktop app.
 |---|---|---|---|
 | Ready set (not in the desktop app) | none | **Must** | A section at the top of the items view: `sessionStart`'s ready rows in work order, with what each is waiting on hidden behind a count |
 | Items by status: board columns (`Board.tsx`) or the backlog table (`BacklogTable.tsx`, `App.tsx`) | 548, 145 | **Must** (the grouping), **nice** (the board's layout) | The items view groups rows by status (in progress, in review, blocked, todo; done and disregard collapsed), with a project filter and a text filter, as the sessions list does |
-| Board drag and drop (dnd-kit): status change across columns, rank within one | in `Board.tsx` | **Nice** | Status changes through a picker first; drag later if wanted (section 5.3) |
+| Board drag and drop (dnd-kit): status change across columns, rank within one | in `Board.tsx` | **Nice** | Status changes through a picker first; drag later if wanted (section 5.3). The status part was added in SA-518 |
 | Backlog tree (parent and child, collapse), bulk bar (`BulkBar.tsx`) | 261 | **Nice** | Children are shown in the item panel; bulk edit later |
 | Item detail, read (`ItemDetail.tsx`): summary, fields, description, children, linked from, attachments | 1,240 | **Must** | An editor panel per item: fields as chips, description through `markdown-it`, children and backlinks as rows that open their item |
 | Dependencies and dependents (not in the desktop app) | none | **Must** | Two rows of keys with status, in the panel and on the item's row as a "waiting on N" chip |

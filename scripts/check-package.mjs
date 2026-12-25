@@ -24,6 +24,10 @@ export const REQUIRED = [
   'README.md',
   'LICENSE',
   'dist/extension.js',
+  // What a session's agent-vault entry starts (src/vaultServerMain.ts).
+  'dist/vaultServerMain.js',
+  // The PROTOCOL.md of a vault SessionsAI creates (src/vaultCreate.ts).
+  'templates/agent-vault/PROTOCOL.md',
   'node_modules/@vscode/codicons/dist/codicon.css',
   'node_modules/@vscode/codicons/dist/codicon.ttf',
 ];

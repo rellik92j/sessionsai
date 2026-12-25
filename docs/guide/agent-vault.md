@@ -4,9 +4,38 @@ An agent vault is a folder where agents keep track of their work: the tasks, who
 
 It is off until you turn it on.
 
+## Getting started: creating an agent vault
+
+If you have no agent vault yet, SessionsAI can create one. Click **Create Agent Vault…** in the [Agent Vault view](#the-agent-vault-view), which has the button while no vault folder is set, or run **SessionsAI: Create Agent Vault…** from the Command Palette at any time.
+
+1. **Pick a folder.** An empty folder becomes the vault. If the folder has files in it, even hidden ones, SessionsAI offers to create the vault in a new `agent-vault` folder inside it, so your files stay as they are.
+2. **Name the first project.** A project holds the work on one codebase or goal. Agents can add more later.
+3. **Give it a key**, 2 to 10 letters and digits, such as `APP`. Items are numbered with it: `APP-1`, `APP-2`.
+4. **Check what will be made, and click Create.** Nothing is created or changed before that, so you can leave at any step.
+
+The new vault has the project and a `PROTOCOL.md`: the rules agents follow in the vault, such as how to claim an item and what to write before they stop. That file is yours. Change it to fit how you work; SessionsAI never writes to it again.
+
+SessionsAI then sets `claudeSessions.agentVault.folder` to the vault, and offers to give it to the sessions it starts. Click **Turn On** to do that. It is the same as step 2 of [Turning it on](#turning-it-on), and nothing is turned on without the click.
+
+### The vault's history
+
+A new vault is a Git repository of its own, in which every change is a commit signed with your Git name. That is where [an item's history](#an-items-history) comes from, and how a wrong change can be looked up and taken back. If Git has no name and email set, SessionsAI asks for them and keeps them for this vault only.
+
+To make no repository, click **Create Without History** instead of **Create**. The vault works the same, but it keeps no history. Without Git installed, a new vault keeps no history either. To start one later, run `git init` in the vault's folder; agents' sessions commit to it from the next one you start. Git needs a name and an email address for that (`git config user.name` and `git config user.email`). Without them nothing is committed, though agents are still told that every change is.
+
+### Folders a vault can't go in
+
+SessionsAI changes nothing in these, and lets you pick another folder:
+
+- **A folder in a Git repository.** Every change to the vault would commit your unfinished work in that repository too.
+- **A folder that is already an agent vault.** SessionsAI offers **Use This Vault**, which only sets the folder setting.
+- **A vault with no `PROTOCOL.md`**, since it may be your personal vault, and a folder inside another vault.
+
+If Git itself started VS Code, such as to write a commit message, SessionsAI may refuse to create a vault at all, since Git would then use that repository for it. Close VS Code, open it yourself, and try again. A vault you already have still works then, and its changes go only to its own repository.
+
 ## Turning it on
 
-1. Set `claudeSessions.agentVault.folder` to your agent vault's folder: the one with `PROTOCOL.md` at its root.
+1. Set `claudeSessions.agentVault.folder` to your agent vault's folder: the one with `PROTOCOL.md` at its root. If you have none, [create one](#getting-started-creating-an-agent-vault).
 2. Turn on `claudeSessions.agentVault.giveToSessions`.
 
 The switch covers both tools: turning it on gives the server to the Claude Code sessions and the Copilot CLI sessions SessionsAI starts.
@@ -24,6 +53,17 @@ And so does every Copilot CLI process SessionsAI starts:
 This was tested with Copilot CLI 1.0.123. SessionsAI gives Copilot CLI the server with its `--additional-mcp-config` option, and names a new session with `--session-id`, and it does not check your Copilot CLI's version first. An older Copilot CLI without those options fails to start once the switch is on: update Copilot CLI, or turn the switch off.
 
 Sessions you continue in the Claude Code extension's own chat, or in VS Code Chat, do not get it.
+
+## The vault's rules
+
+If the vault has a `PROTOCOL.md`, every session given the server is told to read it before it first writes to the vault. Sessions not given the server are told nothing, and neither is a session given a vault with no `PROTOCOL.md`. One exception: a `copilot` you type later in a terminal that SessionsAI opened with the server is told as well, though it doesn't have the server.
+
+- **Claude Code** gets the file's full path from the vault server. The file is usually outside the session's folder, so in **Ask me** and **Accept edits** Claude asks before it reads it. In **Plan** and **Auto** it reads it without asking, and with **Decline prompts** the read is refused unless your Claude Code settings allow it.
+- **Copilot CLI** is told to get the text from the vault server, with its `vault_get_protocol` tool, since in Chat here Copilot can't read a file outside the session's folder. In Chat here it can use the server's tools, this one included, only with **Allow all tools**.
+
+For Copilot CLI, SessionsAI writes a short instructions file in its own storage and adds that folder to the `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` variable of the processes it gives the server. If you set that variable yourself, in your environment or in VS Code's `terminal.integrated.env` settings, your folders stay and come first. A shell profile that sets it replaces SessionsAI's value in a terminal, so the session isn't told there.
+
+A Claude Code session that already used the vault before it could be told may not hear of the rules until its conversation is compacted. Start a new session if it matters. A Copilot CLI session is told the next time SessionsAI starts it.
 
 ## What it replaces
 
@@ -58,12 +98,93 @@ The **Agent Vault** view sits in the SessionsAI side bar under **Sessions**. It 
 - Type in the filter box to show only the items whose key, summary, assignee, labels or category contain every word you type. **Esc** clears it. With more than one project, chips under the box show one project or several, as the source chips in **Sessions** do. Items in archived projects are not shown.
 - The view follows the vault as agents write to it, so you don't need to refresh it. An update keeps your place: the row you were on keeps the keyboard focus, even when it moves to another group, and the list doesn't jump. When you come back to the view from an item's panel, the focus is back on the row you opened.
 - Click a row, or press **Enter** on it, to open the item in its own panel (see below). The arrow keys move between rows, and **Left** and **Right** close and open a group.
+- Right-click a row to change its item without opening it (see [Changing an item from its row or card](#changing-an-item-from-its-row-or-card)).
+- The table icon in the view's title opens the whole vault in an editor tab (see [The vault in an editor tab](#the-vault-in-an-editor-tab)).
 
 If no folder is set, the view offers **Pick Vault Folder…**, which opens a folder picker and saves the folder you choose in your user settings, and **Open Setting**, to type the path instead. If the folder isn't a vault, the view says why and offers **Open Setting**. If the vault could not be opened, it shows the error with **Retry**. If some files in the vault could not be read, a line at the top says how many.
 
+## The vault in an editor tab
+
+To see every item of the vault in one wide list, click the table icon in the **Agent Vault** view's title, or run **SessionsAI: Open Agent Vault in an Editor Tab** from the Command Palette. Both show once a vault folder is set. VS Code shows a view's title icons only while the view is open, so with the view collapsed, use the command. There is one such tab in a window: opening it again brings it to the front.
+
+The tab opens as a list. **List** and **Cards** at its top change between that and [the items as cards](#the-items-as-cards).
+
+The columns are **Key**, **Type**, **Summary**, **Status**, **Priority**, **Due**, **Assignee**, **Category** and **Updated**, which says how long ago the item last changed. An open item whose due date has passed is overdue: its date is red, with a warning icon. A done or disregarded item never is. An item that waits on others has the **waiting on N** chip after its summary, and a ready item has **Start a Worker** at the end of its row.
+
+- **Sort:** click a column's heading to sort by it, click it again to sort the other way, and a third time to go back to the vault's own order. **Updated** starts with the newest, and **Due** with the earliest date. **Type**, **Status** and **Priority** sort in their usual order, such as highest to lowest, not alphabetically. Items with nothing in the column come last, whichever way you sort.
+- **Group by:** the tab opens grouped by **Status**, like the view. Sorting then works inside each group, and sorting by **Status** turns the groups around. **Parent** puts each item under its parent, and sorts the items under one parent among themselves. **None** is one plain list.
+- **Done and disregarded items:** grouped by status, **Done** and **Disregard** start collapsed. Otherwise these items are hidden until you click **Show done and disregarded**. If a filter also matches hidden ones, a line says how many, with **Show**.
+- **Filter:** the filter box and the project chips work as they do in the view, and the tab has [more filters](#filtering-by-type-reporter-and-start-date). Grouped by **Parent**, an item that shows keeps the parents above it. A parent that doesn't match the filter, or is done, is dimmed: it shows for context and isn't counted.
+- **Open an item:** click its row, or press **Enter** on it. The arrow keys, **Home**, **End**, **Page Up** and **Page Down** move between rows. **Left** and **Right** close and open a group or a parent, and **Tab** goes from a ready row to its **Start a Worker** button.
+- **Change an item:** right-click its row. See [Changing an item from its row or card](#changing-an-item-from-its-row-or-card).
+
+In a narrow tab, Type, Status and Priority show only their icons, and Assignee only the role. Hover over one for its name. In a very narrow tab the list scrolls sideways.
+
+The tab follows the vault as agents write to it and keeps your place, sort and filter. It reads the vault only while it is showing. When you come back to it from another tab, it shows the rows it had, with "Updating…", until it has read the vault again. Closing the tab forgets the sort, grouping and filters. If there is no vault to show, the tab says why, with the same buttons as the view.
+
+### Filtering by type, reporter and start date
+
+The vault's editor tab has these filters beside the project chips, for the list and the cards alike:
+
+- **Type:** click **Epic**, **Story**, **Task**, **Bug** or **Subtask** to show only that type, and another to show it too. Click one again to stop showing it. With none chosen, every type shows. Only the types your vault has are offered.
+- **Reporter:** pick a name to show only what that person or agent asked for. Names that differ only in capital letters count as one. The list isn't there if no item has a reporter.
+- **Hide later:** hides items in **To Do** whose start date is after today. They come back by themselves on that day. An item that is already in progress, in review or blocked still shows, whatever its start date.
+
+An item has to match every filter you set, the text and the projects included. While any is on, the count reads like "3 of 40 items", with **Clear Filters** beside it to clear them all. If nothing matches, the tab says the filters are why. If the last item of a type or reporter you chose goes from the vault, that choice is dropped.
+
+### The items as cards
+
+Click **Cards** at the top of the vault's editor tab to see the items as cards, in one column per status: **To Do**, **In Progress**, **In Review**, **Blocked**, **Done** and **Disregard**. The columns and the order of the cards in them are the same as on the vault app's board.
+
+A card shows the item's key, type, priority, summary, assignee, due date and labels, and the **waiting on N** chip if it waits on others. An overdue item's date has a warning icon, as in the list. A card names two labels; hover over the **+N** after them for the rest. A ready item's card has a green edge, a **Ready** chip and the **▷** button, which starts a worker on it.
+
+- **Columns:** **Done** and **Disregard** start collapsed, showing how many items they hold. Click a column's heading to open or collapse it. The list's groups are not affected.
+- **Lane per project:** with more than one project, this button gives each project's cards a lane of their own, under the project's name. A collapsed column then says in each lane how many items it holds there.
+- **Filter:** the filters are the list's own, and keep what you chose when you change between the two. Each column's number counts the items that match.
+- **Open an item:** click its card, or press **Enter** on it. **Up** and **Down** move through a column, up to its heading, where **Enter** opens or collapses the column. **Left** and **Right** go to the column beside it: to the card level with yours, or to the heading if there is no card there. **Home**, **End**, **Page Up** and **Page Down** move within the column, and **Tab** goes from a ready card to its **▷** button.
+- **Change an item:** right-click its card. See [Changing an item from its row or card](#changing-an-item-from-its-row-or-card).
+- **Change its status:** drag its card to another column. See [Dragging a card to another column](#dragging-a-card-to-another-column).
+
+In a narrow tab the columns keep their width and scroll sideways.
+
+When an agent changes an item, its card moves to its new column and the cards stay scrolled where you left them. The card you were on keeps the keyboard focus. Changing between **List** and **Cards**, filtering, or changing the lanes brings that card back into view.
+
+### Dragging a card to another column
+
+Drag a card to another column to change its item's status:
+
+- The column a drop would go to is outlined. The columns the vault's workflow doesn't allow from the item's status are dimmed and take no drop. With a lane per project, so are the other projects' lanes.
+- A column's heading takes a drop too, which is how you drop on a collapsed column.
+- To reach a column or heading that is out of view, hold the card near an edge of the cards and they scroll. They stop if you hold it still for a moment, and go on when you move it. The mouse wheel works as well.
+- Press **Escape** to cancel, or let go anywhere else. Nothing is changed.
+
+The card moves at once, faded and marked **Saving…** until the vault has the new status. If you drop it on a collapsed column, it stays where it was until then. You can drag other cards meanwhile. If saving takes more than five seconds, a notification says so. If the change can't be saved, the card goes back and a warning says why.
+
+Agents' changes that arrive while you drag show once you let go. If an agent changed the status of the very item you are dragging, nothing is written over it: the card goes to the agent's status, and a warning says so.
+
+You can't drag a card up or down to change its place in a column. From the keyboard, change the status with **Change Status…** in the card's menu.
+
+### Changing an item from its row or card
+
+In the **Agent Vault** view and in the vault's editor tab, right-click a row or card to change its item without opening it:
+
+- **Open Item** opens the item's panel, as a click does.
+- **Change Status…** offers the moves the vault's workflow allows from the item's status.
+- **Change Priority…**, **Assign…** and **Labels…** open the same lists as in the item's panel, and work as [Editing an item](#editing-an-item) describes.
+
+From the keyboard, press **Shift+F10** or the **Menu** key on a row or card.
+
+The row or card shows the new value once it is saved, and keeps the keyboard focus if it moves to another group or column. If it no longer shows, because it went into a collapsed **Done** or no longer matches the filter, the focus goes to the next one in its group or column. With none left there, it goes to the group's heading. If nothing matches the filter any more, it goes to the filter box.
+
+In the **Agent Vault** view, a ready item has a row in **Ready** and one in its status group. The focus stays in the section you opened the menu in, if the item is still there. Otherwise it goes to the item's row in its status group.
+
+**Escape** in a list or box opened from the view closes it and brings the focus back to the row. SessionsAI has a key binding of its own for this, which you can see under **Escape** in VS Code's Keyboard Shortcuts. It applies only while such a list or box is open. If you click somewhere else instead, the focus stays where you clicked.
+
+If the change can't be saved, a warning says why and the item stays as it was.
+
 ## The item panel
 
-Each vault item opens in an editor tab of its own, for reading and reviewing. Open one by clicking a row in the **Agent Vault** view, or run **SessionsAI: Open Agent Vault Item…** from the Command Palette and type its key, such as `SA-123` (any case). The command shows once a vault folder is set. If the item's panel is already open, its tab comes to the front.
+Each vault item opens in an editor tab of its own, for reading and reviewing. Open one by clicking a row in the **Agent Vault** view or [the vault's editor tab](#the-vault-in-an-editor-tab), or [search for it](#finding-an-item). If the item's panel is already open, its tab comes to the front.
 
 From top to bottom, the panel shows:
 
@@ -74,6 +195,7 @@ From top to bottom, the panel shows:
 - **Children** and **Linked from**: the item's subtasks, and other items that link to it.
 - **Links** and **Attachments**.
 - **Comments**, oldest first, each with its author and time. Earlier HANDOFFs are marked **HANDOFF (earlier)**.
+- **History**, closed until you click its title: [what changed, and when](#an-items-history).
 
 Click any related item to open its panel. Click a section's title to collapse it. Links open this way:
 
@@ -84,9 +206,34 @@ Click any related item to open its panel. Click a section's title to collapse it
 
 The panel follows the item as agents write to it. If the item is deleted or moved to another project, the panel says it is no longer in the vault. The panel reads the vault only while its tab is showing.
 
+### An item's history
+
+Click **History** at the bottom of the panel to see how the item has changed, newest change first. Each entry says when the change was made and what it changed, such as `Status: To do → In progress`. Long values are shortened, and an edited description shows only how many lines were added and removed.
+
+- **Show Older Changes** adds 25 more, up to the latest 100.
+- A new change appears at the top while the section is open, and what you were reading stays where it is.
+- An added comment names its author. Other changes don't say who made them, because the vault doesn't record it.
+
+The history comes from the vault's Git repository. If the vault isn't in one, or that repository ignores its folder, the section says that no history is kept. If the history can't be read, it says why and offers **Try Again**.
+
+## Finding an item
+
+To find any item of the vault from anywhere in VS Code, run **SessionsAI: Open Agent Vault Item…** from the Command Palette. The command shows once a vault folder is set, and works with no vault view open. Type to narrow the list, and press **Enter** or click a row to open that item's panel.
+
+- **By words:** an item shows if every word you type is in its key or its summary, in any order and any case. Descriptions and comments aren't searched.
+- **By key:** type a full key, such as `sa-123`, and that item comes first.
+- **Order:** open items come before done and disregarded ones. In each, keys that start with what you typed come first, then the items changed most recently.
+- **Archived projects:** their items are left out, as in the vault's views. Type an item's full key to open one anyway. Its row says **archived project**.
+
+Each row shows the item's key and summary, and under them its status and project.
+
+If no vault view is open, the vault has to be read first, which can take a few seconds in a large one. You can type meanwhile. If you press **Enter** on a full key, the item opens as soon as the vault has been read. Later in the same window, the list starts with the items it last had while the vault is read again.
+
+To open the search with a key of your own, choose one for **SessionsAI: Open Agent Vault Item…** in VS Code's **Keyboard Shortcuts** editor. It has none by default.
+
 ## Editing an item
 
-You can change an item from its panel. Each change is written to the vault straight away, the same way an agent's change is, and the item's other fields are left as they are.
+You can change an item from its panel, and its status, priority, assignee and labels also [from its row or card](#changing-an-item-from-its-row-or-card). Each change is written to the vault straight away, the same way an agent's change is, and the item's other fields are left as they are.
 
 - **Status:** click the status chip. The list offers only the moves the vault's workflow allows from the item's current status. For example, a to-do item can't go straight to In review.
 - **Priority:** click the priority chip and pick one.
@@ -98,16 +245,20 @@ You can change an item from its panel. Each change is written to the vault strai
 
 If the vault refuses a change, the panel shows the vault's reason.
 
+When a list or question closes, the keyboard is back on the field you opened it from, or in the text you were typing. If you removed the label you opened the list from, it goes to **Labels…** or **Add label…**.
+
 ### When an agent changes the item at the same time
 
 The vault belongs to the agents, and they may write to an item while you edit it. The panel tries not to overwrite their changes by accident:
 
 - If the item's status changes while the status list is open, nothing is written, and the list opens again with the moves from the new status.
-- If the priority or assignee changes while you choose, the panel asks before it replaces it.
+- If the priority or assignee changes while you choose, you are asked before it is replaced.
 - If the summary or description changes while you edit it, your draft stays, and the new text on disk is shown under the editor. **Save** then asks before it overwrites the new text.
 - An agent's change arriving while you type never clears what you have typed. A draft also survives switching to another tab and back.
 
 If the vault folder setting changes while one of these lists or questions is open, the edit is refused and a warning says so. Nothing is written to either vault.
+
+Text you are typing stays in the panel when the folder setting changes, and the new vault can have an item with the same key. A line under the box then says which vault you started the text in. **Save** or **Comment** asks before it writes the text to the item in the new vault. **Cancel** writes nothing and keeps your text, so you can copy it or set the folder back.
 
 Writes to the vault take turns. While an agent is writing, your change waits for it to finish. If that takes more than a second, a notification says the change is still being saved. If the vault stays busy for 30 seconds, nothing is written and the panel says why, with what to do if nothing is writing. A program that stopped in the middle of a write holds your change up for 15 seconds at most.
 
@@ -133,7 +284,7 @@ Only ready items have the button. When you start a worker, SessionsAI reads the 
 
 **The folder.** The worker runs in the repo the item's project works in. SessionsAI takes that from `claudeSessions.agentVault.projects`. A project that isn't in it, or whose folder is gone, is asked for: pick one of the workspace's folders, a folder that sessions on this project's items ran in, or **Choose a folder…**. Afterwards SessionsAI offers **Remember**, which saves the folder, and the agent, for that project.
 
-**The agent.** The session starts as a Claude Code agent (`claude --agent`), picked from the agents in that folder's `.claude/agents/` and your own `~/.claude/agents/`. The list starts on the agent saved for the project, or else on the only agent whose name ends in `worker`. Pick **Default (no agent)** to start with none: the session is then told to follow the vault's `PROTOCOL.md`. A folder with no agents starts with no agent and no question.
+**The agent.** The session starts as a Claude Code agent (`claude --agent`), picked from the agents in that folder's `.claude/agents/` and your own `~/.claude/agents/`. The list starts on the agent saved for the project, or else on the only agent whose name ends in `worker`. Pick **Default (no agent)** to start with none: the session's first message then gives the full path of the vault's `PROTOCOL.md` and says to follow it. If the vault has no `PROTOCOL.md`, the message names no file. In a terminal on Windows, where `claude` can be a script, see [When `claude` is a script on Windows](continuing-sessions.md#when-claude-is-a-script-on-windows). A folder with no agents starts with no agent and no question.
 
 **The first message** names the item: claim this item and no other, stop without changing anything if it is already assigned, and work it through to an open pull request.
 
@@ -147,7 +298,11 @@ Claude Code finds the repo's agents from the worktree, but it doesn't load the r
 
 ### Removing a worker's worktree
 
-Once a worker's item is **Done** or **Disregard**, SessionsAI offers to remove the worktree it made for that worker. Click **Remove** in the message to remove it, **Review…** to choose which ones to remove, or **Don't Ask Again** to stop the offers, which turns `claudeSessions.agentVault.offerWorkerWorktreeRemoval` off. Each worktree is offered once per VS Code window, and only while the Agent Vault view is open. You can also remove them at any time with **SessionsAI: Remove Finished Worker Worktrees…**, from the Command Palette or the Agent Vault view's **…** menu. It lists the worktrees that can go, all ticked. Removing one with a large `node_modules` can take a few minutes; a notification stays up until it is done.
+Once a worker's item is **Done** or **Disregard**, SessionsAI offers to remove the worktree it made for that worker. Click **Remove** in the message to remove it, **Review…** to choose which ones to remove, or **Don't Ask Again** to stop the offers, which turns `claudeSessions.agentVault.offerWorkerWorktreeRemoval` off. Each worktree is offered once per VS Code window, and only while the Agent Vault view is open. You can also remove them at any time with **SessionsAI: Remove Finished Worker Worktrees…**, from the Command Palette or the Agent Vault view's **…** menu. It lists the worktrees that can go, ticked, except any made by an older version (see below). Removing one with a large `node_modules` can take a few minutes; a notification stays up until it is done.
+
+Only the item in the vault the worker was started from counts. If you switch to another vault folder, a worktree made for the first vault's item is kept until you switch back, even if the other vault has a finished item with the same key. SessionsAI knows a vault by its folder, so it can't tell if you put a different vault in the same folder. If you have moved or deleted that vault folder, remove the worktree yourself with `git worktree remove`.
+
+Older versions didn't note which vault a worktree was made for, so SessionsAI can't tell whether its item is finished. It never offers such a worktree in a message. **SessionsAI: Remove Finished Worker Worktrees…** lists it unticked, marked **status not known**, once it passes the checks below: check its item yourself, then tick it to remove it.
 
 Nothing is removed until you click. SessionsAI checks each worktree again just before it removes it, and keeps any worktree that:
 
@@ -160,16 +315,25 @@ Nothing is removed until you click. SessionsAI checks each worktree again just b
 - is locked (`git worktree lock`);
 - is open in a SessionsAI tab, a running terminal or the workspace, or holds a session that was active in the last hour. Only the tabs, terminals and folders of the VS Code window you are in count, so look in your other windows first.
 
-Two cases it can't get right. An open pull request is missed when its branch was pushed under another name and the worktree has since moved off the pushed commits, for example by amending them; the pushed commits stay on the remote. And when several commits were squashed into one and their remote branch is gone, the worktree is kept, since their subject lines are nowhere on the remote: remove it yourself with `git worktree remove`.
+In two cases it misses an open pull request, so the worktree can be removed (the pushed commits stay on the remote):
 
-When a worktree is kept, SessionsAI writes the reason to its **SessionsAI Chat** output. A worktree is removed with `git worktree remove`, never forced. Its branch is kept. If git can't delete the whole folder, for example because `node_modules` in it is a link to another folder, SessionsAI says so and leaves the rest for you to delete. SessionsAI only removes worktrees it made itself when it started a worker. Other worktrees, including any made before this feature, are never touched.
+- its branch was pushed under another name, and the worktree has since moved off the pushed commits, for example by amending them;
+- the worktree is on a detached HEAD whose commit is already merged, and the same remote branch then got more commits and a second pull request.
+
+In three cases it keeps a worktree whose work is finished:
+
+- **Several commits were squashed into one and their remote branch is gone.** Their subject lines are nowhere on the remote. Remove the worktree yourself with `git worktree remove`.
+- **The remote's default branch has another name than `main`, `master`, `dev` or `develop`, and your repo doesn't know it is the default.** SessionsAI then can't tell that the work is merged, and an open pull request on any later branch keeps the worktree. Run `git remote set-head origin -a` in the repo once to fix it.
+- **The worktree is exactly at the latest commit of a main branch that has an open pull request itself**, such as one from `dev` into `main`. It is kept until that pull request closes, or the branch moves on and your repo has fetched it.
+
+When a worktree is kept, SessionsAI writes the reason to its **SessionsAI Chat** output. A worktree is removed with `git worktree remove`, never forced. Its branch is kept. If git can't delete the whole folder, for example because `node_modules` in it is a link to another folder, SessionsAI says so and leaves the rest for you to delete. The same goes for a removal that was interrupted, for example because the computer shut down: git may still list that worktree, and `git worktree prune` clears the entry once you have deleted the folder. SessionsAI only removes worktrees it made itself when it started a worker. Other worktrees, including any made before this feature, are never touched.
 
 SessionsAI doesn't look for these two things, and they go with a removed worktree, so copy or commit them first if you need them:
 
 - **Gitignored files**, such as `node_modules`, a `.env` file, or a separate clone inside an ignored folder. A repo you made with `git init` inside a tracked folder goes too.
 - **Commits you left behind on a detached HEAD.** If you commit with no branch checked out and then check out something else, reset or amend, only the worktree's own reflog still has the old commit, and that is deleted with the worktree. Commits made on a branch stay in that branch's reflog.
 
-If a worker never starts because its tab closed first, its new worktree is removed straight away, but only while it still holds nothing but the commit it was made on.
+If a worker never starts because its tab closed first, its new worktree is removed straight away, but only while it still holds nothing but the commit it was made on. If that takes more than a second, a notification shows until it is done.
 
 ## Sessions and items
 

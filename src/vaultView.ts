@@ -1,18 +1,21 @@
 import { randomBytes } from 'crypto';
 import * as vscode from 'vscode';
-import type { VaultSnapshot } from '../vendor/vault/host.cjs';
+import type { Item, VaultSnapshot } from '../vendor/vault/host.cjs';
 import { e2eRecord } from './e2eEnv';
 import { reduceMotionClass, reduceMotionSetting } from './motion';
+import { RowPickers, ViewKeyboard } from './rowPickers';
 import { hoverDelayAttr } from './tooltips';
 import type { AgentVaultHost, Disposable, VaultHostState } from './vaultHost';
-import { buildVaultView, VaultViewModel } from './vaultItems';
+import type { PickOp, VaultItemEditor } from './vaultItemEditor';
+import { buildVaultView, snapshotWith, VaultViewModel, ViewSnapshot } from './vaultItems';
+import { CREATE_VAULT_COMMAND } from './vaultCreateCommand';
+import { OPEN_VAULT_ITEM_COMMAND, VaultRowMenu } from './vaultRowMenu';
 import { VAULT_FOLDER_SETTING } from './vaultServer';
+import { editedWords } from './vaultTabModel';
 import { START_WORKER_COMMAND } from './vaultWorker';
 
 /** The setting the view's no-vault states open. */
 export const VAULT_FOLDER_SETTING_ID = `claudeSessions.${VAULT_FOLDER_SETTING}`;
-/** Opens an item's panel (SA-435): a row's key, or with none, a key typed into an input box. */
-export const OPEN_VAULT_ITEM_COMMAND = 'claudeSessions.vault.openItem';
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -43,13 +46,16 @@ export function revealVaultViewOnFirstFolder(
   return true;
 }
 
-/** What the page is told about the vault: not open (and why), opening, or open with the rows. */
+/**
+ * What the page is told about the vault: not open (and why), opening, or open with the rows. `root` is the folder of the
+ * vault the rows are from, which a row's menu gives back.
+ */
 export type VaultPageState =
   | { kind: 'none'; reason: string }
   | { kind: 'refused'; reason: string }
   | { kind: 'failed'; message: string }
   | { kind: 'opening' }
-  | { kind: 'open'; model: VaultViewModel };
+  | { kind: 'open'; root: string; model: VaultViewModel };
 
 /** The page's state for a host state that is not open. */
 export function pageStateFor(state: VaultHostState): VaultPageState {
@@ -65,10 +71,107 @@ export function pageStateFor(state: VaultHostState): VaultPageState {
   }
 }
 
+/** Why a host state that is not open is not, for the end of a warning. */
+export function notOpenReason(state: VaultHostState): string {
+  return state.kind === 'refused' ? state.reason : state.kind === 'failed' ? state.message : 'it is still opening.';
+}
+
+// ---------- what the view and the vault's editor tab (SA-496) share ----------
+
+/** The folders a vault page loads its files from. */
+export const vaultPageRoots = (extensionUri: vscode.Uri): vscode.Uri[] => [
+  vscode.Uri.joinPath(extensionUri, 'node_modules', '@vscode', 'codicons', 'dist'),
+  vscode.Uri.joinPath(extensionUri, 'media'),
+];
+
+/**
+ * A vault page: the view's look, tooltips, filters and shared page code (media/vaultPage.js), then its own `styles` and
+ * `scripts` from media/.
+ */
+export function vaultPageHtml(webview: vscode.Webview, extensionUri: vscode.Uri, page: { styles: string[]; scripts: string[] }): string {
+  const nonce = randomBytes(16).toString('base64');
+  const csp = [
+    "default-src 'none'",
+    `style-src ${webview.cspSource}`,
+    `font-src ${webview.cspSource}`,
+    `script-src 'nonce-${nonce}'`,
+  ].join('; ');
+  const [codicons, media] = vaultPageRoots(extensionUri);
+  const uri = (base: vscode.Uri, file: string) => webview.asWebviewUri(vscode.Uri.joinPath(base, file));
+  const style = (href: vscode.Uri) => `<link rel="stylesheet" href="${href}">`;
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="${csp}">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+${[uri(codicons, 'codicon.css'), ...['vault.css', ...page.styles, 'tooltip.css'].map((f) => uri(media, f))].map(style).join('\n')}
+</head>
+<body class="${reduceMotionClass()}"${hoverDelayAttr()}>
+<div id="app"></div>
+${['tooltip.js', 'vaultFilter.js', 'vaultPage.js', 'vaultRowMenu.js', ...page.scripts].map((f) => `<script nonce="${nonce}" src="${uri(media, f)}"></script>`).join('\n')}
+</body>
+</html>`;
+}
+
+/** Does what a vault page's message asks for: open an item, start a worker, or one of the not-open states' buttons. */
+export function handleVaultPageMessage(msg: any, host: Pick<AgentVaultHost, 'folderChanged'>, log: (line: string) => void): void {
+  switch (msg?.type) {
+    case 'open':
+      void vscode.commands.executeCommand(OPEN_VAULT_ITEM_COMMAND, msg.key);
+      break;
+    case 'startWorker':
+      // The key is only which item was clicked: the command reads it fresh and refuses one that is not ready (SA-438).
+      if (typeof msg.key === 'string' && msg.key) {
+        void vscode.commands.executeCommand(START_WORKER_COMMAND, msg.key);
+      }
+      break;
+    case 'openSetting':
+      void vscode.commands.executeCommand('workbench.action.openSettings', VAULT_FOLDER_SETTING_ID);
+      break;
+    case 'pickFolder':
+      void pickVaultFolder(log);
+      break;
+    case 'createVault':
+      void vscode.commands.executeCommand(CREATE_VAULT_COMMAND);
+      break;
+    case 'retry':
+      host.folderChanged();
+      break;
+  }
+}
+
+/**
+ * Pick vault folder… (SA-452): a folder picker that writes the chosen folder to the setting, in the user settings
+ * (it is machine-scoped). The setting's change then reopens the view on it, as a typed path would.
+ */
+async function pickVaultFolder(log: (line: string) => void): Promise<void> {
+  try {
+    const picked = await vscode.window.showOpenDialog({
+      canSelectFolders: true,
+      canSelectFiles: false,
+      canSelectMany: false,
+      openLabel: 'Use as Agent Vault',
+      title: 'Pick the folder of your agent vault',
+    });
+    const folder = picked?.[0]?.fsPath;
+    if (!folder) {
+      return;
+    }
+    await vscode.workspace.getConfiguration('claudeSessions').update(VAULT_FOLDER_SETTING, folder, vscode.ConfigurationTarget.Global);
+  } catch (err) {
+    log(`Agent vault view: ${message(err)}`);
+    void vscode.window.showErrorMessage(`The agent vault folder could not be set: ${message(err)}`);
+  }
+}
+
 /**
  * The Agent Vault view (SA-434), in SessionsAI's activity bar container beside Sessions: the ready set, then the items
  * by status. It holds the agent vault open (`AgentVaultHost.acquire()`) only while it is visible, so a collapsed or
  * hidden view loads nothing and watches nothing.
+ *
+ * A row's menu (SA-513) is the vault tab's, with the same commands (vaultRowMenu.ts). The row changes when the write has
+ * returned, from what core then has in memory.
  */
 export class VaultView implements vscode.WebviewViewProvider {
   static readonly viewId = 'claudeSessions.vault';
@@ -77,12 +180,34 @@ export class VaultView implements vscode.WebviewViewProvider {
   private hold: Disposable | undefined;
   /** Bumped by each post, so a slower earlier one never overwrites a later one. */
   private posts = 0;
+  /** The vault as the page shows it now, and its folder; undefined when it shows none. */
+  private shown: { root: string; snapshot: ViewSnapshot } | undefined;
+  private readonly keyboard: ViewKeyboard;
+  private readonly menu: VaultRowMenu;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly host: AgentVaultHost,
+    /** What runs the edits, shared with the vault's tab and the item panels, and what the Escape key binding goes by. */
+    edits: { editor: VaultItemEditor; pickers: RowPickers },
     private readonly log: (line: string) => void = () => undefined,
   ) {
+    this.keyboard = new ViewKeyboard({
+      id: VaultView.viewId,
+      visible: () => !!this.view?.visible,
+      pickers: edits.pickers,
+      log: (line) => log(`Agent vault view: ${line}`),
+    });
+    this.menu = new VaultRowMenu({
+      host,
+      editor: edits.editor,
+      list: {
+        showEdited: (root, op, item) => this.showEdited(root, op, item),
+        focus: () => this.keyboard.focus(),
+        left: () => this.keyboard.left(),
+        pickers: this.keyboard,
+      },
+    });
     host.onDidChangeState(() => void this.post());
     host.onChanged((snapshot) => void this.post(snapshot));
   }
@@ -90,21 +215,21 @@ export class VaultView implements vscode.WebviewViewProvider {
   resolveWebviewView(view: vscode.WebviewView): void {
     this.view = view;
     this.pageReady = false;
-    const codicons = vscode.Uri.joinPath(this.extensionUri, 'node_modules', '@vscode', 'codicons', 'dist');
-    const media = vscode.Uri.joinPath(this.extensionUri, 'media');
-    view.webview.options = { enableScripts: true, localResourceRoots: [codicons, media] };
-    view.webview.html = this.html(view.webview, codicons, media);
+    view.webview.options = { enableScripts: true, localResourceRoots: vaultPageRoots(this.extensionUri) };
+    view.webview.html = vaultPageHtml(view.webview, this.extensionUri, { styles: [], scripts: ['viewKeyboard.js', 'vault.js'] });
     view.webview.onDidReceiveMessage((msg) => this.onMessage(msg));
     view.onDidChangeVisibility(() => {
       // Hidden, the page is gone (no retainContextWhenHidden) and comes back with a new `ready`.
       if (!view.visible) {
         this.pageReady = false;
+        this.shown = undefined;
       }
       this.syncHold();
     });
     view.onDidDispose(() => {
       this.view = undefined;
       this.pageReady = false;
+      this.shown = undefined;
       this.syncHold();
     });
     this.syncHold();
@@ -125,6 +250,42 @@ export class VaultView implements vscode.WebviewViewProvider {
     }
   }
 
+  /** One of `VAULT_ROW_MENU`'s commands, on a row here. */
+  menuCommand(what: PickOp | 'open', arg: unknown): Promise<void> {
+    if (what === 'open') {
+      this.keyboard.menuClosed();
+    }
+    return this.menu.command(what, arg);
+  }
+
+  /** The page's state for the open vault in `root`, as it is in `snapshot`. */
+  private openState(root: string, snapshot: ViewSnapshot): VaultPageState {
+    const { host } = this;
+    return { kind: 'open', root, model: buildVaultView(snapshot, host.ready(), (key) => host.dependencies(key), host.rules()) };
+  }
+
+  /** Shows the vault as an edit from a row left it. Called while the edit still holds the vault, so core answers from memory. */
+  private showEdited(root: string, op: PickOp, item: Item): void {
+    const { host, view, shown } = this;
+    if (!view || !this.pageReady || shown?.root !== root || host.state.kind !== 'open' || host.state.root !== root) {
+      return;
+    }
+    try {
+      const snapshot = snapshotWith(shown.snapshot, host.items(), host.rules());
+      const state = this.openState(root, snapshot);
+      this.shown = { root, snapshot };
+      this.send(view, state, { key: item.key, say: editedWords(op, item) });
+    } catch (err) {
+      // The edit is saved all the same, and the change on disk redraws the view.
+      this.log(`Agent vault view: ${message(err)}`);
+    }
+  }
+
+  private send(view: vscode.WebviewView, state: VaultPageState, edited?: { key: string; say: string }): void {
+    view.description = state.kind === 'open' ? `${state.model.ready.length} ready` : undefined;
+    void view.webview.postMessage({ type: 'state', state, ...(edited ? { edited } : {}) });
+  }
+
   private async post(snapshot?: VaultSnapshot): Promise<void> {
     const view = this.view;
     if (!view || !this.pageReady) {
@@ -132,16 +293,16 @@ export class VaultView implements vscode.WebviewViewProvider {
     }
     const n = ++this.posts;
     let state: VaultPageState;
+    let shown: VaultView['shown'];
     if (this.host.state.kind === 'open') {
+      const { root } = this.host.state;
       try {
         const snap = snapshot ?? (await this.host.snapshot());
         if (n !== this.posts || this.host.state.kind !== 'open') {
           return;
         }
-        state = {
-          kind: 'open',
-          model: buildVaultView(snap, this.host.ready(), (key) => this.host.dependencies(key), this.host.rules()),
-        };
+        state = this.openState(root, snap);
+        shown = { root, snapshot: snap };
       } catch (err) {
         if (n !== this.posts || this.host.state.kind !== 'open') {
           return;
@@ -152,8 +313,8 @@ export class VaultView implements vscode.WebviewViewProvider {
     } else {
       state = pageStateFor(this.host.state);
     }
-    view.description = state.kind === 'open' ? `${state.model.ready.length} ready` : undefined;
-    void view.webview.postMessage({ type: 'state', state });
+    this.shown = shown;
+    this.send(view, state);
   }
 
   private onMessage(msg: any): void {
@@ -162,76 +323,12 @@ export class VaultView implements vscode.WebviewViewProvider {
         this.pageReady = true;
         void this.post();
         break;
-      case 'open':
-        void vscode.commands.executeCommand(OPEN_VAULT_ITEM_COMMAND, msg.key);
+      case 'keyboard':
+        this.keyboard.onMessage(msg);
         break;
-      case 'startWorker':
-        // The key is only which item was clicked: the command reads it fresh and refuses one that is not ready (SA-438).
-        if (typeof msg.key === 'string' && msg.key) {
-          void vscode.commands.executeCommand(START_WORKER_COMMAND, msg.key);
-        }
-        break;
-      case 'openSetting':
-        void vscode.commands.executeCommand('workbench.action.openSettings', VAULT_FOLDER_SETTING_ID);
-        break;
-      case 'pickFolder':
-        void this.pickFolder();
-        break;
-      case 'retry':
-        this.host.folderChanged();
+      default:
+        handleVaultPageMessage(msg, this.host, this.log);
         break;
     }
-  }
-
-  /**
-   * Pick vault folder… (SA-452): a folder picker that writes the chosen folder to the setting, in the user settings
-   * (it is machine-scoped). The setting's change then reopens the view on it, as a typed path would.
-   */
-  private async pickFolder(): Promise<void> {
-    try {
-      const picked = await vscode.window.showOpenDialog({
-        canSelectFolders: true,
-        canSelectFiles: false,
-        canSelectMany: false,
-        openLabel: 'Use as Agent Vault',
-        title: 'Pick the folder of your agent vault',
-      });
-      const folder = picked?.[0]?.fsPath;
-      if (!folder) {
-        return;
-      }
-      await vscode.workspace.getConfiguration('claudeSessions').update(VAULT_FOLDER_SETTING, folder, vscode.ConfigurationTarget.Global);
-    } catch (err) {
-      this.log(`Agent vault view: ${message(err)}`);
-      void vscode.window.showErrorMessage(`The agent vault folder could not be set: ${message(err)}`);
-    }
-  }
-
-  private html(webview: vscode.Webview, codicons: vscode.Uri, media: vscode.Uri): string {
-    const nonce = randomBytes(16).toString('base64');
-    const csp = [
-      "default-src 'none'",
-      `style-src ${webview.cspSource}`,
-      `font-src ${webview.cspSource}`,
-      `script-src 'nonce-${nonce}'`,
-    ].join('; ');
-    const uri = (base: vscode.Uri, file: string) => webview.asWebviewUri(vscode.Uri.joinPath(base, file));
-    return `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="${csp}">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="stylesheet" href="${uri(codicons, 'codicon.css')}">
-<link rel="stylesheet" href="${uri(media, 'vault.css')}">
-<link rel="stylesheet" href="${uri(media, 'tooltip.css')}">
-</head>
-<body class="${reduceMotionClass()}"${hoverDelayAttr()}>
-<div id="app"></div>
-<script nonce="${nonce}" src="${uri(media, 'tooltip.js')}"></script>
-<script nonce="${nonce}" src="${uri(media, 'vaultFilter.js')}"></script>
-<script nonce="${nonce}" src="${uri(media, 'vault.js')}"></script>
-</body>
-</html>`;
   }
 }

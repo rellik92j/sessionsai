@@ -4,12 +4,26 @@ import type {
   LinkRow,
   LinkType,
   Priority,
+  ProjectSummary,
   RelatedItems,
   Status,
   VaultService,
   VaultSnapshot,
 } from '../vendor/vault/host.cjs';
-import type { boardColumns, classifyOpen, isClosed, isHandoff, PRIORITIES, STATUSES, TRANSITIONS } from '../vendor/vault/rules.cjs';
+import type {
+  backlogOrder,
+  boardColumns,
+  boardLanes,
+  classifyOpen,
+  isClosed,
+  isHandoff,
+  ITEM_TYPES,
+  PRIORITIES,
+  STATUSES,
+  TRANSITIONS,
+  visibleBoardStatuses,
+} from '../vendor/vault/rules.cjs';
+import { ItemHistory, readItemHistory } from './vaultHistory';
 import { FolderProbe, vaultFolderProblem, vaultFolderState, VaultFolderState } from './vaultServer';
 import { buildLinkIndex, LinkIndex } from './vaultSessionLinks';
 
@@ -33,7 +47,14 @@ export interface VaultRules {
   STATUSES: typeof STATUSES;
   /** The priorities, highest first (the item panel's priority picker, SA-436). */
   PRIORITIES: typeof PRIORITIES;
+  /** The item types, from epic to subtask (the vault tab's Type column, SA-496). */
+  ITEM_TYPES: typeof ITEM_TYPES;
+  /** Parents followed by their children, siblings in the order given (the vault tab's Parent grouping, SA-496). */
+  backlogOrder: typeof backlogOrder;
   boardColumns: typeof boardColumns;
+  /** The desktop app's board, in one lane or one per project, and its columns' order (the vault tab's cards, SA-497). */
+  boardLanes: typeof boardLanes;
+  visibleBoardStatuses: typeof visibleBoardStatuses;
   isClosed: typeof isClosed;
   /**
    * Whether a comment is a HANDOFF, by core's own rule (the item panel's pinned handoff, the transcript's vault chip).
@@ -117,8 +138,8 @@ export function syncedRootsFromEnv(env: NodeJS.ProcessEnv): string[] {
   return roots;
 }
 
-/** What the host calls that older todo-vault releases lack (both came in v0.13.0). */
-const NEEDED_METHODS = ['close', 'getDependencies'] as const;
+/** What the host calls that older todo-vault releases lack (`refresh` came in v0.14.0, the others in v0.13.0). */
+const NEEDED_METHODS = ['close', 'getDependencies', 'refresh'] as const;
 
 /** The most items one `VaultService.listItems` call returns; core refuses a larger limit. */
 const PAGE = 500;
@@ -139,13 +160,13 @@ function listEvery(service: VaultService, filter: { project?: string; ready?: bo
   }
 }
 
-/**
- * The snapshot with every item. Core's own `items` stops at 500 (todo-vault 0.13.0, SA-481), so they are read again
- * with `listEvery` and replace it whole, never added to it: a release whose snapshot has them all changes nothing here.
- */
-const withEveryItem = (service: VaultService, snapshot: VaultSnapshot): VaultSnapshot => ({ ...snapshot, items: listEvery(service) });
-
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/**
+ * Of the `errors` a snapshot or a refresh reports, the one that says `items/` itself could not be listed, if any. Core
+ * then keeps the items it had, so none of them is known to be as it is on disk.
+ */
+export const itemsUnlisted = (errors: readonly string[]): string | undefined => errors.find((e) => e.startsWith('items:'));
 
 /**
  * One per window. A view holds it with `acquire()` while it needs the vault and disposes that when it stops; the
@@ -167,6 +188,10 @@ export class AgentVaultHost {
   /** Branch -> items, for the sessions' links (SA-437): built when the vault opens and on every change, dropped when it closes. */
   private linkIdx: LinkIndex | undefined;
   private readonly linkListeners = new Set<() => void>();
+  /** Reads of an item's history under way: each runs git in the vault's folder, so `stop()` waits for them. */
+  private readonly historyReads = new Set<Promise<unknown>>();
+  /** The projects of the snapshot last received, while the vault is open. */
+  private projectList: readonly ProjectSummary[] = [];
 
   constructor(private readonly deps: AgentVaultHostDeps) {}
 
@@ -260,17 +285,26 @@ export class AgentVaultHost {
 
   // ------------------------------------------------------------------ reads
 
-  /** The whole vault, every item in it, re-read from disk, queued behind any write in flight. */
+  /**
+   * The whole vault, every item in it (todo-vault 0.13.1 on; before, core stopped at 500), as it is on disk, queued
+   * behind any write in flight. Core reads again only the files that changed (0.14.0), and an unchanged item is the same
+   * object in every snapshot, so nothing in one may be changed in place. Fails if the vault is let go of meanwhile, so
+   * it never answers for one no longer open.
+   */
   snapshot(): Promise<VaultSnapshot> {
     const service = this.open();
-    return service.snapshot().then((snapshot) => {
-      if (this.service !== service) {
-        // Let go of while it was being read, so its items can no longer be listed. `open()` says why, if none is open.
-        this.open();
-        throw new Error('The agent vault was closed while it was being read.');
-      }
-      return withEveryItem(service, snapshot);
-    });
+    return this.whileOpen(service, service.snapshot());
+  }
+
+  /** What `read`, a read of `service`, gives, unless that vault was let go of meanwhile. */
+  private async whileOpen<T>(service: VaultService, read: Promise<T>): Promise<T> {
+    const result = await read;
+    if (this.service !== service) {
+      // `open()` says why, if none is open.
+      this.open();
+      throw new Error('The agent vault was closed while it was being read.');
+    }
+    return result;
   }
 
   /**
@@ -279,6 +313,20 @@ export class AgentVaultHost {
    */
   ready(project?: string): Item[] {
     return listEvery(this.open(), { ...(project ? { project } : {}), ready: true });
+  }
+
+  /**
+   * Every item, in the order `snapshot()` has them, as core last had them in memory: this window's own writes included,
+   * and nothing read from disk.
+   */
+  items(): Item[] {
+    return listEvery(this.open());
+  }
+
+  /** Every project, archived ones (`hidden`) included, as of the last change to the vault; nothing is read from disk. */
+  projects(): readonly ProjectSummary[] {
+    this.open();
+    return this.projectList;
   }
 
   /** The item, or undefined for a key that names nothing. */
@@ -321,13 +369,45 @@ export class AgentVaultHost {
   }
 
   /**
-   * The item as it is on disk now, with the whole vault: `snapshot()` re-reads every file, queued behind any write in
-   * flight. The item panel's edits (SA-436) check against this just before they write. `item` is undefined for a key
-   * that names nothing.
+   * The item as it is on disk now, for the check just before a write (SA-436). Brings the whole vault in memory up to
+   * date with the disk, queued behind any write in flight, without the git status a snapshot asks for (SA-526). `item` is
+   * undefined for a key that names nothing. Core reports most of what it could not read rather than failing: this fails
+   * when `items/` could not be listed or `<key>.md` could not be read, so such an item is not taken for a deleted one, nor
+   * an old copy for the one on disk. An item in a file of another name (`foo.md`) that can't be read does come back
+   * undefined, as if deleted: its key is not known then.
    */
-  async fresh(key: string): Promise<{ item: Item | undefined; items: Item[] }> {
-    const snap = await this.snapshot();
-    return { item: snap.items.find((i) => i.key === key), items: snap.items };
+  async fresh(key: string): Promise<{ item: Item | undefined }> {
+    const service = this.open();
+    const { errors } = await this.whileOpen(service, service.refresh());
+    const unlisted = itemsUnlisted(errors);
+    if (unlisted) {
+      throw new Error(`The agent vault could not be read. ${unlisted}`);
+    }
+    const own = `${path.join('items', `${key}.md`)}: `;
+    const unread = errors.find((e) => e.startsWith(own));
+    if (unread) {
+      throw new Error(`${key} is in the agent vault, but its file could not be read. ${unread}`);
+    }
+    return { item: this.item(key) };
+  }
+
+  /**
+   * The item's latest `limit` changes from the vault's git history (SA-520), not queued behind writes. Undefined when
+   * the vault was closed, or another one opened, before the answer came, or when the key names nothing.
+   */
+  async history(key: string, limit: number): Promise<ItemHistory | undefined> {
+    const service = this.open();
+    const item = this.item(key);
+    if (this.current.kind !== 'open' || !item) {
+      return undefined;
+    }
+    const read = readItemHistory(service, this.current.root, item, limit, () => this.service === service);
+    this.historyReads.add(read);
+    try {
+      return await read;
+    } finally {
+      this.historyReads.delete(read);
+    }
   }
 
   /** An attachment's stored path as an absolute path (core resolves one stored inside the vault against its folder). */
@@ -423,6 +503,9 @@ export class AgentVaultHost {
 
   private setState(next: VaultHostState): void {
     this.current = next;
+    if (next.kind !== 'open') {
+      this.projectList = [];
+    }
     if (next.kind !== 'open' && this.linkIdx) {
       this.setLinks(undefined);
     }
@@ -452,6 +535,7 @@ export class AgentVaultHost {
     const service = this.service;
     this.service = undefined;
     await service?.close();
+    await Promise.allSettled([...this.historyReads]);
   }
 
   private async apply(reopen: boolean): Promise<void> {
@@ -485,8 +569,9 @@ export class AgentVaultHost {
     await this.stop();
     try {
       this.service = this.createService();
-      const snapshot = withEveryItem(this.service, await this.service.open(root));
+      const snapshot = await this.service.open(root);
       this.deps.log(`Agent vault: opened ${root}.`);
+      this.projectList = snapshot.projects;
       this.setState({ kind: 'open', root });
       this.setLinks(snapshot);
     } catch (err) {
@@ -515,11 +600,11 @@ export class AgentVaultHost {
     });
     // Nothing here attaches files, so no copy can happen; this is the second guard for when something does.
     service.useSyncedRoots(syncedRootsFromEnv(this.deps.env ?? process.env));
-    service.onChanged((changed) => {
+    service.onChanged((snapshot) => {
       if (this.current.kind !== 'open') {
         return;
       }
-      const snapshot = withEveryItem(service, changed);
+      this.projectList = snapshot.projects;
       this.setLinks(snapshot);
       for (const l of [...this.changeListeners]) {
         try {

@@ -21,7 +21,7 @@ const { WorkerStarter } = require('../out/vaultWorkerStart');
 // ---------- texts ----------
 
 test('the prompt names the item and says to claim it, not the first ready one', () => {
-  const p = workerPrompt('DEMO-12', 'Add a "thing"', true);
+  const p = workerPrompt('DEMO-12', 'Add a "thing"', { hasAgent: true, protocol: '/v/PROTOCOL.md' });
   assert.match(p, /^Work DEMO-12: "Add a \\"thing\\""\./);
   assert.match(p, /Claim this item, not the first ready one\./);
   assert.match(p, /already assigned to another agent when you check, stop without changing anything/);
@@ -30,10 +30,37 @@ test('the prompt names the item and says to claim it, not the first ready one', 
   assert.doesNotMatch(p, /PROTOCOL\.md/);
 });
 
-test('with no agent the prompt points at the vault protocol instead of a role file', () => {
-  const p = workerPrompt('DEMO-1', 'x', false);
-  assert.match(p, /PROTOCOL\.md/);
-  assert.doesNotMatch(p, /role file/);
+const CLAIM = [
+  'Work DEMO-1: "x".',
+  'Claim this item, not the first ready one.',
+  'If it is already assigned to another agent when you check, stop without changing anything and report that.',
+  'If you lose the claim on verify, delete your branch and stop.',
+  'Do not pick another item.',
+].join(' ');
+const END = 'through to an open PR and in_review, then end with your final report.';
+
+test('with an agent the prompt says to follow the role file, word for word as before SA-530', () => {
+  assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: true }), `${CLAIM} Follow your role file ${END}`);
+});
+
+test("with no agent the prompt names the full path of the vault's PROTOCOL.md, unchanged (SA-530)", () => {
+  for (const file of [
+    '/home/me/vault/PROTOCOL.md',
+    'C:\\Users\\me\\agent vault\\PROTOCOL.md',
+    '\\\\server\\share\\vault\\PROTOCOL.md',
+    "/v/it's & (a) [b](c) #1 *x* _y_ $HOME %TEMP% ! ; <z>/PROTOCOL.md",
+  ]) {
+    assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: false, protocol: file }), `${CLAIM} Follow the agent vault's rules in \`${file}\` ${END}`);
+  }
+});
+
+test('a path with backticks is in a longer fence, so the code span still holds all of it', () => {
+  const p = workerPrompt('DEMO-1', 'x', { hasAgent: false, protocol: '/v/a`b``c/PROTOCOL.md' });
+  assert.ok(p.includes(' ```/v/a`b``c/PROTOCOL.md``` '), p);
+});
+
+test('with no agent and no PROTOCOL.md the prompt names no file', () => {
+  assert.equal(workerPrompt('DEMO-1', 'x', { hasAgent: false }), `${CLAIM} Take it ${END}`);
 });
 
 test('the session name is the key and summary, cut to 60 characters', () => {
@@ -144,6 +171,7 @@ test('a start is recent for 15 minutes', () => {
 // ---------- the flow ----------
 
 const REPO = path.resolve('/code/repo');
+const VAULT = path.resolve('/agent vaults/my vault');
 
 /** A WorkerStarter with fakes; `opts` changes what they answer. Returns it with what each fake was asked. */
 function harness(opts = {}) {
@@ -170,6 +198,10 @@ function harness(opts = {}) {
     setProjects: async (v) => void calls.setProjects.push(v),
     setGiveToSessions: async (on) => void calls.setGive.push(on),
     isDirectory: (p) => (opts.dirs ?? [REPO]).includes(p),
+    isFile: (p) => (opts.protocolFiles ?? [path.join(VAULT, 'PROTOCOL.md')]).includes(p),
+    vaultFolder: () => (typeof opts.vault === 'function' ? opts.vault(calls) : 'vault' in opts ? opts.vault : VAULT),
+    realFolder: (p) => (opts.realFolder ? opts.realFolder(p) : p),
+    terminalRefusal: (agent, repo, text) => (assert.equal(repo, REPO), (calls.refusalFor = [...(calls.refusalFor ?? []), agent]), (calls.refusalText = text), opts.refusal?.(agent)),
     readFile: (p) => files[p],
     folderCandidates: () => opts.candidates ?? [],
     agents: async (folder) => ((calls.agentsFor = [...(calls.agentsFor ?? []), folder]), opts.agents) ?? [{ name: 'demo-worker', scope: 'project' }, { name: 'reviewer', scope: 'project' }],
@@ -229,7 +261,7 @@ test('a ready item with a remembered folder and agent starts in a new worktree w
   assert.match(calls.inform[0].m, /Started a worker on DEMO-2 as demo-worker/);
   assert.match(calls.inform[0].m, /A hook .* with a relative command won't run there/);
   assert.deepEqual(calls.inform[0].actions, [], 'nothing to remember');
-  assert.deepEqual(calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }], 'the worktree is recorded (SA-459)');
+  assert.deepEqual(calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }], 'the worktree is recorded (SA-459), with the vault its item is in (SA-548)');
   assert.equal(calls.discarded, undefined);
 });
 
@@ -243,12 +275,12 @@ test('a start where nothing ran gives its worktree back; one whose message waits
   h = harness({ startOk: 'closed' });
   h.starter.deps.discardWorktree = async () => false;
   assert.equal(await h.starter.start('DEMO-2'), false);
-  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }]);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }]);
   // 'unsent': the tab is open with the first message in its box, so its worktree may still be used.
   h = harness({ startOk: false });
   assert.equal(await h.starter.start('DEMO-2'), false);
   assert.equal(h.calls.discarded, undefined);
-  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }]);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }]);
   // In the folder itself there is no worktree to give back or record.
   h = harness({ startOk: 'closed', settings: { worktree: false } });
   assert.equal(await h.starter.start('DEMO-2'), false);
@@ -256,6 +288,37 @@ test('a start where nothing ran gives its worktree back; one whose message waits
   h = harness({ settings: { worktree: false } });
   assert.equal(await h.starter.start('DEMO-2'), true);
   assert.equal(h.calls.made, undefined);
+});
+
+test('giving a worktree back shows a note only when it takes more than a moment, until it ends (SA-485)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = harness({ startOk: 'closed' });
+  const notes = [];
+  h.starter.deps.discarding = (title, done) => void notes.push({ title, done });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  t.mock.timers.tick(60_000);
+  assert.equal(notes.length, 0, 'a quick one shows nothing, then or later');
+
+  let finish;
+  const asked = new Promise((resolve) => {
+    h.starter.deps.discardWorktree = () => (resolve(), new Promise((r) => (finish = r)));
+  });
+  const started = h.starter.start('DEMO-2');
+  await asked;
+  await new Promise((r) => setImmediate(r));
+  t.mock.timers.tick(999);
+  assert.equal(notes.length, 0);
+  t.mock.timers.tick(1);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].title, /^Removing the worktree made for DEMO-2, whose worker never started/);
+  let ended = false;
+  void notes[0].done.then(() => (ended = true));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ended, false, 'the note stays while it runs');
+  finish(true);
+  assert.equal(await started, false);
+  await notes[0].done;
+  assert.equal(h.calls.made, undefined, 'removed, so never recorded');
 });
 
 test('an item assigned when read fresh is refused, naming the holder, and nothing is made', async () => {
@@ -284,6 +347,125 @@ test('a second start within 15 minutes asks first', async () => {
   assert.equal(await starter.start('DEMO-2'), false);
   assert.match(calls.ask[0].message, /started on DEMO-2 4 minutes ago and has not claimed it yet/);
   assert.equal(calls.start.length, 1);
+});
+
+test("another vault's item with the same key is not taken for the one just started (SA-547)", async () => {
+  let vault = VAULT;
+  const { starter, calls } = harness({ vault: () => vault });
+  assert.equal(await starter.start('DEMO-2'), true);
+  vault = path.join(path.dirname(VAULT), 'other-vault');
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.equal(calls.ask.length, 0, 'nothing was asked about the first vault');
+  assert.equal(calls.start.length, 2);
+  vault = VAULT;
+  assert.equal(await starter.start('DEMO-2'), false);
+  assert.match(calls.ask[0].message, /started on DEMO-2 less than a minute ago/);
+});
+
+test("a start under way in one vault does not stop another vault's item with the same key (SA-547)", async () => {
+  let vault = VAULT;
+  let release;
+  const h = harness({ vault: () => vault });
+  const start = h.starter.deps.start;
+  h.starter.deps.start = (how, o) => new Promise((resolve) => (release = () => resolve(start(how, o))));
+  const first = h.starter.start('DEMO-2');
+  while (!release) await new Promise((r) => setImmediate(r));
+  assert.equal(await h.starter.start('DEMO-2'), false, 'a double click starts one');
+  h.starter.deps.start = start;
+  vault = path.join(path.dirname(VAULT), 'other-vault');
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  release();
+  assert.equal(await first, true);
+  assert.equal(h.calls.ask.length, 0);
+});
+
+const CHANGED = 'Could not start a worker on DEMO-2: The agent vault folder changed while the worker was being started. No worker was started.';
+
+test('a start whose vault folder changes while the usage check runs stops, and starts nothing (SA-547)', async () => {
+  let vault = VAULT;
+  const h = harness({
+    vault: () => vault,
+    usage: () => {
+      vault = path.join(path.dirname(VAULT), 'other-vault');
+      return { limits: undefined };
+    },
+  });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.warn, [CHANGED]);
+  assert.equal(h.calls.start.length, 0);
+  assert.ok(!h.calls.git.some((g) => g.args[0] === 'worktree'), 'no worktree was made');
+  assert.equal(h.calls.made, undefined);
+  // No start was recorded, in either vault.
+  h.starter.deps.usage = undefined;
+  for (const v of [vault, VAULT]) {
+    vault = v;
+    assert.equal(await h.starter.start('DEMO-2'), true);
+  }
+  assert.deepEqual(h.calls.ask, []);
+});
+
+test("two starts on one key, the folder changed during the first's usage check: one worker, in the second's vault (SA-547)", async () => {
+  let vault = VAULT;
+  const waiting = [];
+  const h = harness({ vault: () => vault, usage: () => new Promise((resolve) => waiting.push(() => resolve({ limits: undefined }))) });
+  const reached = async (n) => {
+    while (waiting.length < n) await new Promise((r) => setImmediate(r));
+  };
+  const first = h.starter.start('DEMO-2');
+  await reached(1);
+  vault = path.join(path.dirname(VAULT), 'other-vault');
+  const second = h.starter.start('DEMO-2');
+  await reached(2);
+  for (const go of waiting) go();
+  assert.deepEqual(await Promise.all([first, second]), [false, true]);
+  assert.deepEqual(h.calls.warn, [CHANGED]);
+  assert.equal(h.calls.start.length, 1);
+  assert.equal(h.calls.git.filter((g) => g.args[0] === 'worktree').length, 1);
+});
+
+test("two starts on one key, the folder changed while the first's worktree is made: one worker, in the second's vault (SA-547)", async () => {
+  let vault = VAULT;
+  let release;
+  const h = harness({ vault: () => vault });
+  const git = h.starter.deps.git;
+  h.starter.deps.git = async (args, cwd) => {
+    const out = await git(args, cwd);
+    if (args[0] === 'worktree' && !release) await new Promise((resolve) => (release = resolve));
+    return out;
+  };
+  const first = h.starter.start('DEMO-2');
+  while (!release) await new Promise((r) => setImmediate(r));
+  vault = path.join(path.dirname(VAULT), 'other-vault');
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  release();
+  assert.equal(await first, false);
+  assert.equal(h.calls.start.length, 1);
+  assert.deepEqual(h.calls.warn, [CHANGED]);
+  assert.equal(h.calls.discarded.length, 1, "the first start's worktree is given back");
+  // Back in the first vault, no start is remembered.
+  vault = VAULT;
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.deepEqual(h.calls.ask, []);
+});
+
+test('a read that fails because the vault folder changed says so; any other failure keeps its own words (SA-547)', async () => {
+  let vault = VAULT;
+  let h = harness({
+    vault: () => vault,
+    fresh: () => {
+      vault = path.join(path.dirname(VAULT), 'other-vault');
+      throw new Error('synthetic read failure');
+    },
+  });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.warn, [CHANGED]);
+  h = harness({
+    fresh: () => {
+      throw new Error('synthetic read failure');
+    },
+  });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.warn, ['Could not start a worker on DEMO-2: synthetic read failure']);
 });
 
 // ---------- the usage warning (SA-460) ----------
@@ -375,7 +557,103 @@ test('with no agents found the session starts with no agent', async () => {
   const { starter, calls } = harness({ agents: [], settings: { projects: { DEMO: { folder: REPO } } } });
   assert.equal(await starter.start('DEMO-2'), true);
   assert.equal(calls.start[0].agent, undefined);
-  assert.match(calls.start[0].prompt, /PROTOCOL\.md/);
+  assert.ok(calls.start[0].prompt.includes(`\`${path.join(VAULT, 'PROTOCOL.md')}\``), calls.start[0].prompt);
+});
+
+test("a worker with no agent is told the PROTOCOL.md's path in Chat here and in a terminal, and of no file when there is none (SA-530)", async () => {
+  const none = { projects: { DEMO: { folder: REPO } } };
+  for (const startIn of ['chatHere', 'terminal']) {
+    // Default (no agent), picked where the folder has agents.
+    let h = harness({ settings: { ...none, startIn }, pick: (rows) => rows.find((r) => r.value === undefined) });
+    assert.equal(await h.starter.start('DEMO-2'), true);
+    assert.equal(h.calls.start[0].how, startIn);
+    assert.equal(h.calls.start[0].agent, undefined);
+    assert.ok(h.calls.start[0].prompt.includes(`rules in \`${path.join(VAULT, 'PROTOCOL.md')}\` through`), h.calls.start[0].prompt);
+    // A vault with no PROTOCOL.md, and one that closed meanwhile.
+    for (const opts of [{ protocolFiles: [] }, { vault: undefined }]) {
+      h = harness({ agents: [], settings: { ...none, startIn }, ...opts });
+      assert.equal(await h.starter.start('DEMO-2'), true);
+      assert.doesNotMatch(h.calls.start[0].prompt, /PROTOCOL|rules in|undefined/);
+    }
+  }
+});
+
+test('a terminal that cannot be given the agent starts nothing and changes nothing: no setting, no worktree (SA-532)', async () => {
+  const settings = { projects: { DEMO: { folder: REPO, agent: 'a&rem' } }, giveToSessions: false };
+  const opts = { agents: [{ name: 'a&rem', scope: 'project' }], refusal: (agent) => (agent === 'a&rem' ? 'Synthetic refusal' : undefined), ask: () => 'Turn It On and Start' };
+  let h = harness({ ...opts, settings: { ...settings, startIn: 'terminal' } });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.warn, ['Synthetic refusal']);
+  assert.deepEqual(h.calls.setGive, []);
+  assert.deepEqual(h.calls.ask, []);
+  assert.deepEqual(h.calls.git.filter((g) => g.args[0] !== 'rev-parse'), []);
+  assert.equal(h.calls.start.length, 0);
+  // The next start on the item is not "another" one.
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.ask, []);
+  // Chat here puts nothing through a script, so it is not asked.
+  h = harness({ ...opts, settings: { ...settings, startIn: 'chatHere' } });
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.equal(h.calls.refusalFor, undefined);
+  // An agent it can be given, and none.
+  for (const agent of ['demo-worker', undefined]) {
+    h = harness({ ...opts, agents: agent ? [{ name: agent, scope: 'project' }] : [], settings: { projects: { DEMO: { folder: REPO, agent } }, startIn: 'terminal' } });
+    assert.equal(await h.starter.start('DEMO-2'), true);
+    assert.deepEqual(h.calls.refusalFor, [agent]);
+    // Asked about the very name and message it then starts with (SA-535).
+    const { name, prompt } = h.calls.start[0];
+    assert.deepEqual(h.calls.refusalText, { name, prompt });
+  }
+});
+
+test('a vault folder changed while the worktree was made stops the start, and the worktree is given back (SA-547)', async () => {
+  // Before SA-547 this start went on, with the first vault's PROTOCOL.md in its message (SA-530).
+  const other = path.resolve('/agent vaults/other');
+  const h = harness({
+    agents: [],
+    settings: { projects: { DEMO: { folder: REPO } } },
+    vault: (calls) => (calls.git.some((g) => g.args[0] === 'worktree') ? other : VAULT),
+    protocolFiles: [path.join(VAULT, 'PROTOCOL.md'), path.join(other, 'PROTOCOL.md')],
+  });
+  const wt = path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123');
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.ok(h.calls.git.some((g) => g.args[0] === 'worktree'));
+  assert.deepEqual(h.calls.warn, [CHANGED]);
+  assert.equal(h.calls.start.length, 0);
+  assert.deepEqual(h.calls.discarded, [{ repo: REPO, dir: wt }]);
+  assert.equal(h.calls.made, undefined, 'given back, so never recorded');
+  // One that could not be removed is recorded, so it is offered later.
+  h.calls.git.length = 0;
+  h.starter.deps.discardWorktree = async () => false;
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.warn, [CHANGED, CHANGED]);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }]);
+  assert.deepEqual(h.calls.ask, [], 'no start was recorded');
+});
+
+test("a worktree is recorded with the vault's real folder as the start began, or as unresolved, never without one (SA-548)", async () => {
+  const wt = path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123');
+  const real = path.resolve('/agent vaults/real');
+  let leadsTo = real;
+  for (const kept of [false, true]) {
+    leadsTo = real;
+    // The link is pointed elsewhere while the start runs. `kept`: a start that ran nothing and could not give it back.
+    const h = harness({ realFolder: () => leadsTo, startOk: kept ? 'closed' : true, usage: () => ((leadsTo = path.resolve('/agent vaults/other')), { limits: undefined }) });
+    h.starter.deps.discardWorktree = async () => false;
+    await h.starter.start('DEMO-2');
+    assert.equal(h.calls.usage, 1);
+    assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: real }]);
+  }
+  const h = harness({ realFolder: () => undefined });
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT, vaultUnresolved: true }]);
+});
+
+test("a worker with an agent is not told of the vault's PROTOCOL.md", async () => {
+  const { starter, calls } = harness();
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.match(calls.start[0].prompt, /Follow your role file/);
+  assert.doesNotMatch(calls.start[0].prompt, /PROTOCOL/);
 });
 
 test('a folder that is not a git repo: Cancel starts nothing; Start in the Folder Itself starts there', async () => {

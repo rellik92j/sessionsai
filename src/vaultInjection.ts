@@ -7,12 +7,18 @@ import {
   agentVaultEntry,
   BUNDLED_MANIFEST_PATH,
   BUNDLED_SERVER_PATH,
+  COPILOT_INSTRUCTIONS_DIRS,
+  COPILOT_INSTRUCTIONS_FILE,
+  COPILOT_INSTRUCTIONS_TEXT,
+  copilotInstructionsDirs,
   EmbedVersion,
   GIVE_TO_SESSIONS_SETTING,
+  gitRepoOf,
   isMcpConfigFileName,
   mcpConfigFileName,
   mcpConfigJson,
   readEmbedVersion,
+  SERVER_MAIN_PATH,
   VAULT_FOLDER_SETTING,
   vaultFolderProblem,
   vaultFolderState,
@@ -80,6 +86,8 @@ export class VaultInjection {
   private readonly said = new Set<string>();
   /** The personal-vault question for a folder, asked once per window: its answer. */
   private readonly asked = new Map<string, Promise<boolean>>();
+  /** The folders that question was answered no for: they get no server in this window. */
+  private readonly declined = new Set<string>();
   private version?: EmbedVersion | null;
 
   constructor(
@@ -134,6 +142,7 @@ export class VaultInjection {
         ),
       ).then(async (choice) => {
         if (choice !== USE) {
+          this.declined.add(key);
           this.log(`Agent vault server: ${folder} was not confirmed, so no session gets it in this window.`);
           return false;
         }
@@ -157,16 +166,23 @@ export class VaultInjection {
     return this.version ?? undefined;
   }
 
+  /** The path a session starts the server with, and the first of the files it needs that is missing, if any. */
+  private serverFiles(): { serverPath: string; missing?: string } {
+    const [serverPath, bundled] = [SERVER_MAIN_PATH, BUNDLED_SERVER_PATH].map((p) => path.join(this.context.extensionUri.fsPath, p));
+    return { serverPath, missing: [bundled, serverPath].find((p) => !probe.isFile(p)) };
+  }
+
   /** The value for `folder`, which has passed the checks; undefined, after saying why, when the bundle is missing. */
   private build(folder: string, quiet = false): VaultInjectionValue | undefined {
-    const serverPath = path.join(this.context.extensionUri.fsPath, BUNDLED_SERVER_PATH);
-    if (!probe.isFile(serverPath)) {
-      this.sayOnce(`no-server`, `The bundled server is missing from the extension (${serverPath}).`, quiet);
+    const { serverPath, missing } = this.serverFiles();
+    if (missing) {
+      this.sayOnce(`no-server`, `The bundled server is missing from the extension (${missing}).`, quiet);
       return undefined;
     }
     const v = this.embedVersion();
+    const history = gitRepoOf(folder) !== undefined;
     return {
-      json: mcpConfigJson(agentVaultEntry({ execPath: process.execPath, serverPath, vaultDir: folder })),
+      json: mcpConfigJson(agentVaultEntry({ execPath: process.execPath, serverPath, vaultDir: folder, history })),
       record: { version: v?.version ?? 'unknown', ...(v?.sha ? { sha: v.sha } : {}), folder, at: Date.now() },
     };
   }
@@ -213,6 +229,25 @@ export class VaultInjection {
   }
 
   /**
+   * The folder file() would write in if a start now may get the server, for a check of the command line before anything
+   * is made (SA-535); undefined when it gets none, by the same rules as resolve() and build(). Asks, says and writes
+   * nothing, so a vault whose personal-vault question has no answer yet counts as one the start may get: a command line
+   * this folder can't go on is then refused without asking, though the start could go ahead if the answer were no.
+   */
+  fileFolder(): string | undefined {
+    const { on, folder } = this.settings();
+    const state = on ? vaultFolderState(folder, probe) : 'empty';
+    // A remembered Use It comes first, as in resolve(): another window may have given it after this one was told no.
+    const may = state === 'ok' || (state === 'no-protocol' && (this.personalOk(folder) || !this.declined.has(folderKey(folder))));
+    return may && !this.serverFiles().missing ? this.configDir() : undefined;
+  }
+
+  private configDir(): string | undefined {
+    const storage = this.context.globalStorageUri?.fsPath;
+    return storage ? path.join(storage, 'mcp') : undefined;
+  }
+
+  /**
    * For the terminal commands: the config written to a file under the extension's global storage (content-addressed,
    * so two windows never half-write one file a starting claude reads), after the personal-vault question if it is
    * due. Undefined when nothing is to be given.
@@ -243,12 +278,11 @@ export class VaultInjection {
   private write(r: VaultInjectionValue, sync: true): VaultConfigFile | undefined;
   private write(r: VaultInjectionValue): Promise<VaultConfigFile | undefined>;
   private write(r: VaultInjectionValue, sync = false): VaultConfigFile | undefined | Promise<VaultConfigFile | undefined> {
-    const storage = this.context.globalStorageUri?.fsPath;
-    if (!storage) {
+    const dir = this.configDir();
+    if (!dir) {
       this.log('Agent vault server: no global storage folder to write its config in.');
       return sync ? undefined : Promise.resolve(undefined);
     }
-    const dir = path.join(storage, 'mcp');
     const file = path.join(dir, mcpConfigFileName(r.json));
     const failed = (err: unknown) => {
       this.sayOnce('write', `Its config file could not be written: ${(err as Error).message}`);
@@ -303,6 +337,59 @@ export class VaultInjection {
       }
       return done;
     })();
+  }
+
+  /**
+   * The variables for a Copilot CLI process given `file`'s server, which tell its sessions to read the vault's rules
+   * (SA-523): COPILOT_INSTRUCTIONS_DIRS, with a folder under the extension's global storage after `own`, the value the
+   * process would have had. Undefined for a vault with no PROTOCOL.md, as the server's own instructions then say nothing
+   * of one either, and, logged, when the folder can't be given: the process still gets the server.
+   */
+  copilotEnv(file: VaultConfigFile, own: string | undefined): Record<string, string> | undefined {
+    const storage = this.context.globalStorageUri?.fsPath;
+    if (!storage || !probe.isFile(path.join(file.record.folder, 'PROTOCOL.md'))) {
+      return undefined;
+    }
+    const not = 'Agent vault server: this Copilot CLI process is not told of the vault\'s PROTOCOL.md.';
+    const dir = path.join(storage, 'copilot-instructions');
+    const dirs = copilotInstructionsDirs(own, dir);
+    if (dirs === undefined) {
+      this.log(`${not} The path ${dir} has a comma, which separates folders in ${COPILOT_INSTRUCTIONS_DIRS}.`);
+      return undefined;
+    }
+    try {
+      this.writeInstructions(path.join(dir, COPILOT_INSTRUCTIONS_FILE));
+    } catch (err) {
+      this.log(`${not} Its instructions file could not be written: ${(err as Error).message}`);
+      return undefined;
+    }
+    return { [COPILOT_INSTRUCTIONS_DIRS]: dirs };
+  }
+
+  /** Writes the instructions file unless it is there as it should be. Renamed into place, so no session reads half of it. */
+  private writeInstructions(file: string): void {
+    const current = () => {
+      try {
+        return readFileSync(file, 'utf8') === COPILOT_INSTRUCTIONS_TEXT;
+      } catch {
+        return false;
+      }
+    };
+    if (current()) {
+      return;
+    }
+    mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
+    try {
+      writeFileSync(tmp, COPILOT_INSTRUCTIONS_TEXT, 'utf8');
+      renameSync(tmp, file);
+    } catch (err) {
+      rmSync(tmp, { force: true });
+      // Another window may have written it first.
+      if (!current()) {
+        throw err;
+      }
+    }
   }
 
   /** Removes older config files: the server's path or the folder changed since they were written. */

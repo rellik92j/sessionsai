@@ -251,8 +251,15 @@ test('a prompt that starts with a skill leaves the pending part by the text its 
     rec('rec-1', { promptId: 'prompt-1', type: 'user', message: { role: 'user', content: echoed }, permissionMode: 'default', promptSource: 'sdk' }),
     rec('rec-2', { type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Base directory for this skill: C:\\work\\.claude\\skills\\intake-scaffold\n\nMake folders.' }] }, isMeta: true, sourceToolUseID: 'toolu-0' }),
   ].join('\n');
-  // Read before the replay: the record's text is not the text typed, so nothing matches it yet.
-  assert.equal(live.forget(log + '\n'), false);
+  // Read before the replay, on a chat of its own: the record's tags say which message it is, so it does not show twice
+  // until the replay (SA-533). The replay then names nothing else.
+  const early = new LiveChat();
+  early.addUser(typed, false);
+  early.addUser(typed, true);
+  assert.equal(early.forget(log + '\n'), true);
+  assert.deepEqual(early.pieces.map((p) => p.queued), [true], 'the queued one stays');
+  early.apply({ type: 'user', message: { role: 'user', content: echoed }, session_id: sessionId, parent_tool_use_id: null, uuid: 'rec-1', timestamp: new Date().toISOString(), isReplay: true });
+  assert.equal(early.pieces[0].uuid, undefined);
   // The replay echoes the record's text, and names a uuid the log does not have.
   live.apply({ type: 'user', message: { role: 'user', content: echoed }, session_id: sessionId, parent_tool_use_id: null, uuid: 'replay-1', timestamp: new Date().toISOString(), isReplay: true });
   const message = { id: 'msg-1', role: 'assistant', content: [{ type: 'text', text: 'Folders made.' }] };
@@ -1689,8 +1696,8 @@ test('question answers: Other text, joined multi-select labels, and picks that d
   const { live } = askCard();
   const questions = live.pendingPermissions()[0].questions;
   assert.deepEqual(questionAnswers(questions, [{ options: [], other: '  Green, please ' }, { options: [2], other: 'Plums' }]), {
-    [ASK_COLOUR]: 'Green, please',
-    [ASK_FRUIT]: 'Cherry, Plums',
+    answers: { [ASK_COLOUR]: 'Green, please', [ASK_FRUIT]: 'Cherry, Plums' },
+    skipped: [],
   });
   for (const bad of [
     undefined,
@@ -1706,11 +1713,50 @@ test('question answers: Other text, joined multi-select labels, and picks that d
     [{ options: [], other: '   ' }, { options: [0] }],
     [{ options: [], other: 'x'.repeat(MAX_ANSWER_CHARS + 1) }, { options: [0] }],
     [null, { options: [0] }],
+    // Skipped has to be said outright, and not of a question that was answered; a card skipped whole is declined instead.
+    [{ options: [0] }, { options: [], skipped: 'yes' }],
+    [{ options: [0] }, { options: [1], skipped: true }],
+    [{ options: [0] }, { options: [], other: 'Plums', skipped: true }],
+    [{ options: [], skipped: true }, { options: [], skipped: true }],
   ]) {
     assert.equal(questionAnswers(questions, bad), undefined, JSON.stringify(bad)?.slice(0, 60));
     assert.equal(live.answerQuestionsLine('req-ask', bad), undefined);
   }
   assert.equal(live.pendingPermissions().length, 1, 'still waiting after answers that did not fit');
+});
+
+test('a skipped question goes with the answers as Claude Code marks one, and reads as skipped on the card (SA-488)', () => {
+  const { live } = askCard();
+  const line = live.answerQuestionsLine('req-ask', [{ options: [1] }, { options: [], skipped: true }]);
+  const { updatedInput } = JSON.parse(line).response.response;
+  assert.deepEqual(updatedInput.answers, { [ASK_COLOUR]: 'Blue', [ASK_FRUIT]: '[No preference]' });
+  assert.deepEqual(updatedInput.annotations, { [ASK_FRUIT]: { unanswered: 'skipped' } });
+  const html = renderLive(live.pieces, true);
+  assert.match(html, /<div class="ask-reply">Blue<\/div>/);
+  assert.match(html, /<div class="ask-reply ask-unanswered">.*?<span>Skipped<\/span>/);
+  assert.doesNotMatch(html, /No preference/, 'the stand-in answer never shows');
+
+  const all = askCard().live;
+  const sent = JSON.parse(all.answerQuestionsLine('req-ask', [{ options: [1] }, { options: [0] }]));
+  assert.ok(!('annotations' in sent.response.response.updatedInput), 'nothing extra when no question is skipped');
+});
+
+test('a waiting card with several questions has the controls of both layouts; one with a single question has neither (SA-488)', () => {
+  const html = renderLive(askCard().live.pieces, true);
+  assert.match(html, /class="chat-permission chat-ask pending active ask-many"/);
+  assert.match(html, /data-ask-nav="prev" aria-label="Previous question"[^>]* disabled>/, 'it starts on the first question');
+  assert.match(html, /<span class="ask-sr">Question <\/span><span data-ask-pos>1 of 2<\/span>/);
+  assert.match(html, /data-ask-nav="next" aria-label="Next question"/);
+  assert.equal((html.match(/class="ask-q ask-shown"/g) ?? []).length, 1);
+  assert.match(html, /<fieldset class="ask-q ask-shown" data-q="0">/);
+  assert.match(html, /data-ask-skip title="Skip this question only/);
+  assert.match(html, /data-ask="skip"[^>]*><i[^>]*><\/i><span>Skip all<\/span>/, "the stacked layout's button says it skips them all");
+
+  const one = new LiveChat();
+  one.apply({ type: 'control_request', request_id: 'req-one', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [{ question: 'Which?', options: [{ label: 'A' }] }] }, tool_use_id: 'toolu_one' } });
+  const single = renderLive(one.pieces, true);
+  assert.match(single, /data-ask="skip"[^>]*><i[^>]*><\/i><span>Skip<\/span>/);
+  assert.doesNotMatch(single, /ask-many|ask-pager|ask-shown|ask-missing|ask-skipped|data-ask-nav|data-ask-skip/);
 });
 
 test('Skip declines the questions with a message Claude carries on from; Stop and an ended chat close the card too', () => {
@@ -4078,4 +4124,70 @@ test('stopTask gives up when no notification comes in time', async (t) => {
   const waiting = chat.stopTask('a0123456789abcdef');
   t.mock.timers.tick(STOP_TASK_WAIT_MS);
   assert.equal(await waiting, 'not-running');
+});
+
+test('a chat is left behind once the log has a message from after its process exited, or after it was made if none started (SA-478)', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const { chat, spawns } = makeChat();
+  chat.send('hello');
+  await tick();
+  spawns[0].child.say(result());
+  t.mock.timers.tick(5_000);
+  assert.equal(chat.leftBehind({ lastTime: Date.now() + 1 }), false, 'its process is up');
+  spawns[0].child.emit('exit', 0, null);
+  assert.equal(chat.active, false);
+  assert.equal(chat.leftBehind({}), false);
+  assert.equal(chat.leftBehind({ lastTime: Date.now() }), false, "its own process's last message");
+  assert.equal(chat.leftBehind({ lastTime: Date.now() + 1 }), true);
+
+  const { chat: never } = makeChat({ launch: () => ({ error: 'No claude here.' }) });
+  never.send('hello');
+  await tick();
+  assert.equal(never.active, false);
+  assert.equal(never.leftBehind({ lastTime: Date.now() - 1 }), false, 'the session as it was when the chat was made');
+  assert.equal(never.leftBehind({ lastTime: Date.now() + 1 }), true);
+});
+
+test('a chat is left behind once its process exited after a reply it never said was logged; its own replies never count (SA-478)', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const { chat, spawns } = makeChat();
+  // What the session's log says of its last reply, logged `ago` before now.
+  const log = (id, ago = 0) => ({ lastTime: Date.now() - ago, lastReply: { id, at: Date.now() - ago } });
+  const before = log('msg_before', 1);
+  chat.send('hello');
+  await tick();
+  const { child } = spawns[0];
+  t.mock.timers.tick(1_000);
+  child.say({ type: 'assistant', message: { id: 'msg_own', content: [{ type: 'text', text: 'Hi.' }] }, uuid: 'u-own' }, result());
+  // A turn Claude Code starts by itself, for a background agent that reports back.
+  child.say({ type: 'system', subtype: 'init' }, { type: 'assistant', message: { id: 'msg_handback', content: [] }, uuid: 'u-handback' }, result());
+  // A record without a message id goes by its uuid.
+  child.say({ type: 'system', subtype: 'init' }, { type: 'assistant', message: { content: [] }, uuid: 'u-no-id' }, result());
+  // A turn still running as the process ends: only its reply's start was said.
+  child.say({ type: 'system', subtype: 'init' }, { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg_cut', content: [] } } });
+  t.mock.timers.tick(1_000);
+  assert.equal(chat.leftBehind(log('msg_elsewhere')), false, 'its process is up');
+  child.emit('exit', 1, null);
+  assert.equal(chat.active, false);
+  for (const id of ['msg_own', 'msg_handback', 'u-no-id', 'msg_cut']) {
+    assert.equal(chat.leftBehind(log(id, 500)), false, id);
+  }
+  assert.equal(chat.leftBehind(before), false, 'from before the chat');
+  assert.equal(chat.leftBehind(log('msg_elsewhere', 500)), true);
+});
+
+test("a chat's errors can be taken to another chat, and go with its next message (SA-478)", async () => {
+  const { chat: failed } = makeChat({ launch: () => ({ error: 'No claude here.' }) });
+  failed.send('hello');
+  await tick();
+  failed.live.notice('Only a note.', 'info');
+  const errors = failed.live.takeErrors();
+  assert.deepEqual(errors.map((p) => p.text), ['No claude here.']);
+  assert.deepEqual(failed.live.pieces.map((p) => p.text), ['Only a note.']);
+
+  const { chat } = makeChat();
+  chat.live.addErrors(errors);
+  assert.match(renderLive(chat.live.pieces, false), /No claude here\./);
+  chat.send('again');
+  assert.deepEqual(chat.live.pieces.map((p) => p.text), ['again']);
 });

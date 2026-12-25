@@ -3,10 +3,13 @@
 //
 // Isolation: a VS Code downloaded once into a shared folder outside the checkout (see cacheDir), a throwaway user-data and extensions folder, a throwaway
 // CLAUDE_CONFIG_DIR holding synthetic sessions, and settings that point every source of sessions into that sandbox.
+// VS Code runs in portable mode on the sandbox folder (vscodeEnv), so it leaves the taskbar's list, the vscode: link
+// handler and ~/.vscode-shared alone; realProfileCheck looks after each run.
 // The user's own VS Code, settings and ~/.claude are never read or written, and the real claude CLI is never run: the
 // chat starts the stand-in (SESSIONSAI_E2E_CLAUDE) and Resume's terminal runs a stub that only records it was called.
 
 import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -157,7 +160,9 @@ export function makeSandbox(sessions) {
       `const mcpAt = mcpFlag ? argv.indexOf(mcpFlag) : -1;\n` +
       `let mcpConfig;\n` +
       `if (mcpAt >= 0) { const raw = argv[mcpAt + 1] ?? ''; const file = mcpFlag === '--additional-mcp-config' ? raw.replace(/^@/, '') : raw; try { const c = JSON.parse(readFileSync(file, 'utf8')); mcpConfig = { flag: mcpFlag, raw, file, servers: Object.keys(c.mcpServers ?? {}), agentVault: c.mcpServers?.['agent-vault'] }; } catch (err) { mcpConfig = { flag: mcpFlag, raw, file, error: err.message }; } }\n` +
-      `record({ event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd(), ...(mcpConfig ? { mcpConfig } : {}) });\n` +
+      // And the folders a Copilot CLI would read instructions from, if any (SA-523).
+      `const instructionsDirs = process.env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS;\n` +
+      `record({ event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd(), ...(mcpConfig ? { mcpConfig } : {}), ...(instructionsDirs === undefined ? {} : { instructionsDirs }) });\n` +
       `console.log('stand-in claude terminal', argv.join(' ').slice(0, 200));\n` +
       `const resumeAt = argv.indexOf('--resume');\n` +
       `if (resumeAt >= 0 && existsSync(${JSON.stringify(s.terminalStayUp)})) {\n` +
@@ -239,14 +244,23 @@ export function makeSandbox(sessions) {
   return s;
 }
 
-/** The environment VS Code starts with: this process's, minus anything that would tie it to a running VS Code. */
-function vscodeEnv(s) {
+/**
+ * The environment VS Code starts with: this process's, minus anything that would tie it to a running VS Code, and with
+ * portable mode on. `--user-data-dir` alone does not keep a VS Code to itself: at every start it also rewrites the
+ * taskbar's jump list and the `vscode:` link handler with its own exe and no `--user-data-dir`, and keeps its recent
+ * folders in `~/.vscode-shared`. A click on either then opened the test copy on the user's real profile (SA-574). In
+ * portable mode it does neither, and keeps that shared data, argv.json and the user data under the folder named here.
+ */
+export function vscodeEnv(s) {
   const env = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (!/^(VSCODE_|ELECTRON_)/i.test(k)) env[k] = v;
+    // The last is the developer's own Copilot CLI instructions, which a scenario checks the extension's go after (SA-523).
+    if (!/^(VSCODE_|ELECTRON_|COPILOT_CUSTOM_INSTRUCTIONS_DIRS$)/i.test(k)) env[k] = v;
   }
   return {
     ...env,
+    // VS Code reads `<this>/user-data`, which is s.userData, and goes on using it over --user-data-dir.
+    VSCODE_PORTABLE: s.dir,
     CLAUDE_CONFIG_DIR: s.claudeConfig,
     COPILOT_HOME: s.copilot,
     SESSIONSAI_E2E_CLAUDE: STAND_IN,
@@ -421,6 +435,92 @@ export async function launch(s, { args = [] } = {}) {
   return { app, page };
 }
 
+/**
+ * The installed VS Code's jump list: the file's name is a hash of the taskbar id `Microsoft.VisualStudioCode`, which the
+ * downloaded copy has too.
+ */
+const JUMP_LIST = ['Microsoft', 'Windows', 'Recent', 'CustomDestinations', '1ced32d74a95c7bc.customDestinations-ms'];
+const LINK_HANDLER = 'HKCU\\Software\\Classes\\vscode\\shell\\open\\command';
+
+/**
+ * The downloaded copies (`vscode-win32-x64-archive-1.151.1`) that `bytes` names a Code.exe of, sorted: the folder names
+ * directly under `cache`. A jump list holds its paths both as UTF-16, at odd and even offsets, and in the system's
+ * 8-bit text, some with `%USERPROFILE%` for the home folder.
+ */
+export function testCopiesNamed(bytes, cache = cacheDir(), home = os.homedir()) {
+  const buf = Buffer.from(bytes);
+  const text = [buf.toString('latin1'), buf.toString('utf16le'), buf.subarray(1).toString('utf16le')].join('\n').toLowerCase();
+  const roots = [cache.toLowerCase()];
+  if (roots[0].startsWith(home.toLowerCase() + '\\')) roots.push('%userprofile%' + roots[0].slice(home.length));
+  const found = new Set();
+  for (const root of roots) {
+    for (let at = text.indexOf(root + '\\'); at >= 0; at = text.indexOf(root + '\\', at + 1)) {
+      const m = /^([^\\/:*?"<>|\0\r\n]+)\\(?:[^:*?"<>|\0\r\n]*\\)?code\.exe/.exec(text.slice(at + root.length + 1, at + root.length + 600));
+      if (m) found.add(m[1]);
+    }
+  }
+  return [...found].sort();
+}
+
+/** What on this machine starts a downloaded copy of VS Code: `{ jumpList, linkHandler }`, each as testCopiesNamed gives it. Only read. */
+export function launchersNow() {
+  let list = '';
+  let handler = '';
+  try {
+    list = readFileSync(path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), ...JUMP_LIST));
+  } catch {
+    // No list: VS Code was never on this taskbar.
+  }
+  try {
+    handler = execFileSync('reg', ['query', LINK_HANDLER, '/ve'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  } catch {
+    // No handler.
+  }
+  return { jumpList: testCopiesNamed(list), linkHandler: testCopiesNamed(handler) };
+}
+
+const LAUNCHERS = { jumpList: "the taskbar's VS Code list", linkHandler: 'the vscode: link handler' };
+const PUT_BACK = 'Restarting the installed VS Code (from the Start menu) puts both back. See docs/dev/e2e.md, under "Is this window the test copy?".';
+
+/**
+ * Compares launchersNow() from before and after a run. `error` when one names a downloaded copy it did not name before;
+ * `note` when one still names a copy from an earlier run, which this run neither caused nor repairs. Any other change is
+ * the installed VS Code's own and does not count.
+ */
+export function compareLaunchers(before, after) {
+  const say = (which) => which.map(([k, names]) => `${LAUNCHERS[k]} (${names.join(', ')})`).join(' and ');
+  const added = [];
+  const kept = [];
+  for (const k of Object.keys(LAUNCHERS)) {
+    const fresh = after[k].filter((n) => !before[k].includes(n));
+    if (fresh.length) added.push([k, fresh]);
+    else if (after[k].length) kept.push([k, after[k]]);
+  }
+  return {
+    error: added.length
+      ? `during this run ${say(added)} came to start the downloaded VS Code, on the real profile. An e2e run going on at the same time from a checkout without SA-574's fix does this too. ${PUT_BACK}`
+      : undefined,
+    note: kept.length ? `${say(kept)} already started the downloaded VS Code before this run, on the real profile. ${PUT_BACK}` : undefined,
+  };
+}
+
+/**
+ * Call before VS Code starts; call the function it returns once VS Code has closed and before the sandbox is removed.
+ * That gives `{ error, note }`: whether the run left anything that starts the downloaded VS Code on the user's real
+ * profile (Windows only), and whether VS Code kept its shared data in the sandbox, not in `~/.vscode-shared`.
+ */
+export function realProfileCheck(s) {
+  const windows = process.platform === 'win32';
+  const before = windows ? launchersNow() : undefined;
+  return () => {
+    const { error, note } = windows ? compareLaunchers(before, launchersNow()) : {};
+    const shared = existsSync(path.join(s.dir, 'shared-data'))
+      ? undefined
+      : 'VS Code kept no shared-data folder in the sandbox, so it was not in portable mode and wrote to ~/.vscode-shared';
+    return { error: [shared, error].filter(Boolean).join('; ') || undefined, note };
+  };
+}
+
 /** The text of every main.log under a user-data folder, or '' (VS Code writes one per start, in logs/<time>/). */
 function mainLogs(userData) {
   const logs = path.join(userData, 'logs');
@@ -587,6 +687,107 @@ export async function scrolledWebviews(page) {
   return page.evaluate(() =>
     [...document.querySelectorAll('.webview-overlay-content')].filter((b) => b.scrollTop || b.scrollLeft).map((b) => ({ top: b.scrollTop, left: b.scrollLeft })),
   );
+}
+
+// ---------- what a failure looked like ----------
+
+/** `work`'s result, or what went wrong with it: an error, or no answer in `ms`. Never throws. */
+const settled = (work, ms = 5_000) => {
+  let timer;
+  const late = new Promise((r) => (timer = setTimeout(() => r(`no answer in ${ms} ms`), ms)));
+  return Promise.race([Promise.resolve().then(work).catch((err) => `unknown: ${err.message}`), late]).finally(() => clearTimeout(timer));
+};
+
+/**
+ * Keeps every notification VS Code shows from here on, for `whatShows`: a toast hides itself after 10 to 15 s, so one
+ * that says why an edit was refused is gone by the time a 15 s wait for that edit runs out. Safe to call again.
+ */
+export async function recordToasts(page) {
+  await page
+    .evaluate(() => {
+      if (window.__e2eToasts) return;
+      window.__e2eToasts = [];
+      let shown = [];
+      setInterval(() => {
+        const now = [...document.querySelectorAll('.notifications-toasts .notification-list-item-message')].map((t) => (t.textContent || '').trim()).filter(Boolean);
+        for (const text of now) if (!shown.includes(text)) window.__e2eToasts.push({ t: Date.now(), text: text.slice(0, 300) });
+        shown = now;
+      }, 250);
+    })
+    .catch(() => undefined);
+}
+
+/**
+ * What the window shows, for a failure's report. `picker` is the open quick pick or input box: its title, what is
+ * typed in it, its message and its first rows; null when none is open. `toasts` are the notifications since `since`,
+ * with `at` in ms after it, those already hidden too (see `recordToasts`). `windowFocused` is the OS focus (see
+ * `focusState`), `active` the workbench's element with the keyboard, and `keyboardIn` the webview documents that have
+ * it, outermost first: the last one's `active` is where a key goes, unless it is an IFRAME, when no page has it.
+ */
+export async function whatShows(ctx, since) {
+  const [workbench, windowFocused, picker, toasts, frames] = await Promise.all([
+    settled(() => workbenchState(ctx.page)),
+    settled(() => windowHasFocus(ctx)),
+    settled(() =>
+      ctx.page.evaluate(() => {
+        const box = document.querySelector('.quick-input-widget');
+        if (!box || !box.getClientRects().length) return null;
+        const text = (sel) => (box.querySelector(sel)?.textContent || '').trim();
+        return {
+          title: text('.quick-input-title'),
+          typed: box.querySelector('.quick-input-box input')?.value ?? null,
+          message: text('.quick-input-message'),
+          rows: [...box.querySelectorAll('.quick-input-list .monaco-list-row')].slice(0, 12).map((r) => {
+            const tick = r.querySelector('input[type="checkbox"], [role="checkbox"]');
+            const ticked = tick && (tick.checked || tick.getAttribute('aria-checked') === 'true');
+            return `${ticked ? '[x] ' : ''}${(r.querySelector('.label-name')?.textContent || '').trim()}${r.classList.contains('focused') ? ' (focused)' : ''}`;
+          }),
+        };
+      }),
+    ),
+    settled(() => ctx.page.evaluate((from) => (window.__e2eToasts ?? []).filter((x) => x.t >= from).map((x) => ({ at: x.t - from, text: x.text })), since)),
+    settled(() =>
+      Promise.all(
+        ctx.page.frames().slice(1).map((f) =>
+          settled(
+            () =>
+              f.evaluate(() => {
+                if (!document.hasFocus()) return null;
+                const el = document.activeElement;
+                const app = document.querySelector('#app[data-key]');
+                return {
+                  page: app ? app.dataset.key : document.querySelector('main[aria-label]')?.getAttribute('aria-label') || document.title,
+                  active: el ? `${el.tagName}${el.id ? `#${el.id}` : ''}.${String(el.className).slice(0, 60)}` : null,
+                };
+              }),
+            2_000,
+          ),
+        ),
+      ),
+    ),
+  ]);
+  // Under Playwright the workbench's own hasFocus stays true whatever has the OS focus, so it is left out.
+  const { hasFocus, ...rest } = typeof workbench === 'object' ? workbench : { workbench };
+  return { picker, toasts, windowFocused: windowFocused ?? 'unknown', ...rest, keyboardIn: Array.isArray(frames) ? frames.filter((f) => f && typeof f === 'object') : frames };
+}
+
+/**
+ * Makes a scenario's `ctx.failed(err, more)`, which takes the screenshot `shot` and reads `whatShows` at the moment of a
+ * failure. A helper whose `finally` changes what is on screen (`withSetting` clears the vault folder) calls it before
+ * that; the runner calls it for a failure nobody reported. Only the first call counts, so a cleanup that fails too, or a
+ * scenario still running after its time ran out, does not replace the first picture. `more` maps names to functions
+ * whose results go in the report, such as the item's file. Resolves with `{ error, shows }`, and never throws.
+ */
+export function failureReporter(ctx, shot) {
+  const since = Date.now();
+  let first;
+  const report = async (err, more) => {
+    await settled(() => ctx.page.screenshot({ path: shot, timeout: 5_000 }), 6_000);
+    const shows = await whatShows(ctx, since);
+    for (const [name, read] of Object.entries(more)) shows[name] = await settled(read);
+    return { error: err.message, shows };
+  };
+  return (err, more = {}) => (first ??= report(err, more));
 }
 
 // ---------- what scenarios use ----------
@@ -759,6 +960,50 @@ export async function loseNextWebviewFocus(ctx) {
     setTimeout(() => clearInterval(timer), 10_000);
   });
   return () => ctx.page.evaluate(() => window.__loseNextWebviewFocus?.at ?? null);
+}
+
+/**
+ * Holds back the `load` event of the next transcript page to open, as a slow stylesheet or a busy machine does, so a
+ * scenario can act in the page before it (SA-473). Call it just before the click that opens the tab. VS Code shows a
+ * page whose `load` has not come 200 ms after writing it, so its buttons can be clicked by then. Returns
+ * `frame(selector)`, the page with `selector` once it is showing with its `load` still held; `release(frame)`, which
+ * lets the `load` listeners run; and `stop()`, after which new pages load as usual. A page nobody released loads by
+ * itself after 10 s.
+ */
+export async function holdNextPageLoad(ctx) {
+  const script = await ctx.page.context().addInitScript(() => {
+    // Only the page itself, which has a parent of its own origin. VS Code writes it into an empty document, which keeps
+    // the window and what is set on it here.
+    if (!window.frameElement || window.__releaseLoad) return;
+    const add = window.addEventListener;
+    const held = [];
+    window.addEventListener = function (type, listener, options) {
+      if (type === 'load') held.push(listener);
+      else add.call(this, type, listener, options);
+    };
+    window.__releaseLoad = () => {
+      delete window.__releaseLoad;
+      window.addEventListener = add;
+      const run = (e) => held.forEach((l) => l.call(window, e));
+      if (document.readyState === 'complete') run(new Event('load'));
+      else add.call(window, 'load', run, { once: true });
+    };
+    setTimeout(() => window.__releaseLoad?.(), 10_000);
+  });
+  return {
+    frame: (selector) =>
+      waitFor('the new page to show before its load', async () => {
+        for (const f of ctx.page.frames()) {
+          const shown = await f
+            .evaluate((sel) => !!window.__releaseLoad && !!document.querySelector(sel) && window.frameElement?.style.visibility === 'visible', selector)
+            .catch(() => false);
+          if (shown) return f;
+        }
+        return undefined;
+      }, 10_000, 20),
+    release: (frame) => frame.evaluate(() => window.__releaseLoad()),
+    stop: () => script.dispose(),
+  };
 }
 
 /**

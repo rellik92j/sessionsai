@@ -2,8 +2,8 @@
 //
 // The unit tests run everywhere. The process tests start a stand-in "copilot" (Node) that starts a long-running
 // "command" (Node again) of its own, then stop the turn and check that neither is left. The POSIX ones run on the
-// Linux and macOS runners of the process-tree CI job; the Windows one runs in the test job. Every process they signal
-// is one they started.
+// Linux runner of test.yml's process-tree job and the macOS runner of test-macos.yml; the Windows one runs in the test
+// job. Every process they signal is one they started.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');

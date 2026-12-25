@@ -413,6 +413,22 @@
     ensureFocusable();
   }
 
+  const cardOf = (id) => $list.querySelector(`.card[data-id="${CSS.escape(id)}"]`);
+
+  /** Draws the list again, and keeps the keyboard on the card that has it. */
+  function redraw() {
+    const focusedId = document.activeElement?.closest?.('.card')?.dataset.id;
+    render();
+    const el = focusedId && cardOf(focusedId);
+    if (el) {
+      navItems().forEach((n) => (n.tabIndex = -1));
+      el.tabIndex = 0;
+      el.focus({ preventScroll: true });
+    }
+    // Gone from the list: the keyboard must not go to it when it comes back later, for another reason.
+    if (menuOf && !cardOf(menuOf)) menuOf = null;
+  }
+
   /** Roving tabindex: exactly one card/header is in the tab order. */
   function ensureFocusable() {
     const items = navItems();
@@ -555,6 +571,24 @@
     }
   });
 
+  /**
+   * The card whose right-click menu was opened, until a press or a focus anywhere in the page. VS Code's menu takes the
+   * focus off the card, so when the view gets the keyboard back nothing in the page would have it (SA-528).
+   */
+  let menuOf = null;
+  $list.addEventListener('contextmenu', (e) => {
+    const card = e.target.closest('.card');
+    card?.focus({ preventScroll: true });
+    menuOf = card?.dataset.id ?? null;
+  });
+  document.addEventListener('focusin', () => (menuOf = null));
+  window.addEventListener('pointerdown', () => (menuOf = null), true);
+  window.addEventListener('focus', () => {
+    const el = menuOf && document.activeElement === document.body && cardOf(menuOf);
+    menuOf = null;
+    if (el) el.focus({ preventScroll: true });
+  });
+
   let searchTimer;
   $q.addEventListener('input', () => {
     clearTimeout(searchTimer);
@@ -669,24 +703,14 @@
   window.addEventListener('message', (e) => {
     const msg = e.data;
     if (msg?.type === 'state') {
-      // Keep keyboard focus on the same card across re-renders.
-      const focusedId = document.activeElement?.closest?.('.card')?.dataset.id;
       state = msg;
       // Sessions may have changed; refresh transcript matches (the previous ones stay shown meanwhile).
       requestSearch();
-      render();
-      if (focusedId) {
-        const el = $list.querySelector(`.card[data-id="${CSS.escape(focusedId)}"]`);
-        if (el) {
-          navItems().forEach((n) => (n.tabIndex = -1));
-          el.tabIndex = 0;
-          el.focus({ preventScroll: true });
-        }
-      }
+      redraw();
     } else if (msg?.type === 'searchResults') {
       if (msg.query === query) {
         search = { query: msg.query, ids: new Set(msg.ids || []), snippets: msg.snippets || {}, vault: msg.vault || {}, highlight: msg.highlight || [] };
-        render();
+        redraw();
       }
     } else if (msg?.type === 'setQuery') {
       clearTimeout(searchTimer);
@@ -706,6 +730,7 @@
     }
   });
 
+  window.SessionsViewKeyboard.report(vscode);
   setInterval(updateTimes, 30_000);
   render();
   vscode.postMessage({ type: 'ready' });

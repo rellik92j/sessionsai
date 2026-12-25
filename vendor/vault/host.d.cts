@@ -4738,8 +4738,8 @@ declare const ItemFilter: z.ZodObject<{
 	linkTarget: z.ZodOptional<z.ZodString>;
 	linkLabel: z.ZodOptional<z.ZodString>;
 	linkMatch: z.ZodDefault<z.ZodEnum<{
-		exact: "exact";
 		substring: "substring";
+		exact: "exact";
 	}>>;
 	sort: z.ZodDefault<z.ZodEnum<{
 		rank: "rank";
@@ -4763,6 +4763,13 @@ interface VaultOptions {
 	 * in rather than the core going looking.
 	 */
 	syncedRoots?: string[];
+}
+interface LoadResult {
+	items: number;
+	projects: number;
+	/** Files that could not be read or parsed, and a folder that could not be listed. */
+	errors: string[];
+	notices: string[];
 }
 interface AgendaBand {
 	label: string;
@@ -4901,7 +4908,18 @@ type TurnOnHistoryResult = {
 	};
 };
 interface HistoryQuery {
-	/** One item, followed across key changes. Mutually exclusive with project. */
+	/**
+	 * One item's own changes, back to its creation. It is followed by its `id`
+	 * through key changes, the trash and restores, and a move of the vault's
+	 * folder inside its repository. An item it was copied from is not listed, nor
+	 * one that had this key before, with two exceptions. A single commit, on any
+	 * merged branch, replaced the one's file with the other's: that reads as an
+	 * `id` edited by hand. Or a merge itself edited this item's `id`, or put the
+	 * item at a key or folder path that the other one also had. Left out are
+	 * changes made on a parallel branch while the other one re-keyed, trashed and
+	 * restored, or moved the item (its vault's folder included), once the two are
+	 * merged. Mutually exclusive with project.
+	 */
 	key?: string;
 	/** One project's items and its project file. */
 	project?: string;
@@ -4915,6 +4933,14 @@ declare class Vault {
 	private items;
 	private projects;
 	private loaded;
+	private lastResult;
+	/**
+	 * What `load()` last parsed each file to, by filename, for the next one to
+	 * reuse where the file's stat has not changed (load-cache.ts). The objects in
+	 * it are the ones in the index, so nothing may change an item in place.
+	 */
+	private keptItems;
+	private keptProjects;
 	private lastCommitError?;
 	/** Set inside freshWrite, so a nested write knows the lock is already held. */
 	private readonly writing;
@@ -4957,6 +4983,16 @@ declare class Vault {
 	/**
 	 * Rebuilds the in-memory index from disk. Cheap enough to call on any file change.
 	 *
+	 * It lists both folders and stats every file, and reads the ones that are
+	 * new or whose stat has changed since the last load (TV-105). load-cache.ts
+	 * has the rules, which fall back to reading wherever a stat proves nothing.
+	 * `full` reads every file whatever its stat says, for a refresh the user
+	 * asked for. A load inside a write reads every file too.
+	 *
+	 * A folder that exists and cannot be listed is reported in `errors`, and the
+	 * index keeps what it had from it. Emptying it would tell every caller that
+	 * the items had been deleted.
+	 *
 	 * Built into fresh maps and swapped in at the end, rather than clearing the
 	 * live ones first. Clearing up front left the vault genuinely empty across
 	 * every `await` in the read below, and a `load()` triggered by the file
@@ -4986,41 +5022,63 @@ declare class Vault {
 	 * (which holds the lock) swaps at once, since waiting there would wait on
 	 * itself.
 	 */
-	load(): Promise<{
-		items: number;
-		projects: number;
-		errors: string[];
-		notices: string[];
-	}>;
+	load(options?: {
+		full?: boolean;
+	}): Promise<LoadResult>;
+	/** What the most recent `load()` returned, for a caller that was handed an open vault. */
+	get lastLoad(): LoadResult;
 	/**
 	 * load()'s last attempt: the entries a write in this process replaced while
 	 * the read ran, read again from disk under the write lock (TV-84). The read
 	 * may hold an older copy of them than the write did, or a newer one, if
 	 * another process wrote the same item after the write ended and before the
 	 * read reached its file. Under the lock neither this process's writes nor
-	 * another process's can change them, so what is on disk then is the answer.
+	 * another process's (on 0.12 or later, which takes the lock) can change
+	 * them, so what is on disk then is the answer.
 	 * Items are re-read by key; projects, which are few, all at once.
 	 *
 	 * If the lock cannot be had (another process holds it past the wait, or the
 	 * root is read-only), the read stays as it was swapped in: what a plain
-	 * load() would leave, and the next load() reads them again.
+	 * load() would leave, and the next load() reads them again. That is returned
+	 * as a notice for load() to pass on, since the caller may have waited 30 s
+	 * for it. Only those two failures are taken this way (TV-90): freshWrite
+	 * reports the lock timeout as a VaultError, and a permission error can only
+	 * be the lock's mkdir, since the reads inside report theirs or skip the
+	 * file. Anything else is a bug or a broken vault, and load() rejects with it.
 	 */
 	private rereadReplaced;
 	/** Resolves once no write in this process is waiting on the lock or holding it. */
 	private writesSettled;
-	/** Swapped in synchronously, so no `await` falls between it and a caller's next step. */
+	/**
+	 * Swapped in synchronously, so no `await` falls between it and a caller's
+	 * next step. A folder that could not be listed leaves its half as it was.
+	 */
 	private swapIndex;
-	/** `projectsOnly` skips the items folder, for a write that reads no item (freshWrite "projects"). */
+	/**
+	 * Every item and project on disk.
+	 *
+	 * `from` is where a file whose stat has not changed comes from. `"disk"`, the
+	 * default, reads every file and is what everything under the write lock uses:
+	 * a write must not start from what an earlier load saw, however sure the stat
+	 * is. Only `load()` passes the others, which keep what they read for the next
+	 * load: `"changed"` reuses what the last one kept, and `"disk, keeping"` does
+	 * not.
+	 *
+	 * `projectsOnly` skips the items folder, for a write that reads no item
+	 * (freshWrite "projects").
+	 */
 	private readIndex;
+	/** One folder's files into `into`, by key, with its errors and notices added to `read`. */
+	private collect;
 	/**
 	 * Run one read-modify-write of existing items under the vault's write lock,
 	 * on copies of them read from disk just now (TV-79).
 	 *
 	 * Every item write builds the whole item from the copy in `this.items` and
 	 * writes all of it back. That copy is as old as this process's last
-	 * `load()`: the MCP server reloads before each call, but a full load reads
-	 * every file in the vault, and on a vault of a few hundred items that takes
-	 * long enough for another process to write one of them after it was read.
+	 * `load()`: the MCP server reloads before each call, but a load goes through
+	 * every file in the vault, which leaves time for another process to write
+	 * one of them after it was looked at.
 	 * The write then put back the old values of every field it did not mean to
 	 * touch. That is how a comment on SA-436 undid a claim made 0.3s earlier.
 	 *
@@ -5041,6 +5099,8 @@ declare class Vault {
 	 * backlinks or a project's open work and rewrite whatever references it.
 	 * `"projects"` re-reads only the project files, for a write that touches
 	 * projects and reads no item (update, unhide, reorder, restore a project).
+	 * Both refuse the write if a folder they need cannot be listed, since the
+	 * index would then be older than the lock, or empty.
 	 * An empty list takes the lock and re-reads nothing, for the scratch pad,
 	 * whose writes read their note from disk already and need only to not
 	 * interleave with each other.
@@ -5150,11 +5210,12 @@ declare class Vault {
 	/**
 	 * The refusal for an exclusive create of a project file that found one
 	 * already there (TV-87). Under the write lock the index was just re-read, so
-	 * a file that parses would normally have been caught before the write: one
-	 * that is here anyway either failed to parse, and so appears in no view, or
-	 * was written a moment ago by a build that takes no lock. "Project OPS
-	 * already exists" would send the user looking for a project they cannot
-	 * find in the first case, so that one names the file instead.
+	 * a file that parses would normally have been caught before the write. One
+	 * that is here anyway failed to parse, and so appears in no view, or
+	 * declares another key than its filename, and is indexed under that one
+	 * (TV-92), or was written a moment ago by a build that takes no lock.
+	 * "Project OPS already exists" would send the user looking for a project
+	 * they cannot find in the first two cases, so those name the file instead.
 	 */
 	private projectFileTaken;
 	createItem(rawInput: unknown): Promise<Item>;
@@ -5564,8 +5625,25 @@ declare class Vault {
 	 * identity survives even though the human-facing key does not. Anything
 	 * outside the vault that quoted the old key (an email, a Jira issue) will not
 	 * be updated; `sync.jiraKey` is left alone because that one is Jira's.
+	 *
+	 * Refused, before anything is written, while `items/` has a file named for
+	 * the project that does not read as one of the items being re-keyed (TV-101).
 	 */
 	renameProject(oldKey: string, newKey: string): Promise<Project>;
+	/**
+	 * Throw if `items/` has a `<PROJECT>-*.md` file, in any case, that does not
+	 * itself read as one of the items in `mapping` (TV-101). Most often that is
+	 * an item that could not be read or parsed, so the index does not have it. A
+	 * rename would leave it under a project that no longer exists, and nothing
+	 * would say so. The same goes for a file that declares another key than its
+	 * filename, such as a sync client's conflict copy.
+	 *
+	 * Every such file is read again and compared with what the index holds.
+	 * That its key is in the index is not enough: another file may have supplied
+	 * it (a readable "Copy of ACME-2.md" beside an ACME-2.md that will not
+	 * parse), and the rename would write the copy's text and delete this file.
+	 */
+	private assertNoFileLeftBehind;
 	/**
 	 * Move an item, and everything beneath it, into another project.
 	 *
@@ -5593,6 +5671,42 @@ declare class Vault {
 	/** How many ancestors an item has. Used to trash children before parents. */
 	private depthOf;
 	/**
+	 * Run a write that changes many files so that it either finishes or leaves
+	 * the vault as it was, files and index both (TV-92). `fn` logs each file
+	 * change in `undo`. If it throws, they are taken back and the error is passed
+	 * on. Nothing has been committed by then, since callers commit afterwards.
+	 *
+	 * Undoing can itself fail, most likely where the first failure came from:
+	 * another program holding a file open on Windows. The rest is still undone,
+	 * and the error names each path that was not and what that means. By what
+	 * could not be undone, this is left:
+	 *
+	 * - The old project file: the whole rename stands. Nothing more is undone,
+	 *   since the items would go back to a project that does not exist. The new
+	 *   project is complete, but the counter is still the old key's, so numbers
+	 *   of items deleted earlier can be handed out again under the new key.
+	 * - An item's old file: the item stays under its new key, with its attachment
+	 *   folder and, in a rename, the new project file. Everything else is back
+	 *   under its old key, so references between that item and the others name
+	 *   keys that no longer exist, in both directions.
+	 * - An item's new file: the item is there twice, and the new copy, which can
+	 *   be deleted, names attachments and items by keys that are gone. A rename
+	 *   keeps the new project file for it. If the attachment folder could not be
+	 *   moved back either, it is the item's only one and has to be moved back
+	 *   first, since deleting the new copy takes the folder with it.
+	 * - An attachment folder: the item is back under its old key, but its files
+	 *   are in the folder named after the new one.
+	 * - An item that refers to a re-keyed one: it still names the new key.
+	 *
+	 * No item or attachment is lost in any of these. The index is read again
+	 * from disk, so it shows what is there. The next write in the vault commits
+	 * whatever was left.
+	 *
+	 * A process killed partway undoes nothing. `rekeyItems` removes old files
+	 * only after every new one is written, so that leaves duplicates at worst.
+	 */
+	private allOrNothing;
+	/**
 	 * Rewrite item keys and every reference to them, in one pass.
 	 *
 	 * Shared by renameProject and moveItemsToProject, which both have to fix the
@@ -5604,6 +5718,9 @@ declare class Vault {
 	 * `overrides` are keyed by the OLD key and applied as the item is rewritten —
 	 * needed because some changes cannot be made before or after. Clearing a
 	 * subtask's parent in a separate write would fail validation on its own.
+	 *
+	 * Every file change goes in `undo`, and the caller runs this inside
+	 * `allOrNothing`, which takes them back if any step here throws.
 	 */
 	private rekeyItems;
 	/**
@@ -5652,6 +5769,66 @@ declare class Vault {
 	 * diff, which is why this fetches patches rather than just a log.
 	 */
 	history(query?: HistoryQuery): Promise<HistoryPage>;
+	/**
+	 * One item's page: find its commits, then read the patches of the page only.
+	 *
+	 * Not `git log --follow`, which cannot do this. It follows copies as well as
+	 * renames, so it lists a similar item's changes; it counts every commit in
+	 * the vault for `--skip`, so pages repeat; and it loses an item whose re-key
+	 * rewrote more than half the file (TV-112).
+	 */
+	private itemHistory;
+	/**
+	 * The commits that changed one item, newest first, until there are `want` of
+	 * them or the item starts.
+	 *
+	 * Takes a `git log` of the item's path for each path it has had. Where that
+	 * path was added, the item either starts or came from a file the same commit
+	 * deleted, and the `id` in the two files says which. The `id` is the one
+	 * field that survives a re-key, and the vault gives every item its own.
+	 *
+	 * There is no limit on this but `want`: each path adds at least one commit
+	 * to the list and costs two git runs, plus one for every ID_BATCH item files
+	 * deleted in the commit that moved it. One more finds the file as it is now.
+	 *
+	 * It throws when any git run fails. A short list would say that the item
+	 * starts where the reading stopped.
+	 */
+	private itemCommits;
+	/**
+	 * The commits that changed the file at one path, newest first, at least
+	 * `want` of them if there are that many, without those of another item that
+	 * had the same path. Two branches that each create an item can give both the
+	 * same key, and after a merge the log of that path holds both.
+	 *
+	 * `own` is set on a commit whose file holds an `id` known to be the item's.
+	 *
+	 * `tip` is the file's blob where the log starts. Not given for the first
+	 * path, where it is looked up, and stays undefined for a key that is not live.
+	 */
+	private itemLog;
+	/** The `id` in each of these item files, undefined where none can be read. */
+	private itemIds;
+	/**
+	 * The item files, live or in the trash, that one commit added or deleted, the
+	 * likeliest other end of a move from or to `path` first.
+	 *
+	 * From the whole repository, those in the same vault folder first. The folder
+	 * itself can move, and then an item's file goes from one to the other.
+	 */
+	private itemFilesIn;
+	/** The first of `candidates` holding the same `id` as the item file `blob`. */
+	private sameItem;
+	/** The patches of these commits, in this order, each with the item's file only. */
+	private readItemPatches;
+	/** Run `git log --patch` with these arguments, for `parseGitLog` to read. */
+	private readPatches;
+	/**
+	 * Run one git command that only reads, and return what it printed. Throws
+	 * when it fails: `history()` decides what a failed read looks like, so that
+	 * several runs behind one page cannot fail in different ways.
+	 */
+	private readGit;
 	private assertParentValid;
 	/**
 	 * Checks a `dependsOn` list about to be written and returns it with
@@ -5981,6 +6158,8 @@ export interface VaultServiceOptions {
 	 */
 	log?: (message: string, err: unknown) => void;
 }
+/** What `refresh` reports back: core's own answer from `Vault.load()`. */
+export type RefreshResult = Awaited<ReturnType<Vault["load"]>>;
 /**
  * Owns the single Vault instance, the file watcher, and snapshot production.
  *
@@ -6056,9 +6235,38 @@ export declare class VaultService extends EventEmitter {
 	/** Make a vault at `root` and open it. Refused after `close()`, as `open` is. */
 	init(root: string): Promise<VaultSnapshot>;
 	private openWith;
+	/**
+	 * Make `vault` the open one, and answer with a snapshot of what its own load
+	 * just read, rather than loading again (TV-105). The watcher starts last: its
+	 * first scan competes with anything else reading the folder, and at 2,000
+	 * items made even a load that read no file take seconds. `checkOnceWatching`
+	 * covers what changed in between.
+	 *
+	 * It starts even if the snapshot fails, as when another program holds
+	 * `scratch/` for a moment. The vault is open by then and `snapshot()` may
+	 * well work next time, so a host could go on with a vault that never
+	 * reported a change.
+	 */
 	private attach;
-	/** Manual refresh. `snapshot()` re-reads from disk itself. */
+	/**
+	 * Manual refresh. Reads every file, where `snapshot()` goes by each file's
+	 * stat, so that there is always a way to see the disk as it is.
+	 */
 	reload(): Promise<VaultSnapshot>;
+	/**
+	 * Bring the in-memory vault up to date with the disk, and nothing more: no
+	 * git status and no snapshot (TV-105). It is for a host that checks an item
+	 * just before it writes, and then reads the item with `read()`. `snapshot()`
+	 * does that too, but runs four `git` commands the check has no use for.
+	 *
+	 * Queued like a snapshot, so it waits for writes already queued. It sends no
+	 * `changed` event. The watcher still sends one for whatever this picked up,
+	 * so views fed by `onChanged` are not left behind.
+	 *
+	 * Resolves to what core's `load()` found: how many items and projects, the
+	 * files that would not parse (`errors`), and `notices`.
+	 */
+	refresh(): Promise<RefreshResult>;
 	private requireVault;
 	/**
 	 * `requireVault` for the public synchronous readers, which refuse once the
@@ -6102,6 +6310,43 @@ export declare class VaultService extends EventEmitter {
 	 * add plus unlink plus change in quick succession.
 	 */
 	private startWatching;
+	/**
+	 * What a host may be showing, for `checkOnceWatching` to compare with: the
+	 * last snapshot that went to every listener (or that `open()` returned), and
+	 * the last one handed to anyone, `snapshot()` and `reload()` included. Both
+	 * count, since a view fed by events has not heard of what one caller of
+	 * `snapshot()` was given. Set inside the queue, so they are in step with it.
+	 */
+	private sentToAll?;
+	private lastShown?;
+	/**
+	 * Read the vault once more when the watcher is ready, and send `changed` if
+	 * a host may be showing it otherwise (TV-105).
+	 *
+	 * Until then the watcher reports nothing: with `ignoreInitial`, a change made
+	 * during its first scan is taken for the way things were. That scan took 1.3 s
+	 * or more at 600 items and 5 to 13 s at 2,000, on a busy machine, and a change
+	 * made meanwhile stayed unseen until the next one. `open()` does not wait for
+	 * it, so this looks afterwards.
+	 *
+	 * Comparing with what `open()` returned would not do. A change that a later
+	 * snapshot showed, and that was undone before the watcher was ready, leaves
+	 * the disk as `open()` found it and the host showing the change. If no
+	 * snapshot has been handed out at all, because the opening one failed, there
+	 * is nothing to compare with and this one is sent.
+	 *
+	 * The git part is compared too. A commit that lands after `open()` asked git
+	 * changes no file the watcher looks at.
+	 */
+	private checkOnceWatching;
+	/**
+	 * Set while a watcher reload is queued and has not begun reading (TV-105).
+	 *
+	 * Changes arriving then need no reload of their own, since that one reads
+	 * after them. Each used to queue one, and every write waited behind them all.
+	 */
+	private reloadWaiting;
+	/** Reload and send `changed`. At most one of these runs while one more waits. */
 	private emitSnapshot;
 	/**
 	 * Stop the watcher and cancel a pending reload. It does not wait for a
@@ -6116,6 +6361,8 @@ export declare class VaultService extends EventEmitter {
 	snapshot(): Promise<VaultSnapshot>;
 	/** The body of `snapshot`, for callers that already hold the queue slot. */
 	private readSnapshot;
+	/** A snapshot of `vault` as it is in memory, with `errors` from the load that put it there. */
+	private snapshotOf;
 	listItems(filter: Record<string, unknown>): {
 		total: number;
 		items: Item[];

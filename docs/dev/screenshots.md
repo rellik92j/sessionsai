@@ -24,6 +24,8 @@ The script is `scripts/screenshots.mjs`. It reuses the end-to-end harness ([e2e.
 throwaway VS Code profile and session folders, `launch` for the VS Code in the shared download folder, and the same
 helpers to open the sidebar, a transcript and a card's menu. So the same isolation holds:
 
+- VS Code runs in portable mode on the sandbox, and the run fails if it left the taskbar's VS Code list or `vscode:`
+  links opening the downloaded copy.
 - The real `~/.claude`, `~/.copilot` and VS Code chat folders are never read. The settings point every source of
   sessions into the sandbox.
 - No model is called. Chat here and **Check now** talk to the stand-in `claude` (`test/e2e/stand-in-claude.mjs`). The

@@ -109,8 +109,14 @@ export function parseTextSave(msg: unknown): Checked<TextSave> {
   return checked.ok ? ok({ field, text: checked.value, base: m.base }) : no(checked.reason);
 }
 
+/** The assignees and labels a vault has, for the pickers. */
+export interface KnownValues {
+  assignees: string[];
+  labels: string[];
+}
+
 /** The vault's assignees and labels, each once and sorted, for the pickers. "me" is left out. */
-export function knownValues(items: readonly Pick<Item, 'assignee' | 'labels'>[]): { assignees: string[]; labels: string[] } {
+export function knownValues(items: readonly Pick<Item, 'assignee' | 'labels'>[]): KnownValues {
   const assignees = new Set<string>();
   const labels = new Set<string>();
   for (const i of items) {
@@ -209,6 +215,8 @@ export function versionAtLeast(v: string | undefined, min: string): boolean {
 
 /** How long a write may take before the panel says it is still being made. */
 export const SLOW_WRITE_MS = 1000;
+/** The same for a dragged card, which says itself that it is being saved (SA-518). */
+export const SLOW_MOVE_MS = 5000;
 
 /**
  * Runs `write`, and calls `notice` with a promise that settles with it if it is still running after `afterMs`. A

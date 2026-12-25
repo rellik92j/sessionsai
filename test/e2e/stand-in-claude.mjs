@@ -11,6 +11,8 @@
 //   "question"    Claude asks two questions with AskUserQuestion (one choice of two, and fruits where any may be
 //                 picked), and the reply repeats the answers it got (`question-answered` notes them), or says they
 //                 were skipped
+//   "three questions" as "question", with a third one (the place) in the same card; checked before "question";
+//                 with "behind a permission", a Bash call asks for permission first and the card waits behind it
 //   "two questions" a text and a question (the colour), then once answered, another text with a second question
 //                 (the place) close behind it, then a line repeating the answers (SA-227); checked before "question"
 //   "permission"  a Bash call that asks for permission (can_use_tool); the reply depends on Allow or Deny, and with
@@ -25,7 +27,9 @@
 //                 answer's updatedInput, and says so when that differs from what it asked (SA-123); with
 //                 "markdown" as well, the file is a .md one, not a .txt one (SA-172)
 //   "long tool"   a Bash call that runs LONG_TOOL_MS; a user line written while it runs joins the turn at the tool
-//                 result (a queued_command attachment and a late replay), and one reply and one result answer all
+//                 result (a queued_command attachment and a late replay), and one reply and one result answer all;
+//                 with "changing a file" as well, a Write changes a file in the session's folder before the call, and
+//                 another changes it again once a line has joined, both under the prompt's checkpoint (SA-418)
 //   "foreground subagent" an Agent call that runs in the foreground: its own log (subagents/agent-<id>.jsonl, with
 //                 its meta file) gains a Read and then a Bash call, SUBAGENT_STEP_MS apart, then its reply; only then
 //                 does the main log get the call's result, and a one-line reply ends the turn (SA-232); "long
@@ -77,6 +81,10 @@
 // as a meta record, as Claude Code does.
 // While <CLAUDE_CONFIG_DIR>/e2e-session-start-hooks lists hooks, each process runs them as its SessionStart hooks
 // before its first turn (sessionStartHooks, SA-417).
+// "behind a task notification" in a message makes the stand-in run a turn of its own first, for a background task's
+// notification: it holds until released, and then the process exits with code 1, before the message ran (SA-533).
+// "during a task notification" makes it run such a turn with a Bash call in it, which runs until released: the message
+// joins that turn at the tool result and never has one of its own (SA-534).
 // "until released" in a slow reply's message makes it hold after HELD_LINES lines, in a "long tool" message makes
 // its tool run, in a "background agent" message makes the report's own turn hold after its first line (SA-466), and
 // in a "todo" message makes the turn hold after each TodoWrite (SA-470),
@@ -1214,21 +1222,65 @@ const QUESTIONS = [
   },
 ];
 
+/** The questions a "three questions" turn asks: QUESTIONS and a third with longer choices (SA-488). */
+const THREE_QUESTIONS = [
+  ...QUESTIONS,
+  {
+    question: 'Where should the bowl go?',
+    header: 'Place',
+    options: [
+      { label: 'Kitchen', description: 'By the window, where everyone passes it on the way out' },
+      { label: 'Hall', description: 'By the door, next to the keys' },
+    ],
+    multiSelect: false,
+  },
+];
+
 /**
  * A "question" turn: Claude asks QUESTIONS with AskUserQuestion and waits. Allowed with `updatedInput.answers`, the tool
  * result carries them, as Claude Code's does, and the reply repeats them; allowed without, the result says the user did
- * not answer; denied, it is the deny message as an error.
+ * not answer; denied, it is the deny message as an error. A question `annotations` marks skipped has no pair in the
+ * result, which ends with the skip sentence, as Claude Code 2.1.354's does. With `behind`, a Bash call in the same message
+ * asks for permission first, so the question card waits behind that card (`permission-asked`, `permission-answered`). Its
+ * result comes only once the questions are answered, as a slow command's would, so nothing else redraws the card.
  */
-async function questionReply(started, n) {
+async function questionReply(started, n, questions = QUESTIONS, behind = false) {
   const messageId = `msg_e2e_${n}a`;
   const toolUseId = `toolu_e2e_${n}`;
   const requestId = `req-e2e-${n}`;
-  const input = { questions: QUESTIONS };
+  const input = { questions };
+  const bash = { command: 'echo stand-in', description: 'Print a word' };
+  const at = behind ? 1 : 0;
+  let bashResult = () => {};
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
-  stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input: {} } }, messageId);
+  if (behind) {
+    stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `${toolUseId}_bash`, name: 'Bash', input: {} } }, messageId);
+    finishBlock(messageId, { type: 'tool_use', id: `${toolUseId}_bash`, name: 'Bash', input: bash }, null);
+    stream({ type: 'content_block_stop', index: 0 }, messageId);
+  }
+  stream({ type: 'content_block_start', index: at, content_block: { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input: {} } }, messageId);
   finishBlock(messageId, { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input }, 'tool_use');
-  stream({ type: 'content_block_stop', index: 0 }, messageId);
+  stream({ type: 'content_block_stop', index: at }, messageId);
   stream({ type: 'message_stop' }, messageId);
+  if (behind) {
+    turn.first = {
+      requestId: `${requestId}-bash`,
+      resolve: (r) => {
+        note('permission-answered', { behavior: r.behavior });
+        bashResult = () => {
+          const content = [{ type: 'tool_result', tool_use_id: `${toolUseId}_bash`, content: r.behavior === 'allow' ? 'stand-in\n' : String(r.message ?? 'Denied.'), is_error: r.behavior !== 'allow' }];
+          const uuid = logRecord({ type: 'user', message: { role: 'user', content }, sourceToolAssistantUUID: lastUuid });
+          out({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: now() });
+        };
+      },
+    };
+    out({
+      type: 'control_request',
+      request_id: turn.first.requestId,
+      request: { subtype: 'can_use_tool', tool_name: 'Bash', display_name: 'Bash', input: bash, description: bash.description, tool_use_id: `${toolUseId}_bash`, permission_suggestions: [] },
+    });
+    note('permission-asked', { requestId: turn.first.requestId });
+  }
   const answer = new Promise((resolve) => (turn.answer = { requestId, resolve }));
   out({
     type: 'control_request',
@@ -1241,15 +1293,19 @@ async function questionReply(started, n) {
   if (!response) {
     return interrupted(started, messageId, '');
   }
+  bashResult();
   const answers = response.behavior === 'allow' ? (response.updatedInput?.answers ?? {}) : undefined;
-  note('question-answered', { behavior: response.behavior, answers, message: response.message });
-  const given = Object.entries(answers ?? {});
+  const annotations = response.updatedInput?.annotations;
+  note('question-answered', { behavior: response.behavior, answers, annotations, message: response.message });
+  const skipped = (q) => annotations?.[q]?.unanswered === 'skipped';
+  const given = Object.entries(answers ?? {}).filter(([q]) => !skipped(q));
+  const skips = questions.flatMap((q, i) => (skipped(q.question) ? [`question ${i + 1}`] : []));
   const toolResult = !answers
     ? { type: 'tool_result', tool_use_id: toolUseId, content: String(response.message ?? 'Denied.'), is_error: true }
     : given.length
-      ? { type: 'tool_result', tool_use_id: toolUseId, content: `Your questions have been answered: ${given.map(([q, a]) => `"${q}"="${a}"`).join(', ')}. You can now continue with these answers in mind.` }
+      ? { type: 'tool_result', tool_use_id: toolUseId, content: `Your questions have been answered: ${given.map(([q, a]) => `"${q}"="${a}"`).join(', ')}. You can now continue with these answers in mind.${skips.length ? ` The user skipped ${skips.join(', ')}; a skip is not a yes.` : ''}` }
       : { type: 'tool_result', tool_use_id: toolUseId, content: 'The user did not answer the questions.' };
-  const useResult = answers ? { questions: QUESTIONS, answers } : `Error: ${response.message}`;
+  const useResult = answers ? { questions, answers, ...(annotations ? { annotations } : {}) } : `Error: ${response.message}`;
   const uuid = logRecord({ type: 'user', message: { role: 'user', content: [toolResult] }, toolUseResult: useResult, sourceToolAssistantUUID: lastUuid });
   out({ type: 'user', message: { role: 'user', content: [toolResult] }, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: now(), tool_use_result: useResult });
   const second = `msg_e2e_${n}b`;
@@ -1406,9 +1462,25 @@ const LONG_TOOL_MS = 5000;
  * (onLine), then, after the tool result, a `queued_command` attachment whose `source_uuid` is the uuid of the line's
  * replay, which comes next, and a `queue-operation` `remove`. One reply answers every prompt and one result ends the turn.
  * Interrupted while the tool runs, the lines it took in run as the next turns anyway.
+ *
+ * `changes` ("changing a file", SA-418): `e2e-mid-turn-<id end>.txt`, written with one line first, gets a second line
+ * from a Write before the Bash call, and another in its place from a Write once a line has joined the turn.
  */
-async function longToolReply(started, n, held = false) {
+async function longToolReply(started, n, held = false, changes = false) {
   const toolUseId = `toolu_e2e_${n}`;
+  const file = path.join(cwd, `e2e-mid-turn-${sessionId.slice(-12)}.txt`);
+  const write = (part, content) => {
+    const id = `${toolUseId}${part}`;
+    const done = toolCall(`msg_e2e_${n}${part}`, id, 'Write', { file_path: file, content }, { type: 'tool_result', tool_use_id: id, content: `The file ${file} has been updated successfully.`, is_error: false });
+    keepBefore(file);
+    writeFileSync(file, content);
+    done();
+    note('mid-turn-file', { file, content });
+  };
+  if (changes) {
+    writeFileSync(file, 'alpha\n');
+    write('w', 'alpha\none\n');
+  }
   const finish = toolCall(`msg_e2e_${n}a`, toolUseId, 'Bash', { command: 'sleep 5', description: 'Wait a while' }, { type: 'tool_result', tool_use_id: toolUseId, content: '', is_error: false });
   turn.joined = [];
   turn.toolRunning = true;
@@ -1433,6 +1505,9 @@ async function longToolReply(started, n, held = false) {
     appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'remove', timestamp: now(), sessionId, content: j.text, reason: 'absorbed_mid_turn', commandUuid: j.uuid, deliveryId }) + '\n');
     note('joined-turn', { text: j.text });
   }
+  if (changes && turn.joined.length) {
+    write('x', 'alpha\ntwo\n');
+  }
   const lines = ['The long tool call finished.', ...turn.joined.map((j) => `You also said: ${j.text}`)];
   return closingText(started, `msg_e2e_${n}b`, lines);
 }
@@ -1441,13 +1516,15 @@ async function longToolReply(started, n, held = false) {
  * A "plan card" turn (SA-186): Claude asks to leave plan mode with ExitPlanMode, as a `can_use_tool` request, and waits.
  * Approved, the process goes on in the mode a `setMode` grant names, else `default`, and says so in a `status` event
  * before the tool result, as Claude Code does (docs/dev/claude-stream-json.md section 6a). A session whose log says "no
- * auto mode" stays in `default` when approved into `auto`. Declined, it stays in plan mode.
+ * auto mode" stays in `default` when approved into `auto`. Declined, it stays in plan mode. With `wide`,
+ * the plan ends with a code block too wide for the card, which the keyboard stops at (SA-495).
  */
-async function planReply(started, n) {
+async function planReply(started, n, wide = false) {
   const messageId = `msg_e2e_${n}a`;
   const toolUseId = `toolu_e2e_${n}`;
   const requestId = `req-e2e-${n}`;
-  const input = { plan: '## Plan\n\n1. Write the stand-in file.\n2. Check it.', planFilePath: path.join(cwd, 'stand-in-plan.md') };
+  const code = wide ? `\n\n\`\`\`\n${'stand_in_'.repeat(40)}\nsecond line\n\`\`\`` : '';
+  const input = { plan: `## Plan\n\n1. Write the stand-in file.\n2. Check it.${code}`, planFilePath: path.join(cwd, 'stand-in-plan.md') };
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: toolUseId, name: 'ExitPlanMode', input: {} } }, messageId);
   finishBlock(messageId, { type: 'tool_use', id: toolUseId, name: 'ExitPlanMode', input }, 'tool_use');
@@ -1870,6 +1947,37 @@ async function stoppedTurn({ agentId, toolUseId, description }) {
   turn = undefined;
 }
 
+/**
+ * The turn Claude Code runs by itself for a background task that has finished, ahead of the message that waits (SA-533),
+ * in the real 2.1.357 shape (doc section 1a): the notification's user record and an `init`, with no replay. It holds until
+ * released, and then the process dies in it. Noted as `notified-turn-start`, then `exit` with code 1.
+ *
+ * `joins` ("during a task notification", SA-534): the turn makes a Bash call that runs until released, takes that message
+ * in at the tool result (absorbJoined), and ends with one reply and one result: `joined-turn`, then `turn-end`.
+ */
+async function notifiedTurn(joins) {
+  const started = Date.now();
+  turn = { interrupted: false, joined: joins ? [joins] : [] };
+  const text = '<task-notification>\n<task-id>be2enotes</task-id>\n<status>completed</status>\n<summary>Background command "Count the notes" completed (exit code 0)</summary>\n</task-notification>';
+  logRecord({ type: 'user', message: { role: 'user', content: text }, origin: { kind: 'task-notification' } });
+  note('notified-turn-start');
+  out({ type: 'system', subtype: 'init', session_id: sessionId, model, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
+  if (joins) {
+    const n = ++turnSeq;
+    const toolUseId = `toolu_e2e_${n}`;
+    const finish = toolCall(`msg_e2e_${n}a`, toolUseId, 'Bash', { command: 'wc -l notes.txt', description: 'Count the notes' }, { type: 'tool_result', tool_use_id: toolUseId, content: '3 notes.txt', is_error: false });
+    await holdUntilReleased();
+    finish();
+    absorbJoined();
+    await closingText(started, `msg_e2e_${n}b`, ['The background count is done.', `You also said: ${joins.text}`]);
+    turn = undefined;
+    return;
+  }
+  await holdUntilReleased();
+  note('exit', { code: 1 });
+  process.exit(1);
+}
+
 /** When this process started, as its registry entry says. */
 const STARTED_AT = Date.now();
 let registryFile;
@@ -2118,7 +2226,7 @@ async function relayReply(started, n, text) {
   return closingText(started, `msg_e2e_${n}b`, ['Passed it on.']);
 }
 
-/** Lines written while a tool call ran join the turn at its result (longToolReply, subagentReply's hand-back). */
+/** Lines written while a tool call ran join the turn at its result (subagentReply's hand-back, notifiedTurn), as in longToolReply. */
 function absorbJoined() {
   for (const j of turn.joined ?? []) {
     const deliveryId = randomUUID();
@@ -2203,9 +2311,11 @@ async function runTurn(text, blocks, composed = false) {
     // Checked first: the message passed on can have any script's word in it.
     await relayReply(started, n, text);
   } else if (/\bplan card\b/i.test(text)) {
-    await planReply(started, n);
+    await planReply(started, n, /\bwide code\b/i.test(text));
   } else if (/\btwo questions\b/i.test(text)) {
     await twoQuestionsReply(started, n);
+  } else if (/\bthree questions\b/i.test(text)) {
+    await questionReply(started, n, THREE_QUESTIONS, /\bbehind a permission\b/i.test(text));
   } else if (/question/i.test(text)) {
     await questionReply(started, n);
   } else if (/\bedit file\b/i.test(text)) {
@@ -2213,7 +2323,7 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/permission/i.test(text)) {
     await permissionReply(started, n, /slowly/i.test(text), /session/i.test(text), /remote answers/i.test(text));
   } else if (/\blong tool\b/i.test(text)) {
-    await longToolReply(started, n, /\buntil released\b/i.test(text));
+    await longToolReply(started, n, /\buntil released\b/i.test(text), /\bchanging a file\b/i.test(text));
   } else if (/\btodo\b/i.test(text)) {
     await todoReply(started, n, /\buntil released\b/i.test(text));
   } else if (/\bhook\b/i.test(text)) {
@@ -2248,19 +2358,50 @@ const queue = [];
 let busy = false;
 let stdinClosed = false;
 
+/** Whether a waiting user line runs together with its neighbours: not a command or skill, nor one SessionsAI wrote itself. */
+const joins = (m) => m.text !== undefined && !m.composed && !m.text.startsWith('/');
+
+/**
+ * The next turn's message: the first one waiting, with every ordinary one right behind it, as Claude Code 2.1.354 runs
+ * them (docs/dev/claude-stream-json.md section 1). Their texts are joined by a line break, or their blocks put one after
+ * the other when one has blocks.
+ */
+function nextMessage() {
+  const first = queue.shift();
+  const all = [first];
+  while (joins(first) && queue.length && joins(queue[0])) {
+    all.push(queue.shift());
+  }
+  if (all.length === 1) {
+    return first;
+  }
+  const text = all.map((m) => m.text).join('\n');
+  if (!all.some((m) => m.content)) {
+    return { text };
+  }
+  const content = all.flatMap((m, i) => {
+    const blocks = m.content ?? [{ type: 'text', text: m.text }];
+    const last = blocks.at(-1);
+    return i < all.length - 1 && last?.type === 'text' ? [...blocks.slice(0, -1), { ...last, text: `${last.text}\n` }] : blocks;
+  });
+  return { text, content };
+}
+
 async function pump() {
   if (busy) {
     return;
   }
   busy = true;
   while (queue.length) {
-    const next = queue.shift();
+    const next = nextMessage();
     if (next.handback) {
       await handbackTurn(next.handback);
     } else if (next.stoppedNote) {
       await stoppedTurn(next.stoppedNote);
     } else if (next.shellReport) {
       await shellReportTurn(next.shellReport);
+    } else if (next.notified) {
+      await notifiedTurn(next.joins);
     } else {
       await runTurn(next.text, next.content, next.composed);
     }
@@ -2293,6 +2434,16 @@ function onLine(line) {
       appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: at, sessionId, content: text }) + '\n');
       turn.joined.push({ text, content: Array.isArray(c) ? c : undefined, uuid: randomUUID(), at });
       note('enqueued-mid-turn', { text });
+      return;
+    }
+    if (/\bbehind a task notification\b/i.test(text)) {
+      queue.push({ notified: true });
+    }
+    if (/\bduring a task notification\b/i.test(text)) {
+      const at = now();
+      appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: at, sessionId, content: text }) + '\n');
+      queue.push({ notified: true, joins: { text, content: Array.isArray(c) ? c : undefined, uuid: randomUUID(), at } });
+      void pump();
       return;
     }
     queue.push({ text, content: Array.isArray(c) ? c : undefined, composed: msg.client_composed === true });
@@ -2369,6 +2520,8 @@ function onLine(line) {
       note('answer-after-cancel', { requestId: r.request_id });
     } else if (turn?.answer && r?.request_id === turn.answer.requestId) {
       turn.answer.resolve(r.response ?? {});
+    } else if (turn?.first && r?.request_id === turn.first.requestId) {
+      turn.first.resolve(r.response ?? {});
     }
   }
 }

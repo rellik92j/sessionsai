@@ -59,6 +59,7 @@ replay has come by the `result`, the line runs as the next turn, so the chat sta
 that turn's `result`. If no `init` follows within 10 s, the chat takes the line as answered and drops its bubble at
 once, so the next queued message's replay cannot land on it (SA-143); a late replay of the line names no bubble. A log read matches a sent
 bubble to the `queued_command` attachment by its `source_uuid` (`claimLogged`, `forget`), so the prompt shows once.
+That goes for every sent bubble, not only one sent with Send now (SA-534, section 1a).
 Stop gives back the messages still queued but not a sent one, which runs next. A process that exits before taking it
 in hands it back to the box.
 
@@ -123,10 +124,33 @@ arrives. The earlier probe only covered a reply with no tool call in it.
 - **An interrupt does not give the line back.** With a line written during the tool call, the interrupt's reply said
   `still_queued: []`. The turn ended as interrupted, and the queued line then ran as the next turn anyway.
 
+**Lines that wait together run together (SA-529).** Probed on 2026-12-23 with Claude Code `2.1.354`, `haiku`, throwaway
+sessions, and two or three lines written while a turn ran. Most cases were run once.
+
+| Written while a turn runs | What runs | Replays |
+|---|---|---|
+| Two or three ordinary messages, during a text-only reply | One turn, for all of them | One, with one `uuid` and one `user` record: the texts in the order written, joined by a line break |
+| The same, with images or editor context | One turn | One block list: each message's blocks in turn, with a line break at the end of a message's last block when that is text (its editor context, or its text with none), and none when it is an image |
+| A skill or command next to an ordinary message, or two commands | A turn each, in the order written | One each. A command's is its tags (see SA-195 above) |
+| An unknown `/name`, or a `client_composed` line, next to an ordinary message | A turn each, in the order written | One each, as written |
+| `/context`, then an ordinary message | A turn each | None for `/context`, one for the other |
+| Two ordinary messages, during a tool call | Both join the running turn | One each, after the tool result |
+| A command, then an ordinary message, during a tool call | The ordinary one joins the running turn, and the command runs after it | One each, the ordinary one's first |
+
+So neither the order written nor the text alone says which message a replay is of. The chat takes a command's tags for the
+message typed with that name and those arguments (a plugin's skill may be typed without its plugin's name). It takes any
+other text for the first messages, in the order written, whose texts make up all of it. They all get the replay's
+`uuid`. A log read before the replay matches a record the same way, a command's by its tags too. A text that matches
+nothing is taken for the message sent the ordinary way, never for one sent with Send now. When the process dies, the
+chat gives back each message sent with Send now that no replay or record has named. That can include one that ran but
+has no replay, such as `/context`. A message sent the ordinary way comes back too when it never ran, because it waited
+behind a turn of Claude Code's own (section 1a).
+
 So a line written mid-turn reaches Claude at the next tool-result boundary inside the turn if there is one, and
 after the `result` otherwise. Writing a queued message early would get it to Claude sooner during tool work. Once it
 is written, neither the chat nor an interrupt can take it back, which is why the chat holds its queue itself (above).
-Both probes used Claude Code `2.1.332`; a newer CLI that delivers lines differently would need probing again.
+The SA-135 and SA-143 probes used Claude Code `2.1.332`; a newer CLI that delivers lines differently would need
+probing again.
 
 ## 1a. Subagent hand-backs and background tasks (SA-233)
 
@@ -178,10 +202,57 @@ run an `init` and a `result` with nothing between them followed.
   since no log record has the report's uuid.
 - An `init` while the chat is idle counts the turn as running, whatever started it (before, only with Remote Control
   on, section 10). So Stop shows, and a message typed meanwhile is queued behind it, not written into it.
-- A message the chat writes just as such a turn starts may run after it, as its own turn (section 1). A `result` whose
-  turn replayed only Claude Code's own message, and not the one the chat sent, is that other turn's. The chat stays
-  busy, as it does for Send now, until the message's own `result`, or until no `init` has come within 10 s. A failed
-  or stopped turn, or one with no replay at all (a local command), still ends the chat's turn as before.
+- A message the chat writes just as such a turn starts runs after it, as its own turn, also when that turn was stopped
+  or failed (below). A `result` whose turn replayed only Claude Code's own message, and not the one the chat sent, is
+  that other turn's. The chat stays busy, as it does for Send now, until the message's own `result`, or until no `init`
+  has come within 10 s. When the end of the log (`src/logTail.ts`) has the message as a `queued_command`, that turn took it
+  in though its replay never came, and nothing is left to wait for. A `user` record of the message there is no such sign:
+  its own turn has then begun before this `result` was read.
+- A `result` with no replay at all can be a local command's, so the chat's own, or a task notification's turn's. The
+  chat then reads the end of the log too: the turn is Claude Code's own when the log has that turn's prompt and no record
+  of the message. With neither there yet, or no log to read, the turn is the chat's.
+- When the process dies, or End chat now ends it, a message still waiting behind such a turn comes back to the box
+  (`takeBackWaiting`, SA-533). A record of it in the log, a `user` or a `queued_command` one, means that it was taken in,
+  and it stays out of the box. Otherwise the turn's replays tell, or the turn that has just ended. Where they don't, the
+  log does: no record of the message means it never ran. For a message that starts with `/`, the log must also have the
+  prompt of Claude Code's own turn, since `/context` is logged late. An image sent with no text is only judged by the
+  replays.
+- When such a turn has a tool call, it can take in, at the tool result, a message sent the ordinary way. The log then
+  has the message only as a `queued_command`, as for Send now (section 1). Its bubble goes at the first log read after
+  its replay that has that record by its `source_uuid` (`inLog`, SA-534). It is never matched by text, since the record
+  can be another message's. Probed only in turns the chat started, not in one of Claude Code's own.
+- A replay whose text is no sent message's gives its uuid to the ordinary message that waits, as a guess (`user`). Such
+  a bubble does not go by a `source_uuid`, since that record can be of a message from elsewhere, taken in while the
+  chat's own still waits. It goes by a record's own `uuid`, or by a `user` record with its text, and the guess ends
+  there. If the turn takes it in as well, it has no such record, and it stays on screen below its logged copy.
+- **A limit that stays:** a message from elsewhere (Remote Control, for example) with the same text as a waiting one
+  can't be told from the chat's own. If such a turn takes it in and it is replayed as the chat's are, its
+  `queued_command` drops the waiting bubble, which until SA-534 only a `user` record did. Whether a message from Remote
+  Control is replayed that way is unknown (section 10).
+
+**A message behind such a turn (SA-533).** Probed on 2026-12-23 with Claude Code `2.1.357`, `haiku`, the chat's flags plus
+`--setting-sources project`, and a throwaway folder and sessions: two runs. Each had two `sleep 6` Bash calls with
+`run_in_background: true`, and a message written the moment the notification's own turn sent its `init`.
+
+| Claude Code's own turn | What the waiting message did |
+|---|---|
+| Ended by itself | Ran next: its `init` 0.1 s after the `result` |
+| Interrupted 40 ms after its `init`, before any text | Ran next, `init` 0.3 s after |
+| Interrupted 1.3 s after its `init`, mid-reply | Ran next, `init` 15 ms after |
+| Process killed 0.3 s after its `init` | Never ran. The log has a `queue-operation` `enqueue` for it and no `user` record |
+
+- **A task notification's turn had no replay,** also in the two that got as far as reply text. Nothing on stdout between
+  its `init` and its `result` then says whose turn it is.
+- **Its prompt is a `user` record with an `origin`,** timestamped before the turn's `init`:
+
+  ```json
+  {"type":"user","message":{"role":"user","content":"<task-notification>\n<task-id>…</task-id>\n…</task-notification>"},"origin":{"kind":"task-notification","producer":"session-task","runId":"…"},"uuid":"<uuid>","timestamp":"…"}
+  ```
+
+- **A record reaches the file 80 to 450 ms after its timestamp.** The file did not have it at the `init`. So a log read
+  at a quick turn's `result` may find neither its prompt nor anything else of it.
+- **`/context` does leave a record,** `<command-name>/context</command-name>` and then its message and args tags, with no
+  replay. Its `result` comes about 2 ms after its `init`, before that record is in the file.
 
 ## 1b. A message for a running subagent, and stopping one (SA-279, SA-280)
 
@@ -379,6 +450,14 @@ host allow, `"user_reject"` for a host deny).
 **The `uuid` on `assistant` and `user` events is the `uuid` of the matching record in the session's `.jsonl`.** The
 live stream and the log file can be de-duplicated by it.
 
+**Every reply a process logs is on its stdout, under the same `message.id`.** Tested on 2026-12-22 against `2.1.354` on
+Windows with `haiku`, in a throwaway session deleted afterwards: a turn with a Bash call and a background agent, the turn
+Claude Code started when the agent reported back, and a turn interrupted while its text streamed. The log's main thread
+had four replies, and the stream had named each one in a `message_start`, which comes before anything of the reply is
+logged. So a reply in the log with an id the chat's processes never said came from another writer, a terminal say
+(`ClaudeChat.leftBehind`, SA-478). An error reply Claude Code writes itself (`"model":"<synthetic>"`) was not tried, and
+is not counted (`SessionInfo.lastReply`).
+
 **End of turn, with cost and usage:** a `result` event, always the last line of a turn.
 
 ```json
@@ -480,7 +559,42 @@ How it is read:
 - `ProgressTracker` (src/subagentProgress.ts) takes a `human` or `coordinator` meta record as a new turn, so a run that
   had handed back or ended reads as working until that turn ends.
 
-The shapes are in `test/fixtures/claude-code/subagent-resumed-*.jsonl`.
+The shapes are in `test/fixtures/claude-code/subagent-resumed-by-user*.jsonl` and `subagent-resumed-while-waiting.jsonl`.
+
+### Resumed by the main session's SendMessage (SA-581)
+
+Read on 2026-12-23 from this machine's own logs of 2.1.331 to 2.1.357: 64 resumes and 22 queued messages. The main
+session's model can resume an agent that has ended by sending it a message. No "was resumed" notice is written. The only
+word of it in the main log is the call's result, a `user` record whose `toolUseResult` is one of these:
+
+```json
+{"success":true,"message":"Resuming agent <short id>","resumedAgentId":"<agent-id>","revivedAgentId":"<agent-id>","pin":{"id":"<agent-id>","name":"…","ref":"…"}}
+{"success":true,"message":"Message queued for delivery to <agent-id> at its next tool round. If it finishes first, it is resumed with the message and notifies again, …","queuedForAgent":true,"pin":{"…":"…"}}
+{"success":false,"message":"Agent \"…\" could not be resumed: …"}
+```
+
+The second is for an agent still running, and 2.1.332 wrote it without `queuedForAgent`. A refused call has a string there
+and `is_error` on the result.
+
+- **The resumed run's end notice has the SendMessage call's id** as its `<tool-use-id>`, not the launch's.
+- **The last run's own notice can come after the resume, with a later time.** An agent resumed between its hand-back and
+  that notice had it logged 1 s after the resume. Only its `<tool-use-id>`, the last run's, tells it apart. The file is
+  not in time order either: a call's result can come just after a `queue-operation` with a later time (15 and 55 ms, in
+  2 of 407 SendMessage results), so that notice could also be written before the result.
+- **An agent that ran in the foreground** can be resumed too, and then runs in the background.
+- **An agent that finishes before a queued message reaches it** is resumed with it, and **the main log says nothing**. In
+  the one case found, the hand-back and the end notice were logged 4 s after the message was queued, and 0.3 s later
+  the agent's own log got the message as a `user` record with `isMeta` and `origin: {"kind": "coordinator"}`. That run's
+  end notice has no `<tool-use-id>`. A second message to it was answered with "queued", so it was running.
+
+How `trackTasks` reads it: a "Resuming" result lists the agent again from the result's time, whether it had ended, was
+still listed, or ran in the foreground, unless a notice with that call's own id came first: then the resumed run has
+ended already. A notice with the id of an earlier run is ignored, and so is a hand-back queued before the resume,
+whenever it is delivered. A "queued" result changes nothing for a listed agent; for one the log has
+the end of, it lists it again. Until such a second message, a run started by a queued message is not listed (SA-583).
+
+The shapes are in `test/fixtures/claude-code/subagent-resumed-by-session.jsonl`, `subagent-message-queued.jsonl` and
+`subagent-foreground-resumed.jsonl`.
 
 ## 4. Interrupting a turn
 
@@ -503,6 +617,13 @@ The control request, and its reply:
 
 Then the turn closes with the interrupted `result` from the table in section 2. The next user line starts a new turn
 in the same process, and Claude knows the previous one was interrupted.
+
+**The log has the whole reply before the process exits (SA-503).** Measured with 2.1.354 on Windows, one short text reply
+per run. With stdin closed at the `result` (three runs) or at the first text (one), the reply's record was in the log 0.4
+to 0.7 s before the exit, and the log's last write came 0.3 to 0.5 s before it. An interrupt followed by closing stdin
+left the partial reply and the interrupted record there 0.5 s before the exit. A process killed mid-reply logged nothing
+of the reply. So once an ended chat's process has exited, the tab reads the log at once and keeps the live reply on
+screen until that read is drawn (`dropEnded` in `src/transcriptPanel.ts`). A live reply that read did not bring then goes.
 
 On Windows, signals are not real signals: Node's `kill` calls `TerminateProcess`, so only the control request gives a
 clean stop.
@@ -897,6 +1018,10 @@ synchronously from `spawn()` (the CVE-2024-27980 fix), so wrap the call in `try`
 - **Killing it orphans Claude.** `child.kill()` killed `cmd.exe` and the `exit` event fired, but `claude.exe` kept
   running and finished the turn, still writing to the pipe and the log. Only a control-request interrupt (or killing
   the process tree) stops it.
+
+That is Chat here. The terminals (SA-532, `src/terminalCommand.ts`) start what npm's own shim names, and give any other
+script only text cmd cannot act on: a line break cannot be quoted for cmd at all, and a plain `&` was enough to end a
+worker's message, since the `\"` before it closes cmd's quotes.
 
 So: resolve `claude.exe` (the configured path, then PATH lookup for `claude.exe`), spawn it without a shell, keep
 user text on stdin, and if only a `.cmd` can be found, either resolve the `.exe` or `node … cli.js` it points at, or
@@ -1707,6 +1832,21 @@ answered** (for the other reserved texts) in place of the answer, muted and set 
 preview with it; notes are still shown. Without a `toolUseResult`, the questions named in the text's skip sentence read
 as **Skipped**. A call whose only replies are such stand-ins ends **Not answered**.
 
+**Sending a skip (SA-488).** Tested on 2026-12-21 against `2.1.354`, `haiku`, with the flags above, in one throwaway
+session of two turns, deleted afterwards. Claude Code takes a skipped question in the `updatedInput` of an allow:
+
+```json
+"updatedInput":{"questions":["…as asked…"],"answers":{"<question 1>":"Red","<question 2>":"[No preference]","<question 3>":"Hall"},"annotations":{"<question 2>":{"unanswered":"skipped"}}}
+```
+
+The tool result (not an error) had pairs for questions 1 and 3 only and ended ` The user skipped question 2; a skip is
+not a yes.`, and `tool_use_result` kept `answers` and `annotations` as sent. Claude's reply said the second question was
+skipped. It began `The user answered:`, not `Your questions have been answered:`, although both answers were option
+labels. Leaving question 2 out of `answers`, with the same annotation, gave the same text. Chat here sends both the
+annotation and `[No preference]`, which is what Claude Code itself stores. A card with every question skipped is
+declined, as **Skip** on a card with one question is, and as **Skip all** is in the stacked layout. The page marks a
+skip outright, and the extension refuses picks where a question has neither an answer nor that mark.
+
 **Typed text, another round, and an idle card (SA-252).** 2.1.336's `toolUseResult` can also carry `response` (text
 the user typed for the whole card instead of picking), `followUp: true` (the user asked for another round of questions)
 and `afkTimeoutMs` (the card resolved itself after that many idle milliseconds; absent whenever a person resolved it).
@@ -1960,6 +2100,19 @@ level marked **(managed settings)**, and its tooltip says a level picked there o
 is given. The level the session last ran at is not carried over a managed one (`lastUsedEffort` in `src/lastUsed.ts`):
 only a level picked in the tab overrides it. From SA-236 until SA-475 the chip locked on the managed level.
 
+**A level given at launch outlives a model change (SA-478).** Tested on 2026-12-22 against `2.1.354` on Windows, with an
+empty config folder, no login and no turn, read back with `get_settings` (16b). A project `modelSettings` entry put
+`claude-opus-5-6` at `low` (`--setting-sources project`), and the process was switched with `set_model`:
+
+| Started with | `applied.effort` on Haiku 5.5 | After `set_model claude-opus-5-6` |
+|---|---|---|
+| `--model claude-haiku-5-5 --effort high` | `high` | `high` |
+| `--model claude-haiku-5-5` | `medium`, the model's own | `low`, the new model's |
+
+So while a chat runs with nothing picked, the chip shows the level its process was given, or Default when it was given
+none (`seedEffort` in `src/transcriptPanel.ts`), whatever the new model's settings or a later managed-settings report
+say. Not tried: the same with a managed file in place of the project's settings.
+
 **`maxEffortLevel` (SA-241), from a read-only search of 2.1.336's bundled code.** The setting's own description says
 any level above it (an `/effort` or `/model` pick, `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, a model default) is clamped
 to it, and the code agrees: the function that resolves a requested level returns the cap whenever the level is above it,
@@ -2022,6 +2175,58 @@ model when the chat was started on (or switched to) that alias, since Claude Cod
 model of the alias's family no older than the table's entry, unless the alias's variable is set (`aliasKeyMatches`).
 The second rule is a guess: it assumes an alias only moves on to newer models, so an older Opus picked by its full name
 does not get an `opus` entry.
+
+**What each alias stands for (SA-483).** Checked on 2026-12-22 on Windows 11, by asking each version for `get_settings`
+(section 16b) with `--model <alias>`, in an empty folder with a throwaway `CLAUDE_CONFIG_DIR` and no login. No turn ran.
+
+| Claude Code | `opus`, `best` | `sonnet`, `opusplan` | `haiku` | `fable` |
+|---|---|---|---|---|
+| 2.1.341, 2.1.347 | `claude-opus-5-5` | `claude-sonnet-5-5` | `claude-haiku-5-5` | `claude-fable-5-2` |
+| 2.1.354 | `claude-opus-5-6` | `claude-sonnet-5-6` | `claude-haiku-5-5` | `claude-fable-5-2` |
+
+2.1.354 gave the same for `opus`, `sonnet`, `haiku` and `fable` with a signed-in account's config folder. Its changelog
+has the move under 2.1.354, and says that on an Enterprise plan the 5.6 models are off until an admin turns them on, and
+that some Bedrock regions stay on older ones; neither was tried. To check another version, from an empty folder
+(`applied.model` in the reply is the answer):
+
+```bash
+echo '{"type":"control_request","request_id":"p","request":{"subtype":"get_settings"}}' |
+  CLAUDE_CONFIG_DIR=<empty folder> claude -p --input-format stream-json --output-format stream-json --verbose \
+    --no-session-persistence --strict-mcp-config --setting-sources user --model opus
+```
+
+The level follows the resolved model. With only `modelSettings.<key>.effortLevel: low` in the user's file:
+
+| Key | `--model` | 2.1.347 | 2.1.354 |
+|---|---|---|---|
+| `claude-opus-5-5` | `opus` | `low` | `medium`, Opus 5.6's own |
+| `opus` | `opus` | `low` | `low` |
+| `opus` | `claude-opus-5-5` | `low` | `medium`, the model's own |
+| `opus` | `claude-opus-5-6` | `high` (a model it does not know) | `low` |
+
+`ALIAS_MODELS` has the 2.1.354 row, whichever version is installed. **The limit:** where Claude Code still resolves
+`opus` or `sonnet` to a 5.5 model, a chat on the alias is taken as 5.6 until it reports its model. Until then, a
+per-model effort or cap (a managed one or an organization's cap included) for the 5.5 full name is missed, and one for
+the 5.6 full name is shown. When no settings file gives a level, the defaults probe asks that Claude Code about the
+alias, and its answer is right. Once a chat started on, or switched to, the alias reports the 5.5 model, both an alias
+entry and a 5.5 one count. A chat started with no `--model` reports the 5.5 model with no alias, so an alias entry is
+still missed for it. Setting `ANTHROPIC_DEFAULT_OPUS_MODEL` or `ANTHROPIC_DEFAULT_SONNET_MODEL` in the environment
+avoids this.
+
+**The limit also covers the model a reopened session starts on.** `lastUsedModel` (`src/lastUsed.ts`) passes no
+`--model` when the session's last model is the one the default stands for, and it reads an alias from the same table. So
+when Claude Code still resolves the alias to a 5.5 model, the default is `opus` (or `opus[1m]`) and the session was
+last on `claude-opus-5-6` with a prompt above 200K tokens, the chat gets no `--model` and starts on
+`claude-opus-5-5`. With the 5.5 table it got `claude-opus-5-6[1m]`. `sonnet` and `claude-sonnet-5-6` do the same. A
+session that never went above 200K starts on the default with either table. The way out is to give the full name, such as
+`claude-opus-5-6[1m]`, as `model` in Claude Code's settings: 2.1.347 then reports that model in `get_settings`, and the
+same for Sonnet. The chat's own model list does not help before the chat starts: it has the aliases, not the session's
+full name. The two environment variables avoid this too.
+
+**A session last on a 5.5 model stays on it.** With `opus` as the default, a session last on `claude-opus-5-5` with a
+prompt above 200K tokens is no longer on the model the table has for the alias, so the chat passes
+`--model claude-opus-5-5[1m]`. With the 5.5 table it passed none, and 2.1.354 started it on Opus 5.6. `sonnet` and
+`claude-sonnet-5-5` do the same. Where the alias is still a 5.5 model, the model is the same either way.
 
 ### What the chat does with this (SA-164)
 
