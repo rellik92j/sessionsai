@@ -66,8 +66,13 @@ of every screenshot, with only a maximize and a close button, is VS Code's secon
 
 A workbench page that stops answering cannot hold the run. The notification recorder and the reset before a scenario
 have 20 seconds each, the scenario 90, and the Escape press after a failure 20 more. A scenario that finds the page
-like that fails by name. When the Escape press gets no answer either, the run stops there with a failing
-`harness/page-answers` result that names the scenario and says how many were not run. (SA-549.)
+like that fails by name. (SA-549.)
+
+What ran out of its time is not stopped: it goes on in the background, and its key presses and cleanup used to land in
+the scenario after it (a vault scenario's cleanup takes the vault folder setting away). So after any of these limits
+the runner closes that window and opens the next scenario in a new one, on a new sandbox. The output then has a
+`closing this window` line and one more `Sandbox:` line, and the scenario still counts as failed. A run that has given
+up six windows stops there with a failing `harness/windows` result that says how many scenarios were not run. (SA-555.)
 
 Each run's sandbox is a `run-*` folder in `%LOCALAPPDATA%\sessionsai-e2e\sandboxes` on Windows and
 `~/.cache/sessionsai-e2e/sandboxes` elsewhere, beside the VS Code download, and the run removes it when it ends. It is

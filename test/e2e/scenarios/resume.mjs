@@ -302,9 +302,13 @@ async function atStep(ctx, title, kind) {
   );
 }
 
-/** The labels of the rows the open picker lists. */
+/**
+ * The labels of the rows the open picker lists: each row's first `.label-name`. VS Code reuses the row elements, and a
+ * row with no detail line keeps an earlier picker's in a second one, hidden (SA-547).
+ */
 async function rowLabels(ctx) {
-  return (await ctx.page.locator('.quick-input-list .monaco-list-row .label-name').allInnerTexts()).map((t) => t.replace(/\s+/g, ' ').trim());
+  const rows = ctx.page.locator('.quick-input-widget .quick-input-list .monaco-list-row');
+  return rows.evaluateAll((els) => els.map((r) => (r.querySelector('.label-name')?.textContent ?? '').replace(/\s+/g, ' ').trim()));
 }
 
 const exact = (label) => new RegExp(`^\\s*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`);

@@ -709,12 +709,13 @@ export async function scrolledWebviews(page) {
 // ---------- what a failure looked like ----------
 
 /**
- * `work()`'s result, or an error that says `what` took over `ms`. The work itself is not stopped: a page that never
- * answers leaves its promise pending for good, and this only stops waiting for it.
+ * `work()`'s result, or an error with `late: true` that says `what` took over `ms`. The work itself is not stopped: a
+ * page that never answers leaves its promise pending for good, and this only stops waiting for it. The runner gives up
+ * the window such an error came from, so what goes on in it cannot reach the next scenario (SA-555).
  */
 export function within(ms, what, work) {
   let timer;
-  const late = new Promise((_, reject) => (timer = setTimeout(() => reject(new Error(`${what} took over ${ms / 1000}s`)), ms)));
+  const late = new Promise((_, reject) => (timer = setTimeout(() => reject(Object.assign(new Error(`${what} took over ${ms / 1000}s`), { late: true })), ms)));
   return Promise.race([Promise.resolve().then(work), late]).finally(() => clearTimeout(timer));
 }
 
