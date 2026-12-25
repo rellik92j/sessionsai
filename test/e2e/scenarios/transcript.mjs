@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, copied, events, frameWith, holdNextPageLoad, tooltipDelay, tooltipState, logPath, loseNextWebviewFocus, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, waitForKeyboard, withEditorAssociations } from '../harness.mjs';
+import { runCommand } from './vault.mjs';
 
 // ---------- building logs ----------
 
@@ -755,6 +756,7 @@ function costLog(log) {
 // ---------- live updates ----------
 
 const LIVE_PROMPT = 'E2E transcript live update';
+const SHORTER_PROMPT = 'E2E transcript in a tab that gets shorter';
 const BRANCH_PROMPT = 'E2E transcript other branch';
 
 function liveLog(log) {
@@ -2710,6 +2712,110 @@ export default {
         await waitFor('the page to follow the new message', async () => (await fromBottom(ctx)) <= 80);
         assert(!(await (await page(ctx)).$eval('#jump', (b) => b.classList.contains('has-new'))), 'no dot while following along');
         assert(await (await page(ctx)).evaluate(() => window.__e2eKept === true), 'still the same page');
+      },
+    },
+    {
+      name: 'transcript-end-kept-on-resize',
+      prompt: SHORTER_PROMPT,
+      log: (info) => logOf(info, zoomLog(SHORTER_PROMPT)),
+      async run(ctx) {
+        const was = await windowSize(ctx);
+        const onPage = async (fn, arg) => (await page(ctx)).evaluate(fn, arg);
+        const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+        /** The page's size and place, and the message at the top of the reading area. */
+        const place = () =>
+          onPage(() => {
+            const b = document.body;
+            const bar = document.querySelector('.topbar').getBoundingClientRect().bottom;
+            const msgs = [...document.querySelectorAll('.conversation .msg')];
+            return { w: window.innerWidth, h: window.innerHeight, top: Math.round(b.scrollTop), gap: Math.round(b.scrollHeight - b.scrollTop - b.clientHeight), msg: msgs.findIndex((m) => m.getBoundingClientRect().bottom > bar + 4) };
+          });
+        /** Runs `act`, waits until the page has the size `sized(before, now)` asks for, and gives where it was and is. */
+        const resized = async (what, act, sized) => {
+          const before = await place();
+          await act();
+          let now;
+          await waitFor(`the tab to change size: ${what}`, async () => sized(before, (now = await place())), 10_000).catch((err) => {
+            throw new Error(`${err.message}: ${JSON.stringify({ before, now })}`);
+          });
+          await pause(500);
+          return { before, now: await place() };
+        };
+        // By more than the 80 px that still count as being at the end, or it proves nothing.
+        const shorter = (a, b) => b.h < a.h - 100;
+        const taller = (a, b) => b.h > a.h + 100;
+        const steps = [
+          ['a shorter window', () => setWindowWidth(ctx, 1200, 480), shorter],
+          ['a taller window', () => setWindowWidth(ctx, 1200, 800), taller],
+          ['a narrower window', () => setWindowWidth(ctx, 900, 800), (a, b) => b.w < a.w - 100],
+          ['a wider window', () => setWindowWidth(ctx, 1200, 800), (a, b) => b.w > a.w + 100],
+          // VS Code's bottom panel, on a view that starts no shell.
+          ['the bottom panel opened', () => runCommand(ctx, 'Focus on Problems View'), shorter],
+          ['the bottom panel closed', () => runCommand(ctx, 'View: Hide Panel'), taller],
+        ];
+        try {
+          await openTranscript(ctx);
+          await setWindowWidth(ctx, 1200, 800);
+          await waitFor('the window to be 1200 by 800', async () => {
+            const { w, h } = await windowSize(ctx);
+            return Math.abs(w - 1200) <= 2 && Math.abs(h - 800) <= 2;
+          });
+          await pause(500);
+
+          // At its end, the page stays there through all of it.
+          await scrollPage(ctx, 'end');
+          await pause(200);
+          for (const [what, act, sized] of steps) {
+            const r = await resized(what, act, sized);
+            assert(r.now.gap <= 2, `at its end, ${what} left the page ${r.now.gap} px from it: ${JSON.stringify(r)}`);
+          }
+          // Shorter, it still follows a message that arrives.
+          await resized('a shorter window again', () => setWindowWidth(ctx, 1200, 480), shorter);
+          const log = logs.get(ctx.id);
+          const from = log.lines.length;
+          log.user(390, 'One more question.');
+          log.text(400, 'An answer that lands in the shorter tab.');
+          log.flush(ctx.s, from);
+          await waitFor('the new message to appear', async () => (await text(ctx, '.conversation')).join(' ').includes('An answer that lands in the shorter tab.'), 20_000);
+          let end;
+          await waitFor('the page to follow the new message', async () => (end = await place()).gap <= 2, 3_000).catch((err) => {
+            throw new Error(`${err.message}: ${JSON.stringify(end)}`);
+          });
+          await resized('the window as it was', () => setWindowWidth(ctx, 1200, 800), taller);
+
+          // Scrolled up, the reader is not moved: well up the page, and just past what counts as its end.
+          for (const back of [1500, 150]) {
+            for (const [what, act, sized] of steps) {
+              // A taller tab has nothing left below the reader who is this close to the end, so there it ends at its end.
+              if (back === 150 && sized !== shorter) {
+                await resized(what, act, sized);
+                continue;
+              }
+              await onPage((by) => (document.body.scrollTop = document.body.scrollHeight - document.body.clientHeight - by), back);
+              await pause(200);
+              const r = await resized(what, act, sized);
+              // Another width wraps the text anew, so there only the message being read can be the same.
+              const kept = r.now.w === r.before.w ? r.now.top === r.before.top : r.now.msg === r.before.msg && r.now.gap > 80;
+              assert(kept, `${what} moved a reader ${back} px from the end: ${JSON.stringify(r)}`);
+            }
+          }
+
+          // What a reader at the end opens there takes them off it: a shorter tab leaves them on what they opened.
+          await scrollPage(ctx, 'end');
+          await pause(200);
+          await onPage(() => {
+            const more = document.createElement('div');
+            more.style.height = '400px';
+            document.querySelector('.conversation').append(more);
+          });
+          await pause(200);
+          const opened = await resized('a shorter window, with more opened at the end', () => setWindowWidth(ctx, 1200, 480), shorter);
+          assert(opened.before.gap > 300, `the page is still at its end with more opened there, so this proves nothing: ${JSON.stringify(opened)}`);
+          assert(opened.now.top === opened.before.top, `a shorter window moved a reader who had opened something at the end: ${JSON.stringify(opened)}`);
+        } finally {
+          await setWindowWidth(ctx, was.w, was.h);
+          if (was.maximized) await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].maximize());
+        }
       },
     },
     {

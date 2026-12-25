@@ -2966,10 +2966,22 @@
   /** Within this many pixels of the bottom, the reader is following along and new messages scroll into view. */
   const AT_BOTTOM = 80;
   const fromBottom = () => pageHeight() - (pageTop() + pageView());
+  const tabSize = () => `${window.innerWidth}x${window.innerHeight}`;
+  let sizeSeen = tabSize();
+  let atEnd = false;
+  /**
+   * Notes whether the page is at its end, for when the tab changes size: by then it can't be measured. VS Code's window
+   * sizes this page's frame, so the page is drawn at a new size, and its observers called, a moment before its resize
+   * event. Until that event the note stays as it was.
+   */
+  const noteEnd = () => {
+    if (tabSize() === sizeSeen) atEnd = fromBottom() <= AT_BOTTOM;
+  };
   let barWidth = -1;
   const onScroll = () => {
     document.body.classList.toggle('scrolled', pageTop() > 8);
     const gap = fromBottom();
+    noteEnd();
     if (gap <= AT_BOTTOM) setNewBelow(false);
     jump.classList.toggle('visible', gap > 600 || jump.classList.contains('has-new'));
     // The buttons and the find bar float clear of <body>'s scrollbar, which shows only while the conversation is
@@ -2985,7 +2997,18 @@
     jump.title = on ? 'New messages below' : 'Jump to latest';
   }
   scroller.addEventListener('scroll', onScroll, { passive: true });
-  window.addEventListener('resize', onScroll);
+  // A tab made shorter (the window, or VS Code's bottom panel opening under it) keeps its scrollTop, and one made narrower
+  // wraps into a longer page, so a page at its end would be left short of it and stop following new messages. It goes
+  // back to its end; a reader who has scrolled up is not moved. The size is compared because the page also sends itself
+  // a resize event when the header is pinned.
+  window.addEventListener('resize', () => {
+    if (tabSize() !== sizeSeen && atEnd) scrollPageTo(pageHeight());
+    sizeSeen = tabSize();
+    onScroll();
+  });
+  // Content that grows or shrinks (a tool's output opened, an image drawn) moves the end without a scroll.
+  const drawn = new ResizeObserver(noteEnd);
+  for (const part of scroller.children) drawn.observe(part);
   jump.addEventListener('click', () => scrollPageTo(pageHeight(), 'smooth'));
 
   // A small box that floats over the conversation (the jump button, the find bar) passes the mouse wheel on to it, as
