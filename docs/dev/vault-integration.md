@@ -630,10 +630,15 @@ Run with Claude Code 2.1.357 on Windows on 2026-12-25 (`initialize` and `get_set
 - **`fastMode`** is passed only as `false`. The reference gives it the scope `Any file`, but the fast mode page says that outside an
   interactive session it is turned on with `--settings`. Run: with `true` in the repo's file, the `initialize` reply of a Chat
   here process has `fast_mode_disabled_reason: "sdk_opt_in_required"` and the model stays; with `--settings` that reason is
-  gone and the model changes. In a terminal Claude Code would take a repo's `true`; a worker doesn't get it there either.
+  gone and the model changes. `true` in the user's own settings doesn't turn it on there either (run). By the docs, not run,
+  Claude Code in a terminal takes a repo's `true`; a worker doesn't get it there either.
 - **`sandbox.filesystem.deny`** is in no docs page, but Claude Code adds its entries to `denyRead` and `denyWrite`, beside the ones
   already there, from a repo's file and from `--settings` alike (run, `get_settings`). An entry can be `{ path, access }`, where
-  `access: "write"` makes it a `denyWrite` only. It is passed as it is, since it can only block.
+  `access: "write"` makes it a `denyWrite` only. It is passed as it is, since it can only block. 2.1.354 and 2.1.357 were seen
+  to read it; 2.1.347 ignores it, from both places. Only a list is passed, and in it only strings and entries with a string
+  `path`: with a text, an object, `null`, a number in the list or an entry without such a `path`, Claude Code drops everything
+  given with `--settings` (run). A list inside the list isn't passed either, though Claude Code takes its strings. What is left
+  out is logged.
 - **`sandbox.filesystem.ask`** goes as `denyRead` and `denyWrite`. Approving an entry of `--settings` also gives write access,
   one of a repo's file doesn't, and no field of an entry says which. Claude Code can't ask in Chat here anyway.
 - **Marketplaces.** The docs name only examples of the headers dropped from a repo's inline plugin entries, so the ones that

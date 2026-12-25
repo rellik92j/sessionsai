@@ -399,7 +399,7 @@ Claude Code finds the repo's agents from the worktree, but it doesn't load the r
 - **Plugins that `settings.json` turns on.** If the file is committed, Claude Code turns them on in the worktree itself. If not, turn them on in `settings.local.json`.
 - **Marketplace commands and headers.** A marketplace's `headersHelper` is never passed on, and of the `headers` of a plugin listed in the settings only those that sign in, such as `Authorization`. Add such a marketplace in your own `~/.claude/settings.json`.
 - **Sandbox paths to ask about** (`sandbox.filesystem.ask`) are blocked in a worker, without a question.
-- **Fast mode** (`fastMode: true`), since it costs more. Turn it on in your own `~/.claude/settings.json`, or with `/fast` in a terminal. A repo's `fastMode: false` is passed on.
+- **Fast mode** (`fastMode: true`), since it costs more. For a worker in a terminal, turn it on in your own `~/.claude/settings.json` or with `/fast`. A worker in **Chat here** doesn't use fast mode. A repo's `fastMode: false` is passed on.
 - **Other keys that Claude Code reads only from your own or your organization's settings**, such as `autoMode`. Its [settings reference](https://code.claude.com/docs/en/settings-reference) gives each key's scope.
 - **Settings SessionsAI doesn't know**: top-level keys, and keys inside `permissions` or `sandbox`, that aren't in that reference, or were added to it after your version of SessionsAI. No message says so. To see which, open the **SessionsAI Chat** output channel (**View > Output**, then pick it in the list) and look for "not known to SessionsAI". To give workers such a setting, put it in your own `~/.claude/settings.json`.
 

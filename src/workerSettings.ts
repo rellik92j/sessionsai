@@ -139,7 +139,13 @@ const NOT_A_REPOS = [
  * `sandbox.filesystem.deny`, which the reference doesn't have. Claude Code reads each entry as a `denyRead` and a `denyWrite`
  * one, from a repo's file as from `--settings` (run), and it can only take away. `access: 'write'` makes it `denyWrite` alone.
  */
-const BLOCKS = ['sandbox.filesystem.deny', 'sandbox.filesystem.deny.path', 'sandbox.filesystem.deny.access'];
+const DENY = 'sandbox.filesystem.deny';
+const BLOCKS = [DENY, `${DENY}.path`, `${DENY}.access`];
+/**
+ * An entry of it that is passed on. One Claude Code refuses, or no list at all, makes it drop everything in `--settings` (run).
+ * It takes the strings of a list inside the list; that is left out here.
+ */
+const isDenyEntry: Keep = (e) => typeof e === 'string' || (isObject(e) && typeof e.path === 'string');
 
 /** The modes a repo's file can start a session in. `auto` and `bypassPermissions` are not taken from one. */
 const REPO_MODES: readonly unknown[] = ['default', 'manual', 'plan', 'acceptEdits', 'dontAsk'];
@@ -463,6 +469,9 @@ function filtered(file: SettingsFileName, input: Json, own: boolean, o: CarryInp
   const notMasked: Keep = (e) => !isObject(e) || e.mode !== 'mask';
   entries('sandbox.credentials.files', notMasked);
   entries('sandbox.credentials.envVars', notMasked);
+  // Before `onlyKnown`, which takes an entry with nothing left out without a word.
+  drop(DENY, Array.isArray);
+  entries(DENY, isDenyEntry);
   const unknown = new Set<string>();
   const plain = onlyKnown(out, '', (key) => unknown.add(loggable(key))) as Json;
   out = isDeepStrictEqual(plain, out) ? out : plain;

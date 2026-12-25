@@ -395,6 +395,32 @@ test('sandbox paths to deny reach the worker, beside denyRead and denyWrite', ()
   assert.deepEqual(odd.leftOut, [{ file: 'settings.json', key: 'sandbox.filesystem.deny.newOne', unknown: true }]);
 });
 
+test('sandbox paths to deny of a wrong shape are left out, and cost the worker nothing else', () => {
+  const rules = { permissions: { ask: ['Bash(git push:*)'], deny: ['Read(.env)'] } };
+  const inFiles = (deny, o) => [
+    ['settings.json', carry({ sandbox: { filesystem: { deny, denyRead: ['~/r'] } } }, rules, o)],
+    ['settings.local.json', carry(rules, { sandbox: { filesystem: { deny, denyRead: ['~/r'] } } }, o)],
+  ];
+  for (const o of [{}, { trusted: false, localIsOwn: false, terminal: true }]) {
+    // No list: nothing of it is passed.
+    for (const deny of ['~/D', null, 1, true, {}, { path: '~/D' }]) {
+      for (const [file, r] of inFiles(deny, o)) {
+        assert.deepEqual(r, { settings: { ...rules, sandbox: { filesystem: { denyRead: ['~/r'] } } }, leftOut: [{ file, key: 'sandbox.filesystem.deny' }] }, JSON.stringify(deny));
+        assert.equal(leftOutLine(r.leftOut), `sandbox.filesystem.deny (${file})`);
+      }
+    }
+    // A list: the entries that are fine still arrive.
+    const fine = ['~/D', { path: '~/W', access: 'write' }];
+    for (const wrong of [1, null, true, {}, { access: 'write' }, { path: 1 }, { path: null }, { path: ['~/x'] }, ['~/x']]) {
+      for (const [file, r] of inFiles([fine[0], wrong, fine[1]], o)) {
+        assert.deepEqual(r, { settings: { ...rules, sandbox: { filesystem: { denyRead: ['~/r'], deny: fine } } }, leftOut: [{ file, key: 'sandbox.filesystem.deny' }] }, JSON.stringify(wrong));
+      }
+    }
+  }
+  // One file's wrong shape does not cost the other its entries.
+  assert.deepEqual(carry({ sandbox: { filesystem: { deny: '~/S' } } }, { sandbox: { filesystem: { deny: ['~/L'] } } }).settings, { sandbox: { filesystem: { deny: ['~/L'] } } });
+});
+
 test('a random mix of both files never passes on more than the rules allow', () => {
   // A small seeded generator, so a failure repeats.
   let seed = 608;
