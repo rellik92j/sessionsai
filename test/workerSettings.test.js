@@ -356,6 +356,45 @@ test('sandbox paths to ask about are passed on as blocks', () => {
   assert.deepEqual(carry(s, s).settings.sandbox.filesystem.denyWrite.length, 6);
 });
 
+test('fast mode is passed on only as off, from either file', () => {
+  for (const o of [{}, { trusted: false }, { localIsOwn: false }, { terminal: true }]) {
+    for (const v of [true, 'true', 1, null]) {
+      for (const [r, file] of [[carry({ fastMode: v, model: 'opus' }, undefined, o), 'settings.json'], [carry(undefined, { fastMode: v, model: 'opus' }, o), 'settings.local.json']]) {
+        assert.deepEqual(r, { settings: { model: 'opus' }, leftOut: [{ file, key: 'fastMode' }] });
+        assert.equal(leftOutLine(r.leftOut), `fastMode (${file})`);
+      }
+    }
+    for (const args of [[{ fastMode: false }, undefined], [undefined, { fastMode: false }], [{ fastMode: false }, { fastMode: false }]]) {
+      assert.deepEqual(carry(...args, o), { settings: { fastMode: false }, leftOut: [] });
+    }
+    // One file's `true` does not undo the other's `false`.
+    assert.deepEqual(carry({ fastMode: true }, { fastMode: false }, o).settings, { fastMode: false });
+    assert.deepEqual(carry({ fastMode: false }, { fastMode: true }, o).settings, { fastMode: false });
+  }
+  const o = { trusted: true, localIsOwn: true, terminal: false, home: HOME };
+  assert.deepEqual(overreach({ fastMode: true }, { fastMode: true }, undefined, o), ['fastMode']);
+  assert.deepEqual(overreach({ fastMode: false }, undefined, undefined, o), []);
+});
+
+test('sandbox paths to deny reach the worker, beside denyRead and denyWrite', () => {
+  const deny = ['~/D', { path: '~/W', access: 'write' }];
+  for (const more of [{}, { denyRead: ['~/r'] }, { denyWrite: ['~/w'] }, { denyRead: ['~/r'], denyWrite: ['~/w'] }]) {
+    const s = { sandbox: { filesystem: { ...more, deny } } };
+    for (const o of [{}, { trusted: false, localIsOwn: false, terminal: true }]) {
+      assert.deepEqual(carry(s, undefined, o), { settings: s, leftOut: [] });
+      assert.deepEqual(carry(undefined, s, o), { settings: s, leftOut: [] });
+    }
+  }
+  // One file's entries are added to the other's, and to what `ask` becomes.
+  const both = carry({ sandbox: { filesystem: { deny: ['~/S'], denyRead: ['~/r'] } } }, { sandbox: { filesystem: { deny: ['~/L'], ask: ['~/A'] } } });
+  assert.deepEqual(both.settings, { sandbox: { filesystem: { deny: ['~/S', '~/L'], denyRead: ['~/r', '~/A'], denyWrite: ['~/A'] } } });
+  assert.equal(both.stopped, undefined);
+  // What else an entry holds is not known.
+  const odd = carry({ sandbox: { filesystem: { deny: [{ path: '~/D', newOne: 1 }, '~/E'] } } }, undefined);
+  assert.deepEqual(odd.settings, { sandbox: { filesystem: { deny: [{ path: '~/D' }, '~/E'] } } });
+  assert.deepEqual(odd.leftOut, [{ file: 'settings.json', key: 'sandbox.filesystem.deny.newOne', unknown: true }]);
+});
+
 test('a random mix of both files never passes on more than the rules allow', () => {
   // A small seeded generator, so a failure repeats.
   let seed = 608;
@@ -381,8 +420,9 @@ test('a random mix of both files never passes on more than the rules allow', () 
       ['additionalMarketplaces', () => ({ pairs: [['m', { pairs: [['headersHelper', f]] }]] })],
       ['skipDangerousModePermissionPrompt', () => true],
       ['forceLoginMethod', () => 'gateway'],
+      ['fastMode', () => pick([true, false])],
       ['extraKnownMarketplaces', () => ({ pairs: [['m', { pairs: [['headersHelper', f]] }]] })],
-      ['sandbox', () => ({ pairs: [['unheardOf', f], ['filesystem', { pairs: [['ask', list()], ['unheardOf', f], [PROTO, { pairs: [['disabled', true]] }]] }]] })],
+      ['sandbox', () => ({ pairs: [['unheardOf', f], ['filesystem', { pairs: [['ask', list()], ['deny', [f + 'deny']], ['unheardOf', f], [PROTO, { pairs: [['disabled', true]] }]] }]] })],
       ...(depth < 2 ? [[PROTO, () => file(f, depth + 1)]] : []),
     ];
     return obj(makers, 7);
@@ -397,7 +437,7 @@ test('a random mix of both files never passes on more than the rules allow', () 
     const why = JSON.stringify({ i, s, l, o, got });
     const p = got.permissions ?? {};
     assert.equal(r.stopped, undefined, why);
-    assert.ok(!/__proto__|unheardOf|permissions\.allow|additionalMarketplaces|autoMode|bypassPermissions|"auto"|denyInstead|"HOME"|gateway|headersHelper|"disabled"|"filesystem":\{[^}]*"ask"/.test(JSON.stringify(got)), why);
+    assert.ok(!/__proto__|unheardOf|permissions\.allow|additionalMarketplaces|autoMode|bypassPermissions|"auto"|denyInstead|"HOME"|gateway|headersHelper|"fastMode":[^f]|"disabled"|"filesystem":\{[^}]*"ask"/.test(JSON.stringify(got)), why);
     for (const [f, own] of [['S', false], ['L', o.localIsOwn]]) {
       if (!own) {
         assert.ok(o.trusted || !(from(p.allow, f) || from(p.additionalDirectories, f)), why);

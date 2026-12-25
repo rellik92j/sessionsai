@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
+import { assert, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, toastsSince, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
 import { assertVaultEntry, messageFile, withCmdShim, withSetting } from './resume.mjs';
 
 const require = createRequire(import.meta.url);
@@ -1807,6 +1807,10 @@ export async function pickerTitled(ctx, title) {
   await waitFor(`the picker "${title}"`, async () => (await quickInput(ctx).isVisible()) && ((await quickInput(ctx).locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes(title), 15_000, 200);
 }
 
+/** The message that a worker on `key` started, shown since `from`; it may have hidden itself by the time it is read. */
+const startTold = (ctx, key, from) =>
+  waitFor('the start to be told', async () => (await toastsSince(ctx, from)).find((t) => t.text.includes(`Started a worker on ${key}`))?.text, 10_000);
+
 function startWorkerScenarios() {
   return [
     {
@@ -1815,6 +1819,7 @@ function startWorkerScenarios() {
       async run(ctx) {
         await withWorkerRepo(ctx, (repo, frame) => withTrust(ctx, repo, async () => {
           const since = markNow(ctx);
+          const from = Date.now();
           await clickStart(frame, 'DEMO-5');
           const started = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === 'DEMO-5'), 30_000);
           assert(started.how === 'chatHere' && started.agent === WORKER_AGENT, `started ${JSON.stringify(started)}`);
@@ -1844,8 +1849,8 @@ function startWorkerScenarios() {
             .find((r) => typeof r.cwd === 'string')?.cwd;
           assert(cwd, 'the first message has no cwd in the log');
           assert(cwd.toLowerCase() === started.cwd.toLowerCase(), `the session ran in ${cwd}, not ${started.cwd}`);
-          await waitFor('the start to be told', async () => (await toastText(ctx)).includes('Started a worker on DEMO-5 as e2e-worker'), 10_000);
-          const told = await toastText(ctx);
+          const told = await startTold(ctx, 'DEMO-5', from);
+          assert(told.includes('Started a worker on DEMO-5 as e2e-worker'), `the agent is not named: ${told}`);
           assert(told.includes("with a relative command won't run there"), 'the relative hook is not mentioned');
           assert(told.includes("doesn't take it from a repo's settings files: permissions.defaultMode."), `the mode left out is not mentioned: ${told}`);
           assert(!told.includes('until you trust'), `a trusted repo's rules are said to be left out: ${told}`);
@@ -1860,6 +1865,7 @@ function startWorkerScenarios() {
           ctx,
           async (repo) => {
             const since = markNow(ctx);
+            const from = Date.now();
             await openItemFromPalette(ctx, 'OTHER-1');
             const panel = await itemPanel(ctx, 'OTHER-1');
             await panel.locator('.start-worker').click();
@@ -1874,7 +1880,8 @@ function startWorkerScenarios() {
             const prompt = argv[10];
             assert(argv.length === 11 && prompt.startsWith('Work OTHER-1: "E2E vault other project thing". Claim this item, not the first ready one.'), `the prompt was ${String(prompt).slice(0, 120)}`);
             assertWorktree(repo, ev.cwd, 'OTHER-1');
-            await waitFor('the allow rule left out to be told', async () => (await toastText(ctx)).includes('until you trust the repo in Claude Code: permissions.allow.'), 10_000);
+            const told = await startTold(ctx, 'OTHER-1', from);
+            assert(told.includes('until you trust the repo in Claude Code: permissions.allow.'), `the allow rule left out is not mentioned: ${told}`);
           },
           { startWorkerIn: 'terminal' },
         );
