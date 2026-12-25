@@ -181,6 +181,7 @@ import { openTextDiff } from './textDiff';
 import { filePathOf } from './tools';
 import { AGENT_VAULT_SERVER, copilotAgentVaultStatus, copilotMcpConfigArgs, embedVersionLabel, mcpConfigArgs, VaultServerRecord, withEnv } from './vaultServer';
 import type { WorkerSettingsHandle } from './vaultWorkerFiles';
+import type { WorkerRepoSettings } from './workerRepoSettings';
 import { LatestHandoff, SessionChip, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
 import { OPEN_VAULT_ITEM_COMMAND as OPEN_VAULT_ITEM } from './vaultRowMenu';
 import { SESSION_VAULT_ITEM_COMMAND } from './sidebarView';
@@ -395,9 +396,10 @@ interface TranscriptTab {
   /** The stand-in's key, for the first page drawn after adopt, so the page carries over what was typed in its box. */
   adoptedFrom?: string;
   /**
-   * A worker's tab (SA-438): the `--settings <file>` each of its Claude Code processes gets, the repo's `.claude`
-   * settings (which a worktree does not load itself) written again at every start. Only the file's path goes on the
-   * command line, so the settings never reach the "Starting:" log line. Held for the tab's life, in memory only.
+   * The `--settings <file>` each of the tab's Claude Code processes gets in a worker's worktree (SA-438, SA-604), made at
+   * its first start: the repo's `.claude` settings (which a worktree does not load itself), written again at every
+   * start. Only the file's path goes on the command line, so the settings never reach the "Starting:" log line. The file is
+   * held for the tab's life.
    */
   workerSettings?: WorkerSettingsHandle;
 }
@@ -1033,6 +1035,8 @@ export interface ChatHooks {
   editsFolder?: string;
   /** The agent vault's MCP server for the Claude Code processes the chats and keep-warm start (SA-430). */
   vaultServer?: VaultServerHooks;
+  /** The repo's settings for a Claude Code process started in a worker's worktree (SA-604); nothing in any other folder. */
+  workerSettings?: Pick<WorkerRepoSettings, 'prepare' | 'handle'>;
   /** The agent vault items a session and its runs worked on (SA-437), for the header chip and Session details. */
   vaultLinks?: TranscriptVaultHooks;
 }
@@ -1399,11 +1403,19 @@ export class TranscriptPanels {
         const s = this.model.find(id);
         return s ? chatLaunch(s) : { error: 'The session is no longer there.' };
       },
-      // The same agent vault server as the session's chat gets, only while it gets one (SA-430). Quiet: a ping nobody
-      // is watching never opens the personal-vault question or a warning (SA-447).
-      startArgs: () => {
+      prepare: (id) => this.hooks.workerSettings?.prepare(this.folderOf(id)),
+      // The same agent vault server as the session's chat gets, only while it gets one (SA-430), and the same repo
+      // settings in a worker's worktree (SA-604). Quiet: a ping nobody is watching never opens the personal-vault
+      // question or a warning (SA-447).
+      startArgs: (id) => {
         const inline = this.hooks.vaultServer?.inline({ quiet: true });
-        return inline ? mcpConfigArgs(inline.json) : [];
+        const settings = this.hooks.workerSettings?.handle(() => this.folderOf(id), { terminal: false, quiet: true });
+        try {
+          return [...(inline ? mcpConfigArgs(inline.json) : []), ...(settings?.args() ?? [])];
+        } finally {
+          // The file was just written or touched, so no clean-up takes it while the ping runs.
+          settings?.dispose();
+        }
       },
       spawn: (exe, args, cwd) => {
         const child = spawnChat(exe, args, cwd);
@@ -1425,6 +1437,12 @@ export class TranscriptPanels {
     // The window id is new on every launch, so stop notes from windows closed long ago are dropped here.
     kw.prune();
     return kw;
+  }
+
+  /** The folder of the session `id`, where its processes start. */
+  private folderOf(id: string): string | undefined {
+    const s = this.model.find(id);
+    return s && projectPath(s);
   }
 
   /** What keep-warm reads about a session at each tick: its log's cache state, and whether something else writes it now. */
@@ -2573,13 +2591,9 @@ export class TranscriptPanels {
     oneClick = false,
     name?: string,
     source: 'claude' | 'copilot-cli' = 'claude',
-    workerSettings?: WorkerSettingsHandle,
   ): Promise<'sent' | 'unsent' | 'closed'> {
     const tab = this.create({ ...draftSession(cwd, undefined, source), agent, ...(name ? { title: name } : {}) }, [], false);
     tab.draft = { cwd, agent, ...(oneClick ? { oneClick } : {}), ...(name ? { name } : {}) };
-    if (workerSettings) {
-      tab.workerSettings = workerSettings;
-    }
     await this.render(tab);
     if (first === undefined) {
       return 'unsent';
@@ -3245,6 +3259,19 @@ export class TranscriptPanels {
       tab.chatModePicked = true;
       tab.chatFollows = false;
     }
+    // In a worker's worktree git is asked first (SA-604), so nothing new waits between the checks below and the start.
+    const asked = tab.chat?.active || tab.waiting ? undefined : this.askRepoFirst(tab);
+    if (asked) {
+      await asked;
+      if (tab.disposed) {
+        return false;
+      }
+      if (tab.rewinding) {
+        tab.notice = REWIND_SEND_NOTICE;
+        this.postChat(tab);
+        return false;
+      }
+    }
     if (tab.waiting) {
       // Already waiting for an ended chat: this one goes after the others, with the new chat.
       tab.waiting.push(message);
@@ -3269,7 +3296,10 @@ export class TranscriptPanels {
       await this.closed(key);
       e2eRecord({ event: 'chat-send-closed', session: session.id, waited: waits, ms: Date.now() - closing });
       // A waiting message can be taken back meanwhile (the session was let go of elsewhere): it is in the box again.
-      const ok = (!waits || tab.waiting === texts) && !tab.disposed && (await this.mayStartChat(tab));
+      let ok: boolean;
+      do {
+        ok = (!waits || tab.waiting === texts) && !tab.disposed && (await this.mayStartChat(tab));
+      } while (ok && asked && this.hooks.terminalFor?.(session));
       if (waits && tab.waiting === texts) {
         tab.waiting = undefined;
         // What a notice said about the wait no longer holds.
@@ -3468,7 +3498,10 @@ export class TranscriptPanels {
                 if (inline && id) {
                   this.hooks.vaultServer?.record(id, { ...inline.record, status: undefined });
                 }
-                // A worker's tab (SA-438): its repo's settings, written again for each process, as a file's path.
+                // In a worker's worktree: its repo's settings, written again for each process, as a file's path (SA-604).
+                if (!tab.disposed) {
+                  tab.workerSettings ??= this.hooks.workerSettings?.handle(() => projectPath(tab.session), { terminal: false });
+                }
                 return [...(inline ? mcpConfigArgs(inline.json) : []), ...(tab.workerSettings?.args() ?? [])];
               },
               onInit: (init) => {
@@ -3509,11 +3542,7 @@ export class TranscriptPanels {
         tab.keptErrors = undefined;
       }
     }
-    // The shared preview tab would otherwise be taken over by the next transcript opened.
-    if (tab.preview) {
-      this.promote(tab);
-      panelPost(tab, { type: 'promoted' });
-    }
+    this.keepTab(tab);
     return tab.chat;
   }
 
@@ -3577,6 +3606,10 @@ export class TranscriptPanels {
       tab.remoteStarting = token;
       accepted();
       this.postChat(tab);
+      const asked = this.askRepoFirst(tab);
+      if (asked) {
+        await asked;
+      }
       await this.closed(key);
       const ours = () => tab.remoteStarting === token;
       if (ours() && !tab.disposed && tab.waiting) {
@@ -3584,7 +3617,10 @@ export class TranscriptPanels {
         // chat for Remote Control, so it still shows as turning on until then.
         return false;
       }
-      const ok = ours() && !tab.disposed && (await this.mayStartChat(tab, false));
+      let ok: boolean;
+      do {
+        ok = ours() && !tab.disposed && (await this.mayStartChat(tab, false));
+      } while (ok && asked && this.hooks.terminalFor?.(tab.session));
       if (!ours()) {
         // Turned off, the tab moved to another session, or the session was let go of elsewhere (endChat), meanwhile.
         return false;
@@ -3642,9 +3678,15 @@ export class TranscriptPanels {
     // of the main session, which the rewind then cuts.
     this.refreshRunBoxes(tab.session);
     try {
-      if (!tab.chat?.active && !(await this.mayStartChat(tab))) {
-        return;
+      const gitAsked = tab.chat?.active ? undefined : this.askRepoFirst(tab);
+      if (gitAsked) {
+        await gitAsked;
       }
+      do {
+        if (tab.disposed || (!tab.chat?.active && !(await this.mayStartChat(tab)))) {
+          return;
+        }
+      } while (gitAsked && !tab.chat?.active && this.hooks.terminalFor?.(tab.session));
       if (tab.disposed) {
         return;
       }
@@ -3754,6 +3796,32 @@ export class TranscriptPanels {
     if (tab.notice) {
       tab.notice = undefined;
       this.postChat(tab);
+    }
+  }
+
+  /**
+   * What a chat waits for before the checks that its process may start (mayStartChat): in a worker's worktree git is asked
+   * about the repo's settings, which the start itself can't wait for (SA-604). Undefined in any other folder. A chat keeps
+   * its tab, so a preview tab becomes a tab of its own now: no other session takes it over meanwhile.
+   *
+   * A terminal's start may wait at the same time (askRepoFirst in extension.ts), and each could pass its checks before the
+   * other has started. So a chat that waited looks for the session's terminal once more (terminalFor) in the very step that
+   * starts its process, and with one open there does the checks again, which say so.
+   */
+  private askRepoFirst(tab: TranscriptTab): Promise<void> | undefined {
+    const asked = isClaude(tab.session) ? this.hooks.workerSettings?.prepare(projectPath(tab.session)) : undefined;
+    if (asked) {
+      e2eRecord({ event: 'worker-settings', session: tab.session.id });
+      this.keepTab(tab);
+    }
+    return asked;
+  }
+
+  /** Makes the shared preview tab a tab of its own, which the next transcript opened does not take over. */
+  private keepTab(tab: TranscriptTab): void {
+    if (tab.preview) {
+      this.promote(tab);
+      panelPost(tab, { type: 'promoted' });
     }
   }
 

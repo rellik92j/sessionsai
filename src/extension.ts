@@ -56,9 +56,10 @@ import {
 import { threshold, WORKER_USAGE_MAX_AGE_MS, WORKER_USAGE_WARN_DEFAULTS } from './workerUsageGate';
 import { WorkerSettingsFiles } from './vaultWorkerFiles';
 import { WorkerStarter } from './vaultWorkerStart';
+import { WorkerRepoSettings } from './workerRepoSettings';
 import { discardUnusedWorktree } from './workerWorktrees';
 import { readIfThere, repoTrusted } from './workerSettings';
-import { gh, registerWorkerWorktrees } from './workerWorktreesWiring';
+import { gh, recordedWorktrees, registerWorkerWorktrees } from './workerWorktreesWiring';
 import { OPEN_VAULT_ITEM_COMMAND, VAULT_ROW_MENU } from './vaultRowMenu';
 import { ADD_AGENTS_COMMAND, AgentAdder } from './vaultAgentsCommand';
 import { CREATE_VAULT_COMMAND, VaultCreator } from './vaultCreateCommand';
@@ -73,6 +74,7 @@ import {
   ClaudeStart,
   claudeStartRefusal,
   CommandEnv,
+  pathRefusal,
   scriptMessageNeedsFile,
   scriptSafeName,
   terminalCommandParts,
@@ -479,6 +481,39 @@ export function activate(context: vscode.ExtensionContext): void {
     folder: () => vscode.workspace.getConfiguration(CONFIG).get<string>(VAULT_FOLDER_SETTING, '') ?? '',
   });
   context.subscriptions.push({ dispose: () => vaultLinks.dispose() });
+  /** git for the workers' worktrees, with no shell. `timeout` 0 is none, for a removal. */
+  const workerGit = (args: string[], cwd: string, timeout = 30_000): Promise<string> =>
+    new Promise((resolve, reject) =>
+      execFile('git', args, { cwd, timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
+        // git missing or not runnable (ENOENT, EACCES) is told apart from git refusing the folder (SA-438).
+        err
+          ? reject(Object.assign(new Error(String(stderr || err.message).trim()), typeof err.code === 'string' ? { notRun: true, code: err.code } : {}))
+          : resolve(stdout),
+      ),
+    );
+  /** Whether something is at `p`; true also when that can't be told. */
+  const isThere = (p: string): boolean => {
+    try {
+      return !!lstatSync(p, { throwIfNoEntry: false });
+    } catch {
+      return true;
+    }
+  };
+  // The workers' `--settings` files, Chat here and terminal alike: only a path goes on a command line (SA-438). Which
+  // folders get them, at the first start and each later one, is decided in one place (SA-604).
+  const workerSettingsDir = context.globalStorageUri && path.join(context.globalStorageUri.fsPath, 'worker-settings');
+  const workerFiles = new WorkerSettingsFiles(workerSettingsDir, logChat);
+  const workerSettings = new WorkerRepoSettings({
+    records: () => recordedWorktrees(context),
+    files: workerFiles,
+    readFile: (p) => readIfThere(p),
+    isThere,
+    realFolder,
+    trusted: (repo) => repoTrusted(realFolder(repo)),
+    git: workerGit,
+    log: logChat,
+    warn: (text) => void vscode.window.showWarningMessage(text),
+  });
   const transcripts = new TranscriptPanels(context.extensionUri, hasClaudeCode, model, composerTarget, {
     vaultLinks: {
       chip: (s, run) => vaultLinks.chip(s, run),
@@ -493,6 +528,7 @@ export function activate(context: vscode.ExtensionContext): void {
       record: (id, rec) => void vault.record(id, rec),
       lookup: (id) => vault.lookup(id),
     },
+    workerSettings,
     rememberTarget: (s, target) => void context.globalState?.update(composerKey(s), target),
     terminalFor: openTerminal,
     continueInTerminal: (s, overrides, transcript) => continueInTerminal(s, overrides, transcript),
@@ -611,6 +647,19 @@ export function activate(context: vscode.ExtensionContext): void {
     const choice = await askFrom(view, () => vscode.window.showWarningMessage(warning, { modal: true }, anyway), (answer) => !answer);
     return choice === anyway;
   };
+
+  /**
+   * What a start of `session`'s Claude Code in a terminal waits for before it checks that nothing else has the session: in
+   * a worker's worktree git is asked about the repo's settings (SA-604), so nothing new waits between those checks and the
+   * start. Undefined in any other folder, and with the session's terminal open, which is only brought forward.
+   *
+   * Starts that wait at the same time go on side by side, a chat's too (chatSend), and each may pass the checks before
+   * another has started. So one that waited looks once more, with takenMeanwhile, in the very step that opens its terminal
+   * and puts it in sessionTerminals; if the session is taken, it starts over and finds what has it.
+   */
+  const askRepoFirst = (session: SessionInfo): Promise<void> | undefined =>
+    isClaude(session) && !openTerminal(session) ? workerSettings.prepare(existingFolder(session)) : undefined;
+  const takenMeanwhile = (session: SessionInfo): boolean => !!openTerminal(session) || transcripts.chatHolds(session);
 
   /**
    * Commands receive a SessionInfo (from the transcript page or quick pick), a webview context
@@ -991,6 +1040,10 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     // Only the agent vault server's file is more than fixed text on Resume's line.
     const other = vault.fileFolder() !== undefined && typedThroughOther(isClaude(session) ? 'claude' : 'copilot', existingFolder(session));
+    const asked = askRepoFirst(session);
+    if (asked) {
+      await asked;
+    }
     if (!(await freeFromChat(session, true, view))) {
       return false;
     }
@@ -1010,20 +1063,25 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const tool = SOURCES[sourceOf(session)].label;
     const cwd = resumeFolder(session);
-    // The agent vault server's config file, whose path is typed into the shell too (SA-430). Copy Resume Command does
-    // not get it: a copied line runs with the user's own config.
-    const vaultLine = await vaultResumeLine(session, other);
+    // The files whose paths are typed into the shell too: the agent vault server's config (SA-430), and the repo's settings
+    // in a worker's worktree (SA-604). Copy Resume Command gets neither: a copied line runs with the user's own config.
+    const given = await resumeLine(session, cwd, other);
+    if (asked && takenMeanwhile(session)) {
+      given?.settings?.holdFor(undefined);
+      return resume(session, message, liveChecked, view);
+    }
     const terminal = vscode.window.createTerminal({
       ...claudeTerminalOptions(
         `${tool} · ${session.title.slice(0, 40)}`,
         cwd,
         isClaude(session) ? undefined : new vscode.ThemeIcon(SOURCES[sourceOf(session)].icon),
       ),
-      ...vaultLine?.options,
+      ...given?.options,
     });
+    given?.settings?.holdFor(terminal);
     sessionTerminals.set(key, terminal);
     terminal.show();
-    terminal.sendText(vaultLine?.line ?? resumeCommand(session));
+    terminal.sendText(given?.line ?? resumeCommand(session));
     return true;
   };
 
@@ -1060,25 +1118,37 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   /**
-   * The line Resume types for a Claude Code (SA-430) or Copilot CLI (SA-431) session given the agent vault server, after
-   * recording it, and what its terminal needs with it; or undefined for the plain resume command (see vaultShellFile).
+   * The line Resume types in `cwd` for a Claude Code (SA-430) or Copilot CLI (SA-431) session given the agent vault server,
+   * after recording it, and what its terminal needs with it; or undefined for the plain resume command (see
+   * vaultShellFile). A Claude Code session in a worker's worktree gets its repo's settings too (SA-604).
    */
-  const vaultResumeLine = async (session: SessionInfo, other: boolean): Promise<{ line: string; options?: Pick<vscode.TerminalOptions, 'env'> } | undefined> => {
+  const resumeLine = async (
+    session: SessionInfo,
+    cwd: string | undefined,
+    other: boolean,
+  ): Promise<{ line: string; options?: Pick<vscode.TerminalOptions, 'env'>; settings?: ReturnType<typeof terminalSettings> } | undefined> => {
     const claude = isClaude(session);
     if (!claude && sourceOf(session) !== 'copilot-cli') {
       return undefined;
     }
     const file = await vaultShellFile(typedPath(other));
-    if (!file) {
-      return undefined;
+    if (file) {
+      void vault.record(session.id, file.record);
     }
-    void vault.record(session.id, file.record);
     if (!claude) {
       const command = config().get<string>('copilotCommand', 'copilot') || 'copilot';
-      return { line: copilotResumeLineWithConfig(command, file.path, session.id), options: copilotTerminalEnv(file) };
+      return file && { line: copilotResumeLineWithConfig(command, file.path, session.id), options: copilotTerminalEnv(file) };
+    }
+    const settings = terminalSettings(cwd, (p) => {
+      const unsafe = unsafeShellPath(p, undefined, typedThroughOther('claude', cwd));
+      return unsafe === undefined ? undefined : `the folder of its file, ${path.dirname(p)}, has ${shownCharacter(unsafe)}, which a shell could act on`;
+    });
+    if (!file && !settings.args.length) {
+      settings.holdFor(undefined);
+      return undefined;
     }
     const command = config().get<string>('claudeCommand', 'claude') || 'claude';
-    return { line: resumeLineWithConfig(command, file.path, session.id) };
+    return { line: resumeLineWithConfig(command, { mcpConfig: file?.path, settings: settings.args[1] }, session.id), settings };
   };
 
   /**
@@ -1138,22 +1208,26 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   /**
-   * What a terminal starts for `command` (from claudeForTerminal): every Claude Code terminal but Resume's, which types
-   * its line, goes through here. `args` puts the command line together from the options that go first (the agent vault
-   * server's, then `lead`), the new session's id, and the name and message as they can go on it. Through a script
+   * The terminal for `command` (from claudeForTerminal), which `open` makes from what it starts: every Claude Code terminal
+   * but Resume's, which types its line, goes through here. `args` puts the command line together from the options that go
+   * first (the agent vault server's, then in a worker's worktree its repo's settings, held until the terminal closes), the
+   * new session's id, and the name and message as they can go on it. Through a script
    * (SA-532) the name keeps only safe characters, and a message with others goes in a file, in a new folder of its own
    * that `--add-dir` lets the session read without asking; the user is told. Through one that may add quotes of its own
    * (ClaudeCommand.other, SA-565) the name is one word and most messages go in a file (scriptMessageNeedsFile).
    * `--add-dir` is variadic, so it stays among the first options. Undefined, after saying why, when that file cannot be
    * written, or before anything is made when the name or message cannot go with the setting (claudeStartRefusal): a
    * handoff is only known by now. The same when claudeShell, the last check, throws. The file is left in the temporary
-   * folder, as Copilot CLI's are. Spread what it gives after claudeTerminalOptions, since it may name the folder.
+   * folder, as Copilot CLI's are. `open` spreads what it is given after claudeTerminalOptions, since it may name the
+   * folder; it gives 'taken' instead of a terminal when it opened none (takenMeanwhile). `cwd` is the folder the terminal
+   * opens in otherwise.
    */
-  const claudeTerminal = async (
+  const claudeTerminal = async <T extends vscode.Terminal | 'taken'>(
     command: ClaudeCommand,
-    start: { resumes?: string; name?: string; message?: string; lead?: string[] },
+    start: { cwd: string | undefined; resumes?: string; name?: string; message?: string },
     args: (line: { lead: string[]; sessionId?: string; name: string; message: string }) => string[],
-  ): Promise<ClaudeShell | undefined> => {
+    open: (shell: ClaudeShell) => T,
+  ): Promise<T | undefined> => {
     let { name = '', message = '' } = start;
     const refusal = claudeRefusal(command, { name, message });
     if (refusal) {
@@ -1184,23 +1258,64 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }
     const vaultArgs = await vaultTerminalArgs(command, start.resumes);
-    const line = args({ lead: [...vaultArgs.lead, ...(start.lead ?? []), ...added], sessionId: vaultArgs.sessionId, name, message });
+    const folder = command.cwd ?? start.cwd;
+    // A session continued has waited for this before its checks (askRepoFirst). Nothing else can have a new one.
+    const asked = start.resumes ? undefined : workerSettings.prepare(folder);
+    if (asked) {
+      await asked;
+    }
+    const settings = terminalSettings(folder, (p) => pathRefusal(command, p));
+    // `--mcp-config` is variadic, so `--settings` (one value) follows it before any other option, never the prompt.
+    const line = args({ lead: [...vaultArgs.lead, ...settings.args, ...added], sessionId: vaultArgs.sessionId, name, message });
+    let shell: ClaudeShell;
     try {
-      return claudeShell(command, line);
+      shell = claudeShell(command, line);
     } catch (err) {
+      settings.holdFor(undefined);
       logChat(`Claude Code in a terminal: ${(err as Error).message}`);
       vscode.window.showErrorMessage((err as Error).message);
       return undefined;
     }
+    let opened: T | undefined;
+    try {
+      opened = open(shell);
+      return opened;
+    } finally {
+      settings.holdFor(opened === 'taken' ? undefined : opened);
+    }
+  };
+
+  /**
+   * `--settings <file>` for a Claude Code terminal in `cwd`, a worker's worktree (SA-604), or [] in any other folder and
+   * when `refuse` says the file's path can't be on its line. What git said must have been waited for by now. `holdFor`
+   * keeps the file until the terminal closes, or lets go of it at once when none opened.
+   */
+  const terminalSettings = (
+    cwd: string | undefined,
+    refuse: (file: string) => string | undefined,
+  ): { args: string[]; holdFor(terminal: vscode.Terminal | undefined): void } => {
+    const settings = workerSettings.handle(() => cwd, { terminal: true, refuse });
+    const args = settings.args();
+    return {
+      args,
+      holdFor: (terminal) => {
+        if (!terminal || !args.length) {
+          settings.dispose();
+          return;
+        }
+        const closed = vscode.window.onDidCloseTerminal((t) => {
+          if (t === terminal) {
+            settings.dispose();
+            closed.dispose();
+          }
+        });
+        context.subscriptions.push(closed);
+      },
+    };
   };
 
   // ---------- Start a worker on a ready vault item (SA-438) ----------
 
-  /**
-   * The workers' `--settings` files, Chat here and terminal alike: only a path goes on a command line (SA-438).
-   */
-  const workerSettingsDir = context.globalStorageUri && path.join(context.globalStorageUri.fsPath, 'worker-settings');
-  const workerFiles = new WorkerSettingsFiles(workerSettingsDir, logChat);
   /** What a worker puts on a terminal's command line. Its message always has a double quote, so a script needs the file. */
   const workerStart = (agent: string | undefined, text: { name: string; prompt: string }): ClaudeStart => ({
     agent,
@@ -1210,16 +1325,6 @@ export function activate(context: vscode.ExtensionContext): void {
     settingsDir: workerSettingsDir,
   });
   const workerHost = agentVaultHost;
-  /** git for the workers' worktrees, with no shell. `timeout` 0 is none, for a removal. */
-  const workerGit = (args: string[], cwd: string, timeout = 30_000): Promise<string> =>
-    new Promise((resolve, reject) =>
-      execFile('git', args, { cwd, timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
-        // git missing or not runnable (ENOENT, EACCES) is told apart from git refusing the folder (SA-438).
-        err
-          ? reject(Object.assign(new Error(String(stderr || err.message).trim()), typeof err.code === 'string' ? { notRun: true, code: err.code } : {}))
-          : resolve(stdout),
-      ),
-    );
   // The worktrees it makes, offered for removal once their items close, and the settings files' sweep (SA-459).
   const worktreeCleaner = registerWorkerWorktrees(context, {
     host: workerHost,
@@ -1287,25 +1392,16 @@ export function activate(context: vscode.ExtensionContext): void {
     setGiveToSessions: (on) => Promise.resolve(config().update(GIVE_TO_SESSIONS_SETTING, on, vscode.ConfigurationTarget.Global)),
     isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
     isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
-    isThere: (p) => {
-      try {
-        return !!lstatSync(p, { throwIfNoEntry: false });
-      } catch {
-        return true;
-      }
-    },
     vaultFolder: () => ('root' in workerHost.state ? workerHost.state.root : undefined),
     realFolder,
     terminalRefusal: (agent, repo, text) => checkedClaude(repo, workerStart(agent, text)).refusal,
-    trusted: (repo) => repoTrusted(realFolder(repo)),
-    readFile: (p) => readIfThere(p) ?? undefined,
+    repoSettings: workerSettings,
     folderCandidates: projectFolders,
     agents: (folder) => agentsIn(folder),
     git: workerGit,
     start: async (how, opts) => {
       if (how === 'chatHere') {
-        // The tab holds its settings file for its whole life, and lets go of it when it closes.
-        const sent = await transcripts.openNew(opts.cwd, opts.agent, opts.prompt, false, opts.name, 'claude', workerFiles.handle(opts.settings));
+        const sent = await transcripts.openNew(opts.cwd, opts.agent, opts.prompt, false, opts.name);
         if (sent !== 'sent') {
           vscode.window.showWarningMessage(
             sent === 'unsent'
@@ -1321,15 +1417,14 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!command) {
         return 'closed';
       }
-      // The terminal holds its settings file until it closes.
-      const settings = workerFiles.handle(opts.settings);
-      // `--mcp-config` is variadic, so `--settings` (one value) follows it before any other option, never the prompt.
       let terminal: vscode.Terminal | undefined;
       try {
-        const shell = await claudeTerminal(command, { name: opts.name, message: opts.prompt, lead: settings.args() }, (l) =>
-          claudeNewSessionArgs({ agent: opts.agent }, l.name, l.message, l.lead, l.sessionId),
+        terminal = await claudeTerminal(
+          command,
+          { cwd: opts.cwd, name: opts.name, message: opts.prompt },
+          (l) => claudeNewSessionArgs({ agent: opts.agent }, l.name, l.message, l.lead, l.sessionId),
+          (shell) => vscode.window.createTerminal({ ...claudeTerminalOptions(`Claude Code · ${opts.name.slice(0, 40)}`, opts.cwd), ...shell }),
         );
-        terminal = shell && vscode.window.createTerminal({ ...claudeTerminalOptions(`Claude Code · ${opts.name.slice(0, 40)}`, opts.cwd), ...shell });
       } catch (err) {
         // createTerminal's, say: claudeTerminal tells of claudeShell's itself. Told here, so the worktree goes as for any
         // start that ran nothing.
@@ -1337,16 +1432,8 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showErrorMessage((err as Error).message);
       }
       if (!terminal) {
-        settings.dispose();
         return 'closed';
       }
-      const closed = vscode.window.onDidCloseTerminal((t) => {
-        if (t === terminal) {
-          settings.dispose();
-          closed.dispose();
-        }
-      });
-      context.subscriptions.push(closed);
       terminal.show();
       return true;
     },
@@ -1361,6 +1448,7 @@ export function activate(context: vscode.ExtensionContext): void {
     randomHex: () => randomBytes(3).toString('hex'),
     record: e2eRecord,
     worktreeMade: (rec) => worktreeCleaner.add({ ...rec, createdAt: Date.now() }),
+    worktreeGone: (dir) => worktreeCleaner.drop(dir),
     discardWorktree: (repo, dir) => discardUnusedWorktree(repo, dir, workerGit),
     discarding: (title, done) => void vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title }, () => done),
   });
@@ -1436,6 +1524,10 @@ export function activate(context: vscode.ExtensionContext): void {
     if (isClaude(session) && !claude && !isOpen()) {
       return false;
     }
+    const asked = askRepoFirst(session);
+    if (asked) {
+      await asked;
+    }
     if (!(await freeFromChat(session))) {
       return false;
     }
@@ -1463,11 +1555,26 @@ export function activate(context: vscode.ExtensionContext): void {
     const name = `${tool} · ${session.title.slice(0, 40)}`;
     let terminal: vscode.Terminal;
     if (claude) {
-      const shell = await claudeTerminal(claude, { resumes: session.id, message }, (l) => claudeResumeArgs(session.id, overrides, l.message, l.lead));
-      if (!shell) {
+      const opened = await claudeTerminal(
+        claude,
+        { cwd, resumes: session.id, message },
+        (l) => claudeResumeArgs(session.id, overrides, l.message, l.lead),
+        (shell) => {
+          if (asked && takenMeanwhile(session)) {
+            return 'taken';
+          }
+          const made = resumeTerminal(session, cwd, shell);
+          sessionTerminals.set(key, made);
+          return made;
+        },
+      );
+      if (opened === 'taken') {
+        return resumeWithMessage(session, message, overrides, liveChecked);
+      }
+      if (!opened) {
         return false;
       }
-      terminal = resumeTerminal(session, cwd, shell);
+      terminal = opened;
     } else if (copilot) {
       const quote = (s: string) => `"${s}"`;
       let prompt = message;
@@ -1505,10 +1612,10 @@ export function activate(context: vscode.ExtensionContext): void {
         ...copilotTerminalEnv(vaultFile),
       });
       terminal.sendText(`${copilot.command} ${args.join(' ')}`);
+      sessionTerminals.set(key, terminal);
     } else {
       return false;
     }
-    sessionTerminals.set(key, terminal);
     terminal.show();
     return true;
   };
@@ -1542,6 +1649,13 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     // Copilot CLI's line has only fixed text but for the agent vault server's file.
     const other = !claude && vault.fileFolder() !== undefined && typedThroughOther('copilot', existingFolder(session));
+    const asked = askRepoFirst(session);
+    if (asked) {
+      await asked;
+      if (openTerminal(session)) {
+        return continueInTerminal(session, overrides, transcript);
+      }
+    }
     if (!(await freeFromChat(session, false))) {
       return undefined;
     }
@@ -1552,29 +1666,39 @@ export function activate(context: vscode.ExtensionContext): void {
     const cwd = resumeFolder(session);
     // Copilot CLI gets the model only when the tab has one picked, and only an id that is safe on a command line
     // (copilotTerminalArgs); it has no effort to pass yet.
-    let shell: Pick<vscode.TerminalOptions, 'shellPath' | 'shellArgs' | 'cwd' | 'env'> | undefined;
+    // Where the transcript is now, after any question above: an editor terminal goes in the group beside it (SA-219);
+    // with terminalLocation `panel` it goes in the panel.
+    const open = (shell: Pick<vscode.TerminalOptions, 'shellPath' | 'shellArgs' | 'cwd' | 'env'>) => {
+      if (asked && takenMeanwhile(session)) {
+        return 'taken' as const;
+      }
+      const made = resumeTerminal(session, cwd, shell, besideTranscript(transcript?.()));
+      sessionTerminals.set(sessionKey(session), made);
+      return made;
+    };
+    let terminal: vscode.Terminal | 'taken' | undefined;
     if (command) {
-      shell = await claudeTerminal(command, { resumes: session.id }, (l) => claudeResumeArgs(session.id, overrides, undefined, l.lead));
+      terminal = await claudeTerminal(command, { cwd, resumes: session.id }, (l) => claudeResumeArgs(session.id, overrides, undefined, l.lead), open);
     } else {
       const [shellPath, ...shellArgs] = copilotCommandParts();
       const lead = await vaultCopilotTerminal(session.id, other);
-      shell = { shellPath, shellArgs: [...shellArgs, ...lead.args, ...copilotTerminalArgs(session.id, overrides.model)], ...lead.options };
+      terminal = open({ shellPath, shellArgs: [...shellArgs, ...lead.args, ...copilotTerminalArgs(session.id, overrides.model)], ...lead.options });
     }
-    if (!shell) {
+    if (terminal === 'taken') {
+      return continueInTerminal(session, overrides, transcript);
+    }
+    if (!terminal) {
       return undefined;
     }
-    // Where the transcript is now, after any question above: an editor terminal goes in the group beside it (SA-219);
-    // with terminalLocation `panel` it goes in the panel.
-    const terminal = resumeTerminal(session, cwd, shell, besideTranscript(transcript?.()));
-    sessionTerminals.set(sessionKey(session), terminal);
+    const opened = terminal;
     terminal.show();
     // A show() made before the new terminal is ready leaves the keyboard in the transcript, whose menu was just used, so
     // it is shown again once its process has started (SA-219).
-    void terminal.processId?.then(
-      () => terminal.exitStatus === undefined && terminal.show(),
+    void opened.processId?.then(
+      () => opened.exitStatus === undefined && opened.show(),
       () => undefined,
     );
-    return terminal;
+    return opened;
   };
 
   /**
@@ -1726,16 +1850,16 @@ export function activate(context: vscode.ExtensionContext): void {
     // The CLI is the terminal's process rather than a command typed into a shell, so the multi-line handoff arrives
     // as one argument whatever the shell's quoting rules (Windows PowerShell 5.1 strips embedded double quotes).
     // The CLI sends a prompt given this way at once; the handoff ends by asking Claude to summarise and wait.
-    const shell = await claudeTerminal(command, { name: `Continued: ${title}`, message: handoff }, (l) =>
-      claudeNewSessionArgs(overrides, l.name, l.message, l.lead, l.sessionId),
+    const folder = hasCwd ? cwd : undefined;
+    const terminal = await claudeTerminal(
+      command,
+      { cwd: folder, name: `Continued: ${title}`, message: handoff },
+      (l) => claudeNewSessionArgs(overrides, l.name, l.message, l.lead, l.sessionId),
+      (shell) => vscode.window.createTerminal({ ...claudeTerminalOptions(`Claude Code · Continued: ${title.slice(0, 30)}`, folder), ...shell }),
     );
-    if (!shell) {
+    if (!terminal) {
       return false;
     }
-    const terminal = vscode.window.createTerminal({
-      ...claudeTerminalOptions(`Claude Code · Continued: ${title.slice(0, 30)}`, hasCwd ? cwd : undefined),
-      ...shell,
-    });
     terminal.show();
     return true;
   };
@@ -1755,14 +1879,17 @@ export function activate(context: vscode.ExtensionContext): void {
       return false;
     }
     const command = claudeForTerminal(cwd, overrides);
-    const shell = command && (await claudeTerminal(command, {}, (l) => claudeStartArgs(overrides, l.lead, l.sessionId)));
-    if (!shell) {
+    const terminal =
+      command &&
+      (await claudeTerminal(
+        command,
+        { cwd },
+        (l) => claudeStartArgs(overrides, l.lead, l.sessionId),
+        (shell) => vscode.window.createTerminal({ ...claudeTerminalOptions(`Claude Code · ${path.basename(cwd) || cwd}`, cwd), ...shell }),
+      ));
+    if (!terminal) {
       return false;
     }
-    const terminal = vscode.window.createTerminal({
-      ...claudeTerminalOptions(`Claude Code · ${path.basename(cwd) || cwd}`, cwd),
-      ...shell,
-    });
     terminal.show();
     return true;
   };

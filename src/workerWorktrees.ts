@@ -507,6 +507,11 @@ export class WorkerWorktreeCleaner {
     await this.d.save(withRecord(this.d.records(), rec));
   }
 
+  /** Drops the record of one that was removed again. */
+  async drop(dir: string): Promise<void> {
+    await this.d.save(withoutRecord(this.d.records(), dir));
+  }
+
   /** Every record checked, with the gone ones dropped from the list. */
   async scan(only?: (rec: WorkerWorktreeRecord) => boolean): Promise<Array<{ rec: WorkerWorktreeRecord; verdict: WorktreeVerdict }>> {
     const out: Array<{ rec: WorkerWorktreeRecord; verdict: WorktreeVerdict }> = [];

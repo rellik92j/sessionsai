@@ -559,7 +559,7 @@ agents were all there already. They go in the repo's `.claude/settings.json` (us
   refuses. This is from Claude Code's docs (permissions and permission-modes, read 2026-12-24), not run. So is what gets past a rule,
   such as options before the subcommand (`gh -R owner/repo pr merge`).
 - **A worker in a worktree gets them from the main checkout's file,** committed or not, through `mergeSettings` and
-  `--settings`. Its session continued later gets only what is committed (SA-604).
+  `--settings`, also when its session is continued later (SA-604).
 
 ### 4.12 Side by side
 
@@ -580,6 +580,19 @@ Claude Code doesn't load `.claude/settings.json` and `settings.local.json` of th
 Worker passes them with `--settings`. It takes more from there than from the files, so `carriedSettings`
 (`src/workerSettings.ts`) leaves out first what it would not take from the files. It is the only way from the two files to
 `--settings`; a new start must go through it.
+
+**Every start in a worker's worktree gets them, not only the first** (SA-604). `WorkerRepoSettings` (`src/workerRepoSettings.ts`)
+does it for all of them: a chat, a terminal, a typed `claude --resume`, a keep-warm ping. Such a start awaits `prepare(folder)`,
+which asks Git, then makes its arguments with a `handle`, which reads the files and trust again. The worktree must be one
+SessionsAI recorded when it made it, and its `.git` must still lead to the recorded repo, since a folder at that path could by
+now be another repo's. When the settings can't be passed, the session starts without them and a warning says so once.
+
+**The wait for Git comes before the checks that nothing else has the session.** Two processes on one session fork its log, so
+nothing new may wait between those checks and the start. Starts that wait at the same time also go on side by side, and each
+can pass the checks before another has started. So a start that waited looks once more in the very step that opens its
+terminal or starts its chat (`takenMeanwhile` in `src/extension.ts`, `terminalFor` in `src/transcriptPanel.ts`). If the
+session is taken by then, the start begins again and finds the other one, as a later click would. A new way to continue a
+session must do the same. The tests `… puts one process on it …` in `test/activation.test.js` run every pair.
 
 It works in three steps: `__proto__` keys go from both files, each file is filtered, and the merged JSON is checked against
 the same rules (`overreach`), with the user's own `settings.local.json` as the only source for what only that file can

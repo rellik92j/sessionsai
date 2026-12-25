@@ -7704,7 +7704,7 @@ test('Continue in Copilot CLI without a checked folder returns false rather than
   const start = src.indexOf('const continueInNewSession = async (');
   assert.ok(start >= 0, 'continueInNewSession is in src/extension.ts');
   const body = src.slice(start, src.indexOf('\n  };\n', start));
-  const launch = body.indexOf('await claudeTerminal(command');
+  const launch = body.search(/await claudeTerminal\(\s*command\b/);
   assert.ok(launch >= 0, 'the Claude Code launch is in continueInNewSession');
   assert.doesNotMatch(body, /target === 'copilot-cli' && copilotDir/, 'the Copilot dispatch does not depend on the folder, so it cannot be skipped');
   const dispatch = /if \(target === 'copilot-cli'\) \{\s*(?:\/\/[^\n]*\s*)*if \(!copilot \|\| !copilotDir\) \{\s*return false;\s*\}\s*return continueInCopilot\(/.exec(body);
@@ -15836,4 +15836,408 @@ test("SA-528: what a session's right-click menu opens gives the sidebar the keyb
     await deactivateBundle();
     await removeTempFolder(root, t);
   }
+});
+
+/**
+ * SA-604: a repo with a worker's worktree that Start a Worker made in a terminal, a session logged in it, and one in a
+ * worktree made by hand; then the window closed and opened again, with only its globalState left. `body` gets the ways to
+ * start Claude Code in each session's folder. The settings files are in no commit.
+ */
+async function withContinuedWorker(storageName, body) {
+  const { execFileSync } = require('child_process');
+  const f = vaultFlagFixture('claude-sessions-continued-worker-', storageName);
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(Object.assign(child, { args, cwd: opts?.cwd }));
+    return child;
+  };
+  const standIn = path.join(f.root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (line.includes('"type":"user"')) process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 1 }) + '\\n');
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 20));
+setInterval(() => {}, 1000);
+`,
+  );
+  try {
+    const { state } = f;
+    const vault = state.config['agentVault.folder'];
+    fs.rmSync(vault, { recursive: true });
+    const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+    const svc = new VaultService({ log: () => undefined });
+    await svc.init(vault);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic thing' });
+    await svc.stopWatching();
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: f.repo, encoding: 'utf8', stdio: 'pipe' });
+    git('init', '-q');
+    git('commit', '-q', '--allow-empty', '-m', 'Synthetic');
+    const dotClaude = path.join(f.repo, '.claude');
+    fs.mkdirSync(dotClaude);
+    fs.writeFileSync(path.join(dotClaude, 'settings.json'), JSON.stringify({ permissions: { ask: ['Bash(synthetic-shared *)'] } }));
+    fs.writeFileSync(path.join(dotClaude, 'settings.local.json'), JSON.stringify({ permissions: { allow: ['Bash(synthetic-local *)'] } }));
+    Object.assign(state.config, {
+      claudeCommand: process.execPath,
+      'agentVault.startWorkerIn': 'terminal',
+      'agentVault.projects': { DEMO: { folder: f.repo } },
+      'agentVault.workerUsageWarnFiveHour': 0,
+      'agentVault.workerUsageWarnWeekly': 0,
+      reuseTranscriptTab: false,
+    });
+    state.pick = (items) => items.find((i) => i.value === undefined) ?? items[0];
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.vault.startWorker']('DEMO-1');
+    const [rec] = state.memento['agentVault.workerWorktrees'] ?? [];
+    const first = state.terminals.pop();
+    await deactivateBundle();
+
+    // The sessions, last answered three minutes ago with a 5-minute cache: a keep-warm refresh is due.
+    const byHand = path.join(f.root, 'by-hand');
+    git('worktree', 'add', '--quiet', '--detach', byHand);
+    const at = new Date(Date.now() - 185_000);
+    const log = (id, cwd) => {
+      writeSession(path.join(state.projectsDir, id), id, [
+        { type: 'user', message: { content: `A session ${id}` }, cwd, uuid: `${id}-1`, timestamp: at.toISOString() },
+        {
+          type: 'assistant',
+          message: {
+            id: `m-${id}`,
+            model: 'claude-opus-5-5',
+            content: [{ type: 'text', text: 'Done.' }],
+            usage: { input_tokens: 10, cache_creation_input_tokens: 30_000, cache_creation: { ephemeral_5m_input_tokens: 30_000 }, cache_read_input_tokens: 0, output_tokens: 50 },
+          },
+          cwd,
+          uuid: `${id}-2`,
+          timestamp: at.toISOString(),
+        },
+      ]);
+      fs.utimesSync(path.join(state.projectsDir, id, `${id}.jsonl`), at, at);
+      return { sessionKey: `claude:${id}` };
+    };
+    const worker = rec && log('bbbb-6040', rec.path);
+    const other = log('cccc-6040', byHand);
+    Object.assign(state, { providers: {}, commands: {}, panels: [], terminals: [], terminalClosed: [], infos: [] });
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    const logged = [];
+    vscode.window.createOutputChannel = () => ({ appendLine: (l) => logged.push(l), show() {}, dispose() {} });
+    const terminal = async (start) => {
+      assert.notEqual(await start(), false);
+      const t = state.terminals.pop();
+      assert.ok(t, `no terminal: ${state.errors.join(' | ')} ${warnings.join(' | ')}`);
+      state.closeTerminal(t.terminal, { code: 0 });
+      return t.sent ? t.sent.match(/"[^"]*"|\S+/g).map((a) => a.replace(/^"|"$/g, '')) : t.shellArgs;
+    };
+    const open = async (session) => {
+      await state.commands['claudeSessions.openTranscript'](session);
+      return state.panels.at(-1);
+    };
+    /** The process `start` starts, once it has started; the chat ended and its tab closed after `more`. */
+    const chat = async (panel, start, more = async () => undefined) => {
+      const n = spawned.length;
+      await start();
+      await waitFor(() => spawned.length > n, 'a claude process');
+      const child = spawned[n];
+      await more(child);
+      await (panel ?? state.panels.at(-1)).onMessage({ command: 'chatEnd' });
+      await waitFor(() => child.exitCode !== null, 'the chat to end');
+      (panel ?? state.panels.at(-1)).dispose();
+      return child.args;
+    };
+    const ways = {
+      // First, while the cache still has time left.
+      'a keep-warm ping': async (s) => {
+        const panel = await open(s);
+        const pick = state.pick;
+        state.pick = (items) => items.find((i) => i.label === 'Keep warm for 1 hour');
+        const n = spawned.length;
+        await panel.onMessage({ command: 'keepWarmMenu' });
+        state.pick = pick;
+        await waitFor(() => spawned.length > n, 'the refresh to run', 30_000);
+        await waitFor(() => spawned[n].exitCode !== null, 'the refresh to end');
+        await panel.onMessage({ command: 'keepWarmStop' });
+        panel.dispose();
+        assert.ok(spawned[n].args.includes('--no-session-persistence'));
+        return spawned[n].args;
+      },
+      'Chat here in a new tab': async (s) => {
+        const panel = await open(s);
+        return chat(panel, () => panel.onMessage({ command: 'chatSend', text: 'Go on' }));
+      },
+      Resume: (s) => terminal(() => state.commands['claudeSessions.resume'](s)),
+      'Send to the session in a terminal': (s) => terminal(() => state.commands['claudeSessions.sendMessage'](s, 'Go on', 'claude', 'same', false)),
+      'Continue in terminal': async (s) => {
+        const panel = await open(s);
+        const args = await terminal(() => panel.onMessage({ command: 'chatToTerminal' }));
+        panel.dispose();
+        return args;
+      },
+      'Send as a new session in a terminal': (s) => terminal(() => state.commands['claudeSessions.sendMessage'](s, 'Go on', 'claude', 'handoff', false)),
+      'Send as a new session in Chat here': (s) => chat(undefined, () => state.commands['claudeSessions.sendMessage'](s, 'Go on', 'chat-here', 'handoff', false)),
+      'one-click Continue in New Session': (s) => chat(undefined, () => state.commands['claudeSessions.continueInNewSession'](s)),
+    };
+    await body({ vscode, state, git, rec, first, worker, other, ways, warnings, logged, spawned, open, dotClaude, storage: path.join(f.storage, 'worker-settings') });
+  } finally {
+    await deactivateBundle();
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(f.root, spawned);
+  }
+}
+
+/** The settings a start was given, read from the one `--settings` file on its line; undefined for none. */
+function settingsGiven(args) {
+  const at = args.flatMap((a, i) => (a === '--settings' ? [i] : []));
+  assert.ok(at.length <= 1, args.join(' '));
+  return at.length ? JSON.parse(fs.readFileSync(args[at[0] + 1], 'utf8')) : undefined;
+}
+
+test("a worker's session gets its repo's settings from every place that continues it after a restart, and one in a hand-made worktree from none (SA-604)", async () => {
+  await withContinuedWorker('storage', async ({ state, git, rec, first, worker, other, ways, warnings, logged, spawned, open, dotClaude, storage }) => {
+    const both = { permissions: { ask: ['Bash(synthetic-shared *)'], allow: ['Bash(synthetic-local *)'] } };
+    assert.ok(rec, 'the worktree is recorded');
+    assert.deepEqual(settingsGiven(first.shellArgs), both, 'the first start');
+    for (const [name, start] of Object.entries(ways)) {
+      const args = await start(worker);
+      assert.deepEqual(settingsGiven(args), both, name);
+      assert.ok(!args.join(' ').includes('synthetic-'), `${name}: only the file's path is on the line`);
+      assert.equal(settingsGiven(await start(other)), undefined, `${name}, in a worktree made by hand`);
+    }
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(state.errors, []);
+    assert.ok(logged.some((l) => l.includes('Starting: ') && l.includes('--settings')));
+    assert.ok(!logged.join('\
+').includes('synthetic-'), 'nor in the log');
+
+    // A later process of the same tab reads the files again. The tab holds its file; the terminals above let go of theirs.
+    const change = (rule) => fs.writeFileSync(path.join(dotClaude, 'settings.json'), JSON.stringify({ permissions: { ask: [rule] } }));
+    const panel = await open(worker);
+    const age = () => {
+      const old = new Date(Date.now() - 48 * 3600_000);
+      for (const name of fs.readdirSync(storage)) fs.utimesSync(path.join(storage, name), old, old);
+    };
+    const send = async () => {
+      const n = spawned.length;
+      await panel.onMessage({ command: 'chatSend', text: 'Go on' });
+      await waitFor(() => spawned.length > n, 'a claude process');
+      return spawned[n];
+    };
+    change('Bash(synthetic-second *)');
+    const one = await send();
+    assert.deepEqual(settingsGiven(one.args).permissions.ask, ['Bash(synthetic-second *)']);
+    assert.equal(fs.readdirSync(storage).length, 2);
+    age();
+    change('Bash(synthetic-third *)');
+    await ways['Send as a new session in a terminal'](worker);
+    assert.deepEqual(
+      fs.readdirSync(storage).map((n) => JSON.parse(fs.readFileSync(path.join(storage, n), 'utf8')).permissions.ask[0]).sort(),
+      ['Bash(synthetic-second *)', 'Bash(synthetic-third *)'],
+      "the tab's file is kept, and the one no tab or terminal holds any more went",
+    );
+    await panel.onMessage({ command: 'chatEnd' });
+    await waitFor(() => one.exitCode !== null, 'the chat to end');
+    const two = await send();
+    assert.deepEqual(settingsGiven(two.args).permissions.ask, ['Bash(synthetic-third *)']);
+    await panel.onMessage({ command: 'chatEnd' });
+    await waitFor(() => two.exitCode !== null, 'the chat to end');
+    panel.dispose();
+
+    // Another repo at the worktree's path gets nothing of this one's, and the user is told.
+    git('worktree', 'remove', '--force', rec.path);
+    fs.mkdirSync(rec.path);
+    require('child_process').execFileSync('git', ['init', '-q'], { cwd: rec.path });
+    assert.equal(settingsGiven(await ways['Continue in terminal'](worker)), undefined);
+    assert.equal(settingsGiven(await ways['Chat here in a new tab'](worker)), undefined);
+    assert.equal(warnings.length, 1, warnings.join(' | '));
+    assert.match(warnings[0], /that folder is no longer a worktree of /);
+  });
+});
+
+test("a storage path a shell could act on leaves a worker's settings off Resume's typed line, says so once, and still resumes (SA-604)", async () => {
+  await withContinuedWorker('st$x', async ({ worker, ways, warnings, dotClaude }) => {
+    const args = await ways.Resume(worker);
+    assert.deepEqual(args.slice(-2), ['--resume', 'bbbb-6040']);
+    assert.ok(!args.includes('--settings'), args.join(' '));
+    await ways.Resume(worker);
+    // Other settings go in a file with another name, in the same folder.
+    fs.writeFileSync(path.join(dotClaude, 'settings.json'), JSON.stringify({ permissions: { ask: ['Bash(synthetic-second *)'] } }));
+    await ways.Resume(worker);
+    const said = warnings.filter((w) => /could not be passed/.test(w));
+    assert.equal(said.length, 1, warnings.join(' | '));
+    assert.match(said[0], /the folder of its file, .*st\$x.worker-settings, has .*, which a shell could act on/);
+    // Nothing is typed for the others.
+    assert.ok(settingsGiven(await ways['Continue in terminal'](worker)));
+    assert.ok(settingsGiven(await ways['Chat here in a new tab'](worker)));
+  });
+});
+
+/**
+ * SA-604: every pair of starts of one session in a worker's worktree, where each waits for git before it looks whether
+ * something else has the session. With `during`, git's answer is held back until both have begun, so they go on side by
+ * side; with `late`, the second begins as the first gets its answer. Whichever has the session by then, the other must
+ * find it and say so, and each message must be with one of them, on the clipboard, or still in its box.
+ */
+async function startInPairs(when, wanted = () => true) {
+  await withContinuedWorker('storage', async ({ vscode, state, worker, spawned, open, warnings }) => {
+    const cp = require('child_process');
+    const realExecFile = cp.execFile;
+    const git = { asked: 0, answered: 0, held: undefined };
+    cp.execFile = (file, args, opts, done) => {
+      if (file !== 'git' || !(args.includes('index.lock') || args.includes('ls-files'))) {
+        return realExecFile(file, args, opts, done);
+      }
+      // Answered here, as git would: about where its lock would be, then that it tracks no settings.local.json.
+      const lock = args.includes('index.lock');
+      git.asked += lock ? 0.5 : 0;
+      const answer = () =>
+        setTimeout(() => {
+          git.answered += lock ? 0 : 0.5;
+          done(null, lock ? path.join(opts.cwd, 'no-such-index.lock') : '', '');
+        }, when === 'late' ? 30 : 5);
+      return git.held ? void git.held.push(answer) : void answer();
+    };
+    const spawn = cp.spawn;
+    cp.spawn = (...args) => {
+      const child = spawn(...args);
+      if (child.args) {
+        child.wrote = '';
+        const write = child.stdin.write;
+        child.stdin.write = (text, ...rest) => ((child.wrote += text), write.call(child.stdin, text, ...rest));
+      }
+      return child;
+    };
+    const copied = [];
+    vscode.env.clipboard.writeText = async (text) => void copied.push(text);
+    const starts = {
+      'Chat here': { says: 'in chat', go: (panel, text) => panel.onMessage({ command: 'chatSend', text }) },
+      'Remote Control': { go: (panel) => panel.onMessage({ command: 'chatRemote', on: true }) },
+      Rewind: { endless: true, go: (panel) => panel.onMessage({ command: 'chatRewind', uuid: 'bbbb-6040-1', prompt: 'A session', images: [] }) },
+      Resume: { terminal: true, go: () => state.commands['claudeSessions.resume'](worker) },
+      Send: { terminal: true, says: 'to a terminal', go: (_, text) => state.commands['claudeSessions.sendMessage'](worker, text, 'claude', 'same', false) },
+      'Continue in terminal': { terminal: true, go: (panel) => panel.onMessage({ command: 'chatToTerminal' }) },
+    };
+    const wrong = [];
+    try {
+      for (const [first, a] of Object.entries(starts)) {
+        for (const [second, b] of Object.entries(starts)) {
+          if (!wanted(a, b)) {
+            continue;
+          }
+          const pair = `${first}, then ${second}`;
+          const panel = await open(worker);
+          const posts = [];
+          panel.webview.postMessage = async (m) => posts.push(m);
+          const [asked, answered, before] = [git.asked, git.answered, spawned.length];
+          for (const list of [state.terminals, copied, warnings, state.infos]) list.length = 0;
+          const chats = () => spawned.slice(before);
+          const running = () => chats().filter((c) => c.exitCode === null && c.signalCode === null);
+          git.held = [];
+          const begun = [a.go(panel, 'The first message')];
+          await waitFor(() => git.asked > asked, `${pair}: git to be asked`);
+          if (when === 'during') {
+            begun.push(b.go(panel, 'The second message'));
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const held = git.held;
+          git.held = undefined;
+          held.forEach((run) => run());
+          if (when === 'late') {
+            await waitFor(() => git.answered > answered, `${pair}: git to answer`);
+            begun.push(b.go(panel, 'The second message'));
+          }
+          // A rewind waits for its process, which never answers it, until the chat ends.
+          const started = () => running().length + state.terminals.length > 0;
+          const results = await Promise.all(begun.map((p, i) => ([a, b][i].endless ? Promise.race([p, waitFor(started, `${pair}: a process`)]) : p)));
+          await new Promise((r) => setTimeout(r, 30));
+          // A message for a chat that is replying is written once the reply has ended.
+          const queued = () => a.says === 'in chat' && b.says === 'in chat' && !chats()[0].wrote.includes('The second message');
+          await waitFor(() => !queued(), `${pair}: the second message to be sent`);
+
+          const terminals = state.terminals.filter((t) => t.terminal.exitStatus === undefined);
+          if (terminals.length + running().length !== 1) {
+            wrong.push(`${pair}: ${terminals.length} terminals and ${running().length} chats on one session`);
+          }
+          [a, b].forEach(({ says }, i) => {
+            const text = ['The first message', 'The second message'][i];
+            const at = [
+              ...chats().filter((c) => c.wrote.includes(text)).map(() => 'chat'),
+              ...state.terminals.filter((t) => t.shellArgs?.includes(text)).map(() => 'terminal'),
+              ...copied.filter((c) => c === text).map(() => 'clipboard'),
+              ...(says === 'in chat' && posts.some((m) => m.type === 'sendFailed') ? ['its box'] : []),
+              ...(says === 'to a terminal' && results[i] === false ? ['its box'] : []),
+            ];
+            if (says && at.length !== 1) {
+              wrong.push(`${pair}: "${text}" is ${at.length ? `in ${at.join(' and ')}` : 'nowhere'}`);
+            }
+          });
+          const told = [...warnings, ...posts.map((m) => JSON.stringify(m))].join('\n');
+          const finds = terminals.length
+            ? a.terminal && b.terminal
+              ? terminals[0].shown > 1
+              : chats().length > 0 || /open in a terminal/.test(told)
+            : !a.terminal && !b.terminal || /is being chatted with|is still replying/.test(told);
+          if (!finds) {
+            wrong.push(`${pair}: one says nothing of the other`);
+          }
+          for (const t of terminals) state.closeTerminal(t.terminal, { code: 0 });
+          running().forEach((c) => c.kill());
+          await panel.onMessage({ command: 'chatEnd' });
+          await waitFor(() => running().length === 0, `${pair}: the chat to end`);
+          await Promise.all(begun);
+          panel.dispose();
+        }
+      }
+      assert.deepEqual(wrong, []);
+    } finally {
+      cp.execFile = realExecFile;
+      cp.spawn = spawn;
+    }
+  });
+}
+
+test("a start of a worker's session while a chat with it waits for git puts one process on it, and no message is lost or sent twice (SA-604)", () => startInPairs('during', (a) => !a.terminal));
+
+test("a start of a worker's session while a terminal for it waits for git puts one process on it, and no message is lost or sent twice (SA-604)", () => startInPairs('during', (a) => a.terminal));
+
+// Two starts in one tab share its chat, which the first of these covers.
+test("a start of a worker's session that begins as another gets git's answer puts one process on it, and no message is lost or sent twice (SA-604)", () => startInPairs('late', (a, b) => a.terminal || b.terminal));
+
+test("a message sent from the preview tab of a worker's session goes to that session when another one is opened while git is asked (SA-604)", async () => {
+  await withContinuedWorker('storage', async ({ state, worker, other, spawned, open, rec }) => {
+    const cp = require('child_process');
+    const realExecFile = cp.execFile;
+    const held = [];
+    try {
+      state.config.reuseTranscriptTab = true;
+      const panel = await open(worker);
+      cp.execFile = (file, ...rest) => (file === 'git' ? void held.push(() => realExecFile(file, ...rest)) : realExecFile(file, ...rest));
+      const sent = panel.onMessage({ command: 'chatSend', text: 'Go on' });
+      await waitFor(() => held.length > 0, 'git to be asked');
+      const second = await open(other);
+      cp.execFile = realExecFile;
+      held.forEach((run) => run());
+      await sent;
+      assert.notEqual(second, panel, 'the other session has a tab of its own');
+      assert.deepEqual(spawned.map((c) => [c.cwd.toLowerCase(), c.args[c.args.indexOf('--resume') + 1]]), [[rec.path.toLowerCase(), 'bbbb-6040']]);
+    } finally {
+      cp.execFile = realExecFile;
+      spawned.forEach((c) => c.kill());
+    }
+  });
 });

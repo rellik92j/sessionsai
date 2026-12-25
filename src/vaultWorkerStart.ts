@@ -13,7 +13,8 @@ import {
   worktreeName,
 } from './vaultWorker';
 import { normalizePath } from './format';
-import { carriedSettings, Carried, leftOutLine, leftOutNotice } from './workerSettings';
+import type { WorkerRepoSettings } from './workerRepoSettings';
+import { leftOutNotice } from './workerSettings';
 import type { UsageLimits } from './usageLimits';
 import { withSlowNotice } from './vaultItemEdits';
 import { recordedVault, RecordedVault } from './workerWorktrees';
@@ -31,8 +32,8 @@ import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAG
  * 3. The folder: the projects setting's, else a picker. The agent: the setting's, else a picker of the agents found.
  * 4. With `agentVault.giveToSessions` off, a modal: turn it on, start anyway, or cancel.
  * 5. The item is read fresh again (the pickers took time), then a git worktree is made for the worker (by default),
- *    and the session starts there with the folder's `.claude` settings passed in, read fresh at each process start,
- *    without what Claude Code would not take from the files themselves (workerSettings.ts, SA-608).
+ *    recorded, and the session starts there. The record is what makes every process started in that folder get the
+ *    repo's `.claude` settings, this first one and each later one alike (workerRepoSettings.ts, SA-604).
  *    A project agent missing from a `.claude/agents` of the worktree's own refuses the start (SA-594).
  *
  * The start belongs to the vault open when it began: both reads, and a last check just before the session starts,
@@ -74,8 +75,6 @@ export interface WorkerStartDeps {
   setGiveToSessions(on: boolean): Promise<void>;
   isDirectory(p: string): boolean;
   isFile(p: string): boolean;
-  /** Whether something is at `p`; true also when that can't be told. */
-  isThere(p: string): boolean;
   /** The root of the vault the window has now, also while it opens or after it failed to; undefined when it has none. */
   vaultFolder(): string | undefined;
   /** The folder `dir` really is (`realFolder` in vaultServer.ts); undefined when it can't be told. */
@@ -85,23 +84,23 @@ export interface WorkerStartDeps {
    * Windows not safe to give it (SA-532), or a variable in the claudeCommand setting that can't be filled in (SA-535).
    */
   terminalRefusal(agent: string | undefined, repo: string, text: { name: string; prompt: string }): string | undefined;
-  /** Whether the user has trusted `repo`, a main checkout, in Claude Code (`repoTrusted`); false when it can't be told. */
-  trusted(repo: string): boolean;
-  /** The text of a file, or undefined when it cannot be read. */
-  readFile(p: string): string | undefined;
+  /** What each process started in a worker's worktree is given of its repo's settings: here only for what the user is told. */
+  repoSettings: Pick<WorkerRepoSettings, 'first'>;
   /** The workspace's folders, and the folders of loaded sessions that worked on the project's items, newest first. */
   folderCandidates(project: string): string[];
   /** Agents for a session in `folder`: the project's and the user's, by name. */
   agents(folder: string): Promise<Array<{ name: string; description?: string; scope: 'project' | 'user'; filePath: string }>>;
   /** Runs git with `args` in `cwd` (no shell); rejects on a non-zero exit. */
   git(args: string[], cwd: string): Promise<string>;
+  /** Starts the session. 'closed' when nothing ran: the new tab closed before the worker started. */
+  start(how: 'chatHere' | 'terminal', opts: { cwd: string; agent?: string; prompt: string; name: string }): Promise<boolean | 'closed'>;
   /**
-   * Starts the session. `settings` builds the `--settings` JSON, fresh, for each process; undefined for none. 'closed'
-   * when nothing ran: the new tab closed before the worker started.
+   * A worktree was made for a worker: recorded before the worker starts, since the record is what gives its processes the
+   * repo's settings (SA-604), and so that it can be offered for removal later (SA-459).
    */
-  start(how: 'chatHere' | 'terminal', opts: { cwd: string; agent?: string; prompt: string; name: string; settings: () => string | undefined }): Promise<boolean | 'closed'>;
-  /** A worktree was made for a worker that started (SA-459): recorded, so it can be offered for removal later. */
   worktreeMade?(rec: { path: string; repo: string; key: string } & RecordedVault): Promise<void>;
+  /** That worktree was removed again: its record goes too. */
+  worktreeGone?(dir: string): Promise<void>;
   /** Removes the worktree of a start where nothing ran, if it holds only what was checked out; true when removed. */
   discardWorktree?(repo: string, dir: string): Promise<boolean>;
   /** Shows `title` as a progress note until `done` settles: for a discard that takes more than a moment (SA-485). */
@@ -324,59 +323,17 @@ export class WorkerStarter {
       return false;
     }
     const settingsDir = path.join(where.repo, '.claude');
-    // In the repo itself Claude Code reads its own settings; only a worktree needs them passed.
-    const carry = cwd !== where.repo;
     const how = settings.startIn;
-    // Whether settings.local.json is the user's own is known only for the text git was asked about: a pull can put another
-    // file in its place while the tab is open. Other text counts as the repo's, and git is asked for the next process.
-    let asked = carry ? await this.askLocal(where.repo) : { own: false };
-    let asking = false;
-    let logged = '';
-    const carried = (): Carried => {
-      const read = (f: string, text: string | undefined) => {
-        if (text === undefined) {
-          return undefined;
-        }
-        try {
-          return JSON.parse(text) as unknown;
-        } catch {
-          d.log(`Start a worker on ${key}: ${path.join(settingsDir, f)} is not JSON, so it is left out.`);
-          return undefined;
-        }
-      };
-      const texts = ['settings.json', 'settings.local.json'].map((f) => d.readFile(path.join(settingsDir, f)));
-      const known = texts[1] === asked.text;
-      if (!known && !asking) {
-        asking = true;
-        void this.askLocal(where.repo).then((a) => {
-          asked = a;
-          asking = false;
-        });
-      }
-      // Trust is read each time too: the user may give it, or take it back, between two processes.
-      const got = carriedSettings({
-        shared: read('settings.json', texts[0]),
-        local: read('settings.local.json', texts[1]),
-        trusted: d.trusted(where.repo),
-        localIsOwn: known && asked.own,
-        terminal: how === 'terminal',
-      });
-      const line = [
-        got.leftOut.length ? `left out of the settings of ${where.repo}: ${leftOutLine(got.leftOut)}.` : '',
-        got.stopped ? `only ask and deny rules and hooks of ${where.repo} are passed on, since the last check found: ${got.stopped.join(', ')}.` : '',
-      ].filter(Boolean).join(' ');
-      if (line && line !== logged) {
-        d.log(`Start a worker on ${key}: ${line}`);
-      }
-      logged = line;
-      return got;
-    };
-    const first = carry ? carried() : undefined;
-    const relative = relativeHookCommands(first?.settings);
     const made = cwd !== where.repo;
+    if (made) {
+      await d.worktreeMade?.({ path: cwd, repo: where.repo, key, ...home });
+    }
+    // Only a worker's worktree is given them: in the repo itself Claude Code reads its own.
+    const first = await d.repoSettings.first(cwd, how === 'terminal');
+    const relative = relativeHookCommands(first?.settings);
     const chosen = agents.find((a) => a.name === agent);
     if (made && chosen?.scope === 'project' && (await this.agentMissing(chosen.name, cwd))) {
-      await this.giveBack(key, home, where.repo, cwd);
+      await this.giveBack(key, where.repo, cwd);
       const file = path.relative(where.repo, chosen.filePath).replace(/\\/g, '/');
       const reason = `No worker was started on ${key}: the agent ${chosen.name} is not in the worktree made for it, because its file is not committed. Commit ${file} in ${where.repo} first, then start the worker again.`;
       d.record?.({ event: 'vault-start-worker-refused', key, reason });
@@ -388,7 +345,7 @@ export class WorkerStarter {
       this.checkVault(vault);
     } catch (err) {
       if (made) {
-        await this.giveBack(key, home, where.repo, cwd);
+        await this.giveBack(key, where.repo, cwd);
       }
       throw err;
     }
@@ -396,25 +353,14 @@ export class WorkerStarter {
       cwd,
       agent,
       ...text(item.summary),
-      settings: () => {
-        if (!carry) {
-          return undefined;
-        }
-        const m = carried().settings;
-        return m ? JSON.stringify(m) : undefined;
-      },
     });
     if (ok === 'closed') {
       if (made) {
-        await this.giveBack(key, home, where.repo, cwd);
+        await this.giveBack(key, where.repo, cwd);
       }
       return false;
     }
-    // Recorded, so it can be offered for removal once the item closes: also when the first message waits in the new
-    // tab's box (ok false), since it may be sent from there.
-    if (made) {
-      await d.worktreeMade?.({ path: cwd, repo: where.repo, key, ...home });
-    }
+    // The worktree stays recorded: the first message waits in the new tab's box, and may be sent from there.
     if (!ok) {
       return false;
     }
@@ -455,55 +401,10 @@ export class WorkerStarter {
   }
 
   /**
-   * The text of `repo`'s `.claude/settings.local.json`, and whether it is the user's own, which git does not track and no
-   * link leads to: Claude Code takes any other for the repo's (SA-608). The text is read before git is asked, so the
-   * answer is never for a file that came later. Git is asked in the repo and in `.claude`, which can be a repo of its own (a
-   * submodule, a nested clone). There it is told to use neither a bare repo nor a file watcher, since the repo's files
-   * could make up both, and git would run the watcher they name.
-   *
-   * A pull writes its files first and its index last, and git calls them untracked until then. It holds the index's lock
-   * all that time, so with one there, looked for after the text is read, the file counts as the repo's. That answer comes
-   * without the text, so it is not kept: git is asked again for the next process.
+   * Nothing ran in `dir`, so the worktree made for the start goes again, and its record with it; one still holding
+   * anything stays recorded (SA-459). The removal has no time limit, so one still running after a second says so.
    */
-  private async askLocal(repo: string): Promise<{ text?: string; own: boolean }> {
-    const d = this.deps;
-    const dir = path.join(repo, '.claude');
-    const text = d.readFile(path.join(dir, 'settings.local.json'));
-    if (text === undefined) {
-      return { own: false };
-    }
-    const [root, real] = [d.realFolder(repo), d.realFolder(dir)];
-    if (!root || !real || normalizePath(real) !== normalizePath(path.join(root, '.claude'))) {
-      return { text, own: false };
-    }
-    const plain = ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false'];
-    try {
-      for (const [cwd, config] of [[repo, []], [dir, plain]] as Array<[string, string[]]>) {
-        // Where git keeps it: a submodule's or a worktree's is not in the folder's own .git.
-        const lock = (await d.git([...config, 'rev-parse', '--path-format=absolute', '--git-path', 'index.lock'], cwd)).replace(/\r?\n$/, '');
-        if (!path.isAbsolute(lock)) {
-          throw new Error('no path for index.lock');
-        }
-        if (d.isThere(lock)) {
-          d.log(`Start a worker: git is changing files (${lock} is there), so for now settings.local.json counts as the repo's.`);
-          return { own: false };
-        }
-      }
-      const tracked =
-        (await d.git(['ls-files', '--', ':(top,icase).claude/settings.local.json'], repo)) +
-        (await d.git([...plain, 'ls-files', '--', ':(icase)settings.local.json'], dir));
-      return { text, own: !tracked.trim() };
-    } catch (err) {
-      d.log(`Start a worker: git could not say whether it tracks settings.local.json, so it counts as the repo's: ${message(err)}`);
-      return { text, own: false };
-    }
-  }
-
-  /**
-   * Nothing ran in `dir`, so the worktree made for the start goes again; one still holding anything is recorded
-   * (SA-459). The removal has no time limit, so one still running after a second says so.
-   */
-  private async giveBack(key: string, home: RecordedVault, repo: string, dir: string): Promise<void> {
+  private async giveBack(key: string, repo: string, dir: string): Promise<void> {
     const d = this.deps;
     const discarded = await withSlowNotice(
       async () => (await d.discardWorktree?.(repo, dir)) ?? false,
@@ -511,8 +412,7 @@ export class WorkerStarter {
     );
     if (discarded) {
       d.log(`Start a worker on ${key}: removed ${dir}, the worktree made for a worker that never started.`);
-    } else {
-      await d.worktreeMade?.({ path: dir, repo, key, ...home });
+      await d.worktreeGone?.(dir);
     }
   }
 
