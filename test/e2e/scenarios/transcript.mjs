@@ -542,13 +542,18 @@ function specialLog(log) {
   });
 }
 
+/** The call of the subagent whose log is `runFiles`, `at` seconds in, and its result 50 seconds later. */
+function runCall(log, at) {
+  const call = log.tool(at, 'Agent', { subagent_type: 'release-checker', description: 'Check the release', prompt: 'Check that the release is ready to ship and report back.' });
+  log.result(at + 50, call, [{ type: 'text', text: 'The release is ready.' }, { type: 'text', text: `agentId: ${AGENT} (use SendMessage with to: '${AGENT}' to continue this agent)` }], {
+    extra: { toolUseResult: { status: 'completed', agentId: AGENT, agentType: 'release-checker' } },
+  });
+}
+
 function runLog(log) {
   log.user(0, RUN_PROMPT);
   log.text(5, 'A subagent checks the release first.');
-  const call = log.tool(10, 'Agent', { subagent_type: 'release-checker', description: 'Check the release', prompt: 'Check that the release is ready to ship and report back.' });
-  log.result(60, call, [{ type: 'text', text: 'The release is ready.' }, { type: 'text', text: `agentId: ${AGENT} (use SendMessage with to: '${AGENT}' to continue this agent)` }], {
-    extra: { toolUseResult: { status: 'completed', agentId: AGENT, agentType: 'release-checker' } },
-  });
+  runCall(log, 10);
   log.text(65, 'The checker is done.');
 }
 
@@ -2717,11 +2722,23 @@ export default {
     {
       name: 'transcript-end-kept-on-resize',
       prompt: SHORTER_PROMPT,
-      log: (info) => logOf(info, zoomLog(SHORTER_PROMPT)),
+      log: (info) =>
+        logOf(info, (log) => {
+          zoomLog(SHORTER_PROMPT)(log);
+          runCall(log, 260);
+          log.text(320, 'The checker is done.');
+        }),
+      files: runFiles,
       async run(ctx) {
         const was = await windowSize(ctx);
-        const onPage = async (fn, arg) => (await page(ctx)).evaluate(fn, arg);
+        let shown = () => page(ctx);
+        const onPage = async (fn, arg) => (await shown()).evaluate(fn, arg);
         const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+        /** Scrolls up from the end by `by` px, or to the end with 0. */
+        const scrollUp = async (by) => {
+          await onPage((by) => (document.body.scrollTop = document.body.scrollHeight - document.body.clientHeight - by), by);
+          await pause(200);
+        };
         /** The page's size and place, and the message at the top of the reading area. */
         const place = () =>
           onPage(() => {
@@ -2791,8 +2808,7 @@ export default {
                 await resized(what, act, sized);
                 continue;
               }
-              await onPage((by) => (document.body.scrollTop = document.body.scrollHeight - document.body.clientHeight - by), back);
-              await pause(200);
+              await scrollUp(back);
               const r = await resized(what, act, sized);
               // Another width wraps the text anew, so there only the message being read can be the same.
               const kept = r.now.w === r.before.w ? r.now.top === r.before.top : r.now.msg === r.before.msg && r.now.gap > 80;
@@ -2800,18 +2816,69 @@ export default {
             }
           }
 
+          // Scrolled up in a short tab, then the tab taller and short again with no scroll between: the taller tab brings the
+          // reader near the end, or to it, which must not count as going there.
+          const upStays = async (what, short, tall) => {
+            for (const back of [340, 150]) {
+              await scrollUp(back);
+              const up = await resized(`${what}, taller`, tall, taller);
+              assert(up.now.gap <= 80, `the taller tab did not bring the reader near the end, so this proves nothing: ${JSON.stringify(up)}`);
+              const r = await resized(`${what}, short again`, short, shorter);
+              assert(r.now.top === r.before.top && r.now.gap > 80, `${what}: a taller tab and a short one again moved a reader ${back} px from the end: ${JSON.stringify({ up, r })}`);
+            }
+          };
+          const windowShort = () => setWindowWidth(ctx, 1200, 480);
+          const windowTall = () => setWindowWidth(ctx, 1200, 800);
+          await resized('a short window', windowShort, shorter);
+          await upStays('the window', windowShort, windowTall);
+          // Their own scroll to the end does count, again.
+          await scrollUp(0);
+          await resized('a taller window, at the end', windowTall, taller);
+          const again = await resized('a shorter window, back at the end', windowShort, shorter);
+          assert(again.now.gap <= 2, `a reader back at the end was not kept there: ${JSON.stringify(again)}`);
+          await resized('the window as it was', windowTall, taller);
+          const panelShown = () => runCommand(ctx, 'Focus on Problems View');
+          const panelHidden = () => runCommand(ctx, 'View: Hide Panel');
+          await resized('the bottom panel opened', panelShown, shorter);
+          await upStays('the bottom panel', panelShown, panelHidden);
+          await resized('the bottom panel closed', panelHidden, taller);
+
           // What a reader at the end opens there takes them off it: a shorter tab leaves them on what they opened.
+          // The taller tab has them at the very end already, where a scroll to it is none: up first.
+          await scrollUp(340);
           await scrollPage(ctx, 'end');
           await pause(200);
           await onPage(() => {
             const more = document.createElement('div');
             more.style.height = '400px';
+            more.id = 'e2e-more';
             document.querySelector('.conversation').append(more);
           });
           await pause(200);
           const opened = await resized('a shorter window, with more opened at the end', () => setWindowWidth(ctx, 1200, 480), shorter);
           assert(opened.before.gap > 300, `the page is still at its end with more opened there, so this proves nothing: ${JSON.stringify(opened)}`);
           assert(opened.now.top === opened.before.top, `a shorter window moved a reader who had opened something at the end: ${JSON.stringify(opened)}`);
+          // Closed again, with no scroll, they are back at the end.
+          await resized('the window as it was', windowTall, taller);
+          await onPage(() => document.getElementById('e2e-more').remove());
+          await pause(200);
+          const closed = await resized('a shorter window, with it closed again', windowShort, shorter);
+          assert(closed.now.gap <= 2, `a reader who opened something at the end and closed it was not kept there: ${JSON.stringify(closed)}`);
+
+          // A subagent run's tab does the same.
+          await resized('the window as it was', windowTall, taller);
+          await (await page(ctx)).click(`.conversation .subagent-open[data-arg="${AGENT}"]`);
+          shown = () => frameWith(ctx.page, 'body.subagent-run', 'the subagent run');
+          await onPage(() => {
+            const more = document.createElement('div');
+            more.style.height = '3000px';
+            document.querySelector('.conversation').append(more);
+          });
+          await pause(200);
+          await scrollUp(0);
+          const run = await resized("a shorter window, on a run's tab", windowShort, shorter);
+          assert(run.now.gap <= 2, `a run's tab at its end was not kept there: ${JSON.stringify(run)}`);
+          await upStays("the window, on a run's tab", windowShort, windowTall);
         } finally {
           // Left open by a failure, the panel would shorten every later scenario's tab.
           if (await ctx.page.locator('.part.panel').isVisible()) await runCommand(ctx, 'View: Hide Panel');
