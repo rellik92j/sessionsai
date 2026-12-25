@@ -1158,6 +1158,12 @@ characters that a shell or Markdown acts on.
 |---|---|
 | `vault-worker-no-agent` | Default (no agent) picked in the agent picker, once with the worker in Chat here and once in a terminal: no `--agent`, and the whole first message is as expected, with the full path of the vault's `PROTOCOL.md` unchanged. |
 
+Start a Worker with a project agent that is not committed (SA-594).
+
+| Name | What it checks |
+|---|---|
+| `vault-worker-agent-not-committed` | The repo has one committed agent, and the project's saved agent is a new, uncommitted file whose name differs from the agent's. The start is refused with a message naming the agent and its file; the worktree is gone, from git's list too, and no session started. Once the file is committed, the same item starts as that agent. |
+
 Start a Worker in a terminal through a `.cmd` file (SA-532), on a vault of its own too. Windows only. Whatever follows an
 `&` in it is `rem`, which does nothing.
 

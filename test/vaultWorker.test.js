@@ -2,6 +2,8 @@
 // flow (src/vaultWorkerStart.ts) driven with fakes for everything it asks, reads and starts. All items are synthetic.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const {
   defaultAgent,
@@ -16,6 +18,7 @@ const {
   workerRefusal,
   worktreeName,
 } = require('../out/vaultWorker');
+const { listAgents } = require('../out/agents');
 const { WorkerStarter } = require('../out/vaultWorkerStart');
 
 // ---------- texts ----------
@@ -629,6 +632,87 @@ test('a vault folder changed while the worktree was made stops the start, and th
   assert.deepEqual(h.calls.warn, [CHANGED, CHANGED]);
   assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT }]);
   assert.deepEqual(h.calls.ask, [], 'no start was recorded');
+});
+
+/** SA-594: real folders, read by src/agents.ts. `git worktree add` writes the agent files `committed` has, if any. */
+function agentHarness(t, { main, committed, user = {}, agent, settings, ...opts }) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-agent-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'repo');
+  const users = path.join(root, 'user', 'agents');
+  const wt = path.join(repo, '.claude', 'worktrees', 'worker-demo-2-abc123');
+  const write = (dir, files) => {
+    fs.mkdirSync(dir, { recursive: true });
+    for (const [file, name] of Object.entries(files)) fs.writeFileSync(path.join(dir, file), name ? `---\nname: ${name}\n---\nSynthetic.\n` : 'No agent.\n');
+  };
+  write(path.join(repo, '.claude', 'agents'), main);
+  write(users, user);
+  const h = harness({ ...opts, settings: { projects: { DEMO: { folder: repo, agent } }, ...settings }, revParse: `${path.join(repo, '.git')}\n${repo}\n` });
+  const { git } = h.starter.deps;
+  Object.assign(h.starter.deps, {
+    isDirectory: (p) => fs.existsSync(p) && fs.statSync(p).isDirectory(),
+    terminalRefusal: () => undefined,
+    agents: (folder) => listAgents(folder, users),
+    git: async (args, cwd) => {
+      if (args[0] === 'worktree') {
+        fs.mkdirSync(wt, { recursive: true });
+        if (committed) write(path.join(wt, '.claude', 'agents'), committed);
+      }
+      return git(args, cwd);
+    },
+  });
+  return { ...h, repo, wt };
+}
+
+const AGENTS = { 'role.md': 'new-worker', 'own.md': 'own' };
+
+test("a project agent missing from the worktree's own agents folder starts nothing, and the worktree is given back (SA-594)", async (t) => {
+  const cases = {
+    'saved in the setting': { committed: { 'own.md': 'own' }, agent: 'new-worker' },
+    picked: { committed: { 'own.md': 'own' }, pick: (rows) => rows.find((r) => r.value === 'new-worker') },
+    'in a terminal': { committed: { 'own.md': 'own' }, agent: 'new-worker', settings: { startIn: 'terminal' } },
+    'the name in the file counts, not the file name': { committed: { 'role.md': 'old-worker', 'new-worker.md': 'own' }, agent: 'new-worker' },
+    'a folder with no agent in it': { committed: { 'README.md': undefined }, agent: 'new-worker' },
+    'a user agent of the same name is another agent': { committed: { 'own.md': 'own' }, user: { 'a.md': 'new-worker' }, agent: 'new-worker' },
+  };
+  for (const [name, c] of Object.entries(cases)) {
+    const h = agentHarness(t, { main: AGENTS, ...c });
+    assert.equal(await h.starter.start('DEMO-2'), false, name);
+    assert.equal(h.calls.start.length, 0, name);
+    assert.deepEqual(h.calls.discarded, [{ repo: h.repo, dir: h.wt }], name);
+    assert.equal(h.calls.made, undefined, `${name}: given back, so never recorded`);
+    assert.equal(h.calls.warn.length, 1, name);
+    assert.match(h.calls.warn[0], /^No worker was started on DEMO-2: the agent new-worker is not in the worktree/, name);
+    assert.ok(h.calls.warn[0].includes(`Commit .claude/agents/role.md in ${h.repo} first`), h.calls.warn[0]);
+  }
+});
+
+test('once its agent is committed the item starts, with no "Start another?" for the refused one (SA-594)', async (t) => {
+  const committed = { 'own.md': 'own' };
+  const h = agentHarness(t, { main: AGENTS, committed, agent: 'new-worker' });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  committed['role.md'] = 'new-worker';
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.equal(h.calls.start[0].agent, 'new-worker');
+  assert.deepEqual(h.calls.ask, []);
+});
+
+test('an agent the worker will find starts as before: committed, ignored by git, a user agent, none, or in the repo itself (SA-594)', async (t) => {
+  const cases = {
+    'committed, in a file of another name': { committed: { 'renamed.md': 'new-worker' }, agent: 'new-worker' },
+    "a repo that ignores .claude/, so the main checkout's folder is used": { agent: 'new-worker' },
+    'a user agent': { committed: { 'own.md': 'own' }, user: { 'mine.md': 'mine' }, agent: 'mine' },
+    'no agent': { committed: { 'own.md': 'own' }, pick: (rows) => rows.find((r) => r.value === undefined) },
+    'in the repo itself': { committed: { 'own.md': 'own' }, agent: 'new-worker', settings: { worktree: false } },
+  };
+  for (const [name, c] of Object.entries(cases)) {
+    const h = agentHarness(t, { main: AGENTS, ...c });
+    assert.equal(await h.starter.start('DEMO-2'), true, name);
+    assert.equal(h.calls.start[0].agent, c.agent, name);
+    assert.equal(h.calls.start[0].cwd, c.settings ? h.repo : h.wt, name);
+    assert.deepEqual(h.calls.warn, [], name);
+    assert.equal(h.calls.discarded, undefined, name);
+  }
 });
 
 test("a worktree is recorded with the vault's real folder as the start began, or as unresolved, never without one (SA-548)", async () => {

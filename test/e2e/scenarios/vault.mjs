@@ -10,7 +10,7 @@
 // key, never by total counts.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { assert, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
@@ -1907,6 +1907,51 @@ function startWorkerScenarios() {
         } finally {
           await removeOtherVault(dir);
         }
+      },
+    },
+    {
+      // SA-594: the repo's committed agents folder lacks the saved agent, so the worktree's copy does too. On a throwaway
+      // item, since the start that goes ahead at the end would make a later one on the same item ask first.
+      name: 'vault-worker-agent-not-committed',
+      prompt: 'E2E vault worker agent not committed',
+      async run(ctx) {
+        await withWorkerRepo(ctx, async (repo) => {
+          const agents = path.join(repo, '.claude', 'agents');
+          const git = (...args) => execFileSync('git', ['-c', 'user.name=e2e', '-c', 'user.email=e2e@example.com', ...args], { cwd: repo, encoding: 'utf8', stdio: 'pipe' });
+          renameSync(path.join(agents, `${WORKER_AGENT}.md`), path.join(agents, 'new-role.md'));
+          writeFileSync(path.join(agents, 'other.md'), '---\nname: e2e-other\ndescription: Synthetic committed agent.\n---\n\nSynthetic.\n');
+          writeFileSync(path.join(repo, '.gitignore'), '.claude/worktrees/\n');
+          git('add', '.gitignore', '.claude/agents/other.md');
+          git('commit', '-q', '-m', 'synthetic agent');
+          const worktrees = path.join(repo, '.claude', 'worktrees');
+          const { key } = await withOutsideWriter(ctx.s, (svc) => svc.createItem({ project: 'DEMO', summary: 'E2E agent not committed' }));
+          const start = async () => {
+            await openItemFromPalette(ctx, key);
+            await (await itemPanel(ctx, key)).locator('.start-worker').click();
+          };
+          try {
+            const since = markNow(ctx);
+            await start();
+            const refused = await waitFor('the refusal', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker-refused' && e.key === key), 30_000);
+            assert(refused.reason.includes(`the agent ${WORKER_AGENT} is not in the worktree`), `it was refused with ${refused.reason}`);
+            await waitFor('the refusal to be told', async () => (await toastText(ctx)).includes('Commit .claude/agents/new-role.md'), 10_000);
+            assert(!existsSync(worktrees) || !readdirSync(worktrees).length, 'the worktree is still there');
+            assert(git('worktree', 'list', '--porcelain').match(/^worktree /gm).length === 1, 'git still lists the worktree');
+            await new Promise((r) => setTimeout(r, 1_500));
+            const opened = eventsSince(ctx, since).filter((e) => ['vault-start-worker', 'start', 'terminal-resume'].includes(e.event));
+            assert(!opened.length, `something started anyway: ${JSON.stringify(opened)}`);
+
+            git('add', '.claude/agents/new-role.md');
+            git('commit', '-q', '-m', 'synthetic worker agent');
+            const again = markNow(ctx);
+            await start();
+            const started = await waitFor('the worker to start', () => eventsSince(ctx, again).find((e) => e.event === 'vault-start-worker' && e.key === key), 30_000);
+            assert(started.agent === WORKER_AGENT, `it started as ${started.agent}`);
+            assertWorktree(repo, started.cwd, key);
+          } finally {
+            await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false));
+          }
+        });
       },
     },
     // SA-532: a worker in a terminal whose `claude` is a .cmd file, on a vault of its own. What follows each "&" does
