@@ -98,6 +98,27 @@ async function askThreeAgain(ctx) {
 }
 
 const WAITING_CARD = '#chat-live .chat-permission.active';
+/** The focused element: whether it is in the card or the message box, and what covers it, if anything. */
+const cardFocused = async (ctx, card) =>
+  (await transcript(ctx)).evaluate((sel) => {
+    const f = document.activeElement;
+    const r = f.getBoundingClientRect();
+    const inCard = !!f.closest(sel);
+    // Near its corners, but inside them: past a rounded corner is what the control stands on.
+    const inset = (size) => Math.min(8, size / 4);
+    const [ix, iy] = [inset(r.width), inset(r.height)];
+    const xs = [r.left + ix, (r.left + r.right) / 2, r.right - ix];
+    const over = [r.top + iy, (r.top + r.bottom) / 2, r.bottom - iy].flatMap((y) => xs.map((x) => document.elementFromPoint(x, y))).find((e) => !e || (e !== f && !f.contains(e)));
+    const name = (e) => (e ? `${e.tagName.toLowerCase()}${e.id ? `#${e.id}` : ''}.${e.className}` : 'nothing (out of the window)');
+    return {
+      inCard,
+      inBox: !!f.closest('.composer'),
+      control: `${name(f)} "${(f.value || f.textContent).trim().slice(0, 30)}"`,
+      at: [Math.round(r.top), Math.round(r.bottom)],
+      room: [Math.round(document.querySelector(document.body.classList.contains('header-pinned') ? '.hero' : '.topbar-stats').getBoundingClientRect().bottom), Math.round(document.querySelector('.composer').getBoundingClientRect().top)],
+      coveredBy: inCard && over !== undefined ? name(over) : undefined,
+    };
+  }, card);
 /**
  * For the scenarios on a waiting card drawn again (SA-508): opens the chat, past the log's first tool call, and gives
  * what puts the keyboard on a control of the card, draws the card again and looks where the keyboard is.
@@ -7552,27 +7573,7 @@ const SCENARIOS = [
       });
       const pause = (ms) => new Promise((r) => setTimeout(r, ms));
       const onPage = async (fn, arg) => (await transcript(ctx)).evaluate(fn, arg);
-      /** The focused element: whether it is in the card or the message box, and what covers it, if anything. */
-      const focused = (card) =>
-        onPage((sel) => {
-          const f = document.activeElement;
-          const r = f.getBoundingClientRect();
-          const inCard = !!f.closest(sel);
-          // Near its corners, but inside them: past a rounded corner is what the control stands on.
-          const inset = (size) => Math.min(8, size / 4);
-          const [ix, iy] = [inset(r.width), inset(r.height)];
-          const xs = [r.left + ix, (r.left + r.right) / 2, r.right - ix];
-          const over = [r.top + iy, (r.top + r.bottom) / 2, r.bottom - iy].flatMap((y) => xs.map((x) => document.elementFromPoint(x, y))).find((e) => !e || (e !== f && !f.contains(e)));
-          const name = (e) => (e ? `${e.tagName.toLowerCase()}${e.id ? `#${e.id}` : ''}.${e.className}` : 'nothing (out of the window)');
-          return {
-            inCard,
-            inBox: !!f.closest('.composer'),
-            control: `${name(f)} "${(f.value || f.textContent).trim().slice(0, 30)}"`,
-            at: [Math.round(r.top), Math.round(r.bottom)],
-            room: [Math.round(document.querySelector(document.body.classList.contains('header-pinned') ? '.hero' : '.topbar-stats').getBoundingClientRect().bottom), Math.round(document.querySelector('.composer').getBoundingClientRect().top)],
-            coveredBy: inCard && over !== undefined ? name(over) : undefined,
-          };
-        }, card);
+      const focused = (card) => cardFocused(ctx, card);
       /**
        * From the message box up through the card with Shift+Tab until the keyboard leaves it, then back down with Tab.
        * `back` is how far short of its end the page is scrolled before each way in. `stopAt`: a control it must stop at. Gives
@@ -7745,6 +7746,74 @@ const SCENARIOS = [
         await waitInTranscript(ctx, `${card} .perm-plan pre`, 'the plan card');
         await pause(3_000);
         await walks(card, 'the plan card', 8, { stopAt: '.perm-plan pre' });
+      } finally {
+        await ctx.app.evaluate(({ BrowserWindow }, was) => {
+          const win = BrowserWindow.getAllWindows()[0];
+          win.setContentSize(...was.size);
+          if (was.maximized) win.maximize();
+        }, size);
+      }
+    },
+  },
+  {
+    // A shorter tab takes a page at its end back to it (SA-596), short of hiding the card's control that has the keyboard.
+    name: 'card-focus-in-view-on-resize',
+    prompt: 'E2E the focused control of a card in a tab that gets shorter',
+    async run(ctx) {
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      const onPage = async (fn, arg) => (await transcript(ctx)).evaluate(fn, arg);
+      const height = async (h) => {
+        await ctx.app.evaluate(({ BrowserWindow }, h) => BrowserWindow.getAllWindows()[0].setContentSize(1200, h), h);
+        await pause(800);
+      };
+      const gap = () => onPage(() => Math.round(document.body.scrollHeight - document.body.scrollTop - document.body.clientHeight));
+      await collapseVaultView(ctx);
+      const size = await ctx.app.evaluate(({ BrowserWindow }) => {
+        const win = BrowserWindow.getAllWindows()[0];
+        const was = { maximized: win.isMaximized(), size: win.getContentSize() };
+        if (was.maximized) win.unmaximize();
+        return was;
+      });
+      const inView = async (what) => {
+        const f = await cardFocused(ctx, ASK_CARD);
+        const at = { ...f, gap: await gap() };
+        assert(f.inCard && !f.coveredBy, `${what}: the focused choice is covered: ${JSON.stringify(at)}`);
+        return at;
+      };
+      try {
+        await height(640);
+        await askThree(ctx);
+        // Past the log's re-read, which draws the page anew.
+        await pause(3_000);
+        // By a little, and by much more than the 80 px that count as being at the end.
+        for (const [from, to] of [[640, 500], [800, 480]]) {
+          await height(from);
+          await (await transcript(ctx)).focus(`${ASK_CARD} .ask-q[data-q="0"] input[data-ask-option]`);
+          await onPage(() => (document.body.scrollTop = document.body.scrollHeight));
+          await pause(300);
+          const before = await inView(`${from} px high, at the end`);
+          assert(before.gap <= 2, `the page is not at its end before: ${JSON.stringify(before)}`);
+          await height(to);
+          const short = await inView(`${from} to ${to} px`);
+          assert(to === 480 ? short.gap > 80 : short.gap > 2 && short.gap <= 80, `${from} to ${to} px left the page an unexpected way from its end: ${JSON.stringify(short)}`);
+          // Taller and short again, with no scroll between, does the same.
+          await height(from);
+          assert((await gap()) <= 2, `back at ${from} px the page is ${await gap()} px from its end`);
+          await height(to);
+          const again = await inView(`${from} to ${to} px again`);
+          assert(Math.abs(again.gap - short.gap) <= 1, `the second time the page is elsewhere: ${JSON.stringify({ short, again })}`);
+        }
+        // From there, more than 80 px short of its end, the page still follows. Drawn again with the keyboard on the choice,
+        // it goes as near to its end as leaves the choice in view.
+        await onPage(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'questionLayout', value: 'one' } })));
+        await pause(300);
+        const drawn = await inView('the card drawn again');
+        assert(drawn.gap > 80, `the page is not short of its end, so this proves nothing: ${JSON.stringify(drawn)}`);
+        // A message sent from the message box, which takes the keyboard, comes into view.
+        await send(await transcript(ctx), 'Queued.');
+        await waitFor('the queued message', async () => (await liveText(ctx)).includes('Queued.'), 5_000);
+        await pause(300);
+        assert((await gap()) <= 2, `the page did not follow a new message: ${await gap()} px from its end`);
       } finally {
         await ctx.app.evaluate(({ BrowserWindow }, was) => {
           const win = BrowserWindow.getAllWindows()[0];
