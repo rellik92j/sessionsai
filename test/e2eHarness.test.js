@@ -36,6 +36,43 @@ test('a failure is reported once, from its first call, even when the window answ
   assert.deepEqual(shots, ['a.png']);
 });
 
+test('work that never answers is given up at its limit, by name', async () => {
+  const { within } = await load();
+  await assert.rejects(within(50, 'the reset', () => new Promise(() => {})), { message: 'the reset took over 0.05s' });
+  assert.equal(await within(5_000, 'the reset', async () => 'done'), 'done');
+  await assert.rejects(within(5_000, 'the reset', () => Promise.reject(new Error('page closed'))), { message: 'page closed' });
+});
+
+test("a failure's report has <sandbox> for the sandbox folder, however its path is written", async () => {
+  const { hideSandbox } = await load();
+  const home = 'C:\\Users\\Sam Lee';
+  const dir = `${home}\\AppData\\Local\\sessionsai-e2e\\sandboxes\\run-aB3xYz`;
+  const hide = (text) => hideSandbox(text, dir, home);
+  assert.equal(hide(`EPERM: ${dir}\\vault\\DEMO-1.md, then ${dir}`), 'EPERM: <sandbox>\\vault\\DEMO-1.md, then <sandbox>');
+  assert.equal(hide(`${dir.replace(/\\/g, '/')}/vault`), '<sandbox>/vault');
+  assert.equal(hide(JSON.stringify({ at: `${dir}\\vault` })), '{"at":"<sandbox>\\\\vault"}');
+  assert.equal(hide(`${dir[0].toLowerCase()}${dir.slice(1)}\\vault`), '<sandbox>\\vault');
+  assert.equal(hide('file:///c%3A/Users/Sam%20Lee/AppData/Local/sessionsai-e2e/sandboxes/run-aB3xYz/a.md'), 'file:///<sandbox>/a.md');
+  assert.equal(hide('~\\AppData\\Local\\sessionsai-e2e\\sandboxes\\run-aB3xYz\\work'), '<sandbox>\\work');
+  assert.equal(hide('projects/C--Users-Sam-Lee-AppData-Local-sessionsai-e2e-sandboxes-run-aB3xYz-work-demo'), 'projects/<sandbox>-work-demo');
+  // Any other path is left: one in the real profile is what a report has to show.
+  assert.equal(hide(`${home}\\.claude\\settings.json`), `${home}\\.claude\\settings.json`);
+  assert.equal(hideSandbox('/home/sam/.cache/run-1/a', '/home/sam/.cache/run-1', '/home/sam'), '<sandbox>/a');
+  assert.deepEqual(hide({ tabs: [dir], picker: null, n: 1 }), { tabs: ['<sandbox>'], picker: null, n: 1 });
+});
+
+test('the report hides a sandbox path that ends past where a notification is cut', async () => {
+  const { failureReporter } = await load();
+  const dir = path.join(os.homedir(), 'sandboxes', 'run-aB3xYz');
+  const text = `${'x'.repeat(290)} ${dir}${path.sep}a.md`;
+  const evaluate = async (fn) => (String(fn).includes('__e2eToasts') ? [{ at: 5, text }] : {});
+  const ctx = { s: { dir }, page: { screenshot: async () => undefined, evaluate, frames: () => [] } };
+  const { error, shows } = await failureReporter(ctx, 'a.png')(new Error(`no ${dir}`), { onDisk: async () => ({ file: dir }) });
+  assert.equal(error, 'no <sandbox>');
+  assert.equal(shows.toasts[0].text, `${'x'.repeat(290)} <sandbox>`);
+  assert.equal(shows.onDisk.file, '<sandbox>');
+});
+
 test('other start failures are left as they are', async () => {
   const { updateMutexError } = await load();
   assert.equal(updateMutexError(''), null);

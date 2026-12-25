@@ -131,7 +131,7 @@ Once you scroll into the conversation, the bar also shows a [one-line version of
 
 ## An open transcript keeps up with its session
 
-When the session's log grows (you're talking to Claude in a terminal, say, or in another chat), new messages and results appear in the tab as they arrive, without moving your scroll position, losing a half-typed message or collapsing what you expanded. If you're at the bottom, the tab follows along. If you've scrolled up, the jump-to-latest button gets a dot and reads "New messages below" until you reach the bottom.
+When the session's log grows (you're talking to Claude in a terminal, say, or in another chat), new messages and results appear in the tab as they arrive, without moving your scroll position, losing a half-typed message or collapsing what you expanded. If you're at the bottom, the tab follows along, and it stays at the bottom when you resize the window or open VS Code's bottom panel. If you've scrolled up, the jump-to-latest button gets a dot and reads "New messages below" until you reach the bottom.
 
 A subagent's **Open run** tab updates the same way while that run is still writing.
 
