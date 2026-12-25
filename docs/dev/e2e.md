@@ -267,6 +267,11 @@ itself. A transcript closed by the reset while its chat is still replying lets t
 The reset leaves the sidebar's own state (grouping, chips, search box) alone. Scenarios that change that state still put
 it back themselves.
 
+Nor does it collapse a view. The first scenario to set a vault folder while the extension is active opens the
+Agent Vault view, and it stays open for the scenarios after it. In a window 480 px high that leaves the list of sessions
+43 px, 40 of them under the project's sticky header, and no card can be clicked (SA-579). So a scenario that makes the
+window short calls `collapseVaultView` (in `chat.mjs`) first.
+
 The reset also scrolls the workbench's box around each webview back to the top (`unscrollWebviews`). VS Code lays each
 webview's iframe in a `.webview-overlay-content` box over its view, and that box can scroll by a few pixels (4 in the
 sidebar). `scrollIntoView` in a webview scrolls every scrollable ancestor up through the frames, so it scrolls the box
