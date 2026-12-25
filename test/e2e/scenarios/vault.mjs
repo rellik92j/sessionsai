@@ -4016,7 +4016,7 @@ async function menuByKey(ctx, label) {
 }
 
 /** The keyboard is in the text editor, and still is a while later. */
-async function staysInEditor(ctx, frame, what) {
+export async function staysInEditor(ctx, frame, what) {
   await waitFor(`the editor to have the keyboard ${what}`, () => editorHasFocus(ctx), 5_000);
   await new Promise((r) => setTimeout(r, 1_200));
   assert((await editorHasFocus(ctx)) && !(await frame.evaluate(() => document.hasFocus())), `the view took the keyboard from the editor ${what}: ${JSON.stringify(await focusState(ctx, Date.now()))}`);

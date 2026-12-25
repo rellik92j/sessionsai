@@ -8,7 +8,7 @@ import { assert, clickCardAction, chatHere, chatPicker, chatPickerEntries, chatP
 import { leaveWindowAndReturn, sendChecked, workbenchActive } from '../harness.mjs';
 import { assertVaultEntry, assertVaultRules, withAgentVault } from './resume.mjs';
 import { cardKeyboard, openTextEditor, pickInCardMenu } from './sidebar.mjs';
-import { asAPersonWould } from './vault.mjs';
+import { asAPersonWould, clickEditor, editorHasFocus, runCommand, staysInEditor } from './vault.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -1272,6 +1272,65 @@ async function nothingOpened(ctx) {
   assert(!ev.some((e) => e.event === 'terminal-resume' || e.event === 'claude-code-open' || e.event === 'start'), `the session was opened anyway: ${JSON.stringify(ev)}`);
 }
 
+const LIVE_QUESTION = 'is live in a terminal';
+
+/** A chat in the session's tab, idle after its reply to `text`. */
+async function idleChat(ctx, text) {
+  const from = events(ctx.s).length;
+  await openTranscript(ctx);
+  // A tab whose chat has just ended can be drawn afresh, and a message box used meanwhile goes with the page.
+  const steady = async () => {
+    const frame = await transcript(ctx);
+    await frame.evaluate(() => (window.__e2eSteady = true));
+    await new Promise((r) => setTimeout(r, 1_500));
+    return (await transcript(ctx)) === frame && (await frame.evaluate(() => window.__e2eSteady === true)) ? frame : undefined;
+  };
+  await chatHere(await waitFor('the transcript page to stay as it is', () => steady().catch(() => undefined), 20_000));
+  await sendChecked(ctx, text);
+  await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from, 30_000);
+}
+
+/** The same with the session live in a terminal as well, so that resuming asks two questions in a row. */
+async function chatAndGoLive(ctx, text) {
+  await idleChat(ctx, text);
+  const live = goLive(ctx);
+  await waitFor('the card to say the session is live again', async () => (await cardLive(ctx)).includes(LIVE_LABEL), 20_000);
+  return live;
+}
+
+/** Answers the first of the two questions with End Chat and Resume. */
+async function endChatAndResume(ctx) {
+  const box = await modal(ctx, 'is being chatted with in its transcript tab');
+  await asAPersonWould();
+  await box.locator('.monaco-button', { hasText: 'End Chat and Resume' }).click();
+}
+
+/**
+ * The user clicks in the text editor between the two questions `resume` asks, while the chat's process is still ending, and
+ * gives the second one up: the keyboard stays in the editor.
+ */
+async function leftBetweenQuestions(ctx, frame, resume) {
+  const live = await chatAndGoLive(ctx, 'Say ok quickly, lingering.');
+  try {
+    await openTextEditor(ctx);
+    const from = events(ctx.s).length;
+    await resume();
+    await endChatAndResume(ctx);
+    await waitEvent(ctx.s, ctx.id, 'stdin-end', (e) => e.i >= from);
+    await asAPersonWould();
+    await clickEditor(ctx);
+    await waitFor('the editor to have the keyboard after the click', () => editorHasFocus(ctx), 2_000);
+    assert(!events(ctx.s, ctx.id).some((e) => e.i >= from && e.event === 'exit'), 'the chat process had ended before the click in the editor');
+    await modal(ctx, LIVE_QUESTION);
+    await asAPersonWould();
+    await ctx.page.keyboard.press('Escape');
+    await staysInEditor(ctx, frame, 'after a click there between the two questions and Escape in the second');
+    assert(!events(ctx.s, ctx.id).some((e) => e.event === 'terminal-resume'), 'the session was resumed after all');
+  } finally {
+    live.exit();
+  }
+}
+
 const LIVE_SCENARIOS = [
   {
     name: 'live-indicator',
@@ -1438,6 +1497,9 @@ const LIVE_SCENARIOS = [
         await liveModal(ctx, 'Opening it in the Claude Code chat as well');
         await cardKeyboard(ctx, frame, 'after Cancel in the question from Open in Claude Code Chat');
         await nothingOpened(ctx);
+        live.exit();
+        await waitFor('the card tag to go', async () => !(await cardLive(ctx)), 20_000);
+        await leftBetweenQuestions(ctx, frame, () => pickInCardMenu(ctx, frame, 'Resume Session'));
       } finally {
         live.exit();
       }
@@ -1458,18 +1520,16 @@ const LIVE_SCENARIOS = [
         await page.keyboard.press('Escape');
         await cardKeyboard(ctx, frame, what);
       };
-      const CHATTING = 'is being chatted with in its transcript tab';
-      const LIVE = 'is live in a terminal';
       let live = goLive(ctx);
       try {
         await waitFor('the sidebar card to say the session is live', async () => (await cardLive(ctx)).includes(LIVE_LABEL), 20_000);
         await clickCardAction(frame, card, 'resume');
-        await giveUp(LIVE, "after Escape in the question from the card's Resume button");
+        await giveUp(LIVE_QUESTION, "after Escape in the question from the card's Resume button");
         await frame.focus(card);
         await page.keyboard.press('Control+Enter');
-        await giveUp(LIVE, 'after Escape in the question from Ctrl+Enter');
+        await giveUp(LIVE_QUESTION, 'after Escape in the question from Ctrl+Enter');
         await clickCardAction(frame, card, 'openInClaudeCode');
-        await modal(ctx, LIVE);
+        await modal(ctx, LIVE_QUESTION);
         await asAPersonWould();
         await liveModal(ctx, 'Opening it in the Claude Code chat as well');
         await cardKeyboard(ctx, frame, "after Cancel in the question from the card's Open in Claude Code Chat button");
@@ -1478,18 +1538,30 @@ const LIVE_SCENARIOS = [
         // Two questions in a row, the first answered and the second given up: a chat in a tab, then live in a terminal.
         live.exit();
         await waitFor('the card tag to go', async () => !(await cardLive(ctx)), 20_000);
-        const chat = await openTranscript(ctx);
-        await chatHere(chat);
-        await send(chat, 'Say ok quickly.');
-        await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
-        live = goLive(ctx);
-        await waitFor('the card to say the session is live again', async () => (await cardLive(ctx)).includes(LIVE_LABEL), 20_000);
+        live = await chatAndGoLive(ctx, 'Say ok quickly.');
         await clickCardAction(frame, card, 'resume');
-        const box = await modal(ctx, CHATTING);
-        await asAPersonWould();
-        await box.locator('.monaco-button', { hasText: 'End Chat and Resume' }).click();
-        await giveUp(LIVE, 'after End Chat and Resume, then Escape in the second question');
+        await endChatAndResume(ctx);
+        await giveUp(LIVE_QUESTION, 'after End Chat and Resume, then Escape in the second question');
         assert(!events(ctx.s, ctx.id).some((e) => e.event === 'terminal-resume'), 'the session was resumed after all');
+
+        live.exit();
+        await waitFor('the card tag to go again', async () => !(await cardLive(ctx)), 20_000);
+        await leftBetweenQuestions(ctx, frame, () => clickCardAction(frame, card, 'resume'));
+
+        // With no second question the terminal opens, and the card does not take the keyboard from it. The window's first
+        // terminal does not take the keyboard when shown at once, whatever asked for it, so another one is opened before.
+        const inTerminal = () => page.evaluate(() => !!document.activeElement?.closest('.terminal-wrapper, .xterm'));
+        await runCommand(ctx, 'Terminal: Create New Terminal');
+        await waitFor("the window's first terminal to have the keyboard", inTerminal, 20_000);
+        await waitFor('the card tag to go at last', async () => !(await cardLive(ctx)), 20_000);
+        await idleChat(ctx, 'Say ok once more.');
+        await clickCardAction(frame, card, 'resume');
+        await endChatAndResume(ctx);
+        await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
+        await waitFor('the terminal to have the keyboard', inTerminal, 5_000);
+        await new Promise((r) => setTimeout(r, 1_200));
+        assert(await inTerminal(), 'the terminal lost the keyboard after End Chat and Resume');
+        await runCommand(ctx, 'Terminal: Kill All Terminals');
       } finally {
         live.exit();
       }

@@ -544,6 +544,7 @@ export function activate(context: vscode.ExtensionContext): void {
             STOP,
           ),
         (answer) => answer !== STOP,
+        true,
       );
       if (choice === STOP) {
         await transcripts.endChat(session, true);
@@ -582,6 +583,7 @@ export function activate(context: vscode.ExtensionContext): void {
           'End Chat and Resume',
         ),
       (answer) => !answer,
+      true,
     );
     if (choice !== 'End Chat and Resume') {
       return false;

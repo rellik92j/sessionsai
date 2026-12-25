@@ -581,8 +581,8 @@
 
   /**
    * The card whose right-click menu was opened (SA-528), or whose own button or key can open a picker or a question (SA-542),
-   * until a press or a focus anywhere in the page. Those take the focus off the card, so when the view gets the keyboard
-   * back nothing in the page would have it.
+   * until a press in the page or a focus on something else there. Those take the focus off the card, so when the view gets
+   * the keyboard back nothing in the page would have it. The card's own focus keeps it, as a second question can follow.
    */
   let returnTo = null;
   $list.addEventListener('contextmenu', (e) => {
@@ -590,12 +590,12 @@
     card?.focus({ preventScroll: true });
     returnTo = card?.dataset.id ?? null;
   });
-  document.addEventListener('focusin', () => (returnTo = null));
+  document.addEventListener('focusin', (e) => {
+    if (e.target.closest('.card')?.dataset.id !== returnTo) returnTo = null;
+  });
   window.addEventListener('pointerdown', () => (returnTo = null), true);
   window.addEventListener('focus', () => {
-    const el = returnTo && document.activeElement === document.body && cardOf(returnTo);
-    returnTo = null;
-    if (el) el.focus({ preventScroll: true });
+    if (returnTo && document.activeElement === document.body) cardOf(returnTo)?.focus({ preventScroll: true });
   });
 
   let searchTimer;

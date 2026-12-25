@@ -1,6 +1,12 @@
 import * as vscode from 'vscode';
 import type { Disposable } from './vaultHost';
 
+/**
+ * How long after a webview was given the keyboard a picker, question or terminal may open. VS Code hands the keyboard on to
+ * the page about 50 ms after the command that asked for it is done, and would take it from what had opened by then.
+ */
+export const KEYBOARD_SETTLES_MS = 250;
+
 /** The webview a menu command came from: its view's id or its panel's type, which VS Code puts in the argument. */
 export const menuWebview = (arg: unknown): unknown => (arg as { webview?: unknown } | undefined | null)?.webview;
 
@@ -99,11 +105,17 @@ export class ViewKeyboard {
   }
 
   /**
-   * A question asked from the page was answered, and what it was about goes on. The question took the keyboard, not the
-   * user, and the page may not get it back before a second question, which must not count the user as gone (SA-542).
+   * Gives the view the keyboard between two questions, and waits until the page has it. Unlike `focus`, this does not take
+   * it as given: only the page's own word counts, so that a user who goes elsewhere before the second question, or a page
+   * that never got it, is not pulled back after it (SA-542).
    */
-  wentAhead(): void {
-    this.at = 'page';
+  async between(): Promise<void> {
+    if (!this.view.visible()) {
+      return;
+    }
+    this.menuClosed();
+    await this.show();
+    await new Promise((resolve) => setTimeout(resolve, KEYBOARD_SETTLES_MS));
   }
 
   /** Shows a picker or box opened from the page. */
@@ -120,6 +132,10 @@ export class ViewKeyboard {
       return;
     }
     this.at = 'page';
+    await this.show();
+  }
+
+  private async show(): Promise<void> {
     try {
       await vscode.commands.executeCommand(`${this.view.id}.focus`);
     } catch (err) {
@@ -133,7 +149,7 @@ export class ViewKeyboard {
  * (SA-528, SA-542). An argument and not a shared flag: a command from the palette can run while a menu's still waits. Left
  * out, nothing here is done.
  */
-export type MenuView = Pick<ViewKeyboard, 'while' | 'focus' | 'left' | 'wentAhead'>;
+export type MenuView = Pick<ViewKeyboard, 'while' | 'focus' | 'left' | 'between'>;
 
 /** Shows a picker or box. */
 export const showFrom = <T>(view: MenuView | undefined, show: () => PromiseLike<T>): PromiseLike<T> => (view ? view.while(show) : show());
@@ -141,15 +157,16 @@ export const showFrom = <T>(view: MenuView | undefined, show: () => PromiseLike<
 /**
  * Asks a modal question. The view gets the keyboard back after an answer that `stays` in it, as nothing opens then,
  * unless the user had left the view before the question showed: VS Code gives the keyboard back there by itself (SA-539).
+ * `another`: a second question can follow an answer that goes ahead, so the view has the keyboard until then.
  */
-export async function askFrom<T>(view: MenuView | undefined, ask: () => PromiseLike<T>, stays: (answer: T) => boolean): Promise<T> {
+export async function askFrom<T>(view: MenuView | undefined, ask: () => PromiseLike<T>, stays: (answer: T) => boolean, another = false): Promise<T> {
   const left = view?.left();
   const answer = await ask();
   if (view && !left) {
     if (stays(answer)) {
       await view.focus();
-    } else {
-      view.wentAhead();
+    } else if (another) {
+      await view.between();
     }
   }
   return answer;
