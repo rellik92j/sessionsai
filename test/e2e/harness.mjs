@@ -766,6 +766,9 @@ export async function recordToasts(page) {
     .catch(() => undefined);
 }
 
+/** The notifications shown since `since` (a `Date.now()`), as `{ t, text }`, those already hidden too (see `recordToasts`). */
+export const toastsSince = (ctx, since) => ctx.page.evaluate((from) => (window.__e2eToasts ?? []).filter((x) => x.t >= from), since);
+
 /**
  * What the window shows, for a failure's report. `picker` is the open quick pick or input box: its title, what is
  * typed in it, its message and its first rows; null when none is open. `toasts` are the notifications since `since`,
@@ -795,7 +798,7 @@ export async function whatShows(ctx, since) {
         };
       }),
     ),
-    settled(() => ctx.page.evaluate((from) => (window.__e2eToasts ?? []).filter((x) => x.t >= from).map((x) => ({ at: x.t - from, text: x.text })), since)),
+    settled(async () => (await toastsSince(ctx, since)).map((x) => ({ at: x.t - since, text: x.text }))),
     settled(() =>
       Promise.all(
         ctx.page.frames().slice(1).map((f) =>
