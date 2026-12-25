@@ -2813,6 +2813,8 @@ export default {
           assert(opened.before.gap > 300, `the page is still at its end with more opened there, so this proves nothing: ${JSON.stringify(opened)}`);
           assert(opened.now.top === opened.before.top, `a shorter window moved a reader who had opened something at the end: ${JSON.stringify(opened)}`);
         } finally {
+          // Left open by a failure, the panel would shorten every later scenario's tab.
+          if (await ctx.page.locator('.part.panel').isVisible()) await runCommand(ctx, 'View: Hide Panel');
           await setWindowWidth(ctx, was.w, was.h);
           if (was.maximized) await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].maximize());
         }
