@@ -11,7 +11,7 @@
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, centreCard, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, clickMenuItem, copied, events, focusState, frameWith, logPath, openCommandPalette, projectDirName, scrolledWebviews, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
-import { asAPersonWould, clickEditor, editorHasFocus, runCommand, textEditor } from './vault.mjs';
+import { asAPersonWould, clickEditor, editorHasFocus, runCommand, textEditor, vaultExpanded, vaultHeader } from './vault.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MIN = 60_000;
@@ -875,6 +875,93 @@ const scenarios = [
           }
         } finally {
           await frame.evaluate(() => document.activeElement?.blur()).catch(() => undefined);
+          await list((l) => (l.scrollTop = 0)).catch(() => undefined);
+        }
+      },
+    },
+    {
+      // In a window 480 px high with the Agent Vault view open below, the list is little taller than a project's header
+      // (SA-595). The header then scrolls away with its cards; with room for both it sticks to the top as before.
+      name: 'sidebar-short-window-cards',
+      prompt: `${TAB_PREFIX} in a short window`,
+      async run(ctx) {
+        const frame = await sidebar(ctx);
+        const list = (fn, arg) => frame.$eval('#list', fn, arg);
+        const height = () => list((l) => l.clientHeight);
+        /** Scrolls the middle of the project's cards to the list's top, and says how far its header is above that. */
+        const headerAbove = () =>
+          list((l) => {
+            const g = [...l.querySelectorAll('.group:not(.collapsed)')].sort((a, b) => b.offsetHeight - a.offsetHeight)[0];
+            const top = l.getBoundingClientRect().top;
+            l.scrollTop += g.getBoundingClientRect().top - top + g.offsetHeight / 2;
+            return Math.round(top - g.querySelector('.group-header').getBoundingClientRect().top);
+          });
+        const setSize = (to) =>
+          ctx.app.evaluate(({ BrowserWindow }, to) => {
+            const win = BrowserWindow.getAllWindows()[0];
+            const was = { maximized: win.isMaximized(), size: win.getContentSize() };
+            if (was.maximized) win.unmaximize();
+            win.setContentSize(...to.size);
+            if (to.maximized) win.maximize();
+            return was;
+          }, to);
+        const setVault = async (open) => {
+          if ((await vaultExpanded(ctx)) === open) return;
+          await vaultHeader(ctx).click();
+          await waitFor(`the Agent Vault view to ${open ? 'expand' : 'collapse'}`, async () => (await vaultExpanded(ctx)) === open, 5_000);
+        };
+
+        const wasOpen = await vaultExpanded(ctx);
+        const tall = await height();
+        assert((await headerAbove()) <= 0, `in a list ${tall}px high the project's header does not stick to the top`);
+        const was = await setSize({ size: [1200, 480] });
+        try {
+          await setVault(false);
+          await waitFor('the list to get shorter', async () => (await height()) < tall, 10_000);
+          const alone = await height();
+          assert((await headerAbove()) <= 0, `with the Agent Vault view collapsed, in a list ${alone}px high, the project's header does not stick`);
+
+          await setVault(true);
+          await waitFor('the list to be too short for a header and a card', async () => (await height()) < 60, 10_000).catch(async (err) => {
+            throw new Error(`${err.message} (it is ${await height()}px high)`);
+          });
+
+          // By keyboard, down past a few cards and up again: the focused card starts inside the list and nothing covers it.
+          await list((l) => (l.scrollTop = 0));
+          await frame.focus('.list .group:not(.collapsed) .group-header');
+          for (const key of [...Array(6).fill('ArrowDown'), ...Array(5).fill('ArrowUp')]) {
+            await frame.press('.list :focus', key);
+            const at = await list((l) => {
+              const el = document.activeElement;
+              const v = l.getBoundingClientRect();
+              const r = el.getBoundingClientRect();
+              const hit = document.elementFromPoint(r.left + 30, Math.max(r.top, v.top) + 4);
+              return { card: el.classList.contains('card'), top: Math.round(r.top - v.top), clear: el.contains(hit), over: hit?.className };
+            });
+            assert(at.card && at.clear && at.top >= -1, `${key} left the focused card under something or above the list: ${JSON.stringify(at)}`);
+          }
+
+          // By mouse: with the card scrolled to the list's top, the whole list is the card, and a click opens its session.
+          const box = await list((l, sel) => {
+            const card = l.querySelector(sel);
+            const v = l.getBoundingClientRect();
+            l.scrollTop += card.getBoundingClientRect().top - v.top;
+            const r = card.getBoundingClientRect();
+            const until = Math.min(r.bottom, v.top + l.clientHeight);
+            let px = 0;
+            for (let y = Math.ceil(v.top); y < until; y++) if (card.contains(document.elementFromPoint(r.left + 30, y))) px++;
+            return { px, room: Math.floor(until - v.top), list: l.clientHeight, card: Math.round(r.height), y: r.top + 12 };
+          }, cardSel(ctx.id));
+          assert(box.px >= box.room - 1, `only ${box.px}px of the card show in a list ${box.list}px high`);
+          const el = await (await frame.frameElement()).boundingBox();
+          await ctx.page.mouse.click(el.x + 60, el.y + box.y);
+          await expectTabs(ctx.page, [ctx.title], 'a click on the card in the short list');
+          const boxes = await scrolledWebviews(ctx.page);
+          assert(!boxes.length, `a box around a webview was left scrolled: ${JSON.stringify(boxes)}`);
+        } finally {
+          await closeMyTabs(ctx.page).catch(() => undefined);
+          await setVault(wasOpen).catch(() => undefined);
+          await setSize(was);
           await list((l) => (l.scrollTop = 0)).catch(() => undefined);
         }
       },

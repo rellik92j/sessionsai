@@ -196,6 +196,7 @@ body.scrolled .toolbar {
 /* ---------- list ---------- */
 
 .list {
+  container: session-list / size;
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
@@ -217,6 +218,12 @@ body.scrolled .toolbar {
   background: var(--vscode-sideBar-background);
   cursor: pointer;
   text-align: left;
+}
+/* A list too short for a header and a plain card under it (40 + 59 px, and the list's padding above): the header
+   scrolls away with its cards instead of covering them (SA-595). The query leaves out the list's 18 px of padding, so
+   this is a list under 101 px. */
+@container session-list (max-height: 82px) {
+  .group-header { position: static; }
 }
 .group-header:hover .group-label { color: var(--vscode-foreground); }
 .chevron {

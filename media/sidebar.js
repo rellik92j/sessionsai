@@ -458,8 +458,10 @@
    */
   function revealInList(el) {
     const view = $list.getBoundingClientRect();
-    // A card's own group header sticks to the top of the list and covers whatever scrolls up under it.
-    const header = el.classList.contains('card') ? el.closest('.group')?.querySelector('.group-header') : null;
+    // A card's own group header sticks to the top of the list and covers whatever scrolls up under it, except in a very
+    // short list, where it scrolls away with the cards (sidebar.css).
+    const own = el.classList.contains('card') ? el.closest('.group')?.querySelector('.group-header') : null;
+    const header = own && getComputedStyle(own).position === 'sticky' ? own : null;
     const edge = view.top + $list.clientTop;
     // The header sticks inside the list's padding, so its bottom is the padding plus its own height below the edge.
     const top = header ? edge + (parseFloat(getComputedStyle($list).paddingTop) || 0) + header.getBoundingClientRect().height : edge;
