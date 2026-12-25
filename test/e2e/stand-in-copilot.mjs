@@ -625,7 +625,15 @@ async function runtimeMain() {
     if (/\bedit\b/i.test(prompt)) {
       const patch = '*** Begin Patch\n*** Add File: stand-in.txt\n+hi\n*** End Patch\n';
       const fileName = path.join(process.cwd(), 'stand-in.txt');
-      const request = { intention: 'Create file', fileName, diff: '+hi', canOfferSessionApproval: true, fileEdits: [{ after: { path: fileName, content: 'hi\n' } }] };
+      const spelled = fileName.replace(/\\/g, '/').replace(/^\//, '');
+      const request = {
+        intention: 'Create file',
+        fileName,
+        diff: `\ndiff --git a/${spelled} b/${spelled}\ncreate file mode 100644\nindex 0000000..0000000\n--- a/dev/null\n+++ b/${spelled}\ncopilot:whole-file-v1\n@@ -1,0 +1,1 @@\n+hi\n\n`,
+        newFileContents: 'hi\n',
+        canOfferSessionApproval: true,
+        fileEdits: [{ after: { path: fileName, content: 'hi\n' } }],
+      };
       if (!(await askedCall(interactionId, 'apply_patch', patch, 'write', request, () => 'Added 1 file(s): stand-in.txt'))) {
         return;
       }

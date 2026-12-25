@@ -3,6 +3,7 @@
 // unit-tested with plain Node.
 
 import { writeTargets } from './copilotRuntime';
+import { pathKey } from './diffPaths';
 
 /** The tools whose permission cards offer View diff and Edit, then allow. */
 export const DIFF_TOOLS: ReadonlySet<string> = new Set(['Edit', 'MultiEdit', 'Write']);
@@ -29,8 +30,8 @@ export interface FileProposal {
  * The files a Copilot CLI write request changes: its `fileEdits`, each a `before` and an `after` of `{ path, content }`,
  * one of them missing for a new or a deleted file. Copilot CLI leaves `fileEdits` out when it has no complete text (a
  * file that is not UTF-8, say); a new file may then still have `newFileContents`. None when it sent neither, when any
- * entry has a shape not known here, or when the request names another file too, so that a diff never shows less than the
- * request would change.
+ * entry has a shape not known here, or when the request's own diff names another file too, so that View diff never shows
+ * fewer files than that diff.
  */
 export function copilotFiles(ask: Record<string, unknown>): FileProposal[] | undefined {
   if (ask.kind !== 'write') {
@@ -42,8 +43,10 @@ export function copilotFiles(ask: Record<string, unknown>): FileProposal[] | und
     const content = str(s?.content);
     return path?.trim() && content !== undefined ? { path, content } : undefined;
   };
+  const { paths, inDiff, unread } = writeTargets(ask);
   if (Array.isArray(ask.fileEdits) && ask.fileEdits.length) {
     const files: FileProposal[] = [];
+    const listed = new Set<string>();
     for (const raw of ask.fileEdits) {
       const e = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
       const before = side(e.before);
@@ -51,13 +54,13 @@ export function copilotFiles(ask: Record<string, unknown>): FileProposal[] | und
       if ((!before && !after) || (e.before != null && !before) || (e.after != null && !after)) {
         return undefined;
       }
+      [before, after].forEach((s) => s && listed.add(pathKey(s.path)));
       files.push({ file: (before ?? after!).path, ...(before ? { before: before.content } : {}), after: after?.content ?? '' });
     }
-    return files;
+    return !unread && inDiff.every((p) => listed.has(pathKey(p))) ? files : undefined;
   }
   const file = str(ask.fileName);
   const contents = str(ask.newFileContents);
-  const { paths, unread } = writeTargets(ask);
   return file?.trim() && contents !== undefined && paths.length === 1 && !unread ? [{ file, after: contents }] : undefined;
 }
 

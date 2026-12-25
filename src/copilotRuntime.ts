@@ -5,7 +5,7 @@
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
 import { ChatChild } from './claudeChat';
-import { diffPaths } from './diffPaths';
+import { diffPaths, pathKey, placePaths } from './diffPaths';
 
 /**
  * The runtime protocol versions Chat here has been tested with (`connect` reports one). Copilot CLI 1.0.116 to 1.0.123
@@ -334,6 +334,8 @@ export function wireAnswer(kind: unknown, answer: PermissionAnswer): Record<stri
 export interface WriteTargets {
   /** Every path it names, `fileName` first. */
   paths: string[];
+  /** Those its diff's headers name. */
+  inDiff: string[];
   /** `paths` is all of them: `fileEdits` or the diff's headers gave the whole list. */
   complete: boolean;
   /** It names a file in a way not understood here, so there may be a path that `paths` lacks. */
@@ -343,7 +345,8 @@ export interface WriteTargets {
 /**
  * Every path a write request names: its `fileName`, both sides of each of its `fileEdits` (a move has two), and its
  * diff's headers. Copilot CLI leaves `fileEdits` out when it has no complete text to send, and then only the headers
- * name a second file, or where a moved one comes from.
+ * name a second file, or where a moved one comes from. A header path that may be from the root as well as from the
+ * session's folder (placePaths) is `unread` even beside a good `fileEdits`, since it is none of the files there.
  */
 export function writeTargets(ask: PermissionAsk): WriteTargets {
   const names: string[] = [];
@@ -356,19 +359,19 @@ export function writeTargets(ask: PermissionAsk): WriteTargets {
     const read = sides.map((s) => add(obj(s)?.path));
     understood &&= read.length > 0 && read.every(Boolean);
   }
-  const diff = diffPaths(typeof ask.diff === 'string' ? ask.diff : '', typeof ask.fileName === 'string' && ask.fileName.startsWith('/'));
-  names.push(...diff.paths);
+  const diff = diffPaths(typeof ask.diff === 'string' ? ask.diff : '');
+  const { paths: inDiff, placed } = placePaths(diff.paths, names);
   // The diff spells a Windows path with forward slashes: the same file is named once.
   const byFile = new Map<string, string>();
-  for (const p of names) {
-    const key = /^(?:[A-Za-z]:|\\\\)/.test(p) ? p.replace(/\\/g, '/').toLowerCase() : p;
+  for (const p of [...names, ...inDiff]) {
+    const key = pathKey(p);
     if (!byFile.has(key)) {
       byFile.set(key, p);
     }
   }
   const listed = understood && edits.length > 0;
-  const unread = !listed && !diff.complete && (diff.unread || !understood);
-  return { paths: [...byFile.values()], complete: named && (listed || diff.complete), unread };
+  const unread = !placed || (!listed && !diff.complete && (diff.unread || !understood));
+  return { paths: [...byFile.values()], inDiff, complete: named && placed && (listed || diff.complete), unread };
 }
 
 const isPathIn = (inFolder: (p: string) => boolean) => (p: unknown) => typeof p === 'string' && p.trim() !== '' && inFolder(p);

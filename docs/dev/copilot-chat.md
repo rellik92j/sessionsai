@@ -112,9 +112,13 @@ Windows: edits of an existing file (`test/fixtures/copilot-runtime/edit-rejected
   Copilot CLI leaves `fileEdits` out when it has no complete text (a file that is not UTF-8, say), and then only the
   headers name a second file or where a moved one comes from. 1.0.123's own diff starts with a blank line, has the whole
   path behind `a/` and `b/` with forward slashes (`a/C:/…`), and says `index 0000000..0000000 100644` (seen); a new file
-  has `create file mode` and `--- a/dev/null` (from the binary). The other forms git writes are read too. When a file is
-  named in a way not understood, Allow edits and Allow all tools decline the write, and its card says so and shows what
-  was sent.
+  has `create file mode`, `--- a/dev/null` and, between `+++ b/…` and the hunk, the line `copilot:whole-file-v1` (seen,
+  with `fileEdits` and `newFileContents`). The other forms git writes are read too. On macOS and Linux `a/etc/x` may be
+  `/etc/x` or `etc/x` in the session's folder: `placePaths` tells them apart by the paths the request itself names,
+  and where it can't, the path counts as not understood. When a file is named in a way not understood, Allow edits and
+  Allow all tools decline the write, and its card says so and shows what was sent. A hunk whose line counts are too large
+  can hide the next file's `---` and `+++` lines from this check; the card still shows them, with no Allow for this
+  session.
 - **Closing a card.** A mode picked while it waits answers it by that mode. Stop sends `session.abort`, then a bare
   `reject`. End chat rejects it with `ENDED_DENY_MESSAGE`, so the running turn can finish; a request after that is
   declined with `user-not-available`. A `permission.completed` for a waiting card closes it as answered elsewhere.

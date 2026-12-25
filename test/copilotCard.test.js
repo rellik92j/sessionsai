@@ -50,6 +50,38 @@ test('an edit as Copilot CLI 1.0.123 asks for it shows its path once, and its di
   lacks(html, 'C:/work', 'diff --git', 'does not understand');
 });
 
+test('a new file as Copilot CLI 1.0.123 asks for it shows no header, with View diff and no warning, fileEdits or not', () => {
+  const fileName = 'C:\\work\\proj\\new.txt';
+  const spelled = 'C:/work/proj/new.txt';
+  const ask = {
+    kind: 'write',
+    fileName,
+    diff: `\ndiff --git a/${spelled} b/${spelled}\ncreate file mode 100644\nindex 0000000..0000000\n--- a/dev/null\n+++ b/${spelled}\ncopilot:whole-file-v1\n@@ -1,0 +1,1 @@\n+hi\n\n`,
+    newFileContents: 'hi\n',
+    fileEdits: [{ after: { path: fileName, content: 'hi\n' } }],
+  };
+  for (const fileEdits of [ask.fileEdits, undefined]) {
+    const html = draw({ ...ask, fileEdits });
+    has(html, `<span>${fileName}</span>`, '+hi', 'View diff');
+    lacks(html, 'whole-file-v1', 'create file mode', 'diff --git', spelled, 'does not understand');
+  }
+});
+
+test('with good fileEdits, a diff that names one more file takes View diff away, and the card shows that file', () => {
+  const a = { path: 'a.txt', content: 'a' };
+  const ask = { kind: 'write', fileName: 'a.txt', diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n', fileEdits: [{ before: a, after: { ...a, content: 'b' } }] };
+  has(draw(ask), 'View diff');
+  const more = draw({ ...ask, diff: `${ask.diff}--- a//elsewhere/b.txt\n+++ b//elsewhere/b.txt\n@@ -1 +1 @@\n-c\n+d\n` });
+  has(more, '<span>a.txt</span>', '<span>/elsewhere/b.txt</span>', '+++ b//elsewhere/b.txt');
+  lacks(more, 'data-perm-diff');
+});
+
+test('a header that may name a file at the root stays on the card, with the warning', () => {
+  const html = draw({ kind: 'write', fileName: '/w/proj/a.txt', newFileContents: 'b', diff: '--- a/etc/x\n+++ b/etc/x\n@@ -1 +1 @@\n-a\n+b\n' });
+  has(html, '<span>/w/proj/a.txt</span>', '<span>etc/x</span>', '+++ b/etc/x', 'does not understand');
+  lacks(html, 'data-perm-diff');
+});
+
 const noEdits = (diff) => ({ kind: 'write', fileName: 'a.txt', newFileContents: 'b', diff });
 
 test('with no fileEdits, the card shows where a moved file comes from, which only the diff names', () => {

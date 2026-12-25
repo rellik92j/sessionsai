@@ -164,6 +164,102 @@ test('a write with no fileEdits is approved by a diff whose paths are all inside
   }
 });
 
+/** A write as Copilot CLI 1.0.123 asks for it, from `from` to `to` (one of them missing for a new or a deleted file). */
+function writeOf(from, to) {
+  const spell = (p) => p.replace(/\\/g, '/').replace(/^\//, '');
+  const [a, b] = [spell(from ?? to), spell(to ?? from)];
+  const mode = !from ? 'create file mode 100644\nindex 0000000..0000000' : !to ? 'deleted file mode 100644\nindex 0000000..0000000' : 'index 0000000..0000000 100644';
+  const hunk = !from ? 'copilot:whole-file-v1\n@@ -1,0 +1,1 @@\n+b\n\n' : !to ? '@@ -1,1 +1,0 @@\n-a\n' : '@@ -1,1 +1,1 @@\n-a\n+b\n';
+  return {
+    kind: 'write',
+    fileName: to ?? from,
+    canOfferSessionApproval: true,
+    diff: `\ndiff --git a/${a} b/${b}\n${mode}\n--- a/${from ? a : 'dev/null'}\n+++ b/${to ? b : 'dev/null'}\n${hunk}`,
+    fileEdits: [{ ...(from ? { before: { path: from, content: 'a\n' } } : {}), ...(to ? { after: { path: to, content: 'b\n' } } : {}) }],
+  };
+}
+const without = ({ fileEdits: _, ...ask }) => ask;
+const folderOf = (p, folder) => (file) => {
+  const rel = p.relative(folder, p.resolve(folder, file));
+  return rel === '' || (!rel.startsWith('..') && !p.isAbsolute(rel));
+};
+const modes = (ask, isIn) => ['read', 'edits', 'all'].map((m) => permissionAnswer(m, ask, isIn).kind);
+const APPROVED = ['user-not-available', 'approve-once', 'approve-once'];
+const DECLINED = Array(3).fill('user-not-available');
+
+for (const [system, p, folder, elsewhere] of [
+  ['Windows', path.win32, 'C:\\work\\my proj', 'C:\\elsewhere'],
+  ['POSIX', path.posix, '/work/my proj', '/elsewhere'],
+]) {
+  const isIn = folderOf(p, folder);
+  const [one, two] = [p.join(folder, 'a.txt'), p.join(folder, 'src', 'b.txt')];
+  for (const [what, from, to] of [['a new file', undefined, one], ['an edit', one, one], ['a deletion', one, undefined], ['a move', one, two]]) {
+    test(`${what} inside the folder stays approved, with fileEdits and without (${system})`, () => {
+      const ask = writeOf(from, to);
+      for (const req of [ask, without(ask)]) {
+        assert.deepEqual(modes(req, isIn), APPROVED);
+        assert.deepEqual(sessionApproval(req, isIn)?.keys, ['write']);
+        assert.equal(outsidePath(req, isIn), undefined);
+      }
+    });
+  }
+
+  test(`a new file outside the folder, or a move to or from there, is declined, with fileEdits and without (${system})`, () => {
+    const out = p.join(elsewhere, 'a.txt');
+    for (const [from, to] of [[undefined, out], [out, one], [one, out]]) {
+      for (const req of [writeOf(from, to), without(writeOf(from, to))]) {
+        assert.deepEqual(modes(req, isIn), DECLINED, req.diff);
+        assert.equal(sessionApproval(req, isIn), undefined);
+        assert.equal(outsidePath(req, isIn)?.replace(/\\/g, '/'), out.replace(/\\/g, '/'));
+      }
+    }
+  });
+}
+
+const posixIn = folderOf(path.posix, '/w/proj');
+const headers = (from, to) => `--- a/${from}\n+++ b/${to}\n@@ -1 +1 @@\n-a\n+b\n`;
+
+test("on POSIX, headers relative to the session's folder are the file they end, not one at the root", () => {
+  const edit = { ...writeOf('/w/proj/src/a.txt', '/w/proj/src/a.txt'), diff: headers('src/a.txt', 'src/a.txt') };
+  assert.deepEqual(modes(edit, posixIn), APPROVED);
+  assert.deepEqual(modes(without(edit), posixIn), APPROVED);
+  assert.deepEqual(modes({ ...writeOf('/w/proj/old.txt', '/w/proj/a.txt'), diff: headers('old.txt', 'a.txt') }, posixIn), APPROVED);
+});
+
+test('on POSIX, a header that may name a file at the root is not taken for one in the folder', () => {
+  // The whole path is in the diff too, so the short one is /etc/x.
+  assert.equal(outsidePath({ kind: 'write', fileName: '/w/proj/etc/x', diff: headers('etc/x', 'w/proj/etc/x') }, posixIn), '/etc/x');
+  const edit = writeOf('/w/proj/a.txt', '/w/proj/a.txt');
+  for (const req of [
+    { ...without(edit), diff: headers('etc/x', 'a.txt') },
+    // Good fileEdits do not say what it is either.
+    { ...edit, diff: headers('a.txt', 'a.txt') + headers('etc/x', 'etc/x') },
+  ]) {
+    assert.deepEqual(modes(req, posixIn), DECLINED, req.diff);
+    assert.equal(sessionApproval(req, posixIn), undefined, req.diff);
+  }
+});
+
+test('beside a relative fileName, a header that may name a file at the root is declined on POSIX only', (t) => {
+  const real = Object.getOwnPropertyDescriptor(process, 'platform');
+  t.after(() => Object.defineProperty(process, 'platform', real));
+  const ask = { kind: 'write', fileName: 'a.txt', canOfferSessionApproval: true, diff: headers('a.txt', 'a.txt') };
+  const more = { ...ask, diff: ask.diff + headers('etc/x', 'etc/x') };
+  for (const [platform, answer] of [['linux', DECLINED], ['win32', APPROVED]]) {
+    Object.defineProperty(process, 'platform', { ...real, value: platform });
+    assert.deepEqual(modes(ask, posixIn), APPROVED, platform);
+    assert.deepEqual(modes(more, posixIn), answer, platform);
+    assert.equal(!!sessionApproval(more, posixIn), platform === 'win32', platform);
+  }
+});
+
+test('a "Binary files" line that names a file outside the folder declines the write', () => {
+  const ask = { ...bareWrite, diff: `${diffOf(insideFile)}Binary files a/${outsideFile} and b/${outsideFile} differ\n` };
+  assert.deepEqual(modes(ask, inFolder), DECLINED);
+  assert.equal(sessionApproval(ask, inFolder), undefined);
+  assert.equal(outsidePath(ask, inFolder), outsideFile);
+});
+
 test('Ask me approves reads in the session folder, declines a request with no kind, and asks about everything else', () => {
   const ask = (req) => permissionAnswer('ask', req, inFolder);
   const read = { kind: 'read', path: 'notes.txt' };
