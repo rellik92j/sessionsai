@@ -593,10 +593,11 @@ give. If the check finds anything, only `ask` and `deny` rules and hooks are pas
 `filtered`, which both steps use.
 
 **What is not known is not passed.** A top-level key, and a key anywhere inside `permissions` or `sandbox`, is passed only when
-Claude Code's settings reference says a repo's file may set it, wholly or in part. Any other is left out and logged as "not
-known to SessionsAI". Claude Code has keys its reference has no entry for, and three of them turned out to be restricted in a
-repo's file (`proxyAuthHelper`, `sandbox.windows.backend`, `skipWorkflowUsageWarning`), so a list of what to leave out would
-never be complete. When Claude Code documents a new key with the scope `Any file`, add it to `A_REPOS` in
+Claude Code's settings reference says a repo's file may set it, wholly or in part. Three keys without an entry there are passed
+as well: `proxyAuthHelper` and `skipWorkflowUsageWarning` under their conditions, and `sandbox.filesystem.deny` (below). Any
+other is left out and logged as "not known to SessionsAI". Three of the keys the reference leaves out turned out to be
+restricted in a repo's file (`proxyAuthHelper`, `sandbox.windows.backend`, `skipWorkflowUsageWarning`), so a list of what to
+leave out would never be complete. When Claude Code documents a new key with the scope `Any file`, add it to `A_REPOS` in
 `src/workerSettings.ts`; until then a worker doesn't get it. `get_settings` can't stand in for the reference: it shows a
 made-up key of a repo's file as well, so it proves that a key is ignored, never that a repo may set it. Inside `permissions.ask`,
 `permissions.deny`, hooks and every other object, such as `worktree`, names are passed as they are, apart from the ones listed.
@@ -629,8 +630,21 @@ Run with Claude Code 2.1.357 on Windows on 2026-12-25 (`initialize` and `get_set
   the documented families. Update them the same way.
 - **From the docs only:** every other key (the Scope column of its settings reference, and the text under a key). Each documented
   key with an example was also given to Claude Code 2.1.357 in a repo's file: `get_settings` showed every key that is passed.
+  That a file's value is shown doesn't mean it is used: `fastMode` is shown too.
 - **The sandbox's hidden places.** An `allowRead` entry for one is dropped. Claude Code's own are its credentials file and its
   `remote` folder, in `~/.claude` and in the folder CLAUDE_CONFIG_DIR names.
+- **`fastMode`** is passed only as `false`. The reference gives it the scope `Any file`, but the fast mode page says that outside an
+  interactive session it is turned on with `--settings`. Run: with `true` in the repo's file, the `initialize` reply of a Chat
+  here process has `fast_mode_disabled_reason: "sdk_opt_in_required"` and the model stays; with `--settings` that reason is
+  gone and the model changes. `true` in the user's own settings doesn't turn it on there either (run). By the docs, not run,
+  Claude Code in a terminal takes a repo's `true`; a worker doesn't get it there either.
+- **`sandbox.filesystem.deny`** is in no docs page, but Claude Code adds its entries to `denyRead` and `denyWrite`, beside the ones
+  already there, from a repo's file and from `--settings` alike (run, `get_settings`). An entry can be `{ path, access }`, where
+  `access: "write"` makes it a `denyWrite` only. It is passed as it is, since it can only block. 2.1.354 and 2.1.357 were seen
+  to read it; 2.1.347 ignores it, from both places. Only a list is passed, and in it only strings and entries with a string
+  `path`: with a text, an object, `null`, a number in the list or an entry without such a `path`, Claude Code drops everything
+  given with `--settings` (run). A list inside the list isn't passed either, though Claude Code takes its strings. What is left
+  out is logged.
 - **`sandbox.filesystem.ask`** goes as `denyRead` and `denyWrite`. Approving an entry of `--settings` also gives write access,
   one of a repo's file doesn't, and no field of an entry says which. Claude Code can't ask in Chat here anyway.
 - **Marketplaces.** The docs name only examples of the headers dropped from a repo's inline plugin entries, so the ones that
