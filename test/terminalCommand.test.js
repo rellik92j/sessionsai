@@ -267,11 +267,10 @@ test('a message that starts with a dash goes after "--" on the line, or in a fil
   for (const text of texts) {
     assert.equal(scriptMessageNeedsFile(script, text), false, text);
     assert.deepEqual(claudeShell(script, claudeResumeArgs('id', {}, text), 'win32').shellArgs, ['--resume', 'id', '--', text]);
-    // Any other may look at the text itself, so one word goes in a file too.
+    // Any other may look at the text itself, so there it goes in a file (scriptMessageNeedsFile).
     assert.equal(scriptMessageNeedsFile({ ...script, other: true }, text), true, text);
   }
   assert.equal(scriptMessageNeedsFile(script, '- a & b'), true);
-  assert.equal(scriptMessageNeedsFile({ ...script, other: true }, 'a-b'), false, 'a dash later on is no option');
 });
 
 test("a command line for npm's shim is quoted as a C runtime reads it (SA-532)", () => {
@@ -499,6 +498,25 @@ test('a real program gets a message, an agent and a model with quotes or variabl
   }
 });
 
+test("a message that could be a command's name goes on the line with a space after it, or in a file for a script that is not recognised (SA-586)", () => {
+  for (const word of ['update', 'stop', 'mcp', 'setup-token']) {
+    const args = claudeResumeArgs('id', {}, word);
+    // A program, on every platform, and a script that only passes its arguments on.
+    for (const platform of ['win32', 'linux', 'darwin']) {
+      const command = claudeCommand('claude', windows({ 'C:\\tools\\claude.exe': '' }, { platform }));
+      assert.equal(command.kind, 'direct');
+      assert.equal(scriptMessageNeedsFile(command, word), false);
+      assert.deepEqual(claudeShell(command, args, platform).shellArgs, ['--resume', 'id', `${word} `], platform);
+    }
+    assert.equal(scriptMessageNeedsFile(script, word), false, word);
+    assert.deepEqual(claudeShell(script, args, 'win32').shellArgs, ['--resume', 'id', `${word} `]);
+    // npm's shim, and a program whose line is quoted here for another argument: the space is inside quotes.
+    assert.equal(claudeShell(npm, args, 'win32').shellArgs, `--resume id "${word} "`);
+    assert.equal(claudeShell(exe, claudeResumeArgs('id', { model: '"a b"' }, word), 'win32').shellArgs, `--resume id --model "\\"a b\\"" "${word} "`);
+    assert.equal(scriptMessageNeedsFile({ ...script, other: true }, word), true, word);
+  }
+});
+
 const script = { kind: 'script', exe: 'claude', args: [], file: 'C:\\tools\\claude.cmd' };
 const TEMP = 'C:\\Users\\me\\AppData\\Local\\Temp\\claude-sessions-handoffs';
 
@@ -647,10 +665,11 @@ test('through real shims every message, name and agent arrives whole or is not s
     const plain = claudeResumeArgs('id', { model: 'opus' }, "Go on, please: it's fine (1).");
     assert.equal(scriptMessageNeedsFile(commands.hand, plain.at(-1)), false);
     assert.deepEqual(start(commands.hand, plain), plain);
-    // One that starts with a dash gets there with the "--" before it (SA-553).
-    for (const args of ['- fix this', '--continue'].map((text) => claudeResumeArgs('id', { model: 'opus' }, text))) {
-      assert.equal(args.at(-2), '--');
-      assert.equal(scriptMessageNeedsFile(commands.hand, args.at(-1)), false);
+    // One that starts with a dash gets there with the "--" before it (SA-553), and one word with the space after it (SA-586).
+    for (const text of ['- fix this', '--continue', 'update', 'stop']) {
+      const args = claudeResumeArgs('id', { model: 'opus' }, text);
+      assert.deepEqual(args.slice(4), text.startsWith('-') ? ['--', text] : [`${text} `]);
+      assert.equal(scriptMessageNeedsFile(commands.hand, text), false);
       assert.deepEqual(start(commands.npm, args), args);
       assert.deepEqual(start(commands.hand, args), args);
     }
@@ -821,16 +840,12 @@ test('a typed command may reach another script unless every file by its name is 
 
 const otherScript = { ...script, other: true };
 
-test('through a script that may add quotes of its own only one word, or fixed text, goes on the line (SA-565)', () => {
-  // The texts that ran a command through one, and plain ones with a space.
-  for (const text of ['a NEQ b echo HIT', 'x ) else echo HIT', 'x (echo) y', 'x ; echo HIT', 'Go on, please.', 'go on', 'a\u00a0b']) {
+test('through a script that may add quotes of its own only one word, or fixed text, goes on the line, and no message (SA-565)', () => {
+  // The texts that ran a command through one, plain ones with a space, and one word, which would get one (SA-586).
+  for (const text of ['a NEQ b echo HIT', 'x ) else echo HIT', 'x (echo) y', 'x ; echo HIT', 'Go on, please.', 'go on', 'a\u00a0b', 'a)b', 'next', "it's", 'NEQ', 'v1.2_b', '2', 'ok.', ' ']) {
     assert.equal(scriptMessageNeedsFile(otherScript, text), true, text);
   }
-  // No message at all is no file either (New Claude Code Session).
-  for (const text of ['', 'next', "it's", 'NEQ', 'v1.2_b']) {
-    assert.equal(scriptMessageNeedsFile(otherScript, text), false, text);
-  }
-  assert.equal(scriptMessageNeedsFile(otherScript, 'a)b'), true, 'what goes in a file for any script still does');
+  assert.equal(scriptMessageNeedsFile(otherScript, ''), false, 'no message at all is no file either (New Claude Code Session)');
   // A name is one word with what a word keeps.
   const names = {
     'Continued: Fix the login': 'Continued-Fix-the-login',
@@ -952,8 +967,14 @@ test('through scripts that add quotes of their own, no message, name or agent fo
       const start = claudeNewSessionArgs({ agent: 'x-worker' }, scriptSafeName('Continued: x ) else echo HIT; NEQ b echo HIT (', true), inFile, ['--add-dir', root]);
       claudeShell(command, start);
       assert.equal(run(start).hit, false, name);
-      const word = claudeResumeArgs('id', {}, 'next');
-      assert.deepEqual(run(word), { hit: false, args: word }, name);
+      const resumed = claudeResumeArgs('id', {}, inFile);
+      claudeShell(command, resumed);
+      const { hit, args } = run(resumed);
+      assert.equal(hit, false, name);
+      // The others stop at any text with a space, or split it, whatever it says.
+      if (name === 'set') {
+        assert.deepEqual(args, resumed);
+      }
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

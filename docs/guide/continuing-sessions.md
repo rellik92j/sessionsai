@@ -71,9 +71,9 @@ To start one in a SessionsAI tab instead, use **New Session, Chat Here** (see [C
 
 An npm install of Claude Code on Windows puts a script, `claude.cmd`, on your PATH instead of `claude.exe`. Windows reads everything given to such a script as a command line, so an `&`, a `%` or a line break in a message could cut it short or run part of it. SessionsAI avoids that whenever it starts Claude Code in a terminal with a message, a name or options: **Continue in New Session**, a message you send to the CLI, **New Claude Code Session…**, **Continue in terminal** and **Start a Worker**.
 
-- **The script npm installs:** SessionsAI starts the program the script names, directly. Everything arrives as you wrote it.
+- **The script npm installs:** SessionsAI starts the program the script names, directly. Everything arrives as you wrote it, except that [a single word gets a space after it](#what-happens-when-you-send).
 - **Another script like npm's:** one that npm or pnpm wrote, or one of your own that only starts a program with `%*` last on the line, such as `@"C:\Tools\claude.exe" %*`. The program can also be `node.exe` with a file to run, but not PowerShell or another shell. A short, plain message is passed as it is. Any other goes in a file, in a new folder under `claude-sessions-handoffs` in your temporary folder, and Claude Code is told to read it. The session may read that folder, which holds nothing else, without asking you, and a notification names the file. A slash command in such a message isn't run as one. The session's name loses the characters Windows could act on.
-- **Any other script:** a `.cmd` or `.bat` you wrote yourself that does more than that or uses PowerShell, or `npx claude` or `cmd /c claude`. It may put quotes of its own round what it is given, or hand it to a shell, and then part of a message could run as a command. So only a message of one word that doesn't start with a dash is passed as it is, and any other goes in a file in the same way. The session's name gets dashes for its spaces, as in `Continued-Fix-the-login`. An agent or a model with a space in its name can't be used.
+- **Any other script:** a `.cmd` or `.bat` you wrote yourself that does more than that or uses PowerShell, or `npx claude` or `cmd /c claude`. It may put quotes of its own round what it is given, or hand it to a shell, and then part of a message could run as a command. So every message goes in a file in the same way, even a single word such as `continue`. The session's name gets dashes for its spaces, as in `Continued-Fix-the-login`. An agent or a model with a space in its name can't be used.
 
 An agent, a model or a folder path has to arrive exactly. If one has a character Windows could act on, nothing starts, and an error says which one. Through a script of the last kind, that includes a folder path with a bracket, a `,`, `;` or `=`, or with a space and one of the words `EQU`, `NEQ`, `LSS`, `LEQ`, `GTR` and `GEQ`. If it is the path of the [agent vault](agent-vault.md) server's file, the session starts without that server, and a warning says so.
 
@@ -81,7 +81,7 @@ To see which you have, run `where.exe claude` in a terminal: the first line that
 
 ### When `copilot` is a script
 
-GitHub Copilot CLI's command is typed into your terminal, so your shell picks the file that runs. SessionsAI looks for `copilot` on your PATH and in the session's folder. If it finds `copilot.exe`, or the script npm or pnpm installs, and no `.cmd` or `.bat` by that name of another kind, nothing changes. Otherwise it keeps to what **any other script** gets above:
+GitHub Copilot CLI's command is typed into your terminal, so your shell picks the file that runs. SessionsAI looks for `copilot` on your PATH and in the session's folder. If it finds `copilot.exe`, or the script npm or pnpm installs, and no `.cmd` or `.bat` by that name of another kind, nothing changes. Otherwise it is careful in much the same way as for **any other script** above:
 
 - A message you send goes in a file unless it is one word, and Copilot CLI is told to read it.
 - The session's name gets dashes for its spaces.
@@ -131,6 +131,11 @@ The ⌃ next to **Send** changes both: this session or a new one, and which tool
 The CLIs, VS Code Chat and a new Chat here session send your message at once. The Claude Code chat can only put it in its input box, so press Enter there.
 
 Once it's sent, the transcript tab closes, as it does after **Resume** (see `claudeSessions.closeTranscriptOnResume`). To move a Claude Code or Copilot CLI session to a terminal and keep its tab, use **Continue in terminal** in the same menu instead; see [Step out to a terminal and back](chat-here.md#step-out-to-a-terminal-and-back). If the session is already running in one of SessionsAI's terminals, that terminal comes forward and your message is copied to the clipboard to paste there.
+
+A message to the Claude Code CLI goes on the command line that starts it, so two kinds of message are passed a little differently:
+
+- **A single word**, such as `update` or `stop`, gets a space after it. Without it, Claude Code would run its own command of that name instead of reading your message.
+- **A message that starts with a dash**, such as a list, goes after a `--`, so that Claude Code doesn't read it as an option. It also ignores any option after the `--`. So if `claude` is a wrapper script of your own that adds options at the end, such as `claude "$@" --permission-mode plan`, those options don't apply for such a message. Put them before `"$@"` instead.
 
 A second message typed and sent before the first has gone isn't queued behind it: it stays in the box, with a note that it wasn't sent, since the tab may close as the first one goes.
 

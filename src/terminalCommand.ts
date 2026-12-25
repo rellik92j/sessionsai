@@ -537,16 +537,21 @@ export function unsafeInScript(arg: string, held?: 'word' | 'path'): string | un
 }
 
 /**
- * Whether `message` must go in a file for this start: only a script's command line cannot carry every message. One that
- * starts with `-` always does for a script marked `other`. The `--` that claudeResumeArgs puts before it is for Claude
- * Code, but such a script may look at the text itself and act on a `--continue`, or add options that `--` would switch off
- * (SA-553). The text that names the file must not start with `-`.
+ * Whether `message` must go in a file for this start: only a script's command line cannot carry every message. For a
+ * script marked `other` every message does, and only no message (`''`) does not. One with a space could act there
+ * (SA-565), and claudeResumeArgs puts a space after a single word, so that it isn't read as a command (SA-586). The `--` it
+ * puts before one that starts with `-` is for Claude Code, but such a script may look at the text itself and act on a
+ * `--continue`, or add options that `--` would switch off (SA-553). The text that names the file is several words and must
+ * not start with `-`.
  */
 export function scriptMessageNeedsFile(command: ClaudeCommand, message: string): boolean {
   if (command.kind !== 'script') {
     return false;
   }
-  return (command.other === true && message.startsWith('-')) || copilotMessageNeedsFile(message, true, command.other) || unsafeInScript(message) !== undefined;
+  if (command.other) {
+    return message !== '';
+  }
+  return copilotMessageNeedsFile(message, true) || unsafeInScript(message) !== undefined;
 }
 
 /**

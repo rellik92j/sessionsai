@@ -1141,10 +1141,10 @@ export function activate(context: vscode.ExtensionContext): void {
    * server's, then `lead`), the new session's id, and the name and message as they can go on it. Through a script
    * (SA-532) the name keeps only safe characters, and a message with others goes in a file, in a new folder of its own
    * that `--add-dir` lets the session read without asking; the user is told. Through one that may add quotes of its own
-   * (ClaudeCommand.other, SA-565) both have to be one word for that. `--add-dir` is variadic, so it stays among the first
-   * options. Undefined, after saying why, when that file cannot be written, or before anything is made when the
-   * name or message cannot go with the setting (claudeStartRefusal): a handoff is only known by now. The same when
-   * claudeShell, the last check, throws. The file is left in the temporary folder, as Copilot CLI's are. Spread what it
+   * (ClaudeCommand.other, SA-565) the name is one word and every message goes in a file. `--add-dir` is variadic, so it
+   * stays among the first options. Undefined, after saying why, when that file cannot be written, or before anything is
+   * made when the name or message cannot go with the setting (claudeStartRefusal): a handoff is only known by now. The
+   * same when claudeShell, the last check, throws. The file is left in the temporary folder, as Copilot CLI's are. Spread what it
    * gives after claudeTerminalOptions, since it may name the folder.
    */
   const claudeTerminal = async (

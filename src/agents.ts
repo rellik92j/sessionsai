@@ -152,12 +152,19 @@ export function claudeStartArgs(overrides: Overrides, lead: readonly string[] = 
   return [...lead, ...sessionIdArgs(sessionId), ...claudeOverrideArgs(overrides)];
 }
 
+/** A message that could be the name of one of Claude Code's own commands. */
+const COMMAND_LIKE = /^[a-z][\w-]*$/i;
+
 /**
- * `message` as it goes last on Claude Code's command line. One that starts with `-`, as a list does, would be read as an
- * option, so `--` goes before it (SA-553). Not before every message: Claude Code ignores any option after `--`, so a
- * wrapper that adds its own after ours (`claude "$@" --permission-mode plan`) would lose them. Checked with 2.1.357.
+ * `message` as it goes last on Claude Code's command line. Checked with 2.1.357.
+ * - One that starts with `-`, as a list does, would be read as an option, so `--` goes before it (SA-553). Not before every
+ *   message: Claude Code ignores any option after `--`, so a wrapper that adds its own after ours
+ *   (`claude "$@" --permission-mode plan`) would lose them.
+ * - One that is only the name of a command, such as `mcp` or `update`, would run that command, after `--` too. The name has
+ *   to match exactly, so a space goes after it, which stays in the message Claude Code gets (SA-586). The names change
+ *   between versions, so every message that could be one gets the space.
  */
-const messageArgs = (message: string) => (message.startsWith('-') ? ['--', message] : [message]);
+const messageArgs = (message: string) => (message.startsWith('-') ? ['--', message] : [COMMAND_LIKE.test(message) ? `${message} ` : message]);
 
 /** Arguments that start a new Claude Code session named `name` with `prompt` as its first message. */
 export function claudeNewSessionArgs(overrides: Overrides, name: string, prompt: string, lead: readonly string[] = [], sessionId?: string): string[] {

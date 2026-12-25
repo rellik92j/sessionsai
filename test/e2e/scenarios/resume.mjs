@@ -860,6 +860,22 @@ export default {
       },
     },
     {
+      // SA-586: the name of one of Claude Code's own commands. The stand-in only records its arguments: that the space keeps
+      // Claude Code from running the command was checked with the real CLI.
+      name: 'send-to-cli-message-of-one-word',
+      prompt: 'E2E send to the CLI a message of one word',
+      async run(ctx) {
+        const frame = await openTranscript(ctx);
+        const since = mark(ctx);
+        await routeTo(frame, 'update', 'claude');
+        await frame.click('#composer-send');
+        const ev = await terminalSince(ctx, since);
+        assert(same(ev.argv, ['--resume', ctx.id, 'update ']), `the terminal ran ${JSON.stringify(ev.argv)}`);
+        assertInWorkFolder(ctx, ev);
+        await waitFor('the message box to empty', async () => (await (await transcript(ctx)).inputValue('#composer-input')) === '', 10_000);
+      },
+    },
+    {
       // SA-535: VS Code's own terminal puts no quotes round a message that starts and ends with one, and fills in
       // ${/} in any argument, whose backslash would end the quotes round this agent's name.
       name: 'send-to-cli-message-in-quotes',
