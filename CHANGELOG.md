@@ -4,6 +4,29 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.6.103](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.103) - 2026-12-25 (preview)
+
+If you use **Start a Worker**, update to this version: a repo's settings files could give a worker more than they can give a session in the repo itself, such as skipping permission prompts. SessionsAI can also add agents to a repo now, and you can put the cards in the vault's tab in your own order.
+
+### Added
+- **Add agents that work from the vault to a repo.** **SessionsAI: Add Agents to a Repo…**, in the Command Palette and the Agent Vault view's **…** menu once a vault folder is set, writes three Claude Code agents into a repo's `.claude/agents/`: `orchestrator`, `worker` and `reviewer`. It lists the files before it writes them and never writes over one that is there. (#553)
+- **Rules that ask before a merge, release or publish.** After the agents are added, SessionsAI offers to add rules to the repo's `.claude/settings.json` that make Claude Code ask before commands such as `gh pr merge` and `npm publish`. **Add Rules** adds them; **Not Now** leaves the file alone. A command written another way can get past them, and the guide lists how. (#558)
+- **Rank the cards in a column** of the vault's tab, by dragging a card up or down or with **Alt+Up** and **Alt+Down**. The order is the one the vault app's board shows. Agents don't pick work by it. Dragging has been tested with a simulated mouse on Windows only. (#554)
+
+### Changed
+- **A worker whose agent isn't committed no longer starts**, when the repo has other agents in Git. It could run without the agent you picked. The message names the file to commit. (#550)
+- **The `PROTOCOL.md` of a new agent vault** no longer has rules that could stop an agent from resuming its own item. A vault you already have keeps its file. (#549)
+
+### Fixed
+- **A repo's settings files no longer give a worker more than Claude Code takes from a repo.** Since 0.6.101, a worker in a worktree of its own got the repo's `.claude/settings.json` and `settings.local.json` as if they were your own settings. So a repo could start a worker in the `bypassPermissions` mode, which skips permission prompts, or have its allow rules apply before you trusted the repo. Now these are left out, and the message that the worker started names what you would notice is missing. `ask` and `deny` rules and hooks still apply. If you relied on such a setting, the guide says where to put it instead. (#559)
+- **A repo's settings no longer turn on fast mode for a worker**, which costs more. (#563)
+- **A worker's session keeps its repo's settings when you continue it.** Once the worker's first tab or terminal was closed, the session went on without the repo's uncommitted `ask` and `deny` rules and hooks. Settings files that start with a byte order mark are now read too. (#564)
+- **A one-word message to the Claude Code CLI**, such as `update` or `stop`, reaches Claude. It used to run Claude Code's own command of that name. If `claude` is a script you wrote yourself, such a word now goes in a file that the session is told to read, and some scripts can't pass that on. The guide says which, and what to set instead. (#552)
+- **A transcript at its end stays there** when you resize the window or open VS Code's bottom panel, and when Claude's last reply grows. New messages could stop being followed. (#555, #562)
+- **The jump button says "New messages below" when the last reply grows** while you are scrolled up, not only when a new message arrives. (#565)
+- **The keyboard returns to the session's card** after a list or question opened from the card's own buttons or with Ctrl+Enter. (#566)
+- **Session cards can be read in a very short sidebar.** The project's header now scrolls away with them, where it used to cover them. (#556)
+
 ## [0.6.102](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.102) - 2026-12-24 (preview)
 
 The agent vault gets an editor tab of its own, and SessionsAI can now create a vault for you. Claude's questions in Chat here come one at a time, and there are many fixes to Chat here and to messages sent to a terminal.
