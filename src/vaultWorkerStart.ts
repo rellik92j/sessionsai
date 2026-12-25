@@ -31,6 +31,7 @@ import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAG
  * 4. With `agentVault.giveToSessions` off, a modal: turn it on, start anyway, or cancel.
  * 5. The item is read fresh again (the pickers took time), then a git worktree is made for the worker (by default),
  *    and the session starts there with the folder's `.claude` settings passed in, read fresh at each process start.
+ *    A project agent missing from a `.claude/agents` of the worktree's own refuses the start (SA-594).
  *
  * The start belongs to the vault open when it began: both reads, and a last check just before the session starts,
  * refuse it once another vault is open (SA-547).
@@ -85,7 +86,7 @@ export interface WorkerStartDeps {
   /** The workspace's folders, and the folders of loaded sessions that worked on the project's items, newest first. */
   folderCandidates(project: string): string[];
   /** Agents for a session in `folder`: the project's and the user's, by name. */
-  agents(folder: string): Promise<Array<{ name: string; description?: string; scope: 'project' | 'user' }>>;
+  agents(folder: string): Promise<Array<{ name: string; description?: string; scope: 'project' | 'user'; filePath: string }>>;
   /** Runs git with `args` in `cwd` (no shell); rejects on a non-zero exit. */
   git(args: string[], cwd: string): Promise<string>;
   /**
@@ -306,6 +307,15 @@ export class WorkerStarter {
     const relative = carry ? relativeHookCommands(merged()) : [];
     const how = settings.startIn;
     const made = cwd !== where.repo;
+    const chosen = agents.find((a) => a.name === agent);
+    if (made && chosen?.scope === 'project' && (await this.agentMissing(chosen.name, cwd))) {
+      await this.giveBack(key, home, where.repo, cwd);
+      const file = path.relative(where.repo, chosen.filePath).replace(/\\/g, '/');
+      const reason = `No worker was started on ${key}: the agent ${chosen.name} is not in the worktree made for it, because its file is not committed. Commit ${file} in ${where.repo} first, then start the worker again.`;
+      d.record?.({ event: 'vault-start-worker-refused', key, reason });
+      d.warn(reason);
+      return false;
+    }
     // The worktree took time, and the session's vault server is the one of the folder set when its process starts.
     try {
       this.checkVault(vault);
@@ -358,6 +368,18 @@ export class WorkerStarter {
       }
     });
     return true;
+  }
+
+  /**
+   * Whether Claude Code in the worktree `dir` would not find the project agent `name` (SA-594). By its docs a worktree
+   * with a `.claude/agents` of its own uses only that one, and one without it uses the main checkout's, where the agent
+   * was found. With an unknown agent, Claude Code's own text reads as if it warns and runs as its default one.
+   */
+  private async agentMissing(name: string, dir: string): Promise<boolean> {
+    if (!this.deps.isDirectory(path.join(dir, '.claude', 'agents'))) {
+      return false;
+    }
+    return !(await this.deps.agents(dir)).some((a) => a.scope === 'project' && a.name === name);
   }
 
   /**
