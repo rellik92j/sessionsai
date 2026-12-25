@@ -30,7 +30,7 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  * Git in `cwd`: only its folder decides which repository is asked, never a variable VS Code was started with. Its
  * messages are in English, since `checkRepo` reads one. `code` is Git's exit code, or a word when it didn't run.
  */
-const git = (args: string[], cwd: string): Promise<string> =>
+export const git = (args: string[], cwd: string): Promise<string> =>
   new Promise((resolve, reject) =>
     execFile('git', args, { cwd, timeout: 30_000, windowsHide: true, encoding: 'utf8', env: { ...vaultGitEnv(process.env), LC_ALL: 'C' } }, (err, stdout, stderr) =>
       err ? reject(Object.assign(new Error((stderr || err.message).trim()), { code: err.code })) : resolve(stdout),
@@ -44,7 +44,7 @@ const same = (a: string, b: string): boolean => normalizePath(a) === normalizePa
 /** The folder `p` really is, whatever link it is named through; `p` itself when it isn't there. */
 const real = (p: string): string => realFolder(p) ?? path.resolve(p);
 /** Whether something has the name `p`, a link to nothing too. */
-const taken = (p: string): boolean => lstatSync(p, { throwIfNoEntry: false }) !== undefined;
+export const taken = (p: string): boolean => lstatSync(p, { throwIfNoEntry: false }) !== undefined;
 
 // ------------------------------------------------------------------ the repo
 
@@ -205,33 +205,39 @@ export interface RepoState {
   hides: Role[];
 }
 
-/** Those of `paths` that Git ignores. `check-ignore` ends with 1 when that is none of them; any other failure is no answer. */
-async function ignoredPaths(paths: string[], repo: string): Promise<ReadonlySet<string>> {
+/**
+ * Those of `paths` (relative, with `/`) that Git ignores, and where the rule for the first of them is ("`.gitignore`,
+ * line 6"). `check-ignore` ends with 1 when that is none of them; any other failure is no answer.
+ */
+export async function ignoredPaths(paths: string[], repo: string): Promise<{ names: ReadonlySet<string>; rule?: string }> {
+  let names: ReadonlySet<string>;
   try {
-    return new Set(paths.length ? (await git(['check-ignore', '--', ...paths], repo)).split(/\r?\n/) : []);
+    // Without -v first: with it, a rule that takes a file out again (`!worker.md`) is listed too.
+    names = new Set(paths.length ? (await git(['check-ignore', '--', ...paths], repo)).split(/\r?\n/) : []);
   } catch (err) {
     if ((err as { code?: unknown }).code === 1) {
-      return new Set();
+      return { names: new Set() };
     }
     throw new Error(`Git could not say whether it ignores the new files: ${message(err)}`);
   }
+  const first = paths.find((p) => names.has(p));
+  // `<file>:<line>:<rule><tab><path>`; the file of a rule for every repo is a full path, with a drive on Windows.
+  const [, source, line] = /^(.+?):(\d+):/.exec(first ? await gitOr(['check-ignore', '-v', '--', first], repo) : '') ?? [];
+  return { names, ...(source && line ? { rule: `${source}, line ${line}` } : {}) };
 }
 
 export async function repoState(repo: string, dir: string, userAgents: string): Promise<RepoState> {
   const files = roleFiles(dir);
   const added = files.filter((f) => !f.exists);
   const inRepo = (f: RoleFile) => `.claude/agents/${path.basename(f.path)}`;
-  // Without -v first: with it, a rule that takes a file out again (`!worker.md`) is listed too.
-  const names = await ignoredPaths(added.map(inRepo), repo);
+  const { names, rule } = await ignoredPaths(added.map(inRepo), repo);
   const ignored = added.filter((f) => names.has(inRepo(f)));
-  // `<file>:<line>:<rule><tab><path>`; the file of a rule for every repo is a full path, with a drive on Windows.
-  const [, source, line] = /^(.+?):(\d+):/.exec(ignored.length ? await gitOr(['check-ignore', '-v', '--', inRepo(ignored[0])], repo) : '') ?? [];
   const [inGit, agents] = await Promise.all([gitOr(['ls-tree', '-r', '--name-only', 'HEAD', '--', '.claude/agents'], repo), listAgents(repo, userAgents)]);
   const at = (f: RoleFile) => agents.filter((a) => a.name === f.role);
   const inFile = (f: RoleFile) => at(f).some((a) => normalizePath(a.filePath) === normalizePath(f.path));
   return {
     files,
-    ignored: { roles: ignored.map((f) => f.role), ...(source && line ? { rule: `${source}, line ${line}` } : {}) },
+    ignored: { roles: ignored.map((f) => f.role), ...(rule ? { rule } : {}) },
     agentsInGit: !!inGit,
     elsewhere: files.flatMap((f) => {
       const other = at(f).find((a) => a.scope === 'project' && normalizePath(a.filePath) !== normalizePath(f.path));

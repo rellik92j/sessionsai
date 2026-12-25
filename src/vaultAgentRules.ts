@@ -1,0 +1,345 @@
+import { constants } from 'fs';
+import * as fs from 'fs/promises';
+import * as path from 'path';
+import { isDeepStrictEqual } from 'util';
+import { git, ignoredPaths, taken } from './vaultAgents';
+
+/**
+ * The permission rules that have Claude Code ask before a merge, release or publish (SA-600): which ones a repo gets, and
+ * adding them to its `.claude/settings.json`. The offer is vaultAgentsCommand.ts's. No vscode import, so the tests run it
+ * as it is.
+ *
+ * The file is the user's: rules are only ever put in, and no other byte of it changes.
+ */
+
+const SETTINGS = '.claude/settings.json';
+const LOCAL_SETTINGS = '.claude/settings.local.json';
+
+const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+type Json = Record<string, unknown>;
+const isObject = (v: unknown): v is Json => !!v && typeof v === 'object' && !Array.isArray(v);
+/** A settings file's or a manifest's text as what it holds; undefined for none, or for text that isn't JSON. */
+const parsed = (text: string | undefined): unknown => {
+  try {
+    return JSON.parse((text ?? '').replace(/^\uFEFF/, ''));
+  } catch {
+    return undefined;
+  }
+};
+const textOf = (file: string) => fs.readFile(file, 'utf8').catch(() => undefined);
+
+// ------------------------------------------------------------------ which rules
+
+/** A command's rules, one for each tool that can run it. A trailing ` *` also matches the command with nothing after it. */
+export const rulesFor = (command: string): string[] => [`Bash(${command} *)`, `PowerShell(${command} *)`];
+
+/** The commands that merge or release on GitHub, whatever the repo holds. */
+export const ALWAYS: readonly string[] = ['gh pr merge', 'gh release create'];
+
+/**
+ * The commands that publish what is at the repo's root: each puts a package on a public registry, which can't be fully
+ * undone, and an agent has no other use for it. Claude Code doesn't look past `npx`, so those forms are rules of their own.
+ */
+export async function publishCommands(repo: string): Promise<string[]> {
+  const has = (name: string) => taken(path.join(repo, name));
+  const out: string[] = [];
+  if (has('package.json')) {
+    out.push('npm publish');
+    if (has('pnpm-lock.yaml')) {
+      out.push('pnpm publish');
+    }
+    if (has('yarn.lock')) {
+      out.push('yarn publish', 'yarn npm publish'); // Yarn 1, and Yarn 2 and later.
+    }
+    const manifest = parsed(await textOf(path.join(repo, 'package.json')));
+    if (isObject(manifest) && isObject(manifest.engines) && manifest.engines.vscode) {
+      out.push('vsce publish', 'npx vsce publish', 'npx @vscode/vsce publish', 'ovsx publish');
+    }
+  }
+  if (has('Cargo.toml')) {
+    out.push('cargo publish');
+  }
+  if (has('pyproject.toml') || has('setup.py')) {
+    out.push('twine upload', 'uv publish', 'poetry publish');
+  }
+  return out;
+}
+
+/** Those of `rules` that `settings` doesn't ask about yet. `Bash(x:*)` is another way to write `Bash(x *)`. */
+function missingFrom(settings: unknown, rules: readonly string[]): string[] {
+  const permissions = isObject(settings) ? settings.permissions : undefined;
+  const ask = isObject(permissions) && Array.isArray(permissions.ask) ? permissions.ask : [];
+  const there = new Set(ask.map((r) => (typeof r === 'string' ? r.replace(/:\*\)$/, ' *)') : r)));
+  return rules.filter((r) => !there.has(r));
+}
+
+/** `rules` as a settings file of their own, to paste. */
+export const rulesJson = (rules: readonly string[]): string => JSON.stringify({ permissions: { ask: rules } }, null, 2);
+
+// ------------------------------------------------------------------ the edit
+
+/** Why a settings file is left as it is, to follow its name. `broken`: Claude Code can't read it either. */
+export interface Refusal {
+  why: string;
+  broken?: boolean;
+}
+
+/** An entry of an object or a list: where its text starts (an object's at the key) and ends, and where the blank before it does. */
+interface Entry {
+  key?: string;
+  blank: number;
+  start: number;
+  value: number;
+  end: number;
+}
+
+/** What is in the object or list at `open`, and where it closes. `text` has to be JSON: nothing is checked here. */
+function entriesAt(text: string, open: number): { entries: Entry[]; close: number } {
+  const skip = (i: number) => {
+    while (/\s/.test(text.charAt(i))) {
+      i++;
+    }
+    return i;
+  };
+  const endOf = (i: number): number => {
+    const c = text[i];
+    if (c === '{' || c === '[') {
+      return entriesAt(text, i).close + 1;
+    }
+    if (c === '"') {
+      for (i++; text[i] !== '"'; i++) {
+        i += text[i] === '\\' ? 1 : 0;
+      }
+      return i + 1;
+    }
+    while (i < text.length && !/[\s,\]}]/.test(text[i])) {
+      i++;
+    }
+    return i;
+  };
+  const entries: Entry[] = [];
+  let blank = open + 1;
+  let i = skip(blank);
+  while (text[i] !== '}' && text[i] !== ']') {
+    const start = i;
+    let key: string | undefined;
+    if (text[open] === '{') {
+      const end = endOf(i);
+      key = JSON.parse(text.slice(i, end)) as string;
+      i = skip(skip(end) + 1);
+    }
+    const end = endOf(i);
+    entries.push({ key, blank, start, value: i, end });
+    i = skip(end);
+    if (text[i] === ',') {
+      blank = i + 1;
+      i = skip(blank);
+    }
+  }
+  return { entries, close: i };
+}
+
+/**
+ * `text`, a settings file, with `rules` added at the end of `permissions.ask`. Everything else stays byte for byte, and
+ * what goes in is laid out like what is around it. Or why it can't be done.
+ */
+export function withRules(text: string, rules: readonly string[]): { text: string } | Refusal {
+  const start = text.startsWith('\uFEFF') ? 1 : 0;
+  let old: unknown;
+  try {
+    old = JSON.parse(text.slice(start));
+  } catch {
+    return { why: text.slice(start).trim() ? 'is not plain JSON (a comment or a comma too many is enough)' : 'is empty', broken: true };
+  }
+  if (!isObject(old)) {
+    return { why: 'holds no JSON object' };
+  }
+  const { permissions } = old;
+  if (permissions !== undefined && !isObject(permissions)) {
+    return { why: 'has a permissions entry that is not an object' };
+  }
+  const ask = permissions?.ask;
+  if (ask !== undefined && !(Array.isArray(ask) && ask.every((r) => typeof r === 'string'))) {
+    return { why: 'has a permissions.ask entry that is not a list of rules' };
+  }
+  const root = text.indexOf('{', start);
+  const top = entriesAt(text, root);
+  const named = (at: { entries: Entry[] }, key: string) => at.entries.filter((e) => e.key === key);
+  const own = named(top, 'permissions');
+  const list = own.length === 1 ? named(entriesAt(text, own[0].value), 'ask') : [];
+  if (own.length > 1 || list.length > 1) {
+    return { why: `has ${own.length > 1 ? 'permissions' : 'permissions.ask'} in it twice` };
+  }
+
+  // How the file is laid out: its line ends, what one level is indented by, and whether a colon has a space after it.
+  const eol = /\r?\n/.exec(text)?.[0] ?? '\n';
+  const first = top.entries[0];
+  const indentIn = (blank: string) => (blank.includes('\n') ? blank.slice(blank.lastIndexOf('\n') + 1) : undefined);
+  const unit = (first && indentIn(text.slice(first.blank, first.start))) ?? '  ';
+  const oneLine = !!first && !text.slice(root, top.close).includes('\n');
+  const gap = first && /:$/.test(text.slice(first.start, first.value)) ? '' : ' ';
+  /** `v` as JSON, on one line, or with its entries on lines of their own after `at`: a line end and an indentation. */
+  const render = (v: unknown, at?: string): string => {
+    if (!Array.isArray(v) && !isObject(v)) {
+      return JSON.stringify(v);
+    }
+    const inner = at === undefined ? undefined : at + unit;
+    const items = Array.isArray(v) ? v.map((x) => render(x, inner)) : Object.entries(v).map(([k, x]) => `${JSON.stringify(k)}:${gap}${render(x, inner)}`);
+    const body = inner === undefined ? items.join(`,${gap}`) : items.map((i) => inner + i).join(',') + at;
+    return Array.isArray(v) ? `[${body}]` : `{${body}}`;
+  };
+  /** Puts what `make` gives, laid out for `at`, after the last entry of the object or list at `open`. */
+  const insert = (open: number, make: (at?: string) => string[]): string => {
+    const { entries, close } = entriesAt(text, open);
+    const put = (pos: number, what: string) => text.slice(0, pos) + what + text.slice(pos);
+    const last = entries.at(-1);
+    if (last) {
+      const blank = text.slice(last.blank, last.start);
+      const indent = indentIn(blank);
+      const at = indent === undefined ? undefined : eol + indent;
+      const between = at ?? (entries.length > 1 ? blank : gap);
+      return put(last.end, make(at).map((i) => `,${between}${i}`).join(''));
+    }
+    if (oneLine) {
+      return put(open + 1, make().join(`,${gap}`));
+    }
+    const outer = eol + (/^[ \t]*/.exec(text.slice(Math.max(start, text.lastIndexOf('\n', open) + 1)))?.[0] ?? '');
+    const at = outer + unit;
+    return put(open + 1, make(at).map((i) => at + i).join(',') + (text.slice(open, close).includes('\n') ? '' : outer));
+  };
+  const member = (key: string, value: unknown) => (at?: string) => [`${JSON.stringify(key)}:${gap}${render(value, at)}`];
+  const next = list.length
+    ? insert(list[0].value, () => rules.map((r) => JSON.stringify(r)))
+    : own.length
+      ? insert(own[0].value, member('ask', rules))
+      : insert(root, member('permissions', { ask: rules }));
+
+  // The layout is worked out by hand, so what came of it is checked before anything is written.
+  const wanted = { ...old, permissions: { ...permissions, ask: [...((ask as string[] | undefined) ?? []), ...rules] } };
+  if (!isDeepStrictEqual(JSON.parse(next.slice(start)), wanted)) {
+    throw new Error('The rules could not be put in without changing something else.');
+  }
+  return { text: next };
+}
+
+// ------------------------------------------------------------------ the file
+
+/** Whether an editor holds changes to `file` that aren't saved. */
+export type Unsaved = (file: string) => boolean;
+
+/** The text of `file`; undefined when it isn't there. Or why it can't be changed. */
+async function read(file: string, unsaved: Unsaved): Promise<{ text?: string } | Refusal> {
+  const stat = await fs.lstat(file).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') {
+      return undefined;
+    }
+    throw err;
+  });
+  if (unsaved(file)) {
+    return { why: 'has changes in an editor that are not saved' };
+  }
+  if (!stat) {
+    return {};
+  }
+  if (stat.isSymbolicLink()) {
+    return { why: 'is a link to another file' };
+  }
+  if (!stat.isFile()) {
+    return { why: 'is not a file' };
+  }
+  // A rename puts a new file under this name only, and would cut the others off.
+  if (stat.nlink > 1) {
+    return { why: 'is one file with another name elsewhere (a hard link)' };
+  }
+  try {
+    await fs.access(file, constants.W_OK);
+  } catch {
+    return { why: 'is read-only' };
+  }
+  const bytes = await fs.readFile(file);
+  try {
+    return { text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) };
+  } catch {
+    return { why: 'is not UTF-8 text' };
+  }
+}
+
+/** What Git does with the settings file, for the offer. `rule` is where the one that ignores it is. */
+export interface InGit {
+  kind: 'tracked' | 'untracked' | 'ignored';
+  rule?: string;
+}
+
+async function inGit(repo: string): Promise<InGit> {
+  // First: a rule that matches a tracked file does nothing.
+  if ((await git(['ls-files', '--', SETTINGS], repo)).trim()) {
+    return { kind: 'tracked' };
+  }
+  const { names, rule } = await ignoredPaths([SETTINGS], repo);
+  return names.has(SETTINGS) ? { kind: 'ignored', ...(rule ? { rule } : {}) } : { kind: 'untracked' };
+}
+
+/** What there is to offer. `missing` are the rules in neither of the repo's two settings files; none: there is nothing to add. */
+export interface RuleOffer {
+  file: string;
+  /** Whether the file has to be made. */
+  isNew: boolean;
+  missing: string[];
+  /** Whether something at the repo's root says how it publishes. */
+  publishes: boolean;
+  git: InGit;
+  /** The file can't be changed, and why. */
+  refused?: Refusal;
+}
+
+/** What the offer for `repo`, a main checkout, says. Reads only. */
+export async function ruleOffer(repo: string, unsaved: Unsaved): Promise<RuleOffer> {
+  const file = path.join(repo, SETTINGS);
+  const publish = await publishCommands(repo);
+  // A rule the user keeps in the local file is theirs alone by choice, and works from there.
+  const local = parsed(await textOf(path.join(repo, LOCAL_SETTINGS)));
+  const shared = parsed(await textOf(file));
+  const missing = missingFrom(shared, missingFrom(local, [...ALWAYS, ...publish].flatMap(rulesFor)));
+  const offer: RuleOffer = { file, isNew: !taken(file), missing, publishes: publish.length > 0, git: await inGit(repo) };
+  if (!missing.length) {
+    return offer;
+  }
+  const found = await read(file, unsaved);
+  const edit = 'why' in found ? found : found.text === undefined ? undefined : withRules(found.text, missing);
+  return edit && 'why' in edit ? { ...offer, refused: edit } : offer;
+}
+
+/**
+ * Adds those of `rules` that `file` doesn't have by now, and says which. The edit is worked out on the file as it is now,
+ * written beside it and renamed over it, so nothing ever reads half a file. What another program writes in the few
+ * milliseconds between the read and the rename is lost: Claude Code takes no lock on this file that could be waited for.
+ */
+export async function addRules(file: string, rules: readonly string[], unsaved: Unsaved): Promise<{ added: string[] } | Refusal> {
+  const found = await read(file, unsaved);
+  if ('why' in found) {
+    return found;
+  }
+  const added = missingFrom(parsed(found.text), rules);
+  if (!added.length) {
+    return { added };
+  }
+  const edit = found.text === undefined ? { text: `${rulesJson(added)}\n` } : withRules(found.text, added);
+  if ('why' in edit) {
+    return edit;
+  }
+  const tmp = `${file}.sessionsai-${process.pid}-${Date.now()}.tmp`;
+  try {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(tmp, edit.text, { encoding: 'utf8', flag: 'wx' });
+    if (found.text !== undefined && process.platform !== 'win32') {
+      // The new file would otherwise get the default mode, not the one the user gave the old one.
+      await fs.chmod(tmp, (await fs.stat(file)).mode & 0o7777);
+    }
+    await fs.rename(tmp, file);
+  } catch (err) {
+    const stuck = await fs.rm(tmp, { force: true }).then(() => '', (e) => `, and ${tmp} is still there: ${message(e)}`);
+    return { why: `could not be written: ${message(err)}${stuck}` };
+  }
+  return { added };
+}
