@@ -87,11 +87,11 @@ test('--mcp-config goes first in every terminal command line, never just before 
     assert.ok(!args.includes('--strict-mcp-config'));
   }
   assert.deepEqual(claudeStartArgs({ model: 'opus' }, lead, 'id-new'), [...lead, '--session-id', 'id-new', '--model', 'opus']);
-  assert.deepEqual(claudeNewSessionArgs({}, 'N', 'p', lead, 'id-new'), [...lead, '--session-id', 'id-new', '--name', 'N', 'p']);
-  assert.deepEqual(claudeResumeArgs('id-1', {}, 'm', lead), [...lead, '--resume', 'id-1', 'm']);
+  assert.deepEqual(claudeNewSessionArgs({}, 'N', 'a p', lead, 'id-new'), [...lead, '--session-id', 'id-new', '--name', 'N', 'a p']);
+  assert.deepEqual(claudeResumeArgs('id-1', {}, 'a m', lead), [...lead, '--resume', 'id-1', 'a m']);
   // Without a server the lines are as before.
   assert.deepEqual(claudeStartArgs({}), []);
-  assert.deepEqual(claudeNewSessionArgs({}, 'N', 'p'), ['--name', 'N', 'p']);
+  assert.deepEqual(claudeNewSessionArgs({}, 'N', 'a p'), ['--name', 'N', 'a p']);
   assert.deepEqual(claudeResumeArgs('id-1', {}), ['--resume', 'id-1']);
 });
 

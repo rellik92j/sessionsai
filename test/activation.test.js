@@ -2683,7 +2683,7 @@ test('Claude Code agents: an agent step after effort for a new Claude Code CLI s
     const send = async (mode) => {
       shown = [];
       state.pick = answer([undefined, undefined, 'ship-it']);
-      await state.panels[0].onMessage({ command: 'send', text: 'Next', target: 'claude', mode, pickModel: true });
+      await state.panels[0].onMessage({ command: 'send', text: 'Go on', target: 'claude', mode, pickModel: true });
       await waitFor(() => state.terminals.length > 0, 'a terminal');
       return state.terminals.pop();
     };
@@ -2693,7 +2693,7 @@ test('Claude Code agents: an agent step after effort for a new Claude Code CLI s
     // Resuming this same session: Claude Code ignores --agent with --resume, so there is no agent step.
     t = await send('same');
     assert.deepEqual(shown.map((s) => s.title), ['Send (1/2): model', 'Send (2/2): effort']);
-    assert.deepEqual(t.shellArgs, ['--resume', id, 'Next']);
+    assert.deepEqual(t.shellArgs, ['--resume', id, 'Go on']);
     assert.deepEqual(state.errors, []);
   } finally {
     if (savedConfigDir === undefined) {
@@ -14818,6 +14818,9 @@ test('Claude Code terminals through a .cmd on Windows: npm\'s is left out, anoth
     r = await run(send(text), { model: 'x&rem' });
     assert.equal(r.t.shellPath, real);
     assert.equal(r.t.shellArgs, windowsCommandLine(claudeResumeArgs(f.CLAUDE_ID, { model: 'x&rem' }, text, ['--mcp-config', config])));
+    r = await run(send('update'));
+    assert.equal(r.t.shellPath, real);
+    assert.equal(r.t.shellArgs, `${windowsCommandLine(['--mcp-config', config, '--resume', f.CLAUDE_ID])} "update "`);
     r = await run(cont, { agent: 'a&rem' });
     assert.equal(r.t.shellPath, real);
     assert.ok(r.t.shellArgs.includes(' --agent a&rem --name "Continued: A Claude Code session" "I\'m continuing work'), r.t.shellArgs.slice(0, 400));
@@ -14853,6 +14856,9 @@ test('Claude Code terminals through a .cmd on Windows: npm\'s is left out, anoth
     assert.deepEqual([...r.t.shellArgs.slice(0, 3), ...r.t.shellArgs.slice(4)], ['--mcp-config', config, '--session-id', '--agent', 'plain']);
     r = await run(send('Go on, please.'));
     assert.deepEqual(r.t.shellArgs, ['--mcp-config', config, '--resume', f.CLAUDE_ID, 'Go on, please.']);
+    // A word that is one of Claude Code's own commands gets a space, so that it is not run (SA-586).
+    r = await run(send('update'));
+    assert.deepEqual(r.t.shellArgs, ['--mcp-config', config, '--resume', f.CLAUDE_ID, 'update ']);
     assert.deepEqual(written(), []);
     assert.deepEqual(state.infos, [], 'nothing to tell');
     const inFile = (args, which) => {
@@ -15075,7 +15081,7 @@ test('a message or an agent in double quotes reaches Claude Code as one argument
   }
 });
 
-test('Send gives Claude Code a message that starts with a dash after "--", behind every option (SA-553)', async () => {
+test('Send gives Claude Code a message that starts with a dash after "--", and one word with a space after it (SA-553, SA-586)', async () => {
   const f = vaultFlagFixture('claude-sessions-dash-', 'storage');
   try {
     const { state } = f;
@@ -15094,7 +15100,9 @@ test('Send gives Claude Code a message that starts with a dash after "--", behin
       const args = await send(text);
       assert.deepEqual(args, ['--mcp-config', f.configFile(), '--resume', f.CLAUDE_ID, '--', text]);
     }
-    assert.deepEqual(await send('fix - this'), ['--mcp-config', f.configFile(), '--resume', f.CLAUDE_ID, 'fix - this']);
+    for (const [text, want] of [['fix - this', 'fix - this'], ['update', 'update '], ['stop', 'stop '], ['/compact', '/compact']]) {
+      assert.deepEqual(await send(text), ['--mcp-config', f.configFile(), '--resume', f.CLAUDE_ID, want]);
+    }
     assert.deepEqual(state.errors, []);
     assert.deepEqual(state.infos, [], 'no file');
   } finally {
@@ -15336,26 +15344,29 @@ test('through a script that adds quotes of its own, Send and Continue put one wo
     const cont = (tool) => () => state.commands['claudeSessions.continueInNewSessionWithModel'](at[tool]);
     const text = 'x ) else rem';
 
-    // Claude Code: the message in a file, one word on the line, and the name as one word.
-    let r = await run(send('claude', text));
-    const file = /^My next message is in (.+\.md)\. Read it and do what it asks\.$/.exec(r.t.shellArgs.at(-1));
-    assert.ok(file, r.t.shellArgs.at(-1));
-    assert.equal(fs.readFileSync(file[1], 'utf8'), text);
-    assert.ok(state.infos.pop().includes(file[1]));
-    r = await run(send('claude', 'next'));
-    assert.deepEqual(r.t.shellArgs, ['--resume', f.CLAUDE_ID, 'next']);
+    // Claude Code: the name as one word.
     pickWith('claude', undefined);
-    r = await run(cont('claude'));
+    let r = await run(cont('claude'));
     assert.equal(r.t.shellArgs[r.t.shellArgs.indexOf('--name') + 1], 'Continued-A-Claude-Code-session');
     state.infos.length = 0;
 
-    // One word that starts with a dash too (SA-553). What the line has instead starts with none, so it needs no "--".
-    for (const dashed of ['--continue', '- one\n- two']) {
-      r = await run(send('claude', dashed));
+    // One word stays on the line when it can go there as it was typed.
+    const handedOff = written();
+    for (const message of ['2', 'ok.', "it's"]) {
+      r = await run(send('claude', message));
+      assert.deepEqual(r.t.shellArgs, ['--resume', f.CLAUDE_ID, message]);
+    }
+    assert.equal(written(), handedOff);
+    assert.deepEqual(state.infos, []);
+
+    // Any other message is in a file: one that could be a command's name (SA-586) and one that starts with a dash (SA-553)
+    // too. What the line has instead is several words and starts with no dash, so it needs no space and no "--".
+    for (const message of [text, 'update', 'next', '--continue', '- one\n- two']) {
+      r = await run(send('claude', message));
       assert.deepEqual([r.t.shellArgs[0], ...r.t.shellArgs.slice(2, -1)], ['--add-dir', '--resume', f.CLAUDE_ID]);
       const own = path.join(r.t.shellArgs[1], 'message.md');
       assert.equal(r.t.shellArgs.at(-1), `My next message is in ${own}. Read it and do what it asks.`);
-      assert.equal(fs.readFileSync(own, 'utf8'), dashed);
+      assert.equal(fs.readFileSync(own, 'utf8'), message, 'as it was typed');
       assert.ok(state.infos.pop().includes(own));
     }
 
@@ -15386,13 +15397,14 @@ test('through a script that adds quotes of its own, Send and Continue put one wo
     process.env.TMPDIR = process.env.TEMP = process.env.TMP = odd;
     for (const [tool, why] of [['claude', /the path of the temporary folder, .* has "\("/], ['copilot-cli', /^The temporary folder .* has "\("\..* set claudeSessions\.copilotCommand to the full path of copilot\.exe/]]) {
       pickWith(tool, undefined);
-      for (const start of [send(tool, text), ...(tool === 'claude' ? [send(tool, '--continue')] : []), cont(tool)]) {
+      for (const start of [send(tool, text), ...(tool === 'claude' ? [send(tool, '--continue'), send(tool, 'next')] : []), cont(tool)]) {
         r = await run(start);
         assert.deepEqual([r.ok, r.t], [false, undefined]);
         assert.match(state.errors.pop(), why);
       }
-      assert.ok((await run(send(tool, 'next'))).t, 'a word needs no file');
     }
+    assert.ok((await run(send('claude', '2'))).t, 'a message that stays on the line needs no file');
+    assert.ok((await run(send('copilot-cli', 'next'))).t, 'nor does one word for Copilot CLI');
     assert.deepEqual(fs.readdirSync(odd), []);
 
     // A script npm writes keeps its line: the message, the name and that folder as before.
