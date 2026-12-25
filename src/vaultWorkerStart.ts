@@ -1,6 +1,7 @@
 import * as path from 'path';
 import {
   defaultAgent,
+  mainCheckoutFrom,
   mainCheckoutOf,
   mergeSettings,
   projectEntry,
@@ -121,6 +122,35 @@ const CHOOSE = '\0choose';
 /** An item across vaults: another vault can have an item with the same key (SA-547). */
 const startId = (vault: string | undefined, key: string) => `${vault === undefined ? '' : normalizePath(vault)}\0${key}`;
 
+/** The folder picker: the setting's stale path named in the title, then the candidates, then Choose a folder…. */
+export async function pickRepoFolder(
+  d: Pick<WorkerStartDeps, 'folderCandidates' | 'isDirectory' | 'pick' | 'chooseFolder'>,
+  project: string,
+  title: string,
+  stale?: string,
+): Promise<string | undefined> {
+  const seen = new Set<string>();
+  const rows: PickRow<string>[] = [];
+  for (const f of d.folderCandidates(project)) {
+    const main = mainCheckoutOf(f);
+    const k = process.platform === 'win32' ? main.toLowerCase() : main;
+    if (seen.has(k) || !d.isDirectory(main)) {
+      continue;
+    }
+    seen.add(k);
+    rows.push({ label: `$(root-folder) ${path.basename(main) || main}`, description: main, value: main });
+  }
+  rows.push({ label: '$(folder-opened) Choose a folder…', description: 'the repo this project works in', value: CHOOSE });
+  const picked = await d.pick(rows, {
+    title: stale ? `${title}: folder (${stale} is not a folder)` : `${title}: folder`,
+    placeHolder: `The folder of the repo ${project} works in`,
+  });
+  if (!picked) {
+    return undefined;
+  }
+  return picked.value === CHOOSE ? d.chooseFolder(title) : picked.value;
+}
+
 export class WorkerStarter {
   /** `startId` -> when a worker was last started on that item, in this window. */
   private readonly starts = new Map<string, number>();
@@ -203,7 +233,7 @@ export class WorkerStarter {
     let folder = entry.folder && d.isDirectory(entry.folder) ? entry.folder : undefined;
     const fromSetting = !!folder;
     if (!folder) {
-      folder = await this.pickFolder(item.project, title, entry.folder);
+      folder = await pickRepoFolder(d, item.project, title, entry.folder);
       if (!folder) {
         return false;
       }
@@ -430,31 +460,6 @@ export class WorkerStarter {
     return choice === ANYWAY;
   }
 
-  /** The folder picker: the setting's stale path named in the title, then the candidates, then Choose a folder…. */
-  private async pickFolder(project: string, title: string, stale?: string): Promise<string | undefined> {
-    const d = this.deps;
-    const seen = new Set<string>();
-    const rows: PickRow<string>[] = [];
-    for (const f of d.folderCandidates(project)) {
-      const main = mainCheckoutOf(f);
-      const k = process.platform === 'win32' ? main.toLowerCase() : main;
-      if (seen.has(k) || !d.isDirectory(main)) {
-        continue;
-      }
-      seen.add(k);
-      rows.push({ label: `$(root-folder) ${path.basename(main) || main}`, description: main, value: main });
-    }
-    rows.push({ label: '$(folder-opened) Choose a folder…', description: 'the repo this project works in', value: CHOOSE });
-    const picked = await d.pick(rows, {
-      title: stale ? `${title}: folder (${stale} is not a folder)` : `${title}: folder`,
-      placeHolder: `The folder of the repo ${project} works in`,
-    });
-    if (!picked) {
-      return undefined;
-    }
-    return picked.value === CHOOSE ? d.chooseFolder(title) : picked.value;
-  }
-
   /**
    * The repo a worker for `folder` belongs to, and whether it gets a worktree. With worktrees on, the main checkout,
    * found with `--git-common-dir`, so a folder that is itself a worktree (a worker's, say) still gives the main
@@ -481,10 +486,7 @@ export class WorkerStarter {
       );
       return choice === HERE ? { repo: folder, worktree: false } : undefined;
     }
-    const [common, top] = out.split(/\r?\n/).map((l) => l.trim());
-    // A normal repo's common dir is `<main checkout>/.git`; a bare one's is the repo itself, so the top level it is.
-    const repo = common && path.basename(common) === '.git' ? path.dirname(common) : top;
-    return { repo: path.resolve(repo || folder), worktree: true };
+    return { repo: mainCheckoutFrom(out, folder), worktree: true };
   }
 
   /** A new worktree of `repo` under its `.claude/worktrees/`, on a detached HEAD the worker branches from; undefined on failure. */

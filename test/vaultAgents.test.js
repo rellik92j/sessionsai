@@ -1,0 +1,541 @@
+// SA-500: Add Agents to a Repo…. out/vaultAgents.js and out/vaultAgentsCommand.js, in throwaway repos with a Git config of
+// the test's own, on a throwaway vault made and opened with the bundled core. The questions go to a fake vscode module.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const Module = require('module');
+const { connect } = require('./helpers/mcpClient');
+const { listAgents, parseAgentFrontmatter } = require('../out/agents');
+const { AGENT_TEMPLATES_PATH, baseProblem, checkRepo, fillIn, repoDefaults, repoState, ROLES, roleTexts, writeRoles } = require('../out/vaultAgents');
+const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
+const { agentVaultEntry, SERVER_MAIN_PATH } = require('../out/vaultServer');
+const { defaultAgent } = require('../out/vaultWorker');
+
+const EXT = path.join(__dirname, '..');
+const { VaultService } = require('../vendor/vault/host.cjs');
+const TEMPLATES = Object.fromEntries(ROLES.map((r) => [r, fs.readFileSync(path.join(EXT, AGENT_TEMPLATES_PATH, `${r}.md`), 'utf8').replace(/\r\n/g, '\n')]));
+const BLANKS = { key: 'APP', base: 'main', tests: 'npm test' };
+
+// Its real path, so paths Git and Windows give back can be compared as they are.
+const TEMP = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-agents-')));
+process.env.GIT_CONFIG_NOSYSTEM = '1';
+process.env.GIT_CONFIG_GLOBAL = path.join(TEMP, 'gitconfig');
+fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, '[user]\n name = Synthetic Person\n email = person@example.com\n[init]\n defaultBranch = main\n');
+test.after(() => fs.rmSync(TEMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+
+let made = 0;
+/** A new folder holding `files` ({ 'relative/path': text }). */
+function folder(files = {}) {
+  const dir = path.join(TEMP, `f${++made}`);
+  fs.mkdirSync(dir);
+  put(dir, files);
+  return dir;
+}
+function put(dir, files) {
+  for (const [rel, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), text);
+  }
+}
+const git = (dir, ...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+/** A repo whose one commit has `files`. */
+function repoWith(files = { 'app.js': 'v1' }) {
+  const dir = folder(files);
+  git(dir, 'init', '-q');
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-qm', 'first');
+  return dir;
+}
+/** Every file and folder under `dir`, Git's own left out, with its text: equal only when nothing was added, changed or removed. */
+const everything = (dir) =>
+  fs
+    .readdirSync(dir, { recursive: true, withFileTypes: true })
+    .map((e) => path.join(e.parentPath, e.name))
+    .filter((p) => !path.relative(dir, p).split(path.sep).includes('.git'))
+    .sort()
+    .map((p) => [path.relative(dir, p), fs.lstatSync(p).isFile() ? fs.readFileSync(p, 'latin1') : null]);
+const agentFile = (name, description = 'Synthetic.') => `---\nname: ${name}\ndescription: ${description}\n---\n\nSynthetic.\n`;
+const probe = {
+  isDirectory: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isDirectory(),
+  isFile: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isFile(),
+};
+/** An agent vault with `projects` ({ KEY: name }); the ones named in `archived` are out of use. */
+async function makeVault(projects = { APP: 'App' }, { archived = [], protocol = true } = {}) {
+  const root = folder(protocol ? { 'PROTOCOL.md': '# Synthetic protocol\n' } : {});
+  const svc = new VaultService({ log: () => undefined });
+  try {
+    await svc.init(root);
+    for (const [key, name] of Object.entries(projects)) await svc.createProject({ key, name });
+    for (const key of archived) await svc.hideProject(key);
+  } finally {
+    await svc.close();
+  }
+  return root;
+}
+const NO_USER = path.join(TEMP, 'no-user', '.claude', 'agents');
+const limits = (more) => ({ probe, vault: path.join(TEMP, 'no-vault'), userAgents: NO_USER, ...more });
+const filled = () => roleTexts(EXT, BLANKS);
+
+// ------------------------------------------------------------------ the templates
+
+test('the templates are agents Start a Worker finds, starting on the worker, with nothing left to fill in', async () => {
+  const repo = repoWith();
+  const dir = path.join(repo, '.claude', 'agents');
+  const done = await writeRoles(dir, ROLES, await filled());
+  assert.deepEqual(done.added.map((p) => path.basename(p)), ['worker.md', 'reviewer.md', 'orchestrator.md'], 'the orchestrator, which names the others, is not last');
+  const agents = await listAgents(repo, NO_USER);
+  assert.deepEqual(agents.map((a) => [a.name, a.scope]), [['orchestrator', 'project'], ['reviewer', 'project'], ['worker', 'project']]);
+  assert.equal(defaultAgent(agents.map((a) => a.name)), 'worker');
+  for (const a of agents) {
+    const text = fs.readFileSync(a.filePath, 'utf8');
+    assert.doesNotMatch(text, /\{\{|\}\}|\r/, a.name);
+    assert.match(a.description, /agent vault's APP project/);
+    assert.match(text, /`main`/);
+  }
+  assert.match(fs.readFileSync(path.join(dir, 'worker.md'), 'utf8'), /\*\*Tests:\*\* `npm test`/);
+});
+
+test("the templates' tools: every vault tool named is in the bundled server, the four that can't be taken back are withheld, and the reviewer can only read and comment", async () => {
+  const server = await connect(agentVaultEntry({ execPath: process.execPath, serverPath: path.join(EXT, SERVER_MAIN_PATH), vaultDir: await makeVault(), history: false }));
+  try {
+    const tools = new Set((await server.tools()).map((t) => t.name));
+    const field = (role, name) => (new RegExp(`^${name}: (.+)$`, 'm').exec(TEMPLATES[role])?.[1] ?? '').split(/, (?![^(]*\))/).filter(Boolean);
+    for (const role of ROLES) {
+      const named = [...TEMPLATES[role].replace(/mcp__agent-vault__/g, ' ').matchAll(/\bvault_[a-z_]+/g)].map((m) => m[0]);
+      assert.ok(named.includes('vault_get_protocol'), `${role} is not told of the rules`);
+      for (const t of named) assert.ok(tools.has(t), `the server has no ${t}, which ${role}.md names`);
+    }
+    const withheld = ['vault_delete_item', 'vault_delete_project', 'vault_move_item_to_project', 'vault_rename_project'].map((t) => `mcp__agent-vault__${t}`);
+    for (const role of ['orchestrator', 'worker']) {
+      assert.deepEqual(field(role, 'disallowedTools'), withheld);
+      assert.ok(field(role, 'tools').includes('mcp__agent-vault__*'));
+    }
+    assert.ok(field('orchestrator', 'tools').includes('Agent(worker, reviewer)'));
+    assert.ok(!field('orchestrator', 'tools').some((t) => /^(Edit|Write)$/.test(t)));
+    const vault = ['get_protocol', 'get_item', 'list_items', 'add_comment'].map((t) => `mcp__agent-vault__vault_${t}`);
+    assert.deepEqual(field('reviewer', 'tools'), ['Read', 'Glob', 'Grep', 'Bash', 'PowerShell', ...vault]);
+
+    // What the roles do in the vault, in turn, on the server itself.
+    const call = async (name, args) => !(await server.call(name, args)).isError;
+    const move = (status) => call('vault_update_item', { key: 'APP-1', status });
+    assert.ok(await call('vault_create_item', { project: 'APP', summary: 'Synthetic work' }));
+    assert.ok(await call('vault_claim', { key: 'APP-1', agent: 'worker@try-the-roles' }));
+    assert.ok(!(await call('vault_claim', { key: 'APP-1', agent: 'worker@another' })), 'a second worker got the item too');
+    assert.ok(await move('in_review'));
+    assert.ok(await call('vault_add_comment', { key: 'APP-1', author: 'reviewer', body: 'REVIEW: changes needed' }));
+    assert.ok((await move('in_progress')) && (await move('in_review')) && (await move('done')), 'sent back, built again and closed');
+  } finally {
+    await server.close();
+  }
+});
+
+test('the templates name no person, machine path or private project, and never merge, release or publish without the user', () => {
+  for (const [role, text] of Object.entries(TEMPLATES)) {
+    assert.match(text, /<!-- SessionsAI agent roles, template \d+\. /);
+    for (const bad of [/[A-Za-z]:[\\/]/, /\/(Users|home)\//, /\bSA-|\bTV\b|\bSA\b/, /todo-vault/, new RegExp(`\\b${os.userInfo().username}\\b`, 'i')]) {
+      assert.doesNotMatch(text, bad, role);
+    }
+  }
+  const line = { worker: /\*\*Never merge, push to \{\{BASE\}\}, tag, release, publish or deploy\.\*\*/, reviewer: /\*\*Never edit, commit, push, merge, release or publish\.\*\*/, orchestrator: /\*\*Never release, tag, publish or deploy\.\*\*/ };
+  for (const role of ROLES) assert.match(TEMPLATES[role], line[role]);
+  assert.match(TEMPLATES.orchestrator, /\*\*Merge only after the user has said yes to that very change, in this conversation\.\*\*/);
+});
+
+test('filling in: values as they are, whatever is in them', async () => {
+  const text = fillIn('{{KEY}} {{BASE}} {{TESTS}} {{OTHER}}\r\n', { key: 'APP', base: 'a`b', tests: "make $& {{KEY}} $'" });
+  assert.equal(text, "APP ``a`b`` `make $& {{KEY}} $'` {{OTHER}}\n");
+  const none = await roleTexts(EXT, { ...BLANKS, tests: '' });
+  assert.match(none.worker, /\*\*Tests:\*\* not set here\. Find them in the repo's own instructions, and say what you ran\./);
+});
+
+// ------------------------------------------------------------------ the repo
+
+test('a folder in a repo, or a worktree of it, stands for its main checkout', async () => {
+  const repo = repoWith({ 'src/app.js': 'v1' });
+  const worktree = path.join(TEMP, `f${++made}`);
+  git(repo, 'worktree', 'add', '-q', '--detach', worktree);
+  for (const dir of [repo, path.join(repo, 'src'), worktree]) {
+    assert.deepEqual(await checkRepo(dir, limits()), { repo, dir: path.join(repo, '.claude', 'agents') });
+  }
+  // A Git variable VS Code was started with names another repository, and is not asked.
+  process.env.GIT_DIR = path.join(repoWith(), '.git');
+  try {
+    assert.equal((await checkRepo(repo, limits())).repo, repo);
+  } finally {
+    delete process.env.GIT_DIR;
+  }
+});
+
+test('where the agents may not go: no repo, a vault, the user\'s own folder, a link, and a repo with no commit; each is left as it was', async () => {
+  const vault = await makeVault();
+  git(vault, 'init', '-q');
+  const other = await makeVault();
+  const home = repoWith({ '.claude/settings.json': '{}' });
+  const config = repoWith({ 'agents/mine.md': agentFile('mine') });
+  const linked = repoWith();
+  fs.mkdirSync(path.join(linked, '.claude'));
+  // A junction on Windows, which needs no rights.
+  fs.symlinkSync(path.join(config, 'agents'), path.join(linked, '.claude', 'agents'), 'junction');
+  const broken = repoWith();
+  const gone = folder();
+  fs.symlinkSync(gone, path.join(broken, '.claude'), 'junction');
+  fs.rmSync(gone, { recursive: true });
+  const empty = folder({ 'app.js': 'v1' });
+  git(empty, 'init', '-q');
+  const cases = [
+    [folder({ 'app.js': 'v1' }), {}, /in no Git repository/],
+    [vault, { vault }, /is an agent vault/],
+    [path.join(vault, 'items'), { vault }, /is an agent vault/],
+    [other, { vault }, /is an agent vault/],
+    [home, { userAgents: path.join(home, '.claude', 'agents') }, /would be your own/],
+    [config, { userAgents: path.join(config, 'agents') }, /would be your own/],
+    [linked, {}, /agents is a link to /],
+    [broken, {}, /\.claude is a link to nothing/],
+    [empty, {}, /no commit yet/],
+  ];
+  for (const [dir, more, why] of cases) {
+    const before = everything(dir);
+    assert.match((await checkRepo(dir, limits(more))).refused ?? '', why);
+    assert.deepEqual(everything(dir), before);
+  }
+  const PATH = process.env.PATH;
+  process.env.PATH = folder();
+  try {
+    assert.match((await checkRepo(home, limits())).refused, /Git could not be run/);
+  } finally {
+    process.env.PATH = PATH;
+  }
+});
+
+test('what the boxes start with: the default branch, the test script, and whether there is a remote', async () => {
+  const origin = repoWith();
+  git(origin, 'branch', 'release/1.x');
+  const clone = path.join(TEMP, `f${++made}`);
+  git(TEMP, 'clone', '-q', origin, clone);
+  git(clone, 'switch', '-qc', 'my-work');
+  git(clone, 'remote', 'rename', 'origin', 'up/stream');
+  let d = await repoDefaults(clone);
+  assert.deepEqual([d.base, d.remote, d.tests], ['my-work', true, '']);
+  assert.deepEqual([...d.branches].sort(), ['main', 'my-work', 'release/1.x']);
+  git(clone, 'remote', 'rename', 'up/stream', 'origin');
+  git(clone, 'remote', 'set-head', 'origin', 'main');
+  assert.equal((await repoDefaults(clone)).base, 'main');
+
+  const scripts = (test) => ({ 'package.json': `\uFEFF${JSON.stringify({ scripts: { test } })}` });
+  d = await repoDefaults(repoWith(scripts('node --test')));
+  assert.deepEqual([d.base, d.remote, d.tests], ['main', false, 'npm test']);
+  for (const files of [scripts('echo "Error: no test specified" && exit 1'), scripts(7), { 'package.json': 'not json' }, { 'package.json': 'null' }]) {
+    assert.equal((await repoDefaults(repoWith(files))).tests, '', JSON.stringify(files));
+  }
+  const detached = repoWith();
+  git(detached, 'switch', '-q', '--detach');
+  assert.equal((await repoDefaults(detached)).base, '');
+
+  assert.equal(baseProblem(' main ', new Set(['main'])), undefined);
+  assert.match(baseProblem('origin/main', new Set(['main'])), /no branch named origin\/main/);
+  assert.match(baseProblem(' ', new Set(['main'])), /need a branch/);
+});
+
+test('what the confirmation is told: which files Git ignores and by which rule, agents in Git, and agents of the same name', async () => {
+  const user = path.join(folder({ 'agents/a.md': agentFile('worker'), 'agents/b.md': agentFile('unrelated') }), 'agents');
+  const of = (repo) => repoState(repo, path.join(repo, '.claude', 'agents'), user);
+  const plain = await of(repoWith());
+  assert.deepEqual([plain.ignored, plain.agentsInGit, plain.elsewhere, plain.otherName, plain.hides], [{ roles: [] }, false, [], [], ['worker']]);
+  assert.ok(plain.files.every((f) => !f.exists));
+
+  assert.deepEqual((await of(repoWith({ '.gitignore': 'x\n\n.claude/\n' }))).ignored, { roles: [...ROLES], rule: '.gitignore, line 3' });
+  assert.deepEqual((await of(repoWith({ '.gitignore': '.claude/agents/*\n!.claude/agents/worker.md\n!.claude/agents/orchestrator.md\n' }))).ignored, { roles: ['reviewer'], rule: '.gitignore, line 1' });
+  const everyRepo = path.join(folder({ ignore: '.claude/\n' }), 'ignore').replace(/\\/g, '/');
+  const theirs = repoWith();
+  git(theirs, 'config', 'core.excludesFile', everyRepo);
+  assert.deepEqual((await of(theirs)).ignored, { roles: [...ROLES], rule: `${everyRepo}, line 1` });
+
+  const own = await of(repoWith({ '.claude/agents/build.md': agentFile('worker'), '.claude/agents/reviewer.md': agentFile('checker') }));
+  assert.equal(own.agentsInGit, true);
+  assert.deepEqual(own.files.map((f) => f.exists), [false, true, false]);
+  assert.deepEqual(own.elsewhere.map((e) => [e.role, path.basename(e.file)]), [['worker', 'build.md']]);
+  assert.deepEqual([own.otherName, own.hides], [['reviewer'], []]);
+});
+
+// ------------------------------------------------------------------ writing
+
+test('a file that is there is never written over, also when it appears after the confirmation', async () => {
+  const texts = await filled();
+  const mine = 'mine, with no line end';
+  const dir = path.join(folder({ 'agents/worker.md': mine }), 'agents');
+  const done = await writeRoles(dir, ROLES, texts);
+  assert.deepEqual([done.kept, done.failed, done.left], [[path.join(dir, 'worker.md')], undefined, []]);
+  assert.equal(done.added.length, 2);
+  assert.equal(fs.readFileSync(path.join(dir, 'worker.md'), 'utf8'), mine);
+  const before = everything(dir);
+  assert.equal((await writeRoles(dir, ROLES, texts)).kept.length, 3);
+  assert.deepEqual(everything(dir), before);
+});
+
+test('a write that breaks off takes its own file away, keeps the finished ones, and stops', async (t) => {
+  const texts = await filled();
+  const dir = path.join(folder(), '.claude', 'agents');
+  const open = fsp.open;
+  const mocked = t.mock.method(fsp, 'open', async (file, ...rest) => {
+    const handle = await open(file, ...rest);
+    if (path.basename(file) === 'reviewer.md') {
+      const write = handle.writeFile.bind(handle);
+      handle.writeFile = async (text) => {
+        await write(text.slice(0, 40));
+        throw new Error('a synthetic full disk');
+      };
+    }
+    return handle;
+  });
+  const done = await writeRoles(dir, ROLES, texts);
+  assert.deepEqual(done, { added: [path.join(dir, 'worker.md')], kept: [], left: [path.join(dir, 'orchestrator.md')], failed: { file: path.join(dir, 'reviewer.md'), reason: 'a synthetic full disk' } });
+  assert.deepEqual(fs.readdirSync(dir), ['worker.md']);
+  // Run again, it adds the rest.
+  mocked.mock.restore();
+  assert.equal((await writeRoles(dir, ROLES, texts)).added.length, 2);
+  assert.equal(fs.readFileSync(path.join(dir, 'reviewer.md'), 'utf8'), texts.reviewer);
+});
+
+// ------------------------------------------------------------------ the command
+
+const hosts = [];
+test.after(() => Promise.all(hosts.map((h) => h.dispose())));
+
+/**
+ * The command with a fake VS Code, on the vault `vault`. `ui.picks` answers the pickers in turn (a function of the rows,
+ * or undefined to leave), `ui.folders` the folder dialog, `ui.inputs` the boxes (undefined leaves one, KEEP takes what is
+ * in it) and `ui.answers` the messages with buttons. `ui.asked` is every step, in order.
+ */
+const KEEP = Symbol('keep');
+function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh version', userAgents = NO_USER } = {}) {
+  Object.assign(ui, { asked: [], updates: [], logs: [], settings: { 'agentVault.folder': vault, 'agentVault.giveToSessions': true, ...settings }, ...ui });
+  const next = (list) => {
+    const v = list?.shift();
+    return typeof v === 'function' ? v() : v;
+  };
+  const say = (kind) => async (text, options, ...buttons) => {
+    const modal = typeof options === 'object';
+    const all = modal ? buttons : [options, ...buttons].filter(Boolean);
+    ui.asked.push({ kind, text, detail: modal ? options.detail : undefined, buttons: all });
+    if (!all.length) return undefined;
+    const answer = next(ui.answers);
+    assert.ok(answer === undefined || all.includes(answer), `"${text}" has no ${answer}: ${all}`);
+    return answer;
+  };
+  const vscode = {
+    ConfigurationTarget: { Global: 1 },
+    workspace: { getConfiguration: () => ({ get: (k, d) => ui.settings[k] ?? d, update: async (k, v, target) => (ui.updates.push([k, v, target]), void (ui.settings[k] = v)) }) },
+    window: {
+      showQuickPick: async (rows, o) => {
+        ui.asked.push({ pick: o.title, rows });
+        const pick = ui.picks?.shift();
+        return pick && rows.find(pick);
+      },
+      showOpenDialog: async () => {
+        const f = ui.folders?.shift();
+        return f && [{ fsPath: f }];
+      },
+      showInputBox: async (o) => {
+        ui.asked.push({ box: o.title, value: o.value });
+        const v = await next(ui.inputs);
+        const text = v === KEEP ? o.value : v;
+        if (text !== undefined) assert.equal(o.validateInput?.(text), undefined);
+        return text;
+      },
+      showInformationMessage: say('info'),
+      showWarningMessage: say('warning'),
+      showErrorMessage: say('error'),
+    },
+  };
+  const host = new AgentVaultHost({
+    load: () => ({ host: require(path.join(EXT, BUNDLED_HOST_PATH)), rules: require(path.join(EXT, BUNDLED_RULES_PATH)) }),
+    folder: () => vault,
+    probe,
+    personalOk: () => true,
+    log: () => undefined,
+  });
+  hosts.push(host);
+  const originalLoad = Module._load;
+  Module._load = function (request, ...rest) {
+    return request === 'vscode' ? vscode : originalLoad.call(this, request, ...rest);
+  };
+  try {
+    delete require.cache[require.resolve('../out/vaultAgentsCommand')];
+    const { AgentAdder } = require('../out/vaultAgentsCommand');
+    return new AgentAdder({ extensionRoot: EXT, host, probe, userAgents: () => userAgents, folderCandidates: () => candidates, gh, log: (l) => void ui.logs.push(l) });
+  } finally {
+    Module._load = originalLoad;
+  }
+}
+const settle = () => new Promise((r) => setTimeout(r, 100));
+const last = (ui) => ui.asked.at(-1);
+const theFirst = () => true;
+const choose = (r) => /Choose a folder/.test(r.label);
+const confirmed = (ui) => ui.asked.find((a) => /^Add agents for /.test(a.text ?? ''));
+
+test('the command: project, folder, branch and tests, a confirmation that says it all, the files, and the setting only on a click', async () => {
+  const vault = await makeVault({ APP: 'App', WEB: 'Web', OLD: 'Old' }, { archived: ['OLD'] });
+  const repo = repoWith({ 'package.json': '{"scripts":{"test":"node --test"}}', 'sub/x': '' });
+  const second = repoWith();
+  const ui = { picks: [(r) => r.label === 'WEB', (r) => r.value === repo], inputs: [KEEP, KEEP], answers: ['Add', "Use for WEB's Workers"] };
+  await adder(ui, { vault, candidates: [second, repo], settings: { 'agentVault.projects': { APP: { folder: second, agent: 'other' }, WEB: { folder: repo, agent: 'builder' } } } }).run();
+  await settle();
+  assert.deepEqual(ui.asked[0].rows.map((r) => r.label), ['APP', 'WEB'], 'an archived project is offered');
+  assert.deepEqual(ui.asked[1].rows.slice(0, 2).map((r) => r.value), [repo, second], "the project's saved folder is not first, or is there twice");
+  assert.deepEqual(ui.asked.slice(2, 4), [{ box: 'Add Agents to a Repo: base branch', value: 'main' }, { box: 'Add Agents to a Repo: test command', value: 'npm test' }]);
+  const { detail, text } = confirmed(ui);
+  assert.equal(text, `Add agents for WEB to ${repo}?`);
+  for (const role of ROLES) assert.ok(detail.includes(`• ${path.join(repo, '.claude', 'agents', `${role}.md`)} (new)`), detail);
+  for (const part of ["project WEB, start from the branch main, and test with npm test", 'Git will show the new files. Commit them to share them', 'no remote']) assert.ok(detail.includes(part), `the confirmation doesn't say ${part}: ${detail}`);
+  assert.doesNotMatch(detail, /before you start a worker|PROTOCOL\.md|not given the agent vault/);
+  const texts = await roleTexts(EXT, { key: 'WEB', base: 'main', tests: 'npm test' });
+  for (const role of ROLES) assert.equal(fs.readFileSync(path.join(repo, '.claude', 'agents', `${role}.md`), 'utf8'), texts[role]);
+  assert.match(last(ui).text, /^Added worker\.md, reviewer\.md and orchestrator\.md to .+ Start WEB's workers in this repo as worker from now on in place of builder\?$/);
+  assert.deepEqual(ui.updates, [['agentVault.projects', { APP: { folder: second, agent: 'other' }, WEB: { folder: repo, agent: 'worker' } }, 1]]);
+
+  // All three are there now: it says so, asks nothing more and changes nothing.
+  const before = everything(repo);
+  const again = { picks: [(r) => r.label === 'WEB', theFirst] };
+  await adder(again, { vault, candidates: [repo] }).run();
+  assert.match(last(again).text, /already has worker\.md, reviewer\.md and orchestrator\.md, so nothing was added/);
+  assert.equal(again.asked.length, 3);
+  assert.deepEqual(everything(repo), before);
+});
+
+test('the confirmation says what stands in the way: ignored files, agents in Git, an unanswering gh, no rules, no vault for sessions', async () => {
+  const vault = await makeVault({ APP: 'App' }, { protocol: false });
+  const repo = repoWith({ '.gitignore': '.claude/agents/w*\n', '.claude/agents/own.md': agentFile('orchestrator') });
+  git(repo, 'remote', 'add', 'origin', 'https://example.com/none.git');
+  const asked = [];
+  const ui = { picks: [theFirst], inputs: [KEEP, ''], answers: ['Add'] };
+  await adder(ui, { vault, candidates: [repo], settings: { 'agentVault.giveToSessions': false }, gh: async (args) => (asked.push(args), Promise.reject(new Error('none'))) }).run();
+  await settle();
+  assert.equal(ui.asked[0].pick, 'Add Agents to a Repo: folder', 'the only project was asked for');
+  assert.deepEqual(asked, [['--version']]);
+  const { detail } = confirmed(ui);
+  for (const part of [
+    "look for the tests in the repo's own instructions",
+    'Git ignores worker.md (.gitignore, line 1), and will show the rest as new files.',
+    'Commit these before you start a worker, with git add -f for the ignored ones.',
+    'already has an agent named orchestrator, in .claude/agents/own.md',
+    'The GitHub CLI (gh) did not answer',
+    'has no PROTOCOL.md',
+    'are not given the agent vault yet',
+  ]) assert.ok(detail.includes(part), `the confirmation doesn't say ${part}: ${detail}`);
+  assert.match(last(ui).text, /Commit them before you start a worker\. Start APP's workers in this repo as worker from now on\?$/);
+  assert.deepEqual(ui.updates, [], 'the setting was changed without a click');
+});
+
+test('leaving any step writes nothing and sets nothing', async () => {
+  const vault = await makeVault({ APP: 'App', WEB: 'Web' });
+  const repo = repoWith();
+  const before = everything(repo);
+  const steps = {
+    project: {},
+    folder: { picks: [theFirst] },
+    'the folder dialog': { picks: [theFirst, choose] },
+    'the base branch': { picks: [theFirst, theFirst] },
+    'the test command': { picks: [theFirst, theFirst], inputs: [KEEP] },
+    'the confirmation': { picks: [theFirst, theFirst], inputs: [KEEP, KEEP] },
+  };
+  for (const [what, ui] of Object.entries(steps)) {
+    await adder(ui, { vault, candidates: [repo] }).run();
+    await settle();
+    assert.deepEqual([everything(repo), ui.updates], [before, []], `leaving ${what}`);
+    assert.ok(!ui.asked.some((a) => a.kind === 'error'), JSON.stringify(ui.asked));
+  }
+});
+
+test('a refused folder is left as it was, and another can be picked', async () => {
+  const vault = await makeVault();
+  const none = folder({ 'app.js': 'v1' });
+  const repo = repoWith();
+  const ui = { picks: [theFirst, choose], folders: [repo], inputs: [KEEP, KEEP], answers: ['Pick Another Folder', 'Add'] };
+  await adder(ui, { vault, candidates: [none] }).run();
+  await settle();
+  const refused = ui.asked.find((a) => a.kind === 'warning');
+  assert.equal(refused.text, `${none} can't be used.`);
+  assert.match(refused.detail, /in no Git repository.+Nothing was changed\.$/);
+  assert.deepEqual(everything(none), [['app.js', 'v1']]);
+  assert.equal(fs.readdirSync(path.join(repo, '.claude', 'agents')).length, 3);
+});
+
+test('what changes while the boxes are open: a new file is kept, and another vault, a vanished repo or a link stops it', async () => {
+  const vault = await makeVault();
+  const run = async (change) => {
+    const repo = repoWith();
+    const ui = { picks: [theFirst], inputs: [KEEP, KEEP], answers: [() => (change(repo, ui), 'Add')] };
+    await adder(ui, { vault, candidates: [repo] }).run();
+    await settle();
+    return { ui, repo, dir: path.join(repo, '.claude', 'agents') };
+  };
+  const file = await run((repo) => put(repo, { '.claude/agents/worker.md': agentFile('someone') }));
+  assert.equal(fs.readFileSync(path.join(file.dir, 'worker.md'), 'utf8'), agentFile('someone'));
+  assert.match(last(file.ui).text, /^Added reviewer\.md and orchestrator\.md to .+ worker\.md was there by then, and stays as it is\.$/);
+  assert.deepEqual(last(file.ui).buttons, [], 'an agent named worker that is not there was offered');
+
+  const elsewhere = folder();
+  for (const change of [
+    (_repo, ui) => void (ui.settings['agentVault.folder'] = 'another'),
+    (repo) => fs.rmSync(path.join(repo, '.git'), { recursive: true, force: true }),
+    (repo) => fs.symlinkSync(elsewhere, path.join(repo, '.claude'), 'junction'),
+  ]) {
+    const { ui, dir } = await run(change);
+    assert.match(last(ui).text, /changed in the meantime\. Nothing was added/);
+    assert.ok(!fs.existsSync(dir));
+  }
+  assert.deepEqual(everything(elsewhere), []);
+});
+
+test("Use for APP's Workers: not offered when saved already, and nothing saved once the vault is another one", async () => {
+  const vault = await makeVault();
+  const repo = repoWith();
+  const saved = { picks: [theFirst], inputs: [KEEP, KEEP], answers: ['Add'] };
+  await adder(saved, { vault, settings: { 'agentVault.projects': { APP: { folder: repo, agent: 'worker' } } } }).run();
+  await settle();
+  assert.deepEqual([last(saved).buttons, last(saved).kind], [[], 'info']);
+
+  const moved = { picks: [theFirst], inputs: [KEEP, KEEP], answers: ['Add', () => ((moved.settings['agentVault.folder'] = 'another'), "Use for APP's Workers")] };
+  await adder(moved, { vault, candidates: [repoWith()] }).run();
+  await settle();
+  assert.deepEqual(moved.updates, []);
+  assert.match(last(moved).text, /^Nothing was saved/);
+});
+
+test('a failed write is said with what was and was not added; no vault or no project says so and asks nothing', async (t) => {
+  const vault = await makeVault();
+  const repo = repoWith();
+  const open = fsp.open;
+  const mocked = t.mock.method(fsp, 'open', (file, ...rest) => (path.basename(file) === 'reviewer.md' ? Promise.reject(new Error('a synthetic failure')) : open(file, ...rest)));
+  const ui = { picks: [theFirst], inputs: [KEEP, KEEP], answers: ['Add'] };
+  await adder(ui, { vault, candidates: [repo] }).run();
+  mocked.mock.restore();
+  assert.equal(last(ui).kind, 'error');
+  assert.match(last(ui).text, /^Added worker\.md to .+ reviewer\.md could not be written: a synthetic failure\. orchestrator\.md was not tried\. Run Add Agents to a Repo… again to add the rest\.$/);
+  assert.deepEqual(fs.readdirSync(path.join(repo, '.claude', 'agents')), ['worker.md']);
+
+  for (const [where, why] of [[await makeVault({}), /has no project/], [folder(), /is not a vault/]]) {
+    const no = {};
+    await adder(no, { vault: where }).run();
+    assert.equal(no.asked.length, 1);
+    assert.match(no.asked[0].text, why);
+  }
+});
+
+test('the command run again while it asks something does nothing', async () => {
+  const vault = await makeVault();
+  let release;
+  const ui = { picks: [theFirst], inputs: [() => new Promise((r) => (release = r))] };
+  const command = adder(ui, { vault, candidates: [repoWith()] });
+  const first = command.run();
+  while (!release) await settle();
+  const asked = ui.asked.length;
+  await command.run();
+  assert.equal(ui.asked.length, asked);
+  release(undefined);
+  await first;
+});

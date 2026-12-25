@@ -1101,6 +1101,9 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.equal(props['claudeSessions.agentVault.workerWorktree'].default, true);
     assert.equal(props['claudeSessions.agentVault.projects'].scope, 'machine');
     // Removing finished workers' worktrees (SA-459): registered, in the palette and the view's title menu, its setting on.
+    assert.ok(state.commands['claudeSessions.vault.addAgents'], 'and its add-agents command');
+    assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.addAgents')?.when, "config.claudeSessions.agentVault.folder != ''");
+    assert.equal(manifest.menus['view/title'].find((m) => m.command === 'claudeSessions.vault.addAgents')?.when, "view == claudeSessions.vault && config.claudeSessions.agentVault.folder != ''");
     assert.ok(state.commands['claudeSessions.vault.removeWorkerWorktrees'], 'and its remove-worktrees command');
     assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.removeWorkerWorktrees')?.when, "config.claudeSessions.agentVault.folder != ''");
     assert.equal(manifest.menus['view/title'].find((m) => m.command === 'claudeSessions.vault.removeWorkerWorktrees')?.when, 'view == claudeSessions.vault');
@@ -1714,7 +1717,7 @@ test('SA-499: Create Agent Vault… from the welcome and the palette makes a vau
     state.infoPick = (text, items) => {
       if (/^Create an agent vault in /.test(text)) return 'Create Without History';
       offers.push(text);
-      return turnOn && items[0];
+      return turnOn && items.find((i) => i === 'Turn On');
     };
     for (const [name, start] of [
       ['from-view', () => send({ type: 'createVault' })],
@@ -1724,7 +1727,7 @@ test('SA-499: Create Agent Vault… from the welcome and the palette makes a vau
       fs.mkdirSync(folder);
       turnOn = name === 'from-palette';
       start();
-      await waitFor(() => offers.length === (turnOn ? 2 : 1), `the vault ${name} to be made`, 30_000);
+      await waitFor(() => offers.length >= (turnOn ? 2 : 1), `the vault ${name} to be made`, 30_000);
       assert.ok(fs.existsSync(path.join(folder, 'projects', 'DEMO.md')) && fs.existsSync(path.join(folder, 'PROTOCOL.md')));
       if (turnOn) await waitFor(() => state.updates.length === 3, 'the switch to be turned on');
       assert.equal(state.config['agentVault.folder'], folder);

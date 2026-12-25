@@ -1,0 +1,285 @@
+import { execFile } from 'child_process';
+import { lstatSync } from 'fs';
+import * as fs from 'fs/promises';
+import * as path from 'path';
+import { listAgents, parseAgentFrontmatter } from './agents';
+import { isInside, normalizePath } from './format';
+import { vaultGitEnv } from './vaultGitEnv';
+import { FolderProbe, realFolder, vaultFolderState } from './vaultServer';
+import { codeSpan, mainCheckoutFrom } from './vaultWorker';
+
+/**
+ * Adding the generic orchestrator, worker and reviewer agents to a repo (SA-500): which repo they may go in, what is
+ * filled in, and the writes. The questions are vaultAgentsCommand.ts's. No vscode import, so the tests run it as it is.
+ *
+ * A file that is there is never written over, not even after a yes: Git may ignore it, and then nothing has its old text.
+ */
+
+/** The role files' templates, relative to the extension's folder. */
+export const AGENT_TEMPLATES_PATH = 'templates/agents';
+
+/** The roles in the order they are written: the orchestrator's file names the other two, so it goes last. */
+export const ROLES = ['worker', 'reviewer', 'orchestrator'] as const;
+export type Role = (typeof ROLES)[number];
+
+const AGENTS_DIR = path.join('.claude', 'agents');
+
+const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/**
+ * Git in `cwd`: only its folder decides which repository is asked, never a variable VS Code was started with. Its
+ * messages are in English, since `checkRepo` reads one. `code` is Git's exit code, or a word when it didn't run.
+ */
+const git = (args: string[], cwd: string): Promise<string> =>
+  new Promise((resolve, reject) =>
+    execFile('git', args, { cwd, timeout: 30_000, windowsHide: true, encoding: 'utf8', env: { ...vaultGitEnv(process.env), LC_ALL: 'C' } }, (err, stdout, stderr) =>
+      err ? reject(Object.assign(new Error((stderr || err.message).trim()), { code: err.code })) : resolve(stdout),
+    ),
+  );
+
+/** The same, with '' for a command that fails: asking for something that isn't there does. */
+const gitOr = (args: string[], cwd: string): Promise<string> => git(args, cwd).then((out) => out.trim(), () => '');
+
+const same = (a: string, b: string): boolean => normalizePath(a) === normalizePath(b);
+/** The folder `p` really is, whatever link it is named through; `p` itself when it isn't there. */
+const real = (p: string): string => realFolder(p) ?? path.resolve(p);
+/** Whether something has the name `p`, a link to nothing too. */
+const taken = (p: string): boolean => lstatSync(p, { throwIfNoEntry: false }) !== undefined;
+
+// ------------------------------------------------------------------ the repo
+
+/** A repo the agents can go in: its main checkout, and the agents folder there. Or why a folder is in none. */
+export type RepoCheck = { repo: string; dir: string } | { refused: string };
+
+export interface RepoLimits {
+  probe: FolderProbe;
+  /** The root of the agent vault. */
+  vault: string;
+  /** The user's own agents folder (`userAgentsDir`). */
+  userAgents: string;
+}
+
+/** What `picked` is to the agents. A folder in a repo, or a worktree of one, stands for the repo's main checkout, where Start a Worker looks. Reads only. */
+export async function checkRepo(picked: string, limits: RepoLimits): Promise<RepoCheck> {
+  const isVault = (p: string) => vaultFolderState(p, limits.probe) === 'ok' || isInside(real(p), real(limits.vault));
+  const VAULT = { refused: "It is an agent vault. The agents go in the repo of the code they work on, not in the vault's folder." };
+  if (isVault(picked)) {
+    return VAULT;
+  }
+  let repo: string;
+  try {
+    repo = mainCheckoutFrom(await git(['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'], picked), picked);
+  } catch (err) {
+    if (typeof (err as { code?: unknown }).code === 'string') {
+      return { refused: `Git could not be run (${message(err)}). Is it installed and on the PATH?` };
+    }
+    return {
+      refused: /not a git repository/i.test(message(err))
+        ? 'It is in no Git repository. Each worker works in a Git worktree of its own, so the agents need one: run git init there, and make a first commit.'
+        : `Git could not read it: ${message(err)}`,
+    };
+  }
+  if (isVault(repo)) {
+    return VAULT;
+  }
+  const dir = path.join(repo, AGENTS_DIR);
+  const own = path.dirname(limits.userAgents);
+  if (isInside(real(repo), real(own)) || same(real(path.dirname(dir)), real(own))) {
+    return { refused: `Agents there would be your own, for every project, and not this repo's: ${own} is Claude Code's folder for you.` };
+  }
+  // A link would take the files somewhere the confirmation doesn't name, such as the user's own agents folder.
+  const linked = [path.dirname(dir), dir].find((p) => taken(p) && !(realFolder(p) && same(real(p), path.join(real(repo), path.relative(repo, p)))));
+  if (linked) {
+    return { refused: `${linked} is a link${realFolder(linked) ? ` to ${real(linked)}` : ' to nothing'}, so the files would not go into the repo.` };
+  }
+  if (!(await gitOr(['rev-parse', '-q', '--verify', 'HEAD^{commit}'], repo))) {
+    return { refused: 'It has no commit yet, and a worker starts from one. Make a first commit there.' };
+  }
+  return { repo, dir };
+}
+
+/** What the questions start with, and what the base branch is checked against. */
+export interface RepoDefaults {
+  /** Every branch, a remote's without the remote's name. */
+  branches: ReadonlySet<string>;
+  /** `origin`'s default branch, else the one checked out; '' when there is neither. */
+  base: string;
+  /** `npm test` when package.json has a test script of its own, else ''. */
+  tests: string;
+  /** Whether the repo has a remote to push to. */
+  remote: boolean;
+}
+
+export async function repoDefaults(repo: string): Promise<RepoDefaults> {
+  const [refs, remoteList, originHead, head] = await Promise.all([
+    gitOr(['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes'], repo),
+    gitOr(['remote'], repo),
+    gitOr(['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], repo),
+    gitOr(['symbolic-ref', '-q', '--short', 'HEAD'], repo),
+  ]);
+  const lines = (out: string) => out.split(/\r?\n/).filter(Boolean);
+  // A remote's name can have a slash in it, so the longest one that fits is the remote.
+  const remotes = lines(remoteList).sort((a, b) => b.length - a.length);
+  const branches = new Set(
+    lines(refs).flatMap((ref) => {
+      if (ref.startsWith('refs/heads/')) {
+        return [ref.slice('refs/heads/'.length)];
+      }
+      const remote = remotes.find((r) => ref.startsWith(`refs/remotes/${r}/`));
+      const name = remote && ref.slice(`refs/remotes/${remote}/`.length);
+      return name && name !== 'HEAD' ? [name] : [];
+    }),
+  );
+  const base = [originHead.replace(/^origin\//, ''), head].find((b) => branches.has(b)) ?? '';
+  return { branches, base, tests: await testCommand(repo), remote: remotes.length > 0 };
+}
+
+async function testCommand(repo: string): Promise<string> {
+  try {
+    const script = JSON.parse((await fs.readFile(path.join(repo, 'package.json'), 'utf8')).replace(/^\uFEFF/, ''))?.scripts?.test;
+    // What `npm init` writes for a package with no tests.
+    return typeof script === 'string' && script.trim() && !/no test specified/i.test(script) ? 'npm test' : '';
+  } catch {
+    return '';
+  }
+}
+
+/** Why `typed` can't be the base branch, or undefined. */
+export function baseProblem(typed: string, branches: ReadonlySet<string>): string | undefined {
+  const base = typed.trim();
+  return !base ? 'The agents need a branch to start from.' : branches.has(base) ? undefined : `The repo has no branch named ${base}.`;
+}
+
+// ------------------------------------------------------------------ what will be written
+
+/** The templates' blanks. */
+export interface Blanks {
+  key: string;
+  base: string;
+  /** '' for none given. */
+  tests: string;
+}
+
+/** `template` with its blanks filled in, and LF line ends. */
+export function fillIn(template: string, blanks: Blanks): string {
+  const values: Record<string, string> = {
+    KEY: blanks.key,
+    BASE: codeSpan(blanks.base),
+    TESTS: blanks.tests ? codeSpan(blanks.tests) : "not set here. Find them in the repo's own instructions, and say what you ran.",
+  };
+  // In one pass, so a value with a blank's name in it stays as it is.
+  return template.replace(/\r\n/g, '\n').replace(/\{\{([A-Z]+)\}\}/g, (all, name: string) => values[name] ?? all);
+}
+
+export interface RoleFile {
+  role: Role;
+  path: string;
+  /** Something has its name already, and it stays as it is. */
+  exists: boolean;
+}
+
+export const roleFiles = (dir: string): RoleFile[] =>
+  ROLES.map((role) => {
+    const file = path.join(dir, `${role}.md`);
+    return { role, path: file, exists: taken(file) };
+  });
+
+/** What the confirmation says of the repo and its agents. */
+export interface RepoState {
+  files: RoleFile[];
+  /** The new files Git ignores, and where the rule for the first of them is ("`.gitignore`, line 6"). */
+  ignored: { roles: Role[]; rule?: string };
+  /** Whether the checked-out commit has agents, so that a worker's worktree has an agents folder of its own. */
+  agentsInGit: boolean;
+  /** Roles the repo already has an agent for in a file of another name. */
+  elsewhere: Array<{ role: Role; file: string }>;
+  /** Roles whose own file is there and holds no agent of that name. */
+  otherName: Role[];
+  /** The user's own agents that the new files take the place of in this repo. */
+  hides: Role[];
+}
+
+export async function repoState(repo: string, dir: string, userAgents: string): Promise<RepoState> {
+  const files = roleFiles(dir);
+  const added = files.filter((f) => !f.exists);
+  const inRepo = (f: RoleFile) => `.claude/agents/${path.basename(f.path)}`;
+  // Without -v first: with it, a rule that takes a file out again (`!worker.md`) is listed too.
+  const names = new Set(added.length ? (await gitOr(['check-ignore', '--', ...added.map(inRepo)], repo)).split(/\r?\n/) : []);
+  const ignored = added.filter((f) => names.has(inRepo(f)));
+  // `<file>:<line>:<rule><tab><path>`; the file of a rule for every repo is a full path, with a drive on Windows.
+  const [, source, line] = /^(.+?):(\d+):/.exec(ignored.length ? await gitOr(['check-ignore', '-v', '--', inRepo(ignored[0])], repo) : '') ?? [];
+  const [inGit, agents] = await Promise.all([gitOr(['ls-tree', '-r', '--name-only', 'HEAD', '--', '.claude/agents'], repo), listAgents(repo, userAgents)]);
+  const at = (f: RoleFile) => agents.filter((a) => a.name === f.role);
+  const inFile = (f: RoleFile) => at(f).some((a) => normalizePath(a.filePath) === normalizePath(f.path));
+  return {
+    files,
+    ignored: { roles: ignored.map((f) => f.role), ...(source && line ? { rule: `${source}, line ${line}` } : {}) },
+    agentsInGit: !!inGit,
+    elsewhere: files.flatMap((f) => {
+      const other = at(f).find((a) => a.scope === 'project' && normalizePath(a.filePath) !== normalizePath(f.path));
+      return other ? [{ role: f.role, file: other.filePath }] : [];
+    }),
+    otherName: files.filter((f) => f.exists && !inFile(f)).map((f) => f.role),
+    hides: added.filter((f) => at(f).some((a) => a.scope === 'user')).map((f) => f.role),
+  };
+}
+
+// ------------------------------------------------------------------ writing
+
+export interface Written {
+  added: string[];
+  /** There by now, though not when they were agreed to. */
+  kept: string[];
+  failed?: { file: string; reason: string };
+  /** Not tried, after a failure. */
+  left: string[];
+}
+
+/**
+ * Writes the roles' files in `dir`, one after another, each only if nothing has its name: one that appeared since the
+ * confirmation is kept. The first failure stops it, and a file that broke off goes again; finished ones stay.
+ */
+export async function writeRoles(dir: string, roles: readonly Role[], texts: Record<Role, string>): Promise<Written> {
+  const out: Written = { added: [], kept: [], left: [] };
+  for (const role of roles) {
+    const file = path.join(dir, `${role}.md`);
+    if (out.failed) {
+      out.left.push(file);
+      continue;
+    }
+    let handle: fs.FileHandle | undefined;
+    try {
+      await fs.mkdir(dir, { recursive: true });
+      // `wx` never writes over a file.
+      handle = await fs.open(file, 'wx');
+      await handle.writeFile(texts[role]);
+      await handle.close();
+      out.added.push(file);
+    } catch (err) {
+      if (!handle && (err as NodeJS.ErrnoException).code === 'EEXIST' && taken(file)) {
+        out.kept.push(file);
+        continue;
+      }
+      out.failed = { file, reason: message(err) };
+      if (handle) {
+        await handle.close().catch(() => undefined);
+        await fs.rm(file, { force: true }).catch(() => undefined);
+      }
+    }
+  }
+  return out;
+}
+
+/** The templates, filled in. Each must be an agent of its role's name, or nothing is written. */
+export async function roleTexts(extensionRoot: string, blanks: Blanks): Promise<Record<Role, string>> {
+  const texts = await Promise.all(
+    ROLES.map(async (role) => {
+      const text = fillIn(await fs.readFile(path.join(extensionRoot, AGENT_TEMPLATES_PATH, `${role}.md`), 'utf8'), blanks);
+      if (parseAgentFrontmatter(text)?.name !== role) {
+        throw new Error(`The template for ${role} is not an agent file.`);
+      }
+      return [role, text] as const;
+    }),
+  );
+  return Object.fromEntries(texts) as Record<Role, string>;
+}
