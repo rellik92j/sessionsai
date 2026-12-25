@@ -3259,6 +3259,19 @@ export class TranscriptPanels {
       tab.chatModePicked = true;
       tab.chatFollows = false;
     }
+    // In a worker's worktree git is asked first (SA-604), so nothing new waits between the checks below and the start.
+    const asked = tab.chat?.active || tab.waiting ? undefined : this.askRepoFirst(tab);
+    if (asked) {
+      await asked;
+      if (tab.disposed) {
+        return false;
+      }
+      if (tab.rewinding) {
+        tab.notice = REWIND_SEND_NOTICE;
+        this.postChat(tab);
+        return false;
+      }
+    }
     if (tab.waiting) {
       // Already waiting for an ended chat: this one goes after the others, with the new chat.
       tab.waiting.push(message);
@@ -3283,7 +3296,10 @@ export class TranscriptPanels {
       await this.closed(key);
       e2eRecord({ event: 'chat-send-closed', session: session.id, waited: waits, ms: Date.now() - closing });
       // A waiting message can be taken back meanwhile (the session was let go of elsewhere): it is in the box again.
-      const ok = (!waits || tab.waiting === texts) && !tab.disposed && (await this.mayStartChat(tab));
+      let ok: boolean;
+      do {
+        ok = (!waits || tab.waiting === texts) && !tab.disposed && (await this.mayStartChat(tab));
+      } while (ok && asked && this.hooks.terminalFor?.(session));
       if (waits && tab.waiting === texts) {
         tab.waiting = undefined;
         // What a notice said about the wait no longer holds.
@@ -3526,11 +3542,7 @@ export class TranscriptPanels {
         tab.keptErrors = undefined;
       }
     }
-    // The shared preview tab would otherwise be taken over by the next transcript opened.
-    if (tab.preview) {
-      this.promote(tab);
-      panelPost(tab, { type: 'promoted' });
-    }
+    this.keepTab(tab);
     return tab.chat;
   }
 
@@ -3594,6 +3606,10 @@ export class TranscriptPanels {
       tab.remoteStarting = token;
       accepted();
       this.postChat(tab);
+      const asked = this.askRepoFirst(tab);
+      if (asked) {
+        await asked;
+      }
       await this.closed(key);
       const ours = () => tab.remoteStarting === token;
       if (ours() && !tab.disposed && tab.waiting) {
@@ -3601,7 +3617,10 @@ export class TranscriptPanels {
         // chat for Remote Control, so it still shows as turning on until then.
         return false;
       }
-      const ok = ours() && !tab.disposed && (await this.mayStartChat(tab, false));
+      let ok: boolean;
+      do {
+        ok = ours() && !tab.disposed && (await this.mayStartChat(tab, false));
+      } while (ok && asked && this.hooks.terminalFor?.(tab.session));
       if (!ours()) {
         // Turned off, the tab moved to another session, or the session was let go of elsewhere (endChat), meanwhile.
         return false;
@@ -3659,9 +3678,15 @@ export class TranscriptPanels {
     // of the main session, which the rewind then cuts.
     this.refreshRunBoxes(tab.session);
     try {
-      if (!tab.chat?.active && !(await this.mayStartChat(tab))) {
-        return;
+      const gitAsked = tab.chat?.active ? undefined : this.askRepoFirst(tab);
+      if (gitAsked) {
+        await gitAsked;
       }
+      do {
+        if (tab.disposed || (!tab.chat?.active && !(await this.mayStartChat(tab)))) {
+          return;
+        }
+      } while (gitAsked && !tab.chat?.active && this.hooks.terminalFor?.(tab.session));
       if (tab.disposed) {
         return;
       }
@@ -3775,9 +3800,34 @@ export class TranscriptPanels {
   }
 
   /**
+   * What a chat waits for before the checks that its process may start (mayStartChat): in a worker's worktree git is asked
+   * about the repo's settings, which the start itself can't wait for (SA-604). Undefined in any other folder. A chat keeps
+   * its tab, so a preview tab becomes a tab of its own now: no other session takes it over meanwhile.
+   *
+   * A terminal's start may wait at the same time (askRepoFirst in extension.ts), and each could pass its checks before the
+   * other has started. So a chat that waited looks for the session's terminal once more (terminalFor) in the very step that
+   * starts its process, and with one open there does the checks again, which say so.
+   */
+  private askRepoFirst(tab: TranscriptTab): Promise<void> | undefined {
+    const asked = isClaude(tab.session) ? this.hooks.workerSettings?.prepare(projectPath(tab.session)) : undefined;
+    if (asked) {
+      e2eRecord({ event: 'worker-settings', session: tab.session.id });
+      this.keepTab(tab);
+    }
+    return asked;
+  }
+
+  /** Makes the shared preview tab a tab of its own, which the next transcript opened does not take over. */
+  private keepTab(tab: TranscriptTab): void {
+    if (tab.preview) {
+      this.promote(tab);
+      panelPost(tab, { type: 'promoted' });
+    }
+  }
+
+  /**
    * The checks before a chat process starts on the session. `terminalToast`: false when the caller says itself that
-   * the session is open in a terminal (Remote Control's tab notice), so the user is not told twice. In a worker's worktree
-   * it then waits for what its repo's settings need from git, since the start itself can't (SA-604).
+   * the session is open in a terminal (Remote Control's tab notice), so the user is not told twice.
    */
   private async mayStartChat(tab: TranscriptTab, terminalToast = true): Promise<boolean> {
     // In an e2e run each step that can wait is recorded as it starts, so a send that never comes back shows the step it
@@ -3787,11 +3837,6 @@ export class TranscriptPanels {
       e2eRecord({ event: 'may-start-chat', session: tab.session.id, phase, ms: Date.now() - started, ...extra });
     step('start');
     const result = await this.startChecks(tab, terminalToast, step);
-    const settings = result.ok && isClaude(tab.session) ? this.hooks.workerSettings?.prepare(projectPath(tab.session)) : undefined;
-    if (settings) {
-      step('worker-settings');
-      await settings;
-    }
     step('end', { ok: result.ok, why: result.why });
     return result.ok;
   }

@@ -831,6 +831,10 @@ export class KeepWarm {
     }
     if (prepared) {
       await prepared;
+      if (!e.active) {
+        // Stopped after the claim was made: halt() has taken it back.
+        return;
+      }
     }
     // The claim took COORD_MS. If anything changed meanwhile (a real turn, a writer, the time left), let the
     // schedule decide again, from the start.

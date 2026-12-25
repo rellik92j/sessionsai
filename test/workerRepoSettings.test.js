@@ -129,6 +129,28 @@ test('a folder in no worktree Start a Worker made is given nothing, asks git not
   assert.deepEqual([calls.git, calls.warn, calls.log], [[], [], []]);
 });
 
+test("in a worker's worktree inside another one, the inner one's repo counts, in whichever order they are recorded", async (t) => {
+  const { rec, calls, state, settings, given } = setup(t);
+  // A worker started in a clone that lies in an older worker's worktree.
+  const clone = made(rec.path, 'clone');
+  write(clone, 'settings.json', { permissions: { deny: ['INNER'] } });
+  const inner = worktree(clone, 'def456');
+  const sub = path.join(inner.path, 'src');
+  fs.mkdirSync(sub);
+  for (const records of [[rec, inner], [inner, rec]]) {
+    state.records = records;
+    for (const [folder, wanted] of [[inner.path, { permissions: { deny: ['INNER'] } }], [sub, { permissions: { deny: ['INNER'] } }], [rec.path, BOTH], [clone, undefined]]) {
+      await settings.prepare(folder);
+      assert.deepEqual(given(folder), wanted, folder);
+    }
+  }
+  assert.deepEqual(calls.warn, []);
+  // The outer one's settings are not given in place of the inner's when those can't be told.
+  fs.renameSync(path.join(clone, '.git'), path.join(clone, 'gone'));
+  assert.equal(given(inner.path), undefined);
+  assert.equal(calls.warn.length, 1);
+});
+
 test('another repo put at the same path never gets the settings, and that is said once', async (t) => {
   const { root, rec, calls, settings, given } = setup(t);
   fs.rmSync(rec.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

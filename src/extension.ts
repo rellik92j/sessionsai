@@ -649,6 +649,19 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   /**
+   * What a start of `session`'s Claude Code in a terminal waits for before it checks that nothing else has the session: in
+   * a worker's worktree git is asked about the repo's settings (SA-604), so nothing new waits between those checks and the
+   * start. Undefined in any other folder, and with the session's terminal open, which is only brought forward.
+   *
+   * Starts that wait at the same time go on side by side, a chat's too (chatSend), and each may pass the checks before
+   * another has started. So one that waited looks once more, with takenMeanwhile, in the very step that opens its terminal
+   * and puts it in sessionTerminals; if the session is taken, it starts over and finds what has it.
+   */
+  const askRepoFirst = (session: SessionInfo): Promise<void> | undefined =>
+    isClaude(session) && !openTerminal(session) ? workerSettings.prepare(existingFolder(session)) : undefined;
+  const takenMeanwhile = (session: SessionInfo): boolean => !!openTerminal(session) || transcripts.chatHolds(session);
+
+  /**
    * Commands receive a SessionInfo (from the transcript page or quick pick), a webview context
    * object with a sessionId (right-click in the sidebar), or nothing (command palette).
    */
@@ -1027,6 +1040,10 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     // Only the agent vault server's file is more than fixed text on Resume's line.
     const other = vault.fileFolder() !== undefined && typedThroughOther(isClaude(session) ? 'claude' : 'copilot', existingFolder(session));
+    const asked = askRepoFirst(session);
+    if (asked) {
+      await asked;
+    }
     if (!(await freeFromChat(session, true, view))) {
       return false;
     }
@@ -1049,12 +1066,9 @@ export function activate(context: vscode.ExtensionContext): void {
     // The files whose paths are typed into the shell too: the agent vault server's config (SA-430), and the repo's settings
     // in a worker's worktree (SA-604). Copy Resume Command gets neither: a copied line runs with the user's own config.
     const given = await resumeLine(session, cwd, other);
-    // A second click may have opened one while git was asked.
-    const meanwhile = openTerminal(session);
-    if (meanwhile) {
+    if (asked && takenMeanwhile(session)) {
       given?.settings?.holdFor(undefined);
-      meanwhile.show();
-      return true;
+      return resume(session, message, liveChecked, view);
     }
     const terminal = vscode.window.createTerminal({
       ...claudeTerminalOptions(
@@ -1112,7 +1126,7 @@ export function activate(context: vscode.ExtensionContext): void {
     session: SessionInfo,
     cwd: string | undefined,
     other: boolean,
-  ): Promise<{ line: string; options?: Pick<vscode.TerminalOptions, 'env'>; settings?: Awaited<ReturnType<typeof terminalSettings>> } | undefined> => {
+  ): Promise<{ line: string; options?: Pick<vscode.TerminalOptions, 'env'>; settings?: ReturnType<typeof terminalSettings> } | undefined> => {
     const claude = isClaude(session);
     if (!claude && sourceOf(session) !== 'copilot-cli') {
       return undefined;
@@ -1125,9 +1139,9 @@ export function activate(context: vscode.ExtensionContext): void {
       const command = config().get<string>('copilotCommand', 'copilot') || 'copilot';
       return file && { line: copilotResumeLineWithConfig(command, file.path, session.id), options: copilotTerminalEnv(file) };
     }
-    const settings = await terminalSettings(cwd, (p) => {
+    const settings = terminalSettings(cwd, (p) => {
       const unsafe = unsafeShellPath(p, undefined, typedThroughOther('claude', cwd));
-      return unsafe === undefined ? undefined : `its file's path, ${p}, has ${shownCharacter(unsafe)}, which a shell could act on`;
+      return unsafe === undefined ? undefined : `the folder of its file, ${path.dirname(p)}, has ${shownCharacter(unsafe)}, which a shell could act on`;
     });
     if (!file && !settings.args.length) {
       settings.holdFor(undefined);
@@ -1205,14 +1219,15 @@ export function activate(context: vscode.ExtensionContext): void {
    * written, or before anything is made when the name or message cannot go with the setting (claudeStartRefusal): a
    * handoff is only known by now. The same when claudeShell, the last check, throws. The file is left in the temporary
    * folder, as Copilot CLI's are. `open` spreads what it is given after claudeTerminalOptions, since it may name the
-   * folder. `cwd` is the folder the terminal opens in otherwise.
+   * folder; it gives 'taken' instead of a terminal when it opened none (takenMeanwhile). `cwd` is the folder the terminal
+   * opens in otherwise.
    */
-  const claudeTerminal = async (
+  const claudeTerminal = async <T extends vscode.Terminal | 'taken'>(
     command: ClaudeCommand,
     start: { cwd: string | undefined; resumes?: string; name?: string; message?: string },
     args: (line: { lead: string[]; sessionId?: string; name: string; message: string }) => string[],
-    open: (shell: ClaudeShell) => vscode.Terminal,
-  ): Promise<vscode.Terminal | undefined> => {
+    open: (shell: ClaudeShell) => T,
+  ): Promise<T | undefined> => {
     let { name = '', message = '' } = start;
     const refusal = claudeRefusal(command, { name, message });
     if (refusal) {
@@ -1243,7 +1258,13 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }
     const vaultArgs = await vaultTerminalArgs(command, start.resumes);
-    const settings = await terminalSettings(command.cwd ?? start.cwd, (p) => pathRefusal(command, p));
+    const folder = command.cwd ?? start.cwd;
+    // A session continued has waited for this before its checks (askRepoFirst). Nothing else can have a new one.
+    const asked = start.resumes ? undefined : workerSettings.prepare(folder);
+    if (asked) {
+      await asked;
+    }
+    const settings = terminalSettings(folder, (p) => pathRefusal(command, p));
     // `--mcp-config` is variadic, so `--settings` (one value) follows it before any other option, never the prompt.
     const line = args({ lead: [...vaultArgs.lead, ...settings.args, ...added], sessionId: vaultArgs.sessionId, name, message });
     let shell: ClaudeShell;
@@ -1255,25 +1276,24 @@ export function activate(context: vscode.ExtensionContext): void {
       vscode.window.showErrorMessage((err as Error).message);
       return undefined;
     }
-    let terminal: vscode.Terminal | undefined;
+    let opened: T | undefined;
     try {
-      terminal = open(shell);
-      return terminal;
+      opened = open(shell);
+      return opened;
     } finally {
-      settings.holdFor(terminal);
+      settings.holdFor(opened === 'taken' ? undefined : opened);
     }
   };
 
   /**
    * `--settings <file>` for a Claude Code terminal in `cwd`, a worker's worktree (SA-604), or [] in any other folder and
-   * when `refuse` says the file's path can't be on its line. `holdFor` keeps the file until the terminal closes, or lets go
-   * of it at once when none opened.
+   * when `refuse` says the file's path can't be on its line. What git said must have been waited for by now. `holdFor`
+   * keeps the file until the terminal closes, or lets go of it at once when none opened.
    */
-  const terminalSettings = async (
+  const terminalSettings = (
     cwd: string | undefined,
     refuse: (file: string) => string | undefined,
-  ): Promise<{ args: string[]; holdFor(terminal: vscode.Terminal | undefined): void }> => {
-    await workerSettings.prepare(cwd);
+  ): { args: string[]; holdFor(terminal: vscode.Terminal | undefined): void } => {
     const settings = workerSettings.handle(() => cwd, { terminal: true, refuse });
     const args = settings.args();
     return {
@@ -1504,6 +1524,10 @@ export function activate(context: vscode.ExtensionContext): void {
     if (isClaude(session) && !claude && !isOpen()) {
       return false;
     }
+    const asked = askRepoFirst(session);
+    if (asked) {
+      await asked;
+    }
     if (!(await freeFromChat(session))) {
       return false;
     }
@@ -1535,8 +1559,18 @@ export function activate(context: vscode.ExtensionContext): void {
         claude,
         { cwd, resumes: session.id, message },
         (l) => claudeResumeArgs(session.id, overrides, l.message, l.lead),
-        (shell) => resumeTerminal(session, cwd, shell),
+        (shell) => {
+          if (asked && takenMeanwhile(session)) {
+            return 'taken';
+          }
+          const made = resumeTerminal(session, cwd, shell);
+          sessionTerminals.set(key, made);
+          return made;
+        },
       );
+      if (opened === 'taken') {
+        return resumeWithMessage(session, message, overrides, liveChecked);
+      }
       if (!opened) {
         return false;
       }
@@ -1578,10 +1612,10 @@ export function activate(context: vscode.ExtensionContext): void {
         ...copilotTerminalEnv(vaultFile),
       });
       terminal.sendText(`${copilot.command} ${args.join(' ')}`);
+      sessionTerminals.set(key, terminal);
     } else {
       return false;
     }
-    sessionTerminals.set(key, terminal);
     terminal.show();
     return true;
   };
@@ -1615,6 +1649,13 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     // Copilot CLI's line has only fixed text but for the agent vault server's file.
     const other = !claude && vault.fileFolder() !== undefined && typedThroughOther('copilot', existingFolder(session));
+    const asked = askRepoFirst(session);
+    if (asked) {
+      await asked;
+      if (openTerminal(session)) {
+        return continueInTerminal(session, overrides, transcript);
+      }
+    }
     if (!(await freeFromChat(session, false))) {
       return undefined;
     }
@@ -1626,10 +1667,16 @@ export function activate(context: vscode.ExtensionContext): void {
     // Copilot CLI gets the model only when the tab has one picked, and only an id that is safe on a command line
     // (copilotTerminalArgs); it has no effort to pass yet.
     // Where the transcript is now, after any question above: an editor terminal goes in the group beside it (SA-219);
-    // with terminalLocation `panel` it goes in the panel. One that a second click opened meanwhile is used as it is.
-    const open = (shell: Pick<vscode.TerminalOptions, 'shellPath' | 'shellArgs' | 'cwd' | 'env'>) =>
-      openTerminal(session) ?? resumeTerminal(session, cwd, shell, besideTranscript(transcript?.()));
-    let terminal: vscode.Terminal | undefined;
+    // with terminalLocation `panel` it goes in the panel.
+    const open = (shell: Pick<vscode.TerminalOptions, 'shellPath' | 'shellArgs' | 'cwd' | 'env'>) => {
+      if (asked && takenMeanwhile(session)) {
+        return 'taken' as const;
+      }
+      const made = resumeTerminal(session, cwd, shell, besideTranscript(transcript?.()));
+      sessionTerminals.set(sessionKey(session), made);
+      return made;
+    };
+    let terminal: vscode.Terminal | 'taken' | undefined;
     if (command) {
       terminal = await claudeTerminal(command, { cwd, resumes: session.id }, (l) => claudeResumeArgs(session.id, overrides, undefined, l.lead), open);
     } else {
@@ -1637,11 +1684,13 @@ export function activate(context: vscode.ExtensionContext): void {
       const lead = await vaultCopilotTerminal(session.id, other);
       terminal = open({ shellPath, shellArgs: [...shellArgs, ...lead.args, ...copilotTerminalArgs(session.id, overrides.model)], ...lead.options });
     }
+    if (terminal === 'taken') {
+      return continueInTerminal(session, overrides, transcript);
+    }
     if (!terminal) {
       return undefined;
     }
     const opened = terminal;
-    sessionTerminals.set(sessionKey(session), terminal);
     terminal.show();
     // A show() made before the new terminal is ready leaves the keyboard in the transcript, whose menu was just used, so
     // it is shown again once its process has started (SA-219).

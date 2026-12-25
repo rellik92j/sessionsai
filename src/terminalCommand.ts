@@ -523,10 +523,10 @@ export function claudeShell(command: ClaudeCommand, args: readonly string[], pla
  */
 export function pathRefusal(command: ClaudeCommand, p: string): string | undefined {
   if (command.kind !== 'script') {
-    return command.unfilled !== undefined && needsQuotingHere(p) ? `its file's path, ${p}, can't be on a command line with ${command.unfilled.variable} in the claudeCommand setting` : undefined;
+    return command.unfilled !== undefined && needsQuotingHere(p) ? `the folder of its file, ${path.dirname(p)}, can't be on a command line with ${command.unfilled.variable} in the claudeCommand setting` : undefined;
   }
   const ch = unsafeInScript(p, command.other && 'path');
-  return ch === undefined ? undefined : `its file's path, ${p}, has ${shownCharacter(ch)}, which the Windows command prompt could act on`;
+  return ch === undefined ? undefined : `the folder of its file, ${path.dirname(p)}, has ${shownCharacter(ch)}, which the Windows command prompt could act on`;
 }
 
 /** The paths a script's command line starts with: the script itself, and one the setting has cmd.exe run. */

@@ -15993,7 +15993,7 @@ setInterval(() => {}, 1000);
       'Send as a new session in Chat here': (s) => chat(undefined, () => state.commands['claudeSessions.sendMessage'](s, 'Go on', 'chat-here', 'handoff', false)),
       'one-click Continue in New Session': (s) => chat(undefined, () => state.commands['claudeSessions.continueInNewSession'](s)),
     };
-    await body({ state, git, rec, first, worker, other, ways, warnings, logged, spawned, open, dotClaude, storage: path.join(f.storage, 'worker-settings') });
+    await body({ vscode, state, git, rec, first, worker, other, ways, warnings, logged, spawned, open, dotClaude, storage: path.join(f.storage, 'worker-settings') });
   } finally {
     await deactivateBundle();
     cp.spawn = realSpawn;
@@ -16070,16 +16070,174 @@ test("a worker's session gets its repo's settings from every place that continue
 });
 
 test("a storage path a shell could act on leaves a worker's settings off Resume's typed line, says so once, and still resumes (SA-604)", async () => {
-  await withContinuedWorker('st$x', async ({ worker, ways, warnings }) => {
+  await withContinuedWorker('st$x', async ({ worker, ways, warnings, dotClaude }) => {
     const args = await ways.Resume(worker);
     assert.deepEqual(args.slice(-2), ['--resume', 'bbbb-6040']);
     assert.ok(!args.includes('--settings'), args.join(' '));
     await ways.Resume(worker);
+    // Other settings go in a file with another name, in the same folder.
+    fs.writeFileSync(path.join(dotClaude, 'settings.json'), JSON.stringify({ permissions: { ask: ['Bash(synthetic-second *)'] } }));
+    await ways.Resume(worker);
     const said = warnings.filter((w) => /could not be passed/.test(w));
     assert.equal(said.length, 1, warnings.join(' | '));
-    assert.match(said[0], /its file's path, .*st\$x.*, has .*, which a shell could act on/);
+    assert.match(said[0], /the folder of its file, .*st\$x.worker-settings, has .*, which a shell could act on/);
     // Nothing is typed for the others.
     assert.ok(settingsGiven(await ways['Continue in terminal'](worker)));
     assert.ok(settingsGiven(await ways['Chat here in a new tab'](worker)));
+  });
+});
+
+/**
+ * SA-604: every pair of starts of one session in a worker's worktree, where each waits for git before it looks whether
+ * something else has the session. With `during`, git's answer is held back until both have begun, so they go on side by
+ * side; with `late`, the second begins as the first gets its answer. Whichever has the session by then, the other must
+ * find it and say so, and each message must be with one of them, on the clipboard, or still in its box.
+ */
+async function startInPairs(when, wanted = () => true) {
+  await withContinuedWorker('storage', async ({ vscode, state, worker, spawned, open, warnings }) => {
+    const cp = require('child_process');
+    const realExecFile = cp.execFile;
+    const git = { asked: 0, answered: 0, held: undefined };
+    cp.execFile = (file, args, opts, done) => {
+      if (file !== 'git' || !(args.includes('index.lock') || args.includes('ls-files'))) {
+        return realExecFile(file, args, opts, done);
+      }
+      // Answered here, as git would: about where its lock would be, then that it tracks no settings.local.json.
+      const lock = args.includes('index.lock');
+      git.asked += lock ? 0.5 : 0;
+      const answer = () =>
+        setTimeout(() => {
+          git.answered += lock ? 0 : 0.5;
+          done(null, lock ? path.join(opts.cwd, 'no-such-index.lock') : '', '');
+        }, when === 'late' ? 30 : 5);
+      return git.held ? void git.held.push(answer) : void answer();
+    };
+    const spawn = cp.spawn;
+    cp.spawn = (...args) => {
+      const child = spawn(...args);
+      if (child.args) {
+        child.wrote = '';
+        const write = child.stdin.write;
+        child.stdin.write = (text, ...rest) => ((child.wrote += text), write.call(child.stdin, text, ...rest));
+      }
+      return child;
+    };
+    const copied = [];
+    vscode.env.clipboard.writeText = async (text) => void copied.push(text);
+    const starts = {
+      'Chat here': { says: 'in chat', go: (panel, text) => panel.onMessage({ command: 'chatSend', text }) },
+      'Remote Control': { go: (panel) => panel.onMessage({ command: 'chatRemote', on: true }) },
+      Rewind: { endless: true, go: (panel) => panel.onMessage({ command: 'chatRewind', uuid: 'bbbb-6040-1', prompt: 'A session', images: [] }) },
+      Resume: { terminal: true, go: () => state.commands['claudeSessions.resume'](worker) },
+      Send: { terminal: true, says: 'to a terminal', go: (_, text) => state.commands['claudeSessions.sendMessage'](worker, text, 'claude', 'same', false) },
+      'Continue in terminal': { terminal: true, go: (panel) => panel.onMessage({ command: 'chatToTerminal' }) },
+    };
+    const wrong = [];
+    try {
+      for (const [first, a] of Object.entries(starts)) {
+        for (const [second, b] of Object.entries(starts)) {
+          if (!wanted(a, b)) {
+            continue;
+          }
+          const pair = `${first}, then ${second}`;
+          const panel = await open(worker);
+          const posts = [];
+          panel.webview.postMessage = async (m) => posts.push(m);
+          const [asked, answered, before] = [git.asked, git.answered, spawned.length];
+          for (const list of [state.terminals, copied, warnings, state.infos]) list.length = 0;
+          const chats = () => spawned.slice(before);
+          const running = () => chats().filter((c) => c.exitCode === null && c.signalCode === null);
+          git.held = [];
+          const begun = [a.go(panel, 'The first message')];
+          await waitFor(() => git.asked > asked, `${pair}: git to be asked`);
+          if (when === 'during') {
+            begun.push(b.go(panel, 'The second message'));
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const held = git.held;
+          git.held = undefined;
+          held.forEach((run) => run());
+          if (when === 'late') {
+            await waitFor(() => git.answered > answered, `${pair}: git to answer`);
+            begun.push(b.go(panel, 'The second message'));
+          }
+          // A rewind waits for its process, which never answers it, until the chat ends.
+          const started = () => running().length + state.terminals.length > 0;
+          const results = await Promise.all(begun.map((p, i) => ([a, b][i].endless ? Promise.race([p, waitFor(started, `${pair}: a process`)]) : p)));
+          await new Promise((r) => setTimeout(r, 30));
+          // A message for a chat that is replying is written once the reply has ended.
+          const queued = () => a.says === 'in chat' && b.says === 'in chat' && !chats()[0].wrote.includes('The second message');
+          await waitFor(() => !queued(), `${pair}: the second message to be sent`);
+
+          const terminals = state.terminals.filter((t) => t.terminal.exitStatus === undefined);
+          if (terminals.length + running().length !== 1) {
+            wrong.push(`${pair}: ${terminals.length} terminals and ${running().length} chats on one session`);
+          }
+          [a, b].forEach(({ says }, i) => {
+            const text = ['The first message', 'The second message'][i];
+            const at = [
+              ...chats().filter((c) => c.wrote.includes(text)).map(() => 'chat'),
+              ...state.terminals.filter((t) => t.shellArgs?.includes(text)).map(() => 'terminal'),
+              ...copied.filter((c) => c === text).map(() => 'clipboard'),
+              ...(says === 'in chat' && posts.some((m) => m.type === 'sendFailed') ? ['its box'] : []),
+              ...(says === 'to a terminal' && results[i] === false ? ['its box'] : []),
+            ];
+            if (says && at.length !== 1) {
+              wrong.push(`${pair}: "${text}" is ${at.length ? `in ${at.join(' and ')}` : 'nowhere'}`);
+            }
+          });
+          const told = [...warnings, ...posts.map((m) => JSON.stringify(m))].join('\n');
+          const finds = terminals.length
+            ? a.terminal && b.terminal
+              ? terminals[0].shown > 1
+              : chats().length > 0 || /open in a terminal/.test(told)
+            : !a.terminal && !b.terminal || /is being chatted with|is still replying/.test(told);
+          if (!finds) {
+            wrong.push(`${pair}: one says nothing of the other`);
+          }
+          for (const t of terminals) state.closeTerminal(t.terminal, { code: 0 });
+          running().forEach((c) => c.kill());
+          await panel.onMessage({ command: 'chatEnd' });
+          await waitFor(() => running().length === 0, `${pair}: the chat to end`);
+          await Promise.all(begun);
+          panel.dispose();
+        }
+      }
+      assert.deepEqual(wrong, []);
+    } finally {
+      cp.execFile = realExecFile;
+      cp.spawn = spawn;
+    }
+  });
+}
+
+test("a start of a worker's session while a chat with it waits for git puts one process on it, and no message is lost or sent twice (SA-604)", () => startInPairs('during', (a) => !a.terminal));
+
+test("a start of a worker's session while a terminal for it waits for git puts one process on it, and no message is lost or sent twice (SA-604)", () => startInPairs('during', (a) => a.terminal));
+
+// Two starts in one tab share its chat, which the first of these covers.
+test("a start of a worker's session that begins as another gets git's answer puts one process on it, and no message is lost or sent twice (SA-604)", () => startInPairs('late', (a, b) => a.terminal || b.terminal));
+
+test("a message sent from the preview tab of a worker's session goes to that session when another one is opened while git is asked (SA-604)", async () => {
+  await withContinuedWorker('storage', async ({ state, worker, other, spawned, open, rec }) => {
+    const cp = require('child_process');
+    const realExecFile = cp.execFile;
+    const held = [];
+    try {
+      state.config.reuseTranscriptTab = true;
+      const panel = await open(worker);
+      cp.execFile = (file, ...rest) => (file === 'git' ? void held.push(() => realExecFile(file, ...rest)) : realExecFile(file, ...rest));
+      const sent = panel.onMessage({ command: 'chatSend', text: 'Go on' });
+      await waitFor(() => held.length > 0, 'git to be asked');
+      const second = await open(other);
+      cp.execFile = realExecFile;
+      held.forEach((run) => run());
+      await sent;
+      assert.notEqual(second, panel, 'the other session has a tab of its own');
+      assert.deepEqual(spawned.map((c) => [c.cwd.toLowerCase(), c.args[c.args.indexOf('--resume') + 1]]), [[rec.path.toLowerCase(), 'bbbb-6040']]);
+    } finally {
+      cp.execFile = realExecFile;
+      spawned.forEach((c) => c.kill());
+    }
   });
 });

@@ -587,6 +587,13 @@ which asks Git, then makes its arguments with a `handle`, which reads the files 
 SessionsAI recorded when it made it, and its `.git` must still lead to the recorded repo, since a folder at that path could by
 now be another repo's. When the settings can't be passed, the session starts without them and a warning says so once.
 
+**The wait for Git comes before the checks that nothing else has the session.** Two processes on one session fork its log, so
+nothing new may wait between those checks and the start. Starts that wait at the same time also go on side by side, and each
+can pass the checks before another has started. So a start that waited looks once more in the very step that opens its
+terminal or starts its chat (`takenMeanwhile` in `src/extension.ts`, `terminalFor` in `src/transcriptPanel.ts`). If the
+session is taken by then, the start begins again and finds the other one, as a later click would. A new way to continue a
+session must do the same. The tests `… puts one process on it …` in `test/activation.test.js` run every pair.
+
 It works in three steps: `__proto__` keys go from both files, each file is filtered, and the merged JSON is checked against
 the same rules (`overreach`), with the user's own `settings.local.json` as the only source for what only that file can
 give. If the check finds anything, only `ask` and `deny` rules and hooks are passed. So a new rule belongs in the tables or in

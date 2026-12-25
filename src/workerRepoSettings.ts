@@ -75,8 +75,8 @@ export class WorkerRepoSettings {
   constructor(private readonly deps: WorkerRepoSettingsDeps) {}
 
   /**
-   * To be awaited just before a start in `folder`: asks git what only git can say. Undefined, at once, for a folder that is
-   * in no worker's worktree. Starts at the same time share one question.
+   * To be awaited before a start in `folder` checks that nothing else has the session: asks git what only git can say.
+   * Undefined, at once, for a folder that is in no worker's worktree. Starts at the same time share one question.
    */
   prepare(folder: string | undefined): Promise<void> | undefined {
     const at = folder === undefined ? undefined : this.worktreeOf(folder);
@@ -138,9 +138,10 @@ export class WorkerRepoSettings {
   }
 
   /**
-   * The record of the worker's worktree `folder` is in, or undefined. `problem`: it is recorded, but its `.git` no longer
-   * leads to the recorded repo, or that is gone. Real folders are compared, so a link in the worktree that leads out of it
-   * is not in it. Read from disk, with no git process, since some starts can't wait for one.
+   * The record of the worker's worktree `folder` is in, or undefined; of two with one inside the other, the inner one's.
+   * `problem`: it is recorded, but its `.git` no longer leads to the recorded repo, or that is gone. Real folders are
+   * compared, so a link in the worktree that leads out of it is not in it. Read from disk, with no git process, since some
+   * starts can't wait for one.
    */
   private worktreeOf(folder: string): { rec: WorkerWorktreeRecord; problem?: Problem } | undefined {
     const d = this.deps;
@@ -149,22 +150,27 @@ export class WorkerRepoSettings {
     if (at === undefined) {
       return undefined;
     }
+    let inner: { rec: WorkerWorktreeRecord; root: string } | undefined;
     for (const rec of recs) {
       const root = d.realFolder(rec.path);
-      if (root === undefined || !isInside(at, root)) {
-        continue;
+      // All of them have `at` in them, so the longer path is the one inside the other.
+      if (root !== undefined && isInside(at, root) && root.length > (inner?.root.length ?? 0)) {
+        inner = { rec, root };
       }
-      for (let dir = at; !samePath(dir, root); dir = path.dirname(dir)) {
-        if (d.isThere(path.join(dir, '.git'))) {
-          return undefined;
-        }
-      }
-      const [ours, theirs] = [this.commonGitDir(rec.path), this.commonGitDir(rec.repo)];
-      return ours !== undefined && theirs !== undefined && samePath(ours, theirs)
-        ? { rec }
-        : { rec, problem: { of: rec.repo, why: `that folder is no longer a worktree of ${rec.repo}` } };
     }
-    return undefined;
+    if (!inner) {
+      return undefined;
+    }
+    const { rec, root } = inner;
+    for (let dir = at; !samePath(dir, root); dir = path.dirname(dir)) {
+      if (d.isThere(path.join(dir, '.git'))) {
+        return undefined;
+      }
+    }
+    const [ours, theirs] = [this.commonGitDir(rec.path), this.commonGitDir(rec.repo)];
+    return ours !== undefined && theirs !== undefined && samePath(ours, theirs)
+      ? { rec }
+      : { rec, problem: { of: rec.repo, why: `that folder is no longer a worktree of ${rec.repo}` } };
   }
 
   /** The git folder that `dir`, a checkout, shares with the other worktrees of its repo; undefined when it can't be told. */
