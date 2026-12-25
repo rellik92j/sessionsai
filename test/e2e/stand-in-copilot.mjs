@@ -515,7 +515,8 @@ async function runtimeMain() {
       note('permission-asked', { kind, requestId, session: sid });
       event('permission.requested', { requestId, permissionRequest: { kind, ...extra } });
     }).then((answer) => {
-      event('permission.completed', { requestId: answer.requestId, toolCallId: extra.toolCallId, result: { kind: COMPLETED[answer.kind] ?? answer.kind } });
+      const { kind: said, feedback } = answer;
+      event('permission.completed', { requestId: answer.requestId, toolCallId: extra.toolCallId, result: { kind: COMPLETED[said] ?? said, ...(feedback ? { feedback } : {}) } });
       return answer;
     });
   /** What permission.completed says of each answer. */
@@ -534,7 +535,9 @@ async function runtimeMain() {
     if (allowed) {
       complete({ success: true, result: { content: done() } });
     } else if (answer.kind === 'reject') {
-      complete({ success: false, error: { message: `The user rejected this tool call.${answer.feedback ? ` User feedback: ${answer.feedback}` : ''}`, code: 'rejected' } });
+      // As 1.0.123 does: `denied` with feedback, and the turn goes on; `rejected` with none, and it ends.
+      const { feedback } = answer;
+      complete({ success: false, error: { message: `The user rejected this tool call.${feedback ? ` User feedback: ${feedback}` : ''}`, code: feedback ? 'denied' : 'rejected' } });
     } else {
       complete({ success: false, error: { message: 'Permission denied and could not request permission from user.', code: 'denied' } });
     }
@@ -631,11 +634,14 @@ async function runtimeMain() {
       const name = `stand-in-notes-${sid}.txt`;
       const fileName = path.join(process.cwd(), name);
       writeFileSync(fileName, NOTES_BEFORE);
+      // 1.0.123's diff has the whole path, with forward slashes.
+      const spelled = fileName.replace(/\\/g, '/').replace(/^\//, '');
       const patch = `*** Begin Patch\n*** Update File: ${name}\n@@\n-helo world\n+hello world\n*** End Patch\n`;
       const request = {
-        intention: 'Fix a typo in the notes',
+        intention: 'Update file',
         fileName,
-        diff: `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1,3 +1,3 @@\n alpha\n-helo world\n+hello world\n omega\n`,
+        diff: `\ndiff --git a/${spelled} b/${spelled}\nindex 0000000..0000000 100644\n--- a/${spelled}\n+++ b/${spelled}\n@@ -1,4 +1,4 @@\n alpha\n-helo world\n+hello world\n omega\n \n`,
+        newFileContents: NOTES_AFTER,
         canOfferSessionApproval: true,
         fileEdits: [{ before: { path: fileName, content: NOTES_BEFORE }, after: { path: fileName, content: NOTES_AFTER } }],
       };

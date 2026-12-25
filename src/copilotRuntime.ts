@@ -5,6 +5,7 @@
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
 import { ChatChild } from './claudeChat';
+import { diffPaths } from './diffPaths';
 
 /**
  * The runtime protocol versions Chat here has been tested with (`connect` reports one). Copilot CLI 1.0.116 to 1.0.123
@@ -287,6 +288,8 @@ export interface PermissionAsk {
   fileName?: unknown;
   /** A write's files, `{ before?, after? }` each, of `{ path, content }`: one side missing for a new or deleted file. */
   fileEdits?: unknown;
+  /** A write's unified diff, whose headers name its files too. */
+  diff?: unknown;
   possiblePaths?: unknown;
   managedApprovalRequired?: unknown;
   /** The tool asks to run this outside its sandbox (or, permissive, with the sandbox not blocking). */
@@ -327,15 +330,45 @@ export function wireAnswer(kind: unknown, answer: PermissionAnswer): Record<stri
   return { ...answer };
 }
 
-/** Every path a write request names: its `fileName`, and both sides of each of its `fileEdits` (a move has two). */
-export function writePaths(ask: PermissionAsk): string[] {
-  const paths: unknown[] = [ask.fileName];
-  for (const e of Array.isArray(ask.fileEdits) ? ask.fileEdits : []) {
-    for (const side of [e?.before, e?.after]) {
-      paths.push(side?.path);
+/** The files a write request changes, as far as it says. */
+export interface WriteTargets {
+  /** Every path it names, `fileName` first. */
+  paths: string[];
+  /** `paths` is all of them: `fileEdits` or the diff's headers gave the whole list. */
+  complete: boolean;
+  /** It names a file in a way not understood here, so there may be a path that `paths` lacks. */
+  unread: boolean;
+}
+
+/**
+ * Every path a write request names: its `fileName`, both sides of each of its `fileEdits` (a move has two), and its
+ * diff's headers. Copilot CLI leaves `fileEdits` out when it has no complete text to send, and then only the headers
+ * name a second file, or where a moved one comes from.
+ */
+export function writeTargets(ask: PermissionAsk): WriteTargets {
+  const names: string[] = [];
+  const add = (p: unknown): boolean => typeof p === 'string' && p.trim() !== '' && names.push(p) > 0;
+  const named = add(ask.fileName);
+  const edits = Array.isArray(ask.fileEdits) ? ask.fileEdits : [];
+  let understood = ask.fileEdits == null || Array.isArray(ask.fileEdits);
+  for (const raw of edits) {
+    const sides = [obj(raw)?.before, obj(raw)?.after].filter((s) => s != null);
+    const read = sides.map((s) => add(obj(s)?.path));
+    understood &&= read.length > 0 && read.every(Boolean);
+  }
+  const diff = diffPaths(typeof ask.diff === 'string' ? ask.diff : '', typeof ask.fileName === 'string' && ask.fileName.startsWith('/'));
+  names.push(...diff.paths);
+  // The diff spells a Windows path with forward slashes: the same file is named once.
+  const byFile = new Map<string, string>();
+  for (const p of names) {
+    const key = /^(?:[A-Za-z]:|\\\\)/.test(p) ? p.replace(/\\/g, '/').toLowerCase() : p;
+    if (!byFile.has(key)) {
+      byFile.set(key, p);
     }
   }
-  return [...new Set(paths.filter((p): p is string => typeof p === 'string' && p.trim() !== ''))];
+  const listed = understood && edits.length > 0;
+  const unread = !listed && !diff.complete && (diff.unread || !understood);
+  return { paths: [...byFile.values()], complete: named && (listed || diff.complete), unread };
 }
 
 const isPathIn = (inFolder: (p: string) => boolean) => (p: unknown) => typeof p === 'string' && p.trim() !== '' && inFolder(p);
@@ -353,7 +386,8 @@ const isPathIn = (inFolder: (p: string) => boolean) => (p: unknown) => typeof p 
  *
  * What those three do not allow is declined with `user-not-available`, which Copilot CLI records as
  * `denied-no-approval-rule-and-could-not-request-from-user` and the model carries on, as in prompt mode. URLs, hooks,
- * extensions and kinds not known here are declined in all three, as is anything policy says a person must answer. In
+ * extensions and kinds not known here are declined in all three, as is anything policy says a person must answer, and a
+ * write that names a file in a way not understood here (writeTargets): it could be one outside the folder. In
  * Ask me a person answers those, so they get a card. A request that names no kind is declined in every mode.
  */
 export function permissionAnswer(mode: string, ask: PermissionAsk, inFolder: (p: string) => boolean): PermissionAnswer | 'ask' {
@@ -373,8 +407,10 @@ export function permissionAnswer(mode: string, ask: PermissionAsk, inFolder: (p:
   switch (ask.kind) {
     case 'read':
       return inside(ask.path) ? yes : no;
-    case 'write':
-      return (mode === 'edits' || mode === 'all') && inside(ask.fileName) && writePaths(ask).every(inside) ? yes : no;
+    case 'write': {
+      const { paths, unread } = writeTargets(ask);
+      return (mode === 'edits' || mode === 'all') && inside(ask.fileName) && !unread && paths.every(inside) ? yes : no;
+    }
     case 'shell': {
       const paths = Array.isArray(ask.possiblePaths) ? ask.possiblePaths : [];
       return mode === 'all' && paths.every(inside) ? yes : no;
@@ -390,7 +426,7 @@ export function permissionAnswer(mode: string, ask: PermissionAsk, inFolder: (p:
 
 /** The first path a read, write or shell request names that is outside the session's folder, for its card. */
 export function outsidePath(ask: PermissionAsk, inFolder: (p: string) => boolean): string | undefined {
-  const paths = ask.kind === 'read' ? [ask.path] : ask.kind === 'write' ? writePaths(ask) : ask.kind === 'shell' && Array.isArray(ask.possiblePaths) ? ask.possiblePaths : [];
+  const paths = ask.kind === 'read' ? [ask.path] : ask.kind === 'write' ? writeTargets(ask).paths : ask.kind === 'shell' && Array.isArray(ask.possiblePaths) ? ask.possiblePaths : [];
   return paths.find((p): p is string => typeof p === 'string' && p.trim() !== '' && !inFolder(p));
 }
 
@@ -405,13 +441,15 @@ export interface SessionApproval {
  * could offer this itself and every one of its keys was allowed. Undefined when the card has no such button: Copilot CLI
  * does not offer it for the request (`canOfferSessionApproval`), or it is a request worth asking about each time. Those
  * are a read, a web address or an unknown kind, anything outside the session's folder, a command that writes a file by
- * redirection, reaches a web address or comes with a warning, and what policy or the sandbox wants a person to answer.
+ * redirection, reaches a web address or comes with a warning, a command or a write that does not say every path it
+ * touches, and what policy or the sandbox wants a person to answer.
  *
  * The chat keeps these itself rather than answering `approve-for-session`, so that picking another mode, or ending the
  * chat, ends them: the runtime would keep its own until it exits.
  *
  *   write        `write`: every file edit inside the folder
- *   shell        `shell:<identifier>` for each command in it (git, npm, …)
+ *   shell        `shell:<identifier>` for each command in it, as Copilot CLI names it: with its subcommand for some
+ *                (`git status`), the program alone for others (`node`), whatever that is given to run
  *   mcp          `mcp:<server>/<tool>`
  *   custom-tool  `custom-tool:<tool>`
  *   memory       `memory`
@@ -423,17 +461,19 @@ export function sessionApproval(ask: PermissionAsk, inFolder: (p: string) => boo
   const name = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
   const inside = isPathIn(inFolder);
   switch (ask.kind) {
-    case 'write':
-      return ask.canOfferSessionApproval === true && inside(ask.fileName) && writePaths(ask).every(inside) ? { keys: ['write'], text: "file edits in the session's folder" } : undefined;
+    case 'write': {
+      const { paths, complete } = writeTargets(ask);
+      return ask.canOfferSessionApproval === true && complete && paths.every(inside) ? { keys: ['write'], text: "file edits in the session's folder" } : undefined;
+    }
     case 'shell': {
       const ids = (Array.isArray(ask.commands) ? ask.commands : []).map((c) => name((c as { identifier?: unknown } | null)?.identifier));
-      const paths = Array.isArray(ask.possiblePaths) ? ask.possiblePaths : [];
+      const paths = Array.isArray(ask.possiblePaths) ? ask.possiblePaths : undefined;
       const urls = Array.isArray(ask.possibleUrls) ? ask.possibleUrls : [];
       if (
         ask.canOfferSessionApproval !== true ||
         !ids.length ||
         ids.includes(undefined) ||
-        !paths.every(inside) ||
+        !paths?.every(inside) ||
         urls.length ||
         ask.hasWriteFileRedirection === true ||
         name(ask.warning)
@@ -441,7 +481,7 @@ export function sessionApproval(ask: PermissionAsk, inFolder: (p: string) => boo
         return undefined;
       }
       const list = [...new Set(ids as string[])];
-      return { keys: list.map((id) => `shell:${id}`), text: `${list.length === 1 ? 'the command' : 'the commands'} ${list.join(', ')} in the session's folder` };
+      return { keys: list.map((id) => `shell:${id}`), text: `anything run with ${list.join(' or ')}, unless Copilot CLI spots a path outside the session's folder in it` };
     }
     case 'mcp': {
       const server = name(ask.serverName);

@@ -3,7 +3,8 @@
 // is ever approved unseen. No VS Code imports, so it can be unit-tested with plain Node.
 
 import type { CopilotCard } from './claudeChat';
-import { writePaths } from './copilotRuntime';
+import { writeTargets } from './copilotRuntime';
+import { diffPaths } from './diffPaths';
 import { escapeHtml } from './format';
 
 /** The most a card shows of one text. It scrolls, so this only guards the page against a huge one. */
@@ -32,13 +33,17 @@ function json(v: unknown): string {
   }
 }
 
-/** A unified diff without the header lines above its first hunk, which name the file the card already shows. */
+/**
+ * A unified diff without the header lines above its first hunk, when all they do is name the one file the card already
+ * shows. A move keeps them, since they say which path is which, and so does a header not understood here.
+ */
 function diffBody(diff: string): string {
   const lines = diff.replace(/\r\n/g, '\n').replace(/\n+$/, '').split('\n');
   const hunk = lines.findIndex((l) => l.startsWith('@@'));
-  const header = hunk > 0 && lines.slice(0, hunk).every((l) => /^(diff --git |index |--- |\+\+\+ |new file |deleted file |old mode |new mode |similarity |rename |=+$|$)/.test(l));
+  const header = hunk > 0 && lines.slice(0, hunk).every((l) => /^(diff --git |index |--- |\+\+\+ |(?:new|create|deleted?) file mode |old mode |new mode |=+$|$)/.test(l));
+  const { paths, unread } = diffPaths(diff);
   // With another file's header further down, every line stays: only they say which file a hunk is in.
-  return header && !lines.slice(hunk).some((l) => /^(diff --git |\+\+\+ )/.test(l)) ? lines.slice(hunk).join('\n') : lines.join('\n');
+  return header && paths.length <= 1 && !unread && !lines.slice(hunk).some((l) => /^(diff --git |\+\+\+ )/.test(l)) ? lines.slice(hunk).join('\n') : lines.join('\n');
 }
 
 function detailOf(card: CopilotCard, ask: Record<string, unknown>): string | undefined {
@@ -51,7 +56,9 @@ function detailOf(card: CopilotCard, ask: Record<string, unknown>): string | und
       const diff = diffBody(str(ask.diff) ?? '');
       const contents = !diff.trim() && str(ask.newFileContents);
       // One request can change more files than the one it names, or move one: every path it names shows.
-      return writePaths(ask).map(pathRow).join('') + (diff.trim() ? pre(diff, 'diff') : contents ? pre(contents) : card.files ? '' : warn('Copilot CLI did not say what the change is.'));
+      const { paths, unread } = writeTargets(ask);
+      const unknown = unread ? warn('Copilot CLI names a file here in a way SessionsAI does not understand, so it may change more files than these.') + json(ask.fileEdits) : '';
+      return paths.map(pathRow).join('') + unknown + (diff.trim() ? pre(diff, 'diff') : contents ? pre(contents) : card.files ? '' : warn('Copilot CLI did not say what the change is.'));
     }
     case 'shell': {
       const command = str(ask.fullCommandText);

@@ -2,6 +2,8 @@
 // version of it instead (SA-123: View diff and Edit, then allow on a Chat here card). No VS Code imports, so it can be
 // unit-tested with plain Node.
 
+import { writeTargets } from './copilotRuntime';
+
 /** The tools whose permission cards offer View diff and Edit, then allow. */
 export const DIFF_TOOLS: ReadonlySet<string> = new Set(['Edit', 'MultiEdit', 'Write']);
 
@@ -26,8 +28,9 @@ export interface FileProposal {
 /**
  * The files a Copilot CLI write request changes: its `fileEdits`, each a `before` and an `after` of `{ path, content }`,
  * one of them missing for a new or a deleted file. Copilot CLI leaves `fileEdits` out when it has no complete text (a
- * file that is not UTF-8, say); a new file may then still have `newFileContents`. None when it sent neither, or when any
- * entry has a shape not known here, so that a diff never shows less than the request would change.
+ * file that is not UTF-8, say); a new file may then still have `newFileContents`. None when it sent neither, when any
+ * entry has a shape not known here, or when the request names another file too, so that a diff never shows less than the
+ * request would change.
  */
 export function copilotFiles(ask: Record<string, unknown>): FileProposal[] | undefined {
   if (ask.kind !== 'write') {
@@ -54,7 +57,8 @@ export function copilotFiles(ask: Record<string, unknown>): FileProposal[] | und
   }
   const file = str(ask.fileName);
   const contents = str(ask.newFileContents);
-  return file?.trim() && contents !== undefined ? [{ file, after: contents }] : undefined;
+  const { paths, unread } = writeTargets(ask);
+  return file?.trim() && contents !== undefined && paths.length === 1 && !unread ? [{ file, after: contents }] : undefined;
 }
 
 /** What a Copilot CLI write would make of a file that holds `current` now (undefined when it is missing). */

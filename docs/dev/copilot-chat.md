@@ -84,27 +84,44 @@ The e2e stand-in (`test/e2e/stand-in-copilot.mjs`) speaks this protocol when sta
 In Ask me a `permission.requested` the mode does not answer itself becomes a card in the tab, the same card Claude Code's
 requests use (`PermissionPiece` with `copilot` set; its body is `src/copilotCard.ts`). A kind or a shape not known there
 shows as JSON, so nothing is approved unseen. The request shapes below come from the type files of the installed
-1.0.123 (1.0.116 has `fileEdits` and `approvedInteractively` too), not from real requests, except where it says so.
+1.0.123 (1.0.116 has `fileEdits` and `approvedInteractively` too). "Seen" marks what 1.0.123 did with real requests, on
+Windows: edits of an existing file (`test/fixtures/copilot-runtime/edit-rejected.json`) and shell commands.
 
 - **Answers.** Allow is `approve-once` with `approvedInteractively: true`. Deny is `reject` with a fixed feedback
-  (`COPILOT_DENY_FEEDBACK`), Deny with note is `reject` with the note. The runtime's own text for that is "The user
-  rejected this tool call. User feedback: …", and Copilot CLI's changelog (0.0.380) says feedback is there so that the
-  agent doesn't have to stop. **That the turn goes on has not been checked with a real request**; with no feedback it
-  ends (seen, SA-395). A `hook` request is answered `approved` or `denied-interactively-by-user`, as the CLI's own
-  terminal does (`wireAnswer`).
+  (`COPILOT_DENY_FEEDBACK`), Deny with note is `reject` with the note. The model gets it as "The user rejected this tool
+  call. User feedback: …", and **the turn goes on**: one turn went on after each of four rejections (seen). With no
+  feedback the turn ends (seen, SA-395). A `hook` request is answered `approved` or `denied-interactively-by-user`, as
+  the CLI's own terminal does (`wireAnswer`). That is the least certain answer: 1.0.123 refuses
+  `denied-interactively-by-user` for a shell request as an unknown variant (seen; it takes `approve-once`,
+  `approve-for-session`, `approve-for-location`, `reject`, `user-not-available` and `approved`), and whether it takes it
+  for a hook has not been checked. If not, the call still fails, but the note is lost.
 - **Allow for this session** is kept by the chat as keys (`sessionApproval`: `write`, `shell:<identifier>`,
   `mcp:<server>/<tool>`, …), not sent as `approve-for-session`: the runtime would keep that until it exits, past a mode
   change. Write and shell requests need `canOfferSessionApproval: true`; the other kinds have no such field. Never
   offered for a path outside the folder, a redirection, a URL, a shell `warning`, a sandbox bypass or
-  `managedApprovalRequired`.
+  `managedApprovalRequired`, nor when not every path is known: a write whose files neither `fileEdits` nor the diff's
+  headers list, or a command with no `possiblePaths` list. An identifier has the subcommand for some programs
+  (`git status`) and is the program alone for others (`node`, `Set-Content`; seen), so allowing `node` covers whatever it
+  is given to run. The folder is only checked against the `possiblePaths` Copilot CLI finds in the command.
 - **View diff** uses `fileEdits` (`{ before?: { path, content }, after?: { path, content } }` each: one side missing for a
-  new or deleted file, two paths for a move). With none, or one of a shape not known, there is no View diff.
-  `fileName` is one path of possibly several, so the folder check and the card use every path (`writePaths`).
+  new or deleted file, two paths for a move). An edit of an existing file sends both sides (seen). With none, or one of a
+  shape not known, there is no View diff, except of a new file whose `newFileContents` is there and which is the only
+  file named.
+- **The paths of a write.** `fileName` is one path of possibly several, so the folder check and the card use every path
+  (`writeTargets`): `fileName`, both sides of each `fileEdits` entry, and the diff's headers (`src/diffPaths.ts`).
+  Copilot CLI leaves `fileEdits` out when it has no complete text (a file that is not UTF-8, say), and then only the
+  headers name a second file or where a moved one comes from. 1.0.123's own diff starts with a blank line, has the whole
+  path behind `a/` and `b/` with forward slashes (`a/C:/…`), and says `index 0000000..0000000 100644` (seen); a new file
+  has `create file mode` and `--- a/dev/null` (from the binary). The other forms git writes are read too. When a file is
+  named in a way not understood, Allow edits and Allow all tools decline the write, and its card says so and shows what
+  was sent.
 - **Closing a card.** A mode picked while it waits answers it by that mode. Stop sends `session.abort`, then a bare
   `reject`. End chat rejects it with `ENDED_DENY_MESSAGE`, so the running turn can finish; a request after that is
   declined with `user-not-available`. A `permission.completed` for a waiting card closes it as answered elsewhere.
-- **In the log** a rejected call is a `tool.execution_complete` with `error.code: "rejected"` (seen for a bare `reject`),
-  which the transcript reads as declined by the user, with the note (`copilotDenial`).
+- **In the log** a call rejected with feedback is a `tool.execution_complete` with `error.code: "denied"`, the same code a
+  call no rule allows has, so only its text ("The user rejected this tool call. …") tells them apart (seen). A bare
+  `reject` has the code `rejected` (seen). The transcript reads both as declined by the user, with the note
+  (`copilotDenial`).
 
 Answers for a request id the runtime does not know all return `{ success: false }`, whatever their shape, so a probe
 without a real request cannot show which shapes it accepts.
