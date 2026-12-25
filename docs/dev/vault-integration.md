@@ -544,8 +544,22 @@ writes `templates/agents/*.md` into a repo's `.claude/agents/`.
   own reads only that one, so in a repo with agents in Git these have to be committed first (SA-594 refuses the start otherwise).
 - **No model is set,** so a role runs on the session's own: a fixed one would spend a new user's plan without asking.
 - **`tools` lists the vault's server and no other.** Inherited, a worker would get every MCP server the user has.
-- **Nothing enforces "never merge without the user's yes".** The guide says so, and gives `permissions.ask` rules to paste.
+- **Nothing in the roles enforces "never merge without the user's yes".** The guide says so, and the command then offers the rules below.
 - **Claude Code only** (user, in chat, 2026-12-24). Copilot CLI's agents are other files, with other tool names.
+
+**Rules that ask before a merge, release or publish** are offered next (SA-600, `src/vaultAgentRules.ts`), and also when the
+agents were all there already. They go in the repo's `.claude/settings.json` (user, in chat, 2026-12-24).
+
+- **Which commands:** merging and releasing with `gh` always, and publishing by what is at the repo's root, so that a repo gets
+  the few rules it can use and not all 28. `git push` is left out, since a worker has to push its branch.
+- **The file is edited as text, by insertion only,** and the result is parsed and compared before it is written. Claude Code
+  2.1.357 drops a settings file with a comment, a comma too many or nothing in it whole (`get_settings`, 2026-12-24), so such a file is
+  refused, not repaired. One with a byte order mark or CRLF line ends it reads.
+- **An `ask` rule beats an `allow` rule and asks in every mode;** in `dontAsk`, and in `claude -p` with nobody to ask, it
+  refuses. This is from Claude Code's docs (permissions and permission-modes, read 2026-12-24), not run. So is what gets past a rule,
+  such as options before the subcommand (`gh -R owner/repo pr merge`).
+- **A worker in a worktree gets them from the main checkout's file,** committed or not, through `mergeSettings` and
+  `--settings`. Its session continued later gets only what is committed (SA-604).
 
 ### 4.12 Side by side
 
