@@ -3,7 +3,7 @@
 // - Long-lived (SA-395): one `copilot --headless --no-auto-update --stdio` process per tab, Copilot CLI's SDK runtime,
 //   kept until the tab's chat ends. Each message is a `session.send` to it; the session's records come back as
 //   `session.event` notifications (src/copilotRuntime.ts). Tool permissions are asked of the chat, which answers them
-//   by the tab's mode.
+//   by the tab's mode, or in Ask me shows a card for the user to answer (SA-390).
 // - One process per message, the fallback when the runtime speaks a protocol version not tested here or does not start:
 //   `copilot --resume=<id> --output-format json --stream on`, with the message on its stdin. Its stdout is the session's
 //   own event records, one JSON object a line, ending with a `result`.
@@ -15,27 +15,38 @@
 import { randomUUID } from 'crypto';
 import * as path from 'path';
 import { AutoOnlyState, autoOnlyHolds, toolHint } from './sessionParser';
-import { ChatChild, ChatMessage, ChatStatus, ExecutableSpec, LiveChat, LivePiece, SessionChat } from './claudeChat';
+import { AllowScope, ChatChild, ChatMessage, ChatStatus, CopilotCard, ExecutableSpec, LiveChat, LivePiece, PermissionPiece, SessionChat } from './claudeChat';
 import { GROUP_KILL_GRACE_MS } from './copilotProcess';
 import { isHiddenSkillMessage, refusesModel } from './copilotCliParser';
-import { CopilotRuntime, permissionAnswer, RUNTIME_ARGS, TESTED_PROTOCOL_VERSIONS } from './copilotRuntime';
+import { CopilotRuntime, PermissionAnswer, PermissionAsk, permissionAnswer, RUNTIME_ARGS, sessionApproval, TESTED_PROTOCOL_VERSIONS } from './copilotRuntime';
+import { ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS } from './denyMessages';
 
 /**
- * What the chat's picker offers. Copilot CLI cannot ask for approval in this mode (a request with no rule is declined
- * at once, "denied-no-approval-rule-and-could-not-request-from-user"), so each mode grants tools up front:
+ * What the chat's picker offers.
+ *   ask    Ask me (SA-390): with the long-lived runtime, reads in the session's folder run, and anything else asks the
+ *          user on a card. In the one-process-per-message fallback Copilot CLI cannot ask (a request with no rule is
+ *          declined at once, "denied-no-approval-rule-and-could-not-request-from-user"), so it runs as read does.
  *   read   nothing granted: reading and searching in the session's folder still runs, edits and commands are declined
  *   edits  --allow-tool=write: file edits run as well; shell commands are still declined
  *   all    --allow-all-tools: everything runs without asking, shell commands included (paths stay limited to the folder)
  */
-export const COPILOT_MODES = ['read', 'edits', 'all'] as const;
+export const COPILOT_MODES = ['ask', 'read', 'edits', 'all'] as const;
 export type CopilotMode = (typeof COPILOT_MODES)[number];
 
 export const isCopilotMode = (v: unknown): v is CopilotMode => typeof v === 'string' && (COPILOT_MODES as readonly string[]).includes(v);
 
-/** The most restrictive mode that still lets Copilot read the session's files. */
-export const DEFAULT_COPILOT_MODE: CopilotMode = 'read';
+/** Ask me (SA-390), as Claude Code tabs start in; SA-396 is to make it a setting. */
+export const DEFAULT_COPILOT_MODE: CopilotMode = 'ask';
 
-/** The tool allowances a mode passes to Copilot CLI. */
+/**
+ * Deny on a Copilot CLI card (SA-390): the feedback sent with `reject`, which the model gets after "The user rejected
+ * this tool call. User feedback: ". A reject with no feedback would end the whole turn.
+ */
+export const COPILOT_DENY_FEEDBACK = 'Carry on without it, or ask the user if you need it.';
+/** A card still open when the user pressed Stop: the runtime is asked to abort the turn as well. */
+const COPILOT_STOP_FEEDBACK = 'The user stopped the turn before answering.';
+
+/** The tool allowances a mode passes to Copilot CLI. Ask me grants nothing up front, as read only does. */
 export function copilotModeArgs(mode: CopilotMode): string[] {
   return mode === 'all' ? ['--allow-all-tools'] : mode === 'edits' ? ['--allow-tool=write'] : [];
 }
@@ -324,9 +335,15 @@ export const COPILOT_EXECUTABLE: ExecutableSpec = {
   shims: 'shell',
 };
 
-/** What a declined tool call says in the chat, by mode: what to pick to let it run. */
-function declinedText(tool: string, mode: CopilotMode): string {
-  const next = mode === 'read' ? '"Allow edits" lets file edits run; "Allow all tools" lets commands run too' : '"Allow all tools" lets it run';
+/**
+ * What a declined tool call says in the chat, by mode: what to pick to let it run. `asks`: the turn ran on the
+ * long-lived runtime, where Ask me shows cards (SA-390), so a call declined in Ask me was one no card could show.
+ */
+function declinedText(tool: string, mode: CopilotMode, asks = false): string {
+  if (mode === 'ask' && asks) {
+    return `Declined ${tool}: Copilot CLI asked for a kind of approval the chat cannot show as a card.`;
+  }
+  const next = mode === 'read' || mode === 'ask' ? '"Allow edits" lets file edits run; "Allow all tools" lets commands run too' : '"Allow all tools" lets it run';
   return `Declined ${tool}: Copilot CLI cannot ask for approval here, and the chat's tool setting does not allow it. ${next}, from the next message.`;
 }
 
@@ -335,6 +352,34 @@ function obj(v: unknown): Record<string, unknown> | undefined {
 }
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+
+/**
+ * A write request's file before and after the change, for View diff on its card (SA-390): the `fileEdits` entry for its
+ * `fileName` (else the first with an `after`), whose `before` and `after` hold the whole text, as Copilot CLI 1.0.123
+ * sends them. A new file has no `before`. Copilot CLI leaves `fileEdits` out for a file that is not UTF-8; with
+ * `newFileContents` alone the file as it is now is read for the left side. Nothing for a request with neither.
+ */
+export function writeProposal(ask: Record<string, unknown>): { proposal?: NonNullable<CopilotCard['proposal']> } {
+  if (ask.kind !== 'write') {
+    return {};
+  }
+  const fileName = str(ask.fileName)?.trim();
+  const edits = (Array.isArray(ask.fileEdits) ? ask.fileEdits : []).map((e) => obj(e)).filter((e): e is Record<string, unknown> => !!e && !!obj(e.after));
+  const side = (e: Record<string, unknown> | undefined, k: 'before' | 'after') => {
+    const s = obj(e?.[k]);
+    const p = str(s?.path)?.trim();
+    const content = str(s?.content);
+    return p && content !== undefined ? { path: p, content } : undefined;
+  };
+  const edit = edits.find((e) => side(e, 'after')?.path === fileName) ?? edits.find((e) => side(e, 'after'));
+  const after = side(edit, 'after');
+  if (after) {
+    const before = side(edit, 'before');
+    return { proposal: { file: after.path, ...(before ? { before: before.content } : {}), after: after.content } };
+  }
+  const contents = str(ask.newFileContents);
+  return fileName && contents !== undefined ? { proposal: { file: fileName, after: contents } } : {};
+}
 
 /** The record a turn's output carries once the session has taken its message. */
 const isUserMessageRecord = (ev: unknown): boolean => obj(ev)?.type === 'user.message';
@@ -377,6 +422,10 @@ export class CopilotLive extends LiveChat {
   protected logKey = 'id';
   /** The mode of the running turn, for what a declined tool says. */
   mode: CopilotMode = DEFAULT_COPILOT_MODE;
+  /** The running turn is on the long-lived runtime, which can ask (SA-390). */
+  asks = false;
+  /** Calls the user denied on a card (SA-390): their denied result is the user's answer, not a decline to explain. */
+  private readonly userDenied = new Set<string>();
   /**
    * The model the last turn's replies came from, as Copilot CLI reported it: an `assistant.message`'s `model`, or the
    * one Auto chose (`session.auto_mode_resolved`). For the model picker's tooltip.
@@ -488,7 +537,9 @@ export class CopilotLive extends LiveChat {
           p.status = 'ok';
         } else if (error?.code === 'denied') {
           p.status = 'denied';
-          this.noteDeclined(p.name);
+          if (!this.userDenied.has(p.toolUseId ?? '')) {
+            this.noteDeclined(p.name);
+          }
         } else {
           p.status = 'failed';
         }
@@ -526,7 +577,73 @@ export class CopilotLive extends LiveChat {
     }
     const d = this.declined!;
     const names = d.tools.length > 1 ? `${d.tools.slice(0, -1).join(', ')} and ${d.tools[d.tools.length - 1]}` : d.tools[0];
-    d.piece.text = declinedText(names, this.mode);
+    d.piece.text = declinedText(names, this.mode, this.asks);
+  }
+
+  /**
+   * A permission request the user answers on a card (SA-390). Its tool row, if the call has one yet, names the tool on
+   * the card; otherwise the request's kind does. A request already carded changes nothing.
+   */
+  addCard(requestId: string, ask: Record<string, unknown>, card: CopilotCard): boolean {
+    if (this.pieces.some((p) => p.kind === 'permission' && p.requestId === requestId)) {
+      return false;
+    }
+    const toolUseId = str(ask.toolCallId);
+    const tool = toolUseId ? this.pieces.find((p) => p.kind === 'tool' && p.toolUseId === toolUseId) : undefined;
+    // The whole files go on the card's proposal, not in its input (which the card shows).
+    const { fileEdits: _edits, newFileContents: _contents, ...input } = ask;
+    this.pieces.push({
+      kind: 'permission',
+      id: this.nextId++,
+      requestId,
+      toolName: tool?.kind === 'tool' ? tool.name : card.kind,
+      input,
+      toolUseId,
+      description: str(ask.intention)?.trim() || undefined,
+      state: 'pending',
+      copilot: card,
+    });
+    return true;
+  }
+
+  /** The card for `requestId`, while it waits for an answer. */
+  pendingCard(requestId: string): PermissionPiece | undefined {
+    return this.pendingPermissions().find((c) => c.requestId === requestId);
+  }
+
+  /** Settles a card: allowed, or denied (its call then reads as the user's own deny, not a decline to explain). */
+  settleCard(card: PermissionPiece, allowed: boolean, extra: Partial<PermissionPiece> = {}): void {
+    Object.assign(card, extra);
+    card.state = allowed ? 'allowed' : 'denied';
+    if (!allowed && card.toolUseId) {
+      this.userDenied.add(card.toolUseId);
+      const tool = this.pieces.find((p) => p.kind === 'tool' && p.toolUseId === card.toolUseId);
+      if (tool?.kind === 'tool') {
+        tool.status = 'denied';
+      }
+    }
+  }
+
+  /**
+   * Whether the log has the result of the call `toolCallId` (a `tool.execution_complete` naming it), so an answered
+   * card goes once the transcript above shows the call (SA-390), as a Claude Code card does (SA-227).
+   */
+  protected resultLogged(toolCallId: string | undefined, logText: string): boolean {
+    if (!toolCallId) {
+      return false;
+    }
+    const needle = `"toolCallId":"${toolCallId}"`;
+    let at = logText.indexOf(needle);
+    while (at !== -1) {
+      const start = logText.lastIndexOf('\n', at) + 1;
+      const newline = logText.indexOf('\n', at);
+      const line = logText.slice(start, newline === -1 ? logText.length : newline);
+      if (line.includes('"type":"tool.execution_complete"')) {
+        return true;
+      }
+      at = newline === -1 ? -1 : logText.indexOf(needle, newline);
+    }
+    return false;
   }
 
   /** A new turn starts: its declined calls get a note of their own. */
@@ -591,6 +708,8 @@ export class CopilotLive extends LiveChat {
 
   /** The turn's process has exited: nothing streams any more, and what never got an id goes at the next log read. */
   endTurn(): void {
+    // A card still open can no longer be answered: the turn that asked is over.
+    this.abandonPending('The turn ended before it was answered.');
     for (const p of this.pieces) {
       if ('streaming' in p) {
         p.streaming = false;
@@ -599,7 +718,8 @@ export class CopilotLive extends LiveChat {
         // Stopped, or the process died, before the call finished.
         p.status = 'failed';
       }
-      if (p.kind !== 'notice' && p.kind !== 'permission' && !p.uuid && !(p.kind === 'user' && p.queued)) {
+      if (p.kind === 'permission' || (p.kind !== 'notice' && !p.uuid && !(p.kind === 'user' && p.queued))) {
+        // The turn's cards go at the next log read too, as a Claude Code turn's do.
         p.expire = true;
       }
     }
@@ -822,6 +942,10 @@ export class CopilotChat implements SessionChat {
   /** The running runtime turn's `session.send` has gone out; before that, Stop ends the turn without asking. */
   private rtSent = false;
   private abortTimer?: unknown;
+  /** The requests waiting on a card (SA-390), by request id: who asked, so the answer goes back to them. */
+  private readonly asked = new Map<string, { proc: RuntimeProc; sessionId: string; ask: PermissionAsk }>();
+  /** What "Allow for this session" allowed (copilotRuntime.sessionApproval keys), until the mode changes. */
+  private readonly sessionApprovals = new Set<string>();
 
   constructor(private readonly opts: CopilotChatOptions) {
     this.sessionId = opts.sessionId || undefined;
@@ -877,6 +1001,7 @@ export class CopilotChat implements SessionChat {
       modelId: this.live.reportedModel,
       finishing: (this.disposed && this.busy && (!!this.child || !!this.proc)) || undefined,
       lastTurn: this.lastTurn,
+      awaiting: this.live.pendingPermissions().length || undefined,
     };
   }
 
@@ -916,9 +1041,75 @@ export class CopilotChat implements SessionChat {
     this.pump();
   }
 
-  /** Copilot CLI asks nothing in this mode, so there is never a card to answer. */
-  answer(): boolean {
-    return false;
+  /**
+   * The user's answer to a card (SA-390), the oldest one waiting: Allow approves the call once, and with `scope`
+   * `session` (or `true`) also every later request its keys cover, until the mode changes or the chat ends (cards then
+   * waiting that they cover are allowed too). Deny rejects it with COPILOT_DENY_FEEDBACK, and the model carries on.
+   * False when the card is not the one waiting.
+   */
+  answer(requestId: string, allow: boolean, scope: AllowScope | boolean = 'once'): boolean {
+    const card = this.live.pendingPermissions()[0];
+    if (!card?.copilot || card.requestId !== requestId) {
+      return false;
+    }
+    if (!allow) {
+      this.replyCard(card, { kind: 'reject', feedback: COPILOT_DENY_FEEDBACK });
+    } else if ((scope === 'session' || scope === true) && card.copilot.session) {
+      for (const key of card.copilot.session.keys) {
+        this.sessionApprovals.add(key);
+      }
+      this.replyCard(card, { kind: 'approve-once' }, { forSession: true });
+      for (const other of this.live.pendingPermissions()) {
+        if (other.copilot?.session?.keys.every((k) => this.sessionApprovals.has(k))) {
+          this.replyCard(other, { kind: 'approve-once' }, { forSession: true });
+        }
+      }
+    } else {
+      this.replyCard(card, { kind: 'approve-once' });
+    }
+    this.opts.onChange();
+    return true;
+  }
+
+  /**
+   * Deny with note on a card (SA-390): rejected with the user's note as the feedback, which the model gets and changes
+   * course from. A note that is empty once trimmed denies as Deny does. False when the card is not the one waiting.
+   */
+  denyWithNote(requestId: string, note: unknown): boolean {
+    const card = this.live.pendingPermissions()[0];
+    if (!card?.copilot || card.requestId !== requestId) {
+      return false;
+    }
+    const text = typeof note === 'string' ? note.trim().slice(0, MAX_DENY_NOTE_CHARS) : '';
+    this.replyCard(card, { kind: 'reject', feedback: text || COPILOT_DENY_FEEDBACK }, text ? { note: text } : {});
+    this.opts.onChange();
+    return true;
+  }
+
+  /** Answers a card's request and settles the card. A runtime gone since it asked takes no answer; the card settles. */
+  private replyCard(card: PermissionPiece, result: PermissionAnswer, extra: Partial<PermissionPiece> = {}): void {
+    const asked = this.asked.get(card.requestId);
+    this.asked.delete(card.requestId);
+    this.live.settleCard(card, result.kind === 'approve-once', extra);
+    if (asked && this.proc === asked.proc) {
+      this.sendAnswer(asked.proc, asked.sessionId, card.requestId, result, card.copilot?.kind);
+    }
+  }
+
+  private sendAnswer(proc: RuntimeProc, sessionId: string, requestId: string, result: PermissionAnswer, kind: unknown): void {
+    this.opts.log(`Permission ${String(kind)} (${this.mode}): ${result.kind}`);
+    proc.rt.request('session.permissions.handlePendingPermissionRequest', { sessionId, requestId, result }).catch((err: Error) => this.opts.log(`Permission answer: ${err.message}`));
+  }
+
+  /**
+   * Answers every waiting card with `result` (Stop, the chat ending): each settles, `why` noted on it. True when any did.
+   */
+  private answerPending(result: PermissionAnswer, why: string): boolean {
+    const open = this.live.pendingPermissions().filter((c) => c.copilot);
+    for (const card of open) {
+      this.replyCard(card, result, { why });
+    }
+    return open.length > 0;
   }
 
   /**
@@ -931,6 +1122,8 @@ export class CopilotChat implements SessionChat {
       this.live.dropQueued();
       this.opts.onUnsent(dropped);
     }
+    // Cards still open are denied first (SA-390): the turn is held on them, and the abort below ends it.
+    this.answerPending({ kind: 'reject', feedback: COPILOT_STOP_FEEDBACK }, 'You stopped the turn');
     this.stopTurn();
     this.opts.onChange();
   }
@@ -970,6 +1163,20 @@ export class CopilotChat implements SessionChat {
   setMode(mode: string): void {
     if (isCopilotMode(mode) && mode !== this.mode) {
       this.mode = mode;
+      this.live.mode = mode;
+      // What "Allow for this session" allowed lasts until the mode changes, as on a Claude Code card.
+      this.sessionApprovals.clear();
+      if (mode !== 'ask') {
+        // Cards still open are answered by the new mode, as a request arriving now would be (SA-390).
+        for (const card of this.live.pendingPermissions()) {
+          const asked = this.asked.get(card.requestId);
+          if (card.copilot && asked) {
+            const result = permissionAnswer(mode, asked.ask, (p) => isInFolder(asked.proc.cwd, p));
+            const answer: PermissionAnswer = result === 'ask' ? { kind: 'user-not-available' } : result;
+            this.replyCard(card, answer, { copilot: { ...card.copilot, byMode: mode } });
+          }
+        }
+      }
       this.opts.onChange();
     }
   }
@@ -1010,6 +1217,8 @@ export class CopilotChat implements SessionChat {
       if (unsent.length) {
         this.opts.onUnsent(unsent);
       }
+      // Nobody is left to answer a card, and the running turn is held on it until it is answered (SA-390).
+      this.answerPending({ kind: 'reject', feedback: ENDED_DENY_MESSAGE }, 'The chat was ended before it was answered');
       if (this.connecting) {
         this.stopTurn();
       } else if (this.proc && !this.busy) {
@@ -1186,6 +1395,7 @@ export class CopilotChat implements SessionChat {
     this.newIdRefused = false;
     this.opts.onTurnStart?.();
     this.live.mode = this.mode;
+    this.live.asks = this.useRuntime;
     this.live.markSent();
   }
 
@@ -1794,6 +2004,8 @@ export class CopilotChat implements SessionChat {
     }
     if (ev.type === 'permission.requested') {
       this.answerPermission(sessionId ?? this.rtSession?.id, obj(ev.data));
+    } else if (ev.type === 'permission.completed') {
+      this.permissionCompleted(obj(ev.data));
     }
     if (!this.busy) {
       return;
@@ -1810,7 +2022,11 @@ export class CopilotChat implements SessionChat {
     }
   }
 
-  /** Answers a permission request by the mode the chat is in now (permissionAnswer). */
+  /**
+   * Answers a permission request by the mode the chat is in now (permissionAnswer). In Ask me it shows a card for the
+   * user instead (SA-390), unless "Allow for this session" already covers it, or the chat has ended and nobody is left
+   * to answer (declined then, as prompt mode declines).
+   */
   private answerPermission(sessionId: string | undefined, data: Record<string, unknown> | undefined): void {
     const requestId = str(data?.requestId);
     const proc = this.proc;
@@ -1818,9 +2034,43 @@ export class CopilotChat implements SessionChat {
       return;
     }
     const ask = obj(data?.permissionRequest) ?? {};
-    const result = permissionAnswer(this.mode, ask, (p) => isInFolder(proc.cwd, p));
-    this.opts.log(`Permission ${String(ask.kind)} (${this.mode}): ${result.kind}`);
-    proc.rt.request('session.permissions.handlePendingPermissionRequest', { sessionId, requestId, result }).catch((err: Error) => this.opts.log(`Permission answer: ${err.message}`));
+    const inFolder = (p: string) => isInFolder(proc.cwd, p);
+    const result = permissionAnswer(this.mode, ask, inFolder);
+    if (result !== 'ask') {
+      this.sendAnswer(proc, sessionId, requestId, result, ask.kind);
+      return;
+    }
+    const session = sessionApproval(ask, inFolder);
+    if (session?.keys.every((k) => this.sessionApprovals.has(k))) {
+      this.sendAnswer(proc, sessionId, requestId, { kind: 'approve-once' }, ask.kind);
+      return;
+    }
+    if (this.disposed) {
+      this.sendAnswer(proc, sessionId, requestId, { kind: 'user-not-available' }, ask.kind);
+      return;
+    }
+    const card: CopilotCard = { kind: String(ask.kind), ...(session ? { session } : {}), ...writeProposal(ask) };
+    if (this.live.addCard(requestId, ask, card)) {
+      this.asked.set(requestId, { proc, sessionId, ask });
+      this.opts.log(`Permission ${String(ask.kind)} (${this.mode}): asking the user`);
+      this.opts.onChange();
+    }
+  }
+
+  /**
+   * A request was settled (`permission.completed`). One whose card still waits was answered some other way than on the
+   * card (a hook, say): the card closes, saying so.
+   */
+  private permissionCompleted(data: Record<string, unknown> | undefined): void {
+    const requestId = str(data?.requestId);
+    const card = requestId ? this.live.pendingCard(requestId) : undefined;
+    if (!card || !requestId) {
+      return;
+    }
+    this.asked.delete(requestId);
+    card.state = 'cancelled';
+    card.why = 'Answered outside this chat.';
+    this.opts.onChange();
   }
 
   /** The running runtime turn has ended: idle, stopped, failed, or its process gone. */
@@ -1832,6 +2082,8 @@ export class CopilotChat implements SessionChat {
     this.abortTimer = undefined;
     this.stopping = false;
     this.rtSent = false;
+    // Cards still open go with the turn (afterTurn abandons them): nothing waits on their requests any more.
+    this.asked.clear();
     if (failed && !this.taken) {
       // Nothing was done with the message (a refused model, a failed resume): it and the waiting ones go back.
       const unsent = [...(this.inFlight !== undefined ? [this.inFlight] : []), ...this.queue.splice(0)];

@@ -287,32 +287,54 @@ export interface PermissionAsk {
   fileName?: unknown;
   possiblePaths?: unknown;
   managedApprovalRequired?: unknown;
+  /** A shell request's commands, `{ identifier, readOnly }` each. */
+  commands?: unknown;
+  /** Copilot CLI would let this request be approved for the rest of the session. */
+  canOfferSessionApproval?: unknown;
+  /** An MCP request's server, and an MCP or custom tool request's tool. */
+  serverName?: unknown;
+  toolName?: unknown;
 }
 
-/** What the chat answers a permission request with: approve once, or decline as Copilot CLI's prompt mode does. */
-export type PermissionAnswer = { kind: 'approve-once' } | { kind: 'user-not-available' };
+/**
+ * What the chat answers a permission request with: approve once; decline as Copilot CLI's prompt mode does
+ * (`user-not-available`); or, for a card the user denied (SA-390), `reject` with feedback, which the model gets as "The
+ * user rejected this tool call. User feedback: <feedback>" and carries on from. `reject` with no feedback ends the whole
+ * turn (CLI 1.0.123), so the chat never sends it without one.
+ */
+export type PermissionAnswer = { kind: 'approve-once' } | { kind: 'user-not-available' } | { kind: 'reject'; feedback: string };
+
+/** The request kinds an Ask me card can show (SA-390). Hooks, extensions and kinds not known here are declined. */
+export const CARD_KINDS: ReadonlySet<string> = new Set(['read', 'write', 'shell', 'mcp', 'custom-tool', 'memory', 'url']);
 
 /**
  * The answer a mode gives a permission request, so the long-lived chat runs tools exactly as the one-process-per-message
  * mode's flags do (copilotModeArgs). The runtime asks about every read too, even in the session's folder, which prompt
- * mode allows by rule; prompt mode never reaches outside the folder (no --allow-all-paths), so neither does this.
+ * mode allows by rule; prompt mode never reaches outside the folder (no --allow-all-paths), so neither do these modes.
  *
+ *   ask    reads inside the folder; anything else of a CARD_KINDS kind is `ask`: the user answers it on a card (SA-390)
  *   read   reads inside the folder
  *   edits  reads and file writes inside the folder (--allow-tool=write)
  *   all    those, shell commands whose paths are all inside the folder, MCP and custom tools, memory (--allow-all-tools)
  *
  * Everything else is declined with `user-not-available`, which Copilot CLI records as
- * `denied-no-approval-rule-and-could-not-request-from-user` and the model carries on, as in prompt mode. `reject` is
- * never sent: 1.0.123 ends the whole turn on it. URLs, hooks, extensions and kinds not known here are declined in
- * every mode, as is anything policy says a person must answer.
+ * `denied-no-approval-rule-and-could-not-request-from-user` and the model carries on, as in prompt mode. URLs, hooks,
+ * extensions and kinds not known here are declined in every mode but Ask me (where a URL gets a card), as is anything
+ * policy says a person must answer.
  */
-export function permissionAnswer(mode: string, ask: PermissionAsk, inFolder: (p: string) => boolean): PermissionAnswer {
+export function permissionAnswer(mode: string, ask: PermissionAsk, inFolder: (p: string) => boolean): PermissionAnswer | 'ask' {
   const yes: PermissionAnswer = { kind: 'approve-once' };
   const no: PermissionAnswer = { kind: 'user-not-available' };
   if (ask.managedApprovalRequired === true) {
     return no;
   }
   const inside = (p: unknown) => typeof p === 'string' && p.trim() !== '' && inFolder(p);
+  if (mode === 'ask') {
+    if (ask.kind === 'read' && inside(ask.path)) {
+      return yes;
+    }
+    return typeof ask.kind === 'string' && CARD_KINDS.has(ask.kind) ? 'ask' : no;
+  }
   switch (ask.kind) {
     case 'read':
       return inside(ask.path) ? yes : no;
@@ -328,5 +350,54 @@ export function permissionAnswer(mode: string, ask: PermissionAsk, inFolder: (p:
       return mode === 'all' ? yes : no;
     default:
       return no;
+  }
+}
+
+/**
+ * What "Allow for this session" on an Ask me card covers (SA-390): the keys the chat remembers, every one of which a
+ * later request must be covered by to be approved without a card, and the words the card says it with. Undefined when
+ * the card offers no such button: Copilot CLI does not offer it for the request (`canOfferSessionApproval`), or the
+ * request is of a kind it is not offered for here (reads and URLs, and anything outside the session's folder).
+ *
+ * The chat keeps these itself rather than answering `approve-for-session`, so that picking another mode, or ending the
+ * chat, ends them: the runtime would keep its own until it exits.
+ *
+ *   write        `write`: every file edit inside the folder
+ *   shell        `shell:<identifier>` for each command in it (git, npm, …), when its paths are all inside the folder
+ *   mcp          `mcp:<server>/<tool>`
+ *   custom-tool  `custom-tool:<tool>`
+ *   memory       `memory`
+ */
+export function sessionApproval(ask: PermissionAsk, inFolder: (p: string) => boolean): { keys: string[]; text: string } | undefined {
+  if (ask.canOfferSessionApproval !== true || ask.managedApprovalRequired === true) {
+    return undefined;
+  }
+  const name = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+  const inside = (p: unknown) => typeof p === 'string' && p.trim() !== '' && inFolder(p);
+  switch (ask.kind) {
+    case 'write':
+      return inside(ask.fileName) ? { keys: ['write'], text: "file edits in the session's folder" } : undefined;
+    case 'shell': {
+      const ids = (Array.isArray(ask.commands) ? ask.commands : []).map((c) => name((c as { identifier?: unknown } | null)?.identifier));
+      const paths = Array.isArray(ask.possiblePaths) ? ask.possiblePaths : [];
+      if (!ids.length || ids.some((id) => id === undefined) || !paths.every(inside)) {
+        return undefined;
+      }
+      const list = [...new Set(ids as string[])];
+      return { keys: list.map((id) => `shell:${id}`), text: `${list.length === 1 ? 'the command' : 'the commands'} ${list.join(', ')} in the session's folder` };
+    }
+    case 'mcp': {
+      const server = name(ask.serverName);
+      const tool = name(ask.toolName);
+      return server && tool ? { keys: [`mcp:${server}/${tool}`], text: `the MCP tool ${tool} of ${server}` } : undefined;
+    }
+    case 'custom-tool': {
+      const tool = name(ask.toolName);
+      return tool ? { keys: [`custom-tool:${tool}`], text: `the tool ${tool}` } : undefined;
+    }
+    case 'memory':
+      return { keys: ['memory'], text: "writes to Copilot's memory" };
+    default:
+      return undefined;
   }
 }

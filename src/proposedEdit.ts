@@ -13,6 +13,14 @@ export function diffFile(toolName: string, input: Record<string, unknown>): stri
   return file || undefined;
 }
 
+/**
+ * The file a card's View diff is of: a Copilot CLI write's file (SA-390), which carries the file's whole text after the
+ * change, or diffFile's for a Claude Code card.
+ */
+export function cardDiffFile(card: { toolName: string; input: Record<string, unknown>; copilot?: { proposal?: { file: string } } }): string | undefined {
+  return card.copilot ? card.copilot.proposal?.file || undefined : diffFile(card.toolName, card.input);
+}
+
 /** The file as the call would leave it, and why the call would not apply as proposed, when it would not. */
 export interface Proposal {
   content: string;

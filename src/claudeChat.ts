@@ -1026,6 +1026,27 @@ export interface PermissionPiece {
   /** The note the user denied it with (Deny with note), which Claude got with the deny. */
   note?: string;
   expire?: boolean;
+  /**
+   * A Copilot CLI request (SA-390), from the runtime's `permission.requested`: its kind (`write`, `shell`, …), and
+   * `toolName` is then the tool that asked (apply_patch, powershell, …). Such a card has no Always allow and no Edit,
+   * then allow, since Copilot CLI takes neither.
+   */
+  copilot?: CopilotCard;
+}
+
+/** What a Copilot CLI permission card (SA-390) knows beyond a Claude Code one. */
+export interface CopilotCard {
+  /** The request's kind: read, write, shell, mcp, custom-tool, memory or url. */
+  kind: string;
+  /** The keys "Allow for this session" remembers (copilotRuntime.sessionApproval), and what they cover, in words. */
+  session?: { keys: string[]; text: string };
+  /**
+   * A write's file and its whole text before (none for a new file, or when Copilot CLI left it out) and after the
+   * change, for View diff.
+   */
+  proposal?: { file: string; before?: string; after: string };
+  /** Answered by the mode the user picked while it waited, not on the card. */
+  byMode?: string;
 }
 
 /** How one hook's run ended, as the chat shows it (doc section 17). */

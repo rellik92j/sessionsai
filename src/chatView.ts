@@ -24,7 +24,7 @@ import { FromSettings, SettingsSource, SOURCE_NAMES } from './claudeSettings';
 import { COPILOT_MODES, CopilotMode } from './copilotChat';
 import { shortArgs, type SessionSource } from './sessionParser';
 import { escapeHtml, formatUsd } from './format';
-import { diffFile } from './proposedEdit';
+import { cardDiffFile } from './proposedEdit';
 import { Todo, TodoStatus, TodoTracker } from './insights';
 import { renderMarkdown } from './markdown';
 import { shortModelName } from './modelNames';
@@ -51,13 +51,18 @@ export const MODE_LABELS: Record<PermissionMode, { label: string; title: string;
 };
 
 /**
- * Copilot CLI cannot ask for approval in a chat run from here, so its modes say up front what runs (copilotChat.ts).
- * A change applies from the next message.
+ * Copilot CLI's modes (copilotChat.ts): Ask me shows a card for what needs approval (SA-390); the others say up front
+ * what runs. A change applies at once, to the next request, even mid-reply.
  */
 export const COPILOT_MODE_LABELS: Record<CopilotMode, { label: string; title: string; note: string }> = {
+  ask: {
+    label: MODE_NAMES.ask,
+    title: 'Copilot reads files in the session folder without asking. File edits, shell commands and anything else that needs approval show a card here, to allow or deny.',
+    note: 'tools that need approval ask you here first.',
+  },
   read: {
     label: 'Read only',
-    title: 'Copilot can read and search files in the session folder. File edits and shell commands are declined (Copilot CLI cannot ask here).',
+    title: 'Copilot can read and search files in the session folder. File edits and shell commands are declined without asking.',
     note: 'it can read files, and edits and commands are declined.',
   },
   edits: {
@@ -178,6 +183,95 @@ export function permissionDetail(toolName: string, input: Record<string, unknown
   return json && json !== '{}' ? pre(clip(json)) : '';
 }
 
+/**
+ * A Copilot CLI request's unified diff (SA-390) without its `diff --git`, `index`, `---` and `+++` header lines, which
+ * name the file the card already shows.
+ */
+function diffBody(diff: string): string {
+  return diff
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((l) => !/^(diff --git |index |--- |\+\+\+ )/.test(l))
+    .join('\n')
+    .replace(/^\n+/, '');
+}
+
+/**
+ * What a Copilot CLI permission card (SA-390) shows of its request, by kind: a write's file and diff, a command (with
+ * Copilot CLI's own warning about it, if any), a path, a URL, an MCP or custom tool's name and arguments, a memory fact.
+ * Anything else shows as JSON.
+ */
+export function copilotDetail(kind: string, input: Record<string, unknown>): string {
+  const sub = (text: string) => `<div class="perm-sub">${escapeHtml(text)}</div>`;
+  const args = (v: unknown) => {
+    if (v === undefined || v === null) {
+      return '';
+    }
+    try {
+      const json = JSON.stringify(v, null, 2);
+      return json && json !== '{}' ? pre(clip(json)) : '';
+    } catch {
+      return '';
+    }
+  };
+  switch (kind) {
+    case 'write': {
+      const file = strOf(input.fileName);
+      const diff = diffBody(strOf(input.diff) ?? '');
+      if (file) {
+        return `${pathRow(file)}${diff.trim() ? pre(clip(diff, CARD_LINES * 2), 'diff') : ''}`;
+      }
+      break;
+    }
+    case 'shell': {
+      const command = strOf(input.fullCommandText);
+      if (command !== undefined) {
+        const warning = strOf(input.warning)?.trim();
+        return `${pre(clip(command))}${warning ? `<div class="perm-sub perm-warning"><i class="codicon codicon-warning"></i>${escapeHtml(warning)}</div>` : ''}`;
+      }
+      break;
+    }
+    case 'read': {
+      const p = strOf(input.path);
+      if (p) {
+        return `${pathRow(p)}${sub("Outside the session's folder")}`;
+      }
+      break;
+    }
+    case 'url': {
+      const url = strOf(input.url);
+      if (url) {
+        return pre(url);
+      }
+      break;
+    }
+    case 'mcp': {
+      const server = strOf(input.serverDisplayName) ?? strOf(input.serverName);
+      const tool = strOf(input.toolTitle) ?? strOf(input.toolName);
+      if (server && tool) {
+        return `${sub(`${tool}, from the MCP server ${server}${input.readOnly === true ? ' (reads only)' : ''}`)}${args(input.args)}`;
+      }
+      break;
+    }
+    case 'custom-tool': {
+      const tool = strOf(input.toolName);
+      if (tool) {
+        return `${sub(strOf(input.toolDescription)?.trim() || tool)}${args(input.args)}`;
+      }
+      break;
+    }
+    case 'memory': {
+      const fact = strOf(input.fact);
+      if (fact) {
+        return `${sub('Remember:')}${pre(clip(fact))}`;
+      }
+      break;
+    }
+  }
+  const { kind: _kind, toolCallId: _call, intention: _intention, canOfferSessionApproval: _offer, ...rest } = input;
+  return args(rest);
+}
+
 /** Rules as Claude Code writes them in a settings file: `Bash(git tag *)`, or the bare tool name for every call. */
 export const rulesText = (rules: readonly PermissionRule[]): string =>
   rules.map((r) => (r.ruleContent !== undefined ? `${r.toolName}(${r.ruleContent})` : r.toolName)).join(', ');
@@ -201,18 +295,18 @@ export function describeGrant(g: SessionGrant): string {
 
 const grantsText = (grants: SessionGrant[]) => grants.map(describeGrant).join('; ');
 
-/** Deny with note on a card's button row: opens the note box below it (SA-118). */
-function denyNoteButton(rid: string, plan: boolean): string {
-  const title = plan ? 'Keep planning, and tell Claude what to change in the plan' : 'Decline it, and tell Claude why or what to do instead';
+/** Deny with note on a card's button row: opens the note box below it (SA-118). `who` gets the note: Claude or Copilot. */
+function denyNoteButton(rid: string, plan: boolean, who = 'Claude'): string {
+  const title = plan ? 'Keep planning, and tell Claude what to change in the plan' : `Decline it, and tell ${who} why or what to do instead`;
   return `<button class="btn" data-deny-note="open" data-request="${rid}" title="${title}"><i class="codicon codicon-comment"></i><span>${plan ? 'Keep planning with note…' : 'Deny with note…'}</span></button>`;
 }
 
 /** The note box Deny with note opens: hidden until then. Enter or its button sends the deny with the note, Escape closes it. */
-function denyNoteBox(rid: string, plan: boolean): string {
-  const label = plan ? 'What Claude should change in the plan' : 'Why you deny it, for Claude';
+function denyNoteBox(rid: string, plan: boolean, who = 'Claude'): string {
+  const label = plan ? 'What Claude should change in the plan' : `Why you deny it, for ${who}`;
   return (
     `<div class="perm-note" hidden><input type="text" class="perm-note-text" data-deny-text maxlength="${MAX_DENY_NOTE_CHARS}" placeholder="${plan ? 'What should change in the plan?' : 'Why, or what to do instead?'}" aria-label="${label}">` +
-    `<button class="btn" data-deny-note="send" data-request="${rid}" disabled title="${plan ? 'Keep planning: Claude gets your note' : 'Decline it: Claude gets your note'}"><i class="codicon codicon-send"></i><span>${plan ? 'Keep planning' : 'Deny'}</span></button>` +
+    `<button class="btn" data-deny-note="send" data-request="${rid}" disabled title="${plan ? 'Keep planning: Claude gets your note' : `Decline it: ${who} gets your note`}"><i class="codicon codicon-send"></i><span>${plan ? 'Keep planning' : 'Deny'}</span></button>` +
     `<button class="btn" data-deny-note="cancel" data-request="${rid}" title="Close the note without answering"><span>Cancel</span></button></div>`
   );
 }
@@ -259,10 +353,14 @@ export interface CardDiffState {
  * found that out.
  */
 function diffActions(p: PermissionPiece, rid: string, diff: CardDiffState | undefined): string {
-  if (!diffFile(p.toolName, p.input)) {
+  if (!cardDiffFile(p)) {
     return '';
   }
   const view = `<button class="btn" data-perm-diff="view" data-request="${rid}" title="Open a diff of the file now against the file with this change"><i class="codicon codicon-diff"></i><span>View diff</span></button>`;
+  if (p.copilot) {
+    // Copilot CLI takes no edited version of a call, so its card has no Edit, then allow (SA-390).
+    return `<div class="perm-actions perm-diff-actions">${view}</div>`;
+  }
   const edit = diff?.editing
     ? `<button class="btn" data-perm-diff="allow" data-request="${rid}" title="Let it run with the text in the diff's right side, saved or not. Claude is told you changed it, not how."><i class="codicon codicon-check"></i><span>Allow with my edits</span></button>`
     : `<button class="btn" data-perm-diff="edit" data-request="${rid}" title="Open the diff with the proposed file editable on the right. Change it, then come back for Allow with my edits."><i class="codicon codicon-edit"></i><span>Edit, then allow</span></button>`;
@@ -285,21 +383,30 @@ function renderPermission(p: PermissionPiece, active: boolean, diff?: CardDiffSt
   if (p.questions) {
     return renderQuestions(p, p.questions, active);
   }
-  const plan = p.toolName === 'ExitPlanMode';
+  const plan = !p.copilot && p.toolName === 'ExitPlanMode';
+  // A Copilot CLI card (SA-390) says who asks, and shows its request as Copilot CLI gives it.
+  const who = p.copilot ? 'Copilot' : 'Claude';
+  const byMode = p.copilot?.byMode ? (COPILOT_MODE_LABELS[p.copilot.byMode as CopilotMode]?.label ?? p.copilot.byMode) : undefined;
   const head = plan
     ? '<i class="codicon codicon-checklist"></i><span>Claude has a plan and asks to start on it</span>'
-    : `<i class="codicon codicon-shield"></i><span>Claude wants to use <strong>${escapeHtml(p.toolName)}</strong></span>`;
+    : `<i class="codicon codicon-shield"></i><span>${who} wants to use <strong>${escapeHtml(p.toolName)}</strong></span>`;
   const desc = p.description && !plan ? `<div class="perm-desc">${escapeHtml(p.description)}</div>` : '';
   const blocked = p.blockedPath ? `<div class="perm-sub">Outside the folders it may use: ${escapeHtml(p.blockedPath)}</div>` : '';
   const planText = strOf(p.input.plan);
-  const body = plan ? (planText ? `<div class="perm-plan md">${renderMarkdown(planText, 'assistant')}</div>` : '') : permissionDetail(p.toolName, p.input);
+  const body = plan
+    ? planText
+      ? `<div class="perm-plan md">${renderMarkdown(planText, 'assistant')}</div>`
+      : ''
+    : p.copilot
+      ? copilotDetail(p.copilot.kind, p.input)
+      : permissionDetail(p.toolName, p.input);
   const rid = escapeHtml(p.requestId);
   let foot: string;
-  const grants = !plan && p.grants?.length ? grantsText(p.grants) : '';
+  const grants = p.copilot ? (p.copilot.session?.text ?? '') : !plan && p.grants?.length ? grantsText(p.grants) : '';
   const saves = !plan && p.saveRules?.length ? savedRulesText(p.saveRules) : '';
   if (p.state === 'pending') {
     const session = grants
-      ? `<button class="btn" data-perm="session" data-request="${rid}" title="${escapeHtml(`Let it run, and for as long as this chat runs: ${grants}. Ends when the tab closes, End chat, or the permission mode changes. Nothing is written to settings files.`)}"><i class="codicon codicon-check-all"></i><span>Allow for this session</span></button>`
+      ? `<button class="btn" data-perm="session" data-request="${rid}" title="${escapeHtml(`Let it run, and for as long as this chat runs: ${grants}. Ends when the tab closes, End chat, or the permission mode changes.${p.copilot ? '' : ' Nothing is written to settings files.'}`)}"><i class="codicon codicon-check-all"></i><span>Allow for this session</span></button>`
       : '';
     // Claude Code writes the file when it gets the rule back; the extension never touches it (doc section 6a).
     const always = saves
@@ -317,7 +424,7 @@ function renderPermission(p: PermissionPiece, active: boolean, diff?: CardDiffSt
       ? planApproveButtons(p, rid)
       : `<button class="btn primary" data-perm="allow" data-request="${rid}" title="Let it run this once"><i class="codicon codicon-check"></i><span>Allow</span></button>`;
     foot = active
-      ? `${diffActions(p, rid, diff)}<div class="perm-actions">${allow}${session}${always}<button class="btn" data-perm="deny" data-request="${rid}" title="${plan ? 'Keep planning: Claude waits for your feedback' : 'Decline it: Claude carries on without it'}"><i class="codicon codicon-close"></i><span>${plan ? 'Keep planning' : 'Deny'}</span></button>${denyNoteButton(rid, plan)}</div>${denyNoteBox(rid, plan)}${subs}`
+      ? `${diffActions(p, rid, diff)}<div class="perm-actions">${allow}${session}${always}<button class="btn" data-perm="deny" data-request="${rid}" title="${plan ? 'Keep planning: Claude waits for your feedback' : `Decline it: ${who} carries on without it`}"><i class="codicon codicon-close"></i><span>${plan ? 'Keep planning' : 'Deny'}</span></button>${denyNoteButton(rid, plan, who)}</div>${denyNoteBox(rid, plan, who)}${subs}`
       : '<div class="perm-outcome waiting"><i class="codicon codicon-history"></i><span>Waiting: answer the request above first.</span></div>';
   } else if (p.state === 'cancelled') {
     // Withdrawn by Claude Code: the Remote Control side answered it first. What it answered shows in the transcript.
@@ -327,7 +434,9 @@ function renderPermission(p: PermissionPiece, active: boolean, diff?: CardDiffSt
       ? p.approvedMode
         ? `Plan approved: Claude goes on in ${MODE_LABELS[p.approvedMode].label}`
         : 'Plan approved'
-      : p.forSession && grants
+      : byMode
+        ? `Allowed by the mode you picked: ${byMode}`
+        : p.forSession && grants
         ? `Allowed for this session: ${grants}`
         : p.saved && saves
           ? `Allowed and saved to ${LOCAL_SETTINGS_FILE}: ${saves}`
@@ -338,7 +447,7 @@ function renderPermission(p: PermissionPiece, active: boolean, diff?: CardDiffSt
     foot = `<div class="perm-outcome allowed"><i class="codicon codicon-${icon}"></i><span>${escapeHtml(what)}</span></div>`;
   } else {
     const note = p.note ? `<div class="perm-sub perm-note-sent">You said: ${escapeHtml(p.note)}</div>` : '';
-    foot = `<div class="perm-outcome denied"><i class="codicon codicon-circle-slash"></i><span>${plan ? 'Plan not approved' : 'Denied'}${p.why ? `. ${escapeHtml(p.why)}` : ''}</span></div>${note}`;
+    foot = `<div class="perm-outcome denied"><i class="codicon codicon-circle-slash"></i><span>${plan ? 'Plan not approved' : byMode ? `Declined by the mode you picked: ${byMode}` : 'Denied'}${p.why ? `. ${escapeHtml(p.why)}` : ''}</span></div>${note}`;
   }
   // A plan card's call id, so the page hides the transcript's card for the same plan while this one stands for it (SA-228).
   const call = plan && p.toolUseId ? ` data-tool-use="${escapeHtml(p.toolUseId)}"` : '';
