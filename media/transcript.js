@@ -44,8 +44,6 @@
   const fromBottom = () => pageHeight() - (pageTop() + pageView());
   /** Whether the page was at its end before its tab changed size, kept by noteEnd (below). */
   let atEnd = false;
-  /** Whether it is off its end only because something was opened or drawn there, with no scroll since. */
-  let grewAtEnd = false;
   /** Where the page was left short of its end after a size change, to keep a card's focused control in view; else null. */
   let heldShort = null;
   /** Whether new messages scroll into view, asked before they are drawn. */
@@ -59,7 +57,6 @@
   function scrollPageTo(top, behavior = 'auto') {
     if (top >= pageHeight()) {
       atEnd = true;
-      grewAtEnd = false;
       heldShort = null;
     }
     scroller.scrollTo({ top: top / zoomFactor(), behavior });
@@ -3019,9 +3016,9 @@
    * sizes this page's frame, so the page is drawn at a new size, and its observers called, a moment before its resize
    * event. Until that event the note stays as it was.
    *
-   * Being near the end is not enough to turn the note on: a taller tab leaves a reader who had scrolled up there too,
-   * the browser scrolling the page back when it has nothing left below. It takes a scroll towards the end, a jump or a
-   * followed message (scrollPageTo), or closing again what was opened at the end.
+   * A change of the tab's size alone never turns the note on: a taller tab leaves a reader who had scrolled up near the
+   * end too, the browser scrolling the page back when it has nothing left below. The resize listener takes that place as
+   * seen, so the note changes only once the page scrolls, or its content grows or shrinks, from there.
    */
   const noteEnd = () => {
     if (tabSize() !== sizeSeen) return;
@@ -3029,14 +3026,8 @@
     if (heldShort && (heldShort.top !== now.top || heldShort.height !== now.height)) heldShort = null;
     if (heldShort) {
       // Still where the size change put it: at its end, as far as the reader is concerned.
-    } else if (now.gap > AT_BOTTOM) {
-      const scrolled = now.top !== seen.top;
-      if (atEnd) grewAtEnd = !scrolled;
-      else if (scrolled) grewAtEnd = false;
-      atEnd = false;
-    } else if ((now.top > seen.top && now.gap < seen.gap) || (grewAtEnd && now.height < seen.height)) {
-      atEnd = true;
-      grewAtEnd = false;
+    } else if (now.top !== seen.top || now.height !== seen.height) {
+      atEnd = now.gap <= AT_BOTTOM;
     }
     seen = now;
     noteFocus();
@@ -3080,10 +3071,11 @@
   /**
    * The end of a much shorter tab can leave the card's control that has the keyboard above the view, where Enter would
    * press it unseen. One the reader could see is brought back, and the page still follows new messages from there.
+   * One that isn't shown is left alone: it measures 0, which would read as above the view.
    */
   function bringFocusBack() {
-    const r = liveFocus()?.getBoundingClientRect();
-    const by = r ? r.top - clearView().top : 0;
+    const el = liveFocus();
+    const by = el?.getClientRects().length ? el.getBoundingClientRect().top - clearView().top : 0;
     if (by >= 0) return;
     scrollPageBy(by);
     heldShort = { top: pageTop(), height: pageHeight() };

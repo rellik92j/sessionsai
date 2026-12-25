@@ -2726,6 +2726,8 @@ export default {
         logOf(info, (log) => {
           zoomLog(SHORTER_PROMPT)(log);
           runCall(log, 260);
+          const list = log.tool(300, 'Bash', { command: 'npm run list', description: 'List the parts' });
+          log.result(305, list, Array.from({ length: 60 }, (_, i) => `part ${i + 1}`).join('\n'));
           log.text(320, 'The checker is done.');
         }),
       files: runFiles,
@@ -2802,7 +2804,8 @@ export default {
 
           // Scrolled up, the reader is not moved: well up the page, and just past what counts as its end.
           for (const back of [1500, 150]) {
-            for (const [what, act, sized] of steps) {
+            // The other widths are for the reader well up the page: this close to the end, nothing is checked for them.
+            for (const [what, act, sized] of back === 150 ? steps.filter(([, , sized]) => sized === shorter || sized === taller) : steps) {
               // A taller tab has nothing left below the reader who is this close to the end, so there it ends at its end.
               if (back === 150 && sized !== shorter) {
                 await resized(what, act, sized);
@@ -2864,6 +2867,27 @@ export default {
           await pause(200);
           const closed = await resized('a shorter window, with it closed again', windowShort, shorter);
           assert(closed.now.gap <= 2, `a reader who opened something at the end and closed it was not kept there: ${JSON.stringify(closed)}`);
+
+          // So is one who opened a tool call there, scrolled down in it and closed it.
+          await resized('the window as it was', windowTall, taller);
+          await scrollUp(340);
+          await scrollPage(ctx, 'end');
+          await pause(200);
+          const callAt = [await place()];
+          const call = (await page(ctx)).locator('.conversation details.tool').last();
+          await call.locator('summary').click();
+          await pause(300);
+          callAt.push(await place());
+          await onPage(() => (document.body.scrollTop += 150));
+          await pause(200);
+          callAt.push(await place());
+          const [callEnd, callOpen, callRead] = callAt;
+          assert(callOpen.top === callEnd.top && callRead.top === callOpen.top + 150 && callRead.gap > 80, `the tool call was not opened at the end and scrolled down in, so this proves nothing: ${JSON.stringify(callAt)}`);
+          await call.locator('summary').click();
+          await pause(300);
+          const callClosed = await resized('a shorter window, with the tool call closed', windowShort, shorter);
+          assert(callClosed.before.gap <= 2, `closing the tool call did not leave the page at its end, so this proves nothing: ${JSON.stringify(callClosed)}`);
+          assert(callClosed.now.gap <= 2, `a reader who opened a tool call at the end, scrolled down in it and closed it was not kept there: ${JSON.stringify(callClosed)}`);
 
           // A subagent run's tab does the same.
           await resized('the window as it was', windowTall, taller);
