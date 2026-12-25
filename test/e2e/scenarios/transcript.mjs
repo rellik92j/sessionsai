@@ -2792,6 +2792,18 @@ export default {
         assert(next.now.msgs > next.before.msgs && next.now.gap <= 2, `a new message was not followed: ${JSON.stringify(next)}`);
         assert(!(await onPage(() => document.getElementById('jump').classList.contains('has-new'))), 'no new-messages dot while following along');
 
+        // A header that gets taller is no growth of the conversation: a reader a little up from the end stays there.
+        await scrollUp(40);
+        const under = await place();
+        await onPage(() => {
+          const heroStats = `${document.getElementById('hero-stats').innerHTML}<p>One more row.</p>`;
+          window.dispatchEvent(new MessageEvent('message', { data: { type: 'update', heroStats } }));
+        });
+        await pause(300);
+        const taller = await place();
+        assert(taller.height > under.height, `the header did not get taller, so this proves nothing: ${JSON.stringify({ under, taller })}`);
+        assert(Math.abs(taller.gap - under.gap) <= 1, `a taller header moved a reader ${under.gap} px from the end: ${JSON.stringify({ under, taller })}`);
+
         // Scrolled up, the reader is not moved: well up the page, and just past what counts as its end, in the message that
         // grows.
         await more('The last message is tall now.', () => log.text(360, `${filler(20)}\n\nThe last message is tall now.`));

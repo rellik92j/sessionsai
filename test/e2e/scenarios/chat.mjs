@@ -7824,6 +7824,91 @@ const SCENARIOS = [
     },
   },
   {
+    // A page that follows the log to its end (SA-602) stops short of hiding the card's control that has the keyboard.
+    name: 'card-focus-in-view-as-reply-grows',
+    prompt: 'E2E the focused control of a card as the reply above it grows',
+    async run(ctx) {
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      const onPage = async (fn, arg) => (await transcript(ctx)).evaluate(fn, arg);
+      await collapseVaultView(ctx);
+      const size = await ctx.app.evaluate(({ BrowserWindow }) => {
+        const win = BrowserWindow.getAllWindows()[0];
+        const was = { maximized: win.isMaximized(), size: win.getContentSize() };
+        if (was.maximized) win.unmaximize();
+        return was;
+      });
+      const look = async () => {
+        const f = await cardFocused(ctx, ASK_CARD);
+        const page = await onPage(() => {
+          const b = document.body;
+          return { gap: Math.round(b.scrollHeight - b.scrollTop - b.clientHeight), height: b.scrollHeight, msgs: document.querySelectorAll('.conversation .msg').length };
+        });
+        return { ...f, ...page };
+      };
+      let parentUuid;
+      let n = 0;
+      const record = (type, message) => {
+        const uuid = `${ctx.id}-g${++n}`;
+        appendFileSync(logPath(ctx.s, ctx.id), JSON.stringify({ parentUuid, isSidechain: false, sessionId: ctx.id, cwd: ctx.s.work, version: '2.1.337', type, message, uuid, timestamp: new Date().toISOString() }) + '\n');
+        parentUuid = uuid;
+      };
+      /** One more text of Claude's in the log, several lines tall, ending in `words`. */
+      const says = (words) =>
+        record('assistant', { id: `msg_e2e_grow${n}`, role: 'assistant', model: 'claude-stand-in', content: [{ type: 'text', text: `One line.\n\nAnother line.\n\nA third line.\n\n${words}` }], usage: { input_tokens: 3, output_tokens: 5 } });
+      const after = async (words, append) => {
+        const before = await look();
+        append();
+        await waitFor(`"${words}" in the logged conversation`, () => logged(ctx, words), 20_000);
+        await pause(300);
+        const now = await look();
+        assert(now.height > before.height + 80, `"${words}" did not make the page over 80 px longer, so this proves nothing: ${JSON.stringify({ before, now })}`);
+        return { before, now };
+      };
+      try {
+        await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1200, 520));
+        await pause(800);
+        await askThree(ctx);
+        // Past the log's re-read, which draws the page anew.
+        await pause(3_000);
+        parentUuid = logText(ctx.s, ctx.id).trim().split('\n').map((l) => JSON.parse(l)).findLast((r) => r.uuid).uuid;
+        // At the page's end the first choice is under the top bar. Scrolled up a little, still within the 80 px that count
+        // as at the end, it shows.
+        await (await transcript(ctx)).focus(`${ASK_CARD} .ask-q[data-q="0"] input[data-ask-option]`);
+        await onPage(() => (document.body.scrollTop = document.body.scrollHeight));
+        await pause(300);
+        const end = await look();
+        assert(end.inCard && end.coveredBy, `the choice shows at the page's end, so this proves nothing: ${JSON.stringify(end)}`);
+        await onPage((by) => (document.body.scrollTop -= by), end.room[0] + 12 - end.at[0]);
+        await pause(300);
+        const start = await look();
+        assert(start.inCard && !start.coveredBy && start.gap > 2 && start.gap <= 80, `the choice does not show within 80 px of the page's end: ${JSON.stringify(start)}`);
+
+        const stays = (r, what) => assert(r.now.inCard && !r.now.coveredBy && r.now.gap <= 80, `${what} left the focused choice covered or the page behind: ${JSON.stringify(r)}`);
+        for (const words of ['The reply goes on.', 'The reply goes on again.']) {
+          const r = await after(words, () => says(words));
+          assert(r.now.msgs === r.before.msgs, `"${words}" is a new message, so this proves nothing: ${JSON.stringify(r)}`);
+          stays(r, 'a growing reply');
+        }
+        const next = await after('An answer in a new message.', () => {
+          record('user', { role: 'user', content: 'One more question.' });
+          says('An answer in a new message.');
+        });
+        assert(next.now.msgs > next.before.msgs, `no new message: ${JSON.stringify(next)}`);
+        stays(next, 'a new message');
+        // With the keyboard out of the card, the page follows to its very end.
+        await (await transcript(ctx)).focus('#composer-input');
+        const last = await after('The last of it.', () => says('The last of it.'));
+        assert(last.now.gap <= 2, `with the keyboard in the message box the page was left ${last.now.gap} px from its end: ${JSON.stringify(last)}`);
+      } finally {
+        await ctx.app.evaluate(({ BrowserWindow }, was) => {
+          const win = BrowserWindow.getAllWindows()[0];
+          win.setContentSize(...was.size);
+          if (was.maximized) win.maximize();
+        }, size);
+      }
+    },
+  },
+  {
     // A waiting card drawn again keeps the keyboard on the control it was on (SA-508). It never goes to another request's
     // card, an answered one or another button, which the user's next Enter would press unread, nor out of another part
     // of the window.

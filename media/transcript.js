@@ -44,13 +44,16 @@
   const fromBottom = () => pageHeight() - (pageTop() + pageView());
   /** Whether the page was at its end before its tab changed size, kept by noteEnd (below). */
   let atEnd = false;
-  /** Where the page was left short of its end after a size change, to keep a card's focused control in view; else null. */
+  /** Where the page was left short of its end, to keep a card's focused control in view; else null. */
   let heldShort = null;
   /** Whether new messages scroll into view, asked before they are drawn. */
   const followsEnd = () => fromBottom() <= AT_BOTTOM || (!!heldShort && heldShort.top === pageTop());
-  /** Brings the end into view after something was drawn, still short of it for that control while a size change left it so. */
-  function followToEnd() {
-    const held = !!heldShort;
+  /**
+   * Brings the end into view after something was drawn, still short of it for that control while a size change left it so.
+   * `keep`: short of it for that control in any case.
+   */
+  function followToEnd(keep = false) {
+    const held = keep || !!heldShort;
     scrollPageTo(pageHeight());
     if (held) bringFocusBack();
   }
@@ -4143,7 +4146,8 @@
 
   function applyUpdate(u) {
     const following = followsEnd();
-    const height = pageHeight();
+    const talk = document.querySelector('.conversation');
+    const height = talk?.getBoundingClientRect().height;
     const added = u.patch ? patchBlocks(u.patch, u.fromLive) : 0;
     if (u.patch) {
       keepHooksOpen(document.body);
@@ -4173,8 +4177,9 @@
     updateCache();
 
     // Claude's next text or tool call in the same turn is drawn into its last message: nothing is added, but the end moves.
+    // The header's own height doesn't count. A card's focused control that the reader could see stays in view.
     if (following) {
-      if (added || pageHeight() !== height) followToEnd();
+      if (added || Math.abs(talk?.getBoundingClientRect().height - height) >= 1) followToEnd(!!focusSeen && focusSeen === liveFocus());
     } else if (added) {
       setNewBelow(true);
     }
