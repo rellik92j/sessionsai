@@ -985,7 +985,7 @@ function copilotDbTodos(session: SessionInfo, run: unknown): Todo[] | undefined 
 /**
  * The mode a new chat starts in: for Claude Code, the `claudeSessions.chatPermissionMode` setting (FOLLOW_CLAUDE_CODE,
  * Claude Code's own settings, unless it names a mode), read as the tab opens or switches to the session; for Copilot
- * CLI, which cannot ask, read only. Only a value the user set counts, never the default VS Code has registered, which
+ * CLI, Ask me (SA-390). Only a value the user set counts, never the default VS Code has registered, which
  * can be an earlier version's (userSetValue).
  */
 const defaultChatMode = (session: SessionInfo): string => {
@@ -4142,7 +4142,7 @@ export class TranscriptPanels {
   /**
    * View diff, Edit, then allow, or Allow with my edits on a permission card (SA-123). Only the waiting card (the
    * oldest open one) acts, as for Allow; for any other, or an Allow with my edits that cannot be sent, the card is drawn
-   * again so its buttons come back.
+   * again so its buttons come back. A Copilot CLI card (SA-390) has View diff only.
    */
   private async cardDiff(tab: TranscriptTab, requestId: unknown, action: unknown): Promise<void> {
     const chat = tab.chat ?? tab.ending;
@@ -4159,7 +4159,11 @@ export class TranscriptPanels {
       return;
     }
     const file = diffFile(card.toolName, card.input);
-    if (file && (action === 'view' || action === 'edit')) {
+    if (card.copilot) {
+      if (action === 'view') {
+        await this.diffs.openCopilot(tab, card, (f) => resolveSessionPath(tab.session, f));
+      }
+    } else if (file && (action === 'view' || action === 'edit')) {
       await this.diffs.open(tab, card, resolveSessionPath(tab.session, file), action === 'edit');
     }
     this.postChat(tab);
@@ -6915,7 +6919,7 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   const copilot = sourceOf(session) === 'copilot-cli';
   const tool = SOURCES[sourceOf(session)].label;
   const modeTitle = copilot
-    ? 'What Copilot may do in this chat. Copilot CLI cannot ask for approval here, so this grants tools up front; a change applies from the next message.'
+    ? 'What Copilot may do in this chat, and whether it asks you first. A change applies from the next tool call.'
     : 'Permission mode for Claude Code in this chat. Changing it restarts Claude Code between turns.';
   // The to-do list sits with the message box, pinned at the bottom, so it never fights the pinned header at the top.
   const todos = o.chat ? `<section class="chat-todos" id="chat-todos" aria-label="${chatSpeaker(sourceOf(session)).name}'s to-do list" hidden></section>\n  ` : '';

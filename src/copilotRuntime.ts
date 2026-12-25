@@ -285,39 +285,96 @@ export interface PermissionAsk {
   kind?: unknown;
   path?: unknown;
   fileName?: unknown;
+  /** A write's files, `{ before?, after? }` each, of `{ path, content }`: one side missing for a new or deleted file. */
+  fileEdits?: unknown;
   possiblePaths?: unknown;
   managedApprovalRequired?: unknown;
+  /** The tool asks to run this outside its sandbox (or, permissive, with the sandbox not blocking). */
+  requestSandboxBypass?: unknown;
+  /** A shell request's commands, `{ identifier, readOnly }` each. */
+  commands?: unknown;
+  /** The web addresses a shell command may reach, `{ url }` each. */
+  possibleUrls?: unknown;
+  hasWriteFileRedirection?: unknown;
+  /** Copilot CLI's own warning about a shell command. */
+  warning?: unknown;
+  /** Shell and write requests say whether they may be approved for the rest of the session; other kinds do not say. */
+  canOfferSessionApproval?: unknown;
+  /** An MCP request's server, and an MCP or custom tool request's tool. */
+  serverName?: unknown;
+  toolName?: unknown;
 }
 
-/** What the chat answers a permission request with: approve once, or decline as Copilot CLI's prompt mode does. */
-export type PermissionAnswer = { kind: 'approve-once' } | { kind: 'user-not-available' };
+/**
+ * What the chat answers a permission request with: approve once; decline as Copilot CLI's prompt mode does
+ * (`user-not-available`: the model carries on); or `reject`, the user's own no. A `reject` with feedback is told to the
+ * model as "The user rejected this tool call. User feedback: <feedback>". One with none ends the whole turn (seen with
+ * 1.0.123), so only Stop sends it bare. `approvedInteractively` says a person approved it, on a card.
+ */
+export type PermissionAnswer = { kind: 'approve-once'; approvedInteractively?: true } | { kind: 'user-not-available' } | { kind: 'reject'; feedback?: string };
 
 /**
- * The answer a mode gives a permission request, so the long-lived chat runs tools exactly as the one-process-per-message
- * mode's flags do (copilotModeArgs). The runtime asks about every read too, even in the session's folder, which prompt
- * mode allows by rule; prompt mode never reaches outside the folder (no --allow-all-paths), so neither does this.
+ * `answer` as the runtime takes it for a request of `kind`. A hook's own question (`hook`) is answered in other words
+ * than a tool's: Copilot CLI 1.0.123's terminal answers it `approved` or `denied-interactively-by-user`.
+ */
+export function wireAnswer(kind: unknown, answer: PermissionAnswer): Record<string, unknown> {
+  if (kind === 'hook' && answer.kind === 'approve-once') {
+    return { kind: 'approved' };
+  }
+  if (kind === 'hook' && answer.kind === 'reject') {
+    return { ...answer, kind: 'denied-interactively-by-user' };
+  }
+  return { ...answer };
+}
+
+/** Every path a write request names: its `fileName`, and both sides of each of its `fileEdits` (a move has two). */
+export function writePaths(ask: PermissionAsk): string[] {
+  const paths: unknown[] = [ask.fileName];
+  for (const e of Array.isArray(ask.fileEdits) ? ask.fileEdits : []) {
+    for (const side of [e?.before, e?.after]) {
+      paths.push(side?.path);
+    }
+  }
+  return [...new Set(paths.filter((p): p is string => typeof p === 'string' && p.trim() !== ''))];
+}
+
+const isPathIn = (inFolder: (p: string) => boolean) => (p: unknown) => typeof p === 'string' && p.trim() !== '' && inFolder(p);
+
+/**
+ * The answer a mode gives a permission request. The runtime asks about every read too, even in the session's folder,
+ * which prompt mode allows by rule. Read only, Allow edits and Allow all tools run tools exactly as the
+ * one-process-per-message mode's flags do (copilotModeArgs); prompt mode never reaches outside the folder (no
+ * --allow-all-paths), so neither do they.
  *
+ *   ask    reads inside the folder; everything else is `ask`, for the user to answer on a card (SA-390)
  *   read   reads inside the folder
  *   edits  reads and file writes inside the folder (--allow-tool=write)
  *   all    those, shell commands whose paths are all inside the folder, MCP and custom tools, memory (--allow-all-tools)
  *
- * Everything else is declined with `user-not-available`, which Copilot CLI records as
- * `denied-no-approval-rule-and-could-not-request-from-user` and the model carries on, as in prompt mode. `reject` is
- * never sent: 1.0.123 ends the whole turn on it. URLs, hooks, extensions and kinds not known here are declined in
- * every mode, as is anything policy says a person must answer.
+ * What those three do not allow is declined with `user-not-available`, which Copilot CLI records as
+ * `denied-no-approval-rule-and-could-not-request-from-user` and the model carries on, as in prompt mode. URLs, hooks,
+ * extensions and kinds not known here are declined in all three, as is anything policy says a person must answer. In
+ * Ask me a person answers those, so they get a card. A request that names no kind is declined in every mode.
  */
-export function permissionAnswer(mode: string, ask: PermissionAsk, inFolder: (p: string) => boolean): PermissionAnswer {
+export function permissionAnswer(mode: string, ask: PermissionAsk, inFolder: (p: string) => boolean): PermissionAnswer | 'ask' {
   const yes: PermissionAnswer = { kind: 'approve-once' };
   const no: PermissionAnswer = { kind: 'user-not-available' };
-  if (ask.managedApprovalRequired === true) {
+  const inside = isPathIn(inFolder);
+  const managed = ask.managedApprovalRequired === true;
+  if (mode === 'ask') {
+    if (typeof ask.kind !== 'string' || !ask.kind) {
+      return no;
+    }
+    return ask.kind === 'read' && inside(ask.path) && !managed && ask.requestSandboxBypass !== true ? yes : 'ask';
+  }
+  if (managed) {
     return no;
   }
-  const inside = (p: unknown) => typeof p === 'string' && p.trim() !== '' && inFolder(p);
   switch (ask.kind) {
     case 'read':
       return inside(ask.path) ? yes : no;
     case 'write':
-      return (mode === 'edits' || mode === 'all') && inside(ask.fileName) ? yes : no;
+      return (mode === 'edits' || mode === 'all') && inside(ask.fileName) && writePaths(ask).every(inside) ? yes : no;
     case 'shell': {
       const paths = Array.isArray(ask.possiblePaths) ? ask.possiblePaths : [];
       return mode === 'all' && paths.every(inside) ? yes : no;
@@ -328,5 +385,76 @@ export function permissionAnswer(mode: string, ask: PermissionAsk, inFolder: (p:
       return mode === 'all' ? yes : no;
     default:
       return no;
+  }
+}
+
+/** The first path a read, write or shell request names that is outside the session's folder, for its card. */
+export function outsidePath(ask: PermissionAsk, inFolder: (p: string) => boolean): string | undefined {
+  const paths = ask.kind === 'read' ? [ask.path] : ask.kind === 'write' ? writePaths(ask) : ask.kind === 'shell' && Array.isArray(ask.possiblePaths) ? ask.possiblePaths : [];
+  return paths.find((p): p is string => typeof p === 'string' && p.trim() !== '' && !inFolder(p));
+}
+
+/** What "Allow for this session" on a card covers: the keys the chat remembers, and the words the card says it with. */
+export interface SessionApproval {
+  keys: string[];
+  text: string;
+}
+
+/**
+ * What "Allow for this session" on an Ask me card covers (SA-390). A later request is approved without a card when it
+ * could offer this itself and every one of its keys was allowed. Undefined when the card has no such button: Copilot CLI
+ * does not offer it for the request (`canOfferSessionApproval`), or it is a request worth asking about each time. Those
+ * are a read, a web address or an unknown kind, anything outside the session's folder, a command that writes a file by
+ * redirection, reaches a web address or comes with a warning, and what policy or the sandbox wants a person to answer.
+ *
+ * The chat keeps these itself rather than answering `approve-for-session`, so that picking another mode, or ending the
+ * chat, ends them: the runtime would keep its own until it exits.
+ *
+ *   write        `write`: every file edit inside the folder
+ *   shell        `shell:<identifier>` for each command in it (git, npm, …)
+ *   mcp          `mcp:<server>/<tool>`
+ *   custom-tool  `custom-tool:<tool>`
+ *   memory       `memory`
+ */
+export function sessionApproval(ask: PermissionAsk, inFolder: (p: string) => boolean): SessionApproval | undefined {
+  if (ask.canOfferSessionApproval === false || ask.managedApprovalRequired === true || ask.requestSandboxBypass === true) {
+    return undefined;
+  }
+  const name = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+  const inside = isPathIn(inFolder);
+  switch (ask.kind) {
+    case 'write':
+      return ask.canOfferSessionApproval === true && inside(ask.fileName) && writePaths(ask).every(inside) ? { keys: ['write'], text: "file edits in the session's folder" } : undefined;
+    case 'shell': {
+      const ids = (Array.isArray(ask.commands) ? ask.commands : []).map((c) => name((c as { identifier?: unknown } | null)?.identifier));
+      const paths = Array.isArray(ask.possiblePaths) ? ask.possiblePaths : [];
+      const urls = Array.isArray(ask.possibleUrls) ? ask.possibleUrls : [];
+      if (
+        ask.canOfferSessionApproval !== true ||
+        !ids.length ||
+        ids.includes(undefined) ||
+        !paths.every(inside) ||
+        urls.length ||
+        ask.hasWriteFileRedirection === true ||
+        name(ask.warning)
+      ) {
+        return undefined;
+      }
+      const list = [...new Set(ids as string[])];
+      return { keys: list.map((id) => `shell:${id}`), text: `${list.length === 1 ? 'the command' : 'the commands'} ${list.join(', ')} in the session's folder` };
+    }
+    case 'mcp': {
+      const server = name(ask.serverName);
+      const tool = name(ask.toolName);
+      return server && tool ? { keys: [`mcp:${server}/${tool}`], text: `the tool ${tool} of the MCP server ${server}` } : undefined;
+    }
+    case 'custom-tool': {
+      const tool = name(ask.toolName);
+      return tool ? { keys: [`custom-tool:${tool}`], text: `the tool ${tool}` } : undefined;
+    }
+    case 'memory':
+      return { keys: ['memory'], text: "changes to Copilot's memory" };
+    default:
+      return undefined;
   }
 }
