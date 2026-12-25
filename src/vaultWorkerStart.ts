@@ -74,6 +74,8 @@ export interface WorkerStartDeps {
   setGiveToSessions(on: boolean): Promise<void>;
   isDirectory(p: string): boolean;
   isFile(p: string): boolean;
+  /** Whether something is at `p`; true also when that can't be told. */
+  isThere(p: string): boolean;
   /** The root of the vault the window has now, also while it opens or after it failed to; undefined when it has none. */
   vaultFolder(): string | undefined;
   /** The folder `dir` really is (`realFolder` in vaultServer.ts); undefined when it can't be told. */
@@ -458,6 +460,10 @@ export class WorkerStarter {
    * answer is never for a file that came later. Git is asked in the repo and in `.claude`, which can be a repo of its own (a
    * submodule, a nested clone). There it is told to use neither a bare repo nor a file watcher, since the repo's files
    * could make up both, and git would run the watcher they name.
+   *
+   * A pull writes its files first and its index last, and git calls them untracked until then. It holds the index's lock
+   * all that time, so with one there, looked for after the text is read, the file counts as the repo's. That answer comes
+   * without the text, so it is not kept: git is asked again for the next process.
    */
   private async askLocal(repo: string): Promise<{ text?: string; own: boolean }> {
     const d = this.deps;
@@ -470,10 +476,22 @@ export class WorkerStarter {
     if (!root || !real || normalizePath(real) !== normalizePath(path.join(root, '.claude'))) {
       return { text, own: false };
     }
+    const plain = ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false'];
     try {
+      for (const [cwd, config] of [[repo, []], [dir, plain]] as Array<[string, string[]]>) {
+        // Where git keeps it: a submodule's or a worktree's is not in the folder's own .git.
+        const lock = (await d.git([...config, 'rev-parse', '--path-format=absolute', '--git-path', 'index.lock'], cwd)).replace(/\r?\n$/, '');
+        if (!path.isAbsolute(lock)) {
+          throw new Error('no path for index.lock');
+        }
+        if (d.isThere(lock)) {
+          d.log(`Start a worker: git is changing files (${lock} is there), so for now settings.local.json counts as the repo's.`);
+          return { own: false };
+        }
+      }
       const tracked =
         (await d.git(['ls-files', '--', ':(top,icase).claude/settings.local.json'], repo)) +
-        (await d.git(['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', 'ls-files', '--', ':(icase)settings.local.json'], dir));
+        (await d.git([...plain, 'ls-files', '--', ':(icase)settings.local.json'], dir));
       return { text, own: !tracked.trim() };
     } catch (err) {
       d.log(`Start a worker: git could not say whether it tracks settings.local.json, so it counts as the repo's: ${message(err)}`);

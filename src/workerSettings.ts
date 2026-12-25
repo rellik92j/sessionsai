@@ -15,8 +15,9 @@ import { mergeSettings } from './vaultWorker';
  *
  * The rules are Claude Code's own, from https://code.claude.com/docs/en/settings-reference (the Scope of each key) and
  * /permissions ("Project allow rules and workspace trust"), read 2026-12-25, and for `env` also from the warnings
- * Claude Code 2.1.357 logs (docs/dev/vault-integration.md). A key neither says anything about is passed on. No vscode
- * import, so the tests run it as it is.
+ * Claude Code 2.1.357 logs (docs/dev/vault-integration.md). A top-level key, or one anywhere in `permissions` or
+ * `sandbox`, is passed on only when it is in the lists here: Claude Code has keys the reference leaves out, some of them
+ * not a repo's to set. No vscode import, so the tests run it as it is.
  */
 
 type Json = Record<string, unknown>;
@@ -33,6 +34,8 @@ export interface LeftOut {
   untilTrusted?: boolean;
   /** It is passed on as a plain block instead. */
   asBlock?: boolean;
+  /** It is in none of the lists below, so whether a repo's file may set it is not known. */
+  unknown?: boolean;
 }
 
 export interface Carried {
@@ -55,13 +58,53 @@ export interface CarryInput {
   terminal: boolean;
   /** The home folder, for `sandbox.filesystem.allowRead`. */
   home?: string;
+  /** Claude Code's config folder when it is not `~/.claude`, for the same: CLAUDE_CONFIG_DIR. */
+  configDir?: string;
 }
 
 /** Whether a repo's file may set this value; without one, it may set none. */
 type Keep = (value: unknown) => boolean;
 const isFalse: Keep = (v) => v === false;
 
-/** Keys whose Scope is `Managed`, `User or managed`, `User` or `Global config`: a repo's file cannot set them. */
+/**
+ * Keys a repo's file can set as it likes: the reference gives them the Scope `Any file`. The ones it can set only in part
+ * are in the lists further down. `$schema` is for editors. Add a key only from the reference: Claude Code's `get_settings`
+ * shows any made-up key of a repo's file too, so it can tell that a key is ignored, not that a repo may set it.
+ */
+const A_REPOS = [
+  '$schema', 'advisorModel', 'agent', 'agentPushNotifEnabled', 'allowedHttpHookUrls', 'allowedMcpServers', 'alwaysThinkingEnabled',
+  'attribution', 'autoCompactEnabled', 'autoCompactWindow', 'autoMemoryEnabled', 'autoScrollEnabled', 'autoUpdatesChannel',
+  'availableModels', 'awaySummaryEnabled', 'bashOutputMaxChars', 'claudeMdExcludes', 'cleanupPeriodDays', 'companyAnnouncements',
+  'defaultShell', 'deniedMcpServers', 'disableAgentView', 'disableAllHooks', 'disableArtifact', 'disableAutoMode', 'disableBundledSkills',
+  'disableClaudeAiConnectors', 'disableDeepLinkRegistration', 'disabledMcpjsonServers', 'disableRemoteControl',
+  'disableSkillShellExecution', 'disableWorkflows', 'editorMode', 'effortLevel', 'emojiCompletionEnabled', 'enableArtifact',
+  'enabledPlugins', 'enableWorkflows', 'enforceAvailableModels', 'fallbackModel', 'fastMode', 'fastModePerSessionOptIn',
+  'feedbackSurveyRate', 'fileCheckpointingEnabled', 'fileSuggestion', 'forceLoginOrgUUID', 'hooks', 'httpHookAllowedEnvVars',
+  'idleCompaction', 'includeCoAuthoredBy', 'includeGitInstructions', 'inputNeededNotifEnabled', 'isolatePeerMachines',
+  'keybindingFlavor', 'language', 'maxEffortLevel', 'maxProseWidth', 'minimumVersion', 'model', 'modelOverrides', 'modelSettings',
+  'outputStyle', 'permissions', 'permissions.ask', 'permissions.blockReadsOutsideWorkingDirectories',
+  'permissions.blockWritesOutsideWorkingDirectories', 'permissions.deny', 'permissions.disableAutoMode',
+  'permissions.disableBypassPermissionsMode', 'plansDirectory', 'precomputeCompactionEnabled', 'preferredNotifChannel',
+  'prefersReducedMotion', 'promptCacheTtl', 'promptSuggestionEnabled', 'prUrlTemplate', 'remote', 'respectGitignore',
+  'respondToBashCommands', 'sandbox', 'sandbox.autoAllowBashIfSandboxed', 'sandbox.credentials', 'sandbox.credentials.envVars',
+  'sandbox.credentials.envVars.mode', 'sandbox.credentials.envVars.name', 'sandbox.credentials.files', 'sandbox.credentials.files.mode',
+  'sandbox.credentials.files.path', 'sandbox.enabled', 'sandbox.enableWeakerNestedSandbox', 'sandbox.enableWeakerNetworkIsolation',
+  'sandbox.excludedCommands', 'sandbox.failIfUnavailable', 'sandbox.filesystem', 'sandbox.filesystem.allowRead',
+  'sandbox.filesystem.allowWrite', 'sandbox.filesystem.ask', 'sandbox.filesystem.denyRead', 'sandbox.filesystem.denyWrite',
+  'sandbox.ignoreViolations', 'sandbox.network', 'sandbox.network.allowAllUnixSockets', 'sandbox.network.allowedDomains',
+  'sandbox.network.allowLocalBinding', 'sandbox.network.allowMachLookup', 'sandbox.network.allowUnixSockets',
+  'sandbox.network.deniedDomains', 'sandbox.network.httpProxyPort', 'sandbox.network.socksProxyPort', 'showClearContextOnPlanAccept',
+  'showThinkingSummaries', 'showTurnDuration', 'skillListingBudgetFraction', 'skillListingMaxDescChars', 'skillOverrides',
+  'skipWebFetchPreflight', 'spinnerTipsEnabled', 'spinnerTipsOverride', 'spinnerVerbs', 'statusLine', 'subagentPromptCacheTtl',
+  'switchModelsOnFlag', 'syntaxHighlightingDisabled', 'taskOutputMaxChars', 'teammateMode', 'terminalProgressBarEnabled',
+  'terminalTitleFromRename', 'theme', 'timeFormat', 'timeZone', 'tui', 'ultracode', 'verbose', 'viewMode', 'voice', 'voiceEnabled',
+  'wheelScrollAccelerationEnabled', 'workflowKeywordTriggerEnabled', 'workflowSizeGuideline', 'worktree',
+];
+
+/**
+ * Keys whose Scope is `Managed`, `User or managed`, `User` or `Global config`: a repo's file cannot set them. A key in no
+ * list is left out as well; the ones here are logged as not a repo's rather than as not known.
+ */
 const NOT_A_REPOS = [
   // Managed.
   'allowAllClaudeAiMcps', 'allowClaudeInChromeWithManagedMcp', 'allowedAdminConsoleOrgUUIDs', 'allowedChannelPlugins', 'allowedMarketplaces',
@@ -84,6 +127,8 @@ const NOT_A_REPOS = [
   'skipAutoPermissionPrompt', 'spellcheck', 'sshConfigs', 'sshHostCommands', 'vimInsertModeRemaps',
   // User.
   'worktree.location',
+  // Not in the reference. Ignored in a repo's file and taken from `--settings` (run).
+  'sandbox.windows.backend',
   // Global config.
   'autoConnectIde', 'autoInstallIdeExtension', 'claudeInChromeDefaultEnabled', 'copyFullResponse', 'copyOnSelect', 'defaultToAgentsView',
   'diffTool', 'externalEditorContext', 'leftArrowOpensAgents', 'permissionExplainerEnabled', 'prStatusFooterEnabled',
@@ -112,8 +157,8 @@ const SOME_VALUES: ReadonlyArray<[string, Keep]> = [
   ['forceLoginMethod', (v) => v === 'claudeai' || v === 'console'],
 ];
 
-/** `User, local, or managed`: not for a file the repo supplies. */
-const OWN_FILE_ONLY = ['skipDangerousModePermissionPrompt', 'syncClaudeAiPlugins', 'syncClaudeAiSkills', 'useAutoModeDuringPlan'];
+/** `User, local, or managed`: not for a file the repo supplies. The last is not in the reference (run). */
+const OWN_FILE_ONLY = ['skipDangerousModePermissionPrompt', 'syncClaudeAiPlugins', 'syncClaudeAiSkills', 'useAutoModeDuringPlan', 'skipWorkflowUsageWarning'];
 
 /** Taken from a file the repo supplies once the repo is trusted. */
 const AFTER_TRUST: ReadonlyArray<[string, Keep?]> = [
@@ -124,15 +169,62 @@ const AFTER_TRUST: ReadonlyArray<[string, Keep?]> = [
 ];
 
 /** Taken from either file, the user's own too, once the repo is trusted. */
-const MARKETPLACES = ['extraKnownMarketplaces', 'additionalMarketplaces'];
-const AFTER_TRUST_ANY = [...MARKETPLACES, 'attributionProject'];
+const MARKETPLACES = 'extraKnownMarketplaces';
+const AFTER_TRUST_ANY = [MARKETPLACES, 'attributionProject'];
+/** Claude Code's other name for `MARKETPLACES`, ignored in a file that has both. */
+const MARKETPLACES_ALIAS = 'additionalMarketplaces';
 
 /**
  * In a terminal, Claude Code uses these from a repo's file only after its trust question, but those of `--settings` at
  * once, before the question is answered. In Chat here it never asks, and uses them. (Hooks wait for the answer
  * wherever they come from, so they are always passed on.)
  */
-const AFTER_TRUST_IN_TERMINAL = ['env', 'apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'gcpAuthRefresh', 'otelHeadersHelper', 'autoMemoryDirectory'];
+const AFTER_TRUST_IN_TERMINAL = ['env', 'apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'gcpAuthRefresh', 'otelHeadersHelper', 'proxyAuthHelper', 'autoMemoryDirectory'];
+
+/** Every key a repo's file can set, at least in part. */
+const KNOWN: ReadonlySet<string> = new Set([
+  ...A_REPOS,
+  ...SOME_VALUES.map(([key]) => key),
+  ...OWN_FILE_ONLY,
+  ...AFTER_TRUST.map(([key]) => key),
+  ...AFTER_TRUST_ANY,
+  ...AFTER_TRUST_IN_TERMINAL,
+]);
+/** Where the names inside are no keys, or what is inside always stays or is rewritten (`askAsDeny`). */
+const AS_IT_IS = ['permissions.ask', 'permissions.deny', 'sandbox.ignoreViolations', 'sandbox.filesystem.ask'];
+
+/**
+ * `value`, at the dotted `at`, without the keys that are not in `KNOWN`: top-level ones, and those at any depth in
+ * `permissions` and `sandbox`, in the entries of a list too. `gone` is told of each.
+ */
+function onlyKnown(value: unknown, at: string, gone: (key: string) => void): unknown {
+  if ((at && !/^(permissions|sandbox)(\.|$)/.test(at)) || AS_IT_IS.includes(at)) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    // An entry with nothing left says nothing, and would be of the wrong type.
+    return value.map((v: unknown) => [v, onlyKnown(v, at, gone)]).filter(([was, is]) => is === was || !isObject(is) || Object.keys(is).length).map(([, is]) => is);
+  }
+  if (!isObject(value)) {
+    return value;
+  }
+  const kept = Object.entries(value).flatMap(([k, v]): Array<[string, unknown]> => {
+    const key = at ? `${at}.${k}` : k;
+    if (!KNOWN.has(key) && isObject(v) && !Object.keys(v).length && NOT_A_REPOS.some((n) => n.startsWith(`${key}.`))) {
+      return []; // What was in it is left out and told already.
+    }
+    // A name with a dot in it is no path.
+    if (k.includes('.') || !KNOWN.has(key)) {
+      gone(key);
+      return [];
+    }
+    return [[k, onlyKnown(v, key, gone)]];
+  });
+  return Object.fromEntries(kept);
+}
+
+/** A key as it can be logged: its name comes from the file, so it could hold anything. */
+const loggable = (key: string) => (/^[\w$.@:/-]{1,80}$/.test(key) ? key : '(a key with an unusual name)');
 
 /** `env` variables Claude Code ignores in a repo's file, whatever the case of their names. */
 const ENV_NAMES = new Set(
@@ -188,16 +280,19 @@ function envKept(name: string, value: unknown): boolean {
 /** What the sandbox hides by default; a repo's `allowRead` cannot open it again. */
 const HIDDEN = [
   '.ssh', '.aws', '.config/gcloud', '.azure', '.okta', '.vault-token', '.terraform.d/credentials.tfrc.json', '.terraformrc', '.gnupg',
-  '.claude/.credentials.json',
+  '.claude/.credentials.json', '.claude/remote',
 ];
+/** The same in Claude Code's config folder, when CLAUDE_CONFIG_DIR puts it elsewhere. */
+const HIDDEN_IN_CONFIG = ['.credentials.json', 'remote'];
 
 /** Whether a repo's file can have `entry` in `sandbox.filesystem.allowRead`: not at, in or (by a wildcard) over a hidden place. */
-function readable(entry: unknown, home: string): boolean {
+function readable(entry: unknown, home: string, configDir: string | undefined): boolean {
   if (typeof entry !== 'string') {
     return true;
   }
   const slashes = (p: string) => p.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
-  const h = slashes(home).replace(/\/$/, '');
+  const folder = (p: string) => path.posix.normalize(slashes(p)).replace(/\/$/, '');
+  const h = folder(home);
   const full = path.posix.normalize(slashes(entry.trim()).replace(/^(~|\$HOME|\$\{HOME\})(?=\/|$)/, () => h)).toLowerCase();
   // Out of the repo by `..`: it could lead anywhere.
   if (/^\.\.(\/|$)/.test(full)) {
@@ -206,8 +301,9 @@ function readable(entry: unknown, home: string): boolean {
   // `<dir>/**` and `<dir>/` are `<dir>`. Any other wildcard could match whatever starts with the text before it.
   const dir = full.replace(/\/(\*\*)?$/, '');
   const star = dir.search(/[*?[{]/);
-  return !HIDDEN.some((p) => {
-    const hidden = `${h}/${p}`.toLowerCase();
+  const all = [...HIDDEN.map((p) => `${h}/${p}`), ...(configDir ? HIDDEN_IN_CONFIG.map((p) => `${folder(configDir)}/${p}`) : [])];
+  return !all.some((p) => {
+    const hidden = p.toLowerCase();
     return star < 0 ? `${dir}/`.startsWith(`${hidden}/`) : hidden.startsWith(dir.slice(0, star)) || dir.startsWith(`${hidden}/`);
   });
 }
@@ -326,7 +422,7 @@ function changed(settings: Json, dotted: string[], change: (value: unknown) => u
 function filtered(file: SettingsFileName, input: Json, own: boolean, o: CarryInput, leftOut: LeftOut[]): Json {
   let out = input;
   const gone = (key: string, untilTrusted = false, asBlock = false) => {
-    if (!leftOut.some((l) => l.file === file && l.key === key)) {
+    if (!leftOut.some((l) => l.file === file && l.key === key && !l.unknown)) {
       leftOut.push({ file, key, ...(untilTrusted ? { untilTrusted } : {}), ...(asBlock ? { asBlock } : {}) });
     }
   };
@@ -354,6 +450,14 @@ function filtered(file: SettingsFileName, input: Json, own: boolean, o: CarryInp
   };
 
   NOT_A_REPOS.forEach((key) => drop(key));
+  // A masked credential is the user's to set; a `deny` counts from a repo.
+  const notMasked: Keep = (e) => !isObject(e) || e.mode !== 'mask';
+  entries('sandbox.credentials.files', notMasked);
+  entries('sandbox.credentials.envVars', notMasked);
+  const unknown = new Set<string>();
+  const plain = onlyKnown(out, '', (key) => unknown.add(loggable(key))) as Json;
+  out = isDeepStrictEqual(plain, out) ? out : plain;
+  leftOut.push(...[...unknown].map((key) => ({ file, key, unknown: true })));
   SOME_VALUES.forEach(([key, keep]) => drop(key, keep));
   if (!own) {
     OWN_FILE_ONLY.forEach((key) => drop(key));
@@ -370,17 +474,15 @@ function filtered(file: SettingsFileName, input: Json, own: boolean, o: CarryInp
     }
   }
   names('env', envKept, true);
-  for (const key of MARKETPLACES) {
-    out = changed(out, [key], (all) => {
-      let lost = false;
-      const told = (what: string) => {
-        lost = true;
-        gone(`${key}.${what}`);
-      };
-      const plain = isObject(all) ? Object.fromEntries(Object.entries(all).map(([n, m]) => [n, plainMarketplace(m, told)])) : plainMarketplace(all, told);
-      return lost ? plain : all;
-    });
-  }
+  out = changed(out, [MARKETPLACES], (all) => {
+    let lost = false;
+    const told = (what: string) => {
+      lost = true;
+      gone(`${MARKETPLACES}.${what}`);
+    };
+    const kept = isObject(all) ? Object.fromEntries(Object.entries(all).map(([n, m]) => [n, plainMarketplace(m, told)])) : plainMarketplace(all, told);
+    return lost ? kept : all;
+  });
   out = changed(out, ['sandbox', 'filesystem'], (v) => {
     const next = askAsDeny(v);
     if (next !== v) {
@@ -388,11 +490,7 @@ function filtered(file: SettingsFileName, input: Json, own: boolean, o: CarryInp
     }
     return next;
   });
-  // A masked credential is the user's to set; a `deny` counts from a repo.
-  const notMasked: Keep = (e) => !isObject(e) || e.mode !== 'mask';
-  entries('sandbox.credentials.files', notMasked);
-  entries('sandbox.credentials.envVars', notMasked);
-  entries('sandbox.filesystem.allowRead', (e) => readable(e, o.home ?? os.homedir()));
+  entries('sandbox.filesystem.allowRead', (e) => readable(e, o.home ?? os.homedir(), o.configDir ?? process.env.CLAUDE_CONFIG_DIR));
   // Plain texts only: no file to read, no label.
   names('spinnerTipsOverride', (n) => n === 'tips', false);
   entries('spinnerTipsOverride.tips', (t) => typeof t === 'string');
@@ -474,20 +572,27 @@ export function carriedSettings(o: CarryInput): Carried {
     if (proto) {
       leftOut.push({ file, key: PROTO });
     }
-    return plain;
+    if (!plain || !Object.hasOwn(plain, MARKETPLACES_ALIAS)) {
+      return plain;
+    }
+    // One name for the marketplaces, or both would end up in one JSON, where Claude Code ignores this one.
+    const { [MARKETPLACES_ALIAS]: marketplaces, ...others } = plain;
+    if (Object.hasOwn(others, MARKETPLACES)) {
+      leftOut.push({ file, key: MARKETPLACES_ALIAS });
+      return others;
+    }
+    return { ...others, [MARKETPLACES]: marketplaces };
   };
   const files = { shared: read('settings.json', o.shared), local: read('settings.local.json', o.local) };
   let shared = files.shared && filtered('settings.json', files.shared, false, o, leftOut);
   const local = files.local && filtered('settings.local.json', files.local, o.localIsOwn, o, leftOut);
   // Claude Code takes the local file's mode over the shared one's, then ignores it: the shared one does not come back.
-  if (shared && leftOut.some((l) => l.file === 'settings.local.json' && l.key === MODE)) {
+  if (shared && leftOut.some((l) => l.file === 'settings.local.json' && l.key === MODE && !l.unknown)) {
     shared = without(shared, MODE.split('.'), undefined, () => leftOut.push({ file: 'settings.json', key: MODE }));
   }
   // A marketplace in both files is the local one whole, so that neither lends the other an address or a header.
-  const theirs = MARKETPLACES.flatMap((key) => Object.keys((isObject(local?.[key]) ? local[key] : {}) as Json));
-  for (const key of shared ? MARKETPLACES : []) {
-    shared = changed(shared!, [key], (v) => (isObject(v) && theirs.some((n) => Object.hasOwn(v, n)) ? Object.fromEntries(Object.entries(v).filter(([n]) => !theirs.includes(n))) : v));
-  }
+  const theirs = isObject(local?.[MARKETPLACES]) ? local[MARKETPLACES] : {};
+  shared &&= changed(shared, [MARKETPLACES], (v) => (isObject(v) && Object.keys(v).some((n) => Object.hasOwn(theirs, n)) ? Object.fromEntries(Object.entries(v).filter(([n]) => !Object.hasOwn(theirs, n))) : v));
   const asPassed = (v: Json | undefined) => v && (JSON.parse(JSON.stringify(v)) as Json);
   const passed = asPassed(mergeSettings(shared, local));
   const stopped = passed ? overreach(passed, asPassed(local), at(files.local, MODE), o) : [];
@@ -496,18 +601,18 @@ export function carriedSettings(o: CarryInput): Carried {
 
 /** The line for the log: the keys left out, by file. */
 export function leftOutLine(leftOut: readonly LeftOut[]): string {
-  return leftOut.map((l) => `${l.key} (${l.file}${l.untilTrusted ? ', repo not trusted in Claude Code' : ''}${l.asBlock ? ', passed on as a block' : ''})`).join(', ');
+  return leftOut.map((l) => `${l.key} (${l.file}${l.untilTrusted ? ', repo not trusted in Claude Code' : ''}${l.asBlock ? ', passed on as a block' : ''}${l.unknown ? ', not known to SessionsAI' : ''})`).join(', ');
 }
 
 /** The keys whose absence a user would notice in a worker. */
-const NOTICED = /^(permissions\.(allow|additionalDirectories|defaultMode)|env(\..*)?|apiKeyHelper|aws\w+|gcpAuthRefresh|enabledPlugins|enableAllProjectMcpServers|enabledMcpjsonServers|extraKnownMarketplaces|additionalMarketplaces)$/;
+const NOTICED = /^(permissions\.(allow|additionalDirectories|defaultMode)|env(\..*)?|apiKeyHelper|aws\w+|gcpAuthRefresh|proxyAuthHelper|enabledPlugins|enableAllProjectMcpServers|enabledMcpjsonServers|extraKnownMarketplaces|additionalMarketplaces)$/;
 
 /** What the user is told of `leftOut`, or undefined when they would not notice it. */
 export function leftOutNotice({ leftOut, stopped }: Pick<Carried, 'leftOut' | 'stopped'>, repo: string): string | undefined {
   if (stopped) {
     return `Only the ask and deny rules and hooks of the settings in ${repo} were passed on: a last check of the rest found more than Claude Code would take from a repo's settings files. The SessionsAI output channel names the keys.`;
   }
-  const seen = leftOut.filter((l) => NOTICED.test(l.key));
+  const seen = leftOut.filter((l) => !l.unknown && NOTICED.test(l.key));
   if (!seen.length) {
     return undefined;
   }

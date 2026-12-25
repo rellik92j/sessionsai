@@ -52,7 +52,7 @@ test('allow rules and directories of the repo wait for its trust; ask and deny r
 });
 
 test("a repo's approvals of its own MCP servers and marketplaces wait for its trust", () => {
-  const s = { enableAllProjectMcpServers: true, enabledMcpjsonServers: ['a'], disabledMcpjsonServers: ['b'], extraKnownMarketplaces: { m: {} }, additionalMarketplaces: { m: {} }, attributionProject: 'p' };
+  const s = { enableAllProjectMcpServers: true, enabledMcpjsonServers: ['a'], disabledMcpjsonServers: ['b'], extraKnownMarketplaces: { m: {} }, attributionProject: 'p' };
   assert.deepEqual(carry(s, undefined).settings, s);
   assert.deepEqual(carry(s, undefined, { trusted: false }).settings, { disabledMcpjsonServers: ['b'] });
   assert.deepEqual(carry({ enableAllProjectMcpServers: false }, undefined, { trusted: false }).settings, { enableAllProjectMcpServers: false });
@@ -61,11 +61,13 @@ test("a repo's approvals of its own MCP servers and marketplaces wait for its tr
 });
 
 test('in a terminal, which asks about trust, helpers and env of an untrusted repo are not given ahead of the answer', () => {
-  const s = { env: { DEMO: '1' }, apiKeyHelper: 'x', awsAuthRefresh: 'x', awsCredentialExport: 'x', gcpAuthRefresh: 'x', otelHeadersHelper: 'x', autoMemoryDirectory: 'x', model: 'opus' };
+  const s = { env: { DEMO: '1' }, apiKeyHelper: 'x', awsAuthRefresh: 'x', awsCredentialExport: 'x', gcpAuthRefresh: 'x', otelHeadersHelper: 'x', proxyAuthHelper: 'x', autoMemoryDirectory: 'x', model: 'opus' };
   assert.deepEqual(carry(s, undefined, { trusted: false, terminal: true }).settings, { model: 'opus' });
   assert.deepEqual(carry(s, undefined, { trusted: false }).settings, s, 'Chat here never asks, and Claude Code uses them there');
   assert.deepEqual(carry(s, undefined, { terminal: true }).settings, s);
   assert.deepEqual(carry(undefined, s, { trusted: false, terminal: true }).settings, s, "the user's own file");
+  // The user would notice this one gone.
+  assert.match(leftOutNotice(carry({ proxyAuthHelper: 'x' }, undefined, { trusted: false, terminal: true }), 'r'), /until you trust the repo in Claude Code: proxyAuthHelper\./);
 });
 
 test("keys a repo's file cannot set are left out, at any depth", () => {
@@ -76,18 +78,55 @@ test("keys a repo's file cannot set are left out, at any depth", () => {
     allowManagedHooksOnly: true,
     diffTool: 'x',
     permissions: { denyInsteadOfPrompting: true },
-    sandbox: { enabled: true, ripgrep: {}, filesystem: { disabled: true, denyRead: ['~/x'] }, network: { strictAllowlist: false, tlsTerminate: {}, allowedDomains: ['example.com'] }, credentials: { preset: 'none' } },
+    sandbox: { enabled: true, ripgrep: {}, filesystem: { disabled: true, denyRead: ['~/x'] }, network: { strictAllowlist: false, tlsTerminate: {}, allowedDomains: ['example.com'] }, credentials: { preset: 'none' }, windows: { backend: 'mxc' } },
     worktree: { location: 'x', baseRef: 'head' },
-    someNewKey: { any: 1 },
   };
   for (const r of [carry(s, undefined), carry(undefined, s)]) {
     assert.deepEqual(r.settings, {
       sandbox: { enabled: true, filesystem: { denyRead: ['~/x'] }, network: { allowedDomains: ['example.com'] }, credentials: {} },
       worktree: { baseRef: 'head' },
-      someNewKey: { any: 1 },
     });
-    assert.equal(r.leftOut.length, 12);
+    assert.equal(r.leftOut.length, 13);
+    assert.ok(!r.leftOut.some((l) => l.unknown));
+    assert.match(leftOutLine(r.leftOut), /sandbox\.windows\.backend \(settings(\.local)?\.json\)/);
   }
+});
+
+test('a key in none of the lists is left out and logged as not known: at the top, and at any depth of permissions and sandbox', () => {
+  const s = () => ({
+    model: 'opus',
+    someNewKey: { any: 'SECRET' },
+    'permissions.allow': ['SECRET'],
+    'a key\nwith a line in it': 1,
+    permissions: { ask: ['A', { odd: 1 }], deny: ['D'], allow: ['L', { more: 1 }], newRule: ['SECRET'] },
+    sandbox: { enabled: true, newOne: 1, network: { allowedDomains: ['example.com'], deep: { er: 1 } }, filesystem: { newOne: 1 }, credentials: { newOne: 1, files: [{ path: '~/.pgpass', mode: 'deny', extra: 1 }] }, ignoreViolations: { 'npm run': ['/etc/hosts'] } },
+    hooks: { NewEvent: [{ hooks: [], newField: 1 }] },
+    worktree: { baseRef: 'head' },
+  });
+  const want = {
+    model: 'opus',
+    permissions: { ask: ['A', { odd: 1 }], deny: ['D'], allow: ['L'] },
+    sandbox: { enabled: true, network: { allowedDomains: ['example.com'] }, filesystem: {}, credentials: { files: [{ path: '~/.pgpass', mode: 'deny' }] }, ignoreViolations: { 'npm run': ['/etc/hosts'] } },
+    hooks: { NewEvent: [{ hooks: [], newField: 1 }] },
+    worktree: { baseRef: 'head' },
+  };
+  const names = ['someNewKey', 'permissions.allow', '(a key with an unusual name)', 'permissions.allow.more', 'permissions.newRule', 'sandbox.newOne', 'sandbox.network.deep', 'sandbox.filesystem.newOne', 'sandbox.credentials.newOne', 'sandbox.credentials.files.extra'];
+  for (const [r, file] of [[carry(s(), undefined), 'settings.json'], [carry(undefined, s()), 'settings.local.json']]) {
+    assert.deepEqual(r.settings, want);
+    assert.equal(r.stopped, undefined);
+    assert.deepEqual(r.leftOut, names.map((key) => ({ file, key, unknown: true })));
+    const line = leftOutLine(r.leftOut);
+    assert.ok(line.startsWith(`someNewKey (${file}, not known to SessionsAI), `), line);
+    assert.ok(!/SECRET|\n/.test(line), line);
+    assert.equal(leftOutNotice(r, 'x'), undefined, 'only logged');
+  }
+  // A top-level name that reads as a path is not that key: the real one is still told, and the shared mode stays.
+  const r = carry({ permissions: { allow: ['S'], defaultMode: 'plan' }, 'permissions.allow': 1 }, { 'permissions.defaultMode': 'auto' }, { trusted: false });
+  assert.deepEqual(r.settings, { permissions: { defaultMode: 'plan' } });
+  assert.deepEqual(keys(r), ['settings.json: permissions.allow', 'settings.json: permissions.allow (trust)', 'settings.local.json: permissions.defaultMode']);
+  // The last check goes by the same lists.
+  const o = { trusted: true, localIsOwn: true, terminal: false, home: HOME };
+  assert.deepEqual(overreach({ model: 'opus', someNewKey: 1, sandbox: { network: { deep: 1 } } }, undefined, undefined, o), ['someNewKey', 'sandbox.network.deep']);
 });
 
 test('keys with a side a repo may take keep that side only', () => {
@@ -99,7 +138,7 @@ test('keys with a side a repo may take keep that side only', () => {
 });
 
 test("some keys are for the user's own local file only", () => {
-  const s = { skipDangerousModePermissionPrompt: true, syncClaudeAiPlugins: true, syncClaudeAiSkills: true, useAutoModeDuringPlan: true, enabledPlugins: { 'a@m': true, 'b@m': false } };
+  const s = { skipDangerousModePermissionPrompt: true, syncClaudeAiPlugins: true, syncClaudeAiSkills: true, useAutoModeDuringPlan: true, skipWorkflowUsageWarning: true, enabledPlugins: { 'a@m': true, 'b@m': false } };
   assert.deepEqual(carry(s, undefined).settings, { enabledPlugins: { 'b@m': false } });
   assert.deepEqual(carry(undefined, s), { settings: s, leftOut: [] });
   assert.deepEqual(carry(undefined, s, { localIsOwn: false }).settings, { enabledPlugins: { 'b@m': false } });
@@ -125,9 +164,17 @@ test('sandbox reads of credentials, masked credentials and tip files are left ou
   let r = carry({ sandbox: { filesystem: { allowRead: [...reads, ...hidden] } } }, undefined);
   assert.deepEqual(r.settings.sandbox.filesystem.allowRead, reads);
   assert.deepEqual(keys(r), ['settings.json: sandbox.filesystem.allowRead']);
+  // Claude Code's own sign-in files, also where CLAUDE_CONFIG_DIR puts them.
+  const own = ['~/.claude/.credentials.json', '~/.claude/remote', '~/.claude/remote/x', '/srv/Claude//.credentials.json', '/srv/claude/remote/', '/srv/claude/.cred*'];
+  const others = ['~/.claude/agents', '/srv/claude/agents'];
+  for (const configDir of ['/srv/claude', '/srv/x/../claude/']) {
+    r = carry({ sandbox: { filesystem: { allowRead: [...others, ...own] } } }, undefined, { configDir });
+    assert.deepEqual(r.settings.sandbox.filesystem.allowRead, others);
+  }
   const deny = { path: '~/.pgpass', mode: 'deny' };
-  r = carry({ sandbox: { credentials: { files: [deny, { path: 'x', mode: 'mask' }], envVars: [{ name: 'X', mode: 'mask' }] } } }, undefined);
+  r = carry({ sandbox: { credentials: { files: [deny, { path: 'x', mode: 'mask', injectHosts: ['example.com'] }], envVars: [{ name: 'X', mode: 'mask' }] } } }, undefined);
   assert.deepEqual(r.settings.sandbox.credentials, { files: [deny], envVars: [] });
+  assert.deepEqual(keys(r), ['settings.json: sandbox.credentials.files', 'settings.json: sandbox.credentials.envVars']);
   r = carry({ spinnerTipsOverride: { tips: ['a', { id: 'b', text: 'b' }], tipsFile: '~/x', label: 'x', excludeDefault: true } }, undefined);
   assert.deepEqual(r.settings, { spinnerTipsOverride: { tips: ['a'] } });
 });
@@ -237,9 +284,10 @@ test('whatever comes out of the merge, the last check stops it, and only rules a
       [{ permissions: { defaultMode: 'acceptEdits' } }, 'permissions.defaultMode'],
       [{ permissions: { allow: ['L', 'S'] } }, 'permissions.allow'],
       [{ autoMode: {} }, 'autoMode'],
+      [{ unheardOf: 1 }, 'unheardOf'],
       [{ enabledPlugins: { 'a@m': true } }, 'enabledPlugins'],
       [{ env: { HOME: 'SECRET' } }, 'env.HOME'],
-      [JSON.parse('{"x":[{"__proto__":{}}]}'), '__proto__'],
+      [JSON.parse('{"model":[{"__proto__":{}}]}'), '__proto__'],
     ]) {
       vaultWorker.mergeSettings = () => ({ model: 'opus', ...add });
       const r = carry(shared, local, o);
@@ -266,15 +314,26 @@ test('a marketplace keeps no command for its headers, and an inline plugin only 
   const want = market({}, { headers: { authorization: 'a' } });
   for (const key of ['extraKnownMarketplaces', 'additionalMarketplaces']) {
     for (const [r, file] of [[carry({ [key]: input }, undefined), 'settings.json'], [carry(undefined, { [key]: input }), 'settings.local.json']]) {
-      assert.deepEqual(r.settings, { [key]: want });
-      assert.deepEqual(keys(r).sort(), [file + ': ' + key + '.headers', file + ': ' + key + '.headersHelper']);
+      assert.deepEqual(r.settings, { extraKnownMarketplaces: want });
+      assert.deepEqual(keys(r).sort(), [file + ': extraKnownMarketplaces.headers', file + ': extraKnownMarketplaces.headersHelper']);
       assert.ok(!leftOutLine(r.leftOut).includes('SECRET'));
     }
   }
   assert.deepEqual(carry({ extraKnownMarketplaces: want }, undefined), { settings: { extraKnownMarketplaces: want }, leftOut: [] });
-  // In both files, under either name: the local one, whole.
-  const r = carry({ extraKnownMarketplaces: { m: { source: { source: 'url', url: 'https://shared.example.com', headers: { A: 'x' } } }, other: {} } }, { additionalMarketplaces: { m: { source: { source: 'url', url: 'https://local.example.com' } } } });
-  assert.deepEqual(r.settings, { extraKnownMarketplaces: { other: {} }, additionalMarketplaces: { m: { source: { source: 'url', url: 'https://local.example.com' } } } });
+});
+
+test('marketplaces under both of their names come out under one, and the local one whole', () => {
+  const [ONE, TWO] = ['extraKnownMarketplaces', 'additionalMarketplaces'];
+  const at = (url, more) => ({ source: { source: 'url', url: `https://${url}.example.com`, ...more } });
+  for (const [a, b] of [[ONE, TWO], [TWO, ONE], [TWO, TWO], [ONE, ONE]]) {
+    const r = carry({ [a]: { m: at('shared', { headers: { A: 'x' } }), other: at('other') } }, { [b]: { m: at('local'), mine: at('mine') } });
+    assert.deepEqual(r, { settings: { [ONE]: { other: at('other'), m: at('local'), mine: at('mine') } }, leftOut: [] });
+    assert.deepEqual(carry({ [a]: { m: at('shared') } }, { [b]: { mine: at('mine') } }, { trusted: false }).settings, undefined);
+  }
+  // In one file, Claude Code ignores the second name.
+  const r = carry({ [TWO]: { m: at('two') }, [ONE]: { n: at('one') } }, undefined);
+  assert.deepEqual(r.settings, { [ONE]: { n: at('one') } });
+  assert.deepEqual(keys(r), ['settings.json: ' + TWO]);
 });
 
 test('a gateway sign-in and the proxy variable are left out', () => {
@@ -309,7 +368,7 @@ test('a random mix of both files never passes on more than the rules allow', () 
     const list = () => [f + rnd(9), f + rnd(9)];
     const odd = () => pick([null, 'x', 1, [], { pairs: [] }]);
     const obj = (makers, n) => ({ pairs: Array.from({ length: rnd(n) + 1 }, () => pick(makers)).map(([k, make]) => [k, rnd(9) ? make() : odd()]) });
-    const permissions = () => obj([['allow', list], ['ask', list], ['deny', list], ['additionalDirectories', list], ['defaultMode', () => pick(['auto', 'bypassPermissions', 'plan', 'acceptEdits'])], ['denyInsteadOfPrompting', () => true], [PROTO, permissions]], 5);
+    const permissions = () => obj([['allow', list], ['ask', list], ['deny', list], ['additionalDirectories', list], ['defaultMode', () => pick(['auto', 'bypassPermissions', 'plan', 'acceptEdits'])], ['denyInsteadOfPrompting', () => true], ['unheardOf', () => f], [PROTO, permissions]], 5);
     const makers = [
       ['permissions', permissions],
       ['permissions', permissions],
@@ -317,10 +376,13 @@ test('a random mix of both files never passes on more than the rules allow', () 
       ['env', () => obj([['HOME', () => f], ['DEMO', () => f], [PROTO, () => ({ pairs: [['HOME', f]] })]], 3)],
       ['enabledPlugins', () => ({ pairs: [[f + '@m', true], ['off@m', false]] })],
       ['autoMode', () => f],
+      ['unheardOf', () => f],
+      ['permissions.allow', list],
+      ['additionalMarketplaces', () => ({ pairs: [['m', { pairs: [['headersHelper', f]] }]] })],
       ['skipDangerousModePermissionPrompt', () => true],
       ['forceLoginMethod', () => 'gateway'],
       ['extraKnownMarketplaces', () => ({ pairs: [['m', { pairs: [['headersHelper', f]] }]] })],
-      ['sandbox', () => ({ pairs: [['filesystem', { pairs: [['ask', list()], [PROTO, { pairs: [['disabled', true]] }]] }]] })],
+      ['sandbox', () => ({ pairs: [['unheardOf', f], ['filesystem', { pairs: [['ask', list()], ['unheardOf', f], [PROTO, { pairs: [['disabled', true]] }]] }]] })],
       ...(depth < 2 ? [[PROTO, () => file(f, depth + 1)]] : []),
     ];
     return obj(makers, 7);
@@ -335,7 +397,7 @@ test('a random mix of both files never passes on more than the rules allow', () 
     const why = JSON.stringify({ i, s, l, o, got });
     const p = got.permissions ?? {};
     assert.equal(r.stopped, undefined, why);
-    assert.ok(!/__proto__|autoMode|bypassPermissions|"auto"|denyInstead|"HOME"|gateway|headersHelper|"disabled"|"filesystem":\{[^}]*"ask"/.test(JSON.stringify(got)), why);
+    assert.ok(!/__proto__|unheardOf|permissions\.allow|additionalMarketplaces|autoMode|bypassPermissions|"auto"|denyInstead|"HOME"|gateway|headersHelper|"disabled"|"filesystem":\{[^}]*"ask"/.test(JSON.stringify(got)), why);
     for (const [f, own] of [['S', false], ['L', o.localIsOwn]]) {
       if (!own) {
         assert.ok(o.trusted || !(from(p.allow, f) || from(p.additionalDirectories, f)), why);

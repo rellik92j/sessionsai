@@ -586,6 +586,15 @@ the same rules (`overreach`), with the user's own `settings.local.json` as the o
 give. If the check finds anything, only `ask` and `deny` rules and hooks are passed. So a new rule belongs in the tables or in
 `filtered`, which both steps use.
 
+**What is not known is not passed.** A top-level key, and a key anywhere inside `permissions` or `sandbox`, is passed only when
+Claude Code's settings reference says a repo's file may set it, wholly or in part. Any other is left out and logged as "not
+known to SessionsAI". Claude Code has keys its reference has no entry for, and three of them turned out to be restricted in a
+repo's file (`proxyAuthHelper`, `sandbox.windows.backend`, `skipWorkflowUsageWarning`), so a list of what to leave out would
+never be complete. When Claude Code documents a new key with the scope `Any file`, add it to `A_REPOS` in
+`src/workerSettings.ts`; until then a worker doesn't get it. `get_settings` can't stand in for the reference: it shows a
+made-up key of a repo's file as well, so it proves that a key is ignored, never that a repo may set it. Inside `permissions.ask`,
+`permissions.deny`, hooks and every other object, such as `worktree`, names are passed as they are, apart from the ones listed.
+
 Run with Claude Code 2.1.357 on Windows on 2026-12-25 (`initialize` and `get_settings` only, an empty
 `CLAUDE_CONFIG_DIR`, throwaway repos, no login, no turn). `current_permission_mode`:
 
@@ -601,17 +610,27 @@ Run with Claude Code 2.1.357 on Windows on 2026-12-25 (`initialize` and `get_set
   Claude Code's config folder is read instead when it is there.
 - **`settings.local.json`** needs no trust, unless Git tracks it: then its allow rules are held as `settings.json`'s are.
   Git is asked in the repo and in `.claude`, which can be a repo of its own. The answer holds for the text it was asked
-  about; changed text counts as the repo's until Git has answered again. Not covered: a pull that is writing the file at the
-  moment of the question, before Git's index has it.
+  about; changed text counts as the repo's until Git has answered again.
+- **A pull in progress.** A pull writes its files first and its index last, and until then Git calls them untracked: seconds in
+  a large repo. It holds `index.lock` all that time. So once the text is read, and before Git is asked, a lock in either repo
+  makes the file count as the repo's, and that answer isn't kept. `git rev-parse --git-path` says where the lock is. Asked over
+  and over during a pull of 1,500 files (real Git, Windows): 51 times with the file there, never taken for the user's. What is
+  left: a file from a checkout that was cut short, where Git removed its lock and never wrote the index, or from a tool that
+  writes a repo's files without Git's lock. A lock left behind by a crash, or held by any other Git command, costs the file's
+  allow rules until it is gone; the log names it.
 - **`env`.** With `--debug-file`, Claude Code names each variable it ignores in a repo's file, also ones its docs leave out.
   The names in `workerSettings.ts` are those, from a file with every variable in its environment variables reference, and
   the documented families. Update them the same way.
-- **From the docs only:** every other key (the Scope column of its settings reference, and the text under a key).
+- **From the docs only:** every other key (the Scope column of its settings reference, and the text under a key). Each documented
+  key with an example was also given to Claude Code 2.1.357 in a repo's file: `get_settings` showed every key that is passed.
+- **The sandbox's hidden places.** An `allowRead` entry for one is dropped. Claude Code's own are its credentials file and its
+  `remote` folder, in `~/.claude` and in the folder CLAUDE_CONFIG_DIR names.
 - **`sandbox.filesystem.ask`** goes as `denyRead` and `denyWrite`. Approving an entry of `--settings` also gives write access,
   one of a repo's file doesn't, and no field of an entry says which. Claude Code can't ask in Chat here anyway.
 - **Marketplaces.** The docs name only examples of the headers dropped from a repo's inline plugin entries, so the ones that
   sign in are listed instead. A `headersHelper` of a repo's file runs without credential variables, one of `--settings` with
-  them, so none is passed.
+  them, so none is passed. `additionalMarketplaces` is passed as `extraKnownMarketplaces`: with one name in each file, both would
+  be in the one JSON, where Claude Code ignores the first.
 
 Still passed on, since whether Claude Code ignores it in a repo's file depends on the user's or the organization's other
 settings: the sandbox entries it drops under `network.strictAllowlist`, `network.allowManagedDomainsOnly` or a managed

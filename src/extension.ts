@@ -1,6 +1,6 @@
 import { execFile } from 'child_process';
 import { randomBytes, randomUUID } from 'crypto';
-import { appendFileSync, existsSync, readFileSync, realpathSync, statSync } from 'fs';
+import { appendFileSync, existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -1287,6 +1287,13 @@ export function activate(context: vscode.ExtensionContext): void {
     setGiveToSessions: (on) => Promise.resolve(config().update(GIVE_TO_SESSIONS_SETTING, on, vscode.ConfigurationTarget.Global)),
     isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
     isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
+    isThere: (p) => {
+      try {
+        return !!lstatSync(p, { throwIfNoEntry: false });
+      } catch {
+        return true;
+      }
+    },
     vaultFolder: () => ('root' in workerHost.state ? workerHost.state.root : undefined),
     realFolder,
     terminalRefusal: (agent, repo, text) => checkedClaude(repo, workerStart(agent, text)).refusal,
