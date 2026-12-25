@@ -517,6 +517,18 @@ export function claudeShell(command: ClaudeCommand, args: readonly string[], pla
   };
 }
 
+/**
+ * Why `p`, the path of a file a start can do without (a worker's settings, SA-604), can't be on `command`'s line, as the
+ * end of a sentence; undefined when it can. By the rules claudeShell throws by.
+ */
+export function pathRefusal(command: ClaudeCommand, p: string): string | undefined {
+  if (command.kind !== 'script') {
+    return command.unfilled !== undefined && needsQuotingHere(p) ? `its file's path, ${p}, can't be on a command line with ${command.unfilled.variable} in the claudeCommand setting` : undefined;
+  }
+  const ch = unsafeInScript(p, command.other && 'path');
+  return ch === undefined ? undefined : `its file's path, ${p}, has ${shownCharacter(ch)}, which the Windows command prompt could act on`;
+}
+
 /** The paths a script's command line starts with: the script itself, and one the setting has cmd.exe run. */
 function scriptPaths(command: ClaudeCommand): string[] {
   return [command.file ?? command.exe, ...command.args.filter(isCmdScript)];

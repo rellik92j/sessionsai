@@ -89,8 +89,12 @@ function inUse(p: string, w: WorkerWorktreesWiring): string | undefined {
   return undefined;
 }
 
+/** The worktrees Start a Worker made, as every window records them. */
+export const recordedWorktrees = (context: vscode.ExtensionContext): WorkerWorktreeRecord[] =>
+  readRecords(context.globalState?.get<unknown>(WORKER_WORKTREES_STATE));
+
 export function registerWorkerWorktrees(context: vscode.ExtensionContext, w: WorkerWorktreesWiring): WorkerWorktreeCleaner {
-  const records = (): WorkerWorktreeRecord[] => readRecords(context.globalState?.get<unknown>(WORKER_WORKTREES_STATE));
+  const records = () => recordedWorktrees(context);
   const cleaner = new WorkerWorktreeCleaner({
     git: w.git,
     gh,

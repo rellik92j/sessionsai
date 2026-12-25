@@ -110,7 +110,9 @@ SessionsAI only adds rules that are missing, and changes nothing else in the fil
 - with an option before the subcommand, such as `gh -R owner/repo pr merge` or `gh pr -R owner/repo merge`
 - through `gh api`, or in a script that publishes
 
-**Commit the file if you want the rules everywhere.** **Start a Worker** passes them on to a worker in its own worktree even when they are not committed. A worktree you make yourself has only what is committed, and so does a worker's session that you continue later in a new tab or terminal.
+A mod you installed in Claude Code can also approve a call before the question is asked. Claude Code's [permissions page](https://code.claude.com/docs/en/permissions#precedence-among-rules-hooks-and-mods) says when.
+
+**Commit the file if you want the rules everywhere.** **Start a Worker** passes them on to a worker in its own worktree even when they are not committed, and so does SessionsAI when you [continue the worker's session](#continuing-a-workers-session) later. A worktree you make yourself has only what is committed.
 
 ## Turning it on
 
@@ -389,7 +391,7 @@ Only ready items have the button. When you start a worker, SessionsAI reads the 
 
 **Commit the repo's agents.** If the repo has agents committed in `.claude/agents/`, the worktree has its own copy of that folder, as of the commit you have checked out, and Claude Code uses only that copy. So a worker uses the committed version of its agent, not edits you haven't committed yet. If the agent you picked, or saved for the project, isn't in that copy, no worker starts: SessionsAI removes the new worktree, and a message names the agent and the file to commit first. A repo that keeps `.claude/` out of git has no such copy, so its workers use the agents in the repo's folder as they are. Your own agents in `~/.claude/agents/` need no commit.
 
-Claude Code finds the repo's agents from the worktree, but it doesn't load the repo's `.claude/settings.json` and `.claude/settings.local.json` there. SessionsAI reads both each time the worker's Claude Code starts and passes them in, so their hooks and permissions apply, except for what Claude Code wouldn't take from a repo's own files (below). It writes them, together, to a file in its own storage folder and gives Claude Code that file, so the settings never appear on a command line or in SessionsAI's logs. A file stays while its worker's tab or terminal is open, and one that nothing has used for a day is removed. If you pick a folder that is itself a worktree, SessionsAI uses the repo's main checkout. A hook whose command uses a relative path, such as `node .claude/hooks/check.js`, runs from the worktree, where that path may not exist; SessionsAI says so when it starts the worker. Use an absolute path in such a hook.
+Claude Code finds the repo's agents from the worktree, but it doesn't load the `.claude/settings.json` in the repo's folder there, nor, on Windows, its `.claude/settings.local.json`. SessionsAI reads both each time the worker's Claude Code starts and passes them in, so their hooks and permissions apply, except for what Claude Code wouldn't take from a repo's own files (below). It writes them, together, to a file in its own storage folder and gives Claude Code that file, so the settings never appear on a command line or in SessionsAI's logs. A file stays while its worker's tab or terminal is open, and one that nothing has used for a day is removed. If you pick a folder that is itself a worktree, SessionsAI uses the repo's main checkout. A hook whose command uses a relative path, such as `node .claude/hooks/check.js`, runs from the worktree, where that path may not exist; SessionsAI says so when it starts the worker. Use an absolute path in such a hook.
 
 **What isn't passed on.** A repo's settings files give a worker no more than they give a session in the repo itself:
 
@@ -405,6 +407,12 @@ Claude Code finds the repo's agents from the worktree, but it doesn't load the r
 When something you would notice is left out, the message that says the worker started names it, once per VS Code window. The SessionsAI output channel lists every key left out, never its value. SessionsAI checks the finished settings once more before it passes them. If that check finds anything a repo couldn't set, the worker gets only the `ask` and `deny` rules and the hooks, and the message says so.
 
 **Where it runs.** In a **Chat here** tab by default. Set `claudeSessions.agentVault.startWorkerIn` to `terminal` to start it in a terminal instead.
+
+### Continuing a worker's session
+
+You can close a worker's tab or terminal and go on later, also after a restart of VS Code. As long as the worktree is there, SessionsAI reads the repo's settings files again and passes them in as it did [when the worker started](#starting-a-worker-on-an-item), whenever it starts Claude Code there: for **Chat here**, **Resume Session**, **Continue in terminal**, a message sent to a terminal, a new session or handoff in the worktree, and [keeping a session warm](usage-and-cost.md#keep-the-prompt-cache-warm). They are the settings as they are now, so a rule you added since the worker started counts too.
+
+SessionsAI can't pass them when it doesn't start Claude Code itself: in the Claude Code extension's own chat, with **Copy Resume Command**, or when you type `claude --resume` yourself. A session there has only what Claude Code loads in the worktree. The same goes for a worktree you made yourself. If the settings can't be read or passed, the session starts without them, and a warning says why.
 
 ### Removing a worker's worktree
 

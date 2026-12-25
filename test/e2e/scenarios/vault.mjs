@@ -10,10 +10,10 @@
 // key, never by total counts.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
+import { assert, chatHere, click, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, resetWorkbench, ROOT, sendChecked, sidebar, sidebarMenu, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
 import { assertVaultEntry, messageFile, withCmdShim, withSetting } from './resume.mjs';
 
 const require = createRequire(import.meta.url);
@@ -1878,6 +1878,82 @@ function startWorkerScenarios() {
           },
           { startWorkerIn: 'terminal' },
         );
+      },
+    },
+    {
+      // SA-604: the worker's tab closed, its session opened again from the sidebar and continued in each way.
+      name: 'vault-worker-continued',
+      prompt: 'E2E vault worker continued',
+      async run(ctx) {
+        const { key } = await withOutsideWriter(ctx.s, (svc) => svc.createItem({ project: 'DEMO', summary: 'E2E worker continued' }));
+        const handId = 'e2e00000-0000-4000-8000-000000604604';
+        let handLog;
+        /** The one `--settings` file on a command line; undefined for none. */
+        const settingsFile = (argv) => {
+          assert(argv.filter((a) => a === '--settings').length <= 1, `--settings is there twice: ${JSON.stringify(argv)}`);
+          return argv.includes('--settings') ? argv[argv.indexOf('--settings') + 1] : undefined;
+        };
+        const chatStart = async (session, text) => {
+          const since = markNow(ctx);
+          await chatHere(await openTranscript(session));
+          await sendChecked(session, text);
+          const start = await waitFor('the chat to start', () => eventsSince(ctx, since).find((e) => e.event === 'start' && e.args.includes('--resume') && e.args.includes(session.id)), 20_000);
+          // A chat still replying asks before it is continued elsewhere.
+          await waitFor('its reply to end', () => eventsSince(ctx, since).find((e) => e.event === 'turn-end' && e.session === session.id), 20_000);
+          return start;
+        };
+        try {
+          await withWorkerRepo(ctx, async (repo) => {
+            const since = markNow(ctx);
+            await openItemFromPalette(ctx, key);
+            await (await itemPanel(ctx, key)).locator('.start-worker').click();
+            const first = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'start' && e.args.includes('--agent')), 30_000);
+            const cwd = (await waitFor('the start to be recorded', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === key), 20_000)).cwd;
+            await waitFor("the worker's first turn to end", () => eventsSince(ctx, since).find((e) => e.event === 'turn-end' && e.session === first.session), 30_000);
+            await resetWorkbench(ctx.page);
+            await waitFor("the worker's process to end with its tab", () => eventsSince(ctx, since).find((e) => e.event === 'exit' && e.session === first.session), 20_000);
+
+            const worker = { ...ctx, id: first.session, title: `${key} worker` };
+            const chat = await chatStart(worker, 'Go on in a new tab.');
+            assertSettings(settingsFile(chat.args) ?? '{}', 'Chat here in a new tab');
+
+            let at = markNow(ctx);
+            await click(worker, '#composer-more');
+            await click(worker, '#composer-menu [data-to-terminal]');
+            const terminal = () => waitFor('the terminal to run', () => eventsSince(ctx, at).find((e) => e.event === 'terminal-resume' && e.argv.includes(worker.id)), 20_000);
+            const inTerminal = await terminal();
+            assertSettings(settingsFile(inTerminal.argv) ?? '{}', 'Continue in terminal');
+            assert(inTerminal.cwd.toLowerCase() === cwd.toLowerCase(), `it ran in ${inTerminal.cwd}`);
+
+            await resetWorkbench(ctx.page);
+            at = markNow(ctx);
+            await sidebarMenu(worker, 'Resume Session');
+            // Typed into the shell, which hands the path over as one argument.
+            const resumed = await terminal();
+            assert(resumed.argv[0] === '--mcp-config' && resumed.argv[2] === '--settings' && resumed.argv.slice(4).join(' ') === `--resume ${worker.id}`, `Resume ran ${JSON.stringify(resumed.argv)}`);
+            assertSettings(resumed.argv[3], 'Resume');
+
+            // A worktree of the same repo that SessionsAI did not make.
+            const byHand = path.join(repo, '.claude', 'worktrees', 'by-hand');
+            execFileSync('git', ['worktree', 'add', '-q', '--detach', byHand], { cwd: repo, stdio: 'pipe' });
+            const dir = path.join(ctx.s.claudeConfig, 'projects', projectDirName(byHand));
+            mkdirSync(dir, { recursive: true });
+            handLog = path.join(dir, `${handId}.jsonl`);
+            writeFileSync(handLog, linkedLog({ id: handId, cwd: byHand }, { prompt: 'E2E vault session in a worktree made by hand', branch: 'e2e-by-hand', hoursAgo: 2 }));
+            // A log just written reads as one open somewhere else.
+            const old = new Date(Date.now() - 2 * 3_600_000);
+            utimesSync(handLog, old, old);
+            // A project other than the workspace's starts collapsed.
+            await (await sidebar(ctx)).locator('.group').filter({ hasText: 'by-hand' }).locator('.group-header').click({ timeout: 20_000 });
+            const other = await chatStart({ ...ctx, id: handId, title: 'E2E vault session in a worktree made by hand' }, 'Go on here.');
+            assert(settingsFile(other.args) === undefined, `a session in a worktree made by hand got ${JSON.stringify(other.args)}`);
+            assert(!(await toastText(ctx)).includes('could not be passed'), `a warning shows: ${await toastText(ctx)}`);
+            await resetWorkbench(ctx.page);
+          });
+        } finally {
+          if (handLog) rmSync(handLog, { force: true });
+          await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false));
+        }
       },
     },
     {

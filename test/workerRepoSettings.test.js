@@ -1,0 +1,292 @@
+// SA-604: which folders are a worker's worktree, and what each Claude Code process started in one is given of its repo's
+// settings (src/workerRepoSettings.ts). With real git in throwaway folders; every setting is synthetic.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFile, execFileSync } = require('node:child_process');
+const { WorkerRepoSettings } = require('../out/workerRepoSettings.js');
+const { WorkerSettingsFiles } = require('../out/vaultWorkerFiles.js');
+const { readIfThere } = require('../out/workerSettings.js');
+const { realFolder } = require('../out/vaultServer.js');
+
+const git = (cwd, ...args) =>
+  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'protocol.file.allow=always', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', stdio: 'pipe' });
+
+function temp(t, running = new Set()) {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'worker-repo-settings-')));
+  // A start with no answer yet asks git behind it, which has the repo as its folder for as long as it runs.
+  t.after(async () => {
+    while (running.size) await Promise.allSettled(running).then(() => new Promise((r) => setTimeout(r, 5)));
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  return root;
+}
+
+function made(root, name) {
+  const dir = path.join(root, name);
+  fs.mkdirSync(dir, { recursive: true });
+  git(dir, 'init', '-q');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'Synthetic');
+  return dir;
+}
+
+const write = (repo, name, value) => {
+  fs.mkdirSync(path.join(repo, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.claude', name), typeof value === 'string' ? value : JSON.stringify(value));
+};
+
+/** A worktree of `repo` as Start a Worker makes it, and its record. */
+function worktree(repo, hex = 'abc123') {
+  const dir = path.join(repo, '.claude', 'worktrees', `worker-demo-1-${hex}`);
+  git(repo, 'worktree', 'add', '--quiet', '--detach', dir, 'HEAD');
+  return { path: dir, repo, key: 'DEMO-1', vault: '/v', createdAt: 1 };
+}
+
+function setup(t, opts = {}) {
+  const running = new Set();
+  const root = temp(t, running);
+  const repo = made(root, 'repo');
+  write(repo, 'settings.json', { permissions: { ask: ['SHARED'] } });
+  write(repo, 'settings.local.json', { permissions: { deny: ['LOCAL'] } });
+  const rec = worktree(repo);
+  const calls = { git: [], log: [], warn: [] };
+  const state = { records: [rec], trusted: true };
+  const storage = opts.storage ?? path.join(root, 'storage', 'worker-settings');
+  const files = new WorkerSettingsFiles(storage, (l) => calls.log.push(l));
+  const settings = new WorkerRepoSettings({
+    records: () => state.records,
+    files,
+    readFile: readIfThere,
+    isThere: (p) => !!fs.lstatSync(p, { throwIfNoEntry: false }),
+    realFolder,
+    trusted: () => state.trusted,
+    git: (args, cwd) => {
+      calls.git.push(args);
+      const done = new Promise((resolve, reject) => execFile('git', args, { cwd }, (err, out) => (err ? reject(err) : resolve(out))));
+      running.add(done);
+      done.catch(() => undefined).then(() => running.delete(done));
+      return done;
+    },
+    log: (l) => calls.log.push(l),
+    warn: (m) => calls.warn.push(m),
+  });
+  /** What one process started in `folder` gets: the settings in its file, or undefined. */
+  const given = (folder, start = {}) => {
+    const h = settings.handle(() => folder, { terminal: false, ...start });
+    const args = h.args();
+    h.dispose();
+    if (!args.length) return undefined;
+    assert.equal(args.length, 2);
+    assert.equal(args[0], '--settings');
+    return JSON.parse(fs.readFileSync(args[1], 'utf8'));
+  };
+  return { root, repo, rec, calls, state, files, settings, given };
+}
+
+const BOTH = { permissions: { ask: ['SHARED'], deny: ['LOCAL'] } };
+
+test("a start in a worker's worktree, or a folder in it, gets both settings files", async (t) => {
+  const { rec, calls, settings, given } = setup(t);
+  const sub = path.join(rec.path, 'src', 'deep');
+  fs.mkdirSync(sub, { recursive: true });
+  const folders = [rec.path, sub, rec.path + path.sep];
+  if (process.platform === 'win32') {
+    folders.push(rec.path[0].toLowerCase() + rec.path.slice(1), rec.path.toUpperCase(), rec.path.replace(/\\/g, '/'));
+  }
+  for (const folder of folders) {
+    await settings.prepare(folder);
+    assert.deepEqual(given(folder), BOTH, folder);
+  }
+  assert.deepEqual(calls.warn, []);
+});
+
+test('a folder in no worktree Start a Worker made is given nothing, asks git nothing and warns of nothing', async (t) => {
+  const { root, repo, rec, calls, state, settings, given } = setup(t);
+  const byHand = path.join(repo, '.claude', 'worktrees', 'mine');
+  git(repo, 'worktree', 'add', '--quiet', '--detach', byHand);
+  // One with a worker's name, but no record.
+  const unrecorded = worktree(repo, 'def456').path;
+  // Repos and worktrees of their own inside the worker's, and a link that leads out of it.
+  const clone = made(rec.path, 'clone');
+  fs.mkdirSync(path.join(clone, 'src'));
+  const nested = path.join(rec.path, 'nested');
+  git(repo, 'worktree', 'add', '--quiet', '--detach', nested);
+  const link = path.join(rec.path, 'link');
+  fs.symlinkSync(byHand, link, 'junction');
+  const none = [repo, path.join(repo, '.claude'), byHand, unrecorded, clone, path.join(clone, 'src'), nested, link, root, path.join(root, 'gone'), undefined];
+  for (const folder of none) {
+    assert.equal(settings.prepare(folder), undefined, folder);
+    assert.equal(given(folder), undefined, folder);
+    assert.equal(await settings.first(folder ?? root, false), undefined, folder);
+  }
+  // A record that names another folder than the one a worker gets is not taken for one.
+  state.records = [{ ...rec, path: byHand }];
+  assert.equal(given(byHand), undefined);
+  state.records = [];
+  assert.equal(given(rec.path), undefined);
+  assert.deepEqual([calls.git, calls.warn, calls.log], [[], [], []]);
+});
+
+test('another repo put at the same path never gets the settings, and that is said once', async (t) => {
+  const { root, rec, calls, settings, given } = setup(t);
+  fs.rmSync(rec.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  // A repo of its own, then a worktree of another repo.
+  made(path.dirname(rec.path), path.basename(rec.path));
+  assert.equal(settings.prepare(rec.path), undefined);
+  assert.equal(given(rec.path), undefined);
+  fs.rmSync(rec.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  git(made(root, 'other'), 'worktree', 'add', '--quiet', '--detach', rec.path);
+  assert.equal(given(rec.path), undefined);
+  // And a `.git` file that is not one.
+  // (git hides the file it wrote, and Windows won't write over a hidden one.)
+  fs.rmSync(path.join(rec.path, '.git'));
+  fs.writeFileSync(path.join(rec.path, '.git'), 'nonsense');
+  assert.equal(given(rec.path), undefined);
+  assert.equal(calls.warn.length, 1);
+  assert.match(calls.warn[0], /could not be passed to the Claude Code session in .*worker-demo-1-abc123: that folder is no longer a worktree of .*repo\. /);
+});
+
+test('a main checkout that is no repo any more says so; a moved worktree starts as before', async (t) => {
+  const { repo, rec, calls, given } = setup(t);
+  const moved = path.join(path.dirname(rec.path), 'moved');
+  git(repo, 'worktree', 'move', rec.path, moved);
+  assert.equal(given(moved), undefined);
+  assert.equal(given(rec.path), undefined);
+  assert.deepEqual(calls.warn, []);
+  git(repo, 'worktree', 'move', moved, rec.path);
+  assert.deepEqual(given(rec.path), { permissions: { ask: ['SHARED'], deny: ['LOCAL'] } });
+  fs.renameSync(path.join(repo, '.git'), path.join(repo, 'gone'));
+  assert.equal(given(rec.path), undefined);
+  assert.equal(calls.warn.length, 1);
+});
+
+test('a submodule, and a repo whose checkouts are all worktrees, are recognised', async (t) => {
+  const { root, state, given } = setup(t);
+  const outer = made(root, 'outer');
+  git(outer, 'submodule', '--quiet', 'add', made(root, 'inner'), 'sub');
+  const bare = path.join(root, 'bare.git');
+  git(root, 'clone', '-q', '--bare', path.join(root, 'inner'), bare);
+  const linked = path.join(root, 'linked');
+  git(bare, 'worktree', 'add', '--quiet', '--detach', linked);
+  for (const repo of [path.join(outer, 'sub'), linked]) {
+    write(repo, 'settings.json', { permissions: { ask: ['THEIRS'] } });
+    const rec = worktree(repo);
+    state.records = [rec];
+    assert.deepEqual(given(rec.path), { permissions: { ask: ['THEIRS'] } }, repo);
+  }
+});
+
+test('a settings file with a byte order mark is read; one that is empty is nothing; a bad one is said, and the other still goes (SA-607)', async (t) => {
+  const { repo, rec, calls, given } = setup(t);
+  write(repo, 'settings.json', `\uFEFF${JSON.stringify({ permissions: { ask: ['MARKED'] } })}`);
+  assert.deepEqual(given(rec.path).permissions.ask, ['MARKED']);
+  write(repo, 'settings.json', '\uFEFF\n');
+  assert.deepEqual(given(rec.path), { permissions: { deny: ['LOCAL'] } });
+  assert.deepEqual(calls.warn, []);
+  write(repo, 'settings.json', '{ "permissions": { "ask": ["SECRET"], } }');
+  assert.deepEqual(given(rec.path), { permissions: { deny: ['LOCAL'] } });
+  assert.deepEqual(given(rec.path), { permissions: { deny: ['LOCAL'] } });
+  assert.equal(calls.warn.length, 1);
+  assert.match(calls.warn[0], /of .*settings\.json could not be passed .*: the file is not JSON\./);
+  // There, but not to be read.
+  fs.rmSync(path.join(repo, '.claude', 'settings.json'));
+  fs.mkdirSync(path.join(repo, '.claude', 'settings.json'));
+  assert.deepEqual(given(rec.path), { permissions: { deny: ['LOCAL'] } });
+  assert.match(calls.warn[1], /settings\.json could not be passed .*: the file can't be read\./);
+  assert.ok(!/SECRET|MARKED|LOCAL/.test([...calls.log, ...calls.warn].join('\n')), 'never what a file says');
+});
+
+test('each process gets the files as they are then, and one tab holds one file until it is closed', async (t) => {
+  const { repo, rec, files, settings } = setup(t);
+  const h = settings.handle(() => rec.path, { terminal: false });
+  const first = h.args()[1];
+  assert.ok(files.isHeld(first));
+  write(repo, 'settings.json', { permissions: { ask: ['ADDED SINCE'] } });
+  const second = h.args()[1];
+  assert.notEqual(second, first);
+  assert.deepEqual(JSON.parse(fs.readFileSync(second, 'utf8')).permissions.ask, ['ADDED SINCE']);
+  assert.deepEqual([files.isHeld(first), files.isHeld(second)], [false, true]);
+  // Nothing left to give, and nothing to say about it.
+  fs.rmSync(path.join(repo, '.claude', 'settings.json'));
+  fs.rmSync(path.join(repo, '.claude', 'settings.local.json'));
+  assert.deepEqual(h.args(), []);
+  write(repo, 'settings.json', { permissions: { ask: ['BACK'] } });
+  const third = h.args()[1];
+  h.dispose();
+  assert.equal(files.isHeld(third), false);
+  assert.deepEqual(h.args(), [], 'a closed tab starts nothing');
+});
+
+test("the local file's allow rules wait for git's answer about that very text (SA-608)", async (t) => {
+  const { repo, rec, calls, state, settings, given } = setup(t);
+  state.trusted = false;
+  const local = (rule) => write(repo, 'settings.local.json', { permissions: { allow: [rule] } });
+  const allowed = () => given(rec.path)?.permissions.allow;
+  local('MINE');
+  assert.equal(allowed(), undefined, 'git was not asked yet');
+  // Starts at the same time share one question, the one that start began.
+  await Promise.all([settings.prepare(rec.path), settings.prepare(rec.path)]);
+  assert.equal(calls.git.filter((a) => a.includes('ls-files')).length, 2);
+  assert.deepEqual(allowed(), ['MINE']);
+  local('OTHER');
+  assert.equal(allowed(), undefined, 'other text, so the answer does not count');
+  await settings.prepare(rec.path);
+  assert.deepEqual(allowed(), ['OTHER']);
+  // Tracked: the repo's.
+  git(repo, 'add', '-f', '.claude/settings.local.json');
+  await settings.prepare(rec.path);
+  assert.equal(allowed(), undefined);
+  git(repo, 'rm', '-q', '--cached', '.claude/settings.local.json');
+  // Under git's lock the answer is not kept, not even for the next start.
+  const lock = path.join(repo, '.git', 'index.lock');
+  fs.writeFileSync(lock, '');
+  await settings.prepare(rec.path);
+  assert.equal(allowed(), undefined);
+  await settings.prepare(rec.path);
+  fs.rmSync(lock);
+  assert.equal(allowed(), undefined);
+  await settings.prepare(rec.path);
+  assert.deepEqual(allowed(), ['OTHER']);
+  assert.deepEqual(calls.warn, []);
+});
+
+test('trust and the kind of start are read at each start, and what is left out is logged once', async (t) => {
+  const { repo, rec, calls, state, settings, given } = setup(t);
+  write(repo, 'settings.json', { permissions: { allow: ['ALLOWED'], ask: ['ASK'], defaultMode: 'bypassPermissions' }, env: { DEMO_VARIABLE: 'VALUE' } });
+  fs.rmSync(path.join(repo, '.claude', 'settings.local.json'));
+  await settings.prepare(rec.path);
+  const all = { permissions: { allow: ['ALLOWED'], ask: ['ASK'] }, env: { DEMO_VARIABLE: 'VALUE' } };
+  assert.deepEqual(given(rec.path), all);
+  assert.deepEqual(given(rec.path, { terminal: true }), all);
+  state.trusted = false;
+  assert.deepEqual(given(rec.path), { permissions: { ask: ['ASK'] }, env: { DEMO_VARIABLE: 'VALUE' } });
+  assert.deepEqual(given(rec.path, { terminal: true }), { permissions: { ask: ['ASK'] } });
+  const lines = calls.log.length;
+  given(rec.path);
+  given(rec.path, { terminal: true });
+  assert.equal(calls.log.length, lines, 'the same line is not logged again');
+  assert.ok(calls.log.every((l) => l.startsWith('Worker on DEMO-1: left out of the settings of ')), calls.log.join('\n'));
+  assert.ok(!/ALLOWED|bypassPermissions|VALUE/.test(calls.log.join('\n')));
+});
+
+test('a path that can\'t be on the line, or a file that can\'t be written, is said once, and only logged for a ping', async (t) => {
+  const { root, repo, rec, calls, given } = setup(t);
+  const refuse = () => 'a synthetic reason';
+  assert.equal(given(rec.path, { refuse, quiet: true }), undefined);
+  assert.deepEqual(calls.warn, []);
+  assert.equal(calls.log.length, 1);
+  assert.equal(given(rec.path, { refuse }), undefined);
+  assert.equal(given(rec.path, { refuse }), undefined);
+  assert.equal(calls.warn.length, 1);
+  assert.match(calls.warn[0], new RegExp(`^The hooks and permission rules of .*repo could not be passed .*: a synthetic reason\\. The session runs without the ones that are not committed\\.$`));
+  assert.ok(given(rec.path, { refuse: () => undefined }));
+  // A file where the storage folder would be.
+  const blocked = path.join(root, 'blocked');
+  fs.writeFileSync(blocked, '');
+  const h = setup(t, { storage: path.join(blocked, 'worker-settings') });
+  assert.equal(h.given(h.rec.path), undefined);
+  assert.equal(h.calls.warn.length, 1);
+  assert.match(h.calls.warn[0], /the file they go in couldn't be written\./);
+});

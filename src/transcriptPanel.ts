@@ -181,6 +181,7 @@ import { openTextDiff } from './textDiff';
 import { filePathOf } from './tools';
 import { AGENT_VAULT_SERVER, copilotAgentVaultStatus, copilotMcpConfigArgs, embedVersionLabel, mcpConfigArgs, VaultServerRecord, withEnv } from './vaultServer';
 import type { WorkerSettingsHandle } from './vaultWorkerFiles';
+import type { WorkerRepoSettings } from './workerRepoSettings';
 import { LatestHandoff, SessionChip, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
 import { OPEN_VAULT_ITEM_COMMAND as OPEN_VAULT_ITEM } from './vaultRowMenu';
 import { SESSION_VAULT_ITEM_COMMAND } from './sidebarView';
@@ -395,9 +396,10 @@ interface TranscriptTab {
   /** The stand-in's key, for the first page drawn after adopt, so the page carries over what was typed in its box. */
   adoptedFrom?: string;
   /**
-   * A worker's tab (SA-438): the `--settings <file>` each of its Claude Code processes gets, the repo's `.claude`
-   * settings (which a worktree does not load itself) written again at every start. Only the file's path goes on the
-   * command line, so the settings never reach the "Starting:" log line. Held for the tab's life, in memory only.
+   * The `--settings <file>` each of the tab's Claude Code processes gets in a worker's worktree (SA-438, SA-604), made at
+   * its first start: the repo's `.claude` settings (which a worktree does not load itself), written again at every
+   * start. Only the file's path goes on the command line, so the settings never reach the "Starting:" log line. The file is
+   * held for the tab's life.
    */
   workerSettings?: WorkerSettingsHandle;
 }
@@ -1033,6 +1035,8 @@ export interface ChatHooks {
   editsFolder?: string;
   /** The agent vault's MCP server for the Claude Code processes the chats and keep-warm start (SA-430). */
   vaultServer?: VaultServerHooks;
+  /** The repo's settings for a Claude Code process started in a worker's worktree (SA-604); nothing in any other folder. */
+  workerSettings?: Pick<WorkerRepoSettings, 'prepare' | 'handle'>;
   /** The agent vault items a session and its runs worked on (SA-437), for the header chip and Session details. */
   vaultLinks?: TranscriptVaultHooks;
 }
@@ -1399,11 +1403,19 @@ export class TranscriptPanels {
         const s = this.model.find(id);
         return s ? chatLaunch(s) : { error: 'The session is no longer there.' };
       },
-      // The same agent vault server as the session's chat gets, only while it gets one (SA-430). Quiet: a ping nobody
-      // is watching never opens the personal-vault question or a warning (SA-447).
-      startArgs: () => {
+      prepare: (id) => this.hooks.workerSettings?.prepare(this.folderOf(id)),
+      // The same agent vault server as the session's chat gets, only while it gets one (SA-430), and the same repo
+      // settings in a worker's worktree (SA-604). Quiet: a ping nobody is watching never opens the personal-vault
+      // question or a warning (SA-447).
+      startArgs: (id) => {
         const inline = this.hooks.vaultServer?.inline({ quiet: true });
-        return inline ? mcpConfigArgs(inline.json) : [];
+        const settings = this.hooks.workerSettings?.handle(() => this.folderOf(id), { terminal: false, quiet: true });
+        try {
+          return [...(inline ? mcpConfigArgs(inline.json) : []), ...(settings?.args() ?? [])];
+        } finally {
+          // The file was just written or touched, so no clean-up takes it while the ping runs.
+          settings?.dispose();
+        }
       },
       spawn: (exe, args, cwd) => {
         const child = spawnChat(exe, args, cwd);
@@ -1425,6 +1437,12 @@ export class TranscriptPanels {
     // The window id is new on every launch, so stop notes from windows closed long ago are dropped here.
     kw.prune();
     return kw;
+  }
+
+  /** The folder of the session `id`, where its processes start. */
+  private folderOf(id: string): string | undefined {
+    const s = this.model.find(id);
+    return s && projectPath(s);
   }
 
   /** What keep-warm reads about a session at each tick: its log's cache state, and whether something else writes it now. */
@@ -2573,13 +2591,9 @@ export class TranscriptPanels {
     oneClick = false,
     name?: string,
     source: 'claude' | 'copilot-cli' = 'claude',
-    workerSettings?: WorkerSettingsHandle,
   ): Promise<'sent' | 'unsent' | 'closed'> {
     const tab = this.create({ ...draftSession(cwd, undefined, source), agent, ...(name ? { title: name } : {}) }, [], false);
     tab.draft = { cwd, agent, ...(oneClick ? { oneClick } : {}), ...(name ? { name } : {}) };
-    if (workerSettings) {
-      tab.workerSettings = workerSettings;
-    }
     await this.render(tab);
     if (first === undefined) {
       return 'unsent';
@@ -3468,7 +3482,10 @@ export class TranscriptPanels {
                 if (inline && id) {
                   this.hooks.vaultServer?.record(id, { ...inline.record, status: undefined });
                 }
-                // A worker's tab (SA-438): its repo's settings, written again for each process, as a file's path.
+                // In a worker's worktree: its repo's settings, written again for each process, as a file's path (SA-604).
+                if (!tab.disposed) {
+                  tab.workerSettings ??= this.hooks.workerSettings?.handle(() => projectPath(tab.session), { terminal: false });
+                }
                 return [...(inline ? mcpConfigArgs(inline.json) : []), ...(tab.workerSettings?.args() ?? [])];
               },
               onInit: (init) => {
@@ -3759,7 +3776,8 @@ export class TranscriptPanels {
 
   /**
    * The checks before a chat process starts on the session. `terminalToast`: false when the caller says itself that
-   * the session is open in a terminal (Remote Control's tab notice), so the user is not told twice.
+   * the session is open in a terminal (Remote Control's tab notice), so the user is not told twice. In a worker's worktree
+   * it then waits for what its repo's settings need from git, since the start itself can't (SA-604).
    */
   private async mayStartChat(tab: TranscriptTab, terminalToast = true): Promise<boolean> {
     // In an e2e run each step that can wait is recorded as it starts, so a send that never comes back shows the step it
@@ -3769,6 +3787,11 @@ export class TranscriptPanels {
       e2eRecord({ event: 'may-start-chat', session: tab.session.id, phase, ms: Date.now() - started, ...extra });
     step('start');
     const result = await this.startChecks(tab, terminalToast, step);
+    const settings = result.ok && isClaude(tab.session) ? this.hooks.workerSettings?.prepare(projectPath(tab.session)) : undefined;
+    if (settings) {
+      step('worker-settings');
+      await settings;
+    }
     step('end', { ok: result.ok, why: result.why });
     return result.ok;
   }

@@ -320,12 +320,17 @@ export function isMcpConfigFileName(name: string): boolean {
 }
 
 /**
- * The line Resume types into the terminal's shell for a Claude Code session with the server: `--mcp-config` before
- * `--resume`, with the file's path in double quotes (the one quoting PowerShell, cmd and POSIX shells share; the
- * caller has checked the path with unsafeShellPath).
+ * The line Resume types into the terminal's shell for a Claude Code session given files: the server's (`--mcp-config`), and
+ * a worker's repo settings (`--settings`, SA-604), before `--resume`. `--mcp-config` takes several values, so the other
+ * option follows it. Each path is in double quotes (the one quoting PowerShell, cmd and POSIX shells share; the caller
+ * has checked the paths with unsafeShellPath).
  */
-export function resumeLineWithConfig(command: string, configFile: string, sessionId: string): string {
-  return `${command} --mcp-config "${configFile}" --resume ${sessionId}`;
+export function resumeLineWithConfig(command: string, files: { mcpConfig?: string; settings?: string }, sessionId: string): string {
+  const given = [
+    ...(files.mcpConfig === undefined ? [] : [`--mcp-config "${files.mcpConfig}"`]),
+    ...(files.settings === undefined ? [] : [`--settings "${files.settings}"`]),
+  ];
+  return [command, ...given, `--resume ${sessionId}`].join(' ');
 }
 
 /** The line Resume types for a Copilot CLI session with the server (SA-431): the config first, then `--resume`. */
