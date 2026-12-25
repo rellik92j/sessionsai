@@ -374,6 +374,19 @@ const NEW_CHAT_MODE_TITLE = 'Permission Mode for New Chats';
  */
 const sessionsHeader = (page) => page.locator('.part.sidebar .pane-header').filter({ has: page.locator('h3.title', { hasText: /^\s*Sessions\s*$/ }) }).first();
 /**
+ * Shows the sidebar with the Agent Vault view collapsed, as in a new window, for a scenario that makes the window short.
+ * The first scenario to set a vault folder leaves that view open. Beside it, in a window 480 px high, the list of sessions
+ * gets 43 px and the project's sticky header takes 40 of them, so no card can be clicked (SA-579).
+ */
+async function collapseVaultView(ctx) {
+  await sidebar(ctx);
+  const header = ctx.page.locator('.part.sidebar .pane-header').filter({ has: ctx.page.locator('h3.title', { hasText: /^\s*Agent Vault\s*$/ }) }).first();
+  const expanded = async () => (await header.getAttribute('aria-expanded')) === 'true';
+  if (!(await expanded())) return;
+  await header.click();
+  await waitFor('the Agent Vault view to collapse', async () => !(await expanded()), 5_000);
+}
+/**
  * The Sessions view's … (More Actions) button: in its own header, which VS Code shows only while the pointer is over
  * the view or it has focus, so it is hovered first. If VS Code ever shows the Sessions view alone, its actions move
  * into the side bar's title, and the button is taken from there.
@@ -7312,6 +7325,7 @@ const SCENARIOS = [
     prompt: 'E2E a question card in a short panel',
     async run(ctx) {
       const height = (h) => ctx.app.evaluate(({ BrowserWindow }, h) => BrowserWindow.getAllWindows()[0].setContentSize(1200, h), h);
+      await collapseVaultView(ctx);
       const size = await ctx.app.evaluate(({ BrowserWindow }) => {
         const win = BrowserWindow.getAllWindows()[0];
         const was = { maximized: win.isMaximized(), size: win.getContentSize() };
@@ -7529,6 +7543,7 @@ const SCENARIOS = [
     prompt: 'E2E the focused control of a card in a short panel',
     async run(ctx) {
       const height = (h) => ctx.app.evaluate(({ BrowserWindow }, h) => BrowserWindow.getAllWindows()[0].setContentSize(1200, h), h);
+      await collapseVaultView(ctx);
       const size = await ctx.app.evaluate(({ BrowserWindow }) => {
         const win = BrowserWindow.getAllWindows()[0];
         const was = { maximized: win.isMaximized(), size: win.getContentSize() };
