@@ -13,10 +13,11 @@
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { OUT, events, failureReporter, launch, makeSandbox, realProfileCheck, recordToasts, removeSandbox, resetOut, resetWorkbench, seededFiles, sessionIdFor } from './harness.mjs';
+import { OUT, events, failureReporter, hideSandbox, killApp, launch, makeSandbox, realProfileCheck, recordToasts, removeSandbox, resetOut, resetWorkbench, seededFiles, sessionIdFor, within } from './harness.mjs';
 
 const SCENARIO_TIMEOUT_MS = 90_000;
 const RESET_TIMEOUT_MS = 20_000;
+const ESCAPE_TIMEOUT_MS = 20_000;
 const AREAS_DIR = fileURLToPath(new URL('./scenarios/', import.meta.url));
 
 /** Splits `--flag a,b`, `--flag=a,b` and repeats of them into one list; everything else is a positional word. */
@@ -129,30 +130,38 @@ try {
     const ctx = { page, app, s, id: sc.id, title: sc.title, fixtures: sc.fixtures };
     const shot = path.join(OUT, `${sc.name}.png`);
     ctx.failed = failureReporter(ctx, shot);
+    let stuck;
     try {
-      await recordToasts(page);
-      await Promise.race([
-        // Each scenario starts on an empty editor area, whatever the one before left open (see resetWorkbench). The reset
-        // has a limit of its own, so a reset that hangs says so rather than counting against the scenario.
-        Promise.race([
-          resetWorkbench(page),
-          new Promise((_, reject) => setTimeout(() => reject(new Error(`the reset before the scenario took over ${RESET_TIMEOUT_MS / 1000}s`)), RESET_TIMEOUT_MS)),
-        ]).then(() => sc.run(ctx)),
-        new Promise((_, reject) => setTimeout(() => reject(new Error(`scenario took over ${SCENARIO_TIMEOUT_MS / 1000}s`)), SCENARIO_TIMEOUT_MS)),
-      ]);
+      // The notification recorder and the reset each have a limit of their own, so one that hangs says so rather than
+      // counting against the scenario.
+      await within(RESET_TIMEOUT_MS, 'starting the notification recorder before the scenario', () => recordToasts(page));
+      await within(SCENARIO_TIMEOUT_MS, 'scenario', async () => {
+        // Each scenario starts on an empty editor area, whatever the one before left open (see resetWorkbench).
+        await within(RESET_TIMEOUT_MS, 'the reset before the scenario', () => resetWorkbench(page));
+        await sc.run(ctx);
+      });
       results.push({ area: sc.area, name: sc.name, ok: true, ms: Date.now() - started });
       console.log(`ok   ${sc.area}/${sc.name} (${((Date.now() - started) / 1000).toFixed(1)}s)`);
     } catch (err) {
       // Already taken when a helper reported the failure before its cleanup; `at` says so if the cleanup then failed too.
       const { error, shows } = await ctx.failed(err);
-      const at = error === err.message ? '' : ` when ${error}`;
+      const message = hideSandbox(err.message, s.dir);
+      const at = error === message ? '' : ` when ${error}`;
       writeFileSync(path.join(OUT, `${sc.name}.events.json`), JSON.stringify(dumpEvents(s, sc), null, 2));
-      results.push({ area: sc.area, name: sc.name, ok: false, error: err.message, shows, ...(at ? { firstError: error } : {}) });
-      console.log(`FAIL ${sc.area}/${sc.name}: ${err.message}\n     showed${at}: ${JSON.stringify(shows)}\n     screenshot: ${shot}`);
+      results.push({ area: sc.area, name: sc.name, ok: false, error: message, shows, ...(at ? { firstError: error } : {}) });
+      console.log(`FAIL ${sc.area}/${sc.name}: ${message}\n     showed${at}: ${JSON.stringify(shows)}\n     screenshot: ${shot}`);
       // Close whatever the failure left open (a menu, a dialog) so the next scenario starts clean.
-      await page.keyboard.press('Escape').catch(() => undefined);
+      await within(ESCAPE_TIMEOUT_MS, `the Escape press after the failure of ${sc.area}/${sc.name}`, () => page.keyboard.press('Escape').catch(() => undefined)).catch((late) => (stuck = late.message));
     }
     checkSeeded(`${sc.area}/${sc.name}`);
+    // By now the page has answered nothing for the failure's report either, so every later scenario would only time out.
+    if (stuck) {
+      const left = chosen.length - chosen.indexOf(sc) - 1;
+      const error = `${stuck}, so the workbench page no longer answers; ${left} scenario${left === 1 ? '' : 's'} not run`;
+      results.push({ area: 'harness', name: 'page-answers', ok: false, error });
+      console.log(`FAIL harness/page-answers: ${error}`);
+      break;
+    }
   }
   results.push({
     area: 'harness',
@@ -169,7 +178,7 @@ try {
   if (app) {
     const closed = app.close().catch(() => undefined);
     const timedOut = await Promise.race([closed.then(() => false), new Promise((r) => setTimeout(() => r(true), 20_000))]);
-    if (timedOut) app.process()?.kill();
+    if (timedOut) killApp(app);
     // Whether this VS Code left anything of the user's own pointing at it (SA-574).
     const { error, note } = checkRealProfile();
     results.push({ area: 'harness', name: 'real-profile', ok: !error, ...(error ? { error } : {}) });
