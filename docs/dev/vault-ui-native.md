@@ -130,7 +130,13 @@ writes 1.
   above.
 - Presses are saved as one, since each write is a commit and takes about a second: when Alt is let go, when the page loses
   the keyboard, or 1 s after the last press (`cardMoves` in `media/vaultTabDrag.js`). Presses during a save are sent after
-  it, and dropped if it fails. There is no Escape for them, as Windows uses Alt+Escape itself.
+  it, and dropped if it fails. There is no Escape for them, as Windows uses Alt+Escape itself. A card back where it began
+  is not saved. That goes by the cards that showed at the presses, since a filter typed later can hide the ones they passed.
+- **Cards moved while others are being saved** are written in the order they were moved, status drops included, which is how
+  the page draws them. The host starts each one, its read included, only after the one before (`editInTurn` in
+  `src/vaultItemEditor.ts`): two read at once would both be put next to the same card, the wrong way round. And the page
+  sends a card that waits for its presses or its own save before the next card's move, so the one it goes next to is still
+  there.
 - A tab hidden or closed while presses wait drops them as a whole: its page is gone before it can send anything (seen each
   time in 11 tries on Windows, with VS Code 1.151.1). Going to another view or editor group saves them, since the page stays.
 

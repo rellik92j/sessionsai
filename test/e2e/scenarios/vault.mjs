@@ -4482,7 +4482,11 @@ const withRankedCards = (ctx, fn) =>
       for (const key of ['SA-1', 'SA-2', 'SA-80', 'TWO-1', 'TWO-2']) await svc.updateItem(key, { category: 'e2e-rank' });
     });
     await becomes('the vault with its ranks', async () => [...(await cardKeys(frame, 'todo')).slice(0, 5), (await cardKeys(frame, 'todo')).at(-1)], ['SA-2', 'SA-5', 'SA-1', 'SA-3', 'SA-4', 'TWO-2'], 15_000);
-    await waitFor('the last of the changes', async () => /e2e-rank/.test(readFileSync(path.join(dir, 'items', 'TWO-2.md'), 'utf8')), 5_000);
+    // Until the page has the last of the changes, it draws the cards again at any moment.
+    await typeFilter(frame, 'e2e-rank');
+    await becomes('the last of the changes', () => cardKeys(frame, 'todo'), ['SA-2', 'SA-1', 'SA-80', 'TWO-1', 'TWO-2'], 15_000);
+    await typeFilter(frame, '');
+    await becomes('every card again', async () => (await cardKeys(frame, 'todo')).length, 82, 5_000);
     return fn(frame, write, dir);
   });
 
@@ -4624,6 +4628,42 @@ function vaultRankScenarios() {
           await keyboardOn(ctx, frame, 'SA-2', 'on the card that was refused');
           assert((await said(frame)) === 'SA-2 was not moved', `a screen reader hears "${await said(frame)}"`);
           assert(text() === before && (await inColumn(frame, 'SA-3', 'blocked')), 'the card was written, or SA-3 is not in Blocked');
+        });
+      },
+    },
+    {
+      name: 'vault-cards-rank-while-saving',
+      prompt: 'E2E vault cards rank while saving',
+      async run(ctx) {
+        await withRankedCards(ctx, async (frame, write, dir) => {
+          const top = async () => (await cardKeys(frame, 'todo')).slice(0, 6);
+          const since = markNow(ctx);
+          const lock = path.join(dir, '.write-lock');
+          try {
+            // Another program holds the vault's write lock, so the first move is not saved before the last is made.
+            mkdirSync(lock);
+            await frame.focus(at('SA-2'));
+            await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard', Date.now());
+            for (let i = 0; i < 2; i++) await ctx.page.keyboard.press('Alt+ArrowDown');
+            await becomes('SA-2 two places down', top, ['SA-5', 'SA-1', 'SA-2', 'SA-3', 'SA-4', 'SA-6'], 5_000);
+            // The second press waits for the first one's save, to go after SA-1: that one is moved away, and another put in its place.
+            for (const [key, below, after] of [
+              ['SA-1', 'SA-7', ['SA-5', 'SA-2', 'SA-3', 'SA-4', 'SA-6', 'SA-1']],
+              ['SA-5', 'SA-1', ['SA-2', 'SA-3', 'SA-4', 'SA-6', 'SA-5', 'SA-1']],
+            ]) {
+              await pickUp(ctx, frame, key);
+              await moveOnto(ctx, frame, 'SA-6');
+              await becomes(`the line under SA-6, over ${below}`, () => rankLine(frame), lineAt('SA-6', below), 5_000);
+              await ctx.page.mouse.up();
+              await becomes(`${key} after SA-6`, top, after, 5_000);
+            }
+            assert(same([...(await savingCards(frame))].sort(), ['SA-1', 'SA-2', 'SA-5']) && same(rankEdits(ctx, since), []), `marked: ${await savingCards(frame)}; edits: ${rankEdits(ctx, since)}`);
+          } finally {
+            rmSync(lock, { recursive: true, force: true });
+          }
+          await afterEdit(ctx, frame, 'every card to be saved', async () => same(await savingCards(frame), []), 60_000);
+          assert(same(rankEdits(ctx, since), ['SA-2', 'SA-2', 'SA-1', 'SA-5'].map((key) => `${key} rank saved`)), `the edits are ${rankEdits(ctx, since)}`);
+          assert(same(await top(), ['SA-2', 'SA-3', 'SA-4', 'SA-6', 'SA-5', 'SA-1']) && same(await cardKeys(frame, 'todo'), await coreColumn(write, 'todo')), `the cards are ${await top()}; core has ${await coreColumn(write, 'todo')}`);
         });
       },
     },

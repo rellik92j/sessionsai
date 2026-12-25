@@ -228,7 +228,8 @@ function presses() {
   s.moves = cardMoves({
     dragging: () => false,
     receive: (msg) => s.moves.over(msg.key, msg.id, msg.ok),
-    rank(key, { to, root, next }) {
+    rank(key, { id, to, root, next }) {
+      s.running = id;
       s.id = s.moves.start(key, to, root, next);
       s.sent.push(`${key} ${next.after ? `>${next.after}` : `<${next.before}`}`);
     },
@@ -303,6 +304,29 @@ test('presses while the card is being saved wait for that, and are dropped when 
   assert.equal(s.sent.length, 3, 'where the card is now is not where those presses began');
   assert.equal(s.moves.saving('A-1'), false);
   assert.equal(s.moves.places().size, 0);
+});
+
+test('a card that waits is saved before another one is moved, also while an earlier write of it runs', () => {
+  for (const how of ['press', 'drag']) {
+    const s = presses();
+    s.press('A-1', { after: 'A-2' });
+    s.moves.flush();
+    const first = s.id;
+    s.press('A-1', { after: 'A-5' });
+    if (how === 'press') s.press('A-5', { after: 'A-7' });
+    else s.moves.start('A-5', 'todo', '/vault', { after: 'A-7' });
+    assert.deepEqual(s.sent, ['A-1 >A-2', 'A-1 >A-5'], how);
+    assert.equal(s.running, first);
+    assert.deepEqual([...s.moves.places()], [['A-1', { after: 'A-5' }], ['A-5', { after: 'A-7' }]]);
+    // The end of the first write is not the end of the card's: it stays marked until the second one's.
+    const second = s.id;
+    for (const ok of [true, false]) s.ended(ok, 'A-1', first);
+    assert.ok(s.moves.saving('A-1'));
+    s.ended(true, 'A-1', second);
+    assert.equal(s.moves.saving('A-1'), false);
+    s.moves.flush();
+    assert.deepEqual(s.sent.slice(2), how === 'press' ? ['A-5 >A-7'] : []);
+  }
 });
 
 test('presses in a vault that is no longer shown are dropped', () => {

@@ -47,6 +47,7 @@ export type EditOp = RowOp | 'summary' | 'description' | 'comment';
 export type Outcome = { outcome: 'saved'; item?: Item } | { outcome: 'cancelled' } | { outcome: 'failed'; error: string; busy?: true };
 export const SAVED: Outcome = { outcome: 'saved' };
 export const CANCELLED: Outcome = { outcome: 'cancelled' };
+const BUSY: Outcome = { outcome: 'failed', error: 'Another change to this item is still being made.', busy: true };
 
 /**
  * How long after a webview was given the keyboard a picker may open. VS Code hands the keyboard on to the page about 50 ms
@@ -97,6 +98,10 @@ export interface EditFrom {
 export class VaultItemEditor {
   /** The keys of the items being edited now. */
   private readonly editing = new Set<string>();
+  /** Settles when the last edit of `editInTurn` is over. */
+  private turn: Promise<unknown> = Promise.resolve();
+  /** The last edit of each item in `editInTurn` that is not over yet. */
+  private readonly inTurn = new Map<string, Promise<Outcome>>();
 
   constructor(private readonly deps: { host: AgentVaultHost; log: (line: string) => void }) {}
 
@@ -110,8 +115,37 @@ export class VaultItemEditor {
    * with the same key. It waits for a vault still opening, since a list shown again draws its rows before that.
    */
   async edit(key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, from?: EditFrom): Promise<Outcome> {
+    return this.inTurn.has(key) ? BUSY : this.start(key, op, run, from);
+  }
+
+  /**
+   * As `edit()`, for a card moved in the vault tab (SA-518, SA-527): it begins once the one asked for before it is over,
+   * whatever its item and however it ended. A card is ranked by its neighbours, so each ranking has to read the order that
+   * the one before it wrote.
+   *
+   * An edit asked for while an earlier one of the same item had yet to end is given up, without a word, when that one
+   * fails: the user made it from where that one was to put the card, and has been told why it did not.
+   */
+  editInTurn(key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, from: EditFrom): Promise<Outcome> {
+    // The vault stays open while this waits, also when the tab is closed meanwhile.
+    const hold = this.deps.host.acquire();
+    const before = this.inTurn.get(key);
+    const result = this.turn
+      .then(async () => (before && (await before).outcome !== 'saved' ? CANCELLED : this.start(key, op, run, from)))
+      .finally(() => {
+        hold.dispose();
+        if (this.inTurn.get(key) === result) {
+          this.inTurn.delete(key);
+        }
+      });
+    this.inTurn.set(key, result);
+    this.turn = result.catch(() => undefined);
+    return result;
+  }
+
+  private async start(key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, from?: EditFrom): Promise<Outcome> {
     if (this.editing.has(key)) {
-      return { outcome: 'failed', error: 'Another change to this item is still being made.', busy: true };
+      return BUSY;
     }
     this.editing.add(key);
     let result: Outcome;

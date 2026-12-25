@@ -177,10 +177,25 @@
     return to === undefined ? null : rankAt(ownCards(keys, rows, key), key, to, busy);
   }
 
-  /** One place down (`way` 1) or up (-1) for `key` among a cell's `keys`, as `rankAt` has it. Null at the end. */
+  /**
+   * One place down (`way` 1) or up (-1) for `key` among a cell's `keys`, as `rankAt` has it. Null at the end, and
+   * `{ waitsFor }` when it can't go there until that card is saved.
+   */
   function rankStep({ keys, rows, key, way, busy }) {
     const own = ownCards(keys, rows, key);
-    return rankAt(own, key, own[own.indexOf(key) + way], busy);
+    const to = own[own.indexOf(key) + way];
+    return to === undefined ? null : rankAt(own, key, to, busy) ?? { waitsFor: to };
+  }
+
+  /**
+   * Whether the presses that put `key` at `places.get(key)` left it where it was among the cards `shown` at them, in the
+   * board's `order`. The filter on now has no say: it can hide the very cards the presses went past.
+   */
+  function backInPlace({ order, places, key, shown }) {
+    const others = new Map(places);
+    others.delete(key);
+    const as = (p) => placed(order, p).filter((k) => shown.has(k)).join();
+    return as(places) === as(others);
   }
 
   /** `order` with each card of `places` (key -> `{ after }` or `{ before }`) next to the one it names, in turn. */
@@ -281,5 +296,5 @@
     return all[to] === undefined ? undefined : { key: all[to] };
   }
 
-  return { today, isLater, isOverdue, foldName, passesFilters, keepReporter, nextSort, parentToggle, columnToggle, visibleRows, dropOn, cellOf, rankOver, rankStep, visibleBoard, nextOnBoard };
+  return { today, isLater, isOverdue, foldName, passesFilters, keepReporter, nextSort, parentToggle, columnToggle, visibleRows, dropOn, cellOf, ownCards, rankOver, rankStep, backInPlace, visibleBoard, nextOnBoard };
 });

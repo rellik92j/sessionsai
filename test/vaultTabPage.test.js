@@ -315,6 +315,131 @@ test('presses while a card is being saved are saved after it, and dropped when i
   assert.equal(p.column('todo'), 'AA-2 AA-3 AA-1 AA-4', 'back in its place');
 });
 
+test('a card that waits to be saved is saved before another one is moved, so both end up where they show', () => {
+  const ranked = (order) => Object.fromEntries(order.map((n, i) => [`AA-${n}`, { status: 'todo', rank: i + 1 }]));
+  // Each: how AA-1 is waiting, "after AA-5", when the next card moves, then that move and what shows after it.
+  for (const [how, start] of [
+    ['an earlier write of it runs', (p) => (p.press('AA-1', 'ArrowDown'), p.altUp(), [1, 2, 3].forEach(() => p.press('AA-1', 'ArrowDown')), p.altUp())],
+    ['Alt is still down', (p) => [1, 2, 3, 4].forEach(() => p.press('AA-1', 'ArrowDown'))],
+  ]) {
+    for (const [what, move, todo, last] of [
+      ['AA-5 dragged away', (p) => p.drag.ended('AA-5', null, p.drag.rankOver('AA-5', 'AA-7').place), '2 3 4 1* 6 7 5*', { type: 'rank', key: 'AA-5', after: 'AA-7' }],
+      ['AA-5 moved from the keyboard', (p) => (p.press('AA-5', 'ArrowDown'), p.press('AA-5', 'ArrowDown'), p.altUp()), '2 3 4 1* 6 5* 7', { type: 'rank', key: 'AA-5', after: 'AA-6' }],
+      ['AA-5 dragged to another column', (p) => p.drag.ended('AA-5', 'blocked', null), '2 3 4 1* 6 7', { type: 'move', key: 'AA-5', from: 'todo', to: 'blocked' }],
+      ['another card dropped after AA-5 too', (p) => p.drag.ended('AA-2', null, p.drag.rankOver('AA-2', 'AA-5').place), '3 4 5 2* 1* 6 7', { type: 'rank', key: 'AA-2', after: 'AA-5' }],
+    ]) {
+      const p = openCards(ranked([1, 2, 3, 4, 5, 6, 7]));
+      start(p);
+      assert.equal(p.column('todo').replaceAll('AA-', ''), '2 3 4 5 1* 6 7');
+      move(p);
+      assert.equal(p.column('todo').replaceAll('AA-', ''), todo, `${what}, ${how}`);
+      const [{ id, ...sent }, next] = p.sent.filter((m) => m.type === 'rank' || m.type === 'move').slice(-2);
+      assert.deepEqual(sent, { type: 'rank', key: 'AA-1', root: '/vault', status: 'todo', after: 'AA-5' }, `${what}, ${how}`);
+      for (const [k, v] of Object.entries(last)) assert.equal(next[k], v, `${what}, ${how}`);
+    }
+  }
+});
+
+test('presses are saved whatever filter is on by the time they are sent', () => {
+  const ranked = (order) => Object.fromEntries(order.map((n, i) => [`AA-${n}`, { status: 'todo', rank: i + 1, ...(n === 1 ? { assignee: 'agent-on' } : {}) }]));
+  for (const waits of ['for Alt', 'for a save']) {
+    const p = openCards(ranked([1, 2, 3, 4]));
+    const filter = (text) => {
+      p.$('q').value = text;
+      p.$('q').on.input();
+    };
+    p.press('AA-1', 'ArrowDown');
+    if (waits === 'for a save') p.altUp();
+    const id = p.sent.at(-1).id;
+    p.press('AA-1', 'ArrowDown');
+    if (waits === 'for a save') p.altUp();
+    // Only the card itself shows now.
+    filter('agent-on');
+    assert.equal(p.column('todo'), 'AA-1*');
+    if (waits === 'for a save') p.state(ranked([2, 1, 3, 4]), 0, { edited: { key: 'AA-1', say: 'saved', move: id } });
+    else p.altUp();
+    assert.deepEqual(p.ranks().at(-1), { key: 'AA-1', root: '/vault', status: 'todo', after: 'AA-3' }, waits);
+    filter('');
+    assert.equal(p.column('todo'), 'AA-2 AA-3 AA-1* AA-4');
+  }
+});
+
+test('a card between two that are being saved stays put, and a screen reader hears why', () => {
+  const p = openCards();
+  p.drag.ended('AA-3', null, { before: 'AA-2' });
+  p.drag.ended('AA-4', null, { before: 'AA-2' });
+  assert.equal(p.column('todo'), 'AA-1 AA-3* AA-4* AA-2 BB-1');
+  assert.ok(p.press('AA-1', 'ArrowDown'));
+  assert.equal(say(p), "AA-1 can't move down yet: AA-3 is still being saved");
+  p.press('AA-2', 'ArrowUp');
+  assert.equal(say(p), "AA-2 can't move up yet: AA-4 is still being saved");
+  p.altUp();
+  assert.equal(p.ranks().length, 2);
+});
+
+test('whatever is moved while other cards are being saved, the vault ends up as the cards show it', () => {
+  // The same numbers each time.
+  let seed = 527;
+  const random = (n) => ((seed = (seed * 48271) % 2147483647), seed % n);
+  for (let run = 0; run < 40; run++) {
+    // The vault: each item's status, and the order of them all. The host makes the writes asked for in turn, and answers.
+    const status = new Map([...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => [`AA-${n}`, 'todo']), ['BB-1', 'todo'], ['BB-2', 'todo'], ['AA-9', 'blocked']]);
+    let order = [...status.keys()];
+    const rows = () => Object.fromEntries([...status].map(([key, s]) => [key, { status: s, rank: order.indexOf(key) + 1, ...(key.endsWith('1') || key.endsWith('4') ? { assignee: 'agent-on' } : {}) }]));
+    const p = openCards(rows());
+    let done = p.sent.length;
+    const steps = [];
+    const write = () => {
+      while (p.sent[done] && !['rank', 'move'].includes(p.sent[done].type)) done++;
+      const m = p.sent[done];
+      if (!m) return false;
+      done++;
+      steps.push(`saved ${m.key}`);
+      if (m.type === 'move') status.set(m.key, m.to);
+      else {
+        assert.deepEqual([status.get(m.key), status.get(m.after ?? m.before)], [m.status, m.status], steps.join('; '));
+        order = order.filter((k) => k !== m.key);
+        order.splice(m.after ? order.indexOf(m.after) + 1 : order.indexOf(m.before), 0, m.key);
+      }
+      p.state(rows(), 0, { edited: { key: m.key, say: 'saved', move: m.id } });
+      p.moveEnded(m.id, m.key, true);
+      return true;
+    };
+    const filter = (text) => {
+      p.$('q').value = text;
+      p.$('q').on.input();
+    };
+    for (let i = 0; i < 25; i++) {
+      const shown = p.column('todo').replaceAll('*', '').split(' ').filter(Boolean);
+      const key = shown[random(shown.length)];
+      const what = random(10);
+      if (what < 4) {
+        const arrow = ['ArrowUp', 'ArrowDown'][random(2)];
+        for (let n = random(3); n >= 0; n--) p.press(key, arrow);
+        steps.push(`${arrow} ${key}`);
+      } else if (what < 6) p.altUp();
+      else if (what < 8) {
+        const over = shown[random(shown.length)];
+        const way = p.drag.takes(key);
+        const to = random(8) ? undefined : 'blocked';
+        const place = way && !to ? p.drag.rankOver(key, over)?.place : undefined;
+        if (way && (to || place)) p.drag.ended(key, to ?? null, place ?? null);
+        steps.push(`${key} dropped on ${to ?? over}`);
+      } else if (what === 8) {
+        filter(random(2) ? 'agent-on' : '');
+        steps.push('filter');
+      } else write();
+    }
+    p.altUp();
+    filter('');
+    const columns = () => ['todo', 'blocked'].map((s) => p.column(s).replaceAll('*', ''));
+    const drawn = columns();
+    while (write());
+    assert.deepEqual(columns(), drawn, `run ${run}: ${steps.join('; ')}`);
+    assert.doesNotMatch(p.$('list').innerHTML, /Saving…/);
+  }
+});
+
 test('Alt with an arrow does nothing in the list, with another modifier, or before newer rows are drawn', () => {
   const p = openPage(TODO);
   assert.equal(p.press('AA-1', 'ArrowDown'), false);

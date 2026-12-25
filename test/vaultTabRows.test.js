@@ -2,7 +2,7 @@
 // loaded by the page as is).
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { cellOf, columnToggle, dropOn, foldName, isLater, isOverdue, keepReporter, nextOnBoard, nextSort, parentToggle, passesFilters, rankOver, rankStep, today, visibleBoard, visibleRows } = require('../media/vaultTabRows.js');
+const { backInPlace, cellOf, columnToggle, dropOn, foldName, isLater, isOverdue, keepReporter, nextOnBoard, nextSort, parentToggle, passesFilters, rankOver, rankStep, today, visibleBoard, visibleRows } = require('../media/vaultTabRows.js');
 
 const CLOSED = new Set(['done', 'disregard']);
 /** key -> row, from [key, status] pairs. */
@@ -295,6 +295,22 @@ test('ranking by the keyboard: one place at a time among the cards of its projec
   assert.equal(step('A-3', -1), '<A-2 ^A-2 2/3');
   assert.deepEqual([step('A-3', 1), step('A-1', -1), step('B-1', -1), step('B-2', 1)], [null, null, null, null], "the ends, and another project's cards beside it");
   assert.equal(step('A-1', 1, (k) => k === 'A-2'), '<A-3 _A-2 2/3');
+  // It can go by neither card yet.
+  const stuck = (key, way, ...busy) => rankStep({ keys, rows: PROJECT_ROWS(keys), key, way, busy: (k) => busy.includes(k) });
+  assert.deepEqual(stuck('A-1', 1, 'A-2', 'A-3'), { waitsFor: 'A-2' });
+  assert.deepEqual(stuck('A-2', -1, 'A-1'), { waitsFor: 'A-1' });
+  assert.equal(stuck('A-3', 1, 'A-2'), null, 'the end all the same');
+});
+
+test('ranking by the keyboard: whether a card is back in its place goes by the cards that showed at the presses', () => {
+  const order = ['A-1', 'A-2', 'A-3', 'B-1'];
+  const back = (place, shown, others = []) => backInPlace({ order, places: new Map([...others, ['A-1', place]]), key: 'A-1', shown: new Set(shown) });
+  assert.equal(back({ before: 'A-2' }, order), true);
+  assert.equal(back({ after: 'A-2' }, order), false);
+  assert.equal(back({ before: 'A-3' }, ['A-1', 'A-3']), true, 'down and up past A-3, with A-2 hidden');
+  assert.equal(back({ after: 'A-3' }, ['A-1', 'A-3']), false);
+  assert.equal(back({ before: 'A-3' }, ['A-1', 'A-2', 'A-3']), false, 'A-2 showed at one of the presses');
+  assert.equal(back({ after: 'A-3' }, order, [['A-2', { after: 'A-3' }]]), false, 'another card on its way');
 });
 
 test('cards: one ranked and not saved yet shows in its new place, in every layout and with a filter on', () => {

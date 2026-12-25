@@ -117,13 +117,16 @@
    * shows what is on disk.
    *
    * A card ranked from the keyboard (SA-527) waits here for the presses to end (`press`, `flush`), and for its own write
-   * still running, if any. Then `rank(key, { to, root, next })` is to save it at `next`, with `start`, or to `drop` it.
+   * still running, if any. Then `rank(key, { id, to, root, next, shown })` is to save it at `next`, with `start`, or to
+   * `drop` it. When another card is moved meanwhile, it waits for neither (`id` is then its running write): the host makes
+   * the writes in the order they are asked for, so that has to be the order of the moves, which is how they are drawn.
    */
   function cardMoves({ dragging, receive, rank, later = (fn, ms) => setTimeout(fn, ms), stop = (timer) => clearTimeout(timer) }) {
     /**
-     * key -> `{ id, to, root, place, next, due }`: the name of the write that runs (none before the first), the column's
-     * status, the folder of the card's vault, and where the write ranks it, if it does: `{ after }` or `{ before }`.
-     * `next` is where presses since have put it, `due` once they have ended.
+     * key -> `{ id, to, root, place, next, shown, due }`: the name of the last write asked for (none before the first), the
+     * column's status, the folder of the card's vault, and where the write ranks it, if it does: `{ after }` or `{ before }`.
+     * `next` is where presses since have put it, `shown` the cards that showed beside it then, and `due` once they have
+     * ended. At most one card has a `next`, and it is the last of them.
      */
     const saving = new Map();
     let waiting = [];
@@ -135,6 +138,11 @@
     /** Saves the ranks whose presses have ended, but for a card that is still being written. */
     function saveDue() {
       for (const [key, m] of [...saving]) if (m.due && !m.id) rank(key, m);
+    }
+
+    /** Another card than `key` is moved: the one that waits is saved before it. */
+    function saveOthers(key) {
+      for (const [k, m] of [...saving]) if (k !== key && m.next) rank(k, m);
     }
 
     function flush() {
@@ -154,17 +162,18 @@
       places: () => new Map([...saving].map(([key, m]) => [key, m.next ?? m.place]).filter(([, place]) => place)),
       /** Marks a card as being saved, and returns the write's name, which no earlier page of this tab has used. */
       start(key, to, root, place) {
+        saveOthers(key);
         last = Math.max(last + 1, Date.now());
         const id = String(last);
         saving.set(key, { id, to, root, place });
         return id;
       },
-      /** The keyboard moved a card to `place` in the column `to`. It is saved once the presses end. */
-      press(key, to, root, place) {
-        if (pressed !== key) flush();
+      /** The keyboard moved a card to `place` in the column `to`, among the cards `shown`. It is saved once the presses end. */
+      press(key, to, root, place, shown = []) {
+        saveOthers(key);
         const m = saving.get(key) ?? { to, root };
         saving.delete(key);
-        saving.set(key, { ...m, next: place, due: false });
+        saving.set(key, { ...m, next: place, shown: new Set([...(m.next ? m.shown : []), ...shown]), due: false });
         pressed = key;
         stop(timer);
         timer = later(flush, PRESSES_END);

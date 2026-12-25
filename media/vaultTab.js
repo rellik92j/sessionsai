@@ -402,9 +402,9 @@
     };
   }
 
-  /** The cards to draw now, or as they would be with the cards being saved at other `places`. */
-  const boardNow = (places = moves.places()) =>
-    R.visibleBoard({ board: state.model.board, lanes: lanes && state.model.projects.length > 1, rows, ...filters(), collapsed, saving: moves.columns(), places });
+  /** The cards to draw now. */
+  const boardNow = () =>
+    R.visibleBoard({ board: state.model.board, lanes: lanes && state.model.projects.length > 1, rows, ...filters(), collapsed, saving: moves.columns(), places: moves.places() });
 
   /** The type chips. Made again only when the vault's types change, so a redraw leaves the keyboard on one. */
   function drawTypes(list) {
@@ -810,18 +810,22 @@
     if (!cell || (moves.columns().get(key) ?? cell.status) !== cell.status) return;
     const step = R.rankStep({ keys: cell.keys, rows, key, way, busy: moves.saving });
     if (!step) return;
-    moves.press(key, cell.status, state.root, step.place);
+    if (step.waitsFor) {
+      $('say').textContent = `${key} can't move ${way > 0 ? 'down' : 'up'} yet: ${step.waitsFor} is still being saved`;
+      return;
+    }
+    moves.press(key, cell.status, state.root, step.place, R.ownCards(cell.keys, rows, key));
     renderEdited(key, true);
     $('say').textContent = `${key}: ${step.at} of ${step.of} in ${state.model.statusLabels[cell.status] || cell.status}`;
   }
 
-  /** The presses on a card are over: saves its place, unless the cards show it where it would be without them. */
-  function saveRank(key, { to, root, next }) {
-    const places = moves.places();
-    places.delete(key);
-    const shown = (b) => R.cellOf(b, key)?.keys.join();
-    const now = state?.kind === 'open' ? shown(boardNow()) : undefined;
-    if (now === undefined || now !== shown(boardNow(places))) {
+  /**
+   * The presses on a card are over: saves its place, unless they left it where it was. That can't be told while an earlier
+   * write of it runs (`id`), and the host says what is wrong when the card or its neighbour has gone.
+   */
+  function saveRank(key, { id, to, root, next, shown }) {
+    const known = state?.kind === 'open' && rows.has(key) && rows.has(next.after ?? next.before);
+    if (id || !known || !R.backInPlace({ order: state.model.board.order, places: moves.places(), key, shown })) {
       sendRank(key, to, root, next);
       return;
     }
