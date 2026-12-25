@@ -4143,6 +4143,7 @@
 
   function applyUpdate(u) {
     const following = followsEnd();
+    const height = pageHeight();
     const added = u.patch ? patchBlocks(u.patch, u.fromLive) : 0;
     if (u.patch) {
       keepHooksOpen(document.body);
@@ -4171,12 +4172,11 @@
     if (changed('side', u.side)) drawSide(u.side);
     updateCache();
 
-    if (added) {
-      if (following) {
-        followToEnd();
-      } else {
-        setNewBelow(true);
-      }
+    // Claude's next text or tool call in the same turn is drawn into its last message: nothing is added, but the end moves.
+    if (following) {
+      if (added || pageHeight() !== height) followToEnd();
+    } else if (added) {
+      setNewBelow(true);
     }
     onScroll();
   }
