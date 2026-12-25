@@ -68,7 +68,7 @@ Right-click a card for everything:
 
 Right-click a project's header for **Open Project Folder in New Window**.
 
-When a list, box or question from this menu ends and nothing else opens, the keyboard focus is back on the card. SessionsAI has a key binding of its own for **Escape** in these lists and boxes, which you can see under **Escape** in VS Code's Keyboard Shortcuts. If you click somewhere else instead, the focus stays where you clicked.
+When a list, box or question from this menu, or from one of the card's own buttons, ends and nothing else opens, the keyboard focus is back on the card. SessionsAI has a key binding of its own for **Escape** in these lists and boxes, which you can see under **Escape** in VS Code's Keyboard Shortcuts. If you click somewhere else instead, the focus stays where you clicked.
 
 ### Rename a session
 

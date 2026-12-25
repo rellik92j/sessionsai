@@ -41,7 +41,8 @@ test('the view gets the keyboard after an answer that stays in it, unless the us
   let visible = true;
   const pickers = new RowPickers(SESSIONS);
   const view = new ViewKeyboard({ id: 'a.view', visible: () => visible, pickers, log: () => assert.fail('nothing to log') });
-  const ask = (answer, meanwhile = () => undefined) => askFrom(view, async () => (ui.ran.push(['question']), meanwhile(), answer), (a) => a !== 'Go');
+  const ask = (answer, meanwhile = () => undefined, another = false) =>
+    askFrom(view, async () => (ui.ran.push(['question']), meanwhile(), answer), (a) => a !== 'Go', another);
   const back = ['question', 'a.view.focus'];
   ran();
 
@@ -61,6 +62,36 @@ test('the view gets the keyboard after an answer that stays in it, unless the us
   ui.elsewhere = false;
   assert.deepEqual(ran(), back, 'the user had gone to another program');
 
+  // Two questions in a row (SA-542), from a card's own button or its menu. The first took the keyboard, and VS Code need not
+  // give it back before the second: the view asks for it, and the page says when it has it.
+  const asked = [{ on: true }, { on: false, menu: true }];
+  for (const from of asked) {
+    ui.run = (id) => id === 'a.view.focus' && view.onMessage({ on: true });
+    view.onMessage(from);
+    await ask('Go', () => view.onMessage({ on: false, menu: from.menu }), true);
+    assert.deepEqual(ran(), back, 'the view has the keyboard until the second question');
+    await ask(undefined, () => view.onMessage({ on: false }));
+    assert.deepEqual(ran(), back, 'the first answer did not send the user away');
+
+    view.onMessage(from);
+    await ask('Go', () => view.onMessage({ on: false, menu: from.menu }), true);
+    view.onMessage({ on: false });
+    ran();
+    await ask(undefined);
+    assert.deepEqual(ran(), ['question'], 'the user went to the editor between the two');
+
+    ui.run = undefined;
+    view.onMessage(from);
+    await ask('Go', () => view.onMessage({ on: false, menu: from.menu }), true);
+    ran();
+    await ask(undefined);
+    assert.deepEqual(ran(), ['question'], 'a page that never got the keyboard could not say that the user left');
+  }
+  view.onMessage({ on: false });
+  await ask('Go', undefined, true);
+  await ask(undefined);
+  assert.deepEqual(ran(), ['question', 'question'], 'a user who had gone to the editor is still there after the first');
+
   // A picker from the menu is not leaving while it shows, and is once it was closed by a click elsewhere.
   view.onMessage({ on: false, menu: true });
   await showFrom(view, async () => assert.equal(view.left(), false));
@@ -70,7 +101,8 @@ test('the view gets the keyboard after an answer that stays in it, unless the us
   view.onMessage({ on: true });
   ran();
   await ask(undefined);
-  assert.deepEqual(ran(), ['question'], 'asking for the keyboard would show the view again');
+  await ask('Go', undefined, true);
+  assert.deepEqual(ran(), ['question', 'question'], 'asking for the keyboard would show the view again');
 });
 
 test('with no view, a picker and a question are only shown', async () => {

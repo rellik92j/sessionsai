@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { e2eRecord } from './e2eEnv';
+import { KEYBOARD_SETTLES_MS } from './rowPickers';
 import type { AgentVaultHost, Disposable } from './vaultHost';
 import type { Item, Status } from '../vendor/vault/host.cjs';
 import { checkAssignee, checkLabel, coreErrorText, isPriority, KnownValues, knownValues, labelDiff, legalMoves, rankBetween, RankPlace, SLOW_MOVE_MS, SLOW_WRITE_MS, withSlowNotice } from './vaultItemEdits';
@@ -48,12 +49,6 @@ export type Outcome = { outcome: 'saved'; item?: Item } | { outcome: 'cancelled'
 export const SAVED: Outcome = { outcome: 'saved' };
 export const CANCELLED: Outcome = { outcome: 'cancelled' };
 const BUSY: Outcome = { outcome: 'failed', error: 'Another change to this item is still being made.', busy: true };
-
-/**
- * How long after a webview was given the keyboard a picker may open. VS Code hands the keyboard on to the page about 50 ms
- * after the command that asked for it is done, and a picker closes when the page takes the keyboard from it.
- */
-export const KEYBOARD_SETTLES_MS = 250;
 
 /** What a picker opens from: the item, and the assignees and labels the vault has. */
 export interface PickStart {

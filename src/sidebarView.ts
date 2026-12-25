@@ -130,7 +130,7 @@ export class SidebarView implements vscode.WebviewViewProvider {
   private view: vscode.WebviewView | undefined;
   private ready = false;
   private pendingQuery: string | undefined;
-  /** Gives the view the keyboard back after what was opened from a session's right-click menu (SA-528). */
+  /** Gives the view the keyboard back after what was opened from a session's right-click menu (SA-528) or its card (SA-542). */
   readonly keyboard: ViewKeyboard;
 
   constructor(
@@ -146,7 +146,7 @@ export class SidebarView implements vscode.WebviewViewProvider {
     private readonly onInput: () => void = () => undefined,
     /** The agent vault items on the rows (SA-437); none without it. */
     private readonly vault: SidebarVault | undefined,
-    /** What the Escape key binding of the pickers opened from a session's menu goes by. */
+    /** What the Escape key binding of the pickers opened from a session's card or its menu goes by. */
     pickers: RowPickers,
     log: (line: string) => void,
   ) {
@@ -261,14 +261,16 @@ export class SidebarView implements vscode.WebviewViewProvider {
       case 'run': {
         const command = PAGE_COMMANDS[msg.command];
         const session = typeof msg.id === 'string' ? this.model.find(msg.id) : undefined;
+        // Named as VS Code names it for the card's right-click menu, so that what these open gives the view the keyboard back.
+        const fromCard = { sessionKey: msg.id, webview: SidebarView.viewId };
         if (session && (msg.command === 'openVaultItem' || msg.command === 'pickVaultItem')) {
           // The row's item tag opens its item; the "N items" tag, a picker of them. The key is the host's, not the page's.
-          vscode.commands.executeCommand(SESSION_VAULT_ITEM_COMMAND, session, msg.command === 'openVaultItem' ? 'primary' : 'pick');
+          vscode.commands.executeCommand(SESSION_VAULT_ITEM_COMMAND, fromCard, msg.command === 'openVaultItem' ? 'primary' : 'pick');
         } else if (command && session) {
           // openTranscript also gets the current search words to highlight, and whether to keep it in its own tab.
           vscode.commands.executeCommand(
             command,
-            session,
+            fromCard,
             ...(msg.command === 'openTranscript' ? [msg.highlight, msg.keepOpen === true] : []),
           );
         }
