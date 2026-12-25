@@ -361,27 +361,32 @@ test.after(() => Promise.all(hosts.map((h) => h.dispose())));
 /**
  * The command with a fake VS Code, on the vault `vault`. `ui.picks` answers the pickers in turn (a function of the rows,
  * or undefined to leave), `ui.folders` the folder dialog, `ui.inputs` the boxes (undefined leaves one, KEEP takes what is
- * in it) and `ui.answers` the messages with buttons. `ui.asked` is every step, in order.
+ * in it) and `ui.answers` the messages with buttons. `ui.rules` answers the box about the rules (SA-600), which Escape
+ * leaves when it is not set. `ui.asked` is every step, in order.
  */
 const KEEP = Symbol('keep');
+const aboutRules = /Also have Claude Code ask before|publish can't be added\.$/;
 function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh version', userAgents = NO_USER } = {}) {
-  Object.assign(ui, { asked: [], updates: [], logs: [], settings: { 'agentVault.folder': vault, 'agentVault.giveToSessions': true, ...settings }, ...ui });
+  Object.assign(ui, { asked: [], updates: [], logs: [], copied: [], unsaved: [], settings: { 'agentVault.folder': vault, 'agentVault.giveToSessions': true, ...settings }, ...ui });
   const next = (list) => {
     const v = list?.shift();
     return typeof v === 'function' ? v() : v;
   };
   const say = (kind) => async (text, options, ...buttons) => {
     const modal = typeof options === 'object';
-    const all = modal ? buttons : [options, ...buttons].filter(Boolean);
+    const given = modal ? buttons : [options, ...buttons].filter(Boolean);
+    const all = given.map((b) => b.title ?? b);
     ui.asked.push({ kind, text, detail: modal ? options.detail : undefined, buttons: all });
     if (!all.length) return undefined;
-    const answer = next(ui.answers);
+    const answer = aboutRules.test(text) ? (typeof ui.rules === 'function' ? ui.rules() : ui.rules) : next(ui.answers);
     assert.ok(answer === undefined || all.includes(answer), `"${text}" has no ${answer}: ${all}`);
-    return answer;
+    // Escape gives the button that stands for closing the box, if it has one.
+    return answer === undefined ? given.find((b) => b.isCloseAffordance) : given[all.indexOf(answer)];
   };
   const vscode = {
     ConfigurationTarget: { Global: 1 },
-    workspace: { getConfiguration: () => ({ get: (k, d) => ui.settings[k] ?? d, update: async (k, v, target) => (ui.updates.push([k, v, target]), void (ui.settings[k] = v)) }) },
+    env: { clipboard: { writeText: async (text) => void ui.copied.push(text) } },
+    workspace: { textDocuments: [{ isDirty: false, uri: { scheme: 'file', fsPath: TEMP } }, ...ui.unsaved.map((fsPath) => ({ isDirty: true, uri: { scheme: 'file', fsPath } }))], getConfiguration: () => ({ get: (k, d) => ui.settings[k] ?? d, update: async (k, v, target) => (ui.updates.push([k, v, target]), void (ui.settings[k] = v)) }) },
     window: {
       showQuickPick: async (rows, o) => {
         ui.asked.push({ pick: o.title, rows });
@@ -424,6 +429,20 @@ function adder(ui, { vault, settings = {}, candidates = [], gh = async () => 'gh
     Module._load = originalLoad;
   }
 }
+/**
+ * Waits until `check` holds. The command's last message, and the setting its click saves, come after run() has resolved,
+ * and a loaded machine can take longer over them than any fixed pause. The limit's error says what was missing.
+ */
+async function waitFor(ui, check, what, ms = 60_000) {
+  const end = Date.now() + ms;
+  while (!check()) {
+    assert.ok(Date.now() < end, `timed out after ${ms} ms waiting for ${what}. Steps so far: ${JSON.stringify(ui.asked)}. Log: ${JSON.stringify(ui.logs)}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+/** Waits for a message whose text matches `text`. */
+const said = (ui, text) => waitFor(ui, () => ui.asked.some((a) => text.test(a.text ?? '')), `a message like ${text}`);
+/** A fixed pause, only for a check that nothing happens: there is nothing to wait for then. */
 const settle = () => new Promise((r) => setTimeout(r, 100));
 const last = (ui) => ui.asked.at(-1);
 const theFirst = () => true;
@@ -436,7 +455,7 @@ test('the command: project, folder, branch and tests, a confirmation that says i
   const second = repoWith();
   const ui = { picks: [(r) => r.label === 'WEB', (r) => r.value === repo], inputs: [KEEP, KEEP], answers: ['Add', "Use for WEB's Workers"] };
   await adder(ui, { vault, candidates: [second, repo], settings: { 'agentVault.projects': { APP: { folder: second, agent: 'other' }, WEB: { folder: repo, agent: 'builder' } } } }).run();
-  await settle();
+  await waitFor(ui, () => ui.updates.length, 'the setting to be saved');
   assert.deepEqual(ui.asked[0].rows.map((r) => r.label), ['APP', 'WEB'], 'an archived project is offered');
   assert.deepEqual(ui.asked[1].rows.slice(0, 2).map((r) => r.value), [repo, second], "the project's saved folder is not first, or is there twice");
   assert.deepEqual(ui.asked.slice(2, 4), [{ box: 'Add Agents to a Repo: base branch', value: 'main' }, { box: 'Add Agents to a Repo: test command', value: 'npm test' }]);
@@ -452,10 +471,10 @@ test('the command: project, folder, branch and tests, a confirmation that says i
 
   // All three are there now: it says so, asks nothing more and changes nothing.
   const before = everything(repo);
-  const again = { picks: [(r) => r.label === 'WEB', theFirst] };
+  const again = { picks: [(r) => r.label === 'WEB', theFirst], rules: 'Not Now' };
   await adder(again, { vault, candidates: [repo] }).run();
-  assert.match(last(again).text, /already has worker\.md, reviewer\.md and orchestrator\.md, so nothing was added/);
-  assert.equal(again.asked.length, 3);
+  assert.match(last(again).text, /already has worker\.md, reviewer\.md and orchestrator\.md, so nothing was added\. .+ run Add Agents to a Repo… again\.$/);
+  assert.equal(again.asked.length, 4, 'more was asked than the project, the folder and the rules');
   assert.deepEqual(everything(repo), before);
 });
 
@@ -466,7 +485,8 @@ test('the confirmation says what stands in the way: ignored files, agents in Git
   const asked = [];
   const ui = { picks: [theFirst], inputs: [KEEP, ''], answers: ['Add'] };
   await adder(ui, { vault, candidates: [repo], settings: { 'agentVault.giveToSessions': false }, gh: async (args) => (asked.push(args), Promise.reject(new Error('none'))) }).run();
-  await settle();
+  await said(ui, /^Added /);
+  await settle(); // Nothing is saved without a click.
   assert.equal(ui.asked[0].pick, 'Add Agents to a Repo: folder', 'the only project was asked for');
   assert.deepEqual(asked, [['--version']]);
   const { detail } = confirmed(ui);
@@ -497,7 +517,7 @@ test('leaving any step writes nothing and sets nothing', async () => {
   };
   for (const [what, ui] of Object.entries(steps)) {
     await adder(ui, { vault, candidates: [repo] }).run();
-    await settle();
+    await settle(); // Nothing is written or saved.
     assert.deepEqual([everything(repo), ui.updates], [before, []], `leaving ${what}`);
     assert.ok(!ui.asked.some((a) => a.kind === 'error'), JSON.stringify(ui.asked));
   }
@@ -509,7 +529,7 @@ test('a refused folder is left as it was, and another can be picked', async () =
   const repo = repoWith();
   const ui = { picks: [theFirst, choose], folders: [repo], inputs: [KEEP, KEEP], answers: ['Pick Another Folder', 'Add'] };
   await adder(ui, { vault, candidates: [none] }).run();
-  await settle();
+  await said(ui, /^Added /);
   const refused = ui.asked.find((a) => a.kind === 'warning');
   assert.equal(refused.text, `${none} can't be used.`);
   assert.match(refused.detail, /in no Git repository.+Nothing was changed\.$/);
@@ -523,7 +543,7 @@ test('what changes while the boxes are open: a new file is kept, and another vau
     const repo = repoWith();
     const ui = { picks: [theFirst], inputs: [KEEP, KEEP], answers: [() => (change(repo, ui), 'Add')] };
     await adder(ui, { vault, candidates: [repo] }).run();
-    await settle();
+    await said(ui, /^Added |Nothing was added/);
     return { ui, repo, dir: path.join(repo, '.claude', 'agents') };
   };
   const file = await run((repo) => put(repo, { '.claude/agents/worker.md': agentFile('someone') }));
@@ -538,6 +558,7 @@ test('what changes while the boxes are open: a new file is kept, and another vau
     (repo) => fs.symlinkSync(elsewhere, path.join(repo, '.claude'), 'junction'),
   ]) {
     const { ui, dir } = await run(change);
+    await settle(); // Nothing is added, and nothing more is said.
     assert.match(last(ui).text, /changed in the meantime\. Nothing was added/);
     assert.ok(!fs.existsSync(dir));
   }
@@ -549,12 +570,13 @@ test("Use for APP's Workers: not offered when saved already, and nothing saved o
   const repo = repoWith();
   const saved = { picks: [theFirst], inputs: [KEEP, KEEP], answers: ['Add'] };
   await adder(saved, { vault, settings: { 'agentVault.projects': { APP: { folder: repo, agent: 'worker' } } } }).run();
-  await settle();
+  await said(saved, /^Added /);
   assert.deepEqual([last(saved).buttons, last(saved).kind], [[], 'info']);
 
   const moved = { picks: [theFirst], inputs: [KEEP, KEEP], answers: ['Add', () => ((moved.settings['agentVault.folder'] = 'another'), "Use for APP's Workers")] };
   await adder(moved, { vault, candidates: [repoWith()] }).run();
-  await settle();
+  await said(moved, /^Nothing was saved/);
+  await settle(); // Nothing is saved after that either.
   assert.deepEqual(moved.updates, []);
   assert.match(last(moved).text, /^Nothing was saved/);
 });
@@ -595,10 +617,145 @@ test('the command run again while it asks something does nothing', async () => {
   const ui = { picks: [theFirst], inputs: [() => new Promise((r) => (release = r))] };
   const command = adder(ui, { vault, candidates: [repoWith()] });
   const first = command.run();
-  while (!release) await settle();
+  await waitFor(ui, () => release, 'the base branch box');
   const asked = ui.asked.length;
   await command.run();
   assert.equal(ui.asked.length, asked);
   release(undefined);
   await first;
+});
+
+// ------------------------------------------------------------------ the rules that ask (SA-600)
+
+const settingsFile = (repo) => path.join(repo, '.claude', 'settings.json');
+const offered = (ui) => ui.asked.find((a) => /Also have Claude Code ask before/.test(a.text ?? ''));
+const refusal = (ui) => ui.asked.find((a) => /publish can't be added\.$/.test(a.text ?? ''));
+const NPM_RULES = ['gh pr merge', 'gh release create', 'npm publish'].flatMap((c) => [`Bash(${c} *)`, `PowerShell(${c} *)`]);
+/** Adds the agents to `repo`, or finds them there, up to the last message. */
+async function addTo(repo, ui, vault) {
+  Object.assign(ui, { picks: [theFirst], inputs: [KEEP, KEEP], answers: ['Add'], ...ui });
+  await adder(ui, { vault, candidates: [repo] }).run();
+  await said(ui, /^Added |nothing was added\. /);
+  return ui;
+}
+
+test('the rules: offered once the agents are written, with the path, each rule, Git and what gets past them; only Add Rules writes them', async () => {
+  const vault = await makeVault();
+  const repo = repoWith({ 'package.json': '{}' });
+  let before;
+  const ui = await addTo(repo, { rules: () => ((before = everything(repo)), 'Add Rules') }, vault);
+  assert.ok(before.some(([f]) => f.endsWith('orchestrator.md')), 'the agents were not there yet');
+  assert.ok(!before.some(([f]) => f.endsWith('settings.json')), 'something was written before the yes');
+  const { text, detail, buttons } = offered(ui);
+  assert.equal(text, 'The agents are added. Also have Claude Code ask before a merge, release or publish?');
+  assert.deepEqual(buttons, ['Add Rules', 'Not Now']);
+  for (const part of [
+    `${settingsFile(repo)} (new file)`,
+    '• Bash(gh pr merge *) and PowerShell(gh pr merge *)\n• Bash(gh release create *) and PowerShell(gh release create *)\n• Bash(npm publish *) and PowerShell(npm publish *)\n',
+    "in every permission mode and in your own sessions too. Where it can't ask, it refuses.",
+    'Git will show it as a new file. If you commit it, everyone who has the repo gets the rules.',
+    'written another way gets past them: inside sh -c',
+    'may not have every way this repo publishes',
+  ]) assert.ok(detail.includes(part), `the offer doesn't say ${part}: ${detail}`);
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile(repo), 'utf8')), { permissions: { ask: NPM_RULES } });
+  assert.match(last(ui).text, /^Added worker\.md, reviewer\.md and orchestrator\.md to .+ Added 6 rules to .+settings\.json\. Start APP's workers in this repo as worker from now on\?$/);
+
+  // With the agents and the rules there, nothing is offered, and it says both.
+  const all = everything(repo);
+  const again = await addTo(repo, {}, vault);
+  assert.equal(again.asked.length, 2);
+  assert.match(last(again).text, /so nothing was added\. .+ The repo's settings have the rules that ask before a merge, release or publish\.$/);
+  assert.deepEqual(everything(repo), all);
+});
+
+test('no to the rules leaves the agents added and no settings file; the command run again offers what is missing', async () => {
+  const vault = await makeVault();
+  for (const rules of ['Not Now', undefined]) {
+    const repo = repoWith();
+    const ui = await addTo(repo, { rules }, vault);
+    assert.ok(offered(ui).detail.includes("Nothing at the repo's root says how it publishes"), offered(ui).detail);
+    assert.doesNotMatch(offered(ui).detail, /npm publish|every way this repo publishes/);
+    assert.match(last(ui).text, /^Added worker\.md, reviewer\.md and orchestrator\.md to [^ ]+ Start APP's workers/);
+    assert.deepEqual(fs.readdirSync(path.join(repo, '.claude')), ['agents']);
+
+    put(repo, { '.claude/settings.json': '{\n  "permissions": {\n    "ask": ["Bash(gh pr merge:*)"],\n    "allow": ["Bash(gh pr merge *)"]\n  }\n}\n', '.gitignore': '.claude/\n' });
+    const again = await addTo(repo, { rules: 'Add Rules' }, vault);
+    assert.equal(offered(again).text, 'Nothing was added: the agents are there already. Also have Claude Code ask before a merge, release or publish?');
+    for (const part of ['settings.json (only these lines are added)', '• PowerShell(gh pr merge *)\n• Bash(gh release create *) and', 'Git ignores this file (.gitignore, line 1), so the rules stay on this computer.']) {
+      assert.ok(offered(again).detail.includes(part), `the offer doesn't say ${part}: ${offered(again).detail}`);
+    }
+    assert.match(last(again).text, /so nothing was added\. .+ Added 3 rules to .+settings\.json\.$/);
+    assert.equal(fs.readFileSync(settingsFile(repo), 'utf8'), '{\n  "permissions": {\n    "ask": ["Bash(gh pr merge:*)", "PowerShell(gh pr merge *)", "Bash(gh release create *)", "PowerShell(gh release create *)"],\n    "allow": ["Bash(gh pr merge *)"]\n  }\n}\n');
+  }
+});
+
+test('rules kept in settings.local.json are not offered for the shared file, and a tracked file is said to be', async () => {
+  const vault = await makeVault();
+  const rules = NPM_RULES.slice(0, 4);
+  const own = repoWith();
+  put(own, { '.claude/settings.local.json': JSON.stringify({ permissions: { ask: rules } }) });
+  const ui = await addTo(own, {}, vault);
+  assert.equal(offered(ui), undefined);
+  assert.ok(!fs.existsSync(settingsFile(own)));
+  const tracked = await addTo(repoWith({ '.claude/settings.json': '{}' }), {}, vault);
+  assert.ok(offered(tracked).detail.includes('Git tracks this file. Once you commit the change'), offered(tracked).detail);
+});
+
+test('a settings file that can not be changed is left alone: it says why and gives the rules, and the agents are still said to be added', async () => {
+  const vault = await makeVault();
+  const mine = '{\n  // mine\n  "model": "opus"\n}\n';
+  for (const rules of ['Copy Rules', undefined]) {
+    const repo = repoWith();
+    put(repo, { '.claude/settings.json': mine });
+    const ui = await addTo(repo, { rules }, vault);
+    assert.equal(offered(ui), undefined, 'the rules were offered though they can not be added');
+    const { text, detail, buttons } = refusal(ui);
+    assert.equal(text, "The agents are added. The rules that ask before a merge, release or publish can't be added.");
+    assert.deepEqual(buttons, ['Copy Rules']);
+    assert.ok(detail.startsWith(`${settingsFile(repo)} is not plain JSON`) && detail.includes("Claude Code can't read it either"), detail);
+    const json = JSON.stringify({ permissions: { ask: NPM_RULES.slice(0, 4) } }, null, 2);
+    assert.ok(detail.includes(json), detail);
+    assert.deepEqual(ui.copied, rules ? [json] : []);
+    assert.equal(fs.readFileSync(settingsFile(repo), 'utf8'), mine);
+    assert.match(last(ui).text, /^Added worker\.md, .+ The rules that ask before a merge, release or publish were not added\. Start APP's workers/);
+  }
+  const editing = repoWith();
+  put(editing, { '.claude/settings.json': '{}' });
+  const ui = await addTo(editing, { unsaved: [settingsFile(editing)] }, vault);
+  assert.match(refusal(ui).detail, /has changes in an editor that are not saved\. It was left as it is\./);
+});
+
+test('what goes wrong after Add Rules is said, and never hides that the agents were added', async (t) => {
+  const vault = await makeVault();
+  const run = async (change) => {
+    const repo = repoWith();
+    return { repo, ui: await addTo(repo, { rules: () => (change(repo), 'Add Rules') }, vault) };
+  };
+  // The first box and then the refusal are both about the rules, and the second has no Add Rules.
+  const once = (change) => {
+    let asked = 0;
+    return async () => {
+      const repo = repoWith();
+      return { repo, ui: await addTo(repo, { rules: () => (asked++ ? undefined : (change(repo), 'Add Rules')) }, vault) };
+    };
+  };
+  const broken = await once((repo) => put(repo, { '.claude/settings.json': '{,}' }))();
+  assert.match(refusal(broken.ui).detail, /is not plain JSON/);
+  assert.match(last(broken.ui).text, /^Added worker\.md, .+ were not added\. Start APP's/);
+  assert.equal(fs.readFileSync(settingsFile(broken.repo), 'utf8'), '{,}');
+
+  const there = await run((repo) => put(repo, { '.claude/settings.json': JSON.stringify({ permissions: { ask: NPM_RULES } }) }));
+  assert.match(last(there.ui).text, /^Added worker\.md, .+ The rules that ask before a merge, release or publish were in .+settings\.json by then\. Start APP's/);
+
+  const gone = await run((repo) => fs.renameSync(path.join(repo, '.git'), path.join(repo, 'git-gone')));
+  assert.match(last(gone.ui).text, /^Added worker\.md, .+ were not added: The repo changed in the meantime\./);
+  assert.ok(!fs.existsSync(settingsFile(gone.repo)));
+
+  const { rename } = fsp;
+  const mocked = t.mock.method(fsp, 'rename', (from, to) => (path.basename(to) === 'settings.json' ? Promise.reject(new Error('a synthetic lock')) : rename(from, to)));
+  const locked = await once(() => undefined)();
+  mocked.mock.restore();
+  assert.match(refusal(locked.ui).detail, /settings\.json could not be written: a synthetic lock\. It was left as it is\./);
+  assert.match(last(locked.ui).text, /^Added worker\.md, .+ were not added\. Start APP's/);
+  assert.deepEqual(fs.readdirSync(path.join(locked.repo, '.claude')), ['agents']);
 });

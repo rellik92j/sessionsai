@@ -14,10 +14,15 @@ const { VaultService } = createRequire(import.meta.url)(path.join(ROOT, 'vendor'
 const COMMAND = 'Add Agents to a Repo…';
 const PROJECTS = 'agentVault.projects';
 const FILES = ['orchestrator.md', 'reviewer.md', 'worker.md'];
+/** What a repo with a package.json is offered. */
+const RULES = ['gh pr merge', 'gh release create', 'npm publish'].flatMap((c) => [`Bash(${c} *)`, `PowerShell(${c} *)`]);
 
 const settings = (ctx) => events(ctx.s).filter((e) => e.event === 'settings').at(-1).values;
 const git = (dir, ...args) => execFileSync('git', ['-c', 'user.name=e2e', '-c', 'user.email=e2e@example.com', ...args], { cwd: dir, encoding: 'utf8', stdio: 'pipe' });
 const agentsDir = (repo) => path.join(repo, '.claude', 'agents');
+const settingsFile = (repo) => path.join(repo, '.claude', 'settings.json');
+/** The box that offers the rules that ask before a merge, release or publish (SA-600). */
+const rulesOffer = (ctx) => modal(ctx, 'Also have Claude Code ask before a merge, release or publish?');
 const agentFiles = (repo) => (existsSync(agentsDir(repo)) ? readdirSync(agentsDir(repo)).sort() : []);
 const widget = (ctx) => ctx.page.locator('.quick-input-widget');
 const button = (box, label) => box.locator('.monaco-button', { hasText: new RegExp(`^${label}$`) });
@@ -107,9 +112,19 @@ export default {
           }
           assert(!agentFiles(repo).length, 'something was written before Add');
           await button(ask, 'Add').click();
+          const offer = await rulesOffer(ctx);
+          const rules = await offer.innerText();
+          for (const part of ['The agents are added.', `${path.join('demo-repo', '.claude', 'settings.json')} (new file)`, ...RULES, 'Git will show it as a new file', 'written another way gets past them']) {
+            assert(rules.includes(part), `the offer has no "${part}": ${rules}`);
+          }
+          assert(JSON.stringify(agentFiles(repo)) === JSON.stringify(FILES), `the repo has ${agentFiles(repo)}`);
+          assert(!existsSync(settingsFile(repo)), 'the rules were written before Add Rules');
+          await button(offer, 'Add Rules').click();
           const toast = ctx.page.locator('.notification-toast', { hasText: 'Added worker.md, reviewer.md and orchestrator.md' });
           await toast.waitFor({ state: 'visible', timeout: 10_000 });
-          assert(JSON.stringify(agentFiles(repo)) === JSON.stringify(FILES), `the repo has ${agentFiles(repo)}`);
+          assert((await toast.innerText()).includes('Added 6 rules to'), `the message doesn't say the rules were added: ${await toast.innerText()}`);
+          const asks = (file) => JSON.stringify(JSON.parse(readFileSync(file, 'utf8')).permissions?.ask);
+          assert(asks(settingsFile(repo)) === JSON.stringify(RULES), `the settings file asks for ${asks(settingsFile(repo))}`);
           assert(!settings(ctx)[PROJECTS].DEMO.agent, 'the agent was saved without a click');
           await button(toast, "Use for DEMO's Workers").click();
           await waitFor('the agent to be saved', () => settings(ctx)[PROJECTS].DEMO.agent === 'worker', 10_000);
@@ -122,6 +137,9 @@ export default {
           assertWorktree(repo, started.cwd, 'DEMO-1');
           const { args } = await waitFor('the stand-in to start', () => eventsSince(ctx, since).find((e) => e.event === 'start' && e.args.includes('--agent')), 20_000);
           assert(args[args.indexOf('--agent') + 1] === 'worker', `--agent was ${args[args.indexOf('--agent') + 1]}`);
+          // Nor is the settings file, which the worker's worktree doesn't have: its rules are passed on.
+          const passed = args[args.indexOf('--settings') + 1];
+          assert(args.includes('--settings') && asks(passed) === JSON.stringify(RULES), `the worker was given ${args.includes('--settings') ? asks(passed) : 'no settings'}`);
         });
       },
     },
@@ -150,14 +168,20 @@ export default {
               assert(text.includes(part), `the confirmation has no "${part}": ${text}`);
             }
             await button(ask, 'Add').click();
+            await button(await rulesOffer(ctx), 'Not Now').click();
             const added = 'Added reviewer.md and orchestrator.md';
             await waitFor('the files to be told', async () => (await toastText(ctx)).includes(added), 10_000);
             assert(JSON.stringify(agentFiles(repo)) === JSON.stringify(FILES), `the repo has ${agentFiles(repo)}`);
             assert(readFileSync(path.join(agentsDir(repo), 'worker.md'), 'utf8') === mine, 'the worker.md that was there has changed');
             assert(readFileSync(path.join(agentsDir(repo), 'reviewer.md'), 'utf8').includes('not set here'), 'the empty test command was filled in');
-            // Again, with all three there: it says so and asks nothing more.
+            assert(!existsSync(settingsFile(repo)), 'Not Now wrote the rules');
+            // Again, with all three there: it says so, and offers only the rules.
             await fromMenu();
+            const again = await rulesOffer(ctx);
+            assert((await again.innerText()).includes('Nothing was added: the agents are there already.'), await again.innerText());
+            await ctx.page.keyboard.press('Escape');
             await waitFor('it to say that all three are there', async () => (await toastText(ctx)).includes('so nothing was added'), 10_000);
+            assert(!existsSync(settingsFile(repo)), 'Escape wrote the rules');
             assert(!(await widget(ctx).isVisible()), 'it went on to ask');
           },
           { files: { 'worker.md': mine } },
@@ -172,7 +196,7 @@ export default {
           const nothing = async (where) => {
             await waitFor(`${where} to close`, async () => !(await widget(ctx).isVisible()) && !(await ctx.page.locator('.monaco-dialog-box').count()), 5_000);
             await new Promise((r) => setTimeout(r, 500));
-            assert(!agentFiles(repo).length && !settings(ctx)[PROJECTS].DEMO.agent, `leaving ${where} wrote ${agentFiles(repo)}`);
+            assert(!agentFiles(repo).length && !existsSync(settingsFile(repo)) && !settings(ctx)[PROJECTS].DEMO.agent, `leaving ${where} wrote something: ${agentFiles(repo)}`);
           };
           await runCommand(ctx, COMMAND);
           await (await box(ctx, 'Add Agents to a Repo: folder')).press('Escape');

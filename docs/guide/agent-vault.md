@@ -52,7 +52,7 @@ They are for Claude Code only. Run the command from the Command Palette or the A
 
 A file that is already there is never written over. For a fresh copy, rename or delete the file and run the command again. The files are yours: change them to fit how you work.
 
-SessionsAI then offers to use the new worker for that project. The button saves the repo and the agent in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for them.
+SessionsAI then offers to [have Claude Code ask before a merge, release or publish](#what-keeps-the-agents-from-merging-by-themselves), and to use the new worker for that project. **Use for … Workers** saves the repo and the agent in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for them.
 
 **Commit them, or keep them to yourself.** Everyone who has the repo gets committed agents, along with your project's key. A repo that already has agents in Git needs these committed too before a worker can start as one of them (see [Starting a worker on an item](#starting-a-worker-on-an-item)).
 
@@ -67,25 +67,50 @@ SessionsAI refuses a folder that is in no Git repository, a repo with no commit 
 The worker and the reviewer are told never to merge, release or publish. The orchestrator is told to merge only after your yes to that very change, and never to release or publish. Those are instructions, and nothing fully enforces them. What else helps:
 
 - **The permission mode.** In **Ask me** and **Accept edits**, Claude Code asks before it runs a command such as `gh pr merge`, unless one of your rules allows it. In **Auto**, its own check decides, and you may not be asked.
-- **Rules that always ask.** Claude Code asks about a command that an `ask` rule matches, in every permission mode. Add rules such as these to the repo's `.claude/settings.json`, or to `.claude/settings.local.json` to keep them to yourself. Add one for each way your repo publishes:
-
-  ```json
-  {
-    "permissions": {
-      "ask": [
-        "Bash(gh pr merge *)",
-        "Bash(gh release create *)",
-        "Bash(npm publish *)",
-        "PowerShell(gh pr merge *)",
-        "PowerShell(gh release create *)",
-        "PowerShell(npm publish *)"
-      ]
-    }
-  }
-  ```
-
-  A rule matches the command as it is written, so the same thing written another way, such as inside `sh -c "…"`, gets past it. **Start a Worker** passes these files on to a worker in its own worktree.
+- **Rules that always ask.** Claude Code asks about a command that an `ask` rule matches, in every permission mode and in your own sessions in the repo too. Where it can't ask, as in `claude -p` or the `dontAsk` mode, it refuses the command. SessionsAI offers to add such rules once the agents are added: see [below](#the-rules-that-ask).
 - **Branch protection on GitHub** can require a pull request and passing checks. It can't tell an agent from you, since the agent uses your `gh` login.
+
+#### The rules that ask
+
+After it adds the agents, **Add Agents to a Repo…** shows the rules it would add to the repo's `.claude/settings.json`, and whether Git tracks that file. **Add Rules** adds them. **Not Now** leaves the file alone, and the agents stay added. To get the offer again, run the command again.
+
+Each command gets a rule for Claude Code's Bash tool and one for its PowerShell tool. Merging (`gh pr merge`) and releasing (`gh release create`) are always in the list. The publish commands depend on what is at the repo's root:
+
+| At the root | Commands |
+|---|---|
+| `package.json` | `npm publish` |
+| `package.json` and `pnpm-lock.yaml` | also `pnpm publish` |
+| `package.json` and `yarn.lock` | also `yarn publish` and `yarn npm publish` |
+| `package.json` of a VS Code extension | also `vsce publish`, with `npx` too, and `ovsx publish` |
+| `Cargo.toml` | `cargo publish` |
+| `pyproject.toml` or `setup.py` | `twine upload`, `uv publish` and `poetry publish` |
+
+SessionsAI only adds rules that are missing, and changes nothing else in the file. Rules you keep in `.claude/settings.local.json` count as there. If it can't change the file safely, such as one with a comment in it, it leaves the file as it is, says why, and gives you the rules to paste.
+
+**Add your own for any other way your repo publishes**, such as `npm run release` or `docker push`. To keep all of them to yourself, put them in `.claude/settings.local.json` instead:
+
+```json
+{
+  "permissions": {
+    "ask": [
+      "Bash(gh pr merge *)",
+      "Bash(gh release create *)",
+      "Bash(npm run release *)",
+      "PowerShell(gh pr merge *)",
+      "PowerShell(gh release create *)",
+      "PowerShell(npm run release *)"
+    ]
+  }
+}
+```
+
+**What the rules don't stop.** A rule matches the start of the command as it is written, so the same thing written another way gets past it:
+
+- inside `sh -c "…"`, or by the full path of `gh`
+- with an option before the subcommand, such as `gh -R owner/repo pr merge` or `gh pr -R owner/repo merge`
+- through `gh api`, or in a script that publishes
+
+**Commit the file if you want the rules everywhere.** **Start a Worker** passes them on to a worker in its own worktree even when they are not committed. A worktree you make yourself has only what is committed, and so does a worker's session that you continue later in a new tab or terminal.
 
 ## Turning it on
 
@@ -198,6 +223,7 @@ A card shows the item's key, type, priority, summary, assignee, due date and lab
 - **Open an item:** click its card, or press **Enter** on it. **Up** and **Down** move through a column, up to its heading, where **Enter** opens or collapses the column. **Left** and **Right** go to the column beside it: to the card level with yours, or to the heading if there is no card there. **Home**, **End**, **Page Up** and **Page Down** move within the column, and **Tab** goes from a ready card to its **▷** button.
 - **Change an item:** right-click its card. See [Changing an item from its row or card](#changing-an-item-from-its-row-or-card).
 - **Change its status:** drag its card to another column. See [Dragging a card to another column](#dragging-a-card-to-another-column).
+- **Rank it:** drag its card up or down in its column, or press **Alt+Up** or **Alt+Down** on it. See [Ranking a card in its column](#ranking-a-card-in-its-column).
 
 In a narrow tab the columns keep their width and scroll sideways.
 
@@ -216,7 +242,22 @@ The card moves at once, faded and marked **Saving…** until the vault has the n
 
 Agents' changes that arrive while you drag show once you let go. If an agent changed the status of the very item you are dragging, nothing is written over it: the card goes to the agent's status, and a warning says so.
 
-You can't drag a card up or down to change its place in a column. From the keyboard, change the status with **Change Status…** in the card's menu.
+From the keyboard, change the status with **Change Status…** in the card's menu.
+
+### Ranking a card in its column
+
+You can put the cards of a column in the order you want. It is the same order as on the vault app's board.
+
+- **By dragging:** drag a card up or down in its column. A line between two cards shows where it will go: below the card you hold it over when you drag down, and above it when you drag up. Below the last card is the end of the column. Press **Escape** to cancel.
+- **From the keyboard:** press **Alt+Up** or **Alt+Down** on a card to move it one place. To move it further, keep **Alt** down and press the arrow again. The move is saved when you let go of **Alt**, or a second after the last press. To undo it before that, press the other arrow. If you leave for another tab with **Alt** still down, the move can be lost and the card stays where it was.
+
+Each project has its own order. With several projects in one column, a card moves among the cards of its own project, and the line shows beside the nearest of those. With a filter on, the card goes right next to the card you see, so hidden cards can end up on its other side.
+
+The order is for you and the vault app's board. Agents don't follow it: they pick ready items by due date, then priority, then key. To have an item picked sooner, change its priority.
+
+The card is marked **Saving…** until the vault has its new place. The first time you rank a card far down a long column, the cards above it get a rank too, so saving takes longer: several seconds with hundreds of cards, which is most likely in **Done**. Agents that change the vault meanwhile wait for it. After that, ranking there is quick.
+
+If the card, or the one it was to go next to, has left the column by the time you let go, nothing is changed and a warning says which one moved. If another program changes the card's status at the very moment it is saved, that status is kept and a warning says so.
 
 ### Changing an item from its row or card
 

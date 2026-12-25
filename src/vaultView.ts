@@ -6,7 +6,7 @@ import { reduceMotionClass, reduceMotionSetting } from './motion';
 import { RowPickers, ViewKeyboard } from './rowPickers';
 import { hoverDelayAttr } from './tooltips';
 import type { AgentVaultHost, Disposable, VaultHostState } from './vaultHost';
-import type { PickOp, VaultItemEditor } from './vaultItemEditor';
+import type { PickOp, RowOp, VaultItemEditor } from './vaultItemEditor';
 import { buildVaultView, snapshotWith, VaultViewModel, ViewSnapshot } from './vaultItems';
 import { CREATE_VAULT_COMMAND } from './vaultCreateCommand';
 import { OPEN_VAULT_ITEM_COMMAND, VaultRowMenu } from './vaultRowMenu';
@@ -265,7 +265,7 @@ export class VaultView implements vscode.WebviewViewProvider {
   }
 
   /** Shows the vault as an edit from a row left it. Called while the edit still holds the vault, so core answers from memory. */
-  private showEdited(root: string, op: PickOp, item: Item): void {
+  private showEdited(root: string, op: RowOp, item: Item): void {
     const { host, view, shown } = this;
     if (!view || !this.pageReady || shown?.root !== root || host.state.kind !== 'open' || host.state.root !== root) {
       return;

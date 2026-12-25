@@ -1275,6 +1275,16 @@ the page's own pointer events, but a real mouse can behave differently where the
 | `vault-cards-drag-cancel` | Escape, also over the card itself, where the release is a click: nothing is written and no item opens. Out of the page and back with the button held, the drag goes on; let go outside it, the drag is over once the pointer is back. A click then opens the item. |
 | `vault-cards-drag-scroll-and-update` | With an editor group beside the tab: held still at the bottom, the cards scroll and then stop by themselves. A change on disk waits until the drop. Held at the right edge, the cards scroll to Blocked, and the card dropped there is whole on screen with the keyboard. |
 
+These cover the guide's "Ranking a card in its column" (SA-527), on the long vault, where two of the items have a rank and
+project TWO has a second item. The order is compared with core's `boardLanes`, as another program reads the vault.
+
+| Name | What it checks |
+|---|---|
+| `vault-cards-rank-drag` | With the vault's write lock held by another program: SA-2 dragged down over SA-1, with a line under it and no column outlined. It shows there at once, marked. The next drag over SA-2 has its line under it, and Escape takes that away. The lock gone, SA-2 is saved, with the keyboard, whole on screen. SA-3 goes to the top; in a gap the nearer card counts. Escape, its own place and its column's heading edit nothing. With a filter that shows two projects, SA-1 let go under the last card goes after the last of its own project, which is the end. With lanes, a card is ranked in its own lane only. |
+| `vault-cards-rank-refused` | The outside writer blocks the card a dragged one is held over: the cards and the line don't change until the drop. A warning names that card, nothing is written, and the dragged one is back in its place with the keyboard. |
+| `vault-cards-rank-while-saving` | With the vault's write lock held by another program: SA-2 moved down twice from the keyboard, the second time to go after SA-1, which is then dragged after SA-6, as SA-5 is next. The lock gone, the four are saved in that order, and the column is as it was drawn. |
+| `vault-cards-rank-keyboard` | Four presses with Alt down make one edit, and a screen reader hears the place at each. The first place is the last upwards, and a card moved back where it was is not edited. The last card of its project does not go below another project's. Twelve presses keep the card whole on screen, and a pause saves it with Alt still down. The tab hidden, and then closed, before the pause: nothing is edited, and the tab opened again shows what the vault has. |
+
 These cover the guide's "Filtering by type, reporter and start date" and the due dates (SA-521), the first two on a
 throwaway vault of six items whose dates are counted from today, the last on the long vault.
 
@@ -1290,9 +1300,9 @@ the picker has it.
 
 | Name | What it checks |
 |---|---|
-| `vault-agents-add-and-start` | From the palette: the repo, the base branch and the test command filled in, a confirmation that names the three files, and nothing written before Add. The agent is saved for the project only on a click. A worker then starts from the view's button with `--agent worker`. |
-| `vault-agents-existing-kept` | From the view's **…** menu, with a `worker.md` in the repo: the confirmation says it stays, and it does; the other two are added. Run again, it says all three are there and asks nothing more. |
-| `vault-agents-cancel` | Escape in the folder picker, Escape at the base branch, and Cancel in the confirmation: each writes nothing. |
+| `vault-agents-add-and-start` | From the palette: the repo, the base branch and the test command filled in, a confirmation that names the three files, and nothing written before Add. Then the offer of the rules that ask before a merge, release or publish (SA-600), which names the file and each rule; only Add Rules writes them. The agent is saved for the project only on a click. A worker then starts from the view's button with `--agent worker`, and its `--settings` file has the rules. |
+| `vault-agents-existing-kept` | From the view's **…** menu, with a `worker.md` in the repo: the confirmation says it stays, and it does; the other two are added. Not Now to the rules leaves no `settings.json`. Run again, it offers the rules once more, and after Escape says all three agents are there. |
+| `vault-agents-cancel` | Escape in the folder picker, Escape at the base branch, and Cancel in the confirmation: each writes nothing, no `settings.json` either. |
 | `vault-agents-refused` | The vault's folder, then after Pick Another Folder one in no Git repository: both are refused, saying why, with nothing written. |
 
 Area `vault-create`, `test/e2e/scenarios/vault-create.mjs`, the guide's "Getting started: creating an agent vault" (SA-499). It is

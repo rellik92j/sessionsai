@@ -96,8 +96,8 @@ says which one the menu was in. The shared parts are `src/vaultRowMenu.ts` and `
   group, else the one in Ready, else the row beside it as in the tab. A change on disk goes by the same order.
 
 **Dragging a card to another column (SA-518; user, in chat, 2026-12-22).** Section 5.3's "if a board is wanted later" is
-now built, for the status only; ranking within a column is SA-527. The drag is `media/vaultTabDrag.js`, with pointer events
-rather than HTML5 drag and drop: a redraw during an HTML5 drag loses the event that ends it, and Playwright makes HTML5
+now built, for the status; ranking within a column came later (SA-527, below). The drag is `media/vaultTabDrag.js`, with
+pointer events rather than HTML5 drag and drop: a redraw during an HTML5 drag loses the event that ends it, and Playwright makes HTML5
 drag events itself, so the tests would not have run the real thing. What follows from that:
 
 - The page is told nothing once the pointer leaves it, even with the pointer captured. A release outside it is seen when the
@@ -108,6 +108,44 @@ drag events itself, so the tests would not have run the real thing. What follows
 - A dropped card is drawn in its new column before it is saved, unlike an edit from the menu, but always marked as being
   saved. Only the page knows it, so a page that loads again shows what is on disk. The host sends every key in core's order
   (`TabBoard.order`), which gives the card the place it will keep.
+
+**Ranking a card within its column (SA-527; user, in chat, 2026-12-22).** By a drag, and with Alt+Up and Alt+Down. It waited
+for todo-vault v0.15.0: until then one ranking could rewrite every item of the project. Now `moveItem` writes the moved
+item and those before its new place that have no rank yet, and only the moved one gets a new `updated`. Measured on a
+synthetic vault with the statuses and ranks of SA's 599 items: 1 file between ranked cards, 69 the first time at the end of
+To Do, 256 the first time at the end of Done, which held the write lock for 10.5 s on a busy machine. The next one there
+writes 1.
+
+- The page sends one card to go next to, `after` or `before`, and the status its column has (`rank`). Which card that is
+  follows the desktop app's board (`rankAt` in `media/vaultTabRows.js`): after one further down, before one further up, and
+  the nearest of the same project on the way. A card being saved is never named, since its own place is not settled.
+- The host reads the vault from disk, and refuses when either card has left the column (`ItemEdit.rank`). It then names both
+  neighbours to `moveItem`, from the project's whole order of open or of closed items (`rankBetween`). With only the card
+  above named, and that one closed by another program just before the write, the card landed in the wrong place and over a
+  hundred items got a rank. With both named, core refuses.
+- **The gap that is left:** core can't yet check a status under its write lock (TV-115), so another program can change one
+  between that read and the write, which is up to 30 s if the lock is held. Its status is never written over. A card
+  that was moved keeps its new status and gets the rank as well, and a warning says so. A neighbour that went to another
+  open column, or a closed one below the card, leaves the card where it was dropped. A closed one above it is the refusal
+  above.
+- Presses are saved as one, since each write is a commit and takes about a second: when Alt is let go, when the page loses
+  the keyboard, or 1 s after the last press (`cardMoves` in `media/vaultTabDrag.js`). Presses during a save are sent after
+  it, and dropped if it fails. There is no Escape for them, as Windows uses Alt+Escape itself. A card back where it began
+  is not saved. That goes by the cards that showed at the presses, since a filter typed later can hide the ones they passed.
+- **Cards moved while others are being saved** are written in the order they were moved, status drops included, which is how
+  the page draws them. The host starts each one, its read included, only after the one before (`editInTurn` in
+  `src/vaultItemEditor.ts`): two read at once would both be put next to the same card, the wrong way round. And the page
+  sends a card that waits for its presses or its own save before the next card's move, so the one it goes next to is still
+  there.
+- **When the window closes,** the moves the host has been asked for are finished before it closes the vault, and one asked
+  for after that is refused (`AgentVaultHost.finishFirst`). It waits 30 s at most, as core does for the write lock, but VS
+  Code ends the extension host 5 s after it asked it to stop (read in the code of 1.151.1). What is not saved by then is lost
+  without a warning. That was so before the queue as well, for writes waiting in core.
+- **When a card's move fails,** its later ones that were already asked for are given up. The first warning covers presses that
+  follow each other in one page. A move of another kind, or from a page that has loaded since and shows the card where it was,
+  gets a warning of its own.
+- A tab hidden or closed while presses wait drops them as a whole: its page is gone before it can send anything (seen each
+  time in 11 tries on Windows, with VS Code 1.151.1). Going to another view or editor group saves them, since the page stays.
 
 ## 1. Summary
 

@@ -150,6 +150,15 @@ test('the two settings files merge: lists joined, objects merged, local wins oth
   assert.equal(mergeSettings({}, 'not an object'), undefined);
 });
 
+test("the rules that ask, in either settings file or both, reach a worker's worktree (SA-600)", () => {
+  const ask = (...rules) => ({ permissions: { ask: rules } });
+  const [merge, release] = ['Bash(gh pr merge *)', 'PowerShell(gh release create *)'];
+  assert.deepEqual(mergeSettings(ask(merge), undefined), ask(merge));
+  assert.deepEqual(mergeSettings(undefined, ask(merge)), ask(merge));
+  assert.deepEqual(mergeSettings(ask(merge), ask(release)), ask(merge, release));
+  assert.deepEqual(mergeSettings(ask(merge), { permissions: { allow: ['Bash(gh *)'] } }).permissions, { ask: [merge], allow: ['Bash(gh *)'] });
+});
+
 test('hook commands with no absolute path are found', () => {
   const settings = {
     hooks: {

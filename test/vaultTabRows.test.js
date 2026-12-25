@@ -2,7 +2,7 @@
 // loaded by the page as is).
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { columnToggle, dropOn, foldName, isLater, isOverdue, keepReporter, nextOnBoard, nextSort, parentToggle, passesFilters, today, visibleBoard, visibleRows } = require('../media/vaultTabRows.js');
+const { backInPlace, cellOf, columnToggle, dropOn, foldName, isLater, isOverdue, keepReporter, nextOnBoard, nextSort, parentToggle, passesFilters, rankOver, rankStep, today, visibleBoard, visibleRows } = require('../media/vaultTabRows.js');
 
 const CLOSED = new Set(['done', 'disregard']);
 /** key -> row, from [key, status] pairs. */
@@ -254,4 +254,89 @@ test('cards: one being saved shows where it was dropped, at its own place, and s
   // The write is on disk before the answer comes: the same picture. A card deleted meanwhile is nowhere.
   assert.deepEqual(cells(cards({ saving: saving([['A-4', 'in_review'], ['A-9', 'in_review']]) })), cells(cards()));
   assert.deepEqual(cells(cards({ passes: only('A-1', 'A-4'), filtering: true, saving: saving([['A-2', 'in_review']]) })), [[['A-1'], ['A-4'], []]], 'a filter still hides it');
+});
+
+// ---------- ranking a card within its column (SA-527) ----------
+
+/** Where `move` puts a card, short: '>A-2' for after A-2, '<A-2' for before it, and the line's '_A-2' under or '^A-2' over it. */
+const short = (r) => r && [r.place.after ? `>${r.place.after}` : `<${r.place.before}`, `${r.below ? '_' : '^'}${r.to}`, `${r.at}/${r.of}`].join(' ');
+const PROJECT_ROWS = (keys) => new Map(keys.map((key) => [key, { key, project: key.split('-')[0], status: 'todo' }]));
+const none = () => false;
+
+test('ranking by a drag: after a card further down, before one further up, and by its own project only', () => {
+  const keys = ['A-1', 'A-2', 'A-3', 'A-4', 'B-1', 'B-2', 'C-1'];
+  const over = (key, to, busy = none) => short(rankOver({ keys, rows: PROJECT_ROWS(keys), key, over: to, busy }));
+  assert.equal(over('A-1', 'A-3'), '>A-3 _A-3 3/4');
+  assert.equal(over('A-1', 'A-2'), '>A-2 _A-2 2/4');
+  assert.equal(over('A-4', 'A-2'), '<A-2 ^A-2 2/4');
+  assert.equal(over('A-3', 'A-1'), '<A-1 ^A-1 1/4', 'the top');
+  assert.equal(over('A-2', 'A-2'), null, 'its own place');
+  // Over another project's card, the nearest of its own on the way there.
+  assert.equal(over('A-1', 'B-2'), '>A-4 _A-4 4/4', 'the last of its project');
+  assert.equal(over('B-2', 'A-2'), '<B-1 ^B-1 1/2');
+  assert.equal(over('A-4', 'C-1'), null, 'none on the way');
+  assert.equal(over('B-1', 'A-1'), null);
+  assert.equal(over('C-1', 'A-1'), null);
+  assert.equal(over('A-1', 'A-9'), null, 'a card not shown');
+  // A card being saved is not gone by; the one on its other side is, and the line stays by the card itself.
+  const busy = (...list) => (k) => list.includes(k);
+  assert.equal(over('A-1', 'A-2', busy('A-2')), '<A-3 _A-2 2/4');
+  assert.equal(over('A-4', 'A-3', busy('A-3')), '>A-2 ^A-3 3/4');
+  assert.equal(over('A-1', 'A-4', busy('A-4')), null, 'nothing on its other side');
+  assert.equal(over('A-4', 'A-1', busy('A-1')), null);
+  assert.equal(over('A-1', 'A-2', busy('A-2', 'A-3')), null);
+});
+
+test('ranking by the keyboard: one place at a time among the cards of its project, to either end', () => {
+  const keys = ['A-1', 'A-2', 'A-3', 'B-1', 'B-2'];
+  const step = (key, way, busy = none) => short(rankStep({ keys, rows: PROJECT_ROWS(keys), key, way, busy }));
+  assert.equal(step('A-1', 1), '>A-2 _A-2 2/3');
+  assert.equal(step('A-2', 1), '>A-3 _A-3 3/3');
+  assert.equal(step('A-3', -1), '<A-2 ^A-2 2/3');
+  assert.deepEqual([step('A-3', 1), step('A-1', -1), step('B-1', -1), step('B-2', 1)], [null, null, null, null], "the ends, and another project's cards beside it");
+  assert.equal(step('A-1', 1, (k) => k === 'A-2'), '<A-3 _A-2 2/3');
+  // It can go by neither card yet.
+  const stuck = (key, way, ...busy) => rankStep({ keys, rows: PROJECT_ROWS(keys), key, way, busy: (k) => busy.includes(k) });
+  assert.deepEqual(stuck('A-1', 1, 'A-2', 'A-3'), { waitsFor: 'A-2' });
+  assert.deepEqual(stuck('A-2', -1, 'A-1'), { waitsFor: 'A-1' });
+  assert.equal(stuck('A-3', 1, 'A-2'), null, 'the end all the same');
+});
+
+test('ranking by the keyboard: whether a card is back in its place goes by the cards that showed at the presses', () => {
+  const order = ['A-1', 'A-2', 'A-3', 'B-1'];
+  const back = (place, shown, others = []) => backInPlace({ order, places: new Map([...others, ['A-1', place]]), key: 'A-1', shown: new Set(shown) });
+  assert.equal(back({ before: 'A-2' }, order), true);
+  assert.equal(back({ after: 'A-2' }, order), false);
+  assert.equal(back({ before: 'A-3' }, ['A-1', 'A-3']), true, 'down and up past A-3, with A-2 hidden');
+  assert.equal(back({ after: 'A-3' }, ['A-1', 'A-3']), false);
+  assert.equal(back({ before: 'A-3' }, ['A-1', 'A-2', 'A-3']), false, 'A-2 showed at one of the presses');
+  assert.equal(back({ after: 'A-3' }, order, [['A-2', { after: 'A-3' }]]), false, 'another card on its way');
+});
+
+test('cards: one ranked and not saved yet shows in its new place, in every layout and with a filter on', () => {
+  const cells = (b) => b.lanes.map((l) => l.cells.map((c) => c.keys));
+  const ranked = (list) => ({ saving: new Map(list.map(([key, status]) => [key, status])), places: new Map(list.map(([key, , place]) => [key, place])) });
+  const todo = (input) => cells(cards(input)).map((l) => l[0]);
+  assert.deepEqual(todo(ranked([['A-1', 'todo', { after: 'A-3' }]])), [['A-2', 'A-3', 'A-1', 'B-1']]);
+  assert.deepEqual(todo(ranked([['A-3', 'todo', { before: 'A-1' }]])), [['A-3', 'A-1', 'A-2', 'B-1']]);
+  assert.deepEqual(todo({ lanes: true, ...ranked([['A-1', 'todo', { after: 'A-2' }]]) }), [['A-2', 'A-1', 'A-3'], ['B-1']]);
+  assert.deepEqual(todo({ passes: only('A-1', 'A-3'), filtering: true, ...ranked([['A-1', 'todo', { after: 'A-3' }]]) }), [['A-3', 'A-1']]);
+  // Several at once, each by the card it was put next to, in the order they were moved.
+  assert.deepEqual(todo(ranked([['A-1', 'todo', { after: 'A-3' }], ['A-2', 'todo', { after: 'A-3' }]])), [['A-3', 'A-2', 'A-1', 'B-1']]);
+  // Its neighbour has left the column, or the vault: until the host answers, it is still in its column, once.
+  const gone = new Map(BOARD_ROWS);
+  gone.delete('A-2');
+  assert.deepEqual(todo({ rows: gone, ...ranked([['A-1', 'todo', { after: 'A-2' }]]) }), [['A-1', 'A-3', 'B-1']]);
+  assert.deepEqual(todo(ranked([['A-1', 'todo', { after: 'A-9' }]])), [['A-1', 'A-2', 'A-3', 'B-1']]);
+  // Another writer has moved the card itself: it stays where it was put until the host answers.
+  assert.deepEqual(cells(cards(ranked([['A-4', 'todo', { before: 'A-2' }]])))[0].slice(0, 2), [['A-1', 'A-4', 'A-2', 'A-3', 'B-1'], []]);
+  assert.deepEqual(BOARD.order, ['A-1', 'A-2', 'A-3', 'A-4', 'A-5', 'B-1', 'B-2'], "the host's order is left as it came");
+});
+
+test('cards: the cell a card shows in', () => {
+  const lanes = cards({ lanes: true });
+  assert.deepEqual(cellOf(lanes, 'A-2'), { status: 'todo', keys: ['A-1', 'A-2', 'A-3'] });
+  assert.deepEqual(cellOf(cards(), 'B-1'), { status: 'todo', keys: ['A-1', 'A-2', 'A-3', 'B-1'] });
+  assert.equal(cellOf(lanes, 'A-5'), undefined, 'in a collapsed column');
+  assert.equal(cellOf(lanes, 'A-9'), undefined);
 });

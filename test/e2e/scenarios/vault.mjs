@@ -1349,6 +1349,7 @@ const scenarios = [
   ...historyScenarios(),
   ...vaultRowEditScenarios(),
   ...vaultDragScenarios(),
+  ...vaultRankScenarios(),
   ...vaultFilterScenarios(),
 ];
 
@@ -4454,6 +4455,301 @@ function vaultDragScenarios() {
           await keyboardOn(ctx, frame, 'SA-2', 'on the dropped card');
           assert((await cardPlace(frame)).shown, `the dropped card is not whole on screen: ${JSON.stringify(await cardPlace(frame))}`);
           assert((await itemOf(write, 'SA-2')).status === 'blocked', 'the vault does not have the new status');
+        });
+      },
+    },
+  ];
+}
+
+// ---------- ranking a card within its column (SA-527) ----------
+// On the long vault, where SA-2 and SA-5 have a rank and nothing else does, and project TWO has a second item.
+
+/** The vault's cards as core's board has them, as another program reads the vault; `lane` for one project's. */
+const coreColumn = (write, status, lane = null) =>
+  write(async (svc) => {
+    const { boardLanes } = require(path.join(ROOT, 'vendor', 'vault', 'rules.cjs'));
+    const lanes = boardLanes(svc.listItems({ limit: 500 }).items, ['SA', 'TWO'], !!lane);
+    return lanes.find((l) => l.project === lane).columns.find((c) => c.status === status).items.map((i) => i.key);
+  });
+
+/** Runs `fn(frame, write, dir)` with the cards of that vault. Five of them, the last of SA included, match "e2e-rank". */
+const withRankedCards = (ctx, fn) =>
+  withLongCards(ctx, async (frame, write, dir) => {
+    await write(async (svc) => {
+      await svc.moveItem('SA-2', { before: 'SA-1' });
+      await svc.moveItem('SA-5', { after: 'SA-2' });
+      await svc.createItem({ project: 'TWO', summary: 'Synthetic second other item' });
+      for (const key of ['SA-1', 'SA-2', 'SA-80', 'TWO-1', 'TWO-2']) await svc.updateItem(key, { category: 'e2e-rank' });
+    });
+    await becomes('the vault with its ranks', async () => [...(await cardKeys(frame, 'todo')).slice(0, 5), (await cardKeys(frame, 'todo')).at(-1)], ['SA-2', 'SA-5', 'SA-1', 'SA-3', 'SA-4', 'TWO-2'], 15_000);
+    // Until the page has the last of the changes, it draws the cards again at any moment.
+    await typeFilter(frame, 'e2e-rank');
+    await becomes('the last of the changes', () => cardKeys(frame, 'todo'), ['SA-2', 'SA-1', 'SA-80', 'TWO-1', 'TWO-2'], 15_000);
+    await typeFilter(frame, '');
+    await becomes('every card again', async () => (await cardKeys(frame, 'todo')).length, 82, 5_000);
+    return fn(frame, write, dir);
+  });
+
+/** The cards above and below the line that shows where a drop goes, or null with no line; and what a drag must not show. */
+const rankLine = (frame) =>
+  frame.evaluate(() => {
+    const line = document.querySelector('.rank-line');
+    if (!line) return null;
+    const { top, bottom, width } = line.getBoundingClientRect();
+    const cards = [...line.parentElement.querySelectorAll('.card')].map((e) => ({ key: e.dataset.key, r: e.getBoundingClientRect() }));
+    return {
+      above: cards.findLast(({ r }) => r.bottom <= top)?.key ?? null,
+      below: cards.find(({ r }) => r.top >= bottom)?.key ?? null,
+      wide: width > 150,
+      others: document.querySelectorAll('.drop-here, .drag-refused').length,
+    };
+  });
+const lineAt = (above, below) => ({ above, below, wide: true, others: 0 });
+
+/** Moves the pointer onto a card, or `dy` pixels from its middle. */
+async function moveOnto(ctx, frame, key, dy = 0) {
+  const box = await frame.locator(at(key)).boundingBox();
+  await ctx.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2 + dy, { steps: 8 });
+}
+
+const rankEdits = (ctx, since) => eventsSince(ctx, since).filter((e) => e.event === 'vault-edit').map((e) => `${e.key} ${e.op} ${e.outcome}`);
+
+function vaultRankScenarios() {
+  return [
+    {
+      name: 'vault-cards-rank-drag',
+      prompt: 'E2E vault cards rank drag',
+      async run(ctx) {
+        await withRankedCards(ctx, async (frame, write, dir) => {
+          const top = async (n = 6) => (await cardKeys(frame, 'todo')).slice(0, n);
+          const saved = async (key, want) => {
+            await afterEdit(ctx, frame, `${key} to be saved`, async () => same(await savingCards(frame), []) && same(await cardKeys(frame, 'todo'), await coreColumn(write, 'todo')), 30_000);
+            await becomes(`the cards after ${key} was ranked`, () => top(want.length), want);
+            await keyboardOn(ctx, frame, key, 'on the ranked card');
+            assert((await cardPlace(frame)).shown, `${key} is not whole on screen: ${JSON.stringify(await cardPlace(frame))}`);
+          };
+
+          // Down, while another program holds the vault's write lock: it shows there at once, marked.
+          const lock = path.join(dir, '.write-lock');
+          try {
+            mkdirSync(lock);
+            await pickUp(ctx, frame, 'SA-2');
+            assert((await rankLine(frame)) === null, 'a line shows over the card itself');
+            await moveOnto(ctx, frame, 'SA-1');
+            await becomes('the line under SA-1', () => rankLine(frame), lineAt('SA-1', 'SA-3'), 5_000);
+            await ctx.page.mouse.up();
+            await becomes('SA-2 where it was dropped', () => top(), ['SA-5', 'SA-1', 'SA-2', 'SA-3', 'SA-4', 'SA-6'], 2_000);
+            assert(same(await savingCards(frame), ['SA-2']) && (await rankLine(frame)) === null, 'the card is not marked, or the line stayed');
+            // The card being saved can't be gone by, and the one after it can.
+            await pickUp(ctx, frame, 'SA-5');
+            await moveOnto(ctx, frame, 'SA-2');
+            await becomes('the line under SA-2', () => rankLine(frame), lineAt('SA-2', 'SA-3'), 5_000);
+            await ctx.page.keyboard.press('Escape');
+            await waitFor('Escape to end the drag', async () => (await rankLine(frame)) === null && (await dragState(frame)).copy === null, 5_000);
+            await ctx.page.mouse.up();
+          } finally {
+            rmSync(lock, { recursive: true, force: true });
+          }
+          await frame.focus(at('SA-2'));
+          await saved('SA-2', ['SA-5', 'SA-1', 'SA-2', 'SA-3', 'SA-4', 'SA-6']);
+
+          // Up, to the top; the gap between two cards counts as the nearer one.
+          await pickUp(ctx, frame, 'SA-3');
+          const half = (await frame.locator(at('SA-1')).boundingBox()).height / 2;
+          await moveOnto(ctx, frame, 'SA-1', -half - 2);
+          await becomes('the line over SA-1', () => rankLine(frame), lineAt('SA-5', 'SA-1'), 5_000);
+          await moveOnto(ctx, frame, 'SA-5');
+          await becomes('the line over SA-5', () => rankLine(frame), lineAt(null, 'SA-5'), 5_000);
+          await ctx.page.mouse.up();
+          await saved('SA-3', ['SA-3', 'SA-5', 'SA-1', 'SA-2', 'SA-4', 'SA-6']);
+
+          // Escape, its own place and its own column's heading write nothing.
+          const since = markNow(ctx);
+          await pickUp(ctx, frame, 'SA-5');
+          await moveOnto(ctx, frame, 'SA-2');
+          await becomes('the line under SA-2', () => rankLine(frame), lineAt('SA-2', 'SA-4'), 5_000);
+          await ctx.page.keyboard.press('Escape');
+          await ctx.page.mouse.up();
+          for (const to of [() => moveOnto(ctx, frame, 'SA-5'), () => moveOver(ctx, frame, 'todo')]) {
+            await pickUp(ctx, frame, 'SA-5');
+            await moveOnto(ctx, frame, 'SA-2');
+            await to();
+            await becomes('no line', () => rankLine(frame), null, 5_000);
+            await ctx.page.mouse.up();
+          }
+          await new Promise((r) => setTimeout(r, 1_000));
+          assert(same(rankEdits(ctx, since), []) && same(await savingCards(frame), []), `something was edited: ${rankEdits(ctx, since)}`);
+          assert(same(await top(3), ['SA-3', 'SA-5', 'SA-1']) && (await itemTabs(ctx)) === 0, 'a drag that changes nothing did something');
+
+          // Two projects in one column: past the last card, SA-1 goes after the last of its own, which is the end.
+          await typeFilter(frame, 'e2e-rank');
+          await becomes('the five cards', () => cardKeys(frame, 'todo'), ['SA-1', 'SA-2', 'SA-80', 'TWO-1', 'TWO-2'], 5_000);
+          await pickUp(ctx, frame, 'SA-1');
+          await moveOnto(ctx, frame, 'TWO-2', (await frame.locator(at('TWO-2')).boundingBox()).height / 2 + 3);
+          await becomes('the line under SA-80', () => rankLine(frame), lineAt('SA-80', 'TWO-1'), 5_000);
+          await ctx.page.mouse.up();
+          await afterEdit(ctx, frame, 'SA-1 to be saved', async () => same(await savingCards(frame), []), 30_000);
+          assert(same(await cardKeys(frame, 'todo'), ['SA-2', 'SA-80', 'SA-1', 'TWO-1', 'TWO-2']), `the cards are ${await cardKeys(frame, 'todo')}`);
+          assert((await coreColumn(write, 'todo', 'SA')).at(-1) === 'SA-1', "SA-1 is not the last of its project's");
+
+          // A lane for each project: up in its own, and no line in the other's.
+          await frame.click('#lanes');
+          await becomes('a lane for each project', () => frame.$$eval('.lane', (els) => els.map((e) => e.dataset.lane)), ['SA', 'TWO']);
+          await pickUp(ctx, frame, 'TWO-2');
+          await moveOnto(ctx, frame, 'SA-80');
+          await becomes('no line', () => rankLine(frame), null, 5_000);
+          await moveOnto(ctx, frame, 'TWO-1');
+          await becomes('the line over TWO-1', () => rankLine(frame), lineAt(null, 'TWO-1'), 5_000);
+          await ctx.page.mouse.up();
+          await afterEdit(ctx, frame, 'TWO-2 to be saved', async () => same(await savingCards(frame), []), 30_000);
+          assert(same(await cardKeys(frame, 'todo', 'TWO'), ['TWO-2', 'TWO-1']) && same(await coreColumn(write, 'todo', 'TWO'), ['TWO-2', 'TWO-1']), 'TWO-2 is not first in its lane');
+          await frame.click('#clearFilters');
+          for (const lane of ['SA', 'TWO']) assert(same(await cardKeys(frame, 'todo', lane), await coreColumn(write, 'todo', lane)), `the cards of ${lane} are not in core's order`);
+        });
+      },
+    },
+    {
+      name: 'vault-cards-rank-refused',
+      prompt: 'E2E vault cards rank refused',
+      async run(ctx) {
+        await withRankedCards(ctx, async (frame, write, dir) => {
+          const text = () => readFileSync(path.join(dir, 'items', 'SA-2.md'), 'utf8');
+          const before = text();
+          await pickUp(ctx, frame, 'SA-2');
+          await moveOnto(ctx, frame, 'SA-3');
+          await becomes('the line under SA-3', () => rankLine(frame), lineAt('SA-3', 'SA-4'), 5_000);
+          // Another writer takes the card it goes next to out of the column. The cards don't change until the drop.
+          await write((svc) => svc.transition('SA-3', 'blocked'));
+          await new Promise((r) => setTimeout(r, 3_000));
+          assert(same(await rankLine(frame), lineAt('SA-3', 'SA-4')), `the cards changed during the drag: ${JSON.stringify(await rankLine(frame))}`);
+          await ctx.page.mouse.up();
+          await afterEdit(ctx, frame, 'the refusal', async () => /Could not change the rank of SA-2: SA-3, which it was to go next to, moved to Blocked\. Nothing was changed\./.test(await toastText(ctx)));
+          await afterEdit(ctx, frame, 'SA-2 back in its place, unmarked', async () => same(await savingCards(frame), []) && same((await cardKeys(frame, 'todo')).slice(0, 4), ['SA-2', 'SA-5', 'SA-1', 'SA-4']));
+          await keyboardOn(ctx, frame, 'SA-2', 'on the card that was refused');
+          assert((await said(frame)) === 'SA-2 was not moved', `a screen reader hears "${await said(frame)}"`);
+          assert(text() === before && (await inColumn(frame, 'SA-3', 'blocked')), 'the card was written, or SA-3 is not in Blocked');
+        });
+      },
+    },
+    {
+      name: 'vault-cards-rank-while-saving',
+      prompt: 'E2E vault cards rank while saving',
+      async run(ctx) {
+        await withRankedCards(ctx, async (frame, write, dir) => {
+          const top = async () => (await cardKeys(frame, 'todo')).slice(0, 6);
+          const since = markNow(ctx);
+          const lock = path.join(dir, '.write-lock');
+          try {
+            // Another program holds the vault's write lock, so the first move is not saved before the last is made.
+            mkdirSync(lock);
+            await frame.focus(at('SA-2'));
+            await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard', Date.now());
+            for (let i = 0; i < 2; i++) await ctx.page.keyboard.press('Alt+ArrowDown');
+            await becomes('SA-2 two places down', top, ['SA-5', 'SA-1', 'SA-2', 'SA-3', 'SA-4', 'SA-6'], 5_000);
+            // The second press waits for the first one's save, to go after SA-1: that one is moved away, and another put in its place.
+            for (const [key, below, after] of [
+              ['SA-1', 'SA-7', ['SA-5', 'SA-2', 'SA-3', 'SA-4', 'SA-6', 'SA-1']],
+              ['SA-5', 'SA-1', ['SA-2', 'SA-3', 'SA-4', 'SA-6', 'SA-5', 'SA-1']],
+            ]) {
+              await pickUp(ctx, frame, key);
+              await moveOnto(ctx, frame, 'SA-6');
+              await becomes(`the line under SA-6, over ${below}`, () => rankLine(frame), lineAt('SA-6', below), 5_000);
+              await ctx.page.mouse.up();
+              await becomes(`${key} after SA-6`, top, after, 5_000);
+            }
+            assert(same([...(await savingCards(frame))].sort(), ['SA-1', 'SA-2', 'SA-5']) && same(rankEdits(ctx, since), []), `marked: ${await savingCards(frame)}; edits: ${rankEdits(ctx, since)}`);
+          } finally {
+            rmSync(lock, { recursive: true, force: true });
+          }
+          await afterEdit(ctx, frame, 'every card to be saved', async () => same(await savingCards(frame), []), 60_000);
+          assert(same(rankEdits(ctx, since), ['SA-2', 'SA-2', 'SA-1', 'SA-5'].map((key) => `${key} rank saved`)), `the edits are ${rankEdits(ctx, since)}`);
+          assert(same(await top(), ['SA-2', 'SA-3', 'SA-4', 'SA-6', 'SA-5', 'SA-1']) && same(await cardKeys(frame, 'todo'), await coreColumn(write, 'todo')), `the cards are ${await top()}; core has ${await coreColumn(write, 'todo')}`);
+        });
+      },
+    },
+    {
+      name: 'vault-cards-rank-keyboard',
+      prompt: 'E2E vault cards rank keyboard',
+      async run(ctx) {
+        await withRankedCards(ctx, async (frame, write) => {
+          const { keyboard } = ctx.page;
+          const top = async (n) => (await cardKeys(frame, 'todo')).slice(0, n);
+          await frame.focus(at('SA-2'));
+          await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard', Date.now());
+          let since = markNow(ctx);
+          await keyboard.down('Alt');
+          for (let i = 0; i < 3; i++) await keyboard.press('ArrowDown');
+          await becomes('SA-2 three places down', () => top(5), ['SA-5', 'SA-1', 'SA-3', 'SA-2', 'SA-4'], 5_000);
+          assert(same(await savingCards(frame), ['SA-2']) && (await said(frame)) === 'SA-2: 4 of 80 in To Do', `marked: ${await savingCards(frame)}; a screen reader hears "${await said(frame)}"`);
+          await keyboard.press('ArrowUp');
+          await keyboard.up('Alt');
+          await afterEdit(ctx, frame, 'SA-2 to be saved', async () => same(await savingCards(frame), []), 30_000);
+          assert(same(rankEdits(ctx, since), ['SA-2 rank saved']), `four presses made these edits: ${rankEdits(ctx, since)}`);
+          assert(same(await top(4), ['SA-5', 'SA-1', 'SA-2', 'SA-3']) && same(await cardKeys(frame, 'todo'), await coreColumn(write, 'todo')), `the cards are ${await top(6)}`);
+          await keyboardOn(ctx, frame, 'SA-2', 'on the ranked card');
+
+          // To the first place and no further, and back where it was: nothing to save.
+          since = markNow(ctx);
+          await keyboard.down('Alt');
+          for (let i = 0; i < 3; i++) await keyboard.press('ArrowUp');
+          await becomes('SA-2 first', () => top(3), ['SA-2', 'SA-5', 'SA-1'], 5_000);
+          for (let i = 0; i < 2; i++) await keyboard.press('ArrowDown');
+          await keyboard.up('Alt');
+          await becomes('SA-2 unmarked where it was', async () => [await savingCards(frame), await top(3)], [[], ['SA-5', 'SA-1', 'SA-2']], 5_000);
+
+          // The last card of the vault's project can't go below another project's.
+          await frame.focus(at('SA-80'));
+          await keyboard.press('Alt+ArrowDown');
+          assert(same((await cardKeys(frame, 'todo')).slice(-3), ['SA-80', 'TWO-1', 'TWO-2']) && same(rankEdits(ctx, since), []), `something was edited: ${rankEdits(ctx, since)}`);
+
+          // It stays on screen, further than the cards show at once. Alt stays down: a pause saves it.
+          await frame.focus(at('SA-2'));
+          await scrollCardsTo(frame, 0);
+          await keyboard.down('Alt');
+          for (let i = 0; i < 12; i++) {
+            await keyboard.press('ArrowDown');
+            const p = await cardPlace(frame);
+            assert(p.on === 'SA-2' && p.shown, `after press ${i + 1} the keyboard is not on SA-2, whole on screen: ${JSON.stringify(p)}`);
+          }
+          assert((await cardPlace(frame)).top > 0, 'the cards did not have to scroll');
+          await afterEdit(ctx, frame, 'the pause to save it', async () => same(await savingCards(frame), []) && rankEdits(ctx, since).length === 1, 30_000);
+          await keyboard.up('Alt');
+          assert((await cardKeys(frame, 'todo'))[14] === 'SA-2' && same(await cardKeys(frame, 'todo'), await coreColumn(write, 'todo')), 'SA-2 is not twelve places down');
+          await keyboardOn(ctx, frame, 'SA-2', 'on the ranked card');
+
+          // Hidden or closed with Alt still down, before the pause: the move is dropped, whole.
+          const cards = async () => {
+            const f = await vaultTab(ctx, at('SA-5'), 'its cards');
+            await waitFor('the update to end', async () => !/Updating/.test(await f.$eval('#summary', (e) => e.textContent)), 15_000);
+            await f.focus(at('SA-5'));
+            await waitForKeyboard(ctx, () => f, 'the tab to have the keyboard', Date.now());
+            return f;
+          };
+          const order = await coreColumn(write, 'todo');
+          await openItemFromPalette(ctx, 'SA-7');
+          await itemPanel(ctx, 'SA-7');
+          for (const how of ['hidden', 'closed']) {
+            await tabs(ctx, 'Agent Vault').first().click();
+            const page = await cards();
+            since = markNow(ctx);
+            if (how === 'hidden') {
+              await keyboard.down('Alt');
+              await keyboard.press('ArrowDown');
+              await tabs(ctx, /^\s*SA-7/).first().click();
+              await keyboard.up('Alt');
+            } else {
+              // With the key really down, a click on the tab's cross closes the other tabs instead.
+              await page.evaluate(() => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true, cancelable: true })));
+              await ctx.page.locator('.tab', { hasText: 'Agent Vault' }).first().locator('.tab-actions .action-label').click();
+            }
+            await waitFor("the tab's page to go", () => page.isDetached(), 10_000);
+            await new Promise((r) => setTimeout(r, 3_000));
+            assert(same(rankEdits(ctx, since), []) && same(await coreColumn(write, 'todo'), order), `${how}, the tab still saved: ${rankEdits(ctx, since)}`);
+          }
+          await runCommand(ctx, TAB_COMMAND);
+          await showAs(await vaultTab(ctx, '.item[data-key="SA-7"]'), 'cards');
+          const again = await cards();
+          assert(same(await cardKeys(again, 'todo'), order) && same(await savingCards(again), []), 'the tab opened again does not show what the vault has');
         });
       },
     },

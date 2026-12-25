@@ -4,6 +4,7 @@ import * as vscode from 'vscode';
 import { listAgents } from './agents';
 import { normalizePath } from './format';
 import { baseProblem, Blanks, checkRepo, RepoDefaults, repoDefaults, RepoState, repoState, Role, ROLES, roleFiles, roleTexts, writeRoles } from './vaultAgents';
+import { addRules, Refusal, RuleOffer, ruleOffer, rulesJson } from './vaultAgentRules';
 import type { AgentVaultHost } from './vaultHost';
 import { FolderProbe, GIVE_TO_SESSIONS_SETTING, VAULT_FOLDER_SETTING } from './vaultServer';
 import { projectEntry, withProjectEntry, WORKER_PROJECTS_SETTING } from './vaultWorker';
@@ -16,6 +17,10 @@ const TITLE = 'Add Agents to a Repo';
 const ADD = 'Add';
 const ANOTHER = 'Pick Another Folder';
 const WORKER: Role = 'worker';
+const ADD_RULES = 'Add Rules';
+const COPY_RULES = 'Copy Rules';
+/** What the rules are for, in every message about them. */
+const RULES = 'The rules that ask before a merge, release or publish';
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const config = () => vscode.workspace.getConfiguration('claudeSessions');
@@ -72,6 +77,36 @@ export function confirmation(o: {
   ].join('\n');
 }
 
+/** Everything the user should know before Add Rules, in words. */
+export function ruleConfirmation(offer: RuleOffer): string {
+  // One line a command, naming both of its rules, or the one that is missing.
+  const lines = new Map<string, string[]>();
+  for (const rule of offer.missing) {
+    const command = rule.slice(rule.indexOf('('));
+    lines.set(command, [...(lines.get(command) ?? []), rule]);
+  }
+  const { git } = offer;
+  const inGit =
+    git.kind === 'tracked'
+      ? 'Git tracks this file. Once you commit the change, everyone who has the repo gets the rules.'
+      : git.kind === 'untracked'
+        ? 'Git will show it as a new file. If you commit it, everyone who has the repo gets the rules.'
+        : `Git ignores this file${git.rule ? ` (${git.rule})` : ''}, so the rules stay on this computer.`;
+  return [
+    'The agents are told to leave these to you, but nothing enforces that. These rules would go under permissions.ask in',
+    `${offer.file} (${offer.isNew ? 'new file' : 'only these lines are added'})`,
+    '',
+    ...[...lines.values()].map((rules) => `• ${rules.join(' and ')}`),
+    '',
+    ...(offer.publishes ? [] : ["Nothing at the repo's root says how it publishes, so there is no rule for that.", '']),
+    'Claude Code then asks before it runs a command that starts like one of these in this repo, in every permission mode and in your own sessions too. Where it can\'t ask, it refuses.',
+    '',
+    inGit,
+    '',
+    `The same thing written another way gets past them: inside sh -c "…", by the full path of gh, through gh api, or in a script such as npm run release.${offer.publishes ? ' The list may not have every way this repo publishes.' : ''}`,
+  ].join('\n');
+}
+
 export interface AgentAdderDeps {
   /** The extension's folder, for the templates. */
   extensionRoot: string;
@@ -121,7 +156,10 @@ export class AgentAdder {
     }
     const { repo, dir } = place;
     if (roleFiles(dir).every((f) => f.exists)) {
-      void vscode.window.showInformationMessage(`${dir} already has ${list(ROLES.map((r) => `${r}.md`))}, so nothing was added. For a fresh copy of one, rename or delete it and run ${TITLE}… again.`);
+      const rules = await this.offerRules(repo, root, 'Nothing was added: the agents are there already.');
+      void vscode.window.showInformationMessage(
+        `${dir} already has ${list(ROLES.map((r) => `${r}.md`))}, so nothing was added. For a fresh copy of one, rename or delete it and run ${TITLE}… again.${rules ?? ` The repo's settings have the rules that ask before a merge, release or publish.`}`,
+      );
       return;
     }
     const defaults = await repoDefaults(repo);
@@ -170,10 +208,70 @@ export class AgentAdder {
       return;
     }
     const commit = done.added.length && state.agentsInGit ? ' Commit them before you start a worker.' : '';
-    void this.offerWorker(`${added}${kept}${commit}`, project, repo, setting).catch((err) => {
+    const rules = (await this.offerRules(repo, root, done.added.length ? 'The agents are added.' : 'Nothing was added: the agents were there by then.')) ?? '';
+    void this.offerWorker(`${added}${kept}${commit}${rules}`, project, repo, setting).catch((err) => {
       this.deps.log(`Add agents: ${message(err)}`);
       void vscode.window.showErrorMessage(`The claudeSessions.${WORKER_PROJECTS_SETTING} setting could not be changed: ${message(err)}`);
     });
+  }
+
+  /**
+   * Offers the rules that have Claude Code ask before a merge, release or publish (SA-600), if the repo's settings don't
+   * have them all. `before` is what became of the agents, which the box says first. What came of it, for the command's
+   * last message: '' after Not Now, undefined when there is nothing to add. Never fails: the agents are there by now.
+   */
+  private async offerRules(repo: string, vault: string, before: string): Promise<string | undefined> {
+    try {
+      const unsaved = (file: string) => vscode.workspace.textDocuments.some((d) => d.isDirty && d.uri.scheme === 'file' && normalizePath(d.uri.fsPath) === normalizePath(file));
+      const offer = await ruleOffer(repo, unsaved);
+      const { file, missing } = offer;
+      if (!missing.length) {
+        return undefined;
+      }
+      if (offer.refused) {
+        return await this.rulesByHand(offer, offer.refused, before);
+      }
+      const answer = await vscode.window.showInformationMessage(
+        `${before} Also have Claude Code ask before a merge, release or publish?`,
+        { modal: true, detail: ruleConfirmation(offer) },
+        { title: ADD_RULES },
+        // In place of VS Code's own Cancel, which could read as undoing the agents.
+        { title: 'Not Now', isCloseAffordance: true },
+      );
+      if (answer?.title !== ADD_RULES) {
+        return '';
+      }
+      // The box can stay open for as long as the user likes.
+      const now = await this.check(repo, vault);
+      if ('refused' in now || normalizePath(now.repo) !== normalizePath(repo)) {
+        throw new Error('The repo changed in the meantime.');
+      }
+      const done = await addRules(file, missing, unsaved);
+      if ('why' in done) {
+        return await this.rulesByHand(offer, done, before);
+      }
+      const n = done.added.length;
+      this.deps.log(`Add agents: ${file}: added ${done.added.join(', ') || 'no rules, they were there by then'}`);
+      return n ? ` Added ${n} rule${n > 1 ? 's' : ''} to ${file}.` : ` ${RULES} were in ${file} by then.`;
+    } catch (err) {
+      this.deps.log(`Add agents: the rules: ${message(err)}`);
+      return ` ${RULES} were not added: ${message(err).replace(/\.$/, '')}.`;
+    }
+  }
+
+  /** Says why the settings file is left as it is, and gives the rules to paste. */
+  private async rulesByHand(offer: RuleOffer, refusal: Refusal, before: string): Promise<string> {
+    this.deps.log(`Add agents: ${offer.file} ${refusal.why}, so no rules were added`);
+    const json = rulesJson(offer.missing);
+    const detail = [
+      `${offer.file} ${refusal.why}.${refusal.broken ? ' Claude Code can\'t read it either, so no setting in it works now.' : ''} It was left as it is.`,
+      'To have Claude Code ask first, add these under permissions.ask there yourself:',
+      json,
+    ].join('\n\n');
+    if ((await vscode.window.showWarningMessage(`${before} ${RULES} can't be added.`, { modal: true, detail }, COPY_RULES)) === COPY_RULES) {
+      await vscode.env.clipboard.writeText(json);
+    }
+    return ` ${RULES} were not added.`;
   }
 
   /** The vault's root and the project the agents are for: asked only when there are several. Undefined when there is none, which is said. */

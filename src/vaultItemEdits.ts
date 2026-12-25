@@ -1,4 +1,5 @@
 import type { Item, Priority, Status } from '../vendor/vault/host.cjs';
+import type { VaultRules } from './vaultHost';
 
 /**
  * The edits the agent vault's item panel makes (SA-436), checked in the extension host before anything reaches the
@@ -213,9 +214,32 @@ export function versionAtLeast(v: string | undefined, min: string): boolean {
   return true;
 }
 
+/** Where a card is ranked (SA-527): right after a card of its column, or right before one. */
+export type RankPlace = { after: string; before?: undefined } | { before: string; after?: undefined };
+
+/**
+ * The two items that ranking `item` at `place` puts it between, for core's `moveItem`, or undefined when it is there
+ * already. They are neighbours in the project's order of open or of closed items, in whatever column: core refuses two
+ * that are no longer in that order, so one that another program closes just before the write can't take the card to the
+ * wrong place. At the top only the second is named, and at the end neither, which core takes as the end.
+ */
+export function rankBetween(items: readonly Item[], item: Item, place: RankPlace, rules: Pick<VaultRules, 'isClosed' | 'compareByManualRank'>): { after?: string; before?: string } | undefined {
+  const closed = rules.isClosed(item.status);
+  const side = items.filter((i) => i.project === item.project && rules.isClosed(i.status) === closed).sort(rules.compareByManualRank);
+  const column = side.filter((i) => i.status === item.status).map((i) => i.key);
+  const at = column.indexOf(item.key);
+  if (place.after !== undefined ? at > 0 && column[at - 1] === place.after : at >= 0 && column[at + 1] === place.before) {
+    return undefined;
+  }
+  const others = side.map((i) => i.key).filter((k) => k !== item.key);
+  const next = place.after !== undefined ? others.indexOf(place.after) + 1 : others.indexOf(place.before);
+  const [after, before] = [others[next - 1], others[next]];
+  return before === undefined ? {} : { ...(after === undefined ? {} : { after }), before };
+}
+
 /** How long a write may take before the panel says it is still being made. */
 export const SLOW_WRITE_MS = 1000;
-/** The same for a dragged card, which says itself that it is being saved (SA-518). */
+/** The same for a card moved in the vault tab, which says itself that it is being saved (SA-518, SA-527). */
 export const SLOW_MOVE_MS = 5000;
 
 /**
