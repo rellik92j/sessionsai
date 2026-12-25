@@ -101,7 +101,7 @@ export class VaultItemEditor {
   /** Settles when the last edit of `editInTurn` is over. */
   private turn: Promise<unknown> = Promise.resolve();
   /** The last edit of each item in `editInTurn` that is not over yet. */
-  private readonly inTurn = new Map<string, Promise<Outcome>>();
+  private readonly inTurn = new Map<string, { op: EditOp; page: number; result: Promise<Outcome> }>();
 
   constructor(private readonly deps: { host: AgentVaultHost; log: (line: string) => void }) {}
 
@@ -123,24 +123,43 @@ export class VaultItemEditor {
    * whatever its item and however it ended. A card is ranked by its neighbours, so each ranking has to read the order that
    * the one before it wrote.
    *
-   * An edit asked for while an earlier one of the same item had yet to end is given up, without a word, when that one
-   * fails: the user made it from where that one was to put the card, and has been told why it did not.
+   * An edit asked for while an earlier one of the same item had yet to end is given up when that one fails. The warning
+   * for that one covers it if it is of the same kind and from the same page, as the keyboard's presses are: the user made
+   * it from where that one was to put the card. Otherwise it gets its own: a page that has loaded since (`page` counts
+   * them) shows the card where it was.
    */
-  editInTurn(key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, from: EditFrom): Promise<Outcome> {
-    // The vault stays open while this waits, also when the tab is closed meanwhile.
-    const hold = this.deps.host.acquire();
+  async editInTurn(key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, from: EditFrom, page: number): Promise<Outcome> {
+    const { host } = this.deps;
+    if (host.closing) {
+      return this.refused(key, op, 'The window is closing. Nothing was changed.');
+    }
+    // The vault stays open while this waits, also when the tab or the window is closed meanwhile.
+    const hold = host.acquire();
     const before = this.inTurn.get(key);
     const result = this.turn
-      .then(async () => (before && (await before).outcome !== 'saved' ? CANCELLED : this.start(key, op, run, from)))
+      .then(async () => {
+        if (!before || (await before.result).outcome === 'saved') {
+          return this.start(key, op, run, from);
+        }
+        return before.op === op && before.page === page ? CANCELLED : this.refused(key, op, 'its move before this one was not saved, so this one was not made.');
+      })
       .finally(() => {
         hold.dispose();
-        if (this.inTurn.get(key) === result) {
+        if (this.inTurn.get(key)?.result === result) {
           this.inTurn.delete(key);
         }
       });
-    this.inTurn.set(key, result);
+    this.inTurn.set(key, { op, page, result });
     this.turn = result.catch(() => undefined);
+    host.finishFirst(this.turn);
     return result;
+  }
+
+  /** Says why an edit was not made. */
+  private refused(key: string, op: EditOp, error: string): Outcome {
+    this.deps.log(`Agent vault item ${key}: ${op} not changed. ${error}`);
+    void vscode.window.showWarningMessage(op === 'comment' ? `Could not add the comment to ${key}: ${error}` : `Could not change the ${op} of ${key}: ${error}`);
+    return { outcome: 'failed', error };
   }
 
   private async start(key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, from?: EditFrom): Promise<Outcome> {
@@ -171,10 +190,7 @@ export class VaultItemEditor {
       this.editing.delete(key);
     }
     if (result.outcome === 'failed') {
-      this.deps.log(`Agent vault item ${key}: ${op} not changed. ${result.error}`);
-      void vscode.window.showWarningMessage(
-        op === 'comment' ? `Could not add the comment to ${key}: ${result.error}` : `Could not change the ${op} of ${key}: ${result.error}`,
-      );
+      this.refused(key, op, result.error);
     }
     e2eRecord({ event: 'vault-edit', key, op, outcome: result.outcome });
     return result;

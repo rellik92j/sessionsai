@@ -166,6 +166,12 @@ function listEvery(service: VaultService, filter: { project?: string; ready?: bo
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /**
+ * How long `dispose()` waits for the work it was asked to let finish: as long as core waits for the vault's write lock.
+ * VS Code itself ends the extension host 5 s after it asked the extensions to stop (1.151.1), so this is for work that hangs.
+ */
+const FINISH_WAIT_MS = 30_000;
+
+/**
  * Of the `errors` a snapshot or a refresh reports, the one that says `items/` itself could not be listed, if any. Core
  * then keeps the items it had, so none of them is known to be as it is on disk.
  */
@@ -183,6 +189,9 @@ export class AgentVaultHost {
   private service?: VaultService;
   private holders = 0;
   private disposed = false;
+  private isClosing = false;
+  /** What `dispose()` lets finish first (`finishFirst`), until it has. */
+  private readonly unfinished = new Set<Promise<unknown>>();
   private current: VaultHostState = { kind: 'closed' };
   /** Open and close steps, one at a time, in the order they were asked for. */
   private steps: Promise<void> = Promise.resolve();
@@ -275,8 +284,29 @@ export class AgentVaultHost {
     return { dispose: () => void this.linkListeners.delete(listener) };
   }
 
+  /** `dispose()` has been called: nothing new is to begin. What it lets finish still can. */
+  get closing(): boolean {
+    return this.isClosing;
+  }
+
+  /**
+   * Has `dispose()` wait for `work` with the vault still open: writes asked for before the window closes that have not
+   * begun, which a closed vault would refuse. One that has begun needs no such call: `stop()` waits for it.
+   */
+  finishFirst(work: Promise<unknown>): void {
+    this.unfinished.add(work);
+    const over = () => void this.unfinished.delete(work);
+    work.then(over, over);
+  }
+
   /** Stops the watcher and lets go of every holder and listener. For the extension's deactivate. */
-  async dispose(): Promise<void> {
+  async dispose(finishWaitMs = FINISH_WAIT_MS): Promise<void> {
+    this.isClosing = true;
+    if (this.unfinished.size) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([Promise.allSettled([...this.unfinished]), new Promise((resolve) => (timer = setTimeout(resolve, finishWaitMs)))]);
+      clearTimeout(timer);
+    }
     this.disposed = true;
     this.holders = 0;
     this.step();

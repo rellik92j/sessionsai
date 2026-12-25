@@ -67,6 +67,8 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 export class VaultTab {
   private panel: vscode.WebviewPanel | undefined;
   private pageReady = false;
+  /** How many times a page has loaded: a new one knows nothing of the moves the last one asked for. */
+  private pages = 0;
   private hold: Disposable | undefined;
   /** Bumped by each post, so a slower earlier one never overwrites a later one. */
   private posts = 0;
@@ -224,7 +226,7 @@ export class VaultTab {
 
   /** Runs the edit of a card the page shows as being saved. `moveEnded` tells the page that it is over, saved or not. */
   private async saveCard(op: RowOp, { id, key, root }: { id: string; key: string; root: string }, run: (edit: ItemEdit) => Promise<Outcome>): Promise<void> {
-    const { outcome } = await this.menu.edit(key, op, root, run, id);
+    const { outcome } = await this.menu.edit(key, op, root, run, { id, page: this.pages });
     if (this.panel && this.pageReady) {
       void this.panel.webview.postMessage({ type: 'moveEnded', id, key, ok: outcome === 'saved' });
     }
@@ -257,6 +259,7 @@ export class VaultTab {
     switch (msg?.type) {
       case 'ready':
         this.pageReady = true;
+        this.pages++;
         this.last = undefined;
         this.arrangeAs(msg);
         void this.post();

@@ -657,6 +657,101 @@ test('cards that wait to be saved are saved all the same when the tab is closed'
   }
 });
 
+/** Three cards moved one right after the other, as the page asks for them, and what the vault has once all are saved. */
+const THREE = [
+  ['drops', [['SA-1', 'in_progress'], ['SA-3', 'blocked'], ['SA-4', 'done']].map(([key, to]) => ({ type: 'move', key, from: 'todo', to })), { todo: '5 2 6', blocked: '3' }],
+  ['rankings', [['SA-5', 'SA-2'], ['SA-1', 'SA-6'], ['SA-3', 'SA-6']].map(([key, after]) => ({ type: 'rank', key, status: 'todo', after })), { todo: '2 5 4 6 3 1' }],
+];
+const ask = (s, asked) => asked.forEach((msg) => s.page.send({ id: String(++moves), root: s.root, ...msg }));
+
+for (const [what, asked, want] of THREE) {
+  test(`${what} that wait their turn are saved when the window closes, before dispose returns`, async () => {
+    for (const locked of [false, true]) {
+      const s = await setup(makeRanked);
+      // Another program holds the vault's write lock for a while.
+      const lock = path.join(s.root, '.write-lock');
+      if (locked) fs.mkdirSync(lock);
+      ask(s, asked);
+      const disposing = s.host.dispose();
+      // Asked for once the window is closing: not begun.
+      ask(s, [{ type: 'move', key: 'SA-2', from: 'todo', to: 'blocked' }]);
+      if (locked) {
+        await settle(500);
+        fs.rmdirSync(lock);
+      }
+      await disposing;
+      const board = await boardOf(s.root);
+      for (const [status, keys] of Object.entries(want)) assert.equal(board[status], keys, `${status}, ${locked ? 'locked' : 'not locked'}`);
+      assert.deepEqual(ui.warnings, ['Could not change the status of SA-2: The window is closing. Nothing was changed.']);
+      assert.deepEqual(s.host.state, { kind: 'closed' });
+      assert.throws(() => s.host.acquire(), /disposed/);
+    }
+  });
+}
+
+test('a move that hangs does not hold up the closing window for ever, and the moves after it are not begun', async () => {
+  const s = await setup(makeRanked);
+  let fail;
+  let begun = 0;
+  s.host.transition = () => (begun++, new Promise((_, reject) => (fail = reject)));
+  const before = filesOf(s.root);
+  ask(s, THREE[0][1]);
+  await waitFor(() => begun, 'the first write to start');
+  await s.host.dispose(100);
+  assert.deepEqual(s.host.state, { kind: 'closed' });
+  fail(new Error('a synthetic end'));
+  await waitFor(() => !s.tab.deps.editor.inTurn.size, 'the moves to end');
+  assert.equal(begun, 1);
+  assert.deepEqual(ui.warnings.map((w) => /^Could not change the status of (SA-\d+): /.exec(w)[1]), ['SA-1', 'SA-3', 'SA-4']);
+  assert.deepEqual(filesOf(s.root), before);
+});
+
+test('a move given up since the one before it of the same card failed says so, unless the first warning covers it', async () => {
+  const rankAfter = (n) => ({ type: 'rank', key: 'SA-5', status: 'todo', after: `SA-${n}` });
+  const dropOn = (to) => ({ type: 'move', key: 'SA-5', from: 'todo', to });
+  const RELOAD = 'the page loads again';
+  const failed = (op) => `Could not change the ${op} of SA-5: the write lock is held`;
+  const givenUp = (op) => `Could not change the ${op} of SA-5: its move before this one was not saved, so this one was not made.`;
+  for (const [asked, warnings] of [
+    // Presses that follow each other in one page.
+    [[rankAfter(1), rankAfter(3), rankAfter(4)], [failed('rank')]],
+    // The page that loaded since shows the card where it was.
+    [[rankAfter(1), RELOAD, dropOn('blocked')], [failed('rank'), givenUp('status')]],
+    [[rankAfter(1), RELOAD, rankAfter(3)], [failed('rank'), givenUp('rank')]],
+    [[rankAfter(1), RELOAD, rankAfter(3), rankAfter(4)], [failed('rank'), givenUp('rank')]],
+    [[dropOn('in_progress'), RELOAD, dropOn('blocked')], [failed('status'), givenUp('status')]],
+    // Dropped on another column, then ranked in it.
+    [[dropOn('in_progress'), { ...rankAfter(7), status: 'in_progress' }], [failed('status'), givenUp('rank')]],
+  ]) {
+    const s = await setup(makeRanked);
+    const what = JSON.stringify(asked);
+    try {
+      const before = filesOf(s.root);
+      let fail;
+      let begun = 0;
+      s.host.moveItem = s.host.transition = () => (begun++, new Promise((_, reject) => (fail = () => reject(new Error('the write lock is held')))));
+      for (const msg of asked) {
+        if (msg === RELOAD) {
+          await waitFor(() => fail, 'the first write to start');
+          await s.shows();
+        } else ask(s, [msg]);
+      }
+      const n = s.page.posts.length;
+      await waitFor(() => fail, 'the first write to start');
+      fail();
+      const count = asked.filter((msg) => msg !== RELOAD).length;
+      const ended = () => s.page.posts.slice(n).filter((m) => m.type === 'moveEnded');
+      await waitFor(() => ended().length === count, `the answers: ${what}`);
+      assert.deepEqual(ended().map((m) => m.ok), Array(count).fill(false), what);
+      assert.deepEqual(ui.warnings, warnings, what);
+      assert.equal(begun, 1, what);
+      assert.deepEqual(filesOf(s.root), before, what);
+    } finally {
+      await s.host.dispose();
+    }
+  }
+});
+
 test('another program that moves a card just before the write is not written over, and no card lands in the wrong place', async () => {
   // Each: what moves between the host's read and its write, then what the ranking of SA-6 between SA-1 and SA-3 leads to.
   for (const [key, status, ok, warning, column] of [

@@ -137,6 +137,13 @@ writes 1.
   `src/vaultItemEditor.ts`): two read at once would both be put next to the same card, the wrong way round. And the page
   sends a card that waits for its presses or its own save before the next card's move, so the one it goes next to is still
   there.
+- **When the window closes,** the moves the host has been asked for are finished before it closes the vault, and one asked
+  for after that is refused (`AgentVaultHost.finishFirst`). It waits 30 s at most, as core does for the write lock, but VS
+  Code ends the extension host 5 s after it asked it to stop (read in the code of 1.151.1). What is not saved by then is lost
+  without a warning. That was so before the queue as well, for writes waiting in core.
+- **When a card's move fails,** its later ones that were already asked for are given up. The first warning covers presses that
+  follow each other in one page. A move of another kind, or from a page that has loaded since and shows the card where it was,
+  gets a warning of its own.
 - A tab hidden or closed while presses wait drops them as a whole: its page is gone before it can send anything (seen each
   time in 11 tries on Windows, with VS Code 1.151.1). Going to another view or editor group saves them, since the page stays.
 

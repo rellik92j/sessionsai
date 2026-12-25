@@ -48,20 +48,20 @@ export class VaultRowMenu {
   }
 
   /**
-   * Runs one edit of an item drawn from the vault in `root`, and shows what it wrote. `move` is the id of a card's move or
-   * ranking, which are made one after the other.
+   * Runs one edit of an item drawn from the vault in `root`, and shows what it wrote. `move` is a card's move or ranking,
+   * which are made one after the other: its id, and which page of the list asked for it.
    */
-  async edit(key: string, what: RowOp, root: string, run: (edit: ItemEdit) => Promise<Outcome>, move?: string): Promise<Outcome> {
+  async edit(key: string, what: RowOp, root: string, run: (edit: ItemEdit) => Promise<Outcome>, move?: { id: string; page: number }): Promise<Outcome> {
     const { editor, list } = this.deps;
     const from: EditFrom = { root, focus: list.focus, left: list.left, pickers: list.pickers };
     const runAndShow = async (edit: ItemEdit) => {
       const ended = await run(edit);
       if (ended.outcome === 'saved' && ended.item) {
-        list.showEdited(edit.root, what, ended.item, move);
+        list.showEdited(edit.root, what, ended.item, move?.id);
       }
       return ended;
     };
-    const result = await (move === undefined ? editor.edit(key, what, runAndShow, from) : editor.editInTurn(key, what, runAndShow, from));
+    const result = await (move === undefined ? editor.edit(key, what, runAndShow, from) : editor.editInTurn(key, what, runAndShow, from, move.page));
     if (result.outcome === 'failed' && result.busy) {
       void vscode.window.showWarningMessage(`Could not change the ${what} of ${key}: ${result.error}`);
     }

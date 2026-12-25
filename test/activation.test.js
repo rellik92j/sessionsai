@@ -1542,7 +1542,12 @@ test('the agent vault\'s editor tab (SA-496): one per window, its rows and order
     state.panels[1].onMessage({ type: 'ready', view: null, seq: 0 });
     await shows('the new tab to post the vault');
     assert.deepEqual(states().at(-1).state.model.view, { group: 'status', sort: null });
-    state.panels[1].dispose();
+
+    // Cards moved one right after the other as the window closes are all saved by the time deactivate is done (SA-527).
+    const drops = [['DEMO-1', 'in_progress', 'blocked'], ['DEMO-2', 'todo', 'in_progress'], ['DEMO-3', 'done', 'todo']];
+    drops.forEach(([key, from, to], i) => state.panels[1].onMessage({ type: 'move', id: String(i + 1), key, root: vault, from, to }));
+    await deactivateBundle();
+    for (const [key, , to] of drops) assert.match(fs.readFileSync(path.join(vault, 'items', `${key}.md`), 'utf8'), new RegExp(`^status: ${to}$`, 'm'), key);
     assert.deepEqual(state.errors, []);
   } finally {
     await svc.stopWatching();
