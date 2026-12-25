@@ -9857,8 +9857,7 @@ async function renameWithRetry(from, to) {
 async function retryTransient(op) {
   for (let attempt = 0; ; attempt++) {
     try {
-      await op();
-      return;
+      return await op();
     } catch (err) {
       if (attempt >= RENAME_RETRY_DELAYS_MS.length || !isTransientRenameError(err))
         throw err;
@@ -9993,6 +9992,80 @@ function compareByManualRank(a, b) {
   if (a.rank === void 0 && b.rank !== void 0)
     return 1;
   return a.key.localeCompare(b.key, void 0, { numeric: true });
+}
+
+// packages/core/dist/ranking.js
+var MIN_ROOM = 32;
+var isClosed2 = (item) => DONE_STATUSES.includes(item.status);
+function compareByRank(a, b) {
+  const aDone = isClosed2(a) ? 1 : 0;
+  const bDone = isClosed2(b) ? 1 : 0;
+  if (aDone !== bDone)
+    return aDone - bDone;
+  return compareByManualRank(a, b);
+}
+function planRanking(items, moved, position = {}) {
+  const { after, before } = position;
+  if (after && before && compareByRank(before, after) <= 0)
+    return void 0;
+  const others = items.filter((i) => i.key !== moved.key);
+  const own2 = [after, before].find((i) => i && isClosed2(i) === isClosed2(moved));
+  const neighbour = own2 ?? after ?? before;
+  const side = others.filter((i) => isClosed2(i) === isClosed2(neighbour ?? moved)).sort(compareByRank);
+  let at = side.length;
+  if (neighbour)
+    at = side.findIndex((i) => i.key === neighbour.key) + (neighbour === after ? 1 : 0);
+  const ranked = others.filter((i) => i.rank !== void 0).sort(compareByManualRank);
+  const plan = /* @__PURE__ */ new Map();
+  const firstUnranked = side.filter((i) => i.rank !== void 0).length;
+  if (at > firstUnranked) {
+    let rank = ranked.at(-1)?.rank ?? 0;
+    for (const item of side.slice(firstUnranked, at))
+      plan.set(item.key, rank += RANK_GAP);
+    plan.set(moved.key, rank + RANK_GAP);
+  } else {
+    let next = ranked.length;
+    if (at > 0)
+      next = ranked.indexOf(side[at - 1]) + 1;
+    else if (firstUnranked > 0)
+      next = ranked.indexOf(side[0]);
+    const lower = ranked[next - 1]?.rank;
+    const free = rankBetween(lower, ranked[next]?.rank);
+    if (free !== void 0)
+      plan.set(moved.key, free);
+    else
+      spread(plan, moved.key, ranked.slice(next), lower ?? 0);
+  }
+  if ([...plan.values()].every(Number.isSafeInteger))
+    return plan;
+  return planFromScratch(items, moved, position, ranked);
+}
+function spread(plan, movedKey, following, lower) {
+  let count = 0;
+  let step = 0;
+  do {
+    count += 1;
+    const end = following[count]?.rank;
+    step = end === void 0 ? RANK_GAP : Math.floor((end - lower) / (count + 2));
+  } while (step < MIN_ROOM);
+  for (let i = count - 1; i >= 0; i -= 1) {
+    const rank = lower + step * (i + 2);
+    if (rank !== following[i].rank)
+      plan.set(following[i].key, rank);
+  }
+  plan.set(movedKey, lower + step);
+}
+function planFromScratch(items, moved, position, ranked) {
+  const ranks = new Map(ranked.map((item, index) => [item.key, (index + 1) * RANK_GAP]));
+  const renumbered = (item) => ranks.has(item.key) ? { ...item, rank: ranks.get(item.key) } : item;
+  const rest = planRanking(items.map(renumbered), moved, {
+    after: position.after && renumbered(position.after),
+    before: position.before && renumbered(position.before)
+  });
+  if (!rest)
+    return void 0;
+  const unchanged = new Map(ranked.map((item) => [item.key, item.rank]));
+  return new Map([...ranks, ...rest].filter(([key, rank]) => unchanged.get(key) !== rank));
 }
 
 // node_modules/zod/v4/classic/external.js
@@ -15077,11 +15150,11 @@ function isRecursive(inst, stack, resolve3) {
         result = answer;
     }
   };
-  const shape = (sh, spread) => {
+  const shape = (sh, spread2) => {
     let answer = NONE;
     for (const key of Reflect.ownKeys(sh)) {
       const desc = Object.getOwnPropertyDescriptor(sh, key);
-      if (spread && !desc.enumerable)
+      if (spread2 && !desc.enumerable)
         continue;
       const child = desc.get ? ASSUMED : desc.value?._zod ? isRecursive(desc.value, stack, resolve3) : NONE;
       if (child > answer)
@@ -19127,17 +19200,17 @@ var tupleProcessor = (schema, ctx, _json, params) => {
     minItems--;
   }
   const maxItems = def.items.length;
-  const isClosed2 = !def.rest;
+  const isClosed3 = !def.rest;
   if (ctx.target === "draft-2020-12") {
     json2.prefixItems = prefixItems;
-    if (isClosed2) {
+    if (isClosed3) {
       json2.items = false;
     } else if (rest) {
       json2.items = rest;
     }
     if (minItems > 0)
       json2.minItems = minItems;
-    if (isClosed2)
+    if (isClosed3)
       json2.maxItems = maxItems;
   } else if (ctx.target === "openapi-3.0") {
     json2.items = {
@@ -19148,18 +19221,18 @@ var tupleProcessor = (schema, ctx, _json, params) => {
     }
     if (minItems > 0)
       json2.minItems = minItems;
-    if (isClosed2)
+    if (isClosed3)
       json2.maxItems = maxItems;
   } else {
     json2.items = prefixItems;
-    if (isClosed2) {
+    if (isClosed3) {
       json2.additionalItems = false;
     } else if (rest) {
       json2.additionalItems = rest;
     }
     if (minItems > 0)
       json2.minItems = minItems;
-    if (isClosed2)
+    if (isClosed3)
       json2.maxItems = maxItems;
   }
   const { minimum, maximum } = aggregateChecks(schema);
@@ -22572,21 +22645,23 @@ var UndoLog = class {
   constructor(root) {
     this.root = root;
   }
-  /** `filePath` did not exist and now does. */
-  created(filePath, leftover = {}) {
+  /** `filePath` did not exist and now holds `text`. */
+  created(filePath, text, leftover = {}) {
     this.steps.push({
       ...leftover,
       path: filePath,
       failure: "could not be removed",
+      wrote: { text },
       undo: () => retryTransient(() => import_node_fs3.promises.rm(filePath, { force: true }))
     });
   }
   /**
-   * Run `change`, which replaces or removes `filePath`, keeping the bytes it
-   * had. A file that cannot be read is an error before anything is changed,
-   * since it could not be put back.
+   * Run `change`, which replaces `filePath` and returns the new text, or
+   * removes it and returns nothing, keeping the bytes it had. A file that cannot be read is an error before anything is changed,
+   * since it could not be put back. `check` is given those bytes, and throws to
+   * stop the change if they are not what the caller started from.
    */
-  async change(filePath, change, leftover = {}) {
+  async change(filePath, change, { check: check2, ...leftover } = {}) {
     let before;
     try {
       before = await import_node_fs3.promises.readFile(filePath);
@@ -22594,9 +22669,12 @@ var UndoLog = class {
       if (!hasErrorCode(err, "ENOENT"))
         throw err;
     }
-    await change();
+    if (before)
+      check2?.(before);
+    const text = await change() ?? void 0;
     if (before === void 0) {
-      this.created(filePath);
+      if (text !== void 0)
+        this.created(filePath, text);
       return;
     }
     const bytes = before;
@@ -22604,6 +22682,7 @@ var UndoLog = class {
       ...leftover,
       path: filePath,
       failure: "could not be put back",
+      wrote: { text },
       undo: () => writeFileAtomic(filePath, bytes)
     });
   }
@@ -22626,13 +22705,21 @@ var UndoLog = class {
         report.push(`${this.relative(step.path)} was kept${step.kept ? `, ${step.kept}` : ""}`);
         continue;
       }
+      const stuck = (edited) => {
+        const said = typeof step.stuck === "function" ? step.stuck(left, edited) : step.stuck;
+        return said ? `, ${said}` : "";
+      };
       try {
+        if (step.wrote && await editedSince(step.path, step.wrote.text)) {
+          left.add(step.path);
+          report.push(`${this.relative(step.path)} was edited meanwhile and left as it is${stuck(true)}`);
+          continue;
+        }
         await step.undo();
       } catch (err) {
         left.add(step.path);
         const why = err.code ?? String(err);
-        const stuck = typeof step.stuck === "function" ? step.stuck(left) : step.stuck;
-        report.push(`${this.relative(step.path)} ${step.failure} (${why})${stuck ? `, ${stuck}` : ""}`);
+        report.push(`${this.relative(step.path)} ${step.failure} (${why})${stuck(false)}`);
         if (step.stop)
           break;
       }
@@ -22643,6 +22730,16 @@ var UndoLog = class {
     return import_node_path5.default.relative(this.root, p).split(import_node_path5.default.sep).join("/");
   }
 };
+async function editedSince(filePath, text) {
+  try {
+    const now = await import_node_fs3.promises.readFile(filePath);
+    return text === void 0 || !now.equals(Buffer.from(text, "utf8"));
+  } catch (err) {
+    if (hasErrorCode(err, "ENOENT"))
+      return false;
+    throw err;
+  }
+}
 
 // packages/core/dist/write-lock.js
 var import_node_crypto2 = require("node:crypto");
@@ -22791,6 +22888,13 @@ var KeyTakenError = class extends VaultError {
     this.key = key;
   }
 };
+var UnreadFile = class {
+  line;
+  /** `line` is `items/<key>.md: <reason>`. */
+  constructor(line) {
+    this.line = line;
+  }
+};
 var SCRATCH_MAX_CHARS = 1e5;
 var TURN_ON_HISTORY_SUBJECT = "Turn on history";
 var HISTORY_CONFIG = [
@@ -22804,6 +22908,7 @@ var Vault = class _Vault {
   options;
   items = /* @__PURE__ */ new Map();
   projects = /* @__PURE__ */ new Map();
+  itemFiles = { declaring: /* @__PURE__ */ new Map(), unread: [] };
   loaded = false;
   lastResult = { items: 0, projects: 0, errors: [], notices: [] };
   /**
@@ -22814,7 +22919,7 @@ var Vault = class _Vault {
   keptItems = /* @__PURE__ */ new Map();
   keptProjects = /* @__PURE__ */ new Map();
   lastCommitError;
-  /** Set inside freshWrite, so a nested write knows the lock is already held. */
+  /** Set inside freshWrite, so a nested write knows the lock is already held, and what could not be read under it. */
   writing = new import_node_async_hooks.AsyncLocalStorage();
   /**
    * Bumped when an outermost freshWrite starts and again when it ends, so a
@@ -23031,8 +23136,10 @@ var Vault = class _Vault {
    * next step. A folder that could not be listed leaves its half as it was.
    */
   swapIndex(read) {
-    if (!read.unlisted.items)
+    if (!read.unlisted.items) {
       this.items = read.items;
+      this.itemFiles = read.itemFiles;
+    }
     if (!read.unlisted.projects)
       this.projects = read.projects;
     this.loaded = true;
@@ -23065,7 +23172,14 @@ var Vault = class _Vault {
       if (!itemFiles.unlisted)
         this.keptItems = itemFiles.kept;
     }
-    const read = { items: /* @__PURE__ */ new Map(), projects: /* @__PURE__ */ new Map(), errors: [], notices: [], unlisted: {} };
+    const read = {
+      items: /* @__PURE__ */ new Map(),
+      projects: /* @__PURE__ */ new Map(),
+      errors: [],
+      notices: [],
+      itemFiles: { declaring: /* @__PURE__ */ new Map(), unread: [] },
+      unlisted: {}
+    };
     this.collect("projects", projectFiles, read.projects, read);
     this.collect("items", itemFiles, read.items, read);
     return read;
@@ -23082,10 +23196,16 @@ var Vault = class _Vault {
       const where = import_node_path6.default.join(folder, file2.name);
       if ("error" in file2) {
         read.errors.push(`${where}: ${formatZodError(file2.error)}`);
+        if (folder === "items")
+          read.itemFiles.unread.push(file2);
         continue;
       }
       const { value, unknown: unknown2 } = file2.parsed;
       into.set(value.key, value);
+      if (folder === "items") {
+        const { declaring } = read.itemFiles;
+        declaring.set(value.key, [...declaring.get(value.key) ?? [], file2.name]);
+      }
       if (unknown2.length) {
         read.notices.push(`${where}: field(s) this build does not know: ${unknown2.join(", ")}`);
       }
@@ -23111,7 +23231,7 @@ var Vault = class _Vault {
    *
    * `keys` may instead be a function that lists them once the lock is held,
    * for a write whose set of items is itself something another process can
-   * change (`moveItem` may respace every item in a project, including one
+   * change (`moveItem` may have to rank any item of a project, including one
    * created a moment ago).
    *
    * Two more forms cover the writes that read more than a known set of items
@@ -23126,6 +23246,12 @@ var Vault = class _Vault {
    * whose writes read their note from disk already and need only to not
    * interleave with each other.
    *
+   * An item whose own file is there but cannot be read, or declares another
+   * key, keeps the copy the index had, and is noted in the WriteScope (TV-127).
+   * That copy may be older than the file, so it is good enough to read (a
+   * neighbour's rank, a link's target) and never to write: `itemToWrite`
+   * refuses, and `writeAndIndex` does if a caller forgot to ask.
+   *
    * Re-entrant within one call chain (transition calls updateItem, addComment
    * calls addComments), so an inner write runs inside the outer one's lock
    * rather than waiting on it forever. Two unrelated calls in one process are
@@ -23134,7 +23260,8 @@ var Vault = class _Vault {
   async freshWrite(keys, fn) {
     if (this.writing.getStore())
       return fn();
-    return this.writing.run(true, async () => {
+    const scope = { unread: /* @__PURE__ */ new Map() };
+    return this.writing.run(scope, async () => {
       this.writeStarted();
       let release2;
       try {
@@ -23154,6 +23281,12 @@ var Vault = class _Vault {
               throw new VaultError(`Nothing was changed: the ${folder} folder could not be listed (${reason}).`);
             }
           }
+          for (const { name, error: error2 } of read.itemFiles.unread) {
+            const own2 = fileKey(name);
+            if (read.itemFiles.declaring.get(own2)?.includes(`${own2}.md`))
+              continue;
+            scope.unread.set(own2, new UnreadFile(`items/${name}: ${readFailure(error2)}`));
+          }
           if (keys === "all")
             this.swapIndex(read);
           else
@@ -23162,7 +23295,9 @@ var Vault = class _Vault {
         }
         const fresh = await this.readItemFiles(typeof keys === "function" ? await keys() : keys);
         for (const [key, item] of fresh) {
-          if (item)
+          if (item instanceof UnreadFile)
+            scope.unread.set(key, item);
+          else if (item)
             this.items.set(key, item);
           else
             this.items.delete(key);
@@ -23196,7 +23331,7 @@ var Vault = class _Vault {
   /**
    * Every item `moveItem` can read or write for `key`: the item, the named
    * neighbours (checked to be in its project), and every item of its project,
-   * since `renumber` may respace them all and `bounds` reads all their ranks.
+   * since `planRanking` reads all their ranks and may have to rank any of them.
    * Listed under the lock, so an item another process created there a moment
    * ago is included.
    *
@@ -23224,9 +23359,9 @@ var Vault = class _Vault {
     for (const file2 of files) {
       if (!file2.endsWith(".md"))
         continue;
-      const fileKey = file2.slice(0, -3);
-      if ([...projects].some((p) => fileKey.startsWith(`${p}-`)))
-        keys.add(fileKey);
+      const fileKey2 = file2.slice(0, -3);
+      if ([...projects].some((p) => fileKey2.startsWith(`${p}-`)))
+        keys.add(fileKey2);
     }
     for (const item of this.items.values()) {
       if (projects.has(item.project))
@@ -23236,29 +23371,45 @@ var Vault = class _Vault {
   }
   /**
    * The current file of each key, or `null` for one that is no longer on disk
-   * (deleted or re-keyed by another process). A file that will not parse is
-   * left out, so the index keeps whatever it had, as `load()` would have.
+   * (deleted or re-keyed by another process), or an `UnreadFile` for one that
+   * is there and cannot be opened, will not parse, or declares another key. A
+   * file that another program holds open for a moment is tried again first.
    */
   async readItemFiles(keys) {
     const fresh = /* @__PURE__ */ new Map();
     await Promise.all([...new Set(keys)].filter((key) => ITEM_KEY_RE.test(key)).map(async (key) => {
-      let raw;
       try {
-        raw = await import_node_fs5.promises.readFile(this.itemPath(key), "utf8");
+        const { value } = parseItemFile(await retryTransient(() => import_node_fs5.promises.readFile(this.itemPath(key), "utf8")));
+        fresh.set(key, value.key === key ? value : new UnreadFile(`items/${key}.md: it declares key: ${value.key}`));
       } catch (err) {
-        if (hasErrorCode(err, "ENOENT"))
-          fresh.set(key, null);
-        return;
-      }
-      try {
-        const { data, body } = parseFrontmatter(raw);
-        const parsed = ItemFrontmatterSchema.parse(data);
-        if (parsed.key === key)
-          fresh.set(key, { ...parsed, description: body });
-      } catch {
+        fresh.set(key, hasErrorCode(err, "ENOENT") ? null : new UnreadFile(`items/${key}.md: ${readFailure(err)}`));
       }
     }));
     return fresh;
+  }
+  /**
+   * `getItem` for an item this write is about to replace. Refuses when its file
+   * could not be read under the lock, since the index then has an older copy,
+   * or none, and writing it would lose what is in the file (TV-127).
+   */
+  itemToWrite(key) {
+    const unread = this.writing.getStore()?.unread.get(key);
+    if (unread)
+      throw notWritable(key, unread);
+    return this.getItem(key);
+  }
+  /** The lines of the files, of those `keys` name, that this write could not read. */
+  unreadAmong(keys) {
+    const unread = this.writing.getStore()?.unread;
+    return keys.flatMap((key) => unread?.get(key)?.line ?? []);
+  }
+  /** Why `key` is missing from the index although it has a file, if that is so. */
+  unreadLine(key) {
+    const now = this.writing.getStore()?.unread.get(key);
+    if (now)
+      return now.line;
+    const then = this.itemFiles.unread.find(({ name }) => fileKey(name) === key);
+    return then && `items/${then.name}: ${readFailure(then.error)}`;
   }
   assertLoaded() {
     if (!this.loaded) {
@@ -23270,6 +23421,10 @@ var Vault = class _Vault {
     this.assertLoaded();
     const item = this.items.get(key);
     if (!item) {
+      const unread = this.unreadLine(key);
+      if (unread) {
+        throw new VaultError(`No item with key ${key} is loaded, because its file could not be read: ${unread}`);
+      }
       const suggestion = this.nearestKey(key);
       throw new VaultError(`No item with key ${key}.${suggestion ? ` Did you mean ${suggestion}?` : ""}`);
     }
@@ -23528,6 +23683,9 @@ var Vault = class _Vault {
    * instead. Cheaper to reject it here, where there is a caller to tell.
    */
   async writeAndIndex(next, exclusive = false) {
+    const unread = exclusive ? void 0 : this.writing.getStore()?.unread.get(next.key);
+    if (unread)
+      throw notWritable(next.key, unread);
     const frontmatter = ItemFrontmatterSchema.parse(stripDescription(next));
     const item = { ...frontmatter, description: next.description };
     await this.writeItem(item, exclusive);
@@ -23681,7 +23839,7 @@ var Vault = class _Vault {
    * stamping startDate the next time that rule changes.
    */
   mergeUpdate(key, rawPatch, editedDependsOn) {
-    const existing = this.getItem(key);
+    const existing = this.itemToWrite(key);
     const patch = UpdateItemInput.parse(rawPatch);
     const nextDependsOn = editedDependsOn ?? patch.dependsOn;
     if (patch.status && patch.status !== existing.status) {
@@ -23757,7 +23915,7 @@ var Vault = class _Vault {
       throw new VaultError(`${[...new Set(both)].join(", ")} is in both addDependsOn and removeDependsOn.`);
     }
     const remove = new Set(edits.removeDependsOn ?? []);
-    const dependsOn = this.getItem(key).dependsOn.filter((dep) => !remove.has(dep));
+    const dependsOn = this.itemToWrite(key).dependsOn.filter((dep) => !remove.has(dep));
     for (const dep of edits.addDependsOn ?? []) {
       if (!dependsOn.includes(dep))
         dependsOn.push(dep);
@@ -23786,7 +23944,7 @@ var Vault = class _Vault {
       throw new VaultError(`${[...new Set(both)].map((l) => `"${l}"`).join(", ")} is in both addLabels and removeLabels.`);
     }
     const remove = new Set(edits.removeLabels ?? []);
-    const labels = this.getItem(key).labels.filter((label) => !remove.has(label));
+    const labels = this.itemToWrite(key).labels.filter((label) => !remove.has(label));
     for (const label of edits.addLabels ?? []) {
       if (!labels.includes(label))
         labels.push(label);
@@ -23813,7 +23971,7 @@ var Vault = class _Vault {
         try {
           const resolved = { ...patch };
           if (patch.labels) {
-            const existing = this.getItem(key);
+            const existing = this.itemToWrite(key);
             resolved.labels = resolveLabels(existing.labels, patch.labels);
           }
           candidates.push(this.mergeUpdate(key, resolved));
@@ -23862,7 +24020,7 @@ var Vault = class _Vault {
       const skipped = [];
       for (const { key, add } of additions) {
         try {
-          const existing = this.getItem(key);
+          const existing = this.itemToWrite(key);
           const fresh = add.filter((dep) => !existing.dependsOn.includes(dep));
           if (!fresh.length)
             continue;
@@ -23925,7 +24083,7 @@ var Vault = class _Vault {
       if (name.length > 120) {
         throw new VaultError("An agent name can be at most 120 characters, the same as an assignee.");
       }
-      const existing = this.getItem(key);
+      const existing = this.itemToWrite(key);
       const holder = existing.assignee?.trim() || void 0;
       if (holder && holder !== name) {
         throw new VaultError(`${key} is already claimed by ${holder} (status ${existing.status}).`);
@@ -23958,7 +24116,7 @@ var Vault = class _Vault {
    */
   async tickItem(key, on = todayIso()) {
     return this.freshWrite([key], async () => {
-      const existing = this.getItem(key);
+      const existing = this.itemToWrite(key);
       if (existing.cadence === "none") {
         throw new VaultError(`${key} has no cadence, so a tick has no period to apply to. Give it one (${CADENCES.filter((c) => c !== "none").join("|")}), or transition it to done instead.`);
       }
@@ -23977,7 +24135,7 @@ var Vault = class _Vault {
    */
   async untickItem(key, on = todayIso()) {
     return this.freshWrite([key], async () => {
-      const existing = this.getItem(key);
+      const existing = this.itemToWrite(key);
       if (!existing.completions.includes(on))
         return existing;
       return this.persist({
@@ -24010,7 +24168,14 @@ var Vault = class _Vault {
       }
       const unique = [...new Set(keys)];
       if (unique.length === 1)
-        this.getItem(unique[0]);
+        this.itemToWrite(unique[0]);
+      const unread = this.unreadAmong(unique);
+      if (unread.length) {
+        throw new VaultError([
+          `No comment was added, and nothing was changed. ${unread.length} item file(s) cannot be read. ${FIX_FIRST}:`,
+          ...nameFiles(unread)
+        ].join("\n"));
+      }
       const unknown2 = unique.filter((k) => !this.items.has(k));
       if (unknown2.length) {
         throw new VaultError(`No comment was added. ${unknown2.length === 1 ? "This item does" : "These items do"} not exist: ${unknown2.join(", ")}`);
@@ -24070,13 +24235,20 @@ var Vault = class _Vault {
    */
   async addLinks(key, links) {
     return this.freshWrite([key, ...links.filter((l) => l.type === "item").map((l) => l.target)], async () => {
-      const existing = this.getItem(key);
+      const existing = this.itemToWrite(key);
       if (links.length === 0) {
         throw new VaultError("Name at least one link to add");
       }
       const missing = [
         ...new Set(links.filter((l) => l.type === "item" && !this.items.has(l.target)).map((l) => l.target))
       ];
+      if (missing.some((target) => this.unreadLine(target))) {
+        const named = missing.map((target) => {
+          const line = this.unreadLine(target);
+          return line ? `${target}, whose file could not be read (${line})` : target;
+        });
+        throw new VaultError(`No link was added. Not loaded in this vault: ${named.join("; ")}`);
+      }
       if (missing.length === 1 && links.length === 1) {
         throw new VaultError(`Cannot link to ${missing[0]} \u2014 no such item in this vault`);
       }
@@ -24135,7 +24307,7 @@ var Vault = class _Vault {
    */
   async removeLink(key, target, type, label) {
     return this.freshWrite([key], async () => {
-      const existing = this.getItem(key);
+      const existing = this.itemToWrite(key);
       const matches = (l) => l.target === target && (type === void 0 || l.type === type) && (label === void 0 || (l.label ?? "") === label);
       const matched = existing.links.filter(matches);
       if (matched.length === 0)
@@ -24168,7 +24340,7 @@ var Vault = class _Vault {
    */
   async relabelLink(key, link) {
     return this.freshWrite([key], async () => {
-      const existing = this.getItem(key);
+      const existing = this.itemToWrite(key);
       const { type, target, label, newLabel } = link;
       const candidates = existing.links.map((l, index2) => ({ l, index: index2 })).filter(({ l }) => l.type === type && l.target === target);
       const matched = candidates.filter(({ l }) => label === void 0 || (l.label ?? "") === label);
@@ -24203,6 +24375,9 @@ var Vault = class _Vault {
    * gesture lives in the caller.
    */
   async addAttachment(key, sourcePath, opts = {}) {
+    const own2 = (await this.readItemFiles([key])).get(key);
+    if (own2 instanceof UnreadFile)
+      throw notWritable(key, own2);
     this.getItem(key);
     const copy = opts.copy ?? true;
     const absSource = import_node_path6.default.resolve(sourcePath);
@@ -24234,6 +24409,10 @@ var Vault = class _Vault {
     await import_node_fs5.promises.copyFile(absSource, destPath);
     const relative3 = toPosixPath(import_node_path6.default.relative(this.root, destPath));
     return this.freshWrite([key], async () => {
+      const [unread] = this.unreadAmong([key]);
+      if (unread) {
+        throw new VaultError(`${relative3} was copied into the vault but not recorded on ${key}, because the item's file cannot be read any more. ${FIX_FIRST}, then attach it again: ${unread}`);
+      }
       const existing = this.getItem(key);
       const replaced = existing.attachments.find((a) => a.path === relative3);
       return this.persist({
@@ -24261,7 +24440,7 @@ var Vault = class _Vault {
    */
   async markPushed(key, jiraKey, jiraId) {
     return this.freshWrite([key], async () => {
-      const existing = this.getItem(key);
+      const existing = this.itemToWrite(key);
       return this.persist({
         ...existing,
         sync: {
@@ -24283,11 +24462,19 @@ var Vault = class _Vault {
    * the end of its project.
    *
    * `after` and `before` are list positions — the item after another has the
-   * higher rank.
+   * higher rank. Naming one side is enough: "before X" means *immediately*
+   * before X. Two that are in the wrong order are refused. Next to an item that
+   * is closed when this one is open, or the other way round, it takes its place
+   * when its status changes to match (see `planRanking`).
+   *
+   * Writes the moved item, and any other the new place cannot be had without:
+   * `planRanking` says which. Those get a rank and keep their `updated`.
+   * Refused, with nothing written, if the file of one of them cannot be read.
+   * One that is only passed over does not stop the move (TV-127).
    */
   async moveItem(key, position = {}) {
     return this.freshWrite(() => this.projectItemKeys(key, [position.after, position.before]), async () => {
-      const item = this.getItem(key);
+      const item = this.itemToWrite(key);
       if (position.after === key || position.before === key) {
         throw new VaultError(`Cannot position ${key} relative to itself`);
       }
@@ -24297,54 +24484,26 @@ var Vault = class _Vault {
           throw new VaultError(`${neighbour.key} is in ${neighbour.project}, not ${item.project} \u2014 ranks are per project`);
         }
       }
-      if ([...this.items.values()].some((i) => i.project === item.project && i.rank === void 0)) {
-        await this.renumber(item.project);
+      const ranks = planRanking([...this.items.values()].filter((i) => i.project === item.project), item, {
+        after: position.after ? this.getItem(position.after) : void 0,
+        before: position.before ? this.getItem(position.before) : void 0
+      });
+      if (!ranks) {
+        throw new VaultError(`Cannot place ${key} after ${position.after} and before ${position.before}: ${position.before} does not come after ${position.after}`);
       }
-      const bounds = () => {
-        const column = [...this.items.values()].filter((i) => i.project === item.project && i.key !== key).sort(compareByRank);
-        let above = position.after ? column.find((i) => i.key === position.after) : void 0;
-        let below = position.before ? column.find((i) => i.key === position.before) : void 0;
-        if (below && !above) {
-          const at = column.indexOf(below);
-          above = at > 0 ? column[at - 1] : void 0;
-        } else if (above && !below) {
-          const at = column.indexOf(above);
-          below = at >= 0 && at + 1 < column.length ? column[at + 1] : void 0;
-        } else if (!above && !below) {
-          above = column[column.length - 1];
-        }
-        return { lower: above?.rank, upper: below?.rank };
-      };
-      let { lower, upper } = bounds();
-      let rank = rankBetween(lower, upper);
-      if (rank === void 0) {
-        await this.renumber(item.project);
-        ({ lower, upper } = bounds());
-        rank = rankBetween(lower, upper);
-        if (rank === void 0) {
-          throw new VaultError(`Could not find a rank between ${lower ?? "start"} and ${upper ?? "end"} even after renumbering`);
-        }
+      const unread = this.unreadAmong([...ranks.keys()]);
+      if (unread.length) {
+        throw new VaultError([
+          `${key} was not moved, and nothing was changed. That place needs a new rank on ${unread.length} other item(s) whose file cannot be read. ${FIX_FIRST}:`,
+          ...nameFiles(unread)
+        ].join("\n"));
       }
-      return this.persist({ ...this.getItem(key), rank, updated: nowIso() }, `Reorder ${key}`);
+      for (const [other, rank] of ranks) {
+        if (other !== key)
+          await this.writeAndIndex({ ...this.getItem(other), rank });
+      }
+      return this.persist({ ...item, rank: ranks.get(key), updated: nowIso() }, `Reorder ${key}`);
     });
-  }
-  /**
-   * Respace every rank in a project to multiples of RANK_GAP, preserving the
-   * current order. One commit for the lot rather than one per item.
-   */
-  async renumber(projectKey2) {
-    const ordered = [...this.items.values()].filter((i) => i.project === projectKey2).sort(compareByRank);
-    let rank = RANK_GAP;
-    let changed = 0;
-    for (const item of ordered) {
-      if (item.rank !== rank) {
-        await this.writeAndIndex({ ...item, rank, updated: nowIso() });
-        changed += 1;
-      }
-      rank += RANK_GAP;
-    }
-    if (changed)
-      await this.commit(`Respace ranks in ${projectKey2}`);
   }
   // ----------------------------------------------------------------- trash
   /**
@@ -24364,6 +24523,8 @@ var Vault = class _Vault {
         throw new VaultError(`${key} has ${below.length} item(s) beneath it: ${below.map((i) => i.key).join(", ")}. Re-parent them, delete them first, or pass cascade to trash the lot together.`);
       }
       const doomed = [...below.reverse(), item];
+      for (const target of doomed)
+        this.itemToWrite(target.key);
       const results = [];
       for (const target of doomed) {
         results.push(await this.trashOne(target));
@@ -24462,6 +24623,17 @@ var Vault = class _Vault {
       }
       if (this.items.has(frontmatter.key)) {
         throw new VaultError(`${frontmatter.key} exists again \u2014 restoring would overwrite it. Rename the live one first.`);
+      }
+      const live = (await this.readItemFiles([frontmatter.key])).get(frontmatter.key);
+      if (live instanceof UnreadFile) {
+        throw new VaultError(`${file2} was not restored, and nothing was changed. There is already a file for ${frontmatter.key}, which cannot be read. Fix, rename or move it first: ${live.line}`);
+      }
+      if (live) {
+        throw new VaultError(`${file2} was not restored: ${frontmatter.key} appeared just now, so try again`);
+      }
+      const parentUnread = frontmatter.parent && !this.items.has(frontmatter.parent) && this.unreadLine(frontmatter.parent);
+      if (parentUnread) {
+        throw new VaultError(`${file2} was not restored, and nothing was changed. ${frontmatter.key} hangs off ${frontmatter.parent}, whose file cannot be read. ${FIX_FIRST}: ${parentUnread}`);
       }
       if (frontmatter.parent && !this.items.has(frontmatter.parent)) {
         throw new VaultError(`${frontmatter.key} hangs off ${frontmatter.parent}, which is not in the vault. Restore that first.`);
@@ -24841,10 +25013,13 @@ ${text}
    * outside the vault that quoted the old key (an email, a Jira issue) will not
    * be updated; `sync.jiraKey` is left alone because that one is Jira's.
    *
-   * Refused, before anything is written, while `items/` has a file named for
-   * the project that does not read as one of the items being re-keyed (TV-101).
+   * Refused, before anything is written, while `items/` has a file that belongs
+   * to the project and does not read as one of the items being re-keyed
+   * (TV-101). `onPassedOver` is given the unreadable files that do not stop the
+   * rename but may name an old key, as in `MoveProjectResult.passedOver`. It is
+   * called after the rename, and only when there are any.
    */
-  async renameProject(oldKey, newKey) {
+  async renameProject(oldKey, newKey, opts = {}) {
     return this.freshWrite("all", async () => {
       const project = this.getProject(oldKey);
       if (oldKey === newKey)
@@ -24867,7 +25042,8 @@ ${text}
           mapping.set(item.key, `${newKey}-${item.key.split("-")[1]}`);
         }
       }
-      await this.assertNoFileLeftBehind(oldKey, mapping);
+      const unread = await this.assertNoFileLeftBehind(oldKey, "renamed");
+      const passedOver = this.assertReferencesWritable(`Project ${oldKey} was not renamed`, mapping, unread);
       await this.allOrNothing(async (undo) => {
         try {
           await this.writeProject(renamed, true);
@@ -24876,7 +25052,7 @@ ${text}
             throw await this.projectFileTaken(newKey);
           throw err;
         }
-        undo.created(this.projectPath(newKey), {
+        undo.created(this.projectPath(newKey), projectText(renamed), {
           keepIfLeft: [...mapping.values()].map((k) => this.itemPath(k)),
           kept: "as the project of what is still in it"
         });
@@ -24884,7 +25060,7 @@ ${text}
         const oldPath = this.projectPath(oldKey);
         await undo.change(oldPath, () => import_node_fs5.promises.rm(oldPath, { force: true }), {
           stop: true,
-          stuck: `so nothing else was undone: project ${newKey} holds every item, reference and attachment, and only .counters.json still counts under ${oldKey}, so numbers of items deleted earlier can be handed out again under ${newKey}`
+          stuck: (_left, edited) => edited ? void 0 : `so nothing else was undone: project ${newKey} holds every item, reference and attachment, and only .counters.json still counts under ${oldKey}, so numbers of items deleted earlier can be handed out again under ${newKey}`
         });
         this.projects.delete(oldKey);
         this.projects.set(newKey, renamed);
@@ -24896,61 +25072,158 @@ ${text}
         }
       });
       await this.commit(`Rename project ${oldKey} to ${newKey}`);
+      if (passedOver.length)
+        opts.onPassedOver?.(nameFiles(passedOver.map((u) => u.line)));
       return renamed;
     });
   }
   /**
-   * Throw if `items/` has a `<PROJECT>-*.md` file, in any case, that does not
-   * itself read as one of the items in `mapping` (TV-101). Most often that is
-   * an item that could not be read or parsed, so the index does not have it. A
-   * rename would leave it under a project that no longer exists, and nothing
-   * would say so. The same goes for a file that declares another key than its
-   * filename, such as a sync client's conflict copy.
+   * Throw if `items/` has a file that belongs to the project but does not read
+   * as one of its items, or not as the only copy of one (TV-101, TV-119). The
+   * index does not have such a file, or has its key from another one, so a
+   * rename or a delete would leave it under a project that no longer exists, or
+   * act on one file with what another says.
    *
-   * Every such file is read again and compared with what the index holds.
-   * That its key is in the index is not enough: another file may have supplied
-   * it (a readable "Copy of ACME-2.md" beside an ACME-2.md that will not
-   * parse), and the rename would write the copy's text and delete this file.
+   * A file belongs to the project if its name, its `key` or its `project` says
+   * so, in any case. Returned are the unreadable files that none of those ties
+   * to it, for the caller to name.
+   *
+   * It goes by what the read under the lock found in each file, so only the
+   * files that failed then are read again. The folder is listed again, for a
+   * file that has appeared since. One changed since is caught as it is replaced
+   * or removed (`rekeyItems`).
    */
-  async assertNoFileLeftBehind(projectKey2, mapping) {
-    let files;
-    try {
-      files = await import_node_fs5.promises.readdir(this.itemsDir);
-    } catch (err) {
-      if (hasErrorCode(err, "ENOENT"))
-        return;
-      throw new VaultError(`Project ${projectKey2} was not renamed, and nothing was changed: the items folder could not be listed, so its items cannot be found (${formatZodError(err)}).`);
-    }
+  async assertNoFileLeftBehind(projectKey2, done) {
     const left = [];
-    for (const file2 of files.sort()) {
-      const fileKey = file2.slice(0, -3).toUpperCase();
-      if (!fileKey.startsWith(`${projectKey2}-`) || !file2.endsWith(".md"))
-        continue;
-      try {
-        const { data, body } = parseFrontmatter(await import_node_fs5.promises.readFile(import_node_path6.default.join(this.itemsDir, file2), "utf8"));
-        const parsed = ItemFrontmatterSchema.parse(data);
-        if (parsed.key !== fileKey) {
-          left.push(`items/${file2}: it declares key: ${parsed.key}`);
-        } else if (!mapping.has(fileKey)) {
-          left.push(`items/${file2}: it could not be read at first, but can be now, so try again`);
-        } else if (!(0, import_node_util.isDeepStrictEqual)({ ...parsed, description: body }, this.items.get(fileKey))) {
-          left.push(`items/${file2}: ${fileKey} was loaded with other content, so either another file declares the same key, or this one changed just now and you can try again`);
+    for (const key of this.itemFiles.declaring.keys()) {
+      for (const name of this.straysOf(key)) {
+        if (isKeyOf(projectKey2, key) || isKeyOf(projectKey2, fileKey(name))) {
+          left.push(`items/${name}: it declares key: ${key}`);
         }
+      }
+    }
+    const seen = /* @__PURE__ */ new Set([
+      ...[...this.itemFiles.declaring.values()].flat(),
+      ...this.itemFiles.unread.map(({ name }) => name)
+    ]);
+    for (const name of await import_node_fs5.promises.readdir(this.itemsDir).catch(noneIfMissing)) {
+      if (name.endsWith(".md") && !seen.has(name) && isKeyOf(projectKey2, fileKey(name))) {
+        left.push(`items/${name}: it appeared just now, so try again`);
+      }
+    }
+    const untied = [];
+    for (const unread of await this.unreadItems()) {
+      if (belongsTo(projectKey2, unread))
+        left.push(unread.line);
+      else
+        untied.push(unread);
+    }
+    if (!left.length)
+      return untied;
+    throw new VaultError([
+      `Project ${projectKey2} was not ${done}, and nothing was changed. ${left.length} file(s) belonging to it do not read as its items, and would be lost or left behind. Fix, rename or move each one first, unless it says to try again:`,
+      ...nameFiles(left.sort())
+    ].join("\n"));
+  }
+  /**
+   * The same check for moving `subtree`, whose first item is the one asked for
+   * (TV-119). Throws if a file could be a child of an item that moves, or is a
+   * second file for one, and returns the other unreadable files.
+   *
+   * A file that fails only the schema shows its parent, and stops the move only
+   * if that is one of the items. For one that shows no frontmatter the parent
+   * is unknown. It stops the move when its name or what can be read of it puts
+   * it in a project the items come from. A child may be in another project, but
+   * refusing for every broken file in the vault would stop moves that have
+   * nothing to do with it, so those are returned to be named.
+   */
+  async assertNoChildLeftBehind(subtree) {
+    const moving = new Set(subtree.map((i) => i.key));
+    const projects = new Set(subtree.map((i) => i.project));
+    const left = [];
+    for (const key of moving) {
+      for (const name of this.straysOf(key))
+        left.push(`items/${name}: it declares key: ${key}`);
+    }
+    const others = [];
+    for (const unread of await this.unreadItems()) {
+      const { name, says, data } = unread;
+      const tied = moving.has(fileKey(name)) || [...says.key, ...says.parent].some((key) => moving.has(key));
+      const couldBeChild = (
+        // Nothing goes under a subtask.
+        subtree[0].type !== "subtask" && [...projects].some((p) => belongsTo(p, unread)) && (!data || unread.parentUnclear)
+      );
+      if (tied || couldBeChild)
+        left.push(unread.line);
+      else
+        others.push(unread);
+    }
+    if (!left.length)
+      return others;
+    throw new VaultError([
+      `${subtree[0].key} was not moved, and nothing was changed. ${left.length} file(s) could be an item beneath it, or another copy of an item being moved, and would be left behind. Fix, rename or move each one first, unless it says to try again:`,
+      ...nameFiles(left.sort())
+    ].join("\n"));
+  }
+  /**
+   * Throw if updating the references to `keys` would write over a file that is
+   * not the one the index read, or would miss a reference in a healthy file
+   * (TV-119). Otherwise returns those of `unread` that may name one of them.
+   *
+   * An item loaded from `Copy of OPS-1.md` is written to OPS-1.md, so a file
+   * there that could not be read would lose its text to the copy's.
+   */
+  assertReferencesWritable(refused, keys, unread) {
+    const left = [];
+    for (const item of this.items.values()) {
+      if (keys.has(item.key))
+        continue;
+      const refers = item.parent !== void 0 && keys.has(item.parent) || item.dependsOn.some((dep) => keys.has(dep)) || item.links.some((l) => l.type === "item" && keys.has(l.target));
+      const source = this.itemFiles.declaring.get(item.key)?.at(-1);
+      if (!refers || source === void 0 || fileKey(source) === item.key)
+        continue;
+      left.push(`items/${source}: it declares key: ${item.key}, so rename it to ${item.key}.md, or delete it if items/${item.key}.md is the one to keep`);
+      left.push(...unread.filter((u) => fileKey(u.name) === item.key).map((u) => u.line));
+    }
+    const passedOver = unread.filter((u) => mayName(u, [...keys.keys()], this.projects));
+    left.push(...passedOver.filter((u) => u.readableNow).map((u) => u.line));
+    if (!left.length)
+      return passedOver;
+    const lines = [...new Set(left)].sort();
+    throw new VaultError([
+      `${refused}, and nothing was changed. ${lines.length} file(s) stand in the way of updating references. Fix, rename or move each one first, unless it says to try again:`,
+      ...nameFiles(lines)
+    ].join("\n"));
+  }
+  /** The files that declare `key` but are not its own. `acme-2.md` is ACME-2's if no other file declares it. */
+  straysOf(key) {
+    const names = this.itemFiles.declaring.get(key) ?? [];
+    return names.filter((name) => names.length > 1 ? name !== `${key}.md` : fileKey(name) !== key);
+  }
+  /** The files the read under the lock could not read, with what can be told about each now. */
+  async unreadItems() {
+    const out = [];
+    for (const { name, error: error2 } of this.itemFiles.unread) {
+      let text;
+      let reason;
+      let readableNow = false;
+      try {
+        text = await import_node_fs5.promises.readFile(import_node_path6.default.join(this.itemsDir, name), "utf8");
+        parseItemFile(text);
+        reason = "it could not be read at first, but can be now, so try again";
+        readableNow = true;
       } catch (err) {
         if (hasErrorCode(err, "ENOENT"))
           continue;
-        const [reason] = formatZodError(err).split(/\r?\n/);
-        left.push(`items/${file2}: ${reason.replace(/:$/, "")}`);
+        reason = readFailure(text === void 0 ? error2 : err);
       }
+      const shown = whatItSays(text);
+      if (text !== void 0 && !shown.data && !shown.whole && !text.startsWith("---")) {
+        reason = "it has no frontmatter that can be read";
+      }
+      out.push({ name, line: `items/${name}: ${reason}`, text, readableNow, ...shown });
     }
-    if (!left.length)
-      return;
-    const more = left.length - MAX_FILES_NAMED;
-    throw new VaultError([
-      `Project ${projectKey2} was not renamed, and nothing was changed. ${left.length} file(s) named for it do not read as its items, and would be lost or left behind. Fix or move each one first, unless it says to try again:`,
-      ...left.slice(0, MAX_FILES_NAMED),
-      ...more > 0 ? [`and ${more} more`] : []
-    ].join("\n"));
+    return out;
   }
   /**
    * Move an item, and everything beneath it, into another project.
@@ -24959,6 +25232,9 @@ ${text}
    * key belongs to a project, so ACME-5 cannot stay ACME-5 once it lives in OPS.
    * The subtree moves together, because an epic without its stories is rarely
    * what anyone means.
+   *
+   * Refused, before anything is written, while a file that cannot be read could
+   * be part of that subtree (TV-119).
    */
   async moveItemsToProject(key, targetProject, opts = {}) {
     return this.freshWrite("all", async () => {
@@ -24998,6 +25274,8 @@ ${text}
       } else {
         finalParent = item.parent;
       }
+      const unread = await this.assertNoChildLeftBehind(subtree);
+      const passedOver = this.assertReferencesWritable(`${key} was not moved`, inSubtree, unread);
       let mapping = /* @__PURE__ */ new Map();
       let above = 0;
       for (let attempt = 1; ; attempt++) {
@@ -25025,13 +25303,15 @@ ${text}
       await this.commit(`Move ${key} to ${targetProject} as ${mapping.get(key)}` + (subtree.length > 1 ? ` with ${subtree.length - 1} descendant(s)` : ""));
       return {
         rekeyed,
-        parentDropped: Boolean(leavingParent && !opts.parent) ? item.parent : void 0
+        parentDropped: Boolean(leavingParent && !opts.parent) ? item.parent : void 0,
+        ...passedOver.length ? { passedOver: nameFiles(passedOver.map((u) => u.line)) } : {}
       };
     });
   }
   /**
    * Trash a project. Its items are trashed alongside it but as separate entries,
-   * so they can be restored one at a time.
+   * so they can be restored one at a time. Refused, with `cascade` or without,
+   * while the project has an item file that cannot be read (TV-119).
    */
   async deleteProject(key, opts = {}) {
     return this.freshWrite("all", async () => {
@@ -25040,6 +25320,8 @@ ${text}
       if (owned.length && !opts.cascade) {
         throw new VaultError(`Project ${key} still holds ${owned.length} item(s). Move them to another project, or pass cascade to trash the project and everything in it.`);
       }
+      const unread = await this.assertNoFileLeftBehind(key, "deleted");
+      const passedOver = unread.filter((u) => isUnplaced(u, this.projects)).map((u) => u.line);
       const byDepth = [...owned].sort((a, b) => this.depthOf(b) - this.depthOf(a));
       const items = [];
       for (const member of byDepth) {
@@ -25054,7 +25336,8 @@ ${text}
       return {
         key: project.key,
         trashedTo: `.trash/projects/${trashName}`,
-        items
+        items,
+        ...passedOver.length ? { passedOver: nameFiles(passedOver) } : {}
       };
     });
   }
@@ -25157,6 +25440,10 @@ ${text}
    *   are in the folder named after the new one.
    * - An item that refers to a re-keyed one: it still names the new key.
    *
+   * The same is left, and named, by a file that was edited after `fn` wrote or
+   * removed it, since undoing would lose the edit. Only for the old project
+   * file is the rest still undone, as there is a project for the items then.
+   *
    * No item or attachment is lost in any of these. The index is read again
    * from disk, so it shows what is there. The next write in the vault commits
    * whatever was left.
@@ -25211,6 +25498,18 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
         throw new VaultError(`Cannot re-key ${from} to ${to} \u2014 ${to} already exists`);
       }
     }
+    const started = new Map(this.items);
+    const check2 = (filePath) => (before) => {
+      const key = import_node_path6.default.basename(filePath, ".md");
+      let now;
+      try {
+        now = parseItemFile(before.toString("utf8")).value;
+      } catch {
+      }
+      if (!(0, import_node_util.isDeepStrictEqual)(now, started.get(key))) {
+        throw new VaultError(`items/${key}.md was changed by something else while ${[...mapping.keys()][0]} was being re-keyed, so this was undone and that change was kept. Try again.`);
+      }
+    };
     const rewritten = [];
     const arriving = /* @__PURE__ */ new Set();
     const vacated = [];
@@ -25259,25 +25558,24 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
     const claims = rewritten.filter((i) => arriving.has(i.key) && !vacatedPaths.has(this.itemPath(i.key)));
     const claimed = /* @__PURE__ */ new Set();
     for (const item of claims) {
+      let written;
       try {
-        await this.writeAndIndex(item, true);
+        written = await this.writeAndIndex(item, true);
       } catch (err) {
         throw hasErrorCode(err, "EEXIST") ? new KeyTakenError(item.key) : err;
       }
       const { oldKey, oldPath } = homeOf.get(item.key);
-      undo.created(this.itemPath(item.key), {
+      undo.created(this.itemPath(item.key), itemText(written), {
         keepIfLeft: [oldPath],
         kept: `as the only copy of ${oldKey}: references between it and other items may name keys that no longer exist`,
-        stuck: (left) => left.has(this.attachmentDir(item.key)) ? `so it is a second copy of ${oldKey}, but do not delete it before moving attachments/${item.key} back to attachments/${oldKey}: that folder is the only one, and would be deleted with it` : `so it is a second copy of ${oldKey}, to be deleted`
+        stuck: (left, edited) => (left.has(this.attachmentDir(item.key)) ? `so it is a second copy of ${oldKey}, but do not delete it before moving attachments/${item.key} back to attachments/${oldKey}: that folder is the only one, and would be deleted with it` : `so it is a second copy of ${oldKey}, to be deleted`) + (edited ? `. Copy the edit into items/${oldKey}.md first` : "")
       });
       claimed.add(item.key);
     }
     for (const item of rewritten) {
       if (claimed.has(item.key))
         continue;
-      await undo.change(this.itemPath(item.key), async () => {
-        await this.writeAndIndex(item);
-      }, { stuck: "so it still names the new keys" });
+      await undo.change(this.itemPath(item.key), async () => itemText(await this.writeAndIndex(item)), { stuck: "so it still names the new keys", check: check2(this.itemPath(item.key)) });
     }
     for (const move of attachMoves) {
       if (await pathExists(move.from)) {
@@ -25292,8 +25590,9 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
     }
     const live = new Set(rewritten.map((i) => this.itemPath(i.key)));
     for (const filePath of vacated) {
-      if (!live.has(filePath))
-        await undo.change(filePath, () => import_node_fs5.promises.rm(filePath, { force: true }));
+      if (live.has(filePath))
+        continue;
+      await undo.change(filePath, () => import_node_fs5.promises.rm(filePath, { force: true }), { check: check2(filePath) });
     }
     for (const from of mapping.keys()) {
       if (!rewritten.some((i) => i.key === from))
@@ -26014,15 +26313,13 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
    * race for a key into a retry rather than an overwritten item.
    */
   async writeItem(item, exclusive = false) {
-    const { description, ...frontmatter } = item;
-    const text = serializeFrontmatter(frontmatter, description, FRONTMATTER_ORDER);
+    const text = itemText(item);
     const target = this.itemPath(item.key);
     await (exclusive ? createFileExclusive(target, text) : writeFileAtomic(target, text));
   }
   /** `exclusive` refuses to replace a file already there, as for `writeItem`. */
   async writeProject(project, exclusive = false) {
-    const { description, ...frontmatter } = project;
-    const text = serializeFrontmatter(frontmatter, description, PROJECT_FRONTMATTER_ORDER);
+    const text = projectText(project);
     const target = this.projectPath(project.key);
     await (exclusive ? createFileExclusive(target, text) : writeFileAtomic(target, text));
   }
@@ -26136,10 +26433,91 @@ function parseItemFile(raw) {
   const value = { ...ItemFrontmatterSchema.parse(data), description: body };
   return { value, unknown: unknownFrontmatterKeys("item", data) };
 }
+function readFailure(err) {
+  return formatZodError(err).split(/\r?\n/)[0].replace(/:$/, "");
+}
+var FIX_FIRST = "Fix that first, or try again if another program has the file open";
+function notWritable(key, { line }) {
+  return new VaultError(`${key} was not changed, because its file cannot be read. ${FIX_FIRST}: ${line}`);
+}
+function itemText({ description, ...frontmatter }) {
+  return serializeFrontmatter(frontmatter, description, FRONTMATTER_ORDER);
+}
+function projectText({ description, ...frontmatter }) {
+  return serializeFrontmatter(frontmatter, description, PROJECT_FRONTMATTER_ORDER);
+}
 function parseProjectFile(raw) {
   const { data, body } = parseFrontmatter(raw);
   const value = { ...ProjectSchema.parse(data), description: body };
   return { value, unknown: unknownFrontmatterKeys("project", data) };
+}
+function fileKey(name) {
+  return name.slice(0, -3).toUpperCase();
+}
+function isKeyOf(projectKey2, key) {
+  return key.startsWith(`${projectKey2}-`);
+}
+function belongsTo(projectKey2, { name, says }) {
+  return [fileKey(name), ...says.key].some((key) => isKeyOf(projectKey2, key)) || says.project.includes(projectKey2);
+}
+function isUnplaced({ name, says }, projects) {
+  const keys = [fileKey(name), ...says.key].filter((key) => ITEM_KEY_RE.test(key));
+  return ![...keys.map((key) => key.split("-")[0]), ...says.project].some((p) => projects.has(p));
+}
+function leavesParentUnclear(data) {
+  if (data.parent === void 0 || data.parent === null)
+    return data.type === "subtask";
+  return !ITEM_KEY_RE.test(String(data.parent));
+}
+function linesLeaveParentUnclear(frontmatter) {
+  const values = [...frontmatter.matchAll(/^[ \t]*["']?parent["']?[ \t]*:(.*(?:\r?\n[ \t]+(?![\w-]+[ \t]*:)\S.*)*)/gim)].map((match) => match[1].replace(/(^|\s)#.*/g, "").trim()).filter((value) => value && !/^(?:null|~)$/i.test(value));
+  if (!values.length)
+    return /^[ \t]*type[ \t]*:[ \t]*["']?subtask\b/im.test(frontmatter);
+  return values.some((value) => !/^["']?[A-Z][A-Z0-9]{1,9}-\d+\b/i.test(value));
+}
+function mayName(unread, keys, projects) {
+  const { text, whole, parentUnclear } = unread;
+  if (text === void 0 || !whole || parentUnclear || isUnplaced(unread, projects))
+    return true;
+  const named = new Set(text.toUpperCase().match(/(?<![A-Z0-9])[A-Z][A-Z0-9]{1,9}-\d+/g));
+  return keys.some((key) => named.has(key));
+}
+function noneIfMissing(err) {
+  if (hasErrorCode(err, "ENOENT"))
+    return [];
+  throw new VaultError(`Nothing was changed: the items folder could not be listed (${formatZodError(err)}).`);
+}
+function whatItSays(text) {
+  const says = { key: [], project: [], parent: [] };
+  const fields = ["key", "project", "parent"];
+  if (text === void 0)
+    return { whole: false, parentUnclear: true, says };
+  let whole = false;
+  try {
+    const { data } = parseFrontmatter(text);
+    if (Object.keys(data).length) {
+      for (const field of fields) {
+        const value = data[field];
+        if (typeof value === "string")
+          says[field].push(value.trim().toUpperCase());
+      }
+      return { data, whole: true, parentUnclear: leavesParentUnclear(data), says };
+    }
+  } catch {
+    whole = /^\uFEFF?---\r?\n[\s\S]*?\n---/.test(text);
+  }
+  const [frontmatter] = text.split(/\n---/);
+  for (const field of fields) {
+    const value = field === "project" ? `[A-Z][A-Z0-9]{1,9}(?=["']?\\s*(?:#.*)?$)` : "[A-Z][A-Z0-9]{1,9}-\\d+\\b";
+    const line = new RegExp(`^${field}[ \\t]*:[ \\t]*["']?(${value})`, "gim");
+    for (const match of frontmatter.matchAll(line))
+      says[field].push(match[1].toUpperCase());
+  }
+  return { whole, parentUnclear: linesLeaveParentUnclear(frontmatter), says };
+}
+function nameFiles(lines) {
+  const more = lines.length - MAX_FILES_NAMED;
+  return [...lines.slice(0, MAX_FILES_NAMED), ...more > 0 ? [`and ${more} more`] : []];
 }
 function replacedKeys(before, now) {
   const keys = [];
@@ -26259,13 +26637,6 @@ function sortByWorkOrder(a, b) {
   if (pri !== 0)
     return pri;
   return a.key.localeCompare(b.key, void 0, { numeric: true });
-}
-function compareByRank(a, b) {
-  const aDone = DONE_STATUSES.includes(a.status) ? 1 : 0;
-  const bDone = DONE_STATUSES.includes(b.status) ? 1 : 0;
-  if (aDone !== bDone)
-    return aDone - bDone;
-  return compareByManualRank(a, b);
 }
 function compareProjectsByRank(a, b) {
   if (a.rank !== void 0 && b.rank !== void 0) {
@@ -26789,6 +27160,25 @@ var VaultService = class extends import_node_events.EventEmitter {
    * `getHistory`'s `git log`, and an `open` or `init` part-way through.
    */
   inflight = /* @__PURE__ */ new Set();
+  /** How many times a vault has been made the open one. Never goes back. */
+  openings = 0;
+  /**
+   * Which opening each vault came from, for `VaultSnapshot.opening`. Kept per
+   * Vault, since a snapshot of one that has been left can still be under way.
+   */
+  openingOf = /* @__PURE__ */ new WeakMap();
+  /**
+   * Writes finished, whichever vault they went to. One count and not one per
+   * folder, because a folder can be spelled several ways: another letter case,
+   * or a junction to it.
+   */
+  writesDone = 0;
+  /** The value `writesDone` had when each vault last read its folder from outside a write of its own. */
+  caughtUpTo = /* @__PURE__ */ new WeakMap();
+  /** The end of each vault's last `catchUp`, so that they run one at a time. */
+  catchingUp = /* @__PURE__ */ new WeakMap();
+  /** Vaults an `open()` has loaded and not yet answered with, taken over or not. */
+  arriving = /* @__PURE__ */ new Set();
   constructor(options = {}) {
     super();
     this.log = options.log ?? ((message, err) => console.error(message, err));
@@ -26869,10 +27259,37 @@ var VaultService = class extends import_node_events.EventEmitter {
     if (this.closed) return Promise.reject(closedError());
     return this.track(
       (async () => {
+        const before = this.writesDone;
         const vault = await load();
-        return this.attach(vault);
+        this.caughtUpTo.set(vault, before);
+        this.arriving.add(vault);
+        try {
+          await this.catchUp(vault).catch(() => void 0);
+          return await this.attach(vault);
+        } finally {
+          this.arriving.delete(vault);
+        }
       })()
     );
+  }
+  /**
+   * Load `vault` again if a write has finished since it last read its folder
+   * (TV-128). A write queued for a folder's last opening runs on that opening's
+   * Vault, so the next opening of the same folder does not have it. For another
+   * folder the load finds nothing new, and goes by each file's stat.
+   *
+   * One at a time per vault: of two loads at once, the one that read first can
+   * end last and put the older state back.
+   */
+  catchUp(vault) {
+    const run = (this.catchingUp.get(vault) ?? Promise.resolve()).then(async () => {
+      const done = this.writesDone;
+      if (this.caughtUpTo.get(vault) === done) return;
+      await vault.load();
+      this.caughtUpTo.set(vault, done);
+    });
+    this.catchingUp.set(vault, run.catch(() => void 0));
+    return run;
   }
   /**
    * Make `vault` the open one, and answer with a snapshot of what its own load
@@ -26890,10 +27307,12 @@ var VaultService = class extends import_node_events.EventEmitter {
     await this.stopWatching();
     this.assertOpen();
     this.vault = vault;
+    this.openingOf.set(vault, ++this.openings);
     let snapshot;
     try {
       await vault.ensureScratchDir();
       snapshot = await this.serialize(async () => {
+        await this.catchUp(vault);
         const opened = await this.snapshotOf(vault, vault.lastLoad.errors);
         this.sentToAll = this.lastShown = opened;
         return opened;
@@ -26923,6 +27342,9 @@ var VaultService = class extends import_node_events.EventEmitter {
    *
    * Resolves to what core's `load()` found: how many items and projects, the
    * files that would not parse (`errors`), and `notices`.
+   *
+   * Like `snapshot()` and `reload()`, it is for whichever vault is open when
+   * its turn comes, since `read()` afterwards is too.
    */
   refresh() {
     return this.serialize(async () => this.requireVault().load());
@@ -26933,12 +27355,26 @@ var VaultService = class extends import_node_events.EventEmitter {
   }
   /**
    * `requireVault` for the public synchronous readers, which refuse once the
-   * service is closed. Queued work uses `requireVault` itself, since work
-   * accepted before `close()` still runs while close waits for it.
+   * service is closed, and for work about to be queued (`onOpenVault`). Work
+   * already accepted uses `requireVault` itself, since it still runs while
+   * `close()` waits for it.
    */
   openVault() {
     this.assertOpen();
     return this.requireVault();
+  }
+  /**
+   * Queue `fn` for the vault that is open now, at the call, and not whichever
+   * is open when its turn comes. `open()` replaces the vault without waiting
+   * for the queue, so work that looked it up late ran in the wrong one: a
+   * comment queued for one vault was written to the next one's item with the
+   * same key (TV-128).
+   *
+   * `async`, so that no vault, or a closed service, rejects rather than throws.
+   */
+  async onOpenVault(fn) {
+    const vault = this.openVault();
+    return this.serialize(() => fn(vault));
   }
   assertOpen() {
     if (this.closed) throw closedError();
@@ -27119,6 +27555,9 @@ var VaultService = class extends import_node_events.EventEmitter {
   /**
    * The queued entry point. Callers outside this class use this one, so a
    * snapshot can never be read out of the middle of a half-finished write.
+   *
+   * It is of the vault open when its turn comes, which after an `open()` is
+   * not the one a write before it went to. `root` and `opening` say which.
    */
   async snapshot() {
     return this.serialize(async () => this.lastShown = await this.readSnapshot());
@@ -27143,6 +27582,7 @@ var VaultService = class extends import_node_events.EventEmitter {
     const trashedNotes = await vault.listTrashedScratch();
     return {
       root: vault.root,
+      opening: this.openingOf.get(vault),
       projects,
       items,
       // A note that does not parse is reported beside an item that does not, the
@@ -27264,8 +27704,7 @@ var VaultService = class extends import_node_events.EventEmitter {
     if (!Number.isInteger(readyLimit) || readyLimit < 1) {
       return Promise.reject(new RangeError(`readyLimit must be a whole number of 1 or more, not ${readyLimit}`));
     }
-    return this.serialize(async () => {
-      const vault = this.requireVault();
+    return this.onOpenVault(async (vault) => {
       await vault.load();
       return sessionStart(vault, { ...opts, readyLimit });
     });
@@ -27278,12 +27717,24 @@ var VaultService = class extends import_node_events.EventEmitter {
    * may have changed a file since this process last read it, and writing back
    * stale state would clobber it. Last-write-wins is the accepted trade, but
    * only over state that was fresh a moment ago.
+   *
+   * It goes to the vault that was open when it was called, even if another has
+   * been opened by the time it runs (see `onOpenVault`). That one may be the
+   * same folder opened again, so before the write settles, the open vault and
+   * any that is about to take over read what it wrote. A `read()` after an
+   * awaited write then has it.
    */
-  async write(fn) {
-    return this.serialize(async () => {
-      const vault = this.requireVault();
+  write(fn) {
+    return this.onOpenVault(async (vault) => {
       await vault.load();
-      return fn(vault);
+      try {
+        return await fn(vault);
+      } finally {
+        this.writesDone++;
+        for (const other of /* @__PURE__ */ new Set([...this.arriving, this.vault])) {
+          if (other && other !== vault) await this.catchUp(other).catch(() => void 0);
+        }
+      }
     });
   }
   /**
@@ -27435,7 +27886,7 @@ var VaultService = class extends import_node_events.EventEmitter {
   // ------------------------------------------------------------- scratch
   /** Read from disk, queued so it never lands in the middle of a write. */
   listScratch() {
-    return this.serialize(() => this.requireVault().listScratch());
+    return this.onOpenVault((v) => v.listScratch());
   }
   addScratch(text) {
     return this.write((v) => v.addScratch(text));
@@ -27447,7 +27898,7 @@ var VaultService = class extends import_node_events.EventEmitter {
     return this.write((v) => v.removeScratch(id));
   }
   listTrashedScratch() {
-    return this.serialize(() => this.requireVault().listTrashedScratch());
+    return this.onOpenVault((v) => v.listTrashedScratch());
   }
   /** One commit: the item is written, then the note goes to the trash unless `keep`. */
   promoteScratch(id, input2, keep) {
