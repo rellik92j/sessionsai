@@ -840,12 +840,21 @@ test('a typed command may reach another script unless every file by its name is 
 
 const otherScript = { ...script, other: true };
 
-test('through a script that may add quotes of its own only one word, or fixed text, goes on the line, and no message (SA-565)', () => {
-  // The texts that ran a command through one, plain ones with a space, and one word, which would get one (SA-586).
-  for (const text of ['a NEQ b echo HIT', 'x ) else echo HIT', 'x (echo) y', 'x ; echo HIT', 'Go on, please.', 'go on', 'a\u00a0b', 'a)b', 'next', "it's", 'NEQ', 'v1.2_b', '2', 'ok.', ' ']) {
+test('through a script that may add quotes of its own only one word, or fixed text, goes on the line (SA-565)', () => {
+  // The texts that ran a command through one, and plain ones with a space.
+  for (const text of ['a NEQ b echo HIT', 'x ) else echo HIT', 'x (echo) y', 'x ; echo HIT', 'Go on, please.', 'go on', 'a\u00a0b', ' ']) {
     assert.equal(scriptMessageNeedsFile(otherScript, text), true, text);
   }
-  assert.equal(scriptMessageNeedsFile(otherScript, ''), false, 'no message at all is no file either (New Claude Code Session)');
+  assert.equal(scriptMessageNeedsFile(otherScript, 'a)b'), true, 'what goes in a file for any script still does');
+  // One that could be a command's name would get a space after it, so it goes in a file too (SA-586).
+  for (const text of ['next', 'continue', 'NEQ', 'setup-token', 'a-b']) {
+    assert.equal(scriptMessageNeedsFile(otherScript, text), true, text);
+  }
+  // Any other with no space stays as it was typed. No message at all is no file either (New Claude Code Session).
+  for (const text of ['', '2', 'ok.', 'why?', "it's", 'v1.2_b', 'caf\u00e9', '\u7d9a\u3051\u3066\u304f\u3060\u3055\u3044']) {
+    assert.equal(scriptMessageNeedsFile(otherScript, text), false, text);
+    assert.deepEqual(claudeShell(otherScript, claudeResumeArgs('id', {}, text), 'win32').shellArgs, ['--resume', 'id', text]);
+  }
   // A name is one word with what a word keeps.
   const names = {
     'Continued: Fix the login': 'Continued-Fix-the-login',
@@ -971,9 +980,16 @@ test('through scripts that add quotes of their own, no message, name or agent fo
       claudeShell(command, resumed);
       const { hit, args } = run(resumed);
       assert.equal(hit, false, name);
-      // The others stop at any text with a space, or split it, whatever it says.
+      // The others stop at any text with a space, or split it, whatever it says (SA-599).
       if (name === 'set') {
         assert.deepEqual(args, resumed);
+      }
+      // So a message that can go on the line as it is does, and all of them take it (SA-586).
+      for (const text of ['2', 'ok.', '\u7d9a\u3051\u3066\u304f\u3060\u3055\u3044']) {
+        assert.equal(scriptMessageNeedsFile(command, text), false);
+        const plain = claudeResumeArgs('id', {}, text);
+        claudeShell(command, plain);
+        assert.deepEqual(run(plain), { hit: false, args: plain }, `${name}: ${text}`);
       }
     }
   } finally {

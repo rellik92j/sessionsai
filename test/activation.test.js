@@ -15303,7 +15303,7 @@ test('through a script, a path of SessionsAI\'s own with a bracket and no space 
   }
 });
 
-test('through a script that adds quotes of its own, Send and Continue put only fixed text on the line, or one word for Copilot CLI (SA-565)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+test('through a script that adds quotes of its own, Send and Continue put one word or fixed text on the line, for both tools (SA-565)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
   const { quotingShims, npmNodeShim } = require('./helpers/cmdShims');
   const f = vaultFlagFixture('claude-sessions-quoting-', 'storage');
   const undoTmp = useTmpDir(f.tmp);
@@ -15347,9 +15347,18 @@ test('through a script that adds quotes of its own, Send and Continue put only f
     assert.equal(r.t.shellArgs[r.t.shellArgs.indexOf('--name') + 1], 'Continued-A-Claude-Code-session');
     state.infos.length = 0;
 
-    // Every message is in a file: one word (SA-586) and one that starts with a dash (SA-553) too. What the line has instead
-    // is several words and starts with no dash, so it needs no space and no "--".
-    for (const message of [text, 'update', 'next', '2', '--continue', '- one\n- two']) {
+    // One word stays on the line when it can go there as it was typed.
+    const handedOff = written();
+    for (const message of ['2', 'ok.', "it's"]) {
+      r = await run(send('claude', message));
+      assert.deepEqual(r.t.shellArgs, ['--resume', f.CLAUDE_ID, message]);
+    }
+    assert.equal(written(), handedOff);
+    assert.deepEqual(state.infos, []);
+
+    // Any other message is in a file: one that could be a command's name (SA-586) and one that starts with a dash (SA-553)
+    // too. What the line has instead is several words and starts with no dash, so it needs no space and no "--".
+    for (const message of [text, 'update', 'next', '--continue', '- one\n- two']) {
       r = await run(send('claude', message));
       assert.deepEqual([r.t.shellArgs[0], ...r.t.shellArgs.slice(2, -1)], ['--add-dir', '--resume', f.CLAUDE_ID]);
       const own = path.join(r.t.shellArgs[1], 'message.md');
@@ -15391,7 +15400,8 @@ test('through a script that adds quotes of its own, Send and Continue put only f
         assert.match(state.errors.pop(), why);
       }
     }
-    assert.ok((await run(send('copilot-cli', 'next'))).t, 'one word needs no file for Copilot CLI');
+    assert.ok((await run(send('claude', '2'))).t, 'a message that stays on the line needs no file');
+    assert.ok((await run(send('copilot-cli', 'next'))).t, 'nor does one word for Copilot CLI');
     assert.deepEqual(fs.readdirSync(odd), []);
 
     // A script npm writes keeps its line: the message, the name and that folder as before.

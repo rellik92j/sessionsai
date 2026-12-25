@@ -152,8 +152,8 @@ export function claudeStartArgs(overrides: Overrides, lead: readonly string[] = 
   return [...lead, ...sessionIdArgs(sessionId), ...claudeOverrideArgs(overrides)];
 }
 
-/** A message that could be the name of one of Claude Code's own commands. */
-const COMMAND_LIKE = /^[a-z][\w-]*$/i;
+/** Whether `message` could be the name of one of Claude Code's own commands. */
+export const isCommandLike = (message: string): boolean => /^[a-z][\w-]*$/i.test(message);
 
 /**
  * `message` as it goes last on Claude Code's command line. Checked with 2.1.357.
@@ -164,7 +164,7 @@ const COMMAND_LIKE = /^[a-z][\w-]*$/i;
  *   to match exactly, so a space goes after it, which stays in the message Claude Code gets (SA-586). The names change
  *   between versions, so every message that could be one gets the space.
  */
-const messageArgs = (message: string) => (message.startsWith('-') ? ['--', message] : [COMMAND_LIKE.test(message) ? `${message} ` : message]);
+const messageArgs = (message: string) => (message.startsWith('-') ? ['--', message] : [isCommandLike(message) ? `${message} ` : message]);
 
 /** Arguments that start a new Claude Code session named `name` with `prompt` as its first message. */
 export function claudeNewSessionArgs(overrides: Overrides, name: string, prompt: string, lead: readonly string[] = [], sessionId?: string): string[] {

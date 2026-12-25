@@ -1,4 +1,5 @@
 import * as path from 'path';
+import { isCommandLike } from './agents';
 import { ACTS_BARE, actsInOtherScript, characterNeedsFile, copilotMessageNeedsFile, oneWordName, SESSION_NAME_MAX, shownCharacter, unsafeShellPath } from './copilotChat';
 
 /** What terminalCommandParts looks at: the platform, the PATH, and whether a path is a file. */
@@ -538,20 +539,23 @@ export function unsafeInScript(arg: string, held?: 'word' | 'path'): string | un
 
 /**
  * Whether `message` must go in a file for this start: only a script's command line cannot carry every message. For a
- * script marked `other` every message does, and only no message (`''`) does not. One with a space could act there
- * (SA-565), and claudeResumeArgs puts a space after a single word, so that it isn't read as a command (SA-586). The `--` it
- * puts before one that starts with `-` is for Claude Code, but such a script may look at the text itself and act on a
- * `--continue`, or add options that `--` would switch off (SA-553). The text that names the file is several words and must
- * not start with `-`.
+ * script marked `other`, a message with a space does, since it could act there (SA-565), and so does each one that
+ * claudeResumeArgs would not put on the line as it is:
+ * - One that could be a command's name gets a space after it, so that Claude Code doesn't run the command (SA-586).
+ * - One that starts with `-` gets a `--` before it. That is for Claude Code, but such a script may look at the text itself
+ *   and act on a `--continue`, or add options that `--` would switch off (SA-553).
+ *
+ * The text that names the file is several words and must not start with `-`. Some of these scripts can't take it (SA-599),
+ * so any other message, such as `2` or `ok.`, stays on the line.
  */
 export function scriptMessageNeedsFile(command: ClaudeCommand, message: string): boolean {
   if (command.kind !== 'script') {
     return false;
   }
-  if (command.other) {
-    return message !== '';
+  if (command.other && (message.startsWith('-') || isCommandLike(message))) {
+    return true;
   }
-  return copilotMessageNeedsFile(message, true) || unsafeInScript(message) !== undefined;
+  return copilotMessageNeedsFile(message, true, command.other) || unsafeInScript(message) !== undefined;
 }
 
 /**
