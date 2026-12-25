@@ -762,6 +762,7 @@ function costLog(log) {
 
 const LIVE_PROMPT = 'E2E transcript live update';
 const SHORTER_PROMPT = 'E2E transcript in a tab that gets shorter';
+const GROWING_PROMPT = 'E2E transcript whose last reply grows';
 const BRANCH_PROMPT = 'E2E transcript other branch';
 
 function liveLog(log) {
@@ -2717,6 +2718,131 @@ export default {
         await waitFor('the page to follow the new message', async () => (await fromBottom(ctx)) <= 80);
         assert(!(await (await page(ctx)).$eval('#jump', (b) => b.classList.contains('has-new'))), 'no dot while following along');
         assert(await (await page(ctx)).evaluate(() => window.__e2eKept === true), 'still the same page');
+      },
+    },
+    {
+      name: 'transcript-end-kept-as-reply-grows',
+      prompt: GROWING_PROMPT,
+      log: (info) =>
+        logOf(info, (log) => {
+          zoomLog(GROWING_PROMPT)(log);
+          runCall(log, 260);
+          log.text(320, 'The checker is done.');
+        }),
+      files: runFiles,
+      async run(ctx) {
+        await openTranscript(ctx);
+        const log = logs.get(ctx.id);
+        let shown = () => page(ctx);
+        const onPage = async (fn, arg) => (await shown()).evaluate(fn, arg);
+        const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+        const place = () =>
+          onPage(() => {
+            const b = document.body;
+            return { top: Math.round(b.scrollTop), gap: Math.round(b.scrollHeight - b.scrollTop - b.clientHeight), height: b.scrollHeight, msgs: document.querySelectorAll('.conversation .msg').length };
+          });
+        const scrollUp = async (by) => {
+          await onPage((by) => (document.body.scrollTop = document.body.scrollHeight - document.body.clientHeight - by), by);
+          await pause(200);
+        };
+        /** Runs `append`, waits until `words` are on the page, and gives where it was and is. */
+        const grown = async (words, append) => {
+          const before = await place();
+          append();
+          await waitFor(`"${words}" to appear`, () => onPage((words) => document.querySelector('.conversation').textContent.includes(words), words), 20_000);
+          await pause(300);
+          return { before, now: await place() };
+        };
+        /** The session's log with one more record, `add`ed to it, as Claude Code writes them during a turn. */
+        const more = (words, add) =>
+          grown(words, () => {
+            const from = log.lines.length;
+            add();
+            log.flush(ctx.s, from);
+          });
+        const sameMessage = (r, what) => assert(r.now.msgs === r.before.msgs && r.now.height > r.before.height, `${what} did not grow the last message, so this proves nothing: ${JSON.stringify(r)}`);
+
+        // At its end, the page stays there through one long record.
+        await scrollUp(0);
+        const long = await more('The long part ends here.', () => log.text(330, `${filler(12)}\n\nThe long part ends here.`));
+        sameMessage(long, 'the long record');
+        assert(long.now.height > long.before.height + 80, `the long record is not over 80 px, so this proves nothing: ${JSON.stringify(long)}`);
+        assert(long.now.gap <= 2, `a long record left the page ${long.now.gap} px from its end: ${JSON.stringify(long)}`);
+
+        // And through several short ones, a tool call among them, which together are more than the 80 px.
+        await scrollUp(0);
+        const start = await place();
+        for (let i = 1; i <= 5; i++) {
+          const words = `Short part ${i} of the reply.`;
+          const r = await more(words, () => {
+            if (i === 3) log.result(341, log.tool(340, 'Bash', { command: 'npm run list', description: 'List the parts' }), 'part 1');
+            log.text(340 + i, words);
+          });
+          sameMessage(r, `short record ${i}`);
+          assert(r.now.gap <= 2, `short record ${i} left the page ${r.now.gap} px from its end: ${JSON.stringify(r)}`);
+        }
+        const last = await place();
+        assert(last.height > start.height + 80, `the short records are not over 80 px, so this proves nothing: ${JSON.stringify({ start, last })}`);
+
+        // A new message after them is followed too.
+        const next = await more('An answer in a new message.', () => {
+          log.user(350, 'One more question.');
+          log.text(355, 'An answer in a new message.');
+        });
+        assert(next.now.msgs > next.before.msgs && next.now.gap <= 2, `a new message was not followed: ${JSON.stringify(next)}`);
+        assert(!(await onPage(() => document.getElementById('jump').classList.contains('has-new'))), 'no new-messages dot while following along');
+
+        // A header that gets taller is no growth of the conversation: a reader a little up from the end stays there.
+        await scrollUp(40);
+        const under = await place();
+        await onPage(() => {
+          const heroStats = `${document.getElementById('hero-stats').innerHTML}<p>One more row.</p>`;
+          window.dispatchEvent(new MessageEvent('message', { data: { type: 'update', heroStats } }));
+        });
+        await pause(300);
+        const taller = await place();
+        assert(taller.height > under.height, `the header did not get taller, so this proves nothing: ${JSON.stringify({ under, taller })}`);
+        assert(Math.abs(taller.gap - under.gap) <= 1, `a taller header moved a reader ${under.gap} px from the end: ${JSON.stringify({ under, taller })}`);
+
+        // Scrolled up, the reader is not moved: well up the page, and just past what counts as its end, in the message that
+        // grows.
+        await more('The last message is tall now.', () => log.text(360, `${filler(20)}\n\nThe last message is tall now.`));
+        for (const back of [1500, 150]) {
+          await scrollUp(back);
+          const words = `Written with the reader ${back} px up.`;
+          const r = await more(words, () => log.text(370, `${filler(5)}\n\n${words}`));
+          sameMessage(r, 'the record');
+          assert(r.now.top === r.before.top, `a growing reply moved a reader ${back} px from the end: ${JSON.stringify(r)}`);
+        }
+
+        // A subagent run's tab, where the whole run is one reply, does the same.
+        await (await page(ctx)).click(`.conversation .subagent-open[data-arg="${AGENT}"]`);
+        shown = () => frameWith(ctx.page, 'body.subagent-run', 'the subagent run');
+        const runLog = path.join(path.dirname(logPath(ctx.s, ctx.id)), ctx.id, 'subagents', `agent-${AGENT}.jsonl`);
+        let n = 2;
+        const runMore = (words) =>
+          grown(words, () => {
+            n++;
+            appendFileSync(runLog, JSON.stringify({
+              isSidechain: true,
+              agentId: AGENT,
+              sessionId: ctx.id,
+              cwd: log.cwd,
+              uuid: `${AGENT}-${n}`,
+              timestamp: new Date(Date.now() - 29 * 3600 * 1000 + n * 1000).toISOString(),
+              type: 'assistant',
+              message: { id: `msg_e2e_run${n}`, type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: `${filler(20)}\n\n${words}` }], usage: { input_tokens: 500, output_tokens: 40 } },
+            }) + '\n');
+          });
+        await waitFor("the run's reply", () => onPage(() => document.querySelector('.conversation').textContent.includes('Checked every item')));
+        await scrollUp(0);
+        const run = await runMore('The run goes on.');
+        sameMessage(run, "the run's record");
+        assert(run.now.gap <= 2, `the run's tab was left ${run.now.gap} px from its end: ${JSON.stringify(run)}`);
+        await scrollUp(150);
+        const runUp = await runMore('The run goes on again.');
+        sameMessage(runUp, "the run's next record");
+        assert(runUp.now.top === runUp.before.top, `the growing run moved a reader 150 px from its end: ${JSON.stringify(runUp)}`);
       },
     },
     {
