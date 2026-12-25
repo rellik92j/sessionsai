@@ -7899,6 +7899,59 @@ const SCENARIOS = [
         await (await transcript(ctx)).focus('#composer-input');
         const last = await after('The last of it.', () => says('The last of it.'));
         assert(last.now.gap <= 2, `with the keyboard in the message box the page was left ${last.now.gap} px from its end: ${JSON.stringify(last)}`);
+
+        // Held short for the choice again, by a new message. The message box growing as the user types, and the header
+        // above, end no hold: the page is then over 80 px from its end, and the next message is still followed.
+        const asks = (words) => () => {
+          record('user', { role: 'user', content: 'And another question.' });
+          says(words);
+        };
+        /** With the choice in view, one new message holds the page short; then the keyboard goes to the message box. */
+        const heldBy = async (words) => {
+          await (await transcript(ctx)).focus(`${ASK_CARD} .ask-q[data-q="0"] input[data-ask-option]`);
+          const at = await look();
+          await onPage((by) => (document.body.scrollTop -= by), at.room[0] + 12 - at.at[0]);
+          await pause(300);
+          const r = await after(words, asks(words));
+          stays(r, 'a new message');
+          assert(r.now.gap > 2, `the page was not held short, so this proves nothing: ${JSON.stringify(r)}`);
+          await (await transcript(ctx)).focus('#composer-input');
+          return r.now;
+        };
+        const followed = async (words, what) => {
+          const r = await after(words, asks(words));
+          assert(r.before.gap > 80, `${what} did not put the page over 80 px from its end, so this proves nothing: ${JSON.stringify(r)}`);
+          assert(r.now.gap <= 2, `after ${what} a new message was not followed: ${JSON.stringify(r)}`);
+        };
+        const types = async (lines) => {
+          for (let i = 0; i < lines; i++) {
+            await ctx.page.keyboard.type('A line');
+            await ctx.page.keyboard.press('Shift+Enter');
+          }
+          await pause(300);
+        };
+        await heldBy('A second new message.');
+        await types(3);
+        await followed('A third new message.', 'three lines in the message box');
+
+        await onPage(() => {
+          const input = document.getElementById('composer-input');
+          input.value = '';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await pause(300);
+        const held = await heldBy('A fourth new message.');
+        for (const rows of [1, 2]) {
+          await onPage((rows) => {
+            const heroStats = `${document.getElementById('hero-stats').innerHTML}${'<p>One more row.</p>'.repeat(rows)}`;
+            window.dispatchEvent(new MessageEvent('message', { data: { type: 'update', heroStats } }));
+          }, rows);
+          await pause(300);
+        }
+        const taller = await look();
+        assert(taller.height > held.height, `the header did not get taller, so this proves nothing: ${JSON.stringify({ held, taller })}`);
+        await types(3);
+        await followed('A fifth new message.', 'a taller header and three lines in the message box');
       } finally {
         await ctx.app.evaluate(({ BrowserWindow }, was) => {
           const win = BrowserWindow.getAllWindows()[0];

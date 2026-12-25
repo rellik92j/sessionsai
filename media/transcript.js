@@ -44,12 +44,27 @@
   const fromBottom = () => pageHeight() - (pageTop() + pageView());
   /** Whether the page was at its end before its tab changed size, kept by noteEnd (below). */
   let atEnd = false;
-  /** Where the page was left short of its end, to keep a card's focused control in view; else null. */
+  /** Where the page was left short of its end, to keep a card's focused control in view (a holdPlace); else null. */
   let heldShort = null;
-  /** Whether new messages scroll into view, asked before they are drawn. */
-  const followsEnd = () => fromBottom() <= AT_BOTTOM || (!!heldShort && heldShort.top === pageTop());
   /**
-   * Brings the end into view after something was drawn, still short of it for that control while a size change left it so.
+   * What a hold is compared by: how far the page is scrolled, where the conversation starts on it (below the header),
+   * and how tall the conversation and the chat's pending part are together. The message box is in none of them: it gets
+   * taller as the user types, and moves nothing the reader is looking at.
+   */
+  function holdPlace() {
+    const talk = document.querySelector('.conversation')?.getBoundingClientRect();
+    const live = document.getElementById('chat-live')?.getBoundingClientRect();
+    const top = pageTop();
+    return { top, start: top + (talk?.top ?? 0), height: (talk?.height ?? 0) + (live?.height ?? 0) };
+  }
+  /** Whether the header above changed height since the hold and the browser scrolled the page along with it. */
+  const carriedByHeader = (now) => Math.abs(now.start - heldShort.start) >= 1 && Math.abs(now.top - heldShort.top - (now.start - heldShort.start)) < 1;
+  /** Whether the reader has not scrolled since the page was held short. */
+  const heldThere = (now) => !!heldShort && (now.top === heldShort.top || carriedByHeader(now));
+  /** Whether new messages scroll into view, asked before they are drawn. */
+  const followsEnd = () => fromBottom() <= AT_BOTTOM || heldThere(holdPlace());
+  /**
+   * Brings the end into view after something was drawn, still short of it for that control while the page is held so.
    * `keep`: short of it for that control in any case.
    */
   function followToEnd(keep = false) {
@@ -3026,9 +3041,15 @@
   const noteEnd = () => {
     if (tabSize() !== sizeSeen) return;
     const now = measure();
-    if (heldShort && (heldShort.top !== now.top || heldShort.height !== now.height)) heldShort = null;
     if (heldShort) {
-      // Still where the size change put it: at its end, as far as the reader is concerned.
+      // The reader's own scroll ends a hold, and so does the conversation or the pending part growing or shrinking. The
+      // message box or the header doesn't.
+      const place = holdPlace();
+      if (!heldThere(place) || Math.abs(place.height - heldShort.height) >= 1) heldShort = null;
+      else if (carriedByHeader(place)) heldShort = place;
+    }
+    if (heldShort) {
+      // Still where it was held: at its end, as far as the reader is concerned.
     } else if (now.top !== seen.top || now.height !== seen.height) {
       atEnd = now.gap <= AT_BOTTOM;
     }
@@ -3081,7 +3102,7 @@
     const by = el?.getClientRects().length ? el.getBoundingClientRect().top - clearView().top : 0;
     if (by >= 0) return;
     scrollPageBy(by);
-    heldShort = { top: pageTop(), height: pageHeight() };
+    heldShort = holdPlace();
   }
   // Content that grows or shrinks (a tool's output opened, an image drawn) moves the end without a scroll.
   const drawn = new ResizeObserver(noteEnd);
