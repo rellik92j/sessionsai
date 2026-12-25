@@ -187,7 +187,8 @@ const isObject = (v: unknown): v is Json => !!v && typeof v === 'object' && !Arr
 /**
  * `.claude/settings.json` and `.claude/settings.local.json` as one settings object, for `--settings` (which takes one):
  * lists are joined (hooks per event, permission rules), objects merged key by key, and for anything else the local
- * file's value wins, as in Claude Code's own merge. Undefined when neither file has anything.
+ * file's value wins, as in Claude Code's own merge. Undefined when neither file has anything. The keys come from files, so
+ * none is assigned: a `__proto__` stays a key like any other, and sets no prototype.
  */
 export function mergeSettings(shared: unknown, local: unknown): Json | undefined {
   const merge = (a: unknown, b: unknown): unknown => {
@@ -195,11 +196,11 @@ export function mergeSettings(shared: unknown, local: unknown): Json | undefined
       return [...a, ...b];
     }
     if (isObject(a) && isObject(b)) {
-      const out: Json = { ...a };
+      const out = new Map(Object.entries(a));
       for (const [k, v] of Object.entries(b)) {
-        out[k] = k in out ? merge(out[k], v) : v;
+        out.set(k, out.has(k) ? merge(out.get(k), v) : v);
       }
-      return out;
+      return Object.fromEntries(out);
     }
     return b === undefined ? a : b;
   };

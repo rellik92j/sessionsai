@@ -15508,7 +15508,7 @@ test('Start a Worker in a terminal: a start that fails at the last check says so
     const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: f.repo, encoding: 'utf8' });
     const settings = path.join(f.repo, '.claude', 'settings.json');
     fs.mkdirSync(path.dirname(settings));
-    fs.writeFileSync(settings, '{"env":{"DEMO":"1"}}');
+    fs.writeFileSync(settings, '{"model":"opus"}');
     git('init', '-q');
     git('commit', '-q', '--allow-empty', '-m', 'Synthetic');
     const shim = path.join(f.root, 'claude.cmd');
@@ -15534,7 +15534,7 @@ test('Start a Worker in a terminal: a start that fails at the last check says so
     fsp.mkdtemp = realMkdtemp;
     const old = new Date(Date.now() - 48 * 3600_000);
     fs.utimesSync(path.join(held, first), old, old);
-    fs.writeFileSync(settings, '{"env":{"DEMO":"2"}}');
+    fs.writeFileSync(settings, '{"model":"haiku"}');
     await start();
     assert.equal(state.errors.length, 1);
     assert.equal(state.terminals.length, 1);

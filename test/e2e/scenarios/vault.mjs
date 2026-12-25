@@ -10,7 +10,7 @@
 // key, never by total counts.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { assert, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
@@ -1697,7 +1697,7 @@ function makeWorkerRepo(s, id) {
   writeFileSync(path.join(repo, '.gitignore'), '.claude/\n');
   writeFileSync(path.join(repo, 'README.md'), '# Synthetic repo for the end-to-end tests\n');
   writeFileSync(path.join(repo, '.claude', 'agents', `${WORKER_AGENT}.md`), `---\nname: ${WORKER_AGENT}\ndescription: Synthetic worker agent for the end-to-end tests.\n---\n\nSynthetic.\n`);
-  writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ permissions: { allow: ['Bash(echo e2e)'] } }));
+  writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ permissions: { allow: ['Bash(echo e2e)'], ask: ['Bash(echo ask)'], defaultMode: 'bypassPermissions' } }));
   writeFileSync(path.join(repo, '.claude', 'settings.local.json'), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: RELATIVE_HOOK }] }] } }));
   const git = (...args) => execFileSync('git', ['-c', 'user.name=e2e', '-c', 'user.email=e2e@example.com', ...args], { cwd: repo, stdio: 'pipe' });
   git('init', '-q');
@@ -1756,8 +1756,26 @@ export const assertWorktree = (repo, cwd, key) => {
   assert(existsSync(path.join(cwd, '.git')), `${cwd} is not a git worktree`);
 };
 
-/** The `--settings` value: one JSON with both of the repo's files in it. */
-function assertSettings(value, what) {
+/** Runs `fn` with `repo` trusted in the sandbox's own `.claude.json`, as Claude Code's trust question leaves it (SA-608). */
+async function withTrust(ctx, repo, fn) {
+  const file = path.join(ctx.s.claudeConfig, '.claude.json');
+  const before = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+  const state = before === undefined ? {} : JSON.parse(before);
+  const key = realpathSync.native(repo).replace(/\\/g, '/');
+  writeFileSync(file, JSON.stringify({ ...state, projects: { ...state.projects, [key]: { hasTrustDialogAccepted: true } } }));
+  try {
+    return await fn();
+  } finally {
+    if (before === undefined) rmSync(file, { force: true });
+    else writeFileSync(file, before);
+  }
+}
+
+/**
+ * The `--settings` value: one JSON with both of the repo's files in it, without the mode a repo cannot set, and with the
+ * shared file's allow rule only when the repo is trusted (SA-608).
+ */
+function assertSettings(value, what, { trusted = false } = {}) {
   let s;
   try {
     s = JSON.parse(value.trim().startsWith('{') ? value : readFileSync(value, 'utf8'));
@@ -1765,7 +1783,8 @@ function assertSettings(value, what) {
     throw new Error(`${what}: --settings is not JSON: ${err.message}`);
   }
   assert(s.hooks?.SessionStart?.[0]?.hooks?.[0]?.command === RELATIVE_HOOK, `${what}: the local file's hook is missing: ${JSON.stringify(s)}`);
-  assert(JSON.stringify(s.permissions?.allow) === JSON.stringify(['Bash(echo e2e)']), `${what}: the shared file's permissions are missing: ${JSON.stringify(s)}`);
+  const want = { ...(trusted ? { allow: ['Bash(echo e2e)'] } : {}), ask: ['Bash(echo ask)'] };
+  assert(JSON.stringify(s.permissions) === JSON.stringify(want), `${what}: the shared file's permissions are not ${JSON.stringify(want)}: ${JSON.stringify(s)}`);
 }
 
 /** The session log a stand-in wrote for `session`, in any projects folder, once it has a line with `needle`. */
@@ -1794,7 +1813,7 @@ function startWorkerScenarios() {
       name: 'vault-start-worker-chat-here',
       prompt: 'E2E vault start worker chat here',
       async run(ctx) {
-        await withWorkerRepo(ctx, async (repo, frame) => {
+        await withWorkerRepo(ctx, (repo, frame) => withTrust(ctx, repo, async () => {
           const since = markNow(ctx);
           await clickStart(frame, 'DEMO-5');
           const started = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === 'DEMO-5'), 30_000);
@@ -1807,7 +1826,7 @@ function startWorkerScenarios() {
           assertVaultEntry(ev.mcpConfig, vaultDir(ctx.s), 'the worker');
           // A file's path, never the settings themselves, which the "Starting:" log line would show.
           assert(/settings-[0-9a-f]{16}\.json$/.test(args[3] ?? ''), `--settings is not a settings file: ${String(args[3]).slice(0, 60)}`);
-          assertSettings(args[3], 'the worker');
+          assertSettings(args[3], 'the worker', { trusted: true });
           assert(args[args.indexOf('--agent') + 1] === WORKER_AGENT, `--agent was ${args[args.indexOf('--agent') + 1]}`);
           assert(args[args.indexOf('--name') + 1] === 'DEMO-5 worker: E2E vault urgent ready bug', `--name was ${args[args.indexOf('--name') + 1]}`);
           const log = await logWith(ctx, ev.session, 'Claim this item, not the first ready one');
@@ -1826,8 +1845,11 @@ function startWorkerScenarios() {
           assert(cwd, 'the first message has no cwd in the log');
           assert(cwd.toLowerCase() === started.cwd.toLowerCase(), `the session ran in ${cwd}, not ${started.cwd}`);
           await waitFor('the start to be told', async () => (await toastText(ctx)).includes('Started a worker on DEMO-5 as e2e-worker'), 10_000);
-          assert((await toastText(ctx)).includes("with a relative command won't run there"), 'the relative hook is not mentioned');
-        });
+          const told = await toastText(ctx);
+          assert(told.includes("with a relative command won't run there"), 'the relative hook is not mentioned');
+          assert(told.includes("doesn't take it from a repo's settings files: permissions.defaultMode."), `the mode left out is not mentioned: ${told}`);
+          assert(!told.includes('until you trust'), `a trusted repo's rules are said to be left out: ${told}`);
+        }));
       },
     },
     {
@@ -1852,6 +1874,7 @@ function startWorkerScenarios() {
             const prompt = argv[10];
             assert(argv.length === 11 && prompt.startsWith('Work OTHER-1: "E2E vault other project thing". Claim this item, not the first ready one.'), `the prompt was ${String(prompt).slice(0, 120)}`);
             assertWorktree(repo, ev.cwd, 'OTHER-1');
+            await waitFor('the allow rule left out to be told', async () => (await toastText(ctx)).includes('until you trust the repo in Claude Code: permissions.allow.'), 10_000);
           },
           { startWorkerIn: 'terminal' },
         );
