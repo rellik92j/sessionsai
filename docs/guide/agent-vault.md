@@ -15,7 +15,7 @@ If you have no agent vault yet, SessionsAI can create one. Click **Create Agent 
 
 The new vault has the project and a `PROTOCOL.md`: the rules agents follow in the vault, such as how to claim an item and what to write before they stop. That file is yours. Change it to fit how you work; SessionsAI never writes to it again.
 
-SessionsAI then sets `claudeSessions.agentVault.folder` to the vault, and offers to give it to the sessions it starts. Click **Turn On** to do that. It is the same as step 2 of [Turning it on](#turning-it-on), and nothing is turned on without the click.
+SessionsAI then sets `claudeSessions.agentVault.folder` to the vault, and offers to give it to the sessions it starts. Click **Turn On** to do that. It is the same as step 2 of [Turning it on](#turning-it-on), and nothing is turned on without the click. It also offers to [add agents to a repo](#adding-agents-to-a-repo).
 
 ### The vault's history
 
@@ -32,6 +32,60 @@ SessionsAI changes nothing in these, and lets you pick another folder:
 - **A vault with no `PROTOCOL.md`**, since it may be your personal vault, and a folder inside another vault.
 
 If Git itself started VS Code, such as to write a commit message, SessionsAI may refuse to create a vault at all, since Git would then use that repository for it. Close VS Code, open it yourself, and try again. A vault you already have still works then, and its changes go only to its own repository.
+
+## Adding agents to a repo
+
+With a vault, you still need agents that know how to work from it. **SessionsAI: Add Agents to a Repo…** writes three [Claude Code agents](https://code.claude.com/docs/en/sub-agents) into a repo's `.claude/agents/` folder:
+
+| Agent | What it does |
+|---|---|
+| `orchestrator` | Plans the work as items, starts workers and reviewers when you say so, checks what comes back, and asks you before it merges. It writes no code. |
+| `worker` | Claims one item, builds it on a branch of its own, and stops at an open pull request. |
+| `reviewer` | Checks a finished item's changes and tests, and writes a verdict on the item. It changes no code. |
+
+They are for Claude Code only. Run the command from the Command Palette or the Agent Vault view's **…** menu, both once a vault folder is set, or click **Add Agents…** in the message after you create a vault.
+
+1. **Pick the project** the agents will work on, if the vault has more than one.
+2. **Pick the repo.** A folder inside a repo, or a worktree of it, stands for the repo's main checkout.
+3. **Check the base branch**, which workers start from and their pull requests go into, **and the test command.** Leave the test command empty to have the agents look in the repo's own instructions.
+4. **Check the list of files, and click Add.** Nothing is written before that. The list also says whether Git will track the files, and what else to know about this repo.
+
+A file that is already there is never written over. For a fresh copy, rename or delete the file and run the command again. The files are yours: change them to fit how you work.
+
+SessionsAI then offers to use the new worker for that project. The button saves the repo and the agent in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for them.
+
+**Commit them, or keep them to yourself.** Everyone who has the repo gets committed agents, along with your project's key. A repo that already has agents in Git needs these committed too before a worker can start as one of them (see [Starting a worker on an item](#starting-a-worker-on-an-item)).
+
+**To plan and hand out work**, [start a new Claude Code session](continuing-sessions.md#start-a-new-session) in the repo and pick the `orchestrator` agent. It needs the vault too, so [turn that on](#turning-it-on) first.
+
+**Without a GitHub remote, or without the GitHub CLI (`gh`)**, a worker stops at a commit on its own branch and names it in its handoff. The orchestrator then gives you the commands to merge it.
+
+SessionsAI refuses a folder that is in no Git repository, a repo with no commit yet, a repo whose `.git` folder is bare and whose checkouts are all worktrees, a vault's folder, your own `~/.claude` folder, and a repo whose `.claude` or `.claude/agents` is a link to somewhere else.
+
+### What keeps the agents from merging by themselves
+
+The worker and the reviewer are told never to merge, release or publish. The orchestrator is told to merge only after your yes to that very change, and never to release or publish. Those are instructions, and nothing fully enforces them. What else helps:
+
+- **The permission mode.** In **Ask me** and **Accept edits**, Claude Code asks before it runs a command such as `gh pr merge`, unless one of your rules allows it. In **Auto**, its own check decides, and you may not be asked.
+- **Rules that always ask.** Claude Code asks about a command that an `ask` rule matches, in every permission mode. Add rules such as these to the repo's `.claude/settings.json`, or to `.claude/settings.local.json` to keep them to yourself. Add one for each way your repo publishes:
+
+  ```json
+  {
+    "permissions": {
+      "ask": [
+        "Bash(gh pr merge *)",
+        "Bash(gh release create *)",
+        "Bash(npm publish *)",
+        "PowerShell(gh pr merge *)",
+        "PowerShell(gh release create *)",
+        "PowerShell(npm publish *)"
+      ]
+    }
+  }
+  ```
+
+  A rule matches the command as it is written, so the same thing written another way, such as inside `sh -c "…"`, gets past it. **Start a Worker** passes these files on to a worker in its own worktree.
+- **Branch protection on GitHub** can require a pull request and passing checks. It can't tell an agent from you, since the agent uses your `gh` login.
 
 ## Turning it on
 
@@ -300,7 +354,7 @@ Only ready items have the button. When you start a worker, SessionsAI reads the 
 
 **The folder.** The worker runs in the repo the item's project works in. SessionsAI takes that from `claudeSessions.agentVault.projects`. A project that isn't in it, or whose folder is gone, is asked for: pick one of the workspace's folders, a folder that sessions on this project's items ran in, or **Choose a folder…**. Afterwards SessionsAI offers **Remember**, which saves the folder, and the agent, for that project.
 
-**The agent.** The session starts as a Claude Code agent (`claude --agent`), picked from the agents in that folder's `.claude/agents/` and your own `~/.claude/agents/`. The list starts on the agent saved for the project, or else on the only agent whose name ends in `worker`. Pick **Default (no agent)** to start with none: the session's first message then gives the full path of the vault's `PROTOCOL.md` and says to follow it. If the vault has no `PROTOCOL.md`, the message names no file. In a terminal on Windows, where `claude` can be a script, see [When `claude` is a script on Windows](continuing-sessions.md#when-claude-is-a-script-on-windows). A folder with no agents starts with no agent and no question.
+**The agent.** The session starts as a Claude Code agent (`claude --agent`), picked from the agents in that folder's `.claude/agents/` and your own `~/.claude/agents/`. The list starts on the agent saved for the project, or else on the only agent whose name ends in `worker`. Pick **Default (no agent)** to start with none: the session's first message then gives the full path of the vault's `PROTOCOL.md` and says to follow it. If the vault has no `PROTOCOL.md`, the message names no file. In a terminal on Windows, where `claude` can be a script, see [When `claude` is a script on Windows](continuing-sessions.md#when-claude-is-a-script-on-windows). A folder with no agents starts with no agent and no question; to add some, see [Adding agents to a repo](#adding-agents-to-a-repo).
 
 **The first message** names the item: claim this item and no other, stop without changing anything if it is already assigned, and work it through to an open pull request.
 

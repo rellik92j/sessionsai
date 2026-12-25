@@ -89,6 +89,8 @@ export interface VaultCreatorDeps {
   /** Loads the bundled `VaultService`. */
   service: () => Service;
   probe: FolderProbe;
+  /** Runs Add Agents to a Repo… (SA-500). */
+  addAgents: () => void;
   log: (line: string) => void;
   /** How long turning on history may take; `HISTORY_WAIT_MS` when left out. */
   historyWaitMs?: number;
@@ -298,26 +300,42 @@ export class VaultCreator {
     }
   }
 
-  /** Says the vault is ready, and offers it to sessions when they don't get one yet. Only the click turns it on. */
+  /**
+   * Says the vault is ready, and offers it to sessions when they don't get one yet, then agents that work from it to a
+   * repo. Only a click does either, and turning it on asks about the agents again.
+   */
   private async offerSessions(root: string): Promise<void> {
-    if (givenToSessions()) {
-      void vscode.window.showInformationMessage(`The agent vault in ${root} is ready. New sessions SessionsAI starts get it.`);
-      return;
-    }
     const ON = 'Turn On';
-    const answer = await vscode.window.showInformationMessage(
-      `The agent vault in ${root} is ready. Give it to the Claude Code and GitHub Copilot CLI sessions SessionsAI starts? In those sessions it replaces any agent-vault server in your own config.`,
-      ON,
-    );
-    if (answer !== ON) {
-      return;
+    const AGENTS = 'Add Agents…';
+    const TO_REPO = 'You can also add agents that work from it to a repo: an orchestrator, a worker and a reviewer.';
+    // A message can stay up for a long time.
+    const stale = () => {
+      if (folderNow() === root) {
+        return false;
+      }
+      void vscode.window.showWarningMessage(`Nothing was done: the agent vault folder setting no longer names ${root}.`);
+      return true;
+    };
+    let ready = `The agent vault in ${root} is ready.`;
+    if (!givenToSessions()) {
+      const answer = await vscode.window.showInformationMessage(
+        `${ready} Give it to the Claude Code and GitHub Copilot CLI sessions SessionsAI starts? In those sessions it replaces any agent-vault server in your own config. ${TO_REPO}`,
+        ON,
+        AGENTS,
+      );
+      if (!answer || stale()) {
+        return;
+      }
+      if (answer === AGENTS) {
+        this.deps.addAgents();
+        return;
+      }
+      await config().update(GIVE_TO_SESSIONS_SETTING, true, vscode.ConfigurationTarget.Global);
+      ready = 'The agent vault is turned on.';
     }
-    if (folderNow() !== root) {
-      // The message can stay up for a long time.
-      void vscode.window.showWarningMessage(`Nothing was turned on: the agent vault folder setting no longer names ${root}.`);
-      return;
+    if ((await vscode.window.showInformationMessage(`${ready} New sessions SessionsAI starts get it. ${TO_REPO}`, AGENTS)) === AGENTS && !stale()) {
+      this.deps.addAgents();
     }
-    await config().update(GIVE_TO_SESSIONS_SETTING, true, vscode.ConfigurationTarget.Global);
   }
 }
 

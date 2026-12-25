@@ -159,6 +159,11 @@
         "category": "SessionsAI"
       },
       {
+        "command": "claudeSessions.vault.addAgents",
+        "title": "Add Agents to a Repo…",
+        "category": "SessionsAI"
+      },
+      {
         "command": "claudeSessions.vault.openItem",
         "title": "Open Agent Vault Item…",
         "category": "SessionsAI"
@@ -421,9 +426,14 @@
           "group": "navigation@0"
         },
         {
+          "command": "claudeSessions.vault.addAgents",
+          "when": "view == claudeSessions.vault && config.claudeSessions.agentVault.folder != ''",
+          "group": "1_workers@1"
+        },
+        {
           "command": "claudeSessions.vault.removeWorkerWorktrees",
           "when": "view == claudeSessions.vault",
-          "group": "1_workers@1"
+          "group": "1_workers@2"
         }
       ],
       "commandPalette": [
@@ -485,6 +495,10 @@
         },
         {
           "command": "claudeSessions.vault.startWorker",
+          "when": "config.claudeSessions.agentVault.folder != ''"
+        },
+        {
+          "command": "claudeSessions.vault.addAgents",
           "when": "config.claudeSessions.agentVault.folder != ''"
         },
         {

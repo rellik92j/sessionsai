@@ -297,7 +297,7 @@ async function typeFilter(frame, text) {
 }
 
 /** The Agent Vault pane's header in the SessionsAI sidebar, and whether it says it is expanded. */
-const vaultHeader = (ctx) => ctx.page.locator('.pane-header', { hasText: 'Agent Vault' }).first();
+export const vaultHeader = (ctx) => ctx.page.locator('.pane-header', { hasText: 'Agent Vault' }).first();
 const vaultExpanded = async (ctx) => (await vaultHeader(ctx).getAttribute('aria-expanded').catch(() => null)) === 'true';
 /**
  * Runs `fn()` with the Sessions view collapsed, so the Agent Vault view has the side bar's height. Beside it, the view
@@ -1736,21 +1736,21 @@ function withWorkerRepo(ctx, fn, settings = {}) {
 }
 
 /** The events since `since`. */
-const eventsSince = (ctx, since) => events(ctx.s).filter((e) => e.i >= since);
-const markNow = (ctx) => {
+export const eventsSince = (ctx, since) => events(ctx.s).filter((e) => e.i >= since);
+export const markNow = (ctx) => {
   const all = events(ctx.s);
   return all.length ? all[all.length - 1].i + 1 : 0;
 };
 
 /** Hovers a row and clicks its Start a Worker. */
-async function clickStart(frame, key) {
+export async function clickStart(frame, key) {
   const wrap = frame.locator(`.row-wrap:has(.row[data-key="${key}"])`).first();
   await wrap.hover();
   await wrap.locator(`[data-start="${key}"]`).click();
 }
 
 /** A worker's worktree folder: under the repo's `.claude/worktrees/`, named for the key. */
-const assertWorktree = (repo, cwd, key) => {
+export const assertWorktree = (repo, cwd, key) => {
   const prefix = path.join(repo, '.claude', 'worktrees', `worker-${key.toLowerCase()}-`);
   assert(typeof cwd === 'string' && cwd.toLowerCase().startsWith(prefix.toLowerCase()), `the worker started in ${cwd}, not a worktree under ${prefix}`);
   assert(existsSync(path.join(cwd, '.git')), `${cwd} is not a git worktree`);
@@ -1784,7 +1784,7 @@ function logWith(ctx, session, needle) {
 }
 
 const quickInput = (ctx) => ctx.page.locator('.quick-input-widget');
-async function pickerTitled(ctx, title) {
+export async function pickerTitled(ctx, title) {
   await waitFor(`the picker "${title}"`, async () => (await quickInput(ctx).isVisible()) && ((await quickInput(ctx).locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes(title), 15_000, 200);
 }
 

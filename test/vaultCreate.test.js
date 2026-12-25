@@ -462,7 +462,8 @@ function creator(ui, { settings = {}, Service = VaultService } = {}) {
   try {
     delete require.cache[require.resolve('../out/vaultCreateCommand')];
     const { VaultCreator } = require('../out/vaultCreateCommand');
-    return new VaultCreator({ extensionRoot: EXT, service: () => Service, probe, log, historyWaitMs: 20_000 });
+    ui.addAgents = 0;
+    return new VaultCreator({ extensionRoot: EXT, service: () => Service, probe, addAgents: () => void ui.addAgents++, log, historyWaitMs: 20_000 });
   } finally {
     Module._load = originalLoad;
   }
@@ -484,7 +485,8 @@ test('the command says what it will make, makes it, sets the folder, and turns n
   assert.ok(fs.existsSync(path.join(dir, 'projects', 'MWA.md')));
   assert.equal(git(dir, 'log', '--format=%s'), 'Turn on history');
   assert.deepEqual(ui.updates, [['agentVault.folder', dir, 1]]);
-  assert.deepEqual(last(ui).buttons, ['Turn On']);
+  assert.deepEqual(last(ui).buttons, ['Turn On', 'Add Agents…']);
+  assert.equal(ui.addAgents, 0);
   assert.match(last(ui).text, /replaces any agent-vault server in your own config/);
   assert.deepEqual(ui.errors, []);
 });
@@ -495,19 +497,39 @@ test('Turn On turns it on; already on, the confirmation says who gets the vault;
   await creator(ui).run();
   await settle();
   assert.deepEqual(ui.updates, [['agentVault.folder', dir, 1], ['agentVault.giveToSessions', true, 1]]);
+  assert.deepEqual(last(ui).buttons, ['Add Agents…'], 'the agents are still offered');
+  assert.equal(ui.addAgents, 0);
 
   const on = { folders: [folder()], inputs: ['Demo', 'DEMO'], answers: ['Create Without History'] };
   await creator(on, { settings: { 'agentVault.giveToSessions': true, 'agentVault.folder': dir } }).run();
   await settle();
   const { detail } = on.asked.find((a) => a.detail);
   assert.ok(detail.includes(`in place of ${dir}`) && detail.includes('SessionsAI starts from then on get this vault'), detail);
-  assert.deepEqual(last(on).buttons, []);
+  assert.deepEqual(last(on).buttons, ['Add Agents…']);
 
   const moved = { folders: [folder()], inputs: ['Demo', 'DEMO'], answers: ['Create Without History', () => ((moved.settings['agentVault.folder'] = dir), 'Turn On')] };
   await creator(moved).run();
   await settle();
   assert.equal(moved.updates.length, 1);
-  assert.match(last(moved).text, /Nothing was turned on/);
+  assert.match(last(moved).text, /Nothing was done/);
+});
+
+test('Add Agents… runs its command, from each of the messages after a vault is created, unless the folder has changed since (SA-500)', async () => {
+  const run = async (answers, more) => {
+    const ui = { folders: [folder()], inputs: ['Demo', 'DEMO'], answers: ['Create Without History', ...answers] };
+    if (more?.moves) ui.answers.push(() => ((ui.settings['agentVault.folder'] = 'elsewhere'), 'Add Agents…'));
+    await creator(ui, { settings: more?.settings }).run();
+    await settle();
+    return ui;
+  };
+  const first = await run(['Add Agents…']);
+  assert.equal(first.addAgents, 1);
+  assert.equal(first.updates.length, 1, 'the vault was turned on without a click');
+  assert.equal((await run(['Turn On', 'Add Agents…'])).addAgents, 1);
+  assert.equal((await run(['Add Agents…'], { settings: { 'agentVault.giveToSessions': true } })).addAgents, 1);
+  const moved = await run(['Turn On'], { moves: true });
+  assert.equal(moved.addAgents, 0);
+  assert.match(last(moved).text, /Nothing was done/);
 });
 
 test("Create Without History makes no repository, and says it in the History section's words", async () => {

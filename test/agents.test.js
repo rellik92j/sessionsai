@@ -100,12 +100,12 @@ test('userAgentsDir: agents under CLAUDE_CONFIG_DIR, else ~/.claude/agents', () 
 test('Claude Code arguments with and without an agent', () => {
   assert.deepEqual(claudeOverrideArgs({}), []);
   assert.deepEqual(claudeOverrideArgs({ model: 'opus', effort: 'high', agent: 'planner' }), ['--model', 'opus', '--effort', 'high', '--agent', 'planner']);
-  assert.deepEqual(claudeNewSessionArgs({}, 'Continued: X', 'handoff'), ['--name', 'Continued: X', 'handoff']);
-  assert.deepEqual(claudeNewSessionArgs({ agent: 'ship-it' }, 'Continued: X', 'handoff'), ['--agent', 'ship-it', '--name', 'Continued: X', 'handoff']);
-  assert.deepEqual(claudeNewSessionArgs({ model: 'sonnet', agent: 'a b' }, 'N', 'p'), ['--model', 'sonnet', '--agent', 'a b', '--name', 'N', 'p']);
+  assert.deepEqual(claudeNewSessionArgs({}, 'Continued: X', 'the handoff'), ['--name', 'Continued: X', 'the handoff']);
+  assert.deepEqual(claudeNewSessionArgs({ agent: 'ship-it' }, 'Continued: X', 'the handoff'), ['--agent', 'ship-it', '--name', 'Continued: X', 'the handoff']);
+  assert.deepEqual(claudeNewSessionArgs({ model: 'sonnet', agent: 'a b' }, 'N', 'a p'), ['--model', 'sonnet', '--agent', 'a b', '--name', 'N', 'a p']);
   // Resuming drops the agent: Claude Code ignores --agent with --resume.
-  assert.deepEqual(claudeResumeArgs('id-1', {}, 'next'), ['--resume', 'id-1', 'next']);
-  assert.deepEqual(claudeResumeArgs('id-1', { model: 'haiku', effort: 'low', agent: 'planner' }, 'next'), ['--resume', 'id-1', '--model', 'haiku', '--effort', 'low', 'next']);
+  assert.deepEqual(claudeResumeArgs('id-1', {}, 'go on'), ['--resume', 'id-1', 'go on']);
+  assert.deepEqual(claudeResumeArgs('id-1', { model: 'haiku', effort: 'low', agent: 'planner' }, 'go on'), ['--resume', 'id-1', '--model', 'haiku', '--effort', 'low', 'go on']);
   // No message (Continue in terminal, SA-218): the CLI opens at its prompt. An empty message is still one.
   assert.deepEqual(claudeResumeArgs('id-1', { model: 'haiku' }), ['--resume', 'id-1', '--model', 'haiku']);
   assert.deepEqual(claudeResumeArgs('id-1', {}, ''), ['--resume', 'id-1', '']);
@@ -126,6 +126,26 @@ test('a message that starts with a dash goes after "--", so Claude Code does not
     assert.deepEqual(claudeNewSessionArgs({}, 'N', text), ['--name', 'N', text]);
   }
   assert.ok(!claudeResumeArgs('id-1', all, undefined, lead).includes('--'), 'nor does a start with no message');
+});
+
+test("a message that could be a command's name gets a space after it, so Claude Code does not run that command (SA-586)", () => {
+  const lead = ['--mcp-config', 'mcp.json'];
+  const all = { model: 'opus', effort: 'high' };
+  for (const word of ['update', 'stop', 'mcp', 'setup-token', 'Stop', 'continue', 'a_later-name2']) {
+    assert.deepEqual(claudeResumeArgs('id-1', {}, word), ['--resume', 'id-1', `${word} `]);
+    assert.deepEqual(claudeResumeArgs('id-1', all, word, lead), [...lead, '--resume', 'id-1', '--model', 'opus', '--effort', 'high', `${word} `]);
+    assert.deepEqual(claudeNewSessionArgs({ ...all, agent: 'a' }, 'N', word, lead, 'id-2'), [...lead, '--session-id', 'id-2', '--model', 'opus', '--effort', 'high', '--agent', 'a', '--name', 'N', `${word} `]);
+  }
+  // Nothing else could be one, so it stays as it was typed.
+  for (const text of ['/compact', '2', 'ok.', 'why?', 'caf\u00e9', '\u7d9a\u3051\u3066', 'go on', 'stop now', 'stop ', ' stop', 'update\n', '']) {
+    assert.equal(claudeResumeArgs('id-1', {}, text).at(-1), text);
+    assert.equal(claudeNewSessionArgs({}, 'N', text).at(-1), text);
+  }
+  // Only the message, not what comes before it.
+  assert.deepEqual(claudeNewSessionArgs({ agent: 'stop' }, 'update', 'go on'), ['--agent', 'stop', '--name', 'update', 'go on']);
+  assert.deepEqual(claudeResumeArgs('stop', { model: 'update' }), ['--resume', 'stop', '--model', 'update']);
+  // One that starts with a dash has only the "--" (SA-553).
+  assert.deepEqual(claudeResumeArgs('id-1', {}, '--update'), ['--resume', 'id-1', '--', '--update']);
 });
 
 test('a blank Claude Code session: only the chosen overrides, in model, effort, agent order, no name or prompt', () => {

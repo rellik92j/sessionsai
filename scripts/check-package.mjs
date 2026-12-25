@@ -28,6 +28,10 @@ export const REQUIRED = [
   'dist/vaultServerMain.js',
   // The PROTOCOL.md of a vault SessionsAI creates (src/vaultCreate.ts).
   'templates/agent-vault/PROTOCOL.md',
+  // The role files Add Agents to a Repo… writes (src/vaultAgents.ts).
+  'templates/agents/orchestrator.md',
+  'templates/agents/reviewer.md',
+  'templates/agents/worker.md',
   'node_modules/@vscode/codicons/dist/codicon.css',
   'node_modules/@vscode/codicons/dist/codicon.ttf',
 ];

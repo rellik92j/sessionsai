@@ -533,6 +533,20 @@ be a second copy of the server for one of the two tools. **SessionsAI: Create Ag
 - **When Git can't sign the first commit** the vault is kept, its new repository too, and a warning says why. The first
   change Git can commit then starts the history. Until then the server still says that writes are committed.
 
+**The role files are SA-500's: SessionsAI: Add Agents to a Repo…** (`src/vaultAgents.ts` and `src/vaultAgentsCommand.ts`)
+writes `templates/agents/*.md` into a repo's `.claude/agents/`.
+
+- **Each role calls `vault_get_protocol` first and holds only what its role adds** to PROTOCOL.md, so the vault's rules are
+  in one place. The text of a role is the user's once written. Its comment line has a template number; raise it when the text
+  changes. `test/vaultAgents.test.js` checks every tool they name against the bundled server.
+- **A file that is there is never written over, not even after a yes.** Git may ignore it, and then nothing has the old text.
+- **They go in the main checkout,** where Start a Worker looks. By Claude Code's docs a worktree with a `.claude/agents` of its
+  own reads only that one, so in a repo with agents in Git these have to be committed first (SA-594 refuses the start otherwise).
+- **No model is set,** so a role runs on the session's own: a fixed one would spend a new user's plan without asking.
+- **`tools` lists the vault's server and no other.** Inherited, a worker would get every MCP server the user has.
+- **Nothing enforces "never merge without the user's yes".** The guide says so, and gives `permissions.ask` rules to paste.
+- **Claude Code only** (user, in chat, 2026-12-24). Copilot CLI's agents are other files, with other tool names.
+
 ### 4.12 Side by side
 
 | | 1. One extension | 2. Companion | 3. Desktop app stays |
@@ -628,8 +642,8 @@ orchestrator. Each step names its keys.
 9. **SA:** packaging checks (`npx vsce ls`, `.vscodeignore`), third-party notices (4.9), and the listing's `git`
    requirement and Jira statement (4.10).
 10. **Last, SA and TV:** generic role templates, the protocol and the plugin or setup command (option 4), so the
-    workflow reaches anyone who installs SessionsAI (4.11). Creating a vault is done (SA-499); the role templates are
-    SA-500.
+    workflow reaches anyone who installs SessionsAI (4.11). Creating a vault is done (SA-499), and so are the role
+    templates (SA-500).
 
 ### TV items
 

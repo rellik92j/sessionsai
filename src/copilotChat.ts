@@ -267,9 +267,10 @@ export const ACTS_BARE = /[(),;=]/;
  * any script's argument is held to (unsafeShellPath, copilotMessageNeedsFile, unsafeInScript). Which scripts these are is
  * for claudeCommand and typedThroughOtherScript to say.
  *
- * - A `word` is anything SessionsAI did not write itself and that is no path: a message, a name, an agent, a model, an
- *   effort level. It may have no space. A word with no space, bracket, quote or other character that cmd.exe or PowerShell
- *   acts on is harmless wherever a script puts its quotes, so this needs no list of the ways a script can do it.
+ * - A `word` is anything SessionsAI did not write itself and that is no path: a message (scriptMessageNeedsFile keeps off
+ *   more for Claude Code), a name, an agent, a model, an effort level. It may have no space. A word with no space, bracket,
+ *   quote or other character that cmd.exe or PowerShell acts on is harmless wherever a script puts its quotes, so this
+ *   needs no list of the ways a script can do it.
  * - A `path` has to name the real folder, so it may have a space, but nothing that could act outside quotes: a bracket
  *   (PowerShell runs what is in it), what cmd.exe splits at (a `;` ends a command in PowerShell, and `==` compares), or
  *   next to a space a word an `if` compares with, as in `C:\a NEQ b calc`. The fixed text that names a file is held to the
