@@ -24,7 +24,7 @@ export const RECENT_START_MS = 15 * 60 * 1000;
 const NAME_MAX = 60;
 
 /** `text` as a Markdown code span, so no character of it is read as Markdown and the model gets it as it is. */
-function codeSpan(text: string): string {
+export function codeSpan(text: string): string {
   const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
   const fence = '`'.repeat(longest + 1);
   return `${fence}${text}${fence}`;
@@ -164,6 +164,16 @@ export function mainCheckoutOf(folder: string): string {
     }
   }
   return path.resolve(folder);
+}
+
+/**
+ * The main checkout of the repo `folder` is in, from what `git rev-parse --path-format=absolute --git-common-dir
+ * --show-toplevel` said there. A normal repo's common dir is `<main checkout>/.git`, in a worktree of it too; for any
+ * other, a submodule's say, the top level it is.
+ */
+export function mainCheckoutFrom(out: string, folder: string): string {
+  const [common, top] = out.split(/\r?\n/).map((l) => l.trim());
+  return path.resolve((common && path.basename(common) === '.git' ? path.dirname(common) : top) || folder);
 }
 
 /** The folder name of a worker's worktree: `worker-<key, lower case>-<hex>`. */

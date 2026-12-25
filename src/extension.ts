@@ -57,8 +57,9 @@ import { threshold, WORKER_USAGE_MAX_AGE_MS, WORKER_USAGE_WARN_DEFAULTS } from '
 import { WorkerSettingsFiles } from './vaultWorkerFiles';
 import { WorkerStarter } from './vaultWorkerStart';
 import { discardUnusedWorktree } from './workerWorktrees';
-import { registerWorkerWorktrees } from './workerWorktreesWiring';
+import { gh, registerWorkerWorktrees } from './workerWorktreesWiring';
 import { OPEN_VAULT_ITEM_COMMAND, VAULT_ROW_MENU } from './vaultRowMenu';
+import { ADD_AGENTS_COMMAND, AgentAdder } from './vaultAgentsCommand';
 import { CREATE_VAULT_COMMAND, VaultCreator } from './vaultCreateCommand';
 import { OPEN_VAULT_TAB_COMMAND, VaultTab } from './vaultTab';
 import { revealVaultViewOnFirstFolder, VaultView } from './vaultView';
@@ -697,7 +698,7 @@ export function activate(context: vscode.ExtensionContext): void {
     log: logChat,
   });
   // Create Agent Vault… (SA-499), from the palette and from the page the view and the tab show while no folder is set.
-  const vaultCreator = new VaultCreator({ extensionRoot: context.extensionUri.fsPath, service: () => loadVaultHost().VaultService, probe: vaultProbe, log: logChat });
+  const vaultCreator = new VaultCreator({ extensionRoot: context.extensionUri.fsPath, service: () => loadVaultHost().VaultService, probe: vaultProbe, addAgents: () => void vscode.commands.executeCommand(ADD_AGENTS_COMMAND), log: logChat });
   // The item panels (SA-435): one per item, from a row or from the palette, each holding the vault while visible.
   const vaultItems = new VaultItemPanels({
     extensionUri: context.extensionUri,
@@ -1229,6 +1230,27 @@ export function activate(context: vscode.ExtensionContext): void {
     log: logChat,
     record: e2eRecord,
   });
+  /** The folders a project's repo may be: the workspace's, then those of loaded sessions that worked on its items, newest first. */
+  const projectFolders = (project: string): string[] => {
+    const out = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath);
+    const linked = model.allSessions
+      .filter((s) => vaultLinks.items(s).owned.some((o) => o.key.startsWith(`${project}-`)))
+      .sort((a, b) => sortTime(b) - sortTime(a))
+      .map((s) => projectPath(s))
+      .filter((p): p is string => !!p);
+    return [...out, ...linked.slice(0, 20)];
+  };
+  // Add Agents to a Repo… (SA-500): the role files Start a Worker then offers.
+  const agentAdder = new AgentAdder({
+    extensionRoot: context.extensionUri.fsPath,
+    host: workerHost,
+    probe: vaultProbe,
+    userAgents: () => userAgentsDir(),
+    folderCandidates: projectFolders,
+    gh,
+    log: logChat,
+  });
+  context.subscriptions.push(vscode.commands.registerCommand(ADD_AGENTS_COMMAND, () => agentAdder.run()));
   const workers = new WorkerStarter({
     fresh: async (key) => {
       const { item } = await workerHost.fresh(key);
@@ -1274,15 +1296,7 @@ export function activate(context: vscode.ExtensionContext): void {
         return undefined;
       }
     },
-    folderCandidates: (project) => {
-      const out = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath);
-      const linked = model.allSessions
-        .filter((s) => vaultLinks.items(s).owned.some((o) => o.key.startsWith(`${project}-`)))
-        .sort((a, b) => sortTime(b) - sortTime(a))
-        .map((s) => projectPath(s))
-        .filter((p): p is string => !!p);
-      return [...out, ...linked.slice(0, 20)];
-    },
+    folderCandidates: projectFolders,
     agents: (folder) => agentsIn(folder),
     git: workerGit,
     start: async (how, opts) => {

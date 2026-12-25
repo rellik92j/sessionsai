@@ -48,7 +48,8 @@ export interface WorkerWorktreesWiring {
   record(event: Record<string, unknown>): void;
 }
 
-function gh(args: string[], cwd: string): Promise<string> {
+/** The GitHub CLI with `args`, with no shell; rejects when it can't be run, fails or takes too long. */
+export function gh(args: string[], cwd: string): Promise<string> {
   const standIn = e2eEnv(GH_STAND_IN_ENV);
   const [exe, argv, env] = standIn ? [process.execPath, [standIn, ...args], { ...process.env, ELECTRON_RUN_AS_NODE: '1' }] : ['gh', args, process.env];
   return new Promise((resolve, reject) =>

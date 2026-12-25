@@ -670,7 +670,7 @@ that its `pid` is gone instead.
 ## Areas
 
 Scenarios are grouped by what they exercise, one module per area in `test/e2e/scenarios/`: `chat`, `transcript`,
-`sidebar`, `resume`, `overview`, `other-tools`, `vault` and `vault-create`. The runner finds areas by file name, so an
+`sidebar`, `resume`, `overview`, `other-tools`, `vault`, `vault-agents` and `vault-create`. The runner finds areas by file name, so an
 area's name is its file name and no list needs editing. Two people adding scenarios to different areas never touch the
 same file. Shared steps (`openTranscript`, `chatHere`, `send`, `click`, `sidebarMenu`, `openCommandPalette`, `modal`, `assert`, `waitFor`,
 `waitEvent`, ...) live in `harness.mjs`; a helper only one area uses stays in that area's module.
@@ -1280,6 +1280,17 @@ throwaway vault of six items whose dates are counted from today, the last on the
 | `vault-tab-due` | Due sorts earliest first, then latest first, with the items that have no date last both times. An overdue open item has the warning icon and says "overdue" to a screen reader; one due later and a done one do not. The same on the cards, where the date is whole and no card is too short. |
 | `vault-cards-filter-while-saving` | With the vault's write lock held by another program, a card dragged to In Progress is filtered out while it is being saved, then Clear Filters: it is where it was dropped, still marked. The lock gone, it is saved. |
 
+Area `vault-agents`, `test/e2e/scenarios/vault-agents.mjs`, the guide's "Adding agents to a repo" (SA-500). Each scenario has a
+vault with one ready item and a repo with one commit, both its own (`withRepo`); the repo is the project's saved folder, so
+the picker has it.
+
+| Name | What it checks |
+|---|---|
+| `vault-agents-add-and-start` | From the palette: the repo, the base branch and the test command filled in, a confirmation that names the three files, and nothing written before Add. The agent is saved for the project only on a click. A worker then starts from the view's button with `--agent worker`. |
+| `vault-agents-existing-kept` | From the view's **…** menu, with a `worker.md` in the repo: the confirmation says it stays, and it does; the other two are added. Run again, it says all three are there and asks nothing more. |
+| `vault-agents-cancel` | Escape in the folder picker, Escape at the base branch, and Cancel in the confirmation: each writes nothing. |
+| `vault-agents-refused` | The vault's folder, then after Pick Another Folder one in no Git repository: both are refused, saying why, with nothing written. |
+
 Area `vault-create`, `test/e2e/scenarios/vault-create.mjs`, the guide's "Getting started: creating an agent vault" (SA-499). It is
 an area of its own because the `vault` area's scenarios all start
 from its seeded vault. Each scenario has an empty folder of its own in the sandbox (`withFolder`), no vault folder set, and
@@ -1292,7 +1303,7 @@ lower-case drive letter, so paths are compared without case.
 
 | Name | What it checks |
 |---|---|
-| `vault-create-from-view` | The view's Create Agent Vault… button, an empty folder, a project whose suggested key is typed over. The confirmation names PROTOCOL.md, the project and the Git repository, and nothing is made or set before Create. After it: the vault's files in one commit, the folder setting, the view on the new vault, and `giveToSessions` unset until Turn On in the message is clicked. The commit is signed with the machine's Git name; one without is asked for it. |
+| `vault-create-from-view` | The view's Create Agent Vault… button, an empty folder, a project whose suggested key is typed over. The confirmation names PROTOCOL.md, the project and the Git repository, and nothing is made or set before Create. After it: the vault's files in one commit, the folder setting, the view on the new vault, and `giveToSessions` unset until Turn On in the message is clicked. Add Agents… in the message after that opens its folder picker. The commit is signed with the machine's Git name; one without is asked for it. |
 | `vault-create-palette-non-empty` | The palette command and a folder with a file in it: the message names the new `agent-vault` folder, and Use a New Folder, then Create Without History, makes the vault there with no `.git`. The file is as it was. |
 | `vault-create-cancel` | Escape in the folder dialog (opened from the button in the vault's editor tab), Escape at the project's name, and Cancel in the confirmation: each leaves the folder empty and the setting unset. |
 | `vault-create-refused` | A folder inside a Git repository is refused with nothing in it. Pick Another Folder then takes one that is an agent vault, and Use This Vault sets the folder setting. |
