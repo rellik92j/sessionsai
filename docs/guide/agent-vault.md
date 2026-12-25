@@ -60,7 +60,7 @@ SessionsAI then offers to use the new worker for that project. The button saves 
 
 **Without a GitHub remote, or without the GitHub CLI (`gh`)**, a worker stops at a commit on its own branch and names it in its handoff. The orchestrator then gives you the commands to merge it.
 
-SessionsAI refuses a folder that is in no Git repository, a repo with no commit yet, a vault's folder, your own `~/.claude` folder, and a repo whose `.claude` or `.claude/agents` is a link to somewhere else.
+SessionsAI refuses a folder that is in no Git repository, a repo with no commit yet, a repo whose `.git` folder is bare and whose checkouts are all worktrees, a vault's folder, your own `~/.claude` folder, and a repo whose `.claude` or `.claude/agents` is a link to somewhere else.
 
 ### What keeps the agents from merging by themselves
 

@@ -34,7 +34,9 @@ have the `agent-vault` tools, say so and stop.
 1. Work only in the folder you were started in. Never switch another checkout to a different branch.
 2. Make a branch from the latest {{BASE}}: the remote's, after `git fetch`, if there is a remote. Name it after the
    outcome, such as `search-finds-closed-items`.
-3. Claim the item as `worker@<branch>`. If the claim is refused, delete the branch and stop.
+3. Claim the item as `worker@<branch>`. If the claim is refused, leave the branch with `git switch --detach` and delete it
+   with `git branch -d <branch>`. Then stop if your first message named the item. If it named none, pick another item and
+   go back to step 2.
 4. A new worktree has no installed dependencies. Install them, then run the tests before you change anything, so you
    know what failed before you came.
 

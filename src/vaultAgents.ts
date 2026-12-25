@@ -67,8 +67,10 @@ export async function checkRepo(picked: string, limits: RepoLimits): Promise<Rep
     return VAULT;
   }
   let repo: string;
+  let checkedOut: boolean;
   try {
     repo = mainCheckoutFrom(await git(['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'], picked), picked);
+    checkedOut = (await git(['rev-parse', '--is-inside-work-tree'], repo)).trim() === 'true';
   } catch (err) {
     if (typeof (err as { code?: unknown }).code === 'string') {
       return { refused: `Git could not be run (${message(err)}). Is it installed and on the PATH?` };
@@ -81,6 +83,10 @@ export async function checkRepo(picked: string, limits: RepoLimits): Promise<Rep
   }
   if (isVault(repo)) {
     return VAULT;
+  }
+  // A bare repo at `<repo>/.git` with its checkouts as worktrees, say: files in `<repo>` would be in none of them.
+  if (!checkedOut) {
+    return { refused: `The agents would go in ${repo}, and Git has no files checked out there: the repo is bare, or keeps its files somewhere else. They could not be committed there. Use an ordinary clone of the repo instead.` };
   }
   const dir = path.join(repo, AGENTS_DIR);
   const own = path.dirname(limits.userAgents);
@@ -199,12 +205,24 @@ export interface RepoState {
   hides: Role[];
 }
 
+/** Those of `paths` that Git ignores. `check-ignore` ends with 1 when that is none of them; any other failure is no answer. */
+async function ignoredPaths(paths: string[], repo: string): Promise<ReadonlySet<string>> {
+  try {
+    return new Set(paths.length ? (await git(['check-ignore', '--', ...paths], repo)).split(/\r?\n/) : []);
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 1) {
+      return new Set();
+    }
+    throw new Error(`Git could not say whether it ignores the new files: ${message(err)}`);
+  }
+}
+
 export async function repoState(repo: string, dir: string, userAgents: string): Promise<RepoState> {
   const files = roleFiles(dir);
   const added = files.filter((f) => !f.exists);
   const inRepo = (f: RoleFile) => `.claude/agents/${path.basename(f.path)}`;
   // Without -v first: with it, a rule that takes a file out again (`!worker.md`) is listed too.
-  const names = new Set(added.length ? (await gitOr(['check-ignore', '--', ...added.map(inRepo)], repo)).split(/\r?\n/) : []);
+  const names = await ignoredPaths(added.map(inRepo), repo);
   const ignored = added.filter((f) => names.has(inRepo(f)));
   // `<file>:<line>:<rule><tab><path>`; the file of a rule for every repo is a full path, with a drive on Windows.
   const [, source, line] = /^(.+?):(\d+):/.exec(ignored.length ? await gitOr(['check-ignore', '-v', '--', inRepo(ignored[0])], repo) : '') ?? [];
@@ -230,14 +248,15 @@ export interface Written {
   added: string[];
   /** There by now, though not when they were agreed to. */
   kept: string[];
-  failed?: { file: string; reason: string };
+  /** `stuck` is why the part of the file that was written could not be removed: it is still there. */
+  failed?: { file: string; reason: string; stuck?: string };
   /** Not tried, after a failure. */
   left: string[];
 }
 
 /**
  * Writes the roles' files in `dir`, one after another, each only if nothing has its name: one that appeared since the
- * confirmation is kept. The first failure stops it, and a file that broke off goes again; finished ones stay.
+ * confirmation is kept. The first failure stops it, and a file that broke off goes again, if it can; finished ones stay.
  */
 export async function writeRoles(dir: string, roles: readonly Role[], texts: Record<Role, string>): Promise<Written> {
   const out: Written = { added: [], kept: [], left: [] };
@@ -263,7 +282,11 @@ export async function writeRoles(dir: string, roles: readonly Role[], texts: Rec
       out.failed = { file, reason: message(err) };
       if (handle) {
         await handle.close().catch(() => undefined);
-        await fs.rm(file, { force: true }).catch(() => undefined);
+        try {
+          await fs.rm(file, { force: true });
+        } catch (e) {
+          out.failed.stuck = message(e);
+        }
       }
     }
   }

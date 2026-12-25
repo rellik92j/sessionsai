@@ -157,12 +157,16 @@ export class AgentAdder {
     }
     const roles = state.files.filter((f) => !f.exists).map((f) => f.role);
     const done = await writeRoles(dir, roles, texts);
-    this.deps.log(`Add agents: ${dir}: added ${fileNames(done.added) || 'none'}${done.kept.length ? `; kept ${fileNames(done.kept)}` : ''}${done.failed ? `; failed on ${done.failed.file}: ${done.failed.reason}` : ''}`);
+    this.deps.log(`Add agents: ${dir}: added ${fileNames(done.added) || 'none'}${done.kept.length ? `; kept ${fileNames(done.kept)}` : ''}${done.failed ? `; failed on ${done.failed.file}: ${done.failed.reason}${done.failed.stuck ? `; its part is still there: ${done.failed.stuck}` : ''}` : ''}`);
     const kept = done.kept.length ? ` ${fileNames(done.kept)} ${done.kept.length > 1 ? 'were' : 'was'} there by then, and ${done.kept.length > 1 ? 'stay as they are' : 'stays as it is'}.` : '';
     const added = done.added.length ? `Added ${fileNames(done.added)} to ${dir}.` : `Nothing was added to ${dir}.`;
     if (done.failed) {
       const left = done.left.length ? ` ${fileNames(done.left)} ${done.left.length > 1 ? 'were' : 'was'} not tried.` : '';
-      void vscode.window.showErrorMessage(`${added}${kept} ${path.basename(done.failed.file)} could not be written: ${done.failed.reason}.${left} Run ${TITLE}… again to add the rest.`);
+      // Run again, the command would keep that part as a file that is already there.
+      const again = done.failed.stuck
+        ? `Part of ${path.basename(done.failed.file)} is still there and could not be removed: ${done.failed.stuck}. Delete ${done.failed.file} yourself, then run ${TITLE}… again to add the rest.`
+        : `Run ${TITLE}… again to add the rest.`;
+      void vscode.window.showErrorMessage(`${added}${kept} ${path.basename(done.failed.file)} could not be written: ${done.failed.reason}.${left} ${again}`);
       return;
     }
     const commit = done.added.length && state.agentsInGit ? ' Commit them before you start a worker.' : '';

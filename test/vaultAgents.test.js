@@ -142,6 +142,8 @@ test('the templates name no person, machine path or private project, and never m
   }
   const line = { worker: /\*\*Never merge, push to \{\{BASE\}\}, tag, release, publish or deploy\.\*\*/, reviewer: /\*\*Never edit, commit, push, merge, release or publish\.\*\*/, orchestrator: /\*\*Never release, tag, publish or deploy\.\*\*/ };
   for (const role of ROLES) assert.match(TEMPLATES[role], line[role]);
+  // Git doesn't delete the branch that is checked out.
+  assert.match(TEMPLATES.worker, /claim is refused, leave the branch with `git switch --detach` and delete it\s+with `git branch -d <branch>`/);
   assert.match(TEMPLATES.orchestrator, /\*\*Merge only after the user has said yes to that very change, in this conversation\.\*\*/);
 });
 
@@ -209,6 +211,28 @@ test('where the agents may not go: no repo, a vault, the user\'s own folder, a l
   } finally {
     process.env.PATH = PATH;
   }
+});
+
+test('a bare repo at <folder>/.git with its checkouts as worktrees is refused, and Git failing to say what it ignores is no "not ignored"', async () => {
+  const project = folder();
+  git(TEMP, 'clone', '-q', '--bare', repoWith(), path.join(project, '.git'));
+  const checkout = path.join(project, 'main');
+  git(project, 'worktree', 'add', '-q', checkout, 'main');
+  const before = everything(project);
+  for (const dir of [checkout, project]) {
+    const { refused } = await checkRepo(dir, limits());
+    assert.match(refused ?? '', dir === checkout ? /no files checked out there: the repo is bare/ : /must be run in a work tree/);
+  }
+  assert.ok((await checkRepo(checkout, limits())).refused.includes(`would go in ${project}, `), 'the folder is not named');
+  await assert.rejects(repoState(project, path.join(project, '.claude', 'agents'), NO_USER), /could not say whether it ignores the new files: .*work tree/);
+  assert.deepEqual(everything(project), before);
+
+  // Bare under another name, a checkout is a main checkout of its own to Start a Worker, and so here.
+  const bare = path.join(folder(), 'repo.git');
+  git(TEMP, 'clone', '-q', '--bare', repoWith(), bare);
+  const own = path.join(TEMP, `f${++made}`);
+  git(bare, 'worktree', 'add', '-q', own, 'main');
+  assert.equal((await checkRepo(own, limits())).repo, own);
 });
 
 test('what the boxes start with: the default branch, the test script, and whether there is a remote', async () => {
@@ -298,6 +322,35 @@ test('a write that breaks off takes its own file away, keeps the finished ones, 
   mocked.mock.restore();
   assert.equal((await writeRoles(dir, ROLES, texts)).added.length, 2);
   assert.equal(fs.readFileSync(path.join(dir, 'reviewer.md'), 'utf8'), texts.reviewer);
+});
+
+/** Writing reviewer.md breaks off partway, and it can't be removed again either. */
+function breakOffForGood(t) {
+  const { open, rm } = fsp;
+  const mocks = [
+    t.mock.method(fsp, 'open', async (file, ...rest) => {
+      const handle = await open(file, ...rest);
+      if (path.basename(file) === 'reviewer.md') {
+        const write = handle.writeFile.bind(handle);
+        handle.writeFile = async (text) => {
+          await write(text.slice(0, 40));
+          throw new Error('a synthetic full disk');
+        };
+      }
+      return handle;
+    }),
+    t.mock.method(fsp, 'rm', (file, ...rest) => (path.basename(file) === 'reviewer.md' ? Promise.reject(new Error('a synthetic lock')) : rm(file, ...rest))),
+  ];
+  return () => mocks.forEach((m) => m.mock.restore());
+}
+
+test('a broken-off file that can not be removed either is told of', async (t) => {
+  const dir = path.join(folder(), '.claude', 'agents');
+  const restore = breakOffForGood(t);
+  const done = await writeRoles(dir, ROLES, await filled());
+  restore();
+  assert.deepEqual(done.failed, { file: path.join(dir, 'reviewer.md'), reason: 'a synthetic full disk', stuck: 'a synthetic lock' });
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['reviewer.md', 'worker.md']);
 });
 
 // ------------------------------------------------------------------ the command
@@ -517,6 +570,16 @@ test('a failed write is said with what was and was not added; no vault or no pro
   assert.equal(last(ui).kind, 'error');
   assert.match(last(ui).text, /^Added worker\.md to .+ reviewer\.md could not be written: a synthetic failure\. orchestrator\.md was not tried\. Run Add Agents to a Repo… again to add the rest\.$/);
   assert.deepEqual(fs.readdirSync(path.join(repo, '.claude', 'agents')), ['worker.md']);
+
+  // The part of a file that is stuck is named: run again, the command would keep it.
+  const other = repoWith();
+  const restore = breakOffForGood(t);
+  const stuck = { picks: [theFirst], inputs: [KEEP, KEEP], answers: ['Add'] };
+  await adder(stuck, { vault, candidates: [other] }).run();
+  restore();
+  assert.equal(last(stuck).kind, 'error');
+  const part = path.join(other, '.claude', 'agents', 'reviewer.md');
+  assert.ok(last(stuck).text.endsWith(`orchestrator.md was not tried. Part of reviewer.md is still there and could not be removed: a synthetic lock. Delete ${part} yourself, then run Add Agents to a Repo… again to add the rest.`), last(stuck).text);
 
   for (const [where, why] of [[await makeVault({}), /has no project/], [folder(), /is not a vault/]]) {
     const no = {};
