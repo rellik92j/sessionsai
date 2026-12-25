@@ -2853,6 +2853,42 @@ export default {
         assert(!(await dot()), 'a tool call gave the new-messages dot while tool calls are hidden');
         await onPage(() => document.body.classList.remove('hide-tools'));
 
+        // A reply whose thinking is logged first, and not shown, has an empty block until its first text or tool call,
+        // which gives the dot. The thinking alone doesn't.
+        const blocks = () => onPage(() => [...document.querySelectorAll('.conversation > .block')].map((b) => b.childElementCount));
+        for (const [what, words, first] of [
+          ['text', 'The whole answer.', () => log.text(410, 'The whole answer.')],
+          ['tool call', 'Look before answering', () => log.tool(410, 'Bash', { command: 'npm run look', description: 'Look before answering' })],
+        ]) {
+          await more(`Think first, then a ${what}.`, () => log.user(400, `Think first, then a ${what}.`));
+          await readFrom(1500);
+          const was = await blocks();
+          const from = log.lines.length;
+          log.assistant(405, [{ type: 'thinking', thinking: 'A thought that is not shown.', signature: '' }]);
+          log.flush(ctx.s, from);
+          await waitFor('the block of the hidden thinking', async () => (await blocks()).length > was.length, 20_000);
+          await pause(300);
+          const thought = await blocks();
+          assert(thought.length === was.length + 1 && thought.at(-1) === 0, `the thinking did not make one empty block, so this proves nothing: ${JSON.stringify({ was, thought })}`);
+          assert(!(await dot()), 'hidden thinking gave the new-messages dot');
+          await more(words, first);
+          assert((await blocks()).length === thought.length, `the ${what} did not go in the block of its thinking, so this proves nothing`);
+          assert(await dot(), `no new-messages dot for a reply's first ${what} after its hidden thinking`);
+        }
+
+        // A list drawn with other line breaks, as a blank line and a second item do, is still more of the same text. Claude
+        // Code's log never makes a text longer (VS Code Chat's does), so the page is sent the drawings itself.
+        const lastText = (md) =>
+          onPage((md) => {
+            const index = Number([...document.querySelectorAll('.conversation > .block')].at(-1).dataset.block);
+            const html = `<div class="msg assistant"><div class="msg-main"><div class="md">${md}</div></div></div>`;
+            window.dispatchEvent(new MessageEvent('message', { data: { type: 'update', patch: { blocks: [{ index, html }], length: index + 1 } } }));
+          }, md);
+        await lastText('<ul>\n<li>One</li>\n</ul>\n');
+        await readFrom(1500);
+        await lastText('<ul>\n<li>\n<p>One</p>\n</li>\n<li>\n<p>Two</p>\n</li>\n</ul>\n');
+        assert(await dot(), 'no new-messages dot for a second item after a blank line in a list');
+
         // A subagent run's tab, where the whole run is one reply, does the same.
         await (await page(ctx)).click(`.conversation .subagent-open[data-arg="${AGENT}"]`);
         shown = () => frameWith(ctx.page, 'body.subagent-run', 'the subagent run');

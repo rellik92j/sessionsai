@@ -4214,13 +4214,19 @@
     return [...msg.querySelectorAll(':scope > .msg-main > :not(.msg-meta, .tool-group), :scope > .msg-main > .tool-group > .tool')].map((el) => {
       const kind = kinds.find((k) => el.classList.contains(k)) ?? '';
       // A call is known by its tool alone: its input and state can change once its result is in.
-      const text = kind === 'md' ? el.textContent.trimEnd() : kind === 'tool' ? el.querySelector('.tool-name')?.textContent : '';
+      // White space counts as one space: a list is drawn with other line breaks once it has a blank line in it.
+      const text = kind === 'md' ? el.textContent.replace(/\s+/g, ' ').trimEnd() : kind === 'tool' ? el.querySelector('.tool-name')?.textContent : '';
       return { el, kind, text };
     });
   }
 
-  /** The last message, when it is a reply: the block it is in, and its pieces. */
+  /**
+   * The last message, when it is a reply: the block it is in, and its pieces. A last block with nothing in it is a reply
+   * with none yet: only its thinking is logged, which is hidden, and its first text or tool call goes in that block.
+   */
   function lastReply() {
+    const block = [...document.querySelectorAll('.conversation > .block')].pop();
+    if (block && !block.querySelector(':scope > .msg, :scope > .divider.system')) return { index: block.dataset.block, pieces: [] };
     const msg = [...document.querySelectorAll('.conversation > .block > .msg')].pop();
     return msg?.matches('.assistant') ? { index: msg.parentElement.dataset.block, pieces: replyPieces(msg) } : undefined;
   }
