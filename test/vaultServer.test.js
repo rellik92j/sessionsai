@@ -87,19 +87,22 @@ test('--mcp-config goes first in every terminal command line, never just before 
     assert.ok(!args.includes('--strict-mcp-config'));
   }
   assert.deepEqual(claudeStartArgs({ model: 'opus' }, lead, 'id-new'), [...lead, '--session-id', 'id-new', '--model', 'opus']);
-  assert.deepEqual(claudeNewSessionArgs({}, 'N', 'p', lead, 'id-new'), [...lead, '--session-id', 'id-new', '--name', 'N', 'p']);
-  assert.deepEqual(claudeResumeArgs('id-1', {}, 'm', lead), [...lead, '--resume', 'id-1', 'm']);
+  assert.deepEqual(claudeNewSessionArgs({}, 'N', 'a p', lead, 'id-new'), [...lead, '--session-id', 'id-new', '--name', 'N', 'a p']);
+  assert.deepEqual(claudeResumeArgs('id-1', {}, 'a m', lead), [...lead, '--resume', 'id-1', 'a m']);
   // Without a server the lines are as before.
   assert.deepEqual(claudeStartArgs({}), []);
-  assert.deepEqual(claudeNewSessionArgs({}, 'N', 'p'), ['--name', 'N', 'p']);
+  assert.deepEqual(claudeNewSessionArgs({}, 'N', 'a p'), ['--name', 'N', 'a p']);
   assert.deepEqual(claudeResumeArgs('id-1', {}), ['--resume', 'id-1']);
 });
 
 test('Resume types --mcp-config with the quoted file before --resume', () => {
   assert.equal(
-    resumeLineWithConfig('claude', 'C:\\Users\\u\\AppData\\mcp\\agent-vault-0123456789ab.json', 'id-1'),
+    resumeLineWithConfig('claude', { mcpConfig: 'C:\\Users\\u\\AppData\\mcp\\agent-vault-0123456789ab.json' }, 'id-1'),
     'claude --mcp-config "C:\\Users\\u\\AppData\\mcp\\agent-vault-0123456789ab.json" --resume id-1',
   );
+  // With a worker's repo settings (SA-604), with and without the server.
+  assert.equal(resumeLineWithConfig('claude', { mcpConfig: '/s/v.json', settings: '/s/a b.json' }, 'id-1'), 'claude --mcp-config "/s/v.json" --settings "/s/a b.json" --resume id-1');
+  assert.equal(resumeLineWithConfig('claude', { settings: '/s/a b.json' }, 'id-1'), 'claude --settings "/s/a b.json" --resume id-1');
 });
 
 // SA-431: Copilot CLI takes the same file through --additional-mcp-config @<file>.

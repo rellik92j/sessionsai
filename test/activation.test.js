@@ -1101,6 +1101,9 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.equal(props['claudeSessions.agentVault.workerWorktree'].default, true);
     assert.equal(props['claudeSessions.agentVault.projects'].scope, 'machine');
     // Removing finished workers' worktrees (SA-459): registered, in the palette and the view's title menu, its setting on.
+    assert.ok(state.commands['claudeSessions.vault.addAgents'], 'and its add-agents command');
+    assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.addAgents')?.when, "config.claudeSessions.agentVault.folder != ''");
+    assert.equal(manifest.menus['view/title'].find((m) => m.command === 'claudeSessions.vault.addAgents')?.when, "view == claudeSessions.vault && config.claudeSessions.agentVault.folder != ''");
     assert.ok(state.commands['claudeSessions.vault.removeWorkerWorktrees'], 'and its remove-worktrees command');
     assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.removeWorkerWorktrees')?.when, "config.claudeSessions.agentVault.folder != ''");
     assert.equal(manifest.menus['view/title'].find((m) => m.command === 'claudeSessions.vault.removeWorkerWorktrees')?.when, 'view == claudeSessions.vault');
@@ -1539,7 +1542,12 @@ test('the agent vault\'s editor tab (SA-496): one per window, its rows and order
     state.panels[1].onMessage({ type: 'ready', view: null, seq: 0 });
     await shows('the new tab to post the vault');
     assert.deepEqual(states().at(-1).state.model.view, { group: 'status', sort: null });
-    state.panels[1].dispose();
+
+    // Cards moved one right after the other as the window closes are all saved by the time deactivate is done (SA-527).
+    const drops = [['DEMO-1', 'in_progress', 'blocked'], ['DEMO-2', 'todo', 'in_progress'], ['DEMO-3', 'done', 'todo']];
+    drops.forEach(([key, from, to], i) => state.panels[1].onMessage({ type: 'move', id: String(i + 1), key, root: vault, from, to }));
+    await deactivateBundle();
+    for (const [key, , to] of drops) assert.match(fs.readFileSync(path.join(vault, 'items', `${key}.md`), 'utf8'), new RegExp(`^status: ${to}$`, 'm'), key);
     assert.deepEqual(state.errors, []);
   } finally {
     await svc.stopWatching();
@@ -1714,7 +1722,7 @@ test('SA-499: Create Agent Vault… from the welcome and the palette makes a vau
     state.infoPick = (text, items) => {
       if (/^Create an agent vault in /.test(text)) return 'Create Without History';
       offers.push(text);
-      return turnOn && items[0];
+      return turnOn && items.find((i) => i === 'Turn On');
     };
     for (const [name, start] of [
       ['from-view', () => send({ type: 'createVault' })],
@@ -1724,7 +1732,7 @@ test('SA-499: Create Agent Vault… from the welcome and the palette makes a vau
       fs.mkdirSync(folder);
       turnOn = name === 'from-palette';
       start();
-      await waitFor(() => offers.length === (turnOn ? 2 : 1), `the vault ${name} to be made`, 30_000);
+      await waitFor(() => offers.length >= (turnOn ? 2 : 1), `the vault ${name} to be made`, 30_000);
       assert.ok(fs.existsSync(path.join(folder, 'projects', 'DEMO.md')) && fs.existsSync(path.join(folder, 'PROTOCOL.md')));
       if (turnOn) await waitFor(() => state.updates.length === 3, 'the switch to be turned on');
       assert.equal(state.config['agentVault.folder'], folder);
@@ -2680,7 +2688,7 @@ test('Claude Code agents: an agent step after effort for a new Claude Code CLI s
     const send = async (mode) => {
       shown = [];
       state.pick = answer([undefined, undefined, 'ship-it']);
-      await state.panels[0].onMessage({ command: 'send', text: 'Next', target: 'claude', mode, pickModel: true });
+      await state.panels[0].onMessage({ command: 'send', text: 'Go on', target: 'claude', mode, pickModel: true });
       await waitFor(() => state.terminals.length > 0, 'a terminal');
       return state.terminals.pop();
     };
@@ -2690,7 +2698,7 @@ test('Claude Code agents: an agent step after effort for a new Claude Code CLI s
     // Resuming this same session: Claude Code ignores --agent with --resume, so there is no agent step.
     t = await send('same');
     assert.deepEqual(shown.map((s) => s.title), ['Send (1/2): model', 'Send (2/2): effort']);
-    assert.deepEqual(t.shellArgs, ['--resume', id, 'Next']);
+    assert.deepEqual(t.shellArgs, ['--resume', id, 'Go on']);
     assert.deepEqual(state.errors, []);
   } finally {
     if (savedConfigDir === undefined) {
@@ -7696,7 +7704,7 @@ test('Continue in Copilot CLI without a checked folder returns false rather than
   const start = src.indexOf('const continueInNewSession = async (');
   assert.ok(start >= 0, 'continueInNewSession is in src/extension.ts');
   const body = src.slice(start, src.indexOf('\n  };\n', start));
-  const launch = body.indexOf('await claudeTerminal(command');
+  const launch = body.search(/await claudeTerminal\(\s*command\b/);
   assert.ok(launch >= 0, 'the Claude Code launch is in continueInNewSession');
   assert.doesNotMatch(body, /target === 'copilot-cli' && copilotDir/, 'the Copilot dispatch does not depend on the folder, so it cannot be skipped');
   const dispatch = /if \(target === 'copilot-cli'\) \{\s*(?:\/\/[^\n]*\s*)*if \(!copilot \|\| !copilotDir\) \{\s*return false;\s*\}\s*return continueInCopilot\(/.exec(body);
@@ -14815,6 +14823,9 @@ test('Claude Code terminals through a .cmd on Windows: npm\'s is left out, anoth
     r = await run(send(text), { model: 'x&rem' });
     assert.equal(r.t.shellPath, real);
     assert.equal(r.t.shellArgs, windowsCommandLine(claudeResumeArgs(f.CLAUDE_ID, { model: 'x&rem' }, text, ['--mcp-config', config])));
+    r = await run(send('update'));
+    assert.equal(r.t.shellPath, real);
+    assert.equal(r.t.shellArgs, `${windowsCommandLine(['--mcp-config', config, '--resume', f.CLAUDE_ID])} "update "`);
     r = await run(cont, { agent: 'a&rem' });
     assert.equal(r.t.shellPath, real);
     assert.ok(r.t.shellArgs.includes(' --agent a&rem --name "Continued: A Claude Code session" "I\'m continuing work'), r.t.shellArgs.slice(0, 400));
@@ -14850,6 +14861,9 @@ test('Claude Code terminals through a .cmd on Windows: npm\'s is left out, anoth
     assert.deepEqual([...r.t.shellArgs.slice(0, 3), ...r.t.shellArgs.slice(4)], ['--mcp-config', config, '--session-id', '--agent', 'plain']);
     r = await run(send('Go on, please.'));
     assert.deepEqual(r.t.shellArgs, ['--mcp-config', config, '--resume', f.CLAUDE_ID, 'Go on, please.']);
+    // A word that is one of Claude Code's own commands gets a space, so that it is not run (SA-586).
+    r = await run(send('update'));
+    assert.deepEqual(r.t.shellArgs, ['--mcp-config', config, '--resume', f.CLAUDE_ID, 'update ']);
     assert.deepEqual(written(), []);
     assert.deepEqual(state.infos, [], 'nothing to tell');
     const inFile = (args, which) => {
@@ -15072,7 +15086,7 @@ test('a message or an agent in double quotes reaches Claude Code as one argument
   }
 });
 
-test('Send gives Claude Code a message that starts with a dash after "--", behind every option (SA-553)', async () => {
+test('Send gives Claude Code a message that starts with a dash after "--", and one word with a space after it (SA-553, SA-586)', async () => {
   const f = vaultFlagFixture('claude-sessions-dash-', 'storage');
   try {
     const { state } = f;
@@ -15091,7 +15105,9 @@ test('Send gives Claude Code a message that starts with a dash after "--", behin
       const args = await send(text);
       assert.deepEqual(args, ['--mcp-config', f.configFile(), '--resume', f.CLAUDE_ID, '--', text]);
     }
-    assert.deepEqual(await send('fix - this'), ['--mcp-config', f.configFile(), '--resume', f.CLAUDE_ID, 'fix - this']);
+    for (const [text, want] of [['fix - this', 'fix - this'], ['update', 'update '], ['stop', 'stop '], ['/compact', '/compact']]) {
+      assert.deepEqual(await send(text), ['--mcp-config', f.configFile(), '--resume', f.CLAUDE_ID, want]);
+    }
     assert.deepEqual(state.errors, []);
     assert.deepEqual(state.infos, [], 'no file');
   } finally {
@@ -15333,26 +15349,29 @@ test('through a script that adds quotes of its own, Send and Continue put one wo
     const cont = (tool) => () => state.commands['claudeSessions.continueInNewSessionWithModel'](at[tool]);
     const text = 'x ) else rem';
 
-    // Claude Code: the message in a file, one word on the line, and the name as one word.
-    let r = await run(send('claude', text));
-    const file = /^My next message is in (.+\.md)\. Read it and do what it asks\.$/.exec(r.t.shellArgs.at(-1));
-    assert.ok(file, r.t.shellArgs.at(-1));
-    assert.equal(fs.readFileSync(file[1], 'utf8'), text);
-    assert.ok(state.infos.pop().includes(file[1]));
-    r = await run(send('claude', 'next'));
-    assert.deepEqual(r.t.shellArgs, ['--resume', f.CLAUDE_ID, 'next']);
+    // Claude Code: the name as one word.
     pickWith('claude', undefined);
-    r = await run(cont('claude'));
+    let r = await run(cont('claude'));
     assert.equal(r.t.shellArgs[r.t.shellArgs.indexOf('--name') + 1], 'Continued-A-Claude-Code-session');
     state.infos.length = 0;
 
-    // One word that starts with a dash too (SA-553). What the line has instead starts with none, so it needs no "--".
-    for (const dashed of ['--continue', '- one\n- two']) {
-      r = await run(send('claude', dashed));
+    // One word stays on the line when it can go there as it was typed.
+    const handedOff = written();
+    for (const message of ['2', 'ok.', "it's"]) {
+      r = await run(send('claude', message));
+      assert.deepEqual(r.t.shellArgs, ['--resume', f.CLAUDE_ID, message]);
+    }
+    assert.equal(written(), handedOff);
+    assert.deepEqual(state.infos, []);
+
+    // Any other message is in a file: one that could be a command's name (SA-586) and one that starts with a dash (SA-553)
+    // too. What the line has instead is several words and starts with no dash, so it needs no space and no "--".
+    for (const message of [text, 'update', 'next', '--continue', '- one\n- two']) {
+      r = await run(send('claude', message));
       assert.deepEqual([r.t.shellArgs[0], ...r.t.shellArgs.slice(2, -1)], ['--add-dir', '--resume', f.CLAUDE_ID]);
       const own = path.join(r.t.shellArgs[1], 'message.md');
       assert.equal(r.t.shellArgs.at(-1), `My next message is in ${own}. Read it and do what it asks.`);
-      assert.equal(fs.readFileSync(own, 'utf8'), dashed);
+      assert.equal(fs.readFileSync(own, 'utf8'), message, 'as it was typed');
       assert.ok(state.infos.pop().includes(own));
     }
 
@@ -15383,13 +15402,14 @@ test('through a script that adds quotes of its own, Send and Continue put one wo
     process.env.TMPDIR = process.env.TEMP = process.env.TMP = odd;
     for (const [tool, why] of [['claude', /the path of the temporary folder, .* has "\("/], ['copilot-cli', /^The temporary folder .* has "\("\..* set claudeSessions\.copilotCommand to the full path of copilot\.exe/]]) {
       pickWith(tool, undefined);
-      for (const start of [send(tool, text), ...(tool === 'claude' ? [send(tool, '--continue')] : []), cont(tool)]) {
+      for (const start of [send(tool, text), ...(tool === 'claude' ? [send(tool, '--continue'), send(tool, 'next')] : []), cont(tool)]) {
         r = await run(start);
         assert.deepEqual([r.ok, r.t], [false, undefined]);
         assert.match(state.errors.pop(), why);
       }
-      assert.ok((await run(send(tool, 'next'))).t, 'a word needs no file');
     }
+    assert.ok((await run(send('claude', '2'))).t, 'a message that stays on the line needs no file');
+    assert.ok((await run(send('copilot-cli', 'next'))).t, 'nor does one word for Copilot CLI');
     assert.deepEqual(fs.readdirSync(odd), []);
 
     // A script npm writes keeps its line: the message, the name and that folder as before.
@@ -15488,7 +15508,7 @@ test('Start a Worker in a terminal: a start that fails at the last check says so
     const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: f.repo, encoding: 'utf8' });
     const settings = path.join(f.repo, '.claude', 'settings.json');
     fs.mkdirSync(path.dirname(settings));
-    fs.writeFileSync(settings, '{"env":{"DEMO":"1"}}');
+    fs.writeFileSync(settings, '{"model":"opus"}');
     git('init', '-q');
     git('commit', '-q', '--allow-empty', '-m', 'Synthetic');
     const shim = path.join(f.root, 'claude.cmd');
@@ -15514,7 +15534,7 @@ test('Start a Worker in a terminal: a start that fails at the last check says so
     fsp.mkdtemp = realMkdtemp;
     const old = new Date(Date.now() - 48 * 3600_000);
     fs.utimesSync(path.join(held, first), old, old);
-    fs.writeFileSync(settings, '{"env":{"DEMO":"2"}}');
+    fs.writeFileSync(settings, '{"model":"haiku"}');
     await start();
     assert.equal(state.errors.length, 1);
     assert.equal(state.terminals.length, 1);
@@ -15786,7 +15806,24 @@ test("SA-528: what a session's right-click menu opens gives the sidebar the keyb
     for (const [command, what, given, expected] of cases) {
       assert.deepEqual(await run(command, 'claudeSessions.list', given), expected, `${command}, ${what}, from the sidebar's menu`);
     }
-    // As a transcript's menu and the card's own buttons run them, with no sidebar menu: only what is asked, as before.
+    // From the card's own buttons and Ctrl+Enter (SA-542), which the page asks for while it has the keyboard.
+    const click = async (command, given, expected, what) => {
+      steps.length = 0;
+      answers = [...given];
+      send({ type: 'keyboard', on: true });
+      send({ type: 'run', command, id: `claude:${id}` });
+      await waitFor(() => steps.length >= expected.length, `${command}, ${what}, from the card: ${expected.join(', ')}`);
+      await new Promise((res) => setTimeout(res, 100));
+      assert.deepEqual(steps, expected, `${command}, ${what}, from the card`);
+      assert.deepEqual(answers, []);
+      state.terminals.splice(0).forEach((x) => x.terminal.dispose());
+    };
+    await click('pickVaultItem', [undefined], picker, 'given up');
+    await click('pickVaultItem', [first], picker, 'chosen');
+    await click('resume', [undefined], ['question', 'keyboard'], 'given up');
+    await click('resume', [first], ['question'], 'gone ahead');
+    await click('openInClaudeCode', [undefined], ['question', 'keyboard'], 'given up');
+    // As a transcript's menu runs them, with no sidebar: only what is asked, as before.
     for (const [command, what, given, expected] of cases) {
       const asked = expected.filter((s) => ['picker', 'box', 'question'].includes(s));
       const named = given.map((g) => (g === 'A new name' ? 'Another name' : g));
@@ -15804,6 +15841,8 @@ test("SA-528: what a session's right-click menu opens gives the sidebar the keyb
     vscode.window.showOpenDialog = async () => void dialogs++;
     assert.deepEqual(await run('continueInNewSessionWithModel', 'claudeSessions.list', [row('Chat here')]), [...picker, 'keyboard'], 'the folder dialog given up');
     assert.equal(dialogs, 1);
+    await click('continueInNewSession', [], ['keyboard'], 'the folder dialog given up');
+    assert.equal(dialogs, 2);
     assert.deepEqual(state.errors, []);
 
     steps.length = 0;
@@ -15816,4 +15855,408 @@ test("SA-528: what a session's right-click menu opens gives the sidebar the keyb
     await deactivateBundle();
     await removeTempFolder(root, t);
   }
+});
+
+/**
+ * SA-604: a repo with a worker's worktree that Start a Worker made in a terminal, a session logged in it, and one in a
+ * worktree made by hand; then the window closed and opened again, with only its globalState left. `body` gets the ways to
+ * start Claude Code in each session's folder. The settings files are in no commit.
+ */
+async function withContinuedWorker(storageName, body) {
+  const { execFileSync } = require('child_process');
+  const f = vaultFlagFixture('claude-sessions-continued-worker-', storageName);
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(Object.assign(child, { args, cwd: opts?.cwd }));
+    return child;
+  };
+  const standIn = path.join(f.root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (line.includes('"type":"user"')) process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 1 }) + '\\n');
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 20));
+setInterval(() => {}, 1000);
+`,
+  );
+  try {
+    const { state } = f;
+    const vault = state.config['agentVault.folder'];
+    fs.rmSync(vault, { recursive: true });
+    const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+    const svc = new VaultService({ log: () => undefined });
+    await svc.init(vault);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic thing' });
+    await svc.stopWatching();
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: f.repo, encoding: 'utf8', stdio: 'pipe' });
+    git('init', '-q');
+    git('commit', '-q', '--allow-empty', '-m', 'Synthetic');
+    const dotClaude = path.join(f.repo, '.claude');
+    fs.mkdirSync(dotClaude);
+    fs.writeFileSync(path.join(dotClaude, 'settings.json'), JSON.stringify({ permissions: { ask: ['Bash(synthetic-shared *)'] } }));
+    fs.writeFileSync(path.join(dotClaude, 'settings.local.json'), JSON.stringify({ permissions: { allow: ['Bash(synthetic-local *)'] } }));
+    Object.assign(state.config, {
+      claudeCommand: process.execPath,
+      'agentVault.startWorkerIn': 'terminal',
+      'agentVault.projects': { DEMO: { folder: f.repo } },
+      'agentVault.workerUsageWarnFiveHour': 0,
+      'agentVault.workerUsageWarnWeekly': 0,
+      reuseTranscriptTab: false,
+    });
+    state.pick = (items) => items.find((i) => i.value === undefined) ?? items[0];
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.vault.startWorker']('DEMO-1');
+    const [rec] = state.memento['agentVault.workerWorktrees'] ?? [];
+    const first = state.terminals.pop();
+    await deactivateBundle();
+
+    // The sessions, last answered three minutes ago with a 5-minute cache: a keep-warm refresh is due.
+    const byHand = path.join(f.root, 'by-hand');
+    git('worktree', 'add', '--quiet', '--detach', byHand);
+    const at = new Date(Date.now() - 185_000);
+    const log = (id, cwd) => {
+      writeSession(path.join(state.projectsDir, id), id, [
+        { type: 'user', message: { content: `A session ${id}` }, cwd, uuid: `${id}-1`, timestamp: at.toISOString() },
+        {
+          type: 'assistant',
+          message: {
+            id: `m-${id}`,
+            model: 'claude-opus-5-5',
+            content: [{ type: 'text', text: 'Done.' }],
+            usage: { input_tokens: 10, cache_creation_input_tokens: 30_000, cache_creation: { ephemeral_5m_input_tokens: 30_000 }, cache_read_input_tokens: 0, output_tokens: 50 },
+          },
+          cwd,
+          uuid: `${id}-2`,
+          timestamp: at.toISOString(),
+        },
+      ]);
+      fs.utimesSync(path.join(state.projectsDir, id, `${id}.jsonl`), at, at);
+      return { sessionKey: `claude:${id}` };
+    };
+    const worker = rec && log('bbbb-6040', rec.path);
+    const other = log('cccc-6040', byHand);
+    Object.assign(state, { providers: {}, commands: {}, panels: [], terminals: [], terminalClosed: [], infos: [] });
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    const logged = [];
+    vscode.window.createOutputChannel = () => ({ appendLine: (l) => logged.push(l), show() {}, dispose() {} });
+    const terminal = async (start) => {
+      assert.notEqual(await start(), false);
+      const t = state.terminals.pop();
+      assert.ok(t, `no terminal: ${state.errors.join(' | ')} ${warnings.join(' | ')}`);
+      state.closeTerminal(t.terminal, { code: 0 });
+      return t.sent ? t.sent.match(/"[^"]*"|\S+/g).map((a) => a.replace(/^"|"$/g, '')) : t.shellArgs;
+    };
+    const open = async (session) => {
+      await state.commands['claudeSessions.openTranscript'](session);
+      return state.panels.at(-1);
+    };
+    /** The process `start` starts, once it has started; the chat ended and its tab closed after `more`. */
+    const chat = async (panel, start, more = async () => undefined) => {
+      const n = spawned.length;
+      await start();
+      await waitFor(() => spawned.length > n, 'a claude process');
+      const child = spawned[n];
+      await more(child);
+      await (panel ?? state.panels.at(-1)).onMessage({ command: 'chatEnd' });
+      await waitFor(() => child.exitCode !== null, 'the chat to end');
+      (panel ?? state.panels.at(-1)).dispose();
+      return child.args;
+    };
+    const ways = {
+      // First, while the cache still has time left.
+      'a keep-warm ping': async (s) => {
+        const panel = await open(s);
+        const pick = state.pick;
+        state.pick = (items) => items.find((i) => i.label === 'Keep warm for 1 hour');
+        const n = spawned.length;
+        await panel.onMessage({ command: 'keepWarmMenu' });
+        state.pick = pick;
+        await waitFor(() => spawned.length > n, 'the refresh to run', 30_000);
+        await waitFor(() => spawned[n].exitCode !== null, 'the refresh to end');
+        await panel.onMessage({ command: 'keepWarmStop' });
+        panel.dispose();
+        assert.ok(spawned[n].args.includes('--no-session-persistence'));
+        return spawned[n].args;
+      },
+      'Chat here in a new tab': async (s) => {
+        const panel = await open(s);
+        return chat(panel, () => panel.onMessage({ command: 'chatSend', text: 'Go on' }));
+      },
+      Resume: (s) => terminal(() => state.commands['claudeSessions.resume'](s)),
+      'Send to the session in a terminal': (s) => terminal(() => state.commands['claudeSessions.sendMessage'](s, 'Go on', 'claude', 'same', false)),
+      'Continue in terminal': async (s) => {
+        const panel = await open(s);
+        const args = await terminal(() => panel.onMessage({ command: 'chatToTerminal' }));
+        panel.dispose();
+        return args;
+      },
+      'Send as a new session in a terminal': (s) => terminal(() => state.commands['claudeSessions.sendMessage'](s, 'Go on', 'claude', 'handoff', false)),
+      'Send as a new session in Chat here': (s) => chat(undefined, () => state.commands['claudeSessions.sendMessage'](s, 'Go on', 'chat-here', 'handoff', false)),
+      'one-click Continue in New Session': (s) => chat(undefined, () => state.commands['claudeSessions.continueInNewSession'](s)),
+    };
+    await body({ vscode, state, git, rec, first, worker, other, ways, warnings, logged, spawned, open, dotClaude, storage: path.join(f.storage, 'worker-settings') });
+  } finally {
+    await deactivateBundle();
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(f.root, spawned);
+  }
+}
+
+/** The settings a start was given, read from the one `--settings` file on its line; undefined for none. */
+function settingsGiven(args) {
+  const at = args.flatMap((a, i) => (a === '--settings' ? [i] : []));
+  assert.ok(at.length <= 1, args.join(' '));
+  return at.length ? JSON.parse(fs.readFileSync(args[at[0] + 1], 'utf8')) : undefined;
+}
+
+test("a worker's session gets its repo's settings from every place that continues it after a restart, and one in a hand-made worktree from none (SA-604)", async () => {
+  await withContinuedWorker('storage', async ({ state, git, rec, first, worker, other, ways, warnings, logged, spawned, open, dotClaude, storage }) => {
+    const both = { permissions: { ask: ['Bash(synthetic-shared *)'], allow: ['Bash(synthetic-local *)'] } };
+    assert.ok(rec, 'the worktree is recorded');
+    assert.deepEqual(settingsGiven(first.shellArgs), both, 'the first start');
+    for (const [name, start] of Object.entries(ways)) {
+      const args = await start(worker);
+      assert.deepEqual(settingsGiven(args), both, name);
+      assert.ok(!args.join(' ').includes('synthetic-'), `${name}: only the file's path is on the line`);
+      assert.equal(settingsGiven(await start(other)), undefined, `${name}, in a worktree made by hand`);
+    }
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(state.errors, []);
+    assert.ok(logged.some((l) => l.includes('Starting: ') && l.includes('--settings')));
+    assert.ok(!logged.join('\
+').includes('synthetic-'), 'nor in the log');
+
+    // A later process of the same tab reads the files again. The tab holds its file; the terminals above let go of theirs.
+    const change = (rule) => fs.writeFileSync(path.join(dotClaude, 'settings.json'), JSON.stringify({ permissions: { ask: [rule] } }));
+    const panel = await open(worker);
+    const age = () => {
+      const old = new Date(Date.now() - 48 * 3600_000);
+      for (const name of fs.readdirSync(storage)) fs.utimesSync(path.join(storage, name), old, old);
+    };
+    const send = async () => {
+      const n = spawned.length;
+      await panel.onMessage({ command: 'chatSend', text: 'Go on' });
+      await waitFor(() => spawned.length > n, 'a claude process');
+      return spawned[n];
+    };
+    change('Bash(synthetic-second *)');
+    const one = await send();
+    assert.deepEqual(settingsGiven(one.args).permissions.ask, ['Bash(synthetic-second *)']);
+    assert.equal(fs.readdirSync(storage).length, 2);
+    age();
+    change('Bash(synthetic-third *)');
+    await ways['Send as a new session in a terminal'](worker);
+    assert.deepEqual(
+      fs.readdirSync(storage).map((n) => JSON.parse(fs.readFileSync(path.join(storage, n), 'utf8')).permissions.ask[0]).sort(),
+      ['Bash(synthetic-second *)', 'Bash(synthetic-third *)'],
+      "the tab's file is kept, and the one no tab or terminal holds any more went",
+    );
+    await panel.onMessage({ command: 'chatEnd' });
+    await waitFor(() => one.exitCode !== null, 'the chat to end');
+    const two = await send();
+    assert.deepEqual(settingsGiven(two.args).permissions.ask, ['Bash(synthetic-third *)']);
+    await panel.onMessage({ command: 'chatEnd' });
+    await waitFor(() => two.exitCode !== null, 'the chat to end');
+    panel.dispose();
+
+    // Another repo at the worktree's path gets nothing of this one's, and the user is told.
+    git('worktree', 'remove', '--force', rec.path);
+    fs.mkdirSync(rec.path);
+    require('child_process').execFileSync('git', ['init', '-q'], { cwd: rec.path });
+    assert.equal(settingsGiven(await ways['Continue in terminal'](worker)), undefined);
+    assert.equal(settingsGiven(await ways['Chat here in a new tab'](worker)), undefined);
+    assert.equal(warnings.length, 1, warnings.join(' | '));
+    assert.match(warnings[0], /that folder is no longer a worktree of /);
+  });
+});
+
+test("a storage path a shell could act on leaves a worker's settings off Resume's typed line, says so once, and still resumes (SA-604)", async () => {
+  await withContinuedWorker('st$x', async ({ worker, ways, warnings, dotClaude }) => {
+    const args = await ways.Resume(worker);
+    assert.deepEqual(args.slice(-2), ['--resume', 'bbbb-6040']);
+    assert.ok(!args.includes('--settings'), args.join(' '));
+    await ways.Resume(worker);
+    // Other settings go in a file with another name, in the same folder.
+    fs.writeFileSync(path.join(dotClaude, 'settings.json'), JSON.stringify({ permissions: { ask: ['Bash(synthetic-second *)'] } }));
+    await ways.Resume(worker);
+    const said = warnings.filter((w) => /could not be passed/.test(w));
+    assert.equal(said.length, 1, warnings.join(' | '));
+    assert.match(said[0], /the folder of its file, .*st\$x.worker-settings, has .*, which a shell could act on/);
+    // Nothing is typed for the others.
+    assert.ok(settingsGiven(await ways['Continue in terminal'](worker)));
+    assert.ok(settingsGiven(await ways['Chat here in a new tab'](worker)));
+  });
+});
+
+/**
+ * SA-604: every pair of starts of one session in a worker's worktree, where each waits for git before it looks whether
+ * something else has the session. With `during`, git's answer is held back until both have begun, so they go on side by
+ * side; with `late`, the second begins as the first gets its answer. Whichever has the session by then, the other must
+ * find it and say so, and each message must be with one of them, on the clipboard, or still in its box.
+ */
+async function startInPairs(when, wanted = () => true) {
+  await withContinuedWorker('storage', async ({ vscode, state, worker, spawned, open, warnings }) => {
+    const cp = require('child_process');
+    const realExecFile = cp.execFile;
+    const git = { asked: 0, answered: 0, held: undefined };
+    cp.execFile = (file, args, opts, done) => {
+      if (file !== 'git' || !(args.includes('index.lock') || args.includes('ls-files'))) {
+        return realExecFile(file, args, opts, done);
+      }
+      // Answered here, as git would: about where its lock would be, then that it tracks no settings.local.json.
+      const lock = args.includes('index.lock');
+      git.asked += lock ? 0.5 : 0;
+      const answer = () =>
+        setTimeout(() => {
+          git.answered += lock ? 0 : 0.5;
+          done(null, lock ? path.join(opts.cwd, 'no-such-index.lock') : '', '');
+        }, when === 'late' ? 30 : 5);
+      return git.held ? void git.held.push(answer) : void answer();
+    };
+    const spawn = cp.spawn;
+    cp.spawn = (...args) => {
+      const child = spawn(...args);
+      if (child.args) {
+        child.wrote = '';
+        const write = child.stdin.write;
+        child.stdin.write = (text, ...rest) => ((child.wrote += text), write.call(child.stdin, text, ...rest));
+      }
+      return child;
+    };
+    const copied = [];
+    vscode.env.clipboard.writeText = async (text) => void copied.push(text);
+    const starts = {
+      'Chat here': { says: 'in chat', go: (panel, text) => panel.onMessage({ command: 'chatSend', text }) },
+      'Remote Control': { go: (panel) => panel.onMessage({ command: 'chatRemote', on: true }) },
+      Rewind: { endless: true, go: (panel) => panel.onMessage({ command: 'chatRewind', uuid: 'bbbb-6040-1', prompt: 'A session', images: [] }) },
+      Resume: { terminal: true, go: () => state.commands['claudeSessions.resume'](worker) },
+      Send: { terminal: true, says: 'to a terminal', go: (_, text) => state.commands['claudeSessions.sendMessage'](worker, text, 'claude', 'same', false) },
+      'Continue in terminal': { terminal: true, go: (panel) => panel.onMessage({ command: 'chatToTerminal' }) },
+    };
+    const wrong = [];
+    try {
+      for (const [first, a] of Object.entries(starts)) {
+        for (const [second, b] of Object.entries(starts)) {
+          if (!wanted(a, b)) {
+            continue;
+          }
+          const pair = `${first}, then ${second}`;
+          const panel = await open(worker);
+          const posts = [];
+          panel.webview.postMessage = async (m) => posts.push(m);
+          const [asked, answered, before] = [git.asked, git.answered, spawned.length];
+          for (const list of [state.terminals, copied, warnings, state.infos]) list.length = 0;
+          const chats = () => spawned.slice(before);
+          const running = () => chats().filter((c) => c.exitCode === null && c.signalCode === null);
+          git.held = [];
+          const begun = [a.go(panel, 'The first message')];
+          await waitFor(() => git.asked > asked, `${pair}: git to be asked`);
+          if (when === 'during') {
+            begun.push(b.go(panel, 'The second message'));
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const held = git.held;
+          git.held = undefined;
+          held.forEach((run) => run());
+          if (when === 'late') {
+            await waitFor(() => git.answered > answered, `${pair}: git to answer`);
+            begun.push(b.go(panel, 'The second message'));
+          }
+          // A rewind waits for its process, which never answers it, until the chat ends.
+          const started = () => running().length + state.terminals.length > 0;
+          const results = await Promise.all(begun.map((p, i) => ([a, b][i].endless ? Promise.race([p, waitFor(started, `${pair}: a process`)]) : p)));
+          await new Promise((r) => setTimeout(r, 30));
+          // A message for a chat that is replying is written once the reply has ended.
+          const queued = () => a.says === 'in chat' && b.says === 'in chat' && !chats()[0].wrote.includes('The second message');
+          await waitFor(() => !queued(), `${pair}: the second message to be sent`);
+
+          const terminals = state.terminals.filter((t) => t.terminal.exitStatus === undefined);
+          if (terminals.length + running().length !== 1) {
+            wrong.push(`${pair}: ${terminals.length} terminals and ${running().length} chats on one session`);
+          }
+          [a, b].forEach(({ says }, i) => {
+            const text = ['The first message', 'The second message'][i];
+            const at = [
+              ...chats().filter((c) => c.wrote.includes(text)).map(() => 'chat'),
+              ...state.terminals.filter((t) => t.shellArgs?.includes(text)).map(() => 'terminal'),
+              ...copied.filter((c) => c === text).map(() => 'clipboard'),
+              ...(says === 'in chat' && posts.some((m) => m.type === 'sendFailed') ? ['its box'] : []),
+              ...(says === 'to a terminal' && results[i] === false ? ['its box'] : []),
+            ];
+            if (says && at.length !== 1) {
+              wrong.push(`${pair}: "${text}" is ${at.length ? `in ${at.join(' and ')}` : 'nowhere'}`);
+            }
+          });
+          const told = [...warnings, ...posts.map((m) => JSON.stringify(m))].join('\n');
+          const finds = terminals.length
+            ? a.terminal && b.terminal
+              ? terminals[0].shown > 1
+              : chats().length > 0 || /open in a terminal/.test(told)
+            : !a.terminal && !b.terminal || /is being chatted with|is still replying/.test(told);
+          if (!finds) {
+            wrong.push(`${pair}: one says nothing of the other`);
+          }
+          for (const t of terminals) state.closeTerminal(t.terminal, { code: 0 });
+          running().forEach((c) => c.kill());
+          await panel.onMessage({ command: 'chatEnd' });
+          await waitFor(() => running().length === 0, `${pair}: the chat to end`);
+          await Promise.all(begun);
+          panel.dispose();
+        }
+      }
+      assert.deepEqual(wrong, []);
+    } finally {
+      cp.execFile = realExecFile;
+      cp.spawn = spawn;
+    }
+  });
+}
+
+test("a start of a worker's session while a chat with it waits for git puts one process on it, and no message is lost or sent twice (SA-604)", () => startInPairs('during', (a) => !a.terminal));
+
+test("a start of a worker's session while a terminal for it waits for git puts one process on it, and no message is lost or sent twice (SA-604)", () => startInPairs('during', (a) => a.terminal));
+
+// Two starts in one tab share its chat, which the first of these covers.
+test("a start of a worker's session that begins as another gets git's answer puts one process on it, and no message is lost or sent twice (SA-604)", () => startInPairs('late', (a, b) => a.terminal || b.terminal));
+
+test("a message sent from the preview tab of a worker's session goes to that session when another one is opened while git is asked (SA-604)", async () => {
+  await withContinuedWorker('storage', async ({ state, worker, other, spawned, open, rec }) => {
+    const cp = require('child_process');
+    const realExecFile = cp.execFile;
+    const held = [];
+    try {
+      state.config.reuseTranscriptTab = true;
+      const panel = await open(worker);
+      cp.execFile = (file, ...rest) => (file === 'git' ? void held.push(() => realExecFile(file, ...rest)) : realExecFile(file, ...rest));
+      const sent = panel.onMessage({ command: 'chatSend', text: 'Go on' });
+      await waitFor(() => held.length > 0, 'git to be asked');
+      const second = await open(other);
+      cp.execFile = realExecFile;
+      held.forEach((run) => run());
+      await sent;
+      assert.notEqual(second, panel, 'the other session has a tab of its own');
+      assert.deepEqual(spawned.map((c) => [c.cwd.toLowerCase(), c.args[c.args.indexOf('--resume') + 1]]), [[rec.path.toLowerCase(), 'bbbb-6040']]);
+    } finally {
+      cp.execFile = realExecFile;
+      spawned.forEach((c) => c.kill());
+    }
+  });
 });

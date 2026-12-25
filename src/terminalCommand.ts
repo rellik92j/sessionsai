@@ -1,4 +1,5 @@
 import * as path from 'path';
+import { isCommandLike } from './agents';
 import { ACTS_BARE, actsInOtherScript, characterNeedsFile, copilotMessageNeedsFile, oneWordName, SESSION_NAME_MAX, shownCharacter, unsafeShellPath } from './copilotChat';
 
 /** What terminalCommandParts looks at: the platform, the PATH, and whether a path is a file. */
@@ -516,6 +517,18 @@ export function claudeShell(command: ClaudeCommand, args: readonly string[], pla
   };
 }
 
+/**
+ * Why `p`, the path of a file a start can do without (a worker's settings, SA-604), can't be on `command`'s line, as the
+ * end of a sentence; undefined when it can. By the rules claudeShell throws by.
+ */
+export function pathRefusal(command: ClaudeCommand, p: string): string | undefined {
+  if (command.kind !== 'script') {
+    return command.unfilled !== undefined && needsQuotingHere(p) ? `the folder of its file, ${path.dirname(p)}, can't be on a command line with ${command.unfilled.variable} in the claudeCommand setting` : undefined;
+  }
+  const ch = unsafeInScript(p, command.other && 'path');
+  return ch === undefined ? undefined : `the folder of its file, ${path.dirname(p)}, has ${shownCharacter(ch)}, which the Windows command prompt could act on`;
+}
+
 /** The paths a script's command line starts with: the script itself, and one the setting has cmd.exe run. */
 function scriptPaths(command: ClaudeCommand): string[] {
   return [command.file ?? command.exe, ...command.args.filter(isCmdScript)];
@@ -537,16 +550,24 @@ export function unsafeInScript(arg: string, held?: 'word' | 'path'): string | un
 }
 
 /**
- * Whether `message` must go in a file for this start: only a script's command line cannot carry every message. One that
- * starts with `-` always does for a script marked `other`. The `--` that claudeResumeArgs puts before it is for Claude
- * Code, but such a script may look at the text itself and act on a `--continue`, or add options that `--` would switch off
- * (SA-553). The text that names the file must not start with `-`.
+ * Whether `message` must go in a file for this start: only a script's command line cannot carry every message. For a
+ * script marked `other`, a message with a space does, since it could act there (SA-565), and so does each one that
+ * claudeResumeArgs would not put on the line as it is:
+ * - One that could be a command's name gets a space after it, so that Claude Code doesn't run the command (SA-586).
+ * - One that starts with `-` gets a `--` before it. That is for Claude Code, but such a script may look at the text itself
+ *   and act on a `--continue`, or add options that `--` would switch off (SA-553).
+ *
+ * The text that names the file is several words and must not start with `-`. Some of these scripts can't take it (SA-599),
+ * so any other message, such as `2` or `ok.`, stays on the line.
  */
 export function scriptMessageNeedsFile(command: ClaudeCommand, message: string): boolean {
   if (command.kind !== 'script') {
     return false;
   }
-  return (command.other === true && message.startsWith('-')) || copilotMessageNeedsFile(message, true, command.other) || unsafeInScript(message) !== undefined;
+  if (command.other && (message.startsWith('-') || isCommandLike(message))) {
+    return true;
+  }
+  return copilotMessageNeedsFile(message, true, command.other) || unsafeInScript(message) !== undefined;
 }
 
 /**

@@ -140,10 +140,12 @@ watch: it reloads before each tool call.
 ### 2.7 Git commits and several writers
 
 When git is on, each write ends with `git add -A` and `git commit --no-verify`, run with `execFile` (no shell). A
-commit is best effort: a failure is recorded for the history banner and never fails the write. Nothing serializes
-writers across processes. What keeps several of them safe is in the core:
+commit is best effort: a failure is recorded for the history banner and never fails the write. When this was
+written nothing serialized writers across processes; the write lock of v0.12.0 does. What keeps several of them safe is
+in the core:
 
-- every writer reloads from disk before it writes, so the rule is last write wins over fresh state;
+- every writer reloads from disk before it writes, so the rule is last write wins over fresh state. Since v0.12.0 it does
+  so under a write lock all processes share, and since v0.15.0 it refuses to write an item whose file it can't read then;
 - a new item claims its key by creating its file exclusively (`createFileExclusive`: a hard link, or `wx` where
   hard links are missing), and a lost race takes the next key;
 - `.counters.json` only ever moves up, with a jittered retry.
@@ -531,6 +533,34 @@ be a second copy of the server for one of the two tools. **SessionsAI: Create Ag
 - **When Git can't sign the first commit** the vault is kept, its new repository too, and a warning says why. The first
   change Git can commit then starts the history. Until then the server still says that writes are committed.
 
+**The role files are SA-500's: SessionsAI: Add Agents to a Repo…** (`src/vaultAgents.ts` and `src/vaultAgentsCommand.ts`)
+writes `templates/agents/*.md` into a repo's `.claude/agents/`.
+
+- **Each role calls `vault_get_protocol` first and holds only what its role adds** to PROTOCOL.md, so the vault's rules are
+  in one place. The text of a role is the user's once written. Its comment line has a template number; raise it when the text
+  changes. `test/vaultAgents.test.js` checks every tool they name against the bundled server.
+- **A file that is there is never written over, not even after a yes.** Git may ignore it, and then nothing has the old text.
+- **They go in the main checkout,** where Start a Worker looks. By Claude Code's docs a worktree with a `.claude/agents` of its
+  own reads only that one, so in a repo with agents in Git these have to be committed first (SA-594 refuses the start otherwise).
+- **No model is set,** so a role runs on the session's own: a fixed one would spend a new user's plan without asking.
+- **`tools` lists the vault's server and no other.** Inherited, a worker would get every MCP server the user has.
+- **Nothing in the roles enforces "never merge without the user's yes".** The guide says so, and the command then offers the rules below.
+- **Claude Code only** (user, in chat, 2026-12-24). Copilot CLI's agents are other files, with other tool names.
+
+**Rules that ask before a merge, release or publish** are offered next (SA-600, `src/vaultAgentRules.ts`), and also when the
+agents were all there already. They go in the repo's `.claude/settings.json` (user, in chat, 2026-12-24).
+
+- **Which commands:** merging and releasing with `gh` always, and publishing by what is at the repo's root, so that a repo gets
+  the few rules it can use and not all 28. `git push` is left out, since a worker has to push its branch.
+- **The file is edited as text, by insertion only,** and the result is parsed and compared before it is written. Claude Code
+  2.1.357 drops a settings file with a comment, a comma too many or nothing in it whole (`get_settings`, 2026-12-24), so such a file is
+  refused, not repaired. One with a byte order mark or CRLF line ends it reads.
+- **An `ask` rule beats an `allow` rule and asks in every mode;** in `dontAsk`, and in `claude -p` with nobody to ask, it
+  refuses. This is from Claude Code's docs (permissions and permission-modes, read 2026-12-24), not run. So is what gets past a rule,
+  such as options before the subcommand (`gh -R owner/repo pr merge`).
+- **A worker in a worktree gets them from the main checkout's file,** committed or not, through `mergeSettings` and
+  `--settings`, also when its session is continued later (SA-604).
+
 ### 4.12 Side by side
 
 | | 1. One extension | 2. Companion | 3. Desktop app stays |
@@ -543,6 +573,96 @@ be a second copy of the server for one of the two tools. **SessionsAI: Create Ag
 | MCP server from the extension | Yes | Yes | No |
 | Effort | About 8 to 11 PRs for the UI on route 2, plus the non-UI work (4.1); 16 to 22 PRs in all on the renderer route with Jira | 11 to 15 PRs, TV's share since put higher (4.2) | 4 to 7 PRs |
 | Main risk | On route 2, a second UI that follows TV's new features; on the renderer route, SA owns a 13,000-line React UI it did not write | Second publish pipeline and e2e harness in TV | Does not meet "contained within SessionsAI" |
+
+### What a worker is given of its repo's settings (SA-608)
+
+Claude Code doesn't load `.claude/settings.json` and `settings.local.json` of the main checkout in a worktree, so Start a
+Worker passes them with `--settings`. It takes more from there than from the files, so `carriedSettings`
+(`src/workerSettings.ts`) leaves out first what it would not take from the files. It is the only way from the two files to
+`--settings`; a new start must go through it.
+
+**Every start in a worker's worktree gets them, not only the first** (SA-604). `WorkerRepoSettings` (`src/workerRepoSettings.ts`)
+does it for all of them: a chat, a terminal, a typed `claude --resume`, a keep-warm ping. Such a start awaits `prepare(folder)`,
+which asks Git, then makes its arguments with a `handle`, which reads the files and trust again. The worktree must be one
+SessionsAI recorded when it made it, and its `.git` must still lead to the recorded repo, since a folder at that path could by
+now be another repo's. When the settings can't be passed, the session starts without them and a warning says so once.
+
+**The wait for Git comes before the checks that nothing else has the session.** Two processes on one session fork its log, so
+nothing new may wait between those checks and the start. Starts that wait at the same time also go on side by side, and each
+can pass the checks before another has started. So a start that waited looks once more in the very step that opens its
+terminal or starts its chat (`takenMeanwhile` in `src/extension.ts`, `terminalFor` in `src/transcriptPanel.ts`). If the
+session is taken by then, the start begins again and finds the other one, as a later click would. A new way to continue a
+session must do the same. The tests `… puts one process on it …` in `test/activation.test.js` run every pair.
+
+It works in three steps: `__proto__` keys go from both files, each file is filtered, and the merged JSON is checked against
+the same rules (`overreach`), with the user's own `settings.local.json` as the only source for what only that file can
+give. If the check finds anything, only `ask` and `deny` rules and hooks are passed. So a new rule belongs in the tables or in
+`filtered`, which both steps use.
+
+**What is not known is not passed.** A top-level key, and a key anywhere inside `permissions` or `sandbox`, is passed only when
+Claude Code's settings reference says a repo's file may set it, wholly or in part. Three keys without an entry there are passed
+as well: `proxyAuthHelper` and `skipWorkflowUsageWarning` under their conditions, and `sandbox.filesystem.deny` (below). Any
+other is left out and logged as "not known to SessionsAI". Three of the keys the reference leaves out turned out to be
+restricted in a repo's file (`proxyAuthHelper`, `sandbox.windows.backend`, `skipWorkflowUsageWarning`), so a list of what to
+leave out would never be complete. When Claude Code documents a new key with the scope `Any file`, add it to `A_REPOS` in
+`src/workerSettings.ts`; until then a worker doesn't get it. `get_settings` can't stand in for the reference: it shows a
+made-up key of a repo's file as well, so it proves that a key is ignored, never that a repo may set it. Inside `permissions.ask`,
+`permissions.deny`, hooks and every other object, such as `worktree`, names are passed as they are, apart from the ones listed.
+
+Run with Claude Code 2.1.357 on Windows on 2026-12-25 (`initialize` and `get_settings` only, an empty
+`CLAUDE_CONFIG_DIR`, throwaway repos, no login, no turn). `current_permission_mode`:
+
+| `defaultMode` | In the repo's file | With `--settings` | As SessionsAI passes it now |
+|---|---|---|---|
+| `bypassPermissions` | `default` | `bypassPermissions` | `default` |
+| `auto` | `default` | `auto` | `default` |
+| `acceptEdits`, `plan`, `dontAsk` | the same | the same | the same |
+| `acceptEdits` shared, `auto` or `bypassPermissions` local | `default` | not run | `default` |
+
+- **Trust** is `projects["<main checkout>"].hasTrustDialogAccepted` in `.claude.json`, for a worktree too. On Windows only
+  `C:/Real/Case` counts: not backslashes, a small drive letter, another case or a parent folder. A `.config.json` in
+  Claude Code's config folder is read instead when it is there.
+- **`settings.local.json`** needs no trust, unless Git tracks it: then its allow rules are held as `settings.json`'s are.
+  Git is asked in the repo and in `.claude`, which can be a repo of its own. The answer holds for the text it was asked
+  about; changed text counts as the repo's until Git has answered again.
+- **A pull in progress.** A pull writes its files first and its index last, and until then Git calls them untracked: seconds in
+  a large repo. It holds `index.lock` all that time. So once the text is read, and before Git is asked, a lock in either repo
+  makes the file count as the repo's, and that answer isn't kept. `git rev-parse --git-path` says where the lock is. Asked over
+  and over during a pull of 1,500 files (real Git, Windows): 51 times with the file there, never taken for the user's. What is
+  left: a file from a checkout that was cut short, where Git removed its lock and never wrote the index, or from a tool that
+  writes a repo's files without Git's lock. A lock left behind by a crash, or held by any other Git command, costs the file's
+  allow rules until it is gone; the log names it.
+- **`env`.** With `--debug-file`, Claude Code names each variable it ignores in a repo's file, also ones its docs leave out.
+  The names in `workerSettings.ts` are those, from a file with every variable in its environment variables reference, and
+  the documented families. Update them the same way.
+- **From the docs only:** every other key (the Scope column of its settings reference, and the text under a key). Each documented
+  key with an example was also given to Claude Code 2.1.357 in a repo's file: `get_settings` showed every key that is passed.
+  That a file's value is shown doesn't mean it is used: `fastMode` is shown too.
+- **The sandbox's hidden places.** An `allowRead` entry for one is dropped. Claude Code's own are its credentials file and its
+  `remote` folder, in `~/.claude` and in the folder CLAUDE_CONFIG_DIR names.
+- **`fastMode`** is passed only as `false`. The reference gives it the scope `Any file`, but the fast mode page says that outside an
+  interactive session it is turned on with `--settings`. Run: with `true` in the repo's file, the `initialize` reply of a Chat
+  here process has `fast_mode_disabled_reason: "sdk_opt_in_required"` and the model stays; with `--settings` that reason is
+  gone and the model changes. `true` in the user's own settings doesn't turn it on there either (run). By the docs, not run,
+  Claude Code in a terminal takes a repo's `true`; a worker doesn't get it there either.
+- **`sandbox.filesystem.deny`** is in no docs page, but Claude Code adds its entries to `denyRead` and `denyWrite`, beside the ones
+  already there, from a repo's file and from `--settings` alike (run, `get_settings`). An entry can be `{ path, access }`, where
+  `access: "write"` makes it a `denyWrite` only. It is passed as it is, since it can only block. 2.1.354 and 2.1.357 were seen
+  to read it; 2.1.347 ignores it, from both places. Only a list is passed, and in it only strings and entries with a string
+  `path`: with a text, an object, `null`, a number in the list or an entry without such a `path`, Claude Code drops everything
+  given with `--settings` (run). A list inside the list isn't passed either, though Claude Code takes its strings. What is left
+  out is logged.
+- **`sandbox.filesystem.ask`** goes as `denyRead` and `denyWrite`. Approving an entry of `--settings` also gives write access,
+  one of a repo's file doesn't, and no field of an entry says which. Claude Code can't ask in Chat here anyway.
+- **Marketplaces.** The docs name only examples of the headers dropped from a repo's inline plugin entries, so the ones that
+  sign in are listed instead. A `headersHelper` of a repo's file runs without credential variables, one of `--settings` with
+  them, so none is passed. `additionalMarketplaces` is passed as `extraKnownMarketplaces`: with one name in each file, both would
+  be in the one JSON, where Claude Code ignores the first.
+
+Still passed on, since whether Claude Code ignores it in a repo's file depends on the user's or the organization's other
+settings: the sandbox entries it drops under `network.strictAllowlist`, `network.allowManagedDomainsOnly` or a managed
+`allowUnsandboxedCommands: false` (`excludedCommands`, `allowedDomains`, `allowWrite`, the proxy ports and more), and
+`additionalDirectories` of a trusted repo under `permissions.blockReadsOutsideWorkingDirectories`.
 
 ## 5. What the integration adds beyond moving the UI
 
@@ -626,8 +746,8 @@ orchestrator. Each step names its keys.
 9. **SA:** packaging checks (`npx vsce ls`, `.vscodeignore`), third-party notices (4.9), and the listing's `git`
    requirement and Jira statement (4.10).
 10. **Last, SA and TV:** generic role templates, the protocol and the plugin or setup command (option 4), so the
-    workflow reaches anyone who installs SessionsAI (4.11). Creating a vault is done (SA-499); the role templates are
-    SA-500.
+    workflow reaches anyone who installs SessionsAI (4.11). Creating a vault is done (SA-499), and so are the role
+    templates (SA-500).
 
 ### TV items
 

@@ -178,6 +178,7 @@ function setup(o = {}) {
     state: () => (o.gone?.() ? undefined : st),
     launch: () => ({ exe: '/bin/claude', cwd: '/work/demo' }),
     ...(o.startArgs ? { startArgs: o.startArgs } : {}),
+    ...(o.prepare ? { prepare: o.prepare } : {}),
     spawn: sp.spawn,
     shared,
     log: (l) => logs.push(l),
@@ -648,6 +649,24 @@ test('Stop during a ping: the ping finishes and counts, nothing more is schedule
   assert.equal(early.spawns.length, 0);
   assert.equal(early.shared.data.get(sharedKey('s')), undefined);
   assert.equal(early.clock.pending(), 0);
+});
+
+test('a wait for what the options need that outlasts the claim: no ping after Stop, or after a turn meanwhile (SA-604)', async () => {
+  for (const what of ['nothing', 'stop', 'turn']) {
+    let ready;
+    const r = setup({ prepare: () => new Promise((resolve) => (ready = resolve)) });
+    r.kw.start('s');
+    await r.clock.to(T0 + 45 * MIN + C + 5000);
+    assert.equal(r.spawns.length, 0, `${what}: it waits`);
+    assert.ok(r.shared.data.get(sharedKey('s')).claims['win-A'], what);
+    if (what === 'stop') r.kw.stop('s');
+    if (what === 'turn') r.st.lastRequest = r.clock.now();
+    ready();
+    await settle();
+    assert.equal(r.spawns.length, what === 'nothing' ? 1 : 0, what);
+    assert.equal(r.shared.data.get(sharedKey('s'))?.claims, undefined, `${what}: no claim is left`);
+    assert.equal(r.clock.pending(), what === 'stop' ? 0 : 1, `${what}: the next refresh is due, unless stopped`);
+  }
 });
 
 test("stops without retrying when init reports a model other than the log's", async () => {

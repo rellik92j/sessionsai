@@ -39,7 +39,44 @@
   const pageHeight = () => scroller.scrollHeight * zoomFactor();
   /** How much of it shows at once. */
   const pageView = () => scroller.clientHeight * zoomFactor();
+  /** Within this many pixels of the bottom, the reader is following along and new messages scroll into view. */
+  const AT_BOTTOM = 80;
+  const fromBottom = () => pageHeight() - (pageTop() + pageView());
+  /** Whether the page was at its end before its tab changed size, kept by noteEnd (below). */
+  let atEnd = false;
+  /** Where the page was left short of its end, to keep a card's focused control in view (a holdPlace); else null. */
+  let heldShort = null;
+  /**
+   * What a hold is compared by: how far the page is scrolled, where the conversation starts on it (below the header),
+   * and how tall the conversation and the chat's pending part are together. The message box is in none of them: it gets
+   * taller as the user types, and moves nothing the reader is looking at.
+   */
+  function holdPlace() {
+    const talk = document.querySelector('.conversation')?.getBoundingClientRect();
+    const live = document.getElementById('chat-live')?.getBoundingClientRect();
+    const top = pageTop();
+    return { top, start: top + (talk?.top ?? 0), height: (talk?.height ?? 0) + (live?.height ?? 0) };
+  }
+  /** Whether the header above changed height since the hold and the browser scrolled the page along with it. */
+  const carriedByHeader = (now) => Math.abs(now.start - heldShort.start) >= 1 && Math.abs(now.top - heldShort.top - (now.start - heldShort.start)) < 1;
+  /** Whether the reader has not scrolled since the page was held short. */
+  const heldThere = (now) => !!heldShort && (now.top === heldShort.top || carriedByHeader(now));
+  /** Whether new messages scroll into view, asked before they are drawn. */
+  const followsEnd = () => fromBottom() <= AT_BOTTOM || heldThere(holdPlace());
+  /**
+   * Brings the end into view after something was drawn, still short of it for that control while the page is held so.
+   * `keep`: short of it for that control in any case.
+   */
+  function followToEnd(keep = false) {
+    const held = keep || !!heldShort;
+    scrollPageTo(pageHeight());
+    if (held) bringFocusBack();
+  }
   function scrollPageTo(top, behavior = 'auto') {
+    if (top >= pageHeight()) {
+      atEnd = true;
+      heldShort = null;
+    }
     scroller.scrollTo({ top: top / zoomFactor(), behavior });
   }
   function scrollPageBy(dy, behavior = 'auto') {
@@ -1046,7 +1083,7 @@
     /** The chat's pending messages, below the logged conversation; following along keeps the newest in view. */
     function renderLive(html) {
       if (!chatLive) return;
-      const following = pageHeight() - (pageTop() + pageView()) <= 80;
+      const following = followsEnd();
       // A question card being answered is drawn again whenever the chat changes: what was picked and typed stays.
       const kept = askKeep();
       const noted = noteKeep();
@@ -1064,7 +1101,7 @@
       if (saved.asks && !chatLive.querySelector('.chat-ask.pending')) askSave();
       if (saved.denyNote && !noteKeep()) noteSave();
       syncAskCards();
-      if (following) scrollPageTo(pageHeight());
+      if (following) followToEnd();
       const now = was === undefined ? undefined : focusedTop();
       if (now !== undefined) scrollPageBy(now - was);
     }
@@ -1270,7 +1307,7 @@
       const st = askOf(card);
       const qs = card.querySelectorAll('.ask-q');
       if (to < 0 || to >= qs.length) return;
-      const following = pageHeight() - (pageTop() + pageView()) <= 80;
+      const following = followsEnd();
       st.at = to;
       askShow(card);
       askUpdate(card);
@@ -1281,7 +1318,7 @@
         const f = q.querySelector('input:checked:not(:disabled)') || q.querySelector('input:not(:disabled)') || card.querySelector('.ask-pager button:not(:disabled)');
         f?.focus({ preventScroll: true });
       }
-      if (following) scrollPageTo(pageHeight());
+      if (following) followToEnd();
     }
 
     /** Skip, one question at a time: marks the question shown skipped and goes to the next. It never sends the card. */
@@ -1447,14 +1484,14 @@
       handoverTake(CARD_FOCUS_WAITING);
       const kept = handoverTake(CARD_FOCUS);
       if (!kept || document.activeElement !== document.body) return;
-      const following = pageHeight() - (pageTop() + pageView()) <= 80;
+      const following = followsEnd();
       // What was typed is not in every note: then it is what this page has already, from the tab's saved state.
       askRestore({ focus: kept.ask.focus, inputs: kept.ask.inputs ? new Map(kept.ask.inputs) : askKeep().inputs });
       const note = noteKeep();
       noteRestore(kept.note && { value: note?.request === kept.note.request ? note.value : '', ...kept.note });
       noteSave();
       cardControlRestore(kept.control);
-      if (following) scrollPageTo(pageHeight());
+      if (following) followToEnd();
     }
 
     /** Opens the card's note box; its text input, focused when `focus`. */
@@ -1621,10 +1658,10 @@
       // The chatQuestionLayout setting, changed while the tab is open: the same card, drawn the other way.
       window.addEventListener('message', (e) => {
         if (e.data?.type !== 'questionLayout' || !chatLive) return;
-        const following = pageHeight() - (pageTop() + pageView()) <= 80;
+        const following = followsEnd();
         document.body.classList.toggle('ask-stacked', e.data.value === 'stacked');
         chatLive.querySelectorAll('.chat-ask.active').forEach(askUpdate);
-        if (following) scrollPageTo(pageHeight());
+        if (following) followToEnd();
       });
       // One press never both goes on and sends: Skip on the last question gives the focus to the button that sends, which
       // Enter held down would then press, and Send answers comes up under the pointer where Next or Skip was, for a
@@ -2963,13 +3000,67 @@
   // Compact top bar gets a shadow once the hero scrolls away; the jump button shows when far from the bottom.
   // While messages arrive below the part being read, the button also says so, until the reader reaches the bottom.
   const jump = document.getElementById('jump');
-  /** Within this many pixels of the bottom, the reader is following along and new messages scroll into view. */
-  const AT_BOTTOM = 80;
-  const fromBottom = () => pageHeight() - (pageTop() + pageView());
+  const tabSize = () => `${window.innerWidth}x${window.innerHeight}`;
+  let sizeSeen = tabSize();
+  const measure = () => ({ top: pageTop(), gap: fromBottom(), height: pageHeight() });
+  let seen = measure();
+
+  /** The part of the page nothing covers: below the top bar and its stats line (or the pinned header), above the message box. */
+  function clearView() {
+    const strip = document.querySelector('.topbar-stats')?.getBoundingClientRect().bottom ?? 0;
+    const box = document.querySelector('.composer')?.getBoundingClientRect().top ?? window.innerHeight;
+    return { top: Math.max(readingTop(), strip) + 4, bottom: box - 4 };
+  }
+  /** The control in the chat's pending part (a waiting card's, say) that has the keyboard. */
+  const liveFocus = () => {
+    const el = document.activeElement;
+    return el?.closest('#chat-live') ? el : null;
+  };
+  /** That control when the reader could see it, as last noted: its middle was covered by nothing. */
+  let focusSeen = null;
+  const noteFocus = () => {
+    if (tabSize() !== sizeSeen) return;
+    focusSeen = liveFocus();
+    if (!focusSeen) return;
+    const r = focusSeen.getBoundingClientRect();
+    const view = clearView();
+    const middle = (r.top + r.bottom) / 2;
+    if (middle < view.top || middle > view.bottom) focusSeen = null;
+  };
+  document.addEventListener('focusin', noteFocus);
+
+  /**
+   * Notes whether the page is at its end, for when the tab changes size: by then it can't be measured. VS Code's window
+   * sizes this page's frame, so the page is drawn at a new size, and its observers called, a moment before its resize
+   * event. Until that event the note stays as it was.
+   *
+   * A change of the tab's size alone never turns the note on: a taller tab leaves a reader who had scrolled up near the
+   * end too, the browser scrolling the page back when it has nothing left below. The resize listener takes that place as
+   * seen, so the note changes only once the page scrolls, or its content grows or shrinks, from there.
+   */
+  const noteEnd = () => {
+    if (tabSize() !== sizeSeen) return;
+    const now = measure();
+    if (heldShort) {
+      // The reader's own scroll ends a hold, and so does the conversation or the pending part growing or shrinking. The
+      // message box or the header doesn't.
+      const place = holdPlace();
+      if (!heldThere(place) || Math.abs(place.height - heldShort.height) >= 1) heldShort = null;
+      else if (carriedByHeader(place)) heldShort = place;
+    }
+    if (heldShort) {
+      // Still where it was held: at its end, as far as the reader is concerned.
+    } else if (now.top !== seen.top || now.height !== seen.height) {
+      atEnd = now.gap <= AT_BOTTOM;
+    }
+    seen = now;
+    noteFocus();
+  };
   let barWidth = -1;
   const onScroll = () => {
     document.body.classList.toggle('scrolled', pageTop() > 8);
     const gap = fromBottom();
+    noteEnd();
     if (gap <= AT_BOTTOM) setNewBelow(false);
     jump.classList.toggle('visible', gap > 600 || jump.classList.contains('has-new'));
     // The buttons and the find bar float clear of <body>'s scrollbar, which shows only while the conversation is
@@ -2985,7 +3076,37 @@
     jump.title = on ? 'New messages below' : 'Jump to latest';
   }
   scroller.addEventListener('scroll', onScroll, { passive: true });
-  window.addEventListener('resize', onScroll);
+  // A tab made shorter (the window, or VS Code's bottom panel opening under it) keeps its scrollTop, and one made narrower
+  // wraps into a longer page, so a page at its end would be left short of it and stop following new messages. It goes
+  // back to its end; a reader who has scrolled up is not moved. The size is compared because the page also sends itself
+  // a resize event when the header is pinned.
+  window.addEventListener('resize', () => {
+    if (tabSize() !== sizeSeen) {
+      if (atEnd) {
+        const keep = !!focusSeen && focusSeen === liveFocus();
+        scrollPageTo(pageHeight());
+        if (keep) bringFocusBack();
+      }
+      sizeSeen = tabSize();
+      seen = measure();
+    }
+    onScroll();
+  });
+  /**
+   * The end of a much shorter tab can leave the card's control that has the keyboard above the view, where Enter would
+   * press it unseen. One the reader could see is brought back, and the page still follows new messages from there.
+   * One that isn't shown is left alone: it measures 0, which would read as above the view.
+   */
+  function bringFocusBack() {
+    const el = liveFocus();
+    const by = el?.getClientRects().length ? el.getBoundingClientRect().top - clearView().top : 0;
+    if (by >= 0) return;
+    scrollPageBy(by);
+    heldShort = holdPlace();
+  }
+  // Content that grows or shrinks (a tool's output opened, an image drawn) moves the end without a scroll.
+  const drawn = new ResizeObserver(noteEnd);
+  for (const part of scroller.children) drawn.observe(part);
   jump.addEventListener('click', () => scrollPageTo(pageHeight(), 'smooth'));
 
   // A small box that floats over the conversation (the jump button, the find bar) passes the mouse wheel on to it, as
@@ -3155,7 +3276,7 @@
     if (Math.abs(zoomFactor() - z) > 0.001) {
       // Whoever was following along stays at the bottom. Anyone else keeps the same line at the top: the same message,
       // the same share of the way through it.
-      const following = fromBottom() <= AT_BOTTOM;
+      const following = followsEnd();
       const anchor = following ? null : topMessage();
       const r = anchor?.getBoundingClientRect();
       const through = r && r.height ? (readingTop() - r.top) / r.height : 0;
@@ -3164,7 +3285,7 @@
       document.body.style.zoom = String(z);
       document.body.style.setProperty('--zoom', String(z));
       if (following) {
-        scrollPageTo(pageHeight());
+        followToEnd();
       } else if (anchor) {
         for (let i = 0; i < 3; i++) {
           const now = anchor.getBoundingClientRect();
@@ -3801,6 +3922,7 @@
     // Open at the latest message, like a chat.
     scrollPageTo(pageHeight());
   }
+  atEnd = fromBottom() <= AT_BOTTOM;
   onScroll();
 
   // ---------- a prompt's images ----------
@@ -4044,7 +4166,10 @@
   };
 
   function applyUpdate(u) {
-    const following = fromBottom() <= AT_BOTTOM;
+    const following = followsEnd();
+    const talk = document.querySelector('.conversation');
+    const height = talk?.getBoundingClientRect().height;
+    const last = u.patch && !following ? lastReply() : undefined;
     const added = u.patch ? patchBlocks(u.patch, u.fromLive) : 0;
     if (u.patch) {
       keepHooksOpen(document.body);
@@ -4073,14 +4198,52 @@
     if (changed('side', u.side)) drawSide(u.side);
     updateCache();
 
-    if (added) {
-      if (following) {
-        scrollPageTo(pageHeight());
-      } else {
-        setNewBelow(true);
-      }
+    // Claude's next text or tool call in the same turn is drawn into its last message: nothing is added, but the end moves.
+    // The header's own height doesn't count. A card's focused control that the reader could see stays in view.
+    if (following) {
+      if (added || Math.abs(talk?.getBoundingClientRect().height - height) >= 1) followToEnd(!!focusSeen && focusSeen === liveFocus());
+    } else if (added || (last && replyGrew(last))) {
+      setNewBelow(true);
     }
     onScroll();
+  }
+
+  /** What a reply is made of, in order: its texts and tool calls (question and plan cards among them), and its other rows. */
+  function replyPieces(msg) {
+    const kinds = ['md', 'tool', 'logged-ask', 'logged-plan'];
+    return [...msg.querySelectorAll(':scope > .msg-main > :not(.msg-meta, .tool-group), :scope > .msg-main > .tool-group > .tool')].map((el) => {
+      const kind = kinds.find((k) => el.classList.contains(k)) ?? '';
+      // A call is known by its tool alone: its input and state can change once its result is in.
+      // White space counts as one space: a list is drawn with other line breaks once it has a blank line in it.
+      const text = kind === 'md' ? el.textContent.replace(/\s+/g, ' ').trimEnd() : kind === 'tool' ? el.querySelector('.tool-name')?.textContent : '';
+      return { el, kind, text };
+    });
+  }
+
+  /**
+   * The last message, when it is a reply: the block it is in, and its pieces. A last block with nothing in it is a reply
+   * with none yet: only its thinking is logged, which is hidden, and its first text or tool call goes in that block.
+   */
+  function lastReply() {
+    const block = [...document.querySelectorAll('.conversation > .block')].pop();
+    if (block && !block.querySelector(':scope > .msg, :scope > .divider.system')) return { index: block.dataset.block, pieces: [] };
+    const msg = [...document.querySelectorAll('.conversation > .block > .msg')].pop();
+    return msg?.matches('.assistant') ? { index: msg.parentElement.dataset.block, pieces: replyPieces(msg) } : undefined;
+  }
+
+  /**
+   * Whether an update added a text or a tool call at the end of `last` (a lastReply from before it), or more of its last
+   * text, that the reader can see. All it had must still be there, in order, so neither a result filling in nor another
+   * message taking its block counts. Nor does a tool call while tool calls are hidden.
+   */
+  function replyGrew({ index, pieces }) {
+    const msg = document.querySelector(`.conversation > .block[data-block="${index}"] > .msg.assistant`);
+    if (!msg) return false;
+    const now = replyPieces(msg);
+    const end = pieces.length - 1;
+    const more = (was, is) => was.kind === 'md' && is.text.length > was.text.length && is.text.startsWith(was.text);
+    const kept = pieces.every((p, i) => p.kind === now[i]?.kind && (p.text === now[i].text || (i === end && more(p, now[i]))));
+    return kept && now.some((p, i) => p.kind && p.el.getClientRects().length > 0 && (i > end || (i === end && more(pieces[i], p))));
   }
 
   /** Draws Session details afresh from `html`, keeping what the user had there: expanded lists, the keyboard, and rows held still. */

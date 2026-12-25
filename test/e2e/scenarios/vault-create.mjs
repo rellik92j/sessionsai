@@ -100,6 +100,11 @@ export default {
           assert(settings(ctx)[GIVE] === undefined, 'giveToSessions was turned on without a click');
           await click(toast, 'Turn On');
           await waitFor('giveToSessions to be on', () => settings(ctx)[GIVE] === true, 10_000);
+          // Then the agents (SA-500), whose first question for a vault with one project is the repo.
+          const agents = ctx.page.locator('.notification-toast', { hasText: 'add agents that work from it to a repo' });
+          await agents.waitFor({ state: 'visible', timeout: 10_000 });
+          await click(agents, 'Add Agents…');
+          await (await box(ctx, 'Add Agents to a Repo: folder')).press('Escape');
         });
       },
     },

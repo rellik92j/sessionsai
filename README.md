@@ -90,7 +90,7 @@ VS Code keeps it up to date. To try new features early, switch to the [pre-relea
 
 If you have an old `.vsix` install named `local.claude-sessions`, uninstall it first: VS Code won't update it.
 
-Each release's `.vsix` is also on the [Releases page](https://github.com/rellik92j/sessionsai/releases/latest), for installing with **Install from VSIX…** in the Extensions view's `…` menu.
+Each release's `.vsix` is on the [Releases page](https://github.com/rellik92j/sessionsai/releases/latest), for installing with **Install from VSIX…** in the Extensions view's `…` menu.
 
 ## Privacy
 
@@ -100,10 +100,10 @@ SessionsAI sends nothing over the network. The tools it starts do: when you resu
 
 SessionsAI writes only these files:
 
-- **Rename** appends one line to a Claude Code session's log, as `/rename` does, or sets a GitHub Copilot CLI session's name in its `workspace.yaml`.
+- **Rename** appends one line to a Claude Code session's log, or sets a GitHub Copilot CLI session's name in its `workspace.yaml`.
 - A handoff or long message for a terminal may go in a file under `claude-sessions-handoffs` in your temp folder.
 - **Always allow in settings.local.json** on a permission card has Claude Code save that rule to the project's `.claude/settings.local.json`.
-- **Create Agent Vault…** makes an [agent vault](docs/guide/agent-vault.md). Your edits go to its files. **Start a Worker** makes git worktrees.
+- **Create Agent Vault…** and your edits write [agent vault](docs/guide/agent-vault.md) files. **Add Agents to a Repo…** writes agent files. **Start a Worker** makes git worktrees.
 
 ## Keyboard shortcuts
 

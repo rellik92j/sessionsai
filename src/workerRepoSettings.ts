@@ -1,0 +1,307 @@
+import * as path from 'path';
+import { isInside, normalizePath } from './format';
+import type { WorkerSettingsFiles, WorkerSettingsHandle } from './vaultWorkerFiles';
+import { carriedSettings, Carried, leftOutLine } from './workerSettings';
+import { namedLikeOurs, samePath, WorkerWorktreeRecord } from './workerWorktrees';
+
+/**
+ * The `--settings` of every Claude Code process SessionsAI starts in a worktree it made for a worker (SA-604): the first
+ * one, and each that continues the session later, in a new tab or terminal, also after a restart. The folder alone
+ * decides, so a new session in such a worktree gets them too. No vscode import, so the tests drive it with fakes.
+ *
+ * A folder counts when a record Start a Worker wrote names a worktree it is in (workerWorktrees.ts), with no other
+ * worktree or repo between the two, and the worktree's `.git` still leads to the recorded repo. A folder that is in no such
+ * worktree starts as if this were not here. What is passed goes through `carriedSettings`, and only a file's path is
+ * put on a command line (vaultWorkerFiles.ts).
+ *
+ * Some starts put their arguments together at once, and whether `settings.local.json` is the user's own takes git
+ * (`askLocal`). So a start waits for `prepare` first, and the answer counts only for the text git was asked about: with
+ * none for the text that is there now, the file counts as the repo's.
+ */
+
+export interface WorkerRepoSettingsDeps {
+  /** The worktrees Start a Worker made, as they are recorded now. */
+  records(): readonly WorkerWorktreeRecord[];
+  files: WorkerSettingsFiles;
+  /** The text of a file; undefined when there is none, null when it cannot be read (`readIfThere`). */
+  readFile(p: string): string | undefined | null;
+  /** Whether something is at `p`; true also when that can't be told. */
+  isThere(p: string): boolean;
+  /** The folder `dir` really is (`realFolder` in vaultServer.ts); undefined when it can't be told. */
+  realFolder(dir: string): string | undefined;
+  /** Whether the user has trusted `repo`, a main checkout, in Claude Code (`repoTrusted`); false when it can't be told. */
+  trusted(repo: string): boolean;
+  /** Runs git with `args` in `cwd` (no shell); rejects on a non-zero exit. */
+  git(args: string[], cwd: string): Promise<string>;
+  log(line: string): void;
+  warn(message: string): void;
+}
+
+export interface WorkerSettingsStart {
+  /** In a terminal, where Claude Code holds back more until its trust question is answered. */
+  terminal: boolean;
+  /** Nobody is watching (a keep-warm ping): what goes wrong is only logged. */
+  quiet?: boolean;
+  /** Why the settings file at `file` can't be on this start's command line, as the end of a sentence; undefined when it can. */
+  refuse?(file: string): string | undefined;
+}
+
+/** Settings that can't be passed on: those of `of`, a repo or one of its files, and why. */
+interface Problem {
+  of: string;
+  why: string;
+}
+
+interface Read {
+  rec: WorkerWorktreeRecord;
+  carried?: Carried;
+  problems: Problem[];
+}
+
+const FILES = ['settings.json', 'settings.local.json'] as const;
+
+const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+export class WorkerRepoSettings {
+  /** Per repo, what git said of `settings.local.json`, with the text it was asked about. */
+  private readonly answers = new Map<string, { text?: string; own: boolean }>();
+  /** Per repo, the question git is being asked now. */
+  private readonly asking = new Map<string, Promise<void>>();
+  /** Per worktree and kind of start, the last line logged of what is left out, so it is logged once. */
+  private readonly logged = new Map<string, string>();
+  /** What the user was told can't be passed on, once per worktree and reason in this window. */
+  private readonly told = new Set<string>();
+
+  constructor(private readonly deps: WorkerRepoSettingsDeps) {}
+
+  /**
+   * To be awaited before a start in `folder` checks that nothing else has the session: asks git what only git can say.
+   * Undefined, at once, for a folder that is in no worker's worktree. Starts at the same time share one question.
+   */
+  prepare(folder: string | undefined): Promise<void> | undefined {
+    const at = folder === undefined ? undefined : this.worktreeOf(folder);
+    return at && !at.problem ? this.ask(at.rec.repo) : undefined;
+  }
+
+  /** What a start in `folder` is given now, for the texts Start a Worker shows; undefined when there is nothing to give. */
+  async first(folder: string, terminal: boolean): Promise<Carried | undefined> {
+    await this.prepare(folder);
+    return this.read(folder, terminal)?.carried;
+  }
+
+  /**
+   * The settings of the processes started in the folder `folder` gives, for a tab or a terminal: each `args()` reads
+   * everything again. Its file is held until `dispose`.
+   */
+  handle(folder: () => string | undefined, start: WorkerSettingsStart): WorkerSettingsHandle {
+    let now: { read?: Read; json?: string } = {};
+    const held = this.deps.files.handle(() => {
+      const at = folder();
+      const read = at === undefined ? undefined : this.read(at, start.terminal);
+      const settings = read?.carried?.settings;
+      now = { read, json: settings && JSON.stringify(settings) };
+      return now.json;
+    });
+    return {
+      args: () => {
+        now = {};
+        const args = held.args();
+        const { read, json } = now;
+        if (!read) {
+          return args;
+        }
+        const { rec } = read;
+        read.problems.forEach((p) => this.tell(rec, p, start.quiet));
+        if (json && !args.length) {
+          this.tell(rec, { of: rec.repo, why: "the file they go in couldn't be written" }, start.quiet);
+        }
+        const refused = args.length ? start.refuse?.(args[1]) : undefined;
+        if (refused !== undefined) {
+          this.tell(rec, { of: rec.repo, why: refused }, start.quiet);
+          return [];
+        }
+        return args;
+      },
+      dispose: () => held.dispose(),
+    };
+  }
+
+  private tell(rec: WorkerWorktreeRecord, { of, why }: Problem, quiet = false): void {
+    const text = `The hooks and permission rules of ${of} could not be passed to the Claude Code session in ${rec.path}: ${why}. The session runs without the ones that are not committed.`;
+    if (quiet || this.told.has(text)) {
+      this.deps.log(`Worker on ${rec.key}: ${text}`);
+      return;
+    }
+    this.told.add(text);
+    this.deps.log(`Worker on ${rec.key}: ${text}`);
+    this.deps.warn(text);
+  }
+
+  /**
+   * The record of the worker's worktree `folder` is in, or undefined; of two with one inside the other, the inner one's.
+   * `problem`: it is recorded, but its `.git` no longer leads to the recorded repo, or that is gone. Real folders are
+   * compared, so a link in the worktree that leads out of it is not in it. Read from disk, with no git process, since some
+   * starts can't wait for one.
+   */
+  private worktreeOf(folder: string): { rec: WorkerWorktreeRecord; problem?: Problem } | undefined {
+    const d = this.deps;
+    const recs = d.records().filter(namedLikeOurs);
+    const at = recs.length ? d.realFolder(folder) : undefined;
+    if (at === undefined) {
+      return undefined;
+    }
+    let inner: { rec: WorkerWorktreeRecord; root: string } | undefined;
+    for (const rec of recs) {
+      const root = d.realFolder(rec.path);
+      // All of them have `at` in them, so the longer path is the one inside the other.
+      if (root !== undefined && isInside(at, root) && root.length > (inner?.root.length ?? 0)) {
+        inner = { rec, root };
+      }
+    }
+    if (!inner) {
+      return undefined;
+    }
+    const { rec, root } = inner;
+    for (let dir = at; !samePath(dir, root); dir = path.dirname(dir)) {
+      if (d.isThere(path.join(dir, '.git'))) {
+        return undefined;
+      }
+    }
+    const [ours, theirs] = [this.commonGitDir(rec.path), this.commonGitDir(rec.repo)];
+    return ours !== undefined && theirs !== undefined && samePath(ours, theirs)
+      ? { rec }
+      : { rec, problem: { of: rec.repo, why: `that folder is no longer a worktree of ${rec.repo}` } };
+  }
+
+  /** The git folder that `dir`, a checkout, shares with the other worktrees of its repo; undefined when it can't be told. */
+  private commonGitDir(dir: string): string | undefined {
+    const d = this.deps;
+    let gitDir = path.join(dir, '.git');
+    // A file in a worktree or a submodule: null or undefined for a folder.
+    const text = d.readFile(gitDir);
+    if (typeof text === 'string') {
+      const to = /^gitdir: ([^\r\n]+)/.exec(text)?.[1];
+      if (!to) {
+        return undefined;
+      }
+      gitDir = path.resolve(dir, to);
+    }
+    const common = d.readFile(path.join(gitDir, 'commondir'));
+    return d.realFolder(typeof common === 'string' ? path.resolve(gitDir, common.replace(/\r?\n$/, '')) : gitDir);
+  }
+
+  /** Both settings files of the repo `folder`'s worktree belongs to, read now, as they may be passed on. */
+  private read(folder: string, terminal: boolean): Read | undefined {
+    const at = this.worktreeOf(folder);
+    if (!at) {
+      return undefined;
+    }
+    const { rec } = at;
+    if (at.problem) {
+      return { rec, problems: [at.problem] };
+    }
+    const d = this.deps;
+    const problems: Problem[] = [];
+    const parsed = (file: string, text: string | undefined | null): unknown => {
+      if (text === null) {
+        problems.push({ of: file, why: "the file can't be read" });
+      }
+      // Claude Code reads a file with a byte order mark, which JSON.parse refuses (SA-607).
+      const json = text?.replace(/^\uFEFF/, '');
+      if (!json?.trim()) {
+        return undefined;
+      }
+      try {
+        return JSON.parse(json) as unknown;
+      } catch {
+        problems.push({ of: file, why: 'the file is not JSON' });
+        return undefined;
+      }
+    };
+    const paths = FILES.map((f) => path.join(rec.repo, '.claude', f));
+    const texts = paths.map((p) => d.readFile(p));
+    const answer = this.answers.get(normalizePath(rec.repo));
+    const known = !!answer && answer.text === (texts[1] ?? undefined);
+    if (!known) {
+      // Too late for this start; the next one has the answer.
+      void this.ask(rec.repo);
+    }
+    // Trust is read each time too: the user may give it, or take it back, between two processes.
+    const carried = carriedSettings({
+      shared: parsed(paths[0], texts[0]),
+      local: parsed(paths[1], texts[1]),
+      trusted: d.trusted(rec.repo),
+      localIsOwn: known && answer.own,
+      terminal,
+    });
+    const line = [
+      carried.leftOut.length ? `left out of the settings of ${rec.repo}: ${leftOutLine(carried.leftOut)}.` : '',
+      carried.stopped ? `only ask and deny rules and hooks of ${rec.repo} are passed on, since the last check found: ${carried.stopped.join(', ')}.` : '',
+    ].filter(Boolean).join(' ');
+    const key = `${terminal ? 'terminal' : 'chat'}\0${normalizePath(rec.path)}`;
+    if (line && line !== this.logged.get(key)) {
+      d.log(`Worker on ${rec.key}: ${line}`);
+    }
+    this.logged.set(key, line);
+    return { rec, carried, problems };
+  }
+
+  /** Asks git about `repo`'s `settings.local.json` and keeps the answer; the question under way when there is one. Never rejects. */
+  private ask(repo: string): Promise<void> {
+    const key = normalizePath(repo);
+    let asking = this.asking.get(key);
+    if (!asking) {
+      asking = this.askLocal(repo).then((answer) => {
+        this.answers.set(key, answer);
+        this.asking.delete(key);
+      });
+      this.asking.set(key, asking);
+    }
+    return asking;
+  }
+
+  /**
+   * The text of `repo`'s `.claude/settings.local.json`, and whether it is the user's own, which git does not track and no
+   * link leads to: Claude Code takes any other for the repo's (SA-608). The text is read before git is asked, so the
+   * answer is never for a file that came later. Git is asked in the repo and in `.claude`, which can be a repo of its own (a
+   * submodule, a nested clone). There it is told to use neither a bare repo nor a file watcher, since the repo's files
+   * could make up both, and git would run the watcher they name.
+   *
+   * A pull writes its files first and its index last, and git calls them untracked until then. It holds the index's lock
+   * all that time, so with one there, looked for after the text is read, the file counts as the repo's. That answer comes
+   * without the text, so it is not kept: git is asked again for the next process.
+   */
+  private async askLocal(repo: string): Promise<{ text?: string; own: boolean }> {
+    const d = this.deps;
+    const dir = path.join(repo, '.claude');
+    const text = d.readFile(path.join(dir, 'settings.local.json')) ?? undefined;
+    if (text === undefined) {
+      return { own: false };
+    }
+    const [root, real] = [d.realFolder(repo), d.realFolder(dir)];
+    if (!root || !real || normalizePath(real) !== normalizePath(path.join(root, '.claude'))) {
+      return { text, own: false };
+    }
+    const plain = ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false'];
+    try {
+      for (const [cwd, config] of [[repo, []], [dir, plain]] as Array<[string, string[]]>) {
+        // Where git keeps it: a submodule's or a worktree's is not in the folder's own .git.
+        const lock = (await d.git([...config, 'rev-parse', '--path-format=absolute', '--git-path', 'index.lock'], cwd)).replace(/\r?\n$/, '');
+        if (!path.isAbsolute(lock)) {
+          throw new Error('no path for index.lock');
+        }
+        if (d.isThere(lock)) {
+          d.log(`Worker settings: git is changing files (${lock} is there), so for now settings.local.json counts as the repo's.`);
+          return { own: false };
+        }
+      }
+      const tracked =
+        (await d.git(['ls-files', '--', ':(top,icase).claude/settings.local.json'], repo)) +
+        (await d.git([...plain, 'ls-files', '--', ':(icase)settings.local.json'], dir));
+      return { text, own: !tracked.trim() };
+    } catch (err) {
+      d.log(`Worker settings: git could not say whether it tracks settings.local.json, so it counts as the repo's: ${message(err)}`);
+      return { text, own: false };
+    }
+  }
+}

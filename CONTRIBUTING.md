@@ -48,6 +48,7 @@ Everything the extension runs is bundled into `dist/extension.js` by esbuild, ex
 | `src/prices.json`, `scripts/sync-prices.mjs` | Claude API prices per model; the script refreshes them from LiteLLM's price map, and a weekly workflow opens a pull request when they change |
 | `vendor/vault/`, `scripts/sync-vault.mjs` | The agent vault's MCP server, host and rules, pre-built by todo-vault and copied from a pinned release; not bundled into `dist/extension.js` (see `docs/dev/vault-embed.md`) |
 | `templates/agent-vault/` | The `PROTOCOL.md` a vault made with Create Agent Vault… starts with, read at run time |
+| `templates/agents/` | The orchestrator, worker and reviewer agents Add Agents to a Repo… writes, read at run time |
 | `src/model.ts`, `src/query.ts` | Loaded sessions, grouping and filters, and the search syntax |
 | `src/format.ts` | Small shared helpers: relative times, date groups, paths, tokens and dollar amounts, HTML escaping |
 | `src/sidebarView.ts`, `media/sidebar.*` | The sidebar webview |

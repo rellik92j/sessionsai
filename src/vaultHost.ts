@@ -15,6 +15,7 @@ import type {
   boardColumns,
   boardLanes,
   classifyOpen,
+  compareByManualRank,
   isClosed,
   isHandoff,
   ITEM_TYPES,
@@ -56,6 +57,8 @@ export interface VaultRules {
   boardLanes: typeof boardLanes;
   visibleBoardStatuses: typeof visibleBoardStatuses;
   isClosed: typeof isClosed;
+  /** The order of one project's items in a column, which ranking a card goes by (SA-527). */
+  compareByManualRank: typeof compareByManualRank;
   /**
    * Whether a comment is a HANDOFF, by core's own rule (the item panel's pinned handoff, the transcript's vault chip).
    * Typed from rules.d.cts, so a pinned release whose rules.cjs lacks the export fails to compile.
@@ -163,6 +166,12 @@ function listEvery(service: VaultService, filter: { project?: string; ready?: bo
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /**
+ * How long `dispose()` waits for the work it was asked to let finish: as long as core waits for the vault's write lock.
+ * VS Code itself ends the extension host 5 s after it asked the extensions to stop (1.151.1), so this is for work that hangs.
+ */
+const FINISH_WAIT_MS = 30_000;
+
+/**
  * Of the `errors` a snapshot or a refresh reports, the one that says `items/` itself could not be listed, if any. Core
  * then keeps the items it had, so none of them is known to be as it is on disk.
  */
@@ -180,6 +189,9 @@ export class AgentVaultHost {
   private service?: VaultService;
   private holders = 0;
   private disposed = false;
+  private isClosing = false;
+  /** What `dispose()` lets finish first (`finishFirst`), until it has. */
+  private readonly unfinished = new Set<Promise<unknown>>();
   private current: VaultHostState = { kind: 'closed' };
   /** Open and close steps, one at a time, in the order they were asked for. */
   private steps: Promise<void> = Promise.resolve();
@@ -272,8 +284,29 @@ export class AgentVaultHost {
     return { dispose: () => void this.linkListeners.delete(listener) };
   }
 
+  /** `dispose()` has been called: nothing new is to begin. What it lets finish still can. */
+  get closing(): boolean {
+    return this.isClosing;
+  }
+
+  /**
+   * Has `dispose()` wait for `work` with the vault still open: writes asked for before the window closes that have not
+   * begun, which a closed vault would refuse. One that has begun needs no such call: `stop()` waits for it.
+   */
+  finishFirst(work: Promise<unknown>): void {
+    this.unfinished.add(work);
+    const over = () => void this.unfinished.delete(work);
+    work.then(over, over);
+  }
+
   /** Stops the watcher and lets go of every holder and listener. For the extension's deactivate. */
-  async dispose(): Promise<void> {
+  async dispose(finishWaitMs = FINISH_WAIT_MS): Promise<void> {
+    this.isClosing = true;
+    if (this.unfinished.size) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([Promise.allSettled([...this.unfinished]), new Promise((resolve) => (timer = setTimeout(resolve, finishWaitMs)))]);
+      clearTimeout(timer);
+    }
     this.disposed = true;
     this.holders = 0;
     this.step();
@@ -374,19 +407,21 @@ export class AgentVaultHost {
    * undefined for a key that names nothing. Core reports most of what it could not read rather than failing: this fails
    * when `items/` could not be listed or `<key>.md` could not be read, so such an item is not taken for a deleted one, nor
    * an old copy for the one on disk. An item in a file of another name (`foo.md`) that can't be read does come back
-   * undefined, as if deleted: its key is not known then.
+   * undefined, as if deleted: its key is not known then. `others` are keys whose files must be readable too.
    */
-  async fresh(key: string): Promise<{ item: Item | undefined }> {
+  async fresh(key: string, others: readonly string[] = []): Promise<{ item: Item | undefined }> {
     const service = this.open();
     const { errors } = await this.whileOpen(service, service.refresh());
     const unlisted = itemsUnlisted(errors);
     if (unlisted) {
       throw new Error(`The agent vault could not be read. ${unlisted}`);
     }
-    const own = `${path.join('items', `${key}.md`)}: `;
-    const unread = errors.find((e) => e.startsWith(own));
-    if (unread) {
-      throw new Error(`${key} is in the agent vault, but its file could not be read. ${unread}`);
+    for (const k of [key, ...others]) {
+      const own = `${path.join('items', `${k}.md`)}: `;
+      const unread = errors.find((e) => e.startsWith(own));
+      if (unread) {
+        throw new Error(`${k} is in the agent vault, but its file could not be read. ${unread}`);
+      }
     }
     return { item: this.item(key) };
   }
@@ -433,10 +468,19 @@ export class AgentVaultHost {
   // ----------------------------------------------------------------- writes
   // Each goes through VaultService's queue and takes the vault's cross-process write lock (todo-vault 0.12.0), which
   // re-reads the item from disk under the lock before it writes. A write can wait up to 30 s for another process to
-  // let go, then fails with a VaultError that names the lock folder.
+  // let go, then fails with a VaultError that names the lock folder. One whose item's file can't be read then is refused
+  // with a VaultError that names the file and why (0.15.0).
 
   transition(key: string, status: Status): Promise<Item> {
     return this.open().transition(key, status);
+  }
+
+  /**
+   * Ranks the item between two of its project (SA-527); with neither named, last. Core also ranks the items before that
+   * place that have no rank yet, and gives only the moved one a new `updated` (0.15.0).
+   */
+  moveItem(key: string, position: { after?: string; before?: string }): Promise<Item> {
+    return this.open().moveItem(key, position);
   }
 
   updateItem(key: string, patch: ItemPatch): Promise<Item> {

@@ -418,6 +418,7 @@
   /** Draws the list again, and keeps the keyboard on the card that has it. */
   function redraw() {
     const focusedId = document.activeElement?.closest?.('.card')?.dataset.id;
+    const askedFrom = returnTo;
     render();
     const el = focusedId && cardOf(focusedId);
     if (el) {
@@ -425,8 +426,9 @@
       el.tabIndex = 0;
       el.focus({ preventScroll: true });
     }
-    // Gone from the list: the keyboard must not go to it when it comes back later, for another reason.
-    if (menuOf && !cardOf(menuOf)) menuOf = null;
+    // The focus above is not the user's. Gone from the list: the keyboard must not go to it when it comes back later, for
+    // another reason.
+    returnTo = askedFrom && cardOf(askedFrom) ? askedFrom : null;
   }
 
   /** Roving tabindex: exactly one card/header is in the tab order. */
@@ -458,8 +460,10 @@
    */
   function revealInList(el) {
     const view = $list.getBoundingClientRect();
-    // A card's own group header sticks to the top of the list and covers whatever scrolls up under it.
-    const header = el.classList.contains('card') ? el.closest('.group')?.querySelector('.group-header') : null;
+    // A card's own group header sticks to the top of the list and covers whatever scrolls up under it, except in a very
+    // short list, where it scrolls away with the cards (sidebar.css).
+    const own = el.classList.contains('card') ? el.closest('.group')?.querySelector('.group-header') : null;
+    const header = own && getComputedStyle(own).position === 'sticky' ? own : null;
     const edge = view.top + $list.clientTop;
     // The header sticks inside the list's padding, so its bottom is the padding plus its own height below the edge.
     const top = header ? edge + (parseFloat(getComputedStyle($list).paddingTop) || 0) + header.getBoundingClientRect().height : edge;
@@ -494,8 +498,12 @@
 
   // ---------- events ----------
 
-  const run = (command, id, keepOpen = false) =>
+  /** What a card's button or key runs that can open a picker or a question first. */
+  const CAN_ASK = new Set(['resume', 'continueInNewSession', 'openInClaudeCode', 'openVaultItem', 'pickVaultItem']);
+  const run = (command, id, keepOpen = false) => {
+    if (CAN_ASK.has(command)) returnTo = id;
     vscode.postMessage({ type: 'run', command, id, highlight: command === 'openTranscript' ? words() : undefined, keepOpen });
+  };
 
   $list.addEventListener('click', (e) => {
     const action = e.target.closest('[data-action]');
@@ -572,21 +580,22 @@
   });
 
   /**
-   * The card whose right-click menu was opened, until a press or a focus anywhere in the page. VS Code's menu takes the
-   * focus off the card, so when the view gets the keyboard back nothing in the page would have it (SA-528).
+   * The card whose right-click menu was opened (SA-528), or whose own button or key can open a picker or a question (SA-542),
+   * until a press in the page or a focus on something else there. Those take the focus off the card, so when the view gets
+   * the keyboard back nothing in the page would have it. The card's own focus keeps it, as a second question can follow.
    */
-  let menuOf = null;
+  let returnTo = null;
   $list.addEventListener('contextmenu', (e) => {
     const card = e.target.closest('.card');
     card?.focus({ preventScroll: true });
-    menuOf = card?.dataset.id ?? null;
+    returnTo = card?.dataset.id ?? null;
   });
-  document.addEventListener('focusin', () => (menuOf = null));
-  window.addEventListener('pointerdown', () => (menuOf = null), true);
+  document.addEventListener('focusin', (e) => {
+    if (e.target.closest('.card')?.dataset.id !== returnTo) returnTo = null;
+  });
+  window.addEventListener('pointerdown', () => (returnTo = null), true);
   window.addEventListener('focus', () => {
-    const el = menuOf && document.activeElement === document.body && cardOf(menuOf);
-    menuOf = null;
-    if (el) el.focus({ preventScroll: true });
+    if (returnTo && document.activeElement === document.body) cardOf(returnTo)?.focus({ preventScroll: true });
   });
 
   let searchTimer;

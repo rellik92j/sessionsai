@@ -10,11 +10,12 @@
 // key, never by total counts.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
+import { assert, chatHere, click, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, resetWorkbench, ROOT, sendChecked, sidebar, sidebarMenu, toastsSince, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
 import { assertVaultEntry, messageFile, withCmdShim, withSetting } from './resume.mjs';
+import { cardKeyboard, openTextEditor } from './sidebar.mjs';
 
 const require = createRequire(import.meta.url);
 const HOST = path.join(ROOT, 'vendor', 'vault', 'host.cjs');
@@ -200,10 +201,12 @@ async function withLongVault(ctx, fn) {
       await svc.createItem({ project: 'TWO', summary: 'Synthetic other item' });
     });
     const since = Date.now();
+    // For the first report of a failure, here or in a helper inside `fn` that cleans up first (withTallVaultView). Only the
+    // items written since the scenario began, by it or by the extension: the vault has 81.
+    ctx.failedMore = itemReport(ctx, since, () => write((svc) => svc.listItems({ limit: 500 }).items.filter((i) => Date.parse(i.updated) >= since)));
     return await withSetting(ctx, FOLDER, dir, () =>
       fn(write, dir).catch(async (err) => {
-        // Only the items written since the scenario began, by it or by the extension: the vault has 81.
-        await ctx.failed(err, itemReport(ctx, since, () => write((svc) => svc.listItems({ limit: 500 }).items.filter((i) => Date.parse(i.updated) >= since))));
+        await ctx.failed(err, ctx.failedMore);
         throw err;
       }),
     );
@@ -297,8 +300,8 @@ async function typeFilter(frame, text) {
 }
 
 /** The Agent Vault pane's header in the SessionsAI sidebar, and whether it says it is expanded. */
-const vaultHeader = (ctx) => ctx.page.locator('.pane-header', { hasText: 'Agent Vault' }).first();
-const vaultExpanded = async (ctx) => (await vaultHeader(ctx).getAttribute('aria-expanded').catch(() => null)) === 'true';
+export const vaultHeader = (ctx) => ctx.page.locator('.pane-header', { hasText: 'Agent Vault' }).first();
+export const vaultExpanded = async (ctx) => (await vaultHeader(ctx).getAttribute('aria-expanded').catch(() => null)) === 'true';
 /**
  * Runs `fn()` with the Sessions view collapsed, so the Agent Vault view has the side bar's height. Beside it, the view
  * starts at VS Code's smallest height, where the long vault's list is too short for a heading and a whole row.
@@ -313,6 +316,10 @@ async function withTallVaultView(ctx, frame, fn) {
   try {
     await waitFor('the Agent Vault list to grow', () => frame.$eval('main#list', (l) => l.clientHeight > 200), 5_000);
     return await fn();
+  } catch (err) {
+    // Before the click on the Sessions view, which takes the keyboard from wherever the failure left it (SA-621).
+    await ctx.failed(err, ctx.failedMore);
+    throw err;
   } finally {
     await expand(true);
   }
@@ -1349,6 +1356,7 @@ const scenarios = [
   ...historyScenarios(),
   ...vaultRowEditScenarios(),
   ...vaultDragScenarios(),
+  ...vaultRankScenarios(),
   ...vaultFilterScenarios(),
 ];
 
@@ -1696,7 +1704,7 @@ function makeWorkerRepo(s, id) {
   writeFileSync(path.join(repo, '.gitignore'), '.claude/\n');
   writeFileSync(path.join(repo, 'README.md'), '# Synthetic repo for the end-to-end tests\n');
   writeFileSync(path.join(repo, '.claude', 'agents', `${WORKER_AGENT}.md`), `---\nname: ${WORKER_AGENT}\ndescription: Synthetic worker agent for the end-to-end tests.\n---\n\nSynthetic.\n`);
-  writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ permissions: { allow: ['Bash(echo e2e)'] } }));
+  writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ permissions: { allow: ['Bash(echo e2e)'], ask: ['Bash(echo ask)'], defaultMode: 'bypassPermissions' } }));
   writeFileSync(path.join(repo, '.claude', 'settings.local.json'), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: RELATIVE_HOOK }] }] } }));
   const git = (...args) => execFileSync('git', ['-c', 'user.name=e2e', '-c', 'user.email=e2e@example.com', ...args], { cwd: repo, stdio: 'pipe' });
   git('init', '-q');
@@ -1735,28 +1743,46 @@ function withWorkerRepo(ctx, fn, settings = {}) {
 }
 
 /** The events since `since`. */
-const eventsSince = (ctx, since) => events(ctx.s).filter((e) => e.i >= since);
-const markNow = (ctx) => {
+export const eventsSince = (ctx, since) => events(ctx.s).filter((e) => e.i >= since);
+export const markNow = (ctx) => {
   const all = events(ctx.s);
   return all.length ? all[all.length - 1].i + 1 : 0;
 };
 
 /** Hovers a row and clicks its Start a Worker. */
-async function clickStart(frame, key) {
+export async function clickStart(frame, key) {
   const wrap = frame.locator(`.row-wrap:has(.row[data-key="${key}"])`).first();
   await wrap.hover();
   await wrap.locator(`[data-start="${key}"]`).click();
 }
 
 /** A worker's worktree folder: under the repo's `.claude/worktrees/`, named for the key. */
-const assertWorktree = (repo, cwd, key) => {
+export const assertWorktree = (repo, cwd, key) => {
   const prefix = path.join(repo, '.claude', 'worktrees', `worker-${key.toLowerCase()}-`);
   assert(typeof cwd === 'string' && cwd.toLowerCase().startsWith(prefix.toLowerCase()), `the worker started in ${cwd}, not a worktree under ${prefix}`);
   assert(existsSync(path.join(cwd, '.git')), `${cwd} is not a git worktree`);
 };
 
-/** The `--settings` value: one JSON with both of the repo's files in it. */
-function assertSettings(value, what) {
+/** Runs `fn` with `repo` trusted in the sandbox's own `.claude.json`, as Claude Code's trust question leaves it (SA-608). */
+async function withTrust(ctx, repo, fn) {
+  const file = path.join(ctx.s.claudeConfig, '.claude.json');
+  const before = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+  const state = before === undefined ? {} : JSON.parse(before);
+  const key = realpathSync.native(repo).replace(/\\/g, '/');
+  writeFileSync(file, JSON.stringify({ ...state, projects: { ...state.projects, [key]: { hasTrustDialogAccepted: true } } }));
+  try {
+    return await fn();
+  } finally {
+    if (before === undefined) rmSync(file, { force: true });
+    else writeFileSync(file, before);
+  }
+}
+
+/**
+ * The `--settings` value: one JSON with both of the repo's files in it, without the mode a repo cannot set, and with the
+ * shared file's allow rule only when the repo is trusted (SA-608).
+ */
+function assertSettings(value, what, { trusted = false } = {}) {
   let s;
   try {
     s = JSON.parse(value.trim().startsWith('{') ? value : readFileSync(value, 'utf8'));
@@ -1764,7 +1790,8 @@ function assertSettings(value, what) {
     throw new Error(`${what}: --settings is not JSON: ${err.message}`);
   }
   assert(s.hooks?.SessionStart?.[0]?.hooks?.[0]?.command === RELATIVE_HOOK, `${what}: the local file's hook is missing: ${JSON.stringify(s)}`);
-  assert(JSON.stringify(s.permissions?.allow) === JSON.stringify(['Bash(echo e2e)']), `${what}: the shared file's permissions are missing: ${JSON.stringify(s)}`);
+  const want = { ...(trusted ? { allow: ['Bash(echo e2e)'] } : {}), ask: ['Bash(echo ask)'] };
+  assert(JSON.stringify(s.permissions) === JSON.stringify(want), `${what}: the shared file's permissions are not ${JSON.stringify(want)}: ${JSON.stringify(s)}`);
 }
 
 /** The session log a stand-in wrote for `session`, in any projects folder, once it has a line with `needle`. */
@@ -1783,9 +1810,13 @@ function logWith(ctx, session, needle) {
 }
 
 const quickInput = (ctx) => ctx.page.locator('.quick-input-widget');
-async function pickerTitled(ctx, title) {
+export async function pickerTitled(ctx, title) {
   await waitFor(`the picker "${title}"`, async () => (await quickInput(ctx).isVisible()) && ((await quickInput(ctx).locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes(title), 15_000, 200);
 }
+
+/** The message that a worker on `key` started, shown since `from`; it may have hidden itself by the time it is read. */
+const startTold = (ctx, key, from) =>
+  waitFor('the start to be told', async () => (await toastsSince(ctx, from)).find((t) => t.text.includes(`Started a worker on ${key}`))?.text, 10_000);
 
 function startWorkerScenarios() {
   return [
@@ -1793,8 +1824,9 @@ function startWorkerScenarios() {
       name: 'vault-start-worker-chat-here',
       prompt: 'E2E vault start worker chat here',
       async run(ctx) {
-        await withWorkerRepo(ctx, async (repo, frame) => {
+        await withWorkerRepo(ctx, (repo, frame) => withTrust(ctx, repo, async () => {
           const since = markNow(ctx);
+          const from = Date.now();
           await clickStart(frame, 'DEMO-5');
           const started = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === 'DEMO-5'), 30_000);
           assert(started.how === 'chatHere' && started.agent === WORKER_AGENT, `started ${JSON.stringify(started)}`);
@@ -1806,7 +1838,7 @@ function startWorkerScenarios() {
           assertVaultEntry(ev.mcpConfig, vaultDir(ctx.s), 'the worker');
           // A file's path, never the settings themselves, which the "Starting:" log line would show.
           assert(/settings-[0-9a-f]{16}\.json$/.test(args[3] ?? ''), `--settings is not a settings file: ${String(args[3]).slice(0, 60)}`);
-          assertSettings(args[3], 'the worker');
+          assertSettings(args[3], 'the worker', { trusted: true });
           assert(args[args.indexOf('--agent') + 1] === WORKER_AGENT, `--agent was ${args[args.indexOf('--agent') + 1]}`);
           assert(args[args.indexOf('--name') + 1] === 'DEMO-5 worker: E2E vault urgent ready bug', `--name was ${args[args.indexOf('--name') + 1]}`);
           const log = await logWith(ctx, ev.session, 'Claim this item, not the first ready one');
@@ -1824,9 +1856,12 @@ function startWorkerScenarios() {
             .find((r) => typeof r.cwd === 'string')?.cwd;
           assert(cwd, 'the first message has no cwd in the log');
           assert(cwd.toLowerCase() === started.cwd.toLowerCase(), `the session ran in ${cwd}, not ${started.cwd}`);
-          await waitFor('the start to be told', async () => (await toastText(ctx)).includes('Started a worker on DEMO-5 as e2e-worker'), 10_000);
-          assert((await toastText(ctx)).includes("with a relative command won't run there"), 'the relative hook is not mentioned');
-        });
+          const told = await startTold(ctx, 'DEMO-5', from);
+          assert(told.includes('Started a worker on DEMO-5 as e2e-worker'), `the agent is not named: ${told}`);
+          assert(told.includes("with a relative command won't run there"), 'the relative hook is not mentioned');
+          assert(told.includes("doesn't take it from a repo's settings files: permissions.defaultMode."), `the mode left out is not mentioned: ${told}`);
+          assert(!told.includes('until you trust'), `a trusted repo's rules are said to be left out: ${told}`);
+        }));
       },
     },
     {
@@ -1837,6 +1872,7 @@ function startWorkerScenarios() {
           ctx,
           async (repo) => {
             const since = markNow(ctx);
+            const from = Date.now();
             await openItemFromPalette(ctx, 'OTHER-1');
             const panel = await itemPanel(ctx, 'OTHER-1');
             await panel.locator('.start-worker').click();
@@ -1851,9 +1887,87 @@ function startWorkerScenarios() {
             const prompt = argv[10];
             assert(argv.length === 11 && prompt.startsWith('Work OTHER-1: "E2E vault other project thing". Claim this item, not the first ready one.'), `the prompt was ${String(prompt).slice(0, 120)}`);
             assertWorktree(repo, ev.cwd, 'OTHER-1');
+            const told = await startTold(ctx, 'OTHER-1', from);
+            assert(told.includes('until you trust the repo in Claude Code: permissions.allow.'), `the allow rule left out is not mentioned: ${told}`);
           },
           { startWorkerIn: 'terminal' },
         );
+      },
+    },
+    {
+      // SA-604: the worker's tab closed, its session opened again from the sidebar and continued in each way.
+      name: 'vault-worker-continued',
+      prompt: 'E2E vault worker continued',
+      async run(ctx) {
+        const { key } = await withOutsideWriter(ctx.s, (svc) => svc.createItem({ project: 'DEMO', summary: 'E2E worker continued' }));
+        const handId = 'e2e00000-0000-4000-8000-000000604604';
+        let handLog;
+        /** The one `--settings` file on a command line; undefined for none. */
+        const settingsFile = (argv) => {
+          assert(argv.filter((a) => a === '--settings').length <= 1, `--settings is there twice: ${JSON.stringify(argv)}`);
+          return argv.includes('--settings') ? argv[argv.indexOf('--settings') + 1] : undefined;
+        };
+        const chatStart = async (session, text) => {
+          const since = markNow(ctx);
+          await chatHere(await openTranscript(session));
+          await sendChecked(session, text);
+          const start = await waitFor('the chat to start', () => eventsSince(ctx, since).find((e) => e.event === 'start' && e.args.includes('--resume') && e.args.includes(session.id)), 20_000);
+          // A chat still replying asks before it is continued elsewhere.
+          await waitFor('its reply to end', () => eventsSince(ctx, since).find((e) => e.event === 'turn-end' && e.session === session.id), 20_000);
+          return start;
+        };
+        try {
+          await withWorkerRepo(ctx, async (repo) => {
+            const since = markNow(ctx);
+            await openItemFromPalette(ctx, key);
+            await (await itemPanel(ctx, key)).locator('.start-worker').click();
+            const first = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'start' && e.args.includes('--agent')), 30_000);
+            const cwd = (await waitFor('the start to be recorded', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === key), 20_000)).cwd;
+            await waitFor("the worker's first turn to end", () => eventsSince(ctx, since).find((e) => e.event === 'turn-end' && e.session === first.session), 30_000);
+            await resetWorkbench(ctx.page);
+            await waitFor("the worker's process to end with its tab", () => eventsSince(ctx, since).find((e) => e.event === 'exit' && e.session === first.session), 20_000);
+
+            const worker = { ...ctx, id: first.session, title: `${key} worker` };
+            const chat = await chatStart(worker, 'Go on in a new tab.');
+            assertSettings(settingsFile(chat.args) ?? '{}', 'Chat here in a new tab');
+
+            let at = markNow(ctx);
+            await click(worker, '#composer-more');
+            await click(worker, '#composer-menu [data-to-terminal]');
+            const terminal = () => waitFor('the terminal to run', () => eventsSince(ctx, at).find((e) => e.event === 'terminal-resume' && e.argv.includes(worker.id)), 20_000);
+            const inTerminal = await terminal();
+            assertSettings(settingsFile(inTerminal.argv) ?? '{}', 'Continue in terminal');
+            assert(inTerminal.cwd.toLowerCase() === cwd.toLowerCase(), `it ran in ${inTerminal.cwd}`);
+
+            await resetWorkbench(ctx.page);
+            at = markNow(ctx);
+            await sidebarMenu(worker, 'Resume Session');
+            // Typed into the shell, which hands the path over as one argument.
+            const resumed = await terminal();
+            assert(resumed.argv[0] === '--mcp-config' && resumed.argv[2] === '--settings' && resumed.argv.slice(4).join(' ') === `--resume ${worker.id}`, `Resume ran ${JSON.stringify(resumed.argv)}`);
+            assertSettings(resumed.argv[3], 'Resume');
+
+            // A worktree of the same repo that SessionsAI did not make.
+            const byHand = path.join(repo, '.claude', 'worktrees', 'by-hand');
+            execFileSync('git', ['worktree', 'add', '-q', '--detach', byHand], { cwd: repo, stdio: 'pipe' });
+            const dir = path.join(ctx.s.claudeConfig, 'projects', projectDirName(byHand));
+            mkdirSync(dir, { recursive: true });
+            handLog = path.join(dir, `${handId}.jsonl`);
+            writeFileSync(handLog, linkedLog({ id: handId, cwd: byHand }, { prompt: 'E2E vault session in a worktree made by hand', branch: 'e2e-by-hand', hoursAgo: 2 }));
+            // A log just written reads as one open somewhere else.
+            const old = new Date(Date.now() - 2 * 3_600_000);
+            utimesSync(handLog, old, old);
+            // A project other than the workspace's starts collapsed.
+            await (await sidebar(ctx)).locator('.group').filter({ hasText: 'by-hand' }).locator('.group-header').click({ timeout: 20_000 });
+            const other = await chatStart({ ...ctx, id: handId, title: 'E2E vault session in a worktree made by hand' }, 'Go on here.');
+            assert(settingsFile(other.args) === undefined, `a session in a worktree made by hand got ${JSON.stringify(other.args)}`);
+            assert(!(await toastText(ctx)).includes('could not be passed'), `a warning shows: ${await toastText(ctx)}`);
+            await resetWorkbench(ctx.page);
+          });
+        } finally {
+          if (handLog) rmSync(handLog, { force: true });
+          await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false));
+        }
       },
     },
     {
@@ -1907,6 +2021,51 @@ function startWorkerScenarios() {
         } finally {
           await removeOtherVault(dir);
         }
+      },
+    },
+    {
+      // SA-594: the repo's committed agents folder lacks the saved agent, so the worktree's copy does too. On a throwaway
+      // item, since the start that goes ahead at the end would make a later one on the same item ask first.
+      name: 'vault-worker-agent-not-committed',
+      prompt: 'E2E vault worker agent not committed',
+      async run(ctx) {
+        await withWorkerRepo(ctx, async (repo) => {
+          const agents = path.join(repo, '.claude', 'agents');
+          const git = (...args) => execFileSync('git', ['-c', 'user.name=e2e', '-c', 'user.email=e2e@example.com', ...args], { cwd: repo, encoding: 'utf8', stdio: 'pipe' });
+          renameSync(path.join(agents, `${WORKER_AGENT}.md`), path.join(agents, 'new-role.md'));
+          writeFileSync(path.join(agents, 'other.md'), '---\nname: e2e-other\ndescription: Synthetic committed agent.\n---\n\nSynthetic.\n');
+          writeFileSync(path.join(repo, '.gitignore'), '.claude/worktrees/\n');
+          git('add', '.gitignore', '.claude/agents/other.md');
+          git('commit', '-q', '-m', 'synthetic agent');
+          const worktrees = path.join(repo, '.claude', 'worktrees');
+          const { key } = await withOutsideWriter(ctx.s, (svc) => svc.createItem({ project: 'DEMO', summary: 'E2E agent not committed' }));
+          const start = async () => {
+            await openItemFromPalette(ctx, key);
+            await (await itemPanel(ctx, key)).locator('.start-worker').click();
+          };
+          try {
+            const since = markNow(ctx);
+            await start();
+            const refused = await waitFor('the refusal', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker-refused' && e.key === key), 30_000);
+            assert(refused.reason.includes(`the agent ${WORKER_AGENT} is not in the worktree`), `it was refused with ${refused.reason}`);
+            await waitFor('the refusal to be told', async () => (await toastText(ctx)).includes('Commit .claude/agents/new-role.md'), 10_000);
+            assert(!existsSync(worktrees) || !readdirSync(worktrees).length, 'the worktree is still there');
+            assert(git('worktree', 'list', '--porcelain').match(/^worktree /gm).length === 1, 'git still lists the worktree');
+            await new Promise((r) => setTimeout(r, 1_500));
+            const opened = eventsSince(ctx, since).filter((e) => ['vault-start-worker', 'start', 'terminal-resume'].includes(e.event));
+            assert(!opened.length, `something started anyway: ${JSON.stringify(opened)}`);
+
+            git('add', '.claude/agents/new-role.md');
+            git('commit', '-q', '-m', 'synthetic worker agent');
+            const again = markNow(ctx);
+            await start();
+            const started = await waitFor('the worker to start', () => eventsSince(ctx, again).find((e) => e.event === 'vault-start-worker' && e.key === key), 30_000);
+            assert(started.agent === WORKER_AGENT, `it started as ${started.agent}`);
+            assertWorktree(repo, started.cwd, key);
+          } finally {
+            await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false));
+          }
+        });
       },
     },
     // SA-532: a worker in a terminal whose `claude` is a .cmd file, on a vault of its own. What follows each "&" does
@@ -2361,6 +2520,7 @@ function sessionLinkScenarios() {
   const rowPrompt = 'E2E vault session row chip';
   const transcriptPrompt = 'E2E vault transcript chip and handoff';
   const runsPrompt = 'E2E vault session runs items';
+  const runsKeyboardPrompt = 'E2E vault session items keyboard';
   const panelPrompt = 'E2E vault item sessions';
   const noFolderPrompt = 'E2E vault session no folder';
   const searchPrompt = 'E2E vault session search';
@@ -2537,12 +2697,51 @@ function sessionLinkScenarios() {
           assert(rows.some((r) => r.includes(LINKED.runOne)) && rows.some((r) => r.includes(LINKED.runTwo)), `the picker lists ${JSON.stringify(rows)}`);
           await pickRow(ctx, LINKED.runOne, { prefix: true });
           const panel = await itemPanel(ctx, LINKED.runOne);
-          await waitFor('the run in the Sessions section', () => panel.$('[data-section="sessions"] .session-row').catch(() => null), 15_000);
-          const row = await panel.$eval('[data-section="sessions"] .session-row', (el) => el.textContent.replace(/\s+/g, ' ').trim());
-          assert(row.includes(`core-worker run in ${runsPrompt}`) && row.includes('claimed'), `the Sessions row says ${row}`);
-          await panel.click('[data-section="sessions"] .session-row');
+          // vault-session-items-keyboard's run claimed the same item within a few ms of this one, so either row can be first.
+          const mine = panel.locator('[data-section="sessions"] .session-row', { hasText: `core-worker run in ${runsPrompt}` });
+          await mine.first().waitFor({ state: 'visible', timeout: 15_000 });
+          const row = (await mine.first().textContent()).replace(/\s+/g, ' ').trim();
+          assert(row.includes('claimed'), `the Sessions row says ${row}`);
+          await mine.first().click();
           const run = await runTab(ctx, LINKED.runOne);
           assert(!(await run.$(chipFor(LINKED.runTwo))), "the run's tab shows the other run's item");
+        });
+      },
+    },
+    {
+      // The same row's "2 items" tag: its picker given up gives the card the keyboard back (SA-542).
+      name: 'vault-session-items-keyboard',
+      prompt: runsKeyboardPrompt,
+      log: (x) => linkedLog(x, { prompt: runsKeyboardPrompt, branch: 'main' }),
+      files: ({ id }) => ({
+        ...runFiles(id, { agentId: 'e2erunone000000003', key: LINKED.runOne, agent: `core-worker@${LINK_BRANCH.runOne}`, hoursAgo: 23 }),
+        ...runFiles(id, { agentId: 'e2eruntwo000000004', key: LINKED.runTwo, agent: `core-worker@${LINK_BRANCH.runTwo}`, hoursAgo: 22 }),
+      }),
+      async run(ctx) {
+        await withLinks(ctx, async (side) => {
+          await openTextEditor(ctx);
+          const card = `.card[data-id$=":${ctx.id}"]`;
+          await waitFor('the "2 items" tag', async () => /2 items/.test((await side.$eval(`${card} .tag.vault-runs`, (el) => el.textContent).catch(() => '')) || ''), 20_000);
+          const closed = () => waitFor('the picker to close', async () => !(await quickInput(ctx).isVisible()), 10_000);
+          await clickCardAction(side, card, 'pickVaultItem');
+          await pickerRows(ctx, 'Agent vault items of');
+          await escapePicker(ctx);
+          await closed();
+          await cardKeyboard(ctx, side, 'after the picker of the "2 items" tag given up');
+          // The same by key.
+          await side.focus(`${card} .tag.vault-runs`);
+          await ctx.page.keyboard.press('Enter');
+          await pickerRows(ctx, 'Agent vault items of');
+          await escapePicker(ctx);
+          await closed();
+          await cardKeyboard(ctx, side, 'after the picker given up again, opened with Enter');
+          // The user goes elsewhere while the picker is open: the keyboard stays there.
+          await clickCardAction(side, card, 'pickVaultItem');
+          await pickerRows(ctx, 'Agent vault items of');
+          await asAPersonWould();
+          await clickEditor(ctx);
+          await closed();
+          await staysInEditor(ctx, side, 'after a click there closed the picker');
         });
       },
     },
@@ -3901,7 +4100,7 @@ async function menuByKey(ctx, label) {
 }
 
 /** The keyboard is in the text editor, and still is a while later. */
-async function staysInEditor(ctx, frame, what) {
+export async function staysInEditor(ctx, frame, what) {
   await waitFor(`the editor to have the keyboard ${what}`, () => editorHasFocus(ctx), 5_000);
   await new Promise((r) => setTimeout(r, 1_200));
   assert((await editorHasFocus(ctx)) && !(await frame.evaluate(() => document.hasFocus())), `the view took the keyboard from the editor ${what}: ${JSON.stringify(await focusState(ctx, Date.now()))}`);
@@ -4409,6 +4608,301 @@ function vaultDragScenarios() {
           await keyboardOn(ctx, frame, 'SA-2', 'on the dropped card');
           assert((await cardPlace(frame)).shown, `the dropped card is not whole on screen: ${JSON.stringify(await cardPlace(frame))}`);
           assert((await itemOf(write, 'SA-2')).status === 'blocked', 'the vault does not have the new status');
+        });
+      },
+    },
+  ];
+}
+
+// ---------- ranking a card within its column (SA-527) ----------
+// On the long vault, where SA-2 and SA-5 have a rank and nothing else does, and project TWO has a second item.
+
+/** The vault's cards as core's board has them, as another program reads the vault; `lane` for one project's. */
+const coreColumn = (write, status, lane = null) =>
+  write(async (svc) => {
+    const { boardLanes } = require(path.join(ROOT, 'vendor', 'vault', 'rules.cjs'));
+    const lanes = boardLanes(svc.listItems({ limit: 500 }).items, ['SA', 'TWO'], !!lane);
+    return lanes.find((l) => l.project === lane).columns.find((c) => c.status === status).items.map((i) => i.key);
+  });
+
+/** Runs `fn(frame, write, dir)` with the cards of that vault. Five of them, the last of SA included, match "e2e-rank". */
+const withRankedCards = (ctx, fn) =>
+  withLongCards(ctx, async (frame, write, dir) => {
+    await write(async (svc) => {
+      await svc.moveItem('SA-2', { before: 'SA-1' });
+      await svc.moveItem('SA-5', { after: 'SA-2' });
+      await svc.createItem({ project: 'TWO', summary: 'Synthetic second other item' });
+      for (const key of ['SA-1', 'SA-2', 'SA-80', 'TWO-1', 'TWO-2']) await svc.updateItem(key, { category: 'e2e-rank' });
+    });
+    await becomes('the vault with its ranks', async () => [...(await cardKeys(frame, 'todo')).slice(0, 5), (await cardKeys(frame, 'todo')).at(-1)], ['SA-2', 'SA-5', 'SA-1', 'SA-3', 'SA-4', 'TWO-2'], 15_000);
+    // Until the page has the last of the changes, it draws the cards again at any moment.
+    await typeFilter(frame, 'e2e-rank');
+    await becomes('the last of the changes', () => cardKeys(frame, 'todo'), ['SA-2', 'SA-1', 'SA-80', 'TWO-1', 'TWO-2'], 15_000);
+    await typeFilter(frame, '');
+    await becomes('every card again', async () => (await cardKeys(frame, 'todo')).length, 82, 5_000);
+    return fn(frame, write, dir);
+  });
+
+/** The cards above and below the line that shows where a drop goes, or null with no line; and what a drag must not show. */
+const rankLine = (frame) =>
+  frame.evaluate(() => {
+    const line = document.querySelector('.rank-line');
+    if (!line) return null;
+    const { top, bottom, width } = line.getBoundingClientRect();
+    const cards = [...line.parentElement.querySelectorAll('.card')].map((e) => ({ key: e.dataset.key, r: e.getBoundingClientRect() }));
+    return {
+      above: cards.findLast(({ r }) => r.bottom <= top)?.key ?? null,
+      below: cards.find(({ r }) => r.top >= bottom)?.key ?? null,
+      wide: width > 150,
+      others: document.querySelectorAll('.drop-here, .drag-refused').length,
+    };
+  });
+const lineAt = (above, below) => ({ above, below, wide: true, others: 0 });
+
+/** Moves the pointer onto a card, or `dy` pixels from its middle. */
+async function moveOnto(ctx, frame, key, dy = 0) {
+  const box = await frame.locator(at(key)).boundingBox();
+  await ctx.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2 + dy, { steps: 8 });
+}
+
+const rankEdits = (ctx, since) => eventsSince(ctx, since).filter((e) => e.event === 'vault-edit').map((e) => `${e.key} ${e.op} ${e.outcome}`);
+
+function vaultRankScenarios() {
+  return [
+    {
+      name: 'vault-cards-rank-drag',
+      prompt: 'E2E vault cards rank drag',
+      async run(ctx) {
+        await withRankedCards(ctx, async (frame, write, dir) => {
+          const top = async (n = 6) => (await cardKeys(frame, 'todo')).slice(0, n);
+          const saved = async (key, want) => {
+            await afterEdit(ctx, frame, `${key} to be saved`, async () => same(await savingCards(frame), []) && same(await cardKeys(frame, 'todo'), await coreColumn(write, 'todo')), 30_000);
+            await becomes(`the cards after ${key} was ranked`, () => top(want.length), want);
+            await keyboardOn(ctx, frame, key, 'on the ranked card');
+            assert((await cardPlace(frame)).shown, `${key} is not whole on screen: ${JSON.stringify(await cardPlace(frame))}`);
+          };
+
+          // Down, while another program holds the vault's write lock: it shows there at once, marked.
+          const lock = path.join(dir, '.write-lock');
+          try {
+            mkdirSync(lock);
+            await pickUp(ctx, frame, 'SA-2');
+            assert((await rankLine(frame)) === null, 'a line shows over the card itself');
+            await moveOnto(ctx, frame, 'SA-1');
+            await becomes('the line under SA-1', () => rankLine(frame), lineAt('SA-1', 'SA-3'), 5_000);
+            await ctx.page.mouse.up();
+            await becomes('SA-2 where it was dropped', () => top(), ['SA-5', 'SA-1', 'SA-2', 'SA-3', 'SA-4', 'SA-6'], 2_000);
+            assert(same(await savingCards(frame), ['SA-2']) && (await rankLine(frame)) === null, 'the card is not marked, or the line stayed');
+            // The card being saved can't be gone by, and the one after it can.
+            await pickUp(ctx, frame, 'SA-5');
+            await moveOnto(ctx, frame, 'SA-2');
+            await becomes('the line under SA-2', () => rankLine(frame), lineAt('SA-2', 'SA-3'), 5_000);
+            await ctx.page.keyboard.press('Escape');
+            await waitFor('Escape to end the drag', async () => (await rankLine(frame)) === null && (await dragState(frame)).copy === null, 5_000);
+            await ctx.page.mouse.up();
+          } finally {
+            rmSync(lock, { recursive: true, force: true });
+          }
+          await frame.focus(at('SA-2'));
+          await saved('SA-2', ['SA-5', 'SA-1', 'SA-2', 'SA-3', 'SA-4', 'SA-6']);
+
+          // Up, to the top; the gap between two cards counts as the nearer one.
+          await pickUp(ctx, frame, 'SA-3');
+          const half = (await frame.locator(at('SA-1')).boundingBox()).height / 2;
+          await moveOnto(ctx, frame, 'SA-1', -half - 2);
+          await becomes('the line over SA-1', () => rankLine(frame), lineAt('SA-5', 'SA-1'), 5_000);
+          await moveOnto(ctx, frame, 'SA-5');
+          await becomes('the line over SA-5', () => rankLine(frame), lineAt(null, 'SA-5'), 5_000);
+          await ctx.page.mouse.up();
+          await saved('SA-3', ['SA-3', 'SA-5', 'SA-1', 'SA-2', 'SA-4', 'SA-6']);
+
+          // Escape, its own place and its own column's heading write nothing.
+          const since = markNow(ctx);
+          await pickUp(ctx, frame, 'SA-5');
+          await moveOnto(ctx, frame, 'SA-2');
+          await becomes('the line under SA-2', () => rankLine(frame), lineAt('SA-2', 'SA-4'), 5_000);
+          await ctx.page.keyboard.press('Escape');
+          await ctx.page.mouse.up();
+          for (const to of [() => moveOnto(ctx, frame, 'SA-5'), () => moveOver(ctx, frame, 'todo')]) {
+            await pickUp(ctx, frame, 'SA-5');
+            await moveOnto(ctx, frame, 'SA-2');
+            await to();
+            await becomes('no line', () => rankLine(frame), null, 5_000);
+            await ctx.page.mouse.up();
+          }
+          await new Promise((r) => setTimeout(r, 1_000));
+          assert(same(rankEdits(ctx, since), []) && same(await savingCards(frame), []), `something was edited: ${rankEdits(ctx, since)}`);
+          assert(same(await top(3), ['SA-3', 'SA-5', 'SA-1']) && (await itemTabs(ctx)) === 0, 'a drag that changes nothing did something');
+
+          // Two projects in one column: past the last card, SA-1 goes after the last of its own, which is the end.
+          await typeFilter(frame, 'e2e-rank');
+          await becomes('the five cards', () => cardKeys(frame, 'todo'), ['SA-1', 'SA-2', 'SA-80', 'TWO-1', 'TWO-2'], 5_000);
+          await pickUp(ctx, frame, 'SA-1');
+          await moveOnto(ctx, frame, 'TWO-2', (await frame.locator(at('TWO-2')).boundingBox()).height / 2 + 3);
+          await becomes('the line under SA-80', () => rankLine(frame), lineAt('SA-80', 'TWO-1'), 5_000);
+          await ctx.page.mouse.up();
+          await afterEdit(ctx, frame, 'SA-1 to be saved', async () => same(await savingCards(frame), []), 30_000);
+          assert(same(await cardKeys(frame, 'todo'), ['SA-2', 'SA-80', 'SA-1', 'TWO-1', 'TWO-2']), `the cards are ${await cardKeys(frame, 'todo')}`);
+          assert((await coreColumn(write, 'todo', 'SA')).at(-1) === 'SA-1', "SA-1 is not the last of its project's");
+
+          // A lane for each project: up in its own, and no line in the other's.
+          await frame.click('#lanes');
+          await becomes('a lane for each project', () => frame.$$eval('.lane', (els) => els.map((e) => e.dataset.lane)), ['SA', 'TWO']);
+          await pickUp(ctx, frame, 'TWO-2');
+          await moveOnto(ctx, frame, 'SA-80');
+          await becomes('no line', () => rankLine(frame), null, 5_000);
+          await moveOnto(ctx, frame, 'TWO-1');
+          await becomes('the line over TWO-1', () => rankLine(frame), lineAt(null, 'TWO-1'), 5_000);
+          await ctx.page.mouse.up();
+          await afterEdit(ctx, frame, 'TWO-2 to be saved', async () => same(await savingCards(frame), []), 30_000);
+          assert(same(await cardKeys(frame, 'todo', 'TWO'), ['TWO-2', 'TWO-1']) && same(await coreColumn(write, 'todo', 'TWO'), ['TWO-2', 'TWO-1']), 'TWO-2 is not first in its lane');
+          await frame.click('#clearFilters');
+          for (const lane of ['SA', 'TWO']) assert(same(await cardKeys(frame, 'todo', lane), await coreColumn(write, 'todo', lane)), `the cards of ${lane} are not in core's order`);
+        });
+      },
+    },
+    {
+      name: 'vault-cards-rank-refused',
+      prompt: 'E2E vault cards rank refused',
+      async run(ctx) {
+        await withRankedCards(ctx, async (frame, write, dir) => {
+          const text = () => readFileSync(path.join(dir, 'items', 'SA-2.md'), 'utf8');
+          const before = text();
+          await pickUp(ctx, frame, 'SA-2');
+          await moveOnto(ctx, frame, 'SA-3');
+          await becomes('the line under SA-3', () => rankLine(frame), lineAt('SA-3', 'SA-4'), 5_000);
+          // Another writer takes the card it goes next to out of the column. The cards don't change until the drop.
+          await write((svc) => svc.transition('SA-3', 'blocked'));
+          await new Promise((r) => setTimeout(r, 3_000));
+          assert(same(await rankLine(frame), lineAt('SA-3', 'SA-4')), `the cards changed during the drag: ${JSON.stringify(await rankLine(frame))}`);
+          await ctx.page.mouse.up();
+          await afterEdit(ctx, frame, 'the refusal', async () => /Could not change the rank of SA-2: SA-3, which it was to go next to, moved to Blocked\. Nothing was changed\./.test(await toastText(ctx)));
+          await afterEdit(ctx, frame, 'SA-2 back in its place, unmarked', async () => same(await savingCards(frame), []) && same((await cardKeys(frame, 'todo')).slice(0, 4), ['SA-2', 'SA-5', 'SA-1', 'SA-4']));
+          await keyboardOn(ctx, frame, 'SA-2', 'on the card that was refused');
+          assert((await said(frame)) === 'SA-2 was not moved', `a screen reader hears "${await said(frame)}"`);
+          assert(text() === before && (await inColumn(frame, 'SA-3', 'blocked')), 'the card was written, or SA-3 is not in Blocked');
+        });
+      },
+    },
+    {
+      name: 'vault-cards-rank-while-saving',
+      prompt: 'E2E vault cards rank while saving',
+      async run(ctx) {
+        await withRankedCards(ctx, async (frame, write, dir) => {
+          const top = async () => (await cardKeys(frame, 'todo')).slice(0, 6);
+          const since = markNow(ctx);
+          const lock = path.join(dir, '.write-lock');
+          try {
+            // Another program holds the vault's write lock, so the first move is not saved before the last is made.
+            mkdirSync(lock);
+            await frame.focus(at('SA-2'));
+            await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard', Date.now());
+            for (let i = 0; i < 2; i++) await ctx.page.keyboard.press('Alt+ArrowDown');
+            await becomes('SA-2 two places down', top, ['SA-5', 'SA-1', 'SA-2', 'SA-3', 'SA-4', 'SA-6'], 5_000);
+            // The second press waits for the first one's save, to go after SA-1: that one is moved away, and another put in its place.
+            for (const [key, below, after] of [
+              ['SA-1', 'SA-7', ['SA-5', 'SA-2', 'SA-3', 'SA-4', 'SA-6', 'SA-1']],
+              ['SA-5', 'SA-1', ['SA-2', 'SA-3', 'SA-4', 'SA-6', 'SA-5', 'SA-1']],
+            ]) {
+              await pickUp(ctx, frame, key);
+              await moveOnto(ctx, frame, 'SA-6');
+              await becomes(`the line under SA-6, over ${below}`, () => rankLine(frame), lineAt('SA-6', below), 5_000);
+              await ctx.page.mouse.up();
+              await becomes(`${key} after SA-6`, top, after, 5_000);
+            }
+            assert(same([...(await savingCards(frame))].sort(), ['SA-1', 'SA-2', 'SA-5']) && same(rankEdits(ctx, since), []), `marked: ${await savingCards(frame)}; edits: ${rankEdits(ctx, since)}`);
+          } finally {
+            rmSync(lock, { recursive: true, force: true });
+          }
+          await afterEdit(ctx, frame, 'every card to be saved', async () => same(await savingCards(frame), []), 60_000);
+          assert(same(rankEdits(ctx, since), ['SA-2', 'SA-2', 'SA-1', 'SA-5'].map((key) => `${key} rank saved`)), `the edits are ${rankEdits(ctx, since)}`);
+          assert(same(await top(), ['SA-2', 'SA-3', 'SA-4', 'SA-6', 'SA-5', 'SA-1']) && same(await cardKeys(frame, 'todo'), await coreColumn(write, 'todo')), `the cards are ${await top()}; core has ${await coreColumn(write, 'todo')}`);
+        });
+      },
+    },
+    {
+      name: 'vault-cards-rank-keyboard',
+      prompt: 'E2E vault cards rank keyboard',
+      async run(ctx) {
+        await withRankedCards(ctx, async (frame, write) => {
+          const { keyboard } = ctx.page;
+          const top = async (n) => (await cardKeys(frame, 'todo')).slice(0, n);
+          await frame.focus(at('SA-2'));
+          await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard', Date.now());
+          let since = markNow(ctx);
+          await keyboard.down('Alt');
+          for (let i = 0; i < 3; i++) await keyboard.press('ArrowDown');
+          await becomes('SA-2 three places down', () => top(5), ['SA-5', 'SA-1', 'SA-3', 'SA-2', 'SA-4'], 5_000);
+          assert(same(await savingCards(frame), ['SA-2']) && (await said(frame)) === 'SA-2: 4 of 80 in To Do', `marked: ${await savingCards(frame)}; a screen reader hears "${await said(frame)}"`);
+          await keyboard.press('ArrowUp');
+          await keyboard.up('Alt');
+          await afterEdit(ctx, frame, 'SA-2 to be saved', async () => same(await savingCards(frame), []), 30_000);
+          assert(same(rankEdits(ctx, since), ['SA-2 rank saved']), `four presses made these edits: ${rankEdits(ctx, since)}`);
+          assert(same(await top(4), ['SA-5', 'SA-1', 'SA-2', 'SA-3']) && same(await cardKeys(frame, 'todo'), await coreColumn(write, 'todo')), `the cards are ${await top(6)}`);
+          await keyboardOn(ctx, frame, 'SA-2', 'on the ranked card');
+
+          // To the first place and no further, and back where it was: nothing to save.
+          since = markNow(ctx);
+          await keyboard.down('Alt');
+          for (let i = 0; i < 3; i++) await keyboard.press('ArrowUp');
+          await becomes('SA-2 first', () => top(3), ['SA-2', 'SA-5', 'SA-1'], 5_000);
+          for (let i = 0; i < 2; i++) await keyboard.press('ArrowDown');
+          await keyboard.up('Alt');
+          await becomes('SA-2 unmarked where it was', async () => [await savingCards(frame), await top(3)], [[], ['SA-5', 'SA-1', 'SA-2']], 5_000);
+
+          // The last card of the vault's project can't go below another project's.
+          await frame.focus(at('SA-80'));
+          await keyboard.press('Alt+ArrowDown');
+          assert(same((await cardKeys(frame, 'todo')).slice(-3), ['SA-80', 'TWO-1', 'TWO-2']) && same(rankEdits(ctx, since), []), `something was edited: ${rankEdits(ctx, since)}`);
+
+          // It stays on screen, further than the cards show at once. Alt stays down: a pause saves it.
+          await frame.focus(at('SA-2'));
+          await scrollCardsTo(frame, 0);
+          await keyboard.down('Alt');
+          for (let i = 0; i < 12; i++) {
+            await keyboard.press('ArrowDown');
+            const p = await cardPlace(frame);
+            assert(p.on === 'SA-2' && p.shown, `after press ${i + 1} the keyboard is not on SA-2, whole on screen: ${JSON.stringify(p)}`);
+          }
+          assert((await cardPlace(frame)).top > 0, 'the cards did not have to scroll');
+          await afterEdit(ctx, frame, 'the pause to save it', async () => same(await savingCards(frame), []) && rankEdits(ctx, since).length === 1, 30_000);
+          await keyboard.up('Alt');
+          assert((await cardKeys(frame, 'todo'))[14] === 'SA-2' && same(await cardKeys(frame, 'todo'), await coreColumn(write, 'todo')), 'SA-2 is not twelve places down');
+          await keyboardOn(ctx, frame, 'SA-2', 'on the ranked card');
+
+          // Hidden or closed with Alt still down, before the pause: the move is dropped, whole.
+          const cards = async () => {
+            const f = await vaultTab(ctx, at('SA-5'), 'its cards');
+            await waitFor('the update to end', async () => !/Updating/.test(await f.$eval('#summary', (e) => e.textContent)), 15_000);
+            await f.focus(at('SA-5'));
+            await waitForKeyboard(ctx, () => f, 'the tab to have the keyboard', Date.now());
+            return f;
+          };
+          const order = await coreColumn(write, 'todo');
+          await openItemFromPalette(ctx, 'SA-7');
+          await itemPanel(ctx, 'SA-7');
+          for (const how of ['hidden', 'closed']) {
+            await tabs(ctx, 'Agent Vault').first().click();
+            const page = await cards();
+            since = markNow(ctx);
+            if (how === 'hidden') {
+              await keyboard.down('Alt');
+              await keyboard.press('ArrowDown');
+              await tabs(ctx, /^\s*SA-7/).first().click();
+              await keyboard.up('Alt');
+            } else {
+              // With the key really down, a click on the tab's cross closes the other tabs instead.
+              await page.evaluate(() => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true, cancelable: true })));
+              await ctx.page.locator('.tab', { hasText: 'Agent Vault' }).first().locator('.tab-actions .action-label').click();
+            }
+            await waitFor("the tab's page to go", () => page.isDetached(), 10_000);
+            await new Promise((r) => setTimeout(r, 3_000));
+            assert(same(rankEdits(ctx, since), []) && same(await coreColumn(write, 'todo'), order), `${how}, the tab still saved: ${rankEdits(ctx, since)}`);
+          }
+          await runCommand(ctx, TAB_COMMAND);
+          await showAs(await vaultTab(ctx, '.item[data-key="SA-7"]'), 'cards');
+          const again = await cards();
+          assert(same(await cardKeys(again, 'todo'), order) && same(await savingCards(again), []), 'the tab opened again does not show what the vault has');
         });
       },
     },

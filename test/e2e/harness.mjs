@@ -436,6 +436,23 @@ export async function launch(s, { args = [] } = {}) {
 }
 
 /**
+ * Ends a VS Code that did not close when asked, as one whose page is stuck in a loop does not. On Windows the process
+ * Playwright started is not VS Code's own, and killing it alone left VS Code running, its stuck page using a whole core
+ * and its sandbox held open, so the processes under it go too.
+ */
+export function killApp(app) {
+  const proc = app.process();
+  if (!proc?.pid) return;
+  if (process.platform !== 'win32') return void proc.kill('SIGKILL');
+  try {
+    execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', timeout: 20_000 });
+  } catch {
+    // Some of them ended meanwhile, or it took too long: what is left is ended as before.
+    proc.kill();
+  }
+}
+
+/**
  * The installed VS Code's jump list: the file's name is a hash of the taskbar id `Microsoft.VisualStudioCode`, which the
  * downloaded copy has too.
  */
@@ -636,10 +653,10 @@ async function workbenchState(page) {
     .evaluate(() => ({
       hasFocus: document.hasFocus(),
       active: document.activeElement ? `${document.activeElement.tagName}.${String(document.activeElement.className).slice(0, 80)}` : null,
-      tabs: [...document.querySelectorAll('.part.editor .tabs-container .tab')].map((t) => (t.textContent || '').trim().slice(0, 60)),
+      tabs: [...document.querySelectorAll('.part.editor .tabs-container .tab')].map((t) => (t.textContent || '').trim()),
       groups: document.querySelectorAll('.part.editor .editor-group-container').length,
       lockedGroups: document.querySelectorAll('.part.editor .editor-group-container.locked').length,
-      dialog: (document.querySelector('.monaco-dialog-box')?.textContent || '').trim().slice(0, 160) || null,
+      dialog: (document.querySelector('.monaco-dialog-box')?.textContent || '').trim() || null,
     }))
     .catch(() => ({}));
 }
@@ -691,6 +708,39 @@ export async function scrolledWebviews(page) {
 
 // ---------- what a failure looked like ----------
 
+/**
+ * `work()`'s result, or an error with `late: true` that says `what` took over `ms`. The work itself is not stopped: a
+ * page that never answers leaves its promise pending for good, and this only stops waiting for it. The runner gives up
+ * the window such an error came from, so what goes on in it cannot reach the next scenario (SA-555).
+ */
+export function within(ms, what, work) {
+  let timer;
+  const late = new Promise((_, reject) => (timer = setTimeout(() => reject(Object.assign(new Error(`${what} took over ${ms / 1000}s`), { late: true })), ms)));
+  return Promise.race([Promise.resolve().then(work), late]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * `value` with `<sandbox>` for the sandbox folder `dir` in every string in it, for a report people paste elsewhere: the
+ * folder is under the user's home, so its path holds their name. Found with either slash, single or doubled (JSON), in
+ * any case, in a file: URI, from `~`, and as the name Claude Code gives the folder's project (`projectDirName`). A path
+ * cut short is not found, so cut a text after this, not before.
+ */
+export function hideSandbox(value, dir, home = os.homedir()) {
+  if (!dir) return value;
+  const literal = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const joined = (p) => p.split(/[\\/]/).map((part) => `(?:${literal(part)}|${literal(encodeURIComponent(part))})`).join('(?:[\\\\/]+|%5C|%2F)');
+  const forms = [joined(dir), literal(projectDirName(dir))];
+  if (dir.toLowerCase().startsWith(home.toLowerCase())) forms.push(joined(`~${dir.slice(home.length)}`));
+  const found = new RegExp(forms.join('|'), 'gi');
+  const hide = (v) => {
+    if (typeof v === 'string') return v.replace(found, '<sandbox>');
+    if (Array.isArray(v)) return v.map(hide);
+    if (v && Object.getPrototypeOf(v) === Object.prototype) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, hide(x)]));
+    return v;
+  };
+  return hide(value);
+}
+
 /** `work`'s result, or what went wrong with it: an error, or no answer in `ms`. Never throws. */
 const settled = (work, ms = 5_000) => {
   let timer;
@@ -710,19 +760,23 @@ export async function recordToasts(page) {
       let shown = [];
       setInterval(() => {
         const now = [...document.querySelectorAll('.notifications-toasts .notification-list-item-message')].map((t) => (t.textContent || '').trim()).filter(Boolean);
-        for (const text of now) if (!shown.includes(text)) window.__e2eToasts.push({ t: Date.now(), text: text.slice(0, 300) });
+        for (const text of now) if (!shown.includes(text)) window.__e2eToasts.push({ t: Date.now(), text });
         shown = now;
       }, 250);
     })
     .catch(() => undefined);
 }
 
+/** The notifications shown since `since` (a `Date.now()`), as `{ t, text }`, those already hidden too (see `recordToasts`). */
+export const toastsSince = (ctx, since) => ctx.page.evaluate((from) => (window.__e2eToasts ?? []).filter((x) => x.t >= from), since);
+
 /**
  * What the window shows, for a failure's report. `picker` is the open quick pick or input box: its title, what is
  * typed in it, its message and its first rows; null when none is open. `toasts` are the notifications since `since`,
  * with `at` in ms after it, those already hidden too (see `recordToasts`). `windowFocused` is the OS focus (see
  * `focusState`), `active` the workbench's element with the keyboard, and `keyboardIn` the webview documents that have
- * it, outermost first: the last one's `active` is where a key goes, unless it is an IFRAME, when no page has it.
+ * it, outermost first: the last one's `active` is where a key goes, unless it is an IFRAME, when no page has it. The
+ * sandbox's path is `<sandbox>` in all of it (see `hideSandbox`).
  */
 export async function whatShows(ctx, since) {
   const [workbench, windowFocused, picker, toasts, frames] = await Promise.all([
@@ -745,7 +799,7 @@ export async function whatShows(ctx, since) {
         };
       }),
     ),
-    settled(() => ctx.page.evaluate((from) => (window.__e2eToasts ?? []).filter((x) => x.t >= from).map((x) => ({ at: x.t - from, text: x.text })), since)),
+    settled(async () => (await toastsSince(ctx, since)).map((x) => ({ at: x.t - since, text: x.text }))),
     settled(() =>
       Promise.all(
         ctx.page.frames().slice(1).map((f) =>
@@ -768,7 +822,15 @@ export async function whatShows(ctx, since) {
   ]);
   // Under Playwright the workbench's own hasFocus stays true whatever has the OS focus, so it is left out.
   const { hasFocus, ...rest } = typeof workbench === 'object' ? workbench : { workbench };
-  return { picker, toasts, windowFocused: windowFocused ?? 'unknown', ...rest, keyboardIn: Array.isArray(frames) ? frames.filter((f) => f && typeof f === 'object') : frames };
+  const shows = hideSandbox(
+    { picker, toasts, windowFocused: windowFocused ?? 'unknown', ...rest, keyboardIn: Array.isArray(frames) ? frames.filter((f) => f && typeof f === 'object') : frames },
+    ctx.s?.dir,
+  );
+  // Cut only now: a path cut short in the page would keep the user's name and not be recognised.
+  if (Array.isArray(shows.toasts)) shows.toasts = shows.toasts.map((x) => ({ ...x, text: x.text.slice(0, 300) }));
+  if (Array.isArray(shows.tabs)) shows.tabs = shows.tabs.map((t) => t.slice(0, 60));
+  if (shows.dialog) shows.dialog = shows.dialog.slice(0, 160);
+  return shows;
 }
 
 /**
@@ -776,7 +838,8 @@ export async function whatShows(ctx, since) {
  * failure. A helper whose `finally` changes what is on screen (`withSetting` clears the vault folder) calls it before
  * that; the runner calls it for a failure nobody reported. Only the first call counts, so a cleanup that fails too, or a
  * scenario still running after its time ran out, does not replace the first picture. `more` maps names to functions
- * whose results go in the report, such as the item's file. Resolves with `{ error, shows }`, and never throws.
+ * whose results go in the report, such as the item's file. Resolves with `{ error, shows }`, the sandbox's path hidden
+ * in both, and never throws.
  */
 export function failureReporter(ctx, shot) {
   const since = Date.now();
@@ -785,7 +848,7 @@ export function failureReporter(ctx, shot) {
     await settled(() => ctx.page.screenshot({ path: shot, timeout: 5_000 }), 6_000);
     const shows = await whatShows(ctx, since);
     for (const [name, read] of Object.entries(more)) shows[name] = await settled(read);
-    return { error: err.message, shows };
+    return hideSandbox({ error: err.message, shows }, ctx.s?.dir);
   };
   return (err, more = {}) => (first ??= report(err, more));
 }

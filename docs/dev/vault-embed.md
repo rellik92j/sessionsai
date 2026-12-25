@@ -26,7 +26,7 @@ The full contract (exports, manifest fields, Node target) is `EMBED.md` in the t
 The tag is in `package.json`:
 
 ```json
-"todoVault": { "release": "v0.14.0" }
+"todoVault": { "release": "v0.15.0" }
 ```
 
 A test checks that the committed folder is that release: the manifest's `version` matches the tag, every file's size
@@ -34,7 +34,7 @@ and SHA-256 match the manifest, and no file the manifest does not list is in the
 
 ## Moving to a new vault release
 
-1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.15.0`.
+1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.16.0`.
 2. Run `node scripts/sync-vault.mjs`. No token is needed: both repos are public.
 3. Run `npm test`, and `npx vsce ls` to see what the `.vsix` would contain.
 4. Commit `package.json` and `vendor/vault/` together.
@@ -112,6 +112,10 @@ activation, and making it loads nothing.
   snapshot and in what `item()` and `items()` give. A list on it sorted in place, say, would show in every view until
   the file changes. The view, tab, panel and search models copy what they arrange; a test in `test/vaultItems.test.js`
   builds them from frozen items.
+- **The same `updated` does not mean the same item (v0.15.0).** Ranking one item can give others a `rank`, and those keep
+  their `updated`. Nothing here takes an equal `updated` for an unchanged item: the panel compares the whole item to
+  decide whether to read its history again. It does use `updated` to tell that a change is not committed yet, so a `rank`
+  given to an item by another process can be missing from its open history until the item changes again.
 - **`changed` says that something changed, not how often (v0.14.0).** One can follow `open()` by itself, for a change made
   before the watcher was ready, and one can carry several changes. The listeners here redraw from the snapshot they get.
 - **What could not be read (SA-526).** Core mostly says so in `errors` and goes on. A file that failed leaves its item out;
@@ -119,13 +123,24 @@ activation, and making it loads nothing.
   write, fails when the folder could not be listed or `items/<key>.md` could not be read, rather than call the item gone or
   take an old copy for the one on disk. The one it misses is an item whose file is not named after its key: if that file
   can't be read, the item is said to be gone. Nothing is written then either. Removing a worker's worktree reads its
-  item's status the same way, and the offer to remove some looks for the folder error itself.
+  item's status the same way, and the offer to remove some looks for the folder error itself. v0.15.0 changes none of
+  this: `refresh()` still reports such an error rather than failing, and core's new refusal (below) guards only a write.
 - **The snapshot never goes to a webview.** It grows with the vault, descriptions and comments included. The Agent
   Vault view gets a row per item without them (`buildVaultView`), and an item panel gets its own item
   (`buildItemModel`). `scripts/measure-vault-view.mjs` times a refresh of the view on a synthetic vault and prints the
   size of the snapshot and of the view's message; nearly all of the time is core reading the files.
 - **Writes** go through `VaultService`, which queues them and reloads before writing, so fields SessionsAI does not
   know are kept.
+- **A write to an item whose file can't be read is refused (v0.15.0, TV-127).** Core finds that out under the write lock,
+  leaves the file byte for byte as it was, and rejects with a `VaultError` that names the file and the reason. There is no
+  code to test for: `coreErrorText` passes the message on as it is, to the warning and, for an item panel, to the page. It
+  covers a file that breaks after `fresh()` has read it.
+- **One service per vault, so a queued write stays in its own.** Since v0.15.0 (TV-128) core sends a queued write to the
+  vault that was open when it was called, even if the same service opens another before its turn. `AgentVaultHost` does not
+  depend on that: it makes a new service for each opening, and closes the old one, its queued writes done, before it makes
+  the next. For the same reason it does not read a snapshot's `opening`, which starts at 1 in every service, so it is
+  always 1 here: a closed service sends no `changed`, and `snapshot()` and `fresh()` fail if their service was let go of
+  meanwhile. Code that opens a second vault on one service would have to compare it.
 - **Signed comments.** The item panel's composer adds comments through `AgentVaultHost.addComment(key, body, author)`,
   signed with `claudeSessions.agentVault.commentAuthor` (application scope, default `user`; blank, `me` and over 120
   characters are refused before anything is written), since a comment signed "me" breaks the vault protocol's signing
@@ -157,12 +172,16 @@ activation, and making it loads nothing.
   trimmed). The pickers open from the item in memory, so at once, and may show a value the disk no longer has; that
   is why the re-read comes after the choice, and why it also covers a choice marked as current. Labels need no
   question, but the item is re-read for them too, and again once a question about a changed field or another vault is
-  agreed to: when neither the folder nor the item's file can be read, core writes from the copy it has, which would undo
-  another writer's change. The status picker offers `TRANSITIONS[status]` only, and core checks the move again when it
-  writes.
+  agreed to, so an item that is gone or can't be read is refused at once, not after a wait for the write lock. Up to
+  v0.14.0 that re-read was also the only guard when neither the folder nor the item's file could be read, since core then
+  wrote from the copy it had. Now core refuses too.
+  The status picker offers `TRANSITIONS[status]` only, and core checks the move again when it writes.
   Core's zod issue lists are shown as "field: message" (`coreErrorText`). An edit belongs to the vault open when it
   began: `checkVault()` refuses it after the re-read, and again right before the write, if the host's root differs,
-  since another vault can have an item with the same key.
+  since another vault can have an item with the same key. v0.15.0 does not replace that check. Core keeps a write in the
+  vault open when it is *called*, but an edit that began in one vault can ask for its write after the next one has opened,
+  and core can't know which vault the user was looking at. `EMBED.md` asks hosts for this same check, with nothing
+  awaited between it and the write.
 - **Where an edit's time goes (SA-514, SA-526).** From the choice to the write done, an edit (or a comment) looks through
   the whole vault twice, once in `fresh()` and once in `VaultService` before it writes. One that asked about a changed
   field or another vault looks once more after the answer. The watcher then does it once more. Since v0.14.0 a look

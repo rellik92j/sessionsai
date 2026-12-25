@@ -4,11 +4,11 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
+import { assert, clickCardAction, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
 import { leaveWindowAndReturn, sendChecked, workbenchActive } from '../harness.mjs';
 import { assertVaultEntry, assertVaultRules, withAgentVault } from './resume.mjs';
 import { cardKeyboard, openTextEditor, pickInCardMenu } from './sidebar.mjs';
-import { asAPersonWould } from './vault.mjs';
+import { asAPersonWould, clickEditor, editorHasFocus, runCommand, staysInEditor } from './vault.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -98,6 +98,27 @@ async function askThreeAgain(ctx) {
 }
 
 const WAITING_CARD = '#chat-live .chat-permission.active';
+/** The focused element: whether it is in the card or the message box, and what covers it, if anything. */
+const cardFocused = async (ctx, card) =>
+  (await transcript(ctx)).evaluate((sel) => {
+    const f = document.activeElement;
+    const r = f.getBoundingClientRect();
+    const inCard = !!f.closest(sel);
+    // Near its corners, but inside them: past a rounded corner is what the control stands on.
+    const inset = (size) => Math.min(8, size / 4);
+    const [ix, iy] = [inset(r.width), inset(r.height)];
+    const xs = [r.left + ix, (r.left + r.right) / 2, r.right - ix];
+    const over = [r.top + iy, (r.top + r.bottom) / 2, r.bottom - iy].flatMap((y) => xs.map((x) => document.elementFromPoint(x, y))).find((e) => !e || (e !== f && !f.contains(e)));
+    const name = (e) => (e ? `${e.tagName.toLowerCase()}${e.id ? `#${e.id}` : ''}.${e.className}` : 'nothing (out of the window)');
+    return {
+      inCard,
+      inBox: !!f.closest('.composer'),
+      control: `${name(f)} "${(f.value || f.textContent).trim().slice(0, 30)}"`,
+      at: [Math.round(r.top), Math.round(r.bottom)],
+      room: [Math.round(document.querySelector(document.body.classList.contains('header-pinned') ? '.hero' : '.topbar-stats').getBoundingClientRect().bottom), Math.round(document.querySelector('.composer').getBoundingClientRect().top)],
+      coveredBy: inCard && over !== undefined ? name(over) : undefined,
+    };
+  }, card);
 /**
  * For the scenarios on a waiting card drawn again (SA-508): opens the chat, past the log's first tool call, and gives
  * what puts the keyboard on a control of the card, draws the card again and looks where the keyboard is.
@@ -373,6 +394,19 @@ const NEW_CHAT_MODE_TITLE = 'Permission Mode for New Chats';
  * and the side bar's title "…" is the container's menu, listing the two views (SA-455).
  */
 const sessionsHeader = (page) => page.locator('.part.sidebar .pane-header').filter({ has: page.locator('h3.title', { hasText: /^\s*Sessions\s*$/ }) }).first();
+/**
+ * Shows the sidebar with the Agent Vault view collapsed, as in a new window, for a scenario that makes the window short.
+ * The first scenario to set a vault folder leaves that view open. Beside it, in a window 480 px high, the list of sessions
+ * gets 43 px, less than one card (SA-579).
+ */
+async function collapseVaultView(ctx) {
+  await sidebar(ctx);
+  const header = ctx.page.locator('.part.sidebar .pane-header').filter({ has: ctx.page.locator('h3.title', { hasText: /^\s*Agent Vault\s*$/ }) }).first();
+  const expanded = async () => (await header.getAttribute('aria-expanded')) === 'true';
+  if (!(await expanded())) return;
+  await header.click();
+  await waitFor('the Agent Vault view to collapse', async () => !(await expanded()), 5_000);
+}
 /**
  * The Sessions view's … (More Actions) button: in its own header, which VS Code shows only while the pointer is over
  * the view or it has focus, so it is hovered first. If VS Code ever shows the Sessions view alone, its actions move
@@ -1238,6 +1272,65 @@ async function nothingOpened(ctx) {
   assert(!ev.some((e) => e.event === 'terminal-resume' || e.event === 'claude-code-open' || e.event === 'start'), `the session was opened anyway: ${JSON.stringify(ev)}`);
 }
 
+const LIVE_QUESTION = 'is live in a terminal';
+
+/** A chat in the session's tab, idle after its reply to `text`. */
+async function idleChat(ctx, text) {
+  const from = events(ctx.s).length;
+  await openTranscript(ctx);
+  // A tab whose chat has just ended can be drawn afresh, and a message box used meanwhile goes with the page.
+  const steady = async () => {
+    const frame = await transcript(ctx);
+    await frame.evaluate(() => (window.__e2eSteady = true));
+    await new Promise((r) => setTimeout(r, 1_500));
+    return (await transcript(ctx)) === frame && (await frame.evaluate(() => window.__e2eSteady === true)) ? frame : undefined;
+  };
+  await chatHere(await waitFor('the transcript page to stay as it is', () => steady().catch(() => undefined), 20_000));
+  await sendChecked(ctx, text);
+  await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from, 30_000);
+}
+
+/** The same with the session live in a terminal as well, so that resuming asks two questions in a row. */
+async function chatAndGoLive(ctx, text) {
+  await idleChat(ctx, text);
+  const live = goLive(ctx);
+  await waitFor('the card to say the session is live again', async () => (await cardLive(ctx)).includes(LIVE_LABEL), 20_000);
+  return live;
+}
+
+/** Answers the first of the two questions with End Chat and Resume. */
+async function endChatAndResume(ctx) {
+  const box = await modal(ctx, 'is being chatted with in its transcript tab');
+  await asAPersonWould();
+  await box.locator('.monaco-button', { hasText: 'End Chat and Resume' }).click();
+}
+
+/**
+ * The user clicks in the text editor between the two questions `resume` asks, while the chat's process is still ending, and
+ * gives the second one up: the keyboard stays in the editor.
+ */
+async function leftBetweenQuestions(ctx, frame, resume) {
+  const live = await chatAndGoLive(ctx, 'Say ok quickly, lingering.');
+  try {
+    await openTextEditor(ctx);
+    const from = events(ctx.s).length;
+    await resume();
+    await endChatAndResume(ctx);
+    await waitEvent(ctx.s, ctx.id, 'stdin-end', (e) => e.i >= from);
+    await asAPersonWould();
+    await clickEditor(ctx);
+    await waitFor('the editor to have the keyboard after the click', () => editorHasFocus(ctx), 2_000);
+    assert(!events(ctx.s, ctx.id).some((e) => e.i >= from && e.event === 'exit'), 'the chat process had ended before the click in the editor');
+    await modal(ctx, LIVE_QUESTION);
+    await asAPersonWould();
+    await ctx.page.keyboard.press('Escape');
+    await staysInEditor(ctx, frame, 'after a click there between the two questions and Escape in the second');
+    assert(!events(ctx.s, ctx.id).some((e) => e.event === 'terminal-resume'), 'the session was resumed after all');
+  } finally {
+    live.exit();
+  }
+}
+
 const LIVE_SCENARIOS = [
   {
     name: 'live-indicator',
@@ -1404,6 +1497,71 @@ const LIVE_SCENARIOS = [
         await liveModal(ctx, 'Opening it in the Claude Code chat as well');
         await cardKeyboard(ctx, frame, 'after Cancel in the question from Open in Claude Code Chat');
         await nothingOpened(ctx);
+        live.exit();
+        await waitFor('the card tag to go', async () => !(await cardLive(ctx)), 20_000);
+        await leftBetweenQuestions(ctx, frame, () => pickInCardMenu(ctx, frame, 'Resume Session'));
+      } finally {
+        live.exit();
+      }
+    },
+  },
+  {
+    // The same questions from the card's own buttons and Ctrl+Enter (SA-542).
+    name: 'sidebar-card-question-keyboard',
+    prompt: 'E2E live elsewhere, the keyboard after a card button',
+    async run(ctx) {
+      const { page } = ctx;
+      await openTextEditor(ctx);
+      const card = `.card[data-id$=":${ctx.id}"]`;
+      const frame = await sidebar(ctx);
+      const giveUp = async (question, what) => {
+        await modal(ctx, question);
+        await asAPersonWould();
+        await page.keyboard.press('Escape');
+        await cardKeyboard(ctx, frame, what);
+      };
+      let live = goLive(ctx);
+      try {
+        await waitFor('the sidebar card to say the session is live', async () => (await cardLive(ctx)).includes(LIVE_LABEL), 20_000);
+        await clickCardAction(frame, card, 'resume');
+        await giveUp(LIVE_QUESTION, "after Escape in the question from the card's Resume button");
+        await frame.focus(card);
+        await page.keyboard.press('Control+Enter');
+        await giveUp(LIVE_QUESTION, 'after Escape in the question from Ctrl+Enter');
+        await clickCardAction(frame, card, 'openInClaudeCode');
+        await modal(ctx, LIVE_QUESTION);
+        await asAPersonWould();
+        await liveModal(ctx, 'Opening it in the Claude Code chat as well');
+        await cardKeyboard(ctx, frame, "after Cancel in the question from the card's Open in Claude Code Chat button");
+        await nothingOpened(ctx);
+
+        // Two questions in a row, the first answered and the second given up: a chat in a tab, then live in a terminal.
+        live.exit();
+        await waitFor('the card tag to go', async () => !(await cardLive(ctx)), 20_000);
+        live = await chatAndGoLive(ctx, 'Say ok quickly.');
+        await clickCardAction(frame, card, 'resume');
+        await endChatAndResume(ctx);
+        await giveUp(LIVE_QUESTION, 'after End Chat and Resume, then Escape in the second question');
+        assert(!events(ctx.s, ctx.id).some((e) => e.event === 'terminal-resume'), 'the session was resumed after all');
+
+        live.exit();
+        await waitFor('the card tag to go again', async () => !(await cardLive(ctx)), 20_000);
+        await leftBetweenQuestions(ctx, frame, () => clickCardAction(frame, card, 'resume'));
+
+        // With no second question the terminal opens, and the card does not take the keyboard from it. The window's first
+        // terminal does not take the keyboard when shown at once, whatever asked for it, so another one is opened before.
+        const inTerminal = () => page.evaluate(() => !!document.activeElement?.closest('.terminal-wrapper, .xterm'));
+        await runCommand(ctx, 'Terminal: Create New Terminal');
+        await waitFor("the window's first terminal to have the keyboard", inTerminal, 20_000);
+        await waitFor('the card tag to go at last', async () => !(await cardLive(ctx)), 20_000);
+        await idleChat(ctx, 'Say ok once more.');
+        await clickCardAction(frame, card, 'resume');
+        await endChatAndResume(ctx);
+        await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
+        await waitFor('the terminal to have the keyboard', inTerminal, 5_000);
+        await new Promise((r) => setTimeout(r, 1_200));
+        assert(await inTerminal(), 'the terminal lost the keyboard after End Chat and Resume');
+        await runCommand(ctx, 'Terminal: Kill All Terminals');
       } finally {
         live.exit();
       }
@@ -7312,6 +7470,7 @@ const SCENARIOS = [
     prompt: 'E2E a question card in a short panel',
     async run(ctx) {
       const height = (h) => ctx.app.evaluate(({ BrowserWindow }, h) => BrowserWindow.getAllWindows()[0].setContentSize(1200, h), h);
+      await collapseVaultView(ctx);
       const size = await ctx.app.evaluate(({ BrowserWindow }) => {
         const win = BrowserWindow.getAllWindows()[0];
         const was = { maximized: win.isMaximized(), size: win.getContentSize() };
@@ -7529,6 +7688,7 @@ const SCENARIOS = [
     prompt: 'E2E the focused control of a card in a short panel',
     async run(ctx) {
       const height = (h) => ctx.app.evaluate(({ BrowserWindow }, h) => BrowserWindow.getAllWindows()[0].setContentSize(1200, h), h);
+      await collapseVaultView(ctx);
       const size = await ctx.app.evaluate(({ BrowserWindow }) => {
         const win = BrowserWindow.getAllWindows()[0];
         const was = { maximized: win.isMaximized(), size: win.getContentSize() };
@@ -7537,27 +7697,7 @@ const SCENARIOS = [
       });
       const pause = (ms) => new Promise((r) => setTimeout(r, ms));
       const onPage = async (fn, arg) => (await transcript(ctx)).evaluate(fn, arg);
-      /** The focused element: whether it is in the card or the message box, and what covers it, if anything. */
-      const focused = (card) =>
-        onPage((sel) => {
-          const f = document.activeElement;
-          const r = f.getBoundingClientRect();
-          const inCard = !!f.closest(sel);
-          // Near its corners, but inside them: past a rounded corner is what the control stands on.
-          const inset = (size) => Math.min(8, size / 4);
-          const [ix, iy] = [inset(r.width), inset(r.height)];
-          const xs = [r.left + ix, (r.left + r.right) / 2, r.right - ix];
-          const over = [r.top + iy, (r.top + r.bottom) / 2, r.bottom - iy].flatMap((y) => xs.map((x) => document.elementFromPoint(x, y))).find((e) => !e || (e !== f && !f.contains(e)));
-          const name = (e) => (e ? `${e.tagName.toLowerCase()}${e.id ? `#${e.id}` : ''}.${e.className}` : 'nothing (out of the window)');
-          return {
-            inCard,
-            inBox: !!f.closest('.composer'),
-            control: `${name(f)} "${(f.value || f.textContent).trim().slice(0, 30)}"`,
-            at: [Math.round(r.top), Math.round(r.bottom)],
-            room: [Math.round(document.querySelector(document.body.classList.contains('header-pinned') ? '.hero' : '.topbar-stats').getBoundingClientRect().bottom), Math.round(document.querySelector('.composer').getBoundingClientRect().top)],
-            coveredBy: inCard && over !== undefined ? name(over) : undefined,
-          };
-        }, card);
+      const focused = (card) => cardFocused(ctx, card);
       /**
        * From the message box up through the card with Shift+Tab until the keyboard leaves it, then back down with Tab.
        * `back` is how far short of its end the page is scrolled before each way in. `stopAt`: a control it must stop at. Gives
@@ -7730,6 +7870,212 @@ const SCENARIOS = [
         await waitInTranscript(ctx, `${card} .perm-plan pre`, 'the plan card');
         await pause(3_000);
         await walks(card, 'the plan card', 8, { stopAt: '.perm-plan pre' });
+      } finally {
+        await ctx.app.evaluate(({ BrowserWindow }, was) => {
+          const win = BrowserWindow.getAllWindows()[0];
+          win.setContentSize(...was.size);
+          if (was.maximized) win.maximize();
+        }, size);
+      }
+    },
+  },
+  {
+    // A shorter tab takes a page at its end back to it (SA-596), short of hiding the card's control that has the keyboard.
+    name: 'card-focus-in-view-on-resize',
+    prompt: 'E2E the focused control of a card in a tab that gets shorter',
+    async run(ctx) {
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      const onPage = async (fn, arg) => (await transcript(ctx)).evaluate(fn, arg);
+      const height = async (h) => {
+        await ctx.app.evaluate(({ BrowserWindow }, h) => BrowserWindow.getAllWindows()[0].setContentSize(1200, h), h);
+        await pause(800);
+      };
+      const gap = () => onPage(() => Math.round(document.body.scrollHeight - document.body.scrollTop - document.body.clientHeight));
+      await collapseVaultView(ctx);
+      const size = await ctx.app.evaluate(({ BrowserWindow }) => {
+        const win = BrowserWindow.getAllWindows()[0];
+        const was = { maximized: win.isMaximized(), size: win.getContentSize() };
+        if (was.maximized) win.unmaximize();
+        return was;
+      });
+      const inView = async (what) => {
+        const f = await cardFocused(ctx, ASK_CARD);
+        const at = { ...f, gap: await gap() };
+        assert(f.inCard && !f.coveredBy, `${what}: the focused choice is covered: ${JSON.stringify(at)}`);
+        return at;
+      };
+      try {
+        await height(640);
+        await askThree(ctx);
+        // Past the log's re-read, which draws the page anew.
+        await pause(3_000);
+        // By a little, and by much more than the 80 px that count as being at the end.
+        for (const [from, to] of [[640, 500], [800, 480]]) {
+          await height(from);
+          await (await transcript(ctx)).focus(`${ASK_CARD} .ask-q[data-q="0"] input[data-ask-option]`);
+          await onPage(() => (document.body.scrollTop = document.body.scrollHeight));
+          await pause(300);
+          const before = await inView(`${from} px high, at the end`);
+          assert(before.gap <= 2, `the page is not at its end before: ${JSON.stringify(before)}`);
+          await height(to);
+          const short = await inView(`${from} to ${to} px`);
+          assert(to === 480 ? short.gap > 80 : short.gap > 2 && short.gap <= 80, `${from} to ${to} px left the page an unexpected way from its end: ${JSON.stringify(short)}`);
+          // Taller and short again, with no scroll between, does the same.
+          await height(from);
+          assert((await gap()) <= 2, `back at ${from} px the page is ${await gap()} px from its end`);
+          await height(to);
+          const again = await inView(`${from} to ${to} px again`);
+          assert(Math.abs(again.gap - short.gap) <= 1, `the second time the page is elsewhere: ${JSON.stringify({ short, again })}`);
+        }
+        // From there, more than 80 px short of its end, the page still follows. Drawn again with the keyboard on the choice,
+        // it goes as near to its end as leaves the choice in view.
+        await onPage(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'questionLayout', value: 'one' } })));
+        await pause(300);
+        const drawn = await inView('the card drawn again');
+        assert(drawn.gap > 80, `the page is not short of its end, so this proves nothing: ${JSON.stringify(drawn)}`);
+        // A message sent from the message box, which takes the keyboard, comes into view.
+        await send(await transcript(ctx), 'Queued.');
+        await waitFor('the queued message', async () => (await liveText(ctx)).includes('Queued.'), 5_000);
+        await pause(300);
+        assert((await gap()) <= 2, `the page did not follow a new message: ${await gap()} px from its end`);
+      } finally {
+        await ctx.app.evaluate(({ BrowserWindow }, was) => {
+          const win = BrowserWindow.getAllWindows()[0];
+          win.setContentSize(...was.size);
+          if (was.maximized) win.maximize();
+        }, size);
+      }
+    },
+  },
+  {
+    // A page that follows the log to its end (SA-602) stops short of hiding the card's control that has the keyboard.
+    name: 'card-focus-in-view-as-reply-grows',
+    prompt: 'E2E the focused control of a card as the reply above it grows',
+    async run(ctx) {
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      const onPage = async (fn, arg) => (await transcript(ctx)).evaluate(fn, arg);
+      await collapseVaultView(ctx);
+      const size = await ctx.app.evaluate(({ BrowserWindow }) => {
+        const win = BrowserWindow.getAllWindows()[0];
+        const was = { maximized: win.isMaximized(), size: win.getContentSize() };
+        if (was.maximized) win.unmaximize();
+        return was;
+      });
+      const look = async () => {
+        const f = await cardFocused(ctx, ASK_CARD);
+        const page = await onPage(() => {
+          const b = document.body;
+          return { gap: Math.round(b.scrollHeight - b.scrollTop - b.clientHeight), height: b.scrollHeight, msgs: document.querySelectorAll('.conversation .msg').length };
+        });
+        return { ...f, ...page };
+      };
+      let parentUuid;
+      let n = 0;
+      const record = (type, message) => {
+        const uuid = `${ctx.id}-g${++n}`;
+        appendFileSync(logPath(ctx.s, ctx.id), JSON.stringify({ parentUuid, isSidechain: false, sessionId: ctx.id, cwd: ctx.s.work, version: '2.1.337', type, message, uuid, timestamp: new Date().toISOString() }) + '\n');
+        parentUuid = uuid;
+      };
+      /** One more text of Claude's in the log, several lines tall, ending in `words`. */
+      const says = (words) =>
+        record('assistant', { id: `msg_e2e_grow${n}`, role: 'assistant', model: 'claude-stand-in', content: [{ type: 'text', text: `One line.\n\nAnother line.\n\nA third line.\n\n${words}` }], usage: { input_tokens: 3, output_tokens: 5 } });
+      const after = async (words, append) => {
+        const before = await look();
+        append();
+        await waitFor(`"${words}" in the logged conversation`, () => logged(ctx, words), 20_000);
+        await pause(300);
+        const now = await look();
+        assert(now.height > before.height + 80, `"${words}" did not make the page over 80 px longer, so this proves nothing: ${JSON.stringify({ before, now })}`);
+        return { before, now };
+      };
+      try {
+        await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1200, 520));
+        await pause(800);
+        await askThree(ctx);
+        // Past the log's re-read, which draws the page anew.
+        await pause(3_000);
+        parentUuid = logText(ctx.s, ctx.id).trim().split('\n').map((l) => JSON.parse(l)).findLast((r) => r.uuid).uuid;
+        // At the page's end the first choice is under the top bar. Scrolled up a little, still within the 80 px that count
+        // as at the end, it shows.
+        await (await transcript(ctx)).focus(`${ASK_CARD} .ask-q[data-q="0"] input[data-ask-option]`);
+        await onPage(() => (document.body.scrollTop = document.body.scrollHeight));
+        await pause(300);
+        const end = await look();
+        assert(end.inCard && end.coveredBy, `the choice shows at the page's end, so this proves nothing: ${JSON.stringify(end)}`);
+        await onPage((by) => (document.body.scrollTop -= by), end.room[0] + 12 - end.at[0]);
+        await pause(300);
+        const start = await look();
+        assert(start.inCard && !start.coveredBy && start.gap > 2 && start.gap <= 80, `the choice does not show within 80 px of the page's end: ${JSON.stringify(start)}`);
+
+        const stays = (r, what) => assert(r.now.inCard && !r.now.coveredBy && r.now.gap <= 80, `${what} left the focused choice covered or the page behind: ${JSON.stringify(r)}`);
+        for (const words of ['The reply goes on.', 'The reply goes on again.']) {
+          const r = await after(words, () => says(words));
+          assert(r.now.msgs === r.before.msgs, `"${words}" is a new message, so this proves nothing: ${JSON.stringify(r)}`);
+          stays(r, 'a growing reply');
+        }
+        const next = await after('An answer in a new message.', () => {
+          record('user', { role: 'user', content: 'One more question.' });
+          says('An answer in a new message.');
+        });
+        assert(next.now.msgs > next.before.msgs, `no new message: ${JSON.stringify(next)}`);
+        stays(next, 'a new message');
+        // With the keyboard out of the card, the page follows to its very end.
+        await (await transcript(ctx)).focus('#composer-input');
+        const last = await after('The last of it.', () => says('The last of it.'));
+        assert(last.now.gap <= 2, `with the keyboard in the message box the page was left ${last.now.gap} px from its end: ${JSON.stringify(last)}`);
+
+        // Held short for the choice again, by a new message. The message box growing as the user types, and the header
+        // above, end no hold: the page is then over 80 px from its end, and the next message is still followed.
+        const asks = (words) => () => {
+          record('user', { role: 'user', content: 'And another question.' });
+          says(words);
+        };
+        /** With the choice in view, one new message holds the page short; then the keyboard goes to the message box. */
+        const heldBy = async (words) => {
+          await (await transcript(ctx)).focus(`${ASK_CARD} .ask-q[data-q="0"] input[data-ask-option]`);
+          const at = await look();
+          await onPage((by) => (document.body.scrollTop -= by), at.room[0] + 12 - at.at[0]);
+          await pause(300);
+          const r = await after(words, asks(words));
+          stays(r, 'a new message');
+          assert(r.now.gap > 2, `the page was not held short, so this proves nothing: ${JSON.stringify(r)}`);
+          await (await transcript(ctx)).focus('#composer-input');
+          return r.now;
+        };
+        const followed = async (words, what) => {
+          const r = await after(words, asks(words));
+          assert(r.before.gap > 80, `${what} did not put the page over 80 px from its end, so this proves nothing: ${JSON.stringify(r)}`);
+          assert(r.now.gap <= 2, `after ${what} a new message was not followed: ${JSON.stringify(r)}`);
+        };
+        const types = async (lines) => {
+          for (let i = 0; i < lines; i++) {
+            await ctx.page.keyboard.type('A line');
+            await ctx.page.keyboard.press('Shift+Enter');
+          }
+          await pause(300);
+        };
+        await heldBy('A second new message.');
+        await types(3);
+        await followed('A third new message.', 'three lines in the message box');
+
+        await onPage(() => {
+          const input = document.getElementById('composer-input');
+          input.value = '';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await pause(300);
+        const held = await heldBy('A fourth new message.');
+        for (const rows of [1, 2]) {
+          await onPage((rows) => {
+            const heroStats = `${document.getElementById('hero-stats').innerHTML}${'<p>One more row.</p>'.repeat(rows)}`;
+            window.dispatchEvent(new MessageEvent('message', { data: { type: 'update', heroStats } }));
+          }, rows);
+          await pause(300);
+        }
+        const taller = await look();
+        assert(taller.height > held.height, `the header did not get taller, so this proves nothing: ${JSON.stringify({ held, taller })}`);
+        await types(3);
+        await followed('A fifth new message.', 'a taller header and three lines in the message box');
       } finally {
         await ctx.app.evaluate(({ BrowserWindow }, was) => {
           const win = BrowserWindow.getAllWindows()[0];

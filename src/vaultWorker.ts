@@ -24,7 +24,7 @@ export const RECENT_START_MS = 15 * 60 * 1000;
 const NAME_MAX = 60;
 
 /** `text` as a Markdown code span, so no character of it is read as Markdown and the model gets it as it is. */
-function codeSpan(text: string): string {
+export function codeSpan(text: string): string {
   const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
   const fence = '`'.repeat(longest + 1);
   return `${fence}${text}${fence}`;
@@ -166,6 +166,16 @@ export function mainCheckoutOf(folder: string): string {
   return path.resolve(folder);
 }
 
+/**
+ * The main checkout of the repo `folder` is in, from what `git rev-parse --path-format=absolute --git-common-dir
+ * --show-toplevel` said there. A normal repo's common dir is `<main checkout>/.git`, in a worktree of it too; for any
+ * other, a submodule's say, the top level it is.
+ */
+export function mainCheckoutFrom(out: string, folder: string): string {
+  const [common, top] = out.split(/\r?\n/).map((l) => l.trim());
+  return path.resolve((common && path.basename(common) === '.git' ? path.dirname(common) : top) || folder);
+}
+
 /** The folder name of a worker's worktree: `worker-<key, lower case>-<hex>`. */
 export function worktreeName(key: string, hex: string): string {
   return `worker-${key.toLowerCase().replace(/[^a-z0-9-]/g, '')}-${hex.replace(/[^0-9a-f]/gi, '').toLowerCase()}`;
@@ -177,7 +187,8 @@ const isObject = (v: unknown): v is Json => !!v && typeof v === 'object' && !Arr
 /**
  * `.claude/settings.json` and `.claude/settings.local.json` as one settings object, for `--settings` (which takes one):
  * lists are joined (hooks per event, permission rules), objects merged key by key, and for anything else the local
- * file's value wins, as in Claude Code's own merge. Undefined when neither file has anything.
+ * file's value wins, as in Claude Code's own merge. Undefined when neither file has anything. The keys come from files, so
+ * none is assigned: a `__proto__` stays a key like any other, and sets no prototype.
  */
 export function mergeSettings(shared: unknown, local: unknown): Json | undefined {
   const merge = (a: unknown, b: unknown): unknown => {
@@ -185,11 +196,11 @@ export function mergeSettings(shared: unknown, local: unknown): Json | undefined
       return [...a, ...b];
     }
     if (isObject(a) && isObject(b)) {
-      const out: Json = { ...a };
+      const out = new Map(Object.entries(a));
       for (const [k, v] of Object.entries(b)) {
-        out[k] = k in out ? merge(out[k], v) : v;
+        out.set(k, out.has(k) ? merge(out.get(k), v) : v);
       }
-      return out;
+      return Object.fromEntries(out);
     }
     return b === undefined ? a : b;
   };

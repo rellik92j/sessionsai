@@ -14,6 +14,9 @@ const GOOD = [
   'dist/extension.js',
   'dist/vaultServerMain.js',
   'templates/agent-vault/PROTOCOL.md',
+  'templates/agents/orchestrator.md',
+  'templates/agents/reviewer.md',
+  'templates/agents/worker.md',
   'node_modules/@vscode/codicons/dist/codicon.ttf',
   'node_modules/@vscode/codicons/dist/codicon.css',
 ];

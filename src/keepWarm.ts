@@ -233,10 +233,13 @@ export interface KeepWarmDeps {
   launch(sessionId: string): ReturnType<ChatOptions['launch']>;
   /**
    * Options that go first on a ping's command line, asked at each ping: the agent vault server's `--mcp-config` while
-   * the chats get it (SA-430). A ping must start with the same tools and server instructions as the session's own
-   * processes, or it warms a different cache prefix. Each such ping starts one short-lived server.
+   * the chats get it (SA-430), and a worker's repo settings (SA-604), whose `deny` rules can take tools away. A ping must
+   * start with the same tools and server instructions as the session's own processes, or it warms a different cache
+   * prefix. Each ping with the server starts a short-lived one.
    */
   startArgs?(sessionId: string): readonly string[];
+  /** What has to be known before `startArgs` is asked, as a chat's start waits for it (SA-604); undefined for nothing. */
+  prepare?(sessionId: string): Promise<void> | undefined;
   spawn: Spawner;
   shared: SharedState;
   log(line: string): void;
@@ -822,8 +825,16 @@ export class KeepWarm {
       return this.halt(e, 'spendCap', `Stopped keeping the cache warm: the next refresh (about ${usd(estimate)}) would pass the ${usd(e.spendCapUsd)} spend cap. Spent ${usd(e.spent)}.`);
     }
     const lastRequest = s.lastRequest;
+    const prepared = this.deps.prepare?.(sessionId);
     if (!(await this.claim(e, now))) {
       return;
+    }
+    if (prepared) {
+      await prepared;
+      if (!e.active) {
+        // Stopped after the claim was made: halt() has taken it back.
+        return;
+      }
     }
     // The claim took COORD_MS. If anything changed meanwhile (a real turn, a writer, the time left), let the
     // schedule decide again, from the start.

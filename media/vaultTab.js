@@ -14,6 +14,9 @@
 // until the host says the write is over. What the host sends during a drag waits until the drag ends, so what is under
 // the pointer never changes.
 //
+// Dropped in its own column, a card is ranked there (SA-527), and Alt+Up and Alt+Down do the same from the keyboard. Those
+// presses are saved as one, when Alt is let go or they have stopped for a moment (`cardMoves`).
+//
 // The filters by type, reporter and later start (SA-521) are this page's too. The host says which types and reporters the
 // vault has. What is overdue or starts later goes by this page's own day, so a new day draws the rows again.
 (function () {
@@ -57,8 +60,8 @@
   let board = null;
   /** The rows the cards were last drawn from. `rows` is newer while an order asked for is on its way (`receive`). */
   let boardRows = rows;
-  /** The cards dropped on another column and not saved yet, and what the host sent during a drag. */
-  const moves = D.cardMoves({ dragging: () => drag.active(), receive });
+  /** The cards moved and not saved yet, and what the host sent during a drag. */
+  const moves = D.cardMoves({ dragging: () => drag.active(), receive, rank: saveRank });
   /** How many orders this page has asked for. The host's messages say how many it had seen, so an older one is not drawn. */
   let asked = 0;
 
@@ -390,6 +393,19 @@
     if (card) place.reveal(card);
   }
 
+  /** The filters as they are now: whether one is on, and whether a row passes them all. */
+  function filters() {
+    const ws = F.words(query);
+    return {
+      filtering: !!ws.length || !!projects || !!types || !!reporter || hideLater,
+      passes: (r) => F.matches(r, ws, projects) && R.passesFilters(r, { types, reporter, hideLater, day: drawnDay }),
+    };
+  }
+
+  /** The cards to draw now. */
+  const boardNow = () =>
+    R.visibleBoard({ board: state.model.board, lanes: lanes && state.model.projects.length > 1, rows, ...filters(), collapsed, saving: moves.columns(), places: moves.places() });
+
   /** The type chips. Made again only when the vault's types change, so a redraw leaves the keyboard on one. */
   function drawTypes(list) {
     if ($types.dataset.list !== list.join()) {
@@ -447,13 +463,11 @@
     for (const b of document.querySelectorAll('[data-layout]')) b.setAttribute('aria-pressed', String(b.dataset.layout === layout));
     for (const b of document.querySelectorAll('[data-group-by]')) b.setAttribute('aria-pressed', String(b.dataset.groupBy === model.view.group));
 
-    const ws = F.words(query);
-    const filtering = !!ws.length || !!projects || !!types || !!reporter || hideLater;
-    const passes = (r) => F.matches(r, ws, projects) && R.passesFilters(r, { types, reporter, hideLater, day: drawnDay });
+    const { filtering, passes } = filters();
     const cards = layout === 'cards';
     // Among the cards, as grouped by status, Done and Disregard have a heading of their own to open.
     const byStatus = cards || model.view.group === 'status';
-    board = cards ? R.visibleBoard({ board: model.board, lanes: lanes && model.projects.length > 1, rows, passes, collapsed, filtering, saving: moves.columns() }) : null;
+    board = cards ? boardNow() : null;
     const found = board ?? R.visibleRows({ sections: model.sections, rows, passes, collapsed, showClosed });
     $('groupBy').hidden = cards;
     // One that has the keyboard stays until it has gone elsewhere.
@@ -722,6 +736,13 @@
   $list.addEventListener('keydown', (e) => {
     const el = e.target.closest(`${ROW}, ${HEADING}`);
     if (el?.dataset.key && M.openOnMac(e, el, $list)) return;
+    if (el?.dataset.key && layout === 'cards' && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      // Or the cards scroll.
+      e.preventDefault();
+      // Held down, the key repeats faster than many cards are drawn: the presses left waiting would go on after it is let go.
+      if (!e.repeat || performance.now() - e.timeStamp < 100) rankByKey(el.dataset.key, e.key === 'ArrowDown' ? 1 : -1);
+      return;
+    }
     if (!el || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
     const onButton = e.target !== el;
     if (e.key === 'Enter' || e.key === ' ') {
@@ -773,7 +794,52 @@
     { passive: true },
   );
 
-  // ---------- dragging a card to another column (SA-518) ----------
+  // ---------- ranking a card from the keyboard (SA-527) ----------
+
+  /** Sends the host a card's new place in the column `status`. */
+  function sendRank(key, status, root, place) {
+    vscode.postMessage({ type: 'rank', id: moves.start(key, status, root, place), key, root, status, ...place });
+  }
+
+  /** Alt+Down (`way` 1) or Alt+Up (-1) on a card: one place among the shown cards of its project. */
+  function rankByKey(key, way) {
+    // As for a drag: not while newer rows wait to be drawn, nor during one.
+    if (drag.active() || boardRows !== rows || state?.kind !== 'open') return;
+    const cell = R.cellOf(board, key);
+    // A card on its way into a collapsed column still shows in the one it leaves.
+    if (!cell || (moves.columns().get(key) ?? cell.status) !== cell.status) return;
+    const step = R.rankStep({ keys: cell.keys, rows, key, way, busy: moves.saving });
+    if (!step) return;
+    if (step.waitsFor) {
+      $('say').textContent = `${key} can't move ${way > 0 ? 'down' : 'up'} yet: ${step.waitsFor} is still being saved`;
+      return;
+    }
+    moves.press(key, cell.status, state.root, step.place, R.ownCards(cell.keys, rows, key));
+    renderEdited(key, true);
+    $('say').textContent = `${key}: ${step.at} of ${step.of} in ${state.model.statusLabels[cell.status] || cell.status}`;
+  }
+
+  /**
+   * The presses on a card are over: saves its place, unless they left it where it was. That can't be told while an earlier
+   * write of it runs (`id`), and the host says what is wrong when the card or its neighbour has gone.
+   */
+  function saveRank(key, { id, to, root, next, shown }) {
+    const known = state?.kind === 'open' && rows.has(key) && rows.has(next.after ?? next.before);
+    if (id || !known || !R.backInPlace({ order: state.model.board.order, places: moves.places(), key, shown })) {
+      sendRank(key, to, root, next);
+      return;
+    }
+    moves.drop(key);
+    if (drag.active()) drawAfterDrag = true;
+    else renderEdited(key);
+  }
+
+  window.addEventListener('keyup', (e) => e.key === 'Alt' && moves.flush());
+  // The keyboard went to another view or program. A tab hidden or closed while Alt is down has no page left to send the
+  // place from: that move is dropped, and the vault keeps the card where it was.
+  window.addEventListener('blur', () => moves.flush());
+
+  // ---------- dragging a card to another column, or within its own (SA-518, SA-527) ----------
 
   const drag = D.install({
     list: $list,
@@ -786,9 +852,13 @@
       const allowed = state.model.board.moves;
       return (status, lane) => R.dropOn({ moves: allowed, card, status, lane });
     },
-    ended(key, to) {
-      if (to) {
-        const { root } = state;
+    rankOver: (key, over) => R.rankOver({ keys: R.cellOf(board, key).keys, rows, key, over, busy: moves.saving }),
+    ended(key, to, place) {
+      const { root } = state ?? {};
+      if (place) {
+        sendRank(key, rows.get(key).status, root, place);
+        renderEdited(key, true);
+      } else if (to) {
         vscode.postMessage({ type: 'move', id: moves.start(key, to, root), key, root, from: rows.get(key).status, to });
         // Into a collapsed column, the card stays where it is until it is saved, which can be out of view by now.
         if (board.columns.find((c) => c.status === to).open) renderEdited(key, true);
@@ -826,7 +896,7 @@
 
   /** A card's write is over. One that was saved has come with its rows before this, unless the host could not send them. */
   function moveEnded({ id, key, ok }) {
-    if (!moves.over(key, id)) return;
+    if (!moves.over(key, id, ok)) return;
     if (state?.kind === 'open') renderEdited(key);
     if (!ok) $('say').textContent = `${key} was not moved`;
   }

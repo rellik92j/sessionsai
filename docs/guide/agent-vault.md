@@ -15,7 +15,7 @@ If you have no agent vault yet, SessionsAI can create one. Click **Create Agent 
 
 The new vault has the project and a `PROTOCOL.md`: the rules agents follow in the vault, such as how to claim an item and what to write before they stop. That file is yours. Change it to fit how you work; SessionsAI never writes to it again.
 
-SessionsAI then sets `claudeSessions.agentVault.folder` to the vault, and offers to give it to the sessions it starts. Click **Turn On** to do that. It is the same as step 2 of [Turning it on](#turning-it-on), and nothing is turned on without the click.
+SessionsAI then sets `claudeSessions.agentVault.folder` to the vault, and offers to give it to the sessions it starts. Click **Turn On** to do that. It is the same as step 2 of [Turning it on](#turning-it-on), and nothing is turned on without the click. It also offers to [add agents to a repo](#adding-agents-to-a-repo).
 
 ### The vault's history
 
@@ -32,6 +32,87 @@ SessionsAI changes nothing in these, and lets you pick another folder:
 - **A vault with no `PROTOCOL.md`**, since it may be your personal vault, and a folder inside another vault.
 
 If Git itself started VS Code, such as to write a commit message, SessionsAI may refuse to create a vault at all, since Git would then use that repository for it. Close VS Code, open it yourself, and try again. A vault you already have still works then, and its changes go only to its own repository.
+
+## Adding agents to a repo
+
+With a vault, you still need agents that know how to work from it. **SessionsAI: Add Agents to a Repo…** writes three [Claude Code agents](https://code.claude.com/docs/en/sub-agents) into a repo's `.claude/agents/` folder:
+
+| Agent | What it does |
+|---|---|
+| `orchestrator` | Plans the work as items, starts workers and reviewers when you say so, checks what comes back, and asks you before it merges. It writes no code. |
+| `worker` | Claims one item, builds it on a branch of its own, and stops at an open pull request. |
+| `reviewer` | Checks a finished item's changes and tests, and writes a verdict on the item. It changes no code. |
+
+They are for Claude Code only. Run the command from the Command Palette or the Agent Vault view's **…** menu, both once a vault folder is set, or click **Add Agents…** in the message after you create a vault.
+
+1. **Pick the project** the agents will work on, if the vault has more than one.
+2. **Pick the repo.** A folder inside a repo, or a worktree of it, stands for the repo's main checkout.
+3. **Check the base branch**, which workers start from and their pull requests go into, **and the test command.** Leave the test command empty to have the agents look in the repo's own instructions.
+4. **Check the list of files, and click Add.** Nothing is written before that. The list also says whether Git will track the files, and what else to know about this repo.
+
+A file that is already there is never written over. For a fresh copy, rename or delete the file and run the command again. The files are yours: change them to fit how you work.
+
+SessionsAI then offers to [have Claude Code ask before a merge, release or publish](#what-keeps-the-agents-from-merging-by-themselves), and to use the new worker for that project. **Use for … Workers** saves the repo and the agent in `claudeSessions.agentVault.projects`, so [Start a Worker](#starting-a-worker-on-an-item) no longer asks for them.
+
+**Commit them, or keep them to yourself.** Everyone who has the repo gets committed agents, along with your project's key. A repo that already has agents in Git needs these committed too before a worker can start as one of them (see [Starting a worker on an item](#starting-a-worker-on-an-item)).
+
+**To plan and hand out work**, [start a new Claude Code session](continuing-sessions.md#start-a-new-session) in the repo and pick the `orchestrator` agent. It needs the vault too, so [turn that on](#turning-it-on) first.
+
+**Without a GitHub remote, or without the GitHub CLI (`gh`)**, a worker stops at a commit on its own branch and names it in its handoff. The orchestrator then gives you the commands to merge it.
+
+SessionsAI refuses a folder that is in no Git repository, a repo with no commit yet, a repo whose `.git` folder is bare and whose checkouts are all worktrees, a vault's folder, your own `~/.claude` folder, and a repo whose `.claude` or `.claude/agents` is a link to somewhere else.
+
+### What keeps the agents from merging by themselves
+
+The worker and the reviewer are told never to merge, release or publish. The orchestrator is told to merge only after your yes to that very change, and never to release or publish. Those are instructions, and nothing fully enforces them. What else helps:
+
+- **The permission mode.** In **Ask me** and **Accept edits**, Claude Code asks before it runs a command such as `gh pr merge`, unless one of your rules allows it. In **Auto**, its own check decides, and you may not be asked.
+- **Rules that always ask.** Claude Code asks about a command that an `ask` rule matches, in every permission mode and in your own sessions in the repo too. Where it can't ask, as in `claude -p` or the `dontAsk` mode, it refuses the command. SessionsAI offers to add such rules once the agents are added: see [below](#the-rules-that-ask).
+- **Branch protection on GitHub** can require a pull request and passing checks. It can't tell an agent from you, since the agent uses your `gh` login.
+
+#### The rules that ask
+
+After it adds the agents, **Add Agents to a Repo…** shows the rules it would add to the repo's `.claude/settings.json`, and whether Git tracks that file. **Add Rules** adds them. **Not Now** leaves the file alone, and the agents stay added. To get the offer again, run the command again.
+
+Each command gets a rule for Claude Code's Bash tool and one for its PowerShell tool. Merging (`gh pr merge`) and releasing (`gh release create`) are always in the list. The publish commands depend on what is at the repo's root:
+
+| At the root | Commands |
+|---|---|
+| `package.json` | `npm publish` |
+| `package.json` and `pnpm-lock.yaml` | also `pnpm publish` |
+| `package.json` and `yarn.lock` | also `yarn publish` and `yarn npm publish` |
+| `package.json` of a VS Code extension | also `vsce publish`, with `npx` too, and `ovsx publish` |
+| `Cargo.toml` | `cargo publish` |
+| `pyproject.toml` or `setup.py` | `twine upload`, `uv publish` and `poetry publish` |
+
+SessionsAI only adds rules that are missing, and changes nothing else in the file. Rules you keep in `.claude/settings.local.json` count as there. If it can't change the file safely, such as one with a comment in it, it leaves the file as it is, says why, and gives you the rules to paste.
+
+**Add your own for any other way your repo publishes**, such as `npm run release` or `docker push`. To keep all of them to yourself, put them in `.claude/settings.local.json` instead:
+
+```json
+{
+  "permissions": {
+    "ask": [
+      "Bash(gh pr merge *)",
+      "Bash(gh release create *)",
+      "Bash(npm run release *)",
+      "PowerShell(gh pr merge *)",
+      "PowerShell(gh release create *)",
+      "PowerShell(npm run release *)"
+    ]
+  }
+}
+```
+
+**What the rules don't stop.** A rule matches the start of the command as it is written, so the same thing written another way gets past it:
+
+- inside `sh -c "…"`, or by the full path of `gh`
+- with an option before the subcommand, such as `gh -R owner/repo pr merge` or `gh pr -R owner/repo merge`
+- through `gh api`, or in a script that publishes
+
+A mod you installed in Claude Code can also approve a call before the question is asked. Claude Code's [permissions page](https://code.claude.com/docs/en/permissions#precedence-among-rules-hooks-and-mods) says when.
+
+**Commit the file if you want the rules everywhere.** **Start a Worker** passes them on to a worker in its own worktree even when they are not committed, and so does SessionsAI when you [continue the worker's session](#continuing-a-workers-session) later. A worktree you make yourself has only what is committed.
 
 ## Turning it on
 
@@ -144,6 +225,7 @@ A card shows the item's key, type, priority, summary, assignee, due date and lab
 - **Open an item:** click its card, or press **Enter** on it. **Up** and **Down** move through a column, up to its heading, where **Enter** opens or collapses the column. **Left** and **Right** go to the column beside it: to the card level with yours, or to the heading if there is no card there. **Home**, **End**, **Page Up** and **Page Down** move within the column, and **Tab** goes from a ready card to its **▷** button.
 - **Change an item:** right-click its card. See [Changing an item from its row or card](#changing-an-item-from-its-row-or-card).
 - **Change its status:** drag its card to another column. See [Dragging a card to another column](#dragging-a-card-to-another-column).
+- **Rank it:** drag its card up or down in its column, or press **Alt+Up** or **Alt+Down** on it. See [Ranking a card in its column](#ranking-a-card-in-its-column).
 
 In a narrow tab the columns keep their width and scroll sideways.
 
@@ -162,7 +244,22 @@ The card moves at once, faded and marked **Saving…** until the vault has the n
 
 Agents' changes that arrive while you drag show once you let go. If an agent changed the status of the very item you are dragging, nothing is written over it: the card goes to the agent's status, and a warning says so.
 
-You can't drag a card up or down to change its place in a column. From the keyboard, change the status with **Change Status…** in the card's menu.
+From the keyboard, change the status with **Change Status…** in the card's menu.
+
+### Ranking a card in its column
+
+You can put the cards of a column in the order you want. It is the same order as on the vault app's board.
+
+- **By dragging:** drag a card up or down in its column. A line between two cards shows where it will go: below the card you hold it over when you drag down, and above it when you drag up. Below the last card is the end of the column. Press **Escape** to cancel.
+- **From the keyboard:** press **Alt+Up** or **Alt+Down** on a card to move it one place. To move it further, keep **Alt** down and press the arrow again. The move is saved when you let go of **Alt**, or a second after the last press. To undo it before that, press the other arrow. If you leave for another tab with **Alt** still down, the move can be lost and the card stays where it was.
+
+Each project has its own order. With several projects in one column, a card moves among the cards of its own project, and the line shows beside the nearest of those. With a filter on, the card goes right next to the card you see, so hidden cards can end up on its other side.
+
+The order is for you and the vault app's board. Agents don't follow it: they pick ready items by due date, then priority, then key. To have an item picked sooner, change its priority.
+
+The card is marked **Saving…** until the vault has its new place. The first time you rank a card far down a long column, the cards above it get a rank too, so saving takes longer: several seconds with hundreds of cards, which is most likely in **Done**. Agents that change the vault meanwhile wait for it. After that, ranking there is quick.
+
+If the card, or the one it was to go next to, has left the column by the time you let go, nothing is changed and a warning says which one moved. If another program changes the card's status at the very moment it is saved, that status is kept and a warning says so.
 
 ### Changing an item from its row or card
 
@@ -284,7 +381,7 @@ Only ready items have the button. When you start a worker, SessionsAI reads the 
 
 **The folder.** The worker runs in the repo the item's project works in. SessionsAI takes that from `claudeSessions.agentVault.projects`. A project that isn't in it, or whose folder is gone, is asked for: pick one of the workspace's folders, a folder that sessions on this project's items ran in, or **Choose a folder…**. Afterwards SessionsAI offers **Remember**, which saves the folder, and the agent, for that project.
 
-**The agent.** The session starts as a Claude Code agent (`claude --agent`), picked from the agents in that folder's `.claude/agents/` and your own `~/.claude/agents/`. The list starts on the agent saved for the project, or else on the only agent whose name ends in `worker`. Pick **Default (no agent)** to start with none: the session's first message then gives the full path of the vault's `PROTOCOL.md` and says to follow it. If the vault has no `PROTOCOL.md`, the message names no file. In a terminal on Windows, where `claude` can be a script, see [When `claude` is a script on Windows](continuing-sessions.md#when-claude-is-a-script-on-windows). A folder with no agents starts with no agent and no question.
+**The agent.** The session starts as a Claude Code agent (`claude --agent`), picked from the agents in that folder's `.claude/agents/` and your own `~/.claude/agents/`. The list starts on the agent saved for the project, or else on the only agent whose name ends in `worker`. Pick **Default (no agent)** to start with none: the session's first message then gives the full path of the vault's `PROTOCOL.md` and says to follow it. If the vault has no `PROTOCOL.md`, the message names no file. In a terminal on Windows, where `claude` can be a script, see [When `claude` is a script on Windows](continuing-sessions.md#when-claude-is-a-script-on-windows). A folder with no agents starts with no agent and no question; to add some, see [Adding agents to a repo](#adding-agents-to-a-repo).
 
 **The first message** names the item: claim this item and no other, stop without changing anything if it is already assigned, and work it through to an open pull request.
 
@@ -292,9 +389,31 @@ Only ready items have the button. When you start a worker, SessionsAI reads the 
 
 **A worktree of its own.** A worker usually switches to a branch of its own, which would move your checkout off the branch you are on. So SessionsAI starts each worker in a new git worktree of the repo, under `.claude/worktrees/` in the repo, on the commit you have checked out, and the worker makes its branch there. When the work is finished, SessionsAI offers to remove the worktree (see [Removing a worker's worktree](#removing-a-workers-worktree)). Turn `claudeSessions.agentVault.workerWorktree` off to start workers in the repo's folder itself. For a folder that isn't a git repo, SessionsAI asks whether to start in the folder itself.
 
-Claude Code finds the repo's agents from the worktree, but it doesn't load the repo's `.claude/settings.json` and `.claude/settings.local.json` there. SessionsAI reads both each time the worker's Claude Code starts and passes them in, so their hooks and permissions apply. It writes them, together, to a file in its own storage folder and gives Claude Code that file, so the settings never appear on a command line or in SessionsAI's logs. A file stays while its worker's tab or terminal is open, and one that nothing has used for a day is removed. If you pick a folder that is itself a worktree, SessionsAI uses the repo's main checkout. A hook whose command uses a relative path, such as `node .claude/hooks/check.js`, runs from the worktree, where that path may not exist; SessionsAI says so when it starts the worker. Use an absolute path in such a hook.
+**Commit the repo's agents.** If the repo has agents committed in `.claude/agents/`, the worktree has its own copy of that folder, as of the commit you have checked out, and Claude Code uses only that copy. So a worker uses the committed version of its agent, not edits you haven't committed yet. If the agent you picked, or saved for the project, isn't in that copy, no worker starts: SessionsAI removes the new worktree, and a message names the agent and the file to commit first. A repo that keeps `.claude/` out of git has no such copy, so its workers use the agents in the repo's folder as they are. Your own agents in `~/.claude/agents/` need no commit.
+
+Claude Code finds the repo's agents from the worktree, but it doesn't load the `.claude/settings.json` in the repo's folder there, nor, on Windows, its `.claude/settings.local.json`. SessionsAI reads both each time the worker's Claude Code starts and passes them in, so their hooks and permissions apply, except for what Claude Code wouldn't take from a repo's own files (below). It writes them, together, to a file in its own storage folder and gives Claude Code that file, so the settings never appear on a command line or in SessionsAI's logs. A file stays while its worker's tab or terminal is open, and one that nothing has used for a day is removed. If you pick a folder that is itself a worktree, SessionsAI uses the repo's main checkout. A hook whose command uses a relative path, such as `node .claude/hooks/check.js`, runs from the worktree, where that path may not exist; SessionsAI says so when it starts the worker. Use an absolute path in such a hook.
+
+**What isn't passed on.** A repo's settings files give a worker no more than they give a session in the repo itself:
+
+- **The `auto` and `bypassPermissions` modes** (`permissions.defaultMode`). Claude Code doesn't take these from a repo. To start workers in one, set it in your own `~/.claude/settings.json`, or pick it as the mode for **Chat here**.
+- **`permissions.allow` and `permissions.additionalDirectories` in `settings.json`**, and its approvals of MCP servers and plugin marketplaces, until you have trusted the repo in Claude Code. To trust it, run `claude` in the repo's folder once and accept its question; the next worker gets them. The ones in `settings.local.json` apply without that, except marketplaces, as long as Git doesn't track the file. If that file changes while the worker's tab is open, they are missing the next time its Claude Code starts, and are back the time after, once Git has been asked again. The same goes while a Git command, such as a pull, is changing the repo's files. `ask` and `deny` rules and hooks are always passed on.
+- **Environment variables and sign-in helpers** (`env`, `apiKeyHelper`, `proxyAuthHelper` and the like) in `settings.json`, for a worker in a terminal, until you have trusted the repo. A few variables, such as `CLAUDE_CONFIG_DIR` or the ones that turn on telemetry, are never passed on.
+- **Plugins that `settings.json` turns on.** If the file is committed, Claude Code turns them on in the worktree itself. If not, turn them on in `settings.local.json`.
+- **Marketplace commands and headers.** A marketplace's `headersHelper` is never passed on, and of the `headers` of a plugin listed in the settings only those that sign in, such as `Authorization`. Add such a marketplace in your own `~/.claude/settings.json`.
+- **Sandbox paths to ask about** (`sandbox.filesystem.ask`) are blocked in a worker, without a question.
+- **Fast mode** (`fastMode: true`), since it costs more. For a worker in a terminal, turn it on in your own `~/.claude/settings.json` or with `/fast`. A worker in **Chat here** doesn't use fast mode. A repo's `fastMode: false` is passed on.
+- **Other keys that Claude Code reads only from your own or your organization's settings**, such as `autoMode`. Its [settings reference](https://code.claude.com/docs/en/settings-reference) gives each key's scope.
+- **Settings SessionsAI doesn't know**: top-level keys, and keys inside `permissions` or `sandbox`, that aren't in that reference, or were added to it after your version of SessionsAI. No message says so. To see which, open the **SessionsAI Chat** output channel (**View > Output**, then pick it in the list) and look for "not known to SessionsAI". To give workers such a setting, put it in your own `~/.claude/settings.json`.
+
+When something you would notice is left out, the message that says the worker started names it, once per VS Code window. The SessionsAI output channel lists every key left out, never its value. SessionsAI checks the finished settings once more before it passes them. If that check finds anything a repo couldn't set, the worker gets only the `ask` and `deny` rules and the hooks, and the message says so.
 
 **Where it runs.** In a **Chat here** tab by default. Set `claudeSessions.agentVault.startWorkerIn` to `terminal` to start it in a terminal instead.
+
+### Continuing a worker's session
+
+You can close a worker's tab or terminal and go on later, also after a restart of VS Code. As long as the worktree is there, SessionsAI reads the repo's settings files again and passes them in as it did [when the worker started](#starting-a-worker-on-an-item), whenever it starts Claude Code there: for **Chat here**, **Resume Session**, **Continue in terminal**, a message sent to a terminal, a new session or handoff in the worktree, and [keeping a session warm](usage-and-cost.md#keep-the-prompt-cache-warm). They are the settings as they are now, so a rule you added since the worker started counts too.
+
+SessionsAI can't pass them when it doesn't start Claude Code itself: in the Claude Code extension's own chat, with **Copy Resume Command**, or when you type `claude --resume` yourself. A session there has only what Claude Code loads in the worktree. The same goes for a worktree you made yourself. If the settings can't be read or passed, the session starts without them, and a warning says why.
 
 ### Removing a worker's worktree
 

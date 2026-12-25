@@ -1,8 +1,8 @@
 import * as path from 'path';
 import {
   defaultAgent,
+  mainCheckoutFrom,
   mainCheckoutOf,
-  mergeSettings,
   projectEntry,
   recentStart,
   relativeHookCommands,
@@ -13,6 +13,8 @@ import {
   worktreeName,
 } from './vaultWorker';
 import { normalizePath } from './format';
+import type { WorkerRepoSettings } from './workerRepoSettings';
+import { leftOutNotice } from './workerSettings';
 import type { UsageLimits } from './usageLimits';
 import { withSlowNotice } from './vaultItemEdits';
 import { recordedVault, RecordedVault } from './workerWorktrees';
@@ -30,7 +32,9 @@ import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAG
  * 3. The folder: the projects setting's, else a picker. The agent: the setting's, else a picker of the agents found.
  * 4. With `agentVault.giveToSessions` off, a modal: turn it on, start anyway, or cancel.
  * 5. The item is read fresh again (the pickers took time), then a git worktree is made for the worker (by default),
- *    and the session starts there with the folder's `.claude` settings passed in, read fresh at each process start.
+ *    recorded, and the session starts there. The record is what makes every process started in that folder get the
+ *    repo's `.claude` settings, this first one and each later one alike (workerRepoSettings.ts, SA-604).
+ *    A project agent missing from a `.claude/agents` of the worktree's own refuses the start (SA-594).
  *
  * The start belongs to the vault open when it began: both reads, and a last check just before the session starts,
  * refuse it once another vault is open (SA-547).
@@ -80,21 +84,23 @@ export interface WorkerStartDeps {
    * Windows not safe to give it (SA-532), or a variable in the claudeCommand setting that can't be filled in (SA-535).
    */
   terminalRefusal(agent: string | undefined, repo: string, text: { name: string; prompt: string }): string | undefined;
-  /** The text of a file, or undefined when it cannot be read. */
-  readFile(p: string): string | undefined;
+  /** What each process started in a worker's worktree is given of its repo's settings: here only for what the user is told. */
+  repoSettings: Pick<WorkerRepoSettings, 'first'>;
   /** The workspace's folders, and the folders of loaded sessions that worked on the project's items, newest first. */
   folderCandidates(project: string): string[];
   /** Agents for a session in `folder`: the project's and the user's, by name. */
-  agents(folder: string): Promise<Array<{ name: string; description?: string; scope: 'project' | 'user' }>>;
+  agents(folder: string): Promise<Array<{ name: string; description?: string; scope: 'project' | 'user'; filePath: string }>>;
   /** Runs git with `args` in `cwd` (no shell); rejects on a non-zero exit. */
   git(args: string[], cwd: string): Promise<string>;
+  /** Starts the session. 'closed' when nothing ran: the new tab closed before the worker started. */
+  start(how: 'chatHere' | 'terminal', opts: { cwd: string; agent?: string; prompt: string; name: string }): Promise<boolean | 'closed'>;
   /**
-   * Starts the session. `settings` builds the `--settings` JSON, fresh, for each process; undefined for none. 'closed'
-   * when nothing ran: the new tab closed before the worker started.
+   * A worktree was made for a worker: recorded before the worker starts, since the record is what gives its processes the
+   * repo's settings (SA-604), and so that it can be offered for removal later (SA-459).
    */
-  start(how: 'chatHere' | 'terminal', opts: { cwd: string; agent?: string; prompt: string; name: string; settings: () => string | undefined }): Promise<boolean | 'closed'>;
-  /** A worktree was made for a worker that started (SA-459): recorded, so it can be offered for removal later. */
   worktreeMade?(rec: { path: string; repo: string; key: string } & RecordedVault): Promise<void>;
+  /** That worktree was removed again: its record goes too. */
+  worktreeGone?(dir: string): Promise<void>;
   /** Removes the worktree of a start where nothing ran, if it holds only what was checked out; true when removed. */
   discardWorktree?(repo: string, dir: string): Promise<boolean>;
   /** Shows `title` as a progress note until `done` settles: for a discard that takes more than a moment (SA-485). */
@@ -120,11 +126,42 @@ const CHOOSE = '\0choose';
 /** An item across vaults: another vault can have an item with the same key (SA-547). */
 const startId = (vault: string | undefined, key: string) => `${vault === undefined ? '' : normalizePath(vault)}\0${key}`;
 
+/** The folder picker: the setting's stale path named in the title, then the candidates, then Choose a folder…. */
+export async function pickRepoFolder(
+  d: Pick<WorkerStartDeps, 'folderCandidates' | 'isDirectory' | 'pick' | 'chooseFolder'>,
+  project: string,
+  title: string,
+  stale?: string,
+): Promise<string | undefined> {
+  const seen = new Set<string>();
+  const rows: PickRow<string>[] = [];
+  for (const f of d.folderCandidates(project)) {
+    const main = mainCheckoutOf(f);
+    const k = process.platform === 'win32' ? main.toLowerCase() : main;
+    if (seen.has(k) || !d.isDirectory(main)) {
+      continue;
+    }
+    seen.add(k);
+    rows.push({ label: `$(root-folder) ${path.basename(main) || main}`, description: main, value: main });
+  }
+  rows.push({ label: '$(folder-opened) Choose a folder…', description: 'the repo this project works in', value: CHOOSE });
+  const picked = await d.pick(rows, {
+    title: stale ? `${title}: folder (${stale} is not a folder)` : `${title}: folder`,
+    placeHolder: `The folder of the repo ${project} works in`,
+  });
+  if (!picked) {
+    return undefined;
+  }
+  return picked.value === CHOOSE ? d.chooseFolder(title) : picked.value;
+}
+
 export class WorkerStarter {
   /** `startId` -> when a worker was last started on that item, in this window. */
   private readonly starts = new Map<string, number>();
   /** The `startId`s being started now, so a double click starts one. */
   private readonly busy = new Set<string>();
+  /** What of a repo's settings the user was told is left out, each once in this window (SA-608). */
+  private readonly toldLeftOut = new Set<string>();
 
   constructor(private readonly deps: WorkerStartDeps) {}
 
@@ -202,7 +239,7 @@ export class WorkerStarter {
     let folder = entry.folder && d.isDirectory(entry.folder) ? entry.folder : undefined;
     const fromSetting = !!folder;
     if (!folder) {
-      folder = await this.pickFolder(item.project, title, entry.folder);
+      folder = await pickRepoFolder(d, item.project, title, entry.folder);
       if (!folder) {
         return false;
       }
@@ -286,32 +323,29 @@ export class WorkerStarter {
       return false;
     }
     const settingsDir = path.join(where.repo, '.claude');
-    const merged = () => {
-      const read = (f: string) => {
-        const text = d.readFile(path.join(settingsDir, f));
-        if (text === undefined) {
-          return undefined;
-        }
-        try {
-          return JSON.parse(text) as unknown;
-        } catch {
-          d.log(`Start a worker on ${key}: ${path.join(settingsDir, f)} is not JSON, so it is left out.`);
-          return undefined;
-        }
-      };
-      return mergeSettings(read('settings.json'), read('settings.local.json'));
-    };
-    // In the repo itself Claude Code reads its own settings; only a worktree needs them passed.
-    const carry = cwd !== where.repo;
-    const relative = carry ? relativeHookCommands(merged()) : [];
     const how = settings.startIn;
     const made = cwd !== where.repo;
+    if (made) {
+      await d.worktreeMade?.({ path: cwd, repo: where.repo, key, ...home });
+    }
+    // Only a worker's worktree is given them: in the repo itself Claude Code reads its own.
+    const first = await d.repoSettings.first(cwd, how === 'terminal');
+    const relative = relativeHookCommands(first?.settings);
+    const chosen = agents.find((a) => a.name === agent);
+    if (made && chosen?.scope === 'project' && (await this.agentMissing(chosen.name, cwd))) {
+      await this.giveBack(key, where.repo, cwd);
+      const file = path.relative(where.repo, chosen.filePath).replace(/\\/g, '/');
+      const reason = `No worker was started on ${key}: the agent ${chosen.name} is not in the worktree made for it, because its file is not committed. Commit ${file} in ${where.repo} first, then start the worker again.`;
+      d.record?.({ event: 'vault-start-worker-refused', key, reason });
+      d.warn(reason);
+      return false;
+    }
     // The worktree took time, and the session's vault server is the one of the folder set when its process starts.
     try {
       this.checkVault(vault);
     } catch (err) {
       if (made) {
-        await this.giveBack(key, home, where.repo, cwd);
+        await this.giveBack(key, where.repo, cwd);
       }
       throw err;
     }
@@ -319,25 +353,14 @@ export class WorkerStarter {
       cwd,
       agent,
       ...text(item.summary),
-      settings: () => {
-        if (!carry) {
-          return undefined;
-        }
-        const m = merged();
-        return m ? JSON.stringify(m) : undefined;
-      },
     });
     if (ok === 'closed') {
       if (made) {
-        await this.giveBack(key, home, where.repo, cwd);
+        await this.giveBack(key, where.repo, cwd);
       }
       return false;
     }
-    // Recorded, so it can be offered for removal once the item closes: also when the first message waits in the new
-    // tab's box (ok false), since it may be sent from there.
-    if (made) {
-      await d.worktreeMade?.({ path: cwd, repo: where.repo, key, ...home });
-    }
+    // The worktree stays recorded: the first message waits in the new tab's box, and may be sent from there.
     if (!ok) {
       return false;
     }
@@ -346,6 +369,11 @@ export class WorkerStarter {
     const parts = [`Started a worker on ${key}${agent ? ` as ${agent}` : ''}${how === 'terminal' ? ' in a terminal' : ''}, in ${cwd}.`];
     if (relative.length) {
       parts.push(`${relative.length === 1 ? 'A hook' : `${relative.length} hooks`} in ${settingsDir} with a relative command won't run there.`);
+    }
+    const notice = first && leftOutNotice(first, where.repo);
+    if (notice && !this.toldLeftOut.has(notice)) {
+      this.toldLeftOut.add(notice);
+      parts.push(notice);
     }
     const REMEMBER = 'Remember';
     const offer = !fromSetting || (!!agent && !agentFromSetting);
@@ -361,10 +389,22 @@ export class WorkerStarter {
   }
 
   /**
-   * Nothing ran in `dir`, so the worktree made for the start goes again; one still holding anything is recorded
-   * (SA-459). The removal has no time limit, so one still running after a second says so.
+   * Whether Claude Code in the worktree `dir` would not find the project agent `name` (SA-594). By its docs a worktree
+   * with a `.claude/agents` of its own uses only that one, and one without it uses the main checkout's, where the agent
+   * was found. With an unknown agent, Claude Code's own text reads as if it warns and runs as its default one.
    */
-  private async giveBack(key: string, home: RecordedVault, repo: string, dir: string): Promise<void> {
+  private async agentMissing(name: string, dir: string): Promise<boolean> {
+    if (!this.deps.isDirectory(path.join(dir, '.claude', 'agents'))) {
+      return false;
+    }
+    return !(await this.deps.agents(dir)).some((a) => a.scope === 'project' && a.name === name);
+  }
+
+  /**
+   * Nothing ran in `dir`, so the worktree made for the start goes again, and its record with it; one still holding
+   * anything stays recorded (SA-459). The removal has no time limit, so one still running after a second says so.
+   */
+  private async giveBack(key: string, repo: string, dir: string): Promise<void> {
     const d = this.deps;
     const discarded = await withSlowNotice(
       async () => (await d.discardWorktree?.(repo, dir)) ?? false,
@@ -372,8 +412,7 @@ export class WorkerStarter {
     );
     if (discarded) {
       d.log(`Start a worker on ${key}: removed ${dir}, the worktree made for a worker that never started.`);
-    } else {
-      await d.worktreeMade?.({ path: dir, repo, key, ...home });
+      await d.worktreeGone?.(dir);
     }
   }
 
@@ -408,31 +447,6 @@ export class WorkerStarter {
     return choice === ANYWAY;
   }
 
-  /** The folder picker: the setting's stale path named in the title, then the candidates, then Choose a folder…. */
-  private async pickFolder(project: string, title: string, stale?: string): Promise<string | undefined> {
-    const d = this.deps;
-    const seen = new Set<string>();
-    const rows: PickRow<string>[] = [];
-    for (const f of d.folderCandidates(project)) {
-      const main = mainCheckoutOf(f);
-      const k = process.platform === 'win32' ? main.toLowerCase() : main;
-      if (seen.has(k) || !d.isDirectory(main)) {
-        continue;
-      }
-      seen.add(k);
-      rows.push({ label: `$(root-folder) ${path.basename(main) || main}`, description: main, value: main });
-    }
-    rows.push({ label: '$(folder-opened) Choose a folder…', description: 'the repo this project works in', value: CHOOSE });
-    const picked = await d.pick(rows, {
-      title: stale ? `${title}: folder (${stale} is not a folder)` : `${title}: folder`,
-      placeHolder: `The folder of the repo ${project} works in`,
-    });
-    if (!picked) {
-      return undefined;
-    }
-    return picked.value === CHOOSE ? d.chooseFolder(title) : picked.value;
-  }
-
   /**
    * The repo a worker for `folder` belongs to, and whether it gets a worktree. With worktrees on, the main checkout,
    * found with `--git-common-dir`, so a folder that is itself a worktree (a worker's, say) still gives the main
@@ -459,10 +473,7 @@ export class WorkerStarter {
       );
       return choice === HERE ? { repo: folder, worktree: false } : undefined;
     }
-    const [common, top] = out.split(/\r?\n/).map((l) => l.trim());
-    // A normal repo's common dir is `<main checkout>/.git`; a bare one's is the repo itself, so the top level it is.
-    const repo = common && path.basename(common) === '.git' ? path.dirname(common) : top;
-    return { repo: path.resolve(repo || folder), worktree: true };
+    return { repo: mainCheckoutFrom(out, folder), worktree: true };
   }
 
   /** A new worktree of `repo` under its `.claude/worktrees/`, on a detached HEAD the worker branches from; undefined on failure. */

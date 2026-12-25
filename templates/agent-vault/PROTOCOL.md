@@ -1,4 +1,4 @@
-<!-- SessionsAI agent vault protocol, template 1. This file is yours: change it to fit how you work. -->
+<!-- SessionsAI agent vault protocol, template 2. This file is yours: change it to fit how you work. -->
 # Agent vault protocol
 
 This folder is an agent vault: the record of the work agents do. Agents write it: tasks, plans, progress and handoffs.
@@ -43,8 +43,12 @@ Call `vault_claim` with the item's `key` and your name as `agent`, before you st
 and moves it to `in_progress`. If it refuses, someone else has the item or it is not `todo`: leave it and pick another,
 or stop if you were told to work on that one.
 
+To resume an item you already hold that is `blocked` or `in_review`, don't claim it: set `status: "in_progress"` with
+`vault_update_item`.
+
 It doesn't check whether the item waits on others, so check that it is ready first. Never claim, edit or move an item
-assigned to another agent. You may comment on it.
+assigned to another agent, except to send it back after a review or to close it after the user's yes to merge and the
+merge (section 6). You may comment on it.
 
 ## 3. Creating items
 
@@ -70,6 +74,7 @@ assigned to another agent. You may comment on it.
 - **You need the user:** comment with the exact question, then `vault_update_item` with `addLabels: ["needs-user"]` and
   `status: "blocked"`, and ask in chat. When the answer comes, record it in a comment, take the label off with
   `removeLabels`, and set `status: "in_progress"`.
+- **A recurring item** (one with a cadence): `vault_tick_item` records one turn of it, and `done` retires it for good.
 - Merging, releasing, publishing and deleting wait for the user's yes, unless the user has said otherwise.
 
 ## 5. Before you stop, every time
@@ -93,9 +98,9 @@ Then set the status:
 | It goes on in a later session | stay `in_progress`, and stay assigned |
 | It waits for review or for the user's yes to merge | `in_review` |
 | It waits on the user's answer, or on something outside | `blocked` |
-| It is finished and checked | `done` |
+| It is finished and checked | `done`. It can't go there straight from `blocked`: go to `in_progress` first |
 | It won't be done | `disregard`, with the reason in the handoff |
-| Someone else should take it | `assignee: null`, then `todo` |
+| Someone else should take it | `assignee: null`, then `todo`. From `in_review`, go to `in_progress` first |
 
 When every item under an epic is `done` or `disregard`, close the epic with a comment that sums it up.
 
@@ -105,6 +110,7 @@ When every item under an epic is `done` or `disregard`, close the epic with a co
   what, and leave them unassigned.
 - To review an item that is `in_review`, read its handoff and its changes, and comment with what you found. If it needs
   more work, move it back to `in_progress` and leave it assigned to the agent that has it.
+- After the merge, whoever merged comments with what the user said and moves the item to `done`.
 
 ## Never
 
