@@ -16656,3 +16656,101 @@ test('through a script, a Send that loses to another start says only that its me
     assert.deepEqual(written(), []);
   });
 });
+
+// ---------- The preview tab moves on while a start in it waits (SA-619) ----------
+
+/**
+ * Opens a session of `source` in the shared preview tab of an ordinary folder. `other` is the second session there, which
+ * nothing has, and `showOther` opens it from the sidebar, which gives the tab it is in. A start that never ends is a failure
+ * here, not a hang: `ended` gives it a time, and the terminals, which such a start keeps finding, are closed after the test.
+ */
+async function withPreviewTab(source, body) {
+  await withOrdinarySession(source, async (o) => {
+    const { f, state, terminals, open } = o;
+    state.config.reuseTranscriptTab = true;
+    const other = source === 'claude' ? f.CLAUDE_ID : f.CHAT_ID;
+    const showOther = async () => {
+      const before = state.panels.length;
+      const titles = state.panels.map((p) => p.title);
+      void state.commands['claudeSessions.openTranscript']({ sessionKey: `${source}:${other}` });
+      const moved = () => (state.panels.length > before ? state.panels.at(-1) : state.panels.find((p, i) => p.title !== titles[i]));
+      await waitFor(moved, 'the other session to be shown');
+      return moved();
+    };
+    const ended = async (start, what) => {
+      let over = false;
+      void start.then(() => (over = true));
+      await waitFor(() => over, what);
+    };
+    const resumedIn = (chat) => chat.args.find((arg, i) => chat.args[i - 1] === '--resume' || arg.startsWith('--resume='))?.replace('--resume=', '');
+    try {
+      await body({ ...o, ...(await open()), other, showOther, ended, resumedIn });
+    } finally {
+      terminals().forEach((t) => state.closeTerminal(t.terminal, { code: 0 }));
+    }
+  });
+}
+
+for (const [source, name] of [['claude', 'Claude Code'], ['copilot-cli', 'Copilot CLI']]) {
+  test(`${name}: a message checked while its session opens in a terminal and the preview tab is asked to show another one goes back to its box (SA-619)`, async () => {
+    await withPreviewTab(source, async ({ state, session, gates, chats, terminals, now, asked, panel, posts, showOther, ended, reset }) => {
+      gates.file.shut();
+      const resumed = state.commands['claudeSessions.resume'](session);
+      await waitFor(() => gates.file.held === 1, 'Resume to pass its checks');
+      gates.list.shut();
+      const sent = panel.onMessage({ command: 'chatSend', text: 'For the first session' });
+      await waitFor(() => gates.list.held > 0, 'the message to be checked');
+      const second = await showOther();
+      gates.file.open();
+      assert.equal(await resumed, true);
+      assert.equal(terminals().length, 1);
+      gates.list.open();
+      await ended(sent, 'the message to be refused');
+      assert.deepEqual(posts.filter((m) => m.type === 'sent' || m.type === 'sendFailed').map((m) => m.type), ['sendFailed']);
+      assert.equal(chats.length, 0, 'no chat was started, on either session');
+      assert.equal(now.most, 1);
+      assert.equal(asked.filter((m) => /is open in a terminal/.test(m)).length, 1, asked.join('\n'));
+      assert.notEqual(second, panel, 'the other session has a tab of its own');
+      second.dispose();
+      await reset(panel);
+    });
+  });
+
+  test(`${name}: a message that waits for its session's ended chat goes to that session when the preview tab is asked to show another one (SA-619)`, async () => {
+    await withPreviewTab(source, async ({ id, gates, chats, now, panel: first, open, showOther, ended, resumedIn, reset }) => {
+      gates.reply.shut();
+      await first.onMessage({ command: 'chatSend', text: 'An earlier message' });
+      await waitFor(() => gates.reply.held === 1, 'the reply to run');
+      first.dispose();
+      // Open again, in a new preview tab, while the closed tab's chat finishes its reply.
+      const { panel, posts } = await open();
+      const sent = panel.onMessage({ command: 'chatSend', text: 'For the first session' });
+      await waitFor(() => posts.some((m) => m.type === 'sent'), 'the message to wait');
+      const second = await showOther();
+      gates.reply.open();
+      await ended(sent, 'the message to be sent');
+      await waitFor(() => chats.some((c) => c.wrote.includes('For the first session')), 'a chat to get the message');
+      assert.deepEqual(chats.map((c) => [resumedIn(c), c.wrote.includes('For the first session')]), [[id, false], [id, true]]);
+      assert.equal(now.most, 1);
+      assert.notEqual(second, panel, 'the other session has a tab of its own');
+      second.dispose();
+      await reset(panel);
+    });
+  });
+}
+
+test('a rewind checked while the preview tab is asked to show another session starts its own session (SA-619)', async () => {
+  await withPreviewTab('claude', async ({ id, gates, chats, panel, showOther, resumedIn, reset }) => {
+    gates.list.shut();
+    const rewound = panel.onMessage({ command: 'chatRewind', uuid: `${id}-1`, prompt: 'A session', images: [] });
+    await waitFor(() => gates.list.held > 0, 'the rewind to be checked');
+    const second = await showOther();
+    gates.list.open();
+    await waitFor(() => chats.length === 1, 'the chat to start');
+    assert.equal(resumedIn(chats[0]), id);
+    assert.notEqual(second, panel, 'the other session has a tab of its own');
+    second.dispose();
+    await reset(panel);
+    await rewound;
+  });
+});

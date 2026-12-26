@@ -3259,6 +3259,10 @@ export class TranscriptPanels {
       tab.chatModePicked = true;
       tab.chatFollows = false;
     }
+    if (!tab.chat?.active) {
+      // Before anything waits: no other session takes the tab over, so the checks and the start are for this one (SA-619).
+      this.keepTab(tab);
+    }
     // In a worker's worktree git is asked first (SA-604), so nothing new waits between the checks below and the start.
     const asked = tab.chat?.active || tab.waiting ? undefined : this.askRepoFirst(tab);
     if (asked) {
@@ -3299,7 +3303,7 @@ export class TranscriptPanels {
       let ok: boolean;
       do {
         ok = (!waits || tab.waiting === texts) && !tab.disposed && (await this.mayStartChat(tab));
-      } while (ok && this.hooks.terminalFor?.(session));
+      } while (ok && this.hooks.terminalFor?.(tab.session));
       if (waits && tab.waiting === texts) {
         tab.waiting = undefined;
         // What a notice said about the wait no longer holds.
@@ -3678,6 +3682,10 @@ export class TranscriptPanels {
     // of the main session, which the rewind then cuts.
     this.refreshRunBoxes(tab.session);
     try {
+      if (!tab.chat?.active) {
+        // As in chatSend: the rewind is of the session the tab shows now.
+        this.keepTab(tab);
+      }
       const gitAsked = tab.chat?.active ? undefined : this.askRepoFirst(tab);
       if (gitAsked) {
         await gitAsked;
