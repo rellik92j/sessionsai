@@ -385,7 +385,7 @@ class ItemPanel {
     try {
       history = await host.history(this.key, limit);
     } catch (err) {
-      history = { kind: 'failed', message: `This item's history could not be read. ${message(err)}` };
+      history = { kind: 'failed', message: `This item's history could not be read: ${message(err)}` };
     }
     if (n !== this.historyReads || !history) {
       return;

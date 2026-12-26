@@ -111,17 +111,17 @@ var require_visit = __commonJS({
     visit2.BREAK = BREAK;
     visit2.SKIP = SKIP;
     visit2.REMOVE = REMOVE;
-    function visit_(key, node2, visitor, path8) {
-      const ctrl = callVisitor(key, node2, visitor, path8);
+    function visit_(key, node2, visitor, path9) {
+      const ctrl = callVisitor(key, node2, visitor, path9);
       if (identity.isNode(ctrl) || identity.isPair(ctrl)) {
-        replaceNode(key, path8, ctrl);
-        return visit_(key, ctrl, visitor, path8);
+        replaceNode(key, path9, ctrl);
+        return visit_(key, ctrl, visitor, path9);
       }
       if (typeof ctrl !== "symbol") {
         if (identity.isCollection(node2)) {
-          path8 = Object.freeze(path8.concat(node2));
+          path9 = Object.freeze(path9.concat(node2));
           for (let i = 0; i < node2.items.length; ++i) {
-            const ci = visit_(i, node2.items[i], visitor, path8);
+            const ci = visit_(i, node2.items[i], visitor, path9);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -132,13 +132,13 @@ var require_visit = __commonJS({
             }
           }
         } else if (identity.isPair(node2)) {
-          path8 = Object.freeze(path8.concat(node2));
-          const ck = visit_("key", node2.key, visitor, path8);
+          path9 = Object.freeze(path9.concat(node2));
+          const ck = visit_("key", node2.key, visitor, path9);
           if (ck === BREAK)
             return BREAK;
           else if (ck === REMOVE)
             node2.key = null;
-          const cv = visit_("value", node2.value, visitor, path8);
+          const cv = visit_("value", node2.value, visitor, path9);
           if (cv === BREAK)
             return BREAK;
           else if (cv === REMOVE)
@@ -159,17 +159,17 @@ var require_visit = __commonJS({
     visitAsync.BREAK = BREAK;
     visitAsync.SKIP = SKIP;
     visitAsync.REMOVE = REMOVE;
-    async function visitAsync_(key, node2, visitor, path8) {
-      const ctrl = await callVisitor(key, node2, visitor, path8);
+    async function visitAsync_(key, node2, visitor, path9) {
+      const ctrl = await callVisitor(key, node2, visitor, path9);
       if (identity.isNode(ctrl) || identity.isPair(ctrl)) {
-        replaceNode(key, path8, ctrl);
-        return visitAsync_(key, ctrl, visitor, path8);
+        replaceNode(key, path9, ctrl);
+        return visitAsync_(key, ctrl, visitor, path9);
       }
       if (typeof ctrl !== "symbol") {
         if (identity.isCollection(node2)) {
-          path8 = Object.freeze(path8.concat(node2));
+          path9 = Object.freeze(path9.concat(node2));
           for (let i = 0; i < node2.items.length; ++i) {
-            const ci = await visitAsync_(i, node2.items[i], visitor, path8);
+            const ci = await visitAsync_(i, node2.items[i], visitor, path9);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -180,13 +180,13 @@ var require_visit = __commonJS({
             }
           }
         } else if (identity.isPair(node2)) {
-          path8 = Object.freeze(path8.concat(node2));
-          const ck = await visitAsync_("key", node2.key, visitor, path8);
+          path9 = Object.freeze(path9.concat(node2));
+          const ck = await visitAsync_("key", node2.key, visitor, path9);
           if (ck === BREAK)
             return BREAK;
           else if (ck === REMOVE)
             node2.key = null;
-          const cv = await visitAsync_("value", node2.value, visitor, path8);
+          const cv = await visitAsync_("value", node2.value, visitor, path9);
           if (cv === BREAK)
             return BREAK;
           else if (cv === REMOVE)
@@ -213,23 +213,23 @@ var require_visit = __commonJS({
       }
       return visitor;
     }
-    function callVisitor(key, node2, visitor, path8) {
+    function callVisitor(key, node2, visitor, path9) {
       if (typeof visitor === "function")
-        return visitor(key, node2, path8);
+        return visitor(key, node2, path9);
       if (identity.isMap(node2))
-        return visitor.Map?.(key, node2, path8);
+        return visitor.Map?.(key, node2, path9);
       if (identity.isSeq(node2))
-        return visitor.Seq?.(key, node2, path8);
+        return visitor.Seq?.(key, node2, path9);
       if (identity.isPair(node2))
-        return visitor.Pair?.(key, node2, path8);
+        return visitor.Pair?.(key, node2, path9);
       if (identity.isScalar(node2))
-        return visitor.Scalar?.(key, node2, path8);
+        return visitor.Scalar?.(key, node2, path9);
       if (identity.isAlias(node2))
-        return visitor.Alias?.(key, node2, path8);
+        return visitor.Alias?.(key, node2, path9);
       return void 0;
     }
-    function replaceNode(key, path8, node2) {
-      const parent = path8[path8.length - 1];
+    function replaceNode(key, path9, node2) {
+      const parent = path9[path9.length - 1];
       if (identity.isCollection(parent)) {
         parent.items[key] = node2;
       } else if (identity.isPair(parent)) {
@@ -841,10 +841,10 @@ var require_Collection = __commonJS({
     var createNode = require_createNode();
     var identity = require_identity();
     var Node = require_Node();
-    function collectionFromPath(schema, path8, value) {
+    function collectionFromPath(schema, path9, value) {
       let v = value;
-      for (let i = path8.length - 1; i >= 0; --i) {
-        const k = path8[i];
+      for (let i = path9.length - 1; i >= 0; --i) {
+        const k = path9[i];
         if (typeof k === "number" && Number.isInteger(k) && k >= 0) {
           const a = [];
           a[k] = v;
@@ -863,7 +863,7 @@ var require_Collection = __commonJS({
         sourceObjects: /* @__PURE__ */ new Map()
       });
     }
-    var isEmptyPath = (path8) => path8 == null || typeof path8 === "object" && !!path8[Symbol.iterator]().next().done;
+    var isEmptyPath = (path9) => path9 == null || typeof path9 === "object" && !!path9[Symbol.iterator]().next().done;
     var Collection = class extends Node.NodeBase {
       constructor(type, schema) {
         super(type);
@@ -893,11 +893,11 @@ var require_Collection = __commonJS({
        * be a Pair instance or a `{ key, value }` object, which may not have a key
        * that already exists in the map.
        */
-      addIn(path8, value) {
-        if (isEmptyPath(path8))
+      addIn(path9, value) {
+        if (isEmptyPath(path9))
           this.add(value);
         else {
-          const [key, ...rest] = path8;
+          const [key, ...rest] = path9;
           const node2 = this.get(key, true);
           if (identity.isCollection(node2))
             node2.addIn(rest, value);
@@ -911,8 +911,8 @@ var require_Collection = __commonJS({
        * Removes a value from the collection.
        * @returns `true` if the item was found and removed.
        */
-      deleteIn(path8) {
-        const [key, ...rest] = path8;
+      deleteIn(path9) {
+        const [key, ...rest] = path9;
         if (rest.length === 0)
           return this.delete(key);
         const node2 = this.get(key, true);
@@ -926,8 +926,8 @@ var require_Collection = __commonJS({
        * scalar values from their surrounding node; to disable set `keepScalar` to
        * `true` (collections are always returned intact).
        */
-      getIn(path8, keepScalar) {
-        const [key, ...rest] = path8;
+      getIn(path9, keepScalar) {
+        const [key, ...rest] = path9;
         const node2 = this.get(key, true);
         if (rest.length === 0)
           return !keepScalar && identity.isScalar(node2) ? node2.value : node2;
@@ -945,8 +945,8 @@ var require_Collection = __commonJS({
       /**
        * Checks if the collection includes a value with the key `key`.
        */
-      hasIn(path8) {
-        const [key, ...rest] = path8;
+      hasIn(path9) {
+        const [key, ...rest] = path9;
         if (rest.length === 0)
           return this.has(key);
         const node2 = this.get(key, true);
@@ -956,8 +956,8 @@ var require_Collection = __commonJS({
        * Sets a value in this collection. For `!!set`, `value` needs to be a
        * boolean to add/remove the item from the set.
        */
-      setIn(path8, value) {
-        const [key, ...rest] = path8;
+      setIn(path9, value) {
+        const [key, ...rest] = path9;
         if (rest.length === 0) {
           this.set(key, value);
         } else {
@@ -3472,9 +3472,9 @@ var require_Document = __commonJS({
           this.contents.add(value);
       }
       /** Adds a value to the document. */
-      addIn(path8, value) {
+      addIn(path9, value) {
         if (assertCollection(this.contents))
-          this.contents.addIn(path8, value);
+          this.contents.addIn(path9, value);
       }
       /**
        * Create a new `Alias` node, ensuring that the target `node` has the required anchor.
@@ -3549,14 +3549,14 @@ var require_Document = __commonJS({
        * Removes a value from the document.
        * @returns `true` if the item was found and removed.
        */
-      deleteIn(path8) {
-        if (Collection.isEmptyPath(path8)) {
+      deleteIn(path9) {
+        if (Collection.isEmptyPath(path9)) {
           if (this.contents == null)
             return false;
           this.contents = null;
           return true;
         }
-        return assertCollection(this.contents) ? this.contents.deleteIn(path8) : false;
+        return assertCollection(this.contents) ? this.contents.deleteIn(path9) : false;
       }
       /**
        * Returns item at `key`, or `undefined` if not found. By default unwraps
@@ -3571,10 +3571,10 @@ var require_Document = __commonJS({
        * scalar values from their surrounding node; to disable set `keepScalar` to
        * `true` (collections are always returned intact).
        */
-      getIn(path8, keepScalar) {
-        if (Collection.isEmptyPath(path8))
+      getIn(path9, keepScalar) {
+        if (Collection.isEmptyPath(path9))
           return !keepScalar && identity.isScalar(this.contents) ? this.contents.value : this.contents;
-        return identity.isCollection(this.contents) ? this.contents.getIn(path8, keepScalar) : void 0;
+        return identity.isCollection(this.contents) ? this.contents.getIn(path9, keepScalar) : void 0;
       }
       /**
        * Checks if the document includes a value with the key `key`.
@@ -3585,10 +3585,10 @@ var require_Document = __commonJS({
       /**
        * Checks if the document includes a value at `path`.
        */
-      hasIn(path8) {
-        if (Collection.isEmptyPath(path8))
+      hasIn(path9) {
+        if (Collection.isEmptyPath(path9))
           return this.contents !== void 0;
-        return identity.isCollection(this.contents) ? this.contents.hasIn(path8) : false;
+        return identity.isCollection(this.contents) ? this.contents.hasIn(path9) : false;
       }
       /**
        * Sets a value in this document. For `!!set`, `value` needs to be a
@@ -3605,13 +3605,13 @@ var require_Document = __commonJS({
        * Sets a value in this document. For `!!set`, `value` needs to be a
        * boolean to add/remove the item from the set.
        */
-      setIn(path8, value) {
-        if (Collection.isEmptyPath(path8)) {
+      setIn(path9, value) {
+        if (Collection.isEmptyPath(path9)) {
           this.contents = value;
         } else if (this.contents == null) {
-          this.contents = Collection.collectionFromPath(this.schema, Array.from(path8), value);
+          this.contents = Collection.collectionFromPath(this.schema, Array.from(path9), value);
         } else if (assertCollection(this.contents)) {
-          this.contents.setIn(path8, value);
+          this.contents.setIn(path9, value);
         }
       }
       /**
@@ -5572,9 +5572,9 @@ var require_cst_visit = __commonJS({
     visit2.BREAK = BREAK;
     visit2.SKIP = SKIP;
     visit2.REMOVE = REMOVE;
-    visit2.itemAtPath = (cst, path8) => {
+    visit2.itemAtPath = (cst, path9) => {
       let item = cst;
-      for (const [field, index] of path8) {
+      for (const [field, index] of path9) {
         const tok = item?.[field];
         if (tok && "items" in tok) {
           item = tok.items[index];
@@ -5583,23 +5583,23 @@ var require_cst_visit = __commonJS({
       }
       return item;
     };
-    visit2.parentCollection = (cst, path8) => {
-      const parent = visit2.itemAtPath(cst, path8.slice(0, -1));
-      const field = path8[path8.length - 1][0];
+    visit2.parentCollection = (cst, path9) => {
+      const parent = visit2.itemAtPath(cst, path9.slice(0, -1));
+      const field = path9[path9.length - 1][0];
       const coll = parent?.[field];
       if (coll && "items" in coll)
         return coll;
       throw new Error("Parent collection not found");
     };
-    function _visit(path8, item, visitor) {
-      let ctrl = visitor(item, path8);
+    function _visit(path9, item, visitor) {
+      let ctrl = visitor(item, path9);
       if (typeof ctrl === "symbol")
         return ctrl;
       for (const field of ["key", "value"]) {
         const token = item[field];
         if (token && "items" in token) {
           for (let i = 0; i < token.items.length; ++i) {
-            const ci = _visit(Object.freeze(path8.concat([[field, i]])), token.items[i], visitor);
+            const ci = _visit(Object.freeze(path9.concat([[field, i]])), token.items[i], visitor);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -5610,10 +5610,10 @@ var require_cst_visit = __commonJS({
             }
           }
           if (typeof ctrl === "function" && field === "key")
-            ctrl = ctrl(item, path8);
+            ctrl = ctrl(item, path9);
         }
       }
-      return typeof ctrl === "function" ? ctrl(item, path8) : ctrl;
+      return typeof ctrl === "function" ? ctrl(item, path9) : ctrl;
     }
     exports2.visit = visit2;
   }
@@ -7373,7 +7373,7 @@ module.exports = __toCommonJS(index_exports);
 
 // packages/host/src/vault-service.ts
 var import_node_fs7 = require("node:fs");
-var import_node_path8 = __toESM(require("node:path"), 1);
+var import_node_path9 = __toESM(require("node:path"), 1);
 var import_node_events = require("node:events");
 var import_node_util2 = require("node:util");
 
@@ -7453,7 +7453,7 @@ var ReaddirpStream = class extends import_node_stream.Readable {
     this._directoryFilter = normalizeFilter(opts.directoryFilter);
     const statMethod = opts.lstat ? import_promises.lstat : import_promises.stat;
     if (wantBigintFsStats) {
-      this._stat = (path8) => statMethod(path8, { bigint: true });
+      this._stat = (path9) => statMethod(path9, { bigint: true });
     } else {
       this._stat = statMethod;
     }
@@ -7478,8 +7478,8 @@ var ReaddirpStream = class extends import_node_stream.Readable {
         const par = this.parent;
         const fil = par && par.files;
         if (fil && fil.length > 0) {
-          const { path: path8, depth } = par;
-          const slice = fil.splice(0, batch).map((dirent) => this._formatEntry(dirent, path8));
+          const { path: path9, depth } = par;
+          const slice = fil.splice(0, batch).map((dirent) => this._formatEntry(dirent, path9));
           const awaited = await Promise.all(slice);
           for (const entry of awaited) {
             if (!entry)
@@ -7519,20 +7519,20 @@ var ReaddirpStream = class extends import_node_stream.Readable {
       this.reading = false;
     }
   }
-  async _exploreDir(path8, depth) {
+  async _exploreDir(path9, depth) {
     let files;
     try {
-      files = await (0, import_promises.readdir)(path8, this._rdOptions);
+      files = await (0, import_promises.readdir)(path9, this._rdOptions);
     } catch (error2) {
       this._onError(error2);
     }
-    return { files, depth, path: path8 };
+    return { files, depth, path: path9 };
   }
-  async _formatEntry(dirent, path8) {
+  async _formatEntry(dirent, path9) {
     let entry;
     const basename4 = this._isDirent ? dirent.name : dirent;
     try {
-      const fullPath = (0, import_node_path.resolve)((0, import_node_path.join)(path8, basename4));
+      const fullPath = (0, import_node_path.resolve)((0, import_node_path.join)(path9, basename4));
       entry = { path: (0, import_node_path.relative)(this._root, fullPath), fullPath, basename: basename4 };
       entry[this._statsProp] = this._isDirent ? dirent : await this._stat(fullPath);
     } catch (err) {
@@ -7932,16 +7932,16 @@ var delFromSet = (main, prop, item) => {
 };
 var isEmptySet = (val) => val instanceof Set ? val.size === 0 : !val;
 var FsWatchInstances = /* @__PURE__ */ new Map();
-function createFsWatchInstance(path8, options, listener, errHandler, emitRaw) {
+function createFsWatchInstance(path9, options, listener, errHandler, emitRaw) {
   const handleEvent = (rawEvent, evPath) => {
-    listener(path8);
-    emitRaw(rawEvent, evPath, { watchedPath: path8 });
-    if (evPath && path8 !== evPath) {
-      fsWatchBroadcast(sysPath.resolve(path8, evPath), KEY_LISTENERS, sysPath.join(path8, evPath));
+    listener(path9);
+    emitRaw(rawEvent, evPath, { watchedPath: path9 });
+    if (evPath && path9 !== evPath) {
+      fsWatchBroadcast(sysPath.resolve(path9, evPath), KEY_LISTENERS, sysPath.join(path9, evPath));
     }
   };
   try {
-    return (0, import_fs.watch)(path8, {
+    return (0, import_fs.watch)(path9, {
       persistent: options.persistent
     }, handleEvent);
   } catch (error2) {
@@ -7957,12 +7957,12 @@ var fsWatchBroadcast = (fullPath, listenerType, val1, val2, val3) => {
     listener(val1, val2, val3);
   });
 };
-var setFsWatchListener = (path8, fullPath, options, handlers) => {
+var setFsWatchListener = (path9, fullPath, options, handlers) => {
   const { listener, errHandler, rawEmitter } = handlers;
   let cont = FsWatchInstances.get(fullPath);
   let watcher;
   if (!options.persistent) {
-    watcher = createFsWatchInstance(path8, options, listener, errHandler, rawEmitter);
+    watcher = createFsWatchInstance(path9, options, listener, errHandler, rawEmitter);
     if (!watcher)
       return;
     return watcher.close.bind(watcher);
@@ -7973,7 +7973,7 @@ var setFsWatchListener = (path8, fullPath, options, handlers) => {
     addAndConvert(cont, KEY_RAW, rawEmitter);
   } else {
     watcher = createFsWatchInstance(
-      path8,
+      path9,
       options,
       fsWatchBroadcast.bind(null, fullPath, KEY_LISTENERS),
       errHandler,
@@ -7988,7 +7988,7 @@ var setFsWatchListener = (path8, fullPath, options, handlers) => {
         cont.watcherUnusable = true;
       if (isWindows && error2.code === "EPERM") {
         try {
-          const fd = await (0, import_promises2.open)(path8, "r");
+          const fd = await (0, import_promises2.open)(path9, "r");
           await fd.close();
           broadcastErr(error2);
         } catch (err) {
@@ -8019,7 +8019,7 @@ var setFsWatchListener = (path8, fullPath, options, handlers) => {
   };
 };
 var FsWatchFileInstances = /* @__PURE__ */ new Map();
-var setFsWatchFileListener = (path8, fullPath, options, handlers) => {
+var setFsWatchFileListener = (path9, fullPath, options, handlers) => {
   const { listener, rawEmitter } = handlers;
   let cont = FsWatchFileInstances.get(fullPath);
   const copts = cont && cont.options;
@@ -8041,7 +8041,7 @@ var setFsWatchFileListener = (path8, fullPath, options, handlers) => {
         });
         const currmtime = curr.mtimeMs;
         if (curr.size !== prev.size || currmtime > prev.mtimeMs || currmtime === 0) {
-          foreach(cont.listeners, (listener2) => listener2(path8, curr));
+          foreach(cont.listeners, (listener2) => listener2(path9, curr));
         }
       })
     };
@@ -8069,13 +8069,13 @@ var NodeFsHandler = class {
    * @param listener on fs change
    * @returns closer for the watcher instance
    */
-  _watchWithNodeFs(path8, listener) {
+  _watchWithNodeFs(path9, listener) {
     const opts = this.fsw.options;
-    const directory = sysPath.dirname(path8);
-    const basename4 = sysPath.basename(path8);
+    const directory = sysPath.dirname(path9);
+    const basename4 = sysPath.basename(path9);
     const parent = this.fsw._getWatchedDir(directory);
     parent.add(basename4);
-    const absolutePath = sysPath.resolve(path8);
+    const absolutePath = sysPath.resolve(path9);
     const options = {
       persistent: opts.persistent
     };
@@ -8085,12 +8085,12 @@ var NodeFsHandler = class {
     if (opts.usePolling) {
       const enableBin = opts.interval !== opts.binaryInterval;
       options.interval = enableBin && isBinaryPath(basename4) ? opts.binaryInterval : opts.interval;
-      closer = setFsWatchFileListener(path8, absolutePath, options, {
+      closer = setFsWatchFileListener(path9, absolutePath, options, {
         listener,
         rawEmitter: this.fsw._emitRaw
       });
     } else {
-      closer = setFsWatchListener(path8, absolutePath, options, {
+      closer = setFsWatchListener(path9, absolutePath, options, {
         listener,
         errHandler: this._boundHandleError,
         rawEmitter: this.fsw._emitRaw
@@ -8112,7 +8112,7 @@ var NodeFsHandler = class {
     let prevStats = stats;
     if (parent.has(basename4))
       return;
-    const listener = async (path8, newStats) => {
+    const listener = async (path9, newStats) => {
       if (!this.fsw._throttle(THROTTLE_MODE_WATCH, file2, 5))
         return;
       if (!newStats || newStats.mtimeMs === 0) {
@@ -8126,11 +8126,11 @@ var NodeFsHandler = class {
             this.fsw._emit(EV.CHANGE, file2, newStats2);
           }
           if ((isMacos || isLinux || isFreeBSD) && prevStats.ino !== newStats2.ino) {
-            this.fsw._closeFile(path8);
+            this.fsw._closeFile(path9);
             prevStats = newStats2;
             const closer2 = this._watchWithNodeFs(file2, listener);
             if (closer2)
-              this.fsw._addPathCloser(path8, closer2);
+              this.fsw._addPathCloser(path9, closer2);
           } else {
             prevStats = newStats2;
           }
@@ -8162,7 +8162,7 @@ var NodeFsHandler = class {
    * @param item basename of this item
    * @returns true if no more processing is needed for this entry.
    */
-  async _handleSymlink(entry, directory, path8, item) {
+  async _handleSymlink(entry, directory, path9, item) {
     if (this.fsw.closed) {
       return;
     }
@@ -8172,7 +8172,7 @@ var NodeFsHandler = class {
       this.fsw._incrReadyCount();
       let linkPath;
       try {
-        linkPath = await (0, import_promises2.realpath)(path8);
+        linkPath = await (0, import_promises2.realpath)(path9);
       } catch (e) {
         this.fsw._emitReady();
         return true;
@@ -8182,12 +8182,12 @@ var NodeFsHandler = class {
       if (dir.has(item)) {
         if (this.fsw._symlinkPaths.get(full) !== linkPath) {
           this.fsw._symlinkPaths.set(full, linkPath);
-          this.fsw._emit(EV.CHANGE, path8, entry.stats);
+          this.fsw._emit(EV.CHANGE, path9, entry.stats);
         }
       } else {
         dir.add(item);
         this.fsw._symlinkPaths.set(full, linkPath);
-        this.fsw._emit(EV.ADD, path8, entry.stats);
+        this.fsw._emit(EV.ADD, path9, entry.stats);
       }
       this.fsw._emitReady();
       return true;
@@ -8216,9 +8216,9 @@ var NodeFsHandler = class {
         return;
       }
       const item = entry.path;
-      let path8 = sysPath.join(directory, item);
+      let path9 = sysPath.join(directory, item);
       current.add(item);
-      if (entry.stats.isSymbolicLink() && await this._handleSymlink(entry, directory, path8, item)) {
+      if (entry.stats.isSymbolicLink() && await this._handleSymlink(entry, directory, path9, item)) {
         return;
       }
       if (this.fsw.closed) {
@@ -8227,8 +8227,8 @@ var NodeFsHandler = class {
       }
       if (item === target || !target && !previous.has(item)) {
         this.fsw._incrReadyCount();
-        path8 = sysPath.join(dir, sysPath.relative(dir, path8));
-        this._addToNodeFs(path8, initialAdd, wh, depth + 1);
+        path9 = sysPath.join(dir, sysPath.relative(dir, path9));
+        this._addToNodeFs(path9, initialAdd, wh, depth + 1);
       }
     }).on(EV.ERROR, this._boundHandleError);
     return new Promise((resolve3, reject) => {
@@ -8297,13 +8297,13 @@ var NodeFsHandler = class {
    * @param depth Child path actually targeted for watch
    * @param target Child path actually targeted for watch
    */
-  async _addToNodeFs(path8, initialAdd, priorWh, depth, target) {
+  async _addToNodeFs(path9, initialAdd, priorWh, depth, target) {
     const ready = this.fsw._emitReady;
-    if (this.fsw._isIgnored(path8) || this.fsw.closed) {
+    if (this.fsw._isIgnored(path9) || this.fsw.closed) {
       ready();
       return false;
     }
-    const wh = this.fsw._getWatchHelpers(path8);
+    const wh = this.fsw._getWatchHelpers(path9);
     if (priorWh) {
       wh.filterPath = (entry) => priorWh.filterPath(entry);
       wh.filterDir = (entry) => priorWh.filterDir(entry);
@@ -8319,8 +8319,8 @@ var NodeFsHandler = class {
       const follow = this.fsw.options.followSymlinks;
       let closer;
       if (stats.isDirectory()) {
-        const absPath = sysPath.resolve(path8);
-        const targetPath = follow ? await (0, import_promises2.realpath)(path8) : path8;
+        const absPath = sysPath.resolve(path9);
+        const targetPath = follow ? await (0, import_promises2.realpath)(path9) : path9;
         if (this.fsw.closed)
           return;
         closer = await this._handleDir(wh.watchPath, stats, initialAdd, depth, target, wh, targetPath);
@@ -8330,29 +8330,29 @@ var NodeFsHandler = class {
           this.fsw._symlinkPaths.set(absPath, targetPath);
         }
       } else if (stats.isSymbolicLink()) {
-        const targetPath = follow ? await (0, import_promises2.realpath)(path8) : path8;
+        const targetPath = follow ? await (0, import_promises2.realpath)(path9) : path9;
         if (this.fsw.closed)
           return;
         const parent = sysPath.dirname(wh.watchPath);
         this.fsw._getWatchedDir(parent).add(wh.watchPath);
         this.fsw._emit(EV.ADD, wh.watchPath, stats);
-        closer = await this._handleDir(parent, stats, initialAdd, depth, path8, wh, targetPath);
+        closer = await this._handleDir(parent, stats, initialAdd, depth, path9, wh, targetPath);
         if (this.fsw.closed)
           return;
         if (targetPath !== void 0) {
-          this.fsw._symlinkPaths.set(sysPath.resolve(path8), targetPath);
+          this.fsw._symlinkPaths.set(sysPath.resolve(path9), targetPath);
         }
       } else {
         closer = this._handleFile(wh.watchPath, stats, initialAdd);
       }
       ready();
       if (closer)
-        this.fsw._addPathCloser(path8, closer);
+        this.fsw._addPathCloser(path9, closer);
       return false;
     } catch (error2) {
       if (this.fsw._handleError(error2)) {
         ready();
-        return path8;
+        return path9;
       }
     }
   }
@@ -8395,26 +8395,26 @@ function createPattern(matcher) {
   }
   return () => false;
 }
-function normalizePath(path8) {
-  if (typeof path8 !== "string")
+function normalizePath(path9) {
+  if (typeof path9 !== "string")
     throw new Error("string expected");
-  path8 = sysPath2.normalize(path8);
-  path8 = path8.replace(/\\/g, "/");
+  path9 = sysPath2.normalize(path9);
+  path9 = path9.replace(/\\/g, "/");
   let prepend = false;
-  if (path8.startsWith("//"))
+  if (path9.startsWith("//"))
     prepend = true;
   const DOUBLE_SLASH_RE2 = /\/\//;
-  while (path8.match(DOUBLE_SLASH_RE2))
-    path8 = path8.replace(DOUBLE_SLASH_RE2, "/");
+  while (path9.match(DOUBLE_SLASH_RE2))
+    path9 = path9.replace(DOUBLE_SLASH_RE2, "/");
   if (prepend)
-    path8 = "/" + path8;
-  return path8;
+    path9 = "/" + path9;
+  return path9;
 }
 function matchPatterns(patterns, testString, stats) {
-  const path8 = normalizePath(testString);
+  const path9 = normalizePath(testString);
   for (let index = 0; index < patterns.length; index++) {
     const pattern = patterns[index];
-    if (pattern(path8, stats)) {
+    if (pattern(path9, stats)) {
       return true;
     }
   }
@@ -8454,19 +8454,19 @@ var toUnix = (string4) => {
   }
   return str;
 };
-var normalizePathToUnix = (path8) => toUnix(sysPath2.normalize(toUnix(path8)));
-var normalizeIgnored = (cwd = "") => (path8) => {
-  if (typeof path8 === "string") {
-    return normalizePathToUnix(sysPath2.isAbsolute(path8) ? path8 : sysPath2.join(cwd, path8));
+var normalizePathToUnix = (path9) => toUnix(sysPath2.normalize(toUnix(path9)));
+var normalizeIgnored = (cwd = "") => (path9) => {
+  if (typeof path9 === "string") {
+    return normalizePathToUnix(sysPath2.isAbsolute(path9) ? path9 : sysPath2.join(cwd, path9));
   } else {
-    return path8;
+    return path9;
   }
 };
-var getAbsolutePath = (path8, cwd) => {
-  if (sysPath2.isAbsolute(path8)) {
-    return path8;
+var getAbsolutePath = (path9, cwd) => {
+  if (sysPath2.isAbsolute(path9)) {
+    return path9;
   }
-  return sysPath2.join(cwd, path8);
+  return sysPath2.join(cwd, path9);
 };
 var EMPTY_SET = Object.freeze(/* @__PURE__ */ new Set());
 var DirEntry = class {
@@ -8521,10 +8521,10 @@ var DirEntry = class {
 var STAT_METHOD_F = "stat";
 var STAT_METHOD_L = "lstat";
 var WatchHelper = class {
-  constructor(path8, follow, fsw) {
+  constructor(path9, follow, fsw) {
     this.fsw = fsw;
-    const watchPath = path8;
-    this.path = path8 = path8.replace(REPLACER_RE, "");
+    const watchPath = path9;
+    this.path = path9 = path9.replace(REPLACER_RE, "");
     this.watchPath = watchPath;
     this.fullWatchPath = sysPath2.resolve(watchPath);
     this.dirParts = [];
@@ -8646,20 +8646,20 @@ var FSWatcher = class extends import_events.EventEmitter {
     this._closePromise = void 0;
     let paths = unifyPaths(paths_);
     if (cwd) {
-      paths = paths.map((path8) => {
-        const absPath = getAbsolutePath(path8, cwd);
+      paths = paths.map((path9) => {
+        const absPath = getAbsolutePath(path9, cwd);
         return absPath;
       });
     }
-    paths.forEach((path8) => {
-      this._removeIgnoredPath(path8);
+    paths.forEach((path9) => {
+      this._removeIgnoredPath(path9);
     });
     this._userIgnored = void 0;
     if (!this._readyCount)
       this._readyCount = 0;
     this._readyCount += paths.length;
-    Promise.all(paths.map(async (path8) => {
-      const res = await this._nodeFsHandler._addToNodeFs(path8, !_internal, void 0, 0, _origAdd);
+    Promise.all(paths.map(async (path9) => {
+      const res = await this._nodeFsHandler._addToNodeFs(path9, !_internal, void 0, 0, _origAdd);
       if (res)
         this._emitReady();
       return res;
@@ -8681,17 +8681,17 @@ var FSWatcher = class extends import_events.EventEmitter {
       return this;
     const paths = unifyPaths(paths_);
     const { cwd } = this.options;
-    paths.forEach((path8) => {
-      if (!sysPath2.isAbsolute(path8) && !this._closers.has(path8)) {
+    paths.forEach((path9) => {
+      if (!sysPath2.isAbsolute(path9) && !this._closers.has(path9)) {
         if (cwd)
-          path8 = sysPath2.join(cwd, path8);
-        path8 = sysPath2.resolve(path8);
+          path9 = sysPath2.join(cwd, path9);
+        path9 = sysPath2.resolve(path9);
       }
-      this._closePath(path8);
-      this._addIgnoredPath(path8);
-      if (this._watched.has(path8)) {
+      this._closePath(path9);
+      this._addIgnoredPath(path9);
+      if (this._watched.has(path9)) {
         this._addIgnoredPath({
-          path: path8,
+          path: path9,
           recursive: true
         });
       }
@@ -8755,38 +8755,38 @@ var FSWatcher = class extends import_events.EventEmitter {
    * @param stats arguments to be passed with event
    * @returns the error if defined, otherwise the value of the FSWatcher instance's `closed` flag
    */
-  async _emit(event, path8, stats) {
+  async _emit(event, path9, stats) {
     if (this.closed)
       return;
     const opts = this.options;
     if (isWindows)
-      path8 = sysPath2.normalize(path8);
+      path9 = sysPath2.normalize(path9);
     if (opts.cwd)
-      path8 = sysPath2.relative(opts.cwd, path8);
-    const args = [path8];
+      path9 = sysPath2.relative(opts.cwd, path9);
+    const args = [path9];
     if (stats != null)
       args.push(stats);
     const awf = opts.awaitWriteFinish;
     let pw;
-    if (awf && (pw = this._pendingWrites.get(path8))) {
+    if (awf && (pw = this._pendingWrites.get(path9))) {
       pw.lastChange = /* @__PURE__ */ new Date();
       return this;
     }
     if (opts.atomic) {
       if (event === EVENTS.UNLINK) {
-        this._pendingUnlinks.set(path8, [event, ...args]);
+        this._pendingUnlinks.set(path9, [event, ...args]);
         setTimeout(() => {
-          this._pendingUnlinks.forEach((entry, path9) => {
+          this._pendingUnlinks.forEach((entry, path10) => {
             this.emit(...entry);
             this.emit(EVENTS.ALL, ...entry);
-            this._pendingUnlinks.delete(path9);
+            this._pendingUnlinks.delete(path10);
           });
         }, typeof opts.atomic === "number" ? opts.atomic : 100);
         return this;
       }
-      if (event === EVENTS.ADD && this._pendingUnlinks.has(path8)) {
+      if (event === EVENTS.ADD && this._pendingUnlinks.has(path9)) {
         event = EVENTS.CHANGE;
-        this._pendingUnlinks.delete(path8);
+        this._pendingUnlinks.delete(path9);
       }
     }
     if (awf && (event === EVENTS.ADD || event === EVENTS.CHANGE) && this._readyEmitted) {
@@ -8804,16 +8804,16 @@ var FSWatcher = class extends import_events.EventEmitter {
           this.emitWithAll(event, args);
         }
       };
-      this._awaitWriteFinish(path8, awf.stabilityThreshold, event, awfEmit);
+      this._awaitWriteFinish(path9, awf.stabilityThreshold, event, awfEmit);
       return this;
     }
     if (event === EVENTS.CHANGE) {
-      const isThrottled = !this._throttle(EVENTS.CHANGE, path8, 50);
+      const isThrottled = !this._throttle(EVENTS.CHANGE, path9, 50);
       if (isThrottled)
         return this;
     }
     if (opts.alwaysStat && stats === void 0 && (event === EVENTS.ADD || event === EVENTS.ADD_DIR || event === EVENTS.CHANGE)) {
-      const fullPath = opts.cwd ? sysPath2.join(opts.cwd, path8) : path8;
+      const fullPath = opts.cwd ? sysPath2.join(opts.cwd, path9) : path9;
       let stats2;
       try {
         stats2 = await (0, import_promises3.stat)(fullPath);
@@ -8844,23 +8844,23 @@ var FSWatcher = class extends import_events.EventEmitter {
    * @param timeout duration of time to suppress duplicate actions
    * @returns tracking object or false if action should be suppressed
    */
-  _throttle(actionType, path8, timeout) {
+  _throttle(actionType, path9, timeout) {
     if (!this._throttled.has(actionType)) {
       this._throttled.set(actionType, /* @__PURE__ */ new Map());
     }
     const action = this._throttled.get(actionType);
     if (!action)
       throw new Error("invalid throttle");
-    const actionPath = action.get(path8);
+    const actionPath = action.get(path9);
     if (actionPath) {
       actionPath.count++;
       return false;
     }
     let timeoutObject;
     const clear = () => {
-      const item = action.get(path8);
+      const item = action.get(path9);
       const count = item ? item.count : 0;
-      action.delete(path8);
+      action.delete(path9);
       clearTimeout(timeoutObject);
       if (item)
         clearTimeout(item.timeoutObject);
@@ -8868,7 +8868,7 @@ var FSWatcher = class extends import_events.EventEmitter {
     };
     timeoutObject = setTimeout(clear, timeout);
     const thr = { timeoutObject, clear, count: 0 };
-    action.set(path8, thr);
+    action.set(path9, thr);
     return thr;
   }
   _incrReadyCount() {
@@ -8882,44 +8882,44 @@ var FSWatcher = class extends import_events.EventEmitter {
    * @param event
    * @param awfEmit Callback to be called when ready for event to be emitted.
    */
-  _awaitWriteFinish(path8, threshold, event, awfEmit) {
+  _awaitWriteFinish(path9, threshold, event, awfEmit) {
     const awf = this.options.awaitWriteFinish;
     if (typeof awf !== "object")
       return;
     const pollInterval = awf.pollInterval;
     let timeoutHandler;
-    let fullPath = path8;
-    if (this.options.cwd && !sysPath2.isAbsolute(path8)) {
-      fullPath = sysPath2.join(this.options.cwd, path8);
+    let fullPath = path9;
+    if (this.options.cwd && !sysPath2.isAbsolute(path9)) {
+      fullPath = sysPath2.join(this.options.cwd, path9);
     }
     const now = /* @__PURE__ */ new Date();
     const writes = this._pendingWrites;
     function awaitWriteFinishFn(prevStat) {
       (0, import_fs2.stat)(fullPath, (err, curStat) => {
-        if (err || !writes.has(path8)) {
+        if (err || !writes.has(path9)) {
           if (err && err.code !== "ENOENT")
             awfEmit(err);
           return;
         }
         const now2 = Number(/* @__PURE__ */ new Date());
         if (prevStat && curStat.size !== prevStat.size) {
-          writes.get(path8).lastChange = now2;
+          writes.get(path9).lastChange = now2;
         }
-        const pw = writes.get(path8);
+        const pw = writes.get(path9);
         const df = now2 - pw.lastChange;
         if (df >= threshold) {
-          writes.delete(path8);
+          writes.delete(path9);
           awfEmit(void 0, curStat);
         } else {
           timeoutHandler = setTimeout(awaitWriteFinishFn, pollInterval, curStat);
         }
       });
     }
-    if (!writes.has(path8)) {
-      writes.set(path8, {
+    if (!writes.has(path9)) {
+      writes.set(path9, {
         lastChange: now,
         cancelWait: () => {
-          writes.delete(path8);
+          writes.delete(path9);
           clearTimeout(timeoutHandler);
           return event;
         }
@@ -8930,8 +8930,8 @@ var FSWatcher = class extends import_events.EventEmitter {
   /**
    * Determines whether user has asked to ignore this path.
    */
-  _isIgnored(path8, stats) {
-    if (this.options.atomic && DOT_RE.test(path8))
+  _isIgnored(path9, stats) {
+    if (this.options.atomic && DOT_RE.test(path9))
       return true;
     if (!this._userIgnored) {
       const { cwd } = this.options;
@@ -8941,17 +8941,17 @@ var FSWatcher = class extends import_events.EventEmitter {
       const list = [...ignoredPaths.map(normalizeIgnored(cwd)), ...ignored];
       this._userIgnored = anymatch(list, void 0);
     }
-    return this._userIgnored(path8, stats);
+    return this._userIgnored(path9, stats);
   }
-  _isntIgnored(path8, stat4) {
-    return !this._isIgnored(path8, stat4);
+  _isntIgnored(path9, stat4) {
+    return !this._isIgnored(path9, stat4);
   }
   /**
    * Provides a set of common helpers and properties relating to symlink handling.
    * @param path file or directory pattern being watched
    */
-  _getWatchHelpers(path8) {
-    return new WatchHelper(path8, this.options.followSymlinks, this);
+  _getWatchHelpers(path9) {
+    return new WatchHelper(path9, this.options.followSymlinks, this);
   }
   // Directory helpers
   // -----------------
@@ -8983,63 +8983,63 @@ var FSWatcher = class extends import_events.EventEmitter {
    * @param item      base path of item/directory
    */
   _remove(directory, item, isDirectory2) {
-    const path8 = sysPath2.join(directory, item);
-    const fullPath = sysPath2.resolve(path8);
-    isDirectory2 = isDirectory2 != null ? isDirectory2 : this._watched.has(path8) || this._watched.has(fullPath);
-    if (!this._throttle("remove", path8, 100))
+    const path9 = sysPath2.join(directory, item);
+    const fullPath = sysPath2.resolve(path9);
+    isDirectory2 = isDirectory2 != null ? isDirectory2 : this._watched.has(path9) || this._watched.has(fullPath);
+    if (!this._throttle("remove", path9, 100))
       return;
     if (!isDirectory2 && this._watched.size === 1) {
       this.add(directory, item, true);
     }
-    const wp = this._getWatchedDir(path8);
+    const wp = this._getWatchedDir(path9);
     const nestedDirectoryChildren = wp.getChildren();
-    nestedDirectoryChildren.forEach((nested) => this._remove(path8, nested));
+    nestedDirectoryChildren.forEach((nested) => this._remove(path9, nested));
     const parent = this._getWatchedDir(directory);
     const wasTracked = parent.has(item);
     parent.remove(item);
     if (this._symlinkPaths.has(fullPath)) {
       this._symlinkPaths.delete(fullPath);
     }
-    let relPath = path8;
+    let relPath = path9;
     if (this.options.cwd)
-      relPath = sysPath2.relative(this.options.cwd, path8);
+      relPath = sysPath2.relative(this.options.cwd, path9);
     if (this.options.awaitWriteFinish && this._pendingWrites.has(relPath)) {
       const event = this._pendingWrites.get(relPath).cancelWait();
       if (event === EVENTS.ADD)
         return;
     }
-    this._watched.delete(path8);
+    this._watched.delete(path9);
     this._watched.delete(fullPath);
     const eventName = isDirectory2 ? EVENTS.UNLINK_DIR : EVENTS.UNLINK;
-    if (wasTracked && !this._isIgnored(path8))
-      this._emit(eventName, path8);
-    this._closePath(path8);
+    if (wasTracked && !this._isIgnored(path9))
+      this._emit(eventName, path9);
+    this._closePath(path9);
   }
   /**
    * Closes all watchers for a path
    */
-  _closePath(path8) {
-    this._closeFile(path8);
-    const dir = sysPath2.dirname(path8);
-    this._getWatchedDir(dir).remove(sysPath2.basename(path8));
+  _closePath(path9) {
+    this._closeFile(path9);
+    const dir = sysPath2.dirname(path9);
+    this._getWatchedDir(dir).remove(sysPath2.basename(path9));
   }
   /**
    * Closes only file-specific watchers
    */
-  _closeFile(path8) {
-    const closers = this._closers.get(path8);
+  _closeFile(path9) {
+    const closers = this._closers.get(path9);
     if (!closers)
       return;
     closers.forEach((closer) => closer());
-    this._closers.delete(path8);
+    this._closers.delete(path9);
   }
-  _addPathCloser(path8, closer) {
+  _addPathCloser(path9, closer) {
     if (!closer)
       return;
-    let list = this._closers.get(path8);
+    let list = this._closers.get(path9);
     if (!list) {
       list = [];
-      this._closers.set(path8, list);
+      this._closers.set(path9, list);
     }
     list.push(closer);
   }
@@ -9061,12 +9061,6 @@ var FSWatcher = class extends import_events.EventEmitter {
     return stream;
   }
 };
-function watch(paths, options = {}) {
-  const watcher = new FSWatcher(options);
-  watcher.add(paths);
-  return watcher;
-}
-var esm_default = { watch, FSWatcher };
 
 // packages/core/dist/constants.js
 var ITEM_TYPES = ["epic", "story", "task", "bug", "subtask"];
@@ -9083,6 +9077,9 @@ var CADENCES = ["daily", "weekly", "monthly", "quarterly", "none"];
 var LINK_TYPES = ["url", "file", "folder", "item", "outlook", "note"];
 var SYNC_STATES = ["never", "pending", "pushed", "drifted"];
 var DONE_STATUSES = ["done", "disregard"];
+function isClosed(status) {
+  return DONE_STATUSES.includes(status);
+}
 var UMBRELLA_LABEL = "umbrella";
 var TRANSITIONS = {
   todo: ["in_progress", "blocked", "done", "disregard"],
@@ -9142,7 +9139,7 @@ var PROJECT_FRONTMATTER_ORDER = [
 // packages/core/dist/vault.js
 var import_node_async_hooks = require("node:async_hooks");
 var import_node_fs5 = require("node:fs");
-var import_node_path6 = __toESM(require("node:path"), 1);
+var import_node_path7 = __toESM(require("node:path"), 1);
 var import_node_child_process = require("node:child_process");
 var import_node_util = require("node:util");
 
@@ -9234,7 +9231,14 @@ function diffLines(before, after) {
   const b = beforeLines.slice(start, beforeLines.length - end);
   const a = afterLines.slice(start, afterLines.length - end);
   if (b.length * a.length > MAX_DP_CELLS) {
-    return { added: a.length, removed: b.length, lines: [], truncated: true };
+    return {
+      added: a.length,
+      removed: b.length,
+      lines: [],
+      truncated: true,
+      before: b.join("\n"),
+      after: a.join("\n")
+    };
   }
   const lines = lcsDiff(b, a);
   const added = lines.filter((l) => l.op === "add").length;
@@ -9320,8 +9324,8 @@ function parseRawLog(stdout) {
   }
   return out;
 }
-function splitItemPath(path8) {
-  const m = /^((?:[^]*?\/)??)((?:\.trash\/)?items\/[^/]+\.md)$/.exec(path8);
+function splitItemPath(path9) {
+  const m = /^((?:[^]*?\/)??)((?:\.trash\/)?items\/[^/]+\.md)$/.exec(path9);
   return m ? { folder: m[1], file: m[2] } : void 0;
 }
 function parseBlobBatch(bytes) {
@@ -9351,9 +9355,9 @@ function itemIdOf(text) {
     return void 0;
   }
 }
-function likeliestFirst(path8, changes) {
+function likeliestFirst(path9, changes) {
   const keyOf = (p) => keyFromPath(splitItemPath(p)?.file ?? p).key ?? "";
-  const key = keyOf(path8);
+  const key = keyOf(path9);
   const number4 = key.slice(key.lastIndexOf("-"));
   const rank = (change) => {
     const other = keyOf(change.path);
@@ -9503,12 +9507,13 @@ function diffFrontmatter(before, after, order) {
     }
     if (HIDDEN_FIELDS.has(field))
       continue;
-    const items = Array.isArray(b) && Array.isArray(a) ? diffArray(field, b, a) : void 0;
+    const [from, to] = [b ?? [], a ?? []];
+    const items = (Array.isArray(b) || Array.isArray(a)) && Array.isArray(from) && Array.isArray(to) ? diffArray(field, from, to) : void 0;
     out.push({ field, before: renderValue(b), after: renderValue(a), ...items ? { items } : {} });
   }
   return out;
 }
-function parseGitLog(stdout, toVaultPath = (path8) => path8) {
+function parseGitLog(stdout, toVaultPath = (path9) => path9) {
   const parts = stdout.split("\0");
   const entries = [];
   const raw = [];
@@ -9535,7 +9540,7 @@ function parseGitLog(stdout, toVaultPath = (path8) => path8) {
   }
   return entries.map((entry, n) => ({
     ...entry,
-    files: parseDiff(raw[n] ?? "", (path8) => toVaultPath(path8, entry.hash))
+    files: parseDiff(raw[n] ?? "", (path9) => toVaultPath(path9, entry.hash))
   }));
 }
 function parseDiff(patch, toVaultPath) {
@@ -9623,7 +9628,7 @@ function parseFileBlock(block, toVaultPath) {
   const located = (p) => p ? toVaultPath(p) : p;
   const fromPath = located(isRename ? renameFrom : isCopy ? copyFrom : minusPath);
   const toPath = located(isRename ? renameTo : isCopy ? copyTo : plusPath);
-  const path8 = toPath || fromPath || located(headerPath(lines[0])) || "";
+  const path9 = toPath || fromPath || located(headerPath(lines[0])) || "";
   let kind = "modified";
   if (isNew || isCopy)
     kind = "added";
@@ -9639,10 +9644,10 @@ function parseFileBlock(block, toVaultPath) {
     else
       kind = "renamed";
   }
-  const { subject, key: pathKey } = keyFromPath(path8);
+  const { subject, key: pathKey } = keyFromPath(path9);
   const base = {
     kind,
-    path: path8,
+    path: path9,
     ...isRename || isCopy || fromPath && toPath && fromPath !== toPath ? { fromPath } : {},
     subject,
     ...pathKey ? { key: pathKey } : {},
@@ -9719,6 +9724,56 @@ function parseFileBlock(block, toVaultPath) {
 }
 function noteTitle(body) {
   return body.split("\n").map((line) => line.trim()).find((line) => line && !line.startsWith("```")) || void 0;
+}
+
+// packages/core/dist/link-filter.js
+var LINK_TARGETS_MAX = 500;
+function linkFilter(filter) {
+  const targets = filter.linkTargets ?? (filter.linkTarget === void 0 ? void 0 : [filter.linkTarget]);
+  if (targets === void 0 && filter.linkLabel === void 0)
+    return void 0;
+  const exact = filter.linkMatch === "exact";
+  const needle = (value) => value.trim().toLowerCase();
+  const stored = exact ? needle : (value) => value.toLowerCase();
+  const entries = /* @__PURE__ */ new Map();
+  for (const target of targets ?? []) {
+    if (!entries.has(needle(target)))
+      entries.set(needle(target), target);
+  }
+  const label = filter.linkLabel === void 0 ? void 0 : needle(filter.linkLabel);
+  const labelHolds = (link) => {
+    if (label === void 0)
+      return true;
+    const value = stored(link.label ?? "");
+    return exact ? value === label : value.includes(label);
+  };
+  const entriesMatching = (target, among) => {
+    const value = stored(target);
+    if (exact)
+      return among.has(value) ? [value] : [];
+    return [...among.keys()].filter((entry) => value.includes(entry));
+  };
+  const linkMatches = (link) => labelHolds(link) && (targets === void 0 || entriesMatching(link.target, entries).length > 0);
+  return {
+    matches: (item) => item.links.some(linkMatches),
+    /** The targets of the item's matching links, as stored, each once. */
+    matchedTargets: (item) => [...new Set(item.links.filter(linkMatches).map((l) => l.target))],
+    /** The entries no link on `items` matches, as the caller wrote them. */
+    unmatched(items) {
+      const left = new Map(entries);
+      for (const item of items) {
+        if (left.size === 0)
+          break;
+        for (const link of item.links) {
+          if (!labelHolds(link))
+            continue;
+          for (const entry of entriesMatching(link.target, left))
+            left.delete(entry);
+        }
+      }
+      return [...left.values()];
+    }
+  };
 }
 
 // packages/core/dist/links.js
@@ -10885,10 +10940,10 @@ function mergeDefs(...defs) {
 function cloneDef(schema) {
   return mergeDefs(schema._zod.def);
 }
-function getElementAtPath(obj, path8) {
-  if (!path8)
+function getElementAtPath(obj, path9) {
+  if (!path9)
     return obj;
-  return path8.reduce((acc, key) => acc?.[key], obj);
+  return path9.reduce((acc, key) => acc?.[key], obj);
 }
 function promiseAllObject(promisesObj) {
   const keys = Object.keys(promisesObj);
@@ -11228,11 +11283,11 @@ function explicitlyAborted(x, startIndex = 0) {
   }
   return false;
 }
-function prefixIssues(path8, issues) {
+function prefixIssues(path9, issues) {
   return issues.map((iss) => {
     var _a3;
     (_a3 = iss).path ?? (_a3.path = []);
-    iss.path.unshift(path8);
+    iss.path.unshift(path9);
     return iss;
   });
 }
@@ -11694,16 +11749,16 @@ function flattenError(error2, mapper = (issue2) => issue2.message) {
 }
 function formatError(error2, mapper = (issue2) => issue2.message) {
   const fieldErrors = { _errors: [] };
-  const processError = (error3, path8 = []) => {
+  const processError = (error3, path9 = []) => {
     for (const issue2 of error3.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path8, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path9, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path9, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path9, ...issue2.path]);
       } else {
-        const fullpath = [...path8, ...issue2.path];
+        const fullpath = [...path9, ...issue2.path];
         if (fullpath.length === 0) {
           fieldErrors._errors.push(mapper(issue2));
         } else {
@@ -11742,17 +11797,17 @@ function formatError(error2, mapper = (issue2) => issue2.message) {
 }
 function treeifyError(error2, mapper = (issue2) => issue2.message) {
   const result = { errors: [] };
-  const processError = (error3, path8 = []) => {
+  const processError = (error3, path9 = []) => {
     var _a3;
     for (const issue2 of error3.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path8, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path9, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path9, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path9, ...issue2.path]);
       } else {
-        const fullpath = [...path8, ...issue2.path];
+        const fullpath = [...path9, ...issue2.path];
         if (fullpath.length === 0) {
           result.errors.push(mapper(issue2));
           continue;
@@ -11791,8 +11846,8 @@ function treeifyError(error2, mapper = (issue2) => issue2.message) {
 }
 function toDotPath(_path) {
   const segs = [];
-  const path8 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
-  for (const seg of path8) {
+  const path9 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
+  for (const seg of path9) {
     if (typeof seg === "number")
       segs.push(`[${seg}]`);
     else if (typeof seg === "symbol")
@@ -21494,13 +21549,13 @@ function resolveRef(ref, ctx) {
   if (!ref.startsWith("#")) {
     throw new Error("External $ref is not supported, only local refs (#/...) are allowed");
   }
-  const path8 = ref.slice(1).split("/").filter(Boolean);
-  if (path8.length === 0) {
+  const path9 = ref.slice(1).split("/").filter(Boolean);
+  if (path9.length === 0) {
     return ctx.rootSchema;
   }
   const defsKey = ctx.version === "draft-2020-12" ? "$defs" : "definitions";
-  if (path8[0] === defsKey) {
-    const key = path8[1] === void 0 ? void 0 : decodeJSONPointerSegment(path8[1]);
+  if (path9[0] === defsKey) {
+    const key = path9[1] === void 0 ? void 0 : decodeJSONPointerSegment(path9[1]);
     if (!key || !ctx.defs[key]) {
       throw new Error(`Reference not found: ${ref}`);
     }
@@ -22629,12 +22684,20 @@ var ItemFilter = external_exports.object({
    * get the whole vault back and act on every item in it.
    */
   linkTarget: external_exports.string().refine((s) => s.trim() !== "", "linkTarget is blank; leave it out to list without a link filter").optional().describe("A link's target \u2014 a URL, path, item key or note \u2014 matched case-insensitively, as a substring unless linkMatch is 'exact'. Finds the items behind a PR URL in one call. A blank value is an error."),
-  linkLabel: external_exports.string().refine((s) => s.trim() !== "", "linkLabel is blank; leave it out to list without a link filter").optional().describe("A link's label, such as 'PR #12', matched case-insensitively, as a substring unless linkMatch is 'exact'. With linkTarget too, both must hold on the same link. A blank value is an error."),
-  linkMatch: external_exports.enum(["substring", "exact"]).default("substring").describe("How linkTarget and linkLabel match. 'substring' (the default) lets 'PR #1' find 'PR #12'; 'exact' compares the whole value, trimmed and case-insensitively. Ignored without a link filter."),
+  // An empty list is refused for the same reason: "none of my links" is not
+  // "every item".
+  linkTargets: external_exports.array(external_exports.string()).min(1, "the list is empty; leave linkTargets out to list without a link filter").max(LINK_TARGETS_MAX, `at most ${LINK_TARGETS_MAX} entries in one call; split the list`).superRefine((entries, ctx) => {
+    const blank = entries.findIndex((entry) => entry.trim() === "");
+    if (blank === -1)
+      return;
+    ctx.addIssue({ code: "custom", message: `entry ${blank + 1} of ${entries.length} is blank` });
+  }).optional().describe(`Several link targets, 1-${LINK_TARGETS_MAX}: finds items with a link matching any of them, each matched as linkTarget is. Pass this or linkTarget, not both. A blank entry is an error.`),
+  linkLabel: external_exports.string().refine((s) => s.trim() !== "", "linkLabel is blank; leave it out to list without a link filter").optional().describe("A link's label, such as 'PR #12', matched case-insensitively, as a substring unless linkMatch is 'exact'. With linkTarget or linkTargets too, both must hold on the same link. A blank value is an error."),
+  linkMatch: external_exports.enum(["substring", "exact"]).default("substring").describe("How linkTarget, each entry of linkTargets, and linkLabel match. 'substring' (the default) lets 'PR #1' find 'PR #12'; 'exact' compares the whole value, trimmed and case-insensitively. Ignored without a link filter."),
   sort: external_exports.enum(["work", "rank"]).default("work").describe("'work' orders by urgency (overdue, due date, priority) \u2014 right for a backlog. 'rank' honours the manual order set by dragging \u2014 right for a board column. Ranks are per project, so a 'rank' listing across several projects groups them in sidebar order and orders each group by rank."),
   limit: external_exports.number().int().min(1).max(500).default(100),
   offset: anyInteger().min(0).default(0)
-}).strict();
+}).strict().refine((f) => f.linkTarget === void 0 || f.linkTargets === void 0, "Pass linkTarget for one target or linkTargets for several, not both.");
 
 // packages/core/dist/undo-log.js
 var import_node_fs3 = require("node:fs");
@@ -22744,6 +22807,7 @@ async function editedSince(filePath, text) {
 // packages/core/dist/write-lock.js
 var import_node_crypto2 = require("node:crypto");
 var import_node_fs4 = require("node:fs");
+var import_node_path6 = __toESM(require("node:path"), 1);
 var WRITE_LOCK_DIR = ".write-lock";
 var WRITE_LOCK_STALE_MS = 15e3;
 var WRITE_LOCK_HEARTBEAT_MS = 5e3;
@@ -22756,7 +22820,17 @@ var WriteLockTimeoutError = class extends Error {
     this.name = "WriteLockTimeoutError";
   }
 };
+var WriteLockDeniedError = class extends Error {
+  code;
+  constructor(lockPath, cause, lockSeen) {
+    const folder = import_node_path6.default.dirname(lockPath);
+    super(`This write was not made, because its lock, ${lockPath}, could not be created (${cause.code}). ` + (lockSeen ? `Either the vault folder ${folder} cannot be written to, or another program is keeping the last lock from being removed.` : `The vault folder ${folder} cannot be written to: check its permissions.`), { cause });
+    this.name = "WriteLockDeniedError";
+    this.code = cause.code ?? "";
+  }
+};
 var MKDIR_ERROR_RETRIES = 3;
+var LOCK_REMOVAL_WAIT_MS = 5e3;
 var RELEASE_RETRY_DELAYS_MS = [10, 40, 100];
 var sleep = (ms) => new Promise((resolve3) => setTimeout(resolve3, ms));
 async function acquireWriteLock(lockPath, opts = {}) {
@@ -22765,6 +22839,10 @@ async function acquireWriteLock(lockPath, opts = {}) {
   const heartbeatMs = opts.heartbeatMs ?? Math.min(WRITE_LOCK_HEARTBEAT_MS, Math.floor(staleMs / 3));
   const deadline = Date.now() + waitMs;
   let mkdirErrors = 0;
+  let firstErrorAt = 0;
+  let lockSeen = false;
+  let breakRefusals = 0;
+  let firstRefusalAt = 0;
   for (let attempt = 0; ; attempt++) {
     try {
       await import_node_fs4.promises.mkdir(lockPath);
@@ -22773,16 +22851,39 @@ async function acquireWriteLock(lockPath, opts = {}) {
     } catch (err) {
       const code = err.code;
       if (code !== "EEXIST") {
-        const busy = isPermissionError(err) && mkdirErrors < MKDIR_ERROR_RETRIES;
-        if (!busy)
+        if (hasCode(err, "EROFS"))
+          throw new WriteLockDeniedError(lockPath, err, false);
+        if (!isPermissionError(err))
           throw err;
+        breakRefusals = 0;
+        if (mkdirErrors === 0)
+          firstErrorAt = Date.now();
         mkdirErrors += 1;
-        await sleep(10 * 2 ** mkdirErrors);
+        lockSeen ||= await lockIsThere(lockPath);
+        if (mkdirErrors > MKDIR_ERROR_RETRIES) {
+          if (!lockSeen || Date.now() - firstErrorAt >= LOCK_REMOVAL_WAIT_MS) {
+            throw new WriteLockDeniedError(lockPath, err, lockSeen);
+          }
+          if (Date.now() >= deadline)
+            throw new WriteLockTimeoutError(lockPath, waitMs);
+        }
+        await sleep(Math.min(100, 10 * 2 ** mkdirErrors));
         continue;
       }
       mkdirErrors = 0;
+      lockSeen = true;
     }
     const outcome = await breakIfStale(lockPath, staleMs);
+    if (typeof outcome === "object") {
+      if (breakRefusals === 0)
+        firstRefusalAt = Date.now();
+      breakRefusals += 1;
+      if (breakRefusals > MKDIR_ERROR_RETRIES && Date.now() - firstRefusalAt >= LOCK_REMOVAL_WAIT_MS) {
+        throw new WriteLockDeniedError(lockPath, outcome.refused, true);
+      }
+    } else {
+      breakRefusals = 0;
+    }
     if (Date.now() >= deadline)
       throw new WriteLockTimeoutError(lockPath, waitMs);
     if (outcome === "broken") {
@@ -22790,6 +22891,14 @@ async function acquireWriteLock(lockPath, opts = {}) {
       continue;
     }
     await sleep(5 + Math.random() * Math.min(100, 5 * 2 ** Math.min(attempt, 5)));
+  }
+}
+async function lockIsThere(lockPath) {
+  try {
+    await import_node_fs4.promises.stat(lockPath);
+    return true;
+  } catch (err) {
+    return isPermissionError(err);
   }
 }
 function holdWithHeartbeat(lockPath, ino, heartbeatMs) {
@@ -22858,7 +22967,9 @@ async function breakIfStale(lockPath, staleMs) {
   const aside = `${lockPath}.stale-${process.pid}-${(0, import_node_crypto2.randomUUID)().slice(0, 8)}`;
   try {
     await import_node_fs4.promises.rename(lockPath, aside);
-  } catch {
+  } catch (err) {
+    if (isPermissionError(err) || hasCode(err, "EROFS"))
+      return { refused: err };
     return "held";
   }
   const moved = await import_node_fs4.promises.stat(aside, { bigint: true }).catch(() => void 0);
@@ -22902,6 +23013,27 @@ var HISTORY_CONFIG = [
   ...["-c", "log.showRoot=true"],
   ...["-c", "diff.relative=false"]
 ];
+var PATCH_LIMIT_MB = 32;
+var PATCH_CONTEXT = [1e6, 1e3];
+function gitStderr(err) {
+  const { stderr } = err ?? {};
+  return (stderr ?? "").toString().replace(/\r\n/g, "\n");
+}
+async function isFolder(p) {
+  try {
+    return (await import_node_fs5.promises.stat(p)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+async function isAbsent(p) {
+  try {
+    await import_node_fs5.promises.lstat(p);
+    return false;
+  } catch (err) {
+    return hasErrorCode(err, "ENOENT");
+  }
+}
 var ID_BATCH = 100;
 var Vault = class _Vault {
   root;
@@ -22932,33 +23064,33 @@ var Vault = class _Vault {
   /** Resolved when activeWrites drops to 0; load() waits on it. */
   writesIdle;
   constructor(root, options = {}) {
-    this.root = import_node_path6.default.resolve(root);
+    this.root = import_node_path7.default.resolve(root);
     this.options = options;
   }
   // ---------------------------------------------------------------- paths
   get itemsDir() {
-    return import_node_path6.default.join(this.root, "items");
+    return import_node_path7.default.join(this.root, "items");
   }
   get projectsDir() {
-    return import_node_path6.default.join(this.root, "projects");
+    return import_node_path7.default.join(this.root, "projects");
   }
   get attachmentsDir() {
-    return import_node_path6.default.join(this.root, "attachments");
+    return import_node_path7.default.join(this.root, "attachments");
   }
   get countersPath() {
-    return import_node_path6.default.join(this.root, ".counters.json");
+    return import_node_path7.default.join(this.root, ".counters.json");
   }
   itemPath(key) {
-    return import_node_path6.default.join(this.itemsDir, `${key}.md`);
+    return import_node_path7.default.join(this.itemsDir, `${key}.md`);
   }
   projectPath(key) {
-    return import_node_path6.default.join(this.projectsDir, `${key}.md`);
+    return import_node_path7.default.join(this.projectsDir, `${key}.md`);
   }
   attachmentDir(key) {
-    return import_node_path6.default.join(this.attachmentsDir, key);
+    return import_node_path7.default.join(this.attachmentsDir, key);
   }
   get trashDir() {
-    return import_node_path6.default.join(this.root, ".trash");
+    return import_node_path7.default.join(this.root, ".trash");
   }
   /**
    * Items and projects are trashed into separate folders. A project trashed
@@ -22966,26 +23098,26 @@ var Vault = class _Vault {
    * item key "ACME-2026" to anything parsing those filenames.
    */
   get itemTrashDir() {
-    return import_node_path6.default.join(this.trashDir, "items");
+    return import_node_path7.default.join(this.trashDir, "items");
   }
   get projectTrashDir() {
-    return import_node_path6.default.join(this.trashDir, "projects");
+    return import_node_path7.default.join(this.trashDir, "projects");
   }
   get scratchDir() {
-    return import_node_path6.default.join(this.root, SCRATCH_DIR);
+    return import_node_path7.default.join(this.root, SCRATCH_DIR);
   }
   get scratchTrashDir() {
-    return import_node_path6.default.join(this.trashDir, SCRATCH_DIR);
+    return import_node_path7.default.join(this.trashDir, SCRATCH_DIR);
   }
   scratchPath(id) {
-    return import_node_path6.default.join(this.scratchDir, `${id}.md`);
+    return import_node_path7.default.join(this.scratchDir, `${id}.md`);
   }
   /**
    * Absolute path for a stored attachment. Accepts either separator, so
    * attachments written by an older build — or on another OS — still resolve.
    */
   resolveAttachment(storedPath) {
-    return import_node_path6.default.resolve(this.root, fromPosixPath(toPosixPath(storedPath)));
+    return import_node_path7.default.resolve(this.root, fromPosixPath(toPosixPath(storedPath)));
   }
   // --------------------------------------------------------------- loading
   static async init(root, options = {}) {
@@ -23098,11 +23230,13 @@ var Vault = class _Vault {
    * them, so what is on disk then is the answer.
    * Items are re-read by key; projects, which are few, all at once.
    *
-   * If the lock cannot be had (another process holds it past the wait, or the
-   * root is read-only), the read stays as it was swapped in: what a plain
+   * If the lock cannot be had (the wait for it runs out, or the root is
+   * read-only), the read stays as it was swapped in: what a plain
    * load() would leave, and the next load() reads them again. That is returned
    * as a notice for load() to pass on, since the caller may have waited 30 s
-   * for it. Only those two failures are taken this way (TV-90): freshWrite
+   * for it. A wait that ran out does not say why: one process may have held the
+   * lock throughout, or several in turn, so the notice does not either.
+   * Only those two failures are taken this way (TV-90): freshWrite
    * reports the lock timeout as a VaultError, and a permission error can only
    * be the lock's mkdir, since the reads inside report theirs or skip the
    * file. Anything else is a bug or a broken vault, and load() rejects with it.
@@ -23121,7 +23255,7 @@ var Vault = class _Vault {
       const code = ["EPERM", "EACCES", "EROFS"].find((c) => hasErrorCode(err, c));
       if (!code && !(err instanceof VaultError))
         throw err;
-      const why = code ? `it could not be created: ${code}` : "another process kept it for the whole wait";
+      const why = code ? `it could not be created: ${code}` : "the wait for it ran out";
       const what = [itemKeys.length ? `${itemKeys.length} item(s)` : "", projects ? "the projects" : ""];
       return `${WRITE_LOCK_DIR}: could not take the write lock (${why}), so ${what.filter(Boolean).join(" and ")} written during this load may be out of date until the next one`;
     }
@@ -23193,7 +23327,7 @@ var Vault = class _Vault {
       read.errors.push(`${folder}: the folder could not be listed, so ${left}: ${reason}`);
     }
     for (const file2 of found.files) {
-      const where = import_node_path6.default.join(folder, file2.name);
+      const where = import_node_path7.default.join(folder, file2.name);
       if ("error" in file2) {
         read.errors.push(`${where}: ${formatZodError(file2.error)}`);
         if (folder === "items")
@@ -23265,7 +23399,7 @@ var Vault = class _Vault {
       this.writeStarted();
       let release2;
       try {
-        release2 = await acquireWriteLock(import_node_path6.default.join(this.root, WRITE_LOCK_DIR));
+        release2 = await acquireWriteLock(import_node_path7.default.join(this.root, WRITE_LOCK_DIR));
       } catch (err) {
         this.writeEnded();
         if (err instanceof WriteLockTimeoutError)
@@ -23455,16 +23589,39 @@ var Vault = class _Vault {
     const prefix = key.split("-")[0];
     return [...this.items.keys()].find((k) => k.startsWith(prefix));
   }
+  /**
+   * One page of the items a filter matches, and how many match in all.
+   *
+   * `unmatchedLinkTargets` is there only when `linkTargets` was passed: the
+   * entries that found nothing. It is worked out over every match rather than
+   * the page, so an item on page 2 does not make its link look unmatched. An
+   * entry whose item another filter left out is in it too.
+   */
   listItems(filterInput = {}) {
-    this.assertLoaded();
     const filter = ItemFilter.parse(filterInput);
+    const { matched, byLink } = this.sortedMatches(filter);
+    return {
+      total: matched.length,
+      items: matched.slice(filter.offset, filter.offset + filter.limit),
+      ...byLink && filter.linkTargets ? { unmatchedLinkTargets: byLink.unmatched(matched) } : {}
+    };
+  }
+  /**
+   * Every item a filter matches, in the same order as `listItems` but with no
+   * page size. It filters and sorts once, where reading page after page does
+   * both again for each one (TV-104). The array is the caller's to change.
+   */
+  listEveryItem(filterInput = {}) {
+    return this.sortedMatches(ItemFilter.parse(filterInput)).matched;
+  }
+  /** What `listItems` and `listEveryItem` share: every match, in order, in a new array. */
+  sortedMatches(filter) {
+    this.assertLoaded();
     const statuses = filter.status ? new Set(Array.isArray(filter.status) ? filter.status : [filter.status]) : void 0;
     const text = filter.text?.toLowerCase();
     const reporter = filter.reporter?.trim().toLowerCase();
     const assignee = filter.assignee?.trim().toLowerCase();
-    const linkTarget = filter.linkTarget?.trim().toLowerCase();
-    const linkLabel = filter.linkLabel?.trim().toLowerCase();
-    const linkMatches = filter.linkMatch === "exact" ? (value, needle) => value.trim().toLowerCase() === needle : (value, needle) => value.toLowerCase().includes(needle);
+    const byLink = linkFilter(filter);
     const readiness = filter.ready ? this.readinessContext() : void 0;
     const matched = [...this.items.values()].filter((item) => {
       if (filter.project && item.project !== filter.project)
@@ -23499,9 +23656,8 @@ var Vault = class _Vault {
         return false;
       if (filter.startAfter && (!item.startDate || item.startDate < filter.startAfter))
         return false;
-      if ((linkTarget || linkLabel) && !item.links.some((link) => (!linkTarget || linkMatches(link.target, linkTarget)) && (!linkLabel || linkMatches(link.label ?? "", linkLabel)))) {
+      if (byLink && !byLink.matches(item))
         return false;
-      }
       if (text) {
         const haystack = [
           item.summary,
@@ -23530,10 +23686,7 @@ var Vault = class _Vault {
     } else {
       matched.sort(sortByWorkOrder);
     }
-    return {
-      total: matched.length,
-      items: matched.slice(filter.offset, filter.offset + filter.limit)
-    };
+    return { matched, byLink };
   }
   /** Direct children of an item — stories under an epic, subtasks under a task. */
   children(key) {
@@ -23741,12 +23894,13 @@ var Vault = class _Vault {
     });
   }
   /**
-   * The refusal for an exclusive create of a project file that found one
-   * already there (TV-87). Under the write lock the index was just re-read, so
-   * a file that parses would normally have been caught before the write. One
-   * that is here anyway failed to parse, and so appears in no view, or
-   * declares another key than its filename, and is indexed under that one
-   * (TV-92), or was written a moment ago by a build that takes no lock.
+   * The refusal for an exclusive create of a project file, or a restore of a
+   * trashed one (TV-130), that found one already there (TV-87). Under the
+   * write lock the index was just re-read, so a file that parses would normally
+   * have been caught before the write. One that is here anyway failed to parse,
+   * and so appears in no view, or declares another key than its filename, and is
+   * indexed under that one (TV-92), or was written a moment ago by a build that
+   * takes no lock.
    * "Project OPS already exists" would send the user looking for a project
    * they cannot find in the first two cases, so those name the file instead.
    */
@@ -24380,7 +24534,7 @@ var Vault = class _Vault {
       throw notWritable(key, own2);
     this.getItem(key);
     const copy = opts.copy ?? true;
-    const absSource = import_node_path6.default.resolve(sourcePath);
+    const absSource = import_node_path7.default.resolve(sourcePath);
     let stat4;
     try {
       stat4 = await import_node_fs5.promises.stat(absSource);
@@ -24393,21 +24547,21 @@ var Vault = class _Vault {
     if (copy) {
       const syncedRoot = syncedRootFor(absSource, this.options.syncedRoots ?? []);
       if (syncedRoot) {
-        throw new VaultError(`${import_node_path6.default.basename(absSource)} is inside a synced folder (${syncedRoot}), where it already has one authoritative version. Copying it into the vault would create a second one that diverges \u2014 attach it without copying to link it where it lives.`);
+        throw new VaultError(`${import_node_path7.default.basename(absSource)} is inside a synced folder (${syncedRoot}), where it already has one authoritative version. Copying it into the vault would create a second one that diverges \u2014 attach it without copying to link it where it lives.`);
       }
     }
     if (!copy) {
       return this.addLink(key, {
         type: "file",
         target: absSource,
-        label: opts.title ?? import_node_path6.default.basename(absSource)
+        label: opts.title ?? import_node_path7.default.basename(absSource)
       });
     }
     const destDir = this.attachmentDir(key);
     await import_node_fs5.promises.mkdir(destDir, { recursive: true });
-    const destPath = import_node_path6.default.join(destDir, import_node_path6.default.basename(absSource));
+    const destPath = import_node_path7.default.join(destDir, import_node_path7.default.basename(absSource));
     await import_node_fs5.promises.copyFile(absSource, destPath);
-    const relative3 = toPosixPath(import_node_path6.default.relative(this.root, destPath));
+    const relative3 = toPosixPath(import_node_path7.default.relative(this.root, destPath));
     return this.freshWrite([key], async () => {
       const [unread] = this.unreadAmong([key]);
       if (unread) {
@@ -24422,13 +24576,13 @@ var Vault = class _Vault {
           {
             ...replaced,
             path: relative3,
-            title: opts.title ?? import_node_path6.default.basename(absSource),
+            title: opts.title ?? import_node_path7.default.basename(absSource),
             bytes: stat4.size,
             addedAt: nowIso()
           }
         ],
         updated: nowIso()
-      }, `Attach ${import_node_path6.default.basename(absSource)} to ${key}`);
+      }, `Attach ${import_node_path7.default.basename(absSource)} to ${key}`);
     });
   }
   /**
@@ -24552,12 +24706,12 @@ var Vault = class _Vault {
     const stamp = nowIso().replace(/[:.]/g, "-");
     const danglingBacklinks = this.backlinks(item.key).map((i) => i.key);
     const trashName = `${item.key}-${stamp}.md`;
-    await import_node_fs5.promises.rename(this.itemPath(item.key), import_node_path6.default.join(this.itemTrashDir, trashName));
+    await import_node_fs5.promises.rename(this.itemPath(item.key), import_node_path7.default.join(this.itemTrashDir, trashName));
     let attachmentsTrashedTo;
     const attachDir = this.attachmentDir(item.key);
     if (await pathExists(attachDir)) {
       const dirName = `${item.key}-${stamp}-attachments`;
-      await import_node_fs5.promises.rename(attachDir, import_node_path6.default.join(this.itemTrashDir, dirName));
+      await import_node_fs5.promises.rename(attachDir, import_node_path7.default.join(this.itemTrashDir, dirName));
       attachmentsTrashedTo = `.trash/items/${dirName}`;
     }
     this.items.delete(item.key);
@@ -24584,7 +24738,7 @@ var Vault = class _Vault {
         continue;
       let summary;
       try {
-        const raw = await import_node_fs5.promises.readFile(import_node_path6.default.join(this.itemTrashDir, file2), "utf8");
+        const raw = await import_node_fs5.promises.readFile(import_node_path7.default.join(this.itemTrashDir, file2), "utf8");
         const { data } = parseFrontmatter(raw);
         const value = data.summary;
         if (typeof value === "string")
@@ -24607,7 +24761,7 @@ var Vault = class _Vault {
       if (file2.includes("/") || file2.includes("\\") || file2.includes("..")) {
         throw new VaultError(`Expected a filename from listTrash(), got a path: ${file2}`);
       }
-      const source = import_node_path6.default.join(this.itemTrashDir, file2);
+      const source = import_node_path7.default.join(this.itemTrashDir, file2);
       let raw;
       try {
         raw = await import_node_fs5.promises.readFile(source, "utf8");
@@ -24640,7 +24794,7 @@ var Vault = class _Vault {
       }
       await import_node_fs5.promises.rename(source, this.itemPath(frontmatter.key));
       const stamp = file2.slice(frontmatter.key.length + 1, -3);
-      const attachSource = import_node_path6.default.join(this.itemTrashDir, `${frontmatter.key}-${stamp}-attachments`);
+      const attachSource = import_node_path7.default.join(this.itemTrashDir, `${frontmatter.key}-${stamp}-attachments`);
       if (await pathExists(attachSource)) {
         await import_node_fs5.promises.rename(attachSource, this.attachmentDir(frontmatter.key));
       }
@@ -24689,13 +24843,13 @@ var Vault = class _Vault {
     for (const entry of entries) {
       if (!entry.endsWith(".md"))
         continue;
-      const filePath = import_node_path6.default.join(this.scratchDir, entry);
+      const filePath = import_node_path7.default.join(this.scratchDir, entry);
       try {
         notes.push(parseScratch(await import_node_fs5.promises.readFile(filePath, "utf8"), entry.slice(0, -3)));
       } catch (err) {
         if (hasErrorCode(err, "ENOENT"))
           continue;
-        errors.push(`${toPosixPath(import_node_path6.default.relative(this.root, filePath))}: ${formatZodError(err)}`);
+        errors.push(`${toPosixPath(import_node_path7.default.relative(this.root, filePath))}: ${formatZodError(err)}`);
       }
     }
     notes.sort((a, b) => b.created.localeCompare(a.created) || a.id.localeCompare(b.id));
@@ -24816,7 +24970,7 @@ ${text}
     const file2 = `${id}-${stamp}.md`;
     await import_node_fs5.promises.mkdir(this.scratchTrashDir, { recursive: true });
     try {
-      await import_node_fs5.promises.rename(this.scratchPath(id), import_node_path6.default.join(this.scratchTrashDir, file2));
+      await import_node_fs5.promises.rename(this.scratchPath(id), import_node_path7.default.join(this.scratchTrashDir, file2));
     } catch (err) {
       if (hasErrorCode(err, "ENOENT"))
         return void 0;
@@ -24838,7 +24992,7 @@ ${text}
         continue;
       let preview;
       try {
-        const note = parseScratch(await import_node_fs5.promises.readFile(import_node_path6.default.join(this.scratchTrashDir, file2), "utf8"), match[1]);
+        const note = parseScratch(await import_node_fs5.promises.readFile(import_node_path7.default.join(this.scratchTrashDir, file2), "utf8"), match[1]);
         preview = firstLine(note.text);
       } catch {
       }
@@ -24853,7 +25007,7 @@ ${text}
       if (!match) {
         throw new VaultError(`Expected a filename from listTrashedScratch(), got: ${file2}`);
       }
-      const source = import_node_path6.default.join(this.scratchTrashDir, file2);
+      const source = import_node_path7.default.join(this.scratchTrashDir, file2);
       let note;
       try {
         note = parseScratch(await import_node_fs5.promises.readFile(source, "utf8"), match[1]);
@@ -25013,11 +25167,19 @@ ${text}
    * outside the vault that quoted the old key (an email, a Jira issue) will not
    * be updated; `sync.jiraKey` is left alone because that one is Jira's.
    *
-   * Refused, before anything is written, while `items/` has a file that belongs
-   * to the project and does not read as one of the items being re-keyed
-   * (TV-101). `onPassedOver` is given the unreadable files that do not stop the
-   * rename but may name an old key, as in `MoveProjectResult.passedOver`. It is
-   * called after the rename, and only when there are any.
+   * The old key's high-water mark stays under it as well as going to the new
+   * one, so a project created under the old key later starts after the numbers
+   * this one used, and a quoted ACME-42 never comes to name another item
+   * (TV-118). The exception is a rename onto a key whose later numbers another
+   * project used: item numbers are preserved, so it can use those keys again.
+   *
+   * Refused, before anything is written, while `.counters.json` cannot be read,
+   * since writing it back would lose every other project's mark, and while
+   * `items/` has a file that belongs to the project and does not read as one of
+   * the items being re-keyed (TV-101). `onPassedOver` is given the unreadable
+   * files that do not stop the rename but may name an old key, as in
+   * `MoveProjectResult.passedOver`. It is called after the rename, and only
+   * when there are any.
    */
   async renameProject(oldKey, newKey, opts = {}) {
     return this.freshWrite("all", async () => {
@@ -25037,13 +25199,19 @@ ${text}
       });
       const renamed = { ...frontmatter, description: project.description };
       const mapping = /* @__PURE__ */ new Map();
+      let highest = 0;
       for (const item of this.items.values()) {
         if (item.project === oldKey) {
-          mapping.set(item.key, `${newKey}-${item.key.split("-")[1]}`);
+          const number4 = item.key.split("-")[1];
+          mapping.set(item.key, `${newKey}-${number4}`);
+          if (isUsableMark(Number(number4)))
+            highest = Math.max(highest, Number(number4));
         }
       }
+      const refused = `Project ${oldKey} was not renamed`;
       const unread = await this.assertNoFileLeftBehind(oldKey, "renamed");
-      const passedOver = this.assertReferencesWritable(`Project ${oldKey} was not renamed`, mapping, unread);
+      const passedOver = this.assertReferencesWritable(refused, mapping, unread);
+      await this.readCountersOrRefuse(`${refused}, and nothing was changed`);
       await this.allOrNothing(async (undo) => {
         try {
           await this.writeProject(renamed, true);
@@ -25064,9 +25232,14 @@ ${text}
         });
         this.projects.delete(oldKey);
         this.projects.set(newKey, renamed);
-        const counters = await this.readCounters();
-        if (counters[oldKey] !== void 0) {
-          counters[newKey] = Math.max(counters[newKey] ?? 0, counters[oldKey]);
+        const counters = await this.readCountersOrRefuse(`${refused}, and what it had changed was undone`);
+        const mark = counters[oldKey] ?? 0;
+        const spent = Math.max(isUsableMark(mark) ? mark : 0, highest);
+        if (spent > 0) {
+          counters[oldKey] = spent;
+          counters[newKey] = Math.max(counters[newKey] ?? 0, spent);
+          await this.writeCounters(counters);
+        } else if (mark > 0) {
           delete counters[oldKey];
           await this.writeCounters(counters);
         }
@@ -25208,7 +25381,7 @@ ${text}
       let reason;
       let readableNow = false;
       try {
-        text = await import_node_fs5.promises.readFile(import_node_path6.default.join(this.itemsDir, name), "utf8");
+        text = await import_node_fs5.promises.readFile(import_node_path7.default.join(this.itemsDir, name), "utf8");
         parseItemFile(text);
         reason = "it could not be read at first, but can be now, so try again";
         readableNow = true;
@@ -25330,7 +25503,7 @@ ${text}
       await import_node_fs5.promises.mkdir(this.projectTrashDir, { recursive: true });
       const stamp = nowIso().replace(/[:.]/g, "-");
       const trashName = `${key}-${stamp}.md`;
-      await import_node_fs5.promises.rename(this.projectPath(key), import_node_path6.default.join(this.projectTrashDir, trashName));
+      await import_node_fs5.promises.rename(this.projectPath(key), import_node_path7.default.join(this.projectTrashDir, trashName));
       this.projects.delete(key);
       await this.commit(`Trash project ${key}` + (items.length ? ` and ${items.length} item(s)` : ""));
       return {
@@ -25357,7 +25530,7 @@ ${text}
         continue;
       let summary;
       try {
-        const raw = await import_node_fs5.promises.readFile(import_node_path6.default.join(this.projectTrashDir, file2), "utf8");
+        const raw = await import_node_fs5.promises.readFile(import_node_path7.default.join(this.projectTrashDir, file2), "utf8");
         const value = parseFrontmatter(raw).data.name;
         if (typeof value === "string")
           summary = value;
@@ -25376,7 +25549,7 @@ ${text}
       if (file2.includes("/") || file2.includes("\\") || file2.includes("..")) {
         throw new VaultError(`Expected a filename from listTrashedProjects(), got a path: ${file2}`);
       }
-      const source = import_node_path6.default.join(this.projectTrashDir, file2);
+      const source = import_node_path7.default.join(this.projectTrashDir, file2);
       let raw;
       try {
         raw = await import_node_fs5.promises.readFile(source, "utf8");
@@ -25393,7 +25566,17 @@ ${text}
       if (this.projects.has(frontmatter.key)) {
         throw new VaultError(`Project ${frontmatter.key} exists again \u2014 restoring would overwrite it`);
       }
-      await import_node_fs5.promises.rename(source, this.projectPath(frontmatter.key));
+      const target = this.projectPath(frontmatter.key);
+      const inPlace = await import_node_fs5.promises.lstat(target).catch((err) => {
+        if (hasErrorCode(err, "ENOENT"))
+          return void 0;
+        throw err;
+      });
+      if (inPlace) {
+        const taken = await this.projectFileTaken(frontmatter.key);
+        throw new VaultError(`${file2} was not restored, and nothing was changed. ${taken.message}`);
+      }
+      await import_node_fs5.promises.rename(source, target);
       const project = { ...frontmatter, description: body };
       this.projects.set(project.key, project);
       await this.commit(`Restore project ${project.key} from trash`);
@@ -25500,7 +25683,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
     }
     const started = new Map(this.items);
     const check2 = (filePath) => (before) => {
-      const key = import_node_path6.default.basename(filePath, ".md");
+      const key = import_node_path7.default.basename(filePath, ".md");
       let now;
       try {
         now = parseItemFile(before.toString("utf8")).value;
@@ -25579,12 +25762,12 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
     }
     for (const move of attachMoves) {
       if (await pathExists(move.from)) {
-        await import_node_fs5.promises.mkdir(import_node_path6.default.dirname(move.to), { recursive: true });
+        await import_node_fs5.promises.mkdir(import_node_path7.default.dirname(move.to), { recursive: true });
         await import_node_fs5.promises.rename(move.from, move.to);
         undo.moved(move.from, move.to, {
           keepIfLeft: [move.oldPath],
-          kept: `with the attachments of ${import_node_path6.default.basename(move.to)}`,
-          stuck: `where ${import_node_path6.default.basename(move.from)} looks for its attachments`
+          kept: `with the attachments of ${import_node_path7.default.basename(move.to)}`,
+          stuck: `where ${import_node_path7.default.basename(move.from)} looks for its attachments`
         });
       }
     }
@@ -25625,7 +25808,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
       const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
         cwd: this.root
       });
-      repoRoot = import_node_path6.default.resolve(stdout.trim());
+      repoRoot = import_node_path7.default.resolve(stdout.trim());
       isRepo = true;
     } catch {
       isRepo = false;
@@ -25703,7 +25886,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
       return { outcome: "needs-identity" };
     }
     try {
-      const attributes = import_node_path6.default.join(this.root, ".gitattributes");
+      const attributes = import_node_path7.default.join(this.root, ".gitattributes");
       if (!await pathExists(attributes))
         await writeFileAtomic(attributes, "* text eol=lf\n");
       if (!status.isRepo || nested)
@@ -25751,6 +25934,9 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
    * The subjects this writes are deliberately terse (`Update OPS-5`, `Update 2
    * items`), so a list of them would say nothing. All the meaning is in the
    * diff, which is why this fetches patches rather than just a log.
+   *
+   * Throws a VaultError when the log cannot be read. An empty page is an answer:
+   * `noHistory` on it says when there is no history to read at all.
    */
   async history(query = {}) {
     const limit = Math.min(Math.max(query.limit ?? 25, 1), 100);
@@ -25786,9 +25972,78 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
       ]);
       const entries = parseGitLog(stdout);
       return { entries: entries.slice(0, limit), hasMore: entries.length > limit };
-    } catch {
-      return { entries: [], hasMore: false };
+    } catch (err) {
+      let failure2 = err;
+      try {
+        const noHistory = await this.whyNoHistory(err);
+        if (noHistory)
+          return { entries: [], hasMore: false, noHistory };
+      } catch (found) {
+        failure2 = found;
+      }
+      throw new VaultError(`This vault's history could not be read: ${this.readGitFailure(failure2)}`);
     }
+  }
+  /**
+   * Which normal state without a history a failed read was, or undefined for a
+   * real failure. Only the texts known here count, so that whatever else git
+   * says, now or in a later version, is never taken for an empty history.
+   *
+   * Goes by what the failed run printed, which `readGit` keeps in English. git
+   * exits 128 for these and for a damaged repository alike. Throws when a
+   * closer look finds the failure, or fails itself.
+   */
+  async whyNoHistory(err) {
+    if (hasErrorCode(err, "ENOENT"))
+      return await isFolder(this.root) ? "no-git" : void 0;
+    const said = gitStderr(err);
+    if (/^fatal: your current branch .* does not have any commits yet$/m.test(said)) {
+      await this.assertBranchIsNew();
+      return "no-commits";
+    }
+    if (/^fatal: not a git repository \(or any /m.test(said) && await isAbsent(import_node_path7.default.join(this.root, ".git"))) {
+      return "not-a-repo";
+    }
+    return void 0;
+  }
+  /**
+   * Throws when the current branch has had commits. git says "does not have any
+   * commits yet" about a branch whose ref is lost too, but the log it keeps of
+   * a branch's changes is another file, and is still there. A branch that is
+   * new has none, also when others have commits.
+   */
+  async assertBranchIsNew() {
+    const ref = (await this.readGit(["symbolic-ref", "HEAD"])).toString("utf8").trimEnd();
+    try {
+      await this.readGit(["reflog", "exists", ref]);
+    } catch (err) {
+      if (err.code === 1)
+        return;
+      throw err;
+    }
+    throw new VaultError(`there have been commits on the branch ${ref.replace(/^refs\/heads\//, "")}, but git can no longer find the newest one`);
+  }
+  /** Why a history read failed, in git's words where it gave any. */
+  readGitFailure(err) {
+    if (hasErrorCode(err, "ENOENT") || hasErrorCode(err, "ENOTDIR")) {
+      return `there is no folder at ${this.root}`;
+    }
+    if (hasErrorCode(err, "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")) {
+      return `the changes on this page are over ${PATCH_LIMIT_MB} MB, the most that is read at once`;
+    }
+    const lines = gitStderr(err).split("\n").map((line) => line.trim()).filter(Boolean);
+    const reason = lines.find((line) => line.startsWith("fatal:")) ?? lines.find((line) => line.startsWith("error:")) ?? lines[0];
+    if (reason?.startsWith("fatal: not a git repository (or any ")) {
+      return `git does not accept the .git in the vault's folder (${reason})`;
+    }
+    if (reason)
+      return reason;
+    const { code, signal } = err;
+    if (signal)
+      return `git was stopped by ${String(signal)}`;
+    if (typeof code === "number")
+      return `git exited with code ${code} and gave no reason`;
+    return err instanceof Error ? err.message : String(err);
   }
   /**
    * One item's page: find its commits, then read the patches of the page only.
@@ -25977,7 +26232,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
    * From the whole repository, those in the same vault folder first. The folder
    * itself can move, and then an item's file goes from one to the other.
    */
-  async itemFilesIn(hash2, status, path8) {
+  async itemFilesIn(hash2, status, path9) {
     const stdout = await this.readGit([
       "diff-tree",
       "--root",
@@ -25991,11 +26246,11 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
       hash2
     ]);
     const files = parseRawLog(stdout.toString("utf8")).filter((c) => splitItemPath(c.path));
-    const folder = splitItemPath(path8)?.folder;
+    const folder = splitItemPath(path9)?.folder;
     const here = (c) => splitItemPath(c.path)?.folder === folder;
     return [
-      ...likeliestFirst(path8, files.filter(here)),
-      ...likeliestFirst(path8, files.filter((c) => !here(c)))
+      ...likeliestFirst(path9, files.filter(here)),
+      ...likeliestFirst(path9, files.filter((c) => !here(c)))
     ];
   }
   /** The first of `candidates` holding the same `id` as the item file `blob`. */
@@ -26050,7 +26305,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
     const folders = new Map(commits.map((c) => [c.hash, splitItemPath(c.path)?.folder ?? ""]));
     const toVaultPath = (p, hash2) => {
       const folder = folders.get(hash2) ?? "";
-      return p.startsWith(folder) ? p.slice(folder.length) : import_node_path6.default.posix.relative(folder, p);
+      return p.startsWith(folder) ? p.slice(folder.length) : import_node_path7.default.posix.relative(folder, p);
     };
     const byHash = new Map(parseGitLog(stdout, toVaultPath).map((entry) => [entry.hash, entry]));
     const entries = [];
@@ -26070,7 +26325,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
     return entries;
   }
   /** Run `git log --patch` with these arguments, for `parseGitLog` to read. */
-  async readPatches(args) {
+  async readPatches(args, [context, ...less] = PATCH_CONTEXT) {
     const read = [
       "log",
       "--no-color",
@@ -26083,23 +26338,33 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
       // With this much context the single hunk spans the whole file, so
       // history.ts can rebuild both sides byte-for-byte and run the real
       // frontmatter parser over them. Exact for multi-line YAML and the nested
-      // sync block, where no hunk heuristic can be. The largest patch in a real
-      // 110-commit vault is 18 KB, so it costs nothing.
+      // sync block, where no hunk heuristic can be. A file longer than this
+      // loses what changed in it, and long comment threads do pass 1,000 lines.
       "--patch",
-      "--unified=1000",
+      `--unified=${context}`,
       `--format=${HISTORY_LOG_FORMAT}`,
       ...args
     ];
-    return (await this.readGit(read, { maxBuffer: 32 * 1024 * 1024 })).toString("utf8");
+    try {
+      const maxBuffer = PATCH_LIMIT_MB * 1024 * 1024;
+      return (await this.readGit(read, { maxBuffer })).toString("utf8");
+    } catch (err) {
+      if (less.length === 0 || !hasErrorCode(err, "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"))
+        throw err;
+      return this.readPatches(args, less);
+    }
   }
   /**
    * Run one git command that only reads, and return what it printed. Throws
-   * when it fails: `history()` decides what a failed read looks like, so that
+   * git's own error when it fails: `history()` decides what that means, so that
    * several runs behind one page cannot fail in different ways.
    */
   async readGit(args, { input: input2, maxBuffer = Number.POSITIVE_INFINITY } = {}) {
     const running = execFileAsync("git", [...HISTORY_CONFIG, ...args], {
       cwd: this.root,
+      // `whyNoHistory` reads git's messages, which are translated on some
+      // systems. What git prints about commits and files does not depend on it.
+      env: { ...process.env, LC_ALL: "C" },
       encoding: "buffer",
       // execFile's own default is 1 MB, and a read that passes the limit fails.
       // None by default: these are lists of files, and at most ID_BATCH item
@@ -26334,6 +26599,39 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
     } catch {
       return {};
     }
+  }
+  /**
+   * The counters, or a `VaultError` starting with `refused` if the file is there
+   * but does not hold them. For a caller that writes the whole file back, where
+   * taking an unread one for empty would lose the other projects' marks. A file
+   * another program holds for a moment is waited for. A mark too large to be
+   * exact is accepted, since a create after a hand-made key can store one.
+   */
+  async readCountersOrRefuse(refused) {
+    const refuse = (why) => new VaultError(`${refused}. .counters.json ${why}. It holds the highest item number each project has used, so correct it first.`);
+    let raw;
+    try {
+      raw = await retryTransient(() => import_node_fs5.promises.readFile(this.countersPath, "utf8"));
+    } catch (err) {
+      if (hasErrorCode(err, "ENOENT"))
+        return {};
+      throw refuse(`could not be read (${err instanceof Error ? err.message : String(err)})`);
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw refuse(`is not valid JSON (${err instanceof Error ? err.message : String(err)})`);
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw refuse("is not an object of project keys and numbers");
+    }
+    for (const [key, mark] of Object.entries(parsed)) {
+      if (!Number.isInteger(mark) || mark < 0) {
+        throw refuse(`has ${JSON.stringify(mark)} for ${key}, which is not a whole number`);
+      }
+    }
+    return parsed;
   }
   async writeCounters(counters) {
     await writeFileAtomic(this.countersPath, `${JSON.stringify(counters, null, 2)}
@@ -26580,6 +26878,9 @@ function checkScratchText(rawText) {
 function firstLine(text) {
   return text.split("\n").map((line) => line.trim()).find((line) => line && !line.startsWith("```")) || void 0;
 }
+function isUsableMark(mark) {
+  return mark < Number.MAX_SAFE_INTEGER;
+}
 var COUNTER_WRITE_ATTEMPTS = 8;
 var PRIORITY_RANK = {
   highest: 0,
@@ -26716,14 +27017,7 @@ function resolveLabels(existing, patch) {
 
 // packages/core/dist/every-item.js
 function listEveryItem(vault, filter = {}) {
-  const page = 500;
-  const collected = [];
-  for (let offset = 0; ; offset += page) {
-    const { items, total } = vault.listItems({ ...filter, limit: page, offset });
-    collected.push(...items);
-    if (collected.length >= total || items.length === 0)
-      return collected;
-  }
+  return vault.listEveryItem(filter);
 }
 
 // packages/core/dist/handoff.js
@@ -26798,7 +27092,7 @@ function itemDependencies(vault, key) {
 
 // packages/core/dist/jira.js
 var import_node_fs6 = require("node:fs");
-var import_node_path7 = __toESM(require("node:path"), 1);
+var import_node_path8 = __toESM(require("node:path"), 1);
 var import_yaml2 = __toESM(require_dist(), 1);
 
 // packages/core/dist/jira-map-template.js
@@ -27073,7 +27367,7 @@ async function loadJiraMap(filePath) {
   }
 }
 function jiraMapPath(vaultRoot) {
-  return import_node_path7.default.join(vaultRoot, "jira-map.yaml");
+  return import_node_path8.default.join(vaultRoot, "jira-map.yaml");
 }
 async function writeJiraMap(filePath, edits) {
   let text;
@@ -27146,6 +27440,16 @@ async function isDirectory(target) {
     return false;
   }
 }
+var ClosableWatcher = class extends FSWatcher {
+  stopped = false;
+  add(...args) {
+    return this.stopped ? this : super.add(...args);
+  }
+  close() {
+    this.stopped = true;
+    return super.close();
+  }
+};
 var VaultService = class extends import_node_events.EventEmitter {
   vault;
   watcher;
@@ -27443,15 +27747,13 @@ var VaultService = class extends import_node_events.EventEmitter {
    * add plus unlink plus change in quick succession.
    */
   startWatching(root) {
-    const watcher = esm_default.watch(
-      [import_node_path8.default.join(root, "items"), import_node_path8.default.join(root, "projects"), import_node_path8.default.join(root, SCRATCH_DIR)],
-      {
-        ignoreInitial: true,
-        // Temp files from writeFileAtomic are transient and never worth a reload.
-        ignored: (candidate) => candidate.includes(".tmp-"),
-        awaitWriteFinish: { stabilityThreshold: 120, pollInterval: 40 }
-      }
-    );
+    const watcher = new ClosableWatcher({
+      ignoreInitial: true,
+      // Temp files from writeFileAtomic are transient and never worth a reload.
+      ignored: (candidate) => candidate.includes(".tmp-"),
+      awaitWriteFinish: { stabilityThreshold: 120, pollInterval: 40 }
+    });
+    watcher.add([import_node_path9.default.join(root, "items"), import_node_path9.default.join(root, "projects"), import_node_path9.default.join(root, SCRATCH_DIR)]);
     const onChange = () => {
       if (this.debounce) clearTimeout(this.debounce);
       this.debounce = setTimeout(() => {
@@ -27570,13 +27872,20 @@ var VaultService = class extends import_node_events.EventEmitter {
   }
   /** A snapshot of `vault` as it is in memory, with `errors` from the load that put it there. */
   async snapshotOf(vault, errors) {
+    const items = listEveryItem(vault);
+    const counts = /* @__PURE__ */ new Map();
+    for (const item of items) {
+      const count = counts.get(item.project) ?? { open: 0, total: 0 };
+      count.total += 1;
+      if (!isClosed(item.status)) count.open += 1;
+      counts.set(item.project, count);
+    }
     const projects = vault.listProjects().map((project) => ({
       ...project,
-      openItems: vault.listItems({ project: project.key, open: true, limit: 500 }).total,
-      totalItems: vault.listItems({ project: project.key, limit: 500 }).total,
+      openItems: counts.get(project.key)?.open ?? 0,
+      totalItems: counts.get(project.key)?.total ?? 0,
       hidden: project.status === "archived"
     }));
-    const items = listEveryItem(vault);
     const trash = await vault.listTrash();
     const scratch = await vault.listScratch();
     const trashedNotes = await vault.listTrashedScratch();
@@ -27669,6 +27978,9 @@ var VaultService = class extends import_node_events.EventEmitter {
    * which a write is part-way through rewriting.
    *
    * Unqueued but tracked, so `close()` still waits for its `git log` to exit.
+   *
+   * Rejects with core's VaultError when the log cannot be read. An empty page
+   * is an answer, and `noHistory` on it says when the vault has no history.
    */
   getHistory(query) {
     if (this.closed) return Promise.reject(closedError());
@@ -27862,9 +28174,9 @@ var VaultService = class extends import_node_events.EventEmitter {
           skippedNoPath += 1;
           continue;
         }
-        const abs = import_node_path8.default.resolve(source);
+        const abs = import_node_path9.default.resolve(source);
         if (await isDirectory(abs)) {
-          item = await v.addLink(key, { type: "folder", target: abs, label: import_node_path8.default.basename(abs) });
+          item = await v.addLink(key, { type: "folder", target: abs, label: import_node_path9.default.basename(abs) });
           continue;
         }
         const synced = copy && downgradeSynced && this.syncedRootFor(abs) !== void 0;
@@ -27934,7 +28246,7 @@ var VaultService = class extends import_node_events.EventEmitter {
    */
   static async looksLikeVault(root) {
     try {
-      const stat4 = await import_node_fs7.promises.stat(import_node_path8.default.join(root, "items"));
+      const stat4 = await import_node_fs7.promises.stat(import_node_path9.default.join(root, "items"));
       return stat4.isDirectory();
     } catch {
       return false;
