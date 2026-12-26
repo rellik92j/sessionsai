@@ -3299,7 +3299,7 @@ export class TranscriptPanels {
       let ok: boolean;
       do {
         ok = (!waits || tab.waiting === texts) && !tab.disposed && (await this.mayStartChat(tab));
-      } while (ok && asked && this.hooks.terminalFor?.(session));
+      } while (ok && this.hooks.terminalFor?.(session));
       if (waits && tab.waiting === texts) {
         tab.waiting = undefined;
         // What a notice said about the wait no longer holds.
@@ -3620,7 +3620,7 @@ export class TranscriptPanels {
       let ok: boolean;
       do {
         ok = ours() && !tab.disposed && (await this.mayStartChat(tab, false));
-      } while (ok && asked && this.hooks.terminalFor?.(tab.session));
+      } while (ok && this.hooks.terminalFor?.(tab.session));
       if (!ours()) {
         // Turned off, the tab moved to another session, or the session was let go of elsewhere (endChat), meanwhile.
         return false;
@@ -3686,7 +3686,7 @@ export class TranscriptPanels {
         if (tab.disposed || (!tab.chat?.active && !(await this.mayStartChat(tab)))) {
           return;
         }
-      } while (gitAsked && !tab.chat?.active && this.hooks.terminalFor?.(tab.session));
+      } while (!tab.chat?.active && this.hooks.terminalFor?.(tab.session));
       if (tab.disposed) {
         return;
       }
@@ -3803,10 +3803,6 @@ export class TranscriptPanels {
    * What a chat waits for before the checks that its process may start (mayStartChat): in a worker's worktree git is asked
    * about the repo's settings, which the start itself can't wait for (SA-604). Undefined in any other folder. A chat keeps
    * its tab, so a preview tab becomes a tab of its own now: no other session takes it over meanwhile.
-   *
-   * A terminal's start may wait at the same time (askRepoFirst in extension.ts), and each could pass its checks before the
-   * other has started. So a chat that waited looks for the session's terminal once more (terminalFor) in the very step that
-   * starts its process, and with one open there does the checks again, which say so.
    */
   private askRepoFirst(tab: TranscriptTab): Promise<void> | undefined {
     const asked = isClaude(tab.session) ? this.hooks.workerSettings?.prepare(projectPath(tab.session)) : undefined;
@@ -3826,8 +3822,13 @@ export class TranscriptPanels {
   }
 
   /**
-   * The checks before a chat process starts on the session. `terminalToast`: false when the caller says itself that
-   * the session is open in a terminal (Remote Control's tab notice), so the user is not told twice.
+   * The checks before a chat process starts on the session. They wait, for the list of running processes at least, and a
+   * terminal's start may wait at the same time (takenMeanwhile in extension.ts), so each could pass its checks before the
+   * other has started. So in any folder every caller looks for the session's terminal once more (terminalFor) in the very
+   * step that starts its process (SA-604, SA-619). With one open there it does the checks again, which refuse and say so.
+   *
+   * `terminalToast`: false when the caller says itself that the session is open in a terminal (Remote Control's tab
+   * notice), so the user is not told twice.
    */
   private async mayStartChat(tab: TranscriptTab, terminalToast = true): Promise<boolean> {
     // In an e2e run each step that can wait is recorded as it starts, so a send that never comes back shows the step it

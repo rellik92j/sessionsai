@@ -262,6 +262,17 @@ async function revealInOS(file: string): Promise<void> {
 }
 
 /**
+ * What the user has said yes to in one click that starts a session in a terminal. It goes with the start when that starts
+ * over because something else took the session meanwhile (takenMeanwhile), so nothing is asked twice (SA-619).
+ */
+interface Answered {
+  /** End the chat, by waiting for its reply, stopping it, or ending an idle one. */
+  endChat?: boolean;
+  /** Go ahead with the session open in another Claude Code process. */
+  anyway?: boolean;
+}
+
+/**
  * The transcript's ⌄ menu entries after the tools (SA-122): copy the resume command (a CLI session only), copy the
  * log's path and show the log in the file manager (while the log is on disk). Each value is the command it runs.
  */
@@ -560,8 +571,10 @@ export function activate(context: vscode.ExtensionContext): void {
    * to stop it now. True when the session is free to resume. `ask`: false when the tab's own action is what ends the
    * chat (Continue in terminal, SA-218), so an idle chat ends without asking; a running reply is still asked about.
    * `view`: the sidebar, when its menu was used. It has the keyboard again when the user gives up or chooses to wait.
+   * `answered`: what the user said yes to in this click. Once that is to end the chat, one that a message has started
+   * since is not asked about again: its reply is waited for.
    */
-  const freeFromChat = async (session: SessionInfo, ask = true, view?: MenuView): Promise<boolean> => {
+  const freeFromChat = async (session: SessionInfo, ask = true, view?: MenuView, answered: Answered = {}): Promise<boolean> => {
     if (!transcripts.chatHolds(session)) {
       return true;
     }
@@ -570,18 +583,21 @@ export function activate(context: vscode.ExtensionContext): void {
     if (transcripts.chatReplying(session)) {
       const WAIT = 'Wait for the Reply';
       const STOP = 'Stop It Now';
-      const choice = await askFrom(
-        view,
-        () =>
-          vscode.window.showWarningMessage(
-            `${who} is still replying in the chat with "${session.title}". Resuming it somewhere else before the reply ends would put two ${tool} processes on one session, and they fork its log. Wait for the reply to finish, or stop it now (the reply ends where it is).`,
-            { modal: true },
-            WAIT,
-            STOP,
-          ),
-        (answer) => answer !== STOP,
-        true,
-      );
+      const choice = answered.endChat
+        ? WAIT
+        : await askFrom(
+            view,
+            () =>
+              vscode.window.showWarningMessage(
+                `${who} is still replying in the chat with "${session.title}". Resuming it somewhere else before the reply ends would put two ${tool} processes on one session, and they fork its log. Wait for the reply to finish, or stop it now (the reply ends where it is).`,
+                { modal: true },
+                WAIT,
+                STOP,
+              ),
+            (answer) => answer !== STOP,
+            true,
+          );
+      answered.endChat = choice === STOP || choice === WAIT;
       if (choice === STOP) {
         await transcripts.endChat(session, true);
         return true;
@@ -606,7 +622,7 @@ export function activate(context: vscode.ExtensionContext): void {
           }),
       );
     }
-    if (!ask) {
+    if (!ask || answered.endChat) {
       await transcripts.endChat(session);
       return true;
     }
@@ -624,6 +640,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (choice !== 'End Chat and Resume') {
       return false;
     }
+    answered.endChat = true;
     await transcripts.endChat(session);
     return true;
   };
@@ -632,10 +649,10 @@ export function activate(context: vscode.ExtensionContext): void {
    * A session open in another Claude Code process (a terminal, even one idle at its prompt with subagents still
    * running) would get a second writer, and its log forks (doc section 8). Asks first, naming what runs there; `verb`
    * is the button ("Resume" gives "Resume Anyway") and `doing` what the action does ("Resuming it here as well"). True
-   * when the session is not live elsewhere, or the user goes ahead anyway. `view` as for freeFromChat.
+   * when the session is not live elsewhere, or the user goes ahead anyway. `view` and `answered` as for freeFromChat.
    */
-  const notLiveElsewhere = async (session: SessionInfo, verb: string, doing: string, view?: MenuView): Promise<boolean> => {
-    if (!isClaude(session)) {
+  const notLiveElsewhere = async (session: SessionInfo, verb: string, doing: string, view?: MenuView, answered: Answered = {}): Promise<boolean> => {
+    if (!isClaude(session) || answered.anyway) {
       return true;
     }
     await live.refresh();
@@ -647,20 +664,24 @@ export function activate(context: vscode.ExtensionContext): void {
     const anyway = `${verb} Anyway`;
     const warning = liveWarning(session.title, elsewhere[0], tasksOf(await readRunningTasks(log, session.filePath, session.id), elsewhere[0], live.forSession(session.id)), doing);
     const choice = await askFrom(view, () => vscode.window.showWarningMessage(warning, { modal: true }, anyway), (answer) => !answer);
-    return choice === anyway;
+    answered.anyway = choice === anyway;
+    return answered.anyway;
   };
 
   /**
    * What a start of `session`'s Claude Code in a terminal waits for before it checks that nothing else has the session: in
-   * a worker's worktree git is asked about the repo's settings (SA-604), so nothing new waits between those checks and the
-   * start. Undefined in any other folder, and with the session's terminal open, which is only brought forward.
-   *
-   * Starts that wait at the same time go on side by side, a chat's too (chatSend), and each may pass the checks before
-   * another has started. So one that waited looks once more, with takenMeanwhile, in the very step that opens its terminal
-   * and puts it in sessionTerminals; if the session is taken, it starts over and finds what has it.
+   * a worker's worktree git is asked about the repo's settings (SA-604), so that wait doesn't come between those checks and
+   * the start. Undefined in any other folder, and with the session's terminal open, which is only brought forward.
    */
   const askRepoFirst = (session: SessionInfo): Promise<void> | undefined =>
     isClaude(session) && !openTerminal(session) ? workerSettings.prepare(existingFolder(session)) : undefined;
+  /**
+   * Whether a terminal or a chat here has the session: the last look of every start in a terminal, in the very step that
+   * opens it and puts it in sessionTerminals (SA-604, SA-619). Every start waits after its checks, for the list of running
+   * processes at least, and starts that wait at the same time go on side by side, a chat's too (chatSend): two that wait
+   * for one reply to end both find the session free. The one that comes second starts over and finds what has it. That
+   * ends: an open terminal is only brought forward, and a chat is asked about or waited for.
+   */
   const takenMeanwhile = (session: SessionInfo): boolean => !!openTerminal(session) || transcripts.chatHolds(session);
 
   /**
@@ -1033,7 +1054,7 @@ export function activate(context: vscode.ExtensionContext): void {
    * Resumes the session in its own tool. This and the other actions below resolve to true once the session (or its
    * continuation) has opened, so the transcript it was started from can close; false when cancelled or refused.
    */
-  const resume = async (session: SessionInfo, message?: string, liveChecked = false, view?: MenuView): Promise<boolean> => {
+  const resume = async (session: SessionInfo, message?: string, liveChecked = false, view?: MenuView, answered: Answered = {}): Promise<boolean> => {
     if (sourceOf(session) === 'vscode-chat') {
       return openChat(session);
     }
@@ -1046,7 +1067,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (asked) {
       await asked;
     }
-    if (!(await freeFromChat(session, true, view))) {
+    if (!(await freeFromChat(session, true, view, answered))) {
       return false;
     }
     const key = sessionKey(session);
@@ -1060,7 +1081,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       return true;
     }
-    if (!liveChecked && !(await notLiveElsewhere(session, 'Resume', 'Resuming it here as well', view))) {
+    if (!liveChecked && !(await notLiveElsewhere(session, 'Resume', 'Resuming it here as well', view, answered))) {
       return false;
     }
     const tool = SOURCES[sourceOf(session)].label;
@@ -1068,9 +1089,9 @@ export function activate(context: vscode.ExtensionContext): void {
     // The files whose paths are typed into the shell too: the agent vault server's config (SA-430), and the repo's settings
     // in a worker's worktree (SA-604). Copy Resume Command gets neither: a copied line runs with the user's own config.
     const given = await resumeLine(session, cwd, other);
-    if (asked && takenMeanwhile(session)) {
+    if (takenMeanwhile(session)) {
       given?.settings?.holdFor(undefined);
-      return resume(session, message, liveChecked, view);
+      return resume(session, message, liveChecked, view, answered);
     }
     const terminal = vscode.window.createTerminal({
       ...claudeTerminalOptions(
@@ -1215,13 +1236,14 @@ export function activate(context: vscode.ExtensionContext): void {
    * first (the agent vault server's, then in a worker's worktree its repo's settings, held until the terminal closes), the
    * new session's id, and the name and message as they can go on it. Through a script
    * (SA-532) the name keeps only safe characters, and a message with others goes in a file, in a new folder of its own
-   * that `--add-dir` lets the session read without asking; the user is told. Through one that may add quotes of its own
-   * (ClaudeCommand.other, SA-565) the name is one word and most messages go in a file (scriptMessageNeedsFile).
+   * that `--add-dir` lets the session read without asking; the user is told once the terminal has opened. Through one that
+   * may add quotes of its own (ClaudeCommand.other, SA-565) the name is one word and most messages go in a file
+   * (scriptMessageNeedsFile).
    * `--add-dir` is variadic, so it stays among the first options. Undefined, after saying why, when that file cannot be
    * written, or before anything is made when the name or message cannot go with the setting (claudeStartRefusal): a
    * handoff is only known by now. The same when claudeShell, the last check, throws. The file is left in the temporary
-   * folder, as Copilot CLI's are. `open` spreads what it is given after claudeTerminalOptions, since it may name the
-   * folder; it gives 'taken' instead of a terminal when it opened none (takenMeanwhile). `cwd` is the folder the terminal
+   * folder, as Copilot CLI's are, unless no terminal opened to read it. `open` spreads what it is given after
+   * claudeTerminalOptions, since it may name the folder; it gives 'taken' instead of a terminal when it opened none (takenMeanwhile). `cwd` is the folder the terminal
    * opens in otherwise.
    */
   const claudeTerminal = async <T extends vscode.Terminal | 'taken'>(
@@ -1237,26 +1259,31 @@ export function activate(context: vscode.ExtensionContext): void {
       return undefined;
     }
     const added: string[] = [];
+    let messageFile: string | undefined;
+    // For a message no terminal opened to read: its folder is this start's own (mkdtemp).
+    const dropMessageFile = async () => {
+      if (messageFile) {
+        await fs
+          .rm(path.dirname(messageFile), { recursive: true, force: true })
+          .catch((err: Error) => logChat(`Could not remove an unused message file: ${err.message}`));
+      }
+    };
     if (command.kind === 'script') {
       name = scriptSafeName(name, command.other);
       if (scriptMessageNeedsFile(command, message)) {
         let dir: string;
-        let file: string;
         try {
           await fs.mkdir(handoffDir(), { recursive: true });
           dir = await fs.mkdtemp(path.join(handoffDir(), 'message-'));
-          file = path.join(dir, 'message.md');
-          await fs.writeFile(file, message, 'utf8');
+          messageFile = path.join(dir, 'message.md');
+          await fs.writeFile(messageFile, message, 'utf8');
         } catch (err) {
+          await dropMessageFile();
           vscode.window.showErrorMessage(`Could not write the message: ${(err as Error).message}`);
           return undefined;
         }
         added.push('--add-dir', dir);
-        message = `My ${start.resumes ? 'next' : 'first'} message is in ${file}. Read it and do what it asks.`;
-        vscode.window.showInformationMessage(
-          `Claude Code runs through a script here (${command.file ?? command.exe}), which can't take every message, so yours is in a file: ${file}. ` +
-            'The session may read that folder, which holds nothing else, without asking. Set claudeSessions.claudeCommand to the full path of claude.exe to send messages directly.',
-        );
+        message = `My ${start.resumes ? 'next' : 'first'} message is in ${messageFile}. Read it and do what it asks.`;
       }
     }
     const vaultArgs = await vaultTerminalArgs(command, start.resumes);
@@ -1276,15 +1303,25 @@ export function activate(context: vscode.ExtensionContext): void {
       settings.holdFor(undefined);
       logChat(`Claude Code in a terminal: ${(err as Error).message}`);
       vscode.window.showErrorMessage((err as Error).message);
+      await dropMessageFile();
       return undefined;
     }
     let opened: T | undefined;
     try {
       opened = open(shell);
-      return opened;
     } finally {
       settings.holdFor(opened === 'taken' ? undefined : opened);
+      if (!opened || opened === 'taken') {
+        await dropMessageFile();
+      }
     }
+    if (messageFile && opened !== 'taken') {
+      vscode.window.showInformationMessage(
+        `Claude Code runs through a script here (${command.file ?? command.exe}), which can't take every message, so yours is in a file: ${messageFile}. ` +
+          'The session may read that folder, which holds nothing else, without asking. Set claudeSessions.claudeCommand to the full path of claude.exe to send messages directly.',
+      );
+    }
+    return opened;
   };
 
   /**
@@ -1495,7 +1532,7 @@ export function activate(context: vscode.ExtensionContext): void {
    * process so the message arrives as one argument, as in continueInNewSession; Copilot CLI is often a shell shim
    * (see continueInCopilot), so a message that won't survive shell quoting goes in a file its prompt points at.
    */
-  const resumeWithMessage = async (session: SessionInfo, message: string, overrides: Overrides, liveChecked = false): Promise<boolean> => {
+  const resumeWithMessage = async (session: SessionInfo, message: string, overrides: Overrides, liveChecked = false, answered: Answered = {}): Promise<boolean> => {
     if (refusesUnsafeId(session)) {
       return false;
     }
@@ -1530,11 +1567,11 @@ export function activate(context: vscode.ExtensionContext): void {
     if (asked) {
       await asked;
     }
-    if (!(await freeFromChat(session))) {
+    if (!(await freeFromChat(session, true, undefined, answered))) {
       return false;
     }
     if (isOpen()) {
-      return resume(session, message);
+      return resume(session, message, liveChecked, undefined, answered);
     }
     if (isClaude(session) && !claude) {
       claude = claudeForTerminal(existingFolder(session), { ...overrides, agent: undefined, message });
@@ -1549,7 +1586,7 @@ export function activate(context: vscode.ExtensionContext): void {
         return false;
       }
     }
-    if (!liveChecked && !(await notLiveElsewhere(session, 'Send', 'Sending your message to it from here'))) {
+    if (!liveChecked && !(await notLiveElsewhere(session, 'Send', 'Sending your message to it from here', undefined, answered))) {
       return false;
     }
     const tool = SOURCES[sourceOf(session)].label;
@@ -1562,7 +1599,7 @@ export function activate(context: vscode.ExtensionContext): void {
         { cwd, resumes: session.id, message },
         (l) => claudeResumeArgs(session.id, overrides, l.message, l.lead),
         (shell) => {
-          if (asked && takenMeanwhile(session)) {
+          if (takenMeanwhile(session)) {
             return 'taken';
           }
           const made = resumeTerminal(session, cwd, shell);
@@ -1571,7 +1608,7 @@ export function activate(context: vscode.ExtensionContext): void {
         },
       );
       if (opened === 'taken') {
-        return resumeWithMessage(session, message, overrides, liveChecked);
+        return resumeWithMessage(session, message, overrides, liveChecked, answered);
       }
       if (!opened) {
         return false;
@@ -1609,6 +1646,9 @@ export function activate(context: vscode.ExtensionContext): void {
         '-i',
         quote(prompt),
       ];
+      if (takenMeanwhile(session)) {
+        return resumeWithMessage(session, message, overrides, liveChecked, answered);
+      }
       terminal = vscode.window.createTerminal({
         ...claudeTerminalOptions(name, cwd, new vscode.ThemeIcon(SOURCES['copilot-cli'].icon)),
         ...copilotTerminalEnv(vaultFile),
@@ -1634,6 +1674,7 @@ export function activate(context: vscode.ExtensionContext): void {
     session: SessionInfo,
     overrides: Overrides,
     transcript?: () => vscode.WebviewPanel | undefined,
+    answered: Answered = {},
   ): Promise<vscode.Terminal | 'shown' | undefined> => {
     const claude = isClaude(session);
     if ((!claude && sourceOf(session) !== 'copilot-cli') || refusesUnsafeId(session)) {
@@ -1655,14 +1696,14 @@ export function activate(context: vscode.ExtensionContext): void {
     if (asked) {
       await asked;
       if (openTerminal(session)) {
-        return continueInTerminal(session, overrides, transcript);
+        return continueInTerminal(session, overrides, transcript, answered);
       }
     }
-    if (!(await freeFromChat(session, false))) {
+    if (!(await freeFromChat(session, false, undefined, answered))) {
       return undefined;
     }
     // Claude Code's registry says which other processes have the session; Copilot CLI keeps none to ask.
-    if (claude && !(await notLiveElsewhere(session, 'Resume', 'Resuming it in a terminal'))) {
+    if (claude && !(await notLiveElsewhere(session, 'Resume', 'Resuming it in a terminal', undefined, answered))) {
       return undefined;
     }
     const cwd = resumeFolder(session);
@@ -1671,7 +1712,7 @@ export function activate(context: vscode.ExtensionContext): void {
     // Where the transcript is now, after any question above: an editor terminal goes in the group beside it (SA-219);
     // with terminalLocation `panel` it goes in the panel.
     const open = (shell: Pick<vscode.TerminalOptions, 'shellPath' | 'shellArgs' | 'cwd' | 'env'>) => {
-      if (asked && takenMeanwhile(session)) {
+      if (takenMeanwhile(session)) {
         return 'taken' as const;
       }
       const made = resumeTerminal(session, cwd, shell, besideTranscript(transcript?.()));
@@ -1687,7 +1728,7 @@ export function activate(context: vscode.ExtensionContext): void {
       terminal = open({ shellPath, shellArgs: [...shellArgs, ...lead.args, ...copilotTerminalArgs(session.id, overrides.model)], ...lead.options });
     }
     if (terminal === 'taken') {
-      return continueInTerminal(session, overrides, transcript);
+      return continueInTerminal(session, overrides, transcript, answered);
     }
     if (!terminal) {
       return undefined;

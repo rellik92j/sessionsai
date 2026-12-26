@@ -16107,6 +16107,32 @@ test("a storage path a shell could act on leaves a worker's settings off Resume'
 });
 
 /**
+ * The six ways to start `session` (Claude Code's, or the four Copilot CLI's have too), given its tab: a message in `says`,
+ * and `endless` for one that waits for its process, which never answers it. `target` is Send's, `uuid` Rewind's prompt.
+ */
+function sessionStarts(state, session, target, uuid) {
+  return {
+    'Chat here': { says: 'in chat', go: (panel, text) => panel.onMessage({ command: 'chatSend', text }) },
+    'Remote Control': { go: (panel) => panel.onMessage({ command: 'chatRemote', on: true }) },
+    Rewind: { endless: true, go: (panel) => panel.onMessage({ command: 'chatRewind', uuid, prompt: 'A session', images: [] }) },
+    Resume: { terminal: true, go: () => state.commands['claudeSessions.resume'](session) },
+    Send: { terminal: true, says: 'to a terminal', go: (_, text) => state.commands['claudeSessions.sendMessage'](session, text, target, 'same', false) },
+    'Continue in terminal': { terminal: true, go: (panel) => panel.onMessage({ command: 'chatToTerminal' }) },
+  };
+}
+
+/** Every place `text` ended up, sent by a start (`says`) that returned `result`: just one, or it was lost or doubled. */
+function messagePlaces({ says }, text, result, { chats, terminals, copied, posts }) {
+  return [
+    ...chats.filter((c) => c.wrote.includes(text)).map(() => 'chat'),
+    ...terminals.filter((t) => t.shellArgs?.includes(text) || t.sent?.includes(text)).map(() => 'terminal'),
+    ...copied.filter((c) => c === text).map(() => 'clipboard'),
+    ...(says === 'in chat' && posts.some((m) => m.type === 'sendFailed' || (m.type === 'chatRestore' && m.text.includes(text))) ? ['its box'] : []),
+    ...(says === 'to a terminal' && result === false ? ['its box'] : []),
+  ];
+}
+
+/**
  * SA-604: every pair of starts of one session in a worker's worktree, where each waits for git before it looks whether
  * something else has the session. With `during`, git's answer is held back until both have begun, so they go on side by
  * side; with `late`, the second begins as the first gets its answer. Whichever has the session by then, the other must
@@ -16143,14 +16169,7 @@ async function startInPairs(when, wanted = () => true) {
     };
     const copied = [];
     vscode.env.clipboard.writeText = async (text) => void copied.push(text);
-    const starts = {
-      'Chat here': { says: 'in chat', go: (panel, text) => panel.onMessage({ command: 'chatSend', text }) },
-      'Remote Control': { go: (panel) => panel.onMessage({ command: 'chatRemote', on: true }) },
-      Rewind: { endless: true, go: (panel) => panel.onMessage({ command: 'chatRewind', uuid: 'bbbb-6040-1', prompt: 'A session', images: [] }) },
-      Resume: { terminal: true, go: () => state.commands['claudeSessions.resume'](worker) },
-      Send: { terminal: true, says: 'to a terminal', go: (_, text) => state.commands['claudeSessions.sendMessage'](worker, text, 'claude', 'same', false) },
-      'Continue in terminal': { terminal: true, go: (panel) => panel.onMessage({ command: 'chatToTerminal' }) },
-    };
+    const starts = sessionStarts(state, worker, 'claude', 'bbbb-6040-1');
     const wrong = [];
     try {
       for (const [first, a] of Object.entries(starts)) {
@@ -16192,16 +16211,10 @@ async function startInPairs(when, wanted = () => true) {
           if (terminals.length + running().length !== 1) {
             wrong.push(`${pair}: ${terminals.length} terminals and ${running().length} chats on one session`);
           }
-          [a, b].forEach(({ says }, i) => {
+          [a, b].forEach((start, i) => {
             const text = ['The first message', 'The second message'][i];
-            const at = [
-              ...chats().filter((c) => c.wrote.includes(text)).map(() => 'chat'),
-              ...state.terminals.filter((t) => t.shellArgs?.includes(text)).map(() => 'terminal'),
-              ...copied.filter((c) => c === text).map(() => 'clipboard'),
-              ...(says === 'in chat' && posts.some((m) => m.type === 'sendFailed') ? ['its box'] : []),
-              ...(says === 'to a terminal' && results[i] === false ? ['its box'] : []),
-            ];
-            if (says && at.length !== 1) {
+            const at = messagePlaces(start, text, results[i], { chats: chats(), terminals: state.terminals, copied, posts });
+            if (start.says && at.length !== 1) {
               wrong.push(`${pair}: "${text}" is ${at.length ? `in ${at.join(' and ')}` : 'nowhere'}`);
             }
           });
@@ -16258,5 +16271,388 @@ test("a message sent from the preview tab of a worker's session goes to that ses
       cp.execFile = realExecFile;
       spawned.forEach((c) => c.kill());
     }
+  });
+});
+
+// ---------- Two starts on one session in an ordinary folder (SA-619) ----------
+
+/** What comes to it once it is `shut` waits until it is opened, or until `release` lets that one through. */
+function testGate() {
+  const held = [];
+  let closed = false;
+  return {
+    get held() {
+      return held.filter(Boolean).length;
+    },
+    shut: () => void (closed = true),
+    open: () => ((closed = false), held.splice(0).forEach((go) => go?.())),
+    release: (i) => (held[i]?.(), (held[i] = undefined)),
+    pass: () => (closed ? new Promise((resolve) => held.push(resolve)) : undefined),
+  };
+}
+
+/**
+ * SA-619: a session of `source` in an ordinary folder, with the vault server on. Its chats are stand-ins in this process,
+ * so nothing here depends on how fast a process starts, and a start's waits are gates: `list` is Claude Code's list of
+ * running processes, `file` the vault server's file (every start in a terminal waits for it after its checks), `reply` a
+ * chat's reply and `exit` its end. `most` is the most processes there were on the session at the moment one started.
+ */
+async function withOrdinarySession(source, body) {
+  const f = vaultFlagFixture('claude-sessions-ordinary-folder-', 'storage');
+  const undoTmp = useTmpDir(f.tmp);
+  const { state } = f;
+  const copilot = source === 'copilot-cli';
+  const id = copilot ? f.ID : 'dddd-6190';
+  const session = { sessionKey: `${source}:${id}` };
+  if (!copilot) {
+    const at = new Date(Date.now() - 600_000);
+    writeSession(path.join(state.projectsDir, 'repo'), id, [
+      { type: 'user', message: { content: 'A session' }, cwd: f.repo, uuid: `${id}-1`, timestamp: at.toISOString() },
+      { type: 'assistant', message: { id: 'm-1', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'Done.' }] }, cwd: f.repo, uuid: `${id}-2`, timestamp: at.toISOString() },
+    ]);
+    fs.utimesSync(path.join(state.projectsDir, 'repo', `${id}.jsonl`), at, at);
+  }
+  state.progress = [];
+  Object.assign(state.config, { claudeCommand: process.execPath, copilotCommand: process.execPath, reuseTranscriptTab: false });
+
+  const gates = { list: testGate(), file: testGate(), reply: testGate(), exit: testGate() };
+  const fsp = require('fs/promises');
+  const real = { readdir: fsp.readdir, mkdir: fsp.mkdir, spawn: childProcess.spawn };
+  const same = (a, b) => path.resolve(String(a)).toLowerCase() === path.resolve(b).toLowerCase();
+  fsp.readdir = async (dir, ...rest) => {
+    if (same(dir, path.join(f.root, 'sessions'))) await gates.list.pass();
+    return real.readdir(dir, ...rest);
+  };
+  fsp.mkdir = async (dir, ...rest) => {
+    if (same(dir, path.join(f.storage, 'mcp'))) await gates.file.pass();
+    return real.mkdir(dir, ...rest);
+  };
+
+  const chats = [];
+  const alive = () => chats.filter((c) => c.exitCode === null && c.signalCode === null);
+  const terminals = () => state.terminals.filter((t) => t.terminal.exitStatus === undefined);
+  const now = { most: 0 };
+  const count = () => (now.most = Math.max(now.most, alive().length + terminals().length));
+  childProcess.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !Array.isArray(args)) {
+      return real.spawn(exe, args, opts);
+    }
+    const child = Object.assign(new NodeEmitter(), { pid: 0, exitCode: null, signalCode: null, args, wrote: '', stdout: new NodeEmitter(), stderr: new NodeEmitter() });
+    const exit = (code, signal = null) => {
+      if (child.exitCode === null && child.signalCode === null) {
+        Object.assign(child, { exitCode: code, signalCode: signal });
+        setImmediate(() => (child.emit('exit', code, signal), child.emit('close', code, signal)));
+      }
+    };
+    child.kill = () => (exit(null, 'SIGTERM'), true);
+    const say = (...records) => alive().includes(child) && child.stdout.emit('data', records.map((r) => JSON.stringify(r) + '\n').join(''));
+    child.stdin = Object.assign(new NodeEmitter(), { write: () => true, end: () => exit(0) });
+    if (!args.includes('--output-format')) {
+      // Copilot CLI's long-lived runtime, which ends at once so that a message has a process of its own, or its model list.
+      setImmediate(() => exit(1));
+      return child;
+    }
+    child.stdin.write = (text) => {
+      child.wrote += text;
+      const request = text.includes('"subtype":"remote_control","enabled":false') && JSON.parse(text).request_id;
+      if (request) {
+        // Its end waits for this answer.
+        setImmediate(say, { type: 'control_response', response: { subtype: 'success', request_id: request, response: {} } });
+      }
+      if (!copilot && text.includes('"type":"user"')) {
+        void Promise.resolve(gates.reply.pass()).then(() => setImmediate(say, { type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 1 }));
+      }
+      return true;
+    };
+    child.stdin.end = async () => {
+      if (copilot) {
+        const at = { timestamp: new Date().toISOString(), parentId: null };
+        await new Promise(setImmediate);
+        say({ type: 'user.message', data: { content: child.wrote }, id: `u-${chats.length}`, ...at });
+        await gates.reply.pass();
+        say({ type: 'assistant.message', data: { messageId: 'm', content: 'Done.', toolRequests: [] }, id: `a-${chats.length}`, ...at }, { type: 'result', sessionId: id, exitCode: 0 });
+      }
+      await gates.exit.pass();
+      exit(0);
+    };
+    chats.push(child);
+    count();
+    return child;
+  };
+
+  try {
+    const { vscode, send } = await activateWithSidebar(state);
+    const createTerminal = vscode.window.createTerminal;
+    vscode.window.createTerminal = (options) => {
+      const made = createTerminal(options);
+      count();
+      return made;
+    };
+    // Every question gets the answer that goes ahead; `answer` can be set to give another.
+    const asked = [];
+    const answers = { answer: undefined };
+    vscode.window.showWarningMessage = async (message, options, ...buttons) => {
+      asked.push(message);
+      return answers.answer ? answers.answer(message, buttons) : ['Wait for the Reply', 'End Chat and Resume', 'Resume Anyway', 'Send Anyway', 'Chat Anyway'].find((b) => buttons.includes(b));
+    };
+    const copied = [];
+    vscode.env.clipboard.writeText = async (text) => void copied.push(text);
+    const open = async () => {
+      await state.commands['claudeSessions.openTranscript'](session);
+      const panel = state.panels.at(-1);
+      const posts = [];
+      panel.webview.postMessage = async (m) => posts.push(m);
+      return { panel, posts };
+    };
+    /** Ends what is left, so the next run starts clean. */
+    const reset = async (panel) => {
+      Object.values(gates).forEach((g) => g.open());
+      terminals().forEach((t) => state.closeTerminal(t.terminal, { code: 0 }));
+      await panel?.onMessage({ command: 'chatEnd' });
+      alive().forEach((c) => c.kill());
+      await waitFor(() => !alive().length, 'the chats to end');
+      panel?.dispose();
+      await new Promise((r) => setTimeout(r, 5));
+      for (const list of [chats, state.terminals, state.infos, asked, copied, state.progress]) list.length = 0;
+      now.most = 0;
+    };
+    await body({ f, state, vscode, id, session, gates, chats, alive, terminals, now, asked, answers, copied, open, reset, sidebar: send });
+    assert.deepEqual(state.errors, []);
+  } finally {
+    Object.values(gates).forEach((g) => g.open());
+    await deactivateBundle();
+    Object.assign(fsp, { readdir: real.readdir, mkdir: real.mkdir });
+    childProcess.spawn = real.spawn;
+    undoTmp();
+    await stopStandInsAndRemove(f.root);
+  }
+}
+
+/**
+ * Runs pairs of starts of one session in an ordinary folder. `when`, the second start begins:
+ * - `together`: in the same tick as the first, both then waiting for the list of running processes;
+ * - `past`: once the first, in a terminal, is past its checks; the second's own checks end after that terminal has opened;
+ * - `reply`: while the first waits for the chat's running reply to end (Wait for the Reply);
+ * - `idle`: while the first waits for an idle chat to exit;
+ * - `view`: in the 250 ms that Resume from the Sessions view waits after End Chat and Resume (SA-542); the chat, which
+ *   either may end, exits after them.
+ * There must never be two processes on the session, both starts must end, each message must be in one place, and a click
+ * asks at most one question about the chat it ends.
+ */
+async function ordinaryPairs(source, when, wanted) {
+  await withOrdinarySession(source, async ({ state, id, session, gates, chats, alive, terminals, now, asked, answers, copied, open, reset, sidebar }) => {
+    const starts = sessionStarts(state, session, source === 'claude' ? 'claude' : 'copilot-cli', `${id}-1`);
+    if (source !== 'claude') {
+      delete starts['Remote Control'];
+      delete starts.Rewind;
+    }
+    const firsts = when === 'view' ? { 'Resume from the Sessions view': { terminal: true, go: () => state.commands['claudeSessions.resume']({ ...session, webviewSection: 'session', webview: 'claudeSessions.list' }) } } : starts;
+    let shown = 0;
+    state.commands['claudeSessions.list.focus'] = () => void shown++;
+    const wrong = [];
+    let ran = 0;
+    for (const [first, a] of Object.entries(firsts)) {
+      for (const [second, b] of Object.entries(starts)) {
+        if (!wanted(a, b, second)) {
+          continue;
+        }
+        ran++;
+        const pair = `${first}, then ${second}`;
+        const { panel, posts } = await open();
+        const [one, two] = ['The first message', 'The second message'];
+        // A question about a chat the pair itself started is left unanswered: that chat keeps the session.
+        answers.answer = when === 'together' || when === 'past' ? () => undefined : undefined;
+        if (when === 'reply' || when === 'idle' || when === 'view') {
+          if (when === 'reply') gates.reply.shut();
+          await panel.onMessage({ command: 'chatSend', text: 'An earlier message' });
+          await waitFor(() => chats.at(-1)?.wrote.includes('An earlier message'), `${pair}: the earlier message to be sent`);
+          await waitFor(() => (when === 'reply' ? gates.reply.held === 1 : posts.findLast((m) => m.type === 'chatState')?.busy === false), `${pair}: the chat to be ready`);
+          if (when !== 'reply') gates.exit.shut();
+        } else {
+          gates.list.shut();
+          gates.file.shut();
+        }
+        shown = 0;
+        if (when === 'view') sidebar({ type: 'keyboard', on: false, menu: true });
+        const begun = [a.go(panel, one)];
+        if (when === 'past') {
+          gates.list.open();
+          await waitFor(() => gates.file.held === 1, `${pair}: the first to pass its checks`);
+          gates.list.shut();
+        } else if (when !== 'together') {
+          await waitFor(() => (when === 'reply' ? state.progress.length : when === 'idle' ? gates.exit.held : shown) > 0, `${pair}: the first to wait`);
+        }
+        begun.push(b.go(panel, two));
+        // Long enough for the second to come to where it waits; it is late to nothing when it takes longer.
+        await new Promise((r) => setTimeout(r, when === 'view' ? 300 : 10));
+        if (when === 'past') {
+          gates.file.release(0);
+          await waitFor(() => terminals().length === 1, `${pair}: the first terminal`);
+        }
+        Object.values(gates).forEach((g) => g.open());
+        const over = () => alive().length + terminals().length > 0;
+        const results = await Promise.all(begun.map((p, i) => ([a, b][i].endless ? Promise.race([p, waitFor(over, `${pair}: a process`)]) : p)));
+        await new Promise((r) => setTimeout(r, 10));
+        if (when === 'together' && !a.terminal && !b.terminal) {
+          await waitFor(() => b.says !== 'in chat' || chats.some((c) => c.wrote.includes(two)), `${pair}: the second message to be sent`);
+        }
+
+        // A Copilot CLI chat has no process between two messages.
+        const left = alive().length + terminals().length;
+        if (now.most > 1 || (source === 'claude' ? left !== 1 : left > 1) || chats.length + state.terminals.length === 0) {
+          wrong.push(`${pair}: ${now.most} processes at once, ${terminals().length} terminals and ${alive().length} chats left`);
+        }
+        [a, b].forEach((start, i) => {
+          const text = [one, two][i];
+          const at = messagePlaces(start, text, results[i], { chats, terminals: state.terminals, copied, posts });
+          if (start.says && at.length !== 1) {
+            wrong.push(`${pair}: "${text}" is ${at.length ? `in ${at.join(' and ')}` : 'nowhere'}`);
+          }
+        });
+        const about = asked.filter((m) => /is being chatted with|is still replying/.test(m)).length;
+        const clicks = [a, b].filter((s) => s.terminal).length;
+        const told = asked.filter((m) => /is open in a terminal/.test(m)).length;
+        if (about > clicks || told > 1) {
+          wrong.push(`${pair}: ${about} questions about the chat from ${clicks} clicks, and ${told} times that a terminal has it`);
+        }
+        await reset(panel);
+        await Promise.all(begun);
+      }
+    }
+    assert.deepEqual(wrong, []);
+    assert.ok(ran > 0);
+  });
+}
+
+for (const [source, name] of [['claude', 'Claude Code'], ['copilot-cli', 'Copilot CLI']]) {
+  test(`${name}: two starts of a session in an ordinary folder at once put one process on it, and no message is lost or sent twice (SA-619)`, () =>
+    ordinaryPairs(source, 'together', (a, b) => a.terminal || b.terminal));
+  test(`${name}: a start of a session in an ordinary folder while a terminal for it is about to open puts one process on it, and no message is lost or sent twice (SA-619)`, () =>
+    ordinaryPairs(source, 'past', (a) => a.terminal));
+  // Rewind is not offered during a reply.
+  test(`${name}: a start of a session while another waits for its chat's reply puts one process on it, and no message is lost or sent twice (SA-619)`, () =>
+    ordinaryPairs(source, 'reply', (a, b, second) => a.terminal && second !== 'Rewind'));
+}
+
+test('a start of a session while another waits for its idle chat to exit puts one process on it, and no message is lost or sent twice (SA-619)', () =>
+  ordinaryPairs('claude', 'idle', (a) => a.terminal));
+
+test('a start of a session just after End Chat and Resume from the Sessions view puts one process on it, and no message is lost or sent twice (SA-619)', () =>
+  ordinaryPairs('claude', 'view', () => true));
+
+for (const source of ['claude', 'copilot-cli']) {
+  test(`Resume told to wait for the reply waits for one a message has started since too, asks once, and can be cancelled (${source}, SA-619)`, async () => {
+    await withOrdinarySession(source, async ({ state, session, gates, chats, alive, terminals, now, asked, open, reset }) => {
+      const run = async () => {
+        const { panel } = await open();
+        gates.reply.shut();
+        await panel.onMessage({ command: 'chatSend', text: 'An earlier message' });
+        await waitFor(() => gates.reply.held === 1, 'the first reply to run');
+        const resumed = state.commands['claudeSessions.resume'](session);
+        await waitFor(() => state.progress.length === 1, 'Resume to wait');
+        const sent = panel.onMessage({ command: 'chatSend', text: 'Meanwhile' });
+        // The message's chat takes the session: Resume is past its checks, and held, until that chat runs.
+        gates.file.shut();
+        gates.reply.release(0);
+        await sent;
+        await waitFor(() => chats.at(-1).wrote.includes('Meanwhile') && gates.reply.held === 1, 'the chat of the message');
+        await waitFor(() => gates.file.held === 1, 'Resume to pass its checks');
+        return { panel, resumed };
+      };
+      // The chat keeps the session: Resume waits again, asking nothing, until the user cancels that.
+      let { panel, resumed } = await run();
+      state.cancelProgress = true;
+      gates.file.open();
+      assert.equal(await resumed, false);
+      state.cancelProgress = false;
+      assert.equal(state.progress.length, 2);
+      assert.equal(asked.length, 1, asked.join('\n'));
+      assert.equal(alive().length, 1);
+      assert.equal(state.terminals.length, 0);
+      await reset(panel);
+
+      // Its reply ends: the terminal opens, and the message has had its reply.
+      ({ panel, resumed } = await run());
+      gates.file.open();
+      await waitFor(() => state.progress.length === 2, 'Resume to wait again');
+      assert.equal(state.terminals.length, 0);
+      gates.reply.open();
+      assert.equal(await resumed, true);
+      assert.equal(asked.length, 1, asked.join('\n'));
+      assert.deepEqual([alive().length, terminals().length, now.most], [0, 1, 1]);
+      await reset(panel);
+    });
+  });
+}
+
+test('Resume Anyway is asked once when a message takes the session meanwhile (SA-619)', async () => {
+  await withOrdinarySession('claude', async ({ f, state, id, session, gates, chats, terminals, now, asked, open, reset }) => {
+    // This test's own process stands in for a Claude Code in another window.
+    const registry = path.join(f.root, 'sessions');
+    fs.mkdirSync(registry);
+    fs.writeFileSync(path.join(registry, `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: id, cwd: f.repo, startedAt: Date.now() - 60_000, kind: 'interactive', entrypoint: 'cli', status: 'idle' }));
+    const { panel } = await open();
+    gates.file.shut();
+    const resumed = state.commands['claudeSessions.resume'](session);
+    await waitFor(() => gates.file.held === 1, 'Resume to pass its checks');
+    await panel.onMessage({ command: 'chatSend', text: 'Meanwhile' });
+    await waitFor(() => chats.length === 1, 'the chat');
+    gates.file.open();
+    assert.equal(await resumed, true);
+    assert.equal(terminals().length, 1);
+    assert.equal(now.most, 1);
+    // Resume's, the message's own, and Resume's about the chat it then found.
+    assert.equal(asked.length, 3, asked.join('\n'));
+    assert.equal(asked.filter((m) => /Resuming it here as well/.test(m)).length, 1, asked.join('\n'));
+    await reset(panel);
+  });
+});
+
+test('through a script, a Send that loses to another start says only that its message is on the clipboard, and leaves no file (SA-619)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const { handShim } = require('./helpers/cmdShims');
+  await withOrdinarySession('claude', async ({ f, state, vscode, session, gates, terminals, copied, reset }) => {
+    const shim = path.join(f.root, 'claude.cmd');
+    fs.writeFileSync(shim, handShim(process.execPath, 'stub.js'));
+    state.config.claudeCommand = shim;
+    const text = 'Say "x" & rem';
+    const written = () => {
+      const dir = path.join(f.tmp, 'claude-sessions-handoffs');
+      return fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+    };
+    const send = () => state.commands['claudeSessions.sendMessage'](session, text, 'claude', 'same', false);
+    gates.file.shut();
+    const sent = send();
+    await waitFor(() => gates.file.held === 1, 'Send to pass its checks');
+    assert.equal(written().length, 1);
+    assert.deepEqual(state.infos, [], 'nothing is said of a file no session may read');
+    const resumed = state.commands['claudeSessions.resume'](session);
+    await waitFor(() => gates.file.held === 2, 'Resume to pass its checks');
+    gates.file.release(1);
+    assert.equal(await resumed, true);
+    gates.file.open();
+    assert.equal(await sent, true);
+    assert.equal(terminals().length, 1);
+    assert.deepEqual(copied, [text]);
+    assert.equal(state.infos.length, 1, state.infos.join('\n'));
+    assert.match(state.infos[0], /Your message is on the clipboard/);
+    assert.deepEqual(written(), []);
+    await reset();
+
+    // One that opens its terminal says where the message is, and leaves it there.
+    assert.equal(await send(), true);
+    const file = path.join(f.tmp, 'claude-sessions-handoffs', written()[0], 'message.md');
+    assert.equal(fs.readFileSync(file, 'utf8'), text);
+    assert.equal(state.infos.length, 1, state.infos.join('\n'));
+    assert.ok(state.infos[0].includes(file));
+    assert.deepEqual(copied, []);
+
+    // A terminal that VS Code refuses to open leaves no file either.
+    await reset();
+    fs.rmSync(path.join(f.tmp, 'claude-sessions-handoffs'), { recursive: true });
+    vscode.window.createTerminal = () => {
+      throw new Error('synthetic');
+    };
+    await assert.rejects(send, /synthetic/);
+    assert.deepEqual(written(), []);
   });
 });

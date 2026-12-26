@@ -9032,6 +9032,43 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-619: a message typed in the tab while Resume waits for the reply. Both waits end with the reply, and either may
+    // get the session first: the message is answered here and the terminal opens after that, with nothing asked again, or
+    // the terminal opens and the message is back in the box. Never a terminal and a chat at once.
+    name: 'resume-wait-then-message',
+    prompt: 'E2E resume and wait, then a message',
+    async run(ctx) {
+      const text = 'Typed while Resume waits.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, HELD_REPLY);
+      await midReply(ctx);
+      await sidebarMenu(ctx, 'Resume Session');
+      const box = await modal(ctx, 'Claude is still replying');
+      await box.locator('.monaco-button', { hasText: 'Wait for the Reply' }).click();
+      await waitFor('the chat bar to say the reply is finishing', async () => /Chat ended: Claude is finishing/.test(await chatState(ctx)), 5_000);
+      // The first prompt's log entry draws the page anew about now, and a message typed as that happens can be lost (SA-466).
+      await sendChecked(ctx, text);
+      await waitFor('the message to show as waiting', async () => (await waitingShown(ctx)).some((t) => t.includes(text) && t.includes(WAITING_PILL)), 5_000);
+      await releaseReply(ctx);
+      await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 60_000);
+      // Time for a second process to show up.
+      await new Promise((r) => setTimeout(r, 3_000));
+      const ev = events(ctx.s, ctx.id);
+      let up = 0;
+      for (const e of ev) {
+        up += e.event === 'start' || e.event === 'terminal-resume' ? 1 : e.event === 'exit' ? -1 : 0;
+        assert(up <= 1, `two processes on the session: ${JSON.stringify(ev.map((x) => x.event))}`);
+      }
+      assert(ev.filter((e) => e.event === 'terminal-resume').length === 1, 'more than one terminal opened');
+      assert(!ev.some((e) => e.event === 'interrupt'), 'a reply was interrupted');
+      const sent = ev.filter((e) => e.event === 'turn-start' && e.text === text).length;
+      const kept = (await composerText(ctx)) === text;
+      assert(sent + (kept ? 1 : 0) === 1, `the message was sent ${sent} times and is ${kept ? '' : 'not '}in the box`);
+      assert(!sent || ev.filter((e) => e.event === 'turn-end' && e.how === 'completed').length === 2, 'the message had no whole reply before the terminal opened');
+    },
+  },
+  {
     name: 'resume-while-replying-stop',
     prompt: 'E2E resume while replying, stop',
     async run(ctx) {
