@@ -104,8 +104,8 @@ function commentLine(body: string, comments: ItemComments): string {
 function fieldLines(change: FieldChange, at: string, comments: ItemComments): HistoryLine[] {
   const { field } = change;
   if (field === 'comments' && change.before === undefined && change.after !== undefined) {
-    // Core gives only a count for a list's first entries. Comments only append, so they are the item's first ones,
-    // unless one is newer than this change (its time has no milliseconds), which means the file was edited by hand.
+    // Up to v0.15.0 core gave only a count for a list's first entries. Comments only append, so they are the item's
+    // first ones, unless one is newer than this change (its time has no milliseconds), which means the file was edited by hand.
     const first = comments.slice(0, Number(change.after));
     if (first.length === Number(change.after) && first.every((c) => Date.parse(c.at) < Date.parse(at) + 1000)) {
       return first.map((c) => ({ text: commentLine(c.body, comments) }));
@@ -207,13 +207,15 @@ function fileLines(file: FileChange, at: string, comments: ItemComments): Histor
     lines.push({ text: file.unparsed === 'partial' ? 'Changed, but the change is too large to describe' : 'Changed, but the file could not be read as an item' });
     return lines;
   }
-  for (const change of file.fields) {
-    lines.push(...fieldLines(change, at, comments));
-  }
+  const fields = file.fields.map((c) => fieldLines(c, at, comments));
   if (file.bodyChanged) {
     const d = file.body;
-    lines.push({ text: d && !d.truncated ? `Description edited: ${d.added} line${d.added === 1 ? '' : 's'} added, ${d.removed} removed` : 'Description edited' });
+    // Before the first list: its entries take a line each, and can fill all that are shown (LINES_MAX).
+    const list = file.fields.findIndex((c) => c.items?.length);
+    const line = { text: d && !d.truncated ? `Description edited: ${d.added} line${d.added === 1 ? '' : 's'} added, ${d.removed} removed` : 'Description edited' };
+    fields.splice(list < 0 ? fields.length : list, 0, [line]);
   }
+  lines.push(...fields.flat());
   return lines;
 }
 
@@ -267,8 +269,8 @@ const NONE: ItemHistory = { kind: 'none', message: 'No changes to this item have
 const failed = (why: string): ItemHistory => ({ kind: 'failed', message: `This item's history could not be read. ${why}`.trim() });
 
 /**
- * Why core's page came back empty. Core answers a git command that failed the same way as an item with no commits, so
- * git is asked about this item's file.
+ * Why core's page came back empty. Up to v0.15.0 core answered a git command that failed the same way as an item with no
+ * commits, so git is asked about this item's file. Since v0.16.0 a failed read rejects instead.
  */
 async function whyEmpty(root: string, key: string, live: () => boolean, git: typeof runGit): Promise<ItemHistory> {
   const log = await git(root, ['log', '-1', '--format=%H', '--', `items/${key}.md`]);
@@ -312,7 +314,8 @@ export async function readItemHistory(
     }
     result = page.entries.length ? pageRows(page, item.comments, limit) : await whyEmpty(root, item.key, live, git);
   } catch (err) {
-    result = failed(err instanceof Error ? err.message : String(err));
+    // Core's own sentence for this (v0.16.0) says the same as `failed` before it gives git's reason.
+    result = failed((err instanceof Error ? err.message : String(err)).replace(/^This vault's history could not be read: /, ''));
   }
   return live() ? result : undefined;
 }

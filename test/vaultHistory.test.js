@@ -58,8 +58,21 @@ test('a long value is cut, on one line', () => {
 test('list entries that came and went are named one by one', () => {
   assert.deepEqual(field('labels', 'a, b', 'b, c', [{ op: 'removed', before: 'a' }, { op: 'added', after: 'c' }]), [{ text: 'Label removed: a' }, { text: 'Label added: c' }]);
   assert.deepEqual(field('links', '1', '1', [{ op: 'changed', before: 'x — u', after: 'y — u' }]), [{ field: 'Link changed', before: 'x — u', after: 'y — u' }]);
+  // The first entries and the last one removed: named since todo-vault v0.16.0, a count alone before.
+  assert.deepEqual(field('labels', undefined, 'a, b', [{ op: 'added', after: 'a' }, { op: 'added', after: 'b' }]), [{ text: 'Label added: a' }, { text: 'Label added: b' }]);
+  assert.deepEqual(field('links', '1', undefined, [{ op: 'removed', before: 'x — u' }]), [{ text: 'Link removed: x — u' }]);
   assert.deepEqual(field('links', undefined, '2'), [{ text: '2 links added' }]);
   assert.deepEqual(field('attachments', '1', undefined), [{ text: '1 attachment removed' }]);
+});
+
+test('an edited description is said before the entries of a list, however many there are', () => {
+  const labels = { field: 'labels', after: 'many', items: Array.from({ length: 14 }, (_, i) => ({ op: 'added', after: `l${i}` })) };
+  const edited = { bodyChanged: true, body: { added: 2, removed: 1, lines: [] } };
+  const said = { text: 'Description edited: 2 lines added, 1 removed' };
+  const got = lines({ fields: [{ field: 'status', before: 'todo', after: 'done' }, labels], ...edited });
+  assert.deepEqual(got.slice(0, 3), [{ field: 'Status', before: 'To do', after: 'Done' }, said, { text: 'Label added: l0' }]);
+  assert.deepEqual([got.length, got.at(-1)], [12, { text: '5 more changes' }]);
+  assert.deepEqual(lines({ fields: [{ field: 'status', before: 'todo', after: 'done' }], ...edited }).at(-1), said, 'with no list it stays last');
 });
 
 test("a comment's author is shown only when the item's own comments name one, never git's", () => {
@@ -68,7 +81,7 @@ test("a comment's author is shown only when the item's own comments name one, ne
   assert.deepEqual(added([comment('reviewer', 'Hello')]), [{ text: 'Comment added by reviewer: Hello' }]);
   assert.deepEqual(added([]), [{ text: 'Comment added: Hello' }]);
   assert.deepEqual(added([comment('reviewer', 'Hello'), comment('other', 'Hello')]), [{ text: 'Comment added: Hello' }]);
-  // The first comment: core gives a count only.
+  // The first comment as a count only, as core gave it up to v0.15.0.
   const first = (comments) => lines({ fields: [{ field: 'comments', after: '1' }] }, comments);
   assert.deepEqual(first([comment('reviewer', 'Hello'), comment('other', 'Later')]), [{ text: 'Comment added by reviewer: Hello' }]);
   assert.deepEqual(first([comment('reviewer', 'Hello', '2026-02-02T00:00:00.000Z')]), [{ text: '1 comment added' }]);
@@ -167,6 +180,29 @@ test("an item's real changes come newest first, with only its own", async () => 
   assert.deepEqual(created, ['Created']);
   assert.ok(!JSON.stringify(history).includes('Synthetic Person'), "git's author is not shown");
   assert.deepEqual([history.more, history.capped], [false, false]);
+});
+
+test('the first entries of a list, and the last ones removed, are named by the bundled core', async () => {
+  const { host } = await openHost(await makeVault());
+  const labels = Array.from({ length: 14 }, (_, i) => `l${i}`);
+  await host.updateItem('SA-1', { labels, description: 'One\nTwo' });
+  await host.updateItem('SA-1', { labels: [] });
+  await host.service.addLink('SA-1', { type: 'url', target: 'https://example.com/a', label: 'A page' });
+  const [link, removed, added] = texts(await host.history('SA-1', 25));
+  assert.equal(link.length, 1, link.join());
+  assert.match(link[0], /^Link added: .*https:\/\/example\.com\/a/);
+  assert.equal(removed[0], 'Label removed: l0');
+  assert.match(added[0], /^Description edited: 2 lines added/);
+  assert.equal(added[1], 'Label added: l0');
+  assert.match(added.at(-1), /^\d+ more changes$/);
+});
+
+test('a change far down an item of over 2,000 lines says what changed', async () => {
+  const { host } = await openHost(await makeVault());
+  const steps = Array.from({ length: 2500 }, (_, i) => `- a synthetic step, number ${i}`);
+  await host.updateItem('SA-1', { description: steps.join('\n') });
+  await host.updateItem('SA-1', { description: [...steps.slice(0, -1), '- another last step'].join('\n') });
+  assert.deepEqual(texts(await host.history('SA-1', 25))[0], ['Description edited: 1 line added, 1 removed']);
 });
 
 test("older changes are the item's own however many other changes lie between, up to 100", async () => {
@@ -378,12 +414,19 @@ test('a read git fails is a failure with its reason, not an item with no changes
   fs.writeFileSync(path.join(root, '.git', ...head.split('/')), `${'1'.repeat(40)}\n`);
   const broken = await host.history('SA-1', 25);
   assert.equal(broken.kind, 'failed');
-  assert.match(broken.message, /^This item's history could not be read\. \S/);
+  assert.match(broken.message, /^This item's history could not be read\. (?!This vault)\S/, 'said once, then the reason');
+
+  // A .git folder git does not take for a repository: core rejects, so it is not said to keep no history.
+  const damaged = await openHost(await makeVault());
+  fs.rmSync(path.join(damaged.host.state.root, '.git', 'HEAD'));
+  const refused = await damaged.host.history('SA-1', 25);
+  assert.equal(refused.kind, 'failed');
+  assert.match(refused.message, /git does not accept the \.git/);
 
   const empty = { getHistory: async () => ({ entries: [], hasMore: false }) };
   const read = (service, git) => readItemHistory(service, 'x', { key: 'SA-1' }, 25, () => true, async () => ({ ok: false, stdout: '', stderr: '', ...git }));
   assert.equal((await read(empty, { missing: true })).message, "This item's history could not be read. Git was not found.");
-  // Git finds a commit core did not give: its own read failed.
+  // Git finds a commit core did not give: its own read failed, which core up to v0.15.0 answered with an empty page.
   assert.deepEqual(await read(empty, { ok: true, stdout: 'abc\n' }), { kind: 'failed', message: "This item's history could not be read." });
   assert.equal((await read({ getHistory: () => Promise.reject(new Error('No.')) })).message, "This item's history could not be read. No.");
 });

@@ -9,8 +9,14 @@ interface TextDiff {
 	removed: number;
 	/** Changed lines only, in file order. No context lines. */
 	lines: DiffLine[];
-	/** Too large to diff; counts are line totals, `lines` is empty. */
+	/** Too large to diff; counts are line totals, `lines` is empty. The text is in `before` and `after`. */
 	truncated?: boolean;
+	/**
+	 * With `truncated` only: the two texts, without the lines at the start and
+	 * the end that they share. Every line in between, changed or not.
+	 */
+	before?: string;
+	after?: string;
 }
 interface FieldChange {
 	/** Dotted path into the frontmatter: "dueDate", "sync.state", "labels". */
@@ -18,7 +24,10 @@ interface FieldChange {
 	/** Rendered value. Absent means the field was not present on that side. */
 	before?: string;
 	after?: string;
-	/** Which entries came and went. Present for array fields with a change. */
+	/**
+	 * Which entries came and went. Present for array fields with a change, also
+	 * where a side is absent: the first entry of a list, or the last one gone.
+	 */
 	items?: EntryChange[];
 }
 interface EntryChange {
@@ -59,6 +68,13 @@ interface HistoryPage {
 	entries: HistoryEntry[];
 	/** git had more past `limit`. Drives "Load more". */
 	hasMore: boolean;
+	/**
+	 * Why there is no history to read, on an empty page only: git is not
+	 * installed, the vault is not in a repository, or nothing is committed yet.
+	 * An empty page without it means git answered and nothing matched. A read
+	 * that failed is neither: `Vault.history()` rejects.
+	 */
+	noHistory?: "no-git" | "not-a-repo" | "no-commits";
 }
 type Schema = ObjectSchema | ArraySchema | StringSchema | NumberSchema | IntegerSchema | BooleanSchema | NullSchema;
 type _JSONSchema = boolean | JSONSchema;
@@ -4736,10 +4752,11 @@ declare const ItemFilter: z.ZodObject<{
 	ready: z.ZodOptional<z.ZodBoolean>;
 	text: z.ZodOptional<z.ZodString>;
 	linkTarget: z.ZodOptional<z.ZodString>;
+	linkTargets: z.ZodOptional<z.ZodArray<z.ZodString>>;
 	linkLabel: z.ZodOptional<z.ZodString>;
 	linkMatch: z.ZodDefault<z.ZodEnum<{
-		substring: "substring";
 		exact: "exact";
+		substring: "substring";
 	}>>;
 	sort: z.ZodDefault<z.ZodEnum<{
 		rank: "rank";
@@ -5050,11 +5067,13 @@ declare class Vault {
 	 * them, so what is on disk then is the answer.
 	 * Items are re-read by key; projects, which are few, all at once.
 	 *
-	 * If the lock cannot be had (another process holds it past the wait, or the
-	 * root is read-only), the read stays as it was swapped in: what a plain
+	 * If the lock cannot be had (the wait for it runs out, or the root is
+	 * read-only), the read stays as it was swapped in: what a plain
 	 * load() would leave, and the next load() reads them again. That is returned
 	 * as a notice for load() to pass on, since the caller may have waited 30 s
-	 * for it. Only those two failures are taken this way (TV-90): freshWrite
+	 * for it. A wait that ran out does not say why: one process may have held the
+	 * lock throughout, or several in turn, so the notice does not either.
+	 * Only those two failures are taken this way (TV-90): freshWrite
 	 * reports the lock timeout as a VaultError, and a permission error can only
 	 * be the lock's mkdir, since the reads inside report theirs or skip the
 	 * file. Anything else is a bug or a broken vault, and load() rejects with it.
@@ -5175,10 +5194,27 @@ declare class Vault {
 	 */
 	listProjects(): Project[];
 	private nearestKey;
+	/**
+	 * One page of the items a filter matches, and how many match in all.
+	 *
+	 * `unmatchedLinkTargets` is there only when `linkTargets` was passed: the
+	 * entries that found nothing. It is worked out over every match rather than
+	 * the page, so an item on page 2 does not make its link look unmatched. An
+	 * entry whose item another filter left out is in it too.
+	 */
 	listItems(filterInput?: Partial<ItemFilter>): {
 		total: number;
 		items: Item[];
+		unmatchedLinkTargets?: string[];
 	};
+	/**
+	 * Every item a filter matches, in the same order as `listItems` but with no
+	 * page size. It filters and sorts once, where reading page after page does
+	 * both again for each one (TV-104). The array is the caller's to change.
+	 */
+	listEveryItem(filterInput?: Partial<Omit<ItemFilter, "limit" | "offset">>): Item[];
+	/** What `listItems` and `listEveryItem` share: every match, in order, in a new array. */
+	private sortedMatches;
 	/** Direct children of an item — stories under an epic, subtasks under a task. */
 	children(key: string): Item[];
 	/**
@@ -5238,12 +5274,13 @@ declare class Vault {
 		jiraProjectKey?: string;
 	}): Promise<Project>;
 	/**
-	 * The refusal for an exclusive create of a project file that found one
-	 * already there (TV-87). Under the write lock the index was just re-read, so
-	 * a file that parses would normally have been caught before the write. One
-	 * that is here anyway failed to parse, and so appears in no view, or
-	 * declares another key than its filename, and is indexed under that one
-	 * (TV-92), or was written a moment ago by a build that takes no lock.
+	 * The refusal for an exclusive create of a project file, or a restore of a
+	 * trashed one (TV-130), that found one already there (TV-87). Under the
+	 * write lock the index was just re-read, so a file that parses would normally
+	 * have been caught before the write. One that is here anyway failed to parse,
+	 * and so appears in no view, or declares another key than its filename, and is
+	 * indexed under that one (TV-92), or was written a moment ago by a build that
+	 * takes no lock.
 	 * "Project OPS already exists" would send the user looking for a project
 	 * they cannot find in the first two cases, so those name the file instead.
 	 */
@@ -5659,11 +5696,19 @@ declare class Vault {
 	 * outside the vault that quoted the old key (an email, a Jira issue) will not
 	 * be updated; `sync.jiraKey` is left alone because that one is Jira's.
 	 *
-	 * Refused, before anything is written, while `items/` has a file that belongs
-	 * to the project and does not read as one of the items being re-keyed
-	 * (TV-101). `onPassedOver` is given the unreadable files that do not stop the
-	 * rename but may name an old key, as in `MoveProjectResult.passedOver`. It is
-	 * called after the rename, and only when there are any.
+	 * The old key's high-water mark stays under it as well as going to the new
+	 * one, so a project created under the old key later starts after the numbers
+	 * this one used, and a quoted ACME-42 never comes to name another item
+	 * (TV-118). The exception is a rename onto a key whose later numbers another
+	 * project used: item numbers are preserved, so it can use those keys again.
+	 *
+	 * Refused, before anything is written, while `.counters.json` cannot be read,
+	 * since writing it back would lose every other project's mark, and while
+	 * `items/` has a file that belongs to the project and does not read as one of
+	 * the items being re-keyed (TV-101). `onPassedOver` is given the unreadable
+	 * files that do not stop the rename but may name an old key, as in
+	 * `MoveProjectResult.passedOver`. It is called after the rename, and only
+	 * when there are any.
 	 */
 	renameProject(oldKey: string, newKey: string, opts?: {
 		onPassedOver?: (files: string[]) => void;
@@ -5842,8 +5887,30 @@ declare class Vault {
 	 * The subjects this writes are deliberately terse (`Update OPS-5`, `Update 2
 	 * items`), so a list of them would say nothing. All the meaning is in the
 	 * diff, which is why this fetches patches rather than just a log.
+	 *
+	 * Throws a VaultError when the log cannot be read. An empty page is an answer:
+	 * `noHistory` on it says when there is no history to read at all.
 	 */
 	history(query?: HistoryQuery): Promise<HistoryPage>;
+	/**
+	 * Which normal state without a history a failed read was, or undefined for a
+	 * real failure. Only the texts known here count, so that whatever else git
+	 * says, now or in a later version, is never taken for an empty history.
+	 *
+	 * Goes by what the failed run printed, which `readGit` keeps in English. git
+	 * exits 128 for these and for a damaged repository alike. Throws when a
+	 * closer look finds the failure, or fails itself.
+	 */
+	private whyNoHistory;
+	/**
+	 * Throws when the current branch has had commits. git says "does not have any
+	 * commits yet" about a branch whose ref is lost too, but the log it keeps of
+	 * a branch's changes is another file, and is still there. A branch that is
+	 * new has none, also when others have commits.
+	 */
+	private assertBranchIsNew;
+	/** Why a history read failed, in git's words where it gave any. */
+	private readGitFailure;
 	/**
 	 * One item's page: find its commits, then read the patches of the page only.
 	 *
@@ -5900,7 +5967,7 @@ declare class Vault {
 	private readPatches;
 	/**
 	 * Run one git command that only reads, and return what it printed. Throws
-	 * when it fails: `history()` decides what a failed read looks like, so that
+	 * git's own error when it fails: `history()` decides what that means, so that
 	 * several runs behind one page cannot fail in different ways.
 	 */
 	private readGit;
@@ -5980,6 +6047,14 @@ declare class Vault {
 	 * important once keys have been referenced in Jira or in an email.
 	 */
 	private readCounters;
+	/**
+	 * The counters, or a `VaultError` starting with `refused` if the file is there
+	 * but does not hold them. For a caller that writes the whole file back, where
+	 * taking an unread one for empty would lose the other projects' marks. A file
+	 * another program holds for a moment is waited for. A mark too large to be
+	 * exact is accepted, since a create after a hand-made key can store one.
+	 */
+	private readCountersOrRefuse;
 	private writeCounters;
 	/**
 	 * `above` is a floor for a retry. A key lost to another process is known to
@@ -6181,9 +6256,12 @@ export interface VaultSnapshot {
 	/**
 	 * Which opening of a vault this is a snapshot of: 1 for the first vault the
 	 * service opened, and higher each time it opens one, the same folder again
-	 * included. A snapshot with a lower number than one already shown is of a
-	 * vault that has been left (TV-128). `VaultService` always sets it; it is
-	 * optional because an older host did not.
+	 * included. The number belongs to one service, and each new `VaultService`
+	 * starts at 1 again. So among snapshots of one service, a lower number than
+	 * one already shown is of a vault that has been left (TV-128); a host with
+	 * more than one compares which service gave the snapshot first (EMBED.md,
+	 * "Opening another vault"). `VaultService` always sets it; it is optional
+	 * because an older host did not.
 	 */
 	opening?: number;
 	projects: ProjectSummary[];
@@ -6547,6 +6625,9 @@ export declare class VaultService extends EventEmitter {
 	 * which a write is part-way through rewriting.
 	 *
 	 * Unqueued but tracked, so `close()` still waits for its `git log` to exit.
+	 *
+	 * Rejects with core's VaultError when the log cannot be read. An empty page
+	 * is an answer, and `noHistory` on it says when the vault has no history.
 	 */
 	getHistory(query: HistoryQuery): Promise<HistoryPage>;
 	/**

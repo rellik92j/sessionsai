@@ -42,20 +42,25 @@ __export(rules_entry_exports, {
   TRANSITIONS: () => TRANSITIONS,
   UMBRELLA_LABEL: () => UMBRELLA_LABEL,
   backlogOrder: () => backlogOrder,
+  blocksFromDoc: () => blocksFromDoc,
   boardColumns: () => boardColumns,
   boardLanes: () => boardLanes,
   canCreate: () => canCreate,
   classifyOpen: () => classifyOpen,
   compareByManualRank: () => compareByManualRank,
+  docFromBlocks: () => docFromBlocks,
   groupIntoBands: () => groupIntoBands,
   initialValues: () => initialValues,
   isClosed: () => isClosed,
   isHandoff: () => isHandoff,
+  isLosslessDescription: () => isLosslessDescription,
   labelChanged: () => labelChanged,
   legalParents: () => legalParents,
+  parseDescription: () => parseDescription,
   relabelLinkArgs: () => relabelLinkArgs,
   removeLinkArgs: () => removeLinkArgs,
   reseed: () => reseed,
+  serializeDescription: () => serializeDescription,
   toInput: () => toInput,
   validParent: () => validParent,
   visibleBoardStatuses: () => visibleBoardStatuses
@@ -404,4 +409,358 @@ function extensionOf(name) {
 function isHandoff(comment) {
   const firstLine = comment.body.trim().split(/\r?\n/, 1)[0];
   return firstLine.trim() === "HANDOFF";
+}
+
+// packages/core/dist/description.js
+var INLINE_RE = /(\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|_[^_]+_)/g;
+function inlineNodes(text) {
+  if (!text)
+    return [];
+  const nodes = [];
+  let lastIndex = 0;
+  for (const match of text.matchAll(INLINE_RE)) {
+    const token = match[0];
+    const index = match.index ?? 0;
+    if (index > lastIndex) {
+      nodes.push({ kind: "text", text: text.slice(lastIndex, index) });
+    }
+    if (token.startsWith("[")) {
+      const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
+      if (linkMatch) {
+        nodes.push({ kind: "link", text: linkMatch[1], href: linkMatch[2] });
+      }
+    } else if (token.startsWith("`")) {
+      nodes.push({ kind: "code", text: token.slice(1, -1) });
+    } else if (token.startsWith("**")) {
+      nodes.push({ kind: "strong", text: token.slice(2, -2) });
+    } else {
+      nodes.push({ kind: "em", text: token.slice(1, -1) });
+    }
+    lastIndex = index + token.length;
+  }
+  if (lastIndex < text.length) {
+    nodes.push({ kind: "text", text: text.slice(lastIndex) });
+  }
+  return nodes.length ? nodes : [{ kind: "text", text }];
+}
+var BULLET_ITEM_RE = /^\s*[-*+][^\S\r\u2028\u2029]+(.*)$/s;
+var ORDERED_ITEM_RE = /^\s*\d+[.)][^\S\r\u2028\u2029]+(.*)$/s;
+function parseDescription(markdown) {
+  const blocks = [];
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  let i = 0;
+  const flushList = (ordered) => {
+    const items = [];
+    const pattern = ordered ? ORDERED_ITEM_RE : BULLET_ITEM_RE;
+    while (i < lines.length) {
+      const m = pattern.exec(lines[i]);
+      if (!m)
+        break;
+      items.push(inlineNodes(m[1]));
+      i += 1;
+    }
+    return { kind: "list", ordered, items };
+  };
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+    if (line.startsWith("```")) {
+      const language = line.slice(3).trim() || void 0;
+      i += 1;
+      const buffer = [];
+      while (i < lines.length && !lines[i].startsWith("```")) {
+        buffer.push(lines[i]);
+        i += 1;
+      }
+      i += 1;
+      blocks.push({ kind: "code", ...language ? { language } : {}, text: buffer.join("\n") });
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (heading) {
+      blocks.push({
+        kind: "heading",
+        level: heading[1].length,
+        content: inlineNodes(heading[2])
+      });
+      i += 1;
+      continue;
+    }
+    if (BULLET_ITEM_RE.test(line)) {
+      blocks.push(flushList(false));
+      continue;
+    }
+    if (ORDERED_ITEM_RE.test(line)) {
+      blocks.push(flushList(true));
+      continue;
+    }
+    const quote = /^>\s?(.*)$/.exec(line);
+    if (quote) {
+      const content2 = inlineNodes(quote[1]);
+      i += 1;
+      while (i < lines.length) {
+        const next = /^>\s?(.*)$/.exec(lines[i]);
+        if (!next)
+          break;
+        content2.push({ kind: "break" }, ...inlineNodes(next[1]));
+        i += 1;
+      }
+      blocks.push({ kind: "quote", content: content2 });
+      continue;
+    }
+    const content = inlineNodes(line);
+    i += 1;
+    while (i < lines.length && lines[i].trim() && !/^(#{1,6}\s|```|>|\s*[-*+]\s|\s*\d+[.)]\s)/.test(lines[i])) {
+      content.push({ kind: "break" }, ...inlineNodes(lines[i]));
+      i += 1;
+    }
+    blocks.push({ kind: "paragraph", content });
+  }
+  return blocks;
+}
+function serializeInline(nodes) {
+  return nodes.map((node) => {
+    switch (node.kind) {
+      case "strong":
+        return `**${node.text}**`;
+      case "em":
+        return `*${node.text}*`;
+      case "code":
+        return `\`${node.text}\``;
+      case "link":
+        return `[${node.text}](${node.href})`;
+      case "break":
+        return "\n";
+      default:
+        return node.text;
+    }
+  }).join("");
+}
+function serializeDescription(blocks) {
+  return blocks.map((block) => {
+    switch (block.kind) {
+      case "heading":
+        return `${"#".repeat(block.level)} ${serializeInline(block.content)}`;
+      case "list":
+        return block.items.map((item, index) => block.ordered ? `${index + 1}. ${serializeInline(item)}` : `- ${serializeInline(item)}`).join("\n");
+      case "quote":
+        return serializeInline(block.content).split("\n").map((line) => `> ${line}`).join("\n");
+      case "code":
+        return `\`\`\`${block.language ?? ""}
+${block.text}
+\`\`\``;
+      default:
+        return serializeInline(block.content);
+    }
+  }).join("\n\n");
+}
+function isLosslessDescription(source) {
+  return serializeDescription(parseDescription(source)) === source;
+}
+
+// packages/core/dist/description-editor.js
+function inlineToNodes(nodes) {
+  return nodes.flatMap((node) => {
+    if (node.kind === "break")
+      return [{ type: "hardBreak" }];
+    if (!node.text)
+      return [];
+    switch (node.kind) {
+      case "strong":
+        return [{ type: "text", text: node.text, marks: [{ type: "bold" }] }];
+      case "em":
+        return [{ type: "text", text: node.text, marks: [{ type: "italic" }] }];
+      case "code":
+        return [{ type: "text", text: node.text, marks: [{ type: "code" }] }];
+      case "link":
+        return [
+          { type: "text", text: node.text, marks: [{ type: "link", attrs: { href: node.href } }] }
+        ];
+      default:
+        return [{ type: "text", text: node.text }];
+    }
+  });
+}
+function docFromBlocks(blocks) {
+  const content = blocks.map((block) => {
+    switch (block.kind) {
+      case "heading":
+        return {
+          type: "heading",
+          attrs: { level: block.level },
+          content: inlineToNodes(block.content)
+        };
+      case "list":
+        return {
+          type: block.ordered ? "orderedList" : "bulletList",
+          content: block.items.map((item) => ({
+            type: "listItem",
+            content: [{ type: "paragraph", content: inlineToNodes(item) }]
+          }))
+        };
+      case "quote":
+        return {
+          type: "blockquote",
+          content: [{ type: "paragraph", content: inlineToNodes(block.content) }]
+        };
+      case "code":
+        return {
+          type: "codeBlock",
+          attrs: { language: block.language ?? null },
+          content: block.text ? [{ type: "text", text: block.text }] : []
+        };
+      default:
+        return { type: "paragraph", content: inlineToNodes(block.content) };
+    }
+  });
+  return { type: "doc", content: content.length ? content : [{ type: "paragraph" }] };
+}
+var TEXTBLOCKS = /* @__PURE__ */ new Set(["paragraph", "heading", "codeBlock"]);
+var LISTS = /* @__PURE__ */ new Set(["bulletList", "orderedList"]);
+function isInline(node) {
+  return node.type === "hardBreak" || !!node.text;
+}
+function isBlock(node) {
+  return TEXTBLOCKS.has(node.type) || LISTS.has(node.type) || node.type === "listItem" || node.type === "blockquote";
+}
+function holdsText(node) {
+  return TEXTBLOCKS.has(node.type) || (node.content ?? []).some(isInline);
+}
+var ANY_LINE_END = /\r\n?|\n/;
+var PARAGRAPH_LINE_END = /\r?\n/;
+function textToInline(node, text, lineEnd) {
+  const lines = text.split(lineEnd);
+  if (lines.length > 1) {
+    return lines.flatMap((line, index) => [
+      ...index > 0 ? [{ kind: "break" }] : [],
+      ...textToInline(node, line, lineEnd)
+    ]);
+  }
+  if (!text)
+    return [];
+  const spaced = (make) => {
+    const core = text.trim();
+    if (!core)
+      return [{ kind: "text", text }];
+    const start = text.indexOf(core);
+    const lead = text.slice(0, start);
+    const trail = text.slice(start + core.length);
+    return [
+      ...lead ? [{ kind: "text", text: lead }] : [],
+      make(core),
+      ...trail ? [{ kind: "text", text: trail }] : []
+    ];
+  };
+  const marks = (node.marks ?? []).map((m) => m.type);
+  const href = node.marks?.find((m) => m.type === "link")?.attrs?.href;
+  if (href)
+    return spaced((core) => ({ kind: "link", text: core, href }));
+  if (marks.includes("code"))
+    return [{ kind: "code", text }];
+  if (marks.includes("bold"))
+    return spaced((core) => ({ kind: "strong", text: core }));
+  if (marks.includes("italic"))
+    return spaced((core) => ({ kind: "em", text: core }));
+  return [{ kind: "text", text }];
+}
+function inlineUnder(node, lineEnd = ANY_LINE_END) {
+  const flowing = holdsText(node);
+  const out = [];
+  let previous;
+  for (const child of node.content ?? []) {
+    const apart = previous && (!flowing || isBlock(previous) || isBlock(child));
+    if (apart && out.length)
+      out.push({ kind: "break" });
+    if (child.type === "hardBreak")
+      out.push({ kind: "break" });
+    else if (child.text)
+      out.push(...textToInline(child, child.text, lineEnd));
+    else
+      out.push(...inlineUnder(child, lineEnd));
+    previous = child;
+  }
+  return out;
+}
+function plainUnder(node) {
+  if (node.type === "hardBreak")
+    return "\n";
+  return node.text ?? (node.content ?? []).map(plainUnder).join("");
+}
+function oneLine(nodes) {
+  const out = [];
+  for (const node of nodes) {
+    const run = node.kind === "break" ? { kind: "text", text: " " } : node;
+    if (out.length || run.kind !== "text") {
+      out.push(run);
+      continue;
+    }
+    const text = run.text.trimStart();
+    if (text)
+      out.push({ kind: "text", text });
+  }
+  return out;
+}
+function itemsUnder(list) {
+  return (list.content ?? []).flatMap((item) => {
+    const items = [];
+    let line = [];
+    const endLine = () => {
+      if (line.length)
+        items.push(oneLine(line));
+      line = [];
+    };
+    const add = (runs) => {
+      if (line.length && runs.length)
+        line.push({ kind: "break" });
+      line.push(...runs);
+    };
+    const walk = (node) => {
+      if (LISTS.has(node.type)) {
+        endLine();
+        items.push(...itemsUnder(node));
+      } else if (isInline(node)) {
+        add(inlineUnder({ content: [node] }));
+      } else if (holdsText(node)) {
+        add(inlineUnder(node));
+      } else {
+        (node.content ?? []).forEach(walk);
+      }
+    };
+    walk(item);
+    endLine();
+    return items.length ? items : [[]];
+  });
+}
+function blocksUnder(node) {
+  switch (node.type) {
+    case "heading":
+      return [
+        {
+          kind: "heading",
+          level: node.attrs?.level ?? 1,
+          content: oneLine(inlineUnder(node))
+        }
+      ];
+    case "bulletList":
+    case "orderedList":
+      return [{ kind: "list", ordered: node.type === "orderedList", items: itemsUnder(node) }];
+    case "blockquote":
+      return [{ kind: "quote", content: inlineUnder(node) }];
+    case "codeBlock": {
+      const language = node.attrs?.language ?? void 0;
+      return [{ kind: "code", ...language ? { language } : {}, text: plainUnder(node) }];
+    }
+    default: {
+      if (!holdsText(node))
+        return (node.content ?? []).flatMap(blocksUnder);
+      const content = inlineUnder(node, PARAGRAPH_LINE_END);
+      return content.length ? [{ kind: "paragraph", content }] : [];
+    }
+  }
+}
+function blocksFromDoc(doc) {
+  return blocksUnder(doc);
 }
