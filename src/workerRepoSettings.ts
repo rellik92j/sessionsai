@@ -240,7 +240,7 @@ export class WorkerRepoSettings {
     });
     const line = [
       carried.leftOut.length ? `left out of the settings of ${rec.repo}: ${leftOutLine(carried.leftOut)}.` : '',
-      carried.stopped ? `only the ask and deny rules, hooks and sandbox blocks of ${rec.repo} are passed on, since the last check found: ${carried.stopped.join(', ')}.` : '',
+      carried.stopped ? `only the ask and deny rules, hooks and blocked paths of ${rec.repo} are passed on, since the last check found: ${carried.stopped.join(', ')}.` : '',
     ].filter(Boolean).join(' ');
     const key = `${terminal ? 'terminal' : 'chat'}\0${normalizePath(rec.path)}`;
     if (line && line !== this.logged.get(key)) {

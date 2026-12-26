@@ -5,11 +5,12 @@
 //   npm run compile
 //   node scripts/check-settings-shapes.mjs [--claude <path>] [--parallel <n>]
 //
-// 1. Every key of the table with values that fit and values that don't: do both refuse the same ones?
+// 1. Every key of both tables with values that fit and values that don't, and `sandbox.filesystem` with `ask` beside its lists,
+//    as they are in a file: do both refuse the same ones?
 // 2. Files with one wrong value, put through `carriedSettings` beside a file with rules and a hook: does all of that arrive?
 //
 // Each `claude` runs in a throwaway folder with an empty CLAUDE_CONFIG_DIR and is asked only for `initialize` and
-// `get_settings`: no login, no turn, no tokens. It takes a few minutes. Exits with 1 when the two disagree.
+// `get_settings`: no login, no turn, no tokens. It takes about ten minutes. Exits with 1 when the two disagree.
 
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -18,8 +19,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 const require = createRequire(import.meta.url);
-const { SHAPES } = require('../out/workerSettingsShapes.js');
-const { carriedSettings, KNOWN } = require('../out/workerSettings.js');
+const { fitted, NEVER_PASSED, SHAPES, shapeOf } = require('../out/workerSettingsShapes.js');
+const { carriedSettings } = require('../out/workerSettings.js');
 
 const option = (name, otherwise) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : otherwise);
 const claude = option('--claude', 'claude');
@@ -39,13 +40,13 @@ process.on('exit', () => {
   }
 });
 
-/** What Claude Code says of `settings` passed with `--settings`: the paths it refuses and what it uses, or that it exited. */
-async function ask(settings) {
+/** What Claude Code says of `text`, a settings file passed with `--settings`: the paths it refuses and what it uses, or that it exited. */
+async function ask(text) {
   const root = fs.mkdtempSync(path.join(all, 'run-'));
   const [cwd, config, file] = ['repo', 'config', 'settings.json'].map((n) => path.join(root, n));
   execFileSync('git', ['init', '-q', cwd]);
   fs.mkdirSync(config);
-  fs.writeFileSync(file, JSON.stringify(settings));
+  fs.writeFileSync(file, text);
   const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--strict-mcp-config', '--settings', file];
   const child = spawn(claude, args, { cwd, env: { ...env, CLAUDE_CONFIG_DIR: config } });
   const answers = {};
@@ -92,31 +93,46 @@ async function each(list, work) {
 
 // ---- The values to try ----
 
-const ANY = ['zzz', '', 0, 1, -1, 0.5, 1.5, 1e16, true, false, null, [], ['x'], [''], [1], [null], [{}], ['x', 1], [['x']], {}, { a: 'x' }, { a: 1 }, { a: true }, { a: ['x'] }, { a: [1] }, { a: null }, { a: {} }];
+/** `v` as JSON, with the number in it that JSON.parse reads as Infinity and JSON.stringify can't write. */
+const json = (v) => JSON.stringify(v, (_, x) => (x === Infinity ? '1e999' : x))?.replaceAll('"1e999"', '1e999');
+
+const ANY = ['zzz', '', 'a b', 'a.b', 'a:b', 0, 1, -1, 0.5, 1.5, 1e16, Infinity, true, false, null, [], ['x'], ['a b', 'a.b', 'a:b'], [''], [1], [null], [{}], ['x', 1], [['x']], {}, { a: 'x' }, { a: 1 }, { a: true }, { a: ['x'] }, { a: [1] }, { a: null }, { a: {} }];
+/** Fewer, for what is deep inside. */
+const FEW = ['zzz', '', 'a b', 1, true, null, [], ['x'], [1], {}, { a: 'x' }, { a: 1 }];
 const command = { type: 'command', command: 'x' };
 const HOOKS = [
   command,
   { type: 'command' }, { command: 'x' }, { type: 'zzz', command: 'x' }, { ...command, zzz: 1 },
-  ...[['command', [1, '']], ['timeout', ['x', 0, 0.5]], ['if', [1, 'Bash(']], ['args', [1, ['a'], [1]]], ['shell', ['zzz', 'bash', 'powershell']], ['statusMessage', [1]], ['rewakeMessage', [1]], ['rewakeSummary', [1]], ...['once', 'async', 'asyncRewake'].map((k) => [k, [1, true]])].flatMap(([k, vs]) => vs.map((v) => ({ ...command, [k]: v }))),
-  ...['prompt', 'agent'].flatMap((type) => [{ type }, { type, prompt: 'x' }, { type, prompt: 1 }, { type, prompt: 'x', model: 1 }]),
+  ...[['command', [1, '']], ['timeout', ['x', 0, 0.5, Infinity]], ['if', [1, '', 'Bash(']], ['args', [1, ['a'], [''], [1]]], ['shell', ['zzz', '', 'bash', 'powershell']], ...['statusMessage', 'rewakeMessage', 'rewakeSummary'].map((k) => [k, [1, '', 'a b']]), ...['once', 'async', 'asyncRewake'].map((k) => [k, [1, true]])].flatMap(([k, vs]) => vs.map((v) => ({ ...command, [k]: v }))),
+  ...['prompt', 'agent'].flatMap((type) => [{ type }, { type, prompt: 'x' }, { type, prompt: '' }, { type, prompt: 1 }, { type, prompt: 'x', model: 1 }, { type, prompt: 'x', model: '' }]),
   { type: 'prompt', prompt: 'x', continueOnBlock: 1 },
-  ...[{}, { url: 'https://example.com' }, { url: 'zzz' }, { url: 'https://example.com', headers: { a: 1 } }, { url: 'https://example.com', allowedEnvVars: [1] }].map((h) => ({ type: 'http', ...h })),
-  ...[{ server: 'a' }, { server: 'a', tool: 'b' }, { server: 1, tool: 'b' }, { server: 'a', tool: 'b', input: 1 }].map((h) => ({ type: 'mcp_tool', ...h })),
+  ...[{}, { url: 'https://example.com' }, { url: 'zzz' }, { url: '' }, { url: 'https://example.com', headers: { a: 1 } }, { url: 'https://example.com', headers: { a: '' } }, { url: 'https://example.com', allowedEnvVars: [1] }].map((h) => ({ type: 'http', ...h })),
+  ...[{ server: 'a' }, { server: 'a', tool: 'b' }, { server: '', tool: 'b' }, { server: 'a', tool: '' }, { server: 1, tool: 'b' }, { server: 'a', tool: 'b', input: 1 }].map((h) => ({ type: 'mcp_tool', ...h })),
 ];
-const EVENTS = ['x', 1, false, {}, { hooks: [command] }, null, [], ['x'], [null], [{}], [{ hooks: 'x' }], [{ hooks: [] }], [{ matcher: 1, hooks: [command] }], [{ matcher: 'Bash', hooks: [command, 'x'] }], ...HOOKS.map((h) => [{ hooks: [h] }])];
+const EVENTS = ['x', 1, false, {}, { hooks: [command] }, null, [], ['x'], [null], [{}], [{ hooks: 'x' }], [{ hooks: [] }], [{ matcher: 1, hooks: [command] }], [{ matcher: '', hooks: [command] }], [{ matcher: 'Bash', hooks: [command, 'x'] }], ...HOOKS.map((h) => [{ hooks: [h] }])];
 const MARKETS = [
   ...['url', 'github', 'git', 'npm', 'file', 'directory', 'skills-dir', 'hostPattern', 'pathPattern', 'settings', 'archive', 'zzz', 1].map((source) => ({ source })),
   ...['github', 'url', 'npm', 'git-subdir', 'archive', 'unsupported', 'git', 'pip', 'zzz', 1].map((source) => ({ source: 'settings', name: 'a', plugins: [{ name: 'p', source: { source } }] })),
 ];
 
+/** `sandbox.filesystem` as it is in a file: `ask` and `deny` change what is accepted beside them. */
+const BESIDE_ASK = [undefined, null, [], { path: 1 }, '~/a', { path: '~/a', access: 'write' }, [{ path: '~/a', access: 'write' }, '~/b']].flatMap((ask) =>
+  [undefined, null, '~/d', ['~/d'], [{ path: ['~/d'], access: 'write' }]].flatMap((deny) =>
+    [{}, ...['denyRead', 'denyWrite'].flatMap((k) => ['~/r', null, 1].map((v) => ({ [k]: v })))].map((more) => JSON.parse(JSON.stringify({ ask, deny, ...more }))),
+  ),
+);
+
 /** A value that fits `shape`. */
 function fine(shape) {
   switch (shape.is) {
     case 'flag': return true;
-    case 'text': case 'any': return 'x';
+    case 'any': return 'x';
+    case 'text': return ['x', 'https://example.com', 'a'.repeat(40), 'a'.repeat(64)].find((t) => !shape.like || shape.like.test(t));
     case 'number': return 1;
     case 'word': return shape.words[0];
-    case 'list': case 'rules': return ['Bash(x)'];
+    case 'rules': return ['Bash(x)'];
+    case 'list': return [shape.of ? fine(shape.of) : 'x'];
+    case 'source': return withSource(...Object.entries(shape.of)[0]);
     case 'object': return Object.fromEntries([...(shape.needs ?? []).map((n) => [n, fine(shape.fields[n])]), ...(shape.each ? [['a', fine(shape.each)]] : [])]);
     case 'either': return fine(shape.of[0]);
     case 'hooks': return { PreToolUse: [{ hooks: [command] }] };
@@ -124,19 +140,22 @@ function fine(shape) {
   }
 }
 
-/** The values to try for `shape`: some of every kind, and the ones it names. */
-function tries(shape) {
+const withSource = (source, shape) => ({ source, ...fine(shape) });
+
+/** The values to try for `shape`: those of `some`, and the ones it names. */
+function tries(shape, some = ANY) {
   switch (shape.is) {
-    case 'word': return [...ANY, ...shape.words];
-    case 'either': return [...ANY, ...shape.of.flatMap(tries)];
-    case 'list': return [...ANY, ...(shape.of && shape.of.is !== 'text' ? tries(shape.of).map((v) => [v]) : []), ['a*b'], ['a*']];
+    case 'word': return [...some, ...shape.words];
+    case 'either': return [...some, ...shape.of.flatMap((s) => tries(s, some))];
+    case 'list': return [...some, ...(shape.of && shape.of.is !== 'text' ? tries(shape.of, some).map((v) => [v]) : []), ['a*b'], ['a*']];
     case 'object': {
       const whole = fine(shape);
-      return [...ANY, whole, ...Object.entries(shape.fields ?? {}).flatMap(([k, s]) => tries(s).map((v) => ({ ...whole, [k]: v }))), ...(shape.each ? tries(shape.each).map((v) => ({ a: v })) : [])];
+      return [...some, whole, ...Object.entries(shape.fields ?? {}).flatMap(([k, s]) => tries(s, some).map((v) => ({ ...whole, [k]: v }))), ...(shape.each ? tries(shape.each, some).map((v) => ({ a: v })) : [])];
     }
+    case 'source': return [...some, { source: 'zzz' }, { source: 1 }, ...Object.entries(shape.of).flatMap(([k, s]) => [{ source: k }, ...tries(s, FEW).filter((v) => v && typeof v === 'object' && !Array.isArray(v)).map((v) => ({ ...withSource(k, s), ...v }))])];
     case 'hooks': return [...ANY, ...['PreToolUse', 'PermissionRequest', 'Stop'].flatMap((e) => EVENTS.map((v) => ({ [e]: v })))];
     case 'marketplaces': return [...ANY, ...MARKETS.map((source) => ({ a: { source } }))];
-    default: return ANY;
+    default: return some;
   }
 }
 
@@ -157,16 +176,25 @@ const clash = (a, b) => a === b || a.startsWith(b + '.') || b.startsWith(a + '.'
 
 // ---- 1. The table ----
 
-const cases = Object.entries(SHAPES).flatMap(([key, shape]) =>
-  units(shape, key).flatMap(([k, values]) => [...new Map(values.map((v) => [JSON.stringify(v), v])).values()].map((value) => ({ key: k, value }))),
-);
-// Many keys go in one process, but with these a wrong value anywhere stops it before it answers.
+/** With one of these, a wrong value anywhere stops the process before it answers. */
 const ALONE = ['sandbox', 'sandbox.enabled', 'sandbox.failIfUnavailable'];
+const NO_OBJECTS = ANY.filter((v) => !v || typeof v !== 'object' || Array.isArray(v));
+const PAIR = { accessKeyIdVar: 'A', secretAccessKeyVar: 'B' };
+const keys = [
+  ...Object.entries(SHAPES).flatMap(([key, shape]) => units(shape, key)),
+  ...Object.entries(NEVER_PASSED).map(([key, shape]) => [key, tries(shape)]),
+  ['sandbox.windows', NO_OBJECTS],
+  ['sandbox.filesystem', BESIDE_ASK],
+];
+// Claude Code looks at the pairs together only when nothing else in `sandbox` is wrong.
+const pairs = [[{ ...PAIR, sessionTokenVar: 'B' }], [PAIR, PAIR], [PAIR, { accessKeyIdVar: 'C', secretAccessKeyVar: 'D' }]].map((value) => ({ key: 'sandbox.credentials.awsPairs', value, alone: true }));
+const cases = [...pairs, ...keys.flatMap(([key, values]) => [...new Map(values.map((v) => [json(v), v])).values()].map((value) => ({ key, value, alone: ALONE.includes(key) })))];
+// Many keys go in one process.
 const runs = [];
 for (const c of cases) {
-  let run = ALONE.includes(c.key) ? undefined : runs.find((r) => !r.alone && !r.cases.some((o) => clash(o.key, c.key)));
+  let run = c.alone ? undefined : runs.find((r) => !r.alone && !r.cases.some((o) => clash(o.key, c.key)));
   if (!run) {
-    runs.push((run = { alone: ALONE.includes(c.key), cases: [] }));
+    runs.push((run = { alone: c.alone, cases: [] }));
   }
   run.cases.push(c);
 }
@@ -180,20 +208,23 @@ const newWords = [];
 await each(runs, async (run) => {
   const settings = {};
   run.cases.forEach(({ key, value }) => put(settings, key, value));
-  const { exited, refused } = await ask(settings);
+  const { exited, refused } = await ask(json(settings));
   for (const { key, value } of run.cases) {
     const theirs = exited || refused.some((p) => p === key || p.startsWith(key + '.'));
     const file = {};
     put(file, key, value);
-    const { settings, leftOut } = carried({ shared: file });
+    const { leftOut } = carried({ shared: file });
     const ours = leftOut.some((l) => l.wrongType === 'file');
-    const passed = JSON.stringify(key.split('.').reduce((o, k) => o?.[k], settings)) === JSON.stringify(value);
-    const what = `${key} = ${JSON.stringify(value)}`;
-    if (theirs && !ours && passed) {
-      say(`NOT CAUGHT   ${what}: Claude Code refuses it, SessionsAI passes it on`);
+    // A word the table doesn't have, or a mode it leaves to workerSettings.ts: left out, and the rest of the file is passed.
+    const open = typeof value === 'string' && shapeOf(key)?.open;
+    let word = false;
+    fitted(file, (m) => (word ||= m.costs === 'word'));
+    const what = `${key} = ${json(value)}`;
+    if (theirs && !ours && !word && !open) {
+      say(`NOT CAUGHT   ${what}: Claude Code refuses it, SessionsAI passes on the rest of its file`);
     } else if (!theirs && ours) {
       say(`TOO STRICT   ${what}: Claude Code accepts it, SessionsAI refuses its file`);
-    } else if (!theirs && leftOut.some((l) => l.unknown && KNOWN.has(l.key))) {
+    } else if (!theirs && word) {
       newWords.push(what);
     }
   }
@@ -211,17 +242,21 @@ const fsys = (filesystem) => ({ sandbox: { filesystem } });
 /** Added to `OWN`, whose rules and hook must arrive with those of the other file. `allow`: its allow rule must too. */
 const FILES = [
   { add: {}, allow: true }, { add: { sandbox: { enabled: false } }, allow: true }, { add: { tui: 'zzz' }, allow: true }, { add: { theme: 1, allowedMcpServers: 'x' }, allow: true },
-  ...[{ cleanupPeriodDays: 'x' }, { model: null }, { env: [] }, { tui: 1 }, { statusLine: { type: 'command' } }, { worktree: { symlinkDirectories: 1 } }, { availableModels: ['opus', 1] }, { fastMode: 'true' }].map((add) => ({ add })),
+  ...[{ cleanupPeriodDays: 'x' }, { model: null }, { env: [] }, { tui: 1 }, { statusLine: { type: 'command' } }, { worktree: { symlinkDirectories: 1 } }, { availableModels: ['opus', 1] }, { fastMode: 'true' }, { disabledMcpjsonServers: 'my server' }, { enabledMcpjsonServers: 'a.b', sandbox: { enabled: true } }].map((add) => ({ add })),
   ...[{ network: { httpProxyPort: 'x' } }, { filesystem: { denyRead: ['~/a', 1] } }, { filesystem: null }, { enabled: 1 }, { enabled: true, network: { httpProxyPort: 'x' } }].map((sandbox) => ({ add: { sandbox } })),
+  ...[{ cleanupPeriodDays: Infinity }, { sandbox: { network: { httpProxyPort: Infinity } } }].map((add) => ({ add })), { add: { autoCompactWindow: Infinity, disabledMcpjsonServers: 'my-server', enabledMcpjsonServers: ['a b'] }, allow: true },
+  // Never passed on, but refused.
+  ...[{ autoMode: 'x' }, { processWrapper: 1 }, { sandbox: { enabled: true, filesystem: { disabled: 'x' } } }, { permissions: { ...OWN.permissions, denyInsteadOfPrompting: 1 } }].map((add) => ({ add })), { add: { autoMode: { allow: ['x'] }, diffTool: 1 }, allow: true },
   { add: { sandbox: { enabled: true }, tui: 1 } }, { add: { sandbox: 1 } }, { add: { permissions: { ...OWN.permissions, additionalDirectories: [1] } } }, { add: { permissions: { ...OWN.permissions, defaultMode: 1 } } },
   { add: { permissions: { ...OWN.permissions, ask: OWN.permissions.ask[0] } } }, { add: { permissions: { ...OWN.permissions, deny: [1, null, {}, ...OWN.permissions.deny] } }, allow: true },
-  ...[{ type: 'command' }, { type: 'zzz' }, { ...command, timeout: 'x' }].map((h) => ({ add: { hooks: { PreToolUse: [...OWN.hooks.PreToolUse, { hooks: [h] }] } } })),
+  ...[{ type: 'command' }, { type: 'zzz' }, { ...command, timeout: 'x' }, { ...command, timeout: Infinity }, { ...command, rewakeMessage: '' }, { ...command, rewakeSummary: '' }].map((h) => ({ add: { hooks: { PreToolUse: [...OWN.hooks.PreToolUse, { hooks: [h] }] } } })),
   { add: { hooks: { ...OWN.hooks, PermissionRequest: 'x' } } }, { add: { hooks: { ...OWN.hooks, Stop: 'x', Other: [{ hooks: [{ type: 'command' }] }] } }, allow: true },
   { add: { extraKnownMarketplaces: { a: { source: { source: 'zzz' } } } }, allow: true },
   // `ask` and what Claude Code takes beside it. `blocks`: the paths that must arrive as `denyRead`.
   { add: fsys({ ask: '~/b' }), allow: true, blocks: ['~/b'] }, { add: fsys({ ask: [['~/b', [{ path: '~/c' }]]] }), allow: true, blocks: ['~/b', '~/c'] },
   { add: fsys({ ask: 1, denyRead: '~/b', denyWrite: null, deny: { path: '~/c' } }), allow: true, blocks: ['~/b', '~/c'] },
-  { add: fsys({ ask: ['~/b'], denyRead: 1 }), blocks: ['~/b'] },
+  { add: fsys({ ask: ['~/b'], denyRead: 1 }), blocks: ['~/b'] }, { add: fsys({ ask: null, denyRead: '~/b' }) }, { add: fsys({ ask: { path: '~/b', access: 'write' }, denyRead: null }) },
+  { add: fsys({ deny: ['~/c'], denyRead: '~/b', denyWrite: null }), allow: true, blocks: ['~/b', '~/c'] },
   { add: fsys({ deny: ['~/b', ['~/c'], { path: ['~/d', '~/e'] }] }), allow: true, blocks: ['~/b', '~/c', '~/d', '~/e'] }, { add: fsys({ deny: ['~/b', [], ['~/c', 1]] }), blocks: ['~/b'] }, { add: fsys({ deny: '~/b' }) },
 ];
 const olderBlocks = [];
@@ -229,8 +264,8 @@ await each(FILES.flatMap((f) => [{ ...f, order: 'shared' }, { ...f, order: 'loca
   const own = { ...OWN, ...add };
   const both = order === 'shared' ? { shared: own, local: OTHER } : { shared: OTHER, local: own };
   const { settings } = carried(both);
-  const { exited, refused, used } = await ask(settings);
-  const what = `${JSON.stringify(add)} in the ${order} file`;
+  const { exited, refused, used } = await ask(JSON.stringify(settings));
+  const what = `${json(add)} in the ${order} file`;
   if (exited || refused.length) {
     return say(`REFUSED      ${what}: ${exited ? 'Claude Code does not start' : refused.join(', ')}`);
   }

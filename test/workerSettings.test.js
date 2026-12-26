@@ -6,8 +6,8 @@ const { test } = require('node:test');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
-const { carriedSettings, KNOWN, leftOutLine, leftOutNotice, lostRules, overreach, readIfThere, repoTrusted, trustFiles } = require('../out/workerSettings.js');
-const { fitted, SHAPES, shapeOf } = require('../out/workerSettingsShapes.js');
+const { carriedSettings, KNOWN, leftOutLine, leftOutNotice, lostRules, NOT_A_REPOS, overreach, readIfThere, repoTrusted, trustFiles } = require('../out/workerSettings.js');
+const { fitted, NEVER_PASSED, SHAPES, shapeOf } = require('../out/workerSettingsShapes.js');
 const vaultWorker = require('../out/vaultWorker.js');
 
 const HOME = '/home/demo';
@@ -79,7 +79,7 @@ test("keys a repo's file cannot set are left out, at any depth", () => {
     allowManagedHooksOnly: true,
     diffTool: 'x',
     permissions: { denyInsteadOfPrompting: true },
-    sandbox: { enabled: true, ripgrep: {}, filesystem: { disabled: true, denyRead: ['~/x'] }, network: { strictAllowlist: false, tlsTerminate: {}, allowedDomains: ['example.com'] }, credentials: { preset: 'none' }, windows: { backend: 'mxc' } },
+    sandbox: { enabled: true, ripgrep: { command: 'x' }, filesystem: { disabled: true, denyRead: ['~/x'] }, network: { strictAllowlist: false, tlsTerminate: {}, allowedDomains: ['example.com'] }, credentials: { preset: 'none' }, windows: { backend: 'mxc' } },
     worktree: { location: 'x', baseRef: 'head' },
   };
   for (const r of [carry(s, undefined), carry(undefined, s)]) {
@@ -295,7 +295,7 @@ test('whatever comes out of the merge, the last check stops it, and only rules a
       const r = carry(shared, local, o);
       assert.deepEqual(r.stopped, [key]);
       assert.deepEqual(r.settings, { permissions: { ask: ['A', 'B'], deny: ['D'] }, hooks: { Stop: [{ hooks: [] }, { matcher: 'x', hooks: [] }] } });
-      assert.match(leftOutNotice(r, '/code/repo'), /^Only the ask and deny rules, hooks and sandbox blocks of the settings in \/code\/repo were passed on/);
+      assert.match(leftOutNotice(r, '/code/repo'), /^Only the ask and deny rules, hooks and blocked paths of the settings in \/code\/repo were passed on: a last check of the rest found more than Claude Code would take from a repo's settings files\. /);
     }
     // Hooks a file turns off stay off.
     assert.deepEqual(carry({ ...shared, disableAllHooks: true }, undefined, o).settings, { permissions: { ask: ['A'], deny: ['D'] } });
@@ -440,17 +440,51 @@ test('sandbox paths to block arrive in every form Claude Code takes', () => {
     assert.deepEqual(block({ ask }), [{ denyRead: ['~/a'], denyWrite: ['~/a'] }, asked], JSON.stringify(ask));
   }
   assert.deepEqual(block({ ask: { path: '~/a', access: 'write' } }), [{ denyWrite: ['~/a'] }, asked]);
-  // Beside an `ask`, whatever it holds, one value counts as a list and null as none.
+  // Beside an `ask`, whatever it holds, one value as `deny` counts as a list and null as none.
   for (const [ask, more] of [['~/a', ['~/a']], [null, []], [[], []], [1, []]]) {
-    const [fs, leftOut] = block({ ask, deny: { path: '~/d' }, denyRead: '~/r', denyWrite: '~/w' });
+    const [fs, leftOut] = block({ ask, deny: { path: '~/d' }, denyRead: ['~/r'], denyWrite: ['~/w'] });
     assert.deepEqual(fs, { deny: [{ path: '~/d' }], denyRead: ['~/r', ...more], denyWrite: ['~/w', ...more] });
     // Told as a block only when there was one.
     assert.equal(leftOutLine(leftOut), `sandbox.filesystem.ask (settings.json${more.length ? ', passed on as a block' : ''})`);
-    assert.deepEqual(block({ ask, deny: null, denyRead: null, denyWrite: null, allowRead: ['/srv'] })[0], { allowRead: ['/srv'], ...(more.length ? { denyRead: more, denyWrite: more } : {}) });
+    assert.deepEqual(block({ ask, deny: null, allowRead: ['/srv'] })[0], { allowRead: ['/srv'], ...(more.length ? { denyRead: more, denyWrite: more } : {}) });
   }
   // A wrong value beside it does not cost its blocks.
   const r = carry({ model: 'opus', sandbox: { filesystem: { ask: '~/a', denyRead: 1, denyWrite: [1, '~/w'] } } }, undefined);
   assert.deepEqual(r.settings, { sandbox: { filesystem: { denyRead: ['~/a'], denyWrite: ['~/w', '~/a'] } } });
+});
+
+test('one text or null as denyRead or denyWrite is taken only beside a path that ask or deny adds to it, as in Claude Code', () => {
+  const W = { path: '~/p', access: 'write' };
+  const none = [undefined, null, [], 1, true, {}, [1], { path: 1 }, { path: [] }, [{ reason: 'x' }]];
+  /** What `ask` and `deny` add to: both lists, denyWrite only, or none. */
+  const rows = [
+    ...none.map((ask) => [{ ask }, []]),
+    ...['', '~/p', ['~/p'], [[['~/p']]], { path: '~/p' }, { path: ['~/p', 1] }, [1, '~/p'], [W, '~/q']].map((ask) => [{ ask }, ['denyRead', 'denyWrite']]),
+    ...[W, [W]].map((ask) => [{ ask }, ['denyWrite']]),
+    // A path in `deny` does as well, with an `ask` or without. As a text it counts only with one.
+    ...none.map((ask) => [{ ask, deny: ['~/p'] }, ['denyRead', 'denyWrite']]),
+    ...none.map((ask) => [{ ask, deny: [W] }, ['denyWrite']]),
+    ...none.slice(1).map((ask) => [{ ask, deny: '~/p' }, ['denyRead', 'denyWrite']]),
+    [{ ask: null, deny: null }, []],
+    [{ deny: [] }, []],
+    [{ ask: W, deny: ['~/p'] }, ['denyRead', 'denyWrite']],
+  ];
+  for (const [beside, adds] of rows) {
+    for (const key of ['denyRead', 'denyWrite']) {
+      for (const value of ['~/one', null]) {
+        const filesystem = JSON.parse(JSON.stringify({ ...beside, [key]: value }));
+        const why = JSON.stringify(filesystem);
+        const file = { model: 'opus', permissions: { allow: ['A'], ask: ['B'] }, sandbox: { filesystem } };
+        for (const [name, r] of [['settings.json', carry(file, undefined)], ['settings.local.json', carry(undefined, file)]]) {
+          const wrong = r.leftOut.filter((l) => l.wrongType);
+          assert.deepEqual(wrong, adds.includes(key) ? [] : [{ file: name, key: `sandbox.filesystem.${key}`, wrongType: 'file' }], why);
+          assert.equal(r.settings.model, adds.includes(key) ? 'opus' : undefined, why);
+          assert.deepEqual(r.settings.permissions, adds.includes(key) ? file.permissions : { ask: ['B'] }, why);
+          assert.equal(!!r.settings.sandbox?.filesystem?.[key]?.includes('~/one'), value !== null && adds.includes(key), why);
+        }
+      }
+    }
+  }
 });
 
 const hook = (command, more) => ({ hooks: [{ type: 'command', command, ...more }] });
@@ -478,7 +512,10 @@ test('a file with a value Claude Code refuses gives its rules, hooks and blocks,
   const hookless = (events) => ({ ...kept, hooks: { ...kept.hooks, ...events } });
   const rows = [
     // At the top.
-    ...[{ cleanupPeriodDays: 'x' }, { cleanupPeriodDays: 0 }, { model: null }, { env: [] }, { tui: 1 }, { fastMode: 'true' }, { $schema: 1 }, { disableAllHooks: 'x' }].map((add) => [Object.keys(add)[0], add]),
+    ...[{ cleanupPeriodDays: 'x' }, { cleanupPeriodDays: 0 }, { model: null }, { env: [] }, { tui: 1 }, { fastMode: 'true' }, { $schema: 1 }, { disableAllHooks: 'x' },
+      // One text is a name here, with less in it than a name in a list.
+      ...['my server', 'a.b', 'a:b', 'a/b', '@a', 'é', '', 'a\n'].flatMap((name) => [{ enabledMcpjsonServers: name }, { disabledMcpjsonServers: name }]),
+    ].map((add) => [Object.keys(add)[0], add]),
     // Inside.
     ['sandbox.network.httpProxyPort', sandbox({ network: { httpProxyPort: 'x' } })],
     ['sandbox.credentials', sandbox({ credentials: null })],
@@ -501,7 +538,7 @@ test('a file with a value Claude Code refuses gives its rules, hooks and blocks,
     // A hook that could guard the rules beside it: Claude Code refuses the file.
     ...['PreToolUse', 'PermissionRequest'].flatMap((event) => {
       const own = full().hooks[event] ?? [];
-      const wrong = [{ matcher: 1, hooks: [] }, 'x', {}, { hooks: 'x' }, ...[{ timeout: 'x' }, { timeout: 0 }, { shell: 'zsh' }, { command: undefined }, { type: 'new' }, { async: 1 }, { args: [1] }].map((h) => hook('BAD', h)), { hooks: [{ type: 'http', url: 'no url' }] }];
+      const wrong = [{ matcher: 1, hooks: [] }, 'x', {}, { hooks: 'x' }, ...[{ timeout: 'x' }, { timeout: 0 }, { shell: 'zsh' }, { command: undefined }, { type: 'new' }, { async: 1 }, { args: [1] }, { rewakeMessage: '' }, { rewakeSummary: '' }].map((h) => hook('BAD', h)), { hooks: [{ type: 'http', url: 'no url' }] }];
       const rest = own.length ? {} : undefined;
       return [
         ...wrong.map((g) => [`hooks.${event}`, hooks({ [event]: [...own, g] }), rest && kept, true]),
@@ -555,7 +592,7 @@ test('a value Claude Code only leaves out by itself, or a word that may be new, 
     ['extraKnownMarketplaces', { extraKnownMarketplaces: 1 }, {}, wrong],
     ['permissions.allow', permissions({ allow: ['ALLOW', 1] }), {}, wrong],
     ['permissions.deny', permissions({ deny: ['DENY', 1, ['Read(a)']] }), {}, { ...wrong, rule: true }],
-    ['hooks.Stop', hooks({ Stop: [...full().hooks.Stop, 'x', { hooks: [1] }, hook('BAD', { timeout: 'x' })] }), {}, { ...wrong, rule: true }],
+    ['hooks.Stop', hooks({ Stop: [...full().hooks.Stop, 'x', { hooks: [1] }, hook('BAD', { timeout: 'x' }), hook('BAD', { rewakeMessage: '' })] }), {}, { ...wrong, rule: true }],
     ['hooks.Notification', hooks({ Notification: 'x' }), {}, { ...wrong, rule: true }],
     ['tui', { tui: 'new' }, {}, unknown],
     ['worktree.baseRef', { worktree: { baseRef: 'new', symlinkDirectories: ['a'] } }, { worktree: { symlinkDirectories: ['a'] } }, unknown],
@@ -578,6 +615,53 @@ test('a value Claude Code only leaves out by itself, or a word that may be new, 
   assert.deepEqual(carry(s, undefined), { settings: s, leftOut: [] });
 });
 
+test('a single name of an MCP server, and any text in a list of them, come out as they went in', () => {
+  for (const names of ['my-server_1', ['my server', 'a.b', 'é', '']]) {
+    const s = { model: 'opus', enabledMcpjsonServers: names, disabledMcpjsonServers: names };
+    assert.deepEqual(carry(s, undefined), { settings: s, leftOut: [] });
+  }
+});
+
+test('a number JSON cannot hold is refused as in Claude Code, and never passed on as null', () => {
+  const rows = [
+    ['cleanupPeriodDays', '"cleanupPeriodDays":1e999'],
+    ['statusLine.padding', '"statusLine":{"type":"command","command":"x","padding":1e999}'],
+    ['sandbox.network.httpProxyPort', '"sandbox":{"network":{"httpProxyPort":-1e999}}'],
+    ['desktopSessionCleanupPeriodDays', '"desktopSessionCleanupPeriodDays":1e999'],
+  ];
+  for (const [key, text] of rows) {
+    for (const [file, , r] of inEither(JSON.parse(`{"model":"opus","permissions":{"deny":["D"]},${text}}`), {})) {
+      assert.deepEqual(r.leftOut.filter((l) => l.wrongType), [{ file, key, wrongType: 'file' }]);
+      assert.equal(r.stopped, undefined);
+      assert.deepEqual(r.settings.permissions.deny.toSorted(), ['D', 'OTHER-DENY']);
+      assert.equal(r.settings.model, undefined);
+    }
+  }
+  const timeout = (event) => JSON.parse(`{"model":"opus","hooks":{"${event}":[{"hooks":[{"type":"command","command":"BAD","timeout":1e999},{"type":"command","command":"GOOD"}]}]}}`);
+  for (const [, want, r] of inEither(timeout('PreToolUse'), { hooks: { PreToolUse: [hook('GOOD')] } })) {
+    assert.deepEqual([r.settings, r.stopped], [want, undefined]);
+  }
+  for (const [, want, r] of inEither(timeout('Stop'), { model: 'opus', hooks: { Stop: [hook('GOOD')] } })) {
+    assert.deepEqual([r.settings, r.stopped], [want, undefined]);
+  }
+  // Claude Code leaves out only the key.
+  assert.deepEqual(carry(JSON.parse('{"model":"opus","autoCompactWindow":1e999}'), undefined).settings, { model: 'opus' });
+});
+
+test('what is passed on when the last check stops the rest fits the shapes too', () => {
+  // Only something that is not from JSON can still change between the two checks.
+  const late = (h, json) => ({ hooks: [{ ...h, toJSON: () => json }, ...hook('GOOD').hooks] });
+  const bad = { type: 'command', command: 1 };
+  const file = { permissions: { deny: ['D'] }, hooks: { PreToolUse: [late({ type: 'command', command: 'BAD' }, bad)] } };
+  for (const [name, want, r] of inEither(file, { permissions: { deny: ['D'] }, hooks: { PreToolUse: [hook('GOOD')] } })) {
+    const passed = JSON.parse(JSON.stringify(r.settings));
+    assert.deepEqual(passed, want, name);
+    assert.equal(fitted(passed, (m) => assert.fail(m.key)), passed);
+    assert.deepEqual(r.stopped, ['hooks.PreToolUse']);
+    assert.match(leftOutNotice(r, '/r'), /: a last check of the rest found a value Claude Code doesn't accept\. The/);
+  }
+});
+
 test('hooks a file turns off stay off, and a refused file turns off only its own', () => {
   const wrong = { tui: 1 };
   const off = { disableAllHooks: true };
@@ -592,6 +676,16 @@ test('hooks a file turns off stay off, and a refused file turns off only its own
     const both = { permissions: { ask: ['ASK', 'OTHER-ASK'], deny: ['DENY', 'OTHER-DENY'] }, sandbox: blocks };
     let r = carry(full(), RULES);
     assert.deepEqual(r.stopped, ['tui'], 'a wrong type is found there too');
+    const notice = (found) => `Only the ask and deny rules, hooks and blocked paths of the settings in /r were passed on: a last check of the rest found ${found}. The SessionsAI output channel names the keys.`;
+    assert.equal(leftOutNotice(r, '/r'), notice("a value Claude Code doesn't accept"));
+    vaultWorker.mergeSettings = () => ({ tui: 1, autoMode: {} });
+    r = carry(full(), RULES);
+    assert.deepEqual(r.stopped.toSorted(), ['autoMode', 'tui']);
+    assert.equal(leftOutNotice(r, '/r'), notice("more than Claude Code would take from a repo's settings files, and a value Claude Code doesn't accept"));
+    vaultWorker.mergeSettings = () => ({ tui: 'new' });
+    assert.equal(leftOutNotice(carry(full(), RULES), '/r'), notice("more than Claude Code would take from a repo's settings files"), 'a word that may be new is no wrong type');
+    vaultWorker.mergeSettings = () => ({ tui: 1 });
+    r = carry(full(), RULES);
     assert.deepEqual(r.settings, { ...both, hooks: { PreToolUse: [hook('HOOK'), hook('OTHER-HOOK')], Stop: [hook('STOP'), hook('OTHER-STOP')] } });
     r = carry(full(), { ...RULES, ...off });
     assert.deepEqual(r.settings, both);
@@ -609,14 +703,87 @@ test("a refused local file's mode does not take the shared one's place, and its 
   assert.deepEqual(carry(shared, { permissions: { defaultMode: 1 } }).settings, shared);
 });
 
+/** The keys Claude Code never takes from a repo's file, but refuses the file for when their value has the wrong type (run). */
+const REFUSED_BUT_NEVER_PASSED = [
+  'allowAllClaudeAiMcps', 'allowClaudeInChromeWithManagedMcp', 'allowedAdminConsoleOrgUUIDs', 'allowedChannelPlugins', 'allowManagedHooksOnly',
+  'allowManagedMcpServersOnly', 'allowManagedPermissionRulesOnly', 'allowNestedModelAccessUnderForceLogin', 'autoMode', 'axScreenReader',
+  'blockedMarketplaces', 'channelsEnabled', 'claudeMd', 'customHeadersHelper', 'desktopSessionCleanupPeriodDays', 'disableCommandPluginSources',
+  'disableDirectMcpSkills', 'disableSideloadFlags', 'disableWindowsBashCommandSplit', 'feedbackDrafts', 'forceRemoteSettingsRefresh',
+  'managedSourcesBehavior', 'parentSettingsBehavior', 'permissions.denyInsteadOfPrompting', 'pluginConfigs', 'pluginSuggestionMarketplaces',
+  'pluginTrustMessage', 'processWrapper', 'requiredMaximumVersion', 'requiredMinimumVersion', 'sandbox.allowAppleEvents',
+  'sandbox.allowNewRepositories', 'sandbox.credentials.allowPlaintextInject', 'sandbox.credentials.awsPairs', 'sandbox.credentials.preset',
+  'sandbox.credentials.sigv4', 'sandbox.filesystem.allowManagedReadPathsOnly', 'sandbox.filesystem.disabled',
+  'sandbox.network.allowManagedDomainsOnly', 'sandbox.network.strictAllowlist', 'sandbox.network.tlsTerminate', 'sandbox.ripgrep',
+  'sandbox.windows.backend', 'skipAutoPermissionPrompt', 'sshConfigs', 'strictKnownMarketplaces', 'wslInheritsWindowsSettings',
+];
+/** `file` with `value` at the dotted `key`. */
+const withKey = (file, key, value) => vaultWorker.mergeSettings(file, key.split('.').reduceRight((v, k) => ({ [k]: v }), value));
+
+test('a key that is never passed on has a shape only when Claude Code refuses the file for its value', () => {
+  assert.deepEqual(Object.keys(NEVER_PASSED).sort(), REFUSED_BUT_NEVER_PASSED.toSorted());
+  for (const key of REFUSED_BUT_NEVER_PASSED) {
+    assert.ok(NOT_A_REPOS.includes(key), `${key} is not a repo's to set`);
+    assert.ok(!KNOWN.has(key) && !shapeOf(key), `${key} is in one table only`);
+  }
+  const kept = { permissions: { ask: ['ASK'], deny: ['DENY'] }, hooks: full().hooks, sandbox: { filesystem: { denyRead: ['~/r'], denyWrite: ['~/w'], deny: ['~/d'] } } };
+  // An object of the sandbox that had only the key in it stays, empty.
+  const plain = (settings) => JSON.parse(JSON.stringify(settings).replace(/,"(network|credentials)":\{\}/, ''));
+  for (const key of NOT_A_REPOS) {
+    const refused = REFUSED_BUT_NEVER_PASSED.includes(key);
+    // 1.5 is wrong for each of them, and for the others Claude Code takes it.
+    for (const [name, want, r] of inEither(withKey(full(), key, 1.5), refused ? kept : full())) {
+      assert.deepEqual(plain(r.settings), want, key);
+      assert.deepEqual(r.leftOut.filter((l) => l.key === key), [{ file: name, key, ...(refused ? { wrongType: 'file' } : {}) }]);
+      assert.equal(leftOutNotice(r, '/r')?.includes(`doesn't accept ${key} in`) ?? false, refused, key);
+    }
+    // With a value that fits, only the key is left out.
+    if (refused) {
+      for (const [name, want, r] of inEither(withKey(full(), key, fine(NEVER_PASSED[key])), full())) {
+        assert.deepEqual([plain(r.settings), r.leftOut], [want, [{ file: name, key }]], key);
+      }
+    }
+  }
+  // The object one of them is in.
+  assert.equal(carry(full({ sandbox: { windows: 1 } }), undefined).settings.model, undefined);
+});
+
+test('a wrong value inside a key that is never passed on is found, and a new word is not taken for one', () => {
+  const pair = { accessKeyIdVar: 'A', secretAccessKeyVar: 'B' };
+  const plugins = (source) => [{ source: 'settings', name: 'a', plugins: [{ name: 'p', source }] }];
+  const refused = [
+    ['autoMode', { allow: 'x' }], ['autoMode', { classifyAllShell: 1 }], ['autoMode', { hard_deny: ['x', 1] }], ['pluginConfigs', { a: { options: { b: null } } }], ['pluginConfigs', { a: 1 }],
+    ['sandbox.ripgrep', {}], ['sandbox.ripgrep', { command: 'x', args: 'y' }], ['sandbox.network.tlsTerminate', { caCertPath: '' }], ['sandbox.credentials.sigv4', { streaming: 1 }],
+    ['sandbox.credentials.awsPairs', [{ ...pair, sessionTokenVar: 'A' }]], ['sandbox.credentials.awsPairs', [pair, pair]], ['sandbox.credentials.awsPairs', [{ ...pair, accessKeyIdVar: 'a b' }]],
+    ['sshConfigs', [{ id: 'a', name: 'b' }]], ['sshConfigs', [{ id: 'a', name: 'b', sshHost: 'c', sshPort: 1.5 }]], ['allowedChannelPlugins', ['p@m']], ['desktopSessionCleanupPeriodDays', -1],
+    ['strictKnownMarketplaces', ['a/b']], ['strictKnownMarketplaces', [{ source: 'github' }]], ['strictKnownMarketplaces', [{ source: 'url', url: 'x' }]], ['blockedMarketplaces', [{ source: 1 }]],
+    ['blockedMarketplaces', [{ source: 'npm', package: 'a b' }]], ['blockedMarketplaces', plugins('./x')], ['blockedMarketplaces', plugins({ source: 'github', repo: 'a/b', sha: 'x' })], ['blockedMarketplaces', plugins({ source: 'archive', url: 'http://example.com/a.zip' })],
+  ];
+  const taken = [
+    ['autoMode', { allow: ['x'], other: 1 }], ['pluginConfigs', { a: { options: { b: ['x'], c: 1, d: true }, mcpServers: { s: { e: 'x' } } } }], ['sandbox.credentials.awsPairs', [pair, { accessKeyIdVar: 'C', secretAccessKeyVar: 'D' }]],
+    ['strictKnownMarketplaces', null], ['strictKnownMarketplaces', [{ source: 'github', repo: 'a/*' }, { source: 'skills-dir' }]], ['blockedMarketplaces', plugins({ source: 'npm', package: '@a/b' })], ['blockedMarketplaces', [{ source: 'pluginDirectory' }]],
+    // A word it doesn't have.
+    ['sandbox.credentials.preset', 'new'], ['strictKnownMarketplaces', [{ source: 'new' }]], ['strictKnownMarketplaces', [{ source: 'pluginDirectory' }]],
+  ];
+  for (const [list, wrong] of [[refused, true], [taken, false]]) {
+    for (const [key, value] of list) {
+      const r = carry(withKey(full(), key, value), undefined);
+      assert.equal(r.settings.model, wrong ? undefined : 'opus', JSON.stringify([key, value]));
+      assert.equal(r.leftOut.some((l) => l.wrongType === 'file' && l.key.startsWith(key)), wrong, JSON.stringify([key, value]));
+      assert.ok(!JSON.stringify(r.settings).includes(key.split('.').at(-1)), 'never passed on');
+    }
+  }
+});
+
 /** A value for every shape, with all the fields it has. */
 function fine({ is, ...shape }) {
   switch (is) {
     case 'flag': return true;
     case 'number': return 1;
     case 'word': return shape.words[0];
-    case 'text': case 'any': return 'x';
-    case 'list': return [shape.of ? fine(shape.of) : 'x'];
+    case 'any': return 'x';
+    case 'text': return ['x', 'https://example.com', 'a'.repeat(40), 'a'.repeat(64)].find((t) => !shape.like || shape.like.test(t));
+    case 'source': return { source: Object.keys(shape.of)[0], ...fine(Object.values(shape.of)[0]) };
+    case 'list': return shape.distinct ? [Object.fromEntries(Object.keys(shape.of.fields).map((k) => [k, k]))] : [shape.of ? fine(shape.of) : 'x'];
     case 'either': return fine(shape.of.at(-1));
     case 'object': return { ...(shape.each ? { a: fine(shape.each) } : {}), ...Object.fromEntries(Object.entries(shape.fields ?? {}).map(([k, v]) => [k, fine(v)])) };
     case 'rules': return ['Bash(x)'];
@@ -657,8 +824,8 @@ test('the user is told which file was refused and which rules and hooks were los
   let r = carry(file, { model: 1, tui: 1, env: { A: 'SECRET' } }, { trusted: false });
   assert.equal(
     notice(r),
-    `Claude Code doesn't accept cleanupPeriodDays in ${at('settings.json')}, so only that file's rules, hooks and sandbox blocks were passed on. ` +
-      `Claude Code doesn't accept model, tui in ${at('settings.local.json')}, so only that file's rules, hooks and sandbox blocks were passed on.`,
+    `Claude Code doesn't accept cleanupPeriodDays in ${at('settings.json')}, so only that file's rules, hooks and blocked paths were passed on. ` +
+      `Claude Code doesn't accept model, tui in ${at('settings.local.json')}, so only that file's rules, hooks and blocked paths were passed on.`,
   );
   assert.equal(lostRules(r.leftOut, 'settings.json', 'F', 'W'), undefined, 'they all arrived');
   assert.equal(
@@ -668,7 +835,7 @@ test('the user is told which file was refused and which rules and hooks were los
   );
   // A rule or a hook lost: told by itself, and the other sentence no longer says that all of them were passed on.
   r = carry({ hooks: { PreToolUse: [hook('SECRET', { timeout: 'x' })], 'odd\nname': 1 }, permissions: { deny: [{ SECRET: 1 }] } }, undefined);
-  assert.match(notice(r), /^Claude Code doesn't accept hooks\.PreToolUse in .*settings\.json, so only that file's other rules, hooks and sandbox blocks were passed on\.$/);
+  assert.match(notice(r), /^Claude Code doesn't accept hooks\.PreToolUse in .*settings\.json, so only that file's other rules, hooks and blocked paths were passed on\.$/);
   assert.equal(
     lostRules(r.leftOut, 'settings.json', at('settings.json'), 'W'),
     `Some hooks or permission rules in ${at('settings.json')} were not passed to the Claude Code session in W: hooks.PreToolUse, (a key with an unusual name), permissions.deny have a value Claude Code doesn't accept. Fix it there.`,

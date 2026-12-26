@@ -17,14 +17,18 @@ export type Shape = (
   /** Claude Code takes whatever is there. */
   | { is: 'any' }
   | { is: 'flag'; orNull?: true }
-  | { is: 'text'; like?: RegExp }
+  | { is: 'text'; like?: { test(text: string): boolean } }
+  /** Never one JSON can't hold: `1e999` in a file is `Infinity` when read, and `null` when it is passed on. */
   | { is: 'number'; min?: number; above?: number; max?: number; whole?: true }
   /** One of `words`. `open`: another text is let through, since `workerSettings.ts` or Claude Code decides on it. */
   | { is: 'word'; words: readonly string[]; orNull?: true; open?: true }
-  | { is: 'list'; of?: Shape }
+  /** `distinct`: no text twice in the fields of its objects. */
+  | { is: 'list'; of?: Shape; orNull?: true; distinct?: true }
   /** `fields` it may have, with the ones it `needs`; any other name isn't looked at. `each`: the shape of every value. */
   | { is: 'object'; fields?: Readonly<Record<string, Shape>>; needs?: readonly string[]; each?: Shape }
   | { is: 'either'; of: readonly Shape[] }
+  /** An object whose text `source` says which shape it has. A kind that is not in `of` is a word that may be new. */
+  | { is: 'source'; of: Readonly<Record<string, Shape>> }
   | { is: 'rules' }
   | { is: 'hooks' }
   | { is: 'marketplaces' }
@@ -34,6 +38,7 @@ const any: Shape = { is: 'any' };
 const flag: Shape = { is: 'flag' };
 const flagOrNull: Shape = { is: 'flag', orNull: true };
 const text: Shape = { is: 'text' };
+const someText: Shape = { is: 'text', like: /./s };
 const texts: Shape = { is: 'list', of: text };
 const word = (...words: string[]): Shape => ({ is: 'word', words });
 const object = (fields?: Record<string, Shape>, needs?: string[]): Shape => ({ is: 'object', fields, needs });
@@ -42,8 +47,9 @@ const either = (...of: Shape[]): Shape => ({ is: 'either', of });
 const soft = (shape: Shape): Shape => ({ ...shape, soft: true });
 const command = (more: Record<string, Shape> = {}): Shape => object({ type: word('command'), command: text, ...more }, ['type', 'command']);
 const count: Shape = { is: 'number', above: 0, max: Number.MAX_SAFE_INTEGER, whole: true };
-/** A list, or one text for a list of one. */
-const names = either({ is: 'text', like: /./s }, texts);
+/** A list of any texts, or one name for a list of one. */
+const names = either({ is: 'text', like: /^[A-Za-z0-9_-]+$/ }, texts);
+const variable: Shape = { is: 'text', like: /^[A-Za-z_]\w*$/ };
 /** Files or variables the sandbox hides. `injectHosts` is looked at only for a masked one. */
 const secrets = (field: string, shape: Shape): Shape => ({
   is: 'list',
@@ -151,8 +157,8 @@ export const SHAPES: Readonly<Record<string, Shape>> = Object.fromEntries([
         socksProxyPort: { is: 'number' },
       }),
       credentials: object({
-        files: secrets('path', { is: 'text', like: /./s }),
-        envVars: secrets('name', { is: 'text', like: /^[A-Za-z_]\w*$/ }),
+        files: secrets('path', someText),
+        envVars: secrets('name', variable),
       }),
     }),
   ],
@@ -166,6 +172,103 @@ export const SHAPES: Readonly<Record<string, Shape>> = Object.fromEntries([
   ['workflowSizeGuideline', word('unrestricted', 'small', 'medium', 'large')],
   ['worktree', object({ baseRef: word('fresh', 'head'), sparsePaths: texts, symlinkDirectories: texts })],
 ]);
+
+const address: Shape = { is: 'text', like: { test: (t) => URL.canParse(t) } };
+const registry: Shape = { is: 'text', like: { test: (t) => URL.canParse(t) && /^https?:/i.test(t.trim()) } };
+const inGit = { ref: text, path: text, sparsePaths: texts, skipLfs: flag };
+const commit: Shape = { is: 'text', like: /^[0-9a-f]{40}$/ };
+const answers = record(either(text, { is: 'number' }, flag, texts));
+
+/** Where a plugin listed in a marketplace comes from. */
+const pluginSource: Shape = {
+  is: 'source',
+  of: {
+    github: object({ repo: text, ref: text, sha: commit }, ['repo']),
+    url: object({ url: text, ref: text, sha: commit }, ['url']),
+    npm: object({ package: { is: 'text', like: { test: (t) => !t.includes('..') } }, version: text, registry }, ['package']),
+    'git-subdir': object({ url: text, path: someText, ref: text, sha: commit }, ['url', 'path']),
+    // Claude Code also refuses some hosts here, such as the machine itself; that isn't looked at.
+    archive: object({ url: { is: 'text', like: { test: (t) => URL.canParse(t) && /^https:/i.test(t.trim()) } }, sha256: { is: 'text', like: /^[0-9a-f]{64}$/i } }, ['url']),
+  },
+};
+/** A marketplace an organization allows or blocks. */
+const listedSources = {
+  url: object({ url: address, headers: record(text), headersHelper: text }, ['url']),
+  github: object({ repo: text, ...inGit }, ['repo']),
+  git: object({ url: text, ...inGit }, ['url']),
+  npm: object({ package: { is: 'text', like: /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9]([a-z0-9_-]|\.(?!\.))*$/ }, version: text, registry }, ['package']),
+  file: object({ path: text }, ['path']),
+  directory: object({ path: text }, ['path']),
+  'skills-dir': object(),
+  hostPattern: object({ hostPattern: text }, ['hostPattern']),
+  pathPattern: object({ pathPattern: text }, ['pathPattern']),
+  settings: object(
+    {
+      name: { is: 'text', like: /^(?!\.$|inline$|builtin$|skills-dir$)(?!.*\.\.)[^ /\\\p{Cc}\p{Bidi_C}]+$/u },
+      owner: object({ name: someText, email: text, url: text }, ['name']),
+      plugins: {
+        is: 'list',
+        of: object({ name: { is: 'text', like: /^[^ \p{Cc}\p{Bidi_C}]+$/u }, source: pluginSource, description: text, version: text, strict: flag, headers: record(text), headersHelper: text }, ['name', 'source']),
+      },
+    },
+    ['name', 'plugins'],
+  ),
+};
+
+/**
+ * Keys that are never passed on, since a repo's file can't set them (`NOT_A_REPOS` in workerSettings.ts), but for which Claude
+ * Code still refuses the file when their value has the wrong type. They are only checked: a worker must not get more of
+ * such a file than a session in the repo. The other keys of that list have no shape, as Claude Code takes any value.
+ */
+export const NEVER_PASSED: Readonly<Record<string, Shape>> = Object.fromEntries([
+  ...all(
+    flag,
+    `allowAllClaudeAiMcps allowClaudeInChromeWithManagedMcp allowNestedModelAccessUnderForceLogin axScreenReader forceRemoteSettingsRefresh
+     permissions.denyInsteadOfPrompting sandbox.allowAppleEvents sandbox.allowNewRepositories sandbox.credentials.allowPlaintextInject
+     sandbox.filesystem.allowManagedReadPathsOnly sandbox.filesystem.disabled sandbox.network.allowManagedDomainsOnly
+     sandbox.network.strictAllowlist wslInheritsWindowsSettings`,
+  ),
+  ...all(
+    flagOrNull,
+    `allowManagedHooksOnly allowManagedMcpServersOnly allowManagedPermissionRulesOnly channelsEnabled disableCommandPluginSources
+     disableDirectMcpSkills disableSideloadFlags disableWindowsBashCommandSplit skipAutoPermissionPrompt`,
+  ),
+  ...all(text, 'claudeMd customHeadersHelper pluginTrustMessage processWrapper requiredMaximumVersion requiredMinimumVersion'),
+  ...all(word('first-wins', 'merge'), 'managedSourcesBehavior parentSettingsBehavior'),
+  ['allowedAdminConsoleOrgUUIDs', either(text, texts)],
+  ['allowedChannelPlugins', { is: 'list', of: object({ marketplace: text, plugin: text }, ['marketplace', 'plugin']) }],
+  ['autoMode', object({ environment: texts, allow: texts, soft_deny: texts, hard_deny: texts, classifyAllShell: flag })],
+  ['blockedMarketplaces', { is: 'list', orNull: true, of: { is: 'source', of: { ...listedSources, pluginDirectory: object() } } }],
+  ['desktopSessionCleanupPeriodDays', { is: 'number', min: 0, max: Number.MAX_SAFE_INTEGER, whole: true }],
+  ['feedbackDrafts', { is: 'word', words: ['notify', 'quiet', 'off'], orNull: true }],
+  ['pluginConfigs', record(object({ options: answers, mcpServers: record(answers) }))],
+  ['pluginSuggestionMarketplaces', texts],
+  ['sandbox.credentials.awsPairs', { is: 'list', distinct: true, of: object({ accessKeyIdVar: variable, secretAccessKeyVar: variable, sessionTokenVar: variable }, ['accessKeyIdVar', 'secretAccessKeyVar']) }],
+  ['sandbox.credentials.preset', word('standard', 'none')],
+  ['sandbox.credentials.sigv4', object({ streaming: word('deny', 'passthrough'), presigned: word('deny', 'passthrough'), sigv4a: word('deny', 'passthrough') })],
+  ['sandbox.network.tlsTerminate', object({ caCertPath: someText, caKeyPath: someText, excludeDomains: texts })],
+  ['sandbox.ripgrep', object({ command: text, args: texts }, ['command'])],
+  ['sandbox.windows.backend', word('sandboxuser', 'mxc')],
+  [
+    'sshConfigs',
+    {
+      is: 'list',
+      of: object(
+        { id: text, name: text, sshHost: text, sshPort: { is: 'number', min: Number.MIN_SAFE_INTEGER, max: Number.MAX_SAFE_INTEGER, whole: true }, sshIdentityFile: text, startDirectory: text },
+        ['id', 'name', 'sshHost'],
+      ),
+    },
+  ],
+  ['strictKnownMarketplaces', { is: 'list', orNull: true, of: { is: 'source', of: listedSources } }],
+] satisfies Array<[string, Shape]>);
+
+/** `shapes` with `shape` for the dotted key as well. */
+function withShape(shapes: Readonly<Record<string, Shape>>, [key, ...rest]: string[], shape: Shape): Record<string, Shape> {
+  const there = Object.hasOwn(shapes, key) ? shapes[key] : object();
+  return { ...shapes, [key]: rest.length && there.is === 'object' ? { ...there, fields: withShape(there.fields ?? {}, rest, shape) } : shape };
+}
+/** Both tables as one, by which a file is checked. */
+const CHECKED = Object.entries(NEVER_PASSED).reduce<Readonly<Record<string, Shape>>>((s, [key, shape]) => withShape(s, key.split('.'), shape), SHAPES);
 
 /** The shape of the dotted `key`, such as `sandbox.credentials.files.mode`; undefined when the table has none. */
 export function shapeOf(key: string): Shape | undefined {
@@ -213,6 +316,7 @@ function fit(value: unknown, shape: Shape, key: string, tell: Tell): unknown {
       return typeof value === 'string' && (!shape.like || shape.like.test(value)) ? value : wrong();
     case 'number':
       return typeof value === 'number' &&
+        Number.isFinite(value) &&
         value >= (shape.min ?? -Infinity) &&
         value > (shape.above ?? -Infinity) &&
         value <= (shape.max ?? Infinity) &&
@@ -236,12 +340,28 @@ function fit(value: unknown, shape: Shape, key: string, tell: Tell): unknown {
       const near = shape.of.find((s) => (Array.isArray(value) ? s.is === 'list' : isObject(value) ? s.is === 'object' : typeof value === 'string' && s.is === 'word'));
       return near ? fit(value, near, key, tell) : wrong();
     }
+    case 'source': {
+      const kind = isObject(value) ? value.source : undefined;
+      if (typeof kind !== 'string') {
+        return wrong();
+      }
+      if (Object.hasOwn(shape.of, kind)) {
+        return fit(value, shape.of[kind], key, tell);
+      }
+      tell(key, 'word');
+      return GONE;
+    }
     case 'list': {
+      if (shape.orNull && value === null) {
+        return value;
+      }
       if (!Array.isArray(value)) {
         return wrong();
       }
-      const { of } = shape;
-      return of ? kept(value, (v) => fit(v, of, key, tell)) : value;
+      const { of, distinct } = shape;
+      const out = of ? kept(value, (v) => fit(v, of, key, tell)) : value;
+      const texts = distinct && of?.is === 'object' ? out.flatMap((v) => Object.keys(of.fields ?? {}).map((f) => (v as Json)[f]).filter((t) => t !== undefined)) : [];
+      return new Set(texts).size < texts.length ? wrong() : out;
     }
     case 'object': {
       if (!isObject(value) || shape.needs?.some((n) => !Object.hasOwn(value, n))) {
@@ -297,7 +417,7 @@ const GUARDS = ['PreToolUse', 'PermissionRequest'];
 
 const EVERY_HOOK = { if: text, timeout: { is: 'number', above: 0 }, statusMessage: text, once: flag } as const satisfies Record<string, Shape>;
 const HOOKS: Readonly<Record<string, Shape>> = {
-  command: object({ ...EVERY_HOOK, command: text, args: texts, async: flag, asyncRewake: flag, rewakeMessage: text, rewakeSummary: text, shell: word('bash', 'powershell') }, ['command']),
+  command: object({ ...EVERY_HOOK, command: text, args: texts, async: flag, asyncRewake: flag, rewakeMessage: someText, rewakeSummary: someText, shell: word('bash', 'powershell') }, ['command']),
   prompt: object({ ...EVERY_HOOK, prompt: text, model: text, continueOnBlock: flag }, ['prompt']),
   agent: object({ ...EVERY_HOOK, prompt: text, model: text }, ['prompt']),
   http: object({ ...EVERY_HOOK, url: text, headers: record(text), allowedEnvVars: texts }, ['url']),
@@ -374,8 +494,8 @@ function marketplaces(value: unknown, key: string, tell: Tell): unknown {
   });
 }
 
-/** `settings` without the values of the table's keys that don't fit; the same object when all do. */
+/** `settings` without the values of both tables' keys that don't fit; the same object when all do. */
 export function fitted(settings: Json, misfit: (m: Misfit) => void): Json {
   const tell: Tell = (key, costs, rule) => misfit({ key, costs, ...(rule ? { rule } : {}) });
-  return within(settings, (v, key) => (Object.hasOwn(SHAPES, key) ? fit(v, SHAPES[key], key, tell) : v));
+  return within(settings, (v, key) => (Object.hasOwn(CHECKED, key) ? fit(v, CHECKED[key], key, tell) : v));
 }

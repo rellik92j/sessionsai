@@ -55,6 +55,8 @@ export interface Carried {
   leftOut: LeftOut[];
   /** The keys the last check stopped, when it did: then `settings` has only what `restrictions` gives. */
   stopped?: string[];
+  /** The ones of `stopped` with a value Claude Code doesn't accept. */
+  wrongTypes?: string[];
 }
 
 export interface CarryInput {
@@ -116,7 +118,7 @@ const A_REPOS = [
  * Keys whose Scope is `Managed`, `User or managed`, `User` or `Global config`: a repo's file cannot set them. A key in no
  * list is left out as well; the ones here are logged as not a repo's rather than as not known.
  */
-const NOT_A_REPOS = [
+export const NOT_A_REPOS: readonly string[] = [
   // Managed.
   'allowAllClaudeAiMcps', 'allowClaudeInChromeWithManagedMcp', 'allowedAdminConsoleOrgUUIDs', 'allowedChannelPlugins', 'allowedMarketplaces',
   'allowedProviders', 'allowManagedHooksOnly', 'allowManagedMcpServersOnly', 'allowManagedPermissionRulesOnly',
@@ -369,52 +371,64 @@ function plainMarketplace(value: unknown, gone: (what: string) => void, inPlugin
  *
  * Its `ask` entries become `denyRead` and `denyWrite` ones. Approving an entry of `--settings` also lets commands write
  * there, which one of a repo's file does not, and nothing in the entry can say so. A block gives no more, and is what an
- * entry is in Chat here anyway, where Claude Code cannot ask. Beside an `ask`, whatever it holds, Claude Code also takes a
- * single value as the other lists of blocks, and `null` as none. In `deny` it always takes a list of texts for one, in the
- * list or as a `path`; in `ask` it takes them at any depth, and skips what is no path.
+ * entry is in Chat here anyway, where Claude Code cannot ask. In `ask` it takes lists at any depth, and skips what is no path.
+ *
+ * Beside an `ask`, whatever it holds, Claude Code takes a text or an object as `deny` for a list of one, and `null` for none. It takes a
+ * text and `null` like that as `denyRead` too, but only when `ask` or `deny` has a path to add to it, and as `denyWrite` the same.
+ * Else it refuses the file, so they are left for the check of their shape. In `deny` it always takes a list of texts for
+ * one text, in the list or as a `path`.
  */
 function plainFilesystem(fs: unknown): { fs: unknown; asked: boolean } {
   if (!isObject(fs)) {
     return { fs, asked: false };
   }
   const { ask, ...others } = fs;
-  const read: string[] = [];
-  const write: string[] = [];
   if (Object.hasOwn(fs, 'ask')) {
-    for (const key of ['deny', 'denyRead', 'denyWrite']) {
-      const v = others[key];
-      if (v === null) {
-        delete others[key];
-      } else if (typeof v === 'string' || (key === 'deny' && isObject(v))) {
-        others[key] = [v];
-      }
+    if (others.deny === null) {
+      delete others.deny;
+    } else if (typeof others.deny === 'string' || isObject(others.deny)) {
+      others.deny = [others.deny];
     }
+  }
+  /** The paths in `from`, for reading and for writing. */
+  const paths = (from: unknown) => {
+    const [denyRead, denyWrite]: string[][] = [[], []];
     const collect = (e: unknown, writeOnly: boolean): void => {
       if (Array.isArray(e)) {
         e.forEach((x) => collect(x, writeOnly));
       } else if (isObject(e)) {
         collect(e.path, e.access === 'write');
       } else if (typeof e === 'string') {
-        write.push(e);
+        denyWrite.push(e);
         if (!writeOnly) {
-          read.push(e);
+          denyRead.push(e);
         }
       }
     };
-    collect(ask, false);
-    for (const [key, more] of [['denyRead', read], ['denyWrite', write]] as const) {
-      // No list: left for the check of its shape, which then leaves out only what was there.
-      const were = others[key] ?? [];
-      if (more.length) {
-        others[key] = [...(Array.isArray(were) ? (were as unknown[]) : [were]), ...more];
+    collect(from, false);
+    return { denyRead, denyWrite };
+  };
+  const asks = paths(ask);
+  const denies = paths(Array.isArray(others.deny) ? others.deny : []);
+  for (const key of ['denyRead', 'denyWrite'] as const) {
+    if (asks[key].length || denies[key].length) {
+      if (others[key] === null) {
+        delete others[key];
+      } else if (typeof others[key] === 'string') {
+        others[key] = [others[key]];
       }
+    }
+    if (asks[key].length) {
+      // Anything else that is no list is left for the check of its shape, which then leaves out only what was there.
+      const were = others[key] ?? [];
+      others[key] = [...(Array.isArray(were) ? (were as unknown[]) : [were]), ...asks[key]];
     }
   }
   const isTexts = (e: unknown): e is string[] => Array.isArray(e) && !!e.length && e.every((t) => typeof t === 'string');
   if (Array.isArray(others.deny)) {
     others.deny = (others.deny as unknown[]).flatMap((e) => (isTexts(e) ? e : isObject(e) && isTexts(e.path) ? e.path.map((p) => ({ ...e, path: p })) : [e]));
   }
-  return { fs: isDeepStrictEqual(others, fs) ? fs : others, asked: !!write.length };
+  return { fs: isDeepStrictEqual(others, fs) ? fs : others, asked: !!asks.denyWrite.length };
 }
 
 /** A key JSON can hold as any other, but that sets an object's prototype when it is assigned. No setting has the name. */
@@ -648,7 +662,8 @@ function missing(all: Json, part: Json | undefined, prefix = ''): string[] {
  * The `--settings` for a worker, from its repo's two settings files: both as one (`mergeSettings`), without what Claude
  * Code would not take from the files themselves. `ask` and `deny` rules, hooks and the sandbox's blocks always stay, as
  * far as Claude Code accepts them, and are all that stays of a file it would refuse. What is returned has been through
- * `overreach` as the JSON it is passed as; if that finds anything, only those of both files are passed on.
+ * `overreach` as the JSON it is passed as; if that finds anything, only those of both files are passed on, once they have
+ * been held against the shapes as that JSON too.
  */
 export function carriedSettings(o: CarryInput): Carried {
   const read = (file: SettingsFileName, v: unknown, own: boolean) => {
@@ -703,7 +718,17 @@ export function carriedSettings(o: CarryInput): Carried {
   const files = [sharedFile, localFile];
   const off = files.some((f) => !f.refused && f.fits?.disableAllHooks === true);
   const [a, b] = files.map((f) => restrictions(off && f.fits ? { ...f.fits, disableAllHooks: true } : f.fits));
-  return { settings: joined(a, b), leftOut, stopped };
+  const found = new Set(stopped);
+  const wrongTypes = new Set<string>();
+  const wrong = (m: Misfit) => {
+    found.add(loggable(m.key));
+    if (m.costs !== 'word') {
+      wrongTypes.add(loggable(m.key));
+    }
+  };
+  fitted(passed ?? {}, wrong);
+  const rest = asPassed(joined(a, b));
+  return { settings: rest && fitted(rest, wrong), leftOut, stopped: [...found], wrongTypes: [...wrongTypes] };
 }
 
 /** Two files' `restrictions` as one: every list of both. Not `mergeSettings`, whose result the last check just refused. */
@@ -754,9 +779,10 @@ export function lostRules(leftOut: readonly LeftOut[], file: SettingsFileName, w
 const NOTICED = /^(permissions\.(allow|additionalDirectories|defaultMode)|env(\..*)?|apiKeyHelper|aws\w+|gcpAuthRefresh|proxyAuthHelper|enabledPlugins|enableAllProjectMcpServers|enabledMcpjsonServers|extraKnownMarketplaces|additionalMarketplaces)$/;
 
 /** What the user is told of `leftOut`, or undefined when they would not notice it. */
-export function leftOutNotice({ leftOut, stopped }: Pick<Carried, 'leftOut' | 'stopped'>, repo: string): string | undefined {
+export function leftOutNotice({ leftOut, stopped, wrongTypes = [] }: Pick<Carried, 'leftOut' | 'stopped' | 'wrongTypes'>, repo: string): string | undefined {
   if (stopped) {
-    return `Only the ask and deny rules, hooks and sandbox blocks of the settings in ${repo} were passed on: a last check of the rest found more than Claude Code would take from a repo's settings files. The SessionsAI output channel names the keys.`;
+    const found = [stopped.some((k) => !wrongTypes.includes(k)) && "more than Claude Code would take from a repo's settings files", wrongTypes.length && "a value Claude Code doesn't accept"];
+    return `Only the ask and deny rules, hooks and blocked paths of the settings in ${repo} were passed on: a last check of the rest found ${found.filter(Boolean).join(', and ')}. The SessionsAI output channel names the keys.`;
   }
   const parts: string[] = [];
   const refused = new Set<SettingsFileName>();
@@ -766,7 +792,7 @@ export function leftOutNotice({ leftOut, stopped }: Pick<Carried, 'leftOut' | 's
       const theirs = leftOut.filter((l) => l.file === file);
       const other = theirs.some((l) => l.rule) ? 'other ' : '';
       const wrong = some(theirs.filter((l) => l.wrongType === 'file').map((l) => l.key));
-      parts.push(`Claude Code doesn't accept ${wrong} in ${path.join(repo, '.claude', file)}, so only that file's ${other}rules, hooks and sandbox blocks were passed on.`);
+      parts.push(`Claude Code doesn't accept ${wrong} in ${path.join(repo, '.claude', file)}, so only that file's ${other}rules, hooks and blocked paths were passed on.`);
     }
   }
   const seen = leftOut.filter((l) => !l.unknown && !l.wrongType && !refused.has(l.file) && NOTICED.test(l.key));
