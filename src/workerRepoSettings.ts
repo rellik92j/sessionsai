@@ -1,7 +1,7 @@
 import * as path from 'path';
 import { isInside, normalizePath } from './format';
 import type { WorkerSettingsFiles, WorkerSettingsHandle } from './vaultWorkerFiles';
-import { carriedSettings, Carried, leftOutLine } from './workerSettings';
+import { carriedSettings, Carried, leftOutLine, lostRules } from './workerSettings';
 import { namedLikeOurs, samePath, WorkerWorktreeRecord } from './workerWorktrees';
 
 /**
@@ -46,11 +46,8 @@ export interface WorkerSettingsStart {
   refuse?(file: string): string | undefined;
 }
 
-/** Settings that can't be passed on: those of `of`, a repo or one of its files, and why. */
-interface Problem {
-  of: string;
-  why: string;
-}
+/** Settings that can't be passed on: those of `of`, a repo or one of its files, and why; or the whole text when it isn't all of them. */
+type Problem = { of: string; why: string } | { text: string };
 
 interface Read {
   rec: WorkerWorktreeRecord;
@@ -126,8 +123,8 @@ export class WorkerRepoSettings {
     };
   }
 
-  private tell(rec: WorkerWorktreeRecord, { of, why }: Problem, quiet = false): void {
-    const text = `The hooks and permission rules of ${of} could not be passed to the Claude Code session in ${rec.path}: ${why}. The session runs without the ones that are not committed.`;
+  private tell(rec: WorkerWorktreeRecord, p: Problem, quiet = false): void {
+    const text = 'text' in p ? p.text : `The hooks and permission rules of ${p.of} could not be passed to the Claude Code session in ${rec.path}: ${p.why}. The session runs without the ones that are not committed.`;
     if (quiet || this.told.has(text)) {
       this.deps.log(`Worker on ${rec.key}: ${text}`);
       return;
@@ -234,9 +231,16 @@ export class WorkerRepoSettings {
       localIsOwn: known && answer.own,
       terminal,
     });
+    // Told by `handle`, when a process gets the rest.
+    FILES.forEach((f, i) => {
+      const text = lostRules(carried.leftOut, f, paths[i], rec.path);
+      if (text) {
+        problems.push({ text });
+      }
+    });
     const line = [
       carried.leftOut.length ? `left out of the settings of ${rec.repo}: ${leftOutLine(carried.leftOut)}.` : '',
-      carried.stopped ? `only ask and deny rules and hooks of ${rec.repo} are passed on, since the last check found: ${carried.stopped.join(', ')}.` : '',
+      carried.stopped ? `only the ask and deny rules, hooks and blocked paths of ${rec.repo} are passed on, since the last check found: ${carried.stopped.join(', ')}.` : '',
     ].filter(Boolean).join(' ');
     const key = `${terminal ? 'terminal' : 'chat'}\0${normalizePath(rec.path)}`;
     if (line && line !== this.logged.get(key)) {
