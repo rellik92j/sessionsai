@@ -207,15 +207,15 @@ function fileLines(file: FileChange, at: string, comments: ItemComments): Histor
     lines.push({ text: file.unparsed === 'partial' ? 'Changed, but the change is too large to describe' : 'Changed, but the file could not be read as an item' });
     return lines;
   }
-  const fields = file.fields.map((c) => fieldLines(c, at, comments));
+  // The lists come last: their entries take a line each, and can fill all that are shown (LINES_MAX).
+  const isList = (c: FieldChange) => !!c.items?.length;
+  const say = (fields: FieldChange[]) => fields.flatMap((c) => fieldLines(c, at, comments));
+  lines.push(...say(file.fields.filter((c) => !isList(c))));
   if (file.bodyChanged) {
     const d = file.body;
-    // Before the first list: its entries take a line each, and can fill all that are shown (LINES_MAX).
-    const list = file.fields.findIndex((c) => c.items?.length);
-    const line = { text: d && !d.truncated ? `Description edited: ${d.added} line${d.added === 1 ? '' : 's'} added, ${d.removed} removed` : 'Description edited' };
-    fields.splice(list < 0 ? fields.length : list, 0, [line]);
+    lines.push({ text: d && !d.truncated ? `Description edited: ${d.added} line${d.added === 1 ? '' : 's'} added, ${d.removed} removed` : 'Description edited' });
   }
-  lines.push(...fields.flat());
+  lines.push(...say(file.fields.filter(isList)));
   return lines;
 }
 
@@ -266,7 +266,8 @@ const runGit = (cwd: string, args: string[]): Promise<GitRun> =>
   });
 
 const NONE: ItemHistory = { kind: 'none', message: 'No changes to this item have been recorded yet.' };
-const failed = (why: string): ItemHistory => ({ kind: 'failed', message: `This item's history could not be read. ${why}`.trim() });
+/** After a colon, since a reason from core or git can start in lower case. */
+const failed = (why: string): ItemHistory => ({ kind: 'failed', message: `This item's history could not be read${why ? `: ${why}` : '.'}` });
 
 /**
  * Why core's page came back empty. Up to v0.15.0 core answered a git command that failed the same way as an item with no

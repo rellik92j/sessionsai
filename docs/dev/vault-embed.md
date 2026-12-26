@@ -209,8 +209,8 @@ activation, and making it loads nothing.
   Dropping those is SA-575. Since v0.16.0 (TV-114) `getHistory` rejects when git fails, and the section shows core's
   reason as a failure; before, that was an empty page too. An empty page is still followed by a `git log -1` of the
   item's file to tell no history from no changes, rather than by core's `noHistory`. v0.16.0 (TV-97) also names the first
-  entries of a list and the last ones removed, a line each, so "Description edited" comes before the first list, where
-  the limit of 12 lines can't hide it. The watcher can report another process's
+  entries of a list and the last ones removed, a line each, so the lists come after every other field and
+  "Description edited", where the limit of 12 lines can't hide those. The watcher can report another process's
   write before that write is committed; the panel then reads again, up to three times. `node
   scripts/measure-vault-history.mjs 9000`, after `npm run compile`, took 0.3 to 0.7 s for an item in a vault of 9,000 commits.
 - **What the re-read does not close.** There is no compare-and-set between SessionsAI's re-read and its write: a

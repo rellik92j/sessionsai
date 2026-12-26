@@ -65,6 +65,23 @@ test('list entries that came and went are named one by one', () => {
   assert.deepEqual(field('attachments', '1', undefined), [{ text: '1 attachment removed' }]);
 });
 
+test('fields that core gives after a long list are said before it, and before the edited description', () => {
+  const labels = { field: 'labels', after: 'many', items: Array.from({ length: 14 }, (_, i) => ({ op: 'added', after: `l${i}` })) };
+  const got = lines({
+    fields: [{ field: 'status', before: 'todo', after: 'done' }, labels, { field: 'assignee', after: 'agent@work' }, { field: 'dueDate', after: '2026-02-03' }],
+    bodyChanged: true,
+    body: { added: 1, removed: 0, lines: [] },
+  });
+  assert.deepEqual(got.slice(0, 5), [
+    { field: 'Status', before: 'To do', after: 'Done' },
+    { field: 'Assignee', before: 'none', after: 'agent@work' },
+    { field: 'Due date', before: 'none', after: '2026-02-03' },
+    { text: 'Description edited: 1 line added, 0 removed' },
+    { text: 'Label added: l0' },
+  ]);
+  assert.deepEqual([got.length, got.at(-1)], [12, { text: '7 more changes' }]);
+});
+
 test('an edited description is said before the entries of a list, however many there are', () => {
   const labels = { field: 'labels', after: 'many', items: Array.from({ length: 14 }, (_, i) => ({ op: 'added', after: `l${i}` })) };
   const edited = { bodyChanged: true, body: { added: 2, removed: 1, lines: [] } };
@@ -414,7 +431,7 @@ test('a read git fails is a failure with its reason, not an item with no changes
   fs.writeFileSync(path.join(root, '.git', ...head.split('/')), `${'1'.repeat(40)}\n`);
   const broken = await host.history('SA-1', 25);
   assert.equal(broken.kind, 'failed');
-  assert.match(broken.message, /^This item's history could not be read\. (?!This vault)\S/, 'said once, then the reason');
+  assert.match(broken.message, /^This item's history could not be read: (?!This vault)\S/, 'said once, then the reason');
 
   // A .git folder git does not take for a repository: core rejects, so it is not said to keep no history.
   const damaged = await openHost(await makeVault());
@@ -425,10 +442,10 @@ test('a read git fails is a failure with its reason, not an item with no changes
 
   const empty = { getHistory: async () => ({ entries: [], hasMore: false }) };
   const read = (service, git) => readItemHistory(service, 'x', { key: 'SA-1' }, 25, () => true, async () => ({ ok: false, stdout: '', stderr: '', ...git }));
-  assert.equal((await read(empty, { missing: true })).message, "This item's history could not be read. Git was not found.");
+  assert.equal((await read(empty, { missing: true })).message, "This item's history could not be read: Git was not found.");
   // Git finds a commit core did not give: its own read failed, which core up to v0.15.0 answered with an empty page.
   assert.deepEqual(await read(empty, { ok: true, stdout: 'abc\n' }), { kind: 'failed', message: "This item's history could not be read." });
-  assert.equal((await read({ getHistory: () => Promise.reject(new Error('No.')) })).message, "This item's history could not be read. No.");
+  assert.equal((await read({ getHistory: () => Promise.reject(new Error('No.')) })).message, "This item's history could not be read: No.");
 });
 
 test('a read the vault closes under gives no answer, and starts no more git', async () => {
