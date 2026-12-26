@@ -7,6 +7,7 @@ const path = require('path');
 const { EventEmitter } = require('events');
 const {
   COPILOT_EXECUTABLE,
+  DEFAULT_COPILOT_MODE,
   CopilotChat,
   CopilotLive,
   HAND_BACK_WAIT_MS,
@@ -46,10 +47,12 @@ test('each turn resumes the session by id, in JSON with streaming; the message g
   assert.deepEqual(copilotChatArgs(id, 'edits').slice(-1), ['--allow-tool=write']);
   assert.deepEqual(copilotChatArgs(id, 'all').slice(-1), ['--allow-all-tools']);
   assert.deepEqual(copilotModeArgs('read'), []);
-  assert.ok(isCopilotMode('read') && isCopilotMode('edits') && isCopilotMode('all'));
-  assert.ok(!isCopilotMode('ask') && !isCopilotMode('auto') && !isCopilotMode(undefined));
-  // The picker offers the three, most restrictive first.
-  assert.deepEqual(chatModes('copilot-cli').map((m) => m.id), ['read', 'edits', 'all']);
+  assert.deepEqual(copilotModeArgs('ask'), [], 'Ask me grants nothing up front');
+  assert.ok(isCopilotMode('ask') && isCopilotMode('read') && isCopilotMode('edits') && isCopilotMode('all'));
+  assert.ok(!isCopilotMode('plan') && !isCopilotMode('auto') && !isCopilotMode(undefined));
+  // The picker offers the four, Ask me first, and starts on it (SA-390).
+  assert.deepEqual(chatModes('copilot-cli').map((m) => m.id), ['ask', 'read', 'edits', 'all']);
+  assert.equal(DEFAULT_COPILOT_MODE, 'ask');
   assert.ok(chatModes('copilot-cli').every((m) => m.label && m.title && m.note));
   assert.deepEqual(chatModes().map((m) => m.id), ['ask', 'acceptEdits', 'plan', 'auto', 'deny']);
 });
@@ -388,7 +391,7 @@ test('consecutive messages continue the same session, one turn at a time; a mode
   assert.ok(chat.live.pieces.find((p) => p.kind === 'user' && p.text === 'second').queued);
   chat.setMode('all');
   assert.equal(chat.mode, 'all');
-  chat.setMode('ask');
+  chat.setMode('plan');
   assert.equal(chat.mode, 'all', 'a Claude Code mode is not a Copilot one');
   spawns[0].child.say(userRecord('u-1'));
   spawns[0].child.exit(0);
@@ -1071,8 +1074,9 @@ test('Stop works on the turn after a child error that followed a kill', async ()
   assert.deepEqual(unsent, ['one', 'two']);
 });
 
-test('Copilot asks nothing here, so there is never a card to answer', () => {
+test('a process per message asks nothing, so there is no card to answer', () => {
   const { chat } = makeChat();
   assert.equal(chat.answer('req-1', true), false);
+  assert.equal(chat.denyWithNote('req-1', 'no'), false);
   assert.equal(chat.status.awaiting, undefined);
 });

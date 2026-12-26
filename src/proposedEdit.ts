@@ -2,6 +2,9 @@
 // version of it instead (SA-123: View diff and Edit, then allow on a Chat here card). No VS Code imports, so it can be
 // unit-tested with plain Node.
 
+import { writeTargets } from './copilotRuntime';
+import { pathKey } from './diffPaths';
+
 /** The tools whose permission cards offer View diff and Edit, then allow. */
 export const DIFF_TOOLS: ReadonlySet<string> = new Set(['Edit', 'MultiEdit', 'Write']);
 
@@ -11,6 +14,69 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : und
 export function diffFile(toolName: string, input: Record<string, unknown>): string | undefined {
   const file = DIFF_TOOLS.has(toolName) ? str(input.file_path) : undefined;
   return file || undefined;
+}
+
+/** One file of a Copilot CLI write request (SA-390), which carries whole texts rather than an edit to apply. */
+export interface FileProposal {
+  /** The file as it is on disk now: for a move, the path it moves from. */
+  file: string;
+  /** Its text when Copilot planned the change. None for a new file. */
+  before?: string;
+  /** Its text after the change: empty when the change deletes it. */
+  after: string;
+}
+
+/**
+ * The files a Copilot CLI write request changes: its `fileEdits`, each a `before` and an `after` of `{ path, content }`,
+ * one of them missing for a new or a deleted file. Copilot CLI leaves `fileEdits` out when it has no complete text (a
+ * file that is not UTF-8, say); a new file may then still have `newFileContents`. None when it sent neither, when any
+ * entry has a shape not known here, or when the request's own diff names another file too, so that View diff never shows
+ * fewer files than that diff.
+ */
+export function copilotFiles(ask: Record<string, unknown>): FileProposal[] | undefined {
+  if (ask.kind !== 'write') {
+    return undefined;
+  }
+  const side = (v: unknown): { path: string; content: string } | undefined => {
+    const s = v && typeof v === 'object' ? (v as Record<string, unknown>) : undefined;
+    const path = str(s?.path);
+    const content = str(s?.content);
+    return path?.trim() && content !== undefined ? { path, content } : undefined;
+  };
+  const { paths, inDiff, unread } = writeTargets(ask);
+  if (Array.isArray(ask.fileEdits) && ask.fileEdits.length) {
+    const files: FileProposal[] = [];
+    const listed = new Set<string>();
+    for (const raw of ask.fileEdits) {
+      const e = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+      const before = side(e.before);
+      const after = side(e.after);
+      if ((!before && !after) || (e.before != null && !before) || (e.after != null && !after)) {
+        return undefined;
+      }
+      [before, after].forEach((s) => s && listed.add(pathKey(s.path)));
+      files.push({ file: (before ?? after!).path, ...(before ? { before: before.content } : {}), after: after?.content ?? '' });
+    }
+    return !unread && inDiff.every((p) => listed.has(pathKey(p))) ? files : undefined;
+  }
+  const file = str(ask.fileName);
+  const contents = str(ask.newFileContents);
+  return file?.trim() && contents !== undefined && paths.length === 1 && !unread ? [{ file, after: contents }] : undefined;
+}
+
+/** What a Copilot CLI write would make of a file that holds `current` now (undefined when it is missing). */
+export function copilotProposal(p: FileProposal, current: string | undefined): Proposal {
+  const problem =
+    p.before === undefined
+      ? current === undefined
+        ? undefined
+        : 'the file already exists, and Copilot planned it as a new one'
+      : current === undefined
+        ? 'the file does not exist any more'
+        : lf(current) !== lf(p.before)
+          ? 'the file has changed since Copilot planned this'
+          : undefined;
+  return { content: p.after, problem };
 }
 
 /** The file as the call would leave it, and why the call would not apply as proposed, when it would not. */

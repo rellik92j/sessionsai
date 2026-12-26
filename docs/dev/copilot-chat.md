@@ -41,14 +41,16 @@ the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards
 - **Permissions.** The session is opened with `permissions: { request: true }`, and the runtime asks about every tool
   call with a `permission.requested` event, **reads included**, even of a file in the session's folder (prompt mode
   allows those by rule). The chat answers with `session.permissions.handlePendingPermissionRequest` by the mode it is in
-  at that moment (`permissionAnswer`): reads inside the folder always; writes inside the folder in Allow edits and Allow
-  all tools; shell commands whose `possiblePaths` are all inside the folder, MCP, custom tools and memory in Allow all
-  tools. URLs, hooks, extensions, unknown kinds and anything with `managedApprovalRequired` are declined in every mode.
-  A mode change therefore applies to the next request, even mid-turn.
-- **Declining.** Answering `{ kind: "reject" }` **aborts the whole turn** (the tool's error code `rejected`, then an
-  `abort` record and `session.idle` with `aborted: true`). Answering `{ kind: "user-not-available" }` is logged as
-  `denied-no-approval-rule-and-could-not-request-from-user` with error code `denied`, and the model carries on, exactly
-  as prompt mode declines. So the chat only ever declines with `user-not-available`.
+  at that moment (`permissionAnswer`). In Ask me, the default, it approves reads inside the folder and shows a card for
+  everything else (see "Approval cards"). In the other three: reads inside the folder always; writes inside the folder
+  in Allow edits and Allow all tools; shell commands whose `possiblePaths` are all inside the folder, MCP, custom tools
+  and memory in Allow all tools. URLs, hooks, extensions, unknown kinds and anything with `managedApprovalRequired` are
+  declined in all three. A mode change therefore applies to the next request, even mid-turn.
+- **Declining.** Answering `{ kind: "reject" }` with no `feedback` **aborts the whole turn** (the tool's error code
+  `rejected`, then an `abort` record and `session.idle` with `aborted: true`). Answering `{ kind: "user-not-available"
+  }` is logged as `denied-no-approval-rule-and-could-not-request-from-user` with error code `denied`, and the model
+  carries on, exactly as prompt mode declines. So a mode only ever declines with `user-not-available`, and only Stop
+  sends a bare `reject`.
 - **Stop.** `session.abort { sessionId }` ended a running turn in under 0.5 s with `session.idle { aborted: true }`.
   Aborted before the `user.message`, the message is dropped and never runs, so the chat puts it back in the box. If the
   turn has not ended `ABORT_WAIT_MS` (3 s) after the abort, the runtime's process tree is killed, and the next message
@@ -76,6 +78,57 @@ the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards
 
 The e2e stand-in (`test/e2e/stand-in-copilot.mjs`) speaks this protocol when started with `--headless`.
 `COPILOT_HOME/e2e-runtime-protocol.txt` sets the version it reports, so `copilot-runtime-fallback` can force the fallback.
+
+### Approval cards (SA-390)
+
+In Ask me a `permission.requested` the mode does not answer itself becomes a card in the tab, the same card Claude Code's
+requests use (`PermissionPiece` with `copilot` set; its body is `src/copilotCard.ts`). A kind or a shape not known there
+shows as JSON, so nothing is approved unseen. The request shapes below come from the type files of the installed
+1.0.123 (1.0.116 has `fileEdits` and `approvedInteractively` too). "Seen" marks what 1.0.123 did with real requests, on
+Windows: edits of an existing file (`test/fixtures/copilot-runtime/edit-rejected.json`) and shell commands.
+
+- **Answers.** Allow is `approve-once` with `approvedInteractively: true`. Deny is `reject` with a fixed feedback
+  (`COPILOT_DENY_FEEDBACK`), Deny with note is `reject` with the note. The model gets it as "The user rejected this tool
+  call. User feedback: …", and **the turn goes on**: one turn went on after each of four rejections (seen). With no
+  feedback the turn ends (seen, SA-395). A `hook` request is answered `approved` or `denied-interactively-by-user`, as
+  the CLI's own terminal does (`wireAnswer`). That is the least certain answer: 1.0.123 refuses
+  `denied-interactively-by-user` for a shell request as an unknown variant (seen; it takes `approve-once`,
+  `approve-for-session`, `approve-for-location`, `reject`, `user-not-available` and `approved`), and whether it takes it
+  for a hook has not been checked. If not, the call still fails, but the note is lost.
+- **Allow for this session** is kept by the chat as keys (`sessionApproval`: `write`, `shell:<identifier>`,
+  `mcp:<server>/<tool>`, …), not sent as `approve-for-session`: the runtime would keep that until it exits, past a mode
+  change. Write and shell requests need `canOfferSessionApproval: true`; the other kinds have no such field. Never
+  offered for a path outside the folder, a redirection, a URL, a shell `warning`, a sandbox bypass or
+  `managedApprovalRequired`, nor when not every path is known: a write whose files neither `fileEdits` nor the diff's
+  headers list, or a command with no `possiblePaths` list. An identifier has the subcommand for some programs
+  (`git status`) and is the program alone for others (`node`, `Set-Content`; seen), so allowing `node` covers whatever it
+  is given to run. The folder is only checked against the `possiblePaths` Copilot CLI finds in the command.
+- **View diff** uses `fileEdits` (`{ before?: { path, content }, after?: { path, content } }` each: one side missing for a
+  new or deleted file, two paths for a move). An edit of an existing file sends both sides (seen). With none, or one of a
+  shape not known, there is no View diff, except of a new file whose `newFileContents` is there and which is the only
+  file named.
+- **The paths of a write.** `fileName` is one path of possibly several, so the folder check and the card use every path
+  (`writeTargets`): `fileName`, both sides of each `fileEdits` entry, and the diff's headers (`src/diffPaths.ts`).
+  Copilot CLI leaves `fileEdits` out when it has no complete text (a file that is not UTF-8, say), and then only the
+  headers name a second file or where a moved one comes from. 1.0.123's own diff starts with a blank line, has the whole
+  path behind `a/` and `b/` with forward slashes (`a/C:/…`), and says `index 0000000..0000000 100644` (seen); a new file
+  has `create file mode`, `--- a/dev/null` and, between `+++ b/…` and the hunk, the line `copilot:whole-file-v1` (seen,
+  with `fileEdits` and `newFileContents`). The other forms git writes are read too. On macOS and Linux `a/etc/x` may be
+  `/etc/x` or `etc/x` in the session's folder: `placePaths` tells them apart by the paths the request itself names,
+  and where it can't, the path counts as not understood. When a file is named in a way not understood, Allow edits and
+  Allow all tools decline the write, and its card says so and shows what was sent. A hunk whose line counts are too large
+  can hide the next file's `---` and `+++` lines from this check; the card still shows them, with no Allow for this
+  session.
+- **Closing a card.** A mode picked while it waits answers it by that mode. Stop sends `session.abort`, then a bare
+  `reject`. End chat rejects it with `ENDED_DENY_MESSAGE`, so the running turn can finish; a request after that is
+  declined with `user-not-available`. A `permission.completed` for a waiting card closes it as answered elsewhere.
+- **In the log** a call rejected with feedback is a `tool.execution_complete` with `error.code: "denied"`, the same code a
+  call no rule allows has, so only its text ("The user rejected this tool call. …") tells them apart (seen). A bare
+  `reject` has the code `rejected` (seen). The transcript reads both as declined by the user, with the note
+  (`copilotDenial`).
+
+Answers for a request id the runtime does not know all return `{ success: false }`, whatever their shape, so a probe
+without a real request cannot show which shapes it accepts.
 
 ## One process per message (the fallback)
 
@@ -950,7 +1003,8 @@ own model is Auto. Continue in terminal does not pass the level (SA-388).
 ## Permissions
 
 This section is the per-message fallback; the long-lived chat answers each request instead (see "Long-lived chat"),
-mapping the same three modes. In prompt mode Copilot CLI cannot ask. A tool call no rule allows is declined at once: the log records
+mapping the same three modes and adding Ask me. Ask me cannot work here, so a chat that falls back in it goes to Read
+only and says so. In prompt mode Copilot CLI cannot ask. A tool call no rule allows is declined at once: the log records
 `permission.requested`, then `permission.completed` with `"kind": "denied-no-approval-rule-and-could-not-request-from-user"`
 (neither is on stdout), and stdout has `tool.execution_complete` with `success: false` and `error.code: "denied"`. The
 model carries on without it.
@@ -961,7 +1015,7 @@ declined. So the picker maps:
 
 | Mode | Arguments | What runs |
 |---|---|---|
-| Read only (default) | none | reading and searching in the session's folder |
+| Read only | none | reading and searching in the session's folder |
 | Allow edits | `--allow-tool=write` | file edits as well |
 | Allow all tools | `--allow-all-tools` | shell commands too; paths are still limited to the folder (no `--allow-all-paths`) |
 
