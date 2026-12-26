@@ -11757,11 +11757,12 @@ test('a session live in another Claude Code process: shown on its card and trans
     assert.equal(await state.commands['claudeSessions.sendMessage'](session, 'Carry on', 'claude', 'same', false), false);
     assert.match(state.warnings.pop(), /Sending your message to it from here would/);
     assert.equal(state.terminals.length, 0);
-    // Chat here refuses unless told to go ahead, and the message stays in the box.
+    // Chat here refuses unless told to go ahead, and the message stays in the box. The preview tab is the session's own
+    // from the press on (SA-619).
     state.panelPosts.length = 0;
     await state.panels[0].onMessage({ command: 'chatSend', text: 'hello' });
     assert.match(state.warnings.pop(), /Chatting here as well would put a second Claude Code process/);
-    assert.deepEqual(state.panelPosts.map((m) => m.type), ['sendFailed']);
+    assert.deepEqual(state.panelPosts.map((m) => m.type), ['promoted', 'sendFailed']);
     // Going ahead anyway resumes.
     state.answer = (_m, items) => items.find((i) => i === 'Resume Anyway');
     assert.equal(await state.commands['claudeSessions.resume'](session), true);
