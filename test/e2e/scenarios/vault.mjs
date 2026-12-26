@@ -1697,7 +1697,7 @@ const workerRepo = (s, id) => path.join(s.dir, `worker-repo-${String(id).replace
 const WORKER_AGENT = 'e2e-worker';
 const RELATIVE_HOOK = 'node e2e-relative-hook.js';
 
-function makeWorkerRepo(s, id) {
+function makeWorkerRepo(s, id, local = {}) {
   const repo = workerRepo(s, id);
   rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   mkdirSync(path.join(repo, '.claude', 'agents'), { recursive: true });
@@ -1705,7 +1705,7 @@ function makeWorkerRepo(s, id) {
   writeFileSync(path.join(repo, 'README.md'), '# Synthetic repo for the end-to-end tests\n');
   writeFileSync(path.join(repo, '.claude', 'agents', `${WORKER_AGENT}.md`), `---\nname: ${WORKER_AGENT}\ndescription: Synthetic worker agent for the end-to-end tests.\n---\n\nSynthetic.\n`);
   writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ permissions: { allow: ['Bash(echo e2e)'], ask: ['Bash(echo ask)'], defaultMode: 'bypassPermissions' } }));
-  writeFileSync(path.join(repo, '.claude', 'settings.local.json'), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: RELATIVE_HOOK }] }] } }));
+  writeFileSync(path.join(repo, '.claude', 'settings.local.json'), JSON.stringify({ ...local, hooks: { ...local.hooks, SessionStart: [{ hooks: [{ type: 'command', command: RELATIVE_HOOK }] }] } }));
   const git = (...args) => execFileSync('git', ['-c', 'user.name=e2e', '-c', 'user.email=e2e@example.com', ...args], { cwd: repo, stdio: 'pipe' });
   git('init', '-q');
   git('add', '.');
@@ -1718,10 +1718,10 @@ function makeWorkerRepo(s, id) {
  * The usage warning's thresholds (SA-460) are 100% unless `settings.usageWarn` says otherwise: the start still reads the
  * plan's usage, through the stand-in's Check now answer when none is stored, but no figure a scenario leaves stored
  * (the chat's 86%, say) makes it ask. `settings.agent: null` remembers no agent, so the start asks for one;
- * `settings.vault` is another vault's folder, with a DEMO-1.
+ * `settings.vault` is another vault's folder, with a DEMO-1; `settings.local` is more for the repo's `settings.local.json`.
  */
 function withWorkerRepo(ctx, fn, settings = {}) {
-  const repo = makeWorkerRepo(ctx.s, ctx.id);
+  const repo = makeWorkerRepo(ctx.s, ctx.id, settings.local);
   const entry = settings.agent === null ? { folder: repo } : { folder: repo, agent: WORKER_AGENT };
   const projects = { DEMO: entry, OTHER: entry };
   const warn = { fiveHour: 100, weekly: 100, ...settings.usageWarn };
@@ -1889,8 +1889,13 @@ function startWorkerScenarios() {
             assertWorktree(repo, ev.cwd, 'OTHER-1');
             const told = await startTold(ctx, 'OTHER-1', from);
             assert(told.includes('until you trust the repo in Claude Code: permissions.allow.'), `the allow rule left out is not mentioned: ${told}`);
+            // Two values Claude Code would refuse the local file for: its good hook arrived all the same (SA-614).
+            assert(/doesn't accept cleanupPeriodDays, hooks\.PreToolUse in \S.*settings\.local\.json, so only that file's other rules/.test(told), `the refused file is not mentioned: ${told}`);
+            await waitFor('the lost hook to be told', async () => (await toastsSince(ctx, from)).some((t) => /Some hooks or permission rules in .*settings\.local\.json were not passed .*: hooks\.PreToolUse has a value/.test(t.text)), 10_000);
+            const passed = JSON.parse(readFileSync(argv[3], 'utf8'));
+            assert(passed.cleanupPeriodDays === undefined && passed.hooks.PreToolUse === undefined, `a value Claude Code refuses was passed on: ${JSON.stringify(passed)}`);
           },
-          { startWorkerIn: 'terminal' },
+          { startWorkerIn: 'terminal', local: { cleanupPeriodDays: 'x', hooks: { PreToolUse: 'x' } } },
         );
       },
     },

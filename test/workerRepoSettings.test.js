@@ -220,6 +220,26 @@ test('a settings file with a byte order mark is read; one that is empty is nothi
   assert.ok(!/SECRET|MARKED|LOCAL/.test([...calls.log, ...calls.warn].join('\n')), 'never what a file says');
 });
 
+test('a hook or rule with a wrong value is said once, and only logged for a ping; the rest and the other file still go (SA-614)', async (t) => {
+  const { repo, rec, calls, settings, given } = setup(t);
+  const good = { hooks: [{ type: 'command', command: 'GOOD' }] };
+  write(repo, 'settings.json', { model: 'SECRET', cleanupPeriodDays: 'SECRET', permissions: { ask: ['SHARED'] }, hooks: { PreToolUse: [good, { hooks: [{ type: 'command', command: 'SECRET', timeout: 'x' }] }] } });
+  const want = { permissions: { ask: ['SHARED'], deny: ['LOCAL'] }, hooks: { PreToolUse: [good] } };
+  assert.deepEqual(given(rec.path, { quiet: true }), want);
+  await settings.first(rec.path, false);
+  assert.deepEqual(calls.warn, []);
+  assert.deepEqual(given(rec.path), want);
+  assert.deepEqual(given(rec.path, { terminal: true }), want);
+  const file = path.join(repo, '.claude', 'settings.json');
+  assert.deepEqual(calls.warn, [`Some hooks or permission rules in ${file} were not passed to the Claude Code session in ${rec.path}: hooks.PreToolUse has a value Claude Code doesn't accept. Fix it there.`]);
+  assert.ok(calls.log.some((l) => l.includes('cleanupPeriodDays (settings.json, wrong type, for which Claude Code refuses the file)') && l.includes('model (settings.json, left out with the refused file)')), calls.log.join('\n'));
+  assert.ok(!/SECRET/.test([...calls.log, ...calls.warn].join('\n')), 'never what a file says');
+  // Nothing is said of a file whose rules and hooks all arrive; the message that the worker started names it.
+  write(repo, 'settings.json', { model: 1, permissions: { ask: 'SHARED' }, hooks: { PreToolUse: [good] } });
+  assert.deepEqual(given(rec.path), want);
+  assert.equal(calls.warn.length, 1);
+});
+
 test('each process gets the files as they are then, and one tab holds one file until it is closed', async (t) => {
   const { repo, rec, files, settings } = setup(t);
   const h = settings.handle(() => rec.path, { terminal: false });

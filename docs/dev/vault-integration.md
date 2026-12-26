@@ -594,10 +594,48 @@ terminal or starts its chat (`takenMeanwhile` in `src/extension.ts`, `terminalFo
 session is taken by then, the start begins again and finds the other one, as a later click would. A new way to continue a
 session must do the same. The tests `… puts one process on it …` in `test/activation.test.js` run every pair.
 
-It works in three steps: `__proto__` keys go from both files, each file is filtered, and the merged JSON is checked against
-the same rules (`overreach`), with the user's own `settings.local.json` as the only source for what only that file can
-give. If the check finds anything, only `ask` and `deny` rules and hooks are passed. So a new rule belongs in the tables or in
-`filtered`, which both steps use.
+It works in four steps: `__proto__` keys go from both files, each file is held against the shapes of its values (below), then
+filtered, and the merged JSON is checked against the same shapes and rules (`overreach`), with the user's own
+`settings.local.json` as the only source for what only that file can give. If the check finds anything, only `ask` and `deny`
+rules, hooks and the sandbox's blocks are passed. So a new rule belongs in the tables or in `filtered`, which both steps use.
+
+**One value of the wrong type costs everything passed with `--settings`** (SA-614): Claude Code drops all of it, so the rules and
+hooks of both files. With `sandbox.enabled: true` in it, it exits instead. In the repo itself it drops only the file with
+that value. So `src/workerSettingsShapes.ts` has a shape for every key that can be passed, and of a file Claude Code would
+refuse only `ask` and `deny` rules, hooks and `deny`, `denyRead` and `denyWrite` of `sandbox.filesystem` are passed. The other
+file goes as if it were alone. Nothing else of the refused file goes, however harmless the wrong value: a session in the repo
+doesn't get its allow rules, `env` or mode either. A file is checked before anything is filtered out of it, for the same reason.
+
+What Claude Code does with a wrong value (run with `get_settings`, 2.1.347, 2.1.354 and 2.1.357, Windows, 2026-12-25):
+
+| Value | Claude Code | A worker |
+|---|---|---|
+| Wrong type at the top, inside an object, or one entry of a list of texts | Refuses the file | Gets the file's rules, hooks and blocks |
+| A bad entry in `permissions.allow`, `ask` or `deny` | Leaves out the entry | The same |
+| `allow`, `ask` or `deny` that is no list | Refuses the file | As the first row. One text as `ask` or `deny` counts as a list of one |
+| Anything wrong in `PreToolUse` or `PermissionRequest` hooks, or `hooks` as a list with an object in it | Refuses the file, since the hook "may be what guards the permissions declared beside it" | As the first row, without the wrong hook |
+| Anything wrong in another event, `hooks` that is no object otherwise | Leaves out that part | The same |
+| A word it doesn't know, for a key with fixed words, or as the kind of a marketplace's source | Refuses the file | Gets the file without that key, since a newer Claude Code may know the word |
+| A wrong type for a `soft` key in the table, such as `theme` | Leaves out the key | The same |
+| `null` for some of the flags | Accepts it | Passes it |
+
+The user is told by key, never by value: a rule or hook that couldn't be passed in a warning, once per window and worktree, and
+a refused file in the message that the worker started. The rest is only in the log.
+
+**A new key needs a shape too**; a test fails without one. Take it from the real program, and check it with
+
+```sh
+npm run compile
+node scripts/check-settings-shapes.mjs [--claude <path>]
+```
+
+A developer runs it by hand after adding a key, or when a new Claude Code is out. It isn't part of the tests or of a release. It
+gives a real `claude` good and bad values for every key and prints where the two disagree, then puts files with one wrong value
+through `carriedSettings` and checks that all rules and hooks arrive. No login, no turn. On 2.1.354 and 2.1.357 nothing
+disagrees; 2.1.347 accepts anything as `sandbox.filesystem.deny`, which it doesn't know. `claude` versions are in
+`~/.local/share/claude/versions`. What is left: a type that a newer Claude Code no longer accepts costs a worker everything
+until the table is changed, and a wrong type in a key that is never passed, such as `autoMode`, isn't noticed, so
+the rest of such a file is passed although a session in the repo wouldn't get it.
 
 **What is not known is not passed.** A top-level key, and a key anywhere inside `permissions` or `sandbox`, is passed only when
 Claude Code's settings reference says a repo's file may set it, wholly or in part. Three keys without an entry there are passed
@@ -648,12 +686,13 @@ Run with Claude Code 2.1.357 on Windows on 2026-12-25 (`initialize` and `get_set
 - **`sandbox.filesystem.deny`** is in no docs page, but Claude Code adds its entries to `denyRead` and `denyWrite`, beside the ones
   already there, from a repo's file and from `--settings` alike (run, `get_settings`). An entry can be `{ path, access }`, where
   `access: "write"` makes it a `denyWrite` only. It is passed as it is, since it can only block. 2.1.354 and 2.1.357 were seen
-  to read it; 2.1.347 ignores it, from both places. Only a list is passed, and in it only strings and entries with a string
-  `path`: with a text, an object, `null`, a number in the list or an entry without such a `path`, Claude Code drops everything
-  given with `--settings` (run). A list inside the list isn't passed either, though Claude Code takes its strings. What is left
-  out is logged.
+  to read it; 2.1.347 ignores it, from both places. It takes a list of texts and of entries with a `path`; one level of a list
+  of texts, in the list or as the `path`, is flattened before it is passed. A text, an object or `null` instead of the list
+  makes it refuse the file, unless the same `filesystem` has an `ask` key: then they count as a list of one, or none (run).
 - **`sandbox.filesystem.ask`** goes as `denyRead` and `denyWrite`. Approving an entry of `--settings` also gives write access,
-  one of a repo's file doesn't, and no field of an entry says which. Claude Code can't ask in Chat here anyway.
+  one of a repo's file doesn't, and no field of an entry says which. Claude Code can't ask in Chat here anyway. It takes `ask` in
+  any form, a text, one entry or lists in lists, and beside it one text or `null` as `denyRead` and `denyWrite` too (run), so
+  `plainFilesystem` writes all of them as plain lists.
 - **Marketplaces.** The docs name only examples of the headers dropped from a repo's inline plugin entries, so the ones that
   sign in are listed instead. A `headersHelper` of a repo's file runs without credential variables, one of `--settings` with
   them, so none is passed. `additionalMarketplaces` is passed as `extraKnownMarketplaces`: with one name in each file, both would

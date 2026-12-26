@@ -1189,7 +1189,7 @@ What a worker is given of its repo's settings files (SA-608). The repo's `settin
 | Name | What it checks |
 |---|---|
 | `vault-start-worker-chat-here` | With the repo trusted in the sandbox's `.claude.json`, the worker gets both rules and the hook, not the mode, and the message says so. |
-| `vault-start-worker-terminal` | With the repo not trusted, it gets the ask rule and the hook only, and the message says how to trust the repo. |
+| `vault-start-worker-terminal` | With the repo not trusted, it gets the ask rule and the hook only, and the message says how to trust the repo. Its `settings.local.json` also has a value of the wrong type and a broken `PreToolUse` hook (SA-614): neither is passed, the message names the file and both keys, and a warning names the lost hook. |
 | `vault-worker-continued` | A worker's Chat here tab is closed, and its session is opened from the sidebar and continued in Chat here, with Continue in terminal and with Resume Session (SA-604). Each `claude` gets `--resume` and a settings file with the ask rule and the hook. A session in a worktree made by hand gets none. |
 
 Start a Worker in a terminal through a `.cmd` file (SA-532), on a vault of its own too. Windows only. Whatever follows an
