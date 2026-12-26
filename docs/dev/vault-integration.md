@@ -589,9 +589,11 @@ now be another repo's. When the settings can't be passed, the session starts wit
 
 **The wait for Git comes before the checks that nothing else has the session.** Two processes on one session fork its log, so
 nothing new may wait between those checks and the start. Starts that wait at the same time also go on side by side, and each
-can pass the checks before another has started. So a start that waited looks once more in the very step that opens its
-terminal or starts its chat (`takenMeanwhile` in `src/extension.ts`, `terminalFor` in `src/transcriptPanel.ts`). If the
-session is taken by then, the start begins again and finds the other one, as a later click would. A new way to continue a
+can pass the checks before another has started. That holds in every folder, not only in a worker's worktree: two starts that
+wait for one reply to end go on together, however far apart they were clicked (SA-619). So every start looks once more in the
+very step that opens its terminal or starts its chat (`takenMeanwhile` in `src/extension.ts`, `terminalFor` in
+`src/transcriptPanel.ts`). If the session is taken by then, the start begins again and finds the other one, as a later click
+would, and takes along what the user has already answered (`Answered`), so nothing is asked twice. A new way to continue a
 session must do the same. The tests `… puts one process on it …` in `test/activation.test.js` run every pair.
 
 It works in four steps: `__proto__` keys go from both files, each file is held against the shapes of its values (below), then

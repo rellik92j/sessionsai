@@ -523,7 +523,7 @@ click, a notification scenario once the tab has gone to the back, and a Stop var
 this check" guard is needed in a held scenario. The held ones are the `waiting-message-` and `rc-` scenarios that end
 the chat mid-reply, `rewind-refused-while-busy`, `end-chat-mid-reply`, `end-chat-reply-stays`, `stop`,
 `close-tab-mid-reply`, `reopen-tab-mid-reply`, `notify-reopened-tab-reply-finished`, both `resume-while-replying-`
-scenarios, `queued-remove`, `send-now-hides-edit-remove`, `send-now-two-run-as-one-turn`,
+scenarios, `resume-wait-then-message`, `queued-remove`, `send-now-hides-edit-remove`, `send-now-two-run-as-one-turn`,
 `send-now-during-tool-call` (a held `long tool`), and
 `background-agent-handback-turn-runs` (a held `background agent`, whose report's turn holds after its first line;
 unheld, that turn ran about 2 s, and in a slow window it was over before the scenario's message was typed, SA-466).
@@ -811,6 +811,7 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `close-tab-mid-reply` | Closing the transcript tab during the reply lets it finish (no interrupt, whole reply in the log), then stdin closes and the process exits. |
 | `reopen-tab-mid-reply` | Closing the transcript tab during the reply, then opening the session again from the sidebar: the new tab shows the ended chat finishing its reply (the bar says Claude is finishing, Stop shows, Send reads Queue, the reply's first line is in the pending part). Stop there interrupts it, the process exits, and the bar goes back to the usual one (Send, no Stop). |
 | `resume-while-replying-wait` | Right-click the session in the sidebar, Resume Session: the "still replying" modal shows; Wait for the Reply lets the reply finish, the process exits, and only then does the terminal start. |
+| `resume-wait-then-message` | The same, with a message sent in the tab once Resume waits (SA-619). There is never a second process on the session, one terminal opens, and the message is in one place: answered here before the terminal opens, with no second question, or back in the box. |
 | `resume-while-replying-stop` | The same modal; Stop It Now interrupts the reply, the process exits, then the terminal starts. |
 | `waiting-message-enter` | End chat mid-reply, then send with Enter: the box empties, the message shows below the reply (checked by DOM order) with the "waits for the previous reply to finish" pill, and the bar says it starts a new chat after it. A second message makes it "Your 2 messages…". Once the reply ends and the process exits, one new chat gets both, in order, and the pills go. |
 | `waiting-message-rc` | End chat mid-reply and send a message, so it waits; then `/rc`: the box keeps `/rc`, a notice below the waiting message says Remote Control needs a running chat here, and nothing asks the ended chat for Remote Control. The message still starts the new chat, and the notice goes with the wait. |
