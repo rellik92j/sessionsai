@@ -366,12 +366,44 @@ function plainMarketplace(value: unknown, gone: (what: string) => void, inPlugin
   return Object.fromEntries(kept);
 }
 
+const isTexts = (v: unknown): v is string[] => Array.isArray(v) && !!v.length && v.every((t) => typeof t === 'string');
+
+/** The fields of an `ask` entry that hold no path, at any depth. */
+const NO_PATHS = ['access', 'reason', 'yesLasts'];
+
+/**
+ * The paths of the sandbox's `filesystem.ask`, for reading and for writing, blocking the same as Claude Code does (run).
+ *
+ * Only an entry with `access: "write"` that is right in every field blocks writing alone. For any other one Claude Code
+ * blocks both, for every text in it, at any depth and whatever its name, and for a name with a `/` or `~` too. A list in
+ * the list is such an entry as well. An entry with a field that isn't known here blocks both: a block only restricts.
+ */
+function askedPaths(ask: unknown): { denyRead: string[]; denyWrite: string[] } {
+  const texts = (v: unknown): string[] =>
+    typeof v === 'string'
+      ? [v]
+      : Array.isArray(v)
+        ? v.flatMap(texts)
+        : isObject(v)
+          ? Object.entries(v).flatMap(([k, x]) => (NO_PATHS.includes(k) ? [] : [...(/[/~]/.test(k) ? [k] : []), ...texts(x)]))
+          : [];
+  const writeOnly = (e: unknown) =>
+    isObject(e) &&
+    e.access === 'write' &&
+    (typeof e.path === 'string' || isTexts(e.path)) &&
+    (e.reason === undefined || typeof e.reason === 'string') &&
+    (e.yesLasts === undefined || e.yesLasts === 'session') &&
+    Object.keys(e).every((k) => k === 'path' || NO_PATHS.includes(k));
+  const entries: unknown[] = Array.isArray(ask) ? ask : [ask];
+  return { denyRead: entries.filter((e) => !writeOnly(e)).flatMap(texts), denyWrite: entries.flatMap(texts) };
+}
+
 /**
  * The sandbox's `filesystem` in one plain form, blocking the same as Claude Code makes it block (run).
  *
  * Its `ask` entries become `denyRead` and `denyWrite` ones. Approving an entry of `--settings` also lets commands write
  * there, which one of a repo's file does not, and nothing in the entry can say so. A block gives no more, and is what an
- * entry is in Chat here anyway, where Claude Code cannot ask. In `ask` it takes lists at any depth, and skips what is no path.
+ * entry is in Chat here anyway, where Claude Code cannot ask. Which paths those are says `askedPaths`.
  *
  * Beside an `ask`, whatever it holds, Claude Code takes a text or an object as `deny` for a list of one, and `null` for none. It takes a
  * text and `null` like that as `denyRead` too, but only when `ask` or `deny` has a path to add to it, and as `denyWrite` the same.
@@ -390,8 +422,8 @@ function plainFilesystem(fs: unknown): { fs: unknown; asked: boolean } {
       others.deny = [others.deny];
     }
   }
-  /** The paths in `from`, for reading and for writing. */
-  const paths = (from: unknown) => {
+  /** The paths in `deny`, for reading and for writing. */
+  const denied = (deny: unknown) => {
     const [denyRead, denyWrite]: string[][] = [[], []];
     const collect = (e: unknown, writeOnly: boolean): void => {
       if (Array.isArray(e)) {
@@ -405,11 +437,11 @@ function plainFilesystem(fs: unknown): { fs: unknown; asked: boolean } {
         }
       }
     };
-    collect(from, false);
+    collect(deny, false);
     return { denyRead, denyWrite };
   };
-  const asks = paths(ask);
-  const denies = paths(Array.isArray(others.deny) ? others.deny : []);
+  const asks = askedPaths(ask);
+  const denies = denied(Array.isArray(others.deny) ? others.deny : []);
   for (const key of ['denyRead', 'denyWrite'] as const) {
     if (asks[key].length || denies[key].length) {
       if (others[key] === null) {
@@ -424,7 +456,6 @@ function plainFilesystem(fs: unknown): { fs: unknown; asked: boolean } {
       others[key] = [...(Array.isArray(were) ? (were as unknown[]) : [were]), ...asks[key]];
     }
   }
-  const isTexts = (e: unknown): e is string[] => Array.isArray(e) && !!e.length && e.every((t) => typeof t === 'string');
   if (Array.isArray(others.deny)) {
     others.deny = (others.deny as unknown[]).flatMap((e) => (isTexts(e) ? e : isObject(e) && isTexts(e.path) ? e.path.map((p) => ({ ...e, path: p })) : [e]));
   }

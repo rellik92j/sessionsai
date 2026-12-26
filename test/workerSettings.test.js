@@ -453,13 +453,48 @@ test('sandbox paths to block arrive in every form Claude Code takes', () => {
   assert.deepEqual(r.settings, { sandbox: { filesystem: { denyRead: ['~/a'], denyWrite: ['~/w', '~/a'] } } });
 });
 
+test('an entry of ask that Claude Code finds wrong blocks reading and writing for every path in it, as there', () => {
+  const W = { path: '~/p', access: 'write' };
+  // The entries, the paths they block for reading, and the ones for writing when those are more. All from `get_settings`.
+  const rows = [
+    // A right one with `access: "write"`.
+    ...[W, { ...W, reason: 'x' }, { ...W, yesLasts: 'session' }, { ...W, reason: '', yesLasts: 'session' }, { ...W, path: ['~/p'] }].map((e) => [[e], [], ['~/p']]),
+    [[{ ...W, path: ['~/p', '~/q'] }], [], ['~/p', '~/q']],
+    [['~/q', W], ['~/q'], ['~/q', '~/p']],
+    // One with a field that is wrong, or not known.
+    ...[{ yesLasts: 'forever' }, { yesLasts: null }, { reason: 1 }, { access: 'Write' }, { access: ['write'] }, { access: null }, { more: 1 }, { path: ['~/p', 1] }, { path: [['~/p']] }, { path: W }, { path: [W] }].map((more) => [[{ ...W, ...more }], ['~/p']]),
+    [[{ ...W, more: 'some text' }], ['~/p', 'some text']],
+    [[W, { file: '~/q' }, 1], ['~/q'], ['~/p', '~/q']],
+    // In a list of its own.
+    ...[[W], [[W]], [W, 1]].map((e) => [[e], ['~/p']]),
+    // Under any name, at any depth, but not where no path belongs.
+    ...[{ paths: ['~/p'] }, { file: '~/p' }, { file: '~/p', access: 'write', reason: '~/no' }, { a: { b: [{ c: '~/p' }] } }, { a: { file: '~/p', reason: '~/no', access: '~/no', yesLasts: '~/no' } }].map((e) => [[e], ['~/p']]),
+    [{ paths: ['~/p'] }, ['~/p']],
+    // A name that looks like a path.
+    [[{ '~/k': 1, 'a/b': null, '~': 1, 'C:\\x': 1, '.ssh': 1, plain: 1 }], ['~/k', 'a/b', '~']],
+    [[{ '~/k': 'write' }], ['~/k', 'write']],
+    // No path at all.
+    ...[{ reason: '~/no' }, { access: 'write' }, { reason: { path: '~/no' } }, { path: 1 }, { path: [] }].map((e) => [[e], []]),
+  ];
+  for (const [ask, denyRead, denyWrite = denyRead] of rows) {
+    for (const files of [[{ sandbox: { filesystem: { ask } } }], [undefined, { sandbox: { filesystem: { ask } } }]]) {
+      const r = carry(...files);
+      const got = r.settings?.sandbox?.filesystem ?? {};
+      const why = JSON.stringify(ask);
+      assert.deepEqual((got.denyRead ?? []).toSorted(), denyRead.toSorted(), why);
+      assert.deepEqual((got.denyWrite ?? []).toSorted(), denyWrite.toSorted(), why);
+      assert.deepEqual(r.leftOut.map((l) => [l.key, !!l.asBlock]), [['sandbox.filesystem.ask', !!denyWrite.length]], why);
+    }
+  }
+});
+
 test('one text or null as denyRead or denyWrite is taken only beside a path that ask or deny adds to it, as in Claude Code', () => {
   const W = { path: '~/p', access: 'write' };
   const none = [undefined, null, [], 1, true, {}, [1], { path: 1 }, { path: [] }, [{ reason: 'x' }]];
   /** What `ask` and `deny` add to: both lists, denyWrite only, or none. */
   const rows = [
     ...none.map((ask) => [{ ask }, []]),
-    ...['', '~/p', ['~/p'], [[['~/p']]], { path: '~/p' }, { path: ['~/p', 1] }, [1, '~/p'], [W, '~/q']].map((ask) => [{ ask }, ['denyRead', 'denyWrite']]),
+    ...['', '~/p', ['~/p'], [[['~/p']]], { path: '~/p' }, { path: ['~/p', 1] }, [1, '~/p'], [W, '~/q'], [{ file: '~/p' }], [{ ...W, more: 1 }], [{ '~/k': 1 }]].map((ask) => [{ ask }, ['denyRead', 'denyWrite']]),
     ...[W, [W]].map((ask) => [{ ask }, ['denyWrite']]),
     // A path in `deny` does as well, with an `ask` or without. As a text it counts only with one.
     ...none.map((ask) => [{ ask, deny: ['~/p'] }, ['denyRead', 'denyWrite']]),
@@ -507,6 +542,9 @@ function inEither(file, its, o) {
   return [['settings.json', vaultWorker.mergeSettings(its, RULES), carry(file, RULES, o)], ['settings.local.json', vaultWorker.mergeSettings(RULES, its), carry(RULES, file, o)]];
 }
 
+/** Not what a hook of type `command` or `http` can do when it fails. */
+const NO_ANSWER = ['deny', '', 'Block', 1, true, null].map((onFailure) => ({ onFailure }));
+
 test('a file with a value Claude Code refuses gives its rules, hooks and blocks, and the other file is passed whole', () => {
   const kept = { permissions: { ask: ['ASK'], deny: ['DENY'] }, hooks: full().hooks, sandbox: { filesystem: { denyRead: ['~/r'], denyWrite: ['~/w'], deny: ['~/d'] } } };
   const hookless = (events) => ({ ...kept, hooks: { ...kept.hooks, ...events } });
@@ -538,7 +576,7 @@ test('a file with a value Claude Code refuses gives its rules, hooks and blocks,
     // A hook that could guard the rules beside it: Claude Code refuses the file.
     ...['PreToolUse', 'PermissionRequest'].flatMap((event) => {
       const own = full().hooks[event] ?? [];
-      const wrong = [{ matcher: 1, hooks: [] }, 'x', {}, { hooks: 'x' }, ...[{ timeout: 'x' }, { timeout: 0 }, { shell: 'zsh' }, { command: undefined }, { type: 'new' }, { async: 1 }, { args: [1] }, { rewakeMessage: '' }, { rewakeSummary: '' }].map((h) => hook('BAD', h)), { hooks: [{ type: 'http', url: 'no url' }] }];
+      const wrong = [{ matcher: 1, hooks: [] }, 'x', {}, { hooks: 'x' }, ...[{ timeout: 'x' }, { timeout: 0 }, { shell: 'zsh' }, { command: undefined }, { type: 'new' }, { async: 1 }, { args: [1] }, { rewakeMessage: '' }, { rewakeSummary: '' }, ...NO_ANSWER].map((h) => hook('BAD', h)), ...[{ url: 'no url' }, ...NO_ANSWER].map((h) => ({ hooks: [{ type: 'http', url: 'https://example.com', ...h }] }))];
       const rest = own.length ? {} : undefined;
       return [
         ...wrong.map((g) => [`hooks.${event}`, hooks({ [event]: [...own, g] }), rest && kept, true]),
@@ -618,6 +656,16 @@ test('a value Claude Code only leaves out by itself, or a word that may be new, 
 test('a single name of an MCP server, and any text in a list of them, come out as they went in', () => {
   for (const names of ['my-server_1', ['my server', 'a.b', 'é', '']]) {
     const s = { model: 'opus', enabledMcpjsonServers: names, disabledMcpjsonServers: names };
+    assert.deepEqual(carry(s, undefined), { settings: s, leftOut: [] });
+  }
+});
+
+test('what a hook does when it fails comes out as it went in, and any value of it where Claude Code takes any', () => {
+  const types = [{ type: 'command', command: 'a' }, { type: 'http', url: 'https://example.com' }];
+  const lenient = [{ type: 'prompt', prompt: 'a' }, { type: 'agent', prompt: 'a' }, { type: 'mcp_tool', server: 'a', tool: 'b' }];
+  for (const event of ['PreToolUse', 'PermissionRequest', 'Stop']) {
+    const all = [...types.flatMap((h) => ['continue', 'block'].map((onFailure) => ({ ...h, onFailure }))), ...lenient.flatMap((h) => NO_ANSWER.map((n) => ({ ...h, ...n })))];
+    const s = { model: 'opus', permissions: { deny: ['D'] }, hooks: { [event]: [{ hooks: all }] } };
     assert.deepEqual(carry(s, undefined), { settings: s, leftOut: [] });
   }
 });

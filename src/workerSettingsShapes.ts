@@ -416,11 +416,13 @@ function rules(value: unknown, key: string, tell: Tell): unknown {
 const GUARDS = ['PreToolUse', 'PermissionRequest'];
 
 const EVERY_HOOK = { if: text, timeout: { is: 'number', above: 0 }, statusMessage: text, once: flag } as const satisfies Record<string, Shape>;
+/** What a hook that fails does. In the other types Claude Code takes any value. */
+const onFailure = word('continue', 'block');
 const HOOKS: Readonly<Record<string, Shape>> = {
-  command: object({ ...EVERY_HOOK, command: text, args: texts, async: flag, asyncRewake: flag, rewakeMessage: someText, rewakeSummary: someText, shell: word('bash', 'powershell') }, ['command']),
+  command: object({ ...EVERY_HOOK, onFailure, command: text, args: texts, async: flag, asyncRewake: flag, rewakeMessage: someText, rewakeSummary: someText, shell: word('bash', 'powershell') }, ['command']),
   prompt: object({ ...EVERY_HOOK, prompt: text, model: text, continueOnBlock: flag }, ['prompt']),
   agent: object({ ...EVERY_HOOK, prompt: text, model: text }, ['prompt']),
-  http: object({ ...EVERY_HOOK, url: text, headers: record(text), allowedEnvVars: texts }, ['url']),
+  http: object({ ...EVERY_HOOK, onFailure, url: text, headers: record(text), allowedEnvVars: texts }, ['url']),
   mcp_tool: object({ ...EVERY_HOOK, server: text, tool: text, input: object() }, ['server', 'tool']),
 };
 const GROUP = object({ matcher: text, hooks: { is: 'list' } }, ['hooks']);

@@ -8,6 +8,7 @@
 // 1. Every key of both tables with values that fit and values that don't, and `sandbox.filesystem` with `ask` beside its lists,
 //    as they are in a file: do both refuse the same ones?
 // 2. Files with one wrong value, put through `carriedSettings` beside a file with rules and a hook: does all of that arrive?
+//    And `sandbox.filesystem.ask` by itself: is what is passed for it a block for the same paths?
 //
 // Each `claude` runs in a throwaway folder with an empty CLAUDE_CONFIG_DIR and is asked only for `initialize` and
 // `get_settings`: no login, no turn, no tokens. It takes about ten minutes. Exits with 1 when the two disagree.
@@ -100,8 +101,13 @@ const ANY = ['zzz', '', 'a b', 'a.b', 'a:b', 0, 1, -1, 0.5, 1.5, 1e16, Infinity,
 /** Fewer, for what is deep inside. */
 const FEW = ['zzz', '', 'a b', 1, true, null, [], ['x'], [1], {}, { a: 'x' }, { a: 1 }];
 const command = { type: 'command', command: 'x' };
+/** What a hook does when it fails: `command` and `http` ones take two words, the others anything. */
+const FAILURES = [{ type: 'http', url: 'https://example.com' }, { type: 'prompt', prompt: 'x' }, { type: 'agent', prompt: 'x' }, { type: 'mcp_tool', server: 'a', tool: 'b' }, command].flatMap((h) =>
+  ['continue', 'block', 'deny', '', 'Block', 1, true, null].map((onFailure) => ({ ...h, onFailure })),
+);
 const HOOKS = [
   command,
+  ...FAILURES,
   { type: 'command' }, { command: 'x' }, { type: 'zzz', command: 'x' }, { ...command, zzz: 1 },
   ...[['command', [1, '']], ['timeout', ['x', 0, 0.5, Infinity]], ['if', [1, '', 'Bash(']], ['args', [1, ['a'], [''], [1]]], ['shell', ['zzz', '', 'bash', 'powershell']], ...['statusMessage', 'rewakeMessage', 'rewakeSummary'].map((k) => [k, [1, '', 'a b']]), ...['once', 'async', 'asyncRewake'].map((k) => [k, [1, true]])].flatMap(([k, vs]) => vs.map((v) => ({ ...command, [k]: v }))),
   ...['prompt', 'agent'].flatMap((type) => [{ type }, { type, prompt: 'x' }, { type, prompt: '' }, { type, prompt: 1 }, { type, prompt: 'x', model: 1 }, { type, prompt: 'x', model: '' }]),
@@ -116,11 +122,19 @@ const MARKETS = [
 ];
 
 /** `sandbox.filesystem` as it is in a file: `ask` and `deny` change what is accepted beside them. */
-const BESIDE_ASK = [undefined, null, [], { path: 1 }, '~/a', { path: '~/a', access: 'write' }, [{ path: '~/a', access: 'write' }, '~/b']].flatMap((ask) =>
+const BESIDE_ASK = [undefined, null, [], { path: 1 }, '~/a', { path: '~/a', access: 'write' }, [{ path: '~/a', access: 'write' }, '~/b'], [{ file: '~/a' }], { reason: '~/a' }].flatMap((ask) =>
   [undefined, null, '~/d', ['~/d'], [{ path: ['~/d'], access: 'write' }]].flatMap((deny) =>
     [{}, ...['denyRead', 'denyWrite'].flatMap((k) => ['~/r', null, 1].map((v) => ({ [k]: v })))].map((more) => JSON.parse(JSON.stringify({ ask, deny, ...more }))),
   ),
 );
+
+/** `sandbox.filesystem.ask` as it is in a file: which paths does each block? */
+const WRITE = { path: '~/p', access: 'write' };
+const ASKS = [
+  '~/p', ['~/p', WRITE], WRITE, [WRITE], [WRITE, { file: '~/q' }, 1], [[WRITE]], [['~/q', WRITE]], { paths: ['~/p'] }, [{ '~/k': 1, 'a/b': 1, '~': 1, 'a~b': 1, 'C:\\x': 1, '.ssh': 1, '*': 1, plain: 1 }], [{ '~/k': 'write' }],
+  ...[{ path: '~/p' }, { path: '~/p', access: 'read' }, { paths: ['~/p'] }, { file: '~/p' }, { file: '~/p', access: 'write', reason: '~/r' }, { a: { b: [{ c: '~/p', reason: '~/r', access: '~/s', yesLasts: '~/t' }] } }, { reason: '~/r' }, { reason: { path: '~/r' } }, { access: '~/r' }, { path: 1 }, { path: [] }].map((e) => [e]),
+  ...[{ reason: 'x' }, { reason: '' }, { reason: 1 }, { reason: null }, { yesLasts: 'session' }, { yesLasts: 'forever' }, { yesLasts: '' }, { yesLasts: null }, { access: 'Write' }, { access: ['write'] }, { access: null }, { more: 1 }, { more: 'a b' }, { path: ['~/p', '~/q'] }, { path: ['~/p', 1] }, { path: [['~/p']] }, { path: WRITE }, { path: [WRITE] }, { path: '' }].map((more) => [{ ...WRITE, ...more }]),
+];
 
 /** A value that fits `shape`. */
 function fine(shape) {
@@ -249,8 +263,8 @@ const FILES = [
   ...[{ autoMode: 'x' }, { processWrapper: 1 }, { sandbox: { enabled: true, filesystem: { disabled: 'x' } } }, { permissions: { ...OWN.permissions, denyInsteadOfPrompting: 1 } }].map((add) => ({ add })), { add: { autoMode: { allow: ['x'] }, diffTool: 1 }, allow: true },
   { add: { sandbox: { enabled: true }, tui: 1 } }, { add: { sandbox: 1 } }, { add: { permissions: { ...OWN.permissions, additionalDirectories: [1] } } }, { add: { permissions: { ...OWN.permissions, defaultMode: 1 } } },
   { add: { permissions: { ...OWN.permissions, ask: OWN.permissions.ask[0] } } }, { add: { permissions: { ...OWN.permissions, deny: [1, null, {}, ...OWN.permissions.deny] } }, allow: true },
-  ...[{ type: 'command' }, { type: 'zzz' }, { ...command, timeout: 'x' }, { ...command, timeout: Infinity }, { ...command, rewakeMessage: '' }, { ...command, rewakeSummary: '' }].map((h) => ({ add: { hooks: { PreToolUse: [...OWN.hooks.PreToolUse, { hooks: [h] }] } } })),
-  { add: { hooks: { ...OWN.hooks, PermissionRequest: 'x' } } }, { add: { hooks: { ...OWN.hooks, Stop: 'x', Other: [{ hooks: [{ type: 'command' }] }] } }, allow: true },
+  ...[{ type: 'command' }, { type: 'zzz' }, { ...command, timeout: 'x' }, { ...command, timeout: Infinity }, { ...command, rewakeMessage: '' }, { ...command, rewakeSummary: '' }, { ...command, onFailure: 'deny' }, { type: 'http', url: 'https://example.com', onFailure: 1 }].map((h) => ({ add: { hooks: { PreToolUse: [...OWN.hooks.PreToolUse, { hooks: [h] }] } } })),
+  { add: { sandbox: { enabled: true }, hooks: { PreToolUse: [...OWN.hooks.PreToolUse, { hooks: [{ ...command, onFailure: 'deny' }] }] } } }, { add: { hooks: { ...OWN.hooks, PermissionRequest: 'x' } } }, { add: { hooks: { ...OWN.hooks, Stop: 'x', Other: [{ hooks: [{ type: 'command' }] }] } }, allow: true },
   { add: { extraKnownMarketplaces: { a: { source: { source: 'zzz' } } } }, allow: true },
   // `ask` and what Claude Code takes beside it. `blocks`: the paths that must arrive as `denyRead`.
   { add: fsys({ ask: '~/b' }), allow: true, blocks: ['~/b'] }, { add: fsys({ ask: [['~/b', [{ path: '~/c' }]]] }), allow: true, blocks: ['~/b', '~/c'] },
@@ -259,7 +273,7 @@ const FILES = [
   { add: fsys({ deny: ['~/c'], denyRead: '~/b', denyWrite: null }), allow: true, blocks: ['~/b', '~/c'] },
   { add: fsys({ deny: ['~/b', ['~/c'], { path: ['~/d', '~/e'] }] }), allow: true, blocks: ['~/b', '~/c', '~/d', '~/e'] }, { add: fsys({ deny: ['~/b', [], ['~/c', 1]] }), blocks: ['~/b'] }, { add: fsys({ deny: '~/b' }) },
 ];
-const olderBlocks = [];
+const [olderBlocks, olderAsks] = [[], []];
 await each(FILES.flatMap((f) => [{ ...f, order: 'shared' }, { ...f, order: 'local' }]), async ({ add, allow, blocks = [], order }) => {
   const own = { ...OWN, ...add };
   const both = order === 'shared' ? { shared: own, local: OTHER } : { shared: OTHER, local: own };
@@ -280,8 +294,26 @@ await each(FILES.flatMap((f) => [{ ...f, order: 'shared' }, { ...f, order: 'loca
     (settings.sandbox.filesystem.deny ? olderBlocks : { push: say }).push(`NO BLOCK     ${what}: ${missing.join(', ')}`);
   }
 });
+// What an `ask` blocks in the file, and what is passed for it.
+await each(ASKS, async (asked) => {
+  const file = fsys({ ask: asked });
+  const { used } = await ask(json(file));
+  const theirs = used.sandbox?.filesystem;
+  const ours = carried({ shared: file }).settings?.sandbox?.filesystem;
+  const what = `sandbox.filesystem.ask = ${json(asked)}`;
+  if (!theirs?.ask) {
+    return olderAsks.push(what);
+  }
+  const lists = (fs) => json(['denyRead', 'denyWrite'].map((k) => [...new Set(fs?.[k])].sort()));
+  if (lists(theirs) !== lists(ours)) {
+    say(`OTHER BLOCKS ${what}: Claude Code blocks ${lists(theirs)}, SessionsAI ${lists(ours)} (reading, writing)`);
+  }
+});
+if (olderAsks.length) {
+  console.log(`${olderAsks.length} values of sandbox.filesystem.ask not compared: this Claude Code doesn't know the key.`);
+}
 if (olderBlocks.length) {
   console.log(`Not blocked, as with a Claude Code that doesn't know sandbox.filesystem.deny:\n  ${olderBlocks.join('\n  ')}`);
 }
-console.log(wrong ? `${wrong} to look at.` : `All agree; ${FILES.length * 2} pairs of files arrived as they should.`);
+console.log(wrong ? `${wrong} to look at.` : `All agree; ${FILES.length * 2} pairs of files arrived as they should, and ${ASKS.length - olderAsks.length} values of sandbox.filesystem.ask block the same.`);
 process.exitCode = wrong ? 1 : 0;

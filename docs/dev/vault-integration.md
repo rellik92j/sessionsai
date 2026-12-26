@@ -639,12 +639,19 @@ node scripts/check-settings-shapes.mjs [--claude <path>]
 
 A developer runs it by hand after adding a key, or when a new Claude Code is out. It isn't part of the tests or of a release. It
 gives a real `claude` good and bad values for every key of both tables and prints where the two disagree, then puts files with one wrong value
-through `carriedSettings` and checks that all rules and hooks arrive. No login, no turn. On 2.1.354 and 2.1.357 nothing
-disagrees. 2.1.347 accepts anything as `sandbox.filesystem.deny` and `sandbox.network.tlsTerminate.excludeDomains`, which it
+through `carriedSettings` and checks that all rules and hooks arrive, and that what is passed for `sandbox.filesystem.ask` blocks
+the same paths. No login, no turn. On 2.1.354 and 2.1.357 nothing disagrees. 2.1.347 accepts anything as `sandbox.filesystem.deny` and `sandbox.network.tlsTerminate.excludeDomains`, which it
 doesn't know, and refuses a file with one text or `null` as `denyRead` or `denyWrite` whatever is beside it; the worker's rules and hooks
-arrive there too. `claude` versions are in
-`~/.local/share/claude/versions`. What is left: a type that a newer Claude Code no longer accepts costs a worker everything
-until the table is changed.
+arrive there too. `claude` versions are in `~/.local/share/claude/versions`.
+
+What is left:
+
+- A type that a newer Claude Code no longer accepts, or a field of a hook that the table doesn't know, can still cost a worker
+  everything, without a word, until the table is changed. `onFailure` was such a field.
+- A worker gets the allow rules, `env` and mode of a file Claude Code refuses for a wrong field of a masked credential, for a key
+  in neither table, such as `quietHours`, or for some names and addresses in lists of marketplaces; and it doesn't get them of a
+  file with any other value as `allowRead` or `allowWrite` beside an `ask` without a path, which Claude Code takes. No ask or deny
+  rule, hook or block is lost by it, and a repo gains nothing that a valid file wouldn't give it (SA-632).
 
 **What is not known is not passed.** A top-level key, and a key anywhere inside `permissions` or `sandbox`, is passed only when
 Claude Code's settings reference says a repo's file may set it, wholly or in part. Three keys without an entry there are passed
@@ -700,7 +707,10 @@ Run with Claude Code 2.1.357 on Windows on 2026-12-25 (`initialize` and `get_set
   makes it refuse the file, unless the same `filesystem` has an `ask` key: then they count as a list of one, or none (run).
 - **`sandbox.filesystem.ask`** goes as `denyRead` and `denyWrite`. Approving an entry of `--settings` also gives write access,
   one of a repo's file doesn't, and no field of an entry says which. Claude Code can't ask in Chat here anyway. It takes `ask` in
-  any form, a text, one entry or lists in lists (run), so `plainFilesystem` writes it as plain lists.
+  any form, so `plainFilesystem` writes it as plain lists. An entry with `access: "write"` blocks only writing, but only when all
+  of it is right: `path` a text or a list of texts, `reason` a text, `yesLasts` `session`, and no other field. Any other entry
+  blocks reading and writing for every text in it, at any depth and under any name but `access`, `reason` and `yesLasts`, and for
+  a name with a `/` or `~` in it. A list in the list is such an entry too (run on 2.1.354 and 2.1.357; 2.1.347 doesn't know `ask`).
 - **`denyRead` and `denyWrite` as one text or `null`** count as a list of one, or none, only when `ask` or `deny` has a path to add to
   that list: an entry with `access: "write"` adds to `denyWrite` only, and an `ask` without a path, such as `null` or `[]`, to
   neither. Else Claude Code refuses the file (run on 2.1.354 and 2.1.357). `plainFilesystem` does the same.
