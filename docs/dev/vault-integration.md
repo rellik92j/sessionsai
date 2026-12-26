@@ -638,7 +638,9 @@ node scripts/check-settings-shapes.mjs [--claude <path>]
 A developer runs it by hand after adding a key, or when a new Claude Code is out. It isn't part of the tests or of a release. It
 gives a real `claude` good and bad values for every key of both tables and prints where the two disagree, then puts files with one wrong value
 through `carriedSettings` and checks that all rules and hooks arrive. No login, no turn. On 2.1.354 and 2.1.357 nothing
-disagrees; 2.1.347 accepts anything as `sandbox.filesystem.deny`, which it doesn't know. `claude` versions are in
+disagrees. 2.1.347 accepts anything as `sandbox.filesystem.deny` and `sandbox.network.tlsTerminate.excludeDomains`, which it
+doesn't know, and refuses a file with one text or `null` as `denyRead` or `denyWrite` whatever is beside it; the worker's rules and hooks
+arrive there too. `claude` versions are in
 `~/.local/share/claude/versions`. What is left: a type that a newer Claude Code no longer accepts costs a worker everything
 until the table is changed.
 
@@ -699,7 +701,7 @@ Run with Claude Code 2.1.357 on Windows on 2026-12-25 (`initialize` and `get_set
   any form, a text, one entry or lists in lists (run), so `plainFilesystem` writes it as plain lists.
 - **`denyRead` and `denyWrite` as one text or `null`** count as a list of one, or none, only when `ask` or `deny` has a path to add to
   that list: an entry with `access: "write"` adds to `denyWrite` only, and an `ask` without a path, such as `null` or `[]`, to
-  neither. Else Claude Code refuses the file (run). `plainFilesystem` does the same.
+  neither. Else Claude Code refuses the file (run on 2.1.354 and 2.1.357). `plainFilesystem` does the same.
 - **Marketplaces.** The docs name only examples of the headers dropped from a repo's inline plugin entries, so the ones that
   sign in are listed instead. A `headersHelper` of a repo's file runs without credential variables, one of `--settings` with
   them, so none is passed. `additionalMarketplaces` is passed as `extraKnownMarketplaces`: with one name in each file, both would
