@@ -999,14 +999,16 @@
     }
   },
   "scripts": {
-    "compile": "tsc -p .",
+    "compile": "tsc -p . && tsc -p src/webview",
     "watch": "tsc -watch -p .",
     "test": "npm run compile && npm run bundle && node --require ./test/helpers/fileLimit.cjs --test --test-timeout=180000 test/*.test.js",
     "coverage": "npm run compile && npm run bundle && mcr -c scripts/coverage.config.js node --require ./test/helpers/fileLimit.cjs --test --test-timeout=180000 test/*.test.js",
     "test:e2e": "npm run bundle && node test/e2e/run.mjs",
     "screenshots": "npm run bundle && node scripts/screenshots.mjs",
     "package": "npm run compile && npm run bundle && vsce package --allow-missing-repository --out releases/",
-    "bundle": "esbuild src/extension.ts src/vaultServerMain.ts --bundle --platform=node --format=cjs --target=node24 --external:vscode --sourcemap --outdir=dist",
+    "bundle": "esbuild src/extension.ts src/vaultServerMain.ts --bundle --platform=node --format=cjs --target=node24 --external:vscode --sourcemap --metafile=out/meta/extension.json --outdir=dist && npm run bundle:webview",
+    "bundle:webview": "esbuild src/webview/descriptionEditor.ts --bundle --minify --platform=browser --format=iife --global-name=sessionsaiDescriptionEditor --target=es2022 --sourcemap --metafile=out/meta/webview.json --outdir=dist/webview",
+    "notices": "npm run bundle && node scripts/third-party-notices.mjs",
     "vscode:prepublish": "npm run bundle && node scripts/check-package.mjs"
   },
   "devDependencies": {
@@ -1021,6 +1023,14 @@
     "typescript": "^5.5.0"
   },
   "dependencies": {
+    "@tiptap/core": "^3.35.3",
+    "@tiptap/extension-blockquote": "^3.35.3",
+    "@tiptap/extension-bold": "^3.35.3",
+    "@tiptap/extension-italic": "^3.35.3",
+    "@tiptap/extension-link": "^3.35.3",
+    "@tiptap/extension-list": "^3.35.3",
+    "@tiptap/pm": "^3.35.3",
+    "@tiptap/starter-kit": "^3.35.3",
     "@vscode/codicons": "^0.0.46-24",
     "highlight.js": "^11.12.0",
     "markdown-it": "^15.0.2"

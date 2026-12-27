@@ -36,8 +36,10 @@ and SHA-256 match the manifest, and no file the manifest does not list is in the
 
 1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.17.0`.
 2. Run `node scripts/sync-vault.mjs`. No token is needed: both repos are public.
-3. Run `npm test`, and `npx vsce ls` to see what the `.vsix` would contain.
-4. Commit `package.json` and `vendor/vault/` together.
+3. Compare `src/webview/flatBlocks.ts` and the extension list in `src/webview/extensions.ts` with the new release's
+   `flat-blocks.ts` and `description-document.ts` (`apps/desktop/src/renderer/src/`), which the embed does not ship.
+4. Run `npm test`, and `npx vsce ls` to see what the `.vsix` would contain.
+5. Commit `package.json` and `vendor/vault/` together.
 
 The script downloads `embed-manifest.json` from the release first, then every file it lists, from
 `https://github.com/rellik92j/todo-vault/releases/download/<tag>/<name>`. It checks each file's size and SHA-256
@@ -59,6 +61,25 @@ endings and breaks the hashes.
 `.vscodeignore` leaves out the `.d.cts` files. `scripts/check-package.mjs` reads the committed `embed-manifest.json`
 and fails packaging if the manifest, the notices or any file the manifest lists (other than the type files) is missing
 from the `.vsix`, or if a type file would ship.
+
+## `rules.cjs` in the description editor
+
+`src/webview/descriptionEditor.ts` is a formatted (tiptap) editor for an item's description, bundled for a page as
+`dist/webview/descriptionEditor.js`. No page loads it yet. It has the grammar and the mapping to the editor's document
+from `rules.cjs`, which is bundled into it, so a new release changes this editor too.
+
+- **`openDescription(source, options)`** gives `{ editor, text }`, or `{ reason }` when the text has to be edited as
+  Markdown. It opens a text only if core writes it back with the same lines, blank ones apart. That is checked on the
+  text, and again on the loaded editor before it is put in the page. A table or a rule doesn't open either: core keeps
+  their lines, but the editor would show the characters.
+- **`text()`** is the Markdown to save. With no edit it is `source` itself. After one, `src/webview/keepSpacing.ts` puts
+  the file's own blank lines back wherever the lines around them are unchanged. If core would read the result
+  differently from the editor's own text, only the blank lines away from the change are put back, and if that still
+  differs, none are.
+- **Why blank lines are kept:** core writes one between blocks, and `Done when:` usually has its list on the next line.
+  Of the 809 descriptions in the vault SessionsAI is planned in, 4 come back from core exactly and 731 open this way.
+- **One mark at a time.** Bold, italic and link exclude each other, since the grammar can't nest them. Use the editor's
+  commands, not `editor.can()`: it says no to a mark that would take another's place.
 
 ## Using `host.cjs` in the extension host
 
