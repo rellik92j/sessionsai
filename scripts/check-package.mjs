@@ -26,6 +26,10 @@ export const REQUIRED = [
   'dist/extension.js',
   // What a session's agent-vault entry starts (src/vaultServerMain.ts).
   'dist/vaultServerMain.js',
+  // The formatted editor for a vault item's description (src/webview/).
+  'dist/webview/descriptionEditor.js',
+  // The licences of the packages bundled into dist/ (scripts/third-party-notices.mjs).
+  'THIRD-PARTY-NOTICES.txt',
   // The PROTOCOL.md of a vault SessionsAI creates (src/vaultCreate.ts).
   'templates/agent-vault/PROTOCOL.md',
   // The role files Add Agents to a Repo… writes (src/vaultAgents.ts).

@@ -2,6 +2,7 @@
 // `npm test` with V8 coverage on, then maps what ran back to the sources through the source maps:
 //   - out/*.js (tsc output) and dist/extension.js (the esbuild bundle, one map for every src file) both map to
 //     src/*.ts, and the two are merged into one figure per file;
+//   - dist/webview/descriptionEditor.js, which its test runs as a script, maps to src/webview/*.ts;
 //   - media/mentions.js is the one webview script the unit tests load; the rest of media/ runs only in webviews;
 //   - every src/*.ts no test loads is listed too, at 0%.
 // It writes a table to the terminal, coverage/lcov.info, coverage/index.html, and the two Markdown tables CI puts on
@@ -34,9 +35,9 @@ module.exports = {
   ],
   entryFilter: (entry) => {
     const rel = repoPath(entry.url);
-    return rel !== null && (/^out\/[^/]+\.js$/.test(rel) || rel === 'dist/extension.js' || rel === 'media/mentions.js');
+    return rel !== null && (/^out\/[^/]+\.js$/.test(rel) || rel === 'dist/extension.js' || rel === 'dist/webview/descriptionEditor.js' || rel === 'media/mentions.js');
   },
-  sourceFilter: (sourcePath) => /^src\/[^/]+\.ts$/.test(sourcePath) || sourcePath === 'media/mentions.js',
+  sourceFilter: (sourcePath) => /^src\/(webview\/)?[^/]+\.ts$/.test(sourcePath) || sourcePath === 'media/mentions.js',
   all: {
     dir: ['./src'],
     filter: (filePath) => filePath.endsWith('.ts'),
