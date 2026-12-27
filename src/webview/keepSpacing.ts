@@ -112,21 +112,25 @@ export function keepSpacing(source: string, normal: string, text: string): strin
     const out: string[] = [];
     for (let j = 0; j <= last; j++) {
       const i = from(j).find((g) => g >= 0 && sameLines(after.gaps[j], before.gaps[g]));
-      out.push(...(i === undefined ? after.gaps[j] : own.gaps[i]));
+      // One at a time: a very long run of blank lines is more arguments than a call can take.
+      for (const blank of i === undefined ? after.gaps[j] : own.gaps[i]) out.push(blank);
       if (j < last) out.push(after.lines[j]);
     }
     return out.join('\n');
   };
-  /** The gap after the line above gap j, and the one before the line below it. */
-  const around = (map: readonly number[], j: number): [number, number] => [
-    j === 0 ? 0 : map[j - 1] >= 0 ? map[j - 1] + 1 : -1,
-    j === last ? before.lines.length : map[j],
-  ];
+  /**
+   * The gap after the line above gap j, and the one before the line below it. After the last line it is the end of the
+   * text first: the gap after the line above can be one inside a list or a paragraph, which has no blank lines.
+   */
+  const around = (map: readonly number[], j: number): [number, number] => {
+    const above = j === 0 ? 0 : map[j - 1] >= 0 ? map[j - 1] + 1 : -1;
+    return j === last ? [before.lines.length, above] : [above, map[j]];
+  };
   return [
     write((j) => around(edited, j)),
     write((j) => {
-      const [above, below] = around(unchanged, j);
-      return above === below ? [above] : [];
+      const [first, second] = around(unchanged, j);
+      return first === second ? [first] : [];
     }),
   ];
 }

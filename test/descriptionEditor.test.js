@@ -147,6 +147,30 @@ test('a removed block takes only its own lines', (t) => {
   }
 });
 
+test('the blank lines at the end stay when the last list item is removed', (t) => {
+  for (const end of ['\n', '\n\n\n']) {
+    const { editor, text } = open(t, `Done when:\n- one\n- two${end}`);
+    removeBlock(editor, 'two');
+    assert.equal(text(), `Done when:\n- one${end}`);
+  }
+});
+
+test('the blank lines at the end stay when the last line of the last paragraph is removed', (t) => {
+  for (const end of ['\n', '\n\n\n']) {
+    const { editor, text } = open(t, `- one\n\ntwo\nthree${end}`);
+    editor.commands.deleteRange({ from: find(editor, 'two').to, to: find(editor, 'three').to });
+    assert.equal(text(), `- one\n\ntwo${end}`);
+  }
+});
+
+test('a very long run of blank lines is kept', (t) => {
+  const blank = '\n'.repeat(200_000);
+  const { editor, text } = open(t, `one${blank}two`);
+  replace(editor, 'two', 'three');
+  // Not assert.equal: a failure would print both texts.
+  assert.ok(text() === `one${blank}three`);
+});
+
 test('an added list item adds only its own line', (t) => {
   const { editor, text } = open(t, DESCRIPTION);
   const end = find(editor, 'it is tested').to;
