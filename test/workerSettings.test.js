@@ -6,12 +6,12 @@ const { test } = require('node:test');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
-const { carriedSettings, KNOWN, leftOutLine, leftOutNotice, lostRules, NOT_A_REPOS, overreach, readIfThere, repoTrusted, trustFiles } = require('../out/workerSettings.js');
+const { carriedSettings, KNOWN, leftOutLine, leftOutNotice, lostRules, NOT_A_REPOS, overreach, readIfThere, repoTrusted, ruleFolder, trustFiles } = require('../out/workerSettings.js');
 const { fitted, NEVER_PASSED, SHAPES, shapeOf } = require('../out/workerSettingsShapes.js');
 const vaultWorker = require('../out/vaultWorker.js');
 
 const HOME = '/home/demo';
-const carry = (shared, local, o = {}) => carriedSettings({ shared, local, trusted: true, localIsOwn: true, terminal: false, home: HOME, ...o });
+const carry = (shared, local, o = {}) => carriedSettings({ shared, local, trusted: true, localIsOwn: true, terminal: false, home: HOME, worktree: [], ...o });
 const keys = (r) => r.leftOut.map((l) => `${l.file}: ${l.key}${l.untilTrusted ? ' (trust)' : ''}`);
 
 test('bypassPermissions and auto are passed on from neither file, trusted or not; the other modes are', () => {
@@ -890,6 +890,119 @@ test('the user is told which file was refused and which rules and hooks were los
   );
   assert.equal(lostRules(r.leftOut, 'settings.local.json', 'F', 'W'), undefined);
   assert.match(lostRules(carry({ hooks: { Stop: 1 } }, undefined).leftOut, 'settings.json', 'F', 'W'), /: hooks\.Stop has a value/);
+});
+
+const WIN = { worktree: ['C:\\code\\repo\\.claude\\worktrees\\w'], platform: 'win32' };
+const IN_WIN = '//c/code/repo/.claude/worktrees/w';
+const POSIX = { worktree: ['/code/repo/.claude/worktrees/w'], platform: 'linux' };
+const IN_POSIX = '//code/repo/.claude/worktrees/w';
+
+test('a folder in the form a rule takes: the drive as //c, brackets escaped, none for a network path (SA-609)', () => {
+  for (const [dir, want] of [
+    ['C:\\code\\repo', '//c/code/repo'],
+    ['c:/code/repo/', '//c/code/repo'],
+    ['D:\\Code\\My Repo\\', '//d/Code/My Repo'],
+    // As run with Claude Code: only the brackets need it.
+    ["C:\\odd [ab] (c) {d,e} !f #g 'h", "//c/odd \\[ab\\] (c) {d,e} !f #g 'h"],
+    ['\\\\server\\share\\repo', undefined],
+    ['//server/share/repo', undefined],
+    ['\\\\?\\C:\\code\\repo', undefined],
+    ['C:code', undefined],
+    ['code\\repo', undefined],
+  ]) {
+    assert.equal(ruleFolder(dir, 'win32'), want, dir);
+  }
+  for (const [dir, want] of [
+    ['/home/demo/repo', '//home/demo/repo'],
+    ['/home/demo/repo/', '//home/demo/repo'],
+    ['/home/a*b?c[d]\\e', '//home/a\\*b\\?c\\[d\\]\\\\e'],
+    ['//server/repo', undefined],
+    ['repo', undefined],
+  ]) {
+    assert.equal(ruleFolder(dir, 'linux'), want, dir);
+  }
+});
+
+test("a repo's Read and Edit rules with a leading slash are passed for the worktree, from both files and in all three lists (SA-609)", () => {
+  for (const [o, dir] of [[WIN, IN_WIN], [POSIX, IN_POSIX]]) {
+    const list = (d) => [`Read(${d}/secrets/**)`, `Edit(${d}/**)`, `Read(${d}/a (1)/$& [b].txt)`];
+    const lists = (d) => ({ permissions: { allow: list(d), ask: list(d), deny: list(d) } });
+    const twice = (d) => ({ permissions: { allow: [...list(d), ...list(d)], ask: [...list(d), ...list(d)], deny: [...list(d), ...list(d)] } });
+    assert.deepEqual(carry(lists(''), undefined, o), { settings: lists(dir), leftOut: [] });
+    assert.deepEqual(carry(undefined, lists(''), { ...o, trusted: false }), { settings: lists(dir), leftOut: [] }, "the user's own allow rules pass the last check");
+    assert.deepEqual(carry(lists(''), lists(''), o), { settings: twice(dir), leftOut: [] });
+    // The repo's allow rules still wait for its trust.
+    const { allow: _, ...restricts } = lists(dir).permissions;
+    const r = carry(lists(''), undefined, { ...o, trusted: false });
+    assert.deepEqual(r.settings, { permissions: restricts });
+    assert.deepEqual(keys(r), ['settings.json: permissions.allow (trust)']);
+    // A file Claude Code refuses gives its ask and deny rules, and one text counts as a list.
+    assert.deepEqual(carry({ ...lists(''), cleanupPeriodDays: 'x' }, undefined, o).settings, { permissions: restricts });
+    assert.deepEqual(carry({ permissions: { deny: 'Read(/secrets/**)' } }, undefined, o).settings, { permissions: { deny: [`Read(${dir}/secrets/**)`] } });
+  }
+});
+
+test('when the last check stops the rest, the rules passed are the ones for the worktree, and it stops a moved allow rule too (SA-609)', () => {
+  const real = vaultWorker.mergeSettings;
+  const shared = { permissions: { allow: ['Edit(/s/**)'], ask: ['Read(/a/**)'], deny: ['Read(/d/**)'] } };
+  const local = { permissions: { allow: ['Edit(/l/**)'], ask: ['Edit(/b/**)'] } };
+  const o = { ...WIN, trusted: false };
+  const want = { permissions: { ask: [`Read(${IN_WIN}/a/**)`, `Edit(${IN_WIN}/b/**)`], deny: [`Read(${IN_WIN}/d/**)`] } };
+  assert.deepEqual(carry(shared, local, o).settings, { permissions: { allow: [`Edit(${IN_WIN}/l/**)`], ...want.permissions } });
+  try {
+    for (const allow of [['Edit(/l/**)'], [`Edit(${IN_WIN}/l/**)`, `Edit(${IN_WIN}/s/**)`]]) {
+      vaultWorker.mergeSettings = () => ({ permissions: { allow } });
+      const r = carry(shared, local, o);
+      assert.deepEqual(r.stopped, ['permissions.allow']);
+      assert.deepEqual(r.settings, want);
+    }
+  } finally {
+    vaultWorker.mergeSettings = real;
+  }
+});
+
+test('nothing else in the settings changes with the worktree (SA-609)', () => {
+  const rules = [
+    ...['Read', 'Edit'].flatMap((t) => [t, ...['x/**', './x', '../x', '~/x', '//x', '//c/x', '///x', '/', '', '!/x', '!x', ' /x', '**/x', '\\/x', 'C:\\x'].map((p) => `${t}(${p})`)]),
+    ...['Write', 'Glob', 'Grep', 'Cd', 'Bash', 'PowerShell', 'NotebookEdit', 'MultiEdit', 'WebFetch', 'Agent', 'read', 'EDIT', 'mcp__a__Read', 'XRead'].map((t) => `${t}(/x)`),
+    'Read(/x', 'Read /x', ' Read(/x)', 'Read(/x) ', 'Bash(cat Read(/x))', 'mcp__a__b', '/x', '',
+  ];
+  const file = {
+    permissions: { allow: rules, ask: rules, deny: rules, additionalDirectories: ['/x', '../x'], defaultMode: 'plan' },
+    hooks: { PreToolUse: [{ matcher: 'Read(/x)', hooks: [{ type: 'command', if: 'Read(/x)', command: 'Read(/x)' }] }] },
+    sandbox: { filesystem: { denyRead: ['/x', 'Read(/x)'], denyWrite: ['./x'], allowWrite: ['/x'] } },
+    env: { DEMO: 'Read(/x)' },
+    model: 'Read(/x)',
+  };
+  for (const o of [WIN, POSIX, { ...WIN, worktree: [...WIN.worktree, 'D:\\real'] }]) {
+    assert.deepEqual(carry(file, undefined, o), { settings: file, leftOut: [] });
+    assert.deepEqual(carry(undefined, file, o), { settings: file, leftOut: [] });
+    // Beside a rule that does change, in the same place of the list.
+    const mixed = carry({ ...file, permissions: { ...file.permissions, deny: [...rules, 'Read(/x)', ...rules] } }, undefined, { ...o, worktree: o.worktree.slice(0, 1) });
+    assert.deepEqual(mixed.settings, { ...file, permissions: { ...file.permissions, deny: [...rules, `Read(${o === POSIX ? IN_POSIX : IN_WIN}/x)`, ...rules] } });
+  }
+});
+
+test("a worktree reached through a link gets its ask and deny rules for both paths, and its allow rules for the session's folder only (SA-609)", () => {
+  const file = { permissions: { allow: ['Edit(/x)'], ask: ['Read(/x)'], deny: ['Edit(/x)', 'Read(y)'] } };
+  const o = { ...WIN, worktree: ['L:\\w', 'C:\\real\\w'] };
+  assert.deepEqual(carry(file, undefined, o).settings, {
+    permissions: { allow: ['Edit(//l/w/x)'], ask: ['Read(//l/w/x)', 'Read(//c/real/w/x)'], deny: ['Edit(//l/w/x)', 'Edit(//c/real/w/x)', 'Read(y)'] },
+  });
+  // A mapped drive, whose real folder is a network path: the one form there is.
+  assert.deepEqual(carry(file, undefined, { ...o, worktree: ['L:\\w', '\\\\server\\share\\w'] }), {
+    settings: { permissions: { allow: ['Edit(//l/w/x)'], ask: ['Read(//l/w/x)'], deny: ['Edit(//l/w/x)', 'Read(y)'] } },
+    leftOut: [],
+  });
+});
+
+test('for a worktree on a network path the rules stay as they are, and that is told only when there is one (SA-609)', () => {
+  const o = { ...WIN, worktree: ['\\\\server\\share\\w'] };
+  const file = { permissions: { deny: ['Read(/x)'] } };
+  assert.deepEqual(carry(file, undefined, o), { settings: file, leftOut: [], unrooted: true });
+  assert.deepEqual(carry({ permissions: { deny: ['Read(x)'] } }, undefined, o), { settings: { permissions: { deny: ['Read(x)'] } }, leftOut: [] });
+  // Not of a rule that isn't passed on anyway.
+  assert.equal(carry({ permissions: { allow: ['Read(/x)'] } }, undefined, { ...o, trusted: false }).unrooted, undefined);
 });
 
 test('a random mix of both files never passes on more than the rules allow', () => {

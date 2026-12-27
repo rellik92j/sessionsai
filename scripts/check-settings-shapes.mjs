@@ -180,7 +180,7 @@ function units(shape, key) {
   return key === 'sandbox.filesystem.ask' ? [] : parts.length ? [...parts, [key, ANY.filter((v) => !v || typeof v !== 'object' || Array.isArray(v) || !Object.keys(v).length)]] : [[key, tries(shape)]];
 }
 
-const carried = (files) => carriedSettings({ trusted: true, localIsOwn: true, terminal: false, ...files });
+const carried = (files) => carriedSettings({ trusted: true, localIsOwn: true, terminal: false, worktree: [], ...files });
 const put = (into, key, value) => {
   const names = key.split('.');
   const last = names.pop();

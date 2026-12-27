@@ -8,7 +8,7 @@ const path = require('node:path');
 const { execFile, execFileSync } = require('node:child_process');
 const { WorkerRepoSettings } = require('../out/workerRepoSettings.js');
 const { WorkerSettingsFiles } = require('../out/vaultWorkerFiles.js');
-const { readIfThere } = require('../out/workerSettings.js');
+const { readIfThere, ruleFolder } = require('../out/workerSettings.js');
 const { realFolder } = require('../out/vaultServer.js');
 
 const git = (cwd, ...args) =>
@@ -99,6 +99,56 @@ test("a start in a worker's worktree, or a folder in it, gets both settings file
     await settings.prepare(folder);
     assert.deepEqual(given(folder), BOTH, folder);
   }
+  assert.deepEqual(calls.warn, []);
+});
+
+test("a rule with a leading slash is passed for the worktree's root, also for a start in a folder in it or through a link (SA-609)", async (t) => {
+  const { root, repo, rec, calls, state, settings, given } = setup(t);
+  write(repo, 'settings.json', { permissions: { allow: ['Edit(/src/**)'], deny: ['Read(/secrets/**)'] } });
+  write(repo, 'settings.local.json', { permissions: { ask: ['Edit(/migrations/**)'], deny: ['Read(.env)'] } });
+  const sub = path.join(rec.path, 'src');
+  fs.mkdirSync(sub);
+  const at = ruleFolder(rec.path);
+  assert.match(at, process.platform === 'win32' ? /^\/\/[a-z]\/.*worker-demo-1-abc123$/ : /^\/\/.*worker-demo-1-abc123$/);
+  const want = { permissions: { allow: [`Edit(${at}/src/**)`], ask: [`Edit(${at}/migrations/**)`], deny: [`Read(${at}/secrets/**)`, 'Read(.env)'] } };
+  for (const folder of [rec.path, sub, rec.path + path.sep]) {
+    await settings.prepare(folder);
+    assert.deepEqual(given(folder), want, folder);
+  }
+  // Two worktrees of the repo each get their own.
+  const other = worktree(repo, 'def456');
+  state.records = [rec, other];
+  assert.deepEqual(given(other.path).permissions.allow, [`Edit(${ruleFolder(other.path)}/src/**)`]);
+  // The repo opened through a link: the record has the link's path, and a session is in either.
+  const link = path.join(root, 'link');
+  fs.symlinkSync(repo, link, 'junction');
+  const through = { ...rec, repo: link, path: path.join(link, path.relative(repo, rec.path)) };
+  state.records = [through];
+  const [l, r] = [ruleFolder(through.path), at];
+  for (const [folder, [first, second]] of [[through.path, [l, r]], [path.join(through.path, 'src'), [l, r]], [rec.path, [r, l]], [sub, [r, l]]]) {
+    await settings.prepare(folder);
+    assert.deepEqual(given(folder), {
+      permissions: {
+        allow: [`Edit(${first}/src/**)`],
+        ask: [first, second].map((d) => `Edit(${d}/migrations/**)`),
+        deny: [...[first, second].map((d) => `Read(${d}/secrets/**)`), 'Read(.env)'],
+      },
+    }, folder);
+  }
+  assert.deepEqual([calls.warn, calls.log], [[], []]);
+});
+
+test("a worktree whose path a rule can't name is logged, once and by its path only (SA-609)", { skip: process.platform !== 'win32' && 'Windows paths' }, async (t) => {
+  const { repo, rec, calls, state, given } = setup(t);
+  fs.rmSync(path.join(repo, '.claude', 'settings.local.json'));
+  write(repo, 'settings.json', { permissions: { allow: ['Edit(/SECRET/**)'] } });
+  const long = (p) => `\\\\?\\${p}`;
+  state.records = [{ ...rec, repo: long(repo), path: long(rec.path) }];
+  assert.deepEqual(given(long(rec.path)), { permissions: { allow: ['Edit(/SECRET/**)'] } });
+  given(long(rec.path));
+  const lines = calls.log.filter((l) => l.includes('may not apply'));
+  assert.equal(lines.length, 1);
+  assert.ok(lines[0].includes(long(rec.path)) && !lines[0].includes('SECRET'), lines[0]);
   assert.deepEqual(calls.warn, []);
 });
 
