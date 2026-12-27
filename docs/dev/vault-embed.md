@@ -26,7 +26,7 @@ The full contract (exports, manifest fields, Node target) is `EMBED.md` in the t
 The tag is in `package.json`:
 
 ```json
-"todoVault": { "release": "v0.15.0" }
+"todoVault": { "release": "v0.16.0" }
 ```
 
 A test checks that the committed folder is that release: the manifest's `version` matches the tag, every file's size
@@ -34,7 +34,7 @@ and SHA-256 match the manifest, and no file the manifest does not list is in the
 
 ## Moving to a new vault release
 
-1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.16.0`.
+1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.17.0`.
 2. Run `node scripts/sync-vault.mjs`. No token is needed: both repos are public.
 3. Run `npm test`, and `npx vsce ls` to see what the `.vsix` would contain.
 4. Commit `package.json` and `vendor/vault/` together.
@@ -206,8 +206,11 @@ activation, and making it loads nothing.
   changed key, the trash and restores, pages by the item's changes, and says what changed in a vault inside a larger
   repository too. `src/vaultHistory.ts` still has what it needed before that: it always starts at the newest change and
   asks for a larger `limit` (100 at most, core's cap), never an `offset`, and it cuts the list where the `id` changes.
-  Dropping those is SA-575. Core still gives an empty page when git fails, so an empty one is followed by a `git log -1`
-  of the item's file to tell no history, no changes and a failed read apart. The watcher can report another process's
+  Dropping those is SA-575. Since v0.16.0 (TV-114) `getHistory` rejects when git fails, and the section shows core's
+  reason as a failure; before, that was an empty page too. An empty page is still followed by a `git log -1` of the
+  item's file to tell no history from no changes, rather than by core's `noHistory`. v0.16.0 (TV-97) also names the first
+  entries of a list and the last ones removed, a line each, so the lists come after every other field and
+  "Description edited", where the limit of 12 lines can't hide those. The watcher can report another process's
   write before that write is committed; the panel then reads again, up to three times. `node
   scripts/measure-vault-history.mjs 9000`, after `npm run compile`, took 0.3 to 0.7 s for an item in a vault of 9,000 commits.
 - **What the re-read does not close.** There is no compare-and-set between SessionsAI's re-read and its write: a

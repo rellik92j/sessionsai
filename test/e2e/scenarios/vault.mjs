@@ -1577,6 +1577,12 @@ function historyScenarios() {
             }, 15_000).catch(async () => {
               throw new Error(`the tab came back with ${(await historyRows(frame)).length} changes, the one being read at ${await changeTop(frame, read)}, not ${after}`);
             });
+            // More first labels than a change has lines: the description's edit still shows, before them.
+            const labels = Array.from({ length: 14 }, (_, i) => `l${i}`);
+            await withOutsideWriter(ctx.s, (svc) => svc.updateItem('SA-1', { labels, description: 'A synthetic text' }), dir);
+            await waitFor('the edited description before the labels', async () => /^Description edited: .*Label added: l0.* more changes$/.test((await historyRows(frame))[0] ?? ''), 15_000).catch(async () => {
+              throw new Error(`the newest change says "${(await historyRows(frame))[0]}"`);
+            });
             await frame.click(HISTORY);
             assert(!(await frame.$('.commits')), 'History did not close');
           });
