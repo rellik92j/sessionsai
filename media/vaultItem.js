@@ -28,7 +28,8 @@
   /**
    * The drafts being edited: { text, base, root } for the summary and the description, or null. The description's also
    * has `mode`, the editor it is in: 'markdown', with `why` when the formatted one can't open it, or 'formatted', with
-   * `source`, the text that editor was opened on, and `doc`, its document since the first change.
+   * `source`, the text that editor was opened on, and `doc`, its document since the first change. While a save is
+   * running, `sent` is what it took: { n, text, shown }, its number, the text, and the description the panel had then.
    */
   // The comment being written (SA-454) is a plain string: comments only append, so it has no text to start from.
   const drafts = {
@@ -931,8 +932,29 @@
     busy[field] = true;
     errors[field] = '';
     notes[field] = '';
+    d.sent = { n: Date.now(), text: d.text, shown: state.model.descriptionSource };
+    save();
     render();
-    vscode.postMessage({ type: field === 'summary' ? 'saveSummary' : 'saveDescription', text: d.text, base: d.base, root: d.root });
+    vscode.postMessage({ type: field === 'summary' ? 'saveSummary' : 'saveDescription', text: d.text, base: d.base, root: d.root, n: d.sent.n });
+  }
+
+  /**
+   * After a save that took `sent`: when more was typed since, which is not in the file, the editor stays open, on a draft
+   * that starts from the saved text. Says whether it does.
+   */
+  function keepTyping(field, sent, root) {
+    const d = drafts[field];
+    if (field === 'description') syncText();
+    // With the formatted editor still loading, its document can be ahead of `text`.
+    if (d.text === sent.text && !(d.mode === 'formatted' && !rich)) return false;
+    // The host's next state has the saved text. Until then the old one would show as a change made by someone else. A text
+    // that was not changed is not written, so then no such state comes.
+    const written = norm(sent.text) !== norm(d.base);
+    if (field === 'description' && written && state?.kind === 'open' && state.model.descriptionSource === sent.shown) state.model.descriptionSource = sent.text;
+    d.base = sent.text;
+    if (root) d.root = root;
+    notes[field] = 'Saved, but without what you typed since then.';
+    return true;
   }
 
   let previewN = 0;
@@ -978,6 +1000,11 @@
   /** The host's answer to an edit. */
   function onEditResult(msg) {
     const op = msg.op;
+    const text = op === 'summary' || op === 'description';
+    const sent = text ? drafts[op]?.sent : undefined;
+    // The draft this save was of was given up while it ran: one open now is another.
+    if (text && (!sent || sent.n !== msg.n)) return;
+    if (sent) delete drafts[op].sent;
     busy[op] = false;
     if (op === 'comment') {
       // Added: the box empties, and the comment comes with the live update. Refused: the text stays, with the reason.
@@ -993,13 +1020,12 @@
       drawComposer();
       return;
     }
-    const text = op === 'summary' || op === 'description';
     if (msg.outcome === 'saved') {
-      if (text) {
+      if (text && !keepTyping(op, sent, msg.root)) {
         stopEdit(op);
         return;
       }
-      errors.picker = '';
+      if (!text) errors.picker = '';
     } else if (msg.outcome === 'failed') {
       if (text) errors[op] = msg.error || 'Not saved.';
       else errors.picker = msg.error || 'Not changed.';
@@ -1007,6 +1033,7 @@
       // The draft and the text it started from both stay, so the next Save asks again while they differ.
       notes[op] = 'Not saved: your draft is kept.';
     }
+    if (text) save();
     render();
   }
 

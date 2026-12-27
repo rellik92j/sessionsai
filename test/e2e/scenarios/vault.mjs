@@ -1410,6 +1410,51 @@ async function pasteRich(ctx, frame, clip) {
   }
 }
 
+/** Whether a computed colour shows nothing. */
+const isClear = (color) => color === 'transparent' || /^rgba\(.*, 0\)$/.test(color);
+
+/** Runs `fn` with VS Code in its dark high-contrast theme, then puts the theme back. */
+async function inHighContrast(ctx, frame, fn) {
+  const file = path.join(ctx.s.userData, 'User', 'settings.json');
+  const KEY = 'workbench.colorTheme';
+  const before = JSON.parse(readFileSync(file, 'utf8'))[KEY];
+  const set = async (theme, on) => {
+    const settings = JSON.parse(readFileSync(file, 'utf8'));
+    if (theme === undefined) delete settings[KEY];
+    else settings[KEY] = theme;
+    writeFileSync(file, JSON.stringify(settings, null, 2));
+    await waitFor(`the page to be ${on ? 'in' : 'out of'} high contrast`, async () => (await frame.evaluate(() => document.body.classList.contains('vscode-high-contrast'))) === on, 15_000);
+  };
+  try {
+    await set('Default High Contrast', true);
+    await fn();
+  } finally {
+    await set(before, false);
+  }
+}
+
+/**
+ * Holds the vault's write lock, as another program that is writing does, and returns what lets it go. Core's lock is a
+ * folder, taken for a dead program's when it has not been touched for 15 seconds.
+ */
+async function holdVaultLock(ctx) {
+  const lock = path.join(vaultDir(ctx.s), '.write-lock');
+  await waitFor('the vault\'s write lock to be free', () => {
+    try {
+      mkdirSync(lock);
+      return true;
+    } catch (err) {
+      if (err.code !== 'EEXIST' && err.code !== 'EPERM') throw err;
+      return false;
+    }
+  }, 10_000);
+  const beat = setInterval(() => utimesSync(lock, new Date(), new Date()), 3_000);
+  return () => {
+    clearInterval(beat);
+    rmSync(lock, { recursive: true, force: true });
+  };
+}
+
 function descriptionEditorScenarios() {
   const LINKED = 'See [the page](https://example.com/e2e-editor) for more.';
   return [
@@ -1520,6 +1565,10 @@ function descriptionEditorScenarios() {
           await frame.click('[data-format="bold"]');
           await inRich(ctx, frame, 'after a click on Bold');
           await waitFor('Bold to show as on', () => pressed(frame, 'bold'), 5_000);
+          await inHighContrast(ctx, frame, async () => {
+            const borders = await frame.$$eval('[data-format="bold"], [data-format="italic"]', (all) => all.map((el) => getComputedStyle(el).borderTopColor));
+            assert(!isClear(borders[0]) && isClear(borders[1]), `in high contrast the borders of Bold, on, and Italic, off, are ${borders.join(' and ')}`);
+          });
           await frame.click(`${RICH} > p`);
           await waitFor('Bold to show as off elsewhere', async () => !(await pressed(frame, 'bold')), 5_000);
           await frame.click('[data-format="h2"]');
@@ -1671,13 +1720,100 @@ function descriptionEditorScenarios() {
       },
     },
     {
+      // Typing while a save waits for another program that is writing to the vault: in each of the three text boxes.
+      name: 'vault-item-description-saving',
+      prompt: 'E2E vault item description saving',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        const SUMMARY = 'E2E vault description saving';
+        await withThrowaway(ctx, SUMMARY, { description: 'First line' }, async (frame, key) => {
+          // Read as it is: a service that opens the vault could wait for the lock.
+          const file = () => readFileSync(path.join(vaultDir(ctx.s), 'items', `${key}.md`), 'utf8');
+          const boxes = [
+            { what: 'the formatted editor', field: 'description', editor: '.desc-editor', box: RICH, open: () => editDescription(ctx, frame, 'formatted'), held: () => frame.$eval(RICH, (el) => el.innerText.trim()), press: 'Control+Enter', from: 'First line' },
+            { what: 'the Markdown editor', field: 'description', editor: '.desc-editor', box: '.desc-input', open: () => editDescription(ctx, frame, 'markdown'), held: () => frame.inputValue('.desc-input'), press: 'Control+Enter', from: 'First line sent, typed since!' },
+            { what: 'the summary', field: 'summary', editor: '.summary-editor', box: '.summary-input', open: () => frame.click('[data-edit="summary"]'), held: () => frame.inputValue('.summary-input'), press: 'Enter', from: SUMMARY },
+          ];
+          for (const { what, field, editor, box, open, held, press, from } of boxes) {
+            await open();
+            await panelKeyboardOn(ctx, frame, box, `in ${what}`);
+            await settle(300);
+            await keyboard.press('Control+End');
+            await keyboard.type(' sent');
+            const letGo = await holdVaultLock(ctx);
+            try {
+              await keyboard.press(press);
+              await waitFor(`the save from ${what} to begin`, () => frame.$eval(editor, (el) => el.classList.contains('busy')), 5_000);
+              await keyboard.type(', typed since');
+              await settle(500);
+              assert(!file().includes(`${from} sent`), `${what}: the save did not wait for the lock`);
+            } finally {
+              letGo();
+            }
+            await waitFor(`the file to have what ${what} sent`, async () => (await onDisk(ctx, key))[field] === `${from} sent`, 15_000);
+            await waitFor(`the save from ${what} to end`, () => frame.$eval(editor, (el) => !el.classList.contains('busy')), 15_000);
+            await keyboard.type('!');
+            const all = `${from} sent, typed since!`;
+            await waitFor(`${what} to have all that was typed`, async () => (await held()) === all, 5_000);
+            assert(/without what you typed since/.test(await frame.$eval(`${editor} .editor-note`, (el) => el.textContent)), `${what} does not say what was left out`);
+            await panelKeyboardOn(ctx, frame, box, `in ${what} after the save`);
+            await settle(1000);
+            assert(!(await frame.$('.on-disk')), `${what}: the saved text shows as a change made by someone else`);
+            // It starts from the saved text now, so the next save asks nothing.
+            await keyboard.press(press);
+            await waitFor(`the file to have the rest from ${what}`, async () => (await onDisk(ctx, key))[field] === all, 15_000);
+            await waitFor(`${what} to close`, async () => !(await frame.$(editor)), 15_000);
+            // Edit starts from the text the panel shows, which follows the file a moment later.
+            const shown = field === 'summary' ? 'h1.summary' : '[data-section="description"] .md';
+            await waitFor(`the panel to show the text from ${what}`, async () => (await frame.$eval(shown, (el) => el.textContent.trim()).catch(() => '')) === all, 15_000);
+          }
+
+          // Cancelled while its save ran, and opened again: the end of that save does not close the new draft.
+          await editDescription(ctx, frame, 'markdown');
+          await frame.fill('.desc-input', 'Sent, then cancelled');
+          const letGo = await holdVaultLock(ctx);
+          try {
+            await keyboard.press('Control+Enter');
+            await waitFor('the save to begin', () => frame.$eval('.desc-editor', (el) => el.classList.contains('busy')), 5_000);
+            await frame.click('[data-editor="cancel-description"]');
+            await editDescription(ctx, frame, 'markdown');
+            await frame.fill('.desc-input', 'Another draft');
+          } finally {
+            letGo();
+          }
+          await waitFor('the cancelled draft\'s save to land', async () => (await onDisk(ctx, key)).description === 'Sent, then cancelled', 15_000);
+          await waitFor('the saved text to show under the new draft', async () => /Sent, then cancelled/.test(await frame.$eval('.on-disk', (el) => el.textContent).catch(() => '')), 15_000);
+          await settle(1000);
+          assert((await frame.inputValue('.desc-input').catch(() => null)) === 'Another draft', 'the end of the first save took the new draft');
+        });
+      },
+    },
+    {
       // Ctrl+V, which VS Code does for the page: formatted text comes in as what the file can hold, and plain text as it is.
       name: 'vault-item-description-paste',
       prompt: 'E2E vault item description paste',
       async run(ctx) {
         const { keyboard } = ctx.page;
-        await withThrowaway(ctx, 'E2E vault description paste', { description: 'First line' }, async (frame, key) => {
+        const OLD = 'ftp://example.com/old';
+        await withThrowaway(ctx, 'E2E vault description paste', { description: `[old](${OLD}) line` }, async (frame, key) => {
+          /** Types a line, selects it, and pastes plain text over it. */
+          const pasteOver = async (typed, text) => {
+            await keyboard.press('Enter');
+            await keyboard.type(typed);
+            await keyboard.press('Shift+Home');
+            await waitFor(`"${typed}" to be selected`, () => frame.evaluate((want) => window.getSelection().toString() === want, typed), 5_000);
+            await settle(100);
+            await pasteRich(ctx, frame, { text, html: '' });
+            await keyboard.press('End');
+          };
           await editDescription(ctx, frame, 'formatted');
+          // Typing in a link the file has already, though its address would not be let in by a paste.
+          await frame.click(`${RICH} > p`);
+          await settle(300);
+          await keyboard.press('Home');
+          await keyboard.press('ArrowRight');
+          await keyboard.type('x');
+          await waitFor('the typing to land in the link', async () => (await frame.$eval(`${RICH} > p a`, (el) => el.textContent)) === 'oxld', 5_000);
           await keyboard.press('Control+End');
           await keyboard.press('Enter');
           await pasteRich(ctx, frame, { text: 'pasted plain', html: '' });
@@ -1686,9 +1822,25 @@ function descriptionEditorScenarios() {
             text: 'outer inner page',
             html: '<ul><li><b>outer</b><ul><li>inner <u style="color:red">line</u></li></ul></li></ul><p><a href="https://example.com/a_(b)">page</a><img src="https://example.com/e2e.png"></p>',
           });
+          // Only the addresses the panel would open stay links; of the others the text stays.
+          await keyboard.press('Enter');
+          await pasteRich(ctx, frame, {
+            text: 'mail files rel.md call script',
+            html: '<p><a href="mailto:someone@example.com">mail</a> <a href="ftp://example.com/f">files</a> <a href="../rel.md">rel.md</a> <a href="tel:+123">call</a> <a href="javascript:alert(1)">script</a></p>',
+          });
+          await pasteOver('over', 'ftp://example.com/over');
+          await pasteOver('page two', 'https://example.com/two');
           await keyboard.press('Control+Enter');
-          const want = 'First line\n\npasted plain\n\n- **outer**\n- inner line\n\n[page](https://example.com/a_(b%29)';
-          await waitFor('the file to have what was pasted', async () => (await onDisk(ctx, key)).description !== 'First line', 15_000);
+          const want = [
+            `[oxld](${OLD}) line`,
+            'pasted plain',
+            '- **outer**\n- inner line',
+            '[page](https://example.com/a_(b%29)',
+            '[mail](mailto:someone@example.com) files rel.md call script',
+            'ftp://example.com/over',
+            '[page two](https://example.com/two)',
+          ].join('\n\n');
+          await waitFor('the file to have what was pasted', async () => (await onDisk(ctx, key)).description.includes('pasted plain'), 15_000);
           const { description } = await onDisk(ctx, key);
           assert(description === want, `the file has ${JSON.stringify(description)}`);
         });

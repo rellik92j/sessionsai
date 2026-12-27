@@ -427,6 +427,26 @@ test('text started in one vault goes to another only when the user agrees, and i
   }
 });
 
+test("a save's answer has the number the page gave it, and the vault it was for (SA-522)", async () => {
+  const s = await setup();
+  try {
+    const p = await s.open();
+    for (const [msg, outcome] of [
+      [{ type: 'saveDescription', text: 'Longer', base: '', n: 7 }, 'saved'],
+      [{ type: 'saveSummary', text: 'Renamed', base: 'Synthetic item', n: 8 }, 'saved'],
+      [{ type: 'saveSummary', text: '', base: 'Renamed', n: 9 }, 'failed'],
+    ]) {
+      p.send(msg);
+      const answer = () => p.posts.find((m) => m.type === 'editResult' && m.n === msg.n);
+      await waitFor(answer, `${msg.type} ${msg.n} to be answered`);
+      assert.equal(answer().outcome, outcome);
+      assert.equal(answer().root, s.root);
+    }
+  } finally {
+    await s.host.dispose();
+  }
+});
+
 test('a text nobody changed is not written, nor asked about, whatever became of the one on disk (SA-522)', async () => {
   const s = await setup();
   const other = await makeVault();

@@ -360,7 +360,7 @@ A description is Markdown in the item's file, and there are two editors for it. 
 | Code block | **Ctrl+Alt+C** |
 
 - While you type in this editor, these keys are the editor's, not VS Code's: **Ctrl+B** makes text bold and doesn't close the side bar.
-- For a link, select its text first, or select nothing to use the address as the text. The address has to be `http`, `https` or `mailto`. A click on a link puts the cursor in it. Links open from the panel once you have saved.
+- For a link, select its text first, or select nothing to use the address as the text. The address has to be `http`, `https` or `mailto`. A pasted link with any other address comes in as plain text; one the description already has keeps its address. A click on a link puts the cursor in it. Links open from the panel once you have saved.
 - Text is bold, italic or a link, one at a time, and lists have one level.
 - Only the lines you change are changed in the file. Blank lines elsewhere stay as they were.
 - Characters that mean something in Markdown keep that meaning: `*word*` you typed is italic once it is saved.
@@ -377,6 +377,7 @@ The vault belongs to the agents, and they may write to an item while you edit it
 - If the priority or assignee changes while you choose, you are asked before it is replaced.
 - If the summary or description changes while you edit it, your draft stays, and the new text on disk is shown under the editor. **Save** then asks before it overwrites the new text. If you changed nothing yourself, **Save** writes nothing.
 - An agent's change arriving while you type never clears what you have typed. A draft also survives switching to another tab and back.
+- If you type on while your summary or description is still being saved, the editor stays open with all of your text, and says that the last part is not saved yet. **Save** again to add it.
 
 If the vault folder setting changes while one of these lists or questions is open, the edit is refused and a warning says so. Nothing is written to either vault.
 

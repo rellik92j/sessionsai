@@ -8,6 +8,18 @@ export function savedAddress(href: string): string {
 }
 
 /**
+ * Whether a pasted address may be a link: one with a scheme the panel would open. One with no scheme may not: it is a
+ * relative link on the page it was copied from, or a file name in plain text.
+ */
+export function isPastedLink(href: string): boolean {
+  try {
+    return ALLOWED_EXTERNAL_SCHEMES.has(new URL(savedAddress(href)).protocol);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * What somebody typed as a link's address, as it is saved, or undefined when the panel would not open it. An address
  * with no scheme gets https, or mailto.
  */

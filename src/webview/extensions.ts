@@ -4,6 +4,7 @@ import { Italic } from '@tiptap/extension-italic';
 import { Link } from '@tiptap/extension-link';
 import { StarterKit } from '@tiptap/starter-kit';
 import { FLAT_BLOCKS } from './flatBlocks';
+import { isPastedLink, linkAddress } from './links';
 
 // What the editor may hold: the desktop app's list (description-document.ts in todo-vault), limited to what the vault's
 // grammar has a spelling for, with one difference. Bold, italic and link exclude each other here, because the grammar
@@ -50,8 +51,16 @@ export const EXTENSIONS = [
   }),
   Bold.extend({ excludes }),
   Italic.extend({ excludes }),
-  // The page opens links itself, through the vault's own rule for what may be opened.
-  Link.extend({ excludes }).configure({ openOnClick: false, autolink: false }),
+  Link.extend({ excludes }).configure({
+    // The page opens links itself, through the vault's own rule for what may be opened.
+    openOnClick: false,
+    autolink: false,
+    // Which pasted links stay links; of the others only the text stays. One the file has already is not asked about: it
+    // comes from the grammar's blocks and not from HTML, and keeps its address whatever that is.
+    isAllowedUri: isPastedLink,
+    // An address pasted over a selection makes a link of it, and tiptap asks only this then.
+    shouldAutoLink: (address) => linkAddress(address) !== undefined,
+  }),
   ...FLAT_BLOCKS,
   // After the marks, so these commands win.
   OneMarkAtATime,

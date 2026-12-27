@@ -44,6 +44,12 @@ keeps the file's text is in [`vault-embed.md`](vault-embed.md). In the page (`me
   editors. The page also keeps the editor's document, since the Markdown would lose an empty line on a tab switch.
 - Its keys and link clicks are stopped at the editor's parent element. The e2e scenario `vault-item-description-keys`
   fails without either, so no key bindings of the extension's own were needed. Keys on macOS were not tried.
+- A save can wait up to 30 seconds for the vault's write lock, and the boxes take typing meanwhile. Each save has a number,
+  which the host sends back with the vault it was for. If the text is longer by then, the editor stays open, and the saved
+  text becomes the one the draft starts from. A hidden tab's page is gone and never hears that its save landed: its draft
+  comes back starting from the older text.
+- `isAllowedUri` in `src/webview/extensions.ts` is for pasted links only. A link the file has already comes from the
+  grammar's blocks, so it keeps an address the panel would not open. Cut and pasted, such a link becomes plain text.
 - The bar's buttons and Ctrl+K hold the selection in the editor's own state, so a redraw or the address box loses nothing.
 - ProseMirror's base styles are in `vaultItem.css`, and tiptap's `<style>` element is off, so the page's policy is as it was.
 

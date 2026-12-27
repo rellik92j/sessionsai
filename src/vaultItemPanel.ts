@@ -420,7 +420,7 @@ class ItemPanel {
     switch (msg?.type) {
       case 'saveSummary':
       case 'saveDescription':
-        await this.edit(msg.type === 'saveSummary' ? 'summary' : 'description', (edit) => this.saveText(edit, msg));
+        await this.edit(msg.type === 'saveSummary' ? 'summary' : 'description', (edit) => this.saveText(edit, msg), msg.n);
         break;
       case 'addComment':
         await this.edit('comment', (edit) => this.saveComment(edit, msg));
@@ -495,9 +495,18 @@ class ItemPanel {
 
   // ------------------------------------------------------------------ edits (SA-436)
 
-  /** Runs one edit of the panel's item, and tells the page how it ended. */
-  private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>): Promise<void> {
-    this.postEdit(op, await this.editor.edit(this.key, op, run, { focus: () => this.takeKeyboard(), pickers: this.deps.pickers }));
+  /**
+   * Runs one edit of the panel's item, and tells the page how it ended. `n` is the page's number for a save of its text.
+   * It goes back with the vault the save was for, since the page's draft can be a longer one by then, or another.
+   */
+  private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, n?: unknown): Promise<void> {
+    let root: string | undefined;
+    const began = (edit: ItemEdit) => {
+      root = edit.root;
+      return run(edit);
+    };
+    const result = await this.editor.edit(this.key, op, began, { focus: () => this.takeKeyboard(), pickers: this.deps.pickers });
+    this.postEdit(op, result, typeof n === 'number' ? { n, root } : {});
   }
 
   /**
@@ -516,9 +525,9 @@ class ItemPanel {
     }
   }
 
-  private postEdit(op: EditOp, result: Outcome): void {
+  private postEdit(op: EditOp, result: Outcome, save: { n?: number; root?: string }): void {
     if (!this.disposed) {
-      void this.panel.webview.postMessage({ type: 'editResult', op, outcome: result.outcome, ...(result.outcome === 'failed' ? { error: result.error } : {}) });
+      void this.panel.webview.postMessage({ type: 'editResult', op, ...save, outcome: result.outcome, ...(result.outcome === 'failed' ? { error: result.error } : {}) });
     }
   }
 

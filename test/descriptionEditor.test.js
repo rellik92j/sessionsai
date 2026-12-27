@@ -365,6 +365,20 @@ test('an address with a parenthesis is saved so that core reads all of it', (t) 
   assert.equal(parseDescription(text())[0].content[1].href, 'https://x.y/a(b%29c');
 });
 
+test('a link the file has already keeps its address, whatever that is', (t) => {
+  const source = 'See [notes](../a.md) and [files](ftp://example.com/f).\n- [call](tel:+123)\n\nLast';
+  const { editor, text } = open(t, source);
+  assert.equal(text(), source);
+  replace(editor, 'Last', 'The end');
+  replace(editor, 'ote', 'ew note');
+  const edited = 'See [new notes](../a.md) and [files](ftp://example.com/f).\n- [call](tel:+123)\n\nThe end';
+  assert.equal(text(), edited);
+  // And in the draft that comes back after the tab was hidden.
+  const again = openDescription(source, { doc: editor.getJSON() });
+  t.after(() => again.editor.destroy());
+  assert.equal(again.text(), edited);
+});
+
 test('a typed address is a web page or a mail address, or no link', () => {
   const cases = {
     'https://x.y/a?b=c#d': 'https://x.y/a?b=c#d',
