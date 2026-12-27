@@ -8,10 +8,14 @@ import { randomUUID } from 'crypto';
 import * as vscode from 'vscode';
 import type { PermissionPiece } from './claudeChat';
 import type { CardDiffState } from './chatView';
-import { diffFile, editedInput, proposedContent, type EditedAnswer, type Proposal } from './proposedEdit';
+import { copilotProposal, diffFile, editedInput, proposedContent, type EditedAnswer, type FileProposal, type Proposal } from './proposedEdit';
 import { openTextDiff } from './textDiff';
 
 const SCHEME = 'sessionsai-proposed';
+
+/** Between a request's id and a file's number, in the key of a diff of a request's second file or later (openCopilot). */
+const FILE_KEY = '\n#';
+const requestOf = (key: string): string => key.split(FILE_KEY)[0];
 
 /** How old an editable copy left behind by an earlier window (closed or reloaded mid-edit) is before it is deleted. */
 export const STALE_COPY_MS = 24 * 60 * 60 * 1000;
@@ -85,10 +89,16 @@ export class PermissionDiffs<Owner extends object> implements vscode.Disposable 
     }
   }
 
-  /** What the card shows of its diffs. */
+  /** What the card shows of its diffs. With several files (a Copilot CLI write), a problem names the file it is in. */
   state(owner: Owner, requestId: string): CardDiffState | undefined {
-    const d = this.cards.get(owner)?.get(requestId);
-    return d ? { editing: !!d.edit, problem: d.proposal.problem } : undefined;
+    const mine = this.cards.get(owner);
+    const d = mine?.get(requestId);
+    if (!mine || !d) {
+      return undefined;
+    }
+    const all = [...mine].filter(([key]) => requestOf(key) === requestId).map(([, one]) => one);
+    const problems = all.flatMap((one) => (one.proposal.problem ? [all.length > 1 ? `${path.basename(one.file)}: ${one.proposal.problem}` : one.proposal.problem] : []));
+    return { editing: !!d.edit, problem: problems.length ? problems.join('; ') : undefined };
   }
 
   /**
@@ -97,17 +107,46 @@ export class PermissionDiffs<Owner extends object> implements vscode.Disposable 
    * open brings it to the front, edits kept. False for a card with no diff.
    */
   async open(owner: Owner, card: PermissionPiece, file: string, edit: boolean): Promise<boolean> {
-    if (!diffFile(card.toolName, card.input)) {
+    if (card.copilot || !diffFile(card.toolName, card.input)) {
       return false;
     }
+    return this.openOne(owner, card, card.requestId, file, edit, "Claude's", (current) => proposedContent(card.toolName, card.input, current));
+  }
+
+  /**
+   * View diff on a Copilot CLI write's card (SA-390): one read-only diff for each file it changes, `resolve` making each
+   * path absolute. False for a card with none.
+   */
+  async openCopilot(owner: Owner, card: PermissionPiece, resolve: (file: string) => string): Promise<boolean> {
+    const files: readonly FileProposal[] = card.copilot?.files ?? [];
+    for (const [i, f] of files.entries()) {
+      // Answered while an earlier file's diff opened: the rest stay closed.
+      if (card.state !== 'pending') {
+        break;
+      }
+      await this.openOne(owner, card, i ? `${card.requestId}${FILE_KEY}${i}` : card.requestId, resolve(f.file), false, "Copilot's", (current) => copilotProposal(f, current));
+    }
+    return files.length > 0;
+  }
+
+  /** One diff of `card`, kept under `key`: its request id, or for a request's further files that and FILE_KEY. */
+  private async openOne(
+    owner: Owner,
+    card: PermissionPiece,
+    key: string,
+    file: string,
+    edit: boolean,
+    whose: string,
+    propose: (current: string | undefined) => Proposal | undefined,
+  ): Promise<boolean> {
     let mine = this.cards.get(owner);
-    let d = mine?.get(card.requestId);
+    let d = mine?.get(key);
     if (!d) {
       const current = await fs.readFile(file, 'utf8').then(
         (t) => t,
         () => undefined,
       );
-      const proposal = proposedContent(card.toolName, card.input, current);
+      const proposal = propose(current);
       if (!proposal) {
         return false;
       }
@@ -121,12 +160,12 @@ export class PermissionDiffs<Owner extends object> implements vscode.Disposable 
       if (!mine) {
         this.cards.set(owner, (mine = new Map()));
       }
-      mine.set(card.requestId, d);
+      mine.set(key, d);
     }
     const name = path.basename(file);
     const now = d.current === undefined ? `${name} (new file)` : `${name} (now)`;
     if (!edit) {
-      await openTextDiff(d.left, d.right, `${now} ↔ Claude's proposal`, { preview: false, viewColumn: vscode.ViewColumn.Beside });
+      await openTextDiff(d.left, d.right, `${now} ↔ ${whose} proposal`, { preview: false, viewColumn: vscode.ViewColumn.Beside });
     } else {
       if (!d.edit) {
         const copy = path.join(this.folder, randomUUID().slice(0, 8), name);
@@ -134,10 +173,10 @@ export class PermissionDiffs<Owner extends object> implements vscode.Disposable 
         await fs.writeFile(copy, d.proposal.content, 'utf8');
         d.edit = vscode.Uri.file(copy);
       }
-      await openTextDiff(d.left, d.edit, `${now} ↔ your edit of Claude's proposal`, { preview: false, viewColumn: vscode.ViewColumn.Beside });
+      await openTextDiff(d.left, d.edit, `${now} ↔ your edit of ${whose} proposal`, { preview: false, viewColumn: vscode.ViewColumn.Beside });
     }
     // Answered while the diff opened: what it opened goes too.
-    if (!this.kept(owner, card.requestId, d)) {
+    if (!this.kept(owner, key, d)) {
       await this.closeDiff(d);
     }
     return true;
@@ -161,7 +200,7 @@ export class PermissionDiffs<Owner extends object> implements vscode.Disposable 
   async settle(owner: Owner, open: ReadonlySet<string>): Promise<void> {
     const mine = this.cards.get(owner);
     for (const id of [...(mine?.keys() ?? [])]) {
-      if (!open.has(id)) {
+      if (!open.has(requestOf(id))) {
         await this.close(owner, id);
       }
     }

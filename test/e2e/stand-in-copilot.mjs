@@ -31,7 +31,15 @@
 //                  then the slow reply
 //   "todos"        two sql calls that write the session's session.db to-do list and send session.todos_changed
 //                  (SA-389, todosScript), the second held TODOS_CALL_MS before it completes; then the slow reply
+//   "change notes" --headless only (SA-390): makes stand-in-notes-<session id>.txt in the folder, then asks to edit it,
+//                  with both whole texts as Copilot CLI sends them; the file changes when it is approved; then the
+//                  slow reply
+//   "run a command"  --headless only (SA-390): asks to run COMMAND (nothing is run); then the slow reply
 //   anything else  a slow reply: REPLY_LINES lines, one every LINE_MS
+//
+// A permission request the --headless runtime sends is noted as `permission-asked`, and its answer on the `tool` note.
+// A `reject` with feedback is told as the user's and the turn goes on; one without ends the turn, as Copilot CLI
+// 1.0.123's did.
 //
 // With "until released" in the message as well, a Chat here turn's reply (the --headless runtime) holds after
 // HELD_LINES lines until <COPILOT_HOME>/e2e-release-<session id> exists or the turn is aborted, noting `reply-held` and
@@ -49,6 +57,11 @@ const HELD_LINES = 2;
 /** How long a held reply waits for its release before it goes on anyway, so a failed scenario leaves nothing held. */
 const RELEASE_MAX_MS = 90_000;
 const MODEL = 'copilot-stand-in';
+/** What the "run a command" script asks to run. */
+const COMMAND = 'echo "stand-in <command>" --the-end';
+/** The "change notes" script's file, before and after. */
+const NOTES_BEFORE = 'alpha\nhelo world\nomega\n';
+const NOTES_AFTER = 'alpha\nhello world\nomega\n';
 /** What `help config` lists under `model`. */
 const HELP_MODELS = ['e2e-model-one', 'e2e-model-two', 'e2e-refused'];
 /**
@@ -423,7 +436,8 @@ process.stdin.on('end', async () => {
  * the number in COPILOT_HOME/e2e-runtime-protocol.txt (a scenario writes it to make the chat fall back to a process per
  * message); `session.resume`, `session.create`, `session.model.switchTo`, `session.send`, `session.abort`,
  * `session.detach`, `runtime.shutdown`, and the chat's permission answers. Records go out as `session.event`
- * notifications and to the session's events.jsonl, as in prompt mode, with the same scripts ("hold", "edit").
+ * notifications and to the session's events.jsonl, as in prompt mode, with the same scripts ("hold", "edit") and
+ * the ones that ask ("change notes", "run a command").
  *
  * Notes: `runtime-start` (once per process), then per message `start` with `runtime: true` and `args` written as the
  * per-message flags the turn's requests amount to (`--resume=<id>` when the turn resumed the session, `--model=` and
@@ -498,8 +512,42 @@ async function runtimeMain() {
     new Promise((resolve) => {
       const requestId = randomUUID();
       answers.set(requestId, resolve);
+      note('permission-asked', { kind, requestId, session: sid });
       event('permission.requested', { requestId, permissionRequest: { kind, ...extra } });
+    }).then((answer) => {
+      const { kind: said, feedback } = answer;
+      event('permission.completed', { requestId: answer.requestId, toolCallId: extra.toolCallId, result: { kind: COMPLETED[said] ?? said, ...(feedback ? { feedback } : {}) } });
+      return answer;
     });
+  /** What permission.completed says of each answer. */
+  const COMPLETED = { 'approve-once': 'approved', reject: 'denied-interactively-by-user', 'user-not-available': 'denied-no-approval-rule-and-could-not-request-from-user' };
+  /**
+   * One tool call that asks first: its request and start records, the permission request, and its result. Resolves to
+   * false when the answer, or a session.abort while it waited, ended the turn.
+   */
+  const askedCall = async (interactionId, name, args, kind, request, done) => {
+    const toolCallId = `custom_call_${randomUUID().slice(0, 8)}`;
+    event('assistant.message', { messageId: randomUUID(), model: MODEL, content: '', toolRequests: [{ toolCallId, name, arguments: args, type: typeof args === 'string' ? 'custom' : 'function' }], interactionId, turnId: '0' });
+    event('tool.execution_start', { toolCallId, toolName: name, arguments: args, turnId: '0' });
+    const answer = await ask(kind, { toolCallId, ...request });
+    const allowed = answer.kind === 'approve-once';
+    const complete = (rest) => event('tool.execution_complete', { toolCallId, ...rest });
+    if (allowed) {
+      complete({ success: true, result: { content: done() } });
+    } else if (answer.kind === 'reject') {
+      // As 1.0.123 does: `denied` with feedback, and the turn goes on; `rejected` with none, and it ends.
+      const { feedback } = answer;
+      complete({ success: false, error: { message: `The user rejected this tool call.${feedback ? ` User feedback: ${feedback}` : ''}`, code: feedback ? 'denied' : 'rejected' } });
+    } else {
+      complete({ success: false, error: { message: 'Permission denied and could not request permission from user.', code: 'denied' } });
+    }
+    note('tool', { name, allowed, answer: answer.kind, feedback: answer.feedback, interactive: answer.approvedInteractively, session: sid });
+    if (aborted || (answer.kind === 'reject' && !answer.feedback)) {
+      endAborted(true);
+      return false;
+    }
+    return true;
+  };
   /**
    * Holds the reply of an "until released" turn (SA-470) until <COPILOT_HOME>/e2e-release-<session id> exists, or the
    * turn is aborted, which ends the hold at once. Noted as `reply-held`, then `reply-released` when the file was taken
@@ -575,20 +623,49 @@ async function runtimeMain() {
     event('user.message', { content: prompt, transformedContent: prompt, messageId: randomUUID(), delivery: 'idle', interactionId, turnId: '0' });
     event('assistant.turn_start', { turnId: '0', interactionId, agentMode: 'interactive' });
     if (/\bedit\b/i.test(prompt)) {
-      const toolCallId = `custom_call_${randomUUID().slice(0, 8)}`;
       const patch = '*** Begin Patch\n*** Add File: stand-in.txt\n+hi\n*** End Patch\n';
-      event('assistant.message', { messageId: randomUUID(), model: MODEL, content: '', toolRequests: [{ toolCallId, name: 'apply_patch', arguments: patch, type: 'custom' }], interactionId, turnId: '0' });
-      event('tool.execution_start', { toolCallId, toolName: 'apply_patch', arguments: patch, turnId: '0' });
-      const answer = await ask('write', { toolCallId, intention: 'Create file', fileName: path.join(process.cwd(), 'stand-in.txt'), diff: '+hi', canOfferSessionApproval: true });
-      const allowed = answer?.kind === 'approve-once';
-      event('permission.completed', { toolCallId, result: { kind: allowed ? 'approved' : 'denied-no-approval-rule-and-could-not-request-from-user' } });
-      event(
-        'tool.execution_complete',
-        allowed
-          ? { toolCallId, success: true, result: { content: 'Added 1 file(s): stand-in.txt' } }
-          : { toolCallId, success: false, error: { message: 'Permission denied and could not request permission from user.', code: 'denied' } },
-      );
-      note('tool', { name: 'apply_patch', allowed, answer: answer?.kind, session: sid });
+      const fileName = path.join(process.cwd(), 'stand-in.txt');
+      const spelled = fileName.replace(/\\/g, '/').replace(/^\//, '');
+      const request = {
+        intention: 'Create file',
+        fileName,
+        diff: `\ndiff --git a/${spelled} b/${spelled}\ncreate file mode 100644\nindex 0000000..0000000\n--- a/dev/null\n+++ b/${spelled}\ncopilot:whole-file-v1\n@@ -1,0 +1,1 @@\n+hi\n\n`,
+        newFileContents: 'hi\n',
+        canOfferSessionApproval: true,
+        fileEdits: [{ after: { path: fileName, content: 'hi\n' } }],
+      };
+      if (!(await askedCall(interactionId, 'apply_patch', patch, 'write', request, () => 'Added 1 file(s): stand-in.txt'))) {
+        return;
+      }
+    }
+    if (/\bchange notes\b/i.test(prompt)) {
+      const name = `stand-in-notes-${sid}.txt`;
+      const fileName = path.join(process.cwd(), name);
+      writeFileSync(fileName, NOTES_BEFORE);
+      // 1.0.123's diff has the whole path, with forward slashes.
+      const spelled = fileName.replace(/\\/g, '/').replace(/^\//, '');
+      const patch = `*** Begin Patch\n*** Update File: ${name}\n@@\n-helo world\n+hello world\n*** End Patch\n`;
+      const request = {
+        intention: 'Update file',
+        fileName,
+        diff: `\ndiff --git a/${spelled} b/${spelled}\nindex 0000000..0000000 100644\n--- a/${spelled}\n+++ b/${spelled}\n@@ -1,4 +1,4 @@\n alpha\n-helo world\n+hello world\n omega\n \n`,
+        newFileContents: NOTES_AFTER,
+        canOfferSessionApproval: true,
+        fileEdits: [{ before: { path: fileName, content: NOTES_BEFORE }, after: { path: fileName, content: NOTES_AFTER } }],
+      };
+      const done = () => {
+        writeFileSync(fileName, NOTES_AFTER);
+        return `Modified 1 file(s): ${name}`;
+      };
+      if (!(await askedCall(interactionId, 'apply_patch', patch, 'write', request, done))) {
+        return;
+      }
+    }
+    if (/\brun a command\b/i.test(prompt)) {
+      const request = { fullCommandText: COMMAND, intention: 'Print a line', commands: [{ identifier: 'echo', readOnly: true }], possiblePaths: [], possibleUrls: [], hasWriteFileRedirection: false, canOfferSessionApproval: true };
+      if (!(await askedCall(interactionId, 'powershell', { command: COMMAND, description: 'Print a line' }, 'shell', request, () => 'stand-in <command> --the-end'))) {
+        return;
+      }
     }
     if (/\btodos\b/i.test(prompt)) {
       await todosScript(event, path.dirname(file), interactionId, sid);
@@ -666,11 +743,16 @@ async function runtimeMain() {
         return undefined;
       case 'session.abort':
         aborted = true;
+        // A request still waiting ends with the turn.
+        for (const [requestId, resolve] of answers) {
+          answers.delete(requestId);
+          resolve({ kind: 'reject', requestId });
+        }
         return reply({ success: true });
       case 'session.permissions.handlePendingPermissionRequest': {
         const resolve = answers.get(p.requestId);
         answers.delete(p.requestId);
-        resolve?.(p.result);
+        resolve?.({ ...p.result, requestId: p.requestId });
         return reply({ success: !!resolve });
       }
       case 'session.detach':

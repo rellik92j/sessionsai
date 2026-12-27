@@ -4,7 +4,8 @@
 
 import * as path from 'path';
 import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS, ownDenyMessage, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, USER_DENY_MESSAGE } from './denyMessages';
-import { KEPT_MESSAGE, type EditedAnswer } from './proposedEdit';
+import type { SessionApproval } from './copilotRuntime';
+import { KEPT_MESSAGE, type EditedAnswer, type FileProposal } from './proposedEdit';
 import { hookRun, hookText, type HookRun, isSessionStart } from './loggedHooks';
 import { type SessionInfo, startsTurn, toolHint } from './sessionParser';
 import { splitIdeContext } from './editorContext';
@@ -1091,6 +1092,26 @@ export interface PermissionPiece {
   /** The note the user denied it with (Deny with note), which Claude got with the deny. */
   note?: string;
   expire?: boolean;
+  /**
+   * A Copilot CLI request (SA-390): `toolName` is then the tool that asked (apply_patch, powershell, …) when its call is
+   * known, and `input` the request as the runtime sent it. Its card has no Always allow and no Edit, then allow: Copilot
+   * CLI takes neither.
+   */
+  copilot?: CopilotCard;
+}
+
+/** What a Copilot CLI permission card (SA-390) knows beyond a Claude Code one. */
+export interface CopilotCard {
+  /** The request's kind: read, write, shell, mcp, custom-tool, memory, url, hook, or one not known here. */
+  kind: string;
+  /** What "Allow for this session" covers. None: no such button. */
+  session?: SessionApproval;
+  /** A write's files, each with its whole text before and after, for View diff. None when Copilot CLI sent none. */
+  files?: FileProposal[];
+  /** One of the session's subagents asks, not the main agent. */
+  subagent?: boolean;
+  /** Answered by the mode the user picked while it waited, not on the card. */
+  byMode?: string;
 }
 
 // Hook runs as the chat shows them: in loggedHooks.ts, which the transcript shares (SA-417).

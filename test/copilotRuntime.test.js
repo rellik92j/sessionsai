@@ -7,10 +7,13 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { FrameReader, frame, permissionAnswer, RUNTIME_ARGS } = require('../out/copilotRuntime');
+const { FrameReader, frame, outsidePath, permissionAnswer, RUNTIME_ARGS, sessionApproval, wireAnswer } = require('../out/copilotRuntime');
 const { CopilotChat, ABORT_WAIT_MS, KILL_WAIT_MS, RUNTIME_CLOSE_MS } = require('../out/copilotChat');
 
+const { COPILOT_DENY_FEEDBACK, ENDED_DENY_MESSAGE } = require('../out/denyMessages');
+
 const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-runtime', 'turn.json'), 'utf8'));
+const rejected = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-runtime', 'edit-rejected.json'), 'utf8'));
 
 // ---------- framing ----------
 
@@ -91,12 +94,13 @@ test('a large frame in many small chunks reads back whole', () => {
 
 // ---------- permission answers ----------
 
-test('each mode answers as its per-message flags allowed, inside the session folder only; never reject', () => {
-  const root = path.resolve('/w/proj');
-  const inFolder = (p) => {
-    const rel = path.relative(root, path.resolve(root, p));
-    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-  };
+const root = path.resolve('/w/proj');
+const inFolder = (p) => {
+  const rel = path.relative(root, path.resolve(root, p));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+};
+
+test('each mode that does not ask answers as its per-message flags allowed, inside the session folder only; never reject', () => {
   const ask = (mode, req) => permissionAnswer(mode, req, inFolder).kind;
   const read = { kind: 'read', path: path.join(root, 'notes.txt') };
   const readOut = { kind: 'read', path: path.resolve('/elsewhere/x.txt') };
@@ -115,6 +119,230 @@ test('each mode answers as its per-message flags allowed, inside the session fol
     assert.equal(ask('all', { kind }), no, String(kind));
   }
   assert.equal(ask('all', { ...read, managedApprovalRequired: true }), no);
+  // One write can change several files: one of them outside the folder is enough to decline it.
+  const twoFiles = { ...write, fileEdits: [{ after: { path: 'out.txt', content: 'a' } }, { after: { path: path.resolve('/elsewhere/b.txt'), content: 'b' } }] };
+  assert.deepEqual(['read', 'edits', 'all'].map((m) => ask(m, twoFiles)), [no, no, no]);
+});
+
+/** A diff of `file` as Copilot CLI 1.0.123 writes one: the whole path after `a/`, with forward slashes. */
+const diffOf = (file, from = file) => {
+  const spell = (p) => p.replace(/\\/g, '/').replace(/^\//, '');
+  return `\ndiff --git a/${spell(from)} b/${spell(file)}\nindex 0000000..0000000 100644\n--- a/${spell(from)}\n+++ b/${spell(file)}\n@@ -1 +1 @@\n-a\n+b\n`;
+};
+
+const insideFile = path.join(root, 'a.txt');
+const outsideFile = path.resolve('/elsewhere/old.txt').replace(/\\/g, '/');
+const bareWrite = { kind: 'write', fileName: insideFile, canOfferSessionApproval: true };
+/** `fileEdits` of a shape not known here. */
+const oddEdits = [{ after: { uri: 'a.txt' } }];
+
+for (const [what, ask] of [
+  ['a rename from outside', { diff: `diff --git a/old.txt b/a.txt\nsimilarity index 90%\nrename from ${outsideFile}\nrename to a.txt\n@@ -1 +1 @@\n-a\n+b\n` }],
+  ['a move from outside, spelled as Copilot CLI does', { diff: diffOf(insideFile, outsideFile) }],
+  ['a second file outside', { diff: diffOf(insideFile) + diffOf(outsideFile) }],
+  ['a second file outside, with fileEdits of a shape not known', { fileEdits: oddEdits, diff: diffOf(insideFile) + diffOf(outsideFile) }],
+]) {
+  test(`a write whose diff alone names a path outside the folder is not approved, now or for the session: ${what}`, () => {
+    const req = { ...bareWrite, ...ask };
+    assert.deepEqual(['read', 'edits', 'all'].map((m) => permissionAnswer(m, req, inFolder).kind), Array(3).fill('user-not-available'));
+    assert.equal(permissionAnswer('ask', req, inFolder), 'ask');
+    assert.equal(sessionApproval(req, inFolder), undefined);
+    assert.equal(outsidePath(req, inFolder)?.replace(/\\/g, '/'), outsideFile);
+  });
+}
+
+test('a write with no fileEdits is approved by a diff whose paths are all inside; one that names a file in a way not understood is not', () => {
+  const plain = { ...bareWrite, diff: diffOf(insideFile) };
+  for (const ask of [plain, { ...plain, fileEdits: oddEdits }]) {
+    assert.deepEqual(['edits', 'all'].map((m) => permissionAnswer(m, ask, inFolder).kind), ['approve-once', 'approve-once']);
+    assert.deepEqual(sessionApproval(ask, inFolder)?.keys, ['write']);
+    assert.equal(outsidePath(ask, inFolder), undefined);
+  }
+  for (const more of [{ fileEdits: oddEdits }, { fileEdits: {} }, { diff: 'moved somewhere else' }]) {
+    assert.equal(permissionAnswer('edits', { ...bareWrite, ...more }, inFolder).kind, 'user-not-available', JSON.stringify(more));
+    assert.equal(sessionApproval({ ...bareWrite, ...more }, inFolder), undefined, JSON.stringify(more));
+  }
+});
+
+/** A write as Copilot CLI 1.0.123 asks for it, from `from` to `to` (one of them missing for a new or a deleted file). */
+function writeOf(from, to) {
+  const spell = (p) => p.replace(/\\/g, '/').replace(/^\//, '');
+  const [a, b] = [spell(from ?? to), spell(to ?? from)];
+  const mode = !from ? 'create file mode 100644\nindex 0000000..0000000' : !to ? 'deleted file mode 100644\nindex 0000000..0000000' : 'index 0000000..0000000 100644';
+  const hunk = !from ? 'copilot:whole-file-v1\n@@ -1,0 +1,1 @@\n+b\n\n' : !to ? '@@ -1,1 +1,0 @@\n-a\n' : '@@ -1,1 +1,1 @@\n-a\n+b\n';
+  return {
+    kind: 'write',
+    fileName: to ?? from,
+    canOfferSessionApproval: true,
+    diff: `\ndiff --git a/${a} b/${b}\n${mode}\n--- a/${from ? a : 'dev/null'}\n+++ b/${to ? b : 'dev/null'}\n${hunk}`,
+    fileEdits: [{ ...(from ? { before: { path: from, content: 'a\n' } } : {}), ...(to ? { after: { path: to, content: 'b\n' } } : {}) }],
+  };
+}
+const without = ({ fileEdits: _, ...ask }) => ask;
+const folderOf = (p, folder) => (file) => {
+  const rel = p.relative(folder, p.resolve(folder, file));
+  return rel === '' || (!rel.startsWith('..') && !p.isAbsolute(rel));
+};
+const modes = (ask, isIn) => ['read', 'edits', 'all'].map((m) => permissionAnswer(m, ask, isIn).kind);
+const APPROVED = ['user-not-available', 'approve-once', 'approve-once'];
+const DECLINED = Array(3).fill('user-not-available');
+
+for (const [system, p, folder, elsewhere] of [
+  ['Windows', path.win32, 'C:\\work\\my proj', 'C:\\elsewhere'],
+  ['POSIX', path.posix, '/work/my proj', '/elsewhere'],
+]) {
+  const isIn = folderOf(p, folder);
+  const [one, two] = [p.join(folder, 'a.txt'), p.join(folder, 'src', 'b.txt')];
+  for (const [what, from, to] of [['a new file', undefined, one], ['an edit', one, one], ['a deletion', one, undefined], ['a move', one, two]]) {
+    test(`${what} inside the folder stays approved, with fileEdits and without (${system})`, () => {
+      const ask = writeOf(from, to);
+      for (const req of [ask, without(ask)]) {
+        assert.deepEqual(modes(req, isIn), APPROVED);
+        assert.deepEqual(sessionApproval(req, isIn)?.keys, ['write']);
+        assert.equal(outsidePath(req, isIn), undefined);
+      }
+    });
+  }
+
+  test(`a new file outside the folder, or a move to or from there, is declined, with fileEdits and without (${system})`, () => {
+    const out = p.join(elsewhere, 'a.txt');
+    for (const [from, to] of [[undefined, out], [out, one], [one, out]]) {
+      for (const req of [writeOf(from, to), without(writeOf(from, to))]) {
+        assert.deepEqual(modes(req, isIn), DECLINED, req.diff);
+        assert.equal(sessionApproval(req, isIn), undefined);
+        assert.equal(outsidePath(req, isIn)?.replace(/\\/g, '/'), out.replace(/\\/g, '/'));
+      }
+    }
+  });
+}
+
+const posixIn = folderOf(path.posix, '/w/proj');
+const headers = (from, to) => `--- a/${from}\n+++ b/${to}\n@@ -1 +1 @@\n-a\n+b\n`;
+
+test("on POSIX, headers relative to the session's folder are the file they end, not one at the root", () => {
+  const edit = { ...writeOf('/w/proj/src/a.txt', '/w/proj/src/a.txt'), diff: headers('src/a.txt', 'src/a.txt') };
+  assert.deepEqual(modes(edit, posixIn), APPROVED);
+  assert.deepEqual(modes(without(edit), posixIn), APPROVED);
+  assert.deepEqual(modes({ ...writeOf('/w/proj/old.txt', '/w/proj/a.txt'), diff: headers('old.txt', 'a.txt') }, posixIn), APPROVED);
+});
+
+test('on POSIX, a header that may name a file at the root is not taken for one in the folder', () => {
+  // The whole path is in the diff too, so the short one is /etc/x.
+  assert.equal(outsidePath({ kind: 'write', fileName: '/w/proj/etc/x', diff: headers('etc/x', 'w/proj/etc/x') }, posixIn), '/etc/x');
+  const edit = writeOf('/w/proj/a.txt', '/w/proj/a.txt');
+  for (const req of [
+    { ...without(edit), diff: headers('etc/x', 'a.txt') },
+    // Good fileEdits do not say what it is either.
+    { ...edit, diff: headers('a.txt', 'a.txt') + headers('etc/x', 'etc/x') },
+  ]) {
+    assert.deepEqual(modes(req, posixIn), DECLINED, req.diff);
+    assert.equal(sessionApproval(req, posixIn), undefined, req.diff);
+  }
+});
+
+test('beside a relative fileName, a header that may name a file at the root is declined on POSIX only', (t) => {
+  const real = Object.getOwnPropertyDescriptor(process, 'platform');
+  t.after(() => Object.defineProperty(process, 'platform', real));
+  const ask = { kind: 'write', fileName: 'a.txt', canOfferSessionApproval: true, diff: headers('a.txt', 'a.txt') };
+  const more = { ...ask, diff: ask.diff + headers('etc/x', 'etc/x') };
+  for (const [platform, answer] of [['linux', DECLINED], ['win32', APPROVED]]) {
+    Object.defineProperty(process, 'platform', { ...real, value: platform });
+    assert.deepEqual(modes(ask, posixIn), APPROVED, platform);
+    assert.deepEqual(modes(more, posixIn), answer, platform);
+    assert.equal(!!sessionApproval(more, posixIn), platform === 'win32', platform);
+  }
+});
+
+test('a "Binary files" line that names a file outside the folder declines the write', () => {
+  const ask = { ...bareWrite, diff: `${diffOf(insideFile)}Binary files a/${outsideFile} and b/${outsideFile} differ\n` };
+  assert.deepEqual(modes(ask, inFolder), DECLINED);
+  assert.equal(sessionApproval(ask, inFolder), undefined);
+  assert.equal(outsidePath(ask, inFolder), outsideFile);
+});
+
+test('Ask me approves reads in the session folder, declines a request with no kind, and asks about everything else', () => {
+  const ask = (req) => permissionAnswer('ask', req, inFolder);
+  const read = { kind: 'read', path: 'notes.txt' };
+  assert.deepEqual(ask(read), { kind: 'approve-once' });
+  for (const req of [
+    { kind: 'read', path: path.resolve('/elsewhere/x.txt') },
+    { kind: 'read' },
+    { ...read, managedApprovalRequired: true },
+    { ...read, requestSandboxBypass: true },
+    { kind: 'write', fileName: 'out.txt' },
+    { kind: 'shell', fullCommandText: 'echo hi', commands: [{ identifier: 'echo', readOnly: true }] },
+    { kind: 'mcp', serverName: 's', toolName: 't', readOnly: true },
+    { kind: 'url', url: 'https://example.com' },
+    { kind: 'hook', toolName: 'view' },
+    { kind: 'something-new' },
+  ]) {
+    assert.equal(ask(req), 'ask', JSON.stringify(req));
+  }
+  for (const kind of [undefined, '', 7]) {
+    assert.deepEqual(ask({ kind }), { kind: 'user-not-available' });
+  }
+});
+
+test('outsidePath names the first path outside the folder that a read, a write or a command reaches', () => {
+  const out = path.resolve('/elsewhere/x.txt');
+  assert.equal(outsidePath({ kind: 'read', path: 'notes.txt' }, inFolder), undefined);
+  assert.equal(outsidePath({ kind: 'read', path: out }, inFolder), out);
+  assert.equal(outsidePath({ kind: 'write', fileName: 'a.txt' }, inFolder), undefined);
+  assert.equal(outsidePath({ kind: 'write', fileName: 'a.txt', fileEdits: [{ before: { path: 'a.txt', content: '' }, after: { path: out, content: '' } }] }, inFolder), out, 'where a move ends up');
+  assert.equal(outsidePath({ kind: 'shell', possiblePaths: ['a.txt', out] }, inFolder), out);
+  assert.equal(outsidePath({ kind: 'shell' }, inFolder), undefined);
+  assert.equal(outsidePath({ kind: 'mcp', path: out }, inFolder), undefined);
+});
+
+test('Allow for this session is offered only for what is safe to stop asking about, and covers no more than it says', () => {
+  const keys = (req) => sessionApproval(req, inFolder)?.keys;
+  const out = path.resolve('/elsewhere/x.txt');
+  const write = { kind: 'write', fileName: 'out.txt', canOfferSessionApproval: true, fileEdits: [{ after: { path: 'out.txt', content: '' } }] };
+  const shell = { kind: 'shell', commands: [{ identifier: 'git' }, { identifier: 'npm' }, { identifier: 'git' }], possiblePaths: ['src'], possibleUrls: [], canOfferSessionApproval: true };
+  assert.deepEqual(keys(write), ['write']);
+  assert.deepEqual(keys(shell), ['shell:git', 'shell:npm']);
+  // The words say how much that is: the subcommand where Copilot CLI names one, else whatever the program is given.
+  const words = (...ids) => sessionApproval({ ...shell, commands: ids.map((identifier) => ({ identifier })) }, inFolder).text;
+  assert.equal(words('git status'), "anything run with git status, unless Copilot CLI spots a path outside the session's folder in it");
+  assert.match(words('git status', 'node'), /^anything run with git status or node, unless /);
+  assert.deepEqual(keys({ kind: 'mcp', serverName: 's', toolName: 't' }), ['mcp:s/t']);
+  assert.deepEqual(keys({ kind: 'custom-tool', toolName: 't' }), ['custom-tool:t']);
+  assert.deepEqual(keys({ kind: 'memory' }), ['memory']);
+  for (const req of [
+    { ...write, canOfferSessionApproval: false },
+    { ...write, canOfferSessionApproval: undefined },
+    { ...write, fileName: out },
+    { ...write, fileName: undefined },
+    { ...write, fileEdits: undefined },
+    { ...write, fileEdits: undefined, diff: '+hi' },
+    { ...write, fileEdits: [{ before: { path: 'out.txt', content: '' }, after: { path: out, content: '' } }] },
+    { ...write, managedApprovalRequired: true },
+    { ...write, requestSandboxBypass: true },
+    { ...shell, canOfferSessionApproval: undefined },
+    { ...shell, commands: [] },
+    { ...shell, commands: [{ identifier: 'git' }, {}] },
+    { ...shell, possiblePaths: [out] },
+    { ...shell, possiblePaths: undefined },
+    { ...shell, possiblePaths: null },
+    { ...shell, possibleUrls: [{ url: 'https://example.com' }] },
+    { ...shell, hasWriteFileRedirection: true },
+    { ...shell, warning: 'This deletes files.' },
+    { kind: 'mcp', serverName: 's' },
+    { kind: 'mcp', serverName: 's', toolName: 't', canOfferSessionApproval: false },
+    { kind: 'read', path: out },
+    { kind: 'url', url: 'https://example.com' },
+    { kind: 'hook', toolName: 'view' },
+    { kind: 'something-new' },
+  ]) {
+    assert.equal(keys(req), undefined, JSON.stringify(req));
+  }
+});
+
+test("a hook's own question is answered in the words Copilot CLI's terminal uses; every other kind as it is", () => {
+  assert.deepEqual(wireAnswer('hook', { kind: 'approve-once', approvedInteractively: true }), { kind: 'approved' });
+  assert.deepEqual(wireAnswer('hook', { kind: 'reject', feedback: 'no' }), { kind: 'denied-interactively-by-user', feedback: 'no' });
+  assert.deepEqual(wireAnswer('hook', { kind: 'user-not-available' }), { kind: 'user-not-available' });
+  assert.deepEqual(wireAnswer('write', { kind: 'reject', feedback: 'no' }), { kind: 'reject', feedback: 'no' });
 });
 
 // ---------- a fake runtime ----------
@@ -655,4 +883,243 @@ test('the runtime dying mid-turn ends the turn with an error; the next message s
   assert.deepEqual(procs[1].methods(), ['connect', 'session.resume', 'session.send']);
   // Window close with no turn running kills nothing it does not own, and waits for the exit.
   void KILL_WAIT_MS;
+});
+
+// ---------- approval cards (SA-390) ----------
+
+/** The fixture's turn up to and with its permission request of `kind`. */
+const upTo = (kind) => fixture.turn.slice(0, fixture.turn.findIndex((e) => e.type === 'permission.requested' && e.data.permissionRequest.kind === kind) + 1);
+const request = (requestId, permissionRequest, extra = {}) => ({ type: 'permission.requested', id: `ev-${requestId}`, data: { requestId, permissionRequest }, ...extra });
+const answersOf = (child) => child.requests.filter((m) => m.method === 'session.permissions.handlePendingPermissionRequest').map((m) => [m.params.requestId, m.params.result]);
+const cards = (chat) => chat.live.pieces.filter((p) => p.kind === 'permission');
+const waiting = (chat) => chat.live.pendingPermissions().map((c) => c.requestId);
+
+/** A chat in Ask me whose turn runs, its message taken, with nothing asked yet. */
+async function asking(extra = {}) {
+  const child = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {} });
+  const made = makeChat(child, { mode: 'ask', ...extra });
+  made.chat.send('one');
+  await settle();
+  child.event(fixture.turn.find((e) => e.type === 'user.message'));
+  return { child, ...made };
+}
+const echo = (toolCallId, identifier = 'echo') => ({ kind: 'shell', toolCallId, fullCommandText: `${identifier} hi`, commands: [{ identifier }], possiblePaths: [], possibleUrls: [], canOfferSessionApproval: true });
+const file = (toolCallId, fileName = 'out.txt') => ({ kind: 'write', toolCallId, fileName, diff: '+hi', canOfferSessionApproval: true, fileEdits: [{ after: { path: fileName, content: 'hi' } }] });
+
+test('Ask me: a read in the folder runs, a write and a command each get a card, and Allow approves that one once', async () => {
+  const { chat, child } = await asking();
+  playTurn(child, upTo('write').filter((e) => e.type !== 'user.message'));
+  await settle();
+  assert.deepEqual(answersOf(child), [['req-read', { kind: 'approve-once' }]], 'nothing is answered for the user');
+  assert.equal(chat.status.awaiting, 1);
+  const [card] = cards(chat);
+  assert.equal(card.toolName, 'apply_patch', "the card names the call's tool");
+  assert.equal(card.copilot.kind, 'write');
+  assert.equal(card.description, 'Create file');
+  assert.equal(card.blockedPath, undefined);
+  assert.equal(chat.answer('req-other', true), false, 'only the waiting card can be answered');
+  assert.equal(chat.answer('req-write', true), true);
+  assert.equal(chat.answer('req-write', true), false, 'once');
+  await settle();
+  assert.deepEqual(answersOf(child).at(-1), ['req-write', { kind: 'approve-once', approvedInteractively: true }]);
+  assert.equal(card.state, 'allowed');
+  assert.equal(chat.status.awaiting, undefined);
+  child.event(request('req-write-2', file('call-2')));
+  await settle();
+  assert.deepEqual(waiting(chat), ['req-write-2'], 'the next write asks again');
+});
+
+test('Deny tells Copilot to carry on, and a note goes instead when there is one; the call says declined with no other note', async () => {
+  for (const [note, feedback] of [
+    [undefined, COPILOT_DENY_FEEDBACK],
+    ['  Use notes.md instead.  ', 'Use notes.md instead.'],
+    ['   ', COPILOT_DENY_FEEDBACK],
+  ]) {
+    const { chat, child } = await asking();
+    playTurn(child, upTo('write').filter((e) => e.type !== 'user.message'));
+    await settle();
+    assert.ok(note === undefined ? chat.answer('req-write', false) : chat.denyWithNote('req-write', note));
+    await settle();
+    assert.deepEqual(answersOf(child).at(-1), ['req-write', { kind: 'reject', feedback }]);
+    const [card] = cards(chat);
+    assert.equal(card.state, 'denied');
+    assert.equal(card.note, note?.trim() || undefined);
+    child.event({ type: 'tool.execution_complete', id: 'rec-x', data: { toolCallId: 'call-write', success: false, error: { message: `The user rejected this tool call. User feedback: ${feedback}`, code: 'denied' } } });
+    await settle();
+    assert.equal(chat.live.pieces.find((p) => p.kind === 'tool' && p.toolUseId === 'call-write').status, 'denied');
+    assert.ok(!chat.live.pieces.some((p) => p.kind === 'notice'), 'the card says it: no "Declined" note');
+    assert.ok(chat.status.busy, 'the turn goes on');
+  }
+});
+
+test('an edit rejected with a note, in the records Copilot CLI 1.0.123 sends: declined, with no other note, and the turn asks again', async () => {
+  const { chat, child } = await asking();
+  const answered = rejected.turn.findIndex((e) => e.type === 'permission.completed');
+  playTurn(child, rejected.turn.slice(1, answered));
+  await settle();
+  const [card] = cards(chat);
+  assert.deepEqual(card.copilot.files, [{ file: 'C:\\work\\proj\\notes.txt', before: 'red\nblue\ngrey\n', after: 'red\ngreen\ngrey\n' }], 'the whole text on both sides');
+  assert.ok(chat.denyWithNote('req-1', 'Make it pink instead.'));
+  playTurn(child, rejected.turn.slice(answered));
+  await settle();
+  assert.equal(card.state, 'denied', "Copilot CLI's own word that it is settled does not change the card");
+  assert.equal(card.note, 'Make it pink instead.');
+  assert.equal(chat.live.pieces.find((p) => p.kind === 'tool' && p.toolUseId === 'call-1').status, 'denied');
+  assert.ok(!chat.live.pieces.some((p) => p.kind === 'notice'));
+  assert.ok(chat.status.busy);
+  assert.deepEqual(waiting(chat), ['req-2']);
+});
+
+test('several cards wait in order; Allow for this session answers those it covers, now and later, until the mode changes', async () => {
+  const { chat, child } = await asking();
+  child.event(request('r1', echo('c1')));
+  child.event(request('r2', echo('c2', 'git')));
+  child.event(request('r3', echo('c3')));
+  child.event(request('r3', echo('c3')));
+  await settle();
+  assert.deepEqual(waiting(chat), ['r1', 'r2', 'r3'], 'a request sent twice has one card');
+  assert.equal(chat.answer('r2', true), false, 'the oldest first');
+  assert.ok(chat.answer('r1', true, 'session'));
+  await settle();
+  assert.deepEqual(answersOf(child).map(([id, a]) => [id, a.kind]), [['r1', 'approve-once'], ['r3', 'approve-once']]);
+  assert.deepEqual(waiting(chat), ['r2'], 'git was not covered');
+  assert.ok(cards(chat).find((c) => c.requestId === 'r3').forSession);
+  child.event(request('r4', echo('c4')));
+  await settle();
+  assert.equal(answersOf(child).at(-1)[0], 'r4', 'a later echo runs without a card');
+  assert.equal(cards(chat).length, 3);
+  chat.answer('r2', false);
+  chat.setMode('read');
+  chat.setMode('ask');
+  child.event(request('r5', echo('c5')));
+  await settle();
+  assert.deepEqual(waiting(chat), ['r5'], 'a mode change ends it');
+});
+
+test('Allow for this session on a card that does not offer it allows that one call only', async () => {
+  const { chat, child } = await asking();
+  child.event(request('u1', { kind: 'url', url: 'https://example.com' }));
+  child.event(request('u2', { kind: 'url', url: 'https://example.com' }));
+  await settle();
+  assert.equal(cards(chat)[0].copilot.session, undefined);
+  assert.ok(chat.answer('u1', true, 'session'));
+  assert.deepEqual(waiting(chat), ['u2']);
+});
+
+test('a mode picked while cards wait answers them by that mode, and each says so', async () => {
+  for (const [mode, write, shell] of [
+    ['read', 'user-not-available', 'user-not-available'],
+    ['edits', 'approve-once', 'user-not-available'],
+    ['all', 'approve-once', 'approve-once'],
+  ]) {
+    const { chat, child } = await asking();
+    child.event(request('w', file('cw')));
+    child.event(request('s', echo('cs')));
+    await settle();
+    chat.setMode(mode);
+    await settle();
+    assert.deepEqual(answersOf(child), [['w', { kind: write }], ['s', { kind: shell }]], mode);
+    assert.deepEqual(cards(chat).map((c) => c.copilot.byMode), [mode, mode]);
+    assert.equal(chat.status.awaiting, undefined);
+  }
+});
+
+test('Stop, End chat and Copilot CLI exiting each close a waiting card, answering it when someone is there to hear', async () => {
+  const stop = await asking();
+  stop.child.event(request('w', file('cw')));
+  await settle();
+  stop.chat.interrupt();
+  await settle();
+  assert.ok(stop.child.methods().includes('session.abort'));
+  assert.deepEqual(answersOf(stop.child), [['w', { kind: 'reject' }]], 'a bare reject, which ends the turn');
+  stop.child.event(request('late', echo('cl')));
+  await settle();
+  assert.deepEqual(answersOf(stop.child).at(-1), ['late', { kind: 'reject' }], 'one that comes while it stops gets no card');
+  assert.equal(cards(stop.chat).length, 1);
+
+  const end = await asking();
+  end.child.event(request('w', file('cw')));
+  await settle();
+  end.chat.end();
+  await settle();
+  assert.deepEqual(answersOf(end.child), [['w', { kind: 'reject', feedback: ENDED_DENY_MESSAGE }]]);
+  end.child.event(request('late', echo('cl')));
+  await settle();
+  assert.deepEqual(answersOf(end.child).at(-1), ['late', { kind: 'user-not-available' }], 'nobody is left to ask');
+
+  const died = await asking();
+  died.child.event(request('w', file('cw')));
+  await settle();
+  died.child.emit('exit', 1, null);
+  await settle();
+  assert.deepEqual(answersOf(died.child), []);
+  assert.equal(cards(died.chat)[0].state, 'denied');
+  assert.match(cards(died.chat)[0].why, /exited/);
+  assert.equal(died.chat.status.awaiting, undefined);
+  assert.equal(died.chat.answer('w', true), false);
+});
+
+test('a request settled some other way than on its card closes the card; one a hook has settled gets none', async () => {
+  const { chat, child } = await asking();
+  child.event(request('w', file('cw')));
+  child.event({ type: 'permission.requested', id: 'h', data: { requestId: 'h', resolvedByHook: true, permissionRequest: file('ch') } });
+  await settle();
+  assert.deepEqual(waiting(chat), ['w']);
+  child.event({ type: 'permission.completed', id: 'pc', data: { requestId: 'w', result: { kind: 'approved' } } });
+  await settle();
+  assert.equal(cards(chat)[0].state, 'cancelled');
+  assert.deepEqual(answersOf(child), []);
+});
+
+test("a subagent's request and one outside the folder say so on their cards", async () => {
+  const { chat, child } = await asking();
+  const out = path.resolve('/elsewhere/x.txt');
+  child.event(request('r', { kind: 'read', path: out }, { agentId: 'agent-1' }));
+  await settle();
+  const [card] = cards(chat);
+  assert.equal(card.copilot.subagent, true);
+  assert.equal(card.blockedPath, out);
+  assert.equal(card.toolName, 'read', 'its call has no row here, so the kind names it');
+});
+
+test('an answered card leaves once the log has the result of its call, not when it has only its request', async () => {
+  const { chat, child } = await asking();
+  playTurn(child, upTo('write').filter((e) => e.type !== 'user.message'));
+  await settle();
+  chat.answer('req-write', true);
+  const lines = (events) => events.map((e) => JSON.stringify(e)).join('\n') + '\n';
+  const done = fixture.turn.find((e) => e.type === 'tool.execution_complete' && e.data.toolCallId === 'call-write');
+  child.event(done);
+  chat.live.forget(lines(upTo('write')));
+  assert.equal(cards(chat).length, 1);
+  chat.live.forget(lines([...upTo('write'), done]));
+  assert.equal(cards(chat).length, 0);
+});
+
+test('a chat that falls back to a process per message goes from Ask me to Read only, and says so once', async () => {
+  const runtime = fakeRuntime({ connect: { ok: true, protocolVersion: 5 } });
+  const turns = [];
+  const spawn = (args) => {
+    if (args[0] === '--headless') return runtime;
+    const c = new EventEmitter();
+    c.stdout = new EventEmitter();
+    c.stderr = new EventEmitter();
+    c.stdin = { write: () => true, end: () => undefined, on: () => undefined };
+    c.kill = () => undefined;
+    turns.push(args);
+    return c;
+  };
+  const { chat } = makeChat(spawn, { mode: 'ask' });
+  chat.send('hello');
+  await settle();
+  assert.equal(chat.mode, 'read');
+  assert.ok(!turns[0].some((a) => a.startsWith('--allow')), 'nothing is allowed up front');
+  const notes = () => chat.live.pieces.filter((p) => p.kind === 'notice' && /Ask me is not available/.test(p.text)).length;
+  assert.equal(notes(), 1);
+  chat.setMode('ask');
+  chat.setMode('ask');
+  assert.equal(chat.mode, 'read');
+  assert.equal(notes(), 2, 'picking it says why it did not take, once');
+  chat.setMode('edits');
+  assert.equal(chat.mode, 'edits');
 });

@@ -2323,14 +2323,14 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     assert.match(html, /GitHub Copilot CLI/);
     assert.match(html, /Create Chat Session/);
     assert.doesNotMatch(html, /data-keep-warm/);
-    // "Chat here" is offered for a Copilot CLI session too, with Copilot's own modes, read only first.
+    // "Chat here" is offered for a Copilot CLI session too, with Copilot's own modes, Ask me first.
     assert.match(html, /id="chat-live"/);
     assert.match(html, /id="chat-bar"/);
     const copilotBox = JSON.parse(/data-composer="([^"]*)"/.exec(html)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>'));
     assert.equal(copilotBox.target, 'here');
     assert.deepEqual(copilotBox.targets.map((x) => x.id).slice(0, 2), ['here', 'copilot-cli']);
-    assert.equal(copilotBox.chat.mode, 'read');
-    assert.deepEqual(copilotBox.chat.modes.map((m) => m.id), ['read', 'edits', 'all']);
+    assert.equal(copilotBox.chat.mode, 'ask');
+    assert.deepEqual(copilotBox.chat.modes.map((m) => m.id), ['ask', 'read', 'edits', 'all']);
     // A model picker (SA-334), whose list comes with the chat state, and an effort picker with Copilot CLI's levels (SA-338).
     assert.deepEqual(copilotBox.chat.models, []);
     assert.equal(copilotBox.chat.modelsFor, 'copilot');
@@ -4471,7 +4471,7 @@ process.stdin.on('end', () => {
     state.panelPosts.length = 0;
     await panel.onMessage({ command: 'chatMode', mode: 'all' });
     assert.equal(posted('chatState').at(-1).mode, 'all');
-    await panel.onMessage({ command: 'chatMode', mode: 'ask' });
+    await panel.onMessage({ command: 'chatMode', mode: 'plan' });
     assert.equal(posted('chatState').length, 1, 'a Claude Code mode is ignored');
 
     // The next message is a new process on the same session, and the log has both turns.
@@ -9271,7 +9271,7 @@ setInterval(() => {}, 1000);
     state.config.chatPermissionMode = 'plan';
     await open(`copilot-cli:${C}`);
     assert.equal(state.panels.length, 1, 'the preview tab was reused');
-    assert.equal(pageMode(preview), 'read');
+    assert.equal(pageMode(preview), 'ask');
     await open(`claude:${B}`);
     assert.equal(state.panels.length, 1, 'the preview tab was reused again');
     assert.equal(pageMode(preview), 'plan');
@@ -11242,7 +11242,7 @@ test("a setting left unset follows the user's Claude Code settings, even when VS
   }
 });
 
-test('Chat here with a Copilot CLI session ignores claudeSessions.chatPermissionMode: it starts read only', async () => {
+test('Chat here with a Copilot CLI session ignores claudeSessions.chatPermissionMode: it starts in Ask me', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-mode-'));
   const repo = path.join(root, 'repo');
   const copilotDir = path.join(root, 'copilot');
@@ -11294,7 +11294,7 @@ test('Chat here with a Copilot CLI session ignores claudeSessions.chatPermission
     const pageMode = (panel) => /&quot;chat&quot;:\{&quot;mode&quot;:&quot;(\w+)&quot;/.exec(panel.webview.html)?.[1];
     await open();
     const panel = state.panels[0];
-    assert.equal(pageMode(panel), 'read', 'the picker starts read only');
+    assert.equal(pageMode(panel), 'ask', 'the picker starts in Ask me');
     // A message with no mode from the page runs in the tab's own mode: no tool flag, and no Claude Code flag.
     await panel.onMessage({ command: 'chatSend', text: 'hello' });
     await waitFor(() => spawned.length === 1, 'Copilot CLI to start');
