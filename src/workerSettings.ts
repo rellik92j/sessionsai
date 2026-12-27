@@ -23,6 +23,9 @@ import { fitted, Misfit } from './workerSettingsShapes';
  * Claude Code drops everything it is given with `--settings` for one value of a type it doesn't accept. So each file is also
  * held against the shapes in workerSettingsShapes.ts, and one it would refuse in the repo gives only what restricts
  * (`restrictions`), while the other file is passed as if it were alone (SA-614).
+ *
+ * A rule such as `Read(/secrets/**)` counts from the session's folder in a repo's file, but from the settings file's own
+ * folder with `--settings`. So it is passed as the absolute rule for the worktree (`rooted`, SA-609).
  */
 
 type Json = Record<string, unknown>;
@@ -57,6 +60,8 @@ export interface Carried {
   stopped?: string[];
   /** The ones of `stopped` with a value Claude Code doesn't accept. */
   wrongTypes?: string[];
+  /** There are rules such as `Read(/x)`, but the worktree's folder can't be written in a rule, so they don't apply there. */
+  unrooted?: boolean;
 }
 
 export interface CarryInput {
@@ -73,6 +78,10 @@ export interface CarryInput {
   home?: string;
   /** Claude Code's config folder when it is not `~/.claude`, for the same: CLAUDE_CONFIG_DIR. */
   configDir?: string;
+  /** The worktree's root as the session's folder has it, then any other path it has, such as its real one. For `rooted`. */
+  worktree: readonly string[];
+  /** For the form of those paths. */
+  platform?: NodeJS.Platform;
 }
 
 /** Whether a repo's file may set this value; without one, it may set none. */
@@ -617,6 +626,54 @@ function misfits(file: SettingsFileName, { key, costs, rule }: Misfit, leftOut: 
   }
 }
 
+/**
+ * The folder `dir` as an absolute path in a `Read` or `Edit` rule: `//c/code/repo` for `C:\code\repo`. Undefined for one with
+ * no such form, such as a network path. A rule is a gitignore pattern, so `[`, `]`, `*` and `?` are escaped: as they are, a rule for
+ * a folder with a `[` in its name matches nothing (run).
+ */
+export function ruleFolder(dir: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  const win = platform === 'win32';
+  const [, drive, rest] = (win ? /^([a-z]):[\\/]+(.*)$/is : /^()\/(?!\/)(.*)$/s).exec(dir) ?? [];
+  if (rest === undefined) {
+    return undefined;
+  }
+  const inside = win ? rest.replace(/[\\/]+/g, '/') : rest;
+  return `//${win ? `${drive.toLowerCase()}/` : ''}${inside.replace(/\/+$/, '').replace(/[[\]*?\\]/g, '\\$&')}`;
+}
+
+/**
+ * A rule whose path starts with exactly one slash. By the docs, `Write`, `Glob` and `Grep` rules with a path never match, and
+ * `Cd` is about the user's own `/cd`. A lone `/` isn't one:
+ * what it matches in a repo's file isn't documented, and as an absolute rule it would be the whole worktree.
+ */
+const ROOTED = /^(Read|Edit)\(\/([^/].*)\)$/s;
+
+/**
+ * `settings`, a file's result from `filtered`, with each `ROOTED` rule as an absolute one for `worktree`, so that it matches
+ * what it does in the repo's own file. Every other rule stays as it is. `failed` is told when the session's folder has no form for it.
+ *
+ * With more than one path for the worktree, a `deny` or `ask` rule is given for each, since only on macOS and Linux does
+ * one written through a link apply to the real folder. An `allow` rule is given for the session's folder only: it gives access.
+ */
+function rooted(settings: Json, { worktree, platform }: CarryInput, failed: () => void): Json {
+  const folders = worktree.map((dir) => ruleFolder(dir, platform));
+  const change = (key: string, all: Array<string | undefined>) => (s: Json) =>
+    changed(s, ['permissions', key], (list) => {
+      const there = all.filter((f) => f !== undefined);
+      if (!Array.isArray(list) || !list.some((r) => typeof r === 'string' && ROOTED.test(r))) {
+        return list;
+      }
+      if (all[0] === undefined) {
+        failed();
+      }
+      return (list as unknown[]).flatMap((r) => {
+        const [, tool, rest] = (typeof r === 'string' && ROOTED.exec(r)) || [];
+        return tool && there.length ? there.map((f) => `${tool}(${f}/${rest})`) : [r];
+      });
+    });
+  return !folders.length ? settings : [change('allow', folders.slice(0, 1)), change('ask', folders), change('deny', folders)].reduce((s, f) => f(s), settings);
+}
+
 /** The value at the dotted `key`, or undefined. */
 function at(settings: Json | undefined, key: string): unknown {
   return key.split('.').reduce<unknown>((v, k) => (isObject(v) && Object.hasOwn(v, k) ? v[k] : undefined), settings);
@@ -697,6 +754,7 @@ function missing(all: Json, part: Json | undefined, prefix = ''): string[] {
  * been held against the shapes as that JSON too.
  */
 export function carriedSettings(o: CarryInput): Carried {
+  let unrooted = false;
   const read = (file: SettingsFileName, v: unknown, own: boolean) => {
     const leftOut: LeftOut[] = [];
     if (!isObject(v)) {
@@ -715,7 +773,10 @@ export function carriedSettings(o: CarryInput): Carried {
       }
       plain = { [MARKETPLACES]: marketplaces, ...others };
     }
-    const { fits, out } = filtered(file, plain, own, o, leftOut);
+    // Before the merge, so that every step after it, the last check too, has the rules as they are passed.
+    const as = filtered(file, plain, own, o, leftOut);
+    const fits = rooted(as.fits, o, () => undefined);
+    const out = rooted(as.out, o, () => (unrooted = true));
     const refused = leftOut.some((l) => l.wrongType === 'file');
     if (!refused) {
       return { leftOut, fits, out, refused };
@@ -743,7 +804,7 @@ export function carriedSettings(o: CarryInput): Carried {
   const passed = asPassed(mergeSettings(shared, local));
   const stopped = passed ? overreach(passed, asPassed(local), localMode, o) : [];
   if (!stopped.length) {
-    return { settings: passed, leftOut };
+    return { settings: passed, leftOut, ...(unrooted ? { unrooted } : {}) };
   }
   // A file Claude Code reads turns off the hooks of both.
   const files = [sharedFile, localFile];
@@ -759,7 +820,7 @@ export function carriedSettings(o: CarryInput): Carried {
   };
   fitted(passed ?? {}, wrong);
   const rest = asPassed(joined(a, b));
-  return { settings: rest && fitted(rest, wrong), leftOut, stopped: [...found], wrongTypes: [...wrongTypes] };
+  return { settings: rest && fitted(rest, wrong), leftOut, stopped: [...found], wrongTypes: [...wrongTypes], ...(unrooted ? { unrooted } : {}) };
 }
 
 /** Two files' `restrictions` as one: every list of both. Not `mergeSettings`, whose result the last check just refused. */

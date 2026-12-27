@@ -719,6 +719,30 @@ Run with Claude Code 2.1.357 on Windows on 2026-12-25 (`initialize` and `get_set
   them, so none is passed. `additionalMarketplaces` is passed as `extraKnownMarketplaces`: with one name in each file, both would
   be in the one JSON, where Claude Code ignores the first.
 
+**A rule with one leading slash is passed as an absolute one** (SA-609). `Read(/secrets/**)` counts from the session's folder in a
+repo's file, but from the settings file's own folder with `--settings`, so there it matched nothing in the worktree. `rooted`
+writes the worktree's root into it: `Read(//c/code/repo/.claude/worktrees/…/secrets/**)`. Run with real turns on 2.1.357, Windows,
+2026-12-26, in a throwaway repo:
+
+| Rule | In the repo's file, session in the repo | With `--settings`, session in the worktree |
+|---|---|---|
+| deny `Read(/x/**)`, `Edit(/x/**)` | Blocks | Does nothing |
+| ask `Read(/x/**)` | Asks | Does nothing |
+| allow `Edit(/x/**)` | Not run | Does nothing |
+| Each of them as `//c/<worktree>/x/**` | Not run | Works, in any case of the path |
+| The same, for a folder with `[` or `]` in its name | Not run | Works only with `\[` and `\]`. Spaces and `( ) { } ! # '` need nothing |
+| deny `Read(x/**)` | Not run | Blocks |
+| A hook's `if: "Read(/x/**)"` | Runs for that path only | The same, so it is passed as it is |
+| `additionalDirectories` with `../x` | Not run | Counts from the session's folder, so it is passed as it is |
+
+- Only `Read` and `Edit` rules are written anew. By the docs, `Write`, `Glob` and `Grep` rules with a path never match. A lone
+  `/` stays as it is: what it matches isn't documented, and as an absolute path it would be the whole worktree.
+- A worktree reached through a link gets `deny` and `ask` rules for both of its paths. An `allow` rule goes for the path the session
+  starts in only. By the docs, both paths have to match for it to apply, so Claude Code may still ask there (not run).
+- A network path has no form in a rule, so for a worktree on one the rules stay as they are, and the log says so.
+- Not run: the form off Windows (`//home/…`, from the docs), and `\` before `*`, `?` and `\`, which only names off Windows have.
+- Relative paths of the sandbox may have the same problem. Windows has no sandbox to run it in (SA-637).
+
 Still passed on, since whether Claude Code ignores it in a repo's file depends on the user's or the organization's other
 settings: the sandbox entries it drops under `network.strictAllowlist`, `network.allowManagedDomainsOnly` or a managed
 `allowUnsandboxedCommands: false` (`excludedCommands`, `allowedDomains`, `allowWrite`, the proxy ports and more), and

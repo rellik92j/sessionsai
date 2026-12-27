@@ -136,11 +136,12 @@ export class WorkerRepoSettings {
 
   /**
    * The record of the worker's worktree `folder` is in, or undefined; of two with one inside the other, the inner one's.
+   * `root` is its real folder.
    * `problem`: it is recorded, but its `.git` no longer leads to the recorded repo, or that is gone. Real folders are
    * compared, so a link in the worktree that leads out of it is not in it. Read from disk, with no git process, since some
    * starts can't wait for one.
    */
-  private worktreeOf(folder: string): { rec: WorkerWorktreeRecord; problem?: Problem } | undefined {
+  private worktreeOf(folder: string): { rec: WorkerWorktreeRecord; root: string; problem?: Problem } | undefined {
     const d = this.deps;
     const recs = d.records().filter(namedLikeOurs);
     const at = recs.length ? d.realFolder(folder) : undefined;
@@ -166,8 +167,8 @@ export class WorkerRepoSettings {
     }
     const [ours, theirs] = [this.commonGitDir(rec.path), this.commonGitDir(rec.repo)];
     return ours !== undefined && theirs !== undefined && samePath(ours, theirs)
-      ? { rec }
-      : { rec, problem: { of: rec.repo, why: `that folder is no longer a worktree of ${rec.repo}` } };
+      ? { rec, root }
+      : { rec, root, problem: { of: rec.repo, why: `that folder is no longer a worktree of ${rec.repo}` } };
   }
 
   /** The git folder that `dir`, a checkout, shares with the other worktrees of its repo; undefined when it can't be told. */
@@ -193,7 +194,7 @@ export class WorkerRepoSettings {
     if (!at) {
       return undefined;
     }
-    const { rec } = at;
+    const { rec, root } = at;
     if (at.problem) {
       return { rec, problems: [at.problem] };
     }
@@ -230,6 +231,8 @@ export class WorkerRepoSettings {
       trusted: d.trusted(rec.repo),
       localIsOwn: known && answer.own,
       terminal,
+      // Its root, also for a start in a folder inside it: a rule such as Read(/x) in the repo's file is meant from there.
+      worktree: samePath(root, rec.path) ? [rec.path] : isInside(folder, root) ? [root, rec.path] : [rec.path, root],
     });
     // Told by `handle`, when a process gets the rest.
     FILES.forEach((f, i) => {
@@ -241,6 +244,7 @@ export class WorkerRepoSettings {
     const line = [
       carried.leftOut.length ? `left out of the settings of ${rec.repo}: ${leftOutLine(carried.leftOut)}.` : '',
       carried.stopped ? `only the ask and deny rules, hooks and blocked paths of ${rec.repo} are passed on, since the last check found: ${carried.stopped.join(', ')}.` : '',
+      carried.unrooted ? `rules of ${rec.repo} with a path that starts with a slash, such as Read(/x), may not apply: a rule can't name the folder ${rec.path}, such as one on a network path.` : '',
     ].filter(Boolean).join(' ');
     const key = `${terminal ? 'terminal' : 'chat'}\0${normalizePath(rec.path)}`;
     if (line && line !== this.logged.get(key)) {
