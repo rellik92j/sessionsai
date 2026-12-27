@@ -48,7 +48,7 @@ async function makeVault() {
   return root;
 }
 
-async function setup(root, key = 'SA-1') {
+async function setup(root, key = 'SA-1', deps = {}) {
   root ??= await makeVault();
   ui.root = root;
   let folder = root;
@@ -60,7 +60,7 @@ async function setup(root, key = 'SA-1') {
     log: () => undefined,
     env: {},
   });
-  const panels = new VaultItemPanels({ extensionUri: { fsPath: EXT }, host, pickers: new RowPickers(ITEM_PICKER_CONTEXT), log: () => undefined, revealInOS: async () => undefined });
+  const panels = new VaultItemPanels({ extensionUri: { fsPath: EXT }, host, pickers: new RowPickers(ITEM_PICKER_CONTEXT), log: () => undefined, revealInOS: async () => undefined, ...deps });
   ui.warnings.length = 0;
   ui.ran.length = 0;
   return {
@@ -423,6 +423,88 @@ test('text started in one vault goes to another only when the user agrees, and i
     assert.deepEqual(ui.warnings, []);
   } finally {
     ui.confirm = undefined;
+    await s.host.dispose();
+  }
+});
+
+test("a save's answer has the number the page gave it, and the vault it was for (SA-522)", async () => {
+  const s = await setup();
+  try {
+    const p = await s.open();
+    for (const [msg, outcome] of [
+      [{ type: 'saveDescription', text: 'Longer', base: '', n: 7 }, 'saved'],
+      [{ type: 'saveSummary', text: 'Renamed', base: 'Synthetic item', n: 8 }, 'saved'],
+      [{ type: 'saveSummary', text: '', base: 'Renamed', n: 9 }, 'failed'],
+    ]) {
+      p.send(msg);
+      const answer = () => p.posts.find((m) => m.type === 'editResult' && m.n === msg.n);
+      await waitFor(answer, `${msg.type} ${msg.n} to be answered`);
+      assert.equal(answer().outcome, outcome);
+      assert.equal(answer().root, s.root);
+    }
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test('a text nobody changed is not written, nor asked about, whatever became of the one on disk (SA-522)', async () => {
+  const s = await setup();
+  const other = await makeVault();
+  const asked = [];
+  ui.confirm = (_action, m) => void asked.push(m);
+  try {
+    const p = await s.open();
+    const send = async (msg) => {
+      const n = p.posts.length;
+      p.send(msg);
+      await waitFor(() => p.posts.slice(n).some((m) => m.type === 'editResult'), `${msg.type} to be answered`);
+      return p.posts.slice(n).find((m) => m.type === 'editResult').outcome;
+    };
+    const base = 'Why.\n\nDone when:\n- one';
+    await byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', { description: base }));
+    const first = itemFile(s.root);
+    assert.equal(await send({ type: 'saveDescription', text: base, base }), 'saved');
+    assert.equal(itemFile(s.root), first);
+
+    await byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', { description: 'Newer', summary: 'Newer too' }));
+    const newer = itemFile(s.root);
+    assert.equal(await send({ type: 'saveDescription', text: `${base}\n`, base }), 'saved');
+    assert.equal(await send({ type: 'saveSummary', text: 'Synthetic item', base: 'Synthetic item' }), 'saved');
+    assert.equal(itemFile(s.root), newer, 'the newer text was written over');
+    assert.deepEqual(asked, []);
+    // One that was changed still asks.
+    assert.equal(await send({ type: 'saveDescription', text: `${base}\n- two`, base }), 'cancelled');
+    assert.equal(asked.length, 1);
+
+    // In another vault the text it started from says nothing about this one's item.
+    await s.switchTo(other);
+    const there = itemFile(other);
+    assert.equal(await send({ type: 'saveDescription', text: base, base }), 'cancelled');
+    assert.match(asked[1], /another vault/);
+    assert.equal(itemFile(other), there);
+  } finally {
+    ui.confirm = undefined;
+    await s.host.dispose();
+  }
+});
+
+test('the description editor last chosen is what every panel is told, and nothing else is kept (SA-522)', async () => {
+  const kept = new Map();
+  const memento = { get: (k) => kept.get(k), update: async (k, v) => void kept.set(k, v) };
+  const s = await setup(undefined, 'SA-1', { memento });
+  try {
+    const p = await s.open();
+    const told = () => p.posts.filter((m) => m.state?.kind === 'open').map((m) => m.state.descriptionEditor);
+    p.send({ type: 'ready' });
+    await waitFor(() => told().length === 1, 'the first state');
+    p.send({ type: 'descriptionEditor', editor: 'markdown' });
+    await waitFor(() => told().length === 2, 'the choice');
+    for (const editor of ['other', undefined, { markdown: 1 }]) p.send({ type: 'descriptionEditor', editor });
+    p.send({ type: 'descriptionEditor', editor: 'formatted' });
+    await waitFor(() => told().length === 3, 'the choice taken back');
+    assert.deepEqual(told(), ['formatted', 'markdown', 'formatted']);
+    assert.deepEqual([...kept], [['claudeSessions.vault.descriptionEditor', 'formatted']]);
+  } finally {
     await s.host.dispose();
   }
 });

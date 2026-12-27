@@ -47,7 +47,7 @@ Everything the extension runs is bundled into `dist/extension.js` by esbuild, ex
 | `src/usage.ts` | Tokens, API-priced cost (also by day and model), context fill and prompt-cache state |
 | `src/prices.json`, `scripts/sync-prices.mjs` | Claude API prices per model; the script refreshes them from LiteLLM's price map, and a weekly workflow opens a pull request when they change |
 | `vendor/vault/`, `scripts/sync-vault.mjs` | The agent vault's MCP server, host and rules, pre-built by todo-vault and copied from a pinned release; not bundled into `dist/extension.js` (see `docs/dev/vault-embed.md`) |
-| `src/webview/` | The formatted editor for a vault item's description, on tiptap and the vault's own grammar; no page loads it yet (see `docs/dev/vault-embed.md`) |
+| `src/webview/` | The formatted editor for a vault item's description, on tiptap and the vault's own grammar, loaded by the item panel (see `docs/dev/vault-embed.md`) |
 | `THIRD-PARTY-NOTICES.txt`, `scripts/third-party-notices.mjs` | The licences of the npm packages bundled into `dist/`, and the script that writes them |
 | `templates/agent-vault/` | The `PROTOCOL.md` a vault made with Create Agent Vault… starts with, read at run time |
 | `templates/agents/` | The orchestrator, worker and reviewer agents Add Agents to a Repo… writes, read at run time |
@@ -84,7 +84,7 @@ When an update is applied with **Restart Extensions** and the window is not relo
 
 - Only `extension`, `model`, `sidebarView`, `transcriptPanel` and `overviewPanel` import VS Code. Every other file in `src/` is unit tested from `out/` with plain Node, directly or through the files that use it.
 - `test/activation.test.js` loads the bundled extension against a fake VS Code API and drives the webviews' messages. A new runtime dependency has to survive bundling, so this test must stay green.
-- `test/descriptionEditor.test.js` runs the bundled description editor with no window. Its keys and pasting need a page, so they are not covered there.
+- `test/descriptionEditor.test.js` runs the bundled description editor with no window. Typing, clicks and pasting need a page, so the `vault-item-description-*` end-to-end scenarios cover those.
 - `test/thirdPartyNotices.test.js` fails when a package in a bundle is missing from `THIRD-PARTY-NOTICES.txt`, or the file is out of date. After adding or updating a dependency, run `npm run notices` and commit the file.
 - `test/realData.test.js` is a smoke test against your real `~/.claude/projects`. It skips itself when that folder does not exist, as in CI.
 - `test/checkPackage.test.js` and `test/syncPrices.test.js` cover the scripts of the same names.

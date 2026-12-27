@@ -402,6 +402,82 @@ button.rel:hover, button.link:hover { background: var(--vscode-list-hoverBackgro
 }
 .tool-btn:hover { color: var(--vscode-foreground); background: var(--vscode-toolbar-hoverBackground, var(--subtle-2)); }
 .desc-editor { padding: 4px 0 6px; }
+
+/* The description's two editors (SA-522): a bar over the text, which stays in view in a long one. */
+.desc-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+  background: var(--vscode-editor-background);
+}
+.desc-formats { display: flex; flex-wrap: wrap; gap: 2px; }
+/* VS Code's high-contrast themes mark a button that is on with this border, and give it no background. */
+.desc-formats .icon-btn { width: 26px; border: 1px solid transparent; font-size: 12px; }
+.desc-formats .icon-btn[aria-pressed="true"] { color: var(--vscode-inputOption-activeForeground, var(--vscode-foreground)); border-color: var(--vscode-inputOption-activeBorder, transparent); background: var(--vscode-inputOption-activeBackground, var(--subtle-2)); }
+.desc-formats .icon-btn:disabled { opacity: 0.4; cursor: default; background: transparent; }
+.desc-switch { flex: none; margin-left: auto; }
+.desc-editor:not(.is-formatted) .desc-formats, .desc-editor:not(.is-formatted) .desc-rich,
+.desc-editor.is-formatted .desc-input, .desc-editor.is-formatted .preview-head, .desc-editor.is-formatted .desc-preview { display: none; }
+.desc-why { display: flex; align-items: flex-start; gap: 5px; margin-bottom: 6px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.desc-why:empty { display: none; }
+.desc-why .codicon { flex: none; line-height: 18px; }
+.link-box { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-bottom: 6px; }
+.link-box[hidden], .link-actions [hidden] { display: none; }
+.link-input {
+  flex: 1 1 220px;
+  min-width: 0;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--vscode-input-border, var(--hairline));
+  background: var(--vscode-input-background, var(--subtle));
+  color: var(--vscode-input-foreground, var(--vscode-foreground));
+  font: inherit;
+}
+.link-input:focus { outline: none; border-color: var(--vscode-focusBorder); }
+.link-actions { display: flex; }
+.link-problem { flex-basis: 100%; font-size: 12px; color: var(--vscode-errorForeground, var(--red)); }
+.link-problem:empty { display: none; }
+
+/* What ProseMirror needs: without these it warns, and spaces are lost. tiptap would add them in a <style> element, which
+   the page's policy blocks. */
+.desc-rich .ProseMirror {
+  position: relative;
+  min-height: 160px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--vscode-input-border, var(--hairline));
+  background: var(--vscode-input-background, var(--subtle));
+  color: var(--vscode-input-foreground, var(--vscode-foreground));
+  overflow-wrap: break-word;
+  white-space: pre-wrap;
+  white-space: break-spaces;
+  font-variant-ligatures: none;
+}
+.desc-rich .ProseMirror:focus { outline: none; border-color: var(--vscode-focusBorder); }
+.desc-rich .ProseMirror pre {
+  margin: 0.7em 0 0.9em;
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--hairline);
+  background: var(--vscode-textCodeBlock-background, var(--subtle));
+  font-family: var(--mono);
+  font-size: var(--vscode-editor-font-size, 13px);
+  white-space: pre-wrap;
+}
+.desc-rich .ProseMirror pre code { padding: 0; border: none; background: transparent; font-size: inherit; }
+.desc-rich .ProseMirror li p, .desc-rich .ProseMirror blockquote p { margin: 0; }
+.desc-rich .ProseMirror a { cursor: text; }
+.desc-rich .ProseMirror-hideselection *::selection { background: transparent; }
+.desc-rich .ProseMirror-hideselection { caret-color: transparent; }
+.desc-rich .ProseMirror-selectednode { outline: 1px solid var(--vscode-focusBorder); }
+.desc-rich .ProseMirror-separator { display: inline !important; width: 0 !important; height: 0 !important; margin: 0 !important; border: none !important; }
+.desc-rich .ProseMirror-gapcursor { display: none; position: absolute; pointer-events: none; }
+.desc-rich .ProseMirror-gapcursor::after { content: ""; display: block; position: absolute; top: -2px; width: 20px; border-top: 1px solid currentColor; }
+.desc-rich .ProseMirror-focused .ProseMirror-gapcursor { display: block; }
 .preview-head, .on-disk-head {
   display: flex;
   align-items: center;

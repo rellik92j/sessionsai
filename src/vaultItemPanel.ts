@@ -70,11 +70,15 @@ const PICKERS: Record<string, PickOp> = {
   pickLabels: 'labels',
 };
 
+/** Which editor Edit opens a description in: the last one chosen in any item's panel, on this machine (SA-522). */
+export type DescriptionEditor = 'formatted' | 'markdown';
+export const DESCRIPTION_EDITOR_KEY = 'claudeSessions.vault.descriptionEditor';
+
 /** What the page is told: the item, the item gone from the vault, or the vault not open (and why). */
 export type ItemPageState =
   | Exclude<VaultPageState, { kind: 'open' }>
   /** `root` is the open vault's folder: the page keeps it with each draft, and sends it back with the text (SA-482). */
-  | { kind: 'open'; root: string; model: ItemPanelModel; commentAs: CommentAs }
+  | { kind: 'open'; root: string; model: ItemPanelModel; commentAs: CommentAs; descriptionEditor: DescriptionEditor }
   | { kind: 'gone'; key: string };
 
 export interface VaultItemPanelsDeps {
@@ -87,6 +91,8 @@ export interface VaultItemPanelsDeps {
   editor?: VaultItemEditor;
   /** What the Escape key binding of the panels' pickers goes by (SA-525). Without it a picker leaves the keyboard where VS Code puts it. */
   pickers?: EditFrom['pickers'];
+  /** Where the description editor last chosen is kept, for every item. */
+  memento?: Pick<vscode.Memento, 'get' | 'update'>;
   /** The sessions that worked on an item (SA-437); the panel has no Sessions section without it. */
   sessions?: ItemSessionsSource;
 }
@@ -114,7 +120,8 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  *
  * Edits (SA-436), through vaultItemEditor.ts: status, priority, assignee and labels by its pickers; the summary and the
  * description through the page, which sends the text and the text it started from. Every write goes to the panel's own
- * item, never to a key a message names.
+ * item, never to a key a message names. The description's formatted editor (SA-522) runs in the page, and sends Markdown
+ * like the other one.
  *
  * Comments (SA-454): the page's composer sends the body only; the panel signs it with the comment author setting,
  * never "me", and appends it through the same write path.
@@ -151,7 +158,7 @@ export class VaultItemPanels {
       existing.reveal();
       return;
     }
-    const panel = new ItemPanel(key, this.deps, this.editor, (k) => this.open(k), () => this.panels.delete(key));
+    const panel = new ItemPanel(key, this.deps, this.editor, (k) => this.open(k), () => this.refresh(), () => this.panels.delete(key));
     this.panels.set(key, panel);
   }
 
@@ -237,10 +244,12 @@ class ItemPanel {
     private readonly deps: VaultItemPanelsDeps,
     private readonly editor: VaultItemEditor,
     private readonly openItem: (key: string) => void,
+    private readonly refreshAll: () => void,
     onDispose: () => void,
   ) {
     const codicons = vscode.Uri.joinPath(deps.extensionUri, 'node_modules', '@vscode', 'codicons', 'dist');
     const media = vscode.Uri.joinPath(deps.extensionUri, 'media');
+    const bundled = vscode.Uri.joinPath(deps.extensionUri, 'dist', 'webview');
     let summary: string | undefined;
     let type: string | undefined;
     try {
@@ -252,10 +261,10 @@ class ItemPanel {
     }
     this.panel = vscode.window.createWebviewPanel('claudeSessions.vaultItem', panelTitle(key, summary), vscode.ViewColumn.Active, {
       enableScripts: true,
-      localResourceRoots: [codicons, media],
+      localResourceRoots: [codicons, media, bundled],
     });
     this.panel.iconPath = new vscode.ThemeIcon(TYPE_ICONS[type ?? ''] ?? 'note');
-    this.panel.webview.html = this.html(this.panel.webview, codicons, media);
+    this.panel.webview.html = this.html(this.panel.webview, codicons, media, bundled);
     this.panel.webview.onDidReceiveMessage((msg) => void this.onMessage(msg));
     this.panel.onDidChangeViewState(() => {
       // Hidden, the page is gone (no retainContextWhenHidden) and comes back with a new `ready`.
@@ -317,7 +326,8 @@ class ItemPanel {
             sessions: this.deps.sessions?.rows(this.key) ?? [],
             ready: host.isReady(this.key),
           });
-          state = { kind: 'open', root: host.state.root, model, commentAs: commentAsNow() };
+          const descriptionEditor = this.deps.memento?.get(DESCRIPTION_EDITOR_KEY) === 'markdown' ? 'markdown' : 'formatted';
+          state = { kind: 'open', root: host.state.root, model, commentAs: commentAsNow(), descriptionEditor };
           this.panel.title = panelTitle(this.key, item.summary);
           this.panel.iconPath = new vscode.ThemeIcon(TYPE_ICONS[item.type] ?? 'note');
         }
@@ -410,13 +420,20 @@ class ItemPanel {
     switch (msg?.type) {
       case 'saveSummary':
       case 'saveDescription':
-        await this.edit(msg.type === 'saveSummary' ? 'summary' : 'description', (edit) => this.saveText(edit, msg));
+        await this.edit(msg.type === 'saveSummary' ? 'summary' : 'description', (edit) => this.saveText(edit, msg), msg.n);
         break;
       case 'addComment':
         await this.edit('comment', (edit) => this.saveComment(edit, msg));
         break;
       case 'preview':
         this.preview(msg);
+        break;
+      case 'descriptionEditor':
+        // The page says which editor the user went over to; the other panels are told too.
+        if (msg.editor === 'formatted' || msg.editor === 'markdown') {
+          await this.deps.memento?.update(DESCRIPTION_EDITOR_KEY, msg.editor);
+          this.refreshAll();
+        }
         break;
       case 'openHistory':
         this.openHistory(msg.limit);
@@ -478,9 +495,18 @@ class ItemPanel {
 
   // ------------------------------------------------------------------ edits (SA-436)
 
-  /** Runs one edit of the panel's item, and tells the page how it ended. */
-  private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>): Promise<void> {
-    this.postEdit(op, await this.editor.edit(this.key, op, run, { focus: () => this.takeKeyboard(), pickers: this.deps.pickers }));
+  /**
+   * Runs one edit of the panel's item, and tells the page how it ended. `n` is the page's number for a save of its text.
+   * It goes back with the vault the save was for, since the page's draft can be a longer one by then, or another.
+   */
+  private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, n?: unknown): Promise<void> {
+    let root: string | undefined;
+    const began = (edit: ItemEdit) => {
+      root = edit.root;
+      return run(edit);
+    };
+    const result = await this.editor.edit(this.key, op, began, { focus: () => this.takeKeyboard(), pickers: this.deps.pickers });
+    this.postEdit(op, result, typeof n === 'number' ? { n, root } : {});
   }
 
   /**
@@ -499,9 +525,9 @@ class ItemPanel {
     }
   }
 
-  private postEdit(op: EditOp, result: Outcome): void {
+  private postEdit(op: EditOp, result: Outcome, save: { n?: number; root?: string }): void {
     if (!this.disposed) {
-      void this.panel.webview.postMessage({ type: 'editResult', op, outcome: result.outcome, ...(result.outcome === 'failed' ? { error: result.error } : {}) });
+      void this.panel.webview.postMessage({ type: 'editResult', op, ...save, outcome: result.outcome, ...(result.outcome === 'failed' ? { error: result.error } : {}) });
     }
   }
 
@@ -522,7 +548,8 @@ class ItemPanel {
 
   /**
    * A summary or description from the page. If the field changed on disk since the editor opened, or the draft was
-   * started in another vault, nothing is written without the user's Overwrite; Cancel keeps the draft in the page.
+   * started in another vault, nothing is written without the user's Overwrite; Cancel keeps the draft in the page. A
+   * text nobody changed is not written, nor asked about: over a newer one, that would put the old one back.
    */
   private async saveText(edit: ItemEdit, msg: unknown): Promise<Outcome> {
     const save = parseTextSave(msg);
@@ -540,6 +567,8 @@ class ItemPanel {
       if (!(await this.confirmVault(edit, field, msg, item))) {
         return CANCELLED;
       }
+    } else if (unchangedSince(text, base)) {
+      return SAVED;
     } else if (!unchangedSince(base, onDisk) && !(await edit.confirm(`${this.key}'s ${field} changed on disk while you were editing it.`, 'Overwrite', 'Overwrite replaces it with yours. Cancel keeps your draft open, with the new text in the panel.'))) {
       return CANCELLED;
     }
@@ -667,7 +696,7 @@ class ItemPanel {
     }
   }
 
-  private html(webview: vscode.Webview, codicons: vscode.Uri, media: vscode.Uri): string {
+  private html(webview: vscode.Webview, codicons: vscode.Uri, media: vscode.Uri, bundled: vscode.Uri): string {
     const nonce = randomBytes(16).toString('base64');
     const csp = [
       "default-src 'none'",
@@ -687,7 +716,7 @@ class ItemPanel {
 <link rel="stylesheet" href="${uri(media, 'tooltip.css')}">
 </head>
 <body class="${reduceMotionClass()}"${hoverDelayAttr()}>
-<div id="app" data-key="${this.key.replace(/[^A-Z0-9-]/gi, '')}"></div>
+<div id="app" data-key="${this.key.replace(/[^A-Z0-9-]/gi, '')}" data-description-editor="${uri(bundled, 'descriptionEditor.js')}"></div>
 <script nonce="${nonce}" src="${uri(media, 'tooltip.js')}"></script>
 <script nonce="${nonce}" src="${uri(media, 'vaultItem.js')}"></script>
 </body>

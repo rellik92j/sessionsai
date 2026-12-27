@@ -778,6 +778,7 @@ export function activate(context: vscode.ExtensionContext): void {
     host: agentVaultHost,
     editor: vaultEditor,
     pickers: vaultItemPickers,
+    memento: context.globalState,
     log: logChat,
     revealInOS,
     // Its Sessions section (SA-437): from the sessions already loaded, with no scan of its own.
