@@ -1175,9 +1175,9 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.equal(state.shownDocuments?.length ?? 0, 0, 'no editor was opened');
     const panelHtml = panel.webview.html;
     const panelCsp = /http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(panelHtml)?.[1] ?? '';
-    assert.match(panelCsp, /default-src 'none'/);
-    assert.match(panelCsp, /script-src 'nonce-/);
-    assert.doesNotMatch(panelCsp, /img-src/);
+    // The whole policy: the formatted description editor (SA-522) must not loosen it.
+    assert.match(panelCsp, /^default-src 'none'; style-src [^;' ]+; font-src [^;' ]+; script-src 'nonce-[A-Za-z0-9+/=]+'$/);
+    assert.match(panelHtml, /data-description-editor="[^"]*dist[^"]*webview[^"]*descriptionEditor\.js"/);
     assert.doesNotMatch(panelHtml, /unsafe-inline/);
     assert.match(panelHtml, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultItem\.js"/);
     assert.match(panelHtml, /<body class="reduce-motion-[a-z]+"/);

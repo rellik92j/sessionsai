@@ -65,19 +65,24 @@ from the `.vsix`, or if a type file would ship.
 ## `rules.cjs` in the description editor
 
 `src/webview/descriptionEditor.ts` is a formatted (tiptap) editor for an item's description, bundled for a page as
-`dist/webview/descriptionEditor.js`. No page loads it yet. It has the grammar and the mapping to the editor's document
-from `rules.cjs`, which is bundled into it, so a new release changes this editor too.
+`dist/webview/descriptionEditor.js`. The item panel's page (`media/vaultItem.js`) loads it the first time a description
+is edited as formatted text. It has the grammar and the mapping to the editor's document from `rules.cjs`, which is
+bundled into it, so a new release changes this editor too.
 
 - **`openDescription(source, options)`** gives `{ editor, text }`, or `{ reason }` when the text has to be edited as
   Markdown. It opens a text only if core writes it back with the same lines, blank ones apart. That is checked on the
-  text, and again on the loaded editor before it is put in the page. A table or a rule doesn't open either: core keeps
-  their lines, but the editor would show the characters.
+  text, and again on the loaded editor before it is put in the page. A table, a rule or an underlined heading doesn't
+  open either: core keeps their lines, but the editor would show the characters. `options.doc` is the document of an
+  earlier editor on the same `source`, to go on from.
 - **`text()`** is the Markdown to save. With no edit it is `source` itself. After one, `src/webview/keepSpacing.ts` puts
   the file's own blank lines back wherever the lines around them are unchanged. If core would read the result
   differently from the editor's own text, only the blank lines away from the change are put back, and if that still
   differs, none are.
 - **Why blank lines are kept:** core writes one between blocks, and `Done when:` usually has its list on the next line.
   Of the 809 descriptions in the vault SessionsAI is planned in, 4 come back from core exactly and 731 open this way.
+- **`isEditorKey(event)`** says which keys the page has to stop at the editor. VS Code's script in a webview listens on
+  the window and passes every key on to its key bindings, even one the page has used, so without that Ctrl+B also
+  toggles the side bar and Ctrl+Z undoes twice. It opens a clicked link in the same way, so the page stops those clicks.
 - **One mark at a time.** Bold, italic and link exclude each other, since the grammar can't nest them. Use the editor's
   commands, not `editor.can()`: it says no to a mark that would take another's place.
 

@@ -37,6 +37,16 @@ it, but following one card would move every other column, so a redraw of the car
 their card back into view instead (`renderForUser` and `setLayout` in `media/vaultTab.js`). A card's height comes from how
 many lines it has, never from its text, so cards that `content-visibility` skips still have their real height.
 
+**The formatted description editor (SA-522).** Section 5.4's tiptap, bundled apart and loaded on the first Edit; how it
+keeps the file's text is in [`vault-embed.md`](vault-embed.md). In the page (`media/vaultItem.js`):
+
+- The page still sends the host Markdown, so the checks for a change on disk and for another vault are the same for both
+  editors. The page also keeps the editor's document, since the Markdown would lose an empty line on a tab switch.
+- Its keys and link clicks are stopped at the editor's parent element. The e2e scenario `vault-item-description-keys`
+  fails without either, so no key bindings of the extension's own were needed. Keys on macOS were not tried.
+- The bar's buttons and Ctrl+K hold the selection in the editor's own state, so a redraw or the address box loses nothing.
+- ProseMirror's base styles are in `vaultItem.css`, and tiptap's `<style>` element is off, so the page's policy is as it was.
+
 **Editing from a row or card (SA-498).** The pickers and their checks are in `src/vaultItemEditor.ts`, used by the item panel,
 the tab and the sidebar view; an item has one edit running at a time across them. The menu is VS Code's own (`webview/context`), so its look,
 keyboard and screen reader support come with it. Each row and card names its item in `data-vscode-context`, and the list

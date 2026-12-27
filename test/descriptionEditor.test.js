@@ -8,7 +8,7 @@ const vm = require('node:vm');
 
 const BUNDLE = path.join(__dirname, '..', 'dist', 'webview', 'descriptionEditor.js');
 vm.runInThisContext(fs.readFileSync(BUNDLE, 'utf8'), { filename: BUNDLE });
-const { openDescription, whyNotFormatted } = globalThis.sessionsaiDescriptionEditor;
+const { openDescription, whyNotFormatted, linkAddress, isEditorKey } = globalThis.sessionsaiDescriptionEditor;
 const { isLosslessDescription, parseDescription } = require('../vendor/vault/rules.cjs');
 
 /** Opens a description that is expected to open. */
@@ -259,10 +259,28 @@ test('a table or a rule does not open, since the editor would show its character
   assert.equal(refused('- a\n\n\n---\nb'), "Line 4 is a horizontal rule, which the formatted editor can't show.");
 });
 
+test('the unusual ways to write a table, a rule or a heading do not open either', () => {
+  const cases = {
+    'a |\n-- |\n1 |': 'Line 2 is part of a table',
+    'x\n\n> | a | b |\n> |---|:-:|\n> | 1 | 2 |': 'Line 4 is part of a table',
+    '- - -': 'Line 1 is a horizontal rule',
+    '- a\n- ---': 'Line 2 is a horizontal rule',
+    '> a\n> \n> ---': 'Line 3 is a horizontal rule',
+    'a\n===': "Line 2 is a heading's underline",
+    'x\n\na\n---\nb': "Line 4 is a heading's underline",
+    '> a\n> ==': "Line 2 is a heading's underline",
+  };
+  for (const [source, reason] of Object.entries(cases)) assert.equal(refused(source), `${reason}, which the formatted editor can't show.`);
+});
+
 test('the same characters in a code block, or a pipe in a sentence, do open', (t) => {
-  for (const source of ['```\n---\n| --- | --- |\n```', 'a | b\n-- c', 'use `--a|--b`\n- x']) {
+  for (const source of ['```\n---\n| --- | --- |\n```', 'a | b\n-- c', 'use `--a|--b`\n- x', '===\na', '-- |', '- a\n- -', '> a\n> | b |']) {
     assert.equal(open(t, source).text(), source);
   }
+});
+
+test('the check for tables and rules takes no time on a very long line', { timeout: 20_000 }, () => {
+  for (const line of [`-${' '.repeat(50_000)}x`, `|-${' '.repeat(50_000)}x`, `${'- '.repeat(25_000)}x`, `${'-|'.repeat(25_000)}x`]) whyNotFormatted(`a\n${line}`);
 });
 
 // The grammar holds each of these, so only the loaded editor can say no.
@@ -338,6 +356,71 @@ test('a mark over a mixed selection leaves one mark on every word', (t) => {
   editor.commands.toggleBold();
   // Code keeps its text and takes no other mark.
   assert.equal(text(), '**a b c** `d` **e**');
+});
+
+test('an address with a parenthesis is saved so that core reads all of it', (t) => {
+  const { editor, text } = open(t, 'a word\n- [old](https://x.y/a(b)');
+  editor.chain().setTextSelection(find(editor, 'word')).setLink({ href: 'https://x.y/a(b)c' }).run();
+  assert.equal(text(), 'a [word](https://x.y/a(b%29c)\n- [old](https://x.y/a(b)');
+  assert.equal(parseDescription(text())[0].content[1].href, 'https://x.y/a(b%29c');
+});
+
+test('a typed address is a web page or a mail address, or no link', () => {
+  const cases = {
+    'https://x.y/a?b=c#d': 'https://x.y/a?b=c#d',
+    ' example.com/a b) ': 'https://example.com/a%20b%29',
+    'localhost:3000/x': 'https://localhost:3000/x',
+    'http://localhost': 'http://localhost',
+    'someone@example.com': 'mailto:someone@example.com',
+    'MAILTO:someone@example.com': 'MAILTO:someone@example.com',
+  };
+  for (const [typed, href] of Object.entries(cases)) assert.equal(linkAddress(typed), href);
+  for (const typed of ['', 'word', '../a.md', 'C:\\a', 'https://', 'ftp://x.y', 'file:///c:/a', 'command:x', 'javascript:alert(1)']) assert.equal(linkAddress(typed), undefined, typed);
+});
+
+/** A key as the page's keydown event has it, from `Ctrl+Shift+B`. */
+function key(combo, over = {}) {
+  const parts = combo.split('+');
+  const k = parts.at(-1);
+  return { key: k, keyCode: k.charCodeAt(0), ctrlKey: parts.includes('Ctrl'), metaKey: parts.includes('Cmd'), altKey: parts.includes('Alt'), shiftKey: parts.includes('Shift'), getModifierState: () => false, ...over };
+}
+
+test('the editor keeps its formatting keys, and leaves the rest to VS Code', () => {
+  const own = ['B', 'I', 'E', 'K', 'U', 'Z', 'Y', 'A', 'Shift+B', 'Shift+7', 'Shift+8', 'Shift+Z', 'Alt+C', 'Alt+0', 'Alt+2', 'Alt+6'];
+  for (const k of own) {
+    assert.equal(isEditorKey(key(`Ctrl+${k}`), false), true, k);
+    assert.equal(isEditorKey(key(`Cmd+${k}`), true), true, k);
+    // Ctrl+B on macOS moves the caret.
+    assert.equal(isEditorKey(key(`Ctrl+${k}`), true), false, k);
+    assert.equal(isEditorKey(key(k), false), false, k);
+  }
+  // Copy, cut and paste above all: VS Code does them for the page.
+  for (const k of ['C', 'X', 'V', 'P', 'S', 'F', 'W', 'Shift+P', 'Shift+E', 'Alt+B', 'Alt+7']) assert.equal(isEditorKey(key(`Ctrl+${k}`), false), false, k);
+  assert.equal(isEditorKey(key('Ctrl+Enter', { key: 'Enter', keyCode: 13 }), false), true);
+  // A keyboard that types other letters, and AltGr, which types a character.
+  assert.equal(isEditorKey(key('Ctrl+B', { key: 'и' }), false), true);
+  assert.equal(isEditorKey(key('Ctrl+Alt+0', { key: '}', getModifierState: (m) => m === 'AltGraph' }), false), false);
+});
+
+test('an editor goes on from the document another one was left with', (t) => {
+  const first = open(t, DESCRIPTION);
+  replace(first.editor, 'slow', 'slow *');
+  first.editor.commands.insertContentAt(0, { type: 'paragraph' });
+  const doc = JSON.parse(JSON.stringify(first.editor.getJSON()));
+  let updates = 0;
+  const next = openDescription(DESCRIPTION, { doc, onUpdate: () => updates++ });
+  t.after(() => next.editor.destroy());
+  assert.deepEqual(next.editor.getJSON(), first.editor.getJSON());
+  assert.equal(next.text(), first.text());
+  assert.equal(updates, 0);
+  // The lines nobody changed still have the file's own spacing.
+  assert.ok(next.text().endsWith(DESCRIPTION.slice(DESCRIPTION.indexOf('Done when:'))));
+});
+
+test('a document this editor has no place for is refused, not shown in part', () => {
+  for (const doc of [{ type: 'doc', content: [{ type: 'table' }] }, { type: 'doc', content: [{ type: 'bulletList' }] }, { nothing: 1 }]) {
+    assert.match(openDescription('a', { doc }).reason, /another version/);
+  }
 });
 
 const LIST = '- first\n- second\n- third';

@@ -337,12 +337,37 @@ You can change an item from its panel, and its status, priority, assignee and la
 - **Assignee:** click the assignee chip, or **Assign…** when there is none. Pick **Unassigned**, a name already used in the vault, or **Someone else…** to type one. Replacing an assignee asks first, since an agent finds its work by its own name.
 - **Labels:** click a label chip, or **Labels…** / **Add label…**. Tick the labels the item should have, and tick **New label…** to type one. A label has at most 60 characters and no comma.
 - **Summary:** double-click it, or click the pencil beside it. **Enter** saves, **Escape** cancels.
-- **Description:** click **Edit** in the Description section. You edit the Markdown text, with a preview under it. **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
+- **Description:** click **Edit** in the Description section. You edit it as [formatted text or as Markdown](#editing-a-description). **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
 - **Comment:** type in the box at the end of the Comments section and click **Comment as user** (or press **Ctrl+Enter**). A comment can't be edited or removed afterwards, by you or by an agent.
 
 If the vault refuses a change, the panel shows the vault's reason.
 
 When a list or question closes, the keyboard is back on the field you opened it from, or in the text you were typing. If you removed the label you opened the list from, it goes to **Labels…** or **Add label…**.
+
+### Editing a description
+
+A description is Markdown in the item's file, and there are two editors for it. The button at the right, **Markdown** or **Formatted**, goes over to the other one and takes your text along. The panels remember the one you last chose, for every item.
+
+**The formatted editor** shows the text as the panel does. Use the buttons above it, or these keys (**Cmd** and **Option** instead of **Ctrl** and **Alt** on macOS):
+
+| Format | Key |
+|---|---|
+| Bold, italic, inline code | **Ctrl+B**, **Ctrl+I**, **Ctrl+E** |
+| Link | **Ctrl+K** |
+| Heading 1 to 6, plain text | **Ctrl+Alt+1** to **6**, **Ctrl+Alt+0** |
+| Bulleted list, numbered list | **Ctrl+Shift+8**, **Ctrl+Shift+7** |
+| Quote | **Ctrl+Shift+B** |
+| Code block | **Ctrl+Alt+C** |
+
+- While you type in this editor, these keys are the editor's, not VS Code's: **Ctrl+B** makes text bold and doesn't close the side bar.
+- For a link, select its text first, or select nothing to use the address as the text. The address has to be `http`, `https` or `mailto`. A click on a link puts the cursor in it. Links open from the panel once you have saved.
+- Text is bold, italic or a link, one at a time, and lists have one level.
+- Only the lines you change are changed in the file. Blank lines elsewhere stay as they were.
+- Characters that mean something in Markdown keep that meaning: `*word*` you typed is italic once it is saved.
+
+**The Markdown editor** has the text itself, with a preview under it.
+
+Some descriptions only open as Markdown, because the formatted editor would change them or can't show them: those with a nested list, a table or a horizontal rule, for example. The panel then names the first line that is in the way. Change it, and **Formatted** opens the text.
 
 ### When an agent changes the item at the same time
 
@@ -350,7 +375,7 @@ The vault belongs to the agents, and they may write to an item while you edit it
 
 - If the item's status changes while the status list is open, nothing is written, and the list opens again with the moves from the new status.
 - If the priority or assignee changes while you choose, you are asked before it is replaced.
-- If the summary or description changes while you edit it, your draft stays, and the new text on disk is shown under the editor. **Save** then asks before it overwrites the new text.
+- If the summary or description changes while you edit it, your draft stays, and the new text on disk is shown under the editor. **Save** then asks before it overwrites the new text. If you changed nothing yourself, **Save** writes nothing.
 - An agent's change arriving while you type never clears what you have typed. A draft also survives switching to another tab and back.
 
 If the vault folder setting changes while one of these lists or questions is open, the edit is refused and a warning says so. Nothing is written to either vault.
