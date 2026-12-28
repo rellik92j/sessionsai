@@ -3010,7 +3010,43 @@ const TERMINAL_ROUND_TRIP_SCENARIOS = [
   },
 ];
 
+/**
+ * SA-634: a long path with no spaces wraps inside the chat's red error box, and neither the box nor the page scrolls
+ * sideways. The path's error needs the real CLI lookup, which the stand-ins skip, so its text goes into an error box the
+ * tab already shows, and is measured in the same call, before the page can draw the box again.
+ */
+async function assertLongPathWraps(ctx) {
+  await waitInTranscript(ctx, '#chat-live .chat-notice.error', 'the error box', 15_000);
+  const m = await (await transcript(ctx)).$eval('#chat-live .chat-notice.error', (box) => {
+    const text = box.querySelector('span');
+    const path = `C:\\${'alongfoldernamewithnospacesorhyphens\\'.repeat(40)}copilot.exe`;
+    text.textContent = `Chat here needs the GitHub Copilot CLI executable itself, but claudeSessions.copilotCommand is "${path}".`;
+    const outer = box.getBoundingClientRect();
+    const inner = text.getBoundingClientRect();
+    const sideways = [];
+    for (let el = box; el; el = el.parentElement) {
+      if (el.scrollWidth > el.clientWidth + 1) sideways.push(`${el.tagName}.${el.className} ${el.scrollWidth}>${el.clientWidth}`);
+    }
+    return { sideways, spill: Math.round(inner.right - outer.right), height: Math.round(inner.height) };
+  });
+  assert(!m.sideways.length && m.spill <= 0 && m.height > 30, `the long path does not wrap in the error box: ${JSON.stringify(m)}`);
+}
+
 const COPILOT_SCENARIOS = [
+  {
+    name: 'copilot-error-box-wraps',
+    source: COPILOT,
+    prompt: 'E2E Copilot a long path wraps in the error box',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Tell me twelve lines.');
+      const start = await waitEvent(ctx.s, ctx.id, 'start');
+      await midReply(ctx);
+      process.kill(start.pid);
+      await assertLongPathWraps(ctx);
+    },
+  },
   {
     name: 'copilot-stream',
     source: COPILOT,
@@ -10680,6 +10716,18 @@ const SCENARIOS = [
           }),
         { model: 'haiku', effortLevel: 'medium' },
       );
+    },
+  },
+  {
+    name: 'claude-error-box-wraps',
+    prompt: 'E2E a long path wraps in the error box',
+    async run(ctx) {
+      await chatHere(await openTranscript(ctx));
+      await send(await transcript(ctx), 'Tell me twelve lines, slowly.');
+      const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+      await waitInTranscript(ctx, '#chat-live .assistant.chat-pending', 'the reply to stream', 15_000);
+      process.kill(start.pid);
+      await assertLongPathWraps(ctx);
     },
   },
   {
