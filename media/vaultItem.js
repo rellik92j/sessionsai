@@ -1052,7 +1052,7 @@
     }
     const action = e.target.closest('[data-action]');
     if (action) {
-      vscode.postMessage({ type: action.dataset.action });
+      vscode.postMessage({ type: action.dataset.action, root: state?.root });
       return;
     }
     const copyCode = e.target.closest('.copy-code');

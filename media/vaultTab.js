@@ -54,6 +54,8 @@
   let current = saved.current || null;
   let focused = !!saved.focused;
   let state = null;
+  /** The vault the rows on the page are of: `state` can be another's while its order is on the way. */
+  let drawnRoot;
   /** key -> row, of `state`'s model. */
   let rows = new Map();
   /** The cards as last drawn (`R.visibleBoard`), which the arrow keys go by. */
@@ -455,6 +457,7 @@
     }
     const model = state.model;
     $list.dataset.vscodeContext = M.listContext(state.root);
+    drawnRoot = state.root;
     P.drawProjects($projects, model.projects, projects);
     drawTypes(model.types);
     drawReporters(model.reporters);
@@ -704,7 +707,7 @@
     const sort = e.target.closest('[data-sort]');
     if (sort) return arrange({ ...view, sort: R.nextSort(view.sort, sort.dataset.sort, view.group) });
     const start = e.target.closest('[data-start]');
-    if (start) return vscode.postMessage({ type: 'startWorker', key: start.dataset.start });
+    if (start) return vscode.postMessage({ type: 'startWorker', key: start.dataset.start, root: drawnRoot });
     const row = e.target.closest(`${ROW}, ${HEADING}`);
     if (!row) return;
     if (e.target.closest('[data-twist]')) setOpen(row, row.getAttribute('aria-expanded') !== 'true');

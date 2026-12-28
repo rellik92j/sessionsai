@@ -1263,6 +1263,8 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const added: string[] = [];
     let messageFile: string | undefined;
+    // Before anything waits, so a folder set meanwhile is not the one a worker started on this one's item gets (SA-556).
+    const vaultArgs = await vaultTerminalArgs(command, start.resumes);
     // For a message no terminal opened to read: its folder is this start's own (mkdtemp).
     const dropMessageFile = async () => {
       if (messageFile) {
@@ -1289,7 +1291,6 @@ export function activate(context: vscode.ExtensionContext): void {
         message = `My ${start.resumes ? 'next' : 'first'} message is in ${messageFile}. Read it and do what it asks.`;
       }
     }
-    const vaultArgs = await vaultTerminalArgs(command, start.resumes);
     const folder = command.cwd ?? start.cwd;
     // A session continued has waited for this before its checks (askRepoFirst). Nothing else can have a new one.
     const asked = start.resumes ? undefined : workerSettings.prepare(folder);
@@ -1496,10 +1497,12 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   /**
-   * Start a Worker on Vault Item…: a key from a row or a panel, or with none, one picked from the ready set. The vault
-   * is held for the whole start, so the item can be read fresh at each step even with the view collapsed.
+   * Start a Worker on Vault Item…: a key from a row or a panel, or with none, one picked from the ready set. `shownFrom`
+   * is the folder of the vault that row or panel was drawn from, as the picker's list is of the one open now: another
+   * vault may be open by the time the item is clicked, with an item of the same key (SA-556). The vault is held for the
+   * whole start, so the item can be read fresh at each step even with the view collapsed.
    */
-  const startWorker = async (arg: unknown): Promise<void> => {
+  const startWorker = async (arg: unknown, shownFrom: unknown): Promise<void> => {
     const hold = workerHost.acquire();
     try {
       const state = await workerHost.whenSettled();
@@ -1509,7 +1512,10 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       let key = typeof arg === 'string' && arg ? (parseItemKey(arg) ?? arg) : undefined;
+      // A key alone, from a keybinding say, is an item of the vault open now.
+      let from = typeof shownFrom === 'string' ? shownFrom : undefined;
       if (!key) {
+        from = state.root;
         const ready = workerHost.ready();
         if (!ready.length) {
           void vscode.window.showInformationMessage('Nothing in the agent vault is ready to pick up.');
@@ -1522,13 +1528,13 @@ export function activate(context: vscode.ExtensionContext): void {
         key = picked?.key;
       }
       if (key) {
-        await workers.start(key);
+        await workers.start(key, from);
       }
     } finally {
       hold.dispose();
     }
   };
-  context.subscriptions.push(vscode.commands.registerCommand(START_WORKER_COMMAND, (key: unknown) => startWorker(key)));
+  context.subscriptions.push(vscode.commands.registerCommand(START_WORKER_COMMAND, (key: unknown, shownFrom: unknown) => startWorker(key, shownFrom)));
 
   /**
    * Resumes a CLI session with `message` as its next prompt, sent at once. Claude Code runs as the terminal's own
