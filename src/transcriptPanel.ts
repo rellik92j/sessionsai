@@ -195,6 +195,8 @@ interface TranscriptTab {
   /** Search words to highlight, from the search that opened it. */
   highlight: string[];
   preview: boolean;
+  /** While openNew sends its first message: the agent vault server the process it starts gets, or none (SA-556). */
+  firstVault?: { server: ReturnType<VaultServerHooks['inline']> };
   /** What the session did, as last rendered; the side panel's file actions look up edits here. */
   insights?: SessionInsights;
   /**
@@ -987,7 +989,7 @@ function copilotDbTodos(session: SessionInfo, run: unknown): Todo[] | undefined 
 /**
  * The mode a new chat starts in: for Claude Code, the `claudeSessions.chatPermissionMode` setting (FOLLOW_CLAUDE_CODE,
  * Claude Code's own settings, unless it names a mode), read as the tab opens or switches to the session; for Copilot
- * CLI, which cannot ask, read only. Only a value the user set counts, never the default VS Code has registered, which
+ * CLI, Ask me (SA-390). Only a value the user set counts, never the default VS Code has registered, which
  * can be an earlier version's (userSetValue).
  */
 const defaultChatMode = (session: SessionInfo): string => {
@@ -1047,6 +1049,8 @@ export interface TranscriptVaultHooks {
   chip(session: SessionInfo, run?: string): SessionChip | undefined;
   /** An item's latest HANDOFF. */
   handoff(key: string): LatestHandoff | undefined;
+  /** Opens a link in an item's Markdown by the item panel's rule, or says why not (SA-641). */
+  openHref(key: string, href: string): Promise<void>;
   /** The items, or the vault, changed. */
   onDidChange(listener: () => void): { dispose(): void };
 }
@@ -2592,6 +2596,9 @@ export class TranscriptPanels {
     name?: string,
     source: 'claude' | 'copilot-cli' = 'claude',
   ): Promise<'sent' | 'unsent' | 'closed'> {
+    // Read before anything waits: a worker's message is for the vault set now, and by the time its process starts the
+    // setting may name another one (SA-556).
+    const given = first !== undefined && source === 'claude' ? { server: this.hooks.vaultServer?.inline() } : undefined;
     const tab = this.create({ ...draftSession(cwd, undefined, source), agent, ...(name ? { title: name } : {}) }, [], false);
     tab.draft = { cwd, agent, ...(oneClick ? { oneClick } : {}), ...(name ? { name } : {}) };
     await this.render(tab);
@@ -2600,8 +2607,14 @@ export class TranscriptPanels {
     }
     // Nobody picked Chat here in a message box for this one, so the boxes' remembered target is left as it was.
     const message = { text: first };
-    if (!tab.disposed && (await this.chatSend(tab, message, undefined, undefined, false))) {
-      return 'sent';
+    tab.firstVault = given;
+    try {
+      if (!tab.disposed && (await this.chatSend(tab, message, undefined, undefined, false))) {
+        return 'sent';
+      }
+    } finally {
+      // With no process started, the next message's reads the setting again.
+      tab.firstVault = undefined;
     }
     if (tab.disposed) {
       return 'closed';
@@ -2826,6 +2839,14 @@ export class TranscriptPanels {
         case 'openVaultItem':
           this.openVaultItem(tab, msg.arg);
           break;
+        case 'openVaultHref': {
+          // Only the first item's HANDOFF is drawn, so a link is that item's.
+          const key = tab.vaultDrawn?.keys[0];
+          if (key && typeof msg.arg === 'string') {
+            await this.hooks.vaultLinks?.openHref(key, msg.arg);
+          }
+          break;
+        }
         case 'pickVaultItem':
           void vscode.commands.executeCommand(SESSION_VAULT_ITEM_COMMAND, tab.session, 'pick');
           break;
@@ -3259,6 +3280,10 @@ export class TranscriptPanels {
       tab.chatModePicked = true;
       tab.chatFollows = false;
     }
+    if (!tab.chat?.active) {
+      // Before anything waits: no other session takes the tab over, so the checks and the start are for this one (SA-619).
+      this.keepTab(tab);
+    }
     // In a worker's worktree git is asked first (SA-604), so nothing new waits between the checks below and the start.
     const asked = tab.chat?.active || tab.waiting ? undefined : this.askRepoFirst(tab);
     if (asked) {
@@ -3299,7 +3324,7 @@ export class TranscriptPanels {
       let ok: boolean;
       do {
         ok = (!waits || tab.waiting === texts) && !tab.disposed && (await this.mayStartChat(tab));
-      } while (ok && asked && this.hooks.terminalFor?.(session));
+      } while (ok && this.hooks.terminalFor?.(tab.session));
       if (waits && tab.waiting === texts) {
         tab.waiting = undefined;
         // What a notice said about the wait no longer holds.
@@ -3489,9 +3514,11 @@ export class TranscriptPanels {
                   void this.model.reload();
                 }
               },
-              // Each process gets the agent vault server again, built from the settings as they are now (SA-430).
+              // Each process gets the agent vault server again, built from the settings as they are now (SA-430), but for
+              // the first of a tab opened with a message, which has them from then (openNew).
               startArgs: () => {
-                const inline = this.hooks.vaultServer?.inline();
+                const inline = tab.firstVault ? tab.firstVault.server : this.hooks.vaultServer?.inline();
+                tab.firstVault = undefined;
                 vaultStart = inline?.record;
                 vaultStatus = undefined;
                 const id = chatSessionId();
@@ -3620,7 +3647,7 @@ export class TranscriptPanels {
       let ok: boolean;
       do {
         ok = ours() && !tab.disposed && (await this.mayStartChat(tab, false));
-      } while (ok && asked && this.hooks.terminalFor?.(tab.session));
+      } while (ok && this.hooks.terminalFor?.(tab.session));
       if (!ours()) {
         // Turned off, the tab moved to another session, or the session was let go of elsewhere (endChat), meanwhile.
         return false;
@@ -3678,6 +3705,10 @@ export class TranscriptPanels {
     // of the main session, which the rewind then cuts.
     this.refreshRunBoxes(tab.session);
     try {
+      if (!tab.chat?.active) {
+        // As in chatSend: the rewind is of the session the tab shows now.
+        this.keepTab(tab);
+      }
       const gitAsked = tab.chat?.active ? undefined : this.askRepoFirst(tab);
       if (gitAsked) {
         await gitAsked;
@@ -3686,7 +3717,7 @@ export class TranscriptPanels {
         if (tab.disposed || (!tab.chat?.active && !(await this.mayStartChat(tab)))) {
           return;
         }
-      } while (gitAsked && !tab.chat?.active && this.hooks.terminalFor?.(tab.session));
+      } while (!tab.chat?.active && this.hooks.terminalFor?.(tab.session));
       if (tab.disposed) {
         return;
       }
@@ -3803,10 +3834,6 @@ export class TranscriptPanels {
    * What a chat waits for before the checks that its process may start (mayStartChat): in a worker's worktree git is asked
    * about the repo's settings, which the start itself can't wait for (SA-604). Undefined in any other folder. A chat keeps
    * its tab, so a preview tab becomes a tab of its own now: no other session takes it over meanwhile.
-   *
-   * A terminal's start may wait at the same time (askRepoFirst in extension.ts), and each could pass its checks before the
-   * other has started. So a chat that waited looks for the session's terminal once more (terminalFor) in the very step that
-   * starts its process, and with one open there does the checks again, which say so.
    */
   private askRepoFirst(tab: TranscriptTab): Promise<void> | undefined {
     const asked = isClaude(tab.session) ? this.hooks.workerSettings?.prepare(projectPath(tab.session)) : undefined;
@@ -3826,8 +3853,13 @@ export class TranscriptPanels {
   }
 
   /**
-   * The checks before a chat process starts on the session. `terminalToast`: false when the caller says itself that
-   * the session is open in a terminal (Remote Control's tab notice), so the user is not told twice.
+   * The checks before a chat process starts on the session. They wait, for the list of running processes at least, and a
+   * terminal's start may wait at the same time (takenMeanwhile in extension.ts), so each could pass its checks before the
+   * other has started. So in any folder every caller looks for the session's terminal once more (terminalFor) in the very
+   * step that starts its process (SA-604, SA-619). With one open there it does the checks again, which refuse and say so.
+   *
+   * `terminalToast`: false when the caller says itself that the session is open in a terminal (Remote Control's tab
+   * notice), so the user is not told twice.
    */
   private async mayStartChat(tab: TranscriptTab, terminalToast = true): Promise<boolean> {
     // In an e2e run each step that can wait is recorded as it starts, so a send that never comes back shows the step it
@@ -4210,7 +4242,7 @@ export class TranscriptPanels {
   /**
    * View diff, Edit, then allow, or Allow with my edits on a permission card (SA-123). Only the waiting card (the
    * oldest open one) acts, as for Allow; for any other, or an Allow with my edits that cannot be sent, the card is drawn
-   * again so its buttons come back.
+   * again so its buttons come back. A Copilot CLI card (SA-390) has View diff only.
    */
   private async cardDiff(tab: TranscriptTab, requestId: unknown, action: unknown): Promise<void> {
     const chat = tab.chat ?? tab.ending;
@@ -4227,7 +4259,11 @@ export class TranscriptPanels {
       return;
     }
     const file = diffFile(card.toolName, card.input);
-    if (file && (action === 'view' || action === 'edit')) {
+    if (card.copilot) {
+      if (action === 'view') {
+        await this.diffs.openCopilot(tab, card, (f) => resolveSessionPath(tab.session, f));
+      }
+    } else if (file && (action === 'view' || action === 'edit')) {
       await this.diffs.open(tab, card, resolveSessionPath(tab.session, file), action === 'edit');
     }
     this.postChat(tab);
@@ -6983,7 +7019,7 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   const copilot = sourceOf(session) === 'copilot-cli';
   const tool = SOURCES[sourceOf(session)].label;
   const modeTitle = copilot
-    ? 'What Copilot may do in this chat. Copilot CLI cannot ask for approval here, so this grants tools up front; a change applies from the next message.'
+    ? 'What Copilot may do in this chat, and whether it asks you first. A change applies from the next tool call.'
     : 'Permission mode for Claude Code in this chat. Changing it restarts Claude Code between turns.';
   // The to-do list sits with the message box, pinned at the bottom, so it never fights the pinned header at the top.
   const todos = o.chat ? `<section class="chat-todos" id="chat-todos" aria-label="${chatSpeaker(sourceOf(session)).name}'s to-do list" hidden></section>\n  ` : '';

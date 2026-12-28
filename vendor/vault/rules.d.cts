@@ -4864,6 +4864,108 @@ export declare function groupIntoBands(section: {
 export declare function isHandoff(comment: {
 	body: string;
 }): boolean;
+/**
+ * The markdown an item description is allowed to contain, parsed and written.
+ *
+ * An item's body *is* its description, so the same text has to be understood in
+ * three places: the desktop panel that renders it, the rich editor that writes
+ * it, and the Jira push that converts it to ADF. This file is the single grammar
+ * all of them read, so the app can never show or produce formatting the push
+ * would drop, or drop formatting the push keeps.
+ *
+ * Split out of jira.ts, which owned it first — importing it from there would
+ * pull node:fs, zod and yaml into a browser bundle. Exposed as
+ * `todo-vault/description`.
+ *
+ * Nothing in this file may import anything, the same rule constants.ts keeps
+ * and for the same reason.
+ *
+ * The subset is deliberately small: it is what actually turns up in task
+ * descriptions. Anything else degrades to a paragraph rather than failing.
+ */
+export type Inline = {
+	kind: "text";
+	text: string;
+} | {
+	kind: "strong";
+	text: string;
+} | {
+	kind: "em";
+	text: string;
+} | {
+	kind: "code";
+	text: string;
+} | {
+	kind: "link";
+	text: string;
+	href: string;
+}
+/** A newline inside a paragraph. See parseDescription's note on soft wrap. */
+ | {
+	kind: "break";
+};
+export type Block = {
+	kind: "paragraph";
+	content: Inline[];
+} | {
+	kind: "heading";
+	level: number;
+	content: Inline[];
+} | {
+	kind: "list";
+	ordered: boolean;
+	items: Inline[][];
+} | {
+	kind: "quote";
+	content: Inline[];
+} | {
+	kind: "code";
+	language?: string;
+	text: string;
+};
+/**
+ * Parse a description body into blocks.
+ *
+ * The one place this departs from strict markdown: a newline inside a paragraph
+ * is a hard break, not a soft wrap. Strict markdown joins those lines with a
+ * space, which is exactly the collapsing that makes a hand-written description
+ * unreadable — people type descriptions in a textarea and mean the line breaks
+ * they put there. Both consumers honour the break, so what you see and what
+ * Jira gets stay the same document.
+ */
+export declare function parseDescription(markdown: string): Block[];
+/**
+ * Blocks back to markdown — the inverse of parseDescription.
+ *
+ * This exists so a rich editor can write the file without a second markdown
+ * implementation in the app. The grammar has one home, and both directions of it
+ * live here next to each other where they can be read together.
+ *
+ * It emits one spelling of each construct: `*em*` not `_em_`, `-` bullets not `*`
+ * or `+`, `1.` not `1)`, and ordered lists renumbered from one. That makes it a
+ * normaliser, which is exactly why nothing calls it on content it has not first
+ * checked with isLosslessDescription.
+ */
+export declare function serializeDescription(blocks: Block[]): string;
+/**
+ * Whether this description survives a parse-and-write round trip byte for byte.
+ *
+ * The app asks this before offering the rich editor. True means editing richly
+ * can only ever write back what a person actually changed. False means the
+ * round trip would reformat the file on its own — `_em_` rewritten to `*em*`,
+ * `+` bullets to `-`, blank-line runs collapsed — so the app falls back to
+ * editing the raw text instead.
+ *
+ * That matters because this vault is written by the CLI, the MCP server and any
+ * text editor as well as by this app, and `--git` commits every write: a
+ * normalising editor would fill the history with commits nobody typed, and would
+ * quietly restyle prose its author wrote deliberately.
+ *
+ * Safe to call on `item.description` directly — parseFrontmatter hands back a
+ * body that is already LF-normalised and trimmed, and serializeFrontmatter
+ * trims it again on the way out, so there is no trailing whitespace in play.
+ */
+export declare function isLosslessDescription(source: string): boolean;
 /** What names one link row: the three fields a link is identified by. */
 export type LinkRow = Pick<Link, "type" | "target" | "label">;
 /**
@@ -5054,6 +5156,38 @@ export type OpenDecision = {
  * one when both do.
  */
 export declare function classifyOpen(target: OpenTarget): OpenDecision;
+/**
+ * One node of the editor's document, as plain JSON.
+ *
+ * tiptap calls this `JSONContent`. The two types accept each other, which
+ * apps/desktop's tests check against the real one, so `editor.getJSON()` goes
+ * straight into `blocksFromDoc` and `docFromBlocks` straight into the editor.
+ *
+ * A node's `attrs` says `| undefined` outright and a mark's does not, because
+ * that is how tiptap has them. Under `exactOptionalPropertyTypes` either one
+ * written the other way stops the types accepting each other.
+ */
+export type EditorNode = {
+	type?: string;
+	attrs?: Record<string, unknown> | undefined;
+	content?: EditorNode[];
+	marks?: {
+		type: string;
+		attrs?: Record<string, unknown>;
+	}[];
+	text?: string;
+};
+/** The document an editor opens for these blocks. */
+export declare function docFromBlocks(blocks: Block[]): EditorNode;
+/**
+ * The blocks an editor's document stands for, ready for serializeDescription.
+ *
+ * A document the grammar can hold comes back as it was, but for space at the
+ * edge of a mark (see textToInline) or at the start of a line that has a marker
+ * (see oneLine). One that it cannot hold is flattened, never cut: see the rule
+ * above.
+ */
+export declare function blocksFromDoc(doc: EditorNode): Block[];
 
 declare namespace JSONSchema$1 {
 	export { ArraySchema, BaseSchema, BooleanSchema, IntegerSchema, JSONSchema, NullSchema, NumberSchema, ObjectSchema, Schema, SchemaType, StringSchema, _JSONSchema };

@@ -17,7 +17,7 @@ function fakeVscode(state) {
     window: {
       showWarningMessage: async (text, ...rest) => {
         const modal = typeof rest[0] === 'object' && rest[0]?.modal;
-        state.warnings.push({ text, modal: !!modal });
+        state.warnings.push({ text, modal: !!modal, detail: rest[0]?.detail, buttons: modal ? rest.slice(1) : rest });
         return modal ? state.modalAnswer : undefined;
       },
     },
@@ -229,6 +229,34 @@ test('records: a start is remembered for Session details, a status merged into i
     await written;
     const file = path.join(t.root, 'storage', 'agent-vault-sessions', 's1.json');
     assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { version: '0.10.0', sha: 'abc', folder: '/v', at: 5, status: 'failed' });
+  } finally {
+    t.done();
+  }
+});
+
+// SA-645: VS Code gives the first button the keyboard, so a Space or Enter on its way presses it.
+test('the personal-vault question: Not Now is first, gives nothing, and the next start asks again', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true }, 'Not Now');
+  try {
+    t.state.settings['agentVault.folder'] = t.vault(false);
+    const asked = () => t.state.warnings.length;
+    // Two starts while the question is open share it.
+    assert.deepEqual(await Promise.all([t.inj.file(), t.inj.file()]), [undefined, undefined]);
+    assert.equal(asked(), 1);
+    assert.deepEqual(t.state.warnings[0].buttons, ['Not Now', 'Use It']);
+    assert.match(t.state.warnings[0].detail, /Not Now asks again .* Cancel .* until this window is reloaded\./);
+    assert.deepEqual(t.memento, {}, 'nothing is remembered');
+    assert.ok(t.inj.fileFolder(), 'a later start may still get it');
+    // Chat here asks again too.
+    assert.equal(t.inj.inline(), undefined);
+    await flush();
+    assert.equal(asked(), 2);
+    // Use It at a later start gives it, for good.
+    t.state.modalAnswer = 'Use It';
+    assert.ok(await t.inj.file());
+    assert.equal(asked(), 3);
+    assert.ok(t.inj.inline());
+    assert.equal(asked(), 3);
   } finally {
     t.done();
   }

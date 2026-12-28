@@ -33,7 +33,7 @@ Without `--base dev`, `gh pr create` and the GitHub website open the pull reques
 
 ## How the code is laid out
 
-Everything the extension runs is bundled into `dist/extension.js` by esbuild, except the agent vault's files in `vendor/vault/` and `dist/vaultServerMain.js`, which starts its MCP server for a session. The webviews' scripts and styles are in `media/`.
+Everything the extension runs is bundled into `dist/extension.js` by esbuild, except the agent vault's files in `vendor/vault/` and `dist/vaultServerMain.js`, which starts its MCP server for a session. The webviews' scripts and styles are in `media/`, except the formatted description editor, which needs npm packages: it is bundled from `src/webview/` into `dist/webview/descriptionEditor.js`, for a browser, and has its own `tsconfig.json`.
 
 | Path | What it does |
 | --- | --- |
@@ -47,6 +47,8 @@ Everything the extension runs is bundled into `dist/extension.js` by esbuild, ex
 | `src/usage.ts` | Tokens, API-priced cost (also by day and model), context fill and prompt-cache state |
 | `src/prices.json`, `scripts/sync-prices.mjs` | Claude API prices per model; the script refreshes them from LiteLLM's price map, and a weekly workflow opens a pull request when they change |
 | `vendor/vault/`, `scripts/sync-vault.mjs` | The agent vault's MCP server, host and rules, pre-built by todo-vault and copied from a pinned release; not bundled into `dist/extension.js` (see `docs/dev/vault-embed.md`) |
+| `src/webview/` | The formatted editor for a vault item's description, on tiptap and the vault's own grammar, loaded by the item panel (see `docs/dev/vault-embed.md`) |
+| `THIRD-PARTY-NOTICES.txt`, `scripts/third-party-notices.mjs` | The licences of the npm packages bundled into `dist/`, and the script that writes them |
 | `templates/agent-vault/` | The `PROTOCOL.md` a vault made with Create Agent Vault… starts with, read at run time |
 | `templates/agents/` | The orchestrator, worker and reviewer agents Add Agents to a Repo… writes, read at run time |
 | `src/model.ts`, `src/query.ts` | Loaded sessions, grouping and filters, and the search syntax |
@@ -78,10 +80,12 @@ When an update is applied with **Restart Extensions** and the window is not relo
 
 ## Tests
 
-`npm test` compiles to `out/`, bundles `dist/extension.js` and runs `test/*.test.js` with Node's test runner. A test that takes over 3 minutes fails, unless it sets a longer `timeout` of its own, and so does a test file whose process is still running after 6 (`test/helpers/fileLimit.cjs`), naming what keeps it open.
+`npm test` compiles to `out/`, checks the types in `src/webview/`, bundles `dist/` and runs `test/*.test.js` with Node's test runner. A test that takes over 3 minutes fails, unless it sets a longer `timeout` of its own, and so does a test file whose process is still running after 6 (`test/helpers/fileLimit.cjs`), naming what keeps it open.
 
 - Only `extension`, `model`, `sidebarView`, `transcriptPanel` and `overviewPanel` import VS Code. Every other file in `src/` is unit tested from `out/` with plain Node, directly or through the files that use it.
 - `test/activation.test.js` loads the bundled extension against a fake VS Code API and drives the webviews' messages. A new runtime dependency has to survive bundling, so this test must stay green.
+- `test/descriptionEditor.test.js` runs the bundled description editor with no window. Typing, clicks and pasting need a page, so the `vault-item-description-*` end-to-end scenarios cover those.
+- `test/thirdPartyNotices.test.js` fails when a package in a bundle is missing from `THIRD-PARTY-NOTICES.txt`, or the file is out of date. After adding or updating a dependency, run `npm run notices` and commit the file.
 - `test/realData.test.js` is a smoke test against your real `~/.claude/projects`. It skips itself when that folder does not exist, as in CI.
 - `test/checkPackage.test.js` and `test/syncPrices.test.js` cover the scripts of the same names.
 
@@ -131,10 +135,12 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 `scripts/` holds developer scripts, not part of the extension: they are not bundled or packaged.
 
 - `check-package.mjs` checks what the `.vsix` would contain (see below).
+- `check-settings-shapes.mjs` compares the shapes SessionsAI expects of a repo's Claude Code settings (`src/workerSettingsShapes.ts`) with what a real `claude` accepts. Run it by hand after adding a key there, or for a new Claude Code (see [`vault-integration.md`](docs/dev/vault-integration.md)).
 - `coverage.config.js` holds the settings for `npm run coverage` (see [Coverage](#coverage)).
 - `release-channel.mjs` says whether a release is stable or a preview from its number, and checks that its GitHub release and `.vsix` agree. The publish workflow runs it (see [`release.md`](docs/dev/release.md)).
 - `prune-worktrees.mjs` lists, and with `--delete` removes, the agent worktrees under `.claude/worktrees/` whose work is already merged (about 190 MB each, mostly `node_modules`, so they add up). Run it from the main checkout every few weeks, or after a batch of PRs merged outside the orchestrator's merge flow: `node scripts/prune-worktrees.mjs` is a dry run that prints keep or remove with a reason for each worktree, stray folder and loose file, and `--delete` does it. It keeps a worktree with uncommitted changes or untracked files that are not gitignored (a worker's new files before their first commit; `node_modules` and `dist` alone do not keep it), one changed within the last `--min-age-hours` (default 6; the newest of the folder's mtime, the HEAD reflog entry and the index file's mtime, which protects a worker that has only just started), one on a branch with an open PR (it needs `gh`; `--no-gh` skips that check), a locked one, and one with unpushed commits whose subjects are not in `origin/dev` or `origin/main`. It also deletes the local branches those worktrees held, and `worktree-agent-*` branches, when nothing on them is unpushed and unmerged. `--no-fetch` skips `git fetch --prune origin`.
 - `sync-prices.mjs` refreshes `src/prices.json`.
+- `third-party-notices.mjs` writes `THIRD-PARTY-NOTICES.txt` from what esbuild put in the bundles. Run it with `npm run notices`.
 - `sync-vault.mjs` copies the agent vault's embed files from the todo-vault release pinned in `package.json` (`todoVault.release`) into `vendor/vault/`, after checking each against the release's manifest (see [`vault-embed.md`](docs/dev/vault-embed.md)).
 - `screenshots.mjs` retakes the screenshots in `docs/images/` over the sample sessions `screenshots/sample-sessions.mjs` writes (see [`screenshots.md`](docs/dev/screenshots.md)).
 - `trial-claude-stream.mjs` and `trial-keep-warm.mjs` are the trial drivers behind `claude-stream-json.md` and `keep-alive.md`. They call the real `claude` CLI.
@@ -186,6 +192,6 @@ Two more workflows run outside pull requests:
 - `sync-prices.yml` runs weekly, refreshes `src/prices.json` and opens a pull request into `dev` when prices changed.
 - `publish-marketplace.yml` publishes a GitHub release's `.vsix` to the Marketplace once a maintainer approves the run, a GitHub pre-release to the Marketplace's pre-release channel. See [`docs/dev/release.md`](docs/dev/release.md).
 
-The file-list check is `scripts/check-package.mjs`, and it also runs on every local `vsce package` or `npm run package` (through `vscode:prepublish`). Packaging stops if a required file is missing (`README.md`, the bundle, the new vault's `PROTOCOL.md`, the codicon font and stylesheet, any file in `media/` that git tracks, or a vault embed file that `vendor/vault/embed-manifest.json` lists, its notices included), or if type declarations, sources, tests, scripts, docs, source maps, `.claude/`, `.tmp/` or any other gitignored local-only file would ship. CI's clean checkout never has those local-only folders, so there it only catches a `.vscodeignore` rule going missing. Files actually sitting in them are caught only by the local run, on the machine where releases are packaged.
+The file-list check is `scripts/check-package.mjs`, and it also runs on every local `vsce package` or `npm run package` (through `vscode:prepublish`). Packaging stops if a required file is missing (`README.md`, the bundles, `THIRD-PARTY-NOTICES.txt`, the new vault's `PROTOCOL.md`, the codicon font and stylesheet, any file in `media/` that git tracks, or a vault embed file that `vendor/vault/embed-manifest.json` lists, its notices included), or if type declarations, sources, tests, scripts, docs, source maps, `.claude/`, `.tmp/` or any other gitignored local-only file would ship. CI's clean checkout never has those local-only folders, so there it only catches a `.vscodeignore` rule going missing. Files actually sitting in them are caught only by the local run, on the machine where releases are packaged.
 
 If you change `package.json` or `.vscodeignore`, run `npx vsce ls` and check that nothing from `src/`, `test/`, `docs/`, `.claude/` or source maps would ship.

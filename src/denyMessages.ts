@@ -31,6 +31,11 @@ export const KEPT_MESSAGE = 'The user reviewed the change and kept the file as i
 export const USER_DENY_NOTE_PREFIX = 'The user declined this tool call and said: ';
 /** Keep planning with note on a plan card (ExitPlanMode): the user's note follows this. */
 export const PLAN_DENY_NOTE_PREFIX = 'The user did not approve the plan yet. Stay in plan mode and revise it. They said: ';
+/**
+ * Deny on a Copilot CLI card (SA-390): the feedback that goes with `reject`. Without any, Copilot CLI ends the whole
+ * turn rather than telling the model and going on.
+ */
+export const COPILOT_DENY_FEEDBACK = 'Carry on without it, or ask the user if you need it.';
 /** The longest note a deny with note sends. */
 export const MAX_DENY_NOTE_CHARS = 2000;
 
@@ -69,4 +74,20 @@ export function denialNote(text: string): string | undefined {
     note = TERMINAL_NOTE.exec(text)?.[1];
   }
   return note?.trim() || undefined;
+}
+
+/** Copilot CLI's error for a call the user rejected, here or in its terminal, with what they said if they said anything. */
+const COPILOT_REJECT = /^The user rejected this tool call\b[^]*?(?:\bUser feedback: ([^]*))?$/;
+
+/**
+ * Whether a Copilot CLI call's error (its `code` and text) says the user rejected it, and the note they gave: none for
+ * the chat's own fixed feedback. Undefined for any other error.
+ */
+export function copilotDenial(code: unknown, text: string): { note?: string } | undefined {
+  const m = COPILOT_REJECT.exec(text);
+  if (!m && code !== 'rejected') {
+    return undefined;
+  }
+  const note = m?.[1]?.trim();
+  return note && note !== COPILOT_DENY_FEEDBACK && !ownDenyMessage(note) ? { note } : {};
 }

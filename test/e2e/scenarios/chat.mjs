@@ -3010,7 +3010,43 @@ const TERMINAL_ROUND_TRIP_SCENARIOS = [
   },
 ];
 
+/**
+ * SA-634: a long path with no spaces wraps inside the chat's red error box, and neither the box nor the page scrolls
+ * sideways. The path's error needs the real CLI lookup, which the stand-ins skip, so its text goes into an error box the
+ * tab already shows, and is measured in the same call, before the page can draw the box again.
+ */
+async function assertLongPathWraps(ctx) {
+  await waitInTranscript(ctx, '#chat-live .chat-notice.error', 'the error box', 15_000);
+  const m = await (await transcript(ctx)).$eval('#chat-live .chat-notice.error', (box) => {
+    const text = box.querySelector('span');
+    const path = `C:\\${'alongfoldernamewithnospacesorhyphens\\'.repeat(40)}copilot.exe`;
+    text.textContent = `Chat here needs the GitHub Copilot CLI executable itself, but claudeSessions.copilotCommand is "${path}".`;
+    const outer = box.getBoundingClientRect();
+    const inner = text.getBoundingClientRect();
+    const sideways = [];
+    for (let el = box; el; el = el.parentElement) {
+      if (el.scrollWidth > el.clientWidth + 1) sideways.push(`${el.tagName}.${el.className} ${el.scrollWidth}>${el.clientWidth}`);
+    }
+    return { sideways, spill: Math.round(inner.right - outer.right), height: Math.round(inner.height) };
+  });
+  assert(!m.sideways.length && m.spill <= 0 && m.height > 30, `the long path does not wrap in the error box: ${JSON.stringify(m)}`);
+}
+
 const COPILOT_SCENARIOS = [
+  {
+    name: 'copilot-error-box-wraps',
+    source: COPILOT,
+    prompt: 'E2E Copilot a long path wraps in the error box',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Tell me twelve lines.');
+      const start = await waitEvent(ctx.s, ctx.id, 'start');
+      await midReply(ctx);
+      process.kill(start.pid);
+      await assertLongPathWraps(ctx);
+    },
+  },
   {
     name: 'copilot-stream',
     source: COPILOT,
@@ -3439,9 +3475,9 @@ const COPILOT_SCENARIOS = [
       const frame = await openTranscript(ctx);
       await chatHere(frame);
       const modes = (await chatPickerEntries(frame, 'mode')).map((o) => o.text);
-      assert(JSON.stringify(modes) === JSON.stringify(['Read only', 'Allow edits', 'Allow all tools']), `the picker offers ${JSON.stringify(modes)}`);
+      assert(JSON.stringify(modes) === JSON.stringify(['Ask me', 'Read only', 'Allow edits', 'Allow all tools']), `the picker offers ${JSON.stringify(modes)}`);
       const shown = await chatPicker(frame, 'mode');
-      assert(shown.value === 'read' && shown.name === 'Tool permissions: Read only', `read only is not the default: ${JSON.stringify(shown)}`);
+      assert(shown.value === 'ask' && shown.name === 'Tool permissions: Ask me', `Ask me is not the default: ${JSON.stringify(shown)}`);
       // Copilot CLI has the permission, model (SA-334) and effort (SA-338) pickers.
       assert(!!(await frame.$('#chat-model')) && !!(await frame.$('#chat-effort')), 'a Copilot CLI tab has no model or no effort picker');
       // Allow edits: the call runs. SA-395: the runtime asks the chat, which answers by the mode.
@@ -3470,13 +3506,124 @@ const COPILOT_SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      assert((await chatPicker(frame, 'mode')).value === 'read', 'read only is not the default');
+      assert((await chatPicker(frame, 'mode')).value === 'ask', 'Ask me is not the default');
       const shown = await pickModeAndSendAtOnce(frame, 'edits', 'Make an edit.');
       assert(shown === 'edits', `right after the pick the chip showed ${shown}`);
       const tool = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 15_000);
       assert(tool.allowed === true, `the write was answered ${tool.answer}: the turn did not run in Allow edits`);
       assert((await chatPicker(await transcript(ctx), 'mode')).value === 'edits', 'the chip left Allow edits');
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+    },
+  },
+  {
+    // SA-390: in Ask me, the default, a file edit waits on a card. View diff opens the file now against Copilot's
+    // proposal; Allow lets the call run, closes the diff, and the turn goes on.
+    name: 'copilot-approval-edit',
+    source: COPILOT,
+    prompt: 'E2E Copilot approve an edit',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Change notes, please.');
+      await waitEvent(ctx.s, ctx.id, 'permission-asked', undefined, 15_000);
+      const name = `stand-in-notes-${ctx.id}.txt`;
+      const card = '#chat-live .chat-permission.active';
+      await waitInTranscript(ctx, `${card} button[data-perm-diff="view"]`, 'the card to offer View diff');
+      const text = await (await transcript(ctx)).$eval(card, (el) => el.textContent || '');
+      assert(/Copilot wants to use apply_patch/.test(text) && text.includes(name) && text.includes('+hello world'), `the card says: ${text}`);
+      assert(!(await (await transcript(ctx)).$(`${card} button[data-perm-diff="edit"], ${card} button[data-perm="project"]`)), 'the card offers what Copilot CLI does not take');
+      await click(ctx, `${card} button[data-perm-diff="view"]`);
+      const diffTab = ctx.page.locator('.tabs-container .tab', { hasText: `${name} (now) ↔ Copilot's proposal` });
+      await waitFor('the diff tab to open', async () => (await diffTab.count()) === 1, 10_000);
+      await waitFor("the diff's right side to hold Copilot's change", async () => editorShows(await modifiedSide(ctx).textContent(), 'hello world'), 10_000);
+      assert(!toolNotes(ctx).length, 'the call ran before it was allowed');
+      await click(ctx, `${card} button[data-perm="allow"]`);
+      const tool = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 5_000);
+      assert(tool.allowed === true && tool.interactive === true, `the write was answered ${JSON.stringify(tool)}`);
+      await waitFor('Allow to close the diff tab', async () => (await diffTab.count()) === 0, 10_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      await waitFor('the answered card to leave for the logged call', async () => !(await (await transcript(ctx)).$('#chat-live .chat-permission')), 10_000);
+      const row = await loggedTool(ctx, 'apply_patch');
+      assert(row && !/\b(declined|failed)\b/.test(row.cls), `the logged call: ${JSON.stringify(row)}`);
+    },
+  },
+  {
+    // SA-390: a shell command's card shows the whole command, and Allow for this session lets the next one like it run
+    // with no card.
+    name: 'copilot-approval-shell-session',
+    source: COPILOT,
+    prompt: 'E2E Copilot approve a command for the session',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Run a command.');
+      await waitEvent(ctx.s, ctx.id, 'permission-asked', undefined, 15_000);
+      const card = '#chat-live .chat-permission.active';
+      await waitInTranscript(ctx, `${card} button[data-perm="session"]`, 'the card to offer Allow for this session');
+      const text = await (await transcript(ctx)).$eval(card, (el) => el.textContent || '');
+      assert(text.includes('echo "stand-in <command>" --the-end'), `the card says: ${text}`);
+      await click(ctx, `${card} button[data-perm="session"]`);
+      const first = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 5_000);
+      assert(first.allowed === true && first.answer === 'approve-once', `the command was answered ${JSON.stringify(first)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      await send(await transcript(ctx), 'Run a command again.');
+      await waitFor('the second command to be answered', () => toolNotes(ctx).length === 2, 15_000);
+      assert(toolNotes(ctx)[1].allowed === true && !toolNotes(ctx)[1].interactive, `the second command: ${JSON.stringify(toolNotes(ctx)[1])}`);
+      assert(!(await (await transcript(ctx)).$(card)), 'the second command got a card');
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+    },
+  },
+  {
+    // SA-390: Deny with note sends the note as the rejection's feedback, the turn goes on, and the logged call reads as
+    // declined, with the note.
+    name: 'copilot-approval-deny-note',
+    source: COPILOT,
+    prompt: 'E2E Copilot deny an edit with a note',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Change notes, please.');
+      await waitEvent(ctx.s, ctx.id, 'permission-asked', undefined, 15_000);
+      const card = '#chat-live .chat-permission.active';
+      await waitInTranscript(ctx, `${card} button[data-deny-note="open"]`, 'the card to offer Deny with note');
+      await click(ctx, `${card} button[data-deny-note="open"]`);
+      const text = `${card} .perm-note input[data-deny-text]`;
+      await (await transcript(ctx)).fill(text, 'Leave the notes alone.');
+      await (await transcript(ctx)).press(text, 'Enter');
+      const tool = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 5_000);
+      assert(tool.answer === 'reject' && tool.feedback === 'Leave the notes alone.', `the write was answered ${JSON.stringify(tool)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      await waitFor('the logged call to read as declined', async () => (await loggedTool(ctx, 'apply_patch'))?.title === 'Declined', 10_000);
+      const row = await loggedTool(ctx, 'apply_patch');
+      assert(row.note === 'You said: Leave the notes alone.', `the note under the logged call: ${JSON.stringify(row)}`);
+    },
+  },
+  {
+    // SA-390: a mode picked while a card waits answers it. Then Stop with a card waiting ends the turn and the card.
+    name: 'copilot-approval-mode-change-and-stop',
+    source: COPILOT,
+    prompt: 'E2E Copilot change the mode while a card waits',
+    async run(ctx) {
+      const card = '#chat-live .chat-permission.active';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Change notes, please.');
+      await waitEvent(ctx.s, ctx.id, 'permission-asked', undefined, 15_000);
+      await waitInTranscript(ctx, `${card} button[data-perm="allow"]`, 'the card');
+      await pickChatOption(await transcript(ctx), 'mode', 'edits');
+      const tool = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 5_000);
+      assert(tool.allowed === true && !tool.interactive, `the write was answered ${JSON.stringify(tool)}`);
+      await waitFor('no card to wait any more', async () => !(await (await transcript(ctx)).$(card)), 5_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+
+      await pickChatOption(await transcript(ctx), 'mode', 'ask');
+      await send(await transcript(ctx), 'Run a command.');
+      await waitInTranscript(ctx, `${card} button[data-perm="allow"]`, 'the second card');
+      await click(ctx, '#chat-stop');
+      await waitEvent(ctx.s, ctx.id, 'aborted', undefined, 10_000);
+      await waitFor('the chat bar to say the turn stopped', async () => /Last turn stopped/.test(await chatState(ctx)), 10_000);
+      assert(!(await (await transcript(ctx)).$(card)), 'the card still waits after Stop');
+      assert(toolNotes(ctx)[1]?.allowed === false, `the command: ${JSON.stringify(toolNotes(ctx)[1])}`);
     },
   },
   {
@@ -3997,6 +4144,9 @@ const COPILOT_SCENARIOS = [
         assert(JSON.stringify(first.args) === JSON.stringify([`--resume=${ctx.id}`, '--output-format', 'json', '--stream', 'on']), `started with ${JSON.stringify(first.args)}`);
         const FALLBACK = /speaks version 5 of its runtime protocol, which Chat here has not been tested with, so each message runs in a Copilot CLI process of its own/;
         await waitFor('the tab to say why', async () => FALLBACK.test(await liveText(ctx)), 10_000);
+        // SA-390: a process per message cannot ask, so the tab leaves Ask me for Read only and says so.
+        assert(/Ask me is not available, and this chat is in Read only/.test(await liveText(ctx)), `the tab says: ${await liveText(ctx)}`);
+        await waitFor('the chip to show Read only', async () => (await chatPicker(await transcript(ctx), 'mode')).value === 'read', 5_000);
         await waitFor('the runtime to be gone', () => pidGone(rt.pid), 10_000);
         await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
         await waitFor('the chat bar to show the last turn, with no process up', async () => /^Last turn \d/.test(await chatState(ctx)), 10_000);
@@ -9032,6 +9182,43 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-619: a message typed in the tab while Resume waits for the reply. Both waits end with the reply, and either may
+    // get the session first: the message is answered here and the terminal opens after that, with nothing asked again, or
+    // the terminal opens and the message is back in the box. Never a terminal and a chat at once.
+    name: 'resume-wait-then-message',
+    prompt: 'E2E resume and wait, then a message',
+    async run(ctx) {
+      const text = 'Typed while Resume waits.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, HELD_REPLY);
+      await midReply(ctx);
+      await sidebarMenu(ctx, 'Resume Session');
+      const box = await modal(ctx, 'Claude is still replying');
+      await box.locator('.monaco-button', { hasText: 'Wait for the Reply' }).click();
+      await waitFor('the chat bar to say the reply is finishing', async () => /Chat ended: Claude is finishing/.test(await chatState(ctx)), 5_000);
+      // The first prompt's log entry draws the page anew about now, and a message typed as that happens can be lost (SA-466).
+      await sendChecked(ctx, text);
+      await waitFor('the message to show as waiting', async () => (await waitingShown(ctx)).some((t) => t.includes(text) && t.includes(WAITING_PILL)), 5_000);
+      await releaseReply(ctx);
+      await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 60_000);
+      // Time for a second process to show up.
+      await new Promise((r) => setTimeout(r, 3_000));
+      const ev = events(ctx.s, ctx.id);
+      let up = 0;
+      for (const e of ev) {
+        up += e.event === 'start' || e.event === 'terminal-resume' ? 1 : e.event === 'exit' ? -1 : 0;
+        assert(up <= 1, `two processes on the session: ${JSON.stringify(ev.map((x) => x.event))}`);
+      }
+      assert(ev.filter((e) => e.event === 'terminal-resume').length === 1, 'more than one terminal opened');
+      assert(!ev.some((e) => e.event === 'interrupt'), 'a reply was interrupted');
+      const sent = ev.filter((e) => e.event === 'turn-start' && e.text === text).length;
+      const kept = (await composerText(ctx)) === text;
+      assert(sent + (kept ? 1 : 0) === 1, `the message was sent ${sent} times and is ${kept ? '' : 'not '}in the box`);
+      assert(!sent || ev.filter((e) => e.event === 'turn-end' && e.how === 'completed').length === 2, 'the message had no whole reply before the terminal opened');
+    },
+  },
+  {
     name: 'resume-while-replying-stop',
     prompt: 'E2E resume while replying, stop',
     async run(ctx) {
@@ -10529,6 +10716,18 @@ const SCENARIOS = [
           }),
         { model: 'haiku', effortLevel: 'medium' },
       );
+    },
+  },
+  {
+    name: 'claude-error-box-wraps',
+    prompt: 'E2E a long path wraps in the error box',
+    async run(ctx) {
+      await chatHere(await openTranscript(ctx));
+      await send(await transcript(ctx), 'Tell me twelve lines, slowly.');
+      const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+      await waitInTranscript(ctx, '#chat-live .assistant.chat-pending', 'the reply to stream', 15_000);
+      process.kill(start.pid);
+      await assertLongPathWraps(ctx);
     },
   },
   {

@@ -1078,6 +1078,46 @@ const scenarios = [
     },
   },
   {
+    // VS Code's script around the page opens a clicked link too, whatever the page did with the click (SA-635).
+    name: 'vault-item-markdown-links',
+    prompt: 'E2E vault item markdown links',
+    async run(ctx) {
+      // VS Code opens a localhost link without asking first. It opens a vscode-insider: one too, which the vault's rule refuses.
+      const WEB = 'http://localhost:9/e2e-';
+      const REFUSED = 'vscode-insider://e2e/';
+      const text = (where) => `A [web](${WEB}${where}) link and a [refused](${REFUSED}${where}) one.`;
+      await withThrowaway(ctx, 'E2E vault markdown links', { description: text('description') }, async (frame, key) => {
+        await withOutsideWriter(ctx.s, (svc) => svc.addComment(key, text('comment'), 'e2e-commenter'));
+        await frame.waitForSelector('[data-section="comments"] .md a[href]', { timeout: 15_000 });
+        await withOpensRecorded(ctx, async (opened) => {
+          const check = async (where, url, how, act) => {
+            const n = events(ctx.s).length;
+            const before = (await opened()).length;
+            await act(await frame.waitForSelector(`${where} a[href="${url}"]`, { timeout: 10_000 }));
+            const after = () => events(ctx.s).slice(n);
+            const allowed = url.startsWith(WEB);
+            await waitFor(`the panel's decision on ${url} (${how})`, () => after().some((e) => e.event === 'vault-open' && e.target === url), 10_000);
+            await new Promise((r) => setTimeout(r, 1500));
+            const decided = after().filter((e) => e.event === 'vault-open').map((e) => e.ok);
+            assert(decided.length === 1 && decided[0] === allowed, `${how} on ${url}: the panel decided ${JSON.stringify(decided)}`);
+            const byPanel = after().filter((e) => e.event === 'vault-open-external').map((e) => e.url);
+            const byCode = (await opened()).slice(before);
+            const asked = await ctx.page.locator('.monaco-dialog-box').allTextContents();
+            assert(!byCode.length && !asked.length, `${how} on ${url}: VS Code opened ${JSON.stringify(byCode)} as well, and asked ${JSON.stringify(asked)}; the panel opened ${JSON.stringify(byPanel)}`);
+            assert(byPanel.join() === (allowed ? url : ''), `${how} on ${url}: the panel opened ${JSON.stringify(byPanel)}`);
+          };
+          for (const [where, name] of [['[data-section="description"] .md', 'description'], ['[data-section="comments"] .md', 'comment']]) {
+            for (const url of [`${WEB}${name}`, `${REFUSED}${name}`]) {
+              await check(where, url, 'a click', (a) => a.click());
+              await check(where, url, 'a Ctrl+click', (a) => a.click({ modifiers: ['Control'] }));
+              await check(where, url, 'Enter', (a) => a.press('Enter'));
+            }
+          }
+        });
+      });
+    },
+  },
+  {
     name: 'vault-item-live',
     prompt: 'E2E vault item live',
     async run(ctx) {
@@ -1285,8 +1325,7 @@ const scenarios = [
     async run(ctx) {
       await withThrowaway(ctx, 'E2E vault description edit', { description: 'The first synthetic text' }, async (frame, key) => {
         // Edit, see the preview, save.
-        await frame.click('[data-edit="description"]');
-        await frame.waitForSelector('.desc-input', { timeout: 10_000 });
+        await editDescription(ctx, frame, 'markdown');
         assert((await frame.inputValue('.desc-input')) === 'The first synthetic text', 'the editor did not start from the description');
         await frame.fill('.desc-input', '## E2E heading\n\nSome synthetic text.');
         await waitFor('the preview to draw the heading', async () => (await frame.$eval('.desc-preview h2', (el) => el.textContent).catch(() => '')) === 'E2E heading', 10_000);
@@ -1345,6 +1384,7 @@ const scenarios = [
       });
     },
   },
+  ...descriptionEditorScenarios(),
   ...commentScenarios(),
   ...otherVaultScenarios(),
   ...sessionLinkScenarios(),
@@ -1359,6 +1399,609 @@ const scenarios = [
   ...vaultRankScenarios(),
   ...vaultFilterScenarios(),
 ];
+
+// ---------- the formatted description editor (SA-522) ----------
+
+/** The formatted editor's text. */
+const RICH = '.desc-rich .ProseMirror';
+const richHtml = (frame) => frame.$eval(RICH, (el) => el.innerHTML);
+/** The keyboard is in the formatted editor. */
+const inRich = (ctx, frame, when) => panelKeyboardOn(ctx, frame, RICH, when);
+const pressed = (frame, format) => frame.$eval(`[data-format="${format}"]`, (el) => el.getAttribute('aria-pressed') === 'true');
+const settle = (ms = 700) => new Promise((r) => setTimeout(r, ms));
+
+/** Clicks Edit in the Description section and goes over to the editor asked for, which any scenario may have changed. */
+async function editDescription(ctx, frame, mode) {
+  await frame.click('[data-edit="description"]');
+  await frame.waitForSelector('.desc-editor', { timeout: 10_000 });
+  if ((await frame.$eval('.desc-editor', (el) => el.classList.contains('is-formatted'))) !== (mode === 'formatted')) await frame.click('[data-switch]');
+  await panelKeyboardOn(ctx, frame, mode === 'formatted' ? RICH : '.desc-input', `in the ${mode} editor`);
+}
+
+/**
+ * Selects the line the element `sel` holds, as a person would: a click in it, Home, Shift+End. The editor hears of a
+ * selection a moment after the page has it, so a key pressed at once would act on the one before. And for 200 ms after it
+ * gets the keyboard it takes a caret at the very start for the browser's doing, and puts its own back.
+ */
+async function selectLine(ctx, frame, sel) {
+  await frame.click(sel);
+  await settle(300);
+  await ctx.page.keyboard.press('Home');
+  await ctx.page.keyboard.press('Shift+End');
+  await waitFor(`the line in ${sel} to be selected`, () => frame.$eval(sel, (el) => window.getSelection().toString() === el.textContent), 5_000);
+  await settle(100);
+}
+
+/** Pastes with Ctrl+V in the formatted editor, trying again when another run on this machine wrote the clipboard. */
+async function pasteRich(ctx, frame, clip) {
+  for (let attempt = 1; ; attempt++) {
+    const before = await richHtml(frame);
+    await frame.evaluate((sel) => {
+      window.e2ePasted = null;
+      document.querySelector(sel).addEventListener('paste', (e) => (window.e2ePasted = { text: e.clipboardData.getData('text/plain') }), { once: true, capture: true });
+    }, RICH);
+    await ctx.app.evaluate(({ clipboard }, c) => clipboard.write(c), clip);
+    await ctx.page.keyboard.press('Control+V');
+    const got = await waitFor('the paste to reach the editor', () => frame.evaluate(() => window.e2ePasted), 5_000);
+    if (got.text === clip.text) return;
+    assert(attempt < 3, 'the clipboard was another run\'s each time');
+    await ctx.page.keyboard.press('Control+Z');
+    await waitFor('the wrong paste to be undone', async () => (await richHtml(frame)) === before, 5_000);
+  }
+}
+
+/** Whether a computed colour shows nothing. */
+const isClear = (color) => color === 'transparent' || /^rgba\(.*, 0\)$/.test(color);
+
+/** Runs `fn` with VS Code in its dark high-contrast theme, then puts the theme back. */
+async function inHighContrast(ctx, frame, fn) {
+  const file = path.join(ctx.s.userData, 'User', 'settings.json');
+  const KEY = 'workbench.colorTheme';
+  const before = JSON.parse(readFileSync(file, 'utf8'))[KEY];
+  const set = async (theme, on) => {
+    const settings = JSON.parse(readFileSync(file, 'utf8'));
+    if (theme === undefined) delete settings[KEY];
+    else settings[KEY] = theme;
+    writeFileSync(file, JSON.stringify(settings, null, 2));
+    await waitFor(`the page to be ${on ? 'in' : 'out of'} high contrast`, async () => (await frame.evaluate(() => document.body.classList.contains('vscode-high-contrast'))) === on, 15_000);
+  };
+  try {
+    await set('Default High Contrast', true);
+    await fn();
+  } finally {
+    await set(before, false);
+  }
+}
+
+/**
+ * Holds the vault's write lock, as another program that is writing does, and returns what lets it go. Core's lock is a
+ * folder, taken for a dead program's when it has not been touched for 15 seconds.
+ */
+async function holdVaultLock(ctx) {
+  const lock = path.join(vaultDir(ctx.s), '.write-lock');
+  await waitFor('the vault\'s write lock to be free', () => {
+    try {
+      mkdirSync(lock);
+      return true;
+    } catch (err) {
+      if (err.code !== 'EEXIST' && err.code !== 'EPERM') throw err;
+      return false;
+    }
+  }, 10_000);
+  const beat = setInterval(() => utimesSync(lock, new Date(), new Date()), 3_000);
+  return () => {
+    clearInterval(beat);
+    rmSync(lock, { recursive: true, force: true });
+  };
+}
+
+/**
+ * Runs `fn(opened)` with Electron's `shell.openExternal` replaced, so nothing reaches the browser; `opened()` gives the
+ * URLs it was asked for. VS Code's own open of a clicked link ends there. The panel's goes to the events file instead.
+ */
+async function withOpensRecorded(ctx, fn) {
+  await ctx.app.evaluate(({ shell }) => {
+    globalThis.e2eOpened = [];
+    globalThis.e2eOpenExternal ??= shell.openExternal;
+    shell.openExternal = async (url) => void globalThis.e2eOpened.push(url);
+  });
+  try {
+    await fn(() => ctx.app.evaluate(() => globalThis.e2eOpened));
+  } finally {
+    await ctx.app.evaluate(({ shell }) => void (shell.openExternal = globalThis.e2eOpenExternal));
+  }
+}
+
+function descriptionEditorScenarios() {
+  const LINKED = 'See [the page](https://example.com/e2e-editor) for more.';
+  return [
+    {
+      // The keys and clicks VS Code would act on too. Its script in a webview takes them at the window, whatever the
+      // page did with them.
+      name: 'vault-item-description-keys',
+      prompt: 'E2E vault item description keys',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        const sideBar = () => ctx.page.locator('.part.sidebar').isVisible();
+        const chord = () => ctx.page.locator('.part.statusbar', { hasText: 'was pressed' }).isVisible();
+        await withThrowaway(ctx, 'E2E vault description keys', { description: `A plain line\n\n\`\`\`js\nlet a = 1;\n\`\`\`\n\n${LINKED}` }, async (frame, key) => {
+          await editDescription(ctx, frame, 'formatted');
+          // The check itself: outside the editor Ctrl+B is VS Code's.
+          assert(await sideBar(), 'the side bar was closed before the test');
+          await frame.focus('.chip.status');
+          await keyboard.press('Control+B');
+          await waitFor('Ctrl+B on a chip to close the side bar', async () => !(await sideBar()), 5_000);
+          await keyboard.press('Control+B');
+          await waitFor('the side bar to open again', sideBar, 5_000);
+
+          await selectLine(ctx, frame, `${RICH} > p`);
+          for (const [press, tag] of [['Control+B', 'strong'], ['Control+I', 'em'], ['Control+E', 'code']]) {
+            await keyboard.press(press);
+            await waitFor(`${press} to make a ${tag}`, async () => (await frame.$eval(`${RICH} > p ${tag}`, (el) => el.textContent).catch(() => '')) === 'A plain line', 5_000);
+            await keyboard.press(press);
+            await waitFor(`${press} again to take it off`, async () => !(await frame.$(`${RICH} > p ${tag}`)), 5_000);
+          }
+          await keyboard.press('Control+Alt+2');
+          await waitFor('Ctrl+Alt+2 to make a heading', () => frame.$(`${RICH} > h2`), 5_000);
+          await keyboard.press('Control+Alt+0');
+          await waitFor('Ctrl+Alt+0 to make it a line again', async () => !(await frame.$(`${RICH} > h2`)), 5_000);
+          await settle();
+          assert(await sideBar(), 'a formatting key closed the side bar');
+
+          // One undo for one Ctrl+Z: VS Code runs undo in the page too when the key reaches it.
+          await keyboard.press('End');
+          await keyboard.type(' one');
+          await settle();
+          await keyboard.type(' two');
+          await keyboard.press('Control+Z');
+          await settle();
+          const undone = await frame.$eval(`${RICH} > p`, (el) => el.textContent);
+          assert(undone === 'A plain line one', `one Ctrl+Z left "${undone}"`);
+          await keyboard.press('Control+Y');
+          await waitFor('Ctrl+Y to bring it back', async () => (await frame.$eval(`${RICH} > p`, (el) => el.textContent)) === 'A plain line one two', 5_000);
+
+          // In a code block the editor has nothing to do with Ctrl+B, and VS Code must not get it there either.
+          await frame.click(`${RICH} pre`);
+          await waitFor('bold to be off in a code block', () => frame.$eval('[data-format="bold"]', (el) => el.disabled), 5_000);
+          for (const press of ['Control+B', 'Control+I', 'Control+E', 'Control+K']) await keyboard.press(press);
+          await settle();
+          assert(await sideBar(), 'Ctrl+B in a code block closed the side bar');
+          assert(!(await chord()), 'Ctrl+K in a code block began one of VS Code\'s two-key shortcuts');
+          assert((await frame.$eval(`${RICH} pre`, (el) => el.textContent)) === 'let a = 1;', 'a formatting key changed the code');
+          await inRich(ctx, frame, 'after the keys in a code block');
+
+          // A click on a link puts the caret in it, and opens nothing: no question from VS Code, and nothing asked of the panel.
+          await withOpensRecorded(ctx, async (opened) => {
+            const since = events(ctx.s).length;
+            await frame.click(`${RICH} a[href]`);
+            await frame.click(`${RICH} a[href]`, { modifiers: ['Control'] });
+            await frame.click(`${RICH} a[href]`, { button: 'middle' });
+            await settle(1500);
+            const asked = await ctx.page.locator('.monaco-dialog-box').allTextContents();
+            assert(!asked.length, `a click on a link in the editor made VS Code ask: ${asked.join(' ')}`);
+            const urls = await opened();
+            assert(!urls.length, `a click on a link in the editor opened ${urls.join(', ')}`);
+            const told = events(ctx.s).slice(since).filter((e) => e.event.startsWith('vault-open'));
+            assert(!told.length, `a click on a link in the editor asked the panel to open it: ${JSON.stringify(told)}`);
+          });
+          await inRich(ctx, frame, 'after a click on a link');
+          assert(await pressed(frame, 'link'), 'the caret is not in the link that was clicked');
+
+          // Ctrl+K asks for the link's address, and Escape leaves it as it was.
+          await keyboard.press('Control+K');
+          await panelKeyboardOn(ctx, frame, '.link-input', 'after Ctrl+K');
+          assert((await frame.inputValue('.link-input')) === 'https://example.com/e2e-editor', 'the box does not have the link\'s address');
+          assert(!(await chord()), 'Ctrl+K began one of VS Code\'s two-key shortcuts');
+          await frame.fill('.link-input', 'command:workbench.action.quit');
+          await keyboard.press('Enter');
+          await waitFor('an address that is not a web page to be refused', async () => /http, https or mailto/.test(await frame.$eval('.link-problem', (el) => el.textContent)), 5_000);
+          await keyboard.press('Escape');
+          await inRich(ctx, frame, 'after Escape in the link\'s box');
+
+          await keyboard.press('Control+Enter');
+          await waitFor('Ctrl+Enter to save the one change', async () => (await onDisk(ctx, key)).description === `A plain line one two\n\n\`\`\`js\nlet a = 1;\n\`\`\`\n\n${LINKED}`, 15_000);
+        });
+      },
+    },
+    {
+      // Formatting with the bar's buttons, saved: only the changed lines differ, and the list stays under its line.
+      name: 'vault-item-description-formatted',
+      prompt: 'E2E vault item description formatted',
+      async run(ctx) {
+        await withThrowaway(ctx, 'E2E vault description formatted', { description: 'Why it matters\n\nDone when:\n- it is fast\n- it is tested' }, async (frame, key) => {
+          await editDescription(ctx, frame, 'formatted');
+          assert(!(await frame.isVisible('.desc-input')) && !(await frame.isVisible('.desc-preview')), 'the Markdown text shows beside the formatted editor');
+          await selectLine(ctx, frame, `${RICH} li:first-child p`);
+          await frame.click('[data-format="bold"]');
+          await inRich(ctx, frame, 'after a click on Bold');
+          await waitFor('Bold to show as on', () => pressed(frame, 'bold'), 5_000);
+          await inHighContrast(ctx, frame, async () => {
+            const borders = await frame.$$eval('[data-format="bold"], [data-format="italic"]', (all) => all.map((el) => getComputedStyle(el).borderTopColor));
+            assert(!isClear(borders[0]) && isClear(borders[1]), `in high contrast the borders of Bold, on, and Italic, off, are ${borders.join(' and ')}`);
+          });
+          await frame.click(`${RICH} > p`);
+          await waitFor('Bold to show as off elsewhere', async () => !(await pressed(frame, 'bold')), 5_000);
+          await frame.click('[data-format="h2"]');
+          await waitFor('the first line to be a heading', () => frame.$(`${RICH} > h2`), 5_000);
+          await selectLine(ctx, frame, `${RICH} li:last-child p`);
+          await frame.click('[data-format="link"]');
+          await panelKeyboardOn(ctx, frame, '.link-input', 'after a click on Link');
+          await ctx.page.keyboard.type('example.com/a_(b)');
+          await ctx.page.keyboard.press('Enter');
+          await inRich(ctx, frame, 'after the link was made');
+          // Enter held down on Save saves once, types nothing, and does not open the editor again.
+          await frame.focus('[data-editor="save-description"]');
+          await holdKey(ctx, 'Enter', 'the description to be saved', async () => (await onDisk(ctx, key)).description.startsWith('## '));
+          const saved = '## Why it matters\n\nDone when:\n- **it is fast**\n- [it is tested](https://example.com/a_(b%29)';
+          const { description } = await onDisk(ctx, key);
+          assert(description === saved, `the file has ${JSON.stringify(description)}`);
+          await waitFor('the editor to close and the description to show', async () => !(await frame.$('.desc-editor')) && (await frame.$eval('[data-section="description"] .md li strong', (el) => el.textContent).catch(() => '')) === 'it is fast', 15_000);
+          await panelKeyboardOn(ctx, frame, '[data-edit="description"]', 'after the save');
+
+          // Opened, left alone and saved: no edit of the file, though the outside writer changed it meanwhile.
+          await editDescription(ctx, frame, 'formatted');
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: 'Written by a synthetic agent' }));
+          await waitFor('the text on disk to show under the editor', async () => /Written by a synthetic agent/.test(await frame.$eval('.on-disk', (el) => el.textContent).catch(() => '')), 15_000);
+          await frame.click('[data-editor="save-description"]');
+          await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 15_000);
+          assert((await onDisk(ctx, key)).description === 'Written by a synthetic agent', 'a save with no change wrote the old text');
+          // Escape leaves an editor nothing was typed in.
+          await editDescription(ctx, frame, 'formatted');
+          await ctx.page.keyboard.press('Escape');
+          await waitFor('Escape to close the editor', async () => !(await frame.$('.desc-editor')), 5_000);
+        });
+      },
+    },
+    {
+      // Going over to Markdown and back with the draft, what is remembered, and the texts that only open as Markdown.
+      name: 'vault-item-description-switch',
+      prompt: 'E2E vault item description switch',
+      async run(ctx) {
+        const why = (frame) => frame.$eval('.desc-why', (el) => el.textContent).catch(() => '');
+        const isFormatted = (frame) => frame.$eval('.desc-editor', (el) => el.classList.contains('is-formatted'));
+        await withThrowaway(ctx, 'E2E vault description switch', { description: '- one\n- two' }, async (frame, key) => {
+          await editDescription(ctx, frame, 'markdown');
+          await frame.click('[data-switch]');
+          await inRich(ctx, frame, 'after the switch to formatted');
+          await ctx.page.keyboard.press('End');
+          await ctx.page.keyboard.type(' more');
+          await frame.click('[data-switch]');
+          await panelKeyboardOn(ctx, frame, '.desc-input', 'after the switch to Markdown');
+          assert((await frame.inputValue('.desc-input')) === '- one more\n- two', `the draft came over as ${JSON.stringify(await frame.inputValue('.desc-input'))}`);
+          await waitFor('the preview', async () => /one more/.test(await frame.$eval('.desc-preview', (el) => el.textContent)), 10_000);
+          assert((await why(frame)) === '', 'a switch the user made is explained as if it were not theirs');
+          // Markdown, chosen, is what the next Edit opens.
+          await frame.click('[data-editor="cancel-description"]');
+          await frame.click('[data-edit="description"]');
+          await frame.waitForSelector('.desc-editor', { timeout: 10_000 });
+          assert(!(await isFormatted(frame)), 'the editor last chosen was not remembered');
+          // What the formatted editor can't hold keeps it in Markdown, with the reason, until it is changed.
+          await frame.fill('.desc-input', '- one\n  - nested');
+          await frame.click('[data-switch]');
+          await waitFor('the reason it stays Markdown', async () => (await why(frame)).includes('Line 2 would change from "  - nested" to "- nested".'), 5_000);
+          assert(!(await isFormatted(frame)) && (await frame.inputValue('.desc-input')) === '- one\n  - nested', 'the text did not stay in the Markdown editor');
+          await frame.fill('.desc-input', '- one\n- nested');
+          await frame.click('[data-switch]');
+          await inRich(ctx, frame, 'after the text was changed');
+          assert((await frame.$$(`${RICH} li`)).length === 2, 'the draft is not in the formatted editor');
+          await frame.click('[data-editor="cancel-description"]');
+          await waitFor('Cancel to close the editor', async () => !(await frame.$('.desc-editor')), 5_000);
+          assert((await onDisk(ctx, key)).description === '- one\n- two', 'Cancel wrote the draft');
+
+          // A description with a table opens as Markdown though formatted is what was chosen, and that stays chosen.
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: '| a | b |\n|---|---|\n| 1 | 2 |' }));
+          await waitFor('the table to show', () => frame.$('[data-section="description"] .md table'), 15_000);
+          await frame.click('[data-edit="description"]');
+          await waitFor('the reason it is Markdown', async () => /Line 2 is part of a table/.test(await why(frame)), 10_000);
+          await panelKeyboardOn(ctx, frame, '.desc-input', 'in the editor it fell back to');
+          await frame.click('[data-editor="save-description"]');
+          await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 15_000);
+          assert((await onDisk(ctx, key)).description === '| a | b |\n|---|---|\n| 1 | 2 |', 'a save with no change changed the table');
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: 'Plain again' }));
+          await waitFor('the plain text to show', async () => /Plain again/.test(await frame.$eval('[data-section="description"] .md', (el) => el.textContent).catch(() => '')), 15_000);
+          await frame.click('[data-edit="description"]');
+          await inRich(ctx, frame, 'after a description that fell back');
+        });
+
+        // On a page that has not loaded the script yet, one that can't be loaded: Markdown, saying so.
+        await withThrowaway(ctx, 'E2E vault description not loaded', { description: 'Some text' }, async (frame) => {
+          const src = await frame.$eval('#app', (el) => {
+            const was = el.dataset.descriptionEditor;
+            el.dataset.descriptionEditor = was.replace('descriptionEditor.js', 'missing.js');
+            return was;
+          });
+          await frame.click('[data-edit="description"]');
+          await waitFor('the note that it could not be loaded', async () => /could not be loaded/.test(await why(frame)), 15_000);
+          assert((await frame.inputValue('.desc-input')) === 'Some text', 'the Markdown editor does not have the description');
+          await frame.$eval('#app', (el, was) => void (el.dataset.descriptionEditor = was), src);
+          await frame.click('[data-switch]');
+          await inRich(ctx, frame, 'once it could be loaded');
+        });
+      },
+    },
+    {
+      // The draft in the formatted editor through a change on disk, a question and a tab switch.
+      name: 'vault-item-description-formatted-draft',
+      prompt: 'E2E vault item description formatted draft',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        await withThrowaway(ctx, 'E2E vault description formatted draft', { description: 'First line\n\nLast line' }, async (frame, key) => {
+          await editDescription(ctx, frame, 'formatted');
+          await frame.click(`${RICH} > p`);
+          await keyboard.press('End');
+          await keyboard.type(' and a');
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: 'Written by a synthetic agent' }));
+          await waitFor('the text on disk to show under the editor', async () => /Written by a synthetic agent/.test(await frame.$eval('.on-disk', (el) => el.textContent).catch(() => '')), 15_000);
+          // The redraw moved the editor: the keyboard and the caret are where they were.
+          await keyboard.type(' draft');
+          await waitFor('the typing to go on where it was', async () => (await frame.$eval(`${RICH} > p`, (el) => el.textContent)) === 'First line and a draft', 5_000);
+
+          const question = () => modal(ctx, `${key}'s description changed on disk while you were editing it`);
+          await keyboard.press('Control+Enter');
+          const asked = await question();
+          await asked.locator('.monaco-button', { hasText: /^Cancel$/ }).click();
+          await asked.waitFor({ state: 'hidden', timeout: 10_000 });
+          await inRich(ctx, frame, 'after Ctrl+Enter and Cancel');
+          await keyboard.type('!');
+          // An empty line, and a `*` that is only a character here: the Markdown would bring back neither.
+          await keyboard.press('Enter');
+          await keyboard.press('Enter');
+          await keyboard.type('2 * 3');
+          const before = await richHtml(frame);
+
+          // Another tab in front, and back: the page is a new one, with the same draft.
+          await openItemFromPalette(ctx, 'DEMO-1');
+          await itemPanel(ctx, 'DEMO-1');
+          await tabs(ctx, key).first().click();
+          const again = await itemPanel(ctx, key);
+          await waitFor('the draft to be back in the formatted editor', () => again.$(RICH), 15_000);
+          assert((await richHtml(again)) === before, `the draft came back as ${await richHtml(again)}, not ${before}`);
+          assert((await again.$('.on-disk')) !== null, 'the text on disk is not shown any more');
+          await again.click(`${RICH} > p`);
+          await keyboard.press('Control+Z');
+          await settle();
+          assert((await richHtml(again)) === before, 'undo went back past the draft');
+          await keyboard.press('End');
+          await keyboard.type('?');
+          await again.click('[data-editor="save-description"]');
+          await (await question()).locator('.monaco-button', { hasText: /^Overwrite$/ }).click();
+          await waitFor('the file to have the draft', async () => (await onDisk(ctx, key)).description === 'First line and a draft!?\n\n2 * 3\n\nLast line', 15_000);
+        });
+      },
+    },
+    {
+      // Typing while a save waits for another program that is writing to the vault: in each of the three text boxes.
+      name: 'vault-item-description-saving',
+      prompt: 'E2E vault item description saving',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        const SUMMARY = 'E2E vault description saving';
+        await withThrowaway(ctx, SUMMARY, { description: 'First line' }, async (frame, key) => {
+          // Read as it is: a service that opens the vault could wait for the lock.
+          const file = () => readFileSync(path.join(vaultDir(ctx.s), 'items', `${key}.md`), 'utf8');
+          const boxes = [
+            { what: 'the formatted editor', field: 'description', editor: '.desc-editor', box: RICH, open: () => editDescription(ctx, frame, 'formatted'), held: () => frame.$eval(RICH, (el) => el.innerText.trim()), press: 'Control+Enter', from: 'First line' },
+            { what: 'the Markdown editor', field: 'description', editor: '.desc-editor', box: '.desc-input', open: () => editDescription(ctx, frame, 'markdown'), held: () => frame.inputValue('.desc-input'), press: 'Control+Enter', from: 'First line sent, typed since!' },
+            { what: 'the summary', field: 'summary', editor: '.summary-editor', box: '.summary-input', open: () => frame.click('[data-edit="summary"]'), held: () => frame.inputValue('.summary-input'), press: 'Enter', from: SUMMARY },
+          ];
+          for (const { what, field, editor, box, open, held, press, from } of boxes) {
+            await open();
+            await panelKeyboardOn(ctx, frame, box, `in ${what}`);
+            await settle(300);
+            await keyboard.press('Control+End');
+            await keyboard.type(' sent');
+            const letGo = await holdVaultLock(ctx);
+            try {
+              await keyboard.press(press);
+              await waitFor(`the save from ${what} to begin`, () => frame.$eval(editor, (el) => el.classList.contains('busy')), 5_000);
+              await keyboard.type(', typed since');
+              await settle(500);
+              assert(!file().includes(`${from} sent`), `${what}: the save did not wait for the lock`);
+            } finally {
+              letGo();
+            }
+            await waitFor(`the file to have what ${what} sent`, async () => (await onDisk(ctx, key))[field] === `${from} sent`, 15_000);
+            await waitFor(`the save from ${what} to end`, () => frame.$eval(editor, (el) => !el.classList.contains('busy')), 15_000);
+            await keyboard.type('!');
+            const all = `${from} sent, typed since!`;
+            await waitFor(`${what} to have all that was typed`, async () => (await held()) === all, 5_000);
+            assert(/without what you typed since/.test(await frame.$eval(`${editor} .editor-note`, (el) => el.textContent)), `${what} does not say what was left out`);
+            await panelKeyboardOn(ctx, frame, box, `in ${what} after the save`);
+            await settle(1000);
+            assert(!(await frame.$('.on-disk')), `${what}: the saved text shows as a change made by someone else`);
+            // It starts from the saved text now, so the next save asks nothing.
+            await keyboard.press(press);
+            await waitFor(`the file to have the rest from ${what}`, async () => (await onDisk(ctx, key))[field] === all, 15_000);
+            await waitFor(`${what} to close`, async () => !(await frame.$(editor)), 15_000);
+            // Edit starts from the text the panel shows, which follows the file a moment later.
+            const shown = field === 'summary' ? 'h1.summary' : '[data-section="description"] .md';
+            await waitFor(`the panel to show the text from ${what}`, async () => (await frame.$eval(shown, (el) => el.textContent.trim()).catch(() => '')) === all, 15_000);
+          }
+
+          // Cancelled while its save ran, and opened again: the end of that save does not close the new draft.
+          await editDescription(ctx, frame, 'markdown');
+          await frame.fill('.desc-input', 'Sent, then cancelled');
+          const letGo = await holdVaultLock(ctx);
+          try {
+            await keyboard.press('Control+Enter');
+            await waitFor('the save to begin', () => frame.$eval('.desc-editor', (el) => el.classList.contains('busy')), 5_000);
+            await frame.click('[data-editor="cancel-description"]');
+            await editDescription(ctx, frame, 'markdown');
+            await frame.fill('.desc-input', 'Another draft');
+          } finally {
+            letGo();
+          }
+          await waitFor('the cancelled draft\'s save to land', async () => (await onDisk(ctx, key)).description === 'Sent, then cancelled', 15_000);
+          await waitFor('the saved text to show under the new draft', async () => /Sent, then cancelled/.test(await frame.$eval('.on-disk', (el) => el.textContent).catch(() => '')), 15_000);
+          await settle(1000);
+          assert((await frame.inputValue('.desc-input').catch(() => null)) === 'Another draft', 'the end of the first save took the new draft');
+        });
+      },
+    },
+    {
+      // Keys still being pressed when Save asks about a newer text answer that it is kept (SA-639). And an editor opened
+      // right after a save starts from what was saved.
+      name: 'vault-item-description-stray-keys',
+      prompt: 'E2E vault item description stray keys',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        const SUMMARY = 'E2E vault description stray keys';
+        await withThrowaway(ctx, SUMMARY, { description: 'First line' }, async (frame, key) => {
+          const NEWER = 'Written by a synthetic agent';
+          await editDescription(ctx, frame, 'markdown');
+          await frame.fill('.desc-input', 'My draft');
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: NEWER }));
+          await waitFor('the text on disk to show under the editor', async () => (await frame.$eval('.on-disk', (el) => el.textContent).catch(() => '')).includes(NEWER), 15_000);
+          const edits = () => events(ctx.s).filter((e) => e.event === 'vault-edit' && e.key === key && e.op === 'description');
+          for (const stray of ['Space', 'Enter']) {
+            const before = edits().length;
+            await keyboard.press('Control+Enter');
+            await waitFor(`${stray} to answer the question`, async () => (await keyboard.press(stray), edits().length > before), 15_000, 30);
+            const { outcome } = edits().at(-1);
+            assert(outcome === 'cancelled', `${stray}, pressed on the way to the question, ended the save as ${outcome}`);
+            assert((await onDisk(ctx, key)).description === NEWER, `${stray} replaced the newer text`);
+            await panelKeyboardOn(ctx, frame, '.desc-input', `after ${stray} answered the question`);
+            const draft = await frame.inputValue('.desc-input');
+            assert(draft.trim() === 'My draft', `${stray} left the draft as ${JSON.stringify(draft)}`);
+          }
+
+          // Once it is there to be read, the keys work on the button that has the keyboard.
+          await frame.fill('.desc-input', 'My draft');
+          await keyboard.press('Control+Enter');
+          let ask = await modal(ctx, `${key}'s description changed on disk while you were editing it`);
+          const on = (name) => waitFor(`the keyboard on ${name}`, () => ask.evaluate((el, want) => el.contains(document.activeElement) && document.activeElement.textContent.trim() === want, name), 5_000);
+          const overwrite = async () => {
+            await on('Keep Draft');
+            await keyboard.press('ArrowRight');
+            await on('Overwrite');
+            await keyboard.press('Enter');
+          };
+          // It changes once more while the question is open: Overwrite asks again, with the keyboard on Keep Draft (SA-591).
+          const NEWEST = 'Written while the question was open';
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: NEWEST }));
+          await overwrite();
+          ask = await modal(ctx, `${key}'s description changed on disk again while you were being asked about it`);
+          await on('Keep Draft');
+          await settle();
+          await on('Keep Draft');
+          assert((await onDisk(ctx, key)).description === NEWEST, 'the text written while the question was open was replaced');
+          await waitFor('the newest text to show under the editor', async () => (await frame.$eval('.on-disk', (el) => el.textContent).catch(() => '')).includes(NEWEST), 15_000);
+          await overwrite();
+          await waitFor('the file to have the draft', async () => (await onDisk(ctx, key)).description === 'My draft', 15_000);
+          await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 15_000);
+          await waitFor('the panel to show the draft', async () => (await frame.$eval('[data-section="description"] .md', (el) => el.textContent.trim()).catch(() => '')) === 'My draft', 15_000);
+
+          // From a save's answer on, the panel hears no more of its item until it is let: Edit starts from what it had by then.
+          await frame.evaluate(() => {
+            const held = [];
+            window.e2eAnswers = 0;
+            const hold = (e) => {
+              if (e.data?.type === 'editResult') window.e2eAnswers++;
+              if (e.data?.type !== 'state' || !window.e2eAnswers) return;
+              e.stopImmediatePropagation();
+              held.push(e.data);
+            };
+            window.addEventListener('message', hold, true);
+            window.e2eLetStatesIn = () => {
+              window.e2eAnswers = 0;
+              for (const data of held.splice(0)) window.dispatchEvent(new MessageEvent('message', { data }));
+            };
+          });
+          const answered = (what) => waitFor(`the answer to ${what}`, () => frame.evaluate(() => window.e2eAnswers > 0), 15_000);
+          const letStatesIn = () => frame.evaluate(() => window.e2eLetStatesIn());
+          for (const { field, editor, box, press, cancel } of [
+            { field: 'description', editor: '.desc-editor', box: '.desc-input', press: 'Control+Enter' },
+            { field: 'summary', editor: '.summary-editor', box: '.summary-input', press: 'Enter' },
+            // The draft is given up while its save waits for another program's write.
+            { field: 'description', editor: '.desc-editor', box: '.desc-input', press: 'Control+Enter', cancel: '[data-editor="cancel-description"]' },
+          ]) {
+            const what = `the ${field}'s save${cancel ? ', its draft cancelled' : ''}`;
+            const saved = `${SUMMARY}, ${field} saved${cancel ? ' and cancelled' : ''}`;
+            await frame.click(`[data-edit="${field}"]`);
+            await frame.fill(box, saved);
+            const letGo = cancel ? await holdVaultLock(ctx) : () => undefined;
+            try {
+              await frame.press(box, press);
+              if (cancel) await frame.click(cancel);
+            } finally {
+              letGo();
+            }
+            await answered(what);
+            await waitFor(`the editor to close after ${what}`, async () => !(await frame.$(editor)), 15_000);
+            await frame.click(`[data-edit="${field}"]`);
+            const from = await frame.inputValue(box);
+            assert(from === saved, `Edit right after ${what} started from ${JSON.stringify(from)}`);
+            await letStatesIn();
+            await frame.fill(box, `${saved}!`);
+            assert(!(await frame.$('.on-disk')), `after ${what}, its text shows as a change made by someone else`);
+            await frame.press(box, press);
+            await waitFor(`the save after ${what}, unasked`, async () => (await onDisk(ctx, key))[field] === `${saved}!`, 15_000);
+            await waitFor(`the editor to close again after ${what}`, async () => !(await frame.$(editor)), 15_000);
+            await letStatesIn();
+          }
+        });
+      },
+    },
+    {
+      // Ctrl+V, which VS Code does for the page: formatted text comes in as what the file can hold, and plain text as it is.
+      name: 'vault-item-description-paste',
+      prompt: 'E2E vault item description paste',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        const OLD = 'ftp://example.com/old';
+        await withThrowaway(ctx, 'E2E vault description paste', { description: `[old](${OLD}) line` }, async (frame, key) => {
+          /** Types a line, selects it, and pastes plain text over it. */
+          const pasteOver = async (typed, text) => {
+            await keyboard.press('Enter');
+            await keyboard.type(typed);
+            await keyboard.press('Shift+Home');
+            await waitFor(`"${typed}" to be selected`, () => frame.evaluate((want) => window.getSelection().toString() === want, typed), 5_000);
+            await settle(100);
+            await pasteRich(ctx, frame, { text, html: '' });
+            await keyboard.press('End');
+          };
+          await editDescription(ctx, frame, 'formatted');
+          // Typing in a link the file has already, though its address would not be let in by a paste.
+          await frame.click(`${RICH} > p`);
+          await settle(300);
+          await keyboard.press('Home');
+          await keyboard.press('ArrowRight');
+          await keyboard.type('x');
+          await waitFor('the typing to land in the link', async () => (await frame.$eval(`${RICH} > p a`, (el) => el.textContent)) === 'oxld', 5_000);
+          await keyboard.press('Control+End');
+          await keyboard.press('Enter');
+          await pasteRich(ctx, frame, { text: 'pasted plain', html: '' });
+          await keyboard.press('Enter');
+          await pasteRich(ctx, frame, {
+            text: 'outer inner page',
+            html: '<ul><li><b>outer</b><ul><li>inner <u style="color:red">line</u></li></ul></li></ul><p><a href="https://example.com/a_(b)">page</a><img src="https://example.com/e2e.png"></p>',
+          });
+          // Only the addresses the panel would open stay links; of the others the text stays.
+          await keyboard.press('Enter');
+          await pasteRich(ctx, frame, {
+            text: 'mail files rel.md call script',
+            html: '<p><a href="mailto:someone@example.com">mail</a> <a href="ftp://example.com/f">files</a> <a href="../rel.md">rel.md</a> <a href="tel:+123">call</a> <a href="javascript:alert(1)">script</a></p>',
+          });
+          await pasteOver('over', 'ftp://example.com/over');
+          await pasteOver('page two', 'https://example.com/two');
+          await keyboard.press('Control+Enter');
+          const want = [
+            `[oxld](${OLD}) line`,
+            'pasted plain',
+            '- **outer**\n- inner line',
+            '[page](https://example.com/a_(b%29)',
+            '[mail](mailto:someone@example.com) files rel.md call script',
+            'ftp://example.com/over',
+            '[page two](https://example.com/two)',
+          ].join('\n\n');
+          await waitFor('the file to have what was pasted', async () => (await onDisk(ctx, key)).description.includes('pasted plain'), 15_000);
+          const { description } = await onDisk(ctx, key);
+          assert(description === want, `the file has ${JSON.stringify(description)}`);
+        });
+      },
+    },
+  ];
+}
 
 // ---------- a draft and a change of vault (SA-482) ----------
 
@@ -1481,7 +2124,7 @@ function otherVaultScenarios() {
         await withDraftAcrossVaults(
           ctx,
           async (frame) => {
-            await frame.click('[data-edit="description"]');
+            await editDescription(ctx, frame, 'markdown');
             await frame.fill('.desc-input', draft);
           },
           async (frame, other) => {
@@ -1576,6 +2219,12 @@ function historyScenarios() {
               return top !== null && Math.abs(top - after) <= 1;
             }, 15_000).catch(async () => {
               throw new Error(`the tab came back with ${(await historyRows(frame)).length} changes, the one being read at ${await changeTop(frame, read)}, not ${after}`);
+            });
+            // More first labels than a change has lines: the description's edit still shows, before them.
+            const labels = Array.from({ length: 14 }, (_, i) => `l${i}`);
+            await withOutsideWriter(ctx.s, (svc) => svc.updateItem('SA-1', { labels, description: 'A synthetic text' }), dir);
+            await waitFor('the edited description before the labels', async () => /^Description edited: .*Label added: l0.* more changes$/.test((await historyRows(frame))[0] ?? ''), 15_000).catch(async () => {
+              throw new Error(`the newest change says "${(await historyRows(frame))[0]}"`);
             });
             await frame.click(HISTORY);
             assert(!(await frame.$('.commits')), 'History did not close');
@@ -1697,7 +2346,7 @@ const workerRepo = (s, id) => path.join(s.dir, `worker-repo-${String(id).replace
 const WORKER_AGENT = 'e2e-worker';
 const RELATIVE_HOOK = 'node e2e-relative-hook.js';
 
-function makeWorkerRepo(s, id) {
+function makeWorkerRepo(s, id, local = {}) {
   const repo = workerRepo(s, id);
   rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   mkdirSync(path.join(repo, '.claude', 'agents'), { recursive: true });
@@ -1705,7 +2354,7 @@ function makeWorkerRepo(s, id) {
   writeFileSync(path.join(repo, 'README.md'), '# Synthetic repo for the end-to-end tests\n');
   writeFileSync(path.join(repo, '.claude', 'agents', `${WORKER_AGENT}.md`), `---\nname: ${WORKER_AGENT}\ndescription: Synthetic worker agent for the end-to-end tests.\n---\n\nSynthetic.\n`);
   writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ permissions: { allow: ['Bash(echo e2e)'], ask: ['Bash(echo ask)'], defaultMode: 'bypassPermissions' } }));
-  writeFileSync(path.join(repo, '.claude', 'settings.local.json'), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: RELATIVE_HOOK }] }] } }));
+  writeFileSync(path.join(repo, '.claude', 'settings.local.json'), JSON.stringify({ ...local, hooks: { ...local.hooks, SessionStart: [{ hooks: [{ type: 'command', command: RELATIVE_HOOK }] }] } }));
   const git = (...args) => execFileSync('git', ['-c', 'user.name=e2e', '-c', 'user.email=e2e@example.com', ...args], { cwd: repo, stdio: 'pipe' });
   git('init', '-q');
   git('add', '.');
@@ -1718,10 +2367,10 @@ function makeWorkerRepo(s, id) {
  * The usage warning's thresholds (SA-460) are 100% unless `settings.usageWarn` says otherwise: the start still reads the
  * plan's usage, through the stand-in's Check now answer when none is stored, but no figure a scenario leaves stored
  * (the chat's 86%, say) makes it ask. `settings.agent: null` remembers no agent, so the start asks for one;
- * `settings.vault` is another vault's folder, with a DEMO-1.
+ * `settings.vault` is another vault's folder, with a DEMO-1; `settings.local` is more for the repo's `settings.local.json`.
  */
 function withWorkerRepo(ctx, fn, settings = {}) {
-  const repo = makeWorkerRepo(ctx.s, ctx.id);
+  const repo = makeWorkerRepo(ctx.s, ctx.id, settings.local);
   const entry = settings.agent === null ? { folder: repo } : { folder: repo, agent: WORKER_AGENT };
   const projects = { DEMO: entry, OTHER: entry };
   const warn = { fiveHour: 100, weekly: 100, ...settings.usageWarn };
@@ -1889,8 +2538,13 @@ function startWorkerScenarios() {
             assertWorktree(repo, ev.cwd, 'OTHER-1');
             const told = await startTold(ctx, 'OTHER-1', from);
             assert(told.includes('until you trust the repo in Claude Code: permissions.allow.'), `the allow rule left out is not mentioned: ${told}`);
+            // Two values Claude Code would refuse the local file for: its good hook arrived all the same (SA-614).
+            assert(/doesn't accept cleanupPeriodDays, hooks\.PreToolUse in \S.*settings\.local\.json, so only that file's other rules/.test(told), `the refused file is not mentioned: ${told}`);
+            await waitFor('the lost hook to be told', async () => (await toastsSince(ctx, from)).some((t) => /Some hooks or permission rules in .*settings\.local\.json were not passed .*: hooks\.PreToolUse has a value/.test(t.text)), 10_000);
+            const passed = JSON.parse(readFileSync(argv[3], 'utf8'));
+            assert(passed.cleanupPeriodDays === undefined && passed.hooks.PreToolUse === undefined, `a value Claude Code refuses was passed on: ${JSON.stringify(passed)}`);
           },
-          { startWorkerIn: 'terminal' },
+          { startWorkerIn: 'terminal', local: { cleanupPeriodDays: 'x', hooks: { PreToolUse: 'x' } } },
         );
       },
     },
@@ -2227,6 +2881,36 @@ function startWorkerScenarios() {
         });
       },
     },
+    {
+      name: 'vault-start-worker-other-vault',
+      prompt: 'E2E vault start worker other vault',
+      async run(ctx) {
+        await withWorkerRepo(ctx, async (repo, frame) => {
+          const other = await makeOtherVault(ctx);
+          try {
+            // A ready item there too with the key that is picked.
+            await withOutsideWriter(ctx.s, (svc) => svc.createItem({ project: 'DEMO', summary: OTHER_SUMMARY }), other);
+            const since = markNow(ctx);
+            await runCommand(ctx, 'Start a Worker on Vault Item');
+            await pickerTitled(ctx, 'Start a Worker on Vault Item');
+            await withSetting(ctx, FOLDER, other, async () => {
+              await waitFor("the view to show the other vault's DEMO-2", async () => (await frame.$eval('.row[data-key="DEMO-2"]', (el) => el.textContent).catch(() => '')).includes(OTHER_SUMMARY), 20_000);
+              const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'DEMO-2' }).first();
+              await row.waitFor({ state: 'visible', timeout: 10_000 });
+              assert(!((await row.textContent()) || '').includes(OTHER_SUMMARY), "the picker shows the other vault's item");
+              await row.click();
+              await waitFor('the refusal', async () => (await toastText(ctx)).includes('Could not start a worker on DEMO-2: The agent vault folder changed since this item was shown. No worker was started.'), 15_000);
+              await new Promise((r) => setTimeout(r, 1_500));
+              const opened = eventsSince(ctx, since).filter((e) => ['vault-start-worker', 'start', 'terminal-resume'].includes(e.event));
+              assert(!opened.length, `something started anyway: ${JSON.stringify(opened)}`);
+              assert(!existsSync(path.join(repo, '.claude', 'worktrees')), 'a worktree was made for a refused start');
+            });
+          } finally {
+            await removeOtherVault(other);
+          }
+        });
+      },
+    },
   ];
 }
 
@@ -2425,6 +3109,11 @@ const LINK_SUMMARY = {
   copilotRun: 'E2E vault Copilot run item',
 };
 
+// VS Code opens a localhost link without asking first. It acts on a vscode-insider: one too, which the vault's rule refuses.
+const WEB_LINK = 'http://localhost:9/e2e-';
+const REFUSED_LINK = 'vscode-insider://e2e/';
+const linkPair = (where) => `a [web](${WEB_LINK}${where}) link and a [refused](${REFUSED_LINK}${where}) one`;
+
 async function seedSessionLinks(svc) {
   await svc.createProject({ key: 'LINK', name: 'Linked work' });
   for (const k of Object.keys(LINKED)) {
@@ -2432,7 +3121,7 @@ async function seedSessionLinks(svc) {
     if (key !== LINKED[k]) throw new Error(`the seed expected ${LINKED[k]}, not ${key}`);
     await svc.addLink(key, { type: 'url', target: `https://github.com/example/e2e/tree/${LINK_BRANCH[k]}`, label: 'branch' });
   }
-  await svc.addComment(LINKED.row, 'HANDOFF\nState: synthetic session handoff\nNext step: none', `core-worker@${LINK_BRANCH.row}`);
+  await svc.addComment(LINKED.row, `HANDOFF\nState: synthetic session handoff\nNext step: none\nLinks: ${linkPair('handoff')}`, `core-worker@${LINK_BRANCH.row}`);
 }
 
 const iso = (hoursAgo, plusMs = 0) => new Date(Date.now() - hoursAgo * 3600_000 + plusMs).toISOString();
@@ -2518,6 +3207,7 @@ const runTab = (ctx, key) => frameWith(ctx.page, `.hero .chips .chip.parent ~ ${
 
 function sessionLinkScenarios() {
   const rowPrompt = 'E2E vault session row chip';
+  const linksPrompt = 'E2E vault transcript handoff links';
   const transcriptPrompt = 'E2E vault transcript chip and handoff';
   const runsPrompt = 'E2E vault session runs items';
   const runsKeyboardPrompt = 'E2E vault session items keyboard';
@@ -2674,6 +3364,67 @@ function sessionLinkScenarios() {
           }
           await frame.click('.hero .chips .chip.vault');
           await itemPanel(ctx, LINKED.row);
+        });
+      },
+    },
+    {
+      // A HANDOFF's links open by the vault's rule only, once (SA-641); the conversation's stay with VS Code.
+      name: 'vault-transcript-handoff-links',
+      prompt: linksPrompt,
+      log: (x) =>
+        linkedLog(x, {
+          prompt: linksPrompt,
+          branch: LINK_BRANCH.row,
+          extra: [
+            {
+              parentUuid: `${x.id.slice(0, 8)}-0000-4000-8000-000000000002`,
+              type: 'assistant',
+              message: { model: 'claude-stand-in', id: 'msg_link_reply', type: 'message', role: 'assistant', content: [{ type: 'text', text: `Here is ${linkPair('reply')}.` }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 5 } },
+              uuid: `${x.id.slice(0, 8)}-0000-4000-8000-000000000003`,
+              timestamp: iso(24, 3000),
+            },
+          ],
+        }),
+      async run(ctx) {
+        await withLinks(ctx, async (side) => {
+          await waitFor("the row's item tag", () => side.$(`.card[data-id$=":${ctx.id}"] .tag.vault`).catch(() => null), 20_000);
+          const frame = await openTranscript(ctx);
+          if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+          await withOpensRecorded(ctx, async (opened) => {
+            const dialog = ctx.page.locator('.monaco-dialog-box');
+            /** What `act` on the link led to: the vault rule's decisions, what the extension and VS Code opened, what VS Code asked. */
+            const after = async (where, url, act) => {
+              const n = events(ctx.s).length;
+              const before = (await opened()).length;
+              await act(await frame.waitForSelector(`${where} a[href="${url}"]`, { timeout: 10_000 }));
+              await new Promise((r) => setTimeout(r, 2000));
+              const told = events(ctx.s).slice(n);
+              return {
+                decided: told.filter((e) => e.event === 'vault-open').map((e) => e.ok),
+                byRule: told.filter((e) => e.event === 'vault-open-external').map((e) => e.url),
+                byCode: (await opened()).slice(before),
+                asked: await dialog.allTextContents(),
+              };
+            };
+            const same = (what, got, want) => assert(JSON.stringify(got) === JSON.stringify(want), `${what}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+            const web = `${WEB_LINK}handoff`;
+            const refused = `${REFUSED_LINK}handoff`;
+            for (const [how, act] of [
+              ['a click', (a) => a.click()],
+              ['a Ctrl+click', (a) => a.click({ modifiers: ['Control'] })],
+              ['Enter', (a) => a.press('Enter')],
+            ]) {
+              same(`${how} on the HANDOFF's refused link`, await after('.side-handoff', refused, act), { decided: [false], byRule: [], byCode: [], asked: [] });
+              same(`${how} on the HANDOFF's web link`, await after('.side-handoff', web, act), { decided: [true], byRule: [web], byCode: [], asked: [] });
+            }
+            // The reply's links, last: VS Code opens the web one, and says it can't open the other.
+            const reply = `${WEB_LINK}reply`;
+            same("a click on the reply's web link", await after('.msg.assistant', reply, (a) => a.click()), { decided: [], byRule: [], byCode: [reply], asked: [] });
+            const other = await after('.msg.assistant', `${REFUSED_LINK}reply`, (a) => a.click());
+            assert(!other.decided.length && other.asked.length === 1 && other.asked[0].includes(`${REFUSED_LINK}reply`), `a click on the reply's vscode-insider: link: ${JSON.stringify(other)}`);
+            await ctx.page.keyboard.press('Escape');
+            await dialog.waitFor({ state: 'hidden', timeout: 5_000 });
+          });
         });
       },
     },

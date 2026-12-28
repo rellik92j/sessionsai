@@ -289,7 +289,7 @@ The pick belongs to the tab and doesn't change your Claude Code settings. If you
 
 You don't have to watch the tab while Claude works. When a reply finishes, or a permission, plan or question card is waiting for your answer, and the chat's transcript tab isn't the active tab of a focused VS Code window (you switched to another file or tab, or to another app), a notification says so and names the session. Its **Show** button brings the tab back, or reopens the transcript if you closed the tab meanwhile.
 
-Each reply and each card is notified once, nothing is notified while you're looking at the tab, and a turn you stopped yourself isn't notified. A GitHub Copilot CLI chat notifies when its reply finishes, too.
+Each reply and each card is notified once, nothing is notified while you're looking at the tab, and a turn you stopped yourself isn't notified. A GitHub Copilot CLI chat notifies you of both, too.
 
 If you close the chat's tab while Claude is still replying, the reply goes on without a tab, and nothing is notified when it finishes. Open the session's transcript again before then and the new tab shows the reply finishing; when it finishes while that tab isn't in front, you get the same notification, and its **Show** button brings that tab back.
 
@@ -427,7 +427,7 @@ Claude Code reads a mentioned file into your message itself, so Claude sees its 
 - It is read when you first type `@` in a tab, and read again when you type `@` more than half a minute later, so new files show up.
 - A new session's tab (Start a new session here) lists the folder the session will start in.
 - An `@` inside a word, as in an email address, opens nothing.
-- Copilot CLI sessions have the @ menu too, without paths that have a space in them. Copilot CLI ends a mention at the first space and has no way to quote one, so such a path can't be mentioned at all; the others go in as `@path` and a space, never quoted. Copilot CLI doesn't read a mentioned file into the message the way Claude Code does: it tells the model about the file, and the model opens it when it needs it, which the Read only mode already allows.
+- Copilot CLI sessions have the @ menu too, without paths that have a space in them. Copilot CLI ends a mention at the first space and has no way to quote one, so such a path can't be mentioned at all; the others go in as `@path` and a space, never quoted. Copilot CLI doesn't read a mentioned file into the message the way Claude Code does: it tells the model about the file, and the model opens it when it needs it, which every mode allows for files in the session's folder.
 
 ## Chat with a Copilot CLI session
 
@@ -437,7 +437,7 @@ The reply streams into the tab; one message typed while Copilot is working is qu
 
 ### When the long-lived mode can't be used
 
-If your Copilot CLI speaks a version of its long-lived mode that SessionsAI hasn't been tested with, or that mode doesn't start, the tab says so once and the chat carries on the way older versions of SessionsAI ran it: each message runs one `copilot --resume=<id> --output-format json` process of its own, with your message on its standard input. Everything below works the same, except that a change of permission mode applies from the next message, and between turns no process holds the session, so Resume works without ending anything.
+If your Copilot CLI speaks a version of its long-lived mode that SessionsAI hasn't been tested with, or that mode doesn't start, the tab says so once and the chat carries on the way older versions of SessionsAI ran it: each message runs one `copilot --resume=<id> --output-format json` process of its own, with your message on its standard input. Everything below works the same, with three exceptions. Copilot CLI has no way to ask you for approval then, so **Ask me** is not available: the chat goes to **Read only**, and the tab says so. A change of permission mode applies from the next message. And between turns no process holds the session, so Resume works without ending anything.
 
 Images can't be sent to a Copilot CLI session from here: pasting or dropping one shows a note in the box, and only Claude Code sessions take them.
 
@@ -445,13 +445,24 @@ Images can't be sent to a Copilot CLI session from here: pasting or dropping one
 
 ### What Copilot may do
 
-A Copilot CLI tab has no approval cards, so the permission button in the message box picks what Copilot may do up front:
+The permission button in the message box picks what Copilot may do, and whether it asks you first:
 
-- **Read only** (the default): reading and searching files in the session's folder, nothing else.
+- **Ask me** (the default): reading and searching files in the session's folder runs. Anything else, such as a file edit, a shell command, a web address, an MCP tool or a file outside the folder, shows a card for you to answer.
+- **Read only**: reading and searching files in the session's folder, nothing else.
 - **Allow edits** (as `--allow-tool=write`): file edits in the session's folder too, still no shell commands.
 - **Allow all tools** (as `--allow-all-tools`): shell commands too; paths stay limited to the session's folder.
 
-A tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run, and Copilot carries on without it. A change applies at once, to the next tool call, even while Copilot is replying.
+Only **Ask me** shows cards. In the other three, a tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run, and Copilot carries on without it. A change applies at once, to the next tool call, even while Copilot is replying. Cards that are waiting when you pick another mode are answered by that mode.
+
+A card shows what Copilot wants to do: the whole command, or the file with its change. It works as a [Claude Code card](#permission-cards) does:
+
+- **Allow** lets it run this once.
+- **Allow for this session** lets it run, and stops asking about calls like it: file edits in the session's folder, the same command or the same MCP tool. The button's tooltip says what it covers. For some programs that is one subcommand, such as `git status`. For others, such as `node`, it is everything run with that program. It covers a command only while Copilot CLI finds no path outside the folder in it, and Copilot CLI can miss one. It ends when you close the tab, press **End chat** or change the permission mode. The card leaves it out where you should look each time, such as for a file outside the folder, a web address, or a command that writes to a file with `>`, and where Copilot CLI doesn't say which files are involved.
+- **Deny** declines it, and asks Copilot to carry on without it.
+- **Deny with note…** tells Copilot why, or what to do instead.
+- **View diff**, on a file edit, opens a diff of the file as it is now against the file with Copilot's change, one for each file when there are several. The button is missing when Copilot CLI doesn't send the files' whole text. There is no **Edit, then allow**, because Copilot CLI doesn't take a changed version of its edit.
+
+There is no **Always allow** either: nothing you answer here is saved to your Copilot CLI settings. **Stop** while a card waits declines it and stops the turn.
 
 ### Which model Copilot uses
 

@@ -902,6 +902,49 @@ test('a vault folder changed while the worktree was made stops the start, and th
   assert.deepEqual(h.calls.ask, [], 'no start was recorded');
 });
 
+const SHOWN_BEFORE = 'Could not start a worker on DEMO-2: The agent vault folder changed since this item was shown. No worker was started.';
+
+test("an item shown from another vault than the open one starts nothing, whatever has its key there (SA-556)", async () => {
+  const other = path.resolve('/agent vaults/other');
+  let vault = VAULT;
+  const h = harness({ vault: () => vault });
+  assert.equal(await h.starter.start('DEMO-2', other), false);
+  // No vault is open any more.
+  vault = undefined;
+  assert.equal(await h.starter.start('DEMO-2', VAULT), false);
+  assert.deepEqual(h.calls.warn, [SHOWN_BEFORE, SHOWN_BEFORE]);
+  assert.deepEqual([h.calls.git, h.calls.start, h.calls.pick, h.calls.made], [[], [], [], undefined]);
+  // From its own vault it starts, with nothing remembered of the refused ones.
+  vault = VAULT;
+  assert.equal(await h.starter.start('DEMO-2', VAULT), true);
+  assert.deepEqual([h.calls.ask, h.calls.start.length], [[], 1]);
+});
+
+test('one vault under two paths is one vault, for the item shown and for a second start (SA-556)', async () => {
+  const link = path.resolve('/agent vaults/link');
+  let vault = link;
+  const h = harness({ vault: () => vault, realFolder: (p) => (p === link ? VAULT : p) });
+  assert.equal(await h.starter.start('DEMO-2', VAULT), true);
+  vault = VAULT;
+  assert.equal(await h.starter.start('DEMO-2', link), false);
+  assert.match(h.calls.ask[0].message, /started on DEMO-2 less than a minute ago/);
+  assert.deepEqual([h.calls.warn, h.calls.start.length], [[], 1]);
+});
+
+test("a start stops when its vault's link is pointed at another vault, or no vault is set any more, and gives its worktree back (SA-556)", async () => {
+  const wt = path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123');
+  const made = (h) => h.calls.git.some((g) => g.args[0] === 'worktree');
+  const link = harness({ realFolder: (p) => (p === VAULT && made(link) ? path.resolve('/agent vaults/other') : p) });
+  const cleared = harness({ vault: () => (made(cleared) ? undefined : VAULT) });
+  for (const h of [link, cleared]) {
+    assert.equal(await h.starter.start('DEMO-2', VAULT), false);
+    assert.deepEqual(h.calls.warn, [CHANGED]);
+    assert.equal(h.calls.start.length, 0);
+    assert.deepEqual(h.calls.discarded, [{ repo: REPO, dir: wt }]);
+    assert.equal(h.calls.made, undefined);
+  }
+});
+
 /** SA-594: real folders, read by src/agents.ts. `git worktree add` writes the agent files `committed` has, if any. */
 function agentHarness(t, { main, committed, user = {}, agent, settings, ...opts }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-agent-'));
@@ -986,17 +1029,18 @@ test('an agent the worker will find starts as before: committed, ignored by git,
 test("a worktree is recorded with the vault's real folder as the start began, or as unresolved, never without one (SA-548)", async () => {
   const wt = path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123');
   const real = path.resolve('/agent vaults/real');
-  let leadsTo = real;
-  for (const kept of [false, true]) {
-    leadsTo = real;
-    // The link is pointed elsewhere while the start runs. `kept`: a start that ran nothing and could not give it back.
-    const h = harness({ realFolder: () => leadsTo, startOk: kept ? 'closed' : true, usage: () => ((leadsTo = path.resolve('/agent vaults/other')), { limits: undefined }) });
+  for (const startOk of [true, 'closed']) {
+    const h = harness({ realFolder: () => real, startOk });
     h.starter.deps.discardWorktree = async () => false;
     await h.starter.start('DEMO-2');
-    assert.equal(h.calls.usage, 1);
     assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: real }]);
   }
-  const h = harness({ realFolder: () => undefined });
+  // The link pointed elsewhere while the worktree is made, which then could not be given back.
+  let h = harness({ realFolder: () => (h.calls.git.some((g) => g.args[0] === 'worktree') ? path.resolve('/agent vaults/other') : real) });
+  h.starter.deps.discardWorktree = async () => false;
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: real }]);
+  h = harness({ realFolder: () => undefined });
   assert.equal(await h.starter.start('DEMO-2'), true);
   assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2', vault: VAULT, vaultUnresolved: true }]);
 });

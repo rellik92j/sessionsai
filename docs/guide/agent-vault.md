@@ -140,7 +140,7 @@ Sessions you continue in the Claude Code extension's own chat, or in VS Code Cha
 If the vault has a `PROTOCOL.md`, every session given the server is told to read it before it first writes to the vault. Sessions not given the server are told nothing, and neither is a session given a vault with no `PROTOCOL.md`. One exception: a `copilot` you type later in a terminal that SessionsAI opened with the server is told as well, though it doesn't have the server.
 
 - **Claude Code** gets the file's full path from the vault server. The file is usually outside the session's folder, so in **Ask me** and **Accept edits** Claude asks before it reads it. In **Plan** and **Auto** it reads it without asking, and with **Decline prompts** the read is refused unless your Claude Code settings allow it.
-- **Copilot CLI** is told to get the text from the vault server, with its `vault_get_protocol` tool, since in Chat here Copilot can't read a file outside the session's folder. In Chat here it can use the server's tools, this one included, only with **Allow all tools**.
+- **Copilot CLI** is told to get the text from the vault server, with its `vault_get_protocol` tool, since in most of Chat here's permission modes Copilot can't read a file outside the session's folder. In Chat here it can use the server's tools, this one included, in **Ask me**, where a card asks you first, and in **Allow all tools**.
 
 For Copilot CLI, SessionsAI writes a short instructions file in its own storage and adds that folder to the `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` variable of the processes it gives the server. If you set that variable yourself, in your environment or in VS Code's `terminal.integrated.env` settings, your folders stay and come first. A shell profile that sets it replaces SessionsAI's value in a terminal, so the session isn't told there.
 
@@ -158,7 +158,7 @@ SessionsAI checks the folder before every start. If it is not given the server, 
 
 - The folder setting is empty, is not an absolute path, or names a folder that does not exist.
 - The folder is not a vault: it has no `items` folder.
-- The vault has no `PROTOCOL.md`, so it may be your personal vault rather than an agent vault. SessionsAI asks before it gives such a vault to sessions, and remembers **Use It** for that folder.
+- The vault has no `PROTOCOL.md`, so it may be your personal vault rather than an agent vault. SessionsAI asks before it gives such a vault to sessions. **Use It** gives it, and is remembered for that folder. **Not Now** gives nothing, and the next start asks again. **Cancel** gives nothing either, and you are not asked again until you reload the window. **Not Now** has the keyboard, so a key you are still typing can't give the vault away.
 - The path of the server's config file, under VS Code's storage for SessionsAI, has a character a shell could act on. The file's path goes on the command line SessionsAI types into a terminal, and on Copilot CLI's command line, so such a path is never used.
 
 **Keep prompt cache warm** never asks or warns: its refreshes get the server only when a chat start would get it without a question, and otherwise go without it. The reason is written to the **SessionsAI Chat** output channel.
@@ -337,25 +337,52 @@ You can change an item from its panel, and its status, priority, assignee and la
 - **Assignee:** click the assignee chip, or **Assign…** when there is none. Pick **Unassigned**, a name already used in the vault, or **Someone else…** to type one. Replacing an assignee asks first, since an agent finds its work by its own name.
 - **Labels:** click a label chip, or **Labels…** / **Add label…**. Tick the labels the item should have, and tick **New label…** to type one. A label has at most 60 characters and no comma.
 - **Summary:** double-click it, or click the pencil beside it. **Enter** saves, **Escape** cancels.
-- **Description:** click **Edit** in the Description section. You edit the Markdown text, with a preview under it. **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
+- **Description:** click **Edit** in the Description section. You edit it as [formatted text or as Markdown](#editing-a-description). **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
 - **Comment:** type in the box at the end of the Comments section and click **Comment as user** (or press **Ctrl+Enter**). A comment can't be edited or removed afterwards, by you or by an agent.
 
 If the vault refuses a change, the panel shows the vault's reason.
 
 When a list or question closes, the keyboard is back on the field you opened it from, or in the text you were typing. If you removed the label you opened the list from, it goes to **Labels…** or **Add label…**.
 
+### Editing a description
+
+A description is Markdown in the item's file, and there are two editors for it. The button at the right, **Markdown** or **Formatted**, goes over to the other one and takes your text along. The panels remember the one you last chose, for every item.
+
+**The formatted editor** shows the text as the panel does. Use the buttons above it, or these keys (**Cmd** and **Option** instead of **Ctrl** and **Alt** on macOS):
+
+| Format | Key |
+|---|---|
+| Bold, italic, inline code | **Ctrl+B**, **Ctrl+I**, **Ctrl+E** |
+| Link | **Ctrl+K** |
+| Heading 1 to 6, plain text | **Ctrl+Alt+1** to **6**, **Ctrl+Alt+0** |
+| Bulleted list, numbered list | **Ctrl+Shift+8**, **Ctrl+Shift+7** |
+| Quote | **Ctrl+Shift+B** |
+| Code block | **Ctrl+Alt+C** |
+
+- While you type in this editor, these keys are the editor's, not VS Code's: **Ctrl+B** makes text bold and doesn't close the side bar.
+- For a link, select its text first, or select nothing to use the address as the text. The address has to be `http`, `https` or `mailto`. A pasted link with any other address comes in as plain text; one the description already has keeps its address. A click on a link puts the cursor in it. Links open from the panel once you have saved.
+- Text is bold, italic or a link, one at a time, and lists have one level.
+- Only the lines you change are changed in the file. Blank lines elsewhere stay as they were.
+- Characters that mean something in Markdown keep that meaning: `*word*` you typed is italic once it is saved.
+
+**The Markdown editor** has the text itself, with a preview under it.
+
+Some descriptions only open as Markdown, because the formatted editor would change them or can't show them: those with a nested list, a table or a horizontal rule, for example. The panel then names the first line that is in the way. Change it, and **Formatted** opens the text.
+
 ### When an agent changes the item at the same time
 
 The vault belongs to the agents, and they may write to an item while you edit it. The panel tries not to overwrite their changes by accident:
 
 - If the item's status changes while the status list is open, nothing is written, and the list opens again with the moves from the new status.
-- If the priority or assignee changes while you choose, you are asked before it is replaced.
-- If the summary or description changes while you edit it, your draft stays, and the new text on disk is shown under the editor. **Save** then asks before it overwrites the new text.
+- If the priority or assignee changes while you choose, you are asked before it is replaced. **Leave It** keeps the newer value.
+- If the summary or description changes while you edit it, your draft stays, and the new text on disk is shown under the editor. **Save** then asks before it overwrites the new text: **Keep Draft** writes nothing and leaves your draft open, and **Overwrite** replaces the new text with yours. **Keep Draft** has the keyboard, so a key you are still typing can't overwrite anything. If you changed nothing yourself, **Save** writes nothing.
+- If the priority, assignee, summary or description changes once more while its question is open, you are asked again.
 - An agent's change arriving while you type never clears what you have typed. A draft also survives switching to another tab and back.
+- If you type on while your summary or description is still being saved, the editor stays open with all of your text, and says that the last part is not saved yet. **Save** again to add it.
 
 If the vault folder setting changes while one of these lists or questions is open, the edit is refused and a warning says so. Nothing is written to either vault.
 
-Text you are typing stays in the panel when the folder setting changes, and the new vault can have an item with the same key. A line under the box then says which vault you started the text in. **Save** or **Comment** asks before it writes the text to the item in the new vault. **Cancel** writes nothing and keeps your text, so you can copy it or set the folder back.
+Text you are typing stays in the panel when the folder setting changes, and the new vault can have an item with the same key. A line under the box then says which vault you started the text in. **Save** or **Comment** asks before it writes the text to the item in the new vault. **Keep Draft** (**Keep Text** for a comment) writes nothing and keeps your text, so you can copy it or set the folder back.
 
 Writes to the vault take turns. While an agent is writing, your change waits for it to finish. If that takes more than a second, a notification says the change is still being saved. If the vault stays busy for 30 seconds, nothing is written and the panel says why, with what to do if nothing is writing. A program that stopped in the middle of a write holds your change up for 15 seconds at most.
 
@@ -375,7 +402,7 @@ A ready item can be handed to a new Claude Code session that claims it and works
 - **Start a Worker** in a ready item's panel, under its fields;
 - **SessionsAI: Start a Worker on Vault Item…** from the Command Palette, which lists the ready items to pick from. It shows once a vault folder is set.
 
-Only ready items have the button. When you start a worker, SessionsAI reads the item from the vault again first. If an agent has claimed it since, or it is no longer ready, nothing starts, and a message says why, naming whoever holds it. If you started a worker on the same item less than 15 minutes ago and nobody has claimed it yet, SessionsAI asks before it starts a second one.
+Only ready items have the button. When you start a worker, SessionsAI reads the item from the vault again first. If an agent has claimed it since, or it is no longer ready, nothing starts, and a message says why, naming whoever holds it. The same goes if you switched to another vault folder after the item was shown. If you started a worker on the same item less than 15 minutes ago and nobody has claimed it yet, SessionsAI asks before it starts a second one.
 
 **Plan usage.** A worker can use a large share of your plan's usage window, so SessionsAI checks the figures from the transcript's **Plan usage** line first. If you have used 85% or more of the 5-hour window, or 97% or more of the weekly one, it asks before it goes on, showing each figure and when it resets: **Start Anyway** or **Cancel**. Cancel starts nothing. When the figures are more than five minutes old, SessionsAI checks them again first, as **Check now** does, with a progress note while it waits; that runs no prompt and uses no tokens. If they can't be read (an API key login, say, which has no plan windows), the worker starts and the SessionsAI output channel says why. The thresholds are `claudeSessions.agentVault.workerUsageWarnFiveHour` and `claudeSessions.agentVault.workerUsageWarnWeekly`; set one to `0` to never ask for that window. Per-model weekly windows aren't counted.
 
@@ -391,7 +418,7 @@ Only ready items have the button. When you start a worker, SessionsAI reads the 
 
 **Commit the repo's agents.** If the repo has agents committed in `.claude/agents/`, the worktree has its own copy of that folder, as of the commit you have checked out, and Claude Code uses only that copy. So a worker uses the committed version of its agent, not edits you haven't committed yet. If the agent you picked, or saved for the project, isn't in that copy, no worker starts: SessionsAI removes the new worktree, and a message names the agent and the file to commit first. A repo that keeps `.claude/` out of git has no such copy, so its workers use the agents in the repo's folder as they are. Your own agents in `~/.claude/agents/` need no commit.
 
-Claude Code finds the repo's agents from the worktree, but it doesn't load the `.claude/settings.json` in the repo's folder there, nor, on Windows, its `.claude/settings.local.json`. SessionsAI reads both each time the worker's Claude Code starts and passes them in, so their hooks and permissions apply, except for what Claude Code wouldn't take from a repo's own files (below). It writes them, together, to a file in its own storage folder and gives Claude Code that file, so the settings never appear on a command line or in SessionsAI's logs. A file stays while its worker's tab or terminal is open, and one that nothing has used for a day is removed. If you pick a folder that is itself a worktree, SessionsAI uses the repo's main checkout. A hook whose command uses a relative path, such as `node .claude/hooks/check.js`, runs from the worktree, where that path may not exist; SessionsAI says so when it starts the worker. Use an absolute path in such a hook.
+Claude Code finds the repo's agents from the worktree, but it doesn't load the `.claude/settings.json` in the repo's folder there, nor, on Windows, its `.claude/settings.local.json`. SessionsAI reads both each time the worker's Claude Code starts and passes them in, so their hooks and permissions apply, except for what Claude Code wouldn't take from a repo's own files (below). It writes them, together, to a file in its own storage folder and gives Claude Code that file, so the settings never appear on a command line or in SessionsAI's logs. A `Read` or `Edit` rule whose path starts with one slash, such as `Read(/secrets/**)`, counts from the worktree's folder, unless the worktree is on a network path (`\\server\share`). A file stays while its worker's tab or terminal is open, and one that nothing has used for a day is removed. If you pick a folder that is itself a worktree, SessionsAI uses the repo's main checkout. A hook whose command uses a relative path, such as `node .claude/hooks/check.js`, runs from the worktree, where that path may not exist; SessionsAI says so when it starts the worker. Use an absolute path in such a hook.
 
 **What isn't passed on.** A repo's settings files give a worker no more than they give a session in the repo itself:
 
@@ -402,10 +429,12 @@ Claude Code finds the repo's agents from the worktree, but it doesn't load the `
 - **Marketplace commands and headers.** A marketplace's `headersHelper` is never passed on, and of the `headers` of a plugin listed in the settings only those that sign in, such as `Authorization`. Add such a marketplace in your own `~/.claude/settings.json`.
 - **Sandbox paths to ask about** (`sandbox.filesystem.ask`) are blocked in a worker, without a question.
 - **Fast mode** (`fastMode: true`), since it costs more. For a worker in a terminal, turn it on in your own `~/.claude/settings.json` or with `/fast`. A worker in **Chat here** doesn't use fast mode. A repo's `fastMode: false` is passed on.
+- **Values that can't undo a restriction**, such as `enableArtifact: true` or `disableRemoteControl: false`. In Claude Code, one file's `enableArtifact: false` holds whatever another file says, so a worker gets the `false` if either file has it. The same goes for `true` in `disableArtifact`, `disableClaudeAiConnectors`, `disableRemoteControl`, `disableWorkflows`, `isolatePeerMachines`, and `blockReadsOutsideWorkingDirectories` and `blockWritesOutsideWorkingDirectories` in `permissions`. If both files set a `maxEffortLevel`, the lower one counts.
 - **Other keys that Claude Code reads only from your own or your organization's settings**, such as `autoMode`. Its [settings reference](https://code.claude.com/docs/en/settings-reference) gives each key's scope.
-- **Settings SessionsAI doesn't know**: top-level keys, and keys inside `permissions` or `sandbox`, that aren't in that reference, or were added to it after your version of SessionsAI. No message says so. To see which, open the **SessionsAI Chat** output channel (**View > Output**, then pick it in the list) and look for "not known to SessionsAI". To give workers such a setting, put it in your own `~/.claude/settings.json`.
+- **A file with a value of the wrong type**, such as `"cleanupPeriodDays": "30"`. Claude Code ignores such a file whole in the repo itself. A worker still gets the file's `ask` and `deny` rules, its hooks and its sandbox's blocked paths, but nothing else from it, and all of the other file. The message that the worker started names the file and the key. If one of the rules or hooks is itself what Claude Code doesn't accept, a warning names it, since the worker runs without it. Fix the value in the file, and the next worker gets everything again.
+- **Settings SessionsAI doesn't know**: top-level keys, and keys inside `permissions` or `sandbox`, that aren't in that reference, or were added to it after your version of SessionsAI. The same goes for a new word for a key that takes fixed ones, such as `tui`. No message says so. To see which, open the **SessionsAI Chat** output channel (**View > Output**, then pick it in the list) and look for "not known to SessionsAI". To give workers such a setting, put it in your own `~/.claude/settings.json`.
 
-When something you would notice is left out, the message that says the worker started names it, once per VS Code window. The SessionsAI output channel lists every key left out, never its value. SessionsAI checks the finished settings once more before it passes them. If that check finds anything a repo couldn't set, the worker gets only the `ask` and `deny` rules and the hooks, and the message says so.
+When something you would notice is left out, the message that says the worker started names it, once per VS Code window. The SessionsAI output channel lists every key left out, never its value. SessionsAI checks the finished settings once more before it passes them. If that check finds anything a repo couldn't set, the worker gets only the `ask` and `deny` rules, the hooks and the sandbox's blocked paths, and the message says so.
 
 **Where it runs.** In a **Chat here** tab by default. Set `claudeSessions.agentVault.startWorkerIn` to `terminal` to start it in a terminal instead.
 
@@ -468,7 +497,7 @@ A session that only wrote to an item without owning it, such as an orchestrator 
 
 **In the Sessions view**, a session's row shows the item's key as a tag, coloured by its status. Click it to open the item's panel. If the session worked on more than one item, the tag shows **+N**. A session whose subagent runs worked on items, as an orchestrator's do, shows **N items** instead, which opens a list of them. On a row with a tag, right-click and choose **Open Vault Item…** to pick from every item the session worked on or touched.
 
-**In a transcript**, the header shows the same item chip; click it to open the item. A subagent run's own tab shows the item that run worked on. **Session details** has a **Vault items** section listing the items, with the first item's latest HANDOFF under it; **Show more** shows a long HANDOFF in full. Items the session only touched are listed under **Touched**.
+**In a transcript**, the header shows the same item chip; click it to open the item. A subagent run's own tab shows the item that run worked on. **Session details** has a **Vault items** section listing the items, with the first item's latest HANDOFF under it; **Show more** shows a long HANDOFF in full. A link in the HANDOFF opens only if it is `http`, `https` or `mailto`, as in the item's panel. Items the session only touched are listed under **Touched**.
 
 **In an item's panel**, the **Sessions** section lists the sessions and subagent runs that worked on the item, newest first. Each row says whether it **claimed** the item, **worked on** it, or ran **on its branch**. Click a row to open its transcript, or the run's own tab. Sessions that only touched the item are behind **Show N sessions that only touched it**.
 

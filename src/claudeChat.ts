@@ -4,7 +4,8 @@
 
 import * as path from 'path';
 import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS, ownDenyMessage, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, USER_DENY_MESSAGE } from './denyMessages';
-import { KEPT_MESSAGE, type EditedAnswer } from './proposedEdit';
+import type { SessionApproval } from './copilotRuntime';
+import { KEPT_MESSAGE, type EditedAnswer, type FileProposal } from './proposedEdit';
 import { hookRun, hookText, type HookRun, isSessionStart } from './loggedHooks';
 import { type SessionInfo, startsTurn, toolHint } from './sessionParser';
 import { splitIdeContext } from './editorContext';
@@ -355,21 +356,34 @@ export function chatArgs(
 }
 
 /**
- * Why a Claude Code session id cannot be typed into a terminal, or undefined when it can. The id is the log's file name
+ * What is wrong with a session id that cannot go on a command line, for either tool, or undefined when it can: what the
+ * id has, and the rule it breaks. `cli`: the tool that would read it, as the message names it. The two checks that use
+ * it (unsafeClaudeSessionId, unsafeCopilotSessionId) say where the id comes from.
+ */
+export function unsafeSessionIdReason(sessionId: string, cli: string): { has: string; rule: string } | undefined {
+  if (!/^[\w.-]+$/.test(sessionId)) {
+    return { has: 'has characters a shell could run as a command', rule: 'Only letters, digits, "_", "-" and "." are allowed.' };
+  }
+  return sessionId.startsWith('-') ? { has: `starts with "-", which ${cli} would read as an option`, rule: 'An id cannot start with "-".' } : undefined;
+}
+
+/**
+ * Why a Claude Code session id cannot go on a command line, or undefined when it can. The id is the log's file name
  * under projects/<folder>/, and Resume types `<claudeCommand> --resume <id>` into the terminal's shell (Copy Resume
  * Command puts the same line on the clipboard). A log named `x&calc.jsonl` would run calc, so anything beyond letters,
- * digits, `_`, `-` and `.` is refused before a terminal starts, the same rule as unsafeCopilotSessionId. Claude Code
- * names its logs with UUIDs, so a real id always passes. Chat here passes the id as an argument with no shell.
+ * digits, `_`, `-` and `.` is refused before anything starts, the same rule as unsafeCopilotSessionId. So is an id that
+ * starts with `-`, with or without a shell (Chat here has none): `--resume` takes an optional value, so Claude Code
+ * 2.1.357 reads `--resume --version` as two options (SA-587). Claude Code names its logs with UUIDs, so a real id
+ * always passes.
  */
 export function unsafeClaudeSessionId(sessionId: string): string | undefined {
-  if (/^[\w.-]+$/.test(sessionId)) {
-    return undefined;
-  }
+  const why = unsafeSessionIdReason(sessionId, 'Claude Code');
   return (
-    `This Claude Code session's id, ${JSON.stringify(sessionId)}, has characters a shell could run as a command, ` +
-    `so it is not put on a command line and no terminal is started. Only letters, digits, "_", "-" and "." are ` +
-    `allowed. The id is the name of the session's log file under Claude Code's projects folder, which Claude Code ` +
-    `names with a UUID, so something else made or renamed it.`
+    why &&
+    `This Claude Code session's id, ${JSON.stringify(sessionId)}, ${why.has}, ` +
+      `so it is not put on a command line and Claude Code is not started. ${why.rule} The id is the name of the ` +
+      `session's log file under Claude Code's projects folder, which Claude Code names with a UUID, so something else ` +
+      `made or renamed it.`
   );
 }
 
@@ -1091,6 +1105,26 @@ export interface PermissionPiece {
   /** The note the user denied it with (Deny with note), which Claude got with the deny. */
   note?: string;
   expire?: boolean;
+  /**
+   * A Copilot CLI request (SA-390): `toolName` is then the tool that asked (apply_patch, powershell, …) when its call is
+   * known, and `input` the request as the runtime sent it. Its card has no Always allow and no Edit, then allow: Copilot
+   * CLI takes neither.
+   */
+  copilot?: CopilotCard;
+}
+
+/** What a Copilot CLI permission card (SA-390) knows beyond a Claude Code one. */
+export interface CopilotCard {
+  /** The request's kind: read, write, shell, mcp, custom-tool, memory, url, hook, or one not known here. */
+  kind: string;
+  /** What "Allow for this session" covers. None: no such button. */
+  session?: SessionApproval;
+  /** A write's files, each with its whole text before and after, for View diff. None when Copilot CLI sent none. */
+  files?: FileProposal[];
+  /** One of the session's subagents asks, not the main agent. */
+  subagent?: boolean;
+  /** Answered by the mode the user picked while it waited, not on the card. */
+  byMode?: string;
 }
 
 // Hook runs as the chat shows them: in loggedHooks.ts, which the transcript shares (SA-417).
@@ -3832,6 +3866,11 @@ export class ClaudeChat implements SessionChat {
   }
 
   private start(): boolean {
+    const unsafe = this.sessionId === undefined ? undefined : unsafeClaudeSessionId(this.sessionId);
+    if (unsafe) {
+      this.failStart(unsafe, false);
+      return false;
+    }
     const where = this.opts.launch();
     if ('error' in where) {
       this.failStart(where.error, false);

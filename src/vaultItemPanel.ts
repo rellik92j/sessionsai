@@ -70,11 +70,15 @@ const PICKERS: Record<string, PickOp> = {
   pickLabels: 'labels',
 };
 
+/** Which editor Edit opens a description in: the last one chosen in any item's panel, on this machine (SA-522). */
+export type DescriptionEditor = 'formatted' | 'markdown';
+export const DESCRIPTION_EDITOR_KEY = 'claudeSessions.vault.descriptionEditor';
+
 /** What the page is told: the item, the item gone from the vault, or the vault not open (and why). */
 export type ItemPageState =
   | Exclude<VaultPageState, { kind: 'open' }>
   /** `root` is the open vault's folder: the page keeps it with each draft, and sends it back with the text (SA-482). */
-  | { kind: 'open'; root: string; model: ItemPanelModel; commentAs: CommentAs }
+  | { kind: 'open'; root: string; model: ItemPanelModel; commentAs: CommentAs; descriptionEditor: DescriptionEditor }
   | { kind: 'gone'; key: string };
 
 export interface VaultItemPanelsDeps {
@@ -87,6 +91,8 @@ export interface VaultItemPanelsDeps {
   editor?: VaultItemEditor;
   /** What the Escape key binding of the panels' pickers goes by (SA-525). Without it a picker leaves the keyboard where VS Code puts it. */
   pickers?: EditFrom['pickers'];
+  /** Where the description editor last chosen is kept, for every item. */
+  memento?: Pick<vscode.Memento, 'get' | 'update'>;
   /** The sessions that worked on an item (SA-437); the panel has no Sessions section without it. */
   sessions?: ItemSessionsSource;
 }
@@ -114,7 +120,8 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  *
  * Edits (SA-436), through vaultItemEditor.ts: status, priority, assignee and labels by its pickers; the summary and the
  * description through the page, which sends the text and the text it started from. Every write goes to the panel's own
- * item, never to a key a message names.
+ * item, never to a key a message names. The description's formatted editor (SA-522) runs in the page, and sends Markdown
+ * like the other one.
  *
  * Comments (SA-454): the page's composer sends the body only; the panel signs it with the comment author setting,
  * never "me", and appends it through the same write path.
@@ -151,7 +158,7 @@ export class VaultItemPanels {
       existing.reveal();
       return;
     }
-    const panel = new ItemPanel(key, this.deps, this.editor, (k) => this.open(k), () => this.panels.delete(key));
+    const panel = new ItemPanel(key, this.deps, this.editor, (k) => this.open(k), () => this.refresh(), () => this.panels.delete(key));
     this.panels.set(key, panel);
   }
 
@@ -186,6 +193,11 @@ export class VaultItemPanels {
     } finally {
       hold.dispose();
     }
+  }
+
+  /** Opens a link in item `key`'s Markdown that another page draws, as the item's own panel does (SA-641). */
+  openHref(key: string, href: string): Promise<void> {
+    return openTarget(this.deps, key, 'external', href);
   }
 
   /** The vault folder setting changed: the item search closes, and forgets the items it last listed. */
@@ -237,10 +249,12 @@ class ItemPanel {
     private readonly deps: VaultItemPanelsDeps,
     private readonly editor: VaultItemEditor,
     private readonly openItem: (key: string) => void,
+    private readonly refreshAll: () => void,
     onDispose: () => void,
   ) {
     const codicons = vscode.Uri.joinPath(deps.extensionUri, 'node_modules', '@vscode', 'codicons', 'dist');
     const media = vscode.Uri.joinPath(deps.extensionUri, 'media');
+    const bundled = vscode.Uri.joinPath(deps.extensionUri, 'dist', 'webview');
     let summary: string | undefined;
     let type: string | undefined;
     try {
@@ -252,10 +266,10 @@ class ItemPanel {
     }
     this.panel = vscode.window.createWebviewPanel('claudeSessions.vaultItem', panelTitle(key, summary), vscode.ViewColumn.Active, {
       enableScripts: true,
-      localResourceRoots: [codicons, media],
+      localResourceRoots: [codicons, media, bundled],
     });
     this.panel.iconPath = new vscode.ThemeIcon(TYPE_ICONS[type ?? ''] ?? 'note');
-    this.panel.webview.html = this.html(this.panel.webview, codicons, media);
+    this.panel.webview.html = this.html(this.panel.webview, codicons, media, bundled);
     this.panel.webview.onDidReceiveMessage((msg) => void this.onMessage(msg));
     this.panel.onDidChangeViewState(() => {
       // Hidden, the page is gone (no retainContextWhenHidden) and comes back with a new `ready`.
@@ -317,7 +331,8 @@ class ItemPanel {
             sessions: this.deps.sessions?.rows(this.key) ?? [],
             ready: host.isReady(this.key),
           });
-          state = { kind: 'open', root: host.state.root, model, commentAs: commentAsNow() };
+          const descriptionEditor = this.deps.memento?.get(DESCRIPTION_EDITOR_KEY) === 'markdown' ? 'markdown' : 'formatted';
+          state = { kind: 'open', root: host.state.root, model, commentAs: commentAsNow(), descriptionEditor };
           this.panel.title = panelTitle(this.key, item.summary);
           this.panel.iconPath = new vscode.ThemeIcon(TYPE_ICONS[item.type] ?? 'note');
         }
@@ -385,7 +400,7 @@ class ItemPanel {
     try {
       history = await host.history(this.key, limit);
     } catch (err) {
-      history = { kind: 'failed', message: `This item's history could not be read. ${message(err)}` };
+      history = { kind: 'failed', message: `This item's history could not be read: ${message(err)}` };
     }
     if (n !== this.historyReads || !history) {
       return;
@@ -410,13 +425,20 @@ class ItemPanel {
     switch (msg?.type) {
       case 'saveSummary':
       case 'saveDescription':
-        await this.edit(msg.type === 'saveSummary' ? 'summary' : 'description', (edit) => this.saveText(edit, msg));
+        await this.edit(msg.type === 'saveSummary' ? 'summary' : 'description', (edit) => this.saveText(edit, msg), msg.n);
         break;
       case 'addComment':
         await this.edit('comment', (edit) => this.saveComment(edit, msg));
         break;
       case 'preview':
         this.preview(msg);
+        break;
+      case 'descriptionEditor':
+        // The page says which editor the user went over to; the other panels are told too.
+        if (msg.editor === 'formatted' || msg.editor === 'markdown') {
+          await this.deps.memento?.update(DESCRIPTION_EDITOR_KEY, msg.editor);
+          this.refreshAll();
+        }
         break;
       case 'openHistory':
         this.openHistory(msg.limit);
@@ -452,7 +474,7 @@ class ItemPanel {
       }
       case 'openHref':
         if (typeof msg.href === 'string') {
-          await this.openTarget('external', msg.href);
+          await openTarget(this.deps, this.key, 'external', msg.href);
         }
         break;
       case 'copy':
@@ -462,7 +484,10 @@ class ItemPanel {
         break;
       case 'startWorker':
         // The panel's own item, never a key from the page; the command reads it fresh and refuses it unless ready (SA-438).
-        void vscode.commands.executeCommand(START_WORKER_COMMAND, this.key);
+        // The vault it was drawn from is the page's to say: the host may have another one open by now (SA-556).
+        if (typeof msg.root === 'string') {
+          void vscode.commands.executeCommand(START_WORKER_COMMAND, this.key, msg.root);
+        }
         break;
       case 'openSetting':
         void vscode.commands.executeCommand('workbench.action.openSettings', VAULT_FOLDER_SETTING_ID);
@@ -478,9 +503,24 @@ class ItemPanel {
 
   // ------------------------------------------------------------------ edits (SA-436)
 
-  /** Runs one edit of the panel's item, and tells the page how it ended. */
-  private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>): Promise<void> {
-    this.postEdit(op, await this.editor.edit(this.key, op, run, { focus: () => this.takeKeyboard(), pickers: this.deps.pickers }));
+  /**
+   * Runs one edit of the panel's item, and tells the page how it ended. `n` is the page's number for a save of its text.
+   * It goes back with the vault the save was for, since the page's draft can be a longer one by then, or another.
+   *
+   * The item as it was written goes to the page before the answer: an editor open or opened then would otherwise take the
+   * user's own save for a change made by someone else, until the vault's next snapshot (SA-639).
+   */
+  private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, n?: unknown): Promise<void> {
+    let root: string | undefined;
+    const began = (edit: ItemEdit) => {
+      root = edit.root;
+      return run(edit);
+    };
+    const result = await this.editor.edit(this.key, op, began, { focus: () => this.takeKeyboard(), pickers: this.deps.pickers });
+    if (result.outcome === 'saved') {
+      await this.post();
+    }
+    this.postEdit(op, result, typeof n === 'number' ? { n, root } : {});
   }
 
   /**
@@ -499,30 +539,32 @@ class ItemPanel {
     }
   }
 
-  private postEdit(op: EditOp, result: Outcome): void {
+  private postEdit(op: EditOp, result: Outcome, save: { n?: number; root?: string }): void {
     if (!this.disposed) {
-      void this.panel.webview.postMessage({ type: 'editResult', op, outcome: result.outcome, ...(result.outcome === 'failed' ? { error: result.error } : {}) });
+      void this.panel.webview.postMessage({ type: 'editResult', op, ...save, outcome: result.outcome, ...(result.outcome === 'failed' ? { error: result.error } : {}) });
     }
   }
 
   /**
-   * Asks before text started in another vault is written to this one's item (SA-482); true when there is nothing to ask
-   * or the user agreed. A message that names no vault is asked about too.
+   * Asks before text started in another vault is written to this one's item (SA-482). Returns the item, read again if
+   * there was something to ask, or undefined when the user did not agree. A message that names no vault is asked about too.
    */
-  private async confirmVault(edit: ItemEdit, what: 'summary' | 'description' | 'comment', msg: any, item: Item): Promise<boolean> {
+  private async confirmVault(edit: ItemEdit, what: 'summary' | 'description' | 'comment', msg: any, item: Item): Promise<Item | undefined> {
     if (msg?.root === edit.root) {
-      return true;
+      return item;
     }
     const from = typeof msg?.root === 'string' && msg.root ? `another vault, ${msg.root}` : 'another vault';
     const here = `The vault open now is ${edit.root}, where ${this.key} is "${item.summary}".`;
     return what === 'comment'
-      ? edit.confirm(`This comment was started for ${this.key} in ${from}.`, 'Add Here', `${here} Add Here adds the comment to that item, and it can't be removed afterwards. Cancel keeps your text in the panel.`)
-      : edit.confirm(`This ${what} was started for ${this.key} in ${from}.`, 'Overwrite', `${here} Overwrite replaces that item's ${what} with yours. Cancel keeps your draft open.`);
+      ? edit.confirm(`This comment was started for ${this.key} in ${from}.`, 'Add Here', 'Keep Text', `${here} Add Here adds the comment to that item, and it can't be removed afterwards. Keep Text leaves your text in the panel.`)
+      : edit.confirm(`This ${what} was started for ${this.key} in ${from}.`, 'Overwrite', 'Keep Draft', `${here} Overwrite replaces that item's ${what} with yours. Keep Draft leaves your draft open.`);
   }
 
   /**
    * A summary or description from the page. If the field changed on disk since the editor opened, or the draft was
-   * started in another vault, nothing is written without the user's Overwrite; Cancel keeps the draft in the page.
+   * started in another vault, nothing is written without the user's Overwrite; Keep Draft and Cancel leave the draft in
+   * the page. A field that changed again while a question was open is asked about again (SA-591). A text nobody changed is
+   * not written, nor asked about: over a newer one, that would put the old one back.
    */
   private async saveText(edit: ItemEdit, msg: unknown): Promise<Outcome> {
     const save = parseTextSave(msg);
@@ -530,18 +572,38 @@ class ItemPanel {
       return { outcome: 'failed', error: save.reason };
     }
     const { field, text, base } = save.value;
+    const textOf = (item: Item) => (field === 'summary' ? item.summary : item.description) ?? '';
     const { item } = await edit.current();
-    const onDisk = field === 'summary' ? item.summary : item.description;
+    let onDisk = textOf(item);
     if (unchangedSince(text, onDisk)) {
       return SAVED;
     }
+    // The text on disk that the user started from, or was last asked about.
+    let known = base;
+    let again = '';
     if ((msg as { root?: unknown }).root !== edit.root) {
       // One question, not two: the text it started from is another vault's, so comparing it says nothing here.
-      if (!(await this.confirmVault(edit, field, msg, item))) {
+      const agreed = await this.confirmVault(edit, field, msg, item);
+      if (!agreed) {
         return CANCELLED;
       }
-    } else if (!unchangedSince(base, onDisk) && !(await edit.confirm(`${this.key}'s ${field} changed on disk while you were editing it.`, 'Overwrite', 'Overwrite replaces it with yours. Cancel keeps your draft open, with the new text in the panel.'))) {
-      return CANCELLED;
+      known = onDisk;
+      again = ' again';
+      onDisk = textOf(agreed);
+    } else if (unchangedSince(text, base)) {
+      return SAVED;
+    }
+    while (!unchangedSince(known, onDisk) && !unchangedSince(text, onDisk)) {
+      known = onDisk;
+      const agreed = await edit.confirm(`${this.key}'s ${field} changed on disk${again} while you were ${again ? 'being asked about it' : 'editing it'}.`, 'Overwrite', 'Keep Draft', 'Overwrite replaces it with yours. Keep Draft leaves your draft open, with the new text in the panel.');
+      if (!agreed) {
+        return CANCELLED;
+      }
+      again = ' again';
+      onDisk = textOf(agreed);
+    }
+    if (unchangedSince(text, onDisk)) {
+      return SAVED;
     }
     await edit.write(() => this.deps.host.updateItem(this.key, field === 'summary' ? { summary: text } : { description: text }));
     return SAVED;
@@ -596,11 +658,11 @@ class ItemPanel {
     }
     switch (link.type) {
       case 'url':
-        return this.openTarget('external', link.target);
+        return openTarget(this.deps, this.key, 'external', link.target);
       case 'file':
-        return this.openTarget('file', link.target);
+        return openTarget(this.deps, this.key, 'file', link.target);
       case 'folder':
-        return this.openTarget('folder', link.target);
+        return openTarget(this.deps, this.key, 'folder', link.target);
       case 'item':
         return this.openOther(link.target);
       default:
@@ -621,53 +683,10 @@ class ItemPanel {
       void vscode.window.showWarningMessage(`Could not open ${att.name}: ${message(err)}`);
       return;
     }
-    await this.openTarget('file', file);
+    await openTarget(this.deps, this.key, 'file', file);
   }
 
-  /** Opens a URL, a file or a folder, if the rules allow it; otherwise says why. */
-  private async openTarget(kind: OpenKind, target: string): Promise<void> {
-    let rules;
-    try {
-      rules = this.deps.host.rules();
-    } catch (err) {
-      void vscode.window.showWarningMessage(`Could not open ${target}: ${message(err)}`);
-      return;
-    }
-    const verdict = decideOpen(target, kind, rules);
-    e2eRecord({ event: 'vault-open', kind, target, ok: verdict.ok });
-    if (!verdict.ok) {
-      this.deps.log(`Agent vault item ${this.key}: did not open ${target}. ${verdict.reason}`);
-      void vscode.window.showWarningMessage(verdict.reason);
-      return;
-    }
-    try {
-      if (kind === 'external') {
-        const record = e2eEnv(OPEN_EXTERNAL_STAND_IN_ENV);
-        if (record) {
-          appendFileSync(record, JSON.stringify({ t: Date.now(), event: 'vault-open-external', url: target }) + '\n');
-          return;
-        }
-        await vscode.env.openExternal(vscode.Uri.parse(target, true));
-        return;
-      }
-      const stat = statSync(target, { throwIfNoEntry: false });
-      if (!stat) {
-        void vscode.window.showWarningMessage(`${target} no longer exists.`);
-        return;
-      }
-      if (kind === 'folder') {
-        await this.deps.revealInOS(target);
-      } else if (stat.isDirectory()) {
-        void vscode.window.showWarningMessage(`${target} is a folder, not a file.`);
-      } else {
-        await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(target));
-      }
-    } catch (err) {
-      void vscode.window.showWarningMessage(`Could not open ${target}: ${message(err)}`);
-    }
-  }
-
-  private html(webview: vscode.Webview, codicons: vscode.Uri, media: vscode.Uri): string {
+  private html(webview: vscode.Webview, codicons: vscode.Uri, media: vscode.Uri, bundled: vscode.Uri): string {
     const nonce = randomBytes(16).toString('base64');
     const csp = [
       "default-src 'none'",
@@ -687,10 +706,53 @@ class ItemPanel {
 <link rel="stylesheet" href="${uri(media, 'tooltip.css')}">
 </head>
 <body class="${reduceMotionClass()}"${hoverDelayAttr()}>
-<div id="app" data-key="${this.key.replace(/[^A-Z0-9-]/gi, '')}"></div>
+<div id="app" data-key="${this.key.replace(/[^A-Z0-9-]/gi, '')}" data-description-editor="${uri(bundled, 'descriptionEditor.js')}"></div>
 <script nonce="${nonce}" src="${uri(media, 'tooltip.js')}"></script>
 <script nonce="${nonce}" src="${uri(media, 'vaultItem.js')}"></script>
 </body>
 </html>`;
+  }
+}
+
+/** Opens a URL, a file or a folder that item `key` names, if the rules allow it; otherwise says why. */
+async function openTarget(deps: VaultItemPanelsDeps, key: string, kind: OpenKind, target: string): Promise<void> {
+  let rules;
+  try {
+    rules = deps.host.rules();
+  } catch (err) {
+    void vscode.window.showWarningMessage(`Could not open ${target}: ${message(err)}`);
+    return;
+  }
+  const verdict = decideOpen(target, kind, rules);
+  e2eRecord({ event: 'vault-open', kind, target, ok: verdict.ok });
+  if (!verdict.ok) {
+    deps.log(`Agent vault item ${key}: did not open ${target}. ${verdict.reason}`);
+    void vscode.window.showWarningMessage(verdict.reason);
+    return;
+  }
+  try {
+    if (kind === 'external') {
+      const record = e2eEnv(OPEN_EXTERNAL_STAND_IN_ENV);
+      if (record) {
+        appendFileSync(record, JSON.stringify({ t: Date.now(), event: 'vault-open-external', url: target }) + '\n');
+        return;
+      }
+      await vscode.env.openExternal(vscode.Uri.parse(target, true));
+      return;
+    }
+    const stat = statSync(target, { throwIfNoEntry: false });
+    if (!stat) {
+      void vscode.window.showWarningMessage(`${target} no longer exists.`);
+      return;
+    }
+    if (kind === 'folder') {
+      await deps.revealInOS(target);
+    } else if (stat.isDirectory()) {
+      void vscode.window.showWarningMessage(`${target} is a folder, not a file.`);
+    } else {
+      await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(target));
+    }
+  } catch (err) {
+    void vscode.window.showWarningMessage(`Could not open ${target}: ${message(err)}`);
   }
 }

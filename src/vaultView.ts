@@ -121,9 +121,10 @@ export function handleVaultPageMessage(msg: any, host: Pick<AgentVaultHost, 'fol
       void vscode.commands.executeCommand(OPEN_VAULT_ITEM_COMMAND, msg.key);
       break;
     case 'startWorker':
-      // The key is only which item was clicked: the command reads it fresh and refuses one that is not ready (SA-438).
-      if (typeof msg.key === 'string' && msg.key) {
-        void vscode.commands.executeCommand(START_WORKER_COMMAND, msg.key);
+      // The key and root are only which item was clicked, in which vault: the command reads it fresh, and refuses one that
+      // is not ready (SA-438) or is another vault's than the open one (SA-556).
+      if (typeof msg.key === 'string' && msg.key && typeof msg.root === 'string') {
+        void vscode.commands.executeCommand(START_WORKER_COMMAND, msg.key, msg.root);
       }
       break;
     case 'openSetting':

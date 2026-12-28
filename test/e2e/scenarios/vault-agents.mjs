@@ -24,6 +24,11 @@ const settingsFile = (repo) => path.join(repo, '.claude', 'settings.json');
 /** The box that offers the rules that ask before a merge, release or publish (SA-600). */
 const rulesOffer = (ctx) => modal(ctx, 'Also have Claude Code ask before a merge, release or publish?');
 const agentFiles = (repo) => (existsSync(agentsDir(repo)) ? readdirSync(agentsDir(repo)).sort() : []);
+/** What is in `dir`'s `.claude`, or that there is none: an earlier scenario can leave an empty one in the work folder. */
+const claudeFolder = (dir) => {
+  const folder = path.join(dir, '.claude');
+  return existsSync(folder) ? `[${readdirSync(folder, { recursive: true }).sort().join(', ')}]` : 'none';
+};
 const widget = (ctx) => ctx.page.locator('.quick-input-widget');
 const button = (box, label) => box.locator('.monaco-button', { hasText: new RegExp(`^${label}$`) });
 
@@ -222,6 +227,7 @@ export default {
           ctx,
           async ({ vault }) => {
             const { work } = ctx.s;
+            const before = new Map([vault, work].map((dir) => [dir, claudeFolder(dir)]));
             await runCommand(ctx, COMMAND);
             await pickFolder(ctx, vault);
             const refused = await modal(ctx, "can't be used");
@@ -233,7 +239,7 @@ export default {
             assert((await second.innerText()).includes('Nothing was changed.'), 'the refusal does not say nothing was changed');
             await button(second, 'Cancel').click();
             await waitFor('it to end', async () => !(await widget(ctx).isVisible()) && !(await ctx.page.locator('.monaco-dialog-box').count()), 5_000);
-            for (const dir of [vault, work]) assert(!existsSync(path.join(dir, '.claude')), `${dir} has a .claude folder`);
+            for (const [dir, was] of before) assert(claudeFolder(dir) === was, `the .claude folder in ${dir} was ${was} and is now ${claudeFolder(dir)}`);
           },
           { folder: 'vault' },
         );

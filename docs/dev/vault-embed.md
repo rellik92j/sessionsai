@@ -26,7 +26,7 @@ The full contract (exports, manifest fields, Node target) is `EMBED.md` in the t
 The tag is in `package.json`:
 
 ```json
-"todoVault": { "release": "v0.15.0" }
+"todoVault": { "release": "v0.16.0" }
 ```
 
 A test checks that the committed folder is that release: the manifest's `version` matches the tag, every file's size
@@ -34,10 +34,12 @@ and SHA-256 match the manifest, and no file the manifest does not list is in the
 
 ## Moving to a new vault release
 
-1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.16.0`.
+1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.17.0`.
 2. Run `node scripts/sync-vault.mjs`. No token is needed: both repos are public.
-3. Run `npm test`, and `npx vsce ls` to see what the `.vsix` would contain.
-4. Commit `package.json` and `vendor/vault/` together.
+3. Compare `src/webview/flatBlocks.ts` and the extension list in `src/webview/extensions.ts` with the new release's
+   `flat-blocks.ts` and `description-document.ts` (`apps/desktop/src/renderer/src/`), which the embed does not ship.
+4. Run `npm test`, and `npx vsce ls` to see what the `.vsix` would contain.
+5. Commit `package.json` and `vendor/vault/` together.
 
 The script downloads `embed-manifest.json` from the release first, then every file it lists, from
 `https://github.com/rellik92j/todo-vault/releases/download/<tag>/<name>`. It checks each file's size and SHA-256
@@ -59,6 +61,30 @@ endings and breaks the hashes.
 `.vscodeignore` leaves out the `.d.cts` files. `scripts/check-package.mjs` reads the committed `embed-manifest.json`
 and fails packaging if the manifest, the notices or any file the manifest lists (other than the type files) is missing
 from the `.vsix`, or if a type file would ship.
+
+## `rules.cjs` in the description editor
+
+`src/webview/descriptionEditor.ts` is a formatted (tiptap) editor for an item's description, bundled for a page as
+`dist/webview/descriptionEditor.js`. The item panel's page (`media/vaultItem.js`) loads it the first time a description
+is edited as formatted text. It has the grammar and the mapping to the editor's document from `rules.cjs`, which is
+bundled into it, so a new release changes this editor too.
+
+- **`openDescription(source, options)`** gives `{ editor, text }`, or `{ reason }` when the text has to be edited as
+  Markdown. It opens a text only if core writes it back with the same lines, blank ones apart. That is checked on the
+  text, and again on the loaded editor before it is put in the page. A table, a rule or an underlined heading doesn't
+  open either: core keeps their lines, but the editor would show the characters. `options.doc` is the document of an
+  earlier editor on the same `source`, to go on from.
+- **`text()`** is the Markdown to save. With no edit it is `source` itself. After one, `src/webview/keepSpacing.ts` puts
+  the file's own blank lines back wherever the lines around them are unchanged. If core would read the result
+  differently from the editor's own text, only the blank lines away from the change are put back, and if that still
+  differs, none are.
+- **Why blank lines are kept:** core writes one between blocks, and `Done when:` usually has its list on the next line.
+  Of the 809 descriptions in the vault SessionsAI is planned in, 4 come back from core exactly and 731 open this way.
+- **`isEditorKey(event)`** says which keys the page has to stop at the editor. VS Code's script in a webview listens on
+  the window and passes every key on to its key bindings, even one the page has used, so without that Ctrl+B also
+  toggles the side bar and Ctrl+Z undoes twice. It opens a clicked link in the same way, so the page stops those clicks.
+- **One mark at a time.** Bold, italic and link exclude each other, since the grammar can't nest them. Use the editor's
+  commands, not `editor.can()`: it says no to a mark that would take another's place.
 
 ## Using `host.cjs` in the extension host
 
@@ -168,8 +194,11 @@ activation, and making it loads nothing.
   Each edit is one field (labels as `addLabels`/`removeLabels`, which core resolves against the item as it reloads
   it). Before writing, `AgentVaultHost.fresh()` re-reads the item from disk (`refresh()`), and the edit stops or asks if the
   field changed since the edit began: a stale status picker writes nothing and opens again from the new status;
-  priority and assignee ask; summary and description ask Overwrite or Cancel, comparing text as core stores it (LF,
-  trimmed). The pickers open from the item in memory, so at once, and may show a value the disk no longer has; that
+  priority and assignee ask; summary and description ask Keep Draft or Overwrite, comparing text as core stores it (LF,
+  trimmed). Once a question is agreed to, the item is read again, and a field that differs from the one asked about is
+  asked about again, for as long as it does (SA-591). What another program writes between that last read and the write
+  is not seen, and is replaced. In each of these questions the first button, which VS Code gives the keyboard, is the one that writes
+  nothing: the user can still be typing when it comes up (SA-639). The pickers open from the item in memory, so at once, and may show a value the disk no longer has; that
   is why the re-read comes after the choice, and why it also covers a choice marked as current. Labels need no
   question, but the item is re-read for them too, and again once a question about a changed field or another vault is
   agreed to, so an item that is gone or can't be read is refused at once, not after a wait for the write lock. Up to
@@ -206,8 +235,11 @@ activation, and making it loads nothing.
   changed key, the trash and restores, pages by the item's changes, and says what changed in a vault inside a larger
   repository too. `src/vaultHistory.ts` still has what it needed before that: it always starts at the newest change and
   asks for a larger `limit` (100 at most, core's cap), never an `offset`, and it cuts the list where the `id` changes.
-  Dropping those is SA-575. Core still gives an empty page when git fails, so an empty one is followed by a `git log -1`
-  of the item's file to tell no history, no changes and a failed read apart. The watcher can report another process's
+  Dropping those is SA-575. Since v0.16.0 (TV-114) `getHistory` rejects when git fails, and the section shows core's
+  reason as a failure; before, that was an empty page too. An empty page is still followed by a `git log -1` of the
+  item's file to tell no history from no changes, rather than by core's `noHistory`. v0.16.0 (TV-97) also names the first
+  entries of a list and the last ones removed, a line each, so the lists come after every other field and
+  "Description edited", where the limit of 12 lines can't hide those. The watcher can report another process's
   write before that write is committed; the panel then reads again, up to three times. `node
   scripts/measure-vault-history.mjs 9000`, after `npm run compile`, took 0.3 to 0.7 s for an item in a vault of 9,000 commits.
 - **What the re-read does not close.** There is no compare-and-set between SessionsAI's re-read and its write: a

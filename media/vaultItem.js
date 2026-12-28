@@ -9,7 +9,12 @@
 // so a live update never loses what is being typed; their drafts are saved with setState too. Each draft keeps the
 // folder of the vault it was started in (SA-482) and is sent with it: after a change of the folder setting the same key
 // can name another item, so the editor says where the text came from and the host asks before it writes it there.
+//
+// The description has two editors (SA-522): the Markdown in a textarea, and a formatted one, which is bundled apart
+// (src/webview/) and loaded the first time it is needed. Both make the Markdown that is saved.
 (function () {
+  /** This page's nonce, which the policy wants on the script of the formatted editor too. */
+  const nonce = document.currentScript?.nonce || '';
   const vscode = acquireVsCodeApi();
   const saved = vscode.getState() || {};
   /** Section key -> true when collapsed. History starts closed, since it is read only while open (SA-520). */
@@ -20,7 +25,12 @@
   let state = null;
   /** The last item drawn, kept under the "no longer in the vault" notice. */
   let lastModel = null;
-  /** The drafts being edited: { text, base, root } for the summary and the description, or null. */
+  /**
+   * The drafts being edited: { text, base, root } for the summary and the description, or null. The description's also
+   * has `mode`, the editor it is in: 'markdown', with `why` when the formatted one can't open it, or 'formatted', with
+   * `source`, the text that editor was opened on, and `doc`, its document since the first change. While a save is
+   * running, `sent` is what it took: { n, text, shown }, its number, the text, and the field as the panel had it then.
+   */
   // The comment being written (SA-454) is a plain string: comments only append, so it has no text to start from.
   const drafts = {
     summary: saved.drafts?.summary || null,
@@ -29,6 +39,8 @@
     /** The vault the comment was started in; null while the box is empty. */
     commentRoot: saved.drafts?.commentRoot || null,
   };
+  // One saved before there were two editors is Markdown.
+  if (drafts.description && drafts.description.mode !== 'formatted') drafts.description.mode = 'markdown';
   /** Edits waiting for the host's answer: op -> true. */
   const busy = {};
   /** The last refusal per op, shown beside its control until the next try. */
@@ -321,7 +333,7 @@
         changed ? `<div class="on-disk"><div class="on-disk-head"><i class="codicon codicon-warning"></i>Changed on disk since you started editing. It says now:</div>${rendered}</div>` : ''
       }`;
     }
-    return `<div class="desc-tools"><button class="tool-btn" data-edit="description" title="Edit the description as Markdown"><i class="codicon codicon-edit"></i><span>Edit</span></button></div>${rendered}`;
+    return `<div class="desc-tools"><button class="tool-btn" data-edit="description" title="Edit the description"><i class="codicon codicon-edit"></i><span>Edit</span></button></div>${rendered}`;
   }
 
   function item(m, live) {
@@ -426,8 +438,47 @@
   const summaryNote = el('div', { class: 'editor-note' });
   summaryEditor.append(summaryInput, summaryActions, summaryNote);
 
-  /** The description's editor: Markdown in a textarea, its preview under it. */
+  /**
+   * The description's editor: a bar with the switch between the two editors, then the Markdown in a textarea with its
+   * preview at the end, or the formatted text, whose buttons are in the bar too.
+   */
   const descEditor = el('div', { class: 'desc-editor' });
+  /** The bar's buttons: a name, an icon or a letter, what it is, its key, what it runs, and the mark or block it is on for. */
+  const FORMATS = [
+    ['bold', 'codicon-bold', 'Bold', 'Ctrl+B', (c) => c.toggleBold(), ['bold']],
+    ['italic', 'codicon-italic', 'Italic', 'Ctrl+I', (c) => c.toggleItalic(), ['italic']],
+    ['code', 'codicon-code', 'Inline code', 'Ctrl+E', (c) => c.toggleCode(), ['code']],
+    ['link', 'codicon-link', 'Link…', 'Ctrl+K', null, ['link']],
+    ['h1', 'H1', 'Heading 1', 'Ctrl+Alt+1', (c) => c.toggleHeading({ level: 1 }), ['heading', { level: 1 }]],
+    ['h2', 'H2', 'Heading 2', 'Ctrl+Alt+2', (c) => c.toggleHeading({ level: 2 }), ['heading', { level: 2 }]],
+    ['h3', 'H3', 'Heading 3', 'Ctrl+Alt+3', (c) => c.toggleHeading({ level: 3 }), ['heading', { level: 3 }]],
+    ['bullets', 'codicon-list-unordered', 'Bulleted list', 'Ctrl+Shift+8', (c) => c.toggleBulletList(), ['bulletList']],
+    ['numbers', 'codicon-list-ordered', 'Numbered list', 'Ctrl+Shift+7', (c) => c.toggleOrderedList(), ['orderedList']],
+    ['quote', 'codicon-quote', 'Quote', 'Ctrl+Shift+B', (c) => c.toggleBlockquote(), ['blockquote']],
+    ['codeblock', 'codicon-file-code', 'Code block', 'Ctrl+Alt+C', (c) => c.toggleCodeBlock(), ['codeBlock']],
+  ];
+  /** Those a code block has no place for. `editor.can()` is no guide: it says no to bold on text that is italic. */
+  const INLINE = ['bold', 'italic', 'code', 'link'];
+  const descBar = el('div', { class: 'desc-bar' });
+  const descFormats = el(
+    'div',
+    { class: 'desc-formats', role: 'toolbar', 'aria-label': 'Formatting' },
+    FORMATS.map(
+      ([name, icon, label, key]) =>
+        `<button class="icon-btn" data-format="${name}" aria-pressed="false" aria-label="${esc(label)}" title="${esc(`${label} (${key})`)}">${icon.startsWith('codicon-') ? `<i class="codicon ${icon}"></i>` : `<b>${icon}</b>`}</button>`,
+    ).join(''),
+  );
+  const descSwitch = el('button', { class: 'tool-btn desc-switch', 'data-switch': '' });
+  descBar.append(descFormats, descSwitch);
+  /** The link's address, asked for under the bar. */
+  const linkBox = el('div', { class: 'link-box', hidden: '' });
+  const linkInput = el('input', { type: 'text', class: 'link-input', 'aria-label': "The link's address", placeholder: 'https://…', spellcheck: 'false' });
+  const linkActions = el('div', { class: 'link-actions' }, '<button class="tool-btn" data-link-box="apply">Apply</button><button class="tool-btn" data-link-box="remove">Remove Link</button><button class="tool-btn" data-link-box="close">Cancel</button>');
+  const linkProblem = el('div', { class: 'link-problem', role: 'alert' });
+  linkBox.append(linkInput, linkActions, linkProblem);
+  /** Why the description is in the Markdown editor although the formatted one was asked for. */
+  const descWhy = el('div', { class: 'desc-why', role: 'status' });
+  const descRich = el('div', { class: 'desc-rich' });
   const descInput = el('textarea', { class: 'desc-input', 'aria-label': 'Description, in Markdown', rows: '12', spellcheck: 'true' });
   const descActions = el(
     'div',
@@ -436,7 +487,7 @@
   );
   const descNote = el('div', { class: 'editor-note' });
   const descPreview = el('div', { class: 'desc-preview md', 'aria-label': 'Preview' });
-  descEditor.append(descInput, descActions, descNote, el('div', { class: 'preview-head' }, '<i class="codicon codicon-preview"></i>Preview'), descPreview);
+  descEditor.append(descBar, linkBox, descWhy, descRich, descInput, descActions, descNote, el('div', { class: 'preview-head' }, '<i class="codicon codicon-preview"></i>Preview'), descPreview);
 
   /** Puts the editors back in their slots after a redraw, keeping focus, the caret and what is typed. */
   function placeEditors(active) {
@@ -446,13 +497,14 @@
     ]) {
       const slot = app.querySelector(`[data-slot="${slotName}"]`);
       if (!slot) continue;
-      const hadFocus = active === input;
-      const start = input.selectionStart;
-      const end = input.selectionEnd;
-      if (input.value !== drafts[field].text) input.value = drafts[field].text;
+      const box = active instanceof HTMLElement && node.contains(active) && active.matches('input, textarea, [contenteditable="true"]') ? active : null;
+      const start = box?.selectionStart;
+      const end = box?.selectionEnd;
+      if (field === 'description') drawDescEditor();
+      if (drafts[field].mode !== 'formatted' && input.value !== drafts[field].text) input.value = drafts[field].text;
       slot.replaceWith(node);
       const saving = !!busy[field];
-      node.querySelectorAll('[data-editor^="save"]').forEach((b) => (b.disabled = saving));
+      node.querySelectorAll('[data-editor^="save"]').forEach((b) => (b.disabled = saving || (drafts[field].mode === 'formatted' && !rich)));
       node.classList.toggle('busy', saving);
       const note = field === 'summary' ? summaryNote : descNote;
       const said = errors[field]
@@ -461,16 +513,293 @@
           ? `<span class="note-text">${esc(notes[field])}</span>`
           : '';
       note.innerHTML = otherVaultLine(field, drafts[field].root) + said;
-      if (hadFocus) {
-        input.focus({ preventScroll: true });
-        try {
-          input.setSelectionRange(start, end);
-        } catch {
-          // Not a text input any more.
-        }
+      if (box) {
+        focusOn(box);
+        // The formatted editor has its selection in its own state.
+        if (typeof start === 'number') box.setSelectionRange(start, end);
       }
     }
   }
+
+  // ---------- the formatted description editor (SA-522) ----------
+
+  /** What the bundle gives while an editor is open, `{ editor, text }`; null with none. Made for the draft shown. */
+  let rich = null;
+  const richLib = () => window.sessionsaiDescriptionEditor;
+  const richBox = () => rich?.editor.view.dom;
+
+  /** Gives `el` the keyboard. The formatted editor puts its selection back into the page itself. */
+  function focusOn(el) {
+    if (el && el === richBox()) rich.editor.view.focus();
+    else el?.focus({ preventScroll: true });
+  }
+
+  /** The editor the description is in: the text itself. */
+  const descBox = () => (drafts.description?.mode === 'formatted' ? richBox() : descInput);
+
+  let richLoad = null;
+  /** Loads the formatted editor's script, once; false when it can't be loaded, and the next call tries again. */
+  function loadRich() {
+    richLoad ??= new Promise((done) => {
+      const script = document.createElement('script');
+      script.nonce = nonce;
+      script.src = app.dataset.descriptionEditor;
+      const ended = () => {
+        if (!richLib()) {
+          richLoad = null;
+          script.remove();
+        }
+        done(!!richLib());
+      };
+      script.addEventListener('load', ended);
+      script.addEventListener('error', ended);
+      document.head.append(script);
+    });
+    return richLoad;
+  }
+
+  function closeRich() {
+    clearTimeout(textTimer);
+    rich?.editor.destroy();
+    rich = null;
+    descRich.textContent = '';
+    linkBox.hidden = true;
+  }
+
+  let textTimer = 0;
+  /** Brings the draft's Markdown up to date with what the formatted editor holds. */
+  function syncText() {
+    clearTimeout(textTimer);
+    const d = drafts.description;
+    if (rich && d?.doc) d.text = rich.text();
+  }
+
+  /**
+   * Opens the draft `d` in the formatted editor: on its text, or on the document it was left with. When that editor
+   * can't hold the text, the draft is Markdown, with the reason. Says whether it opened.
+   */
+  function openRich(d) {
+    closeRich();
+    const source = d.doc ? d.source : d.text;
+    let opened;
+    let why;
+    if (!richLib()) why = 'The formatted editor could not be loaded, so this is the text as Markdown.';
+    else {
+      try {
+        opened = richLib().openDescription(source, {
+          element: descRich,
+          doc: d.doc,
+          editorProps: {
+            attributes: { class: 'md', role: 'textbox', 'aria-multiline': 'true', 'aria-label': 'Description, formatted', spellcheck: 'true' },
+            handleKeyDown: (_view, e) => onRichKey(e),
+          },
+          onUpdate: ({ editor }) => {
+            // The document at once, so a tab switch loses nothing; its Markdown takes longer in a long text.
+            d.doc = editor.getJSON();
+            clearTimeout(textTimer);
+            textTimer = setTimeout(() => {
+              syncText();
+              save();
+            }, 200);
+            save();
+          },
+          onTransaction: drawFormats,
+        });
+        why = `The formatted editor can't open this text as it is. ${opened.reason}`;
+      } catch (err) {
+        console.error(err);
+        why = 'The formatted editor failed to start, so this is the text as Markdown.';
+      }
+    }
+    if (opened?.editor) {
+      rich = opened;
+      Object.assign(d, { mode: 'formatted', source, why: '' });
+      drawFormats();
+      return true;
+    }
+    descRich.textContent = '';
+    Object.assign(d, { mode: 'markdown', why });
+    delete d.source;
+    delete d.doc;
+    return false;
+  }
+
+  let reopening = false;
+  /** A draft left in the formatted editor when the tab was hidden: it opens there again, the page being a new one. */
+  async function reopenRich() {
+    if (reopening) return;
+    reopening = true;
+    descRich.innerHTML = '<div class="none" role="status">Opening the editor…</div>';
+    await loadRich();
+    reopening = false;
+    const d = drafts.description;
+    if (d?.mode !== 'formatted' || rich) return;
+    openRich(d);
+    save();
+    keepPlace(render);
+    if (d.mode === 'markdown') requestPreview();
+  }
+
+  /** The description editor's own parts for the draft now, the textarea's text aside. */
+  function drawDescEditor() {
+    const d = drafts.description;
+    const formatted = d.mode === 'formatted';
+    if (formatted && !rich) void reopenRich();
+    descEditor.classList.toggle('is-formatted', formatted);
+    const to = formatted ? ['markdown', 'Markdown', 'Edit as Markdown text'] : ['edit', 'Formatted', 'Edit as formatted text'];
+    const html = `<i class="codicon codicon-${to[0]}"></i><span>${to[1]}</span>`;
+    if (descSwitch.innerHTML !== html) descSwitch.innerHTML = html;
+    descSwitch.title = to[2];
+    descWhy.innerHTML = !formatted && d.why ? `<i class="codicon codicon-info"></i><span>${esc(d.why)}</span>` : '';
+  }
+
+  /** Which of the bar's buttons are on where the caret is, and which have no place there. */
+  function drawFormats() {
+    if (!rich) return;
+    const inCode = rich.editor.isActive('codeBlock');
+    for (const [name, , , , , on] of FORMATS) {
+      const button = descFormats.querySelector(`[data-format="${name}"]`);
+      button.setAttribute('aria-pressed', String(rich.editor.isActive(...on)));
+      button.disabled = inCode && INLINE.includes(name);
+    }
+  }
+
+  /** The keys the page has in the formatted editor; the editor's own are left to it. */
+  function onRichKey(e) {
+    if (e.isComposing) return false;
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      saveEdit('description');
+      return true;
+    }
+    if (e.key === 'Escape') {
+      syncText();
+      // As in the Markdown editor: only an untouched draft.
+      if (drafts.description?.text !== drafts.description?.base) return false;
+      stopEdit('description');
+      return true;
+    }
+    if (e.keyCode === 75 && !e.shiftKey && !e.altKey && richLib().isEditorKey(e)) {
+      openLinkBox();
+      return true;
+    }
+    return false;
+  }
+
+  // On the editor's parent, so after the editor itself, and before VS Code's own listeners, which are on the window and
+  // take a key for its key bindings, or open a link that is clicked, even when the page has used the event.
+  descRich.addEventListener('keydown', (e) => {
+    if (!richLib()?.isEditorKey(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  for (const type of ['click', 'auxclick']) {
+    descRich.addEventListener(type, (e) => {
+      if (!e.target.closest('a[href]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+    });
+  }
+
+  // A press on the bar leaves the keyboard, and so the selection to format, in the text.
+  descFormats.addEventListener('mousedown', (e) => e.preventDefault());
+  descFormats.addEventListener('click', (e) => {
+    const name = e.target.closest('[data-format]')?.dataset.format;
+    if (!name || !rich) return;
+    if (name === 'link') {
+      openLinkBox();
+      return;
+    }
+    const run = FORMATS.find((f) => f[0] === name)[4];
+    focusOn(richBox());
+    rememberFocus(richBox());
+    run(rich.editor.chain()).run();
+  });
+
+  /** Asks for the address of the link the caret is in, or of one to make from the selection. */
+  function openLinkBox() {
+    if (!rich || rich.editor.isActive('codeBlock')) return;
+    linkInput.value = rich.editor.getAttributes('link').href || '';
+    linkProblem.textContent = '';
+    linkActions.querySelector('[data-link-box="remove"]').hidden = !rich.editor.isActive('link');
+    linkBox.hidden = false;
+    linkInput.focus();
+    linkInput.select();
+  }
+
+  function closeLinkBox() {
+    linkBox.hidden = true;
+    focusOn(richBox());
+  }
+
+  function applyLink() {
+    if (!rich) return;
+    const { editor } = rich;
+    const typed = linkInput.value;
+    const inLink = editor.isActive('link');
+    if (inLink && typed === editor.getAttributes('link').href) {
+      closeLinkBox();
+      return;
+    }
+    const href = richLib().linkAddress(typed);
+    if (!href) {
+      linkProblem.textContent = 'Enter an http, https or mailto address.';
+      return;
+    }
+    if (inLink) editor.chain().extendMarkRange('link').setLink({ href }).run();
+    else if (editor.state.selection.empty) {
+      // With nothing selected the address is the text too. The file ends a link's text at a `]`.
+      const text = href.replace(/[[\]]/g, (c) => (c === '[' ? '%5B' : '%5D'));
+      editor.commands.insertContent({ type: 'text', text, marks: [{ type: 'link', attrs: { href } }] });
+    } else {
+      const before = editor.state.doc;
+      editor.commands.setLink({ href });
+      if (before.eq(editor.state.doc)) {
+        linkProblem.textContent = "Code can't be a link.";
+        return;
+      }
+    }
+    closeLinkBox();
+  }
+
+  linkInput.addEventListener('keydown', (e) => {
+    if (e.isComposing || (e.key !== 'Enter' && e.key !== 'Escape')) return;
+    e.preventDefault();
+    if (e.key === 'Enter') applyLink();
+    else closeLinkBox();
+  });
+  linkActions.addEventListener('click', (e) => {
+    const what = e.target.closest('[data-link-box]')?.dataset.linkBox;
+    if (what === 'apply') applyLink();
+    else if (what === 'close') closeLinkBox();
+    else if (what === 'remove') {
+      rich?.editor.chain().extendMarkRange('link').unsetLink().run();
+      closeLinkBox();
+    }
+  });
+
+  /** Goes over to the other editor with the draft as it is; the choice is kept for every item. */
+  async function switchDescEditor() {
+    const d = drafts.description;
+    if (!d || busy.description || (d.mode === 'formatted' && !rich)) return;
+    if (d.mode === 'formatted') {
+      syncText();
+      closeRich();
+      Object.assign(d, { mode: 'markdown', why: '' });
+      delete d.source;
+      delete d.doc;
+    } else {
+      await loadRich();
+      if (drafts.description !== d || d.mode !== 'markdown' || busy.description) return;
+      openRich(d);
+    }
+    save();
+    keepPlace(render);
+    if (d.mode === 'markdown') requestPreview();
+    focusOn(descBox());
+    // One the text can't be opened in was not chosen.
+    if (!d.why) vscode.postMessage({ type: 'descriptionEditor', editor: d.mode });
+  }
+  descSwitch.addEventListener('click', () => void switchDescEditor());
 
   // ---------- the comment composer (SA-454) ----------
 
@@ -548,22 +877,39 @@
     }
   });
 
+  /** Where the panel's item has the text each editor starts from. */
+  const SOURCE = { summary: 'summary', description: 'descriptionSource' };
+
   function startEdit(field) {
     if (state?.kind !== 'open' || drafts[field]) return;
     const m = state.model;
-    const base = field === 'summary' ? m.summary : m.descriptionSource;
+    const base = m[SOURCE[field]];
     drafts[field] = { text: base, base, root: state.root };
+    if (field === 'description') {
+      drafts.description.mode = 'markdown';
+      if (state.descriptionEditor !== 'markdown') openRich(drafts.description);
+    }
     errors[field] = '';
     notes[field] = '';
     save();
     render();
-    const input = field === 'summary' ? summaryInput : descInput;
-    input.focus();
-    if (field === 'summary') input.select();
-    else requestPreview();
+    if (field === 'summary') {
+      summaryInput.focus();
+      summaryInput.select();
+    } else {
+      focusOn(descBox());
+      if (drafts.description.mode === 'markdown') requestPreview();
+    }
+  }
+
+  /** Starts on the description once the editor it opens in is loaded, so on the text as it is then. */
+  async function startDescription() {
+    if (state?.kind === 'open' && state.descriptionEditor !== 'markdown') await loadRich();
+    startEdit('description');
   }
 
   function stopEdit(field) {
+    if (field === 'description') closeRich();
     drafts[field] = null;
     errors[field] = '';
     notes[field] = '';
@@ -575,19 +921,39 @@
 
   /** Before a save disables its button, which would leave the keyboard nowhere: from the button to the text it saves. */
   function keepInBox(editor, input) {
-    if (editor.contains(document.activeElement)) input.focus({ preventScroll: true });
+    if (editor.contains(document.activeElement)) focusOn(input);
   }
 
   function saveEdit(field) {
     const d = drafts[field];
-    if (!d || busy[field] || state?.kind !== 'open') return;
+    if (!d || busy[field] || state?.kind !== 'open' || (d.mode === 'formatted' && !rich)) return;
     if (field === 'summary') keepInBox(summaryEditor, summaryInput);
-    else keepInBox(descEditor, descInput);
+    else {
+      syncText();
+      keepInBox(descEditor, descBox());
+    }
     busy[field] = true;
     errors[field] = '';
     notes[field] = '';
+    d.sent = { n: Date.now(), text: d.text };
+    save();
     render();
-    vscode.postMessage({ type: field === 'summary' ? 'saveSummary' : 'saveDescription', text: d.text, base: d.base, root: d.root });
+    vscode.postMessage({ type: field === 'summary' ? 'saveSummary' : 'saveDescription', text: d.text, base: d.base, root: d.root, n: d.sent.n });
+  }
+
+  /**
+   * After a save that took `sent`: when more was typed since, which is not in the file, the editor stays open, on a draft
+   * that starts from the saved text. Says whether it does.
+   */
+  function keepTyping(field, sent, root) {
+    const d = drafts[field];
+    if (field === 'description') syncText();
+    // With the formatted editor still loading, its document can be ahead of `text`.
+    if (d.text === sent.text && !(d.mode === 'formatted' && !rich)) return false;
+    d.base = sent.text;
+    if (root) d.root = root;
+    notes[field] = 'Saved, but without what you typed since then.';
+    return true;
   }
 
   let previewN = 0;
@@ -633,6 +999,11 @@
   /** The host's answer to an edit. */
   function onEditResult(msg) {
     const op = msg.op;
+    const text = op === 'summary' || op === 'description';
+    const sent = text ? drafts[op]?.sent : undefined;
+    // The draft this save was of was given up while it ran: one open now is another.
+    if (text && (!sent || sent.n !== msg.n)) return;
+    if (sent) delete drafts[op].sent;
     busy[op] = false;
     if (op === 'comment') {
       // Added: the box empties, and the comment comes with the live update. Refused: the text stays, with the reason.
@@ -648,13 +1019,12 @@
       drawComposer();
       return;
     }
-    const text = op === 'summary' || op === 'description';
     if (msg.outcome === 'saved') {
-      if (text) {
+      if (text && !keepTyping(op, sent, msg.root)) {
         stopEdit(op);
         return;
       }
-      errors.picker = '';
+      if (!text) errors.picker = '';
     } else if (msg.outcome === 'failed') {
       if (text) errors[op] = msg.error || 'Not saved.';
       else errors.picker = msg.error || 'Not changed.';
@@ -662,6 +1032,7 @@
       // The draft and the text it started from both stay, so the next Save asks again while they differ.
       notes[op] = 'Not saved: your draft is kept.';
     }
+    if (text) save();
     render();
   }
 
@@ -670,14 +1041,17 @@
   app.addEventListener('click', (e) => {
     const a = e.target.closest('a[href]');
     if (a) {
-      // Every link in rendered markdown goes through the host's URL rule; the webview never follows one itself.
+      // Every link in rendered markdown goes through the host's URL rule; the webview never follows one itself. VS Code's
+      // own script around the page would open it too, by its own rule and whatever the page did with it, so the click
+      // goes no further than here.
       e.preventDefault();
+      e.stopPropagation();
       vscode.postMessage({ type: 'openHref', href: a.getAttribute('href') });
       return;
     }
     const action = e.target.closest('[data-action]');
     if (action) {
-      vscode.postMessage({ type: action.dataset.action });
+      vscode.postMessage({ type: action.dataset.action, root: state?.root });
       return;
     }
     const copyCode = e.target.closest('.copy-code');
@@ -718,8 +1092,10 @@
     const edit = e.target.closest('[data-edit]');
     if (edit) {
       const op = edit.dataset.edit;
-      if (op === 'summary' || op === 'description') {
+      if (op === 'summary') {
         startEdit(op);
+      } else if (op === 'description') {
+        void startDescription();
       } else if (!busy[op]) {
         busy[op] = true;
         errors.picker = '';
@@ -784,7 +1160,7 @@
     if (el.dataset?.edit === 'labels') return [...(el.dataset.label === undefined ? [] : [`[data-label="${CSS.escape(el.dataset.label)}"]`]), '.chip.add-label'];
     // A History button can go with its own click (the last page, a retry): the section's title takes the keyboard then.
     if (el.dataset?.history) return [`[data-history="${CSS.escape(el.dataset.history)}"]`, '[data-toggle="history"]'];
-    for (const attr of ['data-toggle', 'data-link', 'data-attachment', 'data-copy', 'data-edit', 'data-editor', 'data-session', 'data-touched']) {
+    for (const attr of ['data-toggle', 'data-link', 'data-attachment', 'data-copy', 'data-edit', 'data-editor', 'data-session', 'data-touched', 'data-format', 'data-switch', 'data-link-box']) {
       if (el.hasAttribute?.(attr)) return [`[${attr}="${CSS.escape(el.getAttribute(attr))}"]`];
     }
     if (el.hasAttribute?.('data-rel')) {
@@ -818,7 +1194,8 @@
       // The page's own scrollbar takes the keyboard from nothing.
       const root = document.documentElement;
       if (e.target === root && (e.clientX >= root.clientWidth || e.clientY >= root.clientHeight)) return;
-      rememberFocus(e.target.closest?.('button, input, textarea, a[href]'));
+      // The formatted editor first: a link in it is only text there.
+      rememberFocus(e.target.closest?.('[contenteditable="true"]') ?? e.target.closest?.('button, input, textarea, a[href]'));
     },
     true,
   );
@@ -841,7 +1218,7 @@
     pressed = null;
     if (!lastFocus || (document.activeElement && document.activeElement !== document.body)) return;
     const el = lastFocus.el.isConnected ? lastFocus.el : findFocus(lastFocus.keys);
-    el?.focus({ preventScroll: true });
+    focusOn(el);
   });
 
   let restored = false;
@@ -901,8 +1278,8 @@
 
   render();
   vscode.postMessage({ type: 'ready' });
-  // A draft kept while the tab was hidden comes back with its preview.
-  if (drafts.description) {
+  // A draft kept while the tab was hidden comes back with its preview; a formatted one opens once the item is drawn.
+  if (drafts.description?.mode === 'markdown') {
     descInput.value = drafts.description.text;
     requestPreview();
   }

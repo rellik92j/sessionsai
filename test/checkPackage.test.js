@@ -13,6 +13,8 @@ const GOOD = [
   'media/icon.png',
   'dist/extension.js',
   'dist/vaultServerMain.js',
+  'dist/webview/descriptionEditor.js',
+  'THIRD-PARTY-NOTICES.txt',
   'templates/agent-vault/PROTOCOL.md',
   'templates/agents/orchestrator.md',
   'templates/agents/reviewer.md',

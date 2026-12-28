@@ -3263,8 +3263,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path7) {
-      let input2 = path7;
+    function removeDotSegments(path8) {
+      let input2 = path8;
       const output2 = [];
       let nextSlash = -1;
       let len = 0;
@@ -3338,11 +3338,11 @@ var require_utils = __commonJS({
       }
       return output2.join("");
     }
-    function removeDotSegmentsRelative(path7) {
-      if (path7 === "" || path7[0] === "/") {
-        return removeDotSegments(path7);
+    function removeDotSegmentsRelative(path8) {
+      if (path8 === "" || path8[0] === "/") {
+        return removeDotSegments(path8);
       }
-      const segments = path7.split("/");
+      const segments = path8.split("/");
       const last = segments.length - 1;
       const output2 = [];
       let trailingDirectory = false;
@@ -3705,8 +3705,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path7 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path7 && path7 !== "/" ? path7 : void 0;
+        const path8 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path8 && path8 !== "/" ? path8 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -7333,17 +7333,17 @@ var require_visit = __commonJS({
     visit2.BREAK = BREAK;
     visit2.SKIP = SKIP;
     visit2.REMOVE = REMOVE;
-    function visit_(key, node2, visitor, path7) {
-      const ctrl = callVisitor(key, node2, visitor, path7);
+    function visit_(key, node2, visitor, path8) {
+      const ctrl = callVisitor(key, node2, visitor, path8);
       if (identity.isNode(ctrl) || identity.isPair(ctrl)) {
-        replaceNode(key, path7, ctrl);
-        return visit_(key, ctrl, visitor, path7);
+        replaceNode(key, path8, ctrl);
+        return visit_(key, ctrl, visitor, path8);
       }
       if (typeof ctrl !== "symbol") {
         if (identity.isCollection(node2)) {
-          path7 = Object.freeze(path7.concat(node2));
+          path8 = Object.freeze(path8.concat(node2));
           for (let i = 0; i < node2.items.length; ++i) {
-            const ci = visit_(i, node2.items[i], visitor, path7);
+            const ci = visit_(i, node2.items[i], visitor, path8);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -7354,13 +7354,13 @@ var require_visit = __commonJS({
             }
           }
         } else if (identity.isPair(node2)) {
-          path7 = Object.freeze(path7.concat(node2));
-          const ck = visit_("key", node2.key, visitor, path7);
+          path8 = Object.freeze(path8.concat(node2));
+          const ck = visit_("key", node2.key, visitor, path8);
           if (ck === BREAK)
             return BREAK;
           else if (ck === REMOVE)
             node2.key = null;
-          const cv = visit_("value", node2.value, visitor, path7);
+          const cv = visit_("value", node2.value, visitor, path8);
           if (cv === BREAK)
             return BREAK;
           else if (cv === REMOVE)
@@ -7381,17 +7381,17 @@ var require_visit = __commonJS({
     visitAsync.BREAK = BREAK;
     visitAsync.SKIP = SKIP;
     visitAsync.REMOVE = REMOVE;
-    async function visitAsync_(key, node2, visitor, path7) {
-      const ctrl = await callVisitor(key, node2, visitor, path7);
+    async function visitAsync_(key, node2, visitor, path8) {
+      const ctrl = await callVisitor(key, node2, visitor, path8);
       if (identity.isNode(ctrl) || identity.isPair(ctrl)) {
-        replaceNode(key, path7, ctrl);
-        return visitAsync_(key, ctrl, visitor, path7);
+        replaceNode(key, path8, ctrl);
+        return visitAsync_(key, ctrl, visitor, path8);
       }
       if (typeof ctrl !== "symbol") {
         if (identity.isCollection(node2)) {
-          path7 = Object.freeze(path7.concat(node2));
+          path8 = Object.freeze(path8.concat(node2));
           for (let i = 0; i < node2.items.length; ++i) {
-            const ci = await visitAsync_(i, node2.items[i], visitor, path7);
+            const ci = await visitAsync_(i, node2.items[i], visitor, path8);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -7402,13 +7402,13 @@ var require_visit = __commonJS({
             }
           }
         } else if (identity.isPair(node2)) {
-          path7 = Object.freeze(path7.concat(node2));
-          const ck = await visitAsync_("key", node2.key, visitor, path7);
+          path8 = Object.freeze(path8.concat(node2));
+          const ck = await visitAsync_("key", node2.key, visitor, path8);
           if (ck === BREAK)
             return BREAK;
           else if (ck === REMOVE)
             node2.key = null;
-          const cv = await visitAsync_("value", node2.value, visitor, path7);
+          const cv = await visitAsync_("value", node2.value, visitor, path8);
           if (cv === BREAK)
             return BREAK;
           else if (cv === REMOVE)
@@ -7435,23 +7435,23 @@ var require_visit = __commonJS({
       }
       return visitor;
     }
-    function callVisitor(key, node2, visitor, path7) {
+    function callVisitor(key, node2, visitor, path8) {
       if (typeof visitor === "function")
-        return visitor(key, node2, path7);
+        return visitor(key, node2, path8);
       if (identity.isMap(node2))
-        return visitor.Map?.(key, node2, path7);
+        return visitor.Map?.(key, node2, path8);
       if (identity.isSeq(node2))
-        return visitor.Seq?.(key, node2, path7);
+        return visitor.Seq?.(key, node2, path8);
       if (identity.isPair(node2))
-        return visitor.Pair?.(key, node2, path7);
+        return visitor.Pair?.(key, node2, path8);
       if (identity.isScalar(node2))
-        return visitor.Scalar?.(key, node2, path7);
+        return visitor.Scalar?.(key, node2, path8);
       if (identity.isAlias(node2))
-        return visitor.Alias?.(key, node2, path7);
+        return visitor.Alias?.(key, node2, path8);
       return void 0;
     }
-    function replaceNode(key, path7, node2) {
-      const parent = path7[path7.length - 1];
+    function replaceNode(key, path8, node2) {
+      const parent = path8[path8.length - 1];
       if (identity.isCollection(parent)) {
         parent.items[key] = node2;
       } else if (identity.isPair(parent)) {
@@ -8063,10 +8063,10 @@ var require_Collection = __commonJS({
     var createNode = require_createNode();
     var identity = require_identity();
     var Node = require_Node();
-    function collectionFromPath(schema, path7, value) {
+    function collectionFromPath(schema, path8, value) {
       let v = value;
-      for (let i = path7.length - 1; i >= 0; --i) {
-        const k = path7[i];
+      for (let i = path8.length - 1; i >= 0; --i) {
+        const k = path8[i];
         if (typeof k === "number" && Number.isInteger(k) && k >= 0) {
           const a = [];
           a[k] = v;
@@ -8085,7 +8085,7 @@ var require_Collection = __commonJS({
         sourceObjects: /* @__PURE__ */ new Map()
       });
     }
-    var isEmptyPath = (path7) => path7 == null || typeof path7 === "object" && !!path7[Symbol.iterator]().next().done;
+    var isEmptyPath = (path8) => path8 == null || typeof path8 === "object" && !!path8[Symbol.iterator]().next().done;
     var Collection = class extends Node.NodeBase {
       constructor(type, schema) {
         super(type);
@@ -8115,11 +8115,11 @@ var require_Collection = __commonJS({
        * be a Pair instance or a `{ key, value }` object, which may not have a key
        * that already exists in the map.
        */
-      addIn(path7, value) {
-        if (isEmptyPath(path7))
+      addIn(path8, value) {
+        if (isEmptyPath(path8))
           this.add(value);
         else {
-          const [key, ...rest] = path7;
+          const [key, ...rest] = path8;
           const node2 = this.get(key, true);
           if (identity.isCollection(node2))
             node2.addIn(rest, value);
@@ -8133,8 +8133,8 @@ var require_Collection = __commonJS({
        * Removes a value from the collection.
        * @returns `true` if the item was found and removed.
        */
-      deleteIn(path7) {
-        const [key, ...rest] = path7;
+      deleteIn(path8) {
+        const [key, ...rest] = path8;
         if (rest.length === 0)
           return this.delete(key);
         const node2 = this.get(key, true);
@@ -8148,8 +8148,8 @@ var require_Collection = __commonJS({
        * scalar values from their surrounding node; to disable set `keepScalar` to
        * `true` (collections are always returned intact).
        */
-      getIn(path7, keepScalar) {
-        const [key, ...rest] = path7;
+      getIn(path8, keepScalar) {
+        const [key, ...rest] = path8;
         const node2 = this.get(key, true);
         if (rest.length === 0)
           return !keepScalar && identity.isScalar(node2) ? node2.value : node2;
@@ -8167,8 +8167,8 @@ var require_Collection = __commonJS({
       /**
        * Checks if the collection includes a value with the key `key`.
        */
-      hasIn(path7) {
-        const [key, ...rest] = path7;
+      hasIn(path8) {
+        const [key, ...rest] = path8;
         if (rest.length === 0)
           return this.has(key);
         const node2 = this.get(key, true);
@@ -8178,8 +8178,8 @@ var require_Collection = __commonJS({
        * Sets a value in this collection. For `!!set`, `value` needs to be a
        * boolean to add/remove the item from the set.
        */
-      setIn(path7, value) {
-        const [key, ...rest] = path7;
+      setIn(path8, value) {
+        const [key, ...rest] = path8;
         if (rest.length === 0) {
           this.set(key, value);
         } else {
@@ -10694,9 +10694,9 @@ var require_Document = __commonJS({
           this.contents.add(value);
       }
       /** Adds a value to the document. */
-      addIn(path7, value) {
+      addIn(path8, value) {
         if (assertCollection(this.contents))
-          this.contents.addIn(path7, value);
+          this.contents.addIn(path8, value);
       }
       /**
        * Create a new `Alias` node, ensuring that the target `node` has the required anchor.
@@ -10771,14 +10771,14 @@ var require_Document = __commonJS({
        * Removes a value from the document.
        * @returns `true` if the item was found and removed.
        */
-      deleteIn(path7) {
-        if (Collection.isEmptyPath(path7)) {
+      deleteIn(path8) {
+        if (Collection.isEmptyPath(path8)) {
           if (this.contents == null)
             return false;
           this.contents = null;
           return true;
         }
-        return assertCollection(this.contents) ? this.contents.deleteIn(path7) : false;
+        return assertCollection(this.contents) ? this.contents.deleteIn(path8) : false;
       }
       /**
        * Returns item at `key`, or `undefined` if not found. By default unwraps
@@ -10793,10 +10793,10 @@ var require_Document = __commonJS({
        * scalar values from their surrounding node; to disable set `keepScalar` to
        * `true` (collections are always returned intact).
        */
-      getIn(path7, keepScalar) {
-        if (Collection.isEmptyPath(path7))
+      getIn(path8, keepScalar) {
+        if (Collection.isEmptyPath(path8))
           return !keepScalar && identity.isScalar(this.contents) ? this.contents.value : this.contents;
-        return identity.isCollection(this.contents) ? this.contents.getIn(path7, keepScalar) : void 0;
+        return identity.isCollection(this.contents) ? this.contents.getIn(path8, keepScalar) : void 0;
       }
       /**
        * Checks if the document includes a value with the key `key`.
@@ -10807,10 +10807,10 @@ var require_Document = __commonJS({
       /**
        * Checks if the document includes a value at `path`.
        */
-      hasIn(path7) {
-        if (Collection.isEmptyPath(path7))
+      hasIn(path8) {
+        if (Collection.isEmptyPath(path8))
           return this.contents !== void 0;
-        return identity.isCollection(this.contents) ? this.contents.hasIn(path7) : false;
+        return identity.isCollection(this.contents) ? this.contents.hasIn(path8) : false;
       }
       /**
        * Sets a value in this document. For `!!set`, `value` needs to be a
@@ -10827,13 +10827,13 @@ var require_Document = __commonJS({
        * Sets a value in this document. For `!!set`, `value` needs to be a
        * boolean to add/remove the item from the set.
        */
-      setIn(path7, value) {
-        if (Collection.isEmptyPath(path7)) {
+      setIn(path8, value) {
+        if (Collection.isEmptyPath(path8)) {
           this.contents = value;
         } else if (this.contents == null) {
-          this.contents = Collection.collectionFromPath(this.schema, Array.from(path7), value);
+          this.contents = Collection.collectionFromPath(this.schema, Array.from(path8), value);
         } else if (assertCollection(this.contents)) {
-          this.contents.setIn(path7, value);
+          this.contents.setIn(path8, value);
         }
       }
       /**
@@ -12794,9 +12794,9 @@ var require_cst_visit = __commonJS({
     visit2.BREAK = BREAK;
     visit2.SKIP = SKIP;
     visit2.REMOVE = REMOVE;
-    visit2.itemAtPath = (cst, path7) => {
+    visit2.itemAtPath = (cst, path8) => {
       let item = cst;
-      for (const [field, index] of path7) {
+      for (const [field, index] of path8) {
         const tok = item?.[field];
         if (tok && "items" in tok) {
           item = tok.items[index];
@@ -12805,23 +12805,23 @@ var require_cst_visit = __commonJS({
       }
       return item;
     };
-    visit2.parentCollection = (cst, path7) => {
-      const parent = visit2.itemAtPath(cst, path7.slice(0, -1));
-      const field = path7[path7.length - 1][0];
+    visit2.parentCollection = (cst, path8) => {
+      const parent = visit2.itemAtPath(cst, path8.slice(0, -1));
+      const field = path8[path8.length - 1][0];
       const coll = parent?.[field];
       if (coll && "items" in coll)
         return coll;
       throw new Error("Parent collection not found");
     };
-    function _visit(path7, item, visitor) {
-      let ctrl = visitor(item, path7);
+    function _visit(path8, item, visitor) {
+      let ctrl = visitor(item, path8);
       if (typeof ctrl === "symbol")
         return ctrl;
       for (const field of ["key", "value"]) {
         const token = item[field];
         if (token && "items" in token) {
           for (let i = 0; i < token.items.length; ++i) {
-            const ci = _visit(Object.freeze(path7.concat([[field, i]])), token.items[i], visitor);
+            const ci = _visit(Object.freeze(path8.concat([[field, i]])), token.items[i], visitor);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -12832,10 +12832,10 @@ var require_cst_visit = __commonJS({
             }
           }
           if (typeof ctrl === "function" && field === "key")
-            ctrl = ctrl(item, path7);
+            ctrl = ctrl(item, path8);
         }
       }
-      return typeof ctrl === "function" ? ctrl(item, path7) : ctrl;
+      return typeof ctrl === "function" ? ctrl(item, path8) : ctrl;
     }
     exports2.visit = visit2;
   }
@@ -14960,8 +14960,8 @@ function getErrorMap() {
 
 // node_modules/zod/v3/helpers/parseUtil.js
 var makeIssue = (params) => {
-  const { data, path: path7, errorMaps, issueData } = params;
-  const fullPath = [...path7, ...issueData.path || []];
+  const { data, path: path8, errorMaps, issueData } = params;
+  const fullPath = [...path8, ...issueData.path || []];
   const fullIssue = {
     ...issueData,
     path: fullPath
@@ -15076,11 +15076,11 @@ var errorUtil;
 
 // node_modules/zod/v3/types.js
 var ParseInputLazyPath = class {
-  constructor(parent, value, path7, key) {
+  constructor(parent, value, path8, key) {
     this._cachedPath = [];
     this.parent = parent;
     this.data = value;
-    this._path = path7;
+    this._path = path8;
     this._key = key;
   }
   get path() {
@@ -19035,10 +19035,10 @@ function mergeDefs(...defs) {
 function cloneDef(schema) {
   return mergeDefs(schema._zod.def);
 }
-function getElementAtPath(obj, path7) {
-  if (!path7)
+function getElementAtPath(obj, path8) {
+  if (!path8)
     return obj;
-  return path7.reduce((acc, key) => acc?.[key], obj);
+  return path8.reduce((acc, key) => acc?.[key], obj);
 }
 function promiseAllObject(promisesObj) {
   const keys = Object.keys(promisesObj);
@@ -19378,11 +19378,11 @@ function explicitlyAborted(x, startIndex = 0) {
   }
   return false;
 }
-function prefixIssues(path7, issues) {
+function prefixIssues(path8, issues) {
   return issues.map((iss) => {
     var _a3;
     (_a3 = iss).path ?? (_a3.path = []);
-    iss.path.unshift(path7);
+    iss.path.unshift(path8);
     return iss;
   });
 }
@@ -19844,16 +19844,16 @@ function flattenError(error2, mapper = (issue2) => issue2.message) {
 }
 function formatError(error2, mapper = (issue2) => issue2.message) {
   const fieldErrors = { _errors: [] };
-  const processError = (error3, path7 = []) => {
+  const processError = (error3, path8 = []) => {
     for (const issue2 of error3.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path7, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path8, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
       } else {
-        const fullpath = [...path7, ...issue2.path];
+        const fullpath = [...path8, ...issue2.path];
         if (fullpath.length === 0) {
           fieldErrors._errors.push(mapper(issue2));
         } else {
@@ -19892,17 +19892,17 @@ function formatError(error2, mapper = (issue2) => issue2.message) {
 }
 function treeifyError(error2, mapper = (issue2) => issue2.message) {
   const result = { errors: [] };
-  const processError = (error3, path7 = []) => {
+  const processError = (error3, path8 = []) => {
     var _a3;
     for (const issue2 of error3.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path7, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path8, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
       } else {
-        const fullpath = [...path7, ...issue2.path];
+        const fullpath = [...path8, ...issue2.path];
         if (fullpath.length === 0) {
           result.errors.push(mapper(issue2));
           continue;
@@ -19941,8 +19941,8 @@ function treeifyError(error2, mapper = (issue2) => issue2.message) {
 }
 function toDotPath(_path) {
   const segs = [];
-  const path7 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
-  for (const seg of path7) {
+  const path8 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
+  for (const seg of path8) {
     if (typeof seg === "number")
       segs.push(`[${seg}]`);
     else if (typeof seg === "symbol")
@@ -28057,11 +28057,11 @@ function normalizeObjectSchema(schema) {
   }
   return void 0;
 }
-function getDotPath(path7) {
-  if (path7.length === 0) {
+function getDotPath(path8) {
+  if (path8.length === 0) {
     return "object root";
   }
-  return path7.reduce((acc, seg, index) => {
+  return path8.reduce((acc, seg, index) => {
     if (index === 0) {
       return String(seg);
     }
@@ -30288,13 +30288,13 @@ function resolveRef(ref, ctx) {
   if (!ref.startsWith("#")) {
     throw new Error("External $ref is not supported, only local refs (#/...) are allowed");
   }
-  const path7 = ref.slice(1).split("/").filter(Boolean);
-  if (path7.length === 0) {
+  const path8 = ref.slice(1).split("/").filter(Boolean);
+  if (path8.length === 0) {
     return ctx.rootSchema;
   }
   const defsKey = ctx.version === "draft-2020-12" ? "$defs" : "definitions";
-  if (path7[0] === defsKey) {
-    const key = path7[1] === void 0 ? void 0 : decodeJSONPointerSegment(path7[1]);
+  if (path8[0] === defsKey) {
+    const key = path8[1] === void 0 ? void 0 : decodeJSONPointerSegment(path8[1]);
     if (!key || !ctx.defs[key]) {
       throw new Error(`Reference not found: ${ref}`);
     }
@@ -36552,7 +36552,7 @@ var StdioServerTransport = class {
 // packages/core/src/vault.ts
 var import_node_async_hooks = require("node:async_hooks");
 var import_node_fs5 = require("node:fs");
-var import_node_path5 = __toESM(require("node:path"), 1);
+var import_node_path6 = __toESM(require("node:path"), 1);
 var import_node_child_process = require("node:child_process");
 var import_node_util = require("node:util");
 
@@ -36718,7 +36718,14 @@ function diffLines(before, after) {
   const b = beforeLines.slice(start, beforeLines.length - end);
   const a = afterLines.slice(start, afterLines.length - end);
   if (b.length * a.length > MAX_DP_CELLS) {
-    return { added: a.length, removed: b.length, lines: [], truncated: true };
+    return {
+      added: a.length,
+      removed: b.length,
+      lines: [],
+      truncated: true,
+      before: b.join("\n"),
+      after: a.join("\n")
+    };
   }
   const lines = lcsDiff(b, a);
   const added = lines.filter((l) => l.op === "add").length;
@@ -36802,8 +36809,8 @@ function parseRawLog(stdout) {
   }
   return out;
 }
-function splitItemPath(path7) {
-  const m = /^((?:[^]*?\/)??)((?:\.trash\/)?items\/[^/]+\.md)$/.exec(path7);
+function splitItemPath(path8) {
+  const m = /^((?:[^]*?\/)??)((?:\.trash\/)?items\/[^/]+\.md)$/.exec(path8);
   return m ? { folder: m[1], file: m[2] } : void 0;
 }
 function parseBlobBatch(bytes) {
@@ -36832,9 +36839,9 @@ function itemIdOf(text) {
     return void 0;
   }
 }
-function likeliestFirst(path7, changes) {
+function likeliestFirst(path8, changes) {
   const keyOf = (p) => keyFromPath(splitItemPath(p)?.file ?? p).key ?? "";
-  const key = keyOf(path7);
+  const key = keyOf(path8);
   const number4 = key.slice(key.lastIndexOf("-"));
   const rank = (change) => {
     const other = keyOf(change.path);
@@ -36962,12 +36969,13 @@ function diffFrontmatter(before, after, order) {
       continue;
     }
     if (HIDDEN_FIELDS.has(field)) continue;
-    const items = Array.isArray(b) && Array.isArray(a) ? diffArray(field, b, a) : void 0;
+    const [from, to] = [b ?? [], a ?? []];
+    const items = (Array.isArray(b) || Array.isArray(a)) && Array.isArray(from) && Array.isArray(to) ? diffArray(field, from, to) : void 0;
     out.push({ field, before: renderValue(b), after: renderValue(a), ...items ? { items } : {} });
   }
   return out;
 }
-function parseGitLog(stdout, toVaultPath = (path7) => path7) {
+function parseGitLog(stdout, toVaultPath = (path8) => path8) {
   const parts = stdout.split("\0");
   const entries = [];
   const raw = [];
@@ -36993,7 +37001,7 @@ function parseGitLog(stdout, toVaultPath = (path7) => path7) {
   }
   return entries.map((entry, n) => ({
     ...entry,
-    files: parseDiff(raw[n] ?? "", (path7) => toVaultPath(path7, entry.hash))
+    files: parseDiff(raw[n] ?? "", (path8) => toVaultPath(path8, entry.hash))
   }));
 }
 function parseDiff(patch, toVaultPath) {
@@ -37068,7 +37076,7 @@ function parseFileBlock(block, toVaultPath) {
   const located = (p) => p ? toVaultPath(p) : p;
   const fromPath = located(isRename ? renameFrom : isCopy ? copyFrom : minusPath);
   const toPath = located(isRename ? renameTo : isCopy ? copyTo : plusPath);
-  const path7 = toPath || fromPath || located(headerPath(lines[0])) || "";
+  const path8 = toPath || fromPath || located(headerPath(lines[0])) || "";
   let kind = "modified";
   if (isNew || isCopy) kind = "added";
   else if (isDeleted) kind = "deleted";
@@ -37079,10 +37087,10 @@ function parseFileBlock(block, toVaultPath) {
     else if (isTrashPath(from) && !isTrashPath(to)) kind = "restored";
     else kind = "renamed";
   }
-  const { subject, key: pathKey } = keyFromPath(path7);
+  const { subject, key: pathKey } = keyFromPath(path8);
   const base = {
     kind,
-    path: path7,
+    path: path8,
     ...isRename || isCopy || fromPath && toPath && fromPath !== toPath ? { fromPath } : {},
     subject,
     ...pathKey ? { key: pathKey } : {},
@@ -37148,6 +37156,49 @@ function parseFileBlock(block, toVaultPath) {
 }
 function noteTitle(body) {
   return body.split("\n").map((line) => line.trim()).find((line) => line && !line.startsWith("```")) || void 0;
+}
+
+// packages/core/src/link-filter.ts
+var LINK_TARGETS_MAX = 500;
+function linkFilter(filter) {
+  const targets = filter.linkTargets ?? (filter.linkTarget === void 0 ? void 0 : [filter.linkTarget]);
+  if (targets === void 0 && filter.linkLabel === void 0) return void 0;
+  const exact = filter.linkMatch === "exact";
+  const needle = (value) => value.trim().toLowerCase();
+  const stored = exact ? needle : (value) => value.toLowerCase();
+  const entries = /* @__PURE__ */ new Map();
+  for (const target of targets ?? []) {
+    if (!entries.has(needle(target))) entries.set(needle(target), target);
+  }
+  const label = filter.linkLabel === void 0 ? void 0 : needle(filter.linkLabel);
+  const labelHolds = (link) => {
+    if (label === void 0) return true;
+    const value = stored(link.label ?? "");
+    return exact ? value === label : value.includes(label);
+  };
+  const entriesMatching = (target, among) => {
+    const value = stored(target);
+    if (exact) return among.has(value) ? [value] : [];
+    return [...among.keys()].filter((entry) => value.includes(entry));
+  };
+  const linkMatches = (link) => labelHolds(link) && (targets === void 0 || entriesMatching(link.target, entries).length > 0);
+  return {
+    matches: (item) => item.links.some(linkMatches),
+    /** The targets of the item's matching links, as stored, each once. */
+    matchedTargets: (item) => [...new Set(item.links.filter(linkMatches).map((l) => l.target))],
+    /** The entries no link on `items` matches, as the caller wrote them. */
+    unmatched(items) {
+      const left = new Map(entries);
+      for (const item of items) {
+        if (left.size === 0) break;
+        for (const link of item.links) {
+          if (!labelHolds(link)) continue;
+          for (const entry of entriesMatching(link.target, left)) left.delete(entry);
+        }
+      }
+      return [...left.values()];
+    }
+  };
 }
 
 // packages/core/src/links.ts
@@ -37769,18 +37820,30 @@ var ItemFilter = external_exports.object({
   linkTarget: external_exports.string().refine((s) => s.trim() !== "", "linkTarget is blank; leave it out to list without a link filter").optional().describe(
     "A link's target \u2014 a URL, path, item key or note \u2014 matched case-insensitively, as a substring unless linkMatch is 'exact'. Finds the items behind a PR URL in one call. A blank value is an error."
   ),
+  // An empty list is refused for the same reason: "none of my links" is not
+  // "every item".
+  linkTargets: external_exports.array(external_exports.string()).min(1, "the list is empty; leave linkTargets out to list without a link filter").max(LINK_TARGETS_MAX, `at most ${LINK_TARGETS_MAX} entries in one call; split the list`).superRefine((entries, ctx) => {
+    const blank = entries.findIndex((entry) => entry.trim() === "");
+    if (blank === -1) return;
+    ctx.addIssue({ code: "custom", message: `entry ${blank + 1} of ${entries.length} is blank` });
+  }).optional().describe(
+    `Several link targets, 1-${LINK_TARGETS_MAX}: finds items with a link matching any of them, each matched as linkTarget is. Pass this or linkTarget, not both. A blank entry is an error.`
+  ),
   linkLabel: external_exports.string().refine((s) => s.trim() !== "", "linkLabel is blank; leave it out to list without a link filter").optional().describe(
-    "A link's label, such as 'PR #12', matched case-insensitively, as a substring unless linkMatch is 'exact'. With linkTarget too, both must hold on the same link. A blank value is an error."
+    "A link's label, such as 'PR #12', matched case-insensitively, as a substring unless linkMatch is 'exact'. With linkTarget or linkTargets too, both must hold on the same link. A blank value is an error."
   ),
   linkMatch: external_exports.enum(["substring", "exact"]).default("substring").describe(
-    "How linkTarget and linkLabel match. 'substring' (the default) lets 'PR #1' find 'PR #12'; 'exact' compares the whole value, trimmed and case-insensitively. Ignored without a link filter."
+    "How linkTarget, each entry of linkTargets, and linkLabel match. 'substring' (the default) lets 'PR #1' find 'PR #12'; 'exact' compares the whole value, trimmed and case-insensitively. Ignored without a link filter."
   ),
   sort: external_exports.enum(["work", "rank"]).default("work").describe(
     "'work' orders by urgency (overdue, due date, priority) \u2014 right for a backlog. 'rank' honours the manual order set by dragging \u2014 right for a board column. Ranks are per project, so a 'rank' listing across several projects groups them in sidebar order and orders each group by rank."
   ),
   limit: external_exports.number().int().min(1).max(500).default(100),
   offset: anyInteger().min(0).default(0)
-}).strict();
+}).strict().refine(
+  (f) => f.linkTarget === void 0 || f.linkTargets === void 0,
+  "Pass linkTarget for one target or linkTargets for several, not both."
+);
 
 // packages/core/src/undo-log.ts
 var import_node_fs3 = require("node:fs");
@@ -37885,6 +37948,7 @@ async function editedSince(filePath, text) {
 // packages/core/src/write-lock.ts
 var import_node_crypto2 = require("node:crypto");
 var import_node_fs4 = require("node:fs");
+var import_node_path5 = __toESM(require("node:path"), 1);
 var WRITE_LOCK_DIR = ".write-lock";
 var WRITE_LOCK_STALE_MS = 15e3;
 var WRITE_LOCK_HEARTBEAT_MS = 5e3;
@@ -37899,7 +37963,20 @@ var WriteLockTimeoutError = class extends Error {
   }
   lockPath;
 };
+var WriteLockDeniedError = class extends Error {
+  code;
+  constructor(lockPath, cause, lockSeen) {
+    const folder = import_node_path5.default.dirname(lockPath);
+    super(
+      `This write was not made, because its lock, ${lockPath}, could not be created (${cause.code}). ` + (lockSeen ? `Either the vault folder ${folder} cannot be written to, or another program is keeping the last lock from being removed.` : `The vault folder ${folder} cannot be written to: check its permissions.`),
+      { cause }
+    );
+    this.name = "WriteLockDeniedError";
+    this.code = cause.code ?? "";
+  }
+};
 var MKDIR_ERROR_RETRIES = 3;
+var LOCK_REMOVAL_WAIT_MS = 5e3;
 var RELEASE_RETRY_DELAYS_MS = [10, 40, 100];
 var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function acquireWriteLock(lockPath, opts = {}) {
@@ -37908,6 +37985,10 @@ async function acquireWriteLock(lockPath, opts = {}) {
   const heartbeatMs = opts.heartbeatMs ?? Math.min(WRITE_LOCK_HEARTBEAT_MS, Math.floor(staleMs / 3));
   const deadline = Date.now() + waitMs;
   let mkdirErrors = 0;
+  let firstErrorAt = 0;
+  let lockSeen = false;
+  let breakRefusals = 0;
+  let firstRefusalAt = 0;
   for (let attempt = 0; ; attempt++) {
     try {
       await import_node_fs4.promises.mkdir(lockPath);
@@ -37916,21 +37997,48 @@ async function acquireWriteLock(lockPath, opts = {}) {
     } catch (err) {
       const code = err.code;
       if (code !== "EEXIST") {
-        const busy = isPermissionError(err) && mkdirErrors < MKDIR_ERROR_RETRIES;
-        if (!busy) throw err;
+        if (hasCode(err, "EROFS")) throw new WriteLockDeniedError(lockPath, err, false);
+        if (!isPermissionError(err)) throw err;
+        breakRefusals = 0;
+        if (mkdirErrors === 0) firstErrorAt = Date.now();
         mkdirErrors += 1;
-        await sleep(10 * 2 ** mkdirErrors);
+        lockSeen ||= await lockIsThere(lockPath);
+        if (mkdirErrors > MKDIR_ERROR_RETRIES) {
+          if (!lockSeen || Date.now() - firstErrorAt >= LOCK_REMOVAL_WAIT_MS) {
+            throw new WriteLockDeniedError(lockPath, err, lockSeen);
+          }
+          if (Date.now() >= deadline) throw new WriteLockTimeoutError(lockPath, waitMs);
+        }
+        await sleep(Math.min(100, 10 * 2 ** mkdirErrors));
         continue;
       }
       mkdirErrors = 0;
+      lockSeen = true;
     }
     const outcome = await breakIfStale(lockPath, staleMs);
+    if (typeof outcome === "object") {
+      if (breakRefusals === 0) firstRefusalAt = Date.now();
+      breakRefusals += 1;
+      if (breakRefusals > MKDIR_ERROR_RETRIES && Date.now() - firstRefusalAt >= LOCK_REMOVAL_WAIT_MS) {
+        throw new WriteLockDeniedError(lockPath, outcome.refused, true);
+      }
+    } else {
+      breakRefusals = 0;
+    }
     if (Date.now() >= deadline) throw new WriteLockTimeoutError(lockPath, waitMs);
     if (outcome === "broken") {
       await sleep(1 + Math.random() * 4);
       continue;
     }
     await sleep(5 + Math.random() * Math.min(100, 5 * 2 ** Math.min(attempt, 5)));
+  }
+}
+async function lockIsThere(lockPath) {
+  try {
+    await import_node_fs4.promises.stat(lockPath);
+    return true;
+  } catch (err) {
+    return isPermissionError(err);
   }
 }
 function holdWithHeartbeat(lockPath, ino, heartbeatMs) {
@@ -37992,7 +38100,8 @@ async function breakIfStale(lockPath, staleMs) {
   const aside = `${lockPath}.stale-${process.pid}-${(0, import_node_crypto2.randomUUID)().slice(0, 8)}`;
   try {
     await import_node_fs4.promises.rename(lockPath, aside);
-  } catch {
+  } catch (err) {
+    if (isPermissionError(err) || hasCode(err, "EROFS")) return { refused: err };
     return "held";
   }
   const moved = await import_node_fs4.promises.stat(aside, { bigint: true }).catch(() => void 0);
@@ -38038,6 +38147,27 @@ var HISTORY_CONFIG = [
   ...["-c", "log.showRoot=true"],
   ...["-c", "diff.relative=false"]
 ];
+var PATCH_LIMIT_MB = 32;
+var PATCH_CONTEXT = [1e6, 1e3];
+function gitStderr(err) {
+  const { stderr } = err ?? {};
+  return (stderr ?? "").toString().replace(/\r\n/g, "\n");
+}
+async function isFolder(p) {
+  try {
+    return (await import_node_fs5.promises.stat(p)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+async function isAbsent(p) {
+  try {
+    await import_node_fs5.promises.lstat(p);
+    return false;
+  } catch (err) {
+    return hasErrorCode(err, "ENOENT");
+  }
+}
 var ID_BATCH = 100;
 var Vault = class _Vault {
   root;
@@ -38068,33 +38198,33 @@ var Vault = class _Vault {
   /** Resolved when activeWrites drops to 0; load() waits on it. */
   writesIdle;
   constructor(root, options = {}) {
-    this.root = import_node_path5.default.resolve(root);
+    this.root = import_node_path6.default.resolve(root);
     this.options = options;
   }
   // ---------------------------------------------------------------- paths
   get itemsDir() {
-    return import_node_path5.default.join(this.root, "items");
+    return import_node_path6.default.join(this.root, "items");
   }
   get projectsDir() {
-    return import_node_path5.default.join(this.root, "projects");
+    return import_node_path6.default.join(this.root, "projects");
   }
   get attachmentsDir() {
-    return import_node_path5.default.join(this.root, "attachments");
+    return import_node_path6.default.join(this.root, "attachments");
   }
   get countersPath() {
-    return import_node_path5.default.join(this.root, ".counters.json");
+    return import_node_path6.default.join(this.root, ".counters.json");
   }
   itemPath(key) {
-    return import_node_path5.default.join(this.itemsDir, `${key}.md`);
+    return import_node_path6.default.join(this.itemsDir, `${key}.md`);
   }
   projectPath(key) {
-    return import_node_path5.default.join(this.projectsDir, `${key}.md`);
+    return import_node_path6.default.join(this.projectsDir, `${key}.md`);
   }
   attachmentDir(key) {
-    return import_node_path5.default.join(this.attachmentsDir, key);
+    return import_node_path6.default.join(this.attachmentsDir, key);
   }
   get trashDir() {
-    return import_node_path5.default.join(this.root, ".trash");
+    return import_node_path6.default.join(this.root, ".trash");
   }
   /**
    * Items and projects are trashed into separate folders. A project trashed
@@ -38102,26 +38232,26 @@ var Vault = class _Vault {
    * item key "ACME-2026" to anything parsing those filenames.
    */
   get itemTrashDir() {
-    return import_node_path5.default.join(this.trashDir, "items");
+    return import_node_path6.default.join(this.trashDir, "items");
   }
   get projectTrashDir() {
-    return import_node_path5.default.join(this.trashDir, "projects");
+    return import_node_path6.default.join(this.trashDir, "projects");
   }
   get scratchDir() {
-    return import_node_path5.default.join(this.root, SCRATCH_DIR);
+    return import_node_path6.default.join(this.root, SCRATCH_DIR);
   }
   get scratchTrashDir() {
-    return import_node_path5.default.join(this.trashDir, SCRATCH_DIR);
+    return import_node_path6.default.join(this.trashDir, SCRATCH_DIR);
   }
   scratchPath(id) {
-    return import_node_path5.default.join(this.scratchDir, `${id}.md`);
+    return import_node_path6.default.join(this.scratchDir, `${id}.md`);
   }
   /**
    * Absolute path for a stored attachment. Accepts either separator, so
    * attachments written by an older build — or on another OS — still resolve.
    */
   resolveAttachment(storedPath) {
-    return import_node_path5.default.resolve(this.root, fromPosixPath(toPosixPath(storedPath)));
+    return import_node_path6.default.resolve(this.root, fromPosixPath(toPosixPath(storedPath)));
   }
   // --------------------------------------------------------------- loading
   static async init(root, options = {}) {
@@ -38233,11 +38363,13 @@ var Vault = class _Vault {
    * them, so what is on disk then is the answer.
    * Items are re-read by key; projects, which are few, all at once.
    *
-   * If the lock cannot be had (another process holds it past the wait, or the
-   * root is read-only), the read stays as it was swapped in: what a plain
+   * If the lock cannot be had (the wait for it runs out, or the root is
+   * read-only), the read stays as it was swapped in: what a plain
    * load() would leave, and the next load() reads them again. That is returned
    * as a notice for load() to pass on, since the caller may have waited 30 s
-   * for it. Only those two failures are taken this way (TV-90): freshWrite
+   * for it. A wait that ran out does not say why: one process may have held the
+   * lock throughout, or several in turn, so the notice does not either.
+   * Only those two failures are taken this way (TV-90): freshWrite
    * reports the lock timeout as a VaultError, and a permission error can only
    * be the lock's mkdir, since the reads inside report theirs or skip the
    * file. Anything else is a bug or a broken vault, and load() rejects with it.
@@ -38253,7 +38385,7 @@ var Vault = class _Vault {
     } catch (err) {
       const code = ["EPERM", "EACCES", "EROFS"].find((c) => hasErrorCode(err, c));
       if (!code && !(err instanceof VaultError)) throw err;
-      const why = code ? `it could not be created: ${code}` : "another process kept it for the whole wait";
+      const why = code ? `it could not be created: ${code}` : "the wait for it ran out";
       const what = [itemKeys.length ? `${itemKeys.length} item(s)` : "", projects ? "the projects" : ""];
       return `${WRITE_LOCK_DIR}: could not take the write lock (${why}), so ${what.filter(Boolean).join(" and ")} written during this load may be out of date until the next one`;
     }
@@ -38324,7 +38456,7 @@ var Vault = class _Vault {
       read.errors.push(`${folder}: the folder could not be listed, so ${left}: ${reason}`);
     }
     for (const file2 of found.files) {
-      const where = import_node_path5.default.join(folder, file2.name);
+      const where = import_node_path6.default.join(folder, file2.name);
       if ("error" in file2) {
         read.errors.push(`${where}: ${formatZodError(file2.error)}`);
         if (folder === "items") read.itemFiles.unread.push(file2);
@@ -38394,7 +38526,7 @@ var Vault = class _Vault {
       this.writeStarted();
       let release2;
       try {
-        release2 = await acquireWriteLock(import_node_path5.default.join(this.root, WRITE_LOCK_DIR));
+        release2 = await acquireWriteLock(import_node_path6.default.join(this.root, WRITE_LOCK_DIR));
       } catch (err) {
         this.writeEnded();
         if (err instanceof WriteLockTimeoutError) throw new VaultError(err.message);
@@ -38576,16 +38708,39 @@ var Vault = class _Vault {
     const prefix = key.split("-")[0];
     return [...this.items.keys()].find((k) => k.startsWith(prefix));
   }
+  /**
+   * One page of the items a filter matches, and how many match in all.
+   *
+   * `unmatchedLinkTargets` is there only when `linkTargets` was passed: the
+   * entries that found nothing. It is worked out over every match rather than
+   * the page, so an item on page 2 does not make its link look unmatched. An
+   * entry whose item another filter left out is in it too.
+   */
   listItems(filterInput = {}) {
-    this.assertLoaded();
     const filter = ItemFilter.parse(filterInput);
+    const { matched, byLink } = this.sortedMatches(filter);
+    return {
+      total: matched.length,
+      items: matched.slice(filter.offset, filter.offset + filter.limit),
+      ...byLink && filter.linkTargets ? { unmatchedLinkTargets: byLink.unmatched(matched) } : {}
+    };
+  }
+  /**
+   * Every item a filter matches, in the same order as `listItems` but with no
+   * page size. It filters and sorts once, where reading page after page does
+   * both again for each one (TV-104). The array is the caller's to change.
+   */
+  listEveryItem(filterInput = {}) {
+    return this.sortedMatches(ItemFilter.parse(filterInput)).matched;
+  }
+  /** What `listItems` and `listEveryItem` share: every match, in order, in a new array. */
+  sortedMatches(filter) {
+    this.assertLoaded();
     const statuses = filter.status ? new Set(Array.isArray(filter.status) ? filter.status : [filter.status]) : void 0;
     const text = filter.text?.toLowerCase();
     const reporter = filter.reporter?.trim().toLowerCase();
     const assignee = filter.assignee?.trim().toLowerCase();
-    const linkTarget = filter.linkTarget?.trim().toLowerCase();
-    const linkLabel = filter.linkLabel?.trim().toLowerCase();
-    const linkMatches = filter.linkMatch === "exact" ? (value, needle) => value.trim().toLowerCase() === needle : (value, needle) => value.toLowerCase().includes(needle);
+    const byLink = linkFilter(filter);
     const readiness = filter.ready ? this.readinessContext() : void 0;
     const matched = [...this.items.values()].filter((item) => {
       if (filter.project && item.project !== filter.project) return false;
@@ -38604,11 +38759,7 @@ var Vault = class _Vault {
       if (filter.dueAfter && (!item.dueDate || item.dueDate < filter.dueAfter)) return false;
       if (filter.startBefore && (!item.startDate || item.startDate > filter.startBefore)) return false;
       if (filter.startAfter && (!item.startDate || item.startDate < filter.startAfter)) return false;
-      if ((linkTarget || linkLabel) && !item.links.some(
-        (link) => (!linkTarget || linkMatches(link.target, linkTarget)) && (!linkLabel || linkMatches(link.label ?? "", linkLabel))
-      )) {
-        return false;
-      }
+      if (byLink && !byLink.matches(item)) return false;
       if (text) {
         const haystack = [
           item.summary,
@@ -38634,10 +38785,7 @@ var Vault = class _Vault {
     } else {
       matched.sort(sortByWorkOrder);
     }
-    return {
-      total: matched.length,
-      items: matched.slice(filter.offset, filter.offset + filter.limit)
-    };
+    return { matched, byLink };
   }
   /** Direct children of an item — stories under an epic, subtasks under a task. */
   children(key) {
@@ -38842,12 +38990,13 @@ var Vault = class _Vault {
     });
   }
   /**
-   * The refusal for an exclusive create of a project file that found one
-   * already there (TV-87). Under the write lock the index was just re-read, so
-   * a file that parses would normally have been caught before the write. One
-   * that is here anyway failed to parse, and so appears in no view, or
-   * declares another key than its filename, and is indexed under that one
-   * (TV-92), or was written a moment ago by a build that takes no lock.
+   * The refusal for an exclusive create of a project file, or a restore of a
+   * trashed one (TV-130), that found one already there (TV-87). Under the
+   * write lock the index was just re-read, so a file that parses would normally
+   * have been caught before the write. One that is here anyway failed to parse,
+   * and so appears in no view, or declares another key than its filename, and is
+   * indexed under that one (TV-92), or was written a moment ago by a build that
+   * takes no lock.
    * "Project OPS already exists" would send the user looking for a project
    * they cannot find in the first two cases, so those name the file instead.
    */
@@ -39511,7 +39660,7 @@ var Vault = class _Vault {
     if (own2 instanceof UnreadFile) throw notWritable(key, own2);
     this.getItem(key);
     const copy = opts.copy ?? true;
-    const absSource = import_node_path5.default.resolve(sourcePath);
+    const absSource = import_node_path6.default.resolve(sourcePath);
     let stat;
     try {
       stat = await import_node_fs5.promises.stat(absSource);
@@ -39525,7 +39674,7 @@ var Vault = class _Vault {
       const syncedRoot = syncedRootFor(absSource, this.options.syncedRoots ?? []);
       if (syncedRoot) {
         throw new VaultError(
-          `${import_node_path5.default.basename(absSource)} is inside a synced folder (${syncedRoot}), where it already has one authoritative version. Copying it into the vault would create a second one that diverges \u2014 attach it without copying to link it where it lives.`
+          `${import_node_path6.default.basename(absSource)} is inside a synced folder (${syncedRoot}), where it already has one authoritative version. Copying it into the vault would create a second one that diverges \u2014 attach it without copying to link it where it lives.`
         );
       }
     }
@@ -39533,14 +39682,14 @@ var Vault = class _Vault {
       return this.addLink(key, {
         type: "file",
         target: absSource,
-        label: opts.title ?? import_node_path5.default.basename(absSource)
+        label: opts.title ?? import_node_path6.default.basename(absSource)
       });
     }
     const destDir = this.attachmentDir(key);
     await import_node_fs5.promises.mkdir(destDir, { recursive: true });
-    const destPath = import_node_path5.default.join(destDir, import_node_path5.default.basename(absSource));
+    const destPath = import_node_path6.default.join(destDir, import_node_path6.default.basename(absSource));
     await import_node_fs5.promises.copyFile(absSource, destPath);
-    const relative = toPosixPath(import_node_path5.default.relative(this.root, destPath));
+    const relative = toPosixPath(import_node_path6.default.relative(this.root, destPath));
     return this.freshWrite([key], async () => {
       const [unread] = this.unreadAmong([key]);
       if (unread) {
@@ -39558,14 +39707,14 @@ var Vault = class _Vault {
             {
               ...replaced,
               path: relative,
-              title: opts.title ?? import_node_path5.default.basename(absSource),
+              title: opts.title ?? import_node_path6.default.basename(absSource),
               bytes: stat.size,
               addedAt: nowIso()
             }
           ],
           updated: nowIso()
         },
-        `Attach ${import_node_path5.default.basename(absSource)} to ${key}`
+        `Attach ${import_node_path6.default.basename(absSource)} to ${key}`
       );
     });
   }
@@ -39705,12 +39854,12 @@ var Vault = class _Vault {
     const stamp = nowIso().replace(/[:.]/g, "-");
     const danglingBacklinks = this.backlinks(item.key).map((i) => i.key);
     const trashName = `${item.key}-${stamp}.md`;
-    await import_node_fs5.promises.rename(this.itemPath(item.key), import_node_path5.default.join(this.itemTrashDir, trashName));
+    await import_node_fs5.promises.rename(this.itemPath(item.key), import_node_path6.default.join(this.itemTrashDir, trashName));
     let attachmentsTrashedTo;
     const attachDir = this.attachmentDir(item.key);
     if (await pathExists(attachDir)) {
       const dirName = `${item.key}-${stamp}-attachments`;
-      await import_node_fs5.promises.rename(attachDir, import_node_path5.default.join(this.itemTrashDir, dirName));
+      await import_node_fs5.promises.rename(attachDir, import_node_path6.default.join(this.itemTrashDir, dirName));
       attachmentsTrashedTo = `.trash/items/${dirName}`;
     }
     this.items.delete(item.key);
@@ -39735,7 +39884,7 @@ var Vault = class _Vault {
       if (!match) continue;
       let summary;
       try {
-        const raw = await import_node_fs5.promises.readFile(import_node_path5.default.join(this.itemTrashDir, file2), "utf8");
+        const raw = await import_node_fs5.promises.readFile(import_node_path6.default.join(this.itemTrashDir, file2), "utf8");
         const { data } = parseFrontmatter(raw);
         const value = data.summary;
         if (typeof value === "string") summary = value;
@@ -39757,7 +39906,7 @@ var Vault = class _Vault {
       if (file2.includes("/") || file2.includes("\\") || file2.includes("..")) {
         throw new VaultError(`Expected a filename from listTrash(), got a path: ${file2}`);
       }
-      const source = import_node_path5.default.join(this.itemTrashDir, file2);
+      const source = import_node_path6.default.join(this.itemTrashDir, file2);
       let raw;
       try {
         raw = await import_node_fs5.promises.readFile(source, "utf8");
@@ -39798,7 +39947,7 @@ var Vault = class _Vault {
       }
       await import_node_fs5.promises.rename(source, this.itemPath(frontmatter.key));
       const stamp = file2.slice(frontmatter.key.length + 1, -3);
-      const attachSource = import_node_path5.default.join(this.itemTrashDir, `${frontmatter.key}-${stamp}-attachments`);
+      const attachSource = import_node_path6.default.join(this.itemTrashDir, `${frontmatter.key}-${stamp}-attachments`);
       if (await pathExists(attachSource)) {
         await import_node_fs5.promises.rename(attachSource, this.attachmentDir(frontmatter.key));
       }
@@ -39845,12 +39994,12 @@ var Vault = class _Vault {
     const errors = [];
     for (const entry of entries) {
       if (!entry.endsWith(".md")) continue;
-      const filePath = import_node_path5.default.join(this.scratchDir, entry);
+      const filePath = import_node_path6.default.join(this.scratchDir, entry);
       try {
         notes.push(parseScratch(await import_node_fs5.promises.readFile(filePath, "utf8"), entry.slice(0, -3)));
       } catch (err) {
         if (hasErrorCode(err, "ENOENT")) continue;
-        errors.push(`${toPosixPath(import_node_path5.default.relative(this.root, filePath))}: ${formatZodError(err)}`);
+        errors.push(`${toPosixPath(import_node_path6.default.relative(this.root, filePath))}: ${formatZodError(err)}`);
       }
     }
     notes.sort((a, b) => b.created.localeCompare(a.created) || a.id.localeCompare(b.id));
@@ -39970,7 +40119,7 @@ ${text}
     const file2 = `${id}-${stamp}.md`;
     await import_node_fs5.promises.mkdir(this.scratchTrashDir, { recursive: true });
     try {
-      await import_node_fs5.promises.rename(this.scratchPath(id), import_node_path5.default.join(this.scratchTrashDir, file2));
+      await import_node_fs5.promises.rename(this.scratchPath(id), import_node_path6.default.join(this.scratchTrashDir, file2));
     } catch (err) {
       if (hasErrorCode(err, "ENOENT")) return void 0;
       throw err;
@@ -39991,7 +40140,7 @@ ${text}
       let preview;
       try {
         const note = parseScratch(
-          await import_node_fs5.promises.readFile(import_node_path5.default.join(this.scratchTrashDir, file2), "utf8"),
+          await import_node_fs5.promises.readFile(import_node_path6.default.join(this.scratchTrashDir, file2), "utf8"),
           match[1]
         );
         preview = firstLine(note.text);
@@ -40008,7 +40157,7 @@ ${text}
       if (!match) {
         throw new VaultError(`Expected a filename from listTrashedScratch(), got: ${file2}`);
       }
-      const source = import_node_path5.default.join(this.scratchTrashDir, file2);
+      const source = import_node_path6.default.join(this.scratchTrashDir, file2);
       let note;
       try {
         note = parseScratch(await import_node_fs5.promises.readFile(source, "utf8"), match[1]);
@@ -40179,11 +40328,19 @@ ${text}
    * outside the vault that quoted the old key (an email, a Jira issue) will not
    * be updated; `sync.jiraKey` is left alone because that one is Jira's.
    *
-   * Refused, before anything is written, while `items/` has a file that belongs
-   * to the project and does not read as one of the items being re-keyed
-   * (TV-101). `onPassedOver` is given the unreadable files that do not stop the
-   * rename but may name an old key, as in `MoveProjectResult.passedOver`. It is
-   * called after the rename, and only when there are any.
+   * The old key's high-water mark stays under it as well as going to the new
+   * one, so a project created under the old key later starts after the numbers
+   * this one used, and a quoted ACME-42 never comes to name another item
+   * (TV-118). The exception is a rename onto a key whose later numbers another
+   * project used: item numbers are preserved, so it can use those keys again.
+   *
+   * Refused, before anything is written, while `.counters.json` cannot be read,
+   * since writing it back would lose every other project's mark, and while
+   * `items/` has a file that belongs to the project and does not read as one of
+   * the items being re-keyed (TV-101). `onPassedOver` is given the unreadable
+   * files that do not stop the rename but may name an old key, as in
+   * `MoveProjectResult.passedOver`. It is called after the rename, and only
+   * when there are any.
    */
   async renameProject(oldKey, newKey, opts = {}) {
     return this.freshWrite("all", async () => {
@@ -40202,13 +40359,18 @@ ${text}
       });
       const renamed = { ...frontmatter, description: project.description };
       const mapping = /* @__PURE__ */ new Map();
+      let highest = 0;
       for (const item of this.items.values()) {
         if (item.project === oldKey) {
-          mapping.set(item.key, `${newKey}-${item.key.split("-")[1]}`);
+          const number4 = item.key.split("-")[1];
+          mapping.set(item.key, `${newKey}-${number4}`);
+          if (isUsableMark(Number(number4))) highest = Math.max(highest, Number(number4));
         }
       }
+      const refused = `Project ${oldKey} was not renamed`;
       const unread = await this.assertNoFileLeftBehind(oldKey, "renamed");
-      const passedOver = this.assertReferencesWritable(`Project ${oldKey} was not renamed`, mapping, unread);
+      const passedOver = this.assertReferencesWritable(refused, mapping, unread);
+      await this.readCountersOrRefuse(`${refused}, and nothing was changed`);
       await this.allOrNothing(async (undo) => {
         try {
           await this.writeProject(renamed, true);
@@ -40228,9 +40390,14 @@ ${text}
         });
         this.projects.delete(oldKey);
         this.projects.set(newKey, renamed);
-        const counters = await this.readCounters();
-        if (counters[oldKey] !== void 0) {
-          counters[newKey] = Math.max(counters[newKey] ?? 0, counters[oldKey]);
+        const counters = await this.readCountersOrRefuse(`${refused}, and what it had changed was undone`);
+        const mark = counters[oldKey] ?? 0;
+        const spent = Math.max(isUsableMark(mark) ? mark : 0, highest);
+        if (spent > 0) {
+          counters[oldKey] = spent;
+          counters[newKey] = Math.max(counters[newKey] ?? 0, spent);
+          await this.writeCounters(counters);
+        } else if (mark > 0) {
           delete counters[oldKey];
           await this.writeCounters(counters);
         }
@@ -40367,7 +40534,7 @@ ${text}
       let reason;
       let readableNow = false;
       try {
-        text = await import_node_fs5.promises.readFile(import_node_path5.default.join(this.itemsDir, name), "utf8");
+        text = await import_node_fs5.promises.readFile(import_node_path6.default.join(this.itemsDir, name), "utf8");
         parseItemFile(text);
         reason = "it could not be read at first, but can be now, so try again";
         readableNow = true;
@@ -40499,7 +40666,7 @@ ${text}
       await import_node_fs5.promises.mkdir(this.projectTrashDir, { recursive: true });
       const stamp = nowIso().replace(/[:.]/g, "-");
       const trashName = `${key}-${stamp}.md`;
-      await import_node_fs5.promises.rename(this.projectPath(key), import_node_path5.default.join(this.projectTrashDir, trashName));
+      await import_node_fs5.promises.rename(this.projectPath(key), import_node_path6.default.join(this.projectTrashDir, trashName));
       this.projects.delete(key);
       await this.commit(
         `Trash project ${key}` + (items.length ? ` and ${items.length} item(s)` : "")
@@ -40526,7 +40693,7 @@ ${text}
       if (!match) continue;
       let summary;
       try {
-        const raw = await import_node_fs5.promises.readFile(import_node_path5.default.join(this.projectTrashDir, file2), "utf8");
+        const raw = await import_node_fs5.promises.readFile(import_node_path6.default.join(this.projectTrashDir, file2), "utf8");
         const value = parseFrontmatter(raw).data.name;
         if (typeof value === "string") summary = value;
       } catch {
@@ -40544,7 +40711,7 @@ ${text}
       if (file2.includes("/") || file2.includes("\\") || file2.includes("..")) {
         throw new VaultError(`Expected a filename from listTrashedProjects(), got a path: ${file2}`);
       }
-      const source = import_node_path5.default.join(this.projectTrashDir, file2);
+      const source = import_node_path6.default.join(this.projectTrashDir, file2);
       let raw;
       try {
         raw = await import_node_fs5.promises.readFile(source, "utf8");
@@ -40561,7 +40728,16 @@ ${text}
       if (this.projects.has(frontmatter.key)) {
         throw new VaultError(`Project ${frontmatter.key} exists again \u2014 restoring would overwrite it`);
       }
-      await import_node_fs5.promises.rename(source, this.projectPath(frontmatter.key));
+      const target = this.projectPath(frontmatter.key);
+      const inPlace = await import_node_fs5.promises.lstat(target).catch((err) => {
+        if (hasErrorCode(err, "ENOENT")) return void 0;
+        throw err;
+      });
+      if (inPlace) {
+        const taken = await this.projectFileTaken(frontmatter.key);
+        throw new VaultError(`${file2} was not restored, and nothing was changed. ${taken.message}`);
+      }
+      await import_node_fs5.promises.rename(source, target);
       const project = { ...frontmatter, description: body };
       this.projects.set(project.key, project);
       await this.commit(`Restore project ${project.key} from trash`);
@@ -40667,7 +40843,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
     }
     const started = new Map(this.items);
     const check2 = (filePath) => (before) => {
-      const key = import_node_path5.default.basename(filePath, ".md");
+      const key = import_node_path6.default.basename(filePath, ".md");
       let now;
       try {
         now = parseItemFile(before.toString("utf8")).value;
@@ -40755,12 +40931,12 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
     }
     for (const move of attachMoves) {
       if (await pathExists(move.from)) {
-        await import_node_fs5.promises.mkdir(import_node_path5.default.dirname(move.to), { recursive: true });
+        await import_node_fs5.promises.mkdir(import_node_path6.default.dirname(move.to), { recursive: true });
         await import_node_fs5.promises.rename(move.from, move.to);
         undo.moved(move.from, move.to, {
           keepIfLeft: [move.oldPath],
-          kept: `with the attachments of ${import_node_path5.default.basename(move.to)}`,
-          stuck: `where ${import_node_path5.default.basename(move.from)} looks for its attachments`
+          kept: `with the attachments of ${import_node_path6.default.basename(move.to)}`,
+          stuck: `where ${import_node_path6.default.basename(move.from)} looks for its attachments`
         });
       }
     }
@@ -40799,7 +40975,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
       const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
         cwd: this.root
       });
-      repoRoot = import_node_path5.default.resolve(stdout.trim());
+      repoRoot = import_node_path6.default.resolve(stdout.trim());
       isRepo = true;
     } catch {
       isRepo = false;
@@ -40879,7 +41055,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
       return { outcome: "needs-identity" };
     }
     try {
-      const attributes = import_node_path5.default.join(this.root, ".gitattributes");
+      const attributes = import_node_path6.default.join(this.root, ".gitattributes");
       if (!await pathExists(attributes)) await writeFileAtomic(attributes, "* text eol=lf\n");
       if (!status.isRepo || nested) await git(["init", "-q"]);
       if (identity) {
@@ -40925,6 +41101,9 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
    * The subjects this writes are deliberately terse (`Update OPS-5`, `Update 2
    * items`), so a list of them would say nothing. All the meaning is in the
    * diff, which is why this fetches patches rather than just a log.
+   *
+   * Throws a VaultError when the log cannot be read. An empty page is an answer:
+   * `noHistory` on it says when there is no history to read at all.
    */
   async history(query = {}) {
     const limit = Math.min(Math.max(query.limit ?? 25, 1), 100);
@@ -40958,9 +41137,74 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
       ]);
       const entries = parseGitLog(stdout);
       return { entries: entries.slice(0, limit), hasMore: entries.length > limit };
-    } catch {
-      return { entries: [], hasMore: false };
+    } catch (err) {
+      let failure2 = err;
+      try {
+        const noHistory = await this.whyNoHistory(err);
+        if (noHistory) return { entries: [], hasMore: false, noHistory };
+      } catch (found) {
+        failure2 = found;
+      }
+      throw new VaultError(`This vault's history could not be read: ${this.readGitFailure(failure2)}`);
     }
+  }
+  /**
+   * Which normal state without a history a failed read was, or undefined for a
+   * real failure. Only the texts known here count, so that whatever else git
+   * says, now or in a later version, is never taken for an empty history.
+   *
+   * Goes by what the failed run printed, which `readGit` keeps in English. git
+   * exits 128 for these and for a damaged repository alike. Throws when a
+   * closer look finds the failure, or fails itself.
+   */
+  async whyNoHistory(err) {
+    if (hasErrorCode(err, "ENOENT")) return await isFolder(this.root) ? "no-git" : void 0;
+    const said = gitStderr(err);
+    if (/^fatal: your current branch .* does not have any commits yet$/m.test(said)) {
+      await this.assertBranchIsNew();
+      return "no-commits";
+    }
+    if (/^fatal: not a git repository \(or any /m.test(said) && await isAbsent(import_node_path6.default.join(this.root, ".git"))) {
+      return "not-a-repo";
+    }
+    return void 0;
+  }
+  /**
+   * Throws when the current branch has had commits. git says "does not have any
+   * commits yet" about a branch whose ref is lost too, but the log it keeps of
+   * a branch's changes is another file, and is still there. A branch that is
+   * new has none, also when others have commits.
+   */
+  async assertBranchIsNew() {
+    const ref = (await this.readGit(["symbolic-ref", "HEAD"])).toString("utf8").trimEnd();
+    try {
+      await this.readGit(["reflog", "exists", ref]);
+    } catch (err) {
+      if (err.code === 1) return;
+      throw err;
+    }
+    throw new VaultError(
+      `there have been commits on the branch ${ref.replace(/^refs\/heads\//, "")}, but git can no longer find the newest one`
+    );
+  }
+  /** Why a history read failed, in git's words where it gave any. */
+  readGitFailure(err) {
+    if (hasErrorCode(err, "ENOENT") || hasErrorCode(err, "ENOTDIR")) {
+      return `there is no folder at ${this.root}`;
+    }
+    if (hasErrorCode(err, "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")) {
+      return `the changes on this page are over ${PATCH_LIMIT_MB} MB, the most that is read at once`;
+    }
+    const lines = gitStderr(err).split("\n").map((line) => line.trim()).filter(Boolean);
+    const reason = lines.find((line) => line.startsWith("fatal:")) ?? lines.find((line) => line.startsWith("error:")) ?? lines[0];
+    if (reason?.startsWith("fatal: not a git repository (or any ")) {
+      return `git does not accept the .git in the vault's folder (${reason})`;
+    }
+    if (reason) return reason;
+    const { code, signal } = err;
+    if (signal) return `git was stopped by ${String(signal)}`;
+    if (typeof code === "number") return `git exited with code ${code} and gave no reason`;
+    return err instanceof Error ? err.message : String(err);
   }
   /**
    * One item's page: find its commits, then read the patches of the page only.
@@ -41139,7 +41383,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
    * From the whole repository, those in the same vault folder first. The folder
    * itself can move, and then an item's file goes from one to the other.
    */
-  async itemFilesIn(hash2, status, path7) {
+  async itemFilesIn(hash2, status, path8) {
     const stdout = await this.readGit([
       "diff-tree",
       "--root",
@@ -41153,11 +41397,11 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
       hash2
     ]);
     const files = parseRawLog(stdout.toString("utf8")).filter((c) => splitItemPath(c.path));
-    const folder = splitItemPath(path7)?.folder;
+    const folder = splitItemPath(path8)?.folder;
     const here = (c) => splitItemPath(c.path)?.folder === folder;
     return [
-      ...likeliestFirst(path7, files.filter(here)),
-      ...likeliestFirst(path7, files.filter((c) => !here(c)))
+      ...likeliestFirst(path8, files.filter(here)),
+      ...likeliestFirst(path8, files.filter((c) => !here(c)))
     ];
   }
   /** The first of `candidates` holding the same `id` as the item file `blob`. */
@@ -41210,7 +41454,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
     const folders = new Map(commits.map((c) => [c.hash, splitItemPath(c.path)?.folder ?? ""]));
     const toVaultPath = (p, hash2) => {
       const folder = folders.get(hash2) ?? "";
-      return p.startsWith(folder) ? p.slice(folder.length) : import_node_path5.default.posix.relative(folder, p);
+      return p.startsWith(folder) ? p.slice(folder.length) : import_node_path6.default.posix.relative(folder, p);
     };
     const byHash = new Map(parseGitLog(stdout, toVaultPath).map((entry) => [entry.hash, entry]));
     const entries = [];
@@ -41226,7 +41470,7 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
     return entries;
   }
   /** Run `git log --patch` with these arguments, for `parseGitLog` to read. */
-  async readPatches(args) {
+  async readPatches(args, [context, ...less] = PATCH_CONTEXT) {
     const read = [
       "log",
       "--no-color",
@@ -41239,23 +41483,32 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
       // With this much context the single hunk spans the whole file, so
       // history.ts can rebuild both sides byte-for-byte and run the real
       // frontmatter parser over them. Exact for multi-line YAML and the nested
-      // sync block, where no hunk heuristic can be. The largest patch in a real
-      // 110-commit vault is 18 KB, so it costs nothing.
+      // sync block, where no hunk heuristic can be. A file longer than this
+      // loses what changed in it, and long comment threads do pass 1,000 lines.
       "--patch",
-      "--unified=1000",
+      `--unified=${context}`,
       `--format=${HISTORY_LOG_FORMAT}`,
       ...args
     ];
-    return (await this.readGit(read, { maxBuffer: 32 * 1024 * 1024 })).toString("utf8");
+    try {
+      const maxBuffer = PATCH_LIMIT_MB * 1024 * 1024;
+      return (await this.readGit(read, { maxBuffer })).toString("utf8");
+    } catch (err) {
+      if (less.length === 0 || !hasErrorCode(err, "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")) throw err;
+      return this.readPatches(args, less);
+    }
   }
   /**
    * Run one git command that only reads, and return what it printed. Throws
-   * when it fails: `history()` decides what a failed read looks like, so that
+   * git's own error when it fails: `history()` decides what that means, so that
    * several runs behind one page cannot fail in different ways.
    */
   async readGit(args, { input: input2, maxBuffer = Number.POSITIVE_INFINITY } = {}) {
     const running = execFileAsync("git", [...HISTORY_CONFIG, ...args], {
       cwd: this.root,
+      // `whyNoHistory` reads git's messages, which are translated on some
+      // systems. What git prints about commits and files does not depend on it.
+      env: { ...process.env, LC_ALL: "C" },
       encoding: "buffer",
       // execFile's own default is 1 MB, and a read that passes the limit fails.
       // None by default: these are lists of files, and at most ID_BATCH item
@@ -41492,6 +41745,40 @@ However, undoing the change failed in part, so check these by hand: ${left.join(
     } catch {
       return {};
     }
+  }
+  /**
+   * The counters, or a `VaultError` starting with `refused` if the file is there
+   * but does not hold them. For a caller that writes the whole file back, where
+   * taking an unread one for empty would lose the other projects' marks. A file
+   * another program holds for a moment is waited for. A mark too large to be
+   * exact is accepted, since a create after a hand-made key can store one.
+   */
+  async readCountersOrRefuse(refused) {
+    const refuse = (why) => new VaultError(
+      `${refused}. .counters.json ${why}. It holds the highest item number each project has used, so correct it first.`
+    );
+    let raw;
+    try {
+      raw = await retryTransient(() => import_node_fs5.promises.readFile(this.countersPath, "utf8"));
+    } catch (err) {
+      if (hasErrorCode(err, "ENOENT")) return {};
+      throw refuse(`could not be read (${err instanceof Error ? err.message : String(err)})`);
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw refuse(`is not valid JSON (${err instanceof Error ? err.message : String(err)})`);
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw refuse("is not an object of project keys and numbers");
+    }
+    for (const [key, mark] of Object.entries(parsed)) {
+      if (!Number.isInteger(mark) || mark < 0) {
+        throw refuse(`has ${JSON.stringify(mark)} for ${key}, which is not a whole number`);
+      }
+    }
+    return parsed;
   }
   async writeCounters(counters) {
     await writeFileAtomic(this.countersPath, `${JSON.stringify(counters, null, 2)}
@@ -41735,6 +42022,9 @@ function checkScratchText(rawText) {
 function firstLine(text) {
   return text.split("\n").map((line) => line.trim()).find((line) => line && !line.startsWith("```")) || void 0;
 }
+function isUsableMark(mark) {
+  return mark < Number.MAX_SAFE_INTEGER;
+}
 var COUNTER_WRITE_ATTEMPTS = 8;
 var PRIORITY_RANK = {
   highest: 0,
@@ -41858,13 +42148,7 @@ function resolveLabels(existing, patch) {
 
 // packages/core/src/every-item.ts
 function listEveryItem(vault2, filter = {}) {
-  const page = 500;
-  const collected = [];
-  for (let offset = 0; ; offset += page) {
-    const { items, total } = vault2.listItems({ ...filter, limit: page, offset });
-    collected.push(...items);
-    if (collected.length >= total || items.length === 0) return collected;
-  }
+  return vault2.listEveryItem(filter);
 }
 
 // packages/core/src/jira.ts
@@ -41902,13 +42186,15 @@ function inlineNodes(text) {
   }
   return nodes.length ? nodes : [{ kind: "text", text }];
 }
+var BULLET_ITEM_RE = /^\s*[-*+][^\S\r\u2028\u2029]+(.*)$/s;
+var ORDERED_ITEM_RE = /^\s*\d+[.)][^\S\r\u2028\u2029]+(.*)$/s;
 function parseDescription(markdown) {
   const blocks = [];
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   let i = 0;
   const flushList = (ordered) => {
     const items = [];
-    const pattern = ordered ? /^\s*\d+[.)]\s+(.*)$/ : /^\s*[-*+]\s+(.*)$/;
+    const pattern = ordered ? ORDERED_ITEM_RE : BULLET_ITEM_RE;
     while (i < lines.length) {
       const m = pattern.exec(lines[i]);
       if (!m) break;
@@ -41945,11 +42231,11 @@ function parseDescription(markdown) {
       i += 1;
       continue;
     }
-    if (/^\s*[-*+]\s+/.test(line)) {
+    if (BULLET_ITEM_RE.test(line)) {
       blocks.push(flushList(false));
       continue;
     }
-    if (/^\s*\d+[.)]\s+/.test(line)) {
+    if (ORDERED_ITEM_RE.test(line)) {
       blocks.push(flushList(true));
       continue;
     }
@@ -42909,15 +43195,96 @@ function itemDependencies(vault2, key) {
   return { dependencies, dependents: vault2.dependents(key).map((i) => i.key) };
 }
 
+// packages/core/src/item-changes.ts
+var ADDED_COMMENT_CHARS = 200;
+var PAGE_CHARS = 2e4;
+var NO_HISTORY = {
+  "no-git": "Git is not installed, or not on this server's PATH, so this vault's history cannot be read.",
+  "not-a-repo": "This vault is not in a git repository, so it keeps no history of changes.",
+  "no-commits": "Nothing has been committed in this vault's git repository yet, so there is no history of changes."
+};
+async function itemChanges(vault2, { key, limit, offset }, load) {
+  const page = await vault2.history({ key, limit, offset });
+  if (page.noHistory) return { key, noHistory: page.noHistory, message: NO_HISTORY[page.noHistory] };
+  if (page.entries.length > 0) return changesPage(key, offset, page);
+  const empty = (message) => ({
+    key,
+    offset,
+    count: 0,
+    changes: [],
+    has_more: false,
+    message
+  });
+  if (offset > 0 && (await vault2.history({ key, limit: 1 })).entries.length > 0) {
+    return empty(`${key} has no changes from offset ${offset} on. Start at offset 0 for the newest.`);
+  }
+  await load();
+  vault2.getItem(key);
+  return empty(
+    (await vault2.gitStatus()).ignored ? `The git repository this vault is in ignores it, so no change to ${key} is recorded.` : `${key} is in the vault, but no commit has its file yet, so no change to it is recorded.`
+  );
+}
+function changesPage(key, offset, page) {
+  const changes = [];
+  let size = 0;
+  for (const entry of page.entries) {
+    const change = itemChange(entry);
+    size += JSON.stringify({ changes: [change] }, null, 2).length;
+    if (changes.length > 0 && size > PAGE_CHARS) break;
+    changes.push(change);
+  }
+  const hasMore = page.hasMore || changes.length < page.entries.length;
+  return {
+    key,
+    offset,
+    count: changes.length,
+    changes,
+    has_more: hasMore,
+    ...hasMore ? { next_offset: offset + changes.length } : {}
+  };
+}
+function itemChange(entry) {
+  const file2 = entry.files.find((f) => f.kind !== "deleted") ?? entry.files[0];
+  return {
+    commit: entry.shortHash,
+    at: new Date(entry.at).toISOString(),
+    subject: entry.subject,
+    kind: file2?.kind ?? "modified",
+    ...file2?.fromPath ? { from: file2.fromPath, to: file2.path } : {},
+    fields: (file2?.fields ?? []).map(
+      ({ field, before, after, items }) => (
+        // Not the list as a whole beside its entries: a daily item would repeat
+        // every date it was ever done on, twice in each commit.
+        items ? { field, items: items.map((e) => changedEntry(field, e)) } : { field, before, after }
+      )
+    ),
+    ...file2?.body ? { description: descriptionChange(file2.body) } : {},
+    ...file2?.unparsed ? { unparsed: file2.unparsed } : {}
+  };
+}
+function changedEntry(field, entry) {
+  const text = entry.after;
+  if (field !== "comments" || entry.op !== "added" || !text || text.length <= ADDED_COMMENT_CHARS) {
+    return entry;
+  }
+  const start = text.slice(0, ADDED_COMMENT_CHARS).replace(/[\uD800-\uDBFF]$/, "");
+  return { ...entry, after: `${start}\u2026`, length: text.length };
+}
+function descriptionChange(body) {
+  const marked = (mark, text) => text === void 0 ? [] : text.split("\n").map((line) => `${mark} ${line}`);
+  const lines = body.truncated ? [...marked("-", body.before), ...marked("+", body.after)] : body.lines.map((line) => `${line.op === "add" ? "+" : "-"} ${line.text}`);
+  return { added: body.added, removed: body.removed, diff: lines.join("\n") };
+}
+
 // packages/core/src/version.generated.ts
-var VERSION = "0.15.0";
+var VERSION = "0.16.0";
 
 // packages/core/src/mcp-server.ts
 var import_node_buffer = require("node:buffer");
 var import_node_fs7 = require("node:fs");
-var import_node_path6 = __toESM(require("node:path"), 1);
+var import_node_path7 = __toESM(require("node:path"), 1);
 var VAULT_DIR = process.env.VAULT_DIR ?? process.argv[2] ?? "./vault";
-var PROTOCOL_PATH = import_node_path6.default.resolve(VAULT_DIR, "PROTOCOL.md");
+var PROTOCOL_PATH = import_node_path7.default.resolve(VAULT_DIR, "PROTOCOL.md");
 var CHARACTER_LIMIT = 24e3;
 var BULK_MAX = 200;
 var linkType = external_exports.enum(["url", "file", "folder", "item", "outlook", "note"]);
@@ -42945,7 +43312,7 @@ ${protocolParagraph()}Read before you write. Keys are assigned by the vault, nev
 
 A good item. A summary in the imperative naming the outcome, not the activity. A category reused from the vocabulary already in the vault rather than a new one invented for this item. A reporter whenever the request names who asked. And one of: a dueDate, a cadence, or an explicit decision that it has no deadline \u2014 an item with none of the three tends to be one nobody meant.
 
-What can be taken back. Deleting an item is recoverable: it moves to the trash and comes back through vault_list_trash and vault_restore_item. Three things are not, and they are ranked here because no single tool description can rank them. Re-keying is the costliest \u2014 vault_move_item_to_project and vault_rename_project reissue keys across a whole subtree, keys are never reused, and moving back burns a third set while outside references to the old keys stay broken. A comment cannot be removed. A copied attachment cannot be detached, and re-attaching the same filename overwrites the bytes. Confirm before those three; the delete needs confirming least, whatever the tool annotations suggest.
+What can be taken back. Deleting an item is recoverable: it moves to the trash and comes back through vault_list_trash and vault_restore_item. Three things are not, and they are ranked here because no single tool description can rank them. Re-keying is the costliest \u2014 vault_move_item_to_project and vault_rename_project reissue keys across a whole subtree, keys are never reused, and moving an item back burns a third set while outside references to the old keys stay broken. A comment cannot be removed. A copied attachment cannot be detached, and re-attaching the same filename overwrites the bytes. Confirm before those three; the delete needs confirming least, whatever the tool annotations suggest.
 
 ${git ? "Undo. Every write is committed to git, so the vault's history is a real backstop even for the operations above." : "Undo. This server was started without git (VAULT_GIT is not set to 1), so no write is being committed and there is no history to recover from. Treat the irreversible operations above with more care than usual, and say so when you are about to perform one."}
 
@@ -43075,8 +43442,19 @@ var unknownArgumentError = (issue2) => {
 function strictArgs(shape) {
   return external_exports.strictObject(shape, { error: unknownArgumentError });
 }
+var standingNotices = /* @__PURE__ */ new Set();
+function logNotices({ notices }) {
+  for (const n of notices) {
+    if (!standingNotices.has(n)) process.stderr.write(`  notice: ${n}
+`);
+  }
+  standingNotices = new Set(notices);
+}
+async function loadVault() {
+  logNotices(await vault.load());
+}
 async function withFreshVault(fn) {
-  await vault.load();
+  await loadVault();
   return fn();
 }
 var OLD_KEYS_NOTE = "Some item files could not be read and may still name an old key: see passedOver.";
@@ -43100,9 +43478,10 @@ Args:
   - open (boolean, optional): true excludes closed items \u2014 both 'done' and 'disregard'
   - text (string, optional): case-insensitive match on summary, description, category, labels, and reporter
   - linkTarget (string, optional): a link's target \u2014 a URL, path, item key or note \u2014 matched case-insensitively. To find the item behind a PR, pass the PR's full URL here with linkMatch 'exact', not its "PR #N" label: labels repeat across repos that share a vault, so "PR #116" can return another repo's item, while the URL is unambiguous.
-  - linkLabel (string, optional): a link's label, e.g. "PR #12", matched case-insensitively. With linkTarget too, both must hold on the same link. An item with several matching links is still returned once.
-  - linkMatch ('substring'|'exact', default 'substring'): how linkTarget and linkLabel match. A substring lets "PR #1" also find "PR #12" and ".../pull/12" find ".../pull/120"; 'exact' compares the whole value (trimmed, any case). Ignored without a link filter.
-    A blank or whitespace-only linkTarget or linkLabel is an error, not "no filter" \u2014 leave the argument out to list without one.
+  - linkTargets (string[], 1-${LINK_TARGETS_MAX}, optional): several link targets at once, e.g. every PR URL in a release: finds the items with a link matching any of them. Pass linkMatch 'exact' with PR URLs, and limit: 500 with a long list, since the default page is 100. Use this or linkTarget, not both.
+  - linkLabel (string, optional): a link's label, e.g. "PR #12", matched case-insensitively. With linkTarget or linkTargets too, both must hold on the same link. An item with several matching links is still returned once.
+  - linkMatch ('substring'|'exact', default 'substring'): how linkTarget, each entry of linkTargets, and linkLabel match. A substring lets "PR #1" also find "PR #12" and ".../pull/12" find ".../pull/120"; 'exact' compares the whole value (trimmed, any case). Ignored without a link filter.
+    A blank or whitespace-only linkTarget, linkLabel or entry of linkTargets is an error, not "no filter", and so is an empty linkTargets \u2014 leave the argument out to list without one.
   - sort ('work'|'rank', default 'work'): the order of the rows.
       work \u2014 work order: items with a due date first, earliest first; then by priority, highest first; then by key number.
       rank \u2014 the manual order vault_move_item sets, as a board column shows it: ranked items in their set order, then never-ranked items by key number, oldest first, with done and disregard items last. Ranks are per project, so pass project with it; across several projects the rows are grouped by project in sidebar order, each group in its own manual order.
@@ -43110,6 +43489,9 @@ Args:
 
 Returns: { total, count, offset, sort, items: [{ key, type, summary, status, priority, dueDate?, ... }], has_more }
   - sort: the order the rows are in, echoed on every reply. A server too old to know the argument drops it and answers in work order with no error, so a reply without sort was not sorted by rank.
+  With linkTargets only:
+  - matchedTargets, on each item: the targets of its links that matched, as stored on the item.
+  - unmatchedTargets: the entries that matched no item on any page, as you wrote them. An entry is also here when its item exists but another filter (project, open, linkLabel, ...) left it out, so it does not mean "no item exists": list it again without the other filters before creating one. A reply without unmatchedTargets came from a server too old for linkTargets, which listed everything.
 
 Use when: "what's open on ACME", "show me everything blocked", "find the task about the vendor SOW".
 Don't use when: you want today's or this week's priorities \u2014 vault_get_agenda is better.`,
@@ -43130,6 +43512,7 @@ Don't use when: you want today's or this week's priorities \u2014 vault_get_agen
       open: external_exports.boolean().optional(),
       text: external_exports.string().optional(),
       linkTarget: external_exports.string().optional(),
+      linkTargets: external_exports.array(external_exports.string()).min(1).max(LINK_TARGETS_MAX).optional(),
       linkLabel: external_exports.string().optional(),
       linkMatch: external_exports.enum(["substring", "exact"]).optional(),
       sort: external_exports.enum(["work", "rank"]).default("work"),
@@ -43139,15 +43522,17 @@ Don't use when: you want today's or this week's priorities \u2014 vault_get_agen
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   },
   guard(async (args) => {
-    await vault.load();
-    const { total, items } = vault.listItems(args);
+    await loadVault();
+    const { total, items, unmatchedLinkTargets } = vault.listItems(args);
+    const page = { total, count: items.length, offset: args.offset, sort: args.sort };
+    const has_more = total > args.offset + items.length;
+    const byLink = args.linkTargets && linkFilter(args);
+    if (!byLink) return ok2({ ...page, items: items.map(summarize), has_more });
     return ok2({
-      total,
-      count: items.length,
-      offset: args.offset,
-      sort: args.sort,
-      items: items.map(summarize),
-      has_more: total > args.offset + items.length
+      ...page,
+      has_more,
+      unmatchedTargets: unmatchedLinkTargets,
+      items: items.map((item) => ({ ...summarize(item), matchedTargets: byLink.matchedTargets(item) }))
     });
   })
 );
@@ -43169,7 +43554,7 @@ Use when: you need the full context of a task before updating it or writing abou
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   },
   guard(async ({ key }) => {
-    await vault.load();
+    await loadVault();
     const item = vault.getItem(key);
     return ok2({
       item: detail(item),
@@ -43179,6 +43564,45 @@ Use when: you need the full context of a task before updating it or writing abou
       ...itemDependencies(vault, key)
     });
   })
+);
+server.registerTool(
+  "vault_get_history",
+  {
+    title: "Get what changed on one vault item",
+    description: `List the changes to one item, newest first, from the vault's git history: when, in which commit, and the old and new value of every field that changed, with the changed lines of the description.
+
+The item is followed through key changes, the trash and restores. A key it had before gives its changes up to when it lost that key.
+
+Args:
+  - key (string): item key such as "ACME-42"
+  - limit (number, 1-100, default 20): how many changes at most
+  - offset (number, default 0): how many of the newest to skip
+
+Returns: { key, offset, count, changes: [{ commit, at, subject, kind, from?, to?, fields, description?, unparsed? }], has_more, next_offset? }
+  - kind: added, modified, trashed, restored, renamed or deleted. from and to are the file's paths when it moved.
+  - fields: { field, before, after }, where a missing side means the field was not set, or for a list { field, items: [{ op, before?, after? }] } with the entries added, removed and changed. The text of an added comment is cut at ${ADDED_COMMENT_CHARS} characters, with its full length in 'length'; vault_get_item has all of it. Comments changed or removed are given whole.
+  - description: { added, removed, diff }. diff holds only the changed lines, "- " before an old one and "+ " before a new one, and is never cut. After a very large rewrite it is the whole old passage, then the whole new one.
+  - unparsed: the commit changed the file, but what changed in it could not be read. On a very long item, a smaller limit can help.
+  - A page can hold fewer than limit, because it stops once it is large. Go on with offset: next_offset while has_more is true. A commit made between two calls moves the rest down by one, so a change can come twice; commit tells you.
+  - A vault without a history gives { key, noHistory, message } and no changes list. An empty changes list has a message with the reason.
+
+Reading it: an 'added' change does not repeat the description the item was created with. Once you have every page, a line that is in no diff and not in the item now was never in a committed version, except where one of these holds, and then it proves nothing:
+  - an entry is unparsed.
+  - there is more than one 'added' change: the item's file was deleted and added again outside the vault's tools, perhaps with other text.
+  - the item is in the trash or gone, so there is no text now to compare with.
+
+Not in the history: a write that was never committed, and a change made only in a merge commit. No name is given for who made a change, since git records the machine's user for every agent.
+
+Use when: "when did this change", "was this line ever in the description", "what changed since I last read it".
+Don't use when: you want the item as it is now \u2014 use vault_get_item.`,
+    inputSchema: strictArgs({
+      key: itemKey,
+      limit: external_exports.number().int().min(1).max(100).default(20),
+      offset: anyInteger().min(0).default(0)
+    }),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  guard(async (args) => ok2(await itemChanges(vault, args, loadVault)))
 );
 server.registerTool(
   "vault_ready",
@@ -43216,7 +43640,7 @@ Don't use when: you want everything open, including what is blocked or taken \u2
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   },
   guard(async (args) => {
-    await vault.load();
+    await loadVault();
     const { total, items } = vault.listItems({ ...args, ready: true });
     return ok2({
       total,
@@ -43259,7 +43683,7 @@ Don't use when: you already know your item \u2014 vault_get_item it.`,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   },
   guard(async (args) => {
-    await vault.load();
+    await loadVault();
     const start = await sessionStart(vault, args);
     const withAssignee = (item) => ({ ...summarize(item), assignee: item.assignee ?? null });
     const payload = {
@@ -43400,7 +43824,7 @@ Use when: "what's on for today", "what's due this week", "what's coming up next 
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   },
   guard(async ({ scope, reference }) => {
-    await vault.load();
+    await loadVault();
     const sections = vault.agenda(scope, reference ?? todayIso());
     return ok2({
       reference: reference ?? todayIso(),
@@ -43437,7 +43861,7 @@ Use when: you need a project key before creating an item, or want a portfolio-le
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   },
   guard(async () => {
-    await vault.load();
+    await loadVault();
     return ok2({
       projects: vault.listProjects().map((p) => ({
         key: p.key,
@@ -43993,7 +44417,9 @@ server.registerTool(
 
 This is the one operation that changes item keys, which are otherwise issued once and never reused. Item numbers and every item's stable 'id' are preserved, and sync.jiraKey is untouched. Anything OUTSIDE the vault that quoted an old key \u2014 an email, a Jira issue, a document \u2014 will not be updated. Say so when reporting the result.
 
-Refused, with nothing changed, while the project has an item file that cannot be read, or a second file for one of its items. The error names the files, at most ten; fix those first.
+The old key's numbers stay used: a project created under it later starts after them, not at 1. Renaming back gives the items their old keys again. Renaming onto a key that another project has used can give an item a key that project already issued.
+
+Refused, with nothing changed, while the project has an item file that cannot be read, or a second file for one of its items, or while .counters.json is unreadable or damaged. The error names the files, at most ten; fix those first.
 
 Args:
   - from (string, required): current project key
@@ -44214,7 +44640,7 @@ Pass 'file' to vault_restore_item, vault_restore_project or vault_scratch_restor
   },
   guard(async ({ projects, scratch }) => {
     if (projects && scratch) throw new VaultError("Pass projects or scratch, not both");
-    await vault.load();
+    await loadVault();
     if (scratch) {
       const entries2 = await vault.listTrashedScratch();
       return ok2({ entries: entries2 }, `${entries2.length} recoverable scratch note(s).`);
@@ -44441,8 +44867,8 @@ Don't use when: you want the items themselves \u2014 use vault_list_items.`,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   },
   guard(async ({ project, includeDone, mapPath }) => {
-    await vault.load();
-    const map2 = await loadJiraMap(mapPath ?? import_node_path6.default.join(vault.root, "jira-map.yaml"));
+    await loadVault();
+    const map2 = await loadJiraMap(mapPath ?? import_node_path7.default.join(vault.root, "jira-map.yaml"));
     const items = listEveryItem(vault, { project, open: includeDone ? void 0 : true });
     const plan = buildPushPlan(items, map2, vault);
     return ok2(plan, `${plan.drafts.length} issue(s) would be created in ${plan.jiraProjectKey}.`);
@@ -44478,7 +44904,7 @@ server.registerResource(
   },
   async (uri) => {
     const key = decodeURIComponent(uri.pathname.replace(/^\/+/, "")) || uri.href.split("/").pop();
-    await vault.load();
+    await loadVault();
     const item = vault.getItem(key);
     const { promises: fsp } = await import("node:fs");
     const text = await fsp.readFile(vault.itemPath(item.key), "utf8");
@@ -44486,14 +44912,18 @@ server.registerResource(
   }
 );
 async function main() {
+  process.stderr.on("error", () => {
+  });
   vault = await Vault.open(VAULT_DIR, { git: process.env.VAULT_GIT === "1" });
-  const { items, projects, errors } = await vault.load();
+  const loaded = await vault.load();
+  const { items, projects, errors } = loaded;
   process.stderr.write(
     `todo-vault MCP server ready: ${projects} project(s), ${items} item(s) at ${vault.root}
 `
   );
   for (const e of errors) process.stderr.write(`  invalid file: ${e}
 `);
+  logNotices(loaded);
   await server.connect(new StdioServerTransport());
 }
 main().catch((err) => {

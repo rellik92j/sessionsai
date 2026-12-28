@@ -195,7 +195,7 @@
     }
     const start = e.target.closest('[data-start]');
     if (start) {
-      vscode.postMessage({ type: 'startWorker', key: start.dataset.start });
+      vscode.postMessage({ type: 'startWorker', key: start.dataset.start, root: state.root });
       return;
     }
     const r = e.target.closest('.row[data-key]');

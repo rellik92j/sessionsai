@@ -33,6 +33,7 @@ import {
   skillCallLoaded,
 } from './tools';
 import { CopilotCall, CopilotUsageCollector, NANO_AIU_PER_USD } from './copilotUsage';
+import { copilotDenial } from './denyMessages';
 import { SubagentProgress, toolStep } from './subagentProgress';
 import { VaultCalls, copilotVaultToolName } from './vaultWork';
 
@@ -1281,7 +1282,13 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
         // The same rule as the `skill:` filter: a skill load that reports `found: "false"` failed, whatever `success` says.
         const isError = !copilotCallSucceeded(d, call?.name.toLowerCase() === 'skill');
         const errText = typeof d.error === 'string' ? d.error : typeof d.error?.message === 'string' ? d.error.message : '';
-        const result = { text: truncate(resultText(d.result) || errText), isError };
+        // A call the user denied on a Chat here card (SA-390), or in Copilot CLI's own prompt, never ran.
+        const denial = isError ? copilotDenial(d.error?.code, errText) : undefined;
+        const result = {
+          text: truncate(resultText(d.result) || errText),
+          isError,
+          ...(denial ? { declined: true as const, declinedBy: 'user' as const, ...denial } : {}),
+        };
         if (call) {
           call.result = result;
           if (skillCallLoaded(call)) {
