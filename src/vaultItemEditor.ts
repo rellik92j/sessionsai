@@ -410,7 +410,7 @@ export class ItemEdit {
     if (now.priority === picked.priority) {
       return CANCELLED;
     }
-    if (now.priority !== item.priority && !(await this.confirm(`${this.key}'s priority changed to ${cap(now.priority)} while you were choosing. Set it to ${cap(picked.priority)} anyway?`, 'Set Anyway'))) {
+    if (now.priority !== item.priority && !(await this.confirm(`${this.key}'s priority changed to ${cap(now.priority)} while you were choosing. Set it to ${cap(picked.priority)} anyway?`, 'Set Anyway', 'Leave It'))) {
       return CANCELLED;
     }
     return { outcome: 'saved', item: await this.write(() => this.deps.host.updateItem(this.key, { priority: picked.priority })) };
@@ -470,7 +470,7 @@ export class ItemEdit {
     if (nowAssignee === next) {
       return CANCELLED;
     }
-    if (nowAssignee !== base && !(await this.confirm(`${this.key}'s assignee changed to ${nowAssignee ?? 'nobody'} while you were choosing. ${next ? `Assign it to ${next}` : 'Unassign it'} anyway?`, 'Change Anyway'))) {
+    if (nowAssignee !== base && !(await this.confirm(`${this.key}'s assignee changed to ${nowAssignee ?? 'nobody'} while you were choosing. ${next ? `Assign it to ${next}` : 'Unassign it'} anyway?`, 'Change Anyway', 'Leave It'))) {
       return CANCELLED;
     }
     return { outcome: 'saved', item: await this.write(() => this.deps.host.updateItem(this.key, { assignee: next })) };
@@ -542,21 +542,29 @@ export class ItemEdit {
   }
 
   /**
-   * A question whose answer is followed by the write, see `ask()`. The item is read again once it is agreed to, since the
-   * question can have been open for any time: an item gone or unreadable by now is refused before the write is queued.
+   * A question whose answer is followed by the write, see `ask()`: `action` writes over what the user has not seen, or in
+   * a vault they may not expect, and `keep` is the button that does not. The item is read again once it is agreed to,
+   * since the question can have been open for any time: an item gone or unreadable by now is refused before the write is
+   * queued.
    */
-  async confirm(message: string, action: string, detail?: string): Promise<boolean> {
-    if (!(await this.ask(message, action, detail))) {
+  async confirm(message: string, action: string, keep: string, detail?: string): Promise<boolean> {
+    if (!(await this.ask(message, action, detail, keep))) {
       return false;
     }
     await this.current();
     return true;
   }
 
-  /** A modal question with one action besides Cancel; true when the action was chosen. */
-  private async ask(message: string, action: string, detail?: string): Promise<boolean> {
+  /**
+   * A modal question with one action besides Cancel; true when the action was chosen.
+   *
+   * VS Code gives the first button the keyboard, and Space or Enter presses it. The question can come up while the user is
+   * typing, and nothing can hold back a key that is on its way, so with `keep` that button is first and does what Cancel
+   * does (SA-639). Cancel itself can't be first: VS Code always puts it last.
+   */
+  private async ask(message: string, action: string, detail?: string, keep?: string): Promise<boolean> {
     const left = this.from?.left?.() ?? false;
-    const answer = await vscode.window.showWarningMessage(message, { modal: true, ...(detail ? { detail } : {}) }, action);
+    const answer = await vscode.window.showWarningMessage(message, { modal: true, ...(detail ? { detail } : {}) }, ...(keep ? [keep] : []), action);
     if (!left) {
       await this.from?.focus();
     }

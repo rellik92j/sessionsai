@@ -158,7 +158,7 @@ SessionsAI checks the folder before every start. If it is not given the server, 
 
 - The folder setting is empty, is not an absolute path, or names a folder that does not exist.
 - The folder is not a vault: it has no `items` folder.
-- The vault has no `PROTOCOL.md`, so it may be your personal vault rather than an agent vault. SessionsAI asks before it gives such a vault to sessions, and remembers **Use It** for that folder.
+- The vault has no `PROTOCOL.md`, so it may be your personal vault rather than an agent vault. SessionsAI asks before it gives such a vault to sessions. **Use It** gives it, and is remembered for that folder. **Not Now** gives nothing, and the next start asks again. **Cancel** gives nothing either, and you are not asked again until you reload the window. **Not Now** has the keyboard, so a key you are still typing can't give the vault away.
 - The path of the server's config file, under VS Code's storage for SessionsAI, has a character a shell could act on. The file's path goes on the command line SessionsAI types into a terminal, and on Copilot CLI's command line, so such a path is never used.
 
 **Keep prompt cache warm** never asks or warns: its refreshes get the server only when a chat start would get it without a question, and otherwise go without it. The reason is written to the **SessionsAI Chat** output channel.
@@ -374,14 +374,14 @@ Some descriptions only open as Markdown, because the formatted editor would chan
 The vault belongs to the agents, and they may write to an item while you edit it. The panel tries not to overwrite their changes by accident:
 
 - If the item's status changes while the status list is open, nothing is written, and the list opens again with the moves from the new status.
-- If the priority or assignee changes while you choose, you are asked before it is replaced.
-- If the summary or description changes while you edit it, your draft stays, and the new text on disk is shown under the editor. **Save** then asks before it overwrites the new text. If you changed nothing yourself, **Save** writes nothing.
+- If the priority or assignee changes while you choose, you are asked before it is replaced. **Leave It** keeps the newer value.
+- If the summary or description changes while you edit it, your draft stays, and the new text on disk is shown under the editor. **Save** then asks before it overwrites the new text: **Keep Draft** writes nothing and leaves your draft open, and **Overwrite** replaces the new text with yours. **Keep Draft** has the keyboard, so a key you are still typing can't overwrite anything. If you changed nothing yourself, **Save** writes nothing.
 - An agent's change arriving while you type never clears what you have typed. A draft also survives switching to another tab and back.
 - If you type on while your summary or description is still being saved, the editor stays open with all of your text, and says that the last part is not saved yet. **Save** again to add it.
 
 If the vault folder setting changes while one of these lists or questions is open, the edit is refused and a warning says so. Nothing is written to either vault.
 
-Text you are typing stays in the panel when the folder setting changes, and the new vault can have an item with the same key. A line under the box then says which vault you started the text in. **Save** or **Comment** asks before it writes the text to the item in the new vault. **Cancel** writes nothing and keeps your text, so you can copy it or set the folder back.
+Text you are typing stays in the panel when the folder setting changes, and the new vault can have an item with the same key. A line under the box then says which vault you started the text in. **Save** or **Comment** asks before it writes the text to the item in the new vault. **Keep Draft** (**Keep Text** for a comment) writes nothing and keeps your text, so you can copy it or set the folder back.
 
 Writes to the vault take turns. While an agent is writing, your change waits for it to finish. If that takes more than a second, a notification says the change is still being saved. If the vault stays busy for 30 seconds, nothing is written and the panel says why, with what to do if nothing is writing. A program that stopped in the middle of a write holds your change up for 15 seconds at most.
 

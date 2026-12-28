@@ -506,6 +506,9 @@ class ItemPanel {
   /**
    * Runs one edit of the panel's item, and tells the page how it ended. `n` is the page's number for a save of its text.
    * It goes back with the vault the save was for, since the page's draft can be a longer one by then, or another.
+   *
+   * The item as it was written goes to the page before the answer: an editor open or opened then would otherwise take the
+   * user's own save for a change made by someone else, until the vault's next snapshot (SA-639).
    */
   private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, n?: unknown): Promise<void> {
     let root: string | undefined;
@@ -514,6 +517,9 @@ class ItemPanel {
       return run(edit);
     };
     const result = await this.editor.edit(this.key, op, began, { focus: () => this.takeKeyboard(), pickers: this.deps.pickers });
+    if (result.outcome === 'saved') {
+      await this.post();
+    }
     this.postEdit(op, result, typeof n === 'number' ? { n, root } : {});
   }
 
@@ -550,14 +556,14 @@ class ItemPanel {
     const from = typeof msg?.root === 'string' && msg.root ? `another vault, ${msg.root}` : 'another vault';
     const here = `The vault open now is ${edit.root}, where ${this.key} is "${item.summary}".`;
     return what === 'comment'
-      ? edit.confirm(`This comment was started for ${this.key} in ${from}.`, 'Add Here', `${here} Add Here adds the comment to that item, and it can't be removed afterwards. Cancel keeps your text in the panel.`)
-      : edit.confirm(`This ${what} was started for ${this.key} in ${from}.`, 'Overwrite', `${here} Overwrite replaces that item's ${what} with yours. Cancel keeps your draft open.`);
+      ? edit.confirm(`This comment was started for ${this.key} in ${from}.`, 'Add Here', 'Keep Text', `${here} Add Here adds the comment to that item, and it can't be removed afterwards. Keep Text leaves your text in the panel.`)
+      : edit.confirm(`This ${what} was started for ${this.key} in ${from}.`, 'Overwrite', 'Keep Draft', `${here} Overwrite replaces that item's ${what} with yours. Keep Draft leaves your draft open.`);
   }
 
   /**
    * A summary or description from the page. If the field changed on disk since the editor opened, or the draft was
-   * started in another vault, nothing is written without the user's Overwrite; Cancel keeps the draft in the page. A
-   * text nobody changed is not written, nor asked about: over a newer one, that would put the old one back.
+   * started in another vault, nothing is written without the user's Overwrite; Keep Draft and Cancel leave the draft in
+   * the page. A text nobody changed is not written, nor asked about: over a newer one, that would put the old one back.
    */
   private async saveText(edit: ItemEdit, msg: unknown): Promise<Outcome> {
     const save = parseTextSave(msg);
@@ -577,7 +583,7 @@ class ItemPanel {
       }
     } else if (unchangedSince(text, base)) {
       return SAVED;
-    } else if (!unchangedSince(base, onDisk) && !(await edit.confirm(`${this.key}'s ${field} changed on disk while you were editing it.`, 'Overwrite', 'Overwrite replaces it with yours. Cancel keeps your draft open, with the new text in the panel.'))) {
+    } else if (!unchangedSince(base, onDisk) && !(await edit.confirm(`${this.key}'s ${field} changed on disk while you were editing it.`, 'Overwrite', 'Keep Draft', 'Overwrite replaces it with yours. Keep Draft leaves your draft open, with the new text in the panel.'))) {
       return CANCELLED;
     }
     await edit.write(() => this.deps.host.updateItem(this.key, field === 'summary' ? { summary: text } : { description: text }));
