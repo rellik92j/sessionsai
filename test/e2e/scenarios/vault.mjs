@@ -1868,12 +1868,25 @@ function descriptionEditorScenarios() {
           // Once it is there to be read, the keys work on the button that has the keyboard.
           await frame.fill('.desc-input', 'My draft');
           await keyboard.press('Control+Enter');
-          const ask = await modal(ctx, `${key}'s description changed on disk while you were editing it`);
+          let ask = await modal(ctx, `${key}'s description changed on disk while you were editing it`);
           const on = (name) => waitFor(`the keyboard on ${name}`, () => ask.evaluate((el, want) => el.contains(document.activeElement) && document.activeElement.textContent.trim() === want, name), 5_000);
+          const overwrite = async () => {
+            await on('Keep Draft');
+            await keyboard.press('ArrowRight');
+            await on('Overwrite');
+            await keyboard.press('Enter');
+          };
+          // It changes once more while the question is open: Overwrite asks again, with the keyboard on Keep Draft (SA-591).
+          const NEWEST = 'Written while the question was open';
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: NEWEST }));
+          await overwrite();
+          ask = await modal(ctx, `${key}'s description changed on disk again while you were being asked about it`);
           await on('Keep Draft');
-          await keyboard.press('ArrowRight');
-          await on('Overwrite');
-          await keyboard.press('Enter');
+          await settle();
+          await on('Keep Draft');
+          assert((await onDisk(ctx, key)).description === NEWEST, 'the text written while the question was open was replaced');
+          await waitFor('the newest text to show under the editor', async () => (await frame.$eval('.on-disk', (el) => el.textContent).catch(() => '')).includes(NEWEST), 15_000);
+          await overwrite();
           await waitFor('the file to have the draft', async () => (await onDisk(ctx, key)).description === 'My draft', 15_000);
           await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 15_000);
           await waitFor('the panel to show the draft', async () => (await frame.$eval('[data-section="description"] .md', (el) => el.textContent.trim()).catch(() => '')) === 'My draft', 15_000);

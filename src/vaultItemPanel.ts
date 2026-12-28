@@ -543,12 +543,12 @@ class ItemPanel {
   }
 
   /**
-   * Asks before text started in another vault is written to this one's item (SA-482); true when there is nothing to ask
-   * or the user agreed. A message that names no vault is asked about too.
+   * Asks before text started in another vault is written to this one's item (SA-482). Returns the item, read again if
+   * there was something to ask, or undefined when the user did not agree. A message that names no vault is asked about too.
    */
-  private async confirmVault(edit: ItemEdit, what: 'summary' | 'description' | 'comment', msg: any, item: Item): Promise<boolean> {
+  private async confirmVault(edit: ItemEdit, what: 'summary' | 'description' | 'comment', msg: any, item: Item): Promise<Item | undefined> {
     if (msg?.root === edit.root) {
-      return true;
+      return item;
     }
     const from = typeof msg?.root === 'string' && msg.root ? `another vault, ${msg.root}` : 'another vault';
     const here = `The vault open now is ${edit.root}, where ${this.key} is "${item.summary}".`;
@@ -560,7 +560,8 @@ class ItemPanel {
   /**
    * A summary or description from the page. If the field changed on disk since the editor opened, or the draft was
    * started in another vault, nothing is written without the user's Overwrite; Keep Draft and Cancel leave the draft in
-   * the page. A text nobody changed is not written, nor asked about: over a newer one, that would put the old one back.
+   * the page. A field that changed again while a question was open is asked about again (SA-591). A text nobody changed is
+   * not written, nor asked about: over a newer one, that would put the old one back.
    */
   private async saveText(edit: ItemEdit, msg: unknown): Promise<Outcome> {
     const save = parseTextSave(msg);
@@ -568,20 +569,38 @@ class ItemPanel {
       return { outcome: 'failed', error: save.reason };
     }
     const { field, text, base } = save.value;
+    const textOf = (item: Item) => (field === 'summary' ? item.summary : item.description) ?? '';
     const { item } = await edit.current();
-    const onDisk = field === 'summary' ? item.summary : item.description;
+    let onDisk = textOf(item);
     if (unchangedSince(text, onDisk)) {
       return SAVED;
     }
+    // The text on disk that the user started from, or was last asked about.
+    let known = base;
+    let again = '';
     if ((msg as { root?: unknown }).root !== edit.root) {
       // One question, not two: the text it started from is another vault's, so comparing it says nothing here.
-      if (!(await this.confirmVault(edit, field, msg, item))) {
+      const agreed = await this.confirmVault(edit, field, msg, item);
+      if (!agreed) {
         return CANCELLED;
       }
+      known = onDisk;
+      again = ' again';
+      onDisk = textOf(agreed);
     } else if (unchangedSince(text, base)) {
       return SAVED;
-    } else if (!unchangedSince(base, onDisk) && !(await edit.confirm(`${this.key}'s ${field} changed on disk while you were editing it.`, 'Overwrite', 'Keep Draft', 'Overwrite replaces it with yours. Keep Draft leaves your draft open, with the new text in the panel.'))) {
-      return CANCELLED;
+    }
+    while (!unchangedSince(known, onDisk) && !unchangedSince(text, onDisk)) {
+      known = onDisk;
+      const agreed = await edit.confirm(`${this.key}'s ${field} changed on disk${again} while you were ${again ? 'being asked about it' : 'editing it'}.`, 'Overwrite', 'Keep Draft', 'Overwrite replaces it with yours. Keep Draft leaves your draft open, with the new text in the panel.');
+      if (!agreed) {
+        return CANCELLED;
+      }
+      again = ' again';
+      onDisk = textOf(agreed);
+    }
+    if (unchangedSince(text, onDisk)) {
+      return SAVED;
     }
     await edit.write(() => this.deps.host.updateItem(this.key, field === 'summary' ? { summary: text } : { description: text }));
     return SAVED;
