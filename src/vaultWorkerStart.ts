@@ -36,8 +36,9 @@ import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAG
  *    repo's `.claude` settings, this first one and each later one alike (workerRepoSettings.ts, SA-604).
  *    A project agent missing from a `.claude/agents` of the worktree's own refuses the start (SA-594).
  *
- * The start belongs to the vault open when it began: both reads, and a last check just before the session starts,
- * refuse it once another vault is open (SA-547).
+ * The start belongs to one vault: the one its item was shown from, where the caller says which, else the one open when
+ * it began. Both reads, and a last check just before the session starts, refuse it once that vault is not the open one
+ * (SA-547, SA-556). The session's vault server is chosen in the same step as that last check, so it is this vault's.
  */
 
 /** A row of a quick pick, with the value it stands for. */
@@ -92,7 +93,11 @@ export interface WorkerStartDeps {
   agents(folder: string): Promise<Array<{ name: string; description?: string; scope: 'project' | 'user'; filePath: string }>>;
   /** Runs git with `args` in `cwd` (no shell); rejects on a non-zero exit. */
   git(args: string[], cwd: string): Promise<string>;
-  /** Starts the session. 'closed' when nothing ran: the new tab closed before the worker started. */
+  /**
+   * Starts the session. 'closed' when nothing ran: the new tab closed before the worker started.
+   * Reads what the session's vault server is made from before it waits for anything, so nothing can come between the
+   * last check of the vault and that (SA-556).
+   */
   start(how: 'chatHere' | 'terminal', opts: { cwd: string; agent?: string; prompt: string; name: string }): Promise<boolean | 'closed'>;
   /**
    * A worktree was made for a worker: recorded before the worker starts, since the record is what gives its processes the
@@ -123,8 +128,8 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 
 const CHOOSE = '\0choose';
 
-/** An item across vaults: another vault can have an item with the same key (SA-547). */
-const startId = (vault: string | undefined, key: string) => `${vault === undefined ? '' : normalizePath(vault)}\0${key}`;
+/** An item across vaults: another vault can have an item with the same key (SA-547). A vault goes by its real folder (SA-556). */
+const startId = (home: RecordedVault, key: string) => `${normalizePath(home.vault)}\0${key}`;
 
 /** The folder picker: the setting's stale path named in the title, then the candidates, then Choose a folder…. */
 export async function pickRepoFolder(
@@ -165,13 +170,22 @@ export class WorkerStarter {
 
   constructor(private readonly deps: WorkerStartDeps) {}
 
-  /** Runs the whole flow for `key`; true when a session started. */
-  async start(key: string): Promise<boolean> {
+  /**
+   * Runs the whole flow for `key`; true when a session started. `from` is the folder of the vault the item was shown from:
+   * with another one open by now, nothing starts (SA-556). Without it, the vault open now is the item's.
+   */
+  async start(key: string, from?: string): Promise<boolean> {
     // Kept for the whole start: the folder setting may change at any step, and the new vault can have the same key.
     const vault = this.deps.vaultFolder();
     // What a worktree's record says of it: a link in its path may lead to another vault later (SA-548).
-    const home = recordedVault(vault, this.deps.realFolder);
-    const id = startId(vault, key);
+    const home = this.real(vault);
+    if (from !== undefined && startId(this.real(from), key) !== startId(home, key)) {
+      const reason = `Could not start a worker on ${key}: The agent vault folder changed since this item was shown. No worker was started.`;
+      this.deps.record?.({ event: 'vault-start-worker-refused', key, reason });
+      this.deps.warn(reason);
+      return false;
+    }
+    const id = startId(home, key);
     if (this.busy.has(id)) {
       return false;
     }
@@ -187,23 +201,26 @@ export class WorkerStarter {
     }
   }
 
-  /** Throws when another vault than `vault`, the one the start began in, is open now. */
-  private checkVault(vault: string | undefined): void {
-    const now = this.deps.vaultFolder();
-    if (now !== undefined && startId(now, '') !== startId(vault, '')) {
+  private real(vault: string | undefined): RecordedVault {
+    return recordedVault(vault, this.deps.realFolder);
+  }
+
+  /** Throws when `home`, the vault the start began in, is not the open one now: another is, or none. */
+  private checkVault(home: RecordedVault): void {
+    if (startId(this.real(this.deps.vaultFolder()), '') !== startId(home, '')) {
       throw new Error('The agent vault folder changed while the worker was being started. No worker was started.');
     }
   }
 
   /** The item if a worker may start on it now; otherwise says why and returns undefined. Throws when the vault is another one. */
-  private async check(key: string, vault: string | undefined): Promise<WorkerItemInfo | undefined> {
-    this.checkVault(vault);
+  private async check(key: string, home: RecordedVault): Promise<WorkerItemInfo | undefined> {
+    this.checkVault(home);
     const { item, ready, unmet } = await this.deps.fresh(key).catch((err) => {
       // A vault let go of during the read fails it: say the folder changed when that is why.
-      this.checkVault(vault);
+      this.checkVault(home);
       throw err;
     });
-    this.checkVault(vault);
+    this.checkVault(home);
     const refusal = workerRefusal(key, item, ready, unmet);
     if (refusal || !item) {
       this.deps.record?.({ event: 'vault-start-worker-refused', key, reason: refusal });
@@ -214,12 +231,12 @@ export class WorkerStarter {
   }
 
   private async run(key: string, vault: string | undefined, home: RecordedVault): Promise<boolean> {
-    let item = await this.check(key, vault);
+    let item = await this.check(key, home);
     if (!item) {
       return false;
     }
     const d = this.deps;
-    const minutes = recentStart(this.starts, startId(vault, key), d.now());
+    const minutes = recentStart(this.starts, startId(home, key), d.now());
     if (minutes !== undefined) {
       const AGAIN = 'Start Another';
       const ago = minutes < 1 ? 'less than a minute ago' : minutes === 1 ? '1 minute ago' : `${minutes} minutes ago`;
@@ -313,7 +330,7 @@ export class WorkerStarter {
     }
 
     // Read fresh again: the pickers took time, and another agent may have claimed it meanwhile.
-    item = await this.check(key, vault);
+    item = await this.check(key, home);
     if (!item) {
       return false;
     }
@@ -340,9 +357,9 @@ export class WorkerStarter {
       d.warn(reason);
       return false;
     }
-    // The worktree took time, and the session's vault server is the one of the folder set when its process starts.
+    // The worktree took time. Nothing waits between this and d.start's reading of the folder its vault server is made from.
     try {
-      this.checkVault(vault);
+      this.checkVault(home);
     } catch (err) {
       if (made) {
         await this.giveBack(key, where.repo, cwd);
@@ -364,7 +381,7 @@ export class WorkerStarter {
     if (!ok) {
       return false;
     }
-    this.starts.set(startId(vault, key), d.now());
+    this.starts.set(startId(home, key), d.now());
     d.record?.({ event: 'vault-start-worker', key, how, cwd, agent: agent ?? null });
     const parts = [`Started a worker on ${key}${agent ? ` as ${agent}` : ''}${how === 'terminal' ? ' in a terminal' : ''}, in ${cwd}.`];
     if (relative.length) {

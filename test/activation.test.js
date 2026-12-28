@@ -16371,6 +16371,196 @@ test("a message sent from the preview tab of a worker's session goes to that ses
   });
 });
 
+// ---------- Two vaults that both have the item's key (SA-556) ----------
+
+/** SA-556: a repo, and two real agent vaults with an item DEMO-1 each, `one` set as the folder. `set` sets another. */
+async function withTwoVaults(body) {
+  const f = vaultFlagFixture('claude-sessions-two-vaults-', 'storage');
+  const undoTmp = useTmpDir(f.tmp);
+  const realSpawn = childProcess.spawn;
+  const spawned = [];
+  try {
+    const { state } = f;
+    const one = state.config['agentVault.folder'];
+    const two = path.join(f.root, 'vault two');
+    fs.rmSync(one, { recursive: true });
+    const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+    for (const [dir, summary] of [[one, 'Synthetic thing of one'], [two, 'Synthetic thing of two']]) {
+      const svc = new VaultService({ log: () => undefined });
+      await svc.init(dir);
+      await svc.createProject({ key: 'DEMO', name: 'Demo' });
+      await svc.createItem({ project: 'DEMO', summary });
+      await svc.stopWatching();
+      fs.writeFileSync(path.join(dir, 'PROTOCOL.md'), '# Protocol\n');
+    }
+    const git = (...args) => childProcess.execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: f.repo, encoding: 'utf8', stdio: 'pipe' });
+    git('init', '-q');
+    git('commit', '-q', '--allow-empty', '-m', 'Synthetic');
+    Object.assign(state.config, {
+      claudeCommand: process.execPath,
+      'agentVault.startWorkerIn': 'terminal',
+      'agentVault.projects': { DEMO: { folder: f.repo } },
+      'agentVault.workerUsageWarnFiveHour': 0,
+      'agentVault.workerUsageWarnWeekly': 0,
+    });
+    // The worker's agent: none.
+    state.pick = (items) => items.find((i) => i.value === undefined) ?? items[0];
+    state.onPanel = (p) => (p.visible = true);
+    // A chat's claude: its arguments and what is written to it. It only waits.
+    childProcess.spawn = (exe, args, opts) => {
+      if (exe !== process.execPath || !args.includes('--input-format')) return realSpawn(exe, args, opts);
+      const child = realSpawn(process.execPath, ['-e', "process.stdin.resume().on('end', () => process.exit(0))"], opts);
+      const write = child.stdin.write;
+      const rec = { args, child, text: '' };
+      child.stdin.write = function (s, ...rest) {
+        rec.text += s;
+        return write.call(this, s, ...rest);
+      };
+      spawned.push(rec);
+      return child;
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => void warnings.push(m);
+    const set = (dir) => {
+      state.config['agentVault.folder'] = dir;
+      state.changeConfig('agentVault.folder');
+    };
+    await body({
+      f,
+      state,
+      vscode,
+      one,
+      two,
+      set,
+      warnings,
+      spawned,
+      /** The vault a `--mcp-config` value, JSON or a file, gives. */
+      served: (args) => {
+        const value = args[args.indexOf('--mcp-config') + 1];
+        return JSON.parse(value.startsWith('{') ? value : fs.readFileSync(value, 'utf8')).mcpServers['agent-vault'].env.VAULT_DIR;
+      },
+      start: (...args) => state.commands['claudeSessions.vault.startWorker'](...args),
+      worktrees: () => git('worktree', 'list', '--porcelain').match(/^worktree /gm).length,
+    });
+    assert.deepEqual(state.errors, []);
+  } finally {
+    childProcess.spawn = realSpawn;
+    spawned.forEach((s) => s.child.kill());
+    await deactivateBundle();
+    undoTmp();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+}
+
+const SHOWN_IN_ANOTHER = 'Could not start a worker on DEMO-1: The agent vault folder changed since this item was shown. No worker was started.';
+
+test("Start a Worker on a row, a panel or a picker's item of one vault starts nothing once another is open, though it has the key too (SA-556)", async () => {
+  await withTwoVaults(async ({ state, vscode, one, two, set, warnings, served, start, worktrees }) => {
+    const posted = [];
+    let send;
+    state.providers['claudeSessions.vault'].resolveWebviewView({
+      visible: true,
+      webview: { ...vscode._webview(posted), onDidReceiveMessage: (f) => ((send = f), { dispose() {} }) },
+      onDidChangeVisibility: () => ({ dispose() {} }),
+      onDidDispose: () => ({ dispose() {} }),
+      show() {},
+    });
+    send({ type: 'ready' });
+    const shows = (posts, root) => waitFor(() => posts.at(-1)?.state?.kind === 'open' && posts.at(-1).state.root === root, `the rows of ${root}`, 30_000);
+    await shows(posted, one);
+    await state.commands['claudeSessions.vault.openItem']('DEMO-1');
+    const panel = state.panels.at(-1);
+    await panel.onMessage({ type: 'ready' });
+    await waitFor(() => state.panelPosts.some((m) => m.state?.kind === 'open' && m.state.root === one), "the panel's item", 30_000);
+
+    // Each page's click arrives after the folder changed, with the vault its page still showed.
+    set(two);
+    await shows(posted, two);
+    const refused = async (what, go) => {
+      warnings.length = 0;
+      await go();
+      await waitFor(() => warnings.length, `${what} to be refused`, 30_000);
+      assert.deepEqual(warnings, [SHOWN_IN_ANOTHER], what);
+      assert.deepEqual([state.terminals.length, worktrees()], [0, 1], what);
+    };
+    await refused('the view', () => send({ type: 'startWorker', key: 'DEMO-1', root: one }));
+    await refused('the panel', () => panel.onMessage({ type: 'startWorker', root: one }));
+    const { pick } = state;
+    state.pick = (items, options) => {
+      if (options.title !== 'Start a Worker on Vault Item') return pick(items, options);
+      assert.equal(items[0].description, 'Synthetic thing of two');
+      set(one);
+      return items[0];
+    };
+    await refused('the picker', () => start());
+
+    // From the vault that is open, each starts; so does a key alone, as from a keybinding.
+    set(two);
+    await shows(posted, two);
+    warnings.length = 0;
+    send({ type: 'startWorker', key: 'DEMO-1', root: two });
+    await waitFor(() => state.terminals.length === 1, 'the worker', 30_000);
+    assert.equal(served(state.terminals[0].shellArgs), two);
+    set(one);
+    await shows(posted, one);
+    await start('DEMO-1');
+    assert.equal(state.terminals.length, 2);
+    assert.equal(served(state.terminals[1].shellArgs), one);
+    assert.deepEqual(warnings, []);
+  });
+});
+
+test("a worker started through a .cmd gets the vault server of its item's vault when the folder changes as its message is written (SA-556)", { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const { handShim } = require('./helpers/cmdShims');
+  const fsp = require('fs/promises');
+  const realMkdtemp = fsp.mkdtemp;
+  await withTwoVaults(async ({ f, state, one, two, set, warnings, served, start }) => {
+    const shim = path.join(f.root, 'claude.cmd');
+    fs.writeFileSync(shim, handShim(process.execPath, 'stub.js'));
+    state.config.claudeCommand = shim;
+    let dir;
+    fsp.mkdtemp = async (...args) => {
+      set(two);
+      return (dir = await realMkdtemp(...args));
+    };
+    try {
+      await start('DEMO-1');
+    } finally {
+      fsp.mkdtemp = realMkdtemp;
+    }
+    assert.equal(state.terminals.length, 1, warnings.join(' | '));
+    assert.match(fs.readFileSync(path.join(dir, 'message.md'), 'utf8'), /Synthetic thing of one/);
+    const line = [state.terminals[0].shellArgs].flat().join(' ');
+    assert.equal(served(['--mcp-config', /--mcp-config "?([^"]*?\.json)/.exec(line)[1]]), one);
+  });
+});
+
+test("a worker in Chat here gets the vault server of its item's vault when the folder changes as its tab opens, and a message sent after one that wasn't reads the folder again (SA-556)", async () => {
+  await withTwoVaults(async ({ f, state, one, two, set, warnings, spawned, served, start }) => {
+    // With it git is asked before the process starts, so the change comes in between.
+    fs.mkdirSync(path.join(f.repo, '.claude'));
+    fs.writeFileSync(path.join(f.repo, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { allow: ['Bash(synthetic *)'] } }));
+    state.config['agentVault.startWorkerIn'] = 'chatHere';
+    const switchAs = (dir) => (state.onPanel = (p) => ((p.visible = true), set(dir)));
+    switchAs(two);
+    await start('DEMO-1');
+    assert.equal(spawned.length, 1, warnings.join(' | '));
+    assert.match(spawned[0].text, /Synthetic thing of one/);
+    assert.equal(served(spawned[0].args), one);
+
+    // Claude Code can't be found, so nothing starts and the message goes back to the box. Sent from there, it is a new start.
+    state.config.claudeCommand = path.join(f.root, 'gone', 'claude.exe');
+    switchAs(one);
+    await start('DEMO-1');
+    assert.equal(spawned.length, 1);
+    state.config.claudeCommand = process.execPath;
+    await state.panels.at(-1).onMessage({ command: 'chatSend', text: 'Go on' });
+    await waitFor(() => spawned.length === 2, 'the second chat');
+    assert.equal(served(spawned[1].args), one);
+  });
+});
+
 // ---------- Two starts on one session in an ordinary folder (SA-619) ----------
 
 /** What comes to it once it is `shut` waits until it is opened, or until `release` lets that one through. */
@@ -16705,7 +16895,7 @@ test('Resume Anyway is asked once when a message takes the session meanwhile (SA
   });
 });
 
-test('through a script, a Send that loses to another start says only that its message is on the clipboard, and leaves no file (SA-619)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+test('through a script, a Send that loses to another start says only that its message is on the clipboard, and leaves no file (SA-619)', { skip: process.platform !== 'win32' && 'Windows only' }, async (t) => {
   const { handShim } = require('./helpers/cmdShims');
   await withOrdinarySession('claude', async ({ f, state, vscode, session, gates, terminals, copied, reset }) => {
     const shim = path.join(f.root, 'claude.cmd');
@@ -16717,10 +16907,19 @@ test('through a script, a Send that loses to another start says only that its me
       return fs.existsSync(dir) ? fs.readdirSync(dir) : [];
     };
     const send = () => state.commands['claudeSessions.sendMessage'](session, text, 'claude', 'same', false);
+    const fsp = require('fs/promises');
+    const realMkdtemp = fsp.mkdtemp;
+    const made = [];
+    t.after(() => (fsp.mkdtemp = realMkdtemp));
+    fsp.mkdtemp = async (...args) => {
+      const dir = await realMkdtemp(...args);
+      made.push(dir);
+      return dir;
+    };
     gates.file.shut();
     const sent = send();
     await waitFor(() => gates.file.held === 1, 'Send to pass its checks');
-    assert.equal(written().length, 1);
+    assert.deepEqual(written(), [], 'the message is written only after the vault server is read (SA-556)');
     assert.deepEqual(state.infos, [], 'nothing is said of a file no session may read');
     const resumed = state.commands['claudeSessions.resume'](session);
     await waitFor(() => gates.file.held === 2, 'Resume to pass its checks');
@@ -16732,6 +16931,7 @@ test('through a script, a Send that loses to another start says only that its me
     assert.deepEqual(copied, [text]);
     assert.equal(state.infos.length, 1, state.infos.join('\n'));
     assert.match(state.infos[0], /Your message is on the clipboard/);
+    assert.equal(made.length, 1, 'the message was written');
     assert.deepEqual(written(), []);
     await reset();
 

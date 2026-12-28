@@ -2868,6 +2868,36 @@ function startWorkerScenarios() {
         });
       },
     },
+    {
+      name: 'vault-start-worker-other-vault',
+      prompt: 'E2E vault start worker other vault',
+      async run(ctx) {
+        await withWorkerRepo(ctx, async (repo, frame) => {
+          const other = await makeOtherVault(ctx);
+          try {
+            // A ready item there too with the key that is picked.
+            await withOutsideWriter(ctx.s, (svc) => svc.createItem({ project: 'DEMO', summary: OTHER_SUMMARY }), other);
+            const since = markNow(ctx);
+            await runCommand(ctx, 'Start a Worker on Vault Item');
+            await pickerTitled(ctx, 'Start a Worker on Vault Item');
+            await withSetting(ctx, FOLDER, other, async () => {
+              await waitFor("the view to show the other vault's DEMO-2", async () => (await frame.$eval('.row[data-key="DEMO-2"]', (el) => el.textContent).catch(() => '')).includes(OTHER_SUMMARY), 20_000);
+              const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'DEMO-2' }).first();
+              await row.waitFor({ state: 'visible', timeout: 10_000 });
+              assert(!((await row.textContent()) || '').includes(OTHER_SUMMARY), "the picker shows the other vault's item");
+              await row.click();
+              await waitFor('the refusal', async () => (await toastText(ctx)).includes('Could not start a worker on DEMO-2: The agent vault folder changed since this item was shown. No worker was started.'), 15_000);
+              await new Promise((r) => setTimeout(r, 1_500));
+              const opened = eventsSince(ctx, since).filter((e) => ['vault-start-worker', 'start', 'terminal-resume'].includes(e.event));
+              assert(!opened.length, `something started anyway: ${JSON.stringify(opened)}`);
+              assert(!existsSync(path.join(repo, '.claude', 'worktrees')), 'a worktree was made for a refused start');
+            });
+          } finally {
+            await removeOtherVault(other);
+          }
+        });
+      },
+    },
   ];
 }
 

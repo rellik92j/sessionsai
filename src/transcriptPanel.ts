@@ -195,6 +195,8 @@ interface TranscriptTab {
   /** Search words to highlight, from the search that opened it. */
   highlight: string[];
   preview: boolean;
+  /** While openNew sends its first message: the agent vault server the process it starts gets, or none (SA-556). */
+  firstVault?: { server: ReturnType<VaultServerHooks['inline']> };
   /** What the session did, as last rendered; the side panel's file actions look up edits here. */
   insights?: SessionInsights;
   /**
@@ -2594,6 +2596,9 @@ export class TranscriptPanels {
     name?: string,
     source: 'claude' | 'copilot-cli' = 'claude',
   ): Promise<'sent' | 'unsent' | 'closed'> {
+    // Read before anything waits: a worker's message is for the vault set now, and by the time its process starts the
+    // setting may name another one (SA-556).
+    const given = first !== undefined && source === 'claude' ? { server: this.hooks.vaultServer?.inline() } : undefined;
     const tab = this.create({ ...draftSession(cwd, undefined, source), agent, ...(name ? { title: name } : {}) }, [], false);
     tab.draft = { cwd, agent, ...(oneClick ? { oneClick } : {}), ...(name ? { name } : {}) };
     await this.render(tab);
@@ -2602,8 +2607,14 @@ export class TranscriptPanels {
     }
     // Nobody picked Chat here in a message box for this one, so the boxes' remembered target is left as it was.
     const message = { text: first };
-    if (!tab.disposed && (await this.chatSend(tab, message, undefined, undefined, false))) {
-      return 'sent';
+    tab.firstVault = given;
+    try {
+      if (!tab.disposed && (await this.chatSend(tab, message, undefined, undefined, false))) {
+        return 'sent';
+      }
+    } finally {
+      // With no process started, the next message's reads the setting again.
+      tab.firstVault = undefined;
     }
     if (tab.disposed) {
       return 'closed';
@@ -3503,9 +3514,11 @@ export class TranscriptPanels {
                   void this.model.reload();
                 }
               },
-              // Each process gets the agent vault server again, built from the settings as they are now (SA-430).
+              // Each process gets the agent vault server again, built from the settings as they are now (SA-430), but for
+              // the first of a tab opened with a message, which has them from then (openNew).
               startArgs: () => {
-                const inline = this.hooks.vaultServer?.inline();
+                const inline = tab.firstVault ? tab.firstVault.server : this.hooks.vaultServer?.inline();
+                tab.firstVault = undefined;
                 vaultStart = inline?.record;
                 vaultStatus = undefined;
                 const id = chatSessionId();

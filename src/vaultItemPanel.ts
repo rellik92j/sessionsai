@@ -484,7 +484,10 @@ class ItemPanel {
         break;
       case 'startWorker':
         // The panel's own item, never a key from the page; the command reads it fresh and refuses it unless ready (SA-438).
-        void vscode.commands.executeCommand(START_WORKER_COMMAND, this.key);
+        // The vault it was drawn from is the page's to say: the host may have another one open by now (SA-556).
+        if (typeof msg.root === 'string') {
+          void vscode.commands.executeCommand(START_WORKER_COMMAND, this.key, msg.root);
+        }
         break;
       case 'openSetting':
         void vscode.commands.executeCommand('workbench.action.openSettings', VAULT_FOLDER_SETTING_ID);
