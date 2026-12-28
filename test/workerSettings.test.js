@@ -6,7 +6,7 @@ const { test } = require('node:test');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
-const { carriedSettings, KNOWN, leftOutLine, leftOutNotice, lostRules, NOT_A_REPOS, overreach, readIfThere, repoTrusted, ruleFolder, trustFiles } = require('../out/workerSettings.js');
+const { carriedSettings, KNOWN, leftOutLine, leftOutNotice, lostRules, NOT_A_REPOS, overreach, readIfThere, refusedKeys, refusedNotice, repoTrusted, ruleFolder, trustFiles } = require('../out/workerSettings.js');
 const { fitted, NEVER_PASSED, SHAPES, shapeOf } = require('../out/workerSettingsShapes.js');
 const vaultWorker = require('../out/vaultWorker.js');
 
@@ -1211,5 +1211,56 @@ test('a random mix of both files never passes on more than the rules allow', () 
     }
     assert.ok(o.localIsOwn || got.skipDangerousModePermissionPrompt === undefined, why);
     assert.ok(o.trusted || got.extraKnownMarketplaces === undefined, why);
+  }
+});
+
+/** What Claude Code 2.1.357 answered to `get_settings` with each file passed (SA-622), by case. */
+const replies = Object.fromEntries(
+  fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'worker-settings.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).map((l) => [l.case, l.response.response]),
+);
+const PASSED = '/demo/storage/worker-settings/settings-0123456789abcdef.json';
+
+test('what Claude Code refused of the passed file is told from its reply, and no other file counts', () => {
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(replies).map(([name, r]) => [name, refusedKeys(r, PASSED)])),
+    {
+      good: undefined,
+      refused: { keys: ['cleanupPeriodDays'], all: true },
+      hook: { keys: ['hooks.PreToolUse'], all: true },
+      others: undefined,
+      both: { keys: ['cleanupPeriodDays'], all: true },
+      notJson: { keys: [], all: true },
+      empty: undefined,
+    },
+  );
+  // Another worker's file, and the same one written another way.
+  assert.equal(refusedKeys(replies.refused, PASSED.replace('0123', '4567')), undefined);
+  assert.deepEqual(refusedKeys(replies.refused, PASSED.toUpperCase().replaceAll('/', '\\')), { keys: ['cleanupPeriodDays'], all: true });
+  // Something of the file applies all the same.
+  assert.deepEqual(refusedKeys({ ...replies.good, errors: replies.refused.errors }, PASSED), { keys: ['cleanupPeriodDays'], all: false });
+});
+
+test('an odd get_settings reply tells nothing, and a key with odd characters is not repeated', () => {
+  for (const r of [undefined, null, 1, 'x', [], {}, { sources: {} }, { sources: null, errors: replies.refused.errors }]) {
+    assert.equal(refusedKeys(r, PASSED), 'unknown', JSON.stringify(r));
+  }
+  for (const errors of [undefined, null, {}, 'x', [null, 1, 'x', [], {}, { file: 1 }, { path: 'model' }]]) {
+    assert.equal(refusedKeys({ sources: [], errors }, PASSED), undefined, JSON.stringify(errors));
+  }
+  const errors = [{ file: PASSED }, { file: PASSED, path: 3 }, { file: PASSED, path: 'env.[a](b)' }, { file: PASSED, path: 'model', message: 'MARKED' }, { file: PASSED, path: 'model' }];
+  assert.deepEqual(refusedKeys({ sources: [null, 'flagSettings', {}], errors }, PASSED), { keys: ['(a key with an unusual name)', 'model'], all: true });
+});
+
+test('the warning names the keys, never a value, and says whether the turn was stopped', () => {
+  const told = (name, stopped) => refusedNotice(refusedKeys(replies[name], PASSED).keys, '/repo/wt', '/repo', stopped);
+  assert.equal(
+    told('refused', true),
+    "Claude Code refused the settings passed to the Claude Code session in /repo/wt: it doesn't accept cleanupPeriodDays. None of the hooks and permission rules passed on from /repo apply there, so the turn was stopped. If you send the message again, it runs without them. To have them apply, first take it out of the repo's .claude settings files and end the chat.",
+  );
+  assert.match(told('hook', false), /: it doesn't accept hooks\.PreToolUse\. None of .* apply there, and the session goes on without them\. To have them apply, first take it out/);
+  assert.match(told('notJson', true), /: it couldn't read them\. None of .* To have them apply, first check the repo's \.claude settings files and end the chat\.$/);
+  assert.match(refusedNotice(['a', 'b', 'c', 'd', 'e'], '/w', '/r', false), /doesn't accept a, b, c, d and 1 more\. .* take them out/);
+  for (const name of ['refused', 'hook', 'both', 'notJson']) {
+    assert.ok(!/Expected|received|Invalid|secret/.test(told(name, true)), name);
   }
 });

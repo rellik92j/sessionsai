@@ -9,7 +9,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { ChatChild, Spawner } from './claudeChat';
-import { isChatModel } from './claudeChat';
+import { getSettingsLine, isChatModel } from './claudeChat';
 import { controlReply } from './usageCheck';
 
 /**
@@ -77,10 +77,6 @@ export type ManagedSettings = Record<string, unknown>;
  * (managedFromSettings), null when it reported none; left out when the reply cannot say (an older CLI).
  */
 export type DefaultsProbeResult = { ok: true; applied: AppliedDefaults; managed?: ManagedSettings | null } | { ok: false; error: string };
-
-/** The `get_settings` control request. */
-export const getSettingsLine = (requestId: string): string =>
-  JSON.stringify({ type: 'control_request', request_id: requestId, request: { subtype: 'get_settings' } }) + '\n';
 
 const EFFORT_RE = /^[a-z][a-z-]{0,19}$/;
 

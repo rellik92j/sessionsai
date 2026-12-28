@@ -11,6 +11,11 @@ const { WorkerSettingsFiles } = require('../out/vaultWorkerFiles.js');
 const { readIfThere, ruleFolder } = require('../out/workerSettings.js');
 const { realFolder } = require('../out/vaultServer.js');
 
+/** Claude Code's replies to `get_settings`, by case. */
+const replies = Object.fromEntries(
+  fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'worker-settings.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).map((l) => [l.case, l.response.response]),
+);
+
 const git = (cwd, ...args) =>
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'protocol.file.allow=always', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', stdio: 'pipe' });
 
@@ -381,4 +386,42 @@ test('a path that can\'t be on the line, or a file that can\'t be written, is sa
   assert.equal(h.given(h.rec.path), undefined);
   assert.equal(h.calls.warn.length, 1);
   assert.match(h.calls.warn[0], /the file they go in couldn't be written\./);
+});
+
+test('settings Claude Code refused are told once per window, and the tab gets the text each time (SA-622)', async (t) => {
+  const { root, repo, rec, calls, settings } = setup(t);
+  await settings.prepare(rec.path);
+  const about = (name, file) => JSON.parse(JSON.stringify(replies[name]).replaceAll('settings-0123456789abcdef.json', path.basename(file)));
+  const started = (folder, start = {}) => {
+    const h = settings.handle(() => folder, { terminal: false, ...start });
+    t.after(() => h.dispose());
+    return { h, file: h.args()[1] };
+  };
+  const { h, file } = started(rec.path);
+  const text = h.refused(about('refused', file), file, true);
+  assert.ok(text.includes(rec.path) && text.includes(`passed on from ${repo} apply there, so the turn was stopped.`) && text.includes('cleanupPeriodDays'), text);
+  assert.deepEqual(calls.warn, [text]);
+  // The next process, also in another tab.
+  const other = started(rec.path);
+  assert.equal(other.h.refused(about('refused', other.file), other.file, true), text);
+  assert.equal(calls.warn.length, 1);
+  assert.equal(calls.log.length, 2);
+
+  // Taken, or refused in another file: nothing. Not known, or only in part: a log line, with the key.
+  for (const name of ['good', 'others', 'empty']) {
+    assert.equal(h.refused(about(name, file), file, true), undefined, name);
+  }
+  assert.equal(calls.log.length, 2);
+  assert.equal(h.refused({}, file, true), undefined);
+  assert.equal(h.refused({ ...replies.good, errors: about('refused', file).errors }, file, true), undefined);
+  assert.equal(calls.log.length, 4);
+  assert.match(calls.log[2], /^Worker on DEMO-1: Claude Code didn't say whether it took/);
+  assert.match(calls.log[3], /^Worker on DEMO-1: Claude Code refused some of .*: cleanupPeriodDays\.$/);
+  assert.equal(calls.warn.length, 1);
+
+  // A folder that is no worker's has no file to be refused.
+  const none = started(root);
+  assert.equal(none.file, undefined);
+  assert.equal(none.h.refused(about('refused', file), file, true), undefined);
+  assert.equal(calls.warn.length, 1);
 });
