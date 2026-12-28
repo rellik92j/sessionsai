@@ -29,7 +29,7 @@
    * The drafts being edited: { text, base, root } for the summary and the description, or null. The description's also
    * has `mode`, the editor it is in: 'markdown', with `why` when the formatted one can't open it, or 'formatted', with
    * `source`, the text that editor was opened on, and `doc`, its document since the first change. While a save is
-   * running, `sent` is what it took: { n, text, shown }, its number, the text, and the description the panel had then.
+   * running, `sent` is what it took: { n, text, shown }, its number, the text, and the field as the panel had it then.
    */
   // The comment being written (SA-454) is a plain string: comments only append, so it has no text to start from.
   const drafts = {
@@ -877,10 +877,13 @@
     }
   });
 
+  /** Where the panel's item has the text each editor starts from. */
+  const SOURCE = { summary: 'summary', description: 'descriptionSource' };
+
   function startEdit(field) {
     if (state?.kind !== 'open' || drafts[field]) return;
     const m = state.model;
-    const base = field === 'summary' ? m.summary : m.descriptionSource;
+    const base = m[SOURCE[field]];
     drafts[field] = { text: base, base, root: state.root };
     if (field === 'description') {
       drafts.description.mode = 'markdown';
@@ -932,7 +935,7 @@
     busy[field] = true;
     errors[field] = '';
     notes[field] = '';
-    d.sent = { n: Date.now(), text: d.text, shown: state.model.descriptionSource };
+    d.sent = { n: Date.now(), text: d.text };
     save();
     render();
     vscode.postMessage({ type: field === 'summary' ? 'saveSummary' : 'saveDescription', text: d.text, base: d.base, root: d.root, n: d.sent.n });
@@ -947,10 +950,6 @@
     if (field === 'description') syncText();
     // With the formatted editor still loading, its document can be ahead of `text`.
     if (d.text === sent.text && !(d.mode === 'formatted' && !rich)) return false;
-    // The host's next state has the saved text. Until then the old one would show as a change made by someone else. A text
-    // that was not changed is not written, so then no such state comes.
-    const written = norm(sent.text) !== norm(d.base);
-    if (field === 'description' && written && state?.kind === 'open' && state.model.descriptionSource === sent.shown) state.model.descriptionSource = sent.text;
     d.base = sent.text;
     if (root) d.root = root;
     notes[field] = 'Saved, but without what you typed since then.';

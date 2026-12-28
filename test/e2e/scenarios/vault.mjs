@@ -1839,6 +1839,97 @@ function descriptionEditorScenarios() {
       },
     },
     {
+      // Keys still being pressed when Save asks about a newer text answer that it is kept (SA-639). And an editor opened
+      // right after a save starts from what was saved.
+      name: 'vault-item-description-stray-keys',
+      prompt: 'E2E vault item description stray keys',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        const SUMMARY = 'E2E vault description stray keys';
+        await withThrowaway(ctx, SUMMARY, { description: 'First line' }, async (frame, key) => {
+          const NEWER = 'Written by a synthetic agent';
+          await editDescription(ctx, frame, 'markdown');
+          await frame.fill('.desc-input', 'My draft');
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: NEWER }));
+          await waitFor('the text on disk to show under the editor', async () => (await frame.$eval('.on-disk', (el) => el.textContent).catch(() => '')).includes(NEWER), 15_000);
+          const edits = () => events(ctx.s).filter((e) => e.event === 'vault-edit' && e.key === key && e.op === 'description');
+          for (const stray of ['Space', 'Enter']) {
+            const before = edits().length;
+            await keyboard.press('Control+Enter');
+            await waitFor(`${stray} to answer the question`, async () => (await keyboard.press(stray), edits().length > before), 15_000, 30);
+            const { outcome } = edits().at(-1);
+            assert(outcome === 'cancelled', `${stray}, pressed on the way to the question, ended the save as ${outcome}`);
+            assert((await onDisk(ctx, key)).description === NEWER, `${stray} replaced the newer text`);
+            await panelKeyboardOn(ctx, frame, '.desc-input', `after ${stray} answered the question`);
+            const draft = await frame.inputValue('.desc-input');
+            assert(draft.trim() === 'My draft', `${stray} left the draft as ${JSON.stringify(draft)}`);
+          }
+
+          // Once it is there to be read, the keys work on the button that has the keyboard.
+          await frame.fill('.desc-input', 'My draft');
+          await keyboard.press('Control+Enter');
+          const ask = await modal(ctx, `${key}'s description changed on disk while you were editing it`);
+          const on = (name) => waitFor(`the keyboard on ${name}`, () => ask.evaluate((el, want) => el.contains(document.activeElement) && document.activeElement.textContent.trim() === want, name), 5_000);
+          await on('Keep Draft');
+          await keyboard.press('ArrowRight');
+          await on('Overwrite');
+          await keyboard.press('Enter');
+          await waitFor('the file to have the draft', async () => (await onDisk(ctx, key)).description === 'My draft', 15_000);
+          await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 15_000);
+          await waitFor('the panel to show the draft', async () => (await frame.$eval('[data-section="description"] .md', (el) => el.textContent.trim()).catch(() => '')) === 'My draft', 15_000);
+
+          // From a save's answer on, the panel hears no more of its item until it is let: Edit starts from what it had by then.
+          await frame.evaluate(() => {
+            const held = [];
+            window.e2eAnswers = 0;
+            const hold = (e) => {
+              if (e.data?.type === 'editResult') window.e2eAnswers++;
+              if (e.data?.type !== 'state' || !window.e2eAnswers) return;
+              e.stopImmediatePropagation();
+              held.push(e.data);
+            };
+            window.addEventListener('message', hold, true);
+            window.e2eLetStatesIn = () => {
+              window.e2eAnswers = 0;
+              for (const data of held.splice(0)) window.dispatchEvent(new MessageEvent('message', { data }));
+            };
+          });
+          const answered = (what) => waitFor(`the answer to ${what}`, () => frame.evaluate(() => window.e2eAnswers > 0), 15_000);
+          const letStatesIn = () => frame.evaluate(() => window.e2eLetStatesIn());
+          for (const { field, editor, box, press, cancel } of [
+            { field: 'description', editor: '.desc-editor', box: '.desc-input', press: 'Control+Enter' },
+            { field: 'summary', editor: '.summary-editor', box: '.summary-input', press: 'Enter' },
+            // The draft is given up while its save waits for another program's write.
+            { field: 'description', editor: '.desc-editor', box: '.desc-input', press: 'Control+Enter', cancel: '[data-editor="cancel-description"]' },
+          ]) {
+            const what = `the ${field}'s save${cancel ? ', its draft cancelled' : ''}`;
+            const saved = `${SUMMARY}, ${field} saved${cancel ? ' and cancelled' : ''}`;
+            await frame.click(`[data-edit="${field}"]`);
+            await frame.fill(box, saved);
+            const letGo = cancel ? await holdVaultLock(ctx) : () => undefined;
+            try {
+              await frame.press(box, press);
+              if (cancel) await frame.click(cancel);
+            } finally {
+              letGo();
+            }
+            await answered(what);
+            await waitFor(`the editor to close after ${what}`, async () => !(await frame.$(editor)), 15_000);
+            await frame.click(`[data-edit="${field}"]`);
+            const from = await frame.inputValue(box);
+            assert(from === saved, `Edit right after ${what} started from ${JSON.stringify(from)}`);
+            await letStatesIn();
+            await frame.fill(box, `${saved}!`);
+            assert(!(await frame.$('.on-disk')), `after ${what}, its text shows as a change made by someone else`);
+            await frame.press(box, press);
+            await waitFor(`the save after ${what}, unasked`, async () => (await onDisk(ctx, key))[field] === `${saved}!`, 15_000);
+            await waitFor(`the editor to close again after ${what}`, async () => !(await frame.$(editor)), 15_000);
+            await letStatesIn();
+          }
+        });
+      },
+    },
+    {
       // Ctrl+V, which VS Code does for the page: formatted text comes in as what the file can hold, and plain text as it is.
       name: 'vault-item-description-paste',
       prompt: 'E2E vault item description paste',

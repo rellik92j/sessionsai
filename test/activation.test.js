@@ -1317,7 +1317,7 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.equal(lastResult().outcome, 'cancelled');
     assert.match(warnings.at(-1), /DEMO-1's description changed on disk while you were editing it/);
     assert.equal((await onDisk('DEMO-1')).description, 'Written by an agent meanwhile');
-    modal = (m, actions) => actions[0];
+    modal = (m, actions) => actions.at(-1);
     await edit({ type: 'saveDescription', text: 'My draft\r\n', base: '## Synthetic\n\nSee [the page](https://example.com/page).' });
     assert.equal(lastResult().outcome, 'saved');
     assert.equal((await onDisk('DEMO-1')).description, 'My draft');

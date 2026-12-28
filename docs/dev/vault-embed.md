@@ -194,8 +194,9 @@ activation, and making it loads nothing.
   Each edit is one field (labels as `addLabels`/`removeLabels`, which core resolves against the item as it reloads
   it). Before writing, `AgentVaultHost.fresh()` re-reads the item from disk (`refresh()`), and the edit stops or asks if the
   field changed since the edit began: a stale status picker writes nothing and opens again from the new status;
-  priority and assignee ask; summary and description ask Overwrite or Cancel, comparing text as core stores it (LF,
-  trimmed). The pickers open from the item in memory, so at once, and may show a value the disk no longer has; that
+  priority and assignee ask; summary and description ask Keep Draft or Overwrite, comparing text as core stores it (LF,
+  trimmed). In each of these questions the first button, which VS Code gives the keyboard, is the one that writes
+  nothing: the user can still be typing when it comes up (SA-639). The pickers open from the item in memory, so at once, and may show a value the disk no longer has; that
   is why the re-read comes after the choice, and why it also covers a choice marked as current. Labels need no
   question, but the item is re-read for them too, and again once a question about a changed field or another vault is
   agreed to, so an item that is gone or can't be read is refused at once, not after a wait for the write lock. Up to
