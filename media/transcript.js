@@ -156,6 +156,15 @@
       vscode.postMessage({ command: cmd.dataset.cmd, arg: cmd.dataset.arg });
       return;
     }
+    const vaultLink = e.target.closest('.side-handoff-body a[href]');
+    if (vaultLink) {
+      // A HANDOFF is the vault's text, so its links go through the vault's URL rule, as in the item's panel (SA-641). VS
+      // Code's own script around the page would open it too, by its own rule, so the click goes no further than here.
+      e.preventDefault();
+      e.stopPropagation();
+      vscode.postMessage({ command: 'openVaultHref', arg: vaultLink.getAttribute('href') });
+      return;
+    }
     const jumpTo = e.target.closest('[data-jump]');
     if (jumpTo) {
       // VS Code's own script around the page also handles a click on an in-page link, whatever the page did with it,

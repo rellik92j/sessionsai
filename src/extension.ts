@@ -529,6 +529,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vaultLinks: {
       chip: (s, run) => vaultLinks.chip(s, run),
       handoff: (key) => vaultLinks.handoff(key),
+      openHref: (key, href) => vaultItems.openHref(key, href),
       onDidChange: (listener) => vaultLinks.onDidChange(listener),
     },
     vaultServer: {

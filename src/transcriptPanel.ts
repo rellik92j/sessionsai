@@ -1047,6 +1047,8 @@ export interface TranscriptVaultHooks {
   chip(session: SessionInfo, run?: string): SessionChip | undefined;
   /** An item's latest HANDOFF. */
   handoff(key: string): LatestHandoff | undefined;
+  /** Opens a link in an item's Markdown by the item panel's rule, or says why not (SA-641). */
+  openHref(key: string, href: string): Promise<void>;
   /** The items, or the vault, changed. */
   onDidChange(listener: () => void): { dispose(): void };
 }
@@ -2826,6 +2828,14 @@ export class TranscriptPanels {
         case 'openVaultItem':
           this.openVaultItem(tab, msg.arg);
           break;
+        case 'openVaultHref': {
+          // Only the first item's HANDOFF is drawn, so a link is that item's.
+          const key = tab.vaultDrawn?.keys[0];
+          if (key && typeof msg.arg === 'string') {
+            await this.hooks.vaultLinks?.openHref(key, msg.arg);
+          }
+          break;
+        }
         case 'pickVaultItem':
           void vscode.commands.executeCommand(SESSION_VAULT_ITEM_COMMAND, tab.session, 'pick');
           break;

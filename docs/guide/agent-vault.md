@@ -496,7 +496,7 @@ A session that only wrote to an item without owning it, such as an orchestrator 
 
 **In the Sessions view**, a session's row shows the item's key as a tag, coloured by its status. Click it to open the item's panel. If the session worked on more than one item, the tag shows **+N**. A session whose subagent runs worked on items, as an orchestrator's do, shows **N items** instead, which opens a list of them. On a row with a tag, right-click and choose **Open Vault Item…** to pick from every item the session worked on or touched.
 
-**In a transcript**, the header shows the same item chip; click it to open the item. A subagent run's own tab shows the item that run worked on. **Session details** has a **Vault items** section listing the items, with the first item's latest HANDOFF under it; **Show more** shows a long HANDOFF in full. Items the session only touched are listed under **Touched**.
+**In a transcript**, the header shows the same item chip; click it to open the item. A subagent run's own tab shows the item that run worked on. **Session details** has a **Vault items** section listing the items, with the first item's latest HANDOFF under it; **Show more** shows a long HANDOFF in full. A link in the HANDOFF opens only if it is `http`, `https` or `mailto`, as in the item's panel. Items the session only touched are listed under **Touched**.
 
 **In an item's panel**, the **Sessions** section lists the sessions and subagent runs that worked on the item, newest first. Each row says whether it **claimed** the item, **worked on** it, or ran **on its branch**. Click a row to open its transcript, or the run's own tab. Sessions that only touched the item are behind **Show N sessions that only touched it**.
 

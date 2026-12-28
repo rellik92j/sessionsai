@@ -195,6 +195,11 @@ export class VaultItemPanels {
     }
   }
 
+  /** Opens a link in item `key`'s Markdown that another page draws, as the item's own panel does (SA-641). */
+  openHref(key: string, href: string): Promise<void> {
+    return openTarget(this.deps, key, 'external', href);
+  }
+
   /** The vault folder setting changed: the item search closes, and forgets the items it last listed. */
   folderChanged(): void {
     this.picker.folderChanged();
@@ -469,7 +474,7 @@ class ItemPanel {
       }
       case 'openHref':
         if (typeof msg.href === 'string') {
-          await this.openTarget('external', msg.href);
+          await openTarget(this.deps, this.key, 'external', msg.href);
         }
         break;
       case 'copy':
@@ -625,11 +630,11 @@ class ItemPanel {
     }
     switch (link.type) {
       case 'url':
-        return this.openTarget('external', link.target);
+        return openTarget(this.deps, this.key, 'external', link.target);
       case 'file':
-        return this.openTarget('file', link.target);
+        return openTarget(this.deps, this.key, 'file', link.target);
       case 'folder':
-        return this.openTarget('folder', link.target);
+        return openTarget(this.deps, this.key, 'folder', link.target);
       case 'item':
         return this.openOther(link.target);
       default:
@@ -650,50 +655,7 @@ class ItemPanel {
       void vscode.window.showWarningMessage(`Could not open ${att.name}: ${message(err)}`);
       return;
     }
-    await this.openTarget('file', file);
-  }
-
-  /** Opens a URL, a file or a folder, if the rules allow it; otherwise says why. */
-  private async openTarget(kind: OpenKind, target: string): Promise<void> {
-    let rules;
-    try {
-      rules = this.deps.host.rules();
-    } catch (err) {
-      void vscode.window.showWarningMessage(`Could not open ${target}: ${message(err)}`);
-      return;
-    }
-    const verdict = decideOpen(target, kind, rules);
-    e2eRecord({ event: 'vault-open', kind, target, ok: verdict.ok });
-    if (!verdict.ok) {
-      this.deps.log(`Agent vault item ${this.key}: did not open ${target}. ${verdict.reason}`);
-      void vscode.window.showWarningMessage(verdict.reason);
-      return;
-    }
-    try {
-      if (kind === 'external') {
-        const record = e2eEnv(OPEN_EXTERNAL_STAND_IN_ENV);
-        if (record) {
-          appendFileSync(record, JSON.stringify({ t: Date.now(), event: 'vault-open-external', url: target }) + '\n');
-          return;
-        }
-        await vscode.env.openExternal(vscode.Uri.parse(target, true));
-        return;
-      }
-      const stat = statSync(target, { throwIfNoEntry: false });
-      if (!stat) {
-        void vscode.window.showWarningMessage(`${target} no longer exists.`);
-        return;
-      }
-      if (kind === 'folder') {
-        await this.deps.revealInOS(target);
-      } else if (stat.isDirectory()) {
-        void vscode.window.showWarningMessage(`${target} is a folder, not a file.`);
-      } else {
-        await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(target));
-      }
-    } catch (err) {
-      void vscode.window.showWarningMessage(`Could not open ${target}: ${message(err)}`);
-    }
+    await openTarget(this.deps, this.key, 'file', file);
   }
 
   private html(webview: vscode.Webview, codicons: vscode.Uri, media: vscode.Uri, bundled: vscode.Uri): string {
@@ -721,5 +683,48 @@ class ItemPanel {
 <script nonce="${nonce}" src="${uri(media, 'vaultItem.js')}"></script>
 </body>
 </html>`;
+  }
+}
+
+/** Opens a URL, a file or a folder that item `key` names, if the rules allow it; otherwise says why. */
+async function openTarget(deps: VaultItemPanelsDeps, key: string, kind: OpenKind, target: string): Promise<void> {
+  let rules;
+  try {
+    rules = deps.host.rules();
+  } catch (err) {
+    void vscode.window.showWarningMessage(`Could not open ${target}: ${message(err)}`);
+    return;
+  }
+  const verdict = decideOpen(target, kind, rules);
+  e2eRecord({ event: 'vault-open', kind, target, ok: verdict.ok });
+  if (!verdict.ok) {
+    deps.log(`Agent vault item ${key}: did not open ${target}. ${verdict.reason}`);
+    void vscode.window.showWarningMessage(verdict.reason);
+    return;
+  }
+  try {
+    if (kind === 'external') {
+      const record = e2eEnv(OPEN_EXTERNAL_STAND_IN_ENV);
+      if (record) {
+        appendFileSync(record, JSON.stringify({ t: Date.now(), event: 'vault-open-external', url: target }) + '\n');
+        return;
+      }
+      await vscode.env.openExternal(vscode.Uri.parse(target, true));
+      return;
+    }
+    const stat = statSync(target, { throwIfNoEntry: false });
+    if (!stat) {
+      void vscode.window.showWarningMessage(`${target} no longer exists.`);
+      return;
+    }
+    if (kind === 'folder') {
+      await deps.revealInOS(target);
+    } else if (stat.isDirectory()) {
+      void vscode.window.showWarningMessage(`${target} is a folder, not a file.`);
+    } else {
+      await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(target));
+    }
+  } catch (err) {
+    void vscode.window.showWarningMessage(`Could not open ${target}: ${message(err)}`);
   }
 }

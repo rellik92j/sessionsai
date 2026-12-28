@@ -15593,7 +15593,7 @@ test('SA-437: a session on an item\'s branch gets its tag on the row, its chip a
 
     // With the folder: the row's tag, once the vault has opened after the first post.
     const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources, 'agentVault.folder': vault }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
-    const { posted, send } = await activateWithSidebar(state);
+    const { vscode, posted, send } = await activateWithSidebar(state);
     await waitFor(() => card(posted, 'link-0001')?.vault, 'the row\'s vault tag', 15000);
     assert.deepEqual(card(posted, 'link-0001').vault, { key: 'DEMO-1', status: 'in_progress', summary: 'Synthetic linked thing', more: 0 });
     assert.ok(!card(posted, 'link-0002').vault, 'a session on main got a tag');
@@ -15616,6 +15616,17 @@ test('SA-437: a session on an item\'s branch gets its tag on the row, its chip a
     assert.match(html, /data-cmd="openVaultItem" data-arg="0"/);
     assert.match(html, /data-section="vaultItems"/);
     assert.match(html, /State: synthetic handoff/);
+
+    // A link in that HANDOFF opens by the item panel's rule (SA-641).
+    const transcript = state.panels.find((p) => /chip vault s-in_progress/.test(p.webview.html));
+    const external = [];
+    const warnings = [];
+    vscode.env.openExternal = async (u) => void external.push(u.fsPath);
+    vscode.window.showWarningMessage = async (m) => void warnings.push(m);
+    await transcript.onMessage({ command: 'openVaultHref', arg: 'vscode://settings/editor.fontSize' });
+    assert.deepEqual([external, warnings.length], [[], 1], 'a vscode: link in the HANDOFF was not refused');
+    await transcript.onMessage({ command: 'openVaultHref', arg: 'https://example.com/handoff' });
+    assert.deepEqual([external, warnings.length], [['https://example.com/handoff'], 1]);
     assert.deepEqual(state.errors, []);
     await require(bundle).deactivate();
   } finally {
