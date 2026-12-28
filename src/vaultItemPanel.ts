@@ -503,6 +503,9 @@ class ItemPanel {
   /**
    * Runs one edit of the panel's item, and tells the page how it ended. `n` is the page's number for a save of its text.
    * It goes back with the vault the save was for, since the page's draft can be a longer one by then, or another.
+   *
+   * The item as it was written goes to the page before the answer: an editor open or opened then would otherwise take the
+   * user's own save for a change made by someone else, until the vault's next snapshot (SA-639).
    */
   private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, n?: unknown): Promise<void> {
     let root: string | undefined;
@@ -511,6 +514,9 @@ class ItemPanel {
       return run(edit);
     };
     const result = await this.editor.edit(this.key, op, began, { focus: () => this.takeKeyboard(), pickers: this.deps.pickers });
+    if (result.outcome === 'saved') {
+      await this.post();
+    }
     this.postEdit(op, result, typeof n === 'number' ? { n, root } : {});
   }
 

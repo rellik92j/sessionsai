@@ -479,6 +479,62 @@ test('the button that has the keyboard when a save asks about a newer text keeps
   }
 });
 
+/** Sends a save, and returns the item the page had been told of when its answer came. */
+async function shownWhenAnswered(p, msg) {
+  p.send(msg);
+  const at = () => p.posts.findIndex((m) => m.type === 'editResult' && m.n === msg.n);
+  await waitFor(() => at() >= 0, `${msg.type} ${msg.n} to be answered`);
+  assert.equal(p.posts[at()].outcome, 'saved');
+  return p.posts.slice(0, at()).findLast((m) => m.type === 'state').state.model;
+}
+
+for (const [type, field, source] of [
+  ['saveSummary', 'summary', 'summary'],
+  ['saveDescription', 'description', 'descriptionSource'],
+]) {
+  test(`the page has the saved ${field} before the save's answer, so also when its draft was cancelled meanwhile (SA-639)`, async () => {
+    const s = await setup();
+    try {
+      const p = await s.open();
+      p.send({ type: 'ready' });
+      await waitFor(() => p.posts.some((m) => m.state?.kind === 'open'), 'the first state');
+      const base = field === 'summary' ? 'Synthetic item' : '';
+      assert.equal((await shownWhenAnswered(p, { type, text: 'My draft', base, n: 1 }))[source], 'My draft');
+    } finally {
+      await s.host.dispose();
+    }
+  });
+
+  test(`the page has the saved ${field} before the answer to an Overwrite of a text it first heard of while asked (SA-639)`, async () => {
+    const s = await setup();
+    try {
+      const p = await s.open();
+      p.send({ type: 'ready' });
+      const told = (text) => p.posts.some((m) => m.state?.kind === 'open' && (text === undefined || m.state.model[source] === text));
+      await waitFor(() => told(), 'the first state');
+      const base = field === 'summary' ? 'Synthetic item' : '';
+      // The other writer's text is on disk just before the save reads the item, so the page hears of it after Save.
+      const fresh = s.host.fresh.bind(s.host);
+      s.host.fresh = async (key) => {
+        s.host.fresh = fresh;
+        await byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', { [field]: 'Newer' }));
+        return fresh(key);
+      };
+      let asked = 0;
+      ui.confirm = async (action) => {
+        asked++;
+        await waitFor(() => told('Newer'), 'the page to hear of the newer text');
+        return action;
+      };
+      assert.equal((await shownWhenAnswered(p, { type, text: 'My draft', base, n: 1 }))[source], 'My draft');
+      assert.equal(asked, 1);
+    } finally {
+      ui.confirm = undefined;
+      await s.host.dispose();
+    }
+  });
+}
+
 test('a text nobody changed is not written, nor asked about, whatever became of the one on disk (SA-522)', async () => {
   const s = await setup();
   const other = await makeVault();

@@ -935,21 +935,10 @@
     busy[field] = true;
     errors[field] = '';
     notes[field] = '';
-    d.sent = { n: Date.now(), text: d.text, shown: state.model[SOURCE[field]] };
+    d.sent = { n: Date.now(), text: d.text };
     save();
     render();
     vscode.postMessage({ type: field === 'summary' ? 'saveSummary' : 'saveDescription', text: d.text, base: d.base, root: d.root, n: d.sent.n });
-  }
-
-  /**
-   * After a save that took `sent`, in the vault at `root`. The host's next state has the saved text; until then the panel's
-   * item gets it here, or an editor open or opened now would take the user's own save for a change made by someone else
-   * (SA-639). A text that was not changed is not written, so then the panel's is left as it is.
-   */
-  function takeSaved(field, sent, root) {
-    const d = drafts[field];
-    const written = norm(sent.text) !== norm(d.base) || d.root !== root;
-    if (written && state?.kind === 'open' && state.root === root && state.model[SOURCE[field]] === sent.shown) state.model[SOURCE[field]] = sent.text;
   }
 
   /**
@@ -1031,7 +1020,6 @@
       return;
     }
     if (msg.outcome === 'saved') {
-      if (text) takeSaved(op, sent, msg.root);
       if (text && !keepTyping(op, sent, msg.root)) {
         stopEdit(op);
         return;

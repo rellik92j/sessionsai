@@ -1840,7 +1840,7 @@ function descriptionEditorScenarios() {
     },
     {
       // Keys still being pressed when Save asks about a newer text answer that it is kept (SA-639). And an editor opened
-      // before the panel has heard of the save before it starts from what was saved.
+      // right after a save starts from what was saved.
       name: 'vault-item-description-stray-keys',
       prompt: 'E2E vault item description stray keys',
       async run(ctx) {
@@ -1878,43 +1878,53 @@ function descriptionEditorScenarios() {
           await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 15_000);
           await waitFor('the panel to show the draft', async () => (await frame.$eval('[data-section="description"] .md', (el) => el.textContent.trim()).catch(() => '')) === 'My draft', 15_000);
 
-          // The panel hears of its item only when it is let, so Edit is always before that.
+          // From a save's answer on, the panel hears no more of its item until it is let: Edit starts from what it had by then.
           await frame.evaluate(() => {
             const held = [];
+            window.e2eAnswers = 0;
             const hold = (e) => {
-              if (e.data?.type !== 'state') return;
+              if (e.data?.type === 'editResult') window.e2eAnswers++;
+              if (e.data?.type !== 'state' || !window.e2eAnswers) return;
               e.stopImmediatePropagation();
               held.push(e.data);
             };
             window.addEventListener('message', hold, true);
             window.e2eLetStatesIn = () => {
-              window.removeEventListener('message', hold, true);
-              for (const data of held) window.dispatchEvent(new MessageEvent('message', { data }));
-              const n = held.length;
-              held.length = 0;
-              window.addEventListener('message', hold, true);
-              return n;
+              window.e2eAnswers = 0;
+              for (const data of held.splice(0)) window.dispatchEvent(new MessageEvent('message', { data }));
             };
           });
-          for (const { field, editor, box, press } of [
+          const answered = (what) => waitFor(`the answer to ${what}`, () => frame.evaluate(() => window.e2eAnswers > 0), 15_000);
+          const letStatesIn = () => frame.evaluate(() => window.e2eLetStatesIn());
+          for (const { field, editor, box, press, cancel } of [
             { field: 'description', editor: '.desc-editor', box: '.desc-input', press: 'Control+Enter' },
             { field: 'summary', editor: '.summary-editor', box: '.summary-input', press: 'Enter' },
+            // The draft is given up while its save waits for another program's write.
+            { field: 'description', editor: '.desc-editor', box: '.desc-input', press: 'Control+Enter', cancel: '[data-editor="cancel-description"]' },
           ]) {
-            const saved = `${SUMMARY}, ${field} saved`;
+            const what = `the ${field}'s save${cancel ? ', its draft cancelled' : ''}`;
+            const saved = `${SUMMARY}, ${field} saved${cancel ? ' and cancelled' : ''}`;
             await frame.click(`[data-edit="${field}"]`);
             await frame.fill(box, saved);
-            await frame.press(box, press);
-            await waitFor(`the ${field}'s editor to close`, async () => !(await frame.$(editor)), 15_000);
+            const letGo = cancel ? await holdVaultLock(ctx) : () => undefined;
+            try {
+              await frame.press(box, press);
+              if (cancel) await frame.click(cancel);
+            } finally {
+              letGo();
+            }
+            await answered(what);
+            await waitFor(`the editor to close after ${what}`, async () => !(await frame.$(editor)), 15_000);
             await frame.click(`[data-edit="${field}"]`);
             const from = await frame.inputValue(box);
-            assert(from === saved, `Edit right after a save of the ${field} started from ${JSON.stringify(from)}`);
+            assert(from === saved, `Edit right after ${what} started from ${JSON.stringify(from)}`);
+            await letStatesIn();
             await frame.fill(box, `${saved}!`);
-            await waitFor(`the panel to hear of the saved ${field}`, () => frame.evaluate(() => window.e2eLetStatesIn() > 0), 15_000);
-            assert(!(await frame.$('.on-disk')), `the saved ${field} shows as a change made by someone else`);
+            assert(!(await frame.$('.on-disk')), `after ${what}, its text shows as a change made by someone else`);
             await frame.press(box, press);
-            await waitFor(`the ${field}'s second save, unasked`, async () => (await onDisk(ctx, key))[field] === `${saved}!`, 15_000);
-            await waitFor(`the ${field}'s editor to close again`, async () => !(await frame.$(editor)), 15_000);
-            await waitFor(`the panel to hear of the second save of the ${field}`, () => frame.evaluate(() => window.e2eLetStatesIn() > 0), 15_000);
+            await waitFor(`the save after ${what}, unasked`, async () => (await onDisk(ctx, key))[field] === `${saved}!`, 15_000);
+            await waitFor(`the editor to close again after ${what}`, async () => !(await frame.$(editor)), 15_000);
+            await letStatesIn();
           }
         });
       },
