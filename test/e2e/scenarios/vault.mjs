@@ -2975,6 +2975,11 @@ const LINK_SUMMARY = {
   copilotRun: 'E2E vault Copilot run item',
 };
 
+// VS Code opens a localhost link without asking first. It acts on a vscode-insider: one too, which the vault's rule refuses.
+const WEB_LINK = 'http://localhost:9/e2e-';
+const REFUSED_LINK = 'vscode-insider://e2e/';
+const linkPair = (where) => `a [web](${WEB_LINK}${where}) link and a [refused](${REFUSED_LINK}${where}) one`;
+
 async function seedSessionLinks(svc) {
   await svc.createProject({ key: 'LINK', name: 'Linked work' });
   for (const k of Object.keys(LINKED)) {
@@ -2982,7 +2987,7 @@ async function seedSessionLinks(svc) {
     if (key !== LINKED[k]) throw new Error(`the seed expected ${LINKED[k]}, not ${key}`);
     await svc.addLink(key, { type: 'url', target: `https://github.com/example/e2e/tree/${LINK_BRANCH[k]}`, label: 'branch' });
   }
-  await svc.addComment(LINKED.row, 'HANDOFF\nState: synthetic session handoff\nNext step: none', `core-worker@${LINK_BRANCH.row}`);
+  await svc.addComment(LINKED.row, `HANDOFF\nState: synthetic session handoff\nNext step: none\nLinks: ${linkPair('handoff')}`, `core-worker@${LINK_BRANCH.row}`);
 }
 
 const iso = (hoursAgo, plusMs = 0) => new Date(Date.now() - hoursAgo * 3600_000 + plusMs).toISOString();
@@ -3068,6 +3073,7 @@ const runTab = (ctx, key) => frameWith(ctx.page, `.hero .chips .chip.parent ~ ${
 
 function sessionLinkScenarios() {
   const rowPrompt = 'E2E vault session row chip';
+  const linksPrompt = 'E2E vault transcript handoff links';
   const transcriptPrompt = 'E2E vault transcript chip and handoff';
   const runsPrompt = 'E2E vault session runs items';
   const runsKeyboardPrompt = 'E2E vault session items keyboard';
@@ -3224,6 +3230,67 @@ function sessionLinkScenarios() {
           }
           await frame.click('.hero .chips .chip.vault');
           await itemPanel(ctx, LINKED.row);
+        });
+      },
+    },
+    {
+      // A HANDOFF's links open by the vault's rule only, once (SA-641); the conversation's stay with VS Code.
+      name: 'vault-transcript-handoff-links',
+      prompt: linksPrompt,
+      log: (x) =>
+        linkedLog(x, {
+          prompt: linksPrompt,
+          branch: LINK_BRANCH.row,
+          extra: [
+            {
+              parentUuid: `${x.id.slice(0, 8)}-0000-4000-8000-000000000002`,
+              type: 'assistant',
+              message: { model: 'claude-stand-in', id: 'msg_link_reply', type: 'message', role: 'assistant', content: [{ type: 'text', text: `Here is ${linkPair('reply')}.` }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 5 } },
+              uuid: `${x.id.slice(0, 8)}-0000-4000-8000-000000000003`,
+              timestamp: iso(24, 3000),
+            },
+          ],
+        }),
+      async run(ctx) {
+        await withLinks(ctx, async (side) => {
+          await waitFor("the row's item tag", () => side.$(`.card[data-id$=":${ctx.id}"] .tag.vault`).catch(() => null), 20_000);
+          const frame = await openTranscript(ctx);
+          if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+          await withOpensRecorded(ctx, async (opened) => {
+            const dialog = ctx.page.locator('.monaco-dialog-box');
+            /** What `act` on the link led to: the vault rule's decisions, what the extension and VS Code opened, what VS Code asked. */
+            const after = async (where, url, act) => {
+              const n = events(ctx.s).length;
+              const before = (await opened()).length;
+              await act(await frame.waitForSelector(`${where} a[href="${url}"]`, { timeout: 10_000 }));
+              await new Promise((r) => setTimeout(r, 2000));
+              const told = events(ctx.s).slice(n);
+              return {
+                decided: told.filter((e) => e.event === 'vault-open').map((e) => e.ok),
+                byRule: told.filter((e) => e.event === 'vault-open-external').map((e) => e.url),
+                byCode: (await opened()).slice(before),
+                asked: await dialog.allTextContents(),
+              };
+            };
+            const same = (what, got, want) => assert(JSON.stringify(got) === JSON.stringify(want), `${what}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+            const web = `${WEB_LINK}handoff`;
+            const refused = `${REFUSED_LINK}handoff`;
+            for (const [how, act] of [
+              ['a click', (a) => a.click()],
+              ['a Ctrl+click', (a) => a.click({ modifiers: ['Control'] })],
+              ['Enter', (a) => a.press('Enter')],
+            ]) {
+              same(`${how} on the HANDOFF's refused link`, await after('.side-handoff', refused, act), { decided: [false], byRule: [], byCode: [], asked: [] });
+              same(`${how} on the HANDOFF's web link`, await after('.side-handoff', web, act), { decided: [true], byRule: [web], byCode: [], asked: [] });
+            }
+            // The reply's links, last: VS Code opens the web one, and says it can't open the other.
+            const reply = `${WEB_LINK}reply`;
+            same("a click on the reply's web link", await after('.msg.assistant', reply, (a) => a.click()), { decided: [], byRule: [], byCode: [reply], asked: [] });
+            const other = await after('.msg.assistant', `${REFUSED_LINK}reply`, (a) => a.click());
+            assert(!other.decided.length && other.asked.length === 1 && other.asked[0].includes(`${REFUSED_LINK}reply`), `a click on the reply's vscode-insider: link: ${JSON.stringify(other)}`);
+            await ctx.page.keyboard.press('Escape');
+            await dialog.waitFor({ state: 'hidden', timeout: 5_000 });
+          });
         });
       },
     },
