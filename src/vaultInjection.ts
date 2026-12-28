@@ -84,9 +84,9 @@ export function personalVaultConfirmed(globalState: Pick<vscode.Memento, 'get'> 
 export class VaultInjection {
   /** Folder and reason pairs already said in this window. */
   private readonly said = new Set<string>();
-  /** The personal-vault question for a folder, asked once per window: its answer. */
+  /** The personal-vault question for a folder, while it is open and once it is answered Use It or Cancel. */
   private readonly asked = new Map<string, Promise<boolean>>();
-  /** The folders that question was answered no for: they get no server in this window. */
+  /** The folders that question was cancelled for: they get no server in this window. */
   private readonly declined = new Set<string>();
   private version?: EmbedVersion | null;
 
@@ -124,11 +124,19 @@ export class VaultInjection {
     return personalVaultConfirmed(this.context.globalState, folder);
   }
 
-  /** Asks once per window whether a vault with no PROTOCOL.md is to be given to sessions; true for Use It, remembered. */
+  /**
+   * Asks whether a vault with no PROTOCOL.md is to be given to sessions; true for Use It, remembered for the folder. Not
+   * Now gives nothing this time and is asked again at the next start; Cancel, or Escape, is not asked again in this window.
+   *
+   * VS Code gives the first button the keyboard, and the question can come up while the user types in Chat here, so a
+   * Space or Enter on its way must press one that gives nothing and is not remembered (SA-645). Cancel itself can't be
+   * first: VS Code always puts it last.
+   */
   private askPersonal(folder: string): Promise<boolean> {
     const key = folderKey(folder);
     let answer = this.asked.get(key);
     if (!answer) {
+      const LATER = 'Not Now';
       const USE = 'Use It';
       answer = Promise.resolve(
         vscode.window.showWarningMessage(
@@ -136,11 +144,17 @@ export class VaultInjection {
           {
             modal: true,
             detail:
-              'The Claude Code and GitHub Copilot CLI sessions SessionsAI starts would get it as their agent-vault MCP server, in place of any agent-vault server in your own Claude Code or GitHub Copilot CLI config. An agent vault has PROTOCOL.md at its root.',
+              'The Claude Code and GitHub Copilot CLI sessions SessionsAI starts would get it as their agent-vault MCP server, in place of any agent-vault server in your own Claude Code or GitHub Copilot CLI config. An agent vault has PROTOCOL.md at its root.\n\nNot Now asks again the next time a session starts. Cancel gives it to no session, and does not ask again until this window is reloaded.',
           },
+          LATER,
           USE,
         ),
       ).then(async (choice) => {
+        if (choice === LATER) {
+          this.asked.delete(key);
+          this.log(`Agent vault server: ${folder} was not confirmed for now, so the next start asks again.`);
+          return false;
+        }
         if (choice !== USE) {
           this.declined.add(key);
           this.log(`Agent vault server: ${folder} was not confirmed, so no session gets it in this window.`);
