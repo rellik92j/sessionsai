@@ -1078,6 +1078,46 @@ const scenarios = [
     },
   },
   {
+    // VS Code's script around the page opens a clicked link too, whatever the page did with the click (SA-635).
+    name: 'vault-item-markdown-links',
+    prompt: 'E2E vault item markdown links',
+    async run(ctx) {
+      // VS Code opens a localhost link without asking first. It opens a vscode-insider: one too, which the vault's rule refuses.
+      const WEB = 'http://localhost:9/e2e-';
+      const REFUSED = 'vscode-insider://e2e/';
+      const text = (where) => `A [web](${WEB}${where}) link and a [refused](${REFUSED}${where}) one.`;
+      await withThrowaway(ctx, 'E2E vault markdown links', { description: text('description') }, async (frame, key) => {
+        await withOutsideWriter(ctx.s, (svc) => svc.addComment(key, text('comment'), 'e2e-commenter'));
+        await frame.waitForSelector('[data-section="comments"] .md a[href]', { timeout: 15_000 });
+        await withOpensRecorded(ctx, async (opened) => {
+          const check = async (where, url, how, act) => {
+            const n = events(ctx.s).length;
+            const before = (await opened()).length;
+            await act(await frame.waitForSelector(`${where} a[href="${url}"]`, { timeout: 10_000 }));
+            const after = () => events(ctx.s).slice(n);
+            const allowed = url.startsWith(WEB);
+            await waitFor(`the panel's decision on ${url} (${how})`, () => after().some((e) => e.event === 'vault-open' && e.target === url), 10_000);
+            await new Promise((r) => setTimeout(r, 1500));
+            const decided = after().filter((e) => e.event === 'vault-open').map((e) => e.ok);
+            assert(decided.length === 1 && decided[0] === allowed, `${how} on ${url}: the panel decided ${JSON.stringify(decided)}`);
+            const byPanel = after().filter((e) => e.event === 'vault-open-external').map((e) => e.url);
+            const byCode = (await opened()).slice(before);
+            const asked = await ctx.page.locator('.monaco-dialog-box').allTextContents();
+            assert(!byCode.length && !asked.length, `${how} on ${url}: VS Code opened ${JSON.stringify(byCode)} as well, and asked ${JSON.stringify(asked)}; the panel opened ${JSON.stringify(byPanel)}`);
+            assert(byPanel.join() === (allowed ? url : ''), `${how} on ${url}: the panel opened ${JSON.stringify(byPanel)}`);
+          };
+          for (const [where, name] of [['[data-section="description"] .md', 'description'], ['[data-section="comments"] .md', 'comment']]) {
+            for (const url of [`${WEB}${name}`, `${REFUSED}${name}`]) {
+              await check(where, url, 'a click', (a) => a.click());
+              await check(where, url, 'a Ctrl+click', (a) => a.click({ modifiers: ['Control'] }));
+              await check(where, url, 'Enter', (a) => a.press('Enter'));
+            }
+          }
+        });
+      });
+    },
+  },
+  {
     name: 'vault-item-live',
     prompt: 'E2E vault item live',
     async run(ctx) {
@@ -1455,6 +1495,23 @@ async function holdVaultLock(ctx) {
   };
 }
 
+/**
+ * Runs `fn(opened)` with Electron's `shell.openExternal` replaced, so nothing reaches the browser; `opened()` gives the
+ * URLs it was asked for. VS Code's own open of a clicked link ends there. The panel's goes to the events file instead.
+ */
+async function withOpensRecorded(ctx, fn) {
+  await ctx.app.evaluate(({ shell }) => {
+    globalThis.e2eOpened = [];
+    globalThis.e2eOpenExternal ??= shell.openExternal;
+    shell.openExternal = async (url) => void globalThis.e2eOpened.push(url);
+  });
+  try {
+    await fn(() => ctx.app.evaluate(() => globalThis.e2eOpened));
+  } finally {
+    await ctx.app.evaluate(({ shell }) => void (shell.openExternal = globalThis.e2eOpenExternal));
+  }
+}
+
 function descriptionEditorScenarios() {
   const LINKED = 'See [the page](https://example.com/e2e-editor) for more.';
   return [
@@ -1514,12 +1571,7 @@ function descriptionEditorScenarios() {
           await inRich(ctx, frame, 'after the keys in a code block');
 
           // A click on a link puts the caret in it, and opens nothing: no question from VS Code, and nothing asked of the panel.
-          await ctx.app.evaluate(({ shell }) => {
-            globalThis.e2eOpened = [];
-            globalThis.e2eOpenExternal ??= shell.openExternal;
-            shell.openExternal = async (url) => void globalThis.e2eOpened.push(url);
-          });
-          try {
+          await withOpensRecorded(ctx, async (opened) => {
             const since = events(ctx.s).length;
             await frame.click(`${RICH} a[href]`);
             await frame.click(`${RICH} a[href]`, { modifiers: ['Control'] });
@@ -1527,13 +1579,11 @@ function descriptionEditorScenarios() {
             await settle(1500);
             const asked = await ctx.page.locator('.monaco-dialog-box').allTextContents();
             assert(!asked.length, `a click on a link in the editor made VS Code ask: ${asked.join(' ')}`);
-            const opened = await ctx.app.evaluate(() => globalThis.e2eOpened);
-            assert(!opened.length, `a click on a link in the editor opened ${opened.join(', ')}`);
+            const urls = await opened();
+            assert(!urls.length, `a click on a link in the editor opened ${urls.join(', ')}`);
             const told = events(ctx.s).slice(since).filter((e) => e.event.startsWith('vault-open'));
             assert(!told.length, `a click on a link in the editor asked the panel to open it: ${JSON.stringify(told)}`);
-          } finally {
-            await ctx.app.evaluate(({ shell }) => void (shell.openExternal = globalThis.e2eOpenExternal));
-          }
+          });
           await inRich(ctx, frame, 'after a click on a link');
           assert(await pressed(frame, 'link'), 'the caret is not in the link that was clicked');
 
