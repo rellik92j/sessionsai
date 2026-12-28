@@ -4,7 +4,7 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
-## [0.6.104](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.104) - 2026-12-27 (preview)
+## [0.6.104](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.104) - 2026-12-28 (preview)
 
 GitHub Copilot CLI can now ask you before it edits a file or runs a command in Chat here, and a vault item's description can be edited as formatted text. If you use **Start a Worker**, update to this version: some of a repo's `deny` and `ask` rules did nothing in a worker's worktree.
 
