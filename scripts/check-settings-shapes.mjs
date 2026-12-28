@@ -8,7 +8,7 @@
 // 1. Every key of both tables with values that fit and values that don't, and `sandbox.filesystem` with `ask` beside its lists,
 //    as they are in a file: do both refuse the same ones?
 // 2. Files with one wrong value, put through `carriedSettings` beside a file with rules and a hook: does all of that arrive?
-//    And `sandbox.filesystem.ask` by itself: is what is passed for it a block for the same paths?
+//    And `sandbox.filesystem.ask`: is what is passed for it a block for the same paths, and are the same ones allowed beside it?
 //
 // Each `claude` runs in a throwaway folder with an empty CLAUDE_CONFIG_DIR and is asked only for `initialize` and
 // `get_settings`: no login, no turn, no tokens. It takes about ten minutes. Exits with 1 when the two disagree.
@@ -127,6 +127,26 @@ const BESIDE_ASK = [undefined, null, [], { path: 1 }, '~/a', { path: '~/a', acce
     [{}, ...['denyRead', 'denyWrite'].flatMap((k) => ['~/r', null, 1].map((v) => ({ [k]: v })))].map((more) => JSON.parse(JSON.stringify({ ask, deny, ...more }))),
   ),
 );
+/** Beside an entry of `ask` without a path, anything is accepted as these. SessionsAI is stricter, for a Claude Code that doesn't know `ask`. */
+const ALLOW_BESIDE_ASK = [undefined, null, 1, [], {}, ['~/a'], ['~/a', 1], ['~/a', {}], [[]], [{ path: 1 }], [{ reason: '~/a' }], [{ file: '~/a' }], [{ path: ['~/a', 1] }], [{ path: '~/a', access: 'write' }], [{ path: '~/a', access: 'write' }, null]].flatMap((ask) =>
+  ['allowRead', 'allowWrite'].flatMap((k) => ['~/r', null, [1]].map((v) => JSON.parse(JSON.stringify({ ask, [k]: v })))),
+);
+
+/** What a masked credential can have, and how it goes together. The same beside `deny` isn't looked at. */
+const MASKING = [
+  ...['(a)', '(?<n>a)', 'a|()', '(a)\\2', '(a{1000}){1000}', '(?:a)', '\\(a\\)', '[(]a[)]', '(?<!a)', '(', ')', '*(a)', '(?i)(a)', '[z-a](a)'].map((extract) => ({ extract })),
+  ...[['a'], ['a', ''], ['a', 1], [' '], []].flatMap((maskClaims) => [{ maskClaims }, { maskClaims, decode: 'jwt' }]),
+  { decode: 'jwt', extract: '(a)' }, ...['warn', 'deny', 'error'].flatMap((onExtractNoMatch) => [{ onExtractNoMatch, decode: 'jwt' }, { onExtractNoMatch, extract: '(a)' }]),
+];
+const masked = (field) => ['mask', 'deny'].flatMap((mode) => [...MASKING.map((m) => [{ [field]: 'a', mode, ...m }]), ...['a/', '/', 'a/.', 'a\\'].map((v) => [{ [field]: v, mode }])]);
+
+/** Sources in a list of marketplaces that are right or wrong only in their text. */
+const inSettings = (more) => ({ source: 'settings', name: 'a', plugins: [], ...more });
+const LISTED = [
+  ...['@a..b/c', '@a../b', 'a..b', '@a.b/c', '@a./b', 'a.', '.a', 'A'].flatMap((name) => [{ source: 'npm', package: name }, inSettings({ plugins: [{ name: 'p', source: { source: 'npm', package: name } }] })]),
+  ...['http:x', 'https:/x', 'http:///x', 'http:\\\\x', 'http://x', 'HTTPS://x', ' http://x', 'http:\n//x', 'ftp://x'].flatMap((registry) => [{ source: 'npm', package: 'a', registry }, inSettings({ plugins: [{ name: 'p', source: { source: 'npm', package: 'a', registry } }] })]),
+  ...['Inline', 'BUILTIN', 'Skills-Dir', '\u017fkills-dir', 'inline-x', 'a..b', '.'].map((name) => inSettings({ name })),
+].map((source) => [source]);
 
 /** `sandbox.filesystem.ask` as it is in a file: which paths does each block? */
 const WRITE = { path: '~/p', access: 'write' };
@@ -198,7 +218,11 @@ const keys = [
   ...Object.entries(SHAPES).flatMap(([key, shape]) => units(shape, key)),
   ...Object.entries(NEVER_PASSED).map(([key, shape]) => [key, tries(shape)]),
   ['sandbox.windows', NO_OBJECTS],
-  ['sandbox.filesystem', BESIDE_ASK],
+  ['sandbox.filesystem', [...BESIDE_ASK, ...ALLOW_BESIDE_ASK]],
+  ['sandbox.credentials.files', masked('path')],
+  ['sandbox.credentials.envVars', masked('name')],
+  ['blockedMarketplaces', LISTED],
+  ['strictKnownMarketplaces', LISTED],
 ];
 // Claude Code looks at the pairs together only when nothing else in `sandbox` is wrong.
 const pairs = [[{ ...PAIR, sessionTokenVar: 'B' }], [PAIR, PAIR], [PAIR, { accessKeyIdVar: 'C', secretAccessKeyVar: 'D' }]].map((value) => ({ key: 'sandbox.credentials.awsPairs', value, alone: true }));
@@ -219,6 +243,7 @@ const say = (line) => {
   console.log(line);
 };
 const newWords = [];
+const stricter = [];
 await each(runs, async (run) => {
   const settings = {};
   run.cases.forEach(({ key, value }) => put(settings, key, value));
@@ -236,6 +261,8 @@ await each(runs, async (run) => {
     const what = `${key} = ${json(value)}`;
     if (theirs && !ours && !word && !open) {
       say(`NOT CAUGHT   ${what}: Claude Code refuses it, SessionsAI passes on the rest of its file`);
+    } else if (!theirs && ours && key === 'sandbox.filesystem' && (Object.hasOwn(value, 'allowRead') || Object.hasOwn(value, 'allowWrite'))) {
+      stricter.push(what);
     } else if (!theirs && ours) {
       say(`TOO STRICT   ${what}: Claude Code accepts it, SessionsAI refuses its file`);
     } else if (!theirs && word) {
@@ -245,6 +272,9 @@ await each(runs, async (run) => {
 });
 if (newWords.length) {
   console.log(`Accepted, but not known to the table, so left out:\n  ${newWords.join('\n  ')}`);
+}
+if (stricter.length) {
+  console.log(`${stricter.length} files with a wrong allowRead or allowWrite beside an ask without a path: accepted, but refused by SessionsAI on purpose.`);
 }
 
 // ---- 2. What is passed ----
@@ -269,7 +299,7 @@ const FILES = [
   // `ask` and what Claude Code takes beside it. `blocks`: the paths that must arrive as `denyRead`.
   { add: fsys({ ask: '~/b' }), allow: true, blocks: ['~/b'] }, { add: fsys({ ask: [['~/b', [{ path: '~/c' }]]] }), allow: true, blocks: ['~/b', '~/c'] },
   { add: fsys({ ask: 1, denyRead: '~/b', denyWrite: null, deny: { path: '~/c' } }), allow: true, blocks: ['~/b', '~/c'] },
-  { add: fsys({ ask: ['~/b'], denyRead: 1 }), blocks: ['~/b'] }, { add: fsys({ ask: null, denyRead: '~/b' }) }, { add: fsys({ ask: { path: '~/b', access: 'write' }, denyRead: null }) },
+  { add: fsys({ ask: ['~/b'], denyRead: 1 }), blocks: ['~/b'] }, { add: fsys({ ask: ['~/b', 1], allowRead: ['~/c'], allowWrite: ['~/c'] }), allow: true, blocks: ['~/b'] }, { add: { sandbox: { credentials: { files: [{ path: 'a', mode: 'mask', extract: 'a' }] } } } }, { add: fsys({ ask: null, denyRead: '~/b' }) }, { add: fsys({ ask: { path: '~/b', access: 'write' }, denyRead: null }) },
   { add: fsys({ deny: ['~/c'], denyRead: '~/b', denyWrite: null }), allow: true, blocks: ['~/b', '~/c'] },
   { add: fsys({ deny: ['~/b', ['~/c'], { path: ['~/d', '~/e'] }] }), allow: true, blocks: ['~/b', '~/c', '~/d', '~/e'] }, { add: fsys({ deny: ['~/b', [], ['~/c', 1]] }), blocks: ['~/b'] }, { add: fsys({ deny: '~/b' }) },
 ];
@@ -294,9 +324,9 @@ await each(FILES.flatMap((f) => [{ ...f, order: 'shared' }, { ...f, order: 'loca
     (settings.sandbox.filesystem.deny ? olderBlocks : { push: say }).push(`NO BLOCK     ${what}: ${missing.join(', ')}`);
   }
 });
-// What an `ask` blocks in the file, and what is passed for it.
+// What an `ask` blocks in the file, and what is passed for it. The lists beside it, which Claude Code doesn't use with every `ask`, too.
 await each(ASKS, async (asked) => {
-  const file = fsys({ ask: asked });
+  const file = fsys({ ask: asked, allowRead: ['/srv/r'], allowWrite: ['/srv/w'] });
   const { used } = await ask(json(file));
   const theirs = used.sandbox?.filesystem;
   const ours = carried({ shared: file }).settings?.sandbox?.filesystem;
@@ -304,9 +334,9 @@ await each(ASKS, async (asked) => {
   if (!theirs?.ask) {
     return olderAsks.push(what);
   }
-  const lists = (fs) => json(['denyRead', 'denyWrite'].map((k) => [...new Set(fs?.[k])].sort()));
+  const lists = (fs) => json(['denyRead', 'denyWrite', 'allowRead', 'allowWrite'].map((k) => [...new Set(fs?.[k])].sort()));
   if (lists(theirs) !== lists(ours)) {
-    say(`OTHER BLOCKS ${what}: Claude Code blocks ${lists(theirs)}, SessionsAI ${lists(ours)} (reading, writing)`);
+    say(`OTHER PATHS  ${what}: Claude Code has ${lists(theirs)}, SessionsAI ${lists(ours)} (denyRead, denyWrite, allowRead, allowWrite)`);
   }
 });
 if (olderAsks.length) {

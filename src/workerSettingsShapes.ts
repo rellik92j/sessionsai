@@ -22,10 +22,13 @@ export type Shape = (
   | { is: 'number'; min?: number; above?: number; max?: number; whole?: true }
   /** One of `words`. `open`: another text is let through, since `workerSettings.ts` or Claude Code decides on it. */
   | { is: 'word'; words: readonly string[]; orNull?: true; open?: true }
-  /** `distinct`: no text twice in the fields of its objects. */
-  | { is: 'list'; of?: Shape; orNull?: true; distinct?: true }
-  /** `fields` it may have, with the ones it `needs`; any other name isn't looked at. `each`: the shape of every value. */
-  | { is: 'object'; fields?: Readonly<Record<string, Shape>>; needs?: readonly string[]; each?: Shape }
+  /** `distinct`: no text twice in the fields of its objects. `some`: not an empty one. */
+  | { is: 'list'; of?: Shape; orNull?: true; distinct?: true; some?: true }
+  /**
+   * `fields` it may have, with the ones it `needs`; any other name isn't looked at. `each`: the shape of every value.
+   * `together`: whether its fields go together.
+   */
+  | { is: 'object'; fields?: Readonly<Record<string, Shape>>; needs?: readonly string[]; each?: Shape; together?: (value: Json) => boolean }
   | { is: 'either'; of: readonly Shape[] }
   /** An object whose text `source` says which shape it has. A kind that is not in `of` is a word that may be new. */
   | { is: 'source'; of: Readonly<Record<string, Shape>> }
@@ -50,10 +53,35 @@ const count: Shape = { is: 'number', above: 0, max: Number.MAX_SAFE_INTEGER, who
 /** A list of any texts, or one name for a list of one. */
 const names = either({ is: 'text', like: /^[A-Za-z0-9_-]+$/ }, texts);
 const variable: Shape = { is: 'text', like: /^[A-Za-z_]\w*$/ };
-/** Files or variables the sandbox hides. `injectHosts` is looked at only for a masked one. */
-const secrets = (field: string, shape: Shape): Shape => ({
+/** A regular expression with a group in it. Behind an empty alternative it is only read, never run: it is a repo's. */
+const pattern: Shape = {
+  is: 'text',
+  like: {
+    test: (t) => {
+      try {
+        return (new RegExp(`|${t}`).exec('')?.length ?? 0) > 1;
+      } catch {
+        return false;
+      }
+    },
+  },
+};
+/** What only a masked file or variable has. */
+const masking = {
+  injectHosts: texts,
+  extract: pattern,
+  onExtractNoMatch: word('warn', 'deny', 'error'),
+  decode: word('jwt'),
+  maskClaims: { is: 'list', of: someText, some: true },
+} as const satisfies Record<string, Shape>;
+const claimsDecoded = (o: Json) => !Object.hasOwn(o, 'maskClaims') || Object.hasOwn(o, 'decode');
+/** Files or variables the sandbox hides. Only of a masked one is more looked at than its mode and its `field`. */
+const secrets = (field: string, shape: Shape, masked: Record<string, Shape>, together: (o: Json) => boolean): Shape => ({
   is: 'list',
-  of: either(object({ [field]: shape, mode: word('deny', 'mask'), injectHosts: texts }, [field, 'mode']), object({ [field]: shape, mode: word('deny') }, [field, 'mode'])),
+  of: either(
+    { is: 'object', fields: { [field]: shape, mode: word('deny', 'mask'), ...masking, ...masked }, needs: [field, 'mode'], together },
+    object({ [field]: shape, mode: word('deny') }, [field, 'mode']),
+  ),
 });
 
 const all = (shape: Shape, keys: string): Array<[string, Shape]> => keys.trim().split(/\s+/).map((k) => [k, shape]);
@@ -157,8 +185,10 @@ export const SHAPES: Readonly<Record<string, Shape>> = Object.fromEntries([
         socksProxyPort: { is: 'number' },
       }),
       credentials: object({
-        files: secrets('path', someText),
-        envVars: secrets('name', variable),
+        // A folder can't be masked.
+        files: secrets('path', someText, { path: { is: 'text', like: /[^/]$/ }, maskDuplicates: flag }, claimsDecoded),
+        // Of a variable Claude Code decodes the whole, and then finds nothing to extract.
+        envVars: secrets('name', variable, {}, (o) => claimsDecoded(o) && !(Object.hasOwn(o, 'decode') && (Object.hasOwn(o, 'extract') || ['deny', 'error'].includes(o.onExtractNoMatch as string)))),
       }),
     }),
   ],
@@ -174,7 +204,8 @@ export const SHAPES: Readonly<Record<string, Shape>> = Object.fromEntries([
 ]);
 
 const address: Shape = { is: 'text', like: { test: (t) => URL.canParse(t) } };
-const registry: Shape = { is: 'text', like: { test: (t) => URL.canParse(t) && /^https?:/i.test(t.trim()) } };
+/** Claude Code wants both slashes here, though the URL is read without them too. It reads one without its line breaks and tabs. */
+const registry: Shape = { is: 'text', like: { test: (t) => URL.canParse(t) && /^https?:\/\/[^/\\]/i.test(t.trim().replace(/[\t\n\r]/g, '')) } };
 const inGit = { ref: text, path: text, sparsePaths: texts, skipLfs: flag };
 const commit: Shape = { is: 'text', like: /^[0-9a-f]{40}$/ };
 const answers = record(either(text, { is: 'number' }, flag, texts));
@@ -187,16 +218,19 @@ const pluginSource: Shape = {
     url: object({ url: text, ref: text, sha: commit }, ['url']),
     npm: object({ package: { is: 'text', like: { test: (t) => !t.includes('..') } }, version: text, registry }, ['package']),
     'git-subdir': object({ url: text, path: someText, ref: text, sha: commit }, ['url', 'path']),
-    // Claude Code also refuses some hosts here, such as the machine itself; that isn't looked at.
+    // Claude Code also refuses hosts here that lead to the machine itself or a cloud's metadata. Which ones is a list of its own that
+    // can grow, so that isn't looked at (docs/dev/vault-integration.md).
     archive: object({ url: { is: 'text', like: { test: (t) => URL.canParse(t) && /^https:/i.test(t.trim()) } }, sha256: { is: 'text', like: /^[0-9a-f]{64}$/i } }, ['url']),
   },
 };
+/** Names of marketplaces Claude Code keeps for itself, in any case. */
+const RESERVED = ['inline', 'builtin', 'skills-dir'];
 /** A marketplace an organization allows or blocks. */
 const listedSources = {
   url: object({ url: address, headers: record(text), headersHelper: text }, ['url']),
   github: object({ repo: text, ...inGit }, ['repo']),
   git: object({ url: text, ...inGit }, ['url']),
-  npm: object({ package: { is: 'text', like: /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9]([a-z0-9_-]|\.(?!\.))*$/ }, version: text, registry }, ['package']),
+  npm: object({ package: { is: 'text', like: /^(?!.*\.\.)(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/ }, version: text, registry }, ['package']),
   file: object({ path: text }, ['path']),
   directory: object({ path: text }, ['path']),
   'skills-dir': object(),
@@ -204,7 +238,7 @@ const listedSources = {
   pathPattern: object({ pathPattern: text }, ['pathPattern']),
   settings: object(
     {
-      name: { is: 'text', like: /^(?!\.$|inline$|builtin$|skills-dir$)(?!.*\.\.)[^ /\\\p{Cc}\p{Bidi_C}]+$/u },
+      name: { is: 'text', like: { test: (t) => !RESERVED.includes(t.toLowerCase()) && /^(?!\.$)(?!.*\.\.)[^ /\\\p{Cc}\p{Bidi_C}]+$/u.test(t) } },
       owner: object({ name: someText, email: text, url: text }, ['name']),
       plugins: {
         is: 'list',
@@ -355,7 +389,7 @@ function fit(value: unknown, shape: Shape, key: string, tell: Tell): unknown {
       if (shape.orNull && value === null) {
         return value;
       }
-      if (!Array.isArray(value)) {
+      if (!Array.isArray(value) || (shape.some && !value.length)) {
         return wrong();
       }
       const { of, distinct } = shape;
@@ -364,7 +398,7 @@ function fit(value: unknown, shape: Shape, key: string, tell: Tell): unknown {
       return new Set(texts).size < texts.length ? wrong() : out;
     }
     case 'object': {
-      if (!isObject(value) || shape.needs?.some((n) => !Object.hasOwn(value, n))) {
+      if (!isObject(value) || shape.needs?.some((n) => !Object.hasOwn(value, n)) || shape.together?.(value) === false) {
         return wrong();
       }
       const { fields = {}, each, needs } = shape;

@@ -501,11 +501,85 @@ test('sandbox paths to block arrive in every form Claude Code takes', () => {
     assert.deepEqual(fs, { deny: [{ path: '~/d' }], denyRead: ['~/r', ...more], denyWrite: ['~/w', ...more] });
     // Told as a block only when there was one.
     assert.equal(leftOutLine(leftOut), `sandbox.filesystem.ask (settings.json${more.length ? ', passed on as a block' : ''})`);
-    assert.deepEqual(block({ ask, deny: null, allowRead: ['/srv'] })[0], { allowRead: ['/srv'], ...(more.length ? { denyRead: more, denyWrite: more } : {}) });
+    assert.deepEqual(block({ ask, deny: null })[0], more.length ? { denyRead: more, denyWrite: more } : {});
   }
   // A wrong value beside it does not cost its blocks.
   const r = carry({ model: 'opus', sandbox: { filesystem: { ask: '~/a', denyRead: 1, denyWrite: [1, '~/w'] } } }, undefined);
   assert.deepEqual(r.settings, { sandbox: { filesystem: { denyRead: ['~/a'], denyWrite: ['~/w', '~/a'] } } });
+});
+
+test('beside an entry of ask without a path, allowRead and allowWrite are not passed on, as Claude Code uses neither', () => {
+  const W = { path: '~/p', access: 'write' };
+  // `true`: there is such an entry. All from `get_settings`.
+  const rows = [
+    ...[null, 1, true, {}, { path: 1 }, { reason: '~/a' }, { plain: 1 }, [1], [null], [[]], ['~/p', 1], [W, { path: [] }], ['~/p', { reason: 'x' }]].map((ask) => [ask, true]),
+    ...['~/p', '', [], [''], W, [W], [{ file: '~/p' }], [{ '~/k': 1 }], [{ path: ['~/p', 1] }], [['~/p', {}]]].map((ask) => [ask, false]),
+  ];
+  for (const [ask, unused] of rows) {
+    for (const key of ['allowRead', 'allowWrite']) {
+      for (const value of [['/srv'], '/srv', 1, null, [1], { path: '/srv' }]) {
+        const file = { model: 'opus', permissions: { allow: ['A'], deny: ['D'] }, sandbox: { filesystem: { ask, [key]: value } } };
+        for (const [name, r] of [['settings.json', carry(file, undefined)], ['settings.local.json', carry(undefined, file)]]) {
+          const why = JSON.stringify([ask, key, value]);
+          const fits = Array.isArray(value) && value[0] === '/srv';
+          // A wrong one costs the file either way: a Claude Code that doesn't know `ask` refuses it.
+          assert.deepEqual(r.settings.permissions, fits ? file.permissions : { deny: ['D'] }, why);
+          assert.deepEqual(r.settings.sandbox?.filesystem?.[key], !unused && fits ? ['/srv'] : undefined, why);
+          assert.equal(r.leftOut.some((l) => l.wrongType), !fits, why);
+          assert.equal(r.leftOut.some((l) => l.file === name && l.key === `sandbox.filesystem.${key}`), unused || !fits, 'told in the log');
+        }
+      }
+    }
+  }
+  // Only the file's own, and without an `ask` nothing changes.
+  const other = { sandbox: { filesystem: { allowRead: ['/other'] } } };
+  assert.deepEqual(carry({ sandbox: { filesystem: { ask: 1, allowRead: ['/srv'] } } }, other).settings, other);
+});
+
+test('a masked credential Claude Code refuses costs its file, and the same fields beside deny do not', () => {
+  // The field that is wrong, or none when it is how they go together. All from `get_settings`.
+  const both = [
+    ...['', 'a', '(?:a)', '\\(a\\)', '[(]a[)]', '(?<!a)', '(', ')', '*(a)', '[z-a](a)', 1, null].map((extract) => ['extract', { extract }]),
+    ...[1, null].flatMap((v) => [['onExtractNoMatch', { onExtractNoMatch: v }], ['decode', { decode: v }]]),
+    ...['a', null, [], [''], ['a', 1]].map((maskClaims) => ['maskClaims', { decode: 'jwt', maskClaims }]),
+    ['', { maskClaims: ['a'] }],
+  ];
+  const wrong = {
+    files: [...both, ...[1, null].map((maskDuplicates) => ['maskDuplicates', { maskDuplicates }]), ...['a/', '/'].map((path) => ['path', { path }])],
+    envVars: [...both, ['', { decode: 'jwt', extract: '(a)' }], ...['deny', 'error'].map((onExtractNoMatch) => ['', { decode: 'jwt', onExtractNoMatch }])],
+  };
+  const fine = [{}, ...['(a)', '(?<n>a)', 'a|()', '(a)\\2', '(a+)+$'].map((extract) => ({ extract })), { onExtractNoMatch: 'deny' }, { decode: 'jwt' }, { decode: 'jwt', onExtractNoMatch: 'warn' }, { decode: 'jwt', maskClaims: ['a'] }];
+  const right = {
+    files: [...fine, { maskDuplicates: true }, { decode: 'jwt', extract: '(a)', onExtractNoMatch: 'deny', maskClaims: ['a'] }],
+    // Nobody looks at it there.
+    envVars: [...fine, { maskDuplicates: 1 }],
+  };
+  const deny = { permissions: { deny: ['D'] } };
+  const file = (list, entry) => ({ model: 'opus', ...deny, sandbox: { credentials: { [list]: [entry] } } });
+  for (const [list, name] of [['files', { path: 'a' }], ['envVars', { name: 'A' }]]) {
+    const key = `sandbox.credentials.${list}`;
+    for (const [field, more] of wrong[list]) {
+      for (const [at, want, r] of inEither(file(list, { ...name, mode: 'mask', ...more }), deny)) {
+        assert.deepEqual(r.settings, want, JSON.stringify(more));
+        assert.deepEqual(r.leftOut.filter((l) => l.wrongType), [{ file: at, key: field ? `${key}.${field}` : key, wrongType: 'file' }], JSON.stringify(more));
+      }
+      const hidden = { ...name, mode: 'deny', ...more };
+      assert.equal(carry(file(list, hidden), undefined).settings.model, 'opus', JSON.stringify(hidden));
+    }
+    for (const more of [...right[list], { decode: 'new' }, { onExtractNoMatch: 'new' }]) {
+      const r = carry(file(list, { ...name, mode: 'mask', ...more }), undefined);
+      assert.deepEqual([r.settings.model, r.settings.sandbox], ['opus', { credentials: { [list]: [] } }], JSON.stringify(more));
+      assert.deepEqual(r.leftOut.filter((l) => l.wrongType), []);
+    }
+  }
+});
+
+test('a pattern of a masked credential is read but never run', () => {
+  // Run on any text, this one would go on for 10^12 steps.
+  const extract = '(?:(?:(?:(a?){999}){999}){999}){999}';
+  const start = Date.now();
+  carry({ sandbox: { credentials: { envVars: [{ name: 'A', mode: 'mask', extract }] } } }, undefined);
+  assert.ok(Date.now() - start < 5000);
 });
 
 test('an entry of ask that Claude Code finds wrong blocks reading and writing for every path in it, as there', () => {
@@ -859,10 +933,15 @@ test('a wrong value inside a key that is never passed on is found, and a new wor
     ['sandbox.credentials.awsPairs', [{ ...pair, sessionTokenVar: 'A' }]], ['sandbox.credentials.awsPairs', [pair, pair]], ['sandbox.credentials.awsPairs', [{ ...pair, accessKeyIdVar: 'a b' }]],
     ['sshConfigs', [{ id: 'a', name: 'b' }]], ['sshConfigs', [{ id: 'a', name: 'b', sshHost: 'c', sshPort: 1.5 }]], ['allowedChannelPlugins', ['p@m']], ['desktopSessionCleanupPeriodDays', -1],
     ['strictKnownMarketplaces', ['a/b']], ['strictKnownMarketplaces', [{ source: 'github' }]], ['strictKnownMarketplaces', [{ source: 'url', url: 'x' }]], ['blockedMarketplaces', [{ source: 1 }]],
+    ...['@a..b/c', '@a../b', 'a..b'].flatMap((name) => [['blockedMarketplaces', [{ source: 'npm', package: name }]], ['strictKnownMarketplaces', plugins({ source: 'npm', package: name })]]),
+    ...['http:x', 'https:/x', 'http:///x', 'http:\\\\x', 'ftp://x'].flatMap((registry) => [['blockedMarketplaces', [{ source: 'npm', package: 'a', registry }]], ['strictKnownMarketplaces', plugins({ source: 'npm', package: 'a', registry })]]),
+    ...['inline', 'Inline', 'BUILTIN', 'Skills-Dir', 'a..b', '.'].map((name) => ['blockedMarketplaces', [{ source: 'settings', name, plugins: [] }]]),
     ['blockedMarketplaces', [{ source: 'npm', package: 'a b' }]], ['blockedMarketplaces', plugins('./x')], ['blockedMarketplaces', plugins({ source: 'github', repo: 'a/b', sha: 'x' })], ['blockedMarketplaces', plugins({ source: 'archive', url: 'http://example.com/a.zip' })],
   ];
   const taken = [
     ['autoMode', { allow: ['x'], other: 1 }], ['pluginConfigs', { a: { options: { b: ['x'], c: 1, d: true }, mcpServers: { s: { e: 'x' } } } }], ['sandbox.credentials.awsPairs', [pair, { accessKeyIdVar: 'C', secretAccessKeyVar: 'D' }]],
+    ...['@a.b/c', '@a./b', 'a.b', 'a.'].map((name) => ['blockedMarketplaces', [{ source: 'npm', package: name }]]), ...['http://x', 'HTTPS://x', ' http://x', 'http:\n//x'].map((registry) => ['blockedMarketplaces', [{ source: 'npm', package: 'a', registry }]]),
+    ...['inline-x', 'x-inline', '\u017fkills-dir', 'a.b'].map((name) => ['blockedMarketplaces', [{ source: 'settings', name, plugins: [] }]]),
     ['strictKnownMarketplaces', null], ['strictKnownMarketplaces', [{ source: 'github', repo: 'a/*' }, { source: 'skills-dir' }]], ['blockedMarketplaces', plugins({ source: 'npm', package: '@a/b' })], ['blockedMarketplaces', [{ source: 'pluginDirectory' }]],
     // A word it doesn't have.
     ['sandbox.credentials.preset', 'new'], ['strictKnownMarketplaces', [{ source: 'new' }]], ['strictKnownMarketplaces', [{ source: 'pluginDirectory' }]],
