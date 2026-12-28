@@ -356,21 +356,34 @@ export function chatArgs(
 }
 
 /**
- * Why a Claude Code session id cannot be typed into a terminal, or undefined when it can. The id is the log's file name
+ * What is wrong with a session id that cannot go on a command line, for either tool, or undefined when it can: what the
+ * id has, and the rule it breaks. `cli`: the tool that would read it, as the message names it. The two checks that use
+ * it (unsafeClaudeSessionId, unsafeCopilotSessionId) say where the id comes from.
+ */
+export function unsafeSessionIdReason(sessionId: string, cli: string): { has: string; rule: string } | undefined {
+  if (!/^[\w.-]+$/.test(sessionId)) {
+    return { has: 'has characters a shell could run as a command', rule: 'Only letters, digits, "_", "-" and "." are allowed.' };
+  }
+  return sessionId.startsWith('-') ? { has: `starts with "-", which ${cli} would read as an option`, rule: 'An id cannot start with "-".' } : undefined;
+}
+
+/**
+ * Why a Claude Code session id cannot go on a command line, or undefined when it can. The id is the log's file name
  * under projects/<folder>/, and Resume types `<claudeCommand> --resume <id>` into the terminal's shell (Copy Resume
  * Command puts the same line on the clipboard). A log named `x&calc.jsonl` would run calc, so anything beyond letters,
- * digits, `_`, `-` and `.` is refused before a terminal starts, the same rule as unsafeCopilotSessionId. Claude Code
- * names its logs with UUIDs, so a real id always passes. Chat here passes the id as an argument with no shell.
+ * digits, `_`, `-` and `.` is refused before anything starts, the same rule as unsafeCopilotSessionId. So is an id that
+ * starts with `-`, with or without a shell (Chat here has none): `--resume` takes an optional value, so Claude Code
+ * 2.1.357 reads `--resume --version` as two options (SA-587). Claude Code names its logs with UUIDs, so a real id
+ * always passes.
  */
 export function unsafeClaudeSessionId(sessionId: string): string | undefined {
-  if (/^[\w.-]+$/.test(sessionId)) {
-    return undefined;
-  }
+  const why = unsafeSessionIdReason(sessionId, 'Claude Code');
   return (
-    `This Claude Code session's id, ${JSON.stringify(sessionId)}, has characters a shell could run as a command, ` +
-    `so it is not put on a command line and no terminal is started. Only letters, digits, "_", "-" and "." are ` +
-    `allowed. The id is the name of the session's log file under Claude Code's projects folder, which Claude Code ` +
-    `names with a UUID, so something else made or renamed it.`
+    why &&
+    `This Claude Code session's id, ${JSON.stringify(sessionId)}, ${why.has}, ` +
+      `so it is not put on a command line and Claude Code is not started. ${why.rule} The id is the name of the ` +
+      `session's log file under Claude Code's projects folder, which Claude Code names with a UUID, so something else ` +
+      `made or renamed it.`
   );
 }
 
@@ -3853,6 +3866,11 @@ export class ClaudeChat implements SessionChat {
   }
 
   private start(): boolean {
+    const unsafe = this.sessionId === undefined ? undefined : unsafeClaudeSessionId(this.sessionId);
+    if (unsafe) {
+      this.failStart(unsafe, false);
+      return false;
+    }
     const where = this.opts.launch();
     if ('error' in where) {
       this.failStart(where.error, false);

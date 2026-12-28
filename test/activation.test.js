@@ -2100,7 +2100,7 @@ test('a Claude Code session id a shell could act on is refused by Resume, Copy R
     assert.ok(last('state').groups.flatMap((g) => g.sessions).some((c) => c.id === `claude:${BAD}`), 'the session is listed');
     const copied = [];
     vscode.env.clipboard.writeText = async (t) => copied.push(t);
-    const refused = /id, "bad-0002&echo-injected", has characters a shell could run as a command, so it is not put on a command line and no terminal is started/;
+    const refused = /id, "bad-0002&echo-injected", has characters a shell could run as a command, so it is not put on a command line and Claude Code is not started/;
 
     // A plain id still resumes and copies as before.
     await state.commands['claudeSessions.resume']({ sessionKey: 'claude:good-0001' });
@@ -2128,6 +2128,91 @@ test('a Claude Code session id a shell could act on is refused by Resume, Copy R
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a session id that starts with a dash is listed and opens, but nothing starts on it, for both tools (SA-587)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-dash-id-'));
+  const projectsDir = path.join(root, 'claude');
+  const copilotDir = path.join(root, 'copilot');
+  const demo = path.join(root, 'demo');
+  const BAD = '--sa587-as-id';
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const started = [];
+  cp.spawn = (exe, args, opts) => {
+    if (args.some((a) => String(a).includes(BAD))) {
+      started.push(args);
+    }
+    return realSpawn(exe, args, opts);
+  };
+  try {
+    fs.mkdirSync(demo, { recursive: true });
+    const at = '2026-11-19T09:00:00.000Z';
+    writeSession(path.join(projectsDir, 'C--work-demo'), BAD, [{ type: 'user', message: { content: 'A log named like an option' }, cwd: demo, timestamp: at }]);
+    const dir = path.join(copilotDir, 'session-state', BAD);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'workspace.yaml'), `id: ${BAD}\ncwd: ${demo}\n`);
+    writeSession(dir, 'events', [
+      { type: 'session.start', data: { sessionId: BAD, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd: demo } }, id: 'e-1', timestamp: at },
+      { type: 'user.message', data: { content: 'A folder named like an option' }, id: 'e-2', timestamp: at },
+    ]);
+    // Not just written, or Chat here would first ask whether the session is open somewhere else.
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(path.join(projectsDir, 'C--work-demo', `${BAD}.jsonl`), old, old);
+    fs.utimesSync(path.join(dir, 'events.jsonl'), old, old);
+    const state = {
+      projectsDir,
+      // Node stands in for both tools: were one started, it would run and exit at once.
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), closeTranscriptOnResume: false, claudeCommand: process.execPath, copilotCommand: process.execPath },
+      providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [],
+    };
+    const { vscode, last } = await activateWithSidebar(state);
+    const copied = [];
+    vscode.env.clipboard.writeText = async (t) => copied.push(t);
+    for (const [source, target, tool, text] of [
+      ['claude', 'claude', 'Claude Code', 'A log named like an option'],
+      ['copilot-cli', 'copilot-cli', 'Copilot CLI', 'A folder named like an option'],
+    ]) {
+      const sessionKey = `${source}:${BAD}`;
+      const refused = new RegExp(`id, "${BAD}", starts with "-", which ${tool} would read as an option, so it is not put on a command line and ${tool} is not started`);
+      const refusedOnce = (what) => {
+        assert.equal(state.errors.length, 1, `${what}: ${JSON.stringify(state.errors)}`);
+        assert.match(state.errors.pop(), refused, what);
+        assert.equal(state.terminals.length, 0, `${what} started a terminal`);
+      };
+      assert.ok(last('state').groups.flatMap((g) => g.sessions).some((c) => c.id === sessionKey), 'the session is listed');
+      await state.commands['claudeSessions.openTranscript']({ sessionKey });
+      const panel = state.panels[state.panels.length - 1];
+      assert.ok(panel.webview.html.includes(text), 'the transcript opens');
+      assert.deepEqual(state.errors, []);
+
+      await state.commands['claudeSessions.resume']({ sessionKey });
+      refusedOnce('Resume');
+      await state.commands['claudeSessions.copyResumeCommand']({ sessionKey });
+      refusedOnce('Copy Resume Command');
+      assert.deepEqual(copied, []);
+      await panel.onMessage({ command: 'chatToTerminal' });
+      refusedOnce('Continue in terminal');
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'send', text: 'Carry on', target, mode: 'same' });
+      await waitFor(() => state.panelPosts.some((m) => m.type === 'sent' || m.type === 'sendFailed'), 'the page to hear sent or sendFailed');
+      assert.ok(state.panelPosts.some((m) => m.type === 'sendFailed'), 'the message was not given back to the box');
+      refusedOnce('Send');
+
+      // Chat here says so in the tab.
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text: 'Carry on' });
+      const live = () => state.panelPosts.filter((m) => m.type === 'chatLive').map((m) => m.html).join('').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+      await waitFor(() => refused.test(live()), 'the refusal in the tab');
+      assert.deepEqual(state.errors, []);
+      assert.equal(state.terminals.length, 0);
+    }
+    assert.deepEqual(started, [], 'the id reached a command line');
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+  } finally {
+    cp.spawn = realSpawn;
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
