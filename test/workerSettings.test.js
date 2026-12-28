@@ -376,6 +376,61 @@ test('fast mode is passed on only as off, from either file', () => {
   assert.deepEqual(overreach({ fastMode: false }, undefined, undefined, o), []);
 });
 
+test("a value that holds from any file isn't undone by the repo's other file (SA-617)", () => {
+  const strict = [
+    ['enableArtifact', false],
+    ...['disableArtifact', 'disableClaudeAiConnectors', 'disableRemoteControl', 'disableWorkflows', 'isolatePeerMachines'].map((k) => [k, true]),
+    ...['permissions.blockReadsOutsideWorkingDirectories', 'permissions.blockWritesOutsideWorkingDirectories'].map((k) => [k, true]),
+  ];
+  for (const [key, value] of strict) {
+    const file = (v) => key.split('.').reduceRight((inner, k) => ({ [k]: inner }), v);
+    // Claude Code takes `null` for the ones at the top.
+    for (const other of [!value, ...(key.includes('.') ? [] : [null])]) {
+      for (const o of [{}, { trusted: false }, { localIsOwn: false }, { terminal: true }]) {
+        assert.deepEqual(carry(file(value), file(other), o), { settings: file(value), leftOut: [{ file: 'settings.local.json', key }] }, key);
+        assert.deepEqual(carry(file(other), file(value), o), { settings: file(value), leftOut: [{ file: 'settings.json', key }] }, key);
+        assert.deepEqual(carry(file(value), file(value), o), { settings: file(value), leftOut: [] }, key);
+        // By itself it says nothing, and leaves no empty `permissions`.
+        assert.equal(carry(file(other), undefined, o).settings, undefined, key);
+        assert.equal(carry(undefined, file(other), o).settings, undefined, key);
+      }
+    }
+    // Nothing of a file Claude Code refuses applies in the repo either.
+    assert.equal(carry({ ...file(value), cleanupPeriodDays: 'x' }, file(!value)).settings, undefined, key);
+  }
+  // The two names of the one tool, one in each file.
+  assert.deepEqual(carry({ disableArtifact: true }, { enableArtifact: true }).settings, { disableArtifact: true });
+  assert.deepEqual(carry({ enableArtifact: false }, { disableArtifact: false }).settings, { enableArtifact: false });
+});
+
+test('the lowest effort cap of both files reaches the worker, for each model too (SA-617)', () => {
+  const both = (a, b, want, o) => {
+    assert.deepEqual(carry(a, b, o), { settings: want, leftOut: [] });
+    assert.deepEqual(carry(b, a, o).settings, want);
+  };
+  const cap = (maxEffortLevel) => ({ maxEffortLevel });
+  const models = (modelSettings, top) => ({ ...(top ? cap(top) : {}), modelSettings });
+  both(cap('low'), cap('max'), cap('low'));
+  both(cap('high'), cap('xhigh'), cap('high'), { trusted: false, localIsOwn: false });
+  both(cap('medium'), { model: 'opus' }, { ...cap('medium'), model: 'opus' });
+  // Not a level: it caps nothing.
+  both(cap('medium'), cap('none'), cap('medium'));
+  assert.deepEqual(carry(cap('newer'), undefined).settings, cap('newer'), 'passed as it is');
+  both(models({ m: cap('low') }), models({ m: cap('high') }), models({ m: cap('low') }));
+  both(models({ m: cap('low') }), models({ m: cap('none') }), models({ m: cap('low') }));
+  // A model's cap replaces the top-level one of its own file, not of the other.
+  both(cap('low'), models({ m: cap('high') }), models({ m: cap('low') }, 'low'));
+  both(models({ m: cap('max') }, 'low'), { model: 'opus' }, { ...models({ m: cap('max') }, 'low'), model: 'opus' });
+  both(models({ m: cap('max') }, 'low'), cap('medium'), models({ m: cap('medium') }, 'low'));
+  both(models({ m: cap('max') }, 'low'), models({ m: cap('high') }, 'medium'), models({ m: cap('high') }, 'low'));
+  // The rest of a model's entry stays, and one without a cap gets none.
+  both(models({ m: { ...cap('high'), effortLevel: 'high' }, n: { effortLevel: 'low' } }), cap('medium'), models({ m: { ...cap('medium'), effortLevel: 'high' }, n: { effortLevel: 'low' } }, 'medium'));
+  // The same model by two names.
+  both(models({ opus: cap('high') }, 'low'), models({ OPUS: cap('max') }), models({ opus: cap('high'), OPUS: cap('high') }, 'low'));
+  // Odd shapes, which Claude Code takes or leaves out by itself.
+  both(models({ m: 'x', constructor: cap('max') }), cap('low'), models({ m: 'x', constructor: cap('low') }, 'low'));
+});
+
 test('sandbox paths to deny reach the worker, beside denyRead and denyWrite', () => {
   const deny = ['~/D', { path: '~/W', access: 'write' }];
   for (const more of [{}, { denyRead: ['~/r'] }, { denyWrite: ['~/w'] }, { denyRead: ['~/r'], denyWrite: ['~/w'] }]) {
@@ -849,7 +904,7 @@ test('every key that can be passed on has a shape, and a file with all of them i
   const every = Object.fromEntries(Object.entries(SHAPES).map(([k, v]) => [k, fine(v)]));
   assert.equal(fitted(every, (m) => assert.fail(m.key)), every, 'the shapes take their own values');
   // What the other rules would take out or rewrite.
-  for (const k of ['autoContinueAtUsageLimit', 'bashEditDiffEnabled', 'remoteControlAtStartup', 'fastMode']) every[k] = false;
+  for (const k of ['autoContinueAtUsageLimit', 'bashEditDiffEnabled', 'remoteControlAtStartup', 'fastMode', 'enableArtifact']) every[k] = false;
   every.sandbox.allowUnsandboxedCommands = every.sandbox.allowNestedUserNamespaces = false;
   every.crossSessionInbound = 'refuse';
   every.forceLoginMethod = 'claudeai';
