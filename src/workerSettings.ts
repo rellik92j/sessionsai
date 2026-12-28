@@ -397,8 +397,10 @@ const NO_PATHS = ['access', 'reason', 'yesLasts'];
  * Only an entry with `access: "write"` that is right in every field blocks writing alone. For any other one Claude Code
  * blocks both, for every text in it, at any depth and whatever its name, and for a name with a `/` or `~` too. A list in
  * the list is such an entry as well. An entry with a field that isn't known here blocks both: a block only restricts.
+ *
+ * `unclear`: there is an entry without any text to block.
  */
-function askedPaths(ask: unknown): { denyRead: string[]; denyWrite: string[] } {
+function askedPaths(ask: unknown): { denyRead: string[]; denyWrite: string[]; unclear: boolean } {
   const texts = (v: unknown): string[] =>
     typeof v === 'string'
       ? [v]
@@ -415,7 +417,7 @@ function askedPaths(ask: unknown): { denyRead: string[]; denyWrite: string[] } {
     (e.yesLasts === undefined || e.yesLasts === 'session') &&
     Object.keys(e).every((k) => k === 'path' || NO_PATHS.includes(k));
   const entries: unknown[] = Array.isArray(ask) ? ask : [ask];
-  return { denyRead: entries.filter((e) => !writeOnly(e)).flatMap(texts), denyWrite: entries.flatMap(texts) };
+  return { denyRead: entries.filter((e) => !writeOnly(e)).flatMap(texts), denyWrite: entries.flatMap(texts), unclear: entries.some((e) => !texts(e).length) };
 }
 
 /**
@@ -429,10 +431,13 @@ function askedPaths(ask: unknown): { denyRead: string[]; denyWrite: string[] } {
  * text and `null` like that as `denyRead` too, but only when `ask` or `deny` has a path to add to it, and as `denyWrite` the same.
  * Else it refuses the file, so they are left for the check of their shape. In `deny` it always takes a list of texts for
  * one text, in the list or as a `path`.
+ *
+ * With an entry in `ask` that has no path, it uses neither `allowRead` nor `allowWrite`, so both go. It takes any value for them
+ * there, but 2.1.347, which doesn't know `ask`, refuses the file for a wrong one, so such a one is left for the check of its shape.
  */
-function plainFilesystem(fs: unknown): { fs: unknown; asked: boolean } {
+function plainFilesystem(fs: unknown): { fs: unknown; asked: boolean; unused: string[] } {
   if (!isObject(fs)) {
-    return { fs, asked: false };
+    return { fs, asked: false, unused: [] };
   }
   const { ask, ...others } = fs;
   if (Object.hasOwn(fs, 'ask')) {
@@ -461,6 +466,8 @@ function plainFilesystem(fs: unknown): { fs: unknown; asked: boolean } {
     return { denyRead, denyWrite };
   };
   const asks = askedPaths(ask);
+  const unused = Object.hasOwn(fs, 'ask') && asks.unclear ? ['allowRead', 'allowWrite'].filter((k) => Array.isArray(others[k]) && (others[k] as unknown[]).every((t) => typeof t === 'string')) : [];
+  unused.forEach((k) => delete others[k]);
   const denies = denied(Array.isArray(others.deny) ? others.deny : []);
   for (const key of ['denyRead', 'denyWrite'] as const) {
     if (asks[key].length || denies[key].length) {
@@ -479,7 +486,7 @@ function plainFilesystem(fs: unknown): { fs: unknown; asked: boolean } {
   if (Array.isArray(others.deny)) {
     others.deny = (others.deny as unknown[]).flatMap((e) => (isTexts(e) ? e : isObject(e) && isTexts(e.path) ? e.path.map((p) => ({ ...e, path: p })) : [e]));
   }
-  return { fs: isDeepStrictEqual(others, fs) ? fs : others, asked: !!asks.denyWrite.length };
+  return { fs: isDeepStrictEqual(others, fs) ? fs : others, asked: !!asks.denyWrite.length, unused };
 }
 
 /** A key JSON can hold as any other, but that sets an object's prototype when it is assigned. No setting has the name. */
@@ -567,10 +574,11 @@ function filtered(file: SettingsFileName, input: Json, own: boolean, o: CarryInp
   };
 
   out = changed(out, ['sandbox', 'filesystem'], (v) => {
-    const { fs, asked } = plainFilesystem(v);
+    const { fs, asked, unused } = plainFilesystem(v);
     if (isObject(v) && Object.hasOwn(v, 'ask')) {
       gone('sandbox.filesystem.ask', false, asked);
     }
+    unused.forEach((k) => gone(`sandbox.filesystem.${k}`));
     return fs;
   });
   // Before anything is left out: a value that isn't passed on still makes Claude Code refuse the file.

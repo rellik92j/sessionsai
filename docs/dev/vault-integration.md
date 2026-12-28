@@ -648,10 +648,15 @@ What is left:
 
 - A type that a newer Claude Code no longer accepts, or a field of a hook that the table doesn't know, can still cost a worker
   everything, without a word, until the table is changed. `onFailure` was such a field.
-- A worker gets the allow rules, `env` and mode of a file Claude Code refuses for a wrong field of a masked credential, for a key
-  in neither table, such as `quietHours`, or for some names and addresses in lists of marketplaces; and it doesn't get them of a
-  file with any other value as `allowRead` or `allowWrite` beside an `ask` without a path, which Claude Code takes. No ask or deny
-  rule, hook or block is lost by it, and a repo gains nothing that a valid file wouldn't give it (SA-632).
+- In three odd cases a worker gets the allow rules, `env` and mode of a file Claude Code refuses. They stay so on purpose (SA-632): no ask
+  or deny rule, hook or block is lost by them, and a repo gains nothing that a valid file wouldn't give it.
+  - **A wrong type for a key in neither table**, such as `quietHours`, `autoUploadSessions` or `sandbox.network.allowLocalPorts`. The
+    key itself is never passed. The tables follow the settings reference, and these aren't in it (looked up 2026-12-27).
+    There is no list of them to follow, and each release can add some. When the reference gets one, it goes in a table like any other.
+  - **The address of an `archive` source in `blockedMarketplaces` or `strictKnownMarketplaces`.** Claude Code refuses hosts that
+    are the machine itself, link-local or a cloud's metadata, also written as a number or inside an IPv6 address (run). Which
+    ones is its own list, which can grow, and a copy would never be known to be complete. The two keys are never passed.
+  - **A word the table doesn't have**, as in the table above. That goes for `decode` and `onExtractNoMatch` of a masked credential too.
 
 **What is not known is not passed.** A top-level key, and a key anywhere inside `permissions` or `sandbox`, is passed only when
 Claude Code's settings reference says a repo's file may set it, wholly or in part. Three keys without an entry there are passed
@@ -730,6 +735,14 @@ Run with Claude Code 2.1.357 on Windows on 2026-12-25 (`initialize` and `get_set
 - **`denyRead` and `denyWrite` as one text or `null`** count as a list of one, or none, only when `ask` or `deny` has a path to add to
   that list: an entry with `access: "write"` adds to `denyWrite` only, and an `ask` without a path, such as `null` or `[]`, to
   neither. Else Claude Code refuses the file (run on 2.1.354 and 2.1.357). `plainFilesystem` does the same.
+- **`allowRead` and `allowWrite` beside an entry of `ask` without a path**, such as `null`, `[1]` or `["~/a", {}]`, but not `[]`: Claude Code
+  uses neither (SA-632, run on 2.1.354 and 2.1.357, the same from a repo's file), so `plainFilesystem` leaves out both. It also takes any
+  value for them there, but a wrong one still costs a worker the file's allow rules, `env` and mode. That stays so on purpose: 2.1.347
+  doesn't know `ask` and refuses such a file, and a worker there must not get more of it than a session in the repo.
+- **Masked credentials** are never passed, but Claude Code refuses the file for a wrong one, so all their fields have a shape (SA-632,
+  run): `extract` is a regular expression with a group in it, `maskClaims` a list with a text in each entry, and only beside
+  `decode`. A masked file can't end in `/`, and a variable with `decode` can't have `extract`, or `onExtractNoMatch` other than
+  `warn`. Beside `mode: "deny"` it looks at none of these. The pattern is a repo's, so it is only compiled, never run on a text.
 - **Marketplaces.** The docs name only examples of the headers dropped from a repo's inline plugin entries, so the ones that
   sign in are listed instead. A `headersHelper` of a repo's file runs without credential variables, one of `--settings` with
   them, so none is passed. `additionalMarketplaces` is passed as `extraKnownMarketplaces`: with one name in each file, both would
