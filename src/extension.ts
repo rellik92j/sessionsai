@@ -188,9 +188,10 @@ function copyableResumeCommand(session: SessionInfo): string {
 }
 
 /**
- * True, after saying why, when the session is a CLI one (Claude Code or Copilot CLI) whose id must not be typed into a
- * shell (see unsafeClaudeSessionId and unsafeCopilotSessionId). Resume, Send to it in a terminal and Copy Resume Command
- * all put the id on a command line. VS Code chats have no command line, so they are never refused.
+ * True, after saying why, when the session is a CLI one (Claude Code or Copilot CLI) whose id must not go on a
+ * command line (see unsafeClaudeSessionId and unsafeCopilotSessionId). Resume, Continue in terminal, Send to it in a
+ * terminal and Copy Resume Command all put the id on one; Chat here makes the same check where it starts a process. VS
+ * Code chats have no command line, so they are never refused.
  */
 function refusesUnsafeId(session: SessionInfo): boolean {
   const source = sourceOf(session);

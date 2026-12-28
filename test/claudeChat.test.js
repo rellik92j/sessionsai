@@ -348,7 +348,47 @@ test('a session id a shell could act on is refused before it is typed into a ter
   for (const id of ['a&calc', 'a|more', 'a"b', 'a b', '%PATH%', 'a^b', 'a<b', 'a>b', 'a;b', 'a$(b)', 'a`b`', "a'b", 'a\nb', '', 'é']) {
     assert.match(unsafeClaudeSessionId(id), /This Claude Code session's id, .*, has characters a shell could run as a command/s, `${JSON.stringify(id)} is refused`);
   }
-  assert.match(unsafeClaudeSessionId('x&calc'), /id, "x&calc", has .* no terminal is started\. .* log file under Claude Code's projects folder/);
+  assert.match(unsafeClaudeSessionId('x&calc'), /id, "x&calc", has .* Claude Code is not started\. .* log file under Claude Code's projects folder/);
+});
+
+test('a session id that starts with a dash is refused, as Claude Code would read it as an option (SA-587)', () => {
+  for (const id of ['-', '-p', '--version', '--sa587-as-id', '-c0c0c0c0-0000-4000-8000-000000000001']) {
+    assert.match(
+      unsafeClaudeSessionId(id),
+      /^This Claude Code session's id, "-.*", starts with "-", which Claude Code would read as an option, so it is not put on a command line and Claude Code is not started\. An id cannot start with "-"\. .* log file/,
+      `${id} is refused`,
+    );
+  }
+  // One that has both faults is refused for the shell characters, which matter more.
+  assert.match(unsafeClaudeSessionId('--x&calc'), /has characters a shell could run as a command/);
+});
+
+test('Chat here does not start on a session whose id is refused: nothing runs, the message goes back, and the tab says why (SA-587)', async () => {
+  for (const [sessionId, why] of [['--sa587-as-id', /^This Claude Code session's id, "--sa587-as-id", starts with "-"/], ['x&calc', /^This Claude Code session's id, "x&calc", has characters a shell/]]) {
+    let launched = 0;
+    const { chat, spawns, unsent } = makeChat({
+      sessionId,
+      launch: () => {
+        launched++;
+        return { exe: 'claude' };
+      },
+    });
+    chat.send('hello');
+    await tick();
+    const notices = () => chat.live.pieces.filter((p) => p.kind === 'notice');
+    assert.deepEqual(unsent, ['hello']);
+    assert.equal(notices().length, 1);
+    assert.equal(notices()[0].tone, 'error');
+    assert.match(notices()[0].text, why);
+    assert.ok(!chat.status.busy && !chat.active);
+    // The two starts that send no message: Remote Control, and a rewind.
+    chat.setRemoteControl(true);
+    assert.equal(await chat.readyForRewind(), false);
+    assert.equal(spawns.length, 0, 'a process started');
+    assert.equal(launched, 0, 'it is refused before claude is even looked for');
+    assert.ok(notices().every((n) => why.test(n.text)));
+    await chat.end(50);
+  }
 });
 
 test('a turn streams in, a tool request is denied with the neutral message (decline-prompts mode), and the result ends it', () => {
