@@ -4,6 +4,35 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.6.104](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.104) - 2026-12-27 (preview)
+
+GitHub Copilot CLI can now ask you before it edits a file or runs a command in Chat here, and a vault item's description can be edited as formatted text. If you use **Start a Worker**, update to this version: some of a repo's `deny` and `ask` rules did nothing in a worker's worktree.
+
+### Added
+- **Approval cards for Copilot CLI in Chat here.** In the new **Ask me** mode, Copilot reads files in the session's folder without asking. For anything else, such as a file edit, a shell command or a web address, a card shows what it wants to do, with **Allow**, **Deny** and **Deny with note…**, and where they apply **Allow for this session** and **View diff**. The cards have been tested with a stand-in for Copilot CLI, not yet with the real one in a VS Code window. (#560)
+- **Edit an item's description as formatted text.** **Edit** in the Description section of an item's panel opens an editor with buttons for bold, headings, lists, links and more, and the usual keys. The **Markdown** button goes over to the text itself and back, and your choice is remembered. The file stays plain Markdown, and only the lines you change are changed in it. A description the formatted editor would change or can't show, such as one with a table or a nested list, opens as Markdown and says why. (#573, #575)
+
+### Changed
+- **Copilot CLI tabs in Chat here start in Ask me**, where they used to start in **Read only**, which declines everything else without asking. The other modes are still in the permission button's list. If Copilot CLI has to run one process per message, it can't ask, so the chat goes to **Read only** and says so. (#560)
+- **Allow edits and Allow all tools check every file a Copilot CLI edit names**, not only the first. An edit that also touches a file outside the session's folder, or names one in a way SessionsAI can't read, is now declined. (#560, #579)
+- **The questions before a newer vault value is replaced start on the safe answer**: **Keep Draft**, **Keep Text** or **Leave It**. A Space or Enter you were still typing could choose **Overwrite**. (#583)
+- **The question before a vault with no `PROTOCOL.md` is given to sessions starts on Not Now**, which gives nothing and asks again at the next start. A stray key could choose **Use It**, which is remembered. (#584)
+- **An item's History says more.** It names the first label added to a list and the last one removed, says what changed in a long file, and gives the reason when the history can't be read. (#572)
+
+### Fixed
+- **A repo's `Read(/…)` and `Edit(/…)` rules apply in a worker's worktree.** A `deny` rule such as `Read(/secrets/**)` blocked nothing there, and an `ask` rule never asked. They still don't apply in a worktree on a network path. (#574)
+- **One wrong value in a repo's settings file no longer costs a worker its rules and hooks.** A value of the wrong type in one file took away the `ask` and `deny` rules and hooks of both, or kept the worker from starting. Now the worker keeps them, gets nothing else from that file, as in the repo itself, and the message that it started names the file and the key. (#571, #581)
+- **What one of a repo's settings files turns off stays off for a worker**, such as `enableArtifact: false`, whatever the other file says. If both set `maxEffortLevel`, the lower one counts. (#578)
+- **A worker starts only on the item you clicked.** If the vault folder changed after the item was shown, a worker could start on another vault's item with the same key. Now nothing starts, and a message says so. (#585)
+- **One session no longer runs in two places** when you start it twice at nearly the same time, such as **Resume** with **Wait for the Reply** and then a message in the tab. The two could write to the same log. (#570)
+- **A message typed in the preview tab goes to its own session**, even if you open another session before it is sent. (#570)
+- **A vault field that an agent changes again while SessionsAI asks about it** is asked about again. Your answer used to replace the second change without telling you. (#586)
+- **Text you type while a summary or description is being saved is kept.** The editor stays open and says that the last part isn't saved yet. Saving a text you didn't change no longer writes anything. (#575)
+- **Links in an item's panel open once**, and only `http`, `https` and `mailto` links open. They opened twice, and VS Code opened other kinds too. The same rule now holds for links in the HANDOFF in a transcript's **Session details**. (#577, #580)
+- **Copilot CLI edits in a folder on a network share or in WSL**, opened from Windows, are matched to their files, so **Allow edits** no longer declines one that is inside the folder. (#579)
+- **A session whose id starts with a dash isn't started.** Claude Code or Copilot CLI would read the id as an option. It needs a log or folder that something else made or renamed; its transcript still opens. (#582)
+- **A long path in the chat's red error box wraps**, where it was cut off and made the page scroll sideways. (#576)
+
 ## [0.6.103](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.103) - 2026-12-25 (preview)
 
 If you use **Start a Worker**, update to this version: a repo's settings files could give a worker more than they can give a session in the repo itself, such as skipping permission prompts. SessionsAI can also add agents to a repo now, and you can put the cards in the vault's tab in your own order.
