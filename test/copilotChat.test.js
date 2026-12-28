@@ -571,6 +571,20 @@ test('a session id a shell could act on is refused: nothing starts, the message 
   assert.ok(!chat.status.busy && !chat.active);
 });
 
+test('a session id that starts with a dash is refused, in Chat here too (SA-587)', () => {
+  const refused = /^This GitHub Copilot CLI session's id, "-.*", starts with "-", which Copilot CLI would read as an option, so it is not put on a command line and Copilot CLI is not started\. An id cannot start with "-"\. .* session-state folder/;
+  for (const id of ['-', '-p', '--version', '--sa587-as-id', '-c0c0c0c0-0000-4000-8000-000000000001']) {
+    assert.match(unsafeCopilotSessionId(id), refused, `${id} is refused`);
+  }
+  assert.match(unsafeCopilotSessionId('--x&calc'), /has characters a shell could run as a command/);
+  const { chat, spawns, unsent } = makeChat({ sessionId: '--sa587-as-id' });
+  chat.send('hello');
+  assert.equal(spawns.length, 0, 'no process starts');
+  assert.deepEqual(unsent, ['hello']);
+  assert.match(chat.live.pieces.find((p) => p.kind === 'notice').text, refused);
+  assert.ok(!chat.status.busy && !chat.active);
+});
+
 // ---------- a new session (SA-336) ----------
 
 const NEW_ID = 'c0c0c0c0-0000-4000-8000-0000000000a1';

@@ -15,7 +15,7 @@
 import { randomUUID } from 'crypto';
 import * as path from 'path';
 import { AutoOnlyState, autoOnlyHolds, toolHint } from './sessionParser';
-import { AllowScope, ChatChild, ChatMessage, ChatStatus, CopilotCard, ExecutableSpec, LiveChat, LivePiece, PermissionPiece, SessionChat } from './claudeChat';
+import { AllowScope, ChatChild, ChatMessage, ChatStatus, CopilotCard, ExecutableSpec, LiveChat, LivePiece, PermissionPiece, SessionChat, unsafeSessionIdReason } from './claudeChat';
 import { GROUP_KILL_GRACE_MS } from './copilotProcess';
 import { isAgentMessage, isHiddenSkillMessage, refusesModel } from './copilotCliParser';
 import {
@@ -401,17 +401,18 @@ function capSessionName(name: string): string {
  * Why a Copilot CLI session id cannot go on a command line, or undefined when it can. The id is the session's folder
  * name under session-state (a UUID when Copilot CLI made it), and it goes onto a shell's command line unquoted: cmd.exe
  * for a .cmd shim in Chat here, the terminal's shell for Resume. A folder named `x&calc` would run calc, so anything
- * beyond letters, digits, `_`, `-` and `.` is refused before a process starts.
+ * beyond letters, digits, `_`, `-` and `.` is refused before a process starts. So is an id that starts with `-`:
+ * `--resume` takes an optional value, so Copilot CLI 1.0.123 reads the id after it as an option of its own (SA-587).
+ * Chat here's `--resume=<id>` would not be, but the rule is one for every start.
  */
 export function unsafeCopilotSessionId(sessionId: string): string | undefined {
-  if (/^[\w.-]+$/.test(sessionId)) {
-    return undefined;
-  }
+  const why = unsafeSessionIdReason(sessionId, 'Copilot CLI');
   return (
-    `This GitHub Copilot CLI session's id, ${JSON.stringify(sessionId)}, has characters a shell could run as a command, ` +
-    `so it is not put on a command line and Copilot CLI is not started. Only letters, digits, "_", "-" and "." are ` +
-    `allowed. The id is the session's folder name under Copilot's session-state folder, which Copilot CLI names with a ` +
-    `UUID, so something else made or renamed it.`
+    why &&
+    `This GitHub Copilot CLI session's id, ${JSON.stringify(sessionId)}, ${why.has}, ` +
+      `so it is not put on a command line and Copilot CLI is not started. ${why.rule} The id is the session's folder ` +
+      `name under Copilot's session-state folder, which Copilot CLI names with a UUID, so something else made or ` +
+      `renamed it.`
   );
 }
 
