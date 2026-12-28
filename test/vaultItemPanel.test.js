@@ -670,6 +670,69 @@ test('a priority or an assignee another writer changed while it was being chosen
   }
 });
 
+// `mine` is what the user chose or typed. `q` is the question about `v`, which another writer put there; `again` for a further one.
+const textSave = (field, type) => ({
+  field, start: 'First', mine: 'My draft', msg: { type, text: 'My draft', base: 'First' }, values: ['Second', 'Third', 'Fourth'], keep: 'Keep Draft',
+  q: (_v, again) => `SA-1's ${field} changed on disk${again ? ' again while you were being asked about it' : ' while you were editing it'}.`,
+});
+const TEXT_SAVES = [textSave('summary', 'saveSummary'), textSave('description', 'saveDescription')];
+for (const { field, start, mine, msg, pick, values, keep, q, elsewhere } of [
+  {
+    field: 'priority', start: 'medium', mine: 'high', msg: { type: 'pickPriority' }, pick: row((r) => r.priority === 'high'), values: ['low', 'lowest', 'highest'], keep: 'Leave It',
+    q: (v) => `SA-1's priority changed to ${v[0].toUpperCase()}${v.slice(1)} while you were choosing. Set it to High anyway?`,
+  },
+  {
+    field: 'assignee', start: null, mine: 'a-synthetic-agent', msg: { type: 'pickAssignee' }, pick: row((r) => r.value === 'other'), values: ['second-agent', null, 'fourth-agent'], keep: 'Leave It',
+    q: (v) => `SA-1's assignee changed to ${v ?? 'nobody'} while you were choosing. Assign it to a-synthetic-agent anyway?`,
+  },
+  ...TEXT_SAVES,
+  ...TEXT_SAVES.map((e) => ({
+    ...e,
+    msg: { ...e.msg, root: 'elsewhere' },
+    elsewhere: true,
+    q: (v, again) => (again ? e.q(v, true) : `This ${e.field} was started for SA-1 in another vault, elsewhere.`),
+  })),
+]) {
+  test(`the ${field}${elsewhere ? ', saved from another vault,' : ''} that changes again while its question is open is asked about again, and is saved when it does not (SA-591)`, async () => {
+    const s = await setup();
+    try {
+      const p = await s.open();
+      deafen(s.host);
+      const change = (patch) => byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', patch));
+      const [second, third, fourth] = values;
+      for (const { what, during, answers, about, outcome, left } of [
+        { what: 'not again', during: [], answers: [1], about: [second], outcome: 'saved', left: mine },
+        { what: 'another field', during: [{ category: 'ui' }], answers: [1], about: [second], outcome: 'saved', left: mine },
+        { what: 'again, kept', during: [{ [field]: third }], answers: [1, 0], about: [second, third], outcome: 'cancelled', left: third },
+        { what: 'twice more, replaced', during: [{ [field]: third }, { [field]: fourth }], answers: [1, 1, 1], about: [second, third, fourth], outcome: 'saved', left: mine },
+        { what: 'to what the user chose', during: [{ [field]: mine }], answers: [1], about: [second], outcome: pick ? 'cancelled' : 'saved', left: mine },
+      ]) {
+        await change({ [field]: start, category: 'data' });
+        await s.host.snapshot();
+        const asked = [];
+        if (!pick) await change({ [field]: second });
+        ui.pick = async (rows) => (await change({ [field]: second }), pick(rows));
+        ui.input = 'a-synthetic-agent';
+        ui.confirm = async (_action, m, buttons) => {
+          const n = asked.push(m) - 1;
+          assert.equal(buttons[0], keep, `${what}: the first button writes nothing`);
+          if (during[n]) await change(during[n]);
+          return buttons[answers[n] ?? 0];
+        };
+        assert.equal(await edited(p, msg), outcome, `${what}: ${ui.warnings}`);
+        assert.deepEqual(asked, about.map((v, i) => q(v, i > 0)), what);
+        const item = await s.onDisk();
+        assert.equal(item[field] ?? null, left, what);
+        assert.equal(item.category, what === 'another field' ? 'ui' : 'data', `${what}: the other field is as it was left`);
+      }
+      assert.deepEqual(ui.warnings, []);
+    } finally {
+      ui.confirm = ui.input = undefined;
+      await s.host.dispose();
+    }
+  });
+}
+
 for (const [how, leave] of [
   ['hidden', (p) => p.hide()],
   ['closed', (p) => p.close()],
@@ -780,20 +843,22 @@ test('no edit is written over an item that could not be read again after the cho
     const high = row((r) => r.priority === 'high');
     const someone = row((r) => r.value === 'other');
     const change = (patch) => byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', patch));
-    for (const { what, msg, pick, meanwhile, asks } of [
+    for (const { what, msg, pick, start, meanwhile, asks } of [
       // It fails while the picker is open.
       ...EDITS.filter((e) => e.pick).map((e) => ({ what: e.msg.type, ...e })),
       // It fails while a question is open.
+      { what: 'assignee, Reassign?', msg: { type: 'pickAssignee' }, pick: someone, start: { assignee: 'another-agent' }, asks: /^another-agent holds SA-1\. Reassign it to a-synthetic-agent\?$/ },
       { what: 'priority, asked about', msg: { type: 'pickPriority' }, pick: high, meanwhile: { priority: 'low' }, asks: true },
       { what: 'assignee, asked about', msg: { type: 'pickAssignee' }, pick: someone, meanwhile: { assignee: 'another-agent' }, asks: true },
       { what: 'summary, asked about', msg: { type: 'saveSummary', text: 'Renamed', base: 'An older summary' }, asks: true },
       { what: 'description, asked about', msg: { type: 'saveDescription', text: 'New text', base: 'An older text' }, asks: true },
       { what: 'comment, asked about', msg: { type: 'addComment', body: 'A synthetic comment', root: 'another vault' }, asks: true },
     ]) {
-      await change({ priority: 'medium', assignee: null, labels: ['old'] });
+      await change({ priority: 'medium', assignee: null, labels: ['old'], ...start });
       await s.host.snapshot();
       ui.warnings.length = p.posts.length = 0;
       let before;
+      const asked = [];
       const fail = () => {
         disk.on();
         before = itemFile(s.root);
@@ -808,10 +873,12 @@ test('no edit is written over an item that could not be read again after the cho
         }
         return pick(rows);
       };
-      ui.confirm = (action) => (fail(), action);
+      ui.confirm = (action, m) => (asked.push(m), fail(), action);
       p.send(msg);
       const result = () => p.posts.find((m) => m.type === 'editResult');
       await waitFor(result, `${what} to be answered`);
+      assert.equal(asked.length, asks ? 1 : 0, `${what}: ${asked}`);
+      if (asks instanceof RegExp) assert.match(asked[0], asks);
       assert.ok(disk.off(), `${what}: the folder was looked at after the choice`);
       assert.equal(itemFile(s.root), before, `${what}: the file is as the other writer left it`);
       assert.equal(result().outcome, 'failed', what);
@@ -887,12 +954,12 @@ function deafen(host) {
   }
 }
 
-/** Sends `type` from the page and returns how the edit ended. */
-async function edited(p, type) {
+/** Sends `msg`, or a message of that type, from the page and returns how the edit ended. */
+async function edited(p, msg) {
   const n = p.posts.length;
-  p.send({ type });
+  p.send(typeof msg === 'string' ? { type: msg } : msg);
   const result = () => p.posts.slice(n).find((m) => m.type === 'editResult');
-  await waitFor(result, `${type} to be answered`);
+  await waitFor(result, `${msg.type ?? msg} to be answered`);
   return result().outcome;
 }
 

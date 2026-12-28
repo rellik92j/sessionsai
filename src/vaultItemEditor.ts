@@ -406,11 +406,16 @@ export class ItemEdit {
     }
     await this.chosen();
     // Compared with the item on disk, not with the one the picker opened from: the one marked current may not be.
-    const now = (await this.current()).item;
-    if (now.priority === picked.priority) {
-      return CANCELLED;
+    let now = (await this.current()).item;
+    for (let known = item.priority; now.priority !== known && now.priority !== picked.priority; ) {
+      known = now.priority;
+      const agreed = await this.confirm(`${this.key}'s priority changed to ${cap(known)} while you were choosing. Set it to ${cap(picked.priority)} anyway?`, 'Set Anyway', 'Leave It');
+      if (!agreed) {
+        return CANCELLED;
+      }
+      now = agreed;
     }
-    if (now.priority !== item.priority && !(await this.confirm(`${this.key}'s priority changed to ${cap(now.priority)} while you were choosing. Set it to ${cap(picked.priority)} anyway?`, 'Set Anyway', 'Leave It'))) {
+    if (now.priority === picked.priority) {
       return CANCELLED;
     }
     return { outcome: 'saved', item: await this.write(() => this.deps.host.updateItem(this.key, { priority: picked.priority })) };
@@ -465,12 +470,16 @@ export class ItemEdit {
     if (base && next !== base && !(await this.ask(`${base} holds ${this.key}. ${next ? `Reassign it to ${next}` : 'Unassign it'}?`, next ? 'Reassign' : 'Unassign'))) {
       return CANCELLED;
     }
-    const now = (await this.current()).item;
-    const nowAssignee = now.assignee || null;
-    if (nowAssignee === next) {
-      return CANCELLED;
+    let now = (await this.current()).item.assignee || null;
+    for (let known = base; now !== known && now !== next; ) {
+      known = now;
+      const agreed = await this.confirm(`${this.key}'s assignee changed to ${known ?? 'nobody'} while you were choosing. ${next ? `Assign it to ${next}` : 'Unassign it'} anyway?`, 'Change Anyway', 'Leave It');
+      if (!agreed) {
+        return CANCELLED;
+      }
+      now = agreed.assignee || null;
     }
-    if (nowAssignee !== base && !(await this.confirm(`${this.key}'s assignee changed to ${nowAssignee ?? 'nobody'} while you were choosing. ${next ? `Assign it to ${next}` : 'Unassign it'} anyway?`, 'Change Anyway', 'Leave It'))) {
+    if (now === next) {
       return CANCELLED;
     }
     return { outcome: 'saved', item: await this.write(() => this.deps.host.updateItem(this.key, { assignee: next })) };
@@ -545,14 +554,11 @@ export class ItemEdit {
    * A question whose answer is followed by the write, see `ask()`: `action` writes over what the user has not seen, or in
    * a vault they may not expect, and `keep` is the button that does not. The item is read again once it is agreed to,
    * since the question can have been open for any time: an item gone or unreadable by now is refused before the write is
-   * queued.
+   * queued. Returns the item as it was read then, or undefined when it was not agreed to. The caller compares the field it
+   * is about to write with the value it asked about, and asks again while they differ (SA-591).
    */
-  async confirm(message: string, action: string, keep: string, detail?: string): Promise<boolean> {
-    if (!(await this.ask(message, action, detail, keep))) {
-      return false;
-    }
-    await this.current();
-    return true;
+  async confirm(message: string, action: string, keep: string, detail?: string): Promise<Item | undefined> {
+    return (await this.ask(message, action, detail, keep)) ? (await this.current()).item : undefined;
   }
 
   /**

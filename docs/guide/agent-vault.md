@@ -376,6 +376,7 @@ The vault belongs to the agents, and they may write to an item while you edit it
 - If the item's status changes while the status list is open, nothing is written, and the list opens again with the moves from the new status.
 - If the priority or assignee changes while you choose, you are asked before it is replaced. **Leave It** keeps the newer value.
 - If the summary or description changes while you edit it, your draft stays, and the new text on disk is shown under the editor. **Save** then asks before it overwrites the new text: **Keep Draft** writes nothing and leaves your draft open, and **Overwrite** replaces the new text with yours. **Keep Draft** has the keyboard, so a key you are still typing can't overwrite anything. If you changed nothing yourself, **Save** writes nothing.
+- If the priority, assignee, summary or description changes once more while its question is open, you are asked again.
 - An agent's change arriving while you type never clears what you have typed. A draft also survives switching to another tab and back.
 - If you type on while your summary or description is still being saved, the editor stays open with all of your text, and says that the last part is not saved yet. **Save** again to add it.
 
