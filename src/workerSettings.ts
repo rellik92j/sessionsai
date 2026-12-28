@@ -2,7 +2,7 @@ import { readFileSync } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { isDeepStrictEqual } from 'util';
-import { parseSettings } from './claudeSettings';
+import { canonicalModel, EFFORT_LEVELS, effortAbove, parseSettings } from './claudeSettings';
 import { launchFolder } from './launchFolder';
 import { mergeSettings } from './vaultWorker';
 import { fitted, Misfit } from './workerSettingsShapes';
@@ -87,6 +87,7 @@ export interface CarryInput {
 /** Whether a repo's file may set this value; without one, it may set none. */
 type Keep = (value: unknown) => boolean;
 const isFalse: Keep = (v) => v === false;
+const isTrue: Keep = (v) => v === true;
 
 /**
  * Keys a repo's file can set as it likes: the reference gives them the Scope `Any file`. The ones it can set only in part
@@ -97,15 +98,15 @@ const A_REPOS = [
   '$schema', 'advisorModel', 'agent', 'agentPushNotifEnabled', 'allowedHttpHookUrls', 'allowedMcpServers', 'alwaysThinkingEnabled',
   'attribution', 'autoCompactEnabled', 'autoCompactWindow', 'autoMemoryEnabled', 'autoScrollEnabled', 'autoUpdatesChannel',
   'availableModels', 'awaySummaryEnabled', 'bashOutputMaxChars', 'claudeMdExcludes', 'cleanupPeriodDays', 'companyAnnouncements',
-  'defaultShell', 'deniedMcpServers', 'disableAgentView', 'disableAllHooks', 'disableArtifact', 'disableAutoMode', 'disableBundledSkills',
-  'disableClaudeAiConnectors', 'disableDeepLinkRegistration', 'disabledMcpjsonServers', 'disableRemoteControl',
-  'disableSkillShellExecution', 'disableWorkflows', 'editorMode', 'effortLevel', 'emojiCompletionEnabled', 'enableArtifact',
+  'defaultShell', 'deniedMcpServers', 'disableAgentView', 'disableAllHooks', 'disableAutoMode', 'disableBundledSkills',
+  'disableDeepLinkRegistration', 'disabledMcpjsonServers',
+  'disableSkillShellExecution', 'editorMode', 'effortLevel', 'emojiCompletionEnabled',
   'enabledPlugins', 'enableWorkflows', 'enforceAvailableModels', 'fallbackModel', 'fastModePerSessionOptIn',
   'feedbackSurveyRate', 'fileCheckpointingEnabled', 'fileSuggestion', 'forceLoginOrgUUID', 'hooks', 'httpHookAllowedEnvVars',
-  'idleCompaction', 'includeCoAuthoredBy', 'includeGitInstructions', 'inputNeededNotifEnabled', 'isolatePeerMachines',
+  'idleCompaction', 'includeCoAuthoredBy', 'includeGitInstructions', 'inputNeededNotifEnabled',
   'keybindingFlavor', 'language', 'maxEffortLevel', 'maxProseWidth', 'minimumVersion', 'model', 'modelOverrides', 'modelSettings',
-  'outputStyle', 'permissions', 'permissions.ask', 'permissions.blockReadsOutsideWorkingDirectories',
-  'permissions.blockWritesOutsideWorkingDirectories', 'permissions.deny', 'permissions.disableAutoMode',
+  'outputStyle', 'permissions', 'permissions.ask',
+  'permissions.deny', 'permissions.disableAutoMode',
   'permissions.disableBypassPermissionsMode', 'plansDirectory', 'precomputeCompactionEnabled', 'preferredNotifChannel',
   'prefersReducedMotion', 'promptCacheTtl', 'promptSuggestionEnabled', 'prUrlTemplate', 'remote', 'respectGitignore',
   'respondToBashCommands', 'sandbox', 'sandbox.autoAllowBashIfSandboxed', 'sandbox.credentials', 'sandbox.credentials.envVars',
@@ -186,6 +187,16 @@ const SOME_VALUES: ReadonlyArray<[string, Keep]> = [
   ['remote.defaultEnvironmentId', (v) => typeof v === 'string' && !v.startsWith('ccpool_')],
   // `gateway` counts as unset in a repo's file.
   ['forceLoginMethod', (v) => v === 'claudeai' || v === 'console'],
+  // This value holds from any file, whatever a higher one says, and the other one is the same as none (SA-617). In the one JSON
+  // passed on, the other file's would replace it.
+  ['enableArtifact', isFalse],
+  ['disableArtifact', isTrue],
+  ['disableClaudeAiConnectors', isTrue],
+  ['disableRemoteControl', isTrue],
+  ['disableWorkflows', isTrue],
+  ['isolatePeerMachines', isTrue],
+  ['permissions.blockReadsOutsideWorkingDirectories', isTrue],
+  ['permissions.blockWritesOutsideWorkingDirectories', isTrue],
 ];
 
 /** `User, local, or managed`: not for a file the repo supplies. The last is not in the reference (run). */
@@ -679,6 +690,41 @@ function at(settings: Json | undefined, key: string): unknown {
   return key.split('.').reduce<unknown>((v, k) => (isObject(v) && Object.hasOwn(v, k) ? v[k] : undefined), settings);
 }
 
+const CAP = 'maxEffortLevel';
+
+/**
+ * `merged`, the two `files` as one, with the effort caps they have together (SA-617). Claude Code applies the lowest of all
+ * files' caps, and a model's own cap in `modelSettings` replaces the top-level one of its own file only. In one JSON the local file's
+ * would replace the other's, and a model's cap from one file the top-level one from the other.
+ */
+function withLowestCaps(merged: Json | undefined, files: ReadonlyArray<Json | undefined>): Json | undefined {
+  if (!merged) {
+    return merged;
+  }
+  const capOf = (from: unknown) => {
+    const cap = isObject(from) && Object.hasOwn(from, CAP) ? from[CAP] : undefined;
+    return typeof cap === 'string' && EFFORT_LEVELS.includes(cap) ? cap : undefined;
+  };
+  const lowest = (caps: Array<string | undefined>) => caps.reduce((a, b) => (a === undefined || (b !== undefined && effortAbove(a, b)) ? b : a), undefined);
+  const capped = (value: Json, cap: string | undefined): Json => (cap === undefined || value[CAP] === cap ? value : { ...value, [CAP]: cap });
+  // One model can have two names, such as `opus` and `claude-opus-5-5`.
+  const model = (name: string) => canonicalModel(name) ?? name;
+  const modelCap = (file: Json | undefined, name: string) =>
+    lowest(isObject(file?.modelSettings) ? Object.entries(file.modelSettings).filter(([n]) => model(n) === model(name)).map(([, v]) => capOf(v)) : []);
+  const models = changed(merged, ['modelSettings'], (all) =>
+    isObject(all)
+      ? Object.fromEntries(
+          Object.entries(all).map(([name, v]) => {
+            // A model with no cap of its own has the top-level one.
+            const own = files.map((f) => modelCap(f, name));
+            return [name, isObject(v) && own.some((cap) => cap !== undefined) ? capped(v, lowest(own.map((cap, i) => cap ?? capOf(files[i])))) : v];
+          }),
+        )
+      : all,
+  );
+  return capped(models, lowest(files.map(capOf)));
+}
+
 /**
  * The last check: the keys of `passed`, the JSON for `--settings`, that hold more than the rules above allow. It looks
  * only at the result, not at how it came about. `local` is what is passed on of `settings.local.json`, and `localMode`
@@ -801,7 +847,7 @@ export function carriedSettings(o: CarryInput): Carried {
   const theirs = isObject(local?.[MARKETPLACES]) ? local[MARKETPLACES] : {};
   shared &&= changed(shared, [MARKETPLACES], (v) => (isObject(v) && Object.keys(v).some((n) => Object.hasOwn(theirs, n)) ? Object.fromEntries(Object.entries(v).filter(([n]) => !Object.hasOwn(theirs, n))) : v));
   const asPassed = (v: Json | undefined) => v && (JSON.parse(JSON.stringify(v)) as Json);
-  const passed = asPassed(mergeSettings(shared, local));
+  const passed = asPassed(withLowestCaps(mergeSettings(shared, local), [shared, local]));
   const stopped = passed ? overreach(passed, asPassed(local), localMode, o) : [];
   if (!stopped.length) {
     return { settings: passed, leftOut, ...(unrooted ? { unrooted } : {}) };

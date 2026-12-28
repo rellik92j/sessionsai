@@ -699,6 +699,22 @@ Run with Claude Code 2.1.357 on Windows on 2026-12-25 (`initialize` and `get_set
   here process has `fast_mode_disabled_reason: "sdk_opt_in_required"` and the model stays; with `--settings` that reason is
   gone and the model changes. `true` in the user's own settings doesn't turn it on there either (run). By the docs, not run,
   Claude Code in a terminal takes a repo's `true`; a worker doesn't get it there either.
+- **Values that hold from any file** (SA-617, from the docs only: seeing what Claude Code does needs a login). For a few keys a lower file's stricter value
+  holds against a higher file's. One JSON has room for one value, so there the local file's would replace it. The list is "Exceptions to managed settings
+  precedence" on the settings page, plus `disableWorkflows`, whose rule is under `enableWorkflows` in the reference (every entry read 2026-12-27):
+
+  | Key | What holds | In `workerSettings.ts` |
+  |---|---|---|
+  | `enableArtifact` | `false` | Only that is passed (`SOME_VALUES`): the other value is the same as none |
+  | `disableArtifact`, `disableClaudeAiConnectors`, `disableRemoteControl`, `disableWorkflows`, `isolatePeerMachines`, `permissions.blockReadsOutsideWorkingDirectories`, `permissions.blockWritesOutsideWorkingDirectories` | `true` | The same |
+  | `maxEffortLevel`, at the top and per model in `modelSettings` | The lowest | `withLowestCaps`. A model's own cap replaces the top-level one of its own file only |
+  | `remoteControlAtStartup`, `crossSessionInbound` | `false`; the stricter | Only `false` and `refuse` were passed already |
+  | `useAutoModeDuringPlan`, `syncClaudeAiSkills`, `syncClaudeAiPlugins` | `false` | Nothing to do: only the user's own local file can set them |
+  | `permissions.denyInsteadOfPrompting`, `autoMode.classifyAllShell` | `true` | Never passed: not a repo's to set |
+
+  `disableAllHooks`, `disableAgentView`, `disableBundledSkills`, `disableSkillShellExecution` and `enableWorkflows` have no such rule between files in the
+  docs, so the local file's value wins, as for any other key. `forceLoginMethod: "claudeai"` in any file also hides the keyless Console sign-in; with
+  `console` in the local file a worker doesn't get that. It is only about signing in.
 - **`sandbox.filesystem.deny`** is in no docs page, but Claude Code adds its entries to `denyRead` and `denyWrite`, beside the ones
   already there, from a repo's file and from `--settings` alike (run, `get_settings`). An entry can be `{ path, access }`, where
   `access: "write"` makes it a `denyWrite` only. It is passed as it is, since it can only block. 2.1.354 and 2.1.357 were seen
