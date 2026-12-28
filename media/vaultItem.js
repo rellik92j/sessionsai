@@ -1042,8 +1042,11 @@
   app.addEventListener('click', (e) => {
     const a = e.target.closest('a[href]');
     if (a) {
-      // Every link in rendered markdown goes through the host's URL rule; the webview never follows one itself.
+      // Every link in rendered markdown goes through the host's URL rule; the webview never follows one itself. VS Code's
+      // own script around the page would open it too, by its own rule and whatever the page did with it, so the click
+      // goes no further than here.
       e.preventDefault();
+      e.stopPropagation();
       vscode.postMessage({ type: 'openHref', href: a.getAttribute('href') });
       return;
     }
