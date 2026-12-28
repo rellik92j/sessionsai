@@ -390,7 +390,7 @@ test('text started in one vault goes to another only when the user agrees, and i
     await waitFor(() => p.posts.some((m) => m.state?.root === other), 'the other vault\'s state');
 
     const send = async (msg, answer) => {
-      ui.confirm = (action, m) => (asked.push([m, action]), answer ? action : undefined);
+      ui.confirm = (action, m, buttons) => (asked.push([m, action, buttons[0]]), answer ? action : undefined);
       asked.length = 0;
       const n = p.posts.length;
       p.send(msg);
@@ -398,11 +398,11 @@ test('text started in one vault goes to another only when the user agrees, and i
       return p.posts.slice(n).find((m) => m.type === 'editResult').outcome;
     };
     const first = itemFile(s.root);
-    for (const [msg, action, saved] of [
-      [{ type: 'addComment', body: 'A synthetic comment' }, 'Add Here', /A synthetic comment/],
+    for (const [msg, action, keep, saved] of [
+      [{ type: 'addComment', body: 'A synthetic comment' }, 'Add Here', 'Keep Text', /A synthetic comment/],
       // Each starts from the text both vaults have, so "changed on disk" alone would not ask.
-      [{ type: 'saveSummary', text: 'Renamed', base: 'Synthetic item' }, 'Overwrite', /^summary: Renamed$/m],
-      [{ type: 'saveDescription', text: 'New text', base: '' }, 'Overwrite', /New text/],
+      [{ type: 'saveSummary', text: 'Renamed', base: 'Synthetic item' }, 'Overwrite', 'Keep Draft', /^summary: Renamed$/m],
+      [{ type: 'saveDescription', text: 'New text', base: '' }, 'Overwrite', 'Keep Draft', /New text/],
     ]) {
       const before = itemFile(other);
       assert.equal(await send(msg, false), 'cancelled', msg.type);
@@ -410,6 +410,7 @@ test('text started in one vault goes to another only when the user agrees, and i
       assert.equal(asked.length, 1);
       assert.ok(asked[0][0].includes(s.root), `${msg.type}: the question names the vault the text came from`);
       assert.equal(asked[0][1], action);
+      assert.equal(asked[0][2], keep, `${msg.type}: the first button, which has the keyboard, writes nothing (SA-639)`);
       assert.equal(await send(msg, true), 'saved', msg.type);
       assert.equal(asked.length, 1, `${msg.type}: one question`);
       assert.match(itemFile(other), saved);
@@ -443,6 +444,37 @@ test("a save's answer has the number the page gave it, and the vault it was for 
       assert.equal(answer().root, s.root);
     }
   } finally {
+    await s.host.dispose();
+  }
+});
+
+test('the button that has the keyboard when a save asks about a newer text keeps the draft (SA-639)', async () => {
+  const s = await setup();
+  try {
+    const p = await s.open();
+    await byAnotherWriter(s.root, (svc) => svc.updateItem('SA-1', { summary: 'Newer', description: 'Newer' }));
+    const newer = itemFile(s.root);
+    let asked;
+    for (const [type, press, outcome] of [
+      ['saveSummary', 0, 'cancelled'],
+      ['saveDescription', 0, 'cancelled'],
+      ['saveSummary', 1, 'saved'],
+      ['saveDescription', 1, 'saved'],
+    ]) {
+      asked = [];
+      ui.confirm = (_action, _m, buttons) => (asked.push(buttons), buttons[press]);
+      const n = p.posts.length;
+      p.send({ type, text: 'My draft', base: 'Older' });
+      const answer = () => p.posts.slice(n).find((m) => m.type === 'editResult');
+      await waitFor(answer, `${type} to be answered`);
+      assert.equal(answer().outcome, outcome, type);
+      assert.deepEqual(asked, [['Keep Draft', 'Overwrite']], type);
+      if (press === 0) assert.equal(itemFile(s.root), newer, `${type}: nothing is written`);
+    }
+    assert.match(itemFile(s.root), /^summary: My draft$/m);
+    assert.match(itemFile(s.root), /^My draft$/m);
+  } finally {
+    ui.confirm = undefined;
     await s.host.dispose();
   }
 });
@@ -562,7 +594,7 @@ test('a priority or an assignee another writer changed while it was being chosen
         await waitFor(() => s.host.item('SA-1').priority === 'medium' && !s.host.item('SA-1').assignee, 'the item to be as it began');
         ui.pick = lateThan(other, match);
         ui.input = 'a-synthetic-agent';
-        ui.confirm = (a, m) => (asked.push([a, m]), ui.ran.push(['question']), agree ? a : undefined);
+        ui.confirm = (a, m, buttons) => (asked.push([a, m, buttons]), ui.ran.push(['question']), agree ? a : undefined);
         steps();
         assert.equal(await send(type), agree ? 'saved' : 'cancelled', type);
         assert.equal(asked.length, 1, `${type}: one question`);
@@ -570,6 +602,7 @@ test('a priority or an assignee another writer changed while it was being chosen
         assert.deepEqual(steps(), [...shown, 'keyboard', 'question', 'keyboard'], `${type}: the panel takes the keyboard after the choice (SA-525) and after the question (SA-516)`);
         assert.equal(asked[0][0], action);
         assert.match(asked[0][1], question);
+        assert.deepEqual(asked[0][2], ['Leave It', action], `${type}: the first button, which has the keyboard, writes nothing (SA-639)`);
         assert.match(itemFile(s.root), agree ? saved : kept);
       }
     }

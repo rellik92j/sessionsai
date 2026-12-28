@@ -4,8 +4,8 @@ const Module = require('module');
 
 /**
  * What the vault's panels, tab and view use of VS Code. `ui.pick` answers a picker from its rows, `ui.input` is what a
- * box is given (or a function that says), and `ui.confirm` answers a modal question from its action; `ui.panels` are
- * the panels made, `ui.warnings` the warnings shown, and `ui.ran` the commands run, which `ui.run` can answer or
+ * box is given (or a function that says), and `ui.confirm` answers a modal question from its action, the last of its
+ * buttons (`ui.confirm(action, message, buttons)`); `ui.panels` are the panels made, `ui.warnings` the warnings shown, and `ui.ran` the commands run, which `ui.run` can answer or
  * refuse. `ui.quickPicks` are the quick picks built by hand, each driven through `type`, `move`, `enter` and `leave`.
  */
 function fakeVscode(ui) {
@@ -26,7 +26,7 @@ function fakeVscode(ui) {
       get state() {
         return { focused: !ui.elsewhere };
       },
-      showWarningMessage: async (m, opts, action) => (opts?.modal ? ui.confirm?.(action, m) : void ui.warnings.push(m)),
+      showWarningMessage: async (m, opts, ...buttons) => (opts?.modal ? ui.confirm?.(buttons.at(-1), m, buttons) : void ui.warnings.push(m)),
       showInformationMessage: async () => undefined,
       showInputBox: async () => (typeof ui.input === 'function' ? ui.input() : ui.input),
       showQuickPick: async (rows) => ui.pick?.(rows),

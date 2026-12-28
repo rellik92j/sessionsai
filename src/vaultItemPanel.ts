@@ -547,14 +547,14 @@ class ItemPanel {
     const from = typeof msg?.root === 'string' && msg.root ? `another vault, ${msg.root}` : 'another vault';
     const here = `The vault open now is ${edit.root}, where ${this.key} is "${item.summary}".`;
     return what === 'comment'
-      ? edit.confirm(`This comment was started for ${this.key} in ${from}.`, 'Add Here', `${here} Add Here adds the comment to that item, and it can't be removed afterwards. Cancel keeps your text in the panel.`)
-      : edit.confirm(`This ${what} was started for ${this.key} in ${from}.`, 'Overwrite', `${here} Overwrite replaces that item's ${what} with yours. Cancel keeps your draft open.`);
+      ? edit.confirm(`This comment was started for ${this.key} in ${from}.`, 'Add Here', 'Keep Text', `${here} Add Here adds the comment to that item, and it can't be removed afterwards. Keep Text leaves your text in the panel.`)
+      : edit.confirm(`This ${what} was started for ${this.key} in ${from}.`, 'Overwrite', 'Keep Draft', `${here} Overwrite replaces that item's ${what} with yours. Keep Draft leaves your draft open.`);
   }
 
   /**
    * A summary or description from the page. If the field changed on disk since the editor opened, or the draft was
-   * started in another vault, nothing is written without the user's Overwrite; Cancel keeps the draft in the page. A
-   * text nobody changed is not written, nor asked about: over a newer one, that would put the old one back.
+   * started in another vault, nothing is written without the user's Overwrite; Keep Draft and Cancel leave the draft in
+   * the page. A text nobody changed is not written, nor asked about: over a newer one, that would put the old one back.
    */
   private async saveText(edit: ItemEdit, msg: unknown): Promise<Outcome> {
     const save = parseTextSave(msg);
@@ -574,7 +574,7 @@ class ItemPanel {
       }
     } else if (unchangedSince(text, base)) {
       return SAVED;
-    } else if (!unchangedSince(base, onDisk) && !(await edit.confirm(`${this.key}'s ${field} changed on disk while you were editing it.`, 'Overwrite', 'Overwrite replaces it with yours. Cancel keeps your draft open, with the new text in the panel.'))) {
+    } else if (!unchangedSince(base, onDisk) && !(await edit.confirm(`${this.key}'s ${field} changed on disk while you were editing it.`, 'Overwrite', 'Keep Draft', 'Overwrite replaces it with yours. Keep Draft leaves your draft open, with the new text in the panel.'))) {
       return CANCELLED;
     }
     await edit.write(() => this.deps.host.updateItem(this.key, field === 'summary' ? { summary: text } : { description: text }));
