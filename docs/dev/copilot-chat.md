@@ -106,7 +106,8 @@ Windows: edits of an existing file (`test/fixtures/copilot-runtime/edit-rejected
 - **View diff** uses `fileEdits` (`{ before?: { path, content }, after?: { path, content } }` each: one side missing for a
   new or deleted file, two paths for a move). An edit of an existing file sends both sides (seen). With none, or one of a
   shape not known, there is no View diff, except of a new file whose `newFileContents` is there and which is the only
-  file named.
+  file named. There is none either when the diff names a file that `fileEdits` lacks, or names one in a way not
+  understood: the button could show fewer files than the write changes.
 - **The paths of a write.** `fileName` is one path of possibly several, so the folder check and the card use every path
   (`writeTargets`): `fileName`, both sides of each `fileEdits` entry, and the diff's headers (`src/diffPaths.ts`).
   Copilot CLI leaves `fileEdits` out when it has no complete text (a file that is not UTF-8, say), and then only the
@@ -115,10 +116,13 @@ Windows: edits of an existing file (`test/fixtures/copilot-runtime/edit-rejected
   has `create file mode`, `--- a/dev/null` and, between `+++ b/…` and the hunk, the line `copilot:whole-file-v1` (seen,
   with `fileEdits` and `newFileContents`). The other forms git writes are read too. On macOS and Linux `a/etc/x` may be
   `/etc/x` or `etc/x` in the session's folder: `placePaths` tells them apart by the paths the request itself names,
-  and where it can't, the path counts as not understood. When a file is named in a way not understood, Allow edits and
-  Allow all tools decline the write, and its card says so and shows what was sent. A hunk whose line counts are too large
-  can hide the next file's `---` and `+++` lines from this check; the card still shows them, with no Allow for this
-  session.
+  and where it can't, the path counts as not understood. How Copilot CLI spells a file on a network share or in WSL
+  (`\\server\share\…`, `\\wsl.localhost\…`) has not been seen. `placePaths` reads it with either kind of slash, and with one
+  or both of its first slashes lost behind `a/` when the diff spells a file the request names that way. Any other path
+  short of those slashes may be on another share, so it counts as not understood. When a file is named in a way not
+  understood, Allow edits and Allow all tools decline the write, and its card says so and shows what was sent. A hunk
+  whose line counts are too large can hide the next file's `---` and `+++` lines from this check; the card still shows them,
+  with no Allow for this session.
 - **Closing a card.** A mode picked while it waits answers it by that mode. Stop sends `session.abort`, then a bare
   `reject`. End chat rejects it with `ENDED_DENY_MESSAGE`, so the running turn can finish; a request after that is
   declined with `user-not-available`. A `permission.completed` for a waiting card closes it as answered elsewhere.
