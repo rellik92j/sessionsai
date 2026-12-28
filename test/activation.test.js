@@ -16895,7 +16895,7 @@ test('Resume Anyway is asked once when a message takes the session meanwhile (SA
   });
 });
 
-test('through a script, a Send that loses to another start says only that its message is on the clipboard, and leaves no file (SA-619)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+test('through a script, a Send that loses to another start says only that its message is on the clipboard, and leaves no file (SA-619)', { skip: process.platform !== 'win32' && 'Windows only' }, async (t) => {
   const { handShim } = require('./helpers/cmdShims');
   await withOrdinarySession('claude', async ({ f, state, vscode, session, gates, terminals, copied, reset }) => {
     const shim = path.join(f.root, 'claude.cmd');
@@ -16907,10 +16907,19 @@ test('through a script, a Send that loses to another start says only that its me
       return fs.existsSync(dir) ? fs.readdirSync(dir) : [];
     };
     const send = () => state.commands['claudeSessions.sendMessage'](session, text, 'claude', 'same', false);
+    const fsp = require('fs/promises');
+    const realMkdtemp = fsp.mkdtemp;
+    const made = [];
+    t.after(() => (fsp.mkdtemp = realMkdtemp));
+    fsp.mkdtemp = async (...args) => {
+      const dir = await realMkdtemp(...args);
+      made.push(dir);
+      return dir;
+    };
     gates.file.shut();
     const sent = send();
     await waitFor(() => gates.file.held === 1, 'Send to pass its checks');
-    assert.equal(written().length, 1);
+    assert.deepEqual(written(), [], 'the message is written only after the vault server is read (SA-556)');
     assert.deepEqual(state.infos, [], 'nothing is said of a file no session may read');
     const resumed = state.commands['claudeSessions.resume'](session);
     await waitFor(() => gates.file.held === 2, 'Resume to pass its checks');
@@ -16922,6 +16931,7 @@ test('through a script, a Send that loses to another start says only that its me
     assert.deepEqual(copied, [text]);
     assert.equal(state.infos.length, 1, state.infos.join('\n'));
     assert.match(state.infos[0], /Your message is on the clipboard/);
+    assert.equal(made.length, 1, 'the message was written');
     assert.deepEqual(written(), []);
     await reset();
 
