@@ -1,7 +1,7 @@
 // Which files a unified diff names (SA-390): a Copilot CLI write is judged by them when it sends no fileEdits.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { diffPaths, placePaths } = require('../out/diffPaths');
+const { diffPaths, pathKey, placePaths } = require('../out/diffPaths');
 
 const all = (paths) => ({ paths, complete: true, unread: false });
 const hunk = '@@ -1 +1 @@\n-a\n+b\n';
@@ -76,6 +76,47 @@ test('beside a relative fileName, a path that may be from a POSIX root is not pl
   assert.deepEqual(placePaths(['x.txt'], ['src/x.txt'], true), { paths: ['x.txt'], placed: false });
   assert.deepEqual(placePaths(['a.txt', 'etc/x'], ['a.txt'], false), { paths: ['a.txt', 'etc/x'], placed: true });
   assert.deepEqual(placePaths(['a.txt', 'old.txt'], ['C:\\w\\a.txt'], true), { paths: ['C:\\w\\a.txt', 'old.txt'], placed: true });
+});
+
+test('a network path is one file whatever its slashes and case; in WSL only the distribution has no case', () => {
+  assert.equal(pathKey('//Server/Share/W\\A.txt', false), pathKey('\\\\server\\share\\w\\a.txt', false));
+  assert.equal(pathKey('//WSL.localhost/ubuntu/home/A', false), pathKey('\\\\wsl.localhost\\Ubuntu\\home\\A', false));
+  assert.equal(pathKey('//wsl$/Ubuntu/home/A', false), pathKey('\\\\wsl$\\Ubuntu\\home\\A', false));
+  assert.notEqual(pathKey('//wsl.localhost/Ubuntu/home/A', false), pathKey('\\\\wsl.localhost\\Ubuntu\\home\\a', false));
+  assert.notEqual(pathKey('/server/share/a', false), pathKey('//server/share/a', false));
+  // On macOS and Linux // is the root, where case counts.
+  assert.notEqual(pathKey('//w/A', true), pathKey('//w/a', true));
+});
+
+test('a network path gets back the first slashes a/ hides, when the diff spells a known path so', () => {
+  const file = '\\\\server\\share\\w\\a.txt';
+  const place = (...names) => placePaths(names, [file], false);
+  assert.deepEqual(place('server/share/w/a.txt', 'Server\\other/x'), { paths: ['//server/share/w/a.txt', '//Server\\other/x'], placed: true });
+  assert.deepEqual(place('/server/share/w/a.txt', '/server/other/x'), { paths: ['//server/share/w/a.txt', '//server/other/x'], placed: true });
+  assert.deepEqual(place('a.txt'), { paths: [file], placed: true });
+  assert.deepEqual(place('W/A.txt'), { paths: [file], placed: true });
+});
+
+test('a path short of its first slashes is not placed beside a network path or whole ones, unless it is a known file', () => {
+  const file = '\\\\server\\share\\w\\a.txt';
+  for (const names of [
+    ['server/other/x'],
+    ['/server/other/x'],
+    ['a.txt', 'server/other/x'],
+    ['//server/share/w/a.txt', 'server/other/x'],
+    ['//server/share/w/a.txt', '/server/other/x'],
+    ['server/share/w/a.txt', '/server/other/x'],
+    ['/server/share/w/a.txt', 'server/other/x'],
+    // Too short, or with too many slashes, to be a file on a share.
+    ['server/share/w/a.txt', 'x'],
+    ['//server/share/w/a.txt', '//x'],
+    ['//server/share/w/a.txt', '///server/share/w/b.txt'],
+  ]) {
+    assert.equal(placePaths(names, [file], false).placed, false, names.join(' + '));
+  }
+  for (const names of [['C:/w/a.txt', 'server/other/x'], ['C:/w/a.txt', '/server/other/x'], ['server/other/x']]) {
+    assert.equal(placePaths(names, ['C:\\w\\a.txt'], false).placed, false, names.join(' + '));
+  }
 });
 
 test('what cannot be read is said, not left out', () => {

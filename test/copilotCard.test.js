@@ -67,6 +67,25 @@ test('a new file as Copilot CLI 1.0.123 asks for it shows no header, with View d
   }
 });
 
+test('a file on a network share is on its card once, with View diff, whichever of its first slashes the diff has', (t) => {
+  const real = Object.getOwnPropertyDescriptor(process, 'platform');
+  t.after(() => Object.defineProperty(process, 'platform', real));
+  Object.defineProperty(process, 'platform', { ...real, value: 'win32' });
+  const file = '\\\\server\\share\\proj\\a.txt';
+  const fileEdits = [{ before: { path: file, content: 'a' }, after: { path: file, content: 'b' } }];
+  for (const lead of ['//', '/', '']) {
+    const spelled = `${lead}server/share/proj/a.txt`;
+    const diff = `diff --git a/${spelled} b/${spelled}\n--- a/${spelled}\n+++ b/${spelled}\n@@ -1 +1 @@\n-a\n+b\n`;
+    const html = draw({ kind: 'write', fileName: file, diff, fileEdits });
+    assert.equal(html.split('class="perm-path"').length - 1, 1, html);
+    has(html, `<span>${file}</span>`, 'data-perm-diff');
+    lacks(html, 'does not understand');
+    const more = draw({ kind: 'write', fileName: file, diff: diff + diff.replace(/share/g, 'other'), fileEdits });
+    has(more, '<span>//server/other/proj/a.txt</span>');
+    lacks(more, 'data-perm-diff');
+  }
+});
+
 test('with good fileEdits, a diff that names one more file takes View diff away, and the card shows that file', () => {
   const a = { path: 'a.txt', content: 'a' };
   const ask = { kind: 'write', fileName: 'a.txt', diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n', fileEdits: [{ before: a, after: { ...a, content: 'b' } }] };

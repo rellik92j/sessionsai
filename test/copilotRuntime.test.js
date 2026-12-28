@@ -7,9 +7,10 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { FrameReader, frame, outsidePath, permissionAnswer, RUNTIME_ARGS, sessionApproval, wireAnswer } = require('../out/copilotRuntime');
+const { FrameReader, frame, outsidePath, permissionAnswer, RUNTIME_ARGS, sessionApproval, wireAnswer, writeTargets } = require('../out/copilotRuntime');
 const { CopilotChat, ABORT_WAIT_MS, KILL_WAIT_MS, RUNTIME_CLOSE_MS } = require('../out/copilotChat');
 
+const { copilotFiles } = require('../out/proposedEdit');
 const { COPILOT_DENY_FEEDBACK, ENDED_DENY_MESSAGE } = require('../out/denyMessages');
 
 const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-runtime', 'turn.json'), 'utf8'));
@@ -215,6 +216,92 @@ for (const [system, p, folder, elsewhere] of [
     }
   });
 }
+
+// How Copilot CLI spells a network path in a diff has not been seen, so each likely way is tried.
+const SPELLINGS = {
+  'forward slashes': (p) => p.replace(/\\/g, '/'),
+  'one slash lost': (p) => p.replace(/\\/g, '/').slice(1),
+  'both slashes lost': (p) => p.replace(/\\/g, '/').slice(2),
+  'as it is': (p) => p,
+  'mixed slashes': (p) => p.replace(/\\/g, '/').replace(/\/([^/]*)$/, '\\$1'),
+  'another case for the server': (p) => p.replace(/\\/g, '/').replace(/^\/\/[^/]*/, (server) => server.toUpperCase()),
+};
+/** writeOf with the diff's network paths spelled by `spell`. */
+function sharedWrite(from, to, spell) {
+  const ask = writeOf(from, to);
+  for (const p of new Set([from, to].filter(Boolean))) {
+    const plain = p.replace(/\\/g, '/').replace(/^\//, '');
+    const spelled = p.startsWith('\\\\') ? spell(p) : plain;
+    ask.diff = ask.diff.split(plain + '\n').join(spelled + '\n').split(`a/${plain} b/`).join(`a/${spelled} b/`);
+  }
+  return ask;
+}
+const onWindows = (t) => {
+  const real = Object.getOwnPropertyDescriptor(process, 'platform');
+  t.after(() => Object.defineProperty(process, 'platform', real));
+  Object.defineProperty(process, 'platform', { ...real, value: 'win32' });
+};
+
+for (const [where, folder, outside] of [
+  ['a network share', '\\\\server\\share\\my proj', ['\\\\server\\other\\my proj\\a.txt', '\\\\server\\share\\my proj2\\a.txt', '\\\\server\\share\\my proj\\..\\a.txt', '\\\\elsewhere\\share\\my proj\\a.txt', 'C:\\my proj\\a.txt']],
+  ['the top of a share', '\\\\server\\share\\', ['\\\\server\\other\\a.txt', '\\\\server\\share2\\a.txt', '\\\\elsewhere\\share\\a.txt']],
+  ['WSL', '\\\\wsl.localhost\\Ubuntu\\home\\me\\proj', ['\\\\wsl.localhost\\Debian\\home\\me\\proj\\a.txt', '\\\\wsl.localhost\\Ubuntu\\home\\me\\proj2\\a.txt', '\\\\wsl.localhost\\Ubuntu\\home\\me\\proj\\..\\a.txt']],
+]) {
+  const isIn = folderOf(path.win32, folder);
+  const [one, two] = [path.win32.join(folder, 'a.txt'), path.win32.join(folder, 'src', 'B.txt')];
+  for (const [how, spell] of Object.entries(SPELLINGS)) {
+    test(`in ${where}, an edit, a new file, a deletion and a move are approved, each file named once with View diff: ${how}`, (t) => {
+      onWindows(t);
+      for (const [from, to] of [[one, one], [undefined, one], [one, undefined], [one, two]]) {
+        const ask = sharedWrite(from, to, spell);
+        assert.ok(ask.diff.includes(`b/${spell(to ?? from)}\n`), ask.diff);
+        const files = [...new Set([to ?? from, from ?? to])];
+        assert.deepEqual(modes(ask, isIn), APPROVED, ask.diff);
+        assert.deepEqual(writeTargets(ask).paths, files, ask.diff);
+        assert.deepEqual(sessionApproval(ask, isIn)?.keys, ['write'], ask.diff);
+        assert.equal(copilotFiles(ask)?.length, 1, ask.diff);
+        // With no fileEdits only the diff says where a moved file comes from.
+        assert.deepEqual(modes(without(ask), isIn), APPROVED, ask.diff);
+        assert.equal(writeTargets(without(ask)).paths.length, files.length, ask.diff);
+      }
+    });
+
+    test(`in ${where}, a file on another share or outside the folder is declined, whatever names it: ${how}`, (t) => {
+      onWindows(t);
+      for (const out of outside) {
+        const inside = sharedWrite(one, one, spell);
+        const more = sharedWrite(out, out, spell).diff;
+        for (const ask of [
+          sharedWrite(undefined, out, spell),
+          sharedWrite(out, one, spell),
+          sharedWrite(one, out, spell),
+          { ...inside, diff: inside.diff + more },
+          // The two files spelled in different ways.
+          ...Object.values(SPELLINGS).map((other) => ({ ...inside, diff: inside.diff + sharedWrite(out, out, other).diff })),
+        ]) {
+          for (const req of [ask, without(ask)]) {
+            assert.deepEqual(modes(req, isIn), DECLINED, req.diff);
+            assert.equal(sessionApproval(req, isIn), undefined, req.diff);
+          }
+        }
+        assert.equal(copilotFiles({ ...inside, diff: inside.diff + more }), undefined, more);
+      }
+    });
+  }
+}
+
+test('in a folder on a drive, a path that may be on a share is declined', (t) => {
+  onWindows(t);
+  const isIn = folderOf(path.win32, 'C:\\work');
+  const ask = writeOf('C:\\work\\a.txt', 'C:\\work\\a.txt');
+  assert.deepEqual(modes(ask, isIn), APPROVED);
+  for (const other of ['server/share/x.txt', '/server/share/x.txt', '//server/share/x.txt', '\\\\server\\share\\x.txt']) {
+    const both = { ...ask, diff: ask.diff + headers(other, other) };
+    assert.deepEqual(modes(both, isIn), DECLINED, other);
+    assert.deepEqual(modes(without(both), isIn), DECLINED, other);
+    assert.equal(copilotFiles(both), undefined, other);
+  }
+});
 
 const posixIn = folderOf(path.posix, '/w/proj');
 const headers = (from, to) => `--- a/${from}\n+++ b/${to}\n@@ -1 +1 @@\n-a\n+b\n`;

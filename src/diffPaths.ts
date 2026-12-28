@@ -167,32 +167,95 @@ export function diffPaths(diff: string): DiffPaths {
 }
 
 const DRIVE = /^[A-Za-z]:/;
+/** A file on a network share, or in WSL as Windows spells it: `\\server\share\file`, with slashes of either kind. */
+const SHARED = /^[\\/]{2}[^\\/]+[\\/]+[^\\/]+[\\/]+[^\\/]/;
+/** The part of a WSL path, with forward slashes, whose case doesn't count. Under it, Linux tells `A` from `a`. */
+const WSL = /^\/\/wsl(?:\$|\.localhost)(?:\/[^/]*)?/i;
 
-/** One spelling per file, to compare paths by: a Windows path's slashes and case don't count. */
-export function pathKey(p: string): string {
-  return /^(?:[A-Za-z]:|\\\\)/.test(p) ? p.replace(/\\/g, '/').toLowerCase() : p;
+const slashed = (p: string) => p.replace(/\\/g, '/');
+
+/**
+ * One spelling per file, to compare paths by: a Windows path's slashes and case don't count, but for the case of a file
+ * in WSL. A path that starts with `//` is a network one on Windows only.
+ */
+export function pathKey(p: string, posix = process.platform !== 'win32'): string {
+  if (!DRIVE.test(p) && !p.startsWith('\\\\') && (posix || !/^[\\/]{2}/.test(p))) {
+    return p;
+  }
+  const key = slashed(p);
+  const wsl = WSL.exec(key)?.[0] ?? key;
+  return wsl.toLowerCase() + key.slice(wsl.length);
+}
+
+/**
+ * placePaths for Windows. A network path may have lost one or both of its first slashes behind `a/`, so where the diff
+ * spells a known path like that, every name with as few slashes gets them back. A name with no slash first is relative
+ * to the session's folder only in a diff that spells a known path so, and that of a file on a drive: beside a network
+ * path, or whole ones, it may be a network path itself. So may one with a single slash. Then `placed` is false.
+ */
+function placeOnWindows(names: string[], known: string[]): { paths: string[]; placed: boolean } {
+  const key = (p: string) => pathKey(p, false);
+  const keys = new Set(known.map(key));
+  const isWhole = (p: string) => DRIVE.test(p) || SHARED.test(p);
+  const slashes = (p: string) => /^[\\/]*/.exec(p)![0].length;
+  const restored = (n: string) => {
+    const full = `//${n.replace(/^[\\/]/, '')}`;
+    return slashes(n) < 2 && SHARED.test(full) ? full : undefined;
+  };
+  const isLost = (n: string) => {
+    const full = isWhole(n) ? undefined : restored(n);
+    return full !== undefined && keys.has(key(full));
+  };
+  const lost = new Set(names.filter(isLost).map(slashes));
+
+  // The known file each relative name ends. Two names a known path ends with are two files, so only the longest is it.
+  const files = new Map<string, string>();
+  const bare = names.filter((n) => !isWhole(n) && !slashes(n));
+  for (const file of known) {
+    const whole = isWhole(file);
+    const fold = (p: string) => (whole && !WSL.test(slashed(file)) ? slashed(p).toLowerCase() : slashed(p));
+    const given = new Set(names.map(fold));
+    let end: string | undefined = whole ? fold(file) : fold(file).replace(/^\.\//, '');
+    while (end !== undefined && !given.has(end)) {
+      end = whole && end.includes('/') ? end.slice(end.indexOf('/') + 1) : undefined;
+    }
+    bare.filter((n) => fold(n) === end && !files.has(n)).forEach((n) => files.set(n, file));
+  }
+
+  const spelledWhole = lost.size > 0 || names.some((n) => isWhole(n) && keys.has(key(n)));
+  const relative = files.size > 0 && !spelledWhole && !known.some((p) => SHARED.test(p));
+  let placed = true;
+  const paths = names.map((n) => {
+    if (isWhole(n)) {
+      return n;
+    }
+    const full = lost.has(slashes(n)) ? restored(n) : undefined;
+    const file = full ?? files.get(n);
+    placed &&= file !== undefined || (relative && !slashes(n));
+    return file ?? n;
+  });
+  return { paths, placed };
 }
 
 /**
  * The files that `names`, the paths of a diff's headers, stand for in a write that names `known` itself, `fileName`
  * first. Copilot CLI's own diffs give each whole path, with a POSIX one's first slash lost behind `a/`; other diffs
  * may give paths from the session's folder. So a diff that spells a known path whole but for that slash spells them all
- * so. Otherwise a name that a known path ends with is that file. What is left is relative to the folder where whole
- * paths have a drive letter. On POSIX it may as well be from the root: then `placed` is false, and it stays as spelled.
+ * so. Otherwise a name that a known path ends with is that file. What is left may as well be from the root as relative to
+ * the folder: then `placed` is false, and it stays as spelled. Windows paths have rules of their own (placeOnWindows).
  */
 export function placePaths(names: string[], known: string[], posix = process.platform !== 'win32'): { paths: string[]; placed: boolean } {
-  const keys = new Set(known.map(pathKey));
-  const isWhole = (p: string) => /^(?:[A-Za-z]:|[\\/])/.test(p);
+  if (known.some((p) => DRIVE.test(p) || p.startsWith('\\\\')) || (!posix && !/^\/(?!\/)/.test(known[0] ?? ''))) {
+    return placeOnWindows(names, known);
+  }
+  const keys = new Set(known);
+  const isWhole = (p: string) => p.startsWith('/');
   const slashLost = names.some((n) => !isWhole(n) && keys.has(`/${n}`));
-  const windows = DRIVE.test(known[0] ?? '');
-  const fromRoot = known[0]?.startsWith('/') || (posix && !windows);
-  const spell = (p: string) => (windows ? p.replace(/\\/g, '/').toLowerCase() : p);
-  const given = new Set(names.map(spell));
+  const given = new Set(names);
   // Two names a known path ends with are two files, so only the longest is that one.
   const files = new Map<string, string>();
   for (const file of known) {
-    const f = spell(file);
-    let end: string | undefined = isWhole(file) ? f : f.replace(/^\.\//, '');
+    let end: string | undefined = isWhole(file) ? file : file.replace(/^\.\//, '');
     while (end !== undefined && !given.has(end)) {
       end = isWhole(file) && end.includes('/') ? end.slice(end.indexOf('/') + 1) : undefined;
     }
@@ -208,8 +271,8 @@ export function placePaths(names: string[], known: string[], posix = process.pla
     if (slashLost) {
       return `/${n}`;
     }
-    const file = files.get(spell(n));
-    placed &&= file !== undefined || !fromRoot;
+    const file = files.get(n);
+    placed &&= file !== undefined;
     return file ?? n;
   });
   return { paths, placed };
