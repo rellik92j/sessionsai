@@ -1,6 +1,7 @@
 // The tools whose sessions the extension lists, and what differs between them.
 // No VS Code imports here so it can be unit-tested with plain Node.
 
+import { isInside } from './format';
 import { decodeProjectDir, SessionInfo, SessionSource } from './sessionParser';
 
 export type { SessionSource };
@@ -145,6 +146,35 @@ export function continueFolderWarning(cwd: string, exists: boolean, target: Cont
     return undefined;
   }
   return `The session's folder no longer exists (${cwd || 'unknown'}). The new session starts in the default folder.`;
+}
+
+/**
+ * Whether the session's folder `cwd` is open in a window on `folders`: one of them, or a folder inside one. True for a
+ * session with no known folder ('') too, since nothing says it belongs elsewhere. Only the paths are compared, so a
+ * folder that is gone counts by where it was.
+ */
+export const folderOpenHere = (cwd: string, folders: readonly string[]): boolean => !cwd || folders.some((f) => isInside(cwd, f));
+
+/**
+ * What putting a handoff in a new VS Code chat does (SA-719). An agent there works in the window's folders and may edit
+ * files without asking, so a request (`send`) goes at once only when the session's folder `cwd` is open in the window
+ * (`folders`). Otherwise the text waits in the chat's box, as a handoff with no request always does, and `notice` says
+ * why and what to do. `exists`: whether `cwd` is still there.
+ */
+export function vscodeChatHandoff(cwd: string, exists: boolean, folders: readonly string[], send: boolean): { send: boolean; notice?: string } {
+  if (folderOpenHere(cwd, folders)) {
+    return { send };
+  }
+  const where = folders.length === 0 ? 'with no folder open' : folders.length === 1 ? "in this window's folder instead" : "in this window's folders instead";
+  return {
+    send: false,
+    notice:
+      `${send ? "Your message was not sent. It is in a new chat's message box, and still in the transcript's too." : "The handoff is in a new chat's message box."} ` +
+      (exists
+        ? `The session ran in ${cwd}, which isn't open in this window, so the chat would work ${where}. To work there, open that folder in VS Code and continue the session from that window.`
+        : `The session ran in ${cwd}, which no longer exists, so the chat would work ${where}.`) +
+      ' To go on here, send it from the chat.',
+  };
 }
 
 /** A session's source; sessions built without one (by commands' callers, say) are Claude Code's. */

@@ -39,7 +39,7 @@ import { isEmptyQuery, parseQuery, VaultRoleOf } from './query';
 import { askFrom, ITEM_PICKER_CONTEXT, menuWebview, MenuView, RowPickers, SESSION_PICKER_CONTEXT, showFrom } from './rowPickers';
 import { SessionInfo, SessionSource } from './sessionParser';
 import { defaultCopilotDir, defaultProjectsDir, defaultVsCodeUserDirs, SessionStore, SourceRoots, sortTime, writeCustomTitle } from './sessionStore';
-import { canRename, canResumeIn, continueFolderWarning, CONTINUE_TARGETS, ContinueTarget, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
+import { canRename, canResumeIn, continueFolderWarning, CONTINUE_TARGETS, ContinueTarget, folderOpenHere, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources, vscodeChatHandoff } from './sources';
 import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SESSION_VAULT_ITEM_COMMAND, SidebarView } from './sidebarView';
@@ -1787,9 +1787,11 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * Sends what was typed in a transcript's message box: as the next prompt of this same session where its tool can
    * take one, otherwise as the request at the end of a handoff to a new session in `target`. The CLIs send it at once,
-   * as does VS Code Chat and a new Chat here tab; the Claude Code chat can only place it in its input box. `pickModel`
+   * as does a new Chat here tab, and VS Code Chat when the session's folder is open in this window (continueInChat); the
+   * Claude Code chat can only place it in its input box. `pickModel`
    * asks for a model, an effort and an agent first (CLIs only; no agent when resuming in Claude Code). Resolves to true once it
-   * has gone, so the transcript can close.
+   * has gone, so the transcript can close; to false when it was refused, or left unsent in VS Code Chat, so the
+   * transcript stays open with the text in its box.
    */
   const sendMessage = async (
     session: SessionInfo,
@@ -2076,18 +2078,25 @@ export function activate(context: vscode.ExtensionContext): void {
 
   /**
    * A new VS Code chat in agent mode with the handoff in its input box, for you to review, pick a model and send; or,
-   * with `send` (the handoff ends with a request from the message box), sent straight away.
+   * with `send` (the handoff ends with a request from the message box), sent straight away. Every way into VS Code Chat
+   * ends here, so this is where a request for a folder that isn't open in this window stays unsent (vscodeChatHandoff).
+   * Resolves to false then, and when VS Code's chat commands fail: what was typed stays in the transcript, since VS Code
+   * before 1.151 can empty the chat's box again while it loads an earlier chat.
    */
   const continueInChat = async (session: SessionInfo, handoff: string, send = false): Promise<boolean> => {
-    await vscode.commands.executeCommand('workbench.action.chat.newChat');
-    await vscode.commands.executeCommand('workbench.action.chat.open', { mode: 'agent', query: handoff, isPartialQuery: !send });
     const cwd = projectPath(session);
-    if (cwd && !workspaceFolderPaths().some((f) => isInside(cwd, f))) {
-      vscode.window.showInformationMessage(
-        `The handoff is in a new chat. That chat works in this window's folder, not in ${cwd}, where the session ran.`,
-      );
+    const plan = vscodeChatHandoff(cwd, !!cwd && existsSync(cwd), workspaceFolderPaths(), send);
+    try {
+      await vscode.commands.executeCommand('workbench.action.chat.newChat');
+      await vscode.commands.executeCommand('workbench.action.chat.open', { mode: 'agent', query: handoff, isPartialQuery: !plan.send });
+    } catch (err) {
+      vscode.window.showErrorMessage(`Could not open a VS Code chat: ${(err as Error).message}`);
+      return false;
     }
-    return true;
+    if (plan.notice) {
+      vscode.window.showInformationMessage(plan.notice);
+    }
+    return plan.send || !send;
   };
 
   /**
@@ -2102,7 +2111,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return false;
     }
     const cwd = projectPath(session);
-    if (cwd && !workspaceFolderPaths().some((f) => isInside(cwd, f))) {
+    if (!folderOpenHere(cwd, workspaceFolderPaths())) {
       vscode.window.showInformationMessage(
         `The handoff is in a new Claude Code chat. That chat works in this window's folder, not in ${cwd}, where the session ran.`,
       );
