@@ -88,16 +88,26 @@ export class VaultInjection {
   private readonly asked = new Map<string, Promise<boolean>>();
   /** The folders that question was cancelled for: they get no server in this window. */
   private readonly declined = new Set<string>();
+  /** The switch and the folder as settingsChanged() last saw them. */
+  private seen: string;
   private version?: EmbedVersion | null;
 
   constructor(
     private readonly context: Pick<vscode.ExtensionContext, 'extensionUri' | 'globalState' | 'globalStorageUri'>,
     private readonly log: (line: string) => void,
-  ) {}
+  ) {
+    this.seen = this.settingsKey();
+  }
 
   private settings(): { on: boolean; folder: string } {
     const c = vscode.workspace.getConfiguration(CONFIG);
     return { on: c.get<boolean>(GIVE_TO_SESSIONS_SETTING, false) === true, folder: (c.get<string>(VAULT_FOLDER_SETTING, '') ?? '').trim() };
+  }
+
+  /** The two settings a start goes by, as one value to compare: the same folder written another way is no change. */
+  private settingsKey(): string {
+    const { on, folder } = this.settings();
+    return JSON.stringify([on, path.isAbsolute(folder) ? folderKey(folder) : folder]);
   }
 
   /**
@@ -127,6 +137,7 @@ export class VaultInjection {
   /**
    * Asks whether a vault with no PROTOCOL.md is to be given to sessions; true for Use It, remembered for the folder. Not
    * Now gives nothing this time and is asked again at the next start; Cancel, or Escape, is not asked again in this window.
+   * Never rejects: a question that fails counts as Not Now, and is logged.
    *
    * VS Code gives the first button the keyboard, and the question can come up while the user types in Chat here, so a
    * Space or Enter on its way must press one that gives nothing and is not remembered (SA-645). Cancel itself can't be
@@ -138,7 +149,9 @@ export class VaultInjection {
     if (!answer) {
       const LATER = 'Not Now';
       const USE = 'Use It';
-      answer = Promise.resolve(
+      const reason = (err: unknown) => (err instanceof Error ? err.message : String(err));
+      // Made with `new Promise`, so a call that throws is a failed question too.
+      answer = new Promise<string | undefined>((resolve) => resolve(
         vscode.window.showWarningMessage(
           `${folder} has no PROTOCOL.md, so it may be your personal vault. Give it to sessions anyway?`,
           {
@@ -149,7 +162,7 @@ export class VaultInjection {
           LATER,
           USE,
         ),
-      ).then(async (choice) => {
+      )).then(async (choice) => {
         if (choice === LATER) {
           this.asked.delete(key);
           this.log(`Agent vault server: ${folder} was not confirmed for now, so the next start asks again.`);
@@ -161,8 +174,20 @@ export class VaultInjection {
           return false;
         }
         const ok = this.context.globalState?.get<string[]>(PERSONAL_OK_KEY);
-        await this.context.globalState?.update(PERSONAL_OK_KEY, [...new Set([...(Array.isArray(ok) ? ok : []), key])]);
+        try {
+          await this.context.globalState?.update(PERSONAL_OK_KEY, [...new Set([...(Array.isArray(ok) ? ok : []), key])]);
+        } catch (err) {
+          // Still a yes for the starts waiting for it.
+          this.asked.delete(key);
+          this.log(`Agent vault server: Use It for ${folder} could not be saved, so it may be asked again: ${reason(err)}`);
+        }
         return true;
+      }).catch((err: unknown) => {
+        this.asked.delete(key);
+        this.log(
+          `Agent vault server: the question whether to give ${folder} to sessions failed, so a start waiting for it goes on without the server, and the next start asks again: ${reason(err)}`,
+        );
+        return false;
       });
       this.asked.set(key, answer);
     }
@@ -431,8 +456,17 @@ export class VaultInjection {
     );
   }
 
-  /** A setting changed: say now, once, what a start would say, and ask the personal-vault question if it is due. */
+  /**
+   * An agent vault setting may have changed. When the switch or the folder did: say now, once, what a start would say,
+   * and ask the personal-vault question if it is due. Compared by value, so another setting, or the same value written
+   * again, asks nothing (SA-648).
+   */
   settingsChanged(): void {
+    const now = this.settingsKey();
+    if (now === this.seen) {
+      return;
+    }
+    this.seen = now;
     const r = this.resolve();
     if (r && 'ask' in r) {
       void this.askPersonal(r.ask);
