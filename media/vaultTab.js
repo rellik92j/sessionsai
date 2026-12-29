@@ -307,11 +307,11 @@
   /** On a card being saved. It goes where the priority is, in the card's first line, so the card keeps its height. */
   const SAVING = '<span class="saving-mark"><i class="codicon codicon-loading codicon-modifier-spin" aria-hidden="true"></i>Saving…</span>';
 
-  /** The line that names the item a card is under, or ''. A parent with no row is in an archived project, or gone. */
+  /** The line that names the item a card is under, or ''. A parent with no row is gone, could not be read, or is in an archived project. */
   function parentHtml(r) {
     if (!r.parent) return '';
     const p = rows.get(r.parent);
-    const why = r.parentMissing ? 'not in the vault' : 'in an archived project';
+    const why = r.parentMissing ? 'not in the vault' : r.parentUnread ? "its file can't be read" : 'in an archived project';
     const tip = p ? `Parent: ${p.key} ${p.summary} (${state.model.statusLabels[p.status] || p.status})` : `Parent: ${r.parent}, ${why}`;
     return `<div class="card-parent" title="${esc(tip)}"><i class="codicon codicon-${p ? P.TYPE_ICONS[p.type] || 'circle-outline' : 'question'} type${p ? ` t-${esc(p.type)}` : ''}" aria-hidden="true"></i><span class="sr-only">Parent: </span><span class="parent-key">${esc(r.parent)}</span><span class="parent-text">${esc(p ? p.summary : why)}</span></div>`;
   }
