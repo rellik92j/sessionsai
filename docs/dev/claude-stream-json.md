@@ -286,9 +286,11 @@ One sent with Send now also does after its own `init`, until a replay names it:
   in it says that the image was a message of its own. Beside a message with text, the image comes back. Of two images
   alone, both do.
 - **An image sent with no text, or a message that starts with `/`, was sent twice, and the first time the process died
-  after its `init`.** The first one's bubble is still there until the next log read, and takes the second one's record.
+  after its `init`.** The first one's bubble is still there until the next log read, and takes the second one's record. It
+  also takes the replay of any image alone that follows, also a different one, since a replay goes by the order sent. If
+  that one was sent with Send now, it comes back even after its replay was read (SA-683).
 
-In the third case, reading the replay does not help one sent with Send now, since it names only the message with text, or
+In the third case too, reading the replay does not help one sent with Send now, since it names only the message with text, or
 only the first of the images. That one comes back though its `init` and its replay were read.
 
 The rule goes this way on purpose: a message in both places can be seen and deleted, and one in neither is lost.
