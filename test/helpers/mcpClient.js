@@ -1,9 +1,9 @@
 // A minimal MCP client over stdio, for the tests that run the bundled agent vault server (vendor/vault/mcp-server.cjs).
 const { spawn } = require('node:child_process');
 
-/** Starts `entry` (a stdio server entry as SessionsAI writes it). `close()` resolves once the process has ended. */
-async function connect(entry) {
-  const child = spawn(entry.command, entry.args, { env: { ...process.env, ...entry.env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+/** Starts `entry` (a stdio server entry as SessionsAI writes it), in the folder `cwd`. `close()` resolves once the process has ended. */
+async function connect(entry, cwd) {
+  const child = spawn(entry.command, entry.args, { cwd, env: { ...process.env, ...entry.env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   const waiting = new Map();
   let rest = '';
   let errors = '';
