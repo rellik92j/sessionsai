@@ -4861,7 +4861,7 @@ test('an image that Claude Code scaled down is known by its replay', () => {
   const live = new LiveChat();
   live.addUser('', false, [IMAGE]);
   const scaled = blocksOf({ mediaType: 'image/jpeg', data: '/9j/4AAQ' });
-  // The log has the scaled copy: before the replay nothing says that it is this message's.
+  // The log has the scaled copy: before the replay nothing says that it is this message's, so it shows twice (SA-684).
   live.forget(imageRecord({ uuid: 'u-log' }, scaled));
   assert.equal(live.pieces.length, 1);
   // The replay has it too, so the record is found also when the uuid it names is not the log's (SA-195).

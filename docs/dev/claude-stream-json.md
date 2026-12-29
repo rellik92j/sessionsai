@@ -278,23 +278,25 @@ A log that can be read does not always tell. In these cases a message comes back
 ordinary way does so only when no `init` was read since it was sent, or the last one was of a turn of Claude Code's own.
 One sent with Send now also does after its own `init`, until a replay names it:
 
-- **The record is beyond the end of the log that is read,** at most 4 MiB (`src/logTail.ts`). A message can carry 25 MB of
-  images, and one line longer than 4 MiB is enough: the log then counts as one that can't be read.
-- **An image sent with no text was scaled down by Claude Code** (section 12). The record then has other image data than
-  the message. As far as is known, a small one is logged as it was sent.
-- **An image sent with no text ran as one turn with other messages.** Their one record has all their blocks, and nothing
-  in it says that the image was a message of its own. Beside a message with text, the image comes back. Of two images
-  alone, both do.
-- **An image sent with no text, or a message that starts with `/`, was sent twice, and the first time the process died
-  after its `init`.** The first one's bubble is still there until the next log read, and takes the second one's record. It
-  also takes the replay of any image alone that follows, also a different one, since a replay goes by the order sent. If
-  that one was sent with Send now, it comes back even after its replay was read (SA-683).
-
-In the third case too, reading the replay does not help one sent with Send now, since it names only the message with text, or
-only the first of the images. That one comes back though its `init` and its replay were read.
+| Case | Why the log does not tell |
+|---|---|
+| The record is beyond the end of the log that is read, at most 4 MiB (`src/logTail.ts`) | A message can carry 25 MB of images. One line longer than 4 MiB is enough: the log then counts as one that can't be read |
+| An image sent with no text was scaled down by Claude Code (section 12) | The record has other image data than the message. As far as is known, a small one is logged as it was sent |
+| An image sent with no text ran as one turn with other messages: beside one with text the image comes back, and of two images alone both do | Their one record has all their blocks, and nothing in it says that the image was a message of its own. Their one replay names only the message with text, or the first of the images, so an image sent with Send now comes back even after it was read |
+| The next image sent with no text after two that ran as one turn, when it was sent with Send now, even after its replay was read | The second of the two is still without a replay, and takes this one's: a replay with no text goes to the first image alone still open (SA-683) |
+| The same message was sent twice, the first one ran and was replayed, and its record is before the part of the log that is read | With no log read in between, the first one's bubble takes the second one's record |
+| The same image with no text, or the same message that starts with `/`, was sent twice, and the first time the process died after its `init` | As in the row above. That bubble also takes the replay of the next image alone, even a different one, which then comes back as in the fourth row (SA-683) |
 
 The rule goes this way on purpose: a message in both places can be seen and deleted, and one in neither is lost.
 Until it compared the image data, any image alone in the log could keep one that never ran out of the box.
+
+**A repeated message that never ran can stay out of the box.** One sent with Send now is taken as answered after the 10 s
+wait, and is logged only after the same text or the same image was sent again. If the second one then never runs, it does
+not come back, since the first one's record counts as its own. The log has the same message once.
+
+**A scaled-down image sent with no text shows twice for a short time,** logged and pending: from the first log read after
+its record to the first one after its replay, which comes just before the first assistant message. Letting its bubble go by
+any record of an image alone could lose another image (SA-684).
 
 A UserPromptSubmit hook runs before `init`. When the process dies between the two, the message comes back though the
 user's hook has run.
