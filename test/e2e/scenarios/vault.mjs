@@ -1911,6 +1911,108 @@ function timelineScenarios() {
         });
       },
     },
+    {
+      // What is being read stays where it is in the window while others write: with the keyboard left in the empty comment
+      // box, in the description's editor and at its end, and when the tab comes back with History open. Each check first
+      // makes sure the page is where the place could be lost.
+      name: 'vault-item-reading-place',
+      prompt: 'E2E vault item reading place',
+      async run(ctx) {
+        const dir = await makeBigVault([{ summary: 'Synthetic item 1', status: 'todo' }, { summary: 'Synthetic item 2', status: 'todo' }], ctx.s.dir);
+        try {
+          await turnOnHistory(dir);
+          addCommits(dir, 40, () => 1);
+          const lines = (name, n) => Array.from({ length: n }, (_, i) => `${name}, line ${i}`).join('\n\n');
+          const write = (fn) => withOutsideWriter(ctx.s, fn, dir);
+          await write(async (svc) => {
+            await svc.updateItem('SA-1', { description: lines('First', 1) });
+            // Long ones and HANDOFFs, for the icons above the comment that is read.
+            for (let i = 0; i < 8; i++) {
+              const body = i % 3 ? lines(`Comment ${i}`, i % 2 ? 30 : 6) : `HANDOFF\n${lines(`Comment ${i}`, 20)}`;
+              await svc.addComment('SA-1', body, i % 2 ? 'reviewer' : 'orchestrator');
+            }
+          });
+          await withSetting(ctx, FOLDER, dir, async () => {
+            await openItemFromPalette(ctx, 'SA-1');
+            let frame = await itemPanel(ctx, 'SA-1');
+            const top = (sel) => frame.evaluate((q) => document.querySelector(q)?.getBoundingClientRect().top ?? null, sel).catch(() => null);
+            /** Scrolls until `sel` starts `y` px below the window's top, middle or bottom. */
+            const put = async (sel, edge, y) => {
+              const off = await frame.evaluate(([q, from, n]) => {
+                const want = { top: 0, middle: innerHeight / 2, bottom: innerHeight }[from] + n;
+                window.scrollBy(0, document.querySelector(q).getBoundingClientRect().top - want);
+                return document.querySelector(q).getBoundingClientRect().top - want;
+              }, [sel, edge, y]);
+              assert(Math.abs(off) <= 1, `the page did not scroll to ${sel}: it is ${off} px off`);
+              await settle(200);
+            };
+            const comments = (n) => waitFor(`${n} comments`, async () => (await frame.$$('.comment')).length === n, 15_000);
+            /** Runs `act`, which must leave `sel` where it is in the window. */
+            const stays = async (what, sel, act) => {
+              const before = await top(sel);
+              await act();
+              await settle();
+              const after = await top(sel);
+              assert(before !== null && after !== null && Math.abs(after - before) <= 1, `${what} moved from ${before} to ${after}`);
+            };
+            await comments(8);
+            await frame.click(HISTORY);
+            await waitFor('the newest 25 changes', async () => (await historyRows(frame)).length === 25, 15_000);
+
+            // The empty box has the keyboard, with only its edge in view: the comment above it is what is read.
+            await frame.focus('.comment-input');
+            await put('.comment-composer', 'bottom', -20);
+            await stays('the last comment, with the keyboard in the empty box,', '[data-comment="7"]', async () => {
+              await write((svc) => svc.addComment('SA-1', lines('Reply', 8), 'reviewer'));
+              await comments(9);
+            });
+            await panelKeyboardOn(ctx, frame, '.comment-input', 'after a reply');
+            await frame.fill('.comment-input', 'A draft');
+            await put('.comment-composer', 'middle', 0);
+            await stays('the box with a draft in it', '.comment-composer', async () => {
+              await write((svc) => svc.addComment('SA-1', lines('Another reply', 8), 'orchestrator'));
+              await comments(10);
+            });
+            await frame.fill('.comment-input', '');
+
+            // The first comment starts in the top half of the window, under what is read.
+            await editDescription(ctx, frame, 'formatted');
+            await ctx.page.keyboard.type('Typed ');
+            await put('[data-comment="0"]', 'middle', -40);
+            const seen = await frame.$eval(RICH, (el) => { const r = el.getBoundingClientRect(); return Math.min(r.bottom, innerHeight) - Math.max(r.top, 0); });
+            assert(seen > 100, `only ${seen} px of the editor is in view`);
+            await stays('the description\'s editor', '.desc-editor', async () => {
+              await write((svc) => svc.updateItem('SA-1', { description: lines('Second', 30) }));
+              await waitFor('the text on disk under the editor', () => frame.$('.on-disk'), 15_000);
+            });
+            await inRich(ctx, frame, 'after the text changed on disk');
+            await frame.click('[data-editor="cancel-description"]');
+            await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 10_000);
+            await put('[data-comment="0"]', 'middle', -40);
+            const end = '[data-section="description"] .md > p:nth-child(30)';
+            assert((await top(end)) > 0, 'the end of the description is not in view');
+            await stays('the end of the description', end, async () => {
+              await write((svc) => svc.updateItem('SA-1', { description: `${lines('Second', 30)}\n\n${lines('Third', 12)}` }));
+              await waitFor('the longer description', () => frame.$('[data-section="description"] .md > p:nth-child(42)'), 15_000);
+            });
+
+            // Near the end of the comments, where the page is long enough only with its history.
+            await put('[data-comment="9"]', 'top', 60);
+            const spare = await frame.evaluate(() => document.documentElement.scrollHeight - innerHeight - window.scrollY - document.querySelector('.commits').offsetHeight);
+            assert(spare < 0, `the page is long enough without its history, by ${spare} px`);
+            await stays('the last comment, with the tab hidden and shown,', '[data-comment="9"]', async () => {
+              await openItemFromPalette(ctx, 'SA-2');
+              await itemPanel(ctx, 'SA-2');
+              await openItemFromPalette(ctx, 'SA-1');
+              frame = await itemPanel(ctx, 'SA-1');
+              await waitFor('the changes again', async () => (await historyRows(frame)).length === 25, 15_000);
+            });
+          });
+        } finally {
+          await removeOtherVault(dir);
+        }
+      },
+    },
   ];
 }
 

@@ -476,24 +476,24 @@
 
   /**
    * What the reader is looking at, as { sel, top }: what must stay put when something is added above it, such as a new
-   * HANDOFF, which is pinned at the top, or a new change in History. It is the comment box while they type in it, else
-   * what is at the top of the window, or a comment that starts not far below that. Null at the top of the page.
+   * HANDOFF, which is pinned at the top, or a new change in History. It is the editor they are typing in while that is
+   * well in view, else what is at the top of the window. Null at the top of the page.
    */
   function readingPlace() {
-    if (window.scrollY <= 0) return null;
     const placeOf = (e, sel) => ({ sel, top: e.getBoundingClientRect().top });
-    if (document.activeElement === commentInput) {
-      const { top, bottom } = composer.getBoundingClientRect();
-      if (bottom > 0 && top < innerHeight) return placeOf(composer, '.comment-composer');
+    const typing = document.activeElement;
+    // The comment box keeps the keyboard after a comment is sent, so an empty one says nothing.
+    const editor = [summaryEditor, descEditor, ...(commentInput.value.trim() ? [composer] : [])].find((e) => e.contains(typing));
+    if (editor) {
+      const { top, bottom, height } = typing.getBoundingClientRect();
+      // Half of it, or a few lines of a tall one.
+      if (Math.min(bottom, innerHeight) - Math.max(top, 0) >= Math.min(height / 2, 100)) return placeOf(editor, `.${editor.classList[0]}`);
     }
-    const inView = (e) => e.getBoundingClientRect().bottom > 0;
-    // By its text: its head can grow, and the frame of the latest HANDOFF goes when a newer one comes.
-    const ofComment = (e) => placeOf(e.querySelector('.md'), `[data-comment-key="${CSS.escape(e.dataset.commentKey)}"] .md`);
-    const first = [...app.querySelectorAll('.head, .pinned, .sec:not([data-section="comments"], [data-section="history"]), .comment, [data-section="history"] .sec-top, .commit')].find(inView);
-    if (first?.matches('.comment')) return ofComment(first);
-    const near = [...app.querySelectorAll('.comment')].find(inView);
-    if (near && near.getBoundingClientRect().top < innerHeight / 2) return ofComment(near);
+    if (window.scrollY <= 0) return null;
+    const first = [...app.querySelectorAll('.head, .pinned, .sec:not([data-section="comments"], [data-section="history"]), .comment, [data-section="history"] .sec-top, .commit')].find((e) => e.getBoundingClientRect().bottom > 0);
     if (!first) return null;
+    // By its text: its head can grow, and the frame of the latest HANDOFF goes when a newer one comes.
+    if (first.matches('.comment')) return placeOf(first.querySelector('.md'), `[data-comment-key="${CSS.escape(first.dataset.commentKey)}"] .md`);
     if (first.matches('.commit')) return placeOf(first, `[data-commit="${CSS.escape(first.dataset.commit)}"]`);
     const section = first.closest('.sec')?.dataset.section;
     return placeOf(first, !section ? `.${first.classList[0]}` : `[data-section="${section}"]${section === 'history' ? ' .sec-top' : ''}`);
@@ -513,6 +513,9 @@
     redraw();
     findFocus(focused)?.focus({ preventScroll: true });
     goBack(was, y);
+    if (scrollBack?.at === y) scrollBack.at = window.scrollY;
+    // What is held can be elsewhere on the page with no scrolling, so with no scroll event to note it.
+    if (restored) notePlace();
   }
 
   function notePlace() {
@@ -1488,8 +1491,20 @@
   });
 
   let restored = false;
-  /** Where the reader was before the tab was hidden, what was there, and how far down the page could go without its history; or null. */
+  /**
+   * Where the reader was before the tab was hidden, what was there, and where the page is now, until it has its history
+   * and its font; or null.
+   */
   let scrollBack = null;
+  /** Goes there as far as the page is long enough now, unless the reader has scrolled meanwhile. */
+  function restorePlace() {
+    if (scrollBack && window.scrollY !== scrollBack.at) scrollBack = null;
+    if (!scrollBack) return;
+    goBack(scrollBack.place, scrollBack.to);
+    scrollBack.at = window.scrollY;
+    // Done once nothing more is to come that moves the page.
+    if (!past.loading && document.fonts.status === 'loaded') scrollBack = null;
+  }
   window.addEventListener('message', (e) => {
     const msg = e.data;
     if (msg?.type === 'editResult') {
@@ -1499,15 +1514,13 @@
     }
     if (msg?.type === 'history') {
       if (collapsed.history || state?.kind !== 'open') return;
-      const first = !past.answer;
       past.loading = false;
       past.limit = msg.limit;
       past.problem = msg.history.kind === 'failed' ? msg.history.message : '';
       if (!past.problem) past.answer = msg.history;
       keepPlace(render);
       // Shown again with the section open, the page is only now long enough to go back to where the reader was.
-      if (first && scrollBack !== null && window.scrollY === scrollBack.at) goBack(scrollBack.place, scrollBack.to);
-      scrollBack = null;
+      restorePlace();
       return;
     }
     if (msg?.type === 'preview') {
@@ -1537,16 +1550,11 @@
       // A live redraw keeps the reader where they were; the saved position comes back once, with the first item.
       if (!restored && state.kind === 'open') {
         restored = true;
-        const to = scroll;
-        const was = place;
-        goBack(was, to);
+        scrollBack = { to: scroll, place, at: window.scrollY };
+        if (!collapsed.history) askHistory(past.limit);
+        restorePlace();
         // The icons' font comes later, and moves some lines by a pixel or two.
-        const at = window.scrollY;
-        void document.fonts.ready.then(() => window.scrollY === at && goBack(was, at));
-        if (!collapsed.history) {
-          scrollBack = { to, place: was, at: window.scrollY };
-          askHistory(past.limit);
-        }
+        void document.fonts.ready.then(restorePlace);
       }
     } else if (msg?.type === 'reduceMotion') {
       const value = msg.value === 'on' || msg.value === 'off' ? msg.value : 'auto';
