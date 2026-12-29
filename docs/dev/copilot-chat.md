@@ -78,6 +78,34 @@ the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards
 
 The e2e stand-in (`test/e2e/stand-in-copilot.mjs`) speaks this protocol when started with `--headless`.
 `COPILOT_HOME/e2e-runtime-protocol.txt` sets the version it reports, so `copilot-runtime-fallback` can force the fallback.
+It says a session's folder is trusted, unless `COPILOT_HOME/e2e-folder-untrusted.txt` exists.
+
+### Folder trust (SA-702)
+
+Chat here follows the folders trusted in Copilot CLI (`trustedFolders` in `COPILOT_HOME/config.json`) for a repository's
+hooks and the `lsp` tool. The options and the question are in `src/copilotTrust.ts`; `openRuntimeSession` uses them.
+
+1. `session.create` and `session.resume` always pass `OPENING_OPTIONS`: `hooks: { enableRepositoryHooks: false }` and
+   `tools: { excludedTools: ['lsp'] }`. The session does not store them, so every open passes them.
+2. `session.permissions.folderTrust.isTrusted { sessionId, path }` with the session's folder. It needs an open session.
+3. On `{ trusted: true }`, `session.options.update` with `TRUSTED_OPTIONS`: `enableRepositoryHooks: true` and
+   `excludedTools: []`. Any other answer, an error, a runtime without the method, no folder, or no answer within
+   `TRUST_WAIT_MS` (5 s, for each of the two requests) leaves the session as it was opened. The output channel says which.
+4. `session.model.switchTo` if needed, then `session.send`.
+
+Stop during 2 or 3 is Stop before the send (above): the message goes back to the box, and a runtime that has not answered
+`ABORT_WAIT_MS` later is killed.
+
+**A folder trusted, or no longer trusted, while its tab is open:** nothing changes for the session the runtime has open,
+which is asked about once. The runtime also keeps its own answer: it was the same 40 s after a change, and for a second
+session in the same process, and in one run a change showed only later. So a change is sure to apply from the chat's next
+runtime process: after End chat, Continue in terminal, closing the tab or a window reload.
+
+**Checked 2026-12-29 with 1.0.123 on Windows**, throwaway repos and homes, a stand-in model on localhost, and four turns
+on `gpt-6-luna`: new and resumed sessions, in a trusted folder and one that is not. In the trusted one all five of the
+repository's hooks tried ran, `sessionStart` too, since the runtime starts it at the first send, after step 3. Without
+`lsp` the model gets every other tool as before, and so does a subagent; after step 3 the tool definitions are the same
+as with neither option passed. `isTrusted` took 1 to 31 ms and the update 24 to 112 ms.
 
 ### Approval cards (SA-390)
 

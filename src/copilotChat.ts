@@ -30,6 +30,7 @@ import {
   wireAnswer,
 } from './copilotRuntime';
 import { COPILOT_DENY_FEEDBACK, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS } from './denyMessages';
+import { applyTrusted, folderTrust, OPENING_OPTIONS, TRUST_WAIT_MS } from './copilotTrust';
 import { pathKey } from './diffPaths';
 import { copilotFiles } from './proposedEdit';
 
@@ -2085,19 +2086,22 @@ export class CopilotChat implements SessionChat {
    * The session the runtime works on. A tab's session is resumed with no model, as a turn with no --model resumes it,
    * and the model it is on (`modelState`) is the one the turn's own change replaces. A new session's tab creates one,
    * with the turn's model and effort, as a first turn with --model does (SA-336); it is bound once it takes the message.
+   * Either way Copilot CLI's folder trust is asked for here, once per opened session (followFolderTrust).
    */
   private async openRuntimeSession(proc: RuntimeProc): Promise<string> {
     if (this.rtSession) {
       this.turnSessionModel = this.rtSession.model;
       return this.rtSession.id;
     }
-    const base = { workingDirectory: proc.cwd, permissions: { request: true }, events: { streaming: true } };
+    const base = { workingDirectory: proc.cwd, permissions: { request: true }, events: { streaming: true }, ...OPENING_OPTIONS };
     if (this.sessionId !== undefined) {
-      const reply = obj(await proc.rt.request('session.resume', { ...base, sessionId: this.sessionId }));
+      const id = this.sessionId;
+      const reply = obj(await proc.rt.request('session.resume', { ...base, sessionId: id }));
       const state = obj(reply?.modelState);
-      this.rtSession = { id: this.sessionId, model: str(state?.modelId)?.trim() || undefined, effort: str(state?.reasoningEffort) };
+      this.rtSession = { id, model: str(state?.modelId)?.trim() || undefined, effort: str(state?.reasoningEffort) };
       this.turnSessionModel = this.rtSession.model;
-      return this.rtSession.id;
+      await this.followFolderTrust(proc, id);
+      return id;
     }
     const model = this.turnModel;
     const effort = this.turnEffort;
@@ -2122,7 +2126,32 @@ export class CopilotChat implements SessionChat {
     this.rtSession = { id, model: onModel, effort: dropped ? undefined : effort };
     this.newId ??= id;
     this.bindNew();
+    await this.followFolderTrust(proc, id);
     return id;
+  }
+
+  /**
+   * Turns on what OPENING_OPTIONS left off, when Copilot CLI says the session's folder is trusted. Any other answer,
+   * an error, or none within TRUST_WAIT_MS changes nothing, and the message goes on. A Stop meanwhile is runtimeTurn's
+   * to see afterwards, so a session that stays open for the next message is set up either way.
+   */
+  private async followFolderTrust(proc: RuntimeProc, sessionId: string): Promise<void> {
+    const request = (method: string, params: unknown) => this.requestWithin(proc, method, params, TRUST_WAIT_MS);
+    const log = (line: string) => this.opts.log(`Folder trust: ${line}`);
+    const trust = await folderTrust(request, sessionId, proc.cwd, log);
+    const on = trust === 'trusted' && (await applyTrusted(request, sessionId, log));
+    log(`${trust} in Copilot CLI; repository hooks and the lsp tool ${on ? 'turned on' : 'left off'}.`);
+  }
+
+  /** A request whose promise rejects when no answer comes within `ms`; an answer after that is dropped. */
+  private requestWithin(proc: RuntimeProc, method: string, params: unknown, ms: number): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      const timer = this.clock.setTimeout(() => reject(new Error(`${method}: no answer within ${ms / 1000} s`)), ms);
+      void proc.rt
+        .request(method, params)
+        .then(resolve, reject)
+        .then(() => this.clock.clearTimeout(timer));
+    });
   }
 
   /**
