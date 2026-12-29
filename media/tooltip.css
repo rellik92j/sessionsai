@@ -25,8 +25,8 @@
   user-select: text;
   animation: sessions-tip-fadein 0.1s linear;
 }
-/* No room for all of it on either side of its element: the lines that fit, then "…", until it is
-   scrolled (media/tooltip.js). */
+/* No room for all of it on either side of its element: the lines that fit, then "…". The first scroll raises --lines
+   past the tooltip's own and sets its height instead (media/tooltip.js). */
 .sessions-tip.short { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: var(--lines); }
 .sessions-tip[hidden] { display: none; }
 .sessions-tip.instant { animation: none; }

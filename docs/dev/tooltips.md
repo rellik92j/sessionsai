@@ -29,8 +29,9 @@ Like VS Code's own hover, the tooltip then:
 - opens below its element, and above it only when there is no room below. It lines up with the element's left edge,
   or, for an element wider than 240 px (a row), with the pointer. With room for all of it on neither side, it shows
   the lines that fit on the side with more room, the last one ending in "…". The first scroll takes the "…" away and
-  keeps the height, so all of the text can be read. It never lies over its element, where it would take the click
-  meant for it, unless not even one line fits (SA-672);
+  keeps the height, so all of the text can be read. It does that by raising the line count, not by dropping the
+  `short` class: a change of `display` would stop the scroll under way at its first step. The tooltip never lies over
+  its element, where it would take the click meant for it, unless not even one line fits (SA-672);
 - stays where it opened while the pointer is on the element or on the tooltip, so the pointer can move away from the
   text to read it, or onto it to select it, and closes 200 ms after the pointer leaves both;
 - opens for keyboard focus too, when a key moved the focus to go somewhere (Tab, the arrows, Home, End, Page Up and

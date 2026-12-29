@@ -953,6 +953,7 @@ const scenarios = [
           const list = frame.locator('main#list');
           const filter = await frame.locator('#q').boundingBox();
           let shortened = 0;
+          let dragged = 0;
           for (const [scroll, part] of [[0, 0.8], [40, 0.5], [95, 0.2], [150, 0.5]]) {
             await page.mouse.move(filter.x + 5, filter.y + 5);
             await waitFor('no tooltip', async () => !(await tooltipState(frame)).open, 3_000);
@@ -985,7 +986,8 @@ const scenarios = [
             assert(d.tip[0] >= 0 && d.tip[1] <= d.view && Math.abs(d.lines - Math.round(d.lines)) < 0.05, `the tooltip is cut: ${where}`);
             if (d.more) {
               shortened++;
-              // The wheel over the tooltip reaches the end of its text. No "…" is left, and the tooltip keeps its place and size.
+              // Dragging its scroll bar scrolls it on, and the wheel over it reaches the end of its text. No "…" is left, and
+              // the tooltip keeps its place and size.
               const { box: tip } = await tooltipState(frame);
               await page.mouse.move(tip.x + 20, tip.y + tip.height / 2, { steps: 3 });
               const read = () => frame.evaluate(() => {
@@ -994,10 +996,34 @@ const scenarios = [
                 end.setStart(tip.firstChild, tip.firstChild.length - 1);
                 end.setEnd(tip.firstChild, tip.firstChild.length);
                 const [t, e] = [tip.getBoundingClientRect(), end.getBoundingClientRect()];
-                return { key: shown()?.dataset.key, dots: getComputedStyle(tip).webkitLineClamp !== 'none', end: e.top >= t.top && e.bottom <= t.bottom };
+                const s = getComputedStyle(tip);
+                const lines = (tip.scrollHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / parseFloat(s.lineHeight);
+                return { key: shown()?.dataset.key, dots: Number(s.webkitLineClamp) < lines - 0.5, end: e.top >= t.top && e.bottom <= t.bottom, top: tip.scrollTop, max: tip.scrollHeight - tip.clientHeight, bar: tip.offsetWidth - tip.clientWidth - 2 };
               });
               const before = await read();
               assert(before.dots && !before.end, `a shortened tooltip does not end in "…": ${JSON.stringify(before)}`);
+              // The scroll bar first, in steps: taking the "…" away must not stop the scroll under way at its first step. A
+              // tooltip of two lines has only a few pixels of bar between the arrow buttons, too little to drag.
+              if (d.lines > 2.5) {
+                dragged++;
+                assert(before.bar > 4, `a shortened tooltip has no scroll bar to drag: ${JSON.stringify(before)}`);
+                // The thumb starts under the bar's arrow button, which is as high as the bar is wide.
+                const [barX, barY] = [tip.x + tip.width - 1 - before.bar / 2, tip.y + 1 + before.bar + 6];
+                await page.mouse.move(barX, barY, { steps: 3 });
+                await page.mouse.down();
+                const tops = [];
+                for (let i = 1; i <= 8; i++) {
+                  await page.mouse.move(barX, barY + ((tip.y + tip.height - 2 - barY) * i) / 8);
+                  await page.waitForTimeout(50);
+                  tops.push(Math.round((await read()).top));
+                }
+                await page.mouse.up();
+                const now = await read();
+                assert(now.top > now.max * 0.8 && now.key === at.key, `the drag of the scroll bar stopped early: ${JSON.stringify({ tops, ...now })}`);
+                await page.mouse.move(tip.x + 20, tip.y + tip.height / 2, { steps: 3 });
+                await page.mouse.wheel(0, -1_000);
+                await waitFor('the tooltip at its top again', async () => (await read()).top === 0, 3_000);
+              }
               await page.mouse.wheel(0, 1_000);
               const after = await waitFor('the end of the tooltip\'s text', async () => { const r = await read(); return r.end ? r : undefined; }, 3_000);
               assert(after.key === at.key && !after.dots, `the scrolled tooltip still hides text: ${JSON.stringify(after)}`);
@@ -1010,6 +1036,7 @@ const scenarios = [
             await itemPanel(ctx, at.key);
           }
           assert(shortened, 'every tooltip had room for all of it, so nothing was tested');
+          assert(dragged, 'no shortened tooltip was tall enough to drag its scroll bar');
         }, dir, 'SA-1');
       } finally {
         await removeOtherVault(dir);

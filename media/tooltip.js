@@ -330,11 +330,13 @@
       anchorTimer = setInterval(anchorMoved, ANCHOR_CHECK);
     }
 
-    // The "…" of a shortened tooltip hides the end of its line, so it goes on the first scroll, and the height stays.
+    // The "…" of a shortened tooltip hides the end of its line, so the first scroll takes it away and keeps the height:
+    // the line count goes past any tooltip's. The class stays, since without it `display` changes, and Chromium then
+    // stops the scroll under way (a drag of the scroll bar, a selection) at its first step. `show` resets both.
     tip.addEventListener('scroll', () => {
-      if (!tip.scrollTop || !tip.classList.contains('short')) return;
+      if (!tip.scrollTop || tip.style.maxHeight || !tip.classList.contains('short')) return;
       tip.style.maxHeight = win.getComputedStyle(tip).height;
-      tip.classList.remove('short');
+      tip.style.setProperty('--lines', '9999');
     });
 
     /** Closes the tooltip if its element has gone or moved since it opened. */
