@@ -2661,7 +2661,8 @@ export async function showsWhichIsOn(ctx, frame, on, off) {
           return { lit, unlit, page: body.backgroundColor, text: body.color };
         }, [on, off]);
         const { lit, unlit } = seen;
-        return lit.fill === seen.text && lit.text === seen.page && lit.px === 2 && !isClear(lit.edge) && unlit.fill !== lit.fill && unlit.px === (unlit.chip ? 1 : 0) && !(unlit.chip && isClear(unlit.edge)) && wantOff(unlit);
+        // A 1 px edge is 0.67 px at a display scale of 150%, so the two edges are compared.
+        return lit.fill === seen.text && lit.text === seen.page && lit.px > 1.5 * unlit.px && lit.px > 1 && !isClear(lit.edge) && unlit.fill !== lit.fill && (!unlit.chip || (unlit.px > 0 && !isClear(unlit.edge))) && wantOff(unlit);
       }, 5_000).catch((err) => {
         throw new Error(`${err.message}: ${JSON.stringify(seen)}`);
       });
