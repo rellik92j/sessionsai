@@ -405,13 +405,28 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     const ht = state.terminals.pop();
     assert.deepEqual(ht.shellArgs.slice(0, 2), ['--name', 'Continued: Session bbbb']);
     assert.match(ht.shellArgs[2], /Carry on with my next request:\n\nNext step$/);
-    // VS Code Chat can't take a message into this session, so it gets a handoff, sent at once; and is remembered.
+    // VS Code Chat can't take a message into this session, so it gets a handoff, and is remembered.
     let chatOpen;
     state.commands['workbench.action.chat.newChat'] = () => {};
     state.commands['workbench.action.chat.open'] = (o) => (chatOpen = o);
-    assert.equal(await sendBox({ text: 'Over to chat', target: 'vscode-chat', mode: 'same' }), 'sent');
-    assert.equal(chatOpen.isPartialQuery, false);
-    assert.match(chatOpen.query, /Over to chat$/);
+    // Its folder isn't open in this window, whose folder the chat would work in: the message waits in the chat's box (SA-719).
+    const other = path.join(path.dirname(repo), 'other-folder');
+    const folders = (...dirs) => (vscode.workspace.workspaceFolders = dirs.map((d) => ({ name: path.basename(d), uri: vscode.Uri.file(d) })));
+    for (const [dirs, sends] of [
+      [[], false],
+      [[other], false],
+      [[other, repo], true],
+      [[path.dirname(repo)], true],
+    ]) {
+      folders(...dirs);
+      state.infos = [];
+      assert.equal(await sendBox({ text: 'Over to chat', target: 'vscode-chat', mode: 'same' }), 'sent');
+      assert.equal(chatOpen.isPartialQuery, !sends, `folders: ${dirs}`);
+      assert.match(chatOpen.query, /Over to chat$/);
+      assert.deepEqual(state.infos.map((i) => /^Your message was not sent/.test(i)), sends ? [] : [true]);
+    }
+    folders();
+    delete state.infos;
     assert.equal(state.memento['composerTarget.claude'], 'vscode-chat');
     await state.panels[0].onMessage({ command: 'refresh' });
     await waitFor(() => composerData(state.panels[0].webview.html).target !== 'here', 'the transcript to render again');
@@ -1589,6 +1604,8 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     assert.equal(chatOpens[0], 'new');
     assert.equal(chatOpens[1].mode, 'agent');
     assert.equal(chatOpens[1].isPartialQuery, true);
+    assert.match(state.infos.pop(), /^The handoff is in a new chat's message box\. The session ran in .*site, which isn't open in this window/);
+    assert.match(chatOpens[1].query, /That session ran in .*site, and file names below/);
     assert.match(chatOpens[1].query, /^I'm continuing work from an earlier VS Code Chat session \("Chat session overview"\)/);
 
     // Into another tool: pick Claude Code for the Copilot session; the earlier replies are Copilot's, not "yours".

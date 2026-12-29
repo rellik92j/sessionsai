@@ -25,7 +25,7 @@ The handoff includes:
 - any open to-dos;
 - the MCP servers it used and, for a Claude Code session, the skills it loaded (a skill that failed to load, or was refused, isn't listed);
 - the current `git status`;
-- the path to the old transcript.
+- the folder the session ran in, and the path to the old transcript.
 
 If you asked the old session to write a handoff (for example "save a handoff.md for this session", or a handoff skill), the new prompt opens with where it was saved, including any copies, and tells Claude to read it first. Claude is asked to summarize and wait for your instruction before changing anything.
 
@@ -54,6 +54,14 @@ GitHub Copilot CLI gets the handoff in a file in your temporary folder, and the 
 **Chat here** opens a new tab, as [New Session, Chat Here](chat-here.md#start-a-new-session-here) does, and sends it the handoff at once: the new session starts, and Claude summarizes and waits. It runs in the session's folder. If that folder no longer exists, you get the same warning as for the CLI, and the tab uses your workspace folder (or asks for one when several or none are open). A session that never had a folder, such as a VS Code chat from a window with no folder open, gets no warning: the tab just uses your workspace folder, or asks. If the folder or your `~/.claude/agents/` has agents, it asks which one to start as first. There's no model or effort step, because the tab has its own pickers. Cancelling any step opens nothing.
 
 Find it in a card's right-click menu, or click the ⌄ next to **Continue in new session** in a transcript. In a transcript, that menu also has the [copy and reveal entries](#copy-the-resume-command-or-the-log) and, for a Claude Code session whose cache is still warm, [**Keep prompt cache warm…**](usage-and-cost.md#keep-the-prompt-cache-warm).
+
+### VS Code Chat and the session's folder
+
+A VS Code chat works in the folders open in its window, not in the folder the session ran in. So when that folder isn't open in this window, nothing is sent: the handoff, with your message at its end if you typed one, waits in the new chat's input box, and a notice names the folder. To work there, open that folder in VS Code and continue the session from that window. To go on in this window's folder, press Enter in the chat.
+
+The folder counts as open when it is one of the window's folders or is inside one. That includes a Git worktree inside the open repository, though the chat still works from the folder that is open. A session with no known folder, such as a chat from a window with no folder or with several, counts as open anywhere, so your message is sent.
+
+The handoff goes in a new chat. If the chat that was showing had messages, text you hadn't sent stays with it, and you'll find it when you go back to that chat. If it had none, VS Code drops it along with that text, so copy anything you want to keep first.
 
 ### Pick an agent
 
@@ -145,7 +153,7 @@ The ⌃ next to **Send** changes both: this session or a new one, and which tool
 
 ### What happens when you send
 
-The CLIs, VS Code Chat and a new Chat here session send your message at once. The Claude Code chat can only put it in its input box, so press Enter there.
+The CLIs and a new Chat here session send your message at once. So does VS Code Chat, when the session's folder [is open in this window](#vs-code-chat-and-the-sessions-folder). The Claude Code chat can only put it in its input box, so press Enter there.
 
 Once it's sent, the transcript tab closes, as it does after **Resume** (see `claudeSessions.closeTranscriptOnResume`). To move a Claude Code or Copilot CLI session to a terminal and keep its tab, use **Continue in terminal** in the same menu instead; see [Step out to a terminal and back](chat-here.md#step-out-to-a-terminal-and-back). If the session is already running in one of SessionsAI's terminals, that terminal comes forward and your message is copied to the clipboard to paste there.
 

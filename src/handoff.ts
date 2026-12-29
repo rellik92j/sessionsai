@@ -513,7 +513,11 @@ function render(
   const from = SOURCES[sourceOf(session)].label;
   // Across tools the new assistant didn't write the earlier replies, so they aren't "yours".
   const sameTool = target === sourceOf(session);
-  const out = [`I'm continuing work from an earlier ${from} session (${about}). This is a handoff of where it left off.`];
+  const out = [
+    `I'm continuing work from an earlier ${from} session (${about}). This is a handoff of where it left off.` +
+      // The new session may run elsewhere, and the file lists are relative to this folder (SA-719).
+      (cwd ? ` That session ran in ${cwd}, and file names below are relative to that folder.` : ''),
+  ];
   // Saved wherever I asked, scratch or outside the project included, so shown in full and ahead of everything else.
   const notes = (f.handoffNotes ?? []).slice(-lim.files);
   const latest = notes[notes.length - 1];

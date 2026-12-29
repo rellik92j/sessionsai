@@ -8,6 +8,8 @@ const {
   CHAT_HERE_CONTINUE_TITLE,
   claudeChatLaunch,
   continueFolderWarning,
+  folderOpenHere,
+  vscodeChatHandoff,
   ONE_CLICK_SAME_TOOL_HINT,
   oneClickContinueSetting,
   oneClickContinueTarget,
@@ -101,4 +103,49 @@ test('Chat here warns about a folder that is known but gone, and not about a ses
   assert.equal(continueFolderWarning('C:\\repo', true, 'chat-here'), undefined);
   assert.equal(continueFolderWarning('C:\\gone', false, 'vscode-chat'), undefined);
   assert.equal(continueFolderWarning('', false, 'claude-chat'), undefined);
+});
+
+const p = (...parts) => path.join(path.resolve('/'), 'repos', ...parts);
+
+test('a session\'s folder is open here when it is a window folder or inside one', () => {
+  assert.ok(folderOpenHere(p('app'), [p('app')]));
+  assert.ok(folderOpenHere(p('app', 'packages', 'web'), [p('app')]), 'a subfolder of an open folder');
+  assert.ok(folderOpenHere(p('app', '.claude', 'worktrees', 'fix'), [p('app')]), 'a worktree inside the open repository');
+  assert.ok(folderOpenHere(p('api'), [p('app'), p('api')]), 'one of several folders');
+  assert.ok(!folderOpenHere(p('app'), [p('app', 'packages')]), 'a parent of the open folder');
+  assert.ok(!folderOpenHere(p('app-fix'), [p('app')]), 'a worktree beside the repository, whose name starts the same');
+  assert.ok(!folderOpenHere(p('site'), [p('app'), p('api')]), 'none of several folders');
+  assert.ok(!folderOpenHere(p('app'), []), 'a window with no folder');
+  assert.ok(folderOpenHere('', [p('app')]) && folderOpenHere('', []), 'a session with no known folder belongs nowhere else');
+});
+
+test('on Windows, the folder open here may differ in case and slashes', { skip: process.platform !== 'win32' }, () => {
+  assert.ok(folderOpenHere('C:\\Repos\\App', ['c:/repos/app/']));
+  assert.ok(folderOpenHere('c:/repos/APP/src', ['C:\\Repos\\App']));
+  assert.ok(folderOpenHere('C:\\Repos\\App', ['c:\\']), 'a drive opened as the folder');
+  assert.ok(!folderOpenHere('D:\\Repos\\App', ['C:\\Repos\\App']));
+});
+
+test('a request for VS Code Chat is sent only when its folder is open here, and the notice says what to do', () => {
+  // Open here, or no known folder: sent, or left for you to send, as asked, with nothing said.
+  for (const send of [true, false]) {
+    assert.deepEqual(vscodeChatHandoff(p('app'), true, [p('app')], send), { send });
+    assert.deepEqual(vscodeChatHandoff('', false, [p('app')], send), { send });
+  }
+  // Elsewhere: never sent. The notice names the folder, and tells a message from a handoff alone.
+  const sent = vscodeChatHandoff(p('app'), true, [p('site')], true);
+  assert.equal(sent.send, false);
+  assert.equal(
+    sent.notice,
+    `Your message was not sent. It is in a new chat's message box. The session ran in ${p('app')}, which isn't open in this window, so the chat would work in this window's folder instead. To work there, open that folder in VS Code and continue the session from that window. To go on here, send it from the chat.`,
+  );
+  const handoff = vscodeChatHandoff(p('app'), true, [p('site'), p('api')], false);
+  assert.equal(handoff.send, false);
+  assert.match(handoff.notice, /^The handoff is in a new chat's message box\. .*in this window's folders instead/);
+  assert.match(vscodeChatHandoff(p('app'), true, [], true).notice, /would work with no folder open\. To work there, open that folder/);
+  // A folder that is gone can't be opened, so that is not suggested.
+  const gone = vscodeChatHandoff(p('app'), false, [p('site')], true);
+  assert.equal(gone.send, false);
+  assert.match(gone.notice, /which no longer exists, so/);
+  assert.doesNotMatch(gone.notice, /open that folder/);
 });
