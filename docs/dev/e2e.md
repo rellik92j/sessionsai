@@ -319,6 +319,17 @@ scroll only the page's own scrollers (SA-69). The jump is a click on an in-page 
 own script around the page also handles with a `scrollIntoView` of its own, so the page stops that click from going
 further. `sidebar-arrow-keys-scroll-the-list`, `transcript-search-highlights` and `transcript-details-panel` check
 with `scrolledWebviews` that every box is still at 0 afterwards.
+Focus scrolls the same way. Playwright's `focus()`, and a real Tab, bring the element into view through the frames, so
+focusing one that reaches past the view's end scrolls VS Code's box. In `sidebar-short-window-cards` it did so only in a
+full run: with sessions of more than one tool the source chips take a second row, the list is 19 px high instead of 43,
+and the project's 40 px header no longer fits above the view's end (SA-625). A scenario that puts the keyboard on such an
+element calls the element's own `focus({ preventScroll: true })`.
+
+Page Up, Page Down, Home, End and the jump button scroll the conversation smoothly, for up to 1.5 s over a long one, and
+"within 80 px of the end" is true about 0.2 s before it stops. A scenario that compares positions after one of them sets
+the place itself with `scrollPage` first, which also ends the smooth scroll (SA-650). Windows turns animations off in a
+connected Remote Desktop session, and these scrolls are then instant, so a scenario can pass there and fail elsewhere.
+Starting VS Code with `--enable-smooth-scrolling` (`launch`'s `args`) brings them back.
 
 The transcript's conversation scrolls in `<body>`, not the window (SA-291), so `window.scrollY` stays 0 there. A
 transcript scenario reads and sets the scroll with `scrolledBy`, `scrollPage` and `fromBottom` in
