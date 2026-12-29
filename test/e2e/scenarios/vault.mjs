@@ -2290,7 +2290,7 @@ function timelineScenarios() {
     {
       // A new width wraps the text anew and folds comments. The line being read stays where it is in the window: made
       // narrow and wide again, twice, by Ctrl+B, with the tab hidden and shown, and when the width changes while it is
-      // hidden, with a HANDOFF pinned above it meanwhile too.
+      // hidden, with a HANDOFF pinned above it meanwhile too, and after the text being read changed while it was hidden.
       name: 'vault-item-new-width',
       prompt: 'E2E vault item new width',
       async run(ctx) {
@@ -2363,6 +2363,86 @@ function timelineScenarios() {
             });
             assert(await frame.$('.pinned'), 'the HANDOFF is not pinned');
             await stays('made narrow while hidden, with a HANDOFF pinned above');
+
+            // The text being read is another one when the tab is shown: the first new width goes by the line that is at the
+            // top then, not by the one from before.
+            await setPanelWidth(ctx, frame, 920);
+            const has = (text) => waitFor(`"${text}" in the description`, () => frame.evaluate((t) => !!document.querySelector('[data-section="description"]')?.textContent.includes(t), text), 15_000);
+            await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: wide('Text', 40) }));
+            await has('Text, line 39,');
+            await frame.evaluate(() => window.scrollBy(0, document.querySelector('[data-section="description"] .md > p:nth-child(30)').getBoundingClientRect().top - 20));
+            await settle(400);
+            await hidden(920, 5, async () => {
+              await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: `${wide('Added', 2)}\n\n${wide('Text', 40)}` }));
+              // A live update once the tab is shown would note the place, and hide the fault.
+              await settle(5_000);
+            });
+            await has('Added, line 1,');
+            await settle(1_000);
+            const shown = await frame.evaluate(() => {
+              window.lineRead = [...document.querySelectorAll('[data-section="description"] .md > p')].find((e) => e.getBoundingClientRect().top >= -1);
+              return { text: window.lineRead.textContent.slice(0, 14), top: window.lineRead.getBoundingClientRect().top };
+            });
+            assert(shown.top < 100 && /^Text, line 2\d,/.test(shown.text), `the tab came back to another place: "${shown.text}" at ${shown.top}`);
+            await setPanelWidth(ctx, frame, 480);
+            await settle();
+            const narrowed = await frame.evaluate(() => (window.lineRead.isConnected ? window.lineRead.getBoundingClientRect().top : null));
+            assert(narrowed !== null, 'the page was redrawn, so the check says nothing');
+            assert(Math.abs(narrowed - shown.top) <= 2, `made narrow after the text changed while hidden, the line being read moved from ${shown.top} to ${narrowed}`);
+          });
+        } finally {
+          await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
+        }
+      },
+    },
+    {
+      // The formatted editor comes a moment after the tab is shown again. The paragraph being typed in, far into a long
+      // draft, is then where it was in the window, at one width and at a new one, and so is a comment under the editor.
+      name: 'vault-item-long-draft-place',
+      prompt: 'E2E vault item long draft place',
+      async run(ctx) {
+        const size = await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
+        const wide = (name, n) => Array.from({ length: n }, (_, i) => `${name}, line ${i}, ${'with some more words to wrap '.repeat(6)}`).join('\n\n');
+        try {
+          await withThrowaway(ctx, 'E2E vault long draft place', { description: wide('Text', 40) }, async (first, key) => {
+            let frame = first;
+            // Long enough below the editor for the page to scroll with no editor in it.
+            await addThread(ctx, key, [0, 1, 2, 3].map((i) => [i % 2 ? 'reviewer' : 'orchestrator', `2026-11-03T12:${i}0:00.000Z`, wide(`Comment ${i}`, 6)]));
+            await waitFor('the comments', async () => (await frame.$$('.comment')).length === 4, 15_000);
+            await setPanelWidth(ctx, frame, 920);
+            const top = (sel) => frame.$eval(sel, (el) => el.getBoundingClientRect().top);
+            const put = async (sel, y) => {
+              await frame.evaluate(([q, n]) => window.scrollBy(0, document.querySelector(q).getBoundingClientRect().top - n), [sel, y]);
+              await settle(200);
+              const is = await top(sel);
+              assert(Math.abs(is - y) <= 1, `the page did not scroll to ${sel}: it is at ${is}`);
+              return is;
+            };
+            /** Hides the tab, gives the panel a width, and shows the tab, which must have `sel` where it was. */
+            const stays = async (what, sel, before, width) => {
+              await openItemFromPalette(ctx, 'DEMO-1');
+              await setPanelWidth(ctx, await itemPanel(ctx, 'DEMO-1'), width);
+              await tabs(ctx, key).first().click();
+              frame = await itemPanel(ctx, key);
+              await waitFor('the draft in the formatted editor', () => frame.$(`${RICH} > p:nth-child(40)`), 15_000);
+              await settle();
+              const now = await top(sel);
+              assert(Math.abs(now - before) <= 2, `${what}, moved from ${before} to ${now}`);
+            };
+            await editDescription(ctx, frame, 'formatted');
+            const line = `${RICH} > p:nth-child(30)`;
+            await put(line, 200);
+            await frame.click(line);
+            await ctx.page.keyboard.type('Typed ');
+            const before = await put(line, 40);
+            await stays('the paragraph typed in, with the tab hidden and shown', line, before, 920);
+            assert((await frame.$eval(line, (el) => el.textContent)).includes('Typed '), 'the draft lost what was typed');
+            await stays('the paragraph, with the panel made narrow while hidden', line, before, 480);
+            await stays('the paragraph, with the panel made wide while hidden', line, before, 920);
+            const comment = '[data-comment="1"] .md';
+            await stays('a comment under the editor', comment, await put(comment, 60), 920);
+            await frame.click('[data-editor="cancel-description"]');
+            await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 10_000);
           });
         } finally {
           await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
@@ -2537,6 +2617,27 @@ function timelineScenarios() {
               await waitFor('the changes again', async () => (await historyRows(frame)).length === 25, 15_000);
             };
             await stays('the last comment, with the tab hidden and shown,', '[data-comment="9"]', hideAndShow);
+            // A click on plain text goes nowhere, so it changes nothing. From in the page, to come before the history does.
+            const script = await ctx.page.context().addInitScript(() => {
+              if (!window.frameElement) return;
+              const add = window.addEventListener;
+              window.addEventListener = function (type, listener, options) {
+                const andClick = (e) => {
+                  listener.call(window, e);
+                  const text = document.querySelector('[data-section="history"] .reading') && document.querySelector('.comment .md p');
+                  if (!text || window.__clickedText) return;
+                  window.__clickedText = true;
+                  text.click();
+                };
+                add.call(this, type, type === 'message' ? andClick : listener, options);
+              };
+            });
+            try {
+              await stays('the last comment, with a click on text while the history was read,', '[data-comment="9"]', hideAndShow);
+            } finally {
+              await script.dispose();
+            }
+            assert(await frame.evaluate(() => window.__clickedText), 'nothing was clicked before the history came');
 
             // What moves the text with no scrolling: an editor above the window that closes, and a section that opens.
             await editDescription(ctx, frame, 'markdown');
