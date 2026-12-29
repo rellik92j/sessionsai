@@ -59,7 +59,7 @@ Find it in a card's right-click menu, or click the ⌄ next to **Continue in new
 
 A VS Code chat works in the folders open in its window, not in the folder the session ran in. So when that folder isn't open in this window, nothing is sent: the handoff, with your message at its end if you typed one, waits in the new chat's input box, and a notice names the folder. To work there, open that folder in VS Code and continue the session from that window. To go on in this window's folder, press Enter in the chat.
 
-A message you typed stays in the transcript's message box as well, and the transcript tab stays open. So you still have it if the chat's box turns out empty: VS Code before 1.151 can clear that box while it loads an earlier chat. Once you've sent the message from the chat, close the transcript tab or clear its box.
+A message you typed stays in the transcript's message box as well, and the transcript tab stays open. So you still have it if the chat's box turns out empty: VS Code before 1.151 can clear that box while it loads an earlier chat. The cursor is back in the transcript's box then, so click in the chat's box before you press Enter there. Once you've sent the message from the chat, close the transcript tab or clear its box.
 
 The folder counts as open when it is one of the window's folders or is inside one. That includes a Git worktree inside the open repository, though the chat still works from the folder that is open. A session with no known folder, such as a chat from a window with no folder or with several, counts as open anywhere, so your message is sent.
 
