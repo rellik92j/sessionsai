@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -53,6 +54,8 @@ interface CacheEntry {
   /** Signature of the other files the session depends on (subagent logs, workspace.yaml). */
   extra: string;
   info: SessionInfo;
+  /** A hash of the log, worked out only when another folder has a log of the same session (`withoutCopies`). */
+  digest?: string;
 }
 
 /** The session's subagent logs and a signature that changes when any of them does. */
@@ -190,6 +193,9 @@ async function chatLogs(dir: string, cwd: string | undefined): Promise<LogFile[]
 
 const PARSE_CONCURRENCY = 8;
 
+/** The name Claude Code gives a folder's project under `projects/`. */
+const projectDirName = (cwd: string) => cwd.replace(/[^a-zA-Z0-9]/g, '-');
+
 /**
  * Scans the session folders of every source and keeps parsed sessions cached by file mtime/size, so refreshes only
  * re-read changed logs.
@@ -247,7 +253,65 @@ export class SessionStore {
         this.cache.delete(key);
       }
     }
-    return results.sort((a, b) => sortTime(b) - sortTime(a));
+    return (await this.withoutCopies(results)).sort((a, b) => sortTime(b) - sortTime(a));
+  }
+
+  /**
+   * Leaves out exact copies of a Claude Code log in another project folder (a folder copied by hand): one session, not
+   * two. Kept is the one with the most subagent logs, then the one in the folder Claude Code would look for it in, then
+   * the first by path, so the order the files were read in does not matter. Two logs of one session that differ are
+   * both kept, since each may hold work the other lacks; what they share is still counted once (repeatedRequests.ts).
+   */
+  private async withoutCopies(sessions: SessionInfo[]): Promise<SessionInfo[]> {
+    const byId = new Map<string, SessionInfo[]>();
+    for (const s of sessions) {
+      if (s.source === 'claude') {
+        const same = byId.get(s.id);
+        if (same) {
+          same.push(s);
+        } else {
+          byId.set(s.id, [s]);
+        }
+      }
+    }
+    const dropped = new Set<SessionInfo>();
+    for (const same of byId.values()) {
+      if (same.length < 2) {
+        continue;
+      }
+      const logs = await Promise.all(
+        same.map(async (s) => ({ s, digest: await this.digest(s, same), runs: this.runsOf(s.filePath), home: s.cwd !== undefined && projectDirName(s.cwd) === s.projectDir })),
+      );
+      logs.sort((a, b) => b.runs.length - a.runs.length || Number(b.home) - Number(a.home) || (a.s.filePath < b.s.filePath ? -1 : 1));
+      const kept: typeof logs = [];
+      for (const log of logs) {
+        if (log.digest !== undefined && kept.some((k) => k.digest === log.digest && log.runs.every((r) => k.runs.includes(r)))) {
+          dropped.add(log.s);
+        } else {
+          kept.push(log);
+        }
+      }
+    }
+    return dropped.size ? sessions.filter((s) => !dropped.has(s)) : sessions;
+  }
+
+  /**
+   * The log's hash, kept until the log changes; undefined when it cannot be read, or when none of `same` is as long, so
+   * that a log growing beside an old copy is not read again each time.
+   */
+  private async digest(s: SessionInfo, same: SessionInfo[]): Promise<string | undefined> {
+    const entry = this.cache.get(s.filePath);
+    if (entry && entry.digest === undefined && same.some((o) => o !== s && this.cache.get(o.filePath)?.size === entry.size)) {
+      const bytes = await fs.readFile(s.filePath).catch(() => undefined);
+      entry.digest = bytes && createHash('sha256').update(bytes).digest('hex');
+    }
+    return entry?.digest;
+  }
+
+  /** The session's subagent logs as name and size: a copy's times may differ. */
+  private runsOf(filePath: string): string[] {
+    const extra = this.cache.get(filePath)?.extra;
+    return extra ? extra.split('|').map((part) => part.replace(/:[^:]*(:[^:]*)$/, '$1')) : [];
   }
 
   /** Only top-level <sessionId>.jsonl files; subfolders hold subagent logs and tool output. */
@@ -349,6 +413,9 @@ export class SessionStore {
       // Fall back to file mtime when the log has no timestamped messages.
       info.lastTime ??= stat.mtimeMs;
       info.startTime ??= stat.birthtimeMs || stat.mtimeMs;
+      if (stat.birthtimeMs) {
+        info.fileCreated = stat.birthtimeMs;
+      }
       this.cache.set(f.filePath, { mtimeMs: stat.mtimeMs, size: stat.size, extra, info });
       return info;
     } catch {

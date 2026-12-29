@@ -3,6 +3,7 @@
 
 import * as path from 'path';
 import { hueFor, normalizePath } from './format';
+import { countedOnce } from './repeatedRequests';
 import { SessionInfo } from './sessionParser';
 import { NO_FOLDER, sessionFolder, sessionKey } from './sources';
 import { dayKey } from './usage';
@@ -140,8 +141,17 @@ function daysBetween(from: string, to: string): string[] {
 /** Normalized folder path of a session's project, as in `ProjectChoice.key`. */
 export const projectKey = (s: SessionInfo) => normalizePath(sessionPath(s));
 
-/** `filter` holds the keys of the projects to include (possibly none); undefined includes all. */
+/**
+ * `filter` holds the keys of the projects to include (possibly none); undefined includes all.
+ *
+ * A request that a fork's log repeats is counted once, in the original (repeatedRequests.ts), whether or not the filter
+ * lets the original through: so the projects' figures always add up to those of all of them. Only cost is shared out so.
+ * A fork is still a session with its prompts, active on the days its log has requests.
+ */
 export function buildOverview(sessions: SessionInfo[], range: OverviewRange, now = Date.now(), filter?: string[]): Overview {
+  const once = countedOnce(sessions);
+  const dailyOf = (s: SessionInfo) => (once.get(s) ?? s.usage)?.daily ?? {};
+
   const choices = new Map<string, ProjectChoice>();
   for (const s of sessions) {
     const c = choiceFor(sessionPath(s), sessionTime(s));
@@ -160,7 +170,7 @@ export function buildOverview(sessions: SessionInfo[], range: OverviewRange, now
   const allTime = { model: new Map<string, number>(), project: new Map<string, number>() };
   for (const s of sessions) {
     const key = projectKey(s);
-    for (const perModel of Object.values(s.usage?.daily ?? {})) {
+    for (const perModel of Object.values(dailyOf(s))) {
       for (const [model, c] of Object.entries(perModel)) {
         allTime.model.set(model, (allTime.model.get(model) ?? 0) + c);
         allTime.project.set(key, (allTime.project.get(key) ?? 0) + c);
@@ -209,12 +219,13 @@ export function buildOverview(sessions: SessionInfo[], range: OverviewRange, now
     sessionCount++;
     prompts += s.promptCount;
     let sCost = 0;
+    const daily = dailyOf(s);
     const key = projectKey(s);
     for (const d of inRange) {
       allDays.add(d);
       const b = buckets[bucketOf.get(d)!];
       b.ids.add(sessionKey(s));
-      for (const [model, c] of Object.entries(s.usage?.daily[d] ?? {})) {
+      for (const [model, c] of Object.entries(daily[d] ?? {})) {
         b.cost += c;
         b.byModel[model] = (b.byModel[model] ?? 0) + c;
         b.byProject[key] = (b.byProject[key] ?? 0) + c;

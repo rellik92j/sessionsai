@@ -91,6 +91,27 @@ export interface TokenCounts {
   output: number;
 }
 
+/** One API request's cost, for adding sessions together without counting a request twice (repeatedRequests.ts). */
+export interface RequestCost {
+  /** The same in every log that holds the request; absent for a cost no request of the log accounts for. */
+  id?: string;
+  /** When it was sent, ms since epoch. */
+  time: number;
+  /** Model price key, or the name Copilot CLI uses. */
+  model: string;
+  cost: number;
+}
+
+/** Cost by local day and model, and by UTC month: `UsageSummary`'s `daily` and `monthly`. */
+export type CostByTime = Pick<UsageSummary, 'daily' | 'monthly'>;
+
+export function addCost(to: CostByTime, { time, model, cost }: RequestCost): void {
+  const day = (to.daily[dayKey(time)] ??= {});
+  day[model] = (day[model] ?? 0) + cost;
+  const month = utcMonthKey(time);
+  to.monthly[month] = (to.monthly[month] ?? 0) + cost;
+}
+
 export interface UsageSummary {
   /** Tokens across the whole session, subagents included. */
   tokens: TokenCounts;
@@ -266,21 +287,21 @@ export class UsageCollector {
     }
   }
 
-  summary(): UsageSummary | undefined {
+  /** `requestCosts`, when given, is filled with each request that has a time and a cost: those in `daily`. */
+  summary(requestCosts?: RequestCost[]): UsageSummary | undefined {
     if (!this.requests.size) {
       return undefined;
     }
     const tokens = zero();
     const costs = { ...zero(), webSearch: 0 };
     let subagentCost = 0;
-    const daily: Record<string, Record<string, number>> = {};
-    const monthly: Record<string, number> = {};
+    const byTime: CostByTime = { daily: {}, monthly: {} };
     const unpriced = new Set<string>();
     let last: Request | undefined;
     let ttlMs: number | undefined;
     const peaks = new Map<string, number>();
 
-    for (const req of this.requests.values()) {
+    for (const [id, req] of this.requests) {
       const u = req.usage;
       const { w5, w1h } = writes(u);
       const t: TokenCounts = {
@@ -316,11 +337,9 @@ export class UsageCollector {
         unpriced.add(req.model);
       }
       if (req.time !== undefined && cost > 0) {
-        const day = (daily[dayKey(req.time)] ??= {});
-        const key = modelKey(req.model);
-        day[key] = (day[key] ?? 0) + cost;
-        const month = utcMonthKey(req.time);
-        monthly[month] = (monthly[month] ?? 0) + cost;
+        const one = { id, time: req.time, model: modelKey(req.model), cost };
+        addCost(byTime, one);
+        requestCosts?.push(one);
       }
       if (req.subagent) {
         subagentCost += cost;
@@ -334,7 +353,7 @@ export class UsageCollector {
     }
 
     const cost = costs.input + costs.cacheWrite5m + costs.cacheWrite1h + costs.cacheRead + costs.output + costs.webSearch;
-    const summary: UsageSummary = { tokens, costs, cost, subagentCost, requests: this.requests.size, unpriced: [...unpriced], effort: this.effort, daily, monthly };
+    const summary: UsageSummary = { tokens, costs, cost, subagentCost, requests: this.requests.size, unpriced: [...unpriced], effort: this.effort, ...byTime };
     if (last) {
       const u = last.usage;
       const used = num(u.input_tokens) + num(u.cache_read_input_tokens) + num(u.cache_creation_input_tokens);

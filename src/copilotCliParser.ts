@@ -747,6 +747,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   const summary = usage.summary();
   if (summary) {
     info.usage = summary;
+    info.requestCosts = usage.requestCosts();
   }
 
   if (typeof ws.cwd === 'string') {
