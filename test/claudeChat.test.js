@@ -4432,7 +4432,8 @@ test('a refused, odd, late or missing get_settings reply shows nothing and stops
   };
   await quiet(() => undefined);
   const logs = await quiet((child, id) => child.say({ type: 'control_response', response: { subtype: 'error', request_id: id, error: 'Unsupported control request subtype: get_settings' } }));
-  assert.ok(logs.some((l) => l.includes('get_settings refused: Unsupported')));
+  // Claude Code's text could hold a value: it is not logged.
+  assert.ok(logs.some((l) => /^get_settings: an error reply/.test(l)) && !logs.some((l) => l.includes('Unsupported')), logs.join('\n'));
   await quiet((child) => child.say(withRequestId(settingsReplies.refused, 'settings-of-an-older-process')));
   await quiet((child, id) => child.say({ type: 'control_response', response: { subtype: 'success', request_id: id, response: {} } }), ['odd']);
 
@@ -4462,4 +4463,113 @@ test('a process that dies after only the replies to initialize and get_settings 
     assert.deepEqual(unsent, ['one'], name);
     assert.equal(chat.status.busy, false);
   }
+});
+const interruptReplies = (child, from = 0) =>
+  child
+    .controls()
+    .filter((c) => c.request?.subtype === 'interrupt')
+    .slice(from)
+    .map((c) => ({ type: 'control_response', response: { subtype: 'success', request_id: c.request_id, response: { still_queued: [] } } }));
+
+test("a process that dies after the reply to the refused settings' own interrupt gives the message back, once", async () => {
+  const other = JSON.stringify({ type: 'user', message: { role: 'user', content: 'something else' }, uuid: 'u-9', timestamp: new Date().toISOString() });
+  for (const [name, text, overrides] of [
+    ['a new session, no log to read', 'one', { sessionId: undefined }],
+    ['a command, with a log', '/review the change', { readLog: () => other }],
+    ['a plain message, with a log', 'one', { readLog: () => other }],
+  ]) {
+    const { chat, spawns, unsent, answer, answerInitialize } = workerChat(overrides);
+    chat.send(text);
+    await tick();
+    const { child } = spawns[0];
+    answerInitialize(child);
+    answer(child, 'refused');
+    child.say(...interruptReplies(child));
+    child.emit('exit', 1, null);
+    assert.deepEqual(unsent, [text], name);
+    assert.equal(chat.live.pieces.filter((p) => p.kind === 'user').length, 0, name);
+    assert.equal(chat.status.busy, false, name);
+  }
+});
+
+test("a late reply to the refused settings' interrupts is no sign that the next message was read", async () => {
+  const { chat, spawns, unsent, answer } = workerChat();
+  chat.send('one');
+  await tick();
+  const { child } = spawns[0];
+  answer(child, 'refused');
+  child.say(turnInit(), replayed('one', 'u-1'));
+  chat.send('again');
+  child.say(stoppedResult());
+  await tick();
+  assert.deepEqual(child.users(), ['one', 'again']);
+  assert.equal(interruptReplies(child).length, 2);
+  child.say(...interruptReplies(child));
+  child.emit('exit', 1, null);
+  assert.deepEqual(unsent, ['again']);
+});
+
+test('End chat now while refused settings stop the turn gives a message never taken in back, unless the log has it', async () => {
+  const record = JSON.stringify({ type: 'user', message: { role: 'user', content: 'one' }, uuid: 'u-1', timestamp: new Date().toISOString() });
+  for (const [name, readLog, back] of [
+    ['no log to read', undefined, ['one']],
+    ['not in the log', () => '', ['one']],
+    ['in the log', () => record, []],
+  ]) {
+    const { chat, spawns, unsent, answer } = workerChat({ readLog });
+    chat.send('one');
+    await tick();
+    const { child } = spawns[0];
+    answer(child, 'refused');
+    const ended = chat.stopNow();
+    child.say(...interruptReplies(child));
+    child.emit('exit', 0, null);
+    await ended;
+    assert.deepEqual(unsent, back, name);
+  }
+});
+
+test('a Send now message that refused settings stopped is given back when neither a replay nor the log has it', async () => {
+  const record = JSON.stringify({ type: 'user', message: { role: 'user', content: 'two' }, uuid: 'u-2', timestamp: new Date().toISOString() });
+  const run = async ({ readLog, say = [], refuse = true }) => {
+    const made = workerChat({ readLog, earlyTurnWaitMs: 20 });
+    const { chat, spawns, answer } = made;
+    chat.send('one');
+    await tick();
+    chat.send('two');
+    assert.equal(chat.sendNow(chat.live.pieces.find((p) => p.kind === 'user' && p.queued).id), true);
+    const { child } = spawns[0];
+    answer(child, refuse ? 'refused' : 'good');
+    child.say(turnInit(), replayed('one', 'u-1'), stoppedResult());
+    await tick();
+    assert.deepEqual([chat.status.busy, made.unsent], [true, []], 'Claude Code may still run it');
+    child.say(turnInit(), ...say, stoppedResult());
+    assert.equal(interrupts(child), refuse ? 3 : 0, 'its turn is stopped as well');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(chat.status.busy, false);
+    assert.deepEqual(child.users(), ['one', 'two'], 'never sent twice');
+    return made;
+  };
+  for (const readLog of [undefined, () => '']) {
+    const { chat, unsent } = await run({ readLog });
+    assert.deepEqual(unsent, ['two']);
+    assert.equal(chat.live.pieces.filter((p) => p.kind === 'user' && p.text === 'two').length, 0);
+  }
+  assert.deepEqual((await run({ readLog: () => record })).unsent, []);
+  assert.deepEqual((await run({ say: [replayed('two', 'u-2')] })).unsent, []);
+  // Settings that were taken: as before, it counts as answered.
+  assert.deepEqual((await run({ refuse: false })).unsent, []);
+});
+
+test("a message still waiting behind a turn of Claude Code's own that refused settings stopped is given back when no turn comes for it", async () => {
+  const { chat, spawns, unsent, answer } = workerChat({ earlyTurnWaitMs: 20 });
+  chat.send('one');
+  await tick();
+  const { child } = spawns[0];
+  child.say(turnInit(), { type: 'user', message: { role: 'user', content: '<task-notification>done</task-notification>' }, uuid: 'n-1', isReplay: true, isSynthetic: true, origin: { kind: 'task-notification' } });
+  answer(child, 'refused');
+  child.say(stoppedResult());
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual([chat.status.busy, unsent], [false, ['one']]);
+  assert.equal(chat.live.pieces.filter((p) => p.kind === 'user').length, 0);
 });

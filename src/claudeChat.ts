@@ -1773,6 +1773,25 @@ export class LiveChat {
     this.dropOrphanStartHooks();
   }
 
+  /**
+   * Looks up in the log what no replay has named yet, once refused settings have stopped it (SA-622): a message sent with
+   * Send now that the log has is no longer pending (pendingEarly). Takes back the message last sent the ordinary way when
+   * neither has it, or no log can tell, and says whether it did.
+   */
+  takeBackUnread(readLog?: LogReader): boolean {
+    for (const p of this.pieces) {
+      if (p.kind === 'user' && p.early && !p.uuid) {
+        this.lookUp(p, readLog);
+      }
+    }
+    const p = this.waiting();
+    if (!p || this.lookUp(p, readLog)?.record) {
+      return false;
+    }
+    this.dropLastSent();
+    return true;
+  }
+
   /** The message last sent the ordinary way is given back though the process goes on (TurnEnd `unread`): its bubble goes. */
   dropLastSent(): void {
     this.pieces = this.pieces.filter((p) => !(p.kind === 'user' && p.id === this.lastSent && !p.uuid));
@@ -2866,8 +2885,8 @@ export class ClaudeChat implements SessionChat {
   /** stop_task requests waiting for their task's notification, by task id (stopTask). */
   private readonly stops = new Map<string, { done: Promise<StopTaskResult>; settle: (r: StopTaskResult) => void }>();
   /**
-   * The message of the running turn, and whether the process has written a whole line since it was sent, the reply to
-   * the chat's `initialize` aside.
+   * The message of the running turn, and whether the process has written a whole line since it was sent, the replies to
+   * the chat's `initialize` and to the requests in `uncounted` aside.
    */
   private inFlight?: ChatMessage;
   private heard = false;
@@ -2941,10 +2960,15 @@ export class ClaudeChat implements SessionChat {
   private settingsRequest?: { id: string; file: string };
   /**
    * The running process refused its `--settings` file while a turn ran, so what it had been sent by then is stopped (SA-622).
-   * Until the chat is between turns: an interrupt that is read before a turn has begun may not stop it, so each turn that
+   * Until the chat is between turns: an interrupt that is read before a turn has begun doesn't stop it, so each turn that
    * begins meanwhile gets one of its own.
    */
   private stopsRefused = false;
+  /**
+   * The chat's `get_settings` request, and the interrupts sent while `stopsRefused`, until their replies come. Claude Code
+   * can answer these before it reads the message, so such a reply doesn't set `heard`.
+   */
+  private readonly uncounted = new Set<string>();
   /** What the running process's `initialize` reply said about each command. */
   private commandDetails?: Record<string, CommandDetail>;
   /**
@@ -3698,10 +3722,18 @@ export class ClaudeChat implements SessionChat {
     }
     if (this.busy && this.child) {
       this.denyPending(STOP_DENY_MESSAGE, 'Stopped before it was answered.');
-      this.live.interrupting = true;
-      this.write(interruptLine(`interrupt-${++this.requestSeq}`));
+      this.sendInterrupt();
     }
     this.opts.onChange();
+  }
+
+  private sendInterrupt(): void {
+    this.live.interrupting = true;
+    const id = `interrupt-${++this.requestSeq}`;
+    if (this.stopsRefused) {
+      this.uncounted.add(id);
+    }
+    this.write(interruptLine(id));
   }
 
   /**
@@ -3850,8 +3882,7 @@ export class ClaudeChat implements SessionChat {
   stopNow(graceMs = CLOSE_GRACE_MS): Promise<void> {
     const done = this.end(graceMs);
     if (this.busy && this.child && !this.live.interrupting) {
-      this.live.interrupting = true;
-      this.write(interruptLine(`interrupt-${++this.requestSeq}`));
+      this.sendInterrupt();
     }
     this.letGo?.();
     return done;
@@ -3993,6 +4024,7 @@ export class ClaudeChat implements SessionChat {
       return;
     }
     this.settingsRequest = { id: `settings-${++this.requestSeq}`, file: first[at + 1] };
+    this.uncounted.add(this.settingsRequest.id);
     this.write(getSettingsLine(this.settingsRequest.id));
   }
 
@@ -4011,7 +4043,8 @@ export class ClaudeChat implements SessionChat {
       return true;
     }
     if (!reply.ok) {
-      this.opts.log(`get_settings refused: ${reply.error}`);
+      // Without Claude Code's text, which could hold a value from the file.
+      this.opts.log("get_settings: an error reply, so it isn't known whether Claude Code took the settings passed to it.");
       return true;
     }
     const running = this.replying;
@@ -4145,8 +4178,11 @@ export class ClaudeChat implements SessionChat {
     // So did any rewind waiting for its reply.
     this.dropRewindRequests('Claude Code exited before it answered the rewind.');
     // So did a message it had been given while it ran a turn of its own (SA-533). Looked for before the ones below: what
-    // the log says may be of those too. One it never got to (not heard) is given back, or sent again, further down.
-    const waited = this.inFlight !== undefined && this.heard && this.live.takeBackWaiting(this.opts.readLog);
+    // the log says may be of those too. One it never got to (not heard) is given back, or sent again, further down. When
+    // refused settings stopped it (SA-622), that goes for a chat that was ended too.
+    const waited =
+      this.inFlight !== undefined &&
+      (this.heard ? this.live.takeBackWaiting(this.opts.readLog) : this.stopsRefused && this.live.takeBackUnread(this.opts.readLog));
     // Messages sent with Send now that it never took in went with it: they come back to the box (SA-136).
     this.giveBack(this.takeBackEarly(), 'exit');
     if (this.earlyWait) {
@@ -4256,9 +4292,10 @@ export class ClaudeChat implements SessionChat {
       }
       const r = this.live.apply(ev, this.opts.readLog);
       changed ||= r.changed;
-      if (!(r.control && (this.initializeReply(r.control) || this.settingsReply(r.control)))) {
-        // Any line but the replies to `initialize` and `get_settings` means the process got as far as the message: those
-        // come before it is read, so a process that dies after only them gives the message back.
+      const uncounted = !!r.control && this.uncounted.delete(r.control.requestId);
+      if (!(r.control && (this.initializeReply(r.control) || this.settingsReply(r.control))) && !uncounted) {
+        // Any line but the replies to `initialize` and to the requests in `uncounted` means the process got as far as the
+        // message: those can come before it is read, so a process that dies after only them gives the message back.
         this.heard = true;
       }
       if (r.control && this.remoteReply(r.control)) {
@@ -4310,9 +4347,8 @@ export class ClaudeChat implements SessionChat {
         changed = true;
       }
       if (r.init && this.stopsRefused && this.child) {
-        // The interrupt may have been read before this turn began.
-        this.live.interrupting = true;
-        this.write(interruptLine(`interrupt-${++this.requestSeq}`));
+        // An interrupt read before this turn began doesn't stop it.
+        this.sendInterrupt();
       }
       if (r.init && this.earlyWait) {
         // The turn Claude Code runs for a message sent with Send now: the chat was kept busy for it (turnEnded).
@@ -4433,13 +4469,23 @@ export class ClaudeChat implements SessionChat {
     this.afterTurn();
   }
 
-  /** No turn came for the messages sent with Send now: Claude Code took them in after all, and the chat is idle. */
+  /**
+   * No turn came for the messages sent with Send now: Claude Code took them in after all, and the chat is idle. Not sooner,
+   * also when refused settings stopped them: Claude Code runs a line once written, whatever was interrupted.
+   */
   private earlyTurnMissed(): void {
     this.earlyWait = undefined;
     if (!this.busy) {
       return;
     }
-    this.opts.log('No turn started for the message sent with Send now: taking it as answered.');
+    if (this.stopsRefused) {
+      // Refused settings stopped the turns (SA-622): what neither a replay nor the log has was not taken in.
+      this.opts.log('No turn started for the message sent: it goes back to the box unless the session has it.');
+      const waited = this.live.takeBackUnread(this.opts.readLog) && this.inFlight !== undefined ? [this.inFlight] : [];
+      this.giveBack([...waited, ...this.takeBackEarly()], 'stop');
+    } else {
+      this.opts.log('No turn started for the message sent with Send now: taking it as answered.');
+    }
     this.inFlight = undefined;
     this.live.settleEarly();
     this.early.clear();
@@ -4521,8 +4567,7 @@ export class ClaudeChat implements SessionChat {
     }
     if (this.busy && !finishTurn) {
       // Closing stdin alone lets the running turn finish (doc section 4), so it is interrupted first.
-      this.live.interrupting = true;
-      this.write(interruptLine(`interrupt-${++this.requestSeq}`));
+      this.sendInterrupt();
     }
     this.closing = new Promise<void>((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;

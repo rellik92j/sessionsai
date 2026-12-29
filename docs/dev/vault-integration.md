@@ -683,13 +683,28 @@ So the question goes before any `apply_flag_settings`. `message` can hold a valu
 When the file was refused, the chat stops the turn, then says why in the tab and in a warning, once per window and worktree. The
 user decided that it is stopped, not only told: in Accept edits or Auto, the lost deny rules would have been what stopped a
 command. The next message runs without the rules in the same process. A new process that refuses the file stops its first turn
-again.
+again, also one that a change of permission mode or effort starts in the same tab.
 
-- The interrupt is likely to arrive just as the turn begins, and what Claude Code does with one that it reads before that is not
-  known. So each turn that begins before the chat is idle again gets one more, after its `init`.
+- An interrupt sent before the turn begins is answered, and the turn begins anyway. So each turn that begins before the chat is
+  idle again gets one more, after its `init`. Run once with a real turn (2.1.357, `haiku`, Windows, with a login, 2026-12-28):
+
+  | Time after the start | What happened |
+  |---|---|
+  | 0.02 s | The message was written |
+  | 3.20 s | The reply to `get_settings`, 17 ms after the one to `initialize`; the first interrupt was sent |
+  | 3.36 s | The reply to that interrupt |
+  | 3.94 s | The turn's `init` all the same; the second interrupt was sent |
+  | 4.15 s | The turn was stopped, 0.2 s after `init`, with no text and no tool call. It had replayed and logged the message |
+
+  The same message, sent again, ran to its end in that process. A new process on the session, with a good file, applied the deny
+  rule.
 - If the stopped turn neither replayed the message nor logged it, the message goes back to the box. A log record can come up to
   half a second late (claude-stream-json.md, section 1a), so in rare cases it is in the transcript and in the box.
-- The reply doesn't count as a sign that the process read the message (`heard`), or one that dies right after it would lose it.
+- A message sent with Send now before the reply is stopped too. Claude Code runs a written line as the next turn whatever was
+  interrupted (claude-stream-json.md, section 1), so it goes back to the box only when no further turn has come for 10 s, and only
+  if neither a replay nor the log has it.
+- Neither that reply nor the replies to these interrupts count as a sign that the process read the message (`heard`). All of
+  them can come before it is read, and a process that dies then would lose it.
 
 **What is not known is not passed.** A top-level key, and a key anywhere inside `permissions` or `sandbox`, is passed only when
 Claude Code's settings reference says a repo's file may set it, wholly or in part. Three keys without an entry there are passed

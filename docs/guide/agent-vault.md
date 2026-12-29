@@ -444,7 +444,7 @@ You can close a worker's tab or terminal and go on later, also after a restart o
 
 SessionsAI can't pass them when it doesn't start Claude Code itself: in the Claude Code extension's own chat, with **Copy Resume Command**, or when you type `claude --resume` yourself. A session there has only what Claude Code loads in the worktree. The same goes for a worktree you made yourself. If the settings can't be read or passed, the session starts without them, and a warning says why.
 
-A newer Claude Code can also refuse the settings SessionsAI passes, and then none of the repo's hooks and permission rules passed on apply. In **Chat here**, SessionsAI stops the reply when that happens, and the tab and a warning name the key that Claude Code doesn't accept. If you send the message again, it runs without those hooks and rules. To have them apply, first take the key out of the repo's `.claude` settings files and choose **End chat**; your next message starts Claude Code with the rest. In a terminal, SessionsAI can't tell.
+A newer Claude Code can also refuse the settings SessionsAI passes, and then none of the repo's hooks and permission rules passed on apply. In **Chat here**, SessionsAI stops the reply when that happens, and the tab and a warning name the key that Claude Code doesn't accept. If you send the message again, it runs without those hooks and rules. When Claude Code restarts in the same tab, which a change of permission mode or effort can do, the first reply after that is stopped again. To have them apply, first take the key out of the repo's `.claude` settings files and choose **End chat**; your next message starts Claude Code with the rest. In a terminal, SessionsAI can't tell.
 
 ### Removing a worker's worktree
 

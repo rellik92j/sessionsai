@@ -956,7 +956,7 @@ export function refusedNotice(keys: readonly string[], worktree: string, repo: s
   const [why, fix] = keys.length
     ? [`it doesn't accept ${some(keys)}`, `take ${keys.length === 1 ? 'it' : 'them'} out of the repo's .claude settings files`]
     : ["it couldn't read them", "check the repo's .claude settings files"];
-  const now = stopped ? 'so the turn was stopped. If you send the message again, it runs without them.' : 'and the session goes on without them.';
+  const now = stopped ? 'so the turn was stopped. If you send the message again, it runs without them, unless Claude Code has restarted since then, which a change of permission mode or effort can do: the first turn after a restart is stopped again.' : 'and the session goes on without them.';
   return `Claude Code refused the settings passed to the Claude Code session in ${worktree}: ${why}. None of the hooks and permission rules passed on from ${repo} apply there, ${now} To have them apply, first ${fix} and end the chat.`;
 }
 
