@@ -2594,14 +2594,17 @@ function timelineScenarios() {
             // A click on plain text goes nowhere, so it changes nothing. From in the page, to come before the history does.
             const script = await ctx.page.context().addInitScript(() => {
               if (!window.frameElement) return;
-              const drawn = new MutationObserver(() => {
-                const text = document.querySelector('[data-section="history"] .reading') && document.querySelector('.comment .md p');
-                if (!text) return;
-                drawn.disconnect();
-                text.click();
-                window.__clickedText = true;
-              });
-              drawn.observe(document, { childList: true, subtree: true });
+              const add = window.addEventListener;
+              window.addEventListener = function (type, listener, options) {
+                const andClick = (e) => {
+                  listener.call(window, e);
+                  const text = document.querySelector('[data-section="history"] .reading') && document.querySelector('.comment .md p');
+                  if (!text || window.__clickedText) return;
+                  window.__clickedText = true;
+                  text.click();
+                };
+                add.call(this, type, type === 'message' ? andClick : listener, options);
+              };
             });
             try {
               await stays('the last comment, with a click on text while the history was read,', '[data-comment="9"]', hideAndShow);
