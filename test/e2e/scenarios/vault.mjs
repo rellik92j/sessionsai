@@ -4948,6 +4948,126 @@ function vaultCardScenarios() {
       },
     },
     {
+      // SA-671: the columns' frames, and the line that names a card's parent.
+      name: 'vault-cards-frames-and-parents',
+      prompt: 'E2E vault cards frames and parents',
+      async run(ctx) {
+        const items = [
+          { summary: 'Synthetic plan with a name long enough to be cut off in a card', status: 'in_progress', type: 'epic', priority: 'high' },
+          { summary: 'Synthetic item under an open plan', status: 'todo', type: 'bug', parent: 1, priority: 'highest' },
+          { summary: 'Synthetic item under an open plan with all a card can have, in words that go on for more than two lines of it, so they are cut off there', status: 'in_progress', parent: 1 },
+          { summary: 'Synthetic finished plan', status: 'done', type: 'epic' },
+          { summary: 'Synthetic item under a finished plan', status: 'todo', parent: 4 },
+          { summary: 'Synthetic plan that goes', status: 'blocked', type: 'epic' },
+          { summary: 'Synthetic item under a plan that goes', status: 'todo', parent: 6, priority: 'low' },
+          { summary: 'Synthetic item with no parent', status: 'blocked' },
+          { summary: 'Synthetic blocked item under an open plan', status: 'blocked', type: 'story', parent: 1 },
+        ];
+        const dir = await makeBigVault(items, ctx.s.dir);
+        const write = (change) => withOutsideWriter(ctx.s, change, dir);
+        try {
+          await write(async (svc) => {
+            await svc.updateItem('SA-3', { assignee: 'an-agent@a-long-branch-name-that-is-cut-off', labels: ['one', 'two', 'three'], dueDate: '2027-01-15' });
+            await svc.createProject({ key: 'TWO', name: 'Second' });
+            await svc.createItem({ project: 'TWO', summary: 'Synthetic item of another project' });
+          });
+          await withSetting(ctx, FOLDER, dir, async () => {
+            await runCommand(ctx, TAB_COMMAND);
+            const frame = await vaultTab(ctx, '.item[data-key="SA-2"]');
+            await showAs(frame, 'cards');
+            const parentOf = (key) => frame.$eval(at(key), (e) => e.querySelector('.card-parent')?.textContent ?? null);
+            await becomes('an open parent', () => parentOf('SA-2'), `Parent: SA-1${items[0].summary}`);
+            await becomes('a finished parent', () => parentOf('SA-5'), `Parent: SA-4${items[3].summary}`);
+            await becomes('no parent', () => parentOf('SA-8'), null);
+
+            // A card is as tall as its class says, which the scroll bar counts on, and nothing on it is cut off or lies over another.
+            const cardsAre = async (where) => {
+              const wrong = await frame.$$eval('.card', (els) =>
+                els.flatMap((e) => {
+                  const has = (c) => e.classList.contains(c);
+                  const want = 72 + 22 * ((has('lines-1') ? 1 : has('lines-2') ? 2 : 0) + (has('has-parent') ? 1 : 0));
+                  const [card, pill] = [e, e.querySelector('.pill')].map((x) => x.getBoundingClientRect());
+                  const start = e.querySelector('.card-start')?.getBoundingClientRect();
+                  const word = e.querySelector('.pill .word').getBoundingClientRect();
+                  const bad = {
+                    height: Math.abs(card.height - want) > 0.5 && [card.height, want],
+                    cut: e.querySelector('.card-main').getBoundingClientRect().bottom > card.bottom + 1,
+                    pill: !(word.width > 10 && pill.right <= (start ? start.left + 1 : card.right)),
+                    line: !!e.querySelector('.card-parent') !== has('has-parent'),
+                  };
+                  return Object.values(bad).some(Boolean) ? [[e.dataset.key, bad]] : [];
+                }),
+              );
+              assert(!wrong.length, `${where}, these cards are wrong: ${JSON.stringify(wrong)}`);
+            };
+            // Each heading is the top of its column's box, or stands above the lanes' boxes.
+            const framesAre = async (where, laned) => {
+              const boxes = await frame.evaluate(() =>
+                [...document.querySelectorAll('.col-head')].map((h) => {
+                  const c = document.querySelector(`.cell[data-column="${h.dataset.column}"]`);
+                  const [a, b] = [h, c].map((e) => e.getBoundingClientRect());
+                  const line = (e, side) => parseFloat(getComputedStyle(e)[`border${side}Width`]);
+                  return { off: Math.max(Math.abs(a.left - b.left), Math.abs(a.right - b.right)), gap: b.top - a.bottom, lines: [line(h, 'Left'), line(h, 'Top'), line(c, 'Left'), line(c, 'Bottom')] };
+                }),
+              );
+              assert(boxes.every((b) => b.off <= 1 && b.lines.every((l) => l > 0) && (laned ? b.gap > 30 : Math.abs(b.gap) <= 1)), `${where}, the columns are ${JSON.stringify(boxes)}`);
+            };
+            await cardsAre('in one lane');
+            await framesAre('in one lane', false);
+
+            // Renamed on disk, and then gone from it.
+            await write((svc) => svc.updateItem('SA-1', { summary: 'Synthetic renamed plan' }));
+            await becomes('the new name', () => parentOf('SA-2'), 'Parent: SA-1Synthetic renamed plan', 15_000);
+            rmSync(path.join(dir, 'items', 'SA-6.md'));
+            await becomes('a parent the vault no longer has', () => parentOf('SA-7'), 'Parent: SA-6not in the vault', 15_000);
+            // A filter hides the parent's card, not its name.
+            await typeFilter(frame, 'SA-2');
+            await becomes('the one card', () => frame.$$eval('.card', (els) => els.map((e) => e.dataset.key)), ['SA-2']);
+            assert((await parentOf('SA-2')) === 'Parent: SA-1Synthetic renamed plan' && (await frame.$$('.none')).length === 3, 'with a filter, the parent is gone, or an empty column does not say so');
+            await typeFilter(frame, '');
+            await waitFor('every card back', async () => (await frame.$$('.card')).length === 8, 5_000);
+
+            await frame.click('#lanes');
+            await waitFor('the lanes', async () => (await frame.$$('.lane')).length === 2, 5_000);
+            await cardsAre('in lanes');
+            await framesAre('in lanes', true);
+            await frame.click('#lanes');
+
+            // High contrast has lines where the other themes have shades, and a column that takes no drop a dotted one.
+            await inHighContrast(ctx, frame, async () => {
+              const lines = await frame.evaluate(() =>
+                Object.fromEntries(['.col-head', '.cell', '.card', '.card .pill'].map((sel) => [sel, getComputedStyle(document.querySelector(sel)).borderRightColor])),
+              );
+              for (const [what, color] of Object.entries(lines)) assert(!isClear(color), `in high contrast, ${what} has no line: ${JSON.stringify(lines)}`);
+              await pickUp(ctx, frame, 'SA-2');
+              await moveOver(ctx, frame, 'in_progress', 60);
+              const drag = await frame.evaluate(() => {
+                const of = (sel) => {
+                  const s = getComputedStyle(document.querySelector(sel));
+                  return [s.outlineStyle, parseFloat(s.outlineWidth), s.borderRightColor];
+                };
+                return { refused: of('.cell.no-drop'), refusedHead: of('.col-head.no-drop'), here: of('.cell.drop-here'), copy: of('.drag-copy') };
+              });
+              await ctx.page.keyboard.press('Escape');
+              await ctx.page.mouse.up();
+              assert(
+                [drag.refused, drag.refusedHead].every(([style, , border]) => style === 'dotted' && isClear(border)) && drag.here[0] === 'solid' && drag.here[1] > 2 && !isClear(drag.copy[2]),
+                `in high contrast, a drag shows ${JSON.stringify(drag)}`,
+              );
+            });
+
+            // Beside another editor the columns are at their narrowest, and the pills keep their words.
+            await runCommand(ctx, 'View: New Editor Group to the Right');
+            await waitFor('the columns to need scrolling', async () => (await cardPlace(frame)).maxLeft > 100, 10_000);
+            await cardsAre('in a narrow tab');
+            await framesAre('in a narrow tab', false);
+          });
+        } finally {
+          await removeOtherVault(dir);
+        }
+      },
+    },
+    {
       // On a vault long enough to scroll, so a place kept is a real one.
       name: 'vault-cards-live-update',
       prompt: 'E2E vault cards live update',

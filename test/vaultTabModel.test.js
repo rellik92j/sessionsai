@@ -78,6 +78,16 @@ test('a row is the sidebar\'s row, with whether it is closed and when it was upd
   assert.ok(b.items.every((i) => i.description === '' && i.comments.length === 0));
 });
 
+test('a row says which item it is under, and whether the vault has that item (SA-671)', () => {
+  const items = [item('AA-1'), item('AA-2', { parent: 'AA-1' }), item('AA-3', { parent: 'AA-9' }), item('AA-4', { parent: 'ARC-1' }), item('ARC-1')];
+  const parents = (b) => b.rows.map((r) => [r.key, r.parent, r.parentMissing]);
+  const b = base(items);
+  assert.deepEqual(parents(b), [['AA-1', undefined, undefined], ['AA-2', 'AA-1', undefined], ['AA-3', 'AA-9', true], ['AA-4', 'ARC-1', undefined]]);
+  assert.ok(!('parent' in b.rows[0]) && !('parentMissing' in b.rows[1]));
+  // After an edit too.
+  assert.deepEqual(parents(withItems(b, items.slice(1), [], () => [])), [['AA-2', 'AA-1', true], ['AA-3', 'AA-9', true], ['AA-4', 'ARC-1', undefined]]);
+});
+
 test('by status, unsorted, the groups and rows are the sidebar\'s', () => {
   const items = [item('BB-1'), item('AA-10'), item('AA-9', { rank: 5 }), item('AA-2'), item('AA-3', { status: 'done' }), item('AA-4', { status: 'blocked' }), item('ARC-1')];
   const view = buildVaultView({ projects: PROJECTS, items, errors: [] }, [], () => [], rules);
