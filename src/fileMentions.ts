@@ -2,9 +2,9 @@
 // Claude Code reads in when a message names one as `@path` (docs/dev/claude-stream-json.md section 19).
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
-import { execFile } from 'child_process';
 import { promises as fs } from 'fs';
 import * as path from 'path';
+import { runProgram } from './programs';
 
 /** At most this many entries are offered: enough for any folder a person picks from by typing, small for the page. */
 export const MAX_MENTION_ENTRIES = 5000;
@@ -32,7 +32,7 @@ export interface ListOptions {
 
 const runGit = (cwd: string, args: string[], timeoutMs: number): Promise<string | null> =>
   new Promise((resolve) => {
-    execFile('git', args, { cwd, timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8' }, (err, stdout) =>
+    runProgram('git', args, { cwd, timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout) =>
       resolve(err ? null : stdout),
     );
   });

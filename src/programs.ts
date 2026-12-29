@@ -1,0 +1,77 @@
+import { execFile, type ChildProcess, type ExecFileException, type ExecFileOptions } from 'child_process';
+import { accessSync, constants, statSync } from 'fs';
+import * as path from 'path';
+
+/**
+ * Where `git` and `gh` are, and the one way SessionsAI starts them: by the full path of the one on the PATH, so every
+ * feature uses the same program whichever folder it works in. test/programs.test.js checks that no other file starts one
+ * by its name. No vscode import, so the tests run it as it is, and the vault's server can use it.
+ */
+
+/** A folder named in full: with a drive or a share on Windows. `\tools` and `C:tools` depend on the current folder. */
+const inFull = (dir: string, windows: boolean) => (windows ? /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/])/i.test(dir) : dir.startsWith('/'));
+
+/**
+ * The folders the PATH `value` names in full, in order. Any other entry (empty, `.`, `tools`) names a different folder
+ * for each folder a program works in, so it is left out. One named in full counts wherever it is, a session's folder
+ * included: whoever put it there wants every program to look in it, and a Git installed for one user is in the home
+ * folder, which can be a session's too.
+ */
+export function pathFolders(value: string, windows = process.platform === 'win32'): string[] {
+  // Windows takes quotes round an entry, which may then have a `;` in it.
+  const entries = windows ? (value.match(/(?:"[^"]*"|'[^']*')?[^;]*/g) ?? []).map((e) => e.replace(/^["']|["']$/g, '')) : value.split(':');
+  return entries.filter((dir) => inFull(dir, windows));
+}
+
+/** Whether `file` is there to be started. Windows won't say what an app alias points to, but it starts. */
+function canStart(file: string, windows: boolean): boolean {
+  try {
+    const found = statSync(file).isFile();
+    if (found && !windows) {
+      accessSync(file, constants.X_OK);
+    }
+    return found;
+  } catch (err) {
+    return windows && !/^(ENOENT|ENOTDIR)$/.test((err as NodeJS.ErrnoException).code ?? '');
+  }
+}
+
+/**
+ * The full path of the program `name` on the PATH, looked up at each call so one installed later is found. On Windows
+ * that is a `.com` or `.exe`, as when Node looks. When there is none, a full path with nothing there: starting it fails
+ * with Node's own ENOENT.
+ */
+export function programPath(name: string): string {
+  const windows = process.platform === 'win32';
+  for (const dir of pathFolders(process.env.PATH ?? '', windows)) {
+    const found = (windows ? ['.com', '.exe'] : ['']).map((ending) => path.join(dir, name + ending)).find((file) => canStart(file, windows));
+    if (found) {
+      return found;
+    }
+  }
+  return path.join(path.dirname(process.execPath), 'not-on-the-path', name);
+}
+
+/** `err` from starting `started` (a program and its arguments), in terms of what was `asked` for: `spawn git ENOENT`, `Command failed: git show …`. */
+export function asAsked<E>(err: E, started: readonly string[], asked: readonly string[]): E {
+  const e = err as unknown as Record<string, unknown>;
+  for (const key of ['message', 'stack', 'cmd', 'syscall']) {
+    const text = e?.[key];
+    if (typeof text === 'string') {
+      e[key] = text.replace(started.join(' '), () => asked.join(' ')).replace(`spawn ${started[0]}`, () => `spawn ${asked[0]}`);
+    }
+  }
+  if (e?.path === started[0]) {
+    e.path = asked[0];
+    e.spawnargs = asked.slice(1);
+  }
+  return err;
+}
+
+type Done = (err: ExecFileException | null, stdout: string, stderr: string) => void;
+
+/** `execFile` for `git` or `gh`, found on the PATH. */
+export function runProgram(name: 'git' | 'gh', args: readonly string[], options: ExecFileOptions, done: Done): ChildProcess {
+  const exe = programPath(name);
+  return execFile(exe, args, { ...options, encoding: 'utf8' }, (err, stdout, stderr) => done(err && asAsked(err, [exe, ...args], [name, ...args]), stdout, stderr));
+}

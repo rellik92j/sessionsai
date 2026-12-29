@@ -1,0 +1,403 @@
+// How SessionsAI finds and starts git and gh (src/programs.ts): the lookup, that each caller gets the PATH's program, and
+// that no file starts one some other way.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const Module = require('node:module');
+const os = require('node:os');
+const path = require('node:path');
+const ts = require('typescript');
+const { waitFor, writeSession, activateWithSidebar, deactivateBundle, vaultFlagFixture } = require('./helpers/activation');
+const { connect } = require('./helpers/mcpClient');
+const { asAsked, pathFolders, programPath, runProgram } = require('../out/programs');
+const { listMentionFiles } = require('../out/fileMentions');
+const { git: agentsGit } = require('../out/vaultAgents');
+const { checkFolder } = require('../out/vaultCreate');
+const { requireOnOwnRepo } = require('../out/vaultGitEnv');
+const { readItemHistory } = require('../out/vaultHistory');
+const { BUNDLED_HOST_PATH } = require('../out/vaultHost');
+const { agentVaultEntry, SERVER_MAIN_PATH } = require('../out/vaultServer');
+
+const EXT = path.join(__dirname, '..');
+const WINDOWS = process.platform === 'win32';
+const TEMP = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'sessionsai-programs-'));
+test.after(() => fs.rmSync(TEMP, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+
+// Claude Code sets this for the tests it runs, and VS Code doesn't.
+delete process.env.NoDefaultCurrentDirectoryInExePath;
+// A Git config of the tests' own.
+process.env.GIT_CONFIG_NOSYSTEM = '1';
+process.env.GIT_CONFIG_GLOBAL = path.join(TEMP, 'gitconfig');
+fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, '[user]\n name = Synthetic Person\n email = person@example.com\n[core]\n autocrlf = false\n[init]\n defaultBranch = main\n');
+
+let made = 0;
+const folder = () => {
+  const dir = path.join(TEMP, `f${++made}`);
+  fs.mkdirSync(dir);
+  return dir;
+};
+/** The tests' own Git, which is the PATH's whichever folder it works in. */
+const GIT = programPath('git');
+const git = (dir, ...args) => execFileSync(GIT, args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
+const run = (name, args, options = {}) => new Promise((resolve) => runProgram(name, args, options, (err, stdout, stderr) => resolve({ err, stdout, stderr })));
+/** Runs `body` with `vars` in the environment. */
+async function withEnv(vars, body) {
+  const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, vars);
+  try {
+    return await body();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+// ------------------------------------------------------------------ the lookup
+
+test('only the folders the PATH names in full are looked in, in order', () => {
+  assert.deepEqual(pathFolders('C:\\one;;.;tools;\\tools;C:tools;..\\up;D:/two;\\\\server\\share\\bin;"C:\\a;b";\'C:\\c\';C:\\last\\', true), [
+    'C:\\one',
+    'D:/two',
+    '\\\\server\\share\\bin',
+    'C:\\a;b',
+    'C:\\c',
+    'C:\\last\\',
+  ]);
+  assert.deepEqual(pathFolders('/usr/bin::.:tools:../up:/home/me/bin', false), ['/usr/bin', '/home/me/bin']);
+  assert.deepEqual([pathFolders('', true), pathFolders('', false)], [[], []]);
+});
+
+test('the first program of that name on the PATH is the one, looked up at each call', async () => {
+  const [empty, odd, first, second] = [folder(), folder(), folder(), folder()];
+  const file = (dir, ending) => path.join(dir, `git${ending}`);
+  const write = (p, mode = 0o755) => (fs.writeFileSync(p, '', { mode }), p);
+  // A folder of that name, and files that aren't a program.
+  fs.mkdirSync(file(odd, WINDOWS ? '.exe' : ''));
+  if (WINDOWS) ['', '.cmd', '.bat'].forEach((ending) => write(file(odd, ending)));
+  const notRunnable = folder();
+  if (!WINDOWS) write(file(notRunnable, ''), 0o644);
+  await withEnv({ PATH: [empty, path.join(TEMP, 'gone'), odd, notRunnable, first, second].join(path.delimiter) }, () => {
+    const none = programPath('git');
+    assert.ok(path.isAbsolute(none) && !fs.existsSync(none), none);
+    const later = write(file(second, WINDOWS ? '.exe' : ''));
+    assert.equal(programPath('git'), later);
+    const sooner = write(file(first, WINDOWS ? '.exe' : ''));
+    assert.equal(programPath('git'), sooner);
+    if (WINDOWS) {
+      const com = write(file(first, '.com'));
+      assert.equal(programPath('git'), com);
+    }
+  });
+});
+
+test('a Windows app alias is a program too', (t) => {
+  const apps = path.join(process.env.LOCALAPPDATA ?? '', 'Microsoft', 'WindowsApps');
+  const alias = WINDOWS && fs.existsSync(apps) && fs.readdirSync(apps).find((f) => {
+    try {
+      return f.endsWith('.exe') && !fs.statSync(path.join(apps, f));
+    } catch (err) {
+      return err.code !== 'ENOENT';
+    }
+  });
+  if (!alias) return t.skip('there is none here');
+  return withEnv({ PATH: apps }, () => assert.equal(programPath(alias.slice(0, -4)), path.join(apps, alias)));
+});
+
+test('an error names the program and arguments that were asked for, as Node does for a plain name', async () => {
+  await withEnv({ PATH: folder() }, async () => {
+    const { err } = await run('git', ['show', 'abc']);
+    assert.deepEqual([err.message, err.code, err.path, err.syscall, err.spawnargs, err.cmd], ['spawn git ENOENT', 'ENOENT', 'git', 'spawn git', ['show', 'abc'], 'git show abc']);
+    assert.equal((await run('gh', [])).err.message, 'spawn gh ENOENT');
+  });
+  const failed = await run('git', ['rev-parse', '--verify', '-q', 'no-such-thing'], { cwd: EXT });
+  assert.deepEqual([failed.err.message, failed.err.cmd, failed.err.code], ['Command failed: git rev-parse --verify -q no-such-thing\n', 'git rev-parse --verify -q no-such-thing', 1]);
+  assert.match((await run('git', ['--version'])).stdout, /^git version /);
+  assert.equal(asAsked(null, ['a'], ['b']), null);
+});
+
+test('without Git each caller says or does what it did', async () => {
+  const dir = folder();
+  fs.writeFileSync(path.join(dir, 'a.txt'), '');
+  await withEnv({ PATH: folder() }, async () => {
+    assert.deepEqual((await listMentionFiles(dir)).entries, ['a.txt']);
+    await assert.rejects(agentsGit(['--version'], dir), { message: 'spawn git ENOENT', code: 'ENOENT' });
+    const history = await readItemHistory({ getHistory: async () => ({ entries: [], hasMore: false }) }, dir, { key: 'DEMO-1' }, 25, () => true);
+    assert.match(history.message, /Git was not found\.$/);
+    await assert.rejects(ghIn(dir), { message: 'spawn gh ENOENT' });
+  });
+});
+
+// ------------------------------------------------------------------ each caller
+
+/** `gh` as the worker worktrees use it, with no VS Code. */
+function ghIn(dir) {
+  const load = Module._load;
+  Module._load = (request, ...rest) => (request === 'vscode' ? {} : load(request, ...rest));
+  try {
+    return require('../out/workerWorktreesWiring').gh([], dir);
+  } finally {
+    Module._load = load;
+  }
+}
+
+const SYSTEM = path.join(process.env.SystemRoot ?? '', 'System32');
+/**
+ * Puts a git and a gh in `dir` that only print this computer's name, so an answer tells which program gave it. Checks that
+ * they work, or the tests below would show nothing.
+ */
+function ownPrograms(dir) {
+  for (const name of ['git.exe', 'git.com', 'gh.exe', 'gh.com']) fs.copyFileSync(path.join(SYSTEM, 'hostname.exe'), path.join(dir, name));
+  fs.writeFileSync(path.join(dir, 'git.cmd'), '@hostname\r\n');
+  const name = execFileSync(path.join(SYSTEM, 'hostname.exe'), { encoding: 'utf8' });
+  for (const program of ['git', 'gh']) assert.equal(execFileSync(program, { cwd: dir, encoding: 'utf8' }), name, `${program} by name`);
+  return dir;
+}
+const caller = (name, body) => test(`each caller gets the PATH's program: ${name}`, { skip: !WINDOWS && 'the programs are Windows ones' }, body);
+
+/** A repository with one commit and an ignored file. */
+function repoWith(programs = true) {
+  const dir = folder();
+  git(dir, 'init', '-q');
+  fs.writeFileSync(path.join(dir, '.gitignore'), 'ignored.txt\ng*.*\n');
+  fs.writeFileSync(path.join(dir, 'ignored.txt'), '');
+  fs.writeFileSync(path.join(dir, 'notes.md'), 'one\n');
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-qm', 'First');
+  return programs ? ownPrograms(dir) : dir;
+}
+
+caller('the @ menu', async () => {
+  assert.deepEqual((await listMentionFiles(repoWith())).entries, ['.gitignore', 'notes.md']);
+});
+
+caller('Add Agents to a Repo', async () => {
+  const dir = repoWith();
+  assert.equal(path.resolve((await agentsGit(['rev-parse', '--show-toplevel'], dir)).trim()), dir);
+});
+
+caller("a new vault's checks", async () => {
+  const repo = repoWith(false);
+  const probe = { isDirectory: () => false, isFile: () => false };
+  await withEnv({ GIT_DIR: path.join(repo, '.git') }, async () => assert.equal((await checkFolder(ownPrograms(folder()), probe)).kind, 'in-repo'));
+});
+
+caller("an item's history", async () => {
+  const history = await readItemHistory({ getHistory: async () => ({ entries: [], hasMore: false }) }, repoWith(), { key: 'DEMO-1' }, 25, () => true);
+  assert.equal(history.kind, 'none', history.message);
+});
+
+caller('gh', async () => {
+  // The PATH's gh here is one that prints the user's name.
+  const bin = folder();
+  fs.copyFileSync(path.join(SYSTEM, 'whoami.exe'), path.join(bin, 'gh.exe'));
+  const dir = ownPrograms(folder());
+  await withEnv({ PATH: [bin, process.env.PATH].join(';') }, async () => assert.equal(await ghIn(dir), execFileSync(path.join(SYSTEM, 'whoami.exe'), { encoding: 'utf8' })));
+});
+
+/** A vault with a history and one item, DEMO-1, and programs of its own. */
+async function newVault(VaultService) {
+  const root = folder();
+  const svc = new VaultService({ log: () => undefined });
+  try {
+    await svc.init(root);
+    fs.writeFileSync(path.join(root, 'PROTOCOL.md'), '# Protocol\n');
+    ownPrograms(root);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic' });
+    assert.equal((await svc.turnOnHistory()).outcome, 'done');
+    const before = Number(git(root, 'rev-list', '--count', 'HEAD'));
+    await svc.updateItem('DEMO-1', { summary: 'Changed' });
+    assert.equal(Number(git(root, 'rev-list', '--count', 'HEAD')), before + 1);
+    assert.ok((await svc.getHistory({ key: 'DEMO-1', limit: 25 })).entries.length);
+  } finally {
+    await svc.close();
+  }
+  return root;
+}
+
+caller("the vault views' edits and history", async () => {
+  await newVault(requireOnOwnRepo(path.join(EXT, BUNDLED_HOST_PATH)).VaultService);
+});
+
+caller("a session's vault server", async () => {
+  const root = await newVault(requireOnOwnRepo(path.join(EXT, BUNDLED_HOST_PATH)).VaultService);
+  const entry = agentVaultEntry({ execPath: process.execPath, serverPath: path.join(EXT, SERVER_MAIN_PATH), vaultDir: root, history: true });
+  const before = Number(git(root, 'rev-list', '--count', 'HEAD'));
+  // It works in the session's folder, not the vault's.
+  const server = await connect(entry, ownPrograms(folder()));
+  try {
+    const reply = await server.call('vault_update_item', { key: 'DEMO-1', summary: 'From a session' });
+    assert.ok(!reply.isError, JSON.stringify(reply));
+  } finally {
+    await server.close();
+  }
+  assert.equal(Number(git(root, 'rev-list', '--count', 'HEAD')), before + 1);
+});
+
+caller('quiet commits, commit pages, Compare with before the session, and a handoff', async (t) => {
+  const repo = repoWith(false);
+  const before = new Date(Date.now() - 48 * 3600_000).toISOString();
+  const at = new Date(Date.now() - 3600_000).toISOString();
+  const notes = path.join(repo, 'notes.md');
+  await withEnv({ GIT_COMMITTER_DATE: before }, () => git(repo, 'commit', '-q', '--amend', '--no-edit'));
+  fs.writeFileSync(notes, 'one\ntwo\n');
+  git(repo, 'commit', '-qam', 'Quiet change');
+  const hash = git(repo, 'rev-parse', 'HEAD');
+  ownPrograms(repo);
+  const projectsDir = path.join(TEMP, 'claude');
+  const ID = '5d5d5d5d-1111-4222-8333-944455556666';
+  writeSession(path.join(projectsDir, 'C--repo'), ID, [
+    { type: 'user', message: { content: 'Change the notes' }, cwd: repo, uuid: 'q-1', timestamp: at },
+    { type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 'toolu_q1', name: 'Edit', input: { file_path: notes, old_string: 'one', new_string: 'one\ntwo' } }] }, cwd: repo, uuid: 'q-2', timestamp: at },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_q1', content: 'The file has been updated.' }] }, cwd: repo, uuid: 'q-3', timestamp: at },
+    { type: 'assistant', message: { id: 'm2', content: [{ type: 'tool_use', id: 'toolu_q2', name: 'Bash', input: { command: 'git commit -q -m "Quiet change"' } }] }, cwd: repo, uuid: 'q-4', timestamp: at },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_q2', content: '' }] }, cwd: repo, uuid: 'q-5', timestamp: new Date().toISOString() },
+  ]);
+  const none = path.join(TEMP, 'none');
+  const state = { projectsDir, config: { copilotDir: none, vscodeUserDir: none, claudeCommand: 'demo-claude' }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [], infos: [] };
+  await activateWithSidebar(state);
+  const [changes, diffs] = [[], []];
+  state.commands['vscode.changes'] = async (title, resources) => changes.push({ title, resources });
+  state.commands['vscode.diff'] = async (left, right, title) => diffs.push({ left, right, title });
+  const session = { sessionKey: `claude:${ID}` };
+  await state.commands['claudeSessions.openTranscript'](session);
+  const panel = state.panels[0];
+  await waitFor(() => /data-cmd="compareFile"/.test(panel.webview.html), 'Session details');
+  const read = (uri) => state.contentProviders['sessionsai-git'].provideTextDocumentContent(uri);
+
+  await t.test("a quiet commit's hash is found", () => waitFor(() => new RegExp(`data-cmd="showCommit" data-arg="${hash.slice(0, 7)}`).test(panel.webview.html), 'the commit'));
+  await t.test('its changes open', async () => {
+    await panel.onMessage({ command: 'showCommit', arg: hash });
+    await waitFor(() => changes.length || state.infos.length, 'the changes');
+    assert.deepEqual(state.infos.splice(0), []);
+    assert.equal(changes[0].title, `${hash.slice(0, 7)} Quiet change`);
+  });
+  await t.test('its message opens', async () => {
+    await panel.onMessage({ command: 'showCommitMessage', arg: hash });
+    await waitFor(() => state.opened?.length || state.infos.length, 'the message');
+    assert.deepEqual(state.infos.splice(0), []);
+    assert.match(await read(state.opened[0]), /Quiet change/);
+    assert.match(await read(state.opened[0]), /Quiet change/, 'and again, read by the page itself');
+  });
+  await t.test('a file is compared with before', async () => {
+    await panel.onMessage({ command: 'compareFile', arg: notes });
+    await waitFor(() => diffs.length, 'the comparison');
+    assert.match(diffs[0].title, /before the session\) ↔ now$/);
+    assert.equal(await read(diffs[0].left), 'one\n');
+  });
+  await t.test("a handoff has the folder's status", async () => {
+    fs.writeFileSync(notes, 'one\ntwo\nthree\n');
+    assert.equal(await state.commands['claudeSessions.sendMessage'](session, 'Go on', 'claude', 'handoff', false), true);
+    const args = state.terminals.at(-1).shellArgs;
+    assert.match([args].flat().join(' '), /git status\)\s+```\s+## main\s+M notes\.md/);
+  });
+  assert.deepEqual(state.errors, []);
+  await deactivateBundle();
+});
+
+caller("a worker's worktree", async () => {
+  const f = vaultFlagFixture('claude-sessions-programs-', 'storage');
+  try {
+    const { state } = f;
+    const vault = state.config['agentVault.folder'];
+    fs.rmSync(vault, { recursive: true });
+    const svc = new (requireOnOwnRepo(path.join(EXT, BUNDLED_HOST_PATH)).VaultService)({ log: () => undefined });
+    await svc.init(vault);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic thing' });
+    await svc.close();
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    git(f.repo, 'init', '-q');
+    git(f.repo, 'commit', '-q', '--allow-empty', '-m', 'Synthetic');
+    ownPrograms(f.repo);
+    Object.assign(state.config, {
+      claudeCommand: 'demo-claude',
+      'agentVault.startWorkerIn': 'terminal',
+      'agentVault.projects': { DEMO: { folder: f.repo } },
+      'agentVault.workerUsageWarnFiveHour': 0,
+      'agentVault.workerUsageWarnWeekly': 0,
+    });
+    state.pick = (items) => items.find((i) => i.value === undefined) ?? items[0];
+    const { vscode } = await activateWithSidebar(state);
+    vscode.window.showWarningMessage = async (m) => void state.errors.push(m);
+    await state.commands['claudeSessions.vault.startWorker']('DEMO-1');
+    assert.deepEqual(state.errors, []);
+    assert.equal(git(f.repo, 'worktree', 'list', '--porcelain').match(/^worktree /gm).length, 2);
+    assert.equal(state.terminals.length, 1);
+  } finally {
+    await deactivateBundle();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+// ------------------------------------------------------------------ no other way
+
+/** The files that start programs, and what of `child_process` each uses for it. */
+const STARTERS = {
+  'programs.ts': ['execFile'],
+  // The bundled vault's own calls, put through programPath.
+  'vaultGitEnv.ts': ['execFile'],
+  // gh, found with programPath, or the end-to-end tests' stand-in.
+  'workerWorktreesWiring.ts': ['execFile'],
+  'liveSessions.ts': ['execFile'],
+  'copilotProcess.ts': ['execFile'],
+  'transcriptPanel.ts': ['spawn'],
+};
+/** The programs given by name: Windows' own. */
+const BY_NAME = ['taskkill', 'powershell.exe'];
+const STARTS = ['execFile', 'execFileSync', 'spawn', 'spawnSync', 'exec', 'execSync', 'fork'];
+
+/** What is wrong with how `text`, the source of `file`, starts programs. */
+function otherWays(file, text, starters = STARTERS) {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const used = new Set();
+  const wrong = [];
+  let all; // The name of `import * as all`.
+  const visit = (node) => {
+    if (ts.isStringLiteralLike(node) && /^(node:)?child_process$/.test(node.text)) {
+      const clause = ts.isImportDeclaration(node.parent) ? node.parent.importClause : undefined;
+      const names = clause?.namedBindings;
+      if (names && ts.isNamespaceImport(names)) all = names.name.text;
+      else if (names && !clause.name) names.elements.filter((e) => !clause.isTypeOnly && !e.isTypeOnly).forEach((e) => used.add((e.propertyName ?? e.name).text));
+      else if (!clause?.isTypeOnly) wrong.push('loads child_process in a way this test cannot follow');
+    }
+    if (ts.isPropertyAccessExpression(node) && node.expression.getText() === all) used.add(node.name.text);
+    if (ts.isElementAccessExpression(node) && node.expression.getText() === all) wrong.push('loads child_process in a way this test cannot follow');
+    if (ts.isCallExpression(node)) {
+      const callee = ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : node.expression.getText();
+      const [program] = node.arguments;
+      if (STARTS.includes(callee) && program && ts.isStringLiteralLike(program) && program.text && !BY_NAME.includes(program.text)) wrong.push(`starts ${program.text} by name`);
+    }
+    if (/^(getBuiltinModule|_linkedBinding)$/.test(node.text ?? '')) wrong.push(`uses ${node.text}`);
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  // The types of child_process are named like classes.
+  const extra = [...used].filter((name) => !/^[A-Z]/.test(name) && !starters[file]?.includes(name));
+  if (extra.length) wrong.push(`uses child_process's ${extra.join(', ')}`);
+  return wrong.map((w) => `src/${file} ${w}. Start git and gh with src/programs.ts; for another program, change STARTERS or BY_NAME in test/programs.test.js.`);
+}
+
+test('no file starts git or gh except through programs.ts', () => {
+  const src = path.join(EXT, 'src');
+  const files = fs.readdirSync(src, { recursive: true }).map(String).filter((f) => /\.tsx?$/.test(f));
+  assert.ok(files.length > 50);
+  assert.deepEqual(files.flatMap((f) => otherWays(f.replace(/\\/g, '/'), fs.readFileSync(path.join(src, f), 'utf8'))), []);
+});
+
+test('that check sees each way to start a program, and names the file to change', () => {
+  for (const name of STARTS) {
+    for (const text of [`import { ${name} } from 'child_process';`, `import { ${name} as run } from 'node:child_process';`, `import * as cp from 'child_process';\ncp.${name}(x);`]) {
+      assert.match(otherWays('other.ts', text).join(), new RegExp(`^src/other\\.ts uses child_process's ${name}\\. Start git and gh with src/programs\\.ts`), text);
+    }
+    assert.match(otherWays('other.ts', `${name}('git', ['status'])`).join(), /starts git by name/);
+    assert.match(otherWays('other.ts', `d.${name}('gh')`).join(), /starts gh by name/);
+  }
+  for (const text of ["const cp = require('child_process');", "await import('node:child_process');", "import cp from 'child_process';", "import cp = require('child_process');", "import * as cp from 'child_process';\ncp[name]('x');", "process.getBuiltinModule('fs')"]) {
+    assert.equal(otherWays('other.ts', text).length, 1, text);
+  }
+  assert.deepEqual(otherWays('other.ts', "import type { ChildProcess } from 'child_process';\nimport { type SpawnOptions } from 'child_process';\nexecFile('taskkill');\n/a/.exec(text);"), []);
+});

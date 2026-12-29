@@ -1,8 +1,8 @@
-import { execFile } from 'child_process';
 import { existsSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import type { VaultService } from '../vendor/vault/host.cjs';
+import { runProgram } from './programs';
 import { REPO_VARS, withoutCommandVars } from './vaultGitEnv';
 import { FolderProbe, gitRepoOf, realPaths, vaultFolderState } from './vaultServer';
 
@@ -44,7 +44,7 @@ export type FolderCheck =
 /** Without what core's commits leave out too, so the name read here is the one they get. A repository variable is kept: see `repoAt`. */
 const run = (args: string[], cwd: string): Promise<string | undefined> =>
   new Promise((resolve) =>
-    execFile('git', args, { cwd, timeout: 10_000, windowsHide: true, encoding: 'utf8', env: withoutCommandVars(process.env) }, (err, stdout) =>
+    runProgram('git', args, { cwd, timeout: 10_000, windowsHide: true, env: withoutCommandVars(process.env) }, (err, stdout) =>
       resolve(err ? undefined : stdout.trim()),
     ),
   );

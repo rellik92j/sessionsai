@@ -1,4 +1,3 @@
-import { execFile } from 'child_process';
 import { randomBytes, randomUUID } from 'crypto';
 import { appendFileSync, existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
@@ -35,6 +34,7 @@ import { copiedFolder, launchFolder, unsafeInCopiedFolder } from './launchFolder
 import { liveLabel, LiveSessions, liveWarning, readRunningTasks, registryDirFor, tasksOf } from './liveSessions';
 import { GroupBy, projectName, projectPath, SessionModel, workspaceFolderPaths } from './model';
 import { NewChatModeItem, newChatModeItems, settingValueFor } from './newChatMode';
+import { runProgram } from './programs';
 import { isEmptyQuery, parseQuery, VaultRoleOf } from './query';
 import { askFrom, ITEM_PICKER_CONTEXT, menuWebview, MenuView, RowPickers, SESSION_PICKER_CONTEXT, showFrom } from './rowPickers';
 import { SessionInfo, SessionSource } from './sessionParser';
@@ -464,7 +464,7 @@ function besideTranscript(
 /** `git status --short --branch` in the folder, or undefined when it isn't a repository or git isn't available. */
 function gitStatus(cwd: string): Promise<string | undefined> {
   return new Promise((resolve) => {
-    execFile('git', ['status', '--short', '--branch'], { cwd, timeout: 5000, windowsHide: true }, (err, stdout) =>
+    runProgram('git', ['status', '--short', '--branch'], { cwd, timeout: 5000, windowsHide: true }, (err, stdout) =>
       resolve(err ? undefined : stdout),
     );
   });
@@ -517,7 +517,7 @@ export function activate(context: vscode.ExtensionContext): void {
   /** git for the workers' worktrees, with no shell. `timeout` 0 is none, for a removal. */
   const workerGit = (args: string[], cwd: string, timeout = 30_000): Promise<string> =>
     new Promise((resolve, reject) =>
-      execFile('git', args, { cwd, timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
+      runProgram('git', args, { cwd, timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
         // git missing or not runnable (ENOENT, EACCES) is told apart from git refusing the folder (SA-438).
         err
           ? reject(Object.assign(new Error(String(stderr || err.message).trim()), typeof err.code === 'string' ? { notRun: true, code: err.code } : {}))
