@@ -536,10 +536,13 @@ export function activate(context: vscode.ExtensionContext): void {
     realFolder,
     trusted: (repo) => repoTrusted(realFolder(repo)),
     git: workerGit,
+    userFile: () => settingsFiles(undefined).user,
+    askManaged: () => transcripts.askManagedTier(),
+    managed: () => transcripts.managedTier(),
     log: logChat,
     warn: (text) => void vscode.window.showWarningMessage(text),
   });
-  const transcripts = new TranscriptPanels(context.extensionUri, hasClaudeCode, model, composerTarget, {
+  const transcripts: TranscriptPanels = new TranscriptPanels(context.extensionUri, hasClaudeCode, model, composerTarget, {
     vaultLinks: {
       chip: (s, run) => vaultLinks.chip(s, run),
       handoff: (key) => vaultLinks.handoff(key),

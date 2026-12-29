@@ -4,7 +4,7 @@
 // tree with and without the module.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { ariaKind, place, opensOnFocus, moved, GAP, MARGIN, WIDE } = require('../media/tooltip.js');
+const { ariaKind, place, linesIn, opensOnFocus, moved, GAP, MARGIN, WIDE } = require('../media/tooltip.js');
 const { renderTodos } = require('../out/chatView');
 const { modelEffortHtml } = require('../out/subagentProgress');
 const { escapeHtml } = require('../out/format');
@@ -106,6 +106,46 @@ test('it flips above only when there is no room below', () => {
   const tall = place({ left: 20, top: 200, right: 60, bottom: 220, width: 40, height: 20 }, { width: 150, height: 500 }, view, 30);
   assert.equal(tall.side, 'below');
   assert.ok(tall.top >= MARGIN && tall.top + 500 <= 600 - MARGIN + 1);
+});
+
+test('with room on neither side it is told the room, and shortened to that it is clear of its element (SA-672)', () => {
+  const [line, frame] = [19, 6];
+  // Rows of 45 px in views from VS Code's smallest height up, wherever the row is and however long its tooltip.
+  for (let height = 120; height <= 300; height += 7) {
+    for (let top = 0; top + 45 <= height; top += 3) {
+      const row = { left: 0, top, right: 300, bottom: top + 45, width: 300, height: 45 };
+      const view = { width: 300, height };
+      for (let n = 1; n <= 9; n++) {
+        const where = JSON.stringify({ height, top, n });
+        const clear = (at, h) => at.top >= MARGIN && at.top + h <= height - MARGIN && (at.top >= row.bottom || at.top + h <= row.top);
+        const whole = place(row, { width: 200, height: n * line + frame }, view, 90);
+        if (whole.room === undefined) {
+          assert.ok(clear(whole, n * line + frame), where);
+          continue;
+        }
+        const lines = linesIn(whole.room, line, frame);
+        assert.ok(lines >= 1 && lines < n, where);
+        const short = place(row, { width: 200, height: lines * line + frame }, view, 90);
+        assert.ok(short.room === undefined && clear(short, lines * line + frame), where);
+      }
+    }
+  }
+  // One that is clear of its element with less than GAP to it shows whole, where it always did, on either side.
+  for (let gap = 0; gap <= GAP; gap++) {
+    const view = { width: 300, height: 100 };
+    const tip = { width: 90, height: 62 - gap };
+    const under = { left: 0, top: 10, right: 40, bottom: 30, width: 40, height: 20 };
+    assert.deepEqual(place(under, tip, view, 5), { left: MARGIN, top: 30 + gap, side: 'below' });
+    assert.deepEqual(place({ ...under, top: 70, bottom: 90 }, tip, view, 5), { left: MARGIN, top: MARGIN, side: 'above' });
+  }
+  // A pixel over it is over it.
+  assert.equal(place({ left: 0, top: 10, right: 40, bottom: 30, width: 40, height: 20 }, { width: 90, height: 63 }, { width: 300, height: 100 }, 5).room, 58);
+  // A tooltip that just fits is not shortened, on either side.
+  assert.equal(place({ left: 0, top: 10, right: 40, bottom: 30, width: 40, height: 20 }, { width: 90, height: 58 }, { width: 300, height: 100 }, 5).room, undefined);
+  assert.equal(place({ left: 0, top: 70, right: 40, bottom: 90, width: 40, height: 20 }, { width: 90, height: 58 }, { width: 300, height: 100 }, 5).room, undefined);
+  // An element as tall as the view leaves no room for a line.
+  const tall = place({ left: 0, top: 10, right: 40, bottom: 95, width: 40, height: 85 }, { width: 90, height: 40 }, { width: 300, height: 100 }, 5);
+  assert.equal(linesIn(tall.room, line, frame), 0);
 });
 
 test('focus opens a tooltip only when a key moved it to go there, not when a key closed a list (SA-303)', () => {

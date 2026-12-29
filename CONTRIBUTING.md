@@ -137,6 +137,7 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 
 - `check-package.mjs` checks what the `.vsix` would contain (see below).
 - `check-settings-shapes.mjs` compares the shapes SessionsAI expects of a repo's Claude Code settings (`src/workerSettingsShapes.ts`) with what a real `claude` accepts. Run it by hand after adding a key there, or for a new Claude Code (see [`vault-integration.md`](docs/dev/vault-integration.md)).
+- `check-settings-locks.mjs` checks with a real `claude` that a repo's settings loosen no more through SessionsAI than in the repo itself while the user's or managed settings lock them (`LOCKS` in `src/workerSettings.ts`). Run it by hand after changing those.
 - `check-copilot-agents.mjs` compares the custom agents SessionsAI lists for GitHub Copilot CLI (`src/copilotAgents.ts`) with what a real `copilot` lists, with no model call. Run it by hand for a new Copilot CLI (see [`copilot-chat.md`](docs/dev/copilot-chat.md)).
 - `coverage.config.js` holds the settings for `npm run coverage` (see [Coverage](#coverage)).
 - `release-channel.mjs` says whether a release is stable or a preview from its number, and checks that its GitHub release and `.vsix` agree. The publish workflow runs it (see [`release.md`](docs/dev/release.md)).

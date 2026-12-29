@@ -73,10 +73,10 @@ function openPage(statuses) {
   run('vaultTab.js');
 
   /** The host's rows, as it sends them having seen `seq` orders asked for. */
-  p.state = (now, seq, { root = '/vault', edited } = {}) => {
+  p.state = (now, seq, { root = '/vault', edited, archived = [], errors = [] } = {}) => {
     const items = Object.entries(now).map(([key, is]) => ({ key, project: key.split('-')[0], type: 'task', priority: 'medium', ...(typeof is === 'string' ? { status: is } : is), summary: `Summary of ${key}`, labels: [], comments: [], links: [], attachments: [] }));
-    const projects = [...new Set(items.map((i) => i.project))].map((key) => ({ key, name: `Project ${key}`, openItems: 1, hidden: false }));
-    const base = buildTabBase(root, { projects, items, errors: [] }, [], () => [], rules);
+    const projects = [...new Set(items.map((i) => i.project))].map((key) => ({ key, name: `Project ${key}`, openItems: 1, hidden: archived.includes(key) }));
+    const base = buildTabBase(root, { projects, items, errors }, [], () => [], rules);
     p.model = buildTabModel(base, DEFAULT_TAB_VIEW);
     windowOn.message({ data: { type: 'state', seq, state: { kind: 'open', root, model: p.model }, ...(edited ? { edited } : {}) } });
   };
@@ -215,6 +215,10 @@ test('a card names its parent, whatever became of that one, and has no line for 
   // The height goes by the class.
   assert.deepEqual(['AA-2', 'AA-3', 'AA-4'].map((k) => /^[^"]*\bhas-parent\b/.test(card(k))), [true, true, false]);
   assert.match(card('AA-4').replace(/<[^>]*>/g, ''), /Medium priority/);
+  // In an archived project, and in a file that could not be read (SA-680).
+  p.state({ 'AA-2': { status: 'todo', parent: 'ARC-1' }, 'AA-3': { status: 'todo', parent: 'AA-9' }, 'ARC-1': 'done' }, 0, { archived: ['ARC'], errors: ['items/AA-9.md: broken'] });
+  assert.deepEqual(parent('AA-2'), { tip: 'Parent: ARC-1, in an archived project', read: 'Parent: ARC-1 in an archived project', icon: 'question' });
+  assert.deepEqual(parent('AA-3'), { tip: 'Parent: AA-9, its file can&#39;t be read', read: 'Parent: AA-9 its file can&#39;t be read', icon: 'question' });
 });
 
 // ---------- ranking a card within its column (SA-527) ----------

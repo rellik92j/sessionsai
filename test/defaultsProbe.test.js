@@ -181,7 +181,10 @@ test('one probe per model at a time; an answer stands for freshMs under its stam
     spawns[2].child.answer(reply('no-level'));
     await again;
     assert.deepEqual(prober.answer(undefined), { model: 'claude-haiku-4-5', effort: null });
+    assert.equal(prober.managed(undefined, 's2', true), null);
     now += 61_000;
+    assert.equal(prober.managed(undefined, 's2'), null, 'the last answer, however old');
+    assert.equal(prober.managed(undefined, 's2', true), undefined, 'not when it has to be fresh (SA-610)');
     assert.ok(prober.probe(undefined, 's2'), 'stale: asked again');
     spawns[3].child.answer();
   } finally {

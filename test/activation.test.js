@@ -654,7 +654,7 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.match(csp, /script-src 'nonce-/);
     assert.doesNotMatch(html, /unsafe-inline/);
     assert.match(html, /codicon\.css/);
-    assert.match(html, /tooltip\.css/);
+    assert.match(html, /vault\.css">\s*<link rel="stylesheet" href="[^"]*vaultView\.css">\s*<link rel="stylesheet" href="[^"]*tooltip\.css/);
     assert.match(html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultFilter\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultPage\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultRowMenu\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*viewKeyboard\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vault\.js"/);
     assert.match(html, /<body class="reduce-motion-[a-z]+"/);
 

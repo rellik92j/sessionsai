@@ -88,6 +88,18 @@ test('a row says which item it is under, and whether the vault has that item (SA
   assert.deepEqual(parents(withItems(b, items.slice(1), [], () => [])), [['AA-2', 'AA-1', true], ['AA-3', 'AA-9', true], ['AA-4', 'ARC-1', undefined]]);
 });
 
+test("a row says that its parent's file could not be read, going by the file's name (SA-680)", () => {
+  const items = ['AA-6', 'AA-7', 'AA-8', 'ARC-2', 'AA-9', 'BB-1'].map((parent, i) => item('CC-' + (i + 1), { parent }));
+  items.push(item('BB-1'));
+  // Core's lines, with either separator. BB-1 was read from another file, and a project's file is no item's.
+  const errors = ['items\\AA-6.md: broken', 'items/AA-7.md: broken', 'items/aa-8.md: broken: items/AA-9.md: no', 'items/ARC-2.md: broken', 'items/BB-1.md: broken', 'projects/AA-9.md: broken'];
+  const b = base(items, { projects: [...PROJECTS, { key: 'CC', name: 'Third', openItems: 6, hidden: false }], errors });
+  const why = (x) => Object.fromEntries(x.rows.filter((r) => r.parent).map((r) => [r.parent, r.parentUnread ? 'unread' : r.parentMissing ? 'missing' : '']));
+  const expected = { 'AA-6': 'unread', 'AA-7': 'unread', 'AA-8': 'unread', 'ARC-2': 'unread', 'AA-9': 'missing', 'BB-1': '' };
+  assert.deepEqual(why(b), expected);
+  assert.deepEqual(why(withItems(b, items, [], () => [])), expected, 'after an edit');
+});
+
 test('by status, unsorted, the groups and rows are the sidebar\'s', () => {
   const items = [item('BB-1'), item('AA-10'), item('AA-9', { rank: 5 }), item('AA-2'), item('AA-3', { status: 'done' }), item('AA-4', { status: 'blocked' }), item('ARC-1')];
   const view = buildVaultView({ projects: PROJECTS, items, errors: [] }, [], () => [], rules);
