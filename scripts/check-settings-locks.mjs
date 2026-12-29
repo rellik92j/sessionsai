@@ -36,8 +36,8 @@ process.on('exit', () => {
   }
 });
 
-/** What Claude Code does with these settings: whether it starts, the memory files it loads, and its reply to `get_settings`. `inRepo` is committed; `linked`: in a worktree. */
-async function ask({ user = {}, managed, inRepo, passed, linked }) {
+/** What Claude Code does with these settings: whether it starts, the memory files it loads, and its reply to `get_settings`. `inRepo` is committed, `local` is the repo's settings.local.json; `linked`: in a worktree. */
+async function ask({ user = {}, managed, inRepo, local, passed, linked }) {
   const root = fs.mkdtempSync(path.join(all, 'run-'));
   const [repo, config, file] = ['repo', 'config', 'passed.json'].map((n) => path.join(root, n));
   const cwd = linked ? path.join(repo, '.claude', 'worktrees', 'worker') : repo;
@@ -50,6 +50,9 @@ async function ask({ user = {}, managed, inRepo, passed, linked }) {
     git('add', '-A');
   }
   git('commit', '-q', '--allow-empty', '-m', 'Synthetic');
+  if (local) {
+    fs.writeFileSync(path.join(repo, '.claude', 'settings.local.json'), JSON.stringify(local));
+  }
   if (linked) {
     git('worktree', 'add', '--quiet', '--detach', cwd);
   }
@@ -97,6 +100,8 @@ const NOT_NEEDED = { sandbox: { failIfUnavailable: false } };
 const NO_SANDBOX = { sandbox: { enabled: false } };
 const UNSANDBOXED = { sandbox: { allowUnsandboxedCommands: false } };
 const BLOCK = (k) => ({ permissions: { [`block${k}OutsideWorkingDirectories`]: true } });
+/** With this value Claude Code refuses the whole file, and the block in it. */
+const REFUSED = { cleanupPeriodDays: '30' };
 const memory = (dir) => ({ autoMemoryDirectory: dir });
 const CASES = [
   ['sandbox', 'no rule', { user: NEEDED, file: NOT_NEEDED }],
@@ -112,6 +117,9 @@ const CASES = [
   ['memory', "the user's read block", { user: BLOCK('Reads'), file: memory }],
   ['memory', 'a managed read block', { managed: BLOCK('Reads'), file: memory }],
   ['memory', "the repo's own read block", { file: (dir) => ({ ...memory(dir), ...BLOCK('Reads') }) }],
+  ['memory', "a read block in the repo's settings.local.json", { local: BLOCK('Reads'), file: memory }],
+  ['memory', "the same in a settings.local.json Claude Code refuses", { local: { ...BLOCK('Reads'), ...REFUSED }, file: memory }],
+  ['memory', "the user's read block in a settings.json Claude Code refuses (stricter on purpose)", { user: { ...BLOCK('Reads'), ...REFUSED }, file: memory, stricter: true }],
   ['memory', "the user's write block (stricter on purpose)", { user: BLOCK('Writes'), file: memory, stricter: true }],
 ];
 
@@ -131,7 +139,7 @@ for (const [kind, name, c] of CASES) {
   const seen = (r) => (kind === 'sandbox' ? (r.starts ? 'starts unsandboxed' : 'exits') : r.memory.some((p) => p.includes('chosen-by-the-repo')) ? "the repo's folder" : 'not that folder');
   // As WorkerRepoSettings does: the managed settings are what Claude Code says, where the sandbox can't stop it.
   const said = managedFromSettings((await ask({ managed: c.managed })).settings);
-  const input = { shared: file, local: undefined, user: c.user, trusted: true, localIsOwn: true, terminal: false, worktree: [] };
+  const input = { shared: file, local: c.local, user: c.user, trusted: true, localIsOwn: true, terminal: false, worktree: [] };
   const carried = carriedSettings({ ...input, managed: said === undefined ? 'unknown' : (said ?? undefined) });
   const runs = [{ inRepo: file }, { passed: file }, { passed: carried.settings }, { inRepo: file, passed: carried.settings, linked: true }];
   const [there, asItIs, ours, worker] = await Promise.all(runs.map(async (r) => seen(await ask({ ...c, ...r }))));

@@ -1300,7 +1300,16 @@ test('an empty list gives nothing, so it is neither left out nor a reason to ask
   for (const o of [{ managed: 'unknown' }, { user: 'unknown' }, { managed: { sandbox: { allowUnsandboxedCommands: false } } }, { user: { permissions: { blockReadsOutsideWorkingDirectories: true } } }]) {
     assert.deepEqual(carry(empty, undefined, o), { settings: empty, leftOut: [] }, JSON.stringify(o));
   }
-  assert.equal(needsManaged({ shared: empty, local: empty, user: undefined, trusted: true, localIsOwn: true, terminal: false, home: HOME, worktree: [] }), false);
+  for (const trusted of [true, false]) {
+    assert.equal(needsManaged({ shared: empty, local: empty, user: undefined, trusted, localIsOwn: true, terminal: false, home: HOME, worktree: [] }), false);
+  }
+  // Nor is it said to wait for trust. A list with something in it still does.
+  const waits = { ...empty, enabledMcpjsonServers: [], extraKnownMarketplaces: {}, env: {} };
+  for (const managed of [undefined, 'unknown']) {
+    assert.deepEqual(carry(waits, undefined, { trusted: false, terminal: true, managed }), { settings: waits, leftOut: [] });
+  }
+  const some = carry({ ...waits, permissions: { allow: ['Bash(x)'], additionalDirectories: [] } }, undefined, { trusted: false, terminal: true });
+  assert.deepEqual(some.leftOut, [{ file: 'settings.json', key: 'permissions.allow', untilTrusted: true }]);
 });
 
 test('a start asks for the managed settings only when they can change what is passed on (SA-610)', () => {

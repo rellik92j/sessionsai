@@ -854,7 +854,7 @@ In a linked worktree with the file committed, what SessionsAI passes gives the s
 - **The user's own `settings.local.json`** keeps what also counts outside the sandbox (`additionalDirectories`, `autoMemoryDirectory`,
   `autoAllowBashIfSandboxed`, allow rules): the user could put it in `~/.claude/settings.json` as well. The sandbox's own entries go from it too, as in
   Claude Code.
-- **A block in a file Claude Code refuses** for a value of the wrong type is off, in the repo's file and in the user's (run on 2.1.357).
+- **A block in a file Claude Code refuses** for a value of the wrong type is off, in the repo's file and in the user's (2.1.357, the same script).
   In the repo's it takes nothing out here either. In the user's own `settings.json` it still does, on purpose: the user meant it.
 - **The managed settings are what Claude Code reports** (`DefaultsProber`, no model), asked for only when `needsManaged` finds an entry they could take
   out, and kept for 30 minutes. A start waits 5 seconds at most (`MANAGED_WAIT_MS`); measured, it was under one. A user who requires the sandbox on a computer

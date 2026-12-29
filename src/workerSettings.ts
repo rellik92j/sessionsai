@@ -757,11 +757,11 @@ function filtered(file: SettingsFileName, input: Json, own: boolean, o: CarryInp
   // Before the ones that wait for trust, which would not bring these back. After those, the ones that only may be on.
   locked(false);
   if (!o.trusted) {
-    AFTER_TRUST_ANY.forEach((key) => drop(key, undefined, true));
+    AFTER_TRUST_ANY.forEach((key) => drop(key, isEmpty, true));
     if (!own) {
-      AFTER_TRUST.forEach(([key, keep]) => drop(key, keep, true));
+      AFTER_TRUST.forEach(([key, keep]) => drop(key, (v) => isEmpty(v) || !!keep?.(v), true));
       if (o.terminal) {
-        AFTER_TRUST_IN_TERMINAL.forEach((key) => drop(key, undefined, true));
+        AFTER_TRUST_IN_TERMINAL.forEach((key) => drop(key, isEmpty, true));
       }
     }
   }
