@@ -704,8 +704,8 @@ again, also one that a change of permission mode or effort starts in the same ta
 - A message sent with Send now before the reply is stopped too. Claude Code runs a written line as the next turn whatever was
   interrupted (claude-stream-json.md, section 1), so it goes back to the box only when no further turn has come for 10 s, and only
   if neither a replay nor the log has it.
-- Neither that reply nor the replies to these interrupts count as a sign that the process read the message (`heard`). All of
-  them can come before it is read, and a process that dies then would lose it.
+- Neither that reply nor the replies to these interrupts are a sign that the process read the message. All of them can come
+  before it is read, so a process that dies then gives it back (claude-stream-json.md, section 1a).
 
 **What is not known is not passed.** A top-level key, and a key anywhere inside `permissions` or `sandbox`, is passed only when
 Claude Code's settings reference says a repo's file may set it, wholly or in part. Three keys without an entry there are passed

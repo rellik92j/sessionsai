@@ -105,8 +105,8 @@ export interface ItemModelInputs {
   /** The parent item, when the item has one and it exists. */
   parent?: Item;
   rules: Pick<VaultRules, 'isClosed' | 'isHandoff'>;
-  /** Markdown to HTML: `kind` 'assistant' for the description, 'user' (line breaks kept) for comments. */
-  render: (text: string, kind: 'assistant' | 'user') => string;
+  /** Markdown to HTML: `kind` 'assistant' for the description, 'user' (line breaks kept) for comments, 'handoff' for a HANDOFF. */
+  render: (text: string, kind: 'assistant' | 'user' | 'handoff') => string;
 }
 
 const rowOf = (i: Item): RelatedRow => ({ key: i.key, summary: i.summary, status: i.status, type: i.type });
@@ -120,7 +120,7 @@ export function buildItemModel(item: Item, inputs: ItemModelInputs): ItemPanelMo
     const author = String(c.author || 'me');
     const handoff = rules.isHandoff({ body });
     const kind = commentKind(body, author, handoff);
-    return { author, at: c.at, html: render(c.body ?? '', 'user'), handoff, ...(kind ? { kind } : {}) };
+    return { author, at: c.at, html: render(c.body ?? '', handoff ? 'handoff' : 'user'), handoff, ...(kind ? { kind } : {}) };
   });
   let pinned: number | null = null;
   comments.forEach((c, i) => {

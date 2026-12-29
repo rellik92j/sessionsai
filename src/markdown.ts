@@ -33,7 +33,8 @@ const userMd = new MarkdownIt({ html: false, linkify: true, breaks: true, highli
 // loads no images (its CSP has no img-src). The link opens through the panel's own URL rule, like any other.
 const vaultMd = new MarkdownIt({ html: false, linkify: true, breaks: false, highlight });
 const vaultUserMd = new MarkdownIt({ html: false, linkify: true, breaks: true, highlight });
-for (const md of [vaultMd, vaultUserMd]) {
+const vaultHandoffMd = new MarkdownIt({ html: false, linkify: true, breaks: true, highlight });
+for (const md of [vaultMd, vaultUserMd, vaultHandoffMd]) {
   md.renderer.rules.image = (tokens, idx) => {
     const token = tokens[idx];
     const src = String(token.attrGet('src') ?? '');
@@ -45,7 +46,7 @@ for (const md of [vaultMd, vaultUserMd]) {
   };
 }
 
-for (const md of [assistantMd, userMd, vaultMd, vaultUserMd]) {
+for (const md of [assistantMd, userMd, vaultMd, vaultUserMd, vaultHandoffMd]) {
   // markdown-it wraps highlight() output in another <pre> unless it already starts with "<pre"; return ours as-is.
   md.renderer.rules.fence = (tokens, idx) => highlight(tokens[idx].content.replace(/\n$/, ''), tokens[idx].info || '');
   const defaultLink = md.renderer.rules.link_open ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
@@ -55,13 +56,42 @@ for (const md of [assistantMd, userMd, vaultMd, vaultUserMd]) {
   };
 }
 
+/**
+ * The lines a HANDOFF is made of: the five of the vault protocol's template, then the ones agents often add. Each may be
+ * bold, or have a note in brackets before its colon. A list of names, not any "Word:", since a bullet's second line can
+ * start that way too.
+ */
+const HANDOFF_LINE =
+  /^(?:\*\*)?(?:State|Done this session|Next steps?|Open questions?|Branch\/PR|Not verified|Not checked|Not run|Results|Tests|Plan usage)(?: \([^)]*\))?(?:\*\*)?:/;
+
+// The template has no blank line after the bullets of "Done this session:", and markdown takes a line straight after a
+// bullet as more of it. So in a HANDOFF one of its own lines, at the very start of a line, ends the list (SA-660). The
+// rule only ever ends a paragraph inside a list; a quote's lines, code and indented lines never reach it or don't match.
+vaultHandoffMd.block.ruler.before(
+  'paragraph',
+  'handoff_line',
+  (state, line, _endLine, silent) => {
+    const start = state.bMarks[line];
+    return (
+      silent &&
+      state.sCount[line] < state.blkIndent &&
+      (start === 0 || state.src[start - 1] === '\n') &&
+      HANDOFF_LINE.test(state.src.slice(start, state.eMarks[line]))
+    );
+  },
+  { alt: ['paragraph'] },
+);
+
 export function renderMarkdown(text: string, kind: 'assistant' | 'user' = 'assistant'): string {
   return (kind === 'user' ? userMd : assistantMd).render(text);
 }
 
-/** As renderMarkdown, with images drawn as links (the vault item panel loads no images). */
-export function renderVaultMarkdown(text: string, kind: 'assistant' | 'user' = 'assistant'): string {
-  return (kind === 'user' ? vaultUserMd : vaultMd).render(text);
+/**
+ * As renderMarkdown, with images drawn as links (the vault item panel loads no images). 'handoff' is 'user' with a
+ * HANDOFF's own lines kept out of the list above them.
+ */
+export function renderVaultMarkdown(text: string, kind: 'assistant' | 'user' | 'handoff' = 'assistant'): string {
+  return (kind === 'handoff' ? vaultHandoffMd : kind === 'user' ? vaultUserMd : vaultMd).render(text);
 }
 
 export function highlightCode(code: string, lang: string): string {
