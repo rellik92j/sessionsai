@@ -214,7 +214,7 @@ let input = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (d) => (input += d));
 process.stdin.on('end', () => {
-  fs.writeFileSync(${JSON.stringify(root)} + '/turn-' + n + '.json', JSON.stringify({ args: process.argv.slice(2), input, cwd: process.cwd() }));
+  fs.writeFileSync(${JSON.stringify(root)} + '/turn-' + n + '.json', JSON.stringify({ args: process.argv.slice(2), input, cwd: process.cwd() }) + '\\n');
   const rec = (type, data, id) => ({ type, data, id, timestamp: new Date().toISOString(), parentId: null });
   const out = (r, logIt = true) => {
     if (logIt) fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(r) + '\\n');
@@ -296,12 +296,15 @@ process.stdin.on('end', () => {
       await panel.onMessage({ command: 'chatSend', text, permissionMode });
       return state.panelPosts.find((m) => m.type === 'sent' || m.type === 'sendFailed')?.type;
     };
+    // Only the files written to their last newline: one is there, empty, before the stand-in has filled it (SA-638).
     const turns = () =>
       fs
         .readdirSync(root)
         .filter((f) => f.startsWith('turn-'))
         .sort()
-        .map((f) => JSON.parse(fs.readFileSync(path.join(root, f), 'utf8')));
+        .map((f) => fs.readFileSync(path.join(root, f), 'utf8'))
+        .filter((text) => text.endsWith('\n'))
+        .map((text) => JSON.parse(text));
     const turnDone = (n) => waitFor(() => spawned.length >= n && !alive(spawned[n - 1].child) && posted('chatState').at(-1)?.busy === false, `turn ${n} to end`);
 
     // The message arrives intact on stdin; the command line has only the session and the output flags, no shell.
