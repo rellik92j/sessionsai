@@ -190,13 +190,13 @@ To see every item of the vault in one wide list, click the table icon in the **A
 
 The tab opens as a list. **List** and **Cards** at its top change between that and [the items as cards](#the-items-as-cards).
 
-The columns are **Key**, **Type**, **Summary**, **Status**, **Priority**, **Due**, **Assignee**, **Category** and **Updated**, which says how long ago the item last changed. An open item whose due date has passed is overdue: its date is red, with a warning icon. A done or disregarded item never is. An item that waits on others has the **waiting on N** chip after its summary, and a ready item has **Start a Worker** at the end of its row.
+Each group of items sits in a box, and its heading stays in view while you scroll the items in it. The columns are **Key**, **Type**, **Summary**, **Status**, **Priority**, **Due**, **Assignee**, **Category** and **Updated**, which says how long ago the item last changed. An open item whose due date has passed is overdue: its date is red, with a warning icon. A done or disregarded item never is. An item that waits on others has the **waiting on N** chip after its summary, and a ready item has **Start a Worker** at the end of its row.
 
 - **Sort:** click a column's heading to sort by it, click it again to sort the other way, and a third time to go back to the vault's own order. **Updated** starts with the newest, and **Due** with the earliest date. **Type**, **Status** and **Priority** sort in their usual order, such as highest to lowest, not alphabetically. Items with nothing in the column come last, whichever way you sort.
-- **Group by:** the tab opens grouped by **Status**, like the view. Sorting then works inside each group, and sorting by **Status** turns the groups around. **Parent** puts each item under its parent, and sorts the items under one parent among themselves. **None** is one plain list.
-- **Done and disregarded items:** grouped by status, **Done** and **Disregard** start collapsed. Otherwise these items are hidden until you click **Show done and disregarded**. If a filter also matches hidden ones, a line says how many, with **Show**.
-- **Filter:** the filter box and the project chips work as they do in the view, and the tab has [more filters](#filtering-by-type-reporter-and-start-date). Grouped by **Parent**, an item that shows keeps the parents above it. A parent that doesn't match the filter, or is done, is dimmed: it shows for context and isn't counted.
-- **Open an item:** click its row, or press **Enter** on it. The arrow keys, **Home**, **End**, **Page Up** and **Page Down** move between rows. **Left** and **Right** close and open a group or a parent, and **Tab** goes from a ready row to its **Start a Worker** button.
+- **Group by:** the tab opens grouped by **Status**, like the view. Sorting then works inside each group, and sorting by **Status** turns the groups around. **Parent** gives each parent a box: the parent is its heading, with the number of items under it, and those items follow. Items with no parent, or with nothing showing under them, are in a **No parent** box at the end. Sorting orders the boxes, and the items under one parent among themselves; **No parent** stays last. **None** is one plain list.
+- **Done and disregarded items:** grouped by status, **Done** and **Disregard** start collapsed. Otherwise these items are hidden until you click **Show done and disregarded**. Their summaries are in a quieter colour, and a disregarded one is struck through. If a filter also matches hidden ones, a line says how many, with **Show**.
+- **Filter:** the filter box and the project chips work as they do in the view, and the tab has [more filters](#filtering-by-type-reporter-and-start-date). Grouped by **Parent**, an item that shows keeps the parents above it. A parent that doesn't match the filter, or is done while done items are hidden, says **shown as parent**: it shows for the items under it and isn't counted.
+- **Open an item:** click its row, or press **Enter** on it. The arrow keys, **Home**, **End**, **Page Up** and **Page Down** move between rows. **Left** and **Right** close and open a group, a parent or **No parent**, and **Tab** goes from a ready row to its **Start a Worker** button.
 - **Change an item:** right-click its row. See [Changing an item from its row or card](#changing-an-item-from-its-row-or-card).
 
 In a narrow tab, Type, Status and Priority show only their icons, and Assignee only the role. Hover over one for its name. In a very narrow tab the list scrolls sideways.
@@ -285,12 +285,14 @@ Each vault item opens in an editor tab of its own, for reading and reviewing. Op
 
 From top to bottom, the panel shows:
 
-- **The key and summary**, with the fields as chips: type, status, priority, assignee, reporter, category, labels, parent, and start and due dates. Hover over the key to see when the item was created and last changed. Click the parent chip to open the parent.
-- **The latest HANDOFF**, pinned above everything else, with its author and time. A HANDOFF is a comment whose first line is exactly `HANDOFF`, the same rule the vault server uses.
+- **The type and key, then the summary.** Hover over the key to see when the item was created and last changed.
+- **The fields**, each with its name: status, priority, assignee, reporter, category, estimate, start and due dates, how often it repeats, when it was last updated, parent and labels. A field the item doesn't have is left out. Those you can change have a pencil or a button. Click the parent to open it.
+- **The latest HANDOFF**, pinned above the sections, with its author and time. A HANDOFF is a comment whose first line is exactly `HANDOFF`, the same rule the vault server uses.
 - **Description**, rendered as Markdown. Images are shown as links, not loaded.
-- **Depends on** and **Needed by**: the items this one waits on, and the items that wait on it, each with its status. A dependency that is done or disregarded shows a check mark. A key that names no item says so.
+- **Depends on** and **Needed by**: the items this one waits on, and the items that wait on it, each with its status. A dependency says **Met** when it is done or disregarded, and **Waiting** until then. A key that names no item says so.
 - **Children** and **Linked from**: the item's subtasks, and other items that link to it.
-- **Links** and **Attachments**.
+- **Links**, each with its kind, such as **Web**, **File** or **Item**.
+- **Sessions**: [the sessions that worked on the item](#sessions-and-items), and **Attachments**.
 - **Comments**, oldest first, each with its author and time. Earlier HANDOFFs are marked **HANDOFF (earlier)**.
 - **History**, closed until you click its title: [what changed, and when](#an-items-history).
 
@@ -332,12 +334,12 @@ To open the search with a key of your own, choose one for **SessionsAI: Open Age
 
 You can change an item from its panel, and its status, priority, assignee and labels also [from its row or card](#changing-an-item-from-its-row-or-card). Each change is written to the vault straight away, the same way an agent's change is, and the item's other fields are left as they are.
 
-- **Status:** click the status chip. The list offers only the moves the vault's workflow allows from the item's current status. For example, a to-do item can't go straight to In review.
-- **Priority:** click the priority chip and pick one.
-- **Assignee:** click the assignee chip, or **Assign…** when there is none. Pick **Unassigned**, a name already used in the vault, or **Someone else…** to type one. Replacing an assignee asks first, since an agent finds its work by its own name.
-- **Labels:** click a label chip, or **Labels…** / **Add label…**. Tick the labels the item should have, and tick **New label…** to type one. A label has at most 60 characters and no comma.
+- **Status:** click the status. The list offers only the moves the vault's workflow allows from the item's current status. For example, a to-do item can't go straight to In review.
+- **Priority:** click the priority and pick one.
+- **Assignee:** click the assignee, or **Assign…** when there is none. Pick **Unassigned**, a name already used in the vault, or **Someone else…** to type one. Replacing an assignee asks first, since an agent finds its work by its own name.
+- **Labels:** click a label, or **Labels…** / **Add label…**. Tick the labels the item should have, and tick **New label…** to type one. A label has at most 60 characters and no comma.
 - **Summary:** double-click it, or click the pencil beside it. **Enter** saves, **Escape** cancels.
-- **Description:** click **Edit** in the Description section. You edit it as [formatted text or as Markdown](#editing-a-description). **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
+- **Description:** click **Edit** beside the Description section's title. You edit it as [formatted text or as Markdown](#editing-a-description). **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
 - **Comment:** type in the box at the end of the Comments section and click **Comment as user** (or press **Ctrl+Enter**). A comment can't be edited or removed afterwards, by you or by an agent.
 
 If the vault refuses a change, the panel shows the vault's reason.
