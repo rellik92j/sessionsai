@@ -6,7 +6,7 @@ const { test } = require('node:test');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
-const { carriedSettings, KNOWN, leftOutLine, leftOutNotice, lostRules, NOT_A_REPOS, overreach, readIfThere, refusedKeys, refusedNotice, repoTrusted, ruleFolder, trustFiles } = require('../out/workerSettings.js');
+const { carriedSettings, KNOWN, leftOutLine, leftOutNotice, lostRules, needsManaged, NOT_A_REPOS, overreach, readIfThere, refusedKeys, refusedNotice, repoTrusted, ruleFolder, trustFiles } = require('../out/workerSettings.js');
 const { fitted, NEVER_PASSED, SHAPES, shapeOf } = require('../out/workerSettingsShapes.js');
 const vaultWorker = require('../out/vaultWorker.js');
 
@@ -988,6 +988,9 @@ test('every key that can be passed on has a shape, and a file with all of them i
   every.crossSessionInbound = 'refuse';
   every.forceLoginMethod = 'claudeai';
   delete every.sandbox.filesystem.ask;
+  // These take out others.
+  delete every.permissions.blockReadsOutsideWorkingDirectories;
+  delete every.permissions.blockWritesOutsideWorkingDirectories;
   for (const [shared, local] of [[every, undefined], [undefined, every]]) {
     const file = shared ? { ...every } : every;
     if (shared) {
@@ -1139,6 +1142,252 @@ test('for a worktree on a network path the rules stay as they are, and that is t
   assert.equal(carry({ permissions: { allow: ['Read(/x)'] } }, undefined, { ...o, trusted: false }).unrooted, undefined);
 });
 
+/** `{ sandbox: { network: { x: v } } }` for `put('sandbox.network.x', v)`. */
+const put = (key, v) => key.split('.').reduceRight((inner, k) => ({ [k]: inner }), v);
+const valueAt = (s, key) => key.split('.').reduce((v, k) => v?.[k], s);
+
+const PORTS = { 'sandbox.network.httpProxyPort': 8080, 'sandbox.network.socksProxyPort': 8081 };
+const PATHS = { 'sandbox.filesystem.allowRead': ['/srv/r'], 'sandbox.filesystem.allowWrite': ['/srv/w'] };
+const HOSTS = { 'sandbox.network.allowedDomains': ['example.com'] };
+const FOLDERS = { 'permissions.additionalDirectories': ['../x'] };
+const FOLDERS_IN = put('permissions.additionalDirectories', ['../x']);
+const MEMORY = { autoMemoryDirectory: '/srv/memory' };
+/** What each setting makes Claude Code ignore in a repo's file (SA-610). `both`: in the user's own local file too. `tools`: whose allow rules. */
+const ADMIN = {
+  both: {
+    'sandbox.excludedCommands': ['docker *'], 'sandbox.ignoreViolations': { npm: ['/etc'] }, ...PATHS, ...HOSTS, ...PORTS,
+    'sandbox.network.allowUnixSockets': ['/run/x'], 'sandbox.network.allowMachLookup': ['com.example'],
+    'sandbox.network.allowAllUnixSockets': true, 'sandbox.network.allowLocalBinding': true, 'sandbox.enableWeakerNestedSandbox': true, 'sandbox.enableWeakerNetworkIsolation': true,
+  },
+  repos: FOLDERS,
+  tools: ['Edit', 'WebFetch'],
+};
+const READS = { both: PATHS, repos: { ...FOLDERS, ...MEMORY, 'sandbox.autoAllowBashIfSandboxed': true }, tools: ['Edit'] };
+const WRITES = { both: {}, repos: { ...FOLDERS, ...MEMORY }, tools: [] };
+const STRICT = { both: { ...HOSTS, ...PORTS }, repos: {}, tools: ['WebFetch'] };
+const NO_READ = { both: PATHS, repos: {}, tools: ['Edit'] };
+const NO_HOST = { both: PORTS, repos: {}, tools: [] };
+const LOCKED = [
+  ['managed', 'sandbox.allowUnsandboxedCommands', false, ADMIN, 'sandbox.allowUnsandboxedCommands is off in the managed settings'],
+  ['managed', 'sandbox.allowUnsandboxedCommands', 'false', ADMIN],
+  ['managed', 'sandbox.allowUnsandboxedCommands', 1, ADMIN],
+  ['managed', 'sandbox.network.allowManagedDomainsOnly', true, ADMIN, 'sandbox.network.allowManagedDomainsOnly is on in the managed settings'],
+  ['managed', 'sandbox.network.allowManagedDomainsOnly', 'true', ADMIN],
+  ['managed', 'permissions.blockReadsOutsideWorkingDirectories', true, READS, 'permissions.blockReadsOutsideWorkingDirectories is on in the managed settings'],
+  ['user', 'permissions.blockReadsOutsideWorkingDirectories', true, READS, 'permissions.blockReadsOutsideWorkingDirectories is on in your own settings'],
+  ['managed', 'permissions.blockWritesOutsideWorkingDirectories', true, WRITES],
+  ['user', 'permissions.blockWritesOutsideWorkingDirectories', true, WRITES],
+  ['managed', 'sandbox.network.strictAllowlist', true, STRICT],
+  ['user', 'sandbox.network.strictAllowlist', true, STRICT, 'sandbox.network.strictAllowlist is on in your own settings'],
+  ...['filesystem.denyRead', 'filesystem.deny', 'filesystem.ask'].map((k) => ['managed', `sandbox.${k}`, ['~/x'], NO_READ, 'reading a path is denied in the managed settings']),
+  ['managed', 'sandbox.credentials.files', [{ path: '~/x', mode: 'deny' }], NO_READ],
+  ['managed', 'sandbox.credentials.preset', 'standard', NO_READ],
+  ['managed', 'permissions.deny', ['Bash(x)', 'Read(~/x/**)'], NO_READ],
+  ['managed', 'sandbox.network.deniedDomains', ['example.org'], NO_HOST, 'a domain is denied in the managed settings'],
+  ['managed', 'permissions.deny', ['WebFetch(domain:example.org)'], NO_HOST],
+  ['user', 'sandbox.filesystem.ask', ['~/x'], { both: { 'sandbox.filesystem.allowRead': ['/srv/r'] }, repos: {}, tools: [] }, 'sandbox.filesystem.ask is set in your own settings'],
+];
+/** All of the above, and what stays whatever is on. */
+const STAYS = { model: 'opus', permissions: { ask: ['A'], deny: ['Edit(/no/**)'] }, sandbox: { enabled: true, filesystem: { denyRead: ['~/no'] }, network: { deniedDomains: ['no.example'] } } };
+const TOOL_RULES = { Edit: ['Edit(src/**)', 'Edit'], WebFetch: ['WebFetch(domain:example.com)', 'WebFetch'], other: ['Bash(npm test)', 'EditX', 'Read(~/a)'] };
+const LOOSE = [...Object.entries({ ...ADMIN.both, ...READS.repos }).map(([k, v]) => put(k, v)), { permissions: { allow: Object.values(TOOL_RULES).flat() } }].reduce(vaultWorker.mergeSettings, STAYS);
+
+test("what the user's or managed settings make Claude Code ignore in a repo's file is left out, and only that (SA-610)", () => {
+  assert.deepEqual(carry(LOOSE, undefined), { settings: LOOSE, leftOut: [] }, 'nothing is on');
+  for (const [whose, key, value, takes, because] of LOCKED) {
+    const why = `${whose} ${key} ${JSON.stringify(value)}`;
+    for (const [shared, local, own] of [[LOOSE, undefined, true], [undefined, LOOSE, false], [undefined, LOOSE, true]]) {
+      const r = carry(shared, local, { [whose]: put(key, value), localIsOwn: own });
+      const repos = !!shared || !own;
+      const gone = { ...takes.both, ...(repos ? takes.repos : {}) };
+      const tools = repos ? takes.tools : [];
+      assert.equal(r.stopped, undefined, why);
+      for (const k of Object.keys({ ...ADMIN.both, ...READS.repos })) {
+        assert.deepEqual(valueAt(r.settings, k), k in gone ? undefined : valueAt(LOOSE, k), `${why}: ${k}`);
+      }
+      assert.deepEqual(r.settings.permissions.allow, Object.entries(TOOL_RULES).flatMap(([t, rules]) => (tools.includes(t) ? [] : rules)), why);
+      assert.deepEqual([r.settings.model, r.settings.permissions.ask, r.settings.permissions.deny], ['opus', ['A'], ['Edit(/no/**)']], why);
+      assert.deepEqual([r.settings.sandbox.enabled, r.settings.sandbox.filesystem.denyRead, r.settings.sandbox.network.deniedDomains], [true, ['~/no'], ['no.example']], why);
+      assert.deepEqual(r.leftOut.map((l) => (l.part ? `${l.key} ${l.part}` : l.key)).sort(), [...Object.keys(gone), ...tools.map((t) => `permissions.allow ${t} rules`)].sort(), why);
+      assert.equal(new Set(r.leftOut.map((l) => l.because)).size, Math.min(1, r.leftOut.length), why);
+      if (because && r.leftOut.length) {
+        assert.equal(r.leftOut[0].because, because);
+      }
+    }
+  }
+});
+
+test("a setting that is off, of a wrong type, or in the wrong file makes nothing go (SA-610)", () => {
+  for (const o of [
+    { managed: { sandbox: { enabled: true, allowUnsandboxedCommands: true, network: { allowManagedDomainsOnly: false, strictAllowlist: 'false', deniedDomains: [] }, filesystem: { denyRead: [], denyWrite: ['~/x'] } }, permissions: { deny: ['Bash(x)', 1] } } },
+    { managed: { sandbox: { allowUnsandboxedCommands: 'true', network: { allowManagedDomainsOnly: null } }, permissions: { blockReadsOutsideWorkingDirectories: false } } },
+    { managed: { sandbox: 'x', permissions: null } },
+    // Only managed settings count for these, and a user's file with a wrong type counts for nothing.
+    { user: { sandbox: { enabled: true, allowUnsandboxedCommands: false, network: { allowManagedDomainsOnly: true, deniedDomains: ['x'] }, filesystem: { denyRead: ['~/x'] } } } },
+    { user: { permissions: { blockReadsOutsideWorkingDirectories: 'true', blockWritesOutsideWorkingDirectories: false }, sandbox: { network: { strictAllowlist: 1 } } } },
+    { user: [], managed: null },
+  ]) {
+    assert.deepEqual(carry(LOOSE, undefined, o), { settings: LOOSE, leftOut: [] }, JSON.stringify(o));
+  }
+});
+
+test("a repo can't turn off the sandbox, or its being required, against the user's settings under a managed rule (SA-610)", () => {
+  const off = { sandbox: { enabled: false, failIfUnavailable: false } };
+  const rule = { sandbox: { allowUnsandboxedCommands: false } };
+  const user = { sandbox: { enabled: true, failIfUnavailable: true } };
+  for (const [s, l] of [[off, undefined], [undefined, off]]) {
+    assert.deepEqual(carry(s, l, { user, managed: rule }).settings, undefined);
+    assert.deepEqual(carry(s, l, { user: 'unknown', managed: rule }).settings, undefined);
+    assert.deepEqual(carry(s, l, { user, managed: 'unknown' }).settings, undefined);
+    // The user's own `false`, or none, is not undone.
+    assert.deepEqual(carry(s, l, { managed: rule }).settings, off);
+    assert.deepEqual(carry(s, l, { user: { sandbox: { enabled: true } }, managed: rule }).settings, { sandbox: { failIfUnavailable: false } });
+    assert.deepEqual(carry(s, l, { user }).settings, off, 'no rule');
+  }
+  // The other file's `true` counts again, as in the repo.
+  assert.deepEqual(carry({ sandbox: { enabled: true } }, off, { user, managed: rule }).settings, { sandbox: { enabled: true } });
+});
+
+test("a block the repo's own file turns on holds for both of its files (SA-610)", () => {
+  const block = { permissions: { blockReadsOutsideWorkingDirectories: true } };
+  for (const [s, l, own] of [[{ ...block, ...MEMORY }, undefined, true], [MEMORY, block, true], [block, MEMORY, false]]) {
+    const r = carry(s, l, { localIsOwn: own });
+    assert.deepEqual(r.settings, block);
+    assert.equal(r.leftOut[0].because, "permissions.blockReadsOutsideWorkingDirectories is on in the repo's settings");
+  }
+  assert.deepEqual(carry(block, MEMORY).settings, { ...block, ...MEMORY }, "the user's own file may name it");
+});
+
+test("without an answer about the managed settings, or the user's, all that may be ignored is left out (SA-610)", () => {
+  const all = { permissions: { allow: TOOL_RULES.other, ask: ['A'], deny: ['Edit(/no/**)'] }, model: 'opus' };
+  const plain = (r) => ({ ...r.settings, sandbox: undefined });
+  const r = carry(LOOSE, undefined, { managed: 'unknown' });
+  assert.deepEqual(plain(r), { ...all, sandbox: undefined });
+  assert.deepEqual(r.settings.sandbox, { enabled: true, filesystem: { denyRead: ['~/no'] }, network: { deniedDomains: ['no.example'] } });
+  assert.ok(r.leftOut.length > 15 && r.leftOut.every((l) => l.unsure && l.because === "Claude Code didn't say which managed settings apply"));
+  // The user's file alone can't lock what only managed settings do.
+  const u = carry(LOOSE, undefined, { user: 'unknown' });
+  assert.deepEqual(u.settings.sandbox.excludedCommands, ['docker *']);
+  assert.deepEqual([u.settings.autoMemoryDirectory, u.settings.permissions.additionalDirectories, u.settings.sandbox.network.allowedDomains], [undefined, undefined, undefined]);
+  // A setting that is known to be on is named, not the missing answer.
+  const known = carry({ ...MEMORY, sandbox: { excludedCommands: ['x'] } }, undefined, { managed: 'unknown', user: { permissions: { blockReadsOutsideWorkingDirectories: true } } });
+  assert.deepEqual(known.leftOut.map((l) => [l.key, !!l.unsure]), [['autoMemoryDirectory', false], ['sandbox.excludedCommands', true]]);
+  // So is the missing trust, for what waits for that anyway.
+  const untrusted = carry({ ...FOLDERS_IN, sandbox: { excludedCommands: ['x'] } }, undefined, { managed: 'unknown', trusted: false });
+  assert.deepEqual(untrusted.leftOut, [
+    { file: 'settings.json', key: 'permissions.additionalDirectories', untilTrusted: true },
+    { file: 'settings.json', key: 'sandbox.excludedCommands', because: "Claude Code didn't say which managed settings apply", unsure: true },
+  ]);
+});
+
+test('a block in a repo file Claude Code refuses takes nothing out of the other file; one in the user\'s own file still does (SA-610)', () => {
+  for (const key of ['blockReadsOutsideWorkingDirectories', 'blockWritesOutsideWorkingDirectories']) {
+    const block = { permissions: { [key]: true } };
+    const refused = { ...block, cleanupPeriodDays: '30' };
+    for (const localIsOwn of [false, true]) {
+      const r = carry(FOLDERS_IN, refused, { localIsOwn });
+      assert.deepEqual(r.settings, FOLDERS_IN);
+      assert.ok(r.leftOut.every((l) => l.file === 'settings.local.json' && !l.because), JSON.stringify(r.leftOut));
+      assert.equal(carry(FOLDERS_IN, { ...block, cleanupPeriodDays: 30 }, { localIsOwn }).settings.permissions.additionalDirectories, undefined);
+    }
+    assert.deepEqual(carry(refused, FOLDERS_IN, { localIsOwn: false }).settings, FOLDERS_IN);
+    assert.equal(carry(FOLDERS_IN, undefined, { user: refused }).settings, undefined);
+  }
+});
+
+test('an empty list gives nothing, so it is neither left out nor a reason to ask for the managed settings (SA-610)', () => {
+  const empty = { permissions: { allow: [], additionalDirectories: [] }, sandbox: { excludedCommands: [], ignoreViolations: {}, filesystem: { allowRead: [], allowWrite: [] }, network: { allowedDomains: [] } } };
+  for (const o of [{ managed: 'unknown' }, { user: 'unknown' }, { managed: { sandbox: { allowUnsandboxedCommands: false } } }, { user: { permissions: { blockReadsOutsideWorkingDirectories: true } } }]) {
+    assert.deepEqual(carry(empty, undefined, o), { settings: empty, leftOut: [] }, JSON.stringify(o));
+  }
+  for (const trusted of [true, false]) {
+    assert.equal(needsManaged({ shared: empty, local: empty, user: undefined, trusted, localIsOwn: true, terminal: false, home: HOME, worktree: [] }), false);
+  }
+  // Nor is it said to wait for trust. A list with something in it still does.
+  const waits = { ...empty, enabledMcpjsonServers: [], extraKnownMarketplaces: {}, env: {} };
+  for (const managed of [undefined, 'unknown']) {
+    assert.deepEqual(carry(waits, undefined, { trusted: false, terminal: true, managed }), { settings: waits, leftOut: [] });
+  }
+  const some = carry({ ...waits, permissions: { allow: ['Bash(x)'], additionalDirectories: [] } }, undefined, { trusted: false, terminal: true });
+  assert.deepEqual(some.leftOut, [{ file: 'settings.json', key: 'permissions.allow', untilTrusted: true }]);
+});
+
+test('a start asks for the managed settings only when they can change what is passed on (SA-610)', () => {
+  const needs = (shared, local, o = {}) => needsManaged({ shared, local, user: undefined, trusted: true, localIsOwn: true, terminal: false, home: HOME, worktree: [], ...o });
+  for (const s of [undefined, STAYS, { permissions: { allow: ['Bash(x)'], blockReadsOutsideWorkingDirectories: true }, sandbox: { enabled: false, failIfUnavailable: false, network: { allowLocalBinding: false } } }]) {
+    assert.equal(needs(s, undefined), false, JSON.stringify(s));
+    assert.equal(needs(undefined, s), false, JSON.stringify(s));
+  }
+  for (const [k, v] of Object.entries({ ...ADMIN.both, ...READS.repos })) {
+    assert.equal(needs(put(k, v), undefined), true, k);
+    assert.equal(needs(undefined, put(k, v)), k in ADMIN.both, `${k}, the user's own file`);
+  }
+  const allow = { permissions: { allow: ['Edit(src/**)'] } };
+  assert.equal(needs(allow, undefined), true);
+  assert.equal(needs(undefined, allow), false);
+  assert.equal(needs(allow, undefined, { trusted: false }), false, 'it is left out anyway');
+  assert.equal(needs(MEMORY, undefined, { user: { permissions: { blockReadsOutsideWorkingDirectories: true } } }), false, 'as is this');
+  assert.equal(needs({ sandbox: { enabled: false } }, undefined, { user: { sandbox: { enabled: true } } }), true);
+});
+
+test('the last check stops an entry put back in, and takes no rule of the user for one of the repo (SA-610)', () => {
+  const real = vaultWorker.mergeSettings;
+  const user = { permissions: { blockReadsOutsideWorkingDirectories: true } };
+  const managed = { sandbox: { allowUnsandboxedCommands: false } };
+  const shared = { permissions: { allow: ['Edit(a/**)', 'Bash(s)'], ask: ['A'] }, ...MEMORY };
+  const local = { permissions: { allow: ['Edit(b/**)', 'Bash(l)'], additionalDirectories: ['../l'] } };
+  for (const o of [{ user }, { managed }, { user, managed: 'unknown' }]) {
+    const r = carry(shared, local, o);
+    assert.equal(r.stopped, undefined);
+    assert.deepEqual(r.settings.permissions, { allow: ['Bash(s)', 'Edit(b/**)', 'Bash(l)'], ask: ['A'], additionalDirectories: ['../l'] });
+  }
+  try {
+    for (const [add, key, o] of [
+      [{ permissions: { allow: ['Edit(a/**)', 'Edit(b/**)'] } }, 'permissions.allow', { user }],
+      [MEMORY, 'autoMemoryDirectory', { user }],
+      [{ permissions: { additionalDirectories: ['../l', '../s'] } }, 'permissions.additionalDirectories', { managed }],
+      [{ sandbox: { excludedCommands: ['x'] } }, 'sandbox.excludedCommands', { managed }],
+      [{ sandbox: { failIfUnavailable: false } }, 'sandbox.failIfUnavailable', { managed, user: { sandbox: { failIfUnavailable: true } } }],
+    ]) {
+      vaultWorker.mergeSettings = () => ({ model: 'opus', ...add });
+      const r = carry(shared, local, o);
+      assert.deepEqual(r.stopped, [key]);
+      assert.deepEqual(r.settings, { permissions: { ask: ['A'] } });
+    }
+  } finally {
+    vaultWorker.mergeSettings = real;
+  }
+});
+
+test('the log and the message name the key and the setting that is on, never a value (SA-610)', () => {
+  const s = { permissions: { allow: ['Edit(SECRET)', 'Bash(SECRET)'], additionalDirectories: ['SECRET'] }, sandbox: { excludedCommands: ['SECRET'] } };
+  let r = carry(s, undefined, { managed: { sandbox: { allowUnsandboxedCommands: false } } });
+  const on = 'sandbox.allowUnsandboxedCommands is off in the managed settings';
+  assert.equal(
+    leftOutLine(r.leftOut),
+    `sandbox.excludedCommands (settings.json, ignored in a repo's file while ${on}), permissions.additionalDirectories (settings.json, ignored in a repo's file while ${on}), permissions.allow (settings.json, Edit rules, ignored in a repo's file while ${on})`,
+  );
+  assert.equal(
+    leftOutNotice(r, '/r'),
+    `Left out, since Claude Code ignores them in a repo's settings files while ${on}: sandbox.excludedCommands, permissions.additionalDirectories, permissions.allow (Edit rules).`,
+  );
+  r = carry(s, undefined, { managed: 'unknown', user: { permissions: { blockWritesOutsideWorkingDirectories: true } } });
+  assert.equal(
+    leftOutNotice(r, '/r'),
+    "Left out, since Claude Code ignores it in a repo's settings files while permissions.blockWritesOutsideWorkingDirectories is on in your own settings: permissions.additionalDirectories. " +
+      "Left out, since Claude Code didn't say which managed settings apply: sandbox.excludedCommands, permissions.allow (Edit rules).",
+  );
+  assert.match(leftOutLine(r.leftOut), /sandbox\.excludedCommands \(settings\.json, Claude Code didn't say which managed settings apply\)/);
+  // What waits for trust as well is told by itself; a folder that trust wouldn't bring back is not.
+  r = carry(s, undefined, { trusted: false, user: { permissions: { blockReadsOutsideWorkingDirectories: true } } });
+  assert.equal(
+    leftOutNotice(r, '/r'),
+    'Left out until you trust the repo in Claude Code: permissions.allow. To trust it, run claude in /r once and accept its question. ' +
+      "Left out, since Claude Code ignores them in a repo's settings files while permissions.blockReadsOutsideWorkingDirectories is on in your own settings: permissions.additionalDirectories, permissions.allow (Edit rules).",
+  );
+  assert.ok(!/SECRET/.test(leftOutLine(r.leftOut)));
+});
+
 test('a random mix of both files never passes on more than the rules allow', () => {
   // A small seeded generator, so a failure repeats.
   let seed = 608;
@@ -1179,7 +1428,7 @@ test('a random mix of both files never passes on more than the rules allow', () 
   const from = (v, f) => JSON.stringify(v ?? null).includes('"' + f);
   for (let i = 0; i < 4000; i++) {
     const [s, l] = [text(file('S')), text(file('L'))];
-    const o = { trusted: !!rnd(2), localIsOwn: !!rnd(2), terminal: !!rnd(2) };
+    const o = { trusted: !!rnd(2), localIsOwn: !!rnd(2), terminal: !!rnd(2), managed: pick([undefined, undefined, 'unknown']), user: pick([undefined, { permissions: { blockReadsOutsideWorkingDirectories: true } }]) };
     const [shared, local] = [rnd(9) ? JSON.parse(s) : undefined, rnd(9) ? JSON.parse(l) : undefined];
     const r = carry(shared, local, o);
     // As Claude Code would read it.
@@ -1205,6 +1454,7 @@ test('a random mix of both files never passes on more than the rules allow', () 
     for (const [f, own] of [['S', false], ['L', o.localIsOwn]]) {
       if (!own) {
         assert.ok(o.trusted || !(from(p.allow, f) || from(p.additionalDirectories, f)), why);
+        assert.ok(!(o.managed || o.user) || !from(p.additionalDirectories, f), why);
         assert.ok(o.trusted || !o.terminal || !from(got.env, f), why);
         assert.notEqual(got.enabledPlugins?.[f + '@m'], true, why);
       }
@@ -1255,11 +1505,12 @@ test('the warning names the keys, never a value, and says whether the turn was s
   const told = (name, stopped) => refusedNotice(refusedKeys(replies[name], PASSED).keys, '/repo/wt', '/repo', stopped);
   assert.equal(
     told('refused', true),
-    "Claude Code refused the settings passed to the Claude Code session in /repo/wt: it doesn't accept cleanupPeriodDays. None of the hooks and permission rules passed on from /repo apply there, so the turn was stopped. If you send the message again, it runs without them, unless Claude Code has restarted since then, which a change of permission mode or effort can do: the first turn after a restart is stopped again. To have them apply, first take it out of the repo's .claude settings files and end the chat.",
+    "Claude Code refused the settings passed to the Claude Code session in /repo/wt: it doesn't accept cleanupPeriodDays. None of the hooks and permission rules passed on from /repo apply there, so the turn was stopped. If you send the message again, it runs without them, unless Claude Code has restarted since then, which a change of permission mode or effort can do: the first turn after a restart is stopped again. To have them apply, first take cleanupPeriodDays out of the repo's .claude settings files and end the chat.",
   );
-  assert.match(told('hook', false), /: it doesn't accept hooks\.PreToolUse\. None of .* apply there, and the session goes on without them\. To have them apply, first take it out/);
+  assert.match(told('hook', false), /: it doesn't accept hooks\.PreToolUse\. None of .* apply there, and the session goes on without them\. To have them apply, first take hooks\.PreToolUse out of the repo's/);
   assert.match(told('notJson', true), /: it couldn't read them\. None of .* To have them apply, first check the repo's \.claude settings files and end the chat\.$/);
-  assert.match(refusedNotice(['a', 'b', 'c', 'd', 'e'], '/w', '/r', false), /doesn't accept a, b, c, d and 1 more\. .* take them out/);
+  assert.match(refusedNotice(['a', 'b', 'c', 'd', 'e'], '/w', '/r', false), /doesn't accept a, b, c, d and 1 more\. .* first take a, b, c, d and 1 more out of the repo's \.claude settings files and end the chat\.$/);
+  assert.match(refusedNotice(['a', 'b'], '/w', '/r', true), /doesn't accept a, b\. .* first take a, b out of the repo's/);
   for (const name of ['refused', 'hook', 'both', 'notJson']) {
     assert.ok(!/Expected|received|Invalid|secret/.test(told(name, true)), name);
   }

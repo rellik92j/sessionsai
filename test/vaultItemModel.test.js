@@ -60,10 +60,84 @@ test('the latest HANDOFF is pinned by its place in the list, older ones are mark
   assert.equal(m.pinned, 2);
   assert.deepEqual(m.comments.map((c) => c.handoff), [true, false, true, false]);
   assert.deepEqual(m.comments.map((c) => c.author), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(m.comments.map((c) => c.kind), ['handoff', undefined, 'handoff', undefined]);
+  assert.equal(build(item('SA-1', { comments: [{ author: 'reviewer', at: 'x', body: 'REVIEW: approve\nAll met.' }] })).comments[0].kind, 'ready');
   // Comments keep their line breaks.
   assert.match(m.comments[2].html, /HANDOFF<br>\s*second/);
   assert.equal(build(item('SA-1', { comments: [comments[1]] })).pinned, null);
   assert.equal(build(item('SA-1')).pinned, null);
+});
+
+// SA-660: the protocol's template has no blank line between the last bullet and the line after it.
+const htmlOf = (body) => build(item('SA-1', { comments: [{ author: 'a', at: 'x', body }] })).comments[0].html;
+/** What is drawn inside the outermost lists, and what is left when they are taken out. */
+const split = (html) => {
+  const inside = [];
+  let depth = 0;
+  let outside = '';
+  for (const part of html.split(/(<\/?(?:ul|ol)>)/)) {
+    if (/^<[uo]l>/.test(part)) depth++;
+    else if (/^<\/[uo]l>/.test(part)) depth--;
+    else if (depth) inside.push(part);
+    else outside += part;
+  }
+  return { inside: inside.join(''), outside };
+};
+
+test('a HANDOFF in the protocol\'s shape: each of its lines is outside the list, and the stored text is as it was', () => {
+  const lines = ['Next step: rest', 'Open questions: none', 'Branch/PR: a-branch, PR #1'];
+  for (const eol of ['\n', '\r\n']) {
+    const comment = { author: 'a', at: 'x', body: ['HANDOFF', 'State: made up', 'Done this session:', '- one', '- two', ...lines].join(eol) };
+    const stored = comment.body;
+    const { html } = build(item('SA-1', { comments: [comment] })).comments[0];
+    assert.equal(comment.body, stored);
+    assert.equal(
+      html,
+      '<p>HANDOFF<br>\nState: made up<br>\nDone this session:</p>\n<ul>\n<li>one</li>\n<li>two</li>\n</ul>\n<p>Next step: rest<br>\nOpen questions: none<br>\nBranch/PR: a-branch, PR #1</p>\n',
+    );
+  }
+  // No text is lost: a blank line there draws the same.
+  assert.equal(htmlOf(`HANDOFF\nDone this session:\n- one\n${lines.join('\n')}`), htmlOf(`HANDOFF\nDone this session:\n- one\n\n${lines.join('\n')}`));
+});
+
+test('a HANDOFF\'s lines as agents write them end a list: more names, bold, no space, a note in brackets, any kind of list', () => {
+  for (const line of [
+    'State: x', 'Done this session: x', 'Next step:x', 'Next steps: x', 'Open question: x', 'Open questions (for the user): x', '**Next step:** x', '**Branch/PR**: x',
+    'Not verified: x', 'Not checked: x', 'Not run: x', 'Results: x', 'Tests: x', 'Plan usage: x',
+  ]) {
+    for (const list of ['- one', '* one', '1. one', '- one\n  - deeper', '- one\n  second line', '- one\nsecond line']) {
+      const { inside, outside } = split(htmlOf(`HANDOFF\n${list}\n${line}`));
+      assert.ok(/x<\/p>\s*$/.test(outside) && !/x/.test(inside), JSON.stringify([list, line, inside, outside]));
+    }
+  }
+});
+
+test('everything else in a HANDOFF, and every other comment, is drawn as before (SA-660)', () => {
+  for (const text of [
+    '- one\n  Next step: still the bullet, by its indent',
+    '- one\ngoes on here',
+    '- one\nNote: goes on here',
+    '- one\nnext step: goes on here',
+    '- one\nThe Next step: goes on here',
+    '- one\nTests pass here: all of them',
+    '```\n- one\nNext step: code\n```',
+    '- one\n\n  ```\n  - two\n  Next step: code\n  ```',
+    '    - one\n    Next step: code',
+    '> - one\n> Next step: a quote',
+    '> - one\nNext step: a quote',
+    '- > one\nNext step: a quote',
+    '1. one\n2. two\n   - deeper\n3. three',
+    'State: one\nNext step: two',
+    '- one\n\nNext step: apart already',
+    '- <b>one</b> [a](javascript:x) https://example.com',
+  ]) {
+    assert.equal(htmlOf(`HANDOFF\n\n${text}`), renderVaultMarkdown(`HANDOFF\n\n${text}`, 'user'), text);
+  }
+  const plain = 'A note\n- one\nNext step: still in the bullet';
+  assert.equal(htmlOf(plain), renderVaultMarkdown(plain, 'user'));
+  assert.match(split(htmlOf(plain)).inside, /Next step/);
+  // Raw HTML after such a line is text, as everywhere.
+  assert.match(htmlOf('HANDOFF\n- one\nNext step: <img src=x>'), /<p>Next step: &lt;img src=x&gt;<\/p>/);
 });
 
 test('fields: only those the item has; the parent with its summary, or marked missing', () => {

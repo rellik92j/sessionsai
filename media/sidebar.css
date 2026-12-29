@@ -155,6 +155,20 @@ body.scrolled .toolbar {
   background: var(--accent);
   border-color: transparent;
 }
+/* The high-contrast themes give a button no fill of its own, so there a chip has an edge, and a button that is on is
+   filled with a thicker edge, as in the vault's pages (vault.css). The keyboard's ring is clear of that edge. */
+body.vscode-high-contrast .chip { border-color: var(--vscode-contrastBorder); }
+body.vscode-high-contrast :is(.chip[aria-pressed='true'], .segmented button.active) {
+  color: var(--vscode-sideBar-background);
+  background: var(--vscode-foreground);
+  border: 2px solid var(--vscode-focusBorder);
+  box-shadow: none;
+}
+body.vscode-high-contrast .chip[aria-pressed='true'] { padding: 2px 9px; }
+body.vscode-high-contrast .sources .chip[aria-pressed='true'] { padding: 1px 7px; }
+body.vscode-high-contrast .segmented button.active { padding: 1px 7px; }
+body.vscode-high-contrast .chip:focus-visible { outline-offset: 2px; }
+body.vscode-high-contrast .segmented button.active:focus-visible { outline-offset: 1px; }
 
 .summary {
   font-size: 11px;

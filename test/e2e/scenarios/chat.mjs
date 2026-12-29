@@ -4866,6 +4866,33 @@ const QUEUED_SCENARIOS = [
     },
   },
   {
+    // Stop It Now before Claude Code has printed anything about the message (SA-576): it never ran, so it comes back.
+    name: 'message-never-began-comes-back',
+    prompt: 'E2E a message that Claude Code never begins',
+    async run(ctx) {
+      const typed = 'Answer this, though it never begins a turn.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, typed);
+      const { pid } = await waitEvent(ctx.s, ctx.id, 'silent', undefined, 15_000);
+      await waitFor('the message to show in the chat', async () => (await liveText(ctx)).includes(typed), 5_000);
+      assert(/working…/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
+      assert((await composerText(ctx)) === '', 'the box still has the message');
+      await sidebarMenu(ctx, 'Resume Session');
+      const box = await modal(ctx, 'Claude is still replying');
+      await box.locator('.monaco-button', { hasText: 'Stop It Now' }).click();
+      await waitEvent(ctx.s, ctx.id, 'stdin-end', undefined, 5_000);
+      // It never exits by itself: the extension kills it once the 3 s it gets are over.
+      await waitFor('the silent process to be killed', () => pidGone(pid), 15_000);
+      await waitFor('the message to be back in the box', async () => (await composerText(ctx)) === typed, 10_000);
+      assert((await userBubbles(ctx, typed)) === 0, 'the message shows in the chat as well');
+      await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
+      await neverSent(ctx, typed);
+      assert((await composerText(ctx)) === typed, 'the message left the box again');
+      assert(!logText(ctx.s, ctx.id).includes(typed), 'the message is in the log');
+    },
+  },
+  {
     // A message that a turn of Claude Code's own takes in at a tool result (SA-534): logged only as a queued command.
     name: 'message-taken-in-by-own-turn-shows-once',
     prompt: 'E2E a turn of Claude Code itself takes a message in',
@@ -7060,6 +7087,36 @@ const SCENARIOS = [
       await waitFor('the chat bar to say the turn stopped', async () => /Last turn stopped/.test(await chatState(ctx)), 10_000);
       assert(!logText(ctx.s, ctx.id).includes(LAST_LINE), 'the reply ran to the end after Stop');
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'exit'), 'Stop ended the process; it should stay up for the next turn');
+    },
+  },
+  {
+    // SA-670: Claude Code answers an interrupt it reads before the turn has begun, and begins the turn all the same.
+    name: 'stop-before-turn-begins',
+    prompt: 'E2E stop before the turn begins',
+    async run(ctx) {
+      const first = `${HELD_REPLY} This one starts late.`;
+      const next = 'Tell me twelve lines after that.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, first);
+      await waitEvent(ctx.s, ctx.id, 'turn-waiting');
+      await click(ctx, '#chat-stop');
+      await waitEvent(ctx.s, ctx.id, 'interrupt', undefined, 5_000);
+      await waitFor('the chat bar to say that it stops', async () => /^Stopping…/.test(await chatState(ctx)), 5_000);
+      assert(await (await transcript(ctx)).isVisible('#chat-stop'), 'Stop is hidden before the turn has ended');
+      // Sent after Stop: it waits for the turn that is stopped, with no Send now, and then runs.
+      await send(await transcript(ctx), next);
+      await waitFor('the next message to be queued', async () => (await queuedShown(ctx)).some((t) => t.includes(next)), 5_000);
+      assert((await (await transcript(ctx)).$$('#chat-live button[data-queued="send"]')).length === 0, 'Send now is offered while the stop is under way');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the turn began before it was let go');
+      writeFileSync(path.join(ctx.s.claudeConfig, `e2e-start-${ctx.id}`), '');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'interrupted', 10_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
+      const count = (event) => events(ctx.s, ctx.id).filter((e) => e.event === event).length;
+      assert(count('interrupt') === 2 && count('turn-start') === 2 && count('start') === 1, `interrupts, turns, processes: ${count('interrupt')}, ${count('turn-start')}, ${count('start')}`);
+      await waitFor('the chat bar to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+      assert((await composerText(ctx)) === '', 'a message is back in the box though both are in the session');
+      assert(logText(ctx.s, ctx.id).includes(first) && logText(ctx.s, ctx.id).includes(next), 'a message is not in the log');
     },
   },
   {

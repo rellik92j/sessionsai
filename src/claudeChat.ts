@@ -1004,6 +1004,8 @@ export type LivePiece =
       id: number;
       text: string;
       images?: number;
+      /** Sent with no text: the base64 of its images, the message's own strings, which its log record is known by (claimLogged). */
+      pictures?: readonly string[];
       /** The chip label of the editor context sent with it (SA-345). */
       context?: string;
       uuid?: string;
@@ -1157,9 +1159,14 @@ export interface TurnEnd {
   foreign?: boolean;
   /**
    * The turn was stopped, and neither a replay nor the log says that it had taken in the message the chat sent for it
-   * (SA-622).
+   * (SA-622). Never together with `unsure`.
    */
   unread?: boolean;
+  /**
+   * A stop was still to reach the message the chat sent (ClaudeChat's `stopping`), and nothing says that this turn was
+   * its own: no replay came. The turn can be a task notification's, with the message to run next (SA-670).
+   */
+  unsure?: boolean;
 }
 
 /** What applying one stdout event asks of the process: a line to write back, a turn that ended, the session's mode. */
@@ -1253,6 +1260,20 @@ export function ownReplay(ev: Record<string, unknown>, sent: (text: string) => b
   return !HARNESS_PROMPT.test(text) || sent(text);
 }
 
+/**
+ * Whether a stdout line says that a turn has begun. `init` opens every turn (doc section 2); the other types are here for
+ * one whose `init` was cut or not sent. Nothing else counts: replies to the chat's requests, hook and status events,
+ * `commands_changed` and lines that are not JSON all can come before Claude Code gets to the message. Nor does a
+ * subagent's line, which can come between turns from one that runs in the background.
+ */
+function beginsTurn(line: unknown): boolean {
+  const ev = obj(line);
+  if (!ev || ev.parent_tool_use_id) {
+    return false;
+  }
+  return ev.type === 'system' ? ev.subtype === 'init' : ['assistant', 'user', 'result', 'stream_event'].includes(str(ev.type) ?? '');
+}
+
 /** The text of a tool result's content: a string, or text blocks. */
 function resultText(content: unknown): string {
   if (typeof content === 'string') {
@@ -1280,6 +1301,18 @@ function promptText(content: unknown): string {
   return Array.isArray(rest) ? rest.map((b) => obj(b)).map((b) => (b?.type === 'text' ? str(b.text) ?? '' : '')).join('') : '';
 }
 
+/** The base64 of a user message's images, in order, when it has no text: that is what its record is known by. */
+function picturesAlone(content: unknown): string[] | undefined {
+  const images = Array.isArray(content) ? content.map(obj).filter((b) => b?.type === 'image') : [];
+  return images.length && !promptText(content).trim() ? images.map((b) => str(obj(b?.source)?.data) ?? '') : undefined;
+}
+
+/** Whether a record is of a message with this text or, when it is of images alone, with the same ones in the same order. */
+function sameMessage(record: { text: string; pictures?: readonly string[] }, m: { text: string; pictures?: readonly string[] }): boolean {
+  const { pictures } = record;
+  return pictures ? pictures.length === m.pictures?.length && pictures.every((data, i) => data === m.pictures![i]) : record.text === m.text.trim();
+}
+
 type UserPiece = Extract<LivePiece, { kind: 'user' }>;
 
 /**
@@ -1288,11 +1321,20 @@ type UserPiece = Extract<LivePiece, { kind: 'user' }>;
  */
 export type LogReader = (since: number) => string | undefined;
 
+/**
+ * The earliest a record of this message can be dated. An image sent with no text gets no slack: the same image from just
+ * before would keep it out of the box though it never ran.
+ */
+function claimFrom(m: { text: string; at: number }): number {
+  return m.text.trim() ? m.at - CLAIM_SLACK_MS : m.at;
+}
+
 /** A message written to the process that no replay or log record has named yet (LiveChat.sent). */
 interface SentMessage {
   order: number;
   at: number;
   text: string;
+  pictures?: readonly string[];
   early?: boolean;
   /** Its content is a list of blocks (images, editor context), so its text may have no line break after it when joined. */
   blocks?: boolean;
@@ -1534,7 +1576,7 @@ export class LiveChat {
     return denyLine(card.requestId, message);
   }
 
-  addUser(text: string, queued: boolean, images = 0, context?: string): void {
+  addUser(text: string, queued: boolean, images: readonly ChatImage[] = [], context?: string): void {
     // A new turn clears errors and notes from earlier ones; one queued behind a running turn leaves that turn's alone.
     if (!queued) {
       // A SessionStart row stays while its bubble does (startHook).
@@ -1544,7 +1586,8 @@ export class LiveChat {
       );
     }
     const id = this.nextId++;
-    this.pieces.push({ kind: 'user', id, text, images: images || undefined, context: context || undefined, queued: queued || undefined, ...(queued ? {} : this.nowSent()) });
+    const pictures = images.length && !text.trim() ? images.map((i) => i.data) : undefined;
+    this.pieces.push({ kind: 'user', id, text, images: images.length || undefined, pictures, context: context || undefined, queued: queued || undefined, ...(queued ? {} : this.nowSent()) });
     if (!queued) {
       this.lastSent = id;
     }
@@ -1572,6 +1615,7 @@ export class LiveChat {
       Object.assign(p, this.nowSent());
       this.lastSent = p.id;
     }
+    this.opened = false;
   }
 
   /** Messages still waiting are taken back (Stop): their bubbles go. */
@@ -1657,7 +1701,7 @@ export class LiveChat {
   private sent(): SentMessage[] {
     const bubbles = this.pieces.flatMap((p): SentMessage[] =>
       p.kind === 'user' && !p.uuid && !p.queued
-        ? [{ order: p.order ?? 0, at: p.sentAt ?? 0, text: p.text.trim(), early: p.early, blocks: !!p.images || !!p.context, bubble: p }]
+        ? [{ order: p.order ?? 0, at: p.sentAt ?? 0, text: p.text.trim(), pictures: p.pictures, early: p.early, blocks: !!p.images || !!p.context, bubble: p }]
         : [],
     );
     return [...this.settled, ...bubbles].sort((a, b) => a.order - b.order);
@@ -1689,8 +1733,19 @@ export class LiveChat {
    */
   private turnReplays: { own?: boolean; other?: boolean; ordinary?: boolean } = {};
 
-  /** The turn that ended last was Claude Code's own, and no other has started: the message waiting has not run. */
+  /**
+   * The turn that ended last was Claude Code's own, or may have been (TurnEnd `unsure`), and no other has started: the
+   * message waiting has not run, or was stopped before anything told of it.
+   */
   private afterOther = false;
+
+  /** An `init` was read since the last `result`, and since the message last sent the ordinary way was written. */
+  private opened = false;
+
+  /** The running turn is known to be that of the message last sent the ordinary way: it replayed it. */
+  get ownTurnRuns(): boolean {
+    return this.opened && !!this.turnReplays.ordinary;
+  }
 
   /** When the running turn's `init` came, or the last one's between turns. */
   private turnAt = 0;
@@ -1711,22 +1766,23 @@ export class LiveChat {
 
   /**
    * The process is gone: takes back the message last sent the ordinary way when it never ran, and says whether it did
-   * (SA-533). It then waited behind a turn Claude Code started by itself (doc section 1a). A record of it in the log
-   * says that it was taken in, though the process died before its replay or its turn's `init` was read. Without one,
-   * what the running turn replayed tells, or the turn that just ended. With no replay yet, that the log lacks it does: a
-   * prompt is logged as its turn starts. When none of these can tell, the message is taken to have run.
+   * (SA-533). A record of it in the log says that it was taken in, though the process died before its replay or its
+   * turn's `init` was read. Without one, a process that began no turn since it was sent (`began`, beginsTurn) never got to
+   * it (SA-576). Otherwise it may have waited behind a turn Claude Code started by itself (doc section 1a): what the
+   * running turn replayed tells, or the turn that just ended. With no replay yet, that the log lacks it does: a prompt is
+   * logged as its turn starts. When none of these can tell, the message is taken to have run.
    *
    * A process that died before its prompt's record was written also gives the prompt back: the session does not have it.
    */
-  takeBackWaiting(readLog?: LogReader): boolean {
+  takeBackWaiting(began: boolean, readLog?: LogReader): boolean {
     const p = this.waiting();
-    if (!p || this.turnReplays.ordinary) {
+    if (!p || (began && this.turnReplays.ordinary)) {
       return false;
     }
     const log = this.lookUp(p, readLog);
     // A command may leave no record (or a late one), so for one the log must show Claude Code's own turn as well.
     const unlogged = !!log && (!p.text.trim().startsWith('/') || log.otherTurn);
-    if (log?.record || !(this.turnReplays.other || this.afterOther || unlogged)) {
+    if (log?.record || !(!began || this.turnReplays.other || this.afterOther || unlogged)) {
       return false;
     }
     this.pieces = this.pieces.filter((x) => x !== p);
@@ -1737,16 +1793,19 @@ export class LiveChat {
   /**
    * What the log has of a message written to the process: the `prompt` of a turn of its own, or a queued command, when a
    * running turn took it in (`takenIn`). `otherTurn`: it has the prompt of a turn Claude Code started by itself since
-   * the last turn that ended. Undefined when the log cannot tell: it was not read, or the message has no text to find
-   * its record by (an image alone).
+   * the last turn that ended. Undefined when the log cannot tell: it was not read, or the message is an image alone and has
+   * no record there. A record of one is looked for (claimLogged), but that there is none is not taken to say anything.
    */
   private lookUp(p: UserPiece, readLog?: LogReader): { record?: 'prompt' | 'takenIn'; otherTurn: boolean } | undefined {
     const since = (p.sentAt ?? 0) - CLAIM_SLACK_MS;
-    const log = p.text.trim() ? readLog?.(since) : undefined;
+    const log = readLog?.(since);
     if (log === undefined) {
       return undefined;
     }
     this.claimLogged(log, p);
+    if (!p.uuid && !p.text.trim()) {
+      return undefined;
+    }
     return { record: p.uuid ? (p.early ? 'takenIn' : 'prompt') : undefined, otherTurn: !p.uuid && this.otherTurnLogged(log, since) };
   }
 
@@ -1773,17 +1832,22 @@ export class LiveChat {
     this.dropOrphanStartHooks();
   }
 
-  /**
-   * Looks up in the log what no replay has named yet, once refused settings have stopped it (SA-622): a message sent with
-   * Send now that the log has is no longer pending (pendingEarly). Takes back the message last sent the ordinary way when
-   * neither has it, or no log can tell, and says whether it did.
-   */
-  takeBackUnread(readLog?: LogReader): boolean {
+  /** Looks up in the log the messages sent with Send now that no replay has named: one it has is no longer pending (pendingEarly). */
+  lookUpEarly(readLog?: LogReader): void {
     for (const p of this.pieces) {
       if (p.kind === 'user' && p.early && !p.uuid) {
         this.lookUp(p, readLog);
       }
     }
+  }
+
+  /**
+   * Looks up in the log what no replay has named yet, once a stop was to reach it (SA-622, SA-670): a message sent with
+   * Send now that the log has is no longer pending (pendingEarly). Takes back the message last sent the ordinary way when
+   * neither has it, or no log can tell, and says whether it did.
+   */
+  takeBackUnread(readLog?: LogReader): boolean {
+    this.lookUpEarly(readLog);
     const p = this.waiting();
     if (!p || this.lookUp(p, readLog)?.record) {
       return false;
@@ -1820,9 +1884,9 @@ export class LiveChat {
 
   /**
    * Applies one parsed stdout line. Unknown types and shapes are skipped. `readLog` is read only at the end of a turn
-   * that did not replay the message waiting (result).
+   * that did not replay the message waiting (result). `stopping`: a stop is still to reach that message (TurnEnd `unsure`).
    */
-  apply(line: unknown, readLog?: LogReader): ApplyResult {
+  apply(line: unknown, readLog?: LogReader, stopping = false): ApplyResult {
     const ev = obj(line);
     const none: ApplyResult = { changed: false };
     if (!ev) {
@@ -1865,7 +1929,7 @@ export class LiveChat {
         }
         return { changed: this.user(ev) };
       case 'result':
-        return this.result(ev, readLog);
+        return this.result(ev, readLog, stopping);
       case 'rate_limit_event': {
         const limits = limitsFromRateLimitEvent(ev);
         return limits ? { changed: false, limits } : none;
@@ -1873,6 +1937,7 @@ export class LiveChat {
       case 'system': {
         if (ev.subtype === 'init') {
           this.afterOther = false;
+          this.opened = true;
           this.turnAt = Date.now();
           const sessionId = str(ev.session_id);
           const commands = commandsFromInit(ev);
@@ -2044,6 +2109,8 @@ export class LiveChat {
         if (echo && echo !== p.text.trim()) {
           p.echo = echo;
         }
+        // As Claude Code logs them: a large image is scaled down (doc section 12).
+        p.pictures &&= picturesAlone(obj(ev.message)?.content) ?? p.pictures;
       }
       return bubbles.length > 0;
     }
@@ -2198,7 +2265,7 @@ export class LiveChat {
     return true;
   }
 
-  private result(ev: Record<string, unknown>, readLog?: LogReader): ApplyResult {
+  private result(ev: Record<string, unknown>, readLog: LogReader | undefined, stopping: boolean): ApplyResult {
     const isError = ev.is_error === true;
     // An interrupted turn ends with an error result (`error_during_execution`, `terminal_reason: "aborted_streaming"`,
     // and an `errors` entry that is a diagnostic, not a message for the user). Stop asked for it, so it is no error.
@@ -2219,8 +2286,15 @@ export class LiveChat {
     const { own, other, ordinary } = this.turnReplays;
     const log = waiting && !ordinary ? this.lookUp(waiting, readLog) : undefined;
     const foreign = !waiting ? !!other && !own && !isError : !ordinary && (other ? log?.record !== 'takenIn' : !!log && !log.record && log.otherTurn);
+    // With a stop still to reach the message, the turn is not taken for its own without a replay: a task notification's
+    // that was stopped looks the same, and its prompt may not be in the log yet. That the log has the message as a prompt
+    // does not settle it either (above). A result with no `init` before it is of no turn that Claude Code began itself.
+    // Nor is one of a command that Claude Code answered itself (`/context`): it asked no model and still has a result.
+    const local = !isError && ev.num_turns === 0 && !!(str(ev.local_command) || str(ev.result)) && !!waiting?.text.trim().startsWith('/');
+    const unsure = stopping && this.opened && !!waiting && !foreign && !ordinary && !local && log?.record !== 'takenIn';
     this.turnReplays = {};
-    this.afterOther = foreign;
+    this.opened = false;
+    this.afterOther = foreign || unsure;
     this.judgedAt = Math.max(this.judgedAt, this.turnAt);
     const end: TurnEnd = {
       isError: isError && !interrupted,
@@ -2229,7 +2303,8 @@ export class LiveChat {
       durationMs: typeof ev.duration_ms === 'number' ? ev.duration_ms : undefined,
       interrupted,
       ...(foreign ? { foreign } : {}),
-      ...(interrupted && !foreign && waiting && !waiting.uuid && !ordinary && !log?.record ? { unread: true } : {}),
+      ...(unsure ? { unsure } : {}),
+      ...(interrupted && !unsure && !foreign && waiting && !waiting.uuid && !ordinary && !log?.record ? { unread: true } : {}),
     };
     // Claude Code is no longer waiting on a card still open (an interrupted turn): it can no longer be answered.
     this.abandonPending('The turn ended before it was answered.');
@@ -2250,9 +2325,10 @@ export class LiveChat {
       }
     }
     for (const p of this.pieces) {
-      if (p.kind === 'user' && (p.queued || (p.early && !p.uuid) || (foreign && !p.uuid))) {
+      if (p.kind === 'user' && (p.queued || (p.early && !p.uuid) || ((foreign || unsure) && !p.uuid))) {
         // A user message still waiting stays: it is the next turn. So does one sent with Send now that this turn did not
-        // take in: Claude Code runs it next (doc section 1). And one sent while Claude Code ran a turn of its own first.
+        // take in: Claude Code runs it next (doc section 1). And one sent while Claude Code ran, or may have run, a turn of
+        // its own first.
         p.expire = undefined;
       } else if (p.kind === 'user' && p.early) {
         // One this turn took in goes at the next log read, which has it as a queued command, whatever uuid that names.
@@ -2399,6 +2475,11 @@ export class LiveChat {
    * One record can be of several messages that ran as one turn (joinedAs): all of them take its uuid (SA-529). A skill or
    * command with no replay yet is matched by its tags (commandAs), as its replay is.
    *
+   * An image sent with no text is matched by a record with no text either and the same image data, all of its images in
+   * the same order (sameMessage), dated no earlier than it was sent (claimFrom) and not of a message Claude Code put in
+   * itself. Each such record is of one message, the first sent. One that Claude Code scaled down has other data in the
+   * log, so only its replay names its record (user).
+   *
    * `decide`: whether this message ran hangs on this read (lookUp), so it goes through all of `logText`, a part of the
    * log that is short enough. A queued command that no message sent with Send now claims can then be this one's.
    */
@@ -2426,7 +2507,7 @@ export class LiveChat {
     }
     // `queued`: a queued command, a message that a running turn took in: one sent with Send now (SA-136), or `decide`. It
     // has no user record (doc section 1). Its uuid is the replay's, `source_uuid`, so that replay names no other bubble.
-    const records: { uuid: string; text: string; at: number; queued?: boolean }[] = [];
+    const records: { uuid: string; text: string; pictures?: string[]; at: number; queued?: boolean }[] = [];
     let end = logText.length;
     for (let n = 0; end > 0 && (decide || n < CLAIM_MAX_LINES); n++) {
       const start = logText.lastIndexOf('\n', end - 1) + 1;
@@ -2455,8 +2536,10 @@ export class LiveChat {
       const a = rec?.type === 'attachment' ? obj(rec.attachment) : undefined;
       if (a && a.type === 'queued_command' && a.commandMode === 'prompt' && a.isMeta !== true && rec?.isMeta !== true && (a.origin == null || obj(a.origin)?.kind === 'human')) {
         const uuid = str(a.source_uuid) ?? str(rec?.uuid);
-        if (uuid && !taken.has(uuid)) {
-          records.unshift({ uuid, text: promptText(a.prompt).trim(), at, queued: true });
+        const text = promptText(a.prompt).trim();
+        const pictures = picturesAlone(a.prompt);
+        if (uuid && !taken.has(uuid) && (text || pictures)) {
+          records.unshift({ uuid, text, pictures, at, queued: true });
         }
         continue;
       }
@@ -2468,7 +2551,11 @@ export class LiveChat {
       if (Array.isArray(content) && content.some((b) => obj(b)?.type === 'tool_result')) {
         continue;
       }
-      records.unshift({ uuid, text: promptText(content).trim(), at });
+      const text = promptText(content).trim();
+      const pictures = picturesAlone(content);
+      if (text || (pictures && ownReplay(rec))) {
+        records.unshift({ uuid, text, pictures, at });
+      }
     }
     // Replayed ones whose uuid the log lacks. Messages that ran as one turn have one replay, so they take one record.
     const recordOf = new Map<string, string>();
@@ -2479,7 +2566,7 @@ export class LiveChat {
       const replayed = p.uuid;
       const record =
         recordOf.get(replayed) ??
-        records.find((x) => !taken.has(x.uuid) && !x.queued && (x.text === p.text.trim() || x.text === p.echo) && x.at >= p.sentAt! - CLAIM_SLACK_MS)?.uuid;
+        records.find((x) => !taken.has(x.uuid) && !x.queued && (sameMessage(x, p) || x.text === p.echo) && x.at >= claimFrom({ text: p.text, at: p.sentAt! }))?.uuid;
       if (record) {
         recordOf.set(replayed, record);
         // Its replay's uuid stays known, so a later event naming it lands on no other bubble.
@@ -2495,16 +2582,17 @@ export class LiveChat {
     // The ones with no replay yet, record by record in the log's order.
     for (const r of records) {
       if (!taken.has(r.uuid)) {
-        const sent = this.sent().filter((m) => (!r.queued || m.early) && r.at >= m.at - CLAIM_SLACK_MS);
+        const sent = this.sent().filter((m) => (!r.queued || m.early) && r.at >= claimFrom(m));
         // The bubbles shown first: one taken as answered may have no record at all, and must not take a bubble's.
         const bubbles = sent.filter((m) => m.bubble);
         const command = commandAs(r.text, bubbles);
-        const shown = command ? [command] : joinedAs(r.text, bubbles);
-        const named = shown.length ? shown : joinedAs(r.text, sent);
+        const ranAs = (of: SentMessage[]) => (r.pictures ? of.filter((m) => sameMessage(r, m)).slice(0, 1) : joinedAs(r.text, of));
+        const shown = command ? [command] : ranAs(bubbles);
+        const named = shown.length ? shown : ranAs(sent);
         this.nameSent(named, r.uuid);
         if (r.queued && named.length) {
           this.takenIn.add(r.uuid);
-        } else if (r.queued && decide && !decide.uuid && r.at >= decide.sentAt! - CLAIM_SLACK_MS && r.text === decide.text.trim()) {
+        } else if (r.queued && decide && !decide.uuid && r.at >= claimFrom({ text: decide.text, at: decide.sentAt! }) && sameMessage(r, decide)) {
           // From here on it goes by the rules of one sent with Send now that a turn took in.
           decide.uuid = r.uuid;
           decide.early = true;
@@ -2518,6 +2606,7 @@ export class LiveChat {
   expireAll(): void {
     // The next turn runs in a new process: what this one replayed says nothing about it.
     this.turnReplays = {};
+    this.opened = false;
     this.afterOther = false;
     this.judgedAt = Date.now();
     for (const p of this.pieces) {
@@ -2715,6 +2804,8 @@ export interface ChatStatus {
   modeFromSettings?: boolean;
   /** The chat was ended during a turn: the reply finishes, then the process exits. */
   finishing?: boolean;
+  /** Claude Code only: Stop was pressed, or refused settings stopped the turn, and what it stops has not ended yet. */
+  stopping?: boolean;
   /** The last finished turn. */
   lastTurn?: { cost?: number; durationMs?: number; error?: boolean; interrupted?: boolean };
   /** Remote Control on the process (Claude Code only). */
@@ -2885,11 +2976,11 @@ export class ClaudeChat implements SessionChat {
   /** stop_task requests waiting for their task's notification, by task id (stopTask). */
   private readonly stops = new Map<string, { done: Promise<StopTaskResult>; settle: (r: StopTaskResult) => void }>();
   /**
-   * The message of the running turn, and whether the process has written a whole line since it was sent, the replies to
-   * the chat's `initialize` and to the requests in `uncounted` aside.
+   * The message of the running turn, and whether the process has begun a turn since it was sent (beginsTurn): its own, or
+   * one of Claude Code's ahead of it. Until then nothing says that Claude Code took the message in.
    */
   private inFlight?: ChatMessage;
-  private heard = false;
+  private began = false;
   /** When this chat last heard from its process; its own writes to the log are not another writer's. */
   lastActivity = 0;
   /** When the chat was made: a chat whose process never started has no lastActivity. */
@@ -2959,16 +3050,16 @@ export class ClaudeChat implements SessionChat {
   /** The running process's `get_settings` request, until its reply comes, and the `--settings` file it is about (SA-622). */
   private settingsRequest?: { id: string; file: string };
   /**
-   * The running process refused its `--settings` file while a turn ran, so what it had been sent by then is stopped (SA-622).
-   * Until the chat is between turns: an interrupt that is read before a turn has begun doesn't stop it, so each turn that
-   * begins meanwhile gets one of its own.
+   * What a stop is still to reach. An interrupt that Claude Code reads before a turn has begun doesn't stop it (doc section
+   * 4), so while this is set each turn that begins gets one of its own (onStdout), one of Claude Code's own ahead of the
+   * message included. No message is sent into a turn meanwhile (canSendNow): it would be stopped with it.
+   *
+   * - `sent`: Stop was pressed with nothing to say that the message sent the ordinary way was running (SA-670). Until
+   *   that message's turn has ended. One sent with Send now that runs after it is not stopped.
+   * - `all`: everything written by then, until the chat is between turns. The process refused its `--settings` file
+   *   while a turn ran (SA-622), or Stop was pressed with only messages sent with Send now still to run.
    */
-  private stopsRefused = false;
-  /**
-   * The chat's `get_settings` request, and the interrupts sent while `stopsRefused`, until their replies come. Claude Code
-   * can answer these before it reads the message, so such a reply doesn't set `heard`.
-   */
-  private readonly uncounted = new Set<string>();
+  private stopping?: 'sent' | 'all';
   /** What the running process's `initialize` reply said about each command. */
   private commandDetails?: Record<string, CommandDetail>;
   /**
@@ -3051,6 +3142,7 @@ export class ClaudeChat implements SessionChat {
       mode: this.unlisted ?? this.mode,
       modeFromSettings: this.following || undefined,
       finishing: (this.disposed && this.busy && !!this.child) || undefined,
+      stopping: (this.busy && (this.live.interrupting || !!this.stopping)) || undefined,
       lastTurn: this.lastTurn,
       remote: { ...this.remote },
       model: this.pickedModel ?? this.reportedModel,
@@ -3355,7 +3447,7 @@ export class ClaudeChat implements SessionChat {
       return;
     }
     const withContext = context?.blocks.length ? context : undefined;
-    this.live.addUser(text, this.busy || this.queue.length > 0 || !!this.closing, images.length, withContext?.label);
+    this.live.addUser(text, this.busy || this.queue.length > 0 || !!this.closing, images, withContext?.label);
     this.queue.push({ text, ...(images.length ? { images } : {}), ...(withContext ? { context: withContext.blocks, contextLabel: withContext.label } : {}) });
     this.opts.onChange();
     void this.pump();
@@ -3371,7 +3463,7 @@ export class ClaudeChat implements SessionChat {
       return;
     }
     const prompt = relayPrompt(agentId, name, text);
-    this.live.addUser(prompt, this.busy || this.queue.length > 0 || !!this.closing, 0);
+    this.live.addUser(prompt, this.busy || this.queue.length > 0 || !!this.closing);
     this.queue.push({ text: prompt, composed: true, relay: { agentId, text } });
     this.opts.log(`A message for subagent ${agentId} goes through the main session (${prompt.length} characters).`);
     this.opts.onChange();
@@ -3713,6 +3805,8 @@ export class ClaudeChat implements SessionChat {
    * permission cards are denied first, since the turn is blocked on them. A message sent with Send now stays where it
    * is: Claude Code keeps a line once written and runs it as the next turn (doc section 1), so it is neither given back
    * nor dropped.
+   *
+   * When the turn to stop may not have begun yet, it is stopped as it begins (`stopping`, SA-670).
    */
   interrupt(): void {
     const dropped = this.queue.splice(0);
@@ -3721,6 +3815,9 @@ export class ClaudeChat implements SessionChat {
       this.giveBack(dropped, 'stop');
     }
     if (this.busy && this.child) {
+      if (this.inFlight !== undefined ? !this.live.ownTurnRuns : this.earlyWait) {
+        this.stopping ??= this.inFlight !== undefined ? 'sent' : 'all';
+      }
       this.denyPending(STOP_DENY_MESSAGE, 'Stopped before it was answered.');
       this.sendInterrupt();
     }
@@ -3729,11 +3826,7 @@ export class ClaudeChat implements SessionChat {
 
   private sendInterrupt(): void {
     this.live.interrupting = true;
-    const id = `interrupt-${++this.requestSeq}`;
-    if (this.stopsRefused) {
-      this.uncounted.add(id);
-    }
-    this.write(interruptLine(id));
+    this.write(interruptLine(`interrupt-${++this.requestSeq}`));
   }
 
   /**
@@ -3756,8 +3849,8 @@ export class ClaudeChat implements SessionChat {
 
   /** Send now is offered: a turn runs in a process that stays, and no restart is due after it. */
   private get canSendNow(): boolean {
-    // Nor while refused settings stop the turn: the message would be stopped with it.
-    return this.busy && !!this.child && !this.closing && !this.disposed && !this.restartAfterTurn && !this.effortRestart && !this.stopsRefused;
+    // Nor while a stop is still to reach a turn: the message could be stopped with it.
+    return this.busy && !!this.child && !this.closing && !this.disposed && !this.restartAfterTurn && !this.effortRestart && !this.stopping;
   }
 
   /**
@@ -3920,7 +4013,7 @@ export class ClaudeChat implements SessionChat {
     const message = this.queue.shift()!;
     this.busy = true;
     this.inFlight = message;
-    this.heard = false;
+    this.began = false;
     this.requests = new Map();
     this.live.markSent();
     this.write(messageLine(message));
@@ -3974,6 +4067,9 @@ export class ClaudeChat implements SessionChat {
     this.initModel = undefined;
     this.stdout = '';
     this.stderrTail = [];
+    // A stop was for the process before.
+    this.stopping = undefined;
+    this.live.interrupting = false;
     child.stdin?.on('error', (err) => this.opts.log(`stdin: ${err.message}`));
     // A process let go of (close) may still print: its lines are not read, so a late `result` ends no new turn. Not
     // checked against this.child, since Node can deliver a process's last output after its exit.
@@ -4018,46 +4114,43 @@ export class ClaudeChat implements SessionChat {
    */
   private askSettings(first: readonly string[]): void {
     this.settingsRequest = undefined;
-    this.stopsRefused = false;
     const at = first.indexOf('--settings');
     if (at < 0 || !this.opts.onSettings) {
       return;
     }
     this.settingsRequest = { id: `settings-${++this.requestSeq}`, file: first[at + 1] };
-    this.uncounted.add(this.settingsRequest.id);
     this.write(getSettingsLine(this.settingsRequest.id));
   }
 
   /**
-   * The reply to askSettings; true when `reply` was it. When Claude Code refused the file, the running turn is stopped as
+   * The reply to askSettings, if `reply` is it. When Claude Code refused the file, the running turn is stopped as
    * Stop does it, and a notice says why. The next message runs, in the same process.
    */
-  private settingsReply(reply: ControlReply): boolean {
+  private settingsReply(reply: ControlReply): void {
     const asked = this.settingsRequest;
     if (!asked || reply.requestId !== asked.id) {
-      return false;
+      return;
     }
     this.settingsRequest = undefined;
     if (!this.child || (this.closing && !this.busy)) {
       // The process is gone or on its way out: the next one is asked again.
-      return true;
+      return;
     }
     if (!reply.ok) {
       // Without Claude Code's text, which could hold a value from the file.
       this.opts.log("get_settings: an error reply, so it isn't known whether Claude Code took the settings passed to it.");
-      return true;
+      return;
     }
     const running = this.replying;
     const text = this.opts.onSettings?.(reply.response, asked.file, running);
     if (text !== undefined) {
       if (running) {
-        this.stopsRefused = true;
+        this.stopping = 'all';
         this.interrupt();
       }
       this.live.notice(text, 'error');
       this.opts.onChange();
     }
-    return true;
   }
 
   /**
@@ -4078,12 +4171,12 @@ export class ClaudeChat implements SessionChat {
   }
 
   /**
-   * A reply to the chat's `initialize`; true when `reply` was it. A refusal, or a reply without a command list (an
+   * The reply to the chat's `initialize`, if `reply` is it. A refusal, or a reply without a command list (an
    * older CLI), leaves the menu names only. A reply after the turn's `init` sends that list again, with the details.
    */
-  private initializeReply(reply: ControlReply): boolean {
+  private initializeReply(reply: ControlReply): void {
     if (reply.requestId !== this.initializeRequest) {
-      return false;
+      return;
     }
     this.initializeRequest = undefined;
     // Its `account` says whether an API key is in use, which get_usage alone cannot tell (doc section 11).
@@ -4091,13 +4184,12 @@ export class ClaudeChat implements SessionChat {
     const details = reply.ok ? detailsFromInitialize(reply.response) : undefined;
     if (!details) {
       this.opts.log(reply.ok ? 'initialize: no command list in the reply; the / menu has names only.' : `initialize refused: ${reply.error}`);
-      return true;
+      return;
     }
     this.commandDetails = details;
     if (this.initCommands) {
       this.opts.onCommands?.(withDetails(this.initCommands, this.allDetails()));
     }
-    return true;
   }
 
   /** The `initialize` reply's details with the MCP prompts' from `commands_changed`; undefined when neither came. */
@@ -4124,7 +4216,7 @@ export class ClaudeChat implements SessionChat {
   private failStart(message: string, prefix = true): void {
     const text = prefix ? `Could not start Claude Code: ${message}` : message;
     this.opts.log(text);
-    const unsent = [...(this.inFlight !== undefined && !this.heard ? [this.inFlight] : []), ...this.takeBackEarly(), ...this.queue];
+    const unsent = [...(this.inFlight !== undefined && !this.began ? [this.inFlight] : []), ...this.takeBackEarly(), ...this.queue];
     this.busy = false;
     this.inFlight = undefined;
     this.queue = [];
@@ -4177,13 +4269,15 @@ export class ClaudeChat implements SessionChat {
     }
     // So did any rewind waiting for its reply.
     this.dropRewindRequests('Claude Code exited before it answered the rewind.');
-    // So did a message it had been given while it ran a turn of its own (SA-533). Looked for before the ones below: what
-    // the log says may be of those too. One it never got to (not heard) is given back, or sent again, further down. When
-    // refused settings stopped it (SA-622), that goes for a chat that was ended too.
-    const waited =
-      this.inFlight !== undefined &&
-      (this.heard ? this.live.takeBackWaiting(this.opts.readLog) : this.stopsRefused && this.live.takeBackUnread(this.opts.readLog));
-    // Messages sent with Send now that it never took in went with it: they come back to the box (SA-136).
+    const expected = !!this.closing || this.disposed;
+    // So did the message it had been given, when it never got to it (SA-533, SA-576), but not when the process refused the
+    // hook flag: that one is sent again, below. Looked for before the ones sent with Send now: what the log says may be of
+    // those too.
+    const resend = !expected && this.hookEventsRefused && !this.began;
+    const waited = this.inFlight !== undefined && !resend && this.live.takeBackWaiting(this.began, this.opts.readLog);
+    // Messages sent with Send now that it never took in went with it: they come back to the box (SA-136). One whose turn
+    // had begun before its replay came is in the log.
+    this.live.lookUpEarly(this.opts.readLog);
     this.giveBack(this.takeBackEarly(), 'exit');
     if (this.earlyWait) {
       // It exited between a turn's result and the turn it owed a message sent with Send now (End chat now, say).
@@ -4194,7 +4288,6 @@ export class ClaudeChat implements SessionChat {
     this.backToPicked();
     // A card still open can no longer be answered: nothing hangs on it, and it says why.
     this.live.abandonPending('Claude Code exited before it was answered.');
-    const expected = !!this.closing || this.disposed;
     if (!expected && this.hookEventsRefused && this.startWithoutHookEvents()) {
       this.opts.onChange();
       return;
@@ -4211,12 +4304,8 @@ export class ClaudeChat implements SessionChat {
     }
     if (!expected) {
       const tail = this.stderrTail.length ? ` ${this.stderrTail.join(' ')}` : '';
-      // A process that died without a word never took the message it was given, so that one comes back too. Given back
-      // last, it goes above the ones before in the box: it was sent first.
-      const unsent = [...(this.inFlight !== undefined && (!this.heard || waited) ? [this.inFlight] : []), ...this.queue.splice(0)];
-      if (!this.heard) {
-        this.live.dropUnsent();
-      }
+      // Given back last, the message it never got to goes above the ones before in the box: it was sent first.
+      const unsent = [...(this.inFlight !== undefined && waited ? [this.inFlight] : []), ...this.queue.splice(0)];
       this.live.notice(
         this.busy
           ? `Claude Code stopped in the middle of the turn (exit code ${code ?? signal}).${tail} The next message starts it again.`
@@ -4229,7 +4318,7 @@ export class ClaudeChat implements SessionChat {
       this.inFlight = undefined;
       this.giveBack(unsent, 'exit');
     } else if (this.inFlight !== undefined && waited) {
-      // The chat was ended (End chat now): its queue came back then (end).
+      // The chat was ended: its queue came back then (end).
       this.giveBack([this.inFlight], 'end');
       this.inFlight = undefined;
     }
@@ -4245,19 +4334,22 @@ export class ClaudeChat implements SessionChat {
    */
   private startWithoutHookEvents(): boolean {
     this.hookEventsRefused = false;
-    const resend = this.busy && this.inFlight !== undefined && !this.heard ? this.inFlight : undefined;
+    const resend = this.busy && this.inFlight !== undefined && !this.began ? this.inFlight : undefined;
     const remote = this.remoteWanted && this.remote.state !== 'off';
     if ((this.busy && !resend) || (!resend && !remote)) {
       return false;
     }
     this.opts.log(`This Claude Code does not know ${HOOK_EVENTS_FLAG} (it came in 2.1.89): starting it again without it. Hook notices will not show.`);
     this.remoteOffNow();
+    const stopping = this.stopping;
     if (!this.start()) {
       // failStart has handed the message back and said why.
       return true;
     }
     if (resend) {
       this.write(messageLine(resend));
+      // Stop was pressed before the first process exited: it is for this message all the same.
+      this.stopping = stopping;
     }
     if (remote) {
       this.remoteWanted = true;
@@ -4271,6 +4363,7 @@ export class ClaudeChat implements SessionChat {
     this.stdout += chunk;
     let nl: number;
     let changed = false;
+    let toStop = false;
     while ((nl = this.stdout.indexOf('\n')) >= 0) {
       const line = this.stdout.slice(0, nl).trim();
       this.stdout = this.stdout.slice(nl + 1);
@@ -4282,7 +4375,6 @@ export class ClaudeChat implements SessionChat {
         ev = JSON.parse(line);
       } catch {
         // Not a JSON line (a stray diagnostic): one bad line must not stop the chat.
-        this.heard = true;
         this.opts.log(`stdout (not JSON): ${line.slice(0, 200)}`);
         continue;
       }
@@ -4290,13 +4382,12 @@ export class ClaudeChat implements SessionChat {
       if (reply) {
         this.ownReplies.add(reply);
       }
-      const r = this.live.apply(ev, this.opts.readLog);
+      const r = this.live.apply(ev, this.opts.readLog, !!this.stopping);
       changed ||= r.changed;
-      const uncounted = !!r.control && this.uncounted.delete(r.control.requestId);
-      if (!(r.control && (this.initializeReply(r.control) || this.settingsReply(r.control))) && !uncounted) {
-        // Any line but the replies to `initialize` and to the requests in `uncounted` means the process got as far as the
-        // message: those can come before it is read, so a process that dies after only them gives the message back.
-        this.heard = true;
+      this.began ||= beginsTurn(ev);
+      if (r.control) {
+        this.initializeReply(r.control);
+        this.settingsReply(r.control);
       }
       if (r.control && this.remoteReply(r.control)) {
         changed = true;
@@ -4346,9 +4437,9 @@ export class ClaudeChat implements SessionChat {
         this.requests = new Map();
         changed = true;
       }
-      if (r.init && this.stopsRefused && this.child) {
-        // An interrupt read before this turn began doesn't stop it.
-        this.sendInterrupt();
+      if (r.init && this.stopping) {
+        // An interrupt read before this turn began doesn't stop it: it gets one below, unless it has ended by then.
+        toStop = true;
       }
       if (r.init && this.earlyWait) {
         // The turn Claude Code runs for a message sent with Send now: the chat was kept busy for it (turnEnded).
@@ -4421,8 +4512,13 @@ export class ClaudeChat implements SessionChat {
       }
       if (r.turnEnd) {
         changed = true;
+        toStop = false;
         this.turnEnded(r.turnEnd);
       }
+    }
+    // Once stdin is closed (End chat now) nothing more can be written: the process is killed if it doesn't exit in time.
+    if (toStop && this.child && (!this.closing || this.letGo || this.remoteOff)) {
+      this.sendInterrupt();
     }
     if (changed) {
       this.opts.onChange();
@@ -4435,11 +4531,16 @@ export class ClaudeChat implements SessionChat {
    * next turn (doc section 1), so the chat stays busy for it, and nothing queued is written before its `result`.
    */
   private turnEnded(end: TurnEnd): void {
-    if (this.child && this.inFlight !== undefined && end.foreign) {
+    if (this.child && this.inFlight !== undefined && (end.foreign || end.unsure)) {
       // A turn Claude Code ran for a hand-back or a notification it had queued before the chat's message came
       // (LiveChat.result). The message runs as the next turn, also when this one was stopped (doc section 1a), so the
-      // chat stays busy for it, as for a message sent with Send now.
-      this.opts.log('A turn the chat did not send ended first: the message sent runs as the next one.');
+      // chat stays busy for it, as for a message sent with Send now. With a stop still to reach the message, so does it for
+      // a turn that may have been such a one: the message's own would then begin with nothing to stop it.
+      this.opts.log(
+        end.foreign
+          ? 'A turn the chat did not send ended first: the message sent runs as the next one.'
+          : 'A turn ended after Stop with no sign that it was of the message sent: waiting for whether that one still begins.',
+      );
       this.lastTurn = { cost: end.cost, durationMs: end.durationMs, error: end.isError || undefined, interrupted: end.interrupted || undefined };
       this.opts.onTurnEnd?.({ ...end, model: this.initModel, requests: [...this.requests.values()] });
       this.requests = new Map();
@@ -4448,10 +4549,14 @@ export class ClaudeChat implements SessionChat {
       this.earlyWait.unref?.();
       return;
     }
-    const unread = this.stopsRefused && end.unread ? this.inFlight : undefined;
+    const unread = this.stopping && end.unread ? this.inFlight : undefined;
     this.inFlight = undefined;
+    if (this.stopping === 'sent') {
+      // The message's turn is over: one sent with Send now that runs next is not stopped.
+      this.stopping = undefined;
+    }
     if (unread) {
-      // Stopped for refused settings before Claude Code took the message in: the session doesn't have it.
+      // Stopped before Claude Code took the message in: the session doesn't have it.
       this.live.dropLastSent();
       this.giveBack([unread], 'stop');
     }
@@ -4471,15 +4576,15 @@ export class ClaudeChat implements SessionChat {
 
   /**
    * No turn came for the messages sent with Send now: Claude Code took them in after all, and the chat is idle. Not sooner,
-   * also when refused settings stopped them: Claude Code runs a line once written, whatever was interrupted.
+   * also when a stop was still to reach them: Claude Code runs a line once written, whatever was interrupted.
    */
   private earlyTurnMissed(): void {
     this.earlyWait = undefined;
     if (!this.busy) {
       return;
     }
-    if (this.stopsRefused) {
-      // Refused settings stopped the turns (SA-622): what neither a replay nor the log has was not taken in.
+    if (this.stopping) {
+      // The turns were stopped (SA-622, SA-670): what neither a replay nor the log has was not taken in.
       this.opts.log('No turn started for the message sent: it goes back to the box unless the session has it.');
       const waited = this.live.takeBackUnread(this.opts.readLog) && this.inFlight !== undefined ? [this.inFlight] : [];
       this.giveBack([...waited, ...this.takeBackEarly()], 'stop');
@@ -4499,7 +4604,9 @@ export class ClaudeChat implements SessionChat {
    */
   private afterTurn(): void {
     this.busy = false;
-    this.stopsRefused = false;
+    this.stopping = undefined;
+    // A Stop pressed while the chat waited for a turn that never came (earlyWait) is not for the next message's.
+    this.live.interrupting = false;
     this.askUsage();
     // An ended chat's last turn is in: now its stdin closes.
     this.letGo?.();

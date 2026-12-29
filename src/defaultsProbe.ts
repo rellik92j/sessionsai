@@ -174,11 +174,16 @@ export class DefaultsProber {
   /**
    * The managed settings Claude Code reported with its last answer for `model` (managedFromSettings): null for none,
    * undefined with no answer yet or one that cannot say (an older CLI). With `stamp`, also undefined when the answer
-   * was given under another stamp: what it depends on has changed since.
+   * was given under another stamp: what it depends on has changed since. With `fresh`, also when it is older than freshMs,
+   * so when asking again just failed.
    */
-  managed(model: string | undefined, stamp?: string): ManagedSettings | null | undefined {
+  managed(model: string | undefined, stamp?: string, fresh = false): ManagedSettings | null | undefined {
     const a = this.answers.get(DefaultsProber.key(model));
-    return a && (stamp === undefined || a.stamp === stamp) ? a.managed : undefined;
+    return a && (stamp === undefined || a.stamp === stamp) && (!fresh || this.isFresh(a)) ? a.managed : undefined;
+  }
+
+  private isFresh(a: Answer): boolean {
+    return (this.opts.now ?? Date.now)() - a.at < (this.opts.freshMs ?? DEFAULTS_PROBE_FRESH_MS);
   }
 
   /** Whether a probe for `model` is running. */
@@ -204,7 +209,7 @@ export class DefaultsProber {
     }
     const now = this.opts.now ?? Date.now;
     const had = this.answers.get(key);
-    if (had && had.stamp === stamp && now() - had.at < (this.opts.freshMs ?? DEFAULTS_PROBE_FRESH_MS)) {
+    if (had && had.stamp === stamp && this.isFresh(had)) {
       return undefined;
     }
     const failed = this.failedAt.get(key);

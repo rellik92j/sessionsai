@@ -1,0 +1,172 @@
+/* The Agent Vault view's own look, on top of vault.css: shaded headings from edge to edge, and items on two lines. */
+.list {
+  container: vault-list / size;
+  /* Rows scroll under a heading, so nothing may show above it. */
+  padding-top: 0;
+  /* Light Modern has one colour for descriptionForeground and foreground, so quieter text is mixed here. */
+  --muted: color-mix(in srgb, var(--vscode-foreground) 72%, var(--page-bg));
+  /* Between two rows, round a heading, and the heading. Opaque, since rows scroll under it. */
+  --line: color-mix(in srgb, var(--vscode-foreground) 14%, var(--page-bg));
+  --edge: color-mix(in srgb, var(--vscode-foreground) 22%, var(--page-bg));
+  --band: color-mix(in srgb, var(--vscode-foreground) 11%, var(--page-bg));
+  --red: var(--vscode-charts-red, #f14c4c);
+  --blue: var(--vscode-charts-blue, #3794ff);
+  --orange: var(--vscode-charts-orange, #d18616);
+  --green: var(--vscode-charts-green, #89d185);
+  --purple: var(--vscode-charts-purple, #b180d7);
+}
+body.vscode-high-contrast .list {
+  --line: color-mix(in srgb, var(--vscode-contrastBorder) 50%, var(--page-bg));
+  --edge: var(--vscode-contrastBorder);
+  --band: var(--page-bg);
+}
+.errors { margin-top: 6px; }
+
+/* ---------- headings ---------- */
+
+.group { --tone: color-mix(in srgb, var(--vscode-foreground) 60%, var(--page-bg)); margin: 0; }
+.group:is(.s-ready, .s-done) { --tone: var(--green); }
+.group.s-in_progress { --tone: var(--blue); }
+.group.s-in_review { --tone: var(--purple); }
+.group.s-blocked { --tone: var(--orange); }
+.group-header {
+  height: 28px;
+  padding: 0 10px 0 6px;
+  border-bottom: 1px solid var(--edge);
+  background: var(--band);
+  font-size: 13px;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--vscode-foreground);
+}
+.group-header:hover { background: color-mix(in srgb, var(--vscode-foreground) 15%, var(--page-bg)); }
+body.vscode-high-contrast .group-header:hover { background: var(--band); }
+/* Too short for a heading and a whole row (28 + 45 px), as at VS Code's smallest view height: the heading scrolls away,
+   or it would always hide part of the row. The height here leaves out the list's 16 px of padding at the bottom, so
+   this holds for a list under 89 px high. */
+@container vault-list (height < 73px) {
+  .group-header { position: static; }
+}
+.group-header > .codicon { flex: none; color: var(--tone); }
+.group-header > .twisty { color: var(--muted); }
+.group-header .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-header .n { font-size: 11px; line-height: 16px; background: color-mix(in srgb, var(--vscode-foreground) 16%, transparent); color: var(--vscode-foreground); }
+.zero .group-header .label { font-weight: normal; color: var(--muted); }
+.zero .group-header .n { background: none; color: var(--muted); }
+/* What the next heading starts with, and what closes the last group. */
+.rows:not(:empty) { border-bottom: 1px solid var(--edge); }
+.none { padding: 6px 10px 7px 32px; font-size: 12px; color: var(--muted); }
+
+/* ---------- rows ---------- */
+
+.row-wrap { position: relative; }
+.row-wrap + .row-wrap .row { box-shadow: inset 0 1px 0 var(--line); }
+.row-wrap .row {
+  display: grid;
+  grid-template: 18px 18px / 14px minmax(0, 1fr);
+  align-content: center;
+  align-items: center;
+  gap: 1px 8px;
+  width: 100%;
+  height: 45px;
+  padding: 0 10px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+.row-wrap .row:hover { background: var(--vscode-list-hoverBackground, var(--subtle)); }
+.row-wrap .row:focus-visible { background: var(--vscode-list-focusBackground, var(--subtle-2)); }
+.row .type { color: var(--muted); }
+.row .type.t-bug { color: var(--red); }
+.row .type.t-epic { color: var(--purple); }
+.row .type.t-story { color: var(--green); }
+.row .text { line-height: 18px; overflow: hidden; text-overflow: ellipsis; }
+.row:is([data-status='done'], [data-status='disregard']) .text { color: var(--muted); }
+.row[data-status='disregard'] .text { text-decoration: line-through; }
+
+/* The second line. What does not fit wraps to a line below, out of sight, so nothing is ever cut through the middle. */
+.row .under {
+  grid-column: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 7px;
+  height: 18px;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--muted);
+}
+.row .under .codicon { flex: none; }
+.row .key { min-width: 36px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.row .prio {
+  --tone: color-mix(in srgb, var(--vscode-foreground) 60%, transparent);
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 16px;
+  padding: 0 6px 0 3px;
+  border: 1px solid color-mix(in srgb, var(--tone) 50%, transparent);
+  border-radius: 999px;
+  color: var(--vscode-foreground);
+}
+.row .prio:is(.p-high, .p-highest) { --tone: var(--red); }
+.row .prio:is(.p-low, .p-lowest) { --tone: var(--blue); }
+.row .prio .codicon { font-size: 11px; color: var(--tone); }
+/* Only the icon is orange: orange words on an orange tint are hard to read in a light theme. */
+.row .waiting {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px 0 4px;
+  border-radius: 999px;
+  color: var(--vscode-foreground);
+  background: color-mix(in srgb, var(--orange) 14%, transparent);
+}
+.row .waiting .codicon { font-size: 12px; color: var(--orange); }
+/* It gives way first: a long role is shortened, then only the person shows, by the same wrapping. */
+.row .assignee {
+  flex: 1 1 14px;
+  max-width: max-content;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px 3px;
+  height: 16px;
+  margin-left: auto;
+  overflow: hidden;
+}
+.row .assignee .codicon { font-size: 12px; line-height: 16px; }
+.row .assignee span { flex: 1 1 28px; min-width: 0; max-width: max-content; overflow: hidden; text-overflow: ellipsis; }
+
+/* A ready row's Start a Worker (SA-438), at the end of its second line. */
+.row-wrap .start-worker { position: absolute; right: 7px; bottom: 2px; height: 20px; color: var(--green); }
+.row-wrap .start-worker:hover { color: var(--green); }
+.row-wrap.has-start .under { margin-right: 24px; }
+
+body.vscode-high-contrast .row .prio { border-color: var(--tone); }
+body.vscode-high-contrast .row .prio.p-medium { --tone: var(--vscode-foreground); }
+body.vscode-high-contrast :is(.row .waiting, .group:not(.zero) .group-header .n) { outline: 1px solid var(--vscode-contrastBorder); outline-offset: -1px; background: none; }
+
+/* A row's tooltip may use all the room beside the row, not half the view: a low view would cut that through a line.
+   One that lies over its row, since not even one line fits beside it, ends inside the view and scrolls (8 px at each end,
+   MARGIN in tooltip.js). */
+html .sessions-tip { max-height: none; }
+html .sessions-tip.over { max-height: calc(100vh - 16px); }
+
+/* ---------- a narrow view ---------- */
+
+@media (max-width: 380px) {
+  .row .waiting .words { display: none; }
+}
+@media (max-width: 260px) {
+  .row .prio { width: 16px; padding: 0; justify-content: center; }
+  .row .prio .word { display: none; }
+}
+@media (max-width: 200px) {
+  .row .under { column-gap: 5px; }
+}

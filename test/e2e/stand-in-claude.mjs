@@ -85,8 +85,13 @@
 // before its first turn (sessionStartHooks, SA-417).
 // "behind a task notification" in a message makes the stand-in run a turn of its own first, for a background task's
 // notification: it holds until released, and then the process exits with code 1, before the message ran (SA-533).
+// "never begins a turn" makes it say nothing more from then on: no turn, no reply to any request, and no exit when stdin
+// closes, so the extension has to kill it (SA-576). Noted as `silent`, and what it is then sent as `unanswered`.
 // "during a task notification" makes it run such a turn with a Bash call in it, which runs until released: the message
 // joins that turn at the tool result and never has one of its own (SA-534).
+// "starts late" makes the message's turn begin only once <CLAUDE_CONFIG_DIR>/e2e-start-<session id> exists: no `init`
+// until then, and an interrupt is answered but stops nothing, as with Claude Code before a turn has begun (SA-670).
+// Noted as `turn-waiting`.
 // "until released" in a slow reply's message makes it hold after HELD_LINES lines, in a "long tool" message makes
 // its tool run, in a "background agent" message makes the report's own turn hold after its first line (SA-466), and
 // in a "todo" message makes the turn hold after each TodoWrite (SA-470),
@@ -2259,7 +2264,23 @@ function handBack(agentId, report, handbackToolUseId, ownTurn) {
   note('handback', { agentId });
 }
 
+/**
+ * Waits before a turn begins ("starts late", SA-670) until <CLAUDE_CONFIG_DIR>/e2e-start-<session id> exists. There is no
+ * `turn` yet, so an interrupt is answered and stops nothing.
+ */
+async function waitToStart() {
+  note('turn-waiting');
+  const file = path.join(process.env.CLAUDE_CONFIG_DIR ?? '', `e2e-start-${sessionId}`);
+  const until = Date.now() + HOLD_MAX_MS;
+  while (!existsSync(file) && Date.now() < until) {
+    await sleep(50);
+  }
+}
+
 async function runTurn(text, blocks, composed = false) {
+  if (/\bstarts late\b/i.test(text)) {
+    await waitToStart();
+  }
   const n = ++turnSeq;
   const started = Date.now();
   turn = { interrupted: false };
@@ -2418,12 +2439,19 @@ async function pump() {
   }
 }
 
+/** It was told to say nothing more ("never begins a turn"). */
+let silent = false;
+
 function onLine(line) {
   let msg;
   try {
     msg = JSON.parse(line);
   } catch {
     process.stderr.write(`stand-in claude: not JSON on stdin: ${line.slice(0, 80)}\n`);
+    return;
+  }
+  if (silent) {
+    note('unanswered', { type: msg.request?.subtype ?? msg.type });
     return;
   }
   if (msg.type === 'user') {
@@ -2436,6 +2464,13 @@ function onLine(line) {
       appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: at, sessionId, content: text }) + '\n');
       turn.joined.push({ text, content: Array.isArray(c) ? c : undefined, uuid: randomUUID(), at });
       note('enqueued-mid-turn', { text });
+      return;
+    }
+    if (/\bnever begins a turn\b/i.test(text)) {
+      silent = true;
+      note('silent', { text });
+      // Stdin closing would end the process otherwise.
+      setInterval(() => {}, 60_000);
       return;
     }
     if (/\bbehind a task notification\b/i.test(text)) {
@@ -2563,7 +2598,7 @@ process.stdin.on('end', () => {
   // Closing stdin does not interrupt: the running turn and any queued ones finish, then the process exits.
   stdinClosed = true;
   note('stdin-end');
-  if (!busy) {
+  if (!busy && !silent) {
     void (lingering ? sleep(LINGER_MS) : Promise.resolve()).then(() => {
       note('exit', { code: 0 });
       process.exit(0);

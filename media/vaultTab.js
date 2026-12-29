@@ -304,21 +304,31 @@
       .join('')}${more.length ? `<span class="label-chip more" title="${esc(`More labels: ${more.join(', ')}`)}">+${more.length}<span class="sr-only"> more labels: ${esc(more.join(', '))}</span></span>` : ''}`;
   }
 
-  /** On a card being saved. It goes in the card's first line, so the card keeps its height. */
+  /** On a card being saved. It goes where the priority is, in the card's first line, so the card keeps its height. */
   const SAVING = '<span class="saving-mark"><i class="codicon codicon-loading codicon-modifier-spin" aria-hidden="true"></i>Saving…</span>';
 
-  /** One card. Its height is set by how many lines it has (.lines-0 to .lines-2), never by its text. */
+  /** The line that names the item a card is under, or ''. A parent with no row is gone, could not be read, or is in an archived project. */
+  function parentHtml(r) {
+    if (!r.parent) return '';
+    const p = rows.get(r.parent);
+    const why = r.parentMissing ? 'not in the vault' : r.parentUnread ? "its file can't be read" : 'in an archived project';
+    const tip = p ? `Parent: ${p.key} ${p.summary} (${state.model.statusLabels[p.status] || p.status})` : `Parent: ${r.parent}, ${why}`;
+    return `<div class="card-parent" title="${esc(tip)}"><i class="codicon codicon-${p ? P.TYPE_ICONS[p.type] || 'circle-outline' : 'question'} type${p ? ` t-${esc(p.type)}` : ''}" aria-hidden="true"></i><span class="sr-only">Parent: </span><span class="parent-key">${esc(r.parent)}</span><span class="parent-text">${esc(p ? p.summary : why)}</span></div>`;
+  }
+
+  /** One card. Its height is set by which lines it has (.has-parent, and .lines-0 to .lines-2), never by its text. */
   function cardHtml(key) {
     const r = rows.get(key);
     const unsaved = moves.saving(key);
     const people = `${r.ready ? '<span class="ready-chip" title="Ready to be picked up">Ready</span>' : ''}${assigneeHtml(r)}${P.waitingChip(r)}`;
     const labels = dueHtml(r, 'watch') + labelsHtml(r.labels);
     const lines = [people, labels].filter(Boolean);
-    return `<div class="card lines-${lines.length}${r.ready ? ' ready' : ''}${unsaved ? ' saving' : ''}"${unsaved ? ' aria-busy="true"' : ''} role="row" tabindex="-1" data-key="${esc(key)}" data-status="${esc(r.status)}" ${menuContext(key)}>
+    const parent = parentHtml(r);
+    return `<div class="card lines-${lines.length}${parent ? ' has-parent' : ''}${r.closed ? ' closed' : ''}${r.ready ? ' ready' : ''}${unsaved ? ' saving' : ''}"${unsaved ? ' aria-busy="true"' : ''} role="row" tabindex="-1" data-key="${esc(key)}" data-status="${esc(r.status)}" ${menuContext(key)}>
       <div class="card-main" role="gridcell">
-        <div class="card-top"><span class="card-key">${esc(key)}</span>${typeHtml(r)}${priorityHtml(r)}${unsaved ? SAVING : ''}</div>
+        <div class="card-top"><span class="card-key">${esc(key)}</span>${typeHtml(r)}${unsaved ? SAVING : pill(`p-${r.priority}`, `${priorityHtml(r)}<span class="sr-only"> priority</span>`)}</div>
         <div class="card-text" title="${esc(r.summary)}">${esc(r.summary)}</div>
-        ${lines.map((l) => `<div class="card-line">${l}</div>`).join('')}
+        ${parent}${lines.map((l) => `<div class="card-line">${l}</div>`).join('')}
       </div>${r.ready && !unsaved ? `<div class="card-start" role="gridcell">${P.startButton(r, ' tabindex="-1"')}</div>` : ''}</div>`;
   }
 
@@ -326,7 +336,7 @@
   function boardHtml(b) {
     const nameOf = (project) => state.model.projects.find((p) => p.key === project)?.name;
     const items = (n) => `${n} item${n === 1 ? '' : 's'}`;
-    return `<div class="board" role="group" aria-label="Agent vault cards">
+    return `<div class="board${b.lanes.some((l) => l.project) ? ' laned' : ''}" role="group" aria-label="Agent vault cards">
       <div class="head"><div class="cells">${b.columns
         .map(
           (c) => `<div class="col-head s-${esc(c.status)}" role="button" tabindex="-1" data-column="${esc(c.status)}" data-toggle="${esc(R.columnToggle(c.status))}" aria-expanded="${c.open}" title="${esc(`${c.label}: ${items(c.count)}`)}">
@@ -344,7 +354,7 @@
         <div class="cells">${l.cells
           .map((cell, i) => {
             const c = b.columns[i];
-            const inside = c.open ? cell.keys.map(cardHtml).join('') : l.project && cell.count ? `<span class="inside" title="${esc(`${c.label}: ${items(cell.count)}`)}">${cell.count}</span>` : '';
+            const inside = c.open ? cell.keys.map(cardHtml).join('') || '<div class="none">No items</div>' : l.project && cell.count ? `<span class="inside" title="${esc(`${c.label}: ${items(cell.count)}`)}">${cell.count}</span>` : '';
             // A grid with no rows is none.
             const grid = cell.keys.length ? ` role="grid" aria-label="${esc([l.project, c.label].filter(Boolean).join(', '))}"` : '';
             return `<div class="cell${c.open ? '' : ' shut'}" data-column="${esc(c.status)}"${grid}>${inside}</div>`;
