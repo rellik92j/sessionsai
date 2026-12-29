@@ -1573,7 +1573,8 @@ function itemLookScenarios() {
 
 // ---------- the comments' timeline (SA-664) ----------
 
-/** A made-up thread: [author, time, body, what its row says: role, sentence, icon or letter, number, tag]. */
+/** A made-up thread: [author, time, body, what its row says: role, sentence, icon or letter, number, tag]. A row right
+ *  after another by the same author on the same day has no role, icon or number (SA-665). */
 const THREAD = (() => {
   const one = 'ext-worker@e2e-first-synthetic-branch';
   const two = 'ext-worker@e2e-second-synthetic-branch-with-a-name-longer-than-a-narrow-panel-has-room-for';
@@ -1585,20 +1586,38 @@ const THREAD = (() => {
     [one, '2026-11-03T12:10:00.000Z', `PLAN\n\n# Approach\nA synthetic approach.\n\n## Cards\n${table}\n\n\`\`\`js\nconst synthetic = true;\n\`\`\``, ['ext-worker', 'wrote a plan', 'tools', '1', '']],
     ['orchestrator', '2026-11-03T12:20:00.000Z', 'PLAN: approved with one change.\n\n- Hide it under 10 seconds.', ['orchestrator', 'approved the plan', 'compass', '', '']],
     [one, '2026-11-03T12:30:00.000Z', 'PR #12 is open. CI is running.', ['ext-worker', 'commented', 'tools', '1', '']],
-    [one, '2026-11-03T12:40:00.000Z', handoff(1), ['ext-worker', 'handed off', 'tools', '1', 'HANDOFF (earlier)']],
+    [one, '2026-11-03T12:40:00.000Z', handoff(1), ['', 'handed off', '', '', 'HANDOFF (earlier)']],
     ['reviewer', '2026-11-04T12:00:00.000Z', 'REVIEW: changes needed\n\n1. A synthetic point.', ['reviewer', 'asked for changes', 'law', '', '']],
     ['perf-auditor@nightly', '2026-11-04T12:10:00.000Z', 'Measured: 3 ms more.', ['perf-auditor', 'commented', 'P', '', '']],
     [two, '2026-11-04T12:20:00.000Z', handoff(2), ['ext-worker', 'handed off', 'tools', '2', 'HANDOFF']],
     ['reviewer', '2026-11-04T12:30:00.000Z', 'REVIEW: approve\n\nThe point is fixed.', ['reviewer', 'reviewed it as ready', 'law', '', '']],
     ['user', '2026-11-04T12:40:00.000Z', 'Looks right to me.', ['user', 'commented', 'person', '', '']],
     ['reviewer', '2026-11-04T12:50:00.000Z', 'Review of the plan: ready', ['reviewer', 'reviewed the plan as ready', 'law', '', '']],
-    ['reviewer', '2026-11-04T12:55:00.000Z', 'Review of the plan: changes needed', ['reviewer', 'asked for changes to the plan', 'law', '', '']],
+    ['reviewer', '2026-11-04T12:55:00.000Z', 'Review of the plan: changes needed', ['', 'asked for changes to the plan', '', '', '']],
     // An invisible direction mark first, and a long time that can't be read; then a name that is only a space.
     ['\u200fzeta', `2026-11-04T12:56:00.${'1'.repeat(180)}+99:99`, 'An odd name and time.', ['\u200fzeta', 'commented', 'Z', '', '']],
     [' ', '2026-11-04T12:58:00.000Z', 'A name of one space.', ['', 'commented', '?', '', '']],
     ['release-manager', '2026-11-06T12:00:00.000Z', 'Released in v0.9.12.', ['release-manager', 'released it', 'package', '', '']],
   ];
 })();
+
+/**
+ * Adds a thread of [author, time, body, …] to an item. The service stamps a comment with the time it is added, so the
+ * times are put in the file, and names the service would not take.
+ */
+async function addThread(ctx, key, thread) {
+  await withOutsideWriter(ctx.s, async (svc) => {
+    for (const [author, , body] of thread) await svc.addComment(key, body, author.trim() || 'blank');
+  });
+  const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
+  let n = 0;
+  let a = 0;
+  const dated = readFileSync(file, 'utf8')
+    .replace(/^(\s+at: ).*$/gm, (_all, at) => `${at}${JSON.stringify(thread[n++][1])}`)
+    .replace(/^(\s+- author: ).*$/gm, (_all, by) => `${by}${JSON.stringify(thread[a++][0])}`);
+  assert(n === thread.length && a === n, `${n} times and ${a} names in the file, not ${thread.length}`);
+  writeFileSync(file, dated);
+}
 
 /** What each comment's row says, in order, with the days between them. */
 const timelineRows = (frame) =>
@@ -1628,14 +1647,16 @@ const timelineLook = (frame) =>
       out: all('[data-section="comments"] *').filter((e) => box(e).right > room + 1 && !e.closest('pre') && !e.parentElement.closest('.md table')).map((e) => e.className || e.tagName),
       line: { width: line.width, color: line.backgroundColor },
       offLine: [
-        ...all('.mark').map((e) => box(e).left + box(e).width / 2),
+        ...all('.thread .mark, .composer-head .mark').map((e) => box(e).left + box(e).width / 2),
         // A pseudo-element has no box to ask for; its border is outside its width unless it is sized by the border.
         ...all('.day').map((e) => {
           const c = css(e, '::before');
           return box(e).left + parseFloat(c.left) + parseFloat(c.width) / 2 + (c.boxSizing === 'border-box' ? 0 : parseFloat(c.borderLeftWidth));
         }),
       ].filter((mid) => Math.abs(mid - x) > 1).length,
-      marks: edges('.mark'),
+      marks: edges('.comment:not(.joined) .mark, .composer-head .mark'),
+      dots: all('.joined .mark').map((e) => ({ width: box(e).width, color: css(e).backgroundColor })),
+      chosen: all('.who-chip').map((e) => ({ on: e.getAttribute('aria-pressed') === 'true', background: css(e).backgroundColor, border: css(e).borderTopColor })),
       colors: new Set(all('.comment .mark').map((e) => css(e).borderTopColor)).size,
       tags: edges('.tag.handoff'),
       latest: edges('.is-latest .comment-body'),
@@ -1645,6 +1666,9 @@ const timelineLook = (frame) =>
       title: parseFloat(css(document.querySelector('[data-section="comments"] .sec-header .label')).fontSize),
     };
   });
+
+/** A comment far longer than one is shown at first, with a link in each paragraph. */
+const longText = (name) => Array.from({ length: 30 }, (_, i) => `${name}, line ${i}, with [a link](https://example.com/${i}).`).join('\n\n');
 
 function timelineScenarios() {
   return [
@@ -1657,18 +1681,7 @@ function timelineScenarios() {
         const size = await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
         try {
           await withThrowaway(ctx, 'E2E vault comment timeline', {}, async (frame, key) => {
-            await withOutsideWriter(ctx.s, async (svc) => {
-              for (const [author, , body] of THREAD) await svc.addComment(key, body, author.trim() || 'blank');
-            });
-            // The service stamps a comment with the time it is added, so the days are put in the file, and the odd names.
-            const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
-            let n = 0;
-            let a = 0;
-            const dated = readFileSync(file, 'utf8')
-              .replace(/^(\s+at: ).*$/gm, (_all, at) => `${at}${JSON.stringify(THREAD[n++][1])}`)
-              .replace(/^(\s+- author: ).*$/gm, (_all, by) => `${by}${JSON.stringify(THREAD[a++][0])}`);
-            assert(n === THREAD.length && a === n, `${n} times and ${a} names in the file, not ${THREAD.length}`);
-            writeFileSync(file, dated);
+            await addThread(ctx, key, THREAD);
 
             const days = await frame.evaluate(
               (ats) => ats.map((at) => new Date(at).toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' })),
@@ -1708,8 +1721,11 @@ function timelineScenarios() {
                 const d = await timelineLook(frame);
                 const where = `${theme}, ${width} px: ${JSON.stringify(d)}`;
                 assert(!d.sideways && !d.out.length, `something runs over sideways: ${where}`);
-                assert(d.line.width === '2px' && !isClear(d.line.color) && !d.offLine && d.marks.length === THREAD.length + 1, `a mark is off the line: ${where}`);
+                assert(d.line.width === '2px' && !isClear(d.line.color) && !d.offLine && d.marks.length === THREAD.length - 1, `a mark is off the line: ${where}`);
                 assert([...d.marks, ...d.tags, ...d.latest].every((e) => e.px > 0 && !isClear(e.color)), `an edge is missing: ${where}`);
+                assert(d.dots.length === 2 && d.dots.every((e) => e.width === 10 && !isClear(e.color)), `a joined comment has no dot: ${where}`);
+                const [on, ...off] = d.chosen;
+                assert(on?.on && off.length === 8 && off.every((e) => !e.on && e.border !== on.border && e.background !== on.background), `the button that is on looks like the others: ${where}`);
                 assert(d.marks.pop().style === 'dashed' && d.marks.every((e) => e.style === 'solid'), `the composer's mark is not the dashed one: ${where}`);
                 assert(d.colors === 6 && d.tags.length === 2 && d.latest.length === 1 && !d.times, `the marks, the tags or the times are wrong: ${where}`);
                 assert(d.heading < d.title, `a comment's heading is as large as the section's title: ${where}`);
@@ -1747,6 +1763,152 @@ function timelineScenarios() {
         } finally {
           await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
         }
+      },
+    },
+    {
+      // A long comment shows its start and opens with the keyboard; what is open and what is being read stay through a
+      // new HANDOFF, which is pinned above, and through the tab being hidden.
+      name: 'vault-item-comment-fold',
+      prompt: 'E2E vault item comment fold',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        await withThrowaway(ctx, 'E2E vault comment fold', {}, async (first, key) => {
+          let frame = first;
+          const on = (minute) => `2026-11-03T12:${minute}:00.000Z`;
+          await addThread(ctx, key, [
+            ['reviewer', on('00'), longText('one')],
+            ['orchestrator', on('10'), 'A short one'],
+            ['ext-worker@e2e-branch', on('20'), `HANDOFF\n${longText('handoff')}`],
+            ['reviewer', on('30'), `${longText('two')}\n\n${longText('two again')}`],
+            ['orchestrator', on('40'), longText('three')],
+          ]);
+          const folds = () => frame.$$eval('.comment', (els) => els.map((e) => e.querySelector('.fold-toggle')?.getAttribute('aria-expanded') ?? ''));
+          const say = async (what, want) =>
+            waitFor(what, async () => JSON.stringify(await folds()) === JSON.stringify(want), 15_000).catch(async () => {
+              throw new Error(`${what}: the comments are ${JSON.stringify(await folds())}`);
+            });
+          await say('the long comments to be folded, and only those', ['false', '', 'false', 'false', 'false']);
+          const drawn = await frame.$eval('[data-comment="0"]', (el) => {
+            const box = el.querySelector('.fold');
+            const button = el.querySelector('.fold-toggle');
+            return { text: button.textContent, of: button.getAttribute('aria-controls') === box.id, shown: box.offsetHeight, whole: box.firstElementChild.offsetHeight, em: parseFloat(getComputedStyle(box).fontSize) };
+          });
+          assert(drawn.text === 'Show the whole comment' && drawn.of && Math.abs(drawn.shown - 13 * drawn.em) <= 1 && drawn.whole > 18 * drawn.em, `the long comment is ${JSON.stringify(drawn)}`);
+          const pinned = await frame.$eval('.pinned', (el) => ({ last: el.querySelector('.md > :last-child').getBoundingClientRect().bottom <= el.getBoundingClientRect().bottom, hidden: el.querySelectorAll('.fold, .under-fold').length }));
+          assert(pinned.last && !pinned.hidden, `the pinned HANDOFF is folded: ${JSON.stringify(pinned)}`);
+
+          // Tab goes over the links in view and on to the control, never to one that is folded away.
+          await frame.focus('[data-comment="0"] a');
+          for (let i = 0; !(await frame.evaluate(() => !!document.activeElement?.matches('.fold-toggle'))); i++) {
+            assert(i < 12, 'Tab did not reach the control');
+            const past = await frame.evaluate(() => document.activeElement.getBoundingClientRect().bottom - document.activeElement.closest('.fold').getBoundingClientRect().bottom);
+            assert(past <= 1, `the keyboard is on a link ${past} px under the fold`);
+            await keyboard.press('Tab');
+          }
+          await frame.focus('[data-comment="3"] .fold-toggle');
+          await keyboard.press('Enter');
+          await say('Enter to open the fourth comment', ['false', '', 'false', 'true', 'false']);
+          await panelKeyboardOn(ctx, frame, '[data-comment="3"] .fold-toggle', 'after it opened a comment');
+          assert((await frame.$eval('[data-comment="3"] .fold-toggle', (el) => el.textContent)) === 'Show less', 'the control does not offer to fold it again');
+
+          // Reading in the middle of it, a longer HANDOFF is pinned above.
+          const top = () => frame.$eval('[data-comment="3"] .md', (el) => el.getBoundingClientRect().top);
+          await frame.evaluate(() => window.scrollBy(0, document.querySelector('[data-comment="3"] .md').getBoundingClientRect().top + 200));
+          const before = await top();
+          assert(Math.abs(before + 200) <= 1, `the page did not scroll into the comment: ${before}`);
+          await withOutsideWriter(ctx.s, (svc) => svc.addComment(key, `HANDOFF\n${longText('newer')}\n\n${longText('and longer')}`, 'ext-worker@e2e-other'));
+          await say('the new HANDOFF, with the fourth comment still open', ['false', '', 'false', 'true', 'false', 'false']);
+          assert(Math.abs((await top()) - before) <= 1, `the comment being read moved from ${before} to ${await top()}`);
+          await settle();
+
+          await openItemFromPalette(ctx, 'DEMO-1');
+          await itemPanel(ctx, 'DEMO-1');
+          await tabs(ctx, key).first().click();
+          frame = await itemPanel(ctx, key);
+          await say('the tab to come back with the fourth comment open', ['false', '', 'false', 'true', 'false', 'false']);
+          await waitFor('the comment to be where it was', async () => Math.abs((await top()) - before) <= 1, 10_000).catch(async () => {
+            throw new Error(`the tab came back with the comment at ${await top()}, not ${before}`);
+          });
+
+          // Folded from its end, its start comes back into view, and the control keeps the keyboard.
+          await frame.$eval('[data-comment="3"] .fold-toggle', (el) => { el.scrollIntoView({ block: 'end' }); el.focus({ preventScroll: true }); });
+          assert((await top()) < 0, 'the open comment fits the window, so folding it would show nothing');
+          await keyboard.press('Enter');
+          await say('Enter to fold it again', ['false', '', 'false', 'false', 'false', 'false']);
+          await panelKeyboardOn(ctx, frame, '[data-comment="3"] .fold-toggle', 'after it folded a comment');
+          assert((await top()) >= 0, `the folded comment starts ${await top()} px from the top of the window`);
+        });
+      },
+    },
+    {
+      // One role's comments at a time, chosen with the keyboard, with those in a row by one author joined by what is
+      // shown; the choice stays through a redraw and the tab being hidden, and gives way to the user's own comment.
+      name: 'vault-item-comment-roles',
+      prompt: 'E2E vault item comment roles',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        await withThrowaway(ctx, 'E2E vault comment roles', {}, async (first, key) => {
+          let frame = first;
+          const one = 'ext-worker@e2e-one';
+          const two = 'ext-worker@e2e-two';
+          await addThread(ctx, key, [
+            [one, '2026-11-03T12:00:00.000Z', 'Comment 0'],
+            [one, '2026-11-03T12:10:00.000Z', longText('Comment 1')],
+          ]);
+          // Each comment shown, by its place in the item, with a j when it is joined to the one before it.
+          const shown = () => frame.$$eval('.comment', (els) => els.map((e) => `${e.dataset.comment}${e.querySelector('.author') ? '' : 'j'}`).join(' '));
+          const chips = () => frame.$$eval('.who-chip', (els) => els.map((e) => `${e.querySelector('.name').textContent} ${e.querySelector('.n').textContent}${e.getAttribute('aria-pressed') === 'true' ? '*' : ''}`).join(', '));
+          const say = async (what, comments, buttons) =>
+            waitFor(what, async () => (await shown()) === comments && (await chips()) === buttons, 15_000).catch(async () => {
+              throw new Error(`${what}: the comments are "${await shown()}" and the buttons "${await chips()}"`);
+            });
+          await say('two comments of one role, joined, with no buttons', '0 1j', '');
+          const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
+          const alone = readFileSync(file, 'utf8');
+          await withOutsideWriter(ctx.s, async (svc) => {
+            await svc.addComment(key, 'Comment 2', 'reviewer');
+            await svc.addComment(key, 'Comment 3', one);
+            await svc.addComment(key, 'Comment 4', two);
+          });
+          const at = ['12:00', '12:10', '12:20', '12:30', '12:40'];
+          let n = 0;
+          writeFileSync(file, readFileSync(file, 'utf8').replace(/^(\s+at: ).*$/gm, (_all, is) => `${is}"2026-11-03T${at[n++]}:00.000Z"`));
+          await say('the buttons, now that two roles have commented', '0 1j 2 3 4', 'Everyone 5*, ext-worker 4, reviewer 1');
+          assert((await frame.getAttribute('.who-bar', 'aria-label')) === 'Show comments by', 'the buttons are not named as a group');
+
+          await frame.focus('[data-who=""]');
+          await keyboard.press('Tab');
+          await keyboard.press('Enter');
+          await say('only the workers, joined by what is shown', '0 1j 3j 4', 'Everyone 5, ext-worker 4*, reviewer 1');
+          await panelKeyboardOn(ctx, frame, '[data-who="ext-worker"]', 'after a role was chosen');
+
+          // A redraw with the filter on: another role's comment only counts, and one on a new day starts a new block.
+          await withOutsideWriter(ctx.s, async (svc) => {
+            await svc.addComment(key, 'Comment 5', 'reviewer');
+            await svc.addComment(key, 'Comment 6', two);
+          });
+          await say('the agents\' new comments, with the role still chosen', '0 1j 3j 4 6', 'Everyone 7, ext-worker 5*, reviewer 2');
+          await panelKeyboardOn(ctx, frame, '[data-who="ext-worker"]', 'after a redraw');
+
+          await openItemFromPalette(ctx, 'DEMO-1');
+          await itemPanel(ctx, 'DEMO-1');
+          await tabs(ctx, key).first().click();
+          frame = await itemPanel(ctx, key);
+          await say('the tab to come back with the role chosen', '0 1j 3j 4 6', 'Everyone 7, ext-worker 5*, reviewer 2');
+
+          // The user's own comment shows everyone again, and is in view.
+          await frame.fill('.comment-input', 'Comment 7');
+          await frame.press('.comment-input', 'Control+Enter');
+          await say('the user\'s comment, whatever role was chosen', '0 1j 2 3 4 5 6 7', 'Everyone 8*, ext-worker 5, reviewer 2, user 1');
+          await waitFor('the user\'s comment to be in view', () => frame.$eval('[data-comment="7"]', (el) => { const r = el.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; }), 5_000);
+          await panelKeyboardOn(ctx, frame, '.comment-input', 'after the comment was added');
+
+          // A role with no comments left shows everyone.
+          await frame.click('[data-who="reviewer"]');
+          await say('only the reviewer, on two days', '2 5', 'Everyone 8, ext-worker 5, reviewer 2*, user 1');
+          writeFileSync(file, alone);
+          await say('everyone, once the reviewer has no comments', '0 1j', '');
+        });
       },
     },
   ];

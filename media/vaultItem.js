@@ -20,6 +20,15 @@
   /** Section key -> true when collapsed. History starts closed, since it is read only while open (SA-520). */
   const collapsed = { history: true, ...saved.collapsed };
   let scroll = saved.scroll || 0;
+  /** What was at the top of the window then, from `readingPlace`: what is above it can change while the tab is hidden. */
+  let place = saved.place || null;
+  /**
+   * How the comments are read (SA-665): the role shown, '' for everyone; the `commentKeys` of the long ones that are
+   * open; and the vault they are in, since the same key can name another item after a change of the folder setting.
+   */
+  const reading = { root: saved.reading?.root ?? null, role: saved.reading?.role || '', open: new Set(saved.reading?.open) };
+  /** The user's comment on its way: { author, from, saved }, `from` being the first index it can get; or null. */
+  let own = null;
   /** The History section: the host's last answer, how many changes were asked for, and whether an answer is due. */
   const past = { answer: null, problem: '', limit: saved.historyLimit || 0, loading: false };
   let state = null;
@@ -65,7 +74,7 @@
   const statusWord = (s) => STATUS_WORDS[s] || cap(String(s).replace(/_/g, ' '));
 
   const app = document.getElementById('app');
-  const save = () => vscode.setState({ collapsed, scroll, drafts, showTouched, historyLimit: past.limit });
+  const save = () => vscode.setState({ collapsed, scroll, place, reading: { ...reading, open: [...reading.open] }, drafts, showTouched, historyLimit: past.limit });
 
   const esc = (s) =>
     String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -204,7 +213,19 @@
   const withoutTitle = (html, word) =>
     html.replace(new RegExp(`^\\s*<p>${word}\\s*(</p>|<br\\s*/?>)\\s*`), (_all, end) => (end === '</p>' ? '' : '<p>'));
 
-  function comment(c, i, pinned, nth) {
+  /** A key for each comment that a redraw keeps: its time and author, and a number when an earlier one has both. */
+  function commentKeys(comments) {
+    const seen = new Map();
+    return comments.map((c) => {
+      const key = `${c.at} ${c.author}`;
+      const n = seen.get(key) || 0;
+      seen.set(key, n + 1);
+      return n ? `${key} ${n}` : key;
+    });
+  }
+
+  /** One comment; with `joined`, right after another by the same author, which has named them. */
+  function comment(c, i, key, pinned, nth, joined) {
     const { role, where } = splitAuthor(c.author);
     const says = KIND_SAYS[c.kind] || 'commented';
     const latest = i === pinned;
@@ -212,24 +233,110 @@
       ? `<span class="tag handoff${latest ? '' : ' earlier'}" title="${latest ? 'The latest HANDOFF, pinned at the top' : 'An earlier HANDOFF; the latest is pinned at the top'}"><i class="codicon codicon-arrow-swap" aria-hidden="true"></i>${latest ? 'HANDOFF' : 'HANDOFF (earlier)'}</span>`
       : '';
     const html = c.kind === 'handoff' ? withoutTitle(c.html, 'HANDOFF') : c.kind === 'plan' ? withoutTitle(c.html, 'PLAN') : c.html;
-    return `<article class="comment ${roleMark(role)[1]} k-${esc(c.kind || 'none')}${c.handoff ? ' is-handoff' : ''}${latest ? ' is-latest' : ''}" data-comment="${i}" aria-label="${esc(`${c.author} ${says}, ${timeText(c.at)}`)}">
-      <div class="comment-head">${mark(role, nth.get(c.author))}<span class="author" title="${esc(c.author)}"><span class="role">${esc(role)}</span>${where ? `<span class="at">@</span><span class="where"><i class="codicon codicon-git-branch" aria-hidden="true"></i>${esc(where)}</span>` : ''}</span><span class="says">${says}</span>${tag}${when(c.at, { hour: '2-digit', minute: '2-digit' })}</div>
-      <div class="comment-body"><div class="md">${html}</div></div>
+    return `<article class="comment ${roleMark(role)[1]} k-${esc(c.kind || 'none')}${c.handoff ? ' is-handoff' : ''}${latest ? ' is-latest' : ''}${joined ? ' joined' : ''}" data-comment="${i}" data-comment-key="${esc(key)}" aria-label="${esc(`${c.author} ${says}, ${timeText(c.at)}`)}">
+      <div class="comment-head">${joined ? '<span class="mark" aria-hidden="true"></span>' : `${mark(role, nth.get(c.author))}<span class="author" title="${esc(c.author)}"><span class="role">${esc(role)}</span>${where ? `<span class="at">@</span><span class="where"><i class="codicon codicon-git-branch" aria-hidden="true"></i>${esc(where)}</span>` : ''}</span>`}<span class="says">${says}</span>${tag}${when(c.at, { hour: '2-digit', minute: '2-digit' })}</div>
+      <div class="comment-body"><div class="fold" id="comment-${i}"><div class="md">${html}</div></div></div>
     </article>`;
   }
 
-  /** The comments in stored order, oldest first, with a divider before the first one of each local day. */
+  /** The buttons that show everyone's comments or one role's, each with its count; none while one role wrote them all. */
+  function roleBar(comments) {
+    const counts = new Map();
+    for (const c of comments) {
+      const { role } = splitAuthor(c.author);
+      counts.set(role, (counts.get(role) || 0) + 1);
+    }
+    // Dropped, not only ignored: a comment by that role later must not hide the others again.
+    if (reading.role && !counts.has(reading.role)) {
+      reading.role = '';
+      save();
+    }
+    if (counts.size < 2) return '';
+    const button = (role, name, n) =>
+      `<button class="who-chip${role ? ` ${roleMark(role)[1]}` : ''}" data-who="${esc(role)}" aria-pressed="${reading.role === role}">${role ? mark(role) : ''}<span class="name">${esc(name)}</span><span class="n">${n}</span></button>`;
+    const names = [...counts].map(([role, n]) => button(role, firstLetter(role) === '?' ? 'No name' : role, n));
+    return `<div class="who-bar" role="group" aria-label="Show comments by">${button('', 'Everyone', comments.length)}${names.join('')}</div>`;
+  }
+
+  /**
+   * The comments of the role chosen in stored order, oldest first, with a divider before the first one of each local day.
+   * Those in a row by one author name them once a day.
+   */
   function timeline(m) {
+    const bar = roleBar(m.comments);
     const nth = numberAuthors(m.comments);
-    let last = '';
+    const keys = commentKeys(m.comments);
+    let day = '';
+    let last = null;
     const rows = m.comments.map((c, i) => {
       const d = new Date(c.at);
-      const date = Number.isNaN(d.getTime()) ? last : d.toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' });
-      const divider = date === last ? '' : `<div class="day"><span>${esc(date)}</span></div>`;
-      last = date;
-      return divider + comment(c, i, m.pinned, nth);
+      // Of every comment, shown or not: one whose time can't be read is under the day of the one before it.
+      if (!Number.isNaN(d.getTime())) day = d.toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' });
+      if (reading.role && splitAuthor(c.author).role !== reading.role) return '';
+      const divider = day === (last?.day ?? '') ? '' : `<div class="day"><span>${esc(day)}</span></div>`;
+      const joined = !divider && last?.author === c.author;
+      last = { day, author: c.author };
+      return divider + comment(c, i, keys[i], m.pinned, nth, joined);
     });
-    return `<div class="thread">${rows.join('')}</div>`;
+    return `${bar}<div class="thread">${rows.join('')}</div>`;
+  }
+
+  // A comment taller than FOLD_OVER shows its first FOLD_TO, both in em, so about 12 and 9 lines of plain text. The gap
+  // is there so that a comment is never folded to hide a line or two.
+  const FOLD_OVER = 18;
+  const FOLD_TO = 13;
+
+  /** Folds the long comments that are not open, by their height as drawn now, and gives each long one its control. */
+  function foldComments() {
+    // Everything is measured before anything is changed, so the page is laid out once.
+    const long = [];
+    for (const box of app.querySelectorAll('.comment .fold')) {
+      const md = box.firstElementChild;
+      const em = parseFloat(getComputedStyle(md).fontSize);
+      const top = md.getBoundingClientRect().top;
+      const isLong = md.offsetHeight > FOLD_OVER * em;
+      const folded = isLong && !reading.open.has(box.closest('.comment').dataset.commentKey);
+      // What starts under the cut, or on a line that is nearly gone there.
+      const under = folded ? [...md.querySelectorAll('*')].filter((e) => e.getBoundingClientRect().top - top > (FOLD_TO - 1) * em) : [];
+      long.push({ box, isLong, folded, under });
+    }
+    for (const { box, isLong, folded, under } of long) {
+      box.classList.toggle('folded', folded);
+      // Hidden, so that Tab does not stop on a link that can't be seen.
+      box.querySelectorAll('.under-fold').forEach((e) => e.classList.remove('under-fold'));
+      under.forEach((e) => e.classList.add('under-fold'));
+      let button = box.nextElementSibling;
+      if (!isLong) {
+        button?.remove();
+        continue;
+      }
+      if (!button) {
+        button = el('button', { class: 'tool-btn fold-toggle', 'data-fold': box.closest('.comment').dataset.commentKey, 'aria-controls': box.id });
+        box.after(button);
+      }
+      if (button.getAttribute('aria-expanded') === String(!folded)) continue;
+      button.setAttribute('aria-expanded', String(!folded));
+      button.innerHTML = `<i class="codicon codicon-chevron-${folded ? 'down' : 'up'}" aria-hidden="true"></i>${folded ? 'Show the whole comment' : 'Show less'}`;
+    }
+  }
+  // A comment's height follows the panel's width and VS Code's font.
+  const refold = new ResizeObserver(foldComments);
+
+  /** Shows the comment the user just added, once it is both saved and drawn: whatever role is chosen, and in view. */
+  function showOwnComment() {
+    if (!own?.saved || state?.kind !== 'open') return;
+    const i = state.model.comments.findLastIndex((c, n) => n >= own.from && c.author === own.author);
+    if (i < 0) return;
+    const { role } = splitAuthor(own.author);
+    own = null;
+    if (reading.role && reading.role !== role) {
+      reading.role = '';
+      save();
+      keepPlace(render);
+    }
+    const row = app.querySelector(`[data-comment="${i}"]`);
+    const at = row?.getBoundingClientRect();
+    if (at && (at.top < 0 || at.bottom > innerHeight)) row.scrollIntoView({ block: at.height > innerHeight ? 'start' : 'nearest' });
   }
 
   function pinnedCard(m) {
@@ -368,25 +475,50 @@
   }
 
   /**
-   * The change at the top of the window, when the reader has scrolled into History: a new change is added above it, so
-   * it, and not the scroll position, is what must stay put. Null anywhere else.
+   * What the reader is looking at, as { sel, top }: what must stay put when something is added above it, such as a new
+   * HANDOFF, which is pinned at the top, or a new change in History. It is the comment box while they type in it, else
+   * what is at the top of the window, or a comment that starts not far below that. Null at the top of the page.
    */
-  function historyPlace() {
-    const list = app.querySelector('.commits');
-    if (!list || list.getBoundingClientRect().top >= 0) return null;
-    const row = [...list.children].find((r) => r.getBoundingClientRect().bottom > 0);
-    return row ? { id: row.dataset.commit, top: row.getBoundingClientRect().top } : null;
+  function readingPlace() {
+    if (window.scrollY <= 0) return null;
+    const placeOf = (e, sel) => ({ sel, top: e.getBoundingClientRect().top });
+    if (document.activeElement === commentInput) {
+      const { top, bottom } = composer.getBoundingClientRect();
+      if (bottom > 0 && top < innerHeight) return placeOf(composer, '.comment-composer');
+    }
+    const inView = (e) => e.getBoundingClientRect().bottom > 0;
+    // By its text: its head can grow, and the frame of the latest HANDOFF goes when a newer one comes.
+    const ofComment = (e) => placeOf(e.querySelector('.md'), `[data-comment-key="${CSS.escape(e.dataset.commentKey)}"] .md`);
+    const first = [...app.querySelectorAll('.head, .pinned, .sec:not([data-section="comments"], [data-section="history"]), .comment, [data-section="history"] .sec-top, .commit')].find(inView);
+    if (first?.matches('.comment')) return ofComment(first);
+    const near = [...app.querySelectorAll('.comment')].find(inView);
+    if (near && near.getBoundingClientRect().top < innerHeight / 2) return ofComment(near);
+    if (!first) return null;
+    if (first.matches('.commit')) return placeOf(first, `[data-commit="${CSS.escape(first.dataset.commit)}"]`);
+    const section = first.closest('.sec')?.dataset.section;
+    return placeOf(first, !section ? `.${first.classList[0]}` : `[data-section="${section}"]${section === 'history' ? ' .sec-top' : ''}`);
+  }
+
+  /** Scrolls so that `was` is where it was in the window, or to `y` when it is null or gone. */
+  function goBack(was, y) {
+    const e = was && app.querySelector(was.sel);
+    window.scrollTo(0, e ? window.scrollY + e.getBoundingClientRect().top - was.top : y);
   }
 
   /** Runs `redraw`, then puts the focus and the reader's place back. */
   function keepPlace(redraw) {
     const y = window.scrollY;
-    const at = historyPlace();
+    const was = readingPlace();
     const focused = focusKeys(document.activeElement);
     redraw();
     findFocus(focused)?.focus({ preventScroll: true });
-    const row = at && app.querySelector(`[data-commit="${CSS.escape(at.id)}"]`);
-    window.scrollTo(0, row ? window.scrollY + row.getBoundingClientRect().top - at.top : y);
+    goBack(was, y);
+  }
+
+  function notePlace() {
+    scroll = window.scrollY;
+    place = readingPlace();
+    save();
   }
 
   function bytes(n) {
@@ -468,6 +600,14 @@
   const SETTING_BUTTON = '<button class="btn" data-action="openSetting"><i class="codicon codicon-gear"></i>Open Setting</button>';
 
   function render() {
+    refold.disconnect();
+    draw();
+    foldComments();
+    const thread = app.querySelector('.thread');
+    if (thread) refold.observe(thread);
+  }
+
+  function draw() {
     const kind = state?.kind;
     const active = document.activeElement;
     if (!state || kind === 'opening') {
@@ -960,6 +1100,7 @@
     keepInBox(composer, commentInput);
     busy.comment = true;
     errors.comment = '';
+    own = { author: commentAuthorNow(), from: state.model.comments.length, saved: false };
     drawComposer();
     vscode.postMessage({ type: 'addComment', body, root: drafts.commentRoot });
   }
@@ -1114,9 +1255,11 @@
         drafts.comment = '';
         drafts.commentRoot = null;
         errors.comment = '';
+        if (own) own.saved = true;
         save();
-      } else if (msg.outcome === 'failed') {
-        errors.comment = msg.error || 'Not added.';
+      } else {
+        own = null;
+        if (msg.outcome === 'failed') errors.comment = msg.error || 'Not added.';
       }
       drawComposer();
       return;
@@ -1180,6 +1323,28 @@
       save();
       render();
       app.querySelector(`[data-toggle="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+      return;
+    }
+    const fold = e.target.closest('[data-fold]');
+    if (fold) {
+      const key = fold.dataset.fold;
+      if (!reading.open.delete(key)) reading.open.add(key);
+      foldComments();
+      // Folded from its end, a long one leaves the window: its start comes back, and the control with it.
+      const top = fold.closest('.comment').getBoundingClientRect().top;
+      if (top < 0 && !reading.open.has(key)) window.scrollBy(0, top - 8);
+      notePlace();
+      return;
+    }
+    const who = e.target.closest('[data-who]');
+    if (who) {
+      reading.role = who.dataset.who;
+      // The buttons are what must stay put: the comments under them are others now.
+      const y = window.scrollY;
+      render();
+      app.querySelector(`[data-who="${CSS.escape(reading.role)}"]`)?.focus({ preventScroll: true });
+      window.scrollTo(0, y);
+      notePlace();
       return;
     }
     if (state?.kind !== 'open') return;
@@ -1248,10 +1413,7 @@
 
   window.addEventListener(
     'scroll',
-    () => {
-      scroll = window.scrollY;
-      save();
-    },
+    notePlace,
     { passive: true },
   );
 
@@ -1262,7 +1424,9 @@
     if (el.dataset?.edit === 'labels') return [...(el.dataset.label === undefined ? [] : [`[data-label="${CSS.escape(el.dataset.label)}"]`]), '.chip.add-label'];
     // A History button can go with its own click (the last page, a retry): the section's title takes the keyboard then.
     if (el.dataset?.history) return [`[data-history="${CSS.escape(el.dataset.history)}"]`, '[data-toggle="history"]'];
-    for (const attr of ['data-toggle', 'data-link', 'data-attachment', 'data-copy', 'data-edit', 'data-editor', 'data-session', 'data-touched', 'data-format', 'data-switch', 'data-link-box']) {
+    // A role's button goes when its last comment does; the one for everyone is then the one that is on.
+    if (el.hasAttribute?.('data-who')) return [`[data-who="${CSS.escape(el.dataset.who)}"]`, '[data-who=""]'];
+    for (const attr of ['data-fold', 'data-toggle', 'data-link', 'data-attachment', 'data-copy', 'data-edit', 'data-editor', 'data-session', 'data-touched', 'data-format', 'data-switch', 'data-link-box']) {
       if (el.hasAttribute?.(attr)) return [`[${attr}="${CSS.escape(el.getAttribute(attr))}"]`];
     }
     if (el.hasAttribute?.('data-rel')) {
@@ -1324,12 +1488,13 @@
   });
 
   let restored = false;
-  /** Where the reader was before the tab was hidden, and how far down the page could go without its history; or null. */
+  /** Where the reader was before the tab was hidden, what was there, and how far down the page could go without its history; or null. */
   let scrollBack = null;
   window.addEventListener('message', (e) => {
     const msg = e.data;
     if (msg?.type === 'editResult') {
       keepPlace(() => onEditResult(msg));
+      showOwnComment();
       return;
     }
     if (msg?.type === 'history') {
@@ -1341,7 +1506,7 @@
       if (!past.problem) past.answer = msg.history;
       keepPlace(render);
       // Shown again with the section open, the page is only now long enough to go back to where the reader was.
-      if (first && scrollBack !== null && window.scrollY === scrollBack.at) window.scrollTo(0, scrollBack.to);
+      if (first && scrollBack !== null && window.scrollY === scrollBack.at) goBack(scrollBack.place, scrollBack.to);
       scrollBack = null;
       return;
     }
@@ -1359,15 +1524,27 @@
           past.answer = null;
           past.problem = '';
         }
+        if (state.kind === 'open' && state.root !== reading.root) {
+          // Another vault's item, with comments of its own.
+          reading.role = '';
+          reading.open.clear();
+          reading.root = state.root;
+          save();
+        }
         render();
       });
+      showOwnComment();
       // A live redraw keeps the reader where they were; the saved position comes back once, with the first item.
       if (!restored && state.kind === 'open') {
         restored = true;
         const to = scroll;
-        window.scrollTo(0, to);
+        const was = place;
+        goBack(was, to);
+        // The icons' font comes later, and moves some lines by a pixel or two.
+        const at = window.scrollY;
+        void document.fonts.ready.then(() => window.scrollY === at && goBack(was, at));
         if (!collapsed.history) {
-          scrollBack = { to, at: window.scrollY };
+          scrollBack = { to, place: was, at: window.scrollY };
           askHistory(past.limit);
         }
       }
