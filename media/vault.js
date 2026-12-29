@@ -248,7 +248,12 @@
     true,
   );
   document.addEventListener('focusin', (e) => {
-    if (tabbed && $list.contains(e.target)) reveal(rowOf(e.target) ?? e.target);
+    if (tabbed && $list.contains(e.target)) {
+      const row = rowOf(e.target);
+      if (row) reveal(row);
+      // In a list lower than a row, showing the row can leave its Start a Worker out of sight.
+      if (e.target !== row) reveal(e.target);
+    }
     tabbed = false;
   });
 

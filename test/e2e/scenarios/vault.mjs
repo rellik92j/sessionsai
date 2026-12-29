@@ -919,6 +919,21 @@ const scenarios = [
         await hasKeyboard('while it is short');
         await frame.focus(row(4));
         for (const [key, on] of [['Shift+Tab', 'start SA-3'], ['Shift+Tab', 'SA-3'], ['Tab', 'start SA-3'], ['Tab', 'SA-4']]) await pressInView(ctx, frame, key, on);
+        // With a filter typed in, the list is lower than a row: each Start a Worker still shows whole.
+        await typeFilter(frame, 'synthetic');
+        try {
+          const low = await frame.$eval('main#list', (l) => l.clientHeight);
+          // The button ends 43 px below its row's top: in a list higher than this, showing the row shows it too.
+          assert(low < 42, `with a filter the list is ${low} px high, enough for a row's Start a Worker`);
+          await frame.focus(row(4));
+          for (const [key, n] of [['Shift+Tab', 3], ['Shift+Tab', 2], ['Tab', 3], ['Tab', 4]]) {
+            // From a Start a Worker, the first press goes to a row, which cannot show whole here.
+            if ((await place()).on.startsWith('start ')) await ctx.page.keyboard.press(key);
+            await pressInView(ctx, frame, key, `start SA-${n}`);
+          }
+        } finally {
+          await typeFilter(frame, '');
+        }
 
         await withTallVaultView(ctx, frame, async () => {
           await frame.click('#q');
