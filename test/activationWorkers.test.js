@@ -17,6 +17,9 @@ const {
   messagePlaces,
 } = require('./helpers/activation');
 
+/** Whether what is started is Git, which is given by its full path. */
+const isGit = (file) => path.parse(file).name === 'git';
+
 /**
  * SA-604: a repo with a worker's worktree that Start a Worker made in a terminal, a session logged in it, and one in a
  * worktree made by hand; then the window closed and opened again, with only its globalState left. `body` gets the ways to
@@ -278,7 +281,7 @@ async function startInPairs(when, wanted = () => true) {
     const realExecFile = cp.execFile;
     const git = { asked: 0, answered: 0, held: undefined };
     cp.execFile = (file, args, opts, done) => {
-      if (file !== 'git' || !(args.includes('index.lock') || args.includes('ls-files'))) {
+      if (!isGit(file) || !(args.includes('index.lock') || args.includes('ls-files'))) {
         return realExecFile(file, args, opts, done);
       }
       // Answered here, as git would: about where its lock would be, then that it tracks no settings.local.json.
@@ -392,7 +395,7 @@ test("a message sent from the preview tab of a worker's session goes to that ses
     try {
       state.config.reuseTranscriptTab = true;
       const panel = await open(worker);
-      cp.execFile = (file, ...rest) => (file === 'git' ? void held.push(() => realExecFile(file, ...rest)) : realExecFile(file, ...rest));
+      cp.execFile = (file, ...rest) => (isGit(file) ? void held.push(() => realExecFile(file, ...rest)) : realExecFile(file, ...rest));
       const sent = panel.onMessage({ command: 'chatSend', text: 'Go on' });
       await waitFor(() => held.length > 0, 'git to be asked');
       const second = await open(other);

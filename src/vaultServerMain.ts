@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { vaultGitEnv } from './vaultGitEnv';
+import { requireOnOwnRepo, vaultGitEnv } from './vaultGitEnv';
 
 /**
  * Starts the bundled agent-vault MCP server (dist/vaultServerMain.js, SA-554). A session's server can inherit VS Code's
@@ -12,4 +12,5 @@ for (const name of Object.keys(process.env)) {
     delete process.env[name];
   }
 }
-require(path.join(__dirname, '..', 'vendor', 'vault', 'mcp-server.cjs'));
+// Loaded this way, it also finds Git as the rest of SessionsAI does.
+requireOnOwnRepo(path.join(__dirname, '..', 'vendor', 'vault', 'mcp-server.cjs'));

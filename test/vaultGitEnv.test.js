@@ -15,6 +15,7 @@ const { agentVaultEntry, SERVER_MAIN_PATH } = require('../out/vaultServer');
 
 const EXT = path.join(__dirname, '..');
 const HOST = path.join(EXT, BUNDLED_HOST_PATH);
+const SERVER = path.join(EXT, 'vendor', 'vault', 'mcp-server.cjs');
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-git-env-'));
 // A Git config of the test's own, and none of the variables a Git hook running the tests would have.
 process.env.GIT_CONFIG_NOSYSTEM = '1';
@@ -195,11 +196,13 @@ test('an author with a date is one Git set, and is left out; one with none is th
   assert.deepEqual(withoutCommandVars({ ...author, GIT_DIR: 'a', GIT_COMMITTER_DATE: 'b', GIT_CONFIG_PARAMETERS: 'c', GIT_QUARANTINE_PATH: 'd' }), { ...author, GIT_DIR: 'a' });
 });
 
-test('the bundled host starts processes only through execFile, the one call that is given the clean environment', () => {
-  const text = fs.readFileSync(HOST, 'utf8');
-  assert.equal(text.match(/require\("(node:)?child_process"\)/g)?.length, 1);
-  const [, name] = /var (\w+) = require\("(?:node:)?child_process"\)/.exec(text);
-  assert.deepEqual([...new Set([...text.matchAll(new RegExp(`${name}\\b(\\.\\w+)?`, 'g'))].map((m) => m[1]).filter(Boolean))], ['.execFile']);
+test('the bundled host and server start processes only through execFile, the one call that is given the clean environment and the Git on the PATH', () => {
+  for (const file of [HOST, SERVER]) {
+    const text = fs.readFileSync(file, 'utf8');
+    assert.equal(text.match(/require\("(node:)?child_process"\)/g)?.length, 1, file);
+    const [, name] = /var (\w+) = require\("(?:node:)?child_process"\)/.exec(text);
+    assert.deepEqual([...new Set([...text.matchAll(new RegExp(`${name}\\b(\\.\\w+)?`, 'g'))].map((m) => m[1]).filter(Boolean))], ['.execFile'], file);
+  }
 });
 
 /** The ways the CommonJS file `text` could reach a module or a process that the `require` it is given doesn't see. */
@@ -216,9 +219,11 @@ const waysAround = (text) =>
     /[=,(:]\s*require\s*[;,)]/g,
   ].flatMap((way) => text.match(way) ?? []);
 
-test('neither bundled file can start a process some other way, and rules.cjs starts none', () => {
+test('no bundled file can start a process some other way, and rules.cjs starts none', () => {
   const rules = fs.readFileSync(path.join(EXT, BUNDLED_RULES_PATH), 'utf8');
-  assert.deepEqual([waysAround(fs.readFileSync(HOST, 'utf8')), waysAround(rules)], [[], []]);
+  // The server's own `import()`, of a module it names.
+  const server = fs.readFileSync(SERVER, 'utf8').replace(/\bimport\("node:fs"\)/g, '');
+  assert.deepEqual([waysAround(fs.readFileSync(HOST, 'utf8')), waysAround(server), waysAround(rules)], [[], [], []]);
   assert.doesNotMatch(rules, /child_process/);
   for (const way of [
     'process.getBuiltinModule("child_process")',
@@ -236,9 +241,10 @@ test('neither bundled file can start a process some other way, and rules.cjs sta
 
 test('a file loaded this way gets an execFile that answers as the real one does, with or without a callback', async () => {
   const file = path.join(TEMP, 'uses-exec-file.cjs');
-  fs.writeFileSync(file, 'const { execFile } = require("child_process");\nmodule.exports = { execFile, run: require("util").promisify(execFile), dir: __dirname };\n');
-  const { execFile: own, run, dir } = requireOnOwnRepo(file);
+  fs.writeFileSync(file, 'const { execFile } = require("child_process");\nmodule.exports = { execFile, run: require("util").promisify(execFile), dir: __dirname, load: () => import("node:fs") };\n');
+  const { execFile: own, run, dir, load } = requireOnOwnRepo(file);
   assert.equal(dir, TEMP);
+  assert.equal((await load()).default, fs, 'its import() works');
   assert.equal(requireOnOwnRepo(file).run, run, 'loaded once');
   const script = ['-p', '[process.env.GIT_DIR, process.env.KEPT].join()'];
   process.env.GIT_DIR = 'elsewhere';
@@ -249,6 +255,14 @@ test('a file loaded this way gets an execFile that answers as the real one does,
     assert.equal(await new Promise((resolve, reject) => own(process.execPath, script, (err, out) => (err ? reject(err) : resolve(out)))), ',kept\n');
     assert.equal((await promisify(execFile)(process.execPath, script)).stdout, 'elsewhere,kept\n', 'the real one is as it was');
     await assert.rejects(run(path.join(TEMP, 'no-such-program')), { code: 'ENOENT' });
+    // One given by name is found on the PATH, and an error has that name.
+    assert.match((await run('git', ['--version'])).stdout, /^git version /);
+    const child = run('git', ['--version']).child;
+    assert.equal(typeof child.pid, 'number');
+    await new Promise((resolve) => child.on('close', resolve));
+    await assert.rejects(run('no-such-program', ['x']), { code: 'ENOENT', message: 'spawn no-such-program ENOENT', path: 'no-such-program' });
+    await assert.rejects(run('git', ['no-such-command']), { message: /^Command failed: git no-such-command\n/ });
+    assert.equal(await new Promise((resolve) => own('no-such-program', (err) => resolve(err.message))), 'spawn no-such-program ENOENT');
     await assert.rejects(run(process.execPath, ['-e', 'console.error("why"); process.exit(3)']), (err) => err.code === 3 && err.stderr.trim() === 'why');
   } finally {
     delete process.env.GIT_DIR;

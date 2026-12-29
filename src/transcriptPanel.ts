@@ -1,4 +1,4 @@
-import { execFile, spawn, type SpawnOptions } from 'child_process';
+import { spawn, type SpawnOptions } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import { existsSync, readFileSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
@@ -146,6 +146,7 @@ import { renderStartHooks } from './loggedHooks';
 import { renderMarkdown, renderVaultMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { PermissionDiffs } from './permissionDiff';
+import { runGit } from './programs';
 import { diffFile } from './proposedEdit';
 import { type MenuView, showFrom } from './rowPickers';
 import { AutoOnlyState, autoOnlyHolds, imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
@@ -5853,7 +5854,7 @@ function resolveQuietCommits(session: SessionInfo, insights: SessionInsights): P
   // --no-show-signature: log.showSignature would add "gpg: ..." lines and a signature check per commit.
   const args = ['log', '--all', '--no-show-signature', `--since=${since}`, `--until=${until}`, '--format=%H%x1f%s'];
   return new Promise((resolve) => {
-    execFile('git', args, { cwd, timeout: 5000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+    runGit(args, { cwd, localOnly: true, timeout: 5000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
       if (!err) {
         const wanted = new Set(insights.unresolvedCommits);
         const known = new Set(insights.commits.map((c) => c.hash));
@@ -5876,7 +5877,7 @@ const GIT_SCHEME = 'sessionsai-git';
 
 function git(args: string[], cwd: string): Promise<string | undefined> {
   return new Promise((resolve) => {
-    execFile('git', args, { cwd, timeout: 10_000, maxBuffer: 50 * 1024 * 1024 }, (err, stdout) => resolve(err ? undefined : stdout));
+    runGit(args, { cwd, timeout: 10_000, maxBuffer: 50 * 1024 * 1024 }, (err, stdout) => resolve(err ? undefined : stdout));
   });
 }
 
@@ -6203,7 +6204,7 @@ async function gitForCommit(session: SessionInfo, hash: string, args: string[], 
     return undefined;
   }
   return new Promise((resolve) => {
-    execFile('git', args, { cwd, timeout, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
+    runGit(args, { cwd, timeout, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
         vscode.window.showInformationMessage(`Could not show commit ${hash} in ${cwd}: ${(stderr || err.message).trim()}`);
         resolve(undefined);
