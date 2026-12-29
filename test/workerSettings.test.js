@@ -1465,11 +1465,12 @@ test('the warning names the keys, never a value, and says whether the turn was s
   const told = (name, stopped) => refusedNotice(refusedKeys(replies[name], PASSED).keys, '/repo/wt', '/repo', stopped);
   assert.equal(
     told('refused', true),
-    "Claude Code refused the settings passed to the Claude Code session in /repo/wt: it doesn't accept cleanupPeriodDays. None of the hooks and permission rules passed on from /repo apply there, so the turn was stopped. If you send the message again, it runs without them, unless Claude Code has restarted since then, which a change of permission mode or effort can do: the first turn after a restart is stopped again. To have them apply, first take it out of the repo's .claude settings files and end the chat.",
+    "Claude Code refused the settings passed to the Claude Code session in /repo/wt: it doesn't accept cleanupPeriodDays. None of the hooks and permission rules passed on from /repo apply there, so the turn was stopped. If you send the message again, it runs without them, unless Claude Code has restarted since then, which a change of permission mode or effort can do: the first turn after a restart is stopped again. To have them apply, first take cleanupPeriodDays out of the repo's .claude settings files and end the chat.",
   );
-  assert.match(told('hook', false), /: it doesn't accept hooks\.PreToolUse\. None of .* apply there, and the session goes on without them\. To have them apply, first take it out/);
+  assert.match(told('hook', false), /: it doesn't accept hooks\.PreToolUse\. None of .* apply there, and the session goes on without them\. To have them apply, first take hooks\.PreToolUse out of the repo's/);
   assert.match(told('notJson', true), /: it couldn't read them\. None of .* To have them apply, first check the repo's \.claude settings files and end the chat\.$/);
-  assert.match(refusedNotice(['a', 'b', 'c', 'd', 'e'], '/w', '/r', false), /doesn't accept a, b, c, d and 1 more\. .* take them out/);
+  assert.match(refusedNotice(['a', 'b', 'c', 'd', 'e'], '/w', '/r', false), /doesn't accept a, b, c, d and 1 more\. .* first take a, b, c, d and 1 more out of the repo's \.claude settings files and end the chat\.$/);
+  assert.match(refusedNotice(['a', 'b'], '/w', '/r', true), /doesn't accept a, b\. .* first take a, b out of the repo's/);
   for (const name of ['refused', 'hook', 'both', 'notJson']) {
     assert.ok(!/Expected|received|Invalid|secret/.test(told(name, true)), name);
   }
