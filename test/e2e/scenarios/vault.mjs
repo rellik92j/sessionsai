@@ -2000,12 +2000,33 @@ function timelineScenarios() {
             await put('[data-comment="9"]', 'top', 60);
             const spare = await frame.evaluate(() => document.documentElement.scrollHeight - innerHeight - window.scrollY - document.querySelector('.commits').offsetHeight);
             assert(spare < 0, `the page is long enough without its history, by ${spare} px`);
-            await stays('the last comment, with the tab hidden and shown,', '[data-comment="9"]', async () => {
+            const hideAndShow = async () => {
               await openItemFromPalette(ctx, 'SA-2');
               await itemPanel(ctx, 'SA-2');
               await openItemFromPalette(ctx, 'SA-1');
               frame = await itemPanel(ctx, 'SA-1');
               await waitFor('the changes again', async () => (await historyRows(frame)).length === 25, 15_000);
+            };
+            await stays('the last comment, with the tab hidden and shown,', '[data-comment="9"]', hideAndShow);
+
+            // What moves the text with no scrolling: an editor above the window that closes, and a section that opens.
+            await editDescription(ctx, frame, 'markdown');
+            await waitFor('the preview', () => frame.$('.desc-editor p:nth-child(42)'), 10_000);
+            await put('[data-comment="4"]', 'top', 60);
+            await ctx.page.keyboard.press('Escape');
+            await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 10_000);
+            await settle(200);
+            const moved = (await top('[data-comment="4"]')) - 60;
+            assert(Math.abs(moved) > 20, `the comment moved by only ${moved} px when the editor closed`);
+            await stays('a comment, with the tab hidden and shown after Escape in the editor,', '[data-comment="4"]', hideAndShow);
+            const title = '[data-toggle="comments"]';
+            await frame.click(title);
+            await put(title, 'top', 2);
+            await stays('the title of Comments, opened, with the tab hidden and shown,', title, async () => {
+              await frame.click(title);
+              await comments(10);
+              await settle(200);
+              await hideAndShow();
             });
           });
         } finally {

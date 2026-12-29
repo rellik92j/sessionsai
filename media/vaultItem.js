@@ -1146,6 +1146,7 @@
       focusOn(descBox());
       if (drafts.description.mode === 'markdown') requestPreview();
     }
+    notePlace();
   }
 
   /** Starts on the description once the editor it opens in is loaded, so on the text as it is then. */
@@ -1163,6 +1164,7 @@
     save();
     render();
     app.querySelector(field === 'summary' ? '[data-edit="summary"]' : '[data-edit="description"]')?.focus({ preventScroll: true });
+    if (restored) notePlace();
   }
 
   /** Before a save disables its button, which would leave the keyboard nowhere: from the button to the text it saves. */
@@ -1184,6 +1186,7 @@
     d.sent = { n: Date.now(), text: d.text };
     save();
     render();
+    notePlace();
     vscode.postMessage({ type: field === 'summary' ? 'saveSummary' : 'saveDescription', text: d.text, base: d.base, root: d.root, n: d.sent.n });
   }
 
@@ -1326,6 +1329,7 @@
       save();
       render();
       app.querySelector(`[data-toggle="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+      notePlace();
       return;
     }
     const fold = e.target.closest('[data-fold]');
@@ -1384,6 +1388,7 @@
       save();
       render();
       app.querySelector('[data-touched]')?.focus({ preventScroll: true });
+      notePlace();
       return;
     }
     const session = e.target.closest('[data-session]');
