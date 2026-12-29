@@ -50,6 +50,8 @@
     list: $list,
     row: '.row[data-key]',
     header: '.group-header',
+    within: '.start-worker',
+    around: '.row-wrap',
     // A row's group heading stays at the top, below the list's own padding.
     covered: (el) => (el.dataset.toggle ? 0 : parseFloat(getComputedStyle($list).paddingTop) + stuckHeight(el.closest('.group')?.querySelector('.group-header'))),
     // Nothing matches the filter: the box it is typed in, which stays when a match comes back.
@@ -69,6 +71,9 @@
     el.focus({ preventScroll: true });
     reveal(el);
   }
+
+  /** The row `el` is in, or is the Start a Worker of; undefined when it is neither. */
+  const rowOf = (el) => el.closest('.row-wrap')?.querySelector('.row');
 
   const isCollapsed = (key, closed) => (key in collapsed ? collapsed[key] : !!closed);
 
@@ -227,10 +232,28 @@
   });
 
   // The menu opens on a row's Start a Worker button too: the keyboard goes to the row, which it comes back to.
-  $list.addEventListener('contextmenu', (e) => e.target.closest('.row-wrap')?.querySelector('.row').focus({ preventScroll: true }));
+  $list.addEventListener('contextmenu', (e) => rowOf(e.target)?.focus({ preventScroll: true }));
+
+  // The browser moves the keyboard for Tab and Shift+Tab, and takes a row under its group's heading for one in view.
+  // Only for those keys: a click, or a redraw that gives the focus back, scrolls nothing here.
+  let tabbed = false;
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.key !== 'Tab') return;
+      tabbed = true;
+      // The focus moves before this runs, or not at all.
+      setTimeout(() => (tabbed = false));
+    },
+    true,
+  );
+  document.addEventListener('focusin', (e) => {
+    if (tabbed && $list.contains(e.target)) reveal(rowOf(e.target) ?? e.target);
+    tabbed = false;
+  });
 
   $list.addEventListener('keydown', (e) => {
-    const row = e.target.closest('.row-wrap')?.querySelector('.row');
+    const row = rowOf(e.target);
     if (row && M.openOnMac(e, row, $list)) return;
     // On a row's Start a Worker, the keys go from its row.
     const onButton = !!row && document.activeElement !== row;
