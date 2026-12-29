@@ -26,6 +26,9 @@ import { fitted, Misfit } from './workerSettingsShapes';
  *
  * A rule such as `Read(/secrets/**)` counts from the session's folder in a repo's file, but from the settings file's own
  * folder with `--settings`. So it is passed as the absolute rule for the worktree (`rooted`, SA-609).
+ *
+ * Some entries Claude Code ignores in a repo's file only while the user's or the managed settings say so. They are left out
+ * then, and when it can't be told whether they do (`LOCKS`, SA-610).
  */
 
 type Json = Record<string, unknown>;
@@ -50,6 +53,11 @@ export interface LeftOut {
   rule?: boolean;
   /** There is nothing wrong with it, but Claude Code would refuse its file. */
   withFile?: boolean;
+  /** The setting for which Claude Code ignores it in a repo's file (`LOCKS`); or, with `unsure`, why it can't be told whether there is one. */
+  because?: string;
+  unsure?: boolean;
+  /** Only this part of the key's value, such as `Edit rules`. */
+  part?: string;
 }
 
 export interface Carried {
@@ -64,10 +72,16 @@ export interface Carried {
   unrooted?: boolean;
 }
 
+/** Settings, none, or 'unknown' when they can't be told: then whatever they could make Claude Code ignore is left out. */
+export type MaybeSettings = Json | undefined | 'unknown';
+
 export interface CarryInput {
   /** The parsed files; anything that is not an object counts as none. */
   shared: unknown;
   local: unknown;
+  /** The user's own settings file, and the managed settings Claude Code says it applies: for `LOCKS`. */
+  user: MaybeSettings;
+  managed: MaybeSettings;
   /** Claude Code has the main checkout as trusted (`repoTrusted`). */
   trusted: boolean;
   /** `settings.local.json` is the user's own: git does not track it. Else Claude Code treats it as `settings.json`. */
@@ -222,6 +236,131 @@ const MARKETPLACES_ALIAS = 'additionalMarketplaces';
  * wherever they come from, so they are always passed on.)
  */
 const AFTER_TRUST_IN_TERMINAL = ['env', 'apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'gcpAuthRefresh', 'otelHeadersHelper', 'proxyAuthHelper', 'autoMemoryDirectory'];
+
+/** Whose setting turns a lock on, as the user reads it. */
+const WHOSE = { managed: 'the managed settings', user: 'your own settings', repo: "the repo's settings" };
+const NOT_TOLD = { managed: "Claude Code didn't say which managed settings apply", user: "your own settings.json couldn't be read" };
+
+/** A setting that turns a lock on: whose, what is logged of it, and whether it is on in those settings. */
+type Cause = [whose: keyof typeof WHOSE, what: string, on: (settings: Json) => boolean];
+
+interface Lock {
+  causes: readonly Cause[];
+  /** What goes from both files: it is only about the sandbox, and there Claude Code takes the user's own local file for the repo's. */
+  sandbox?: ReadonlyArray<[string, ((value: unknown, o: CarryInput) => boolean)?]>;
+  /** What goes only from a file that isn't the user's own: it counts outside the sandbox too, or is the user's to set. */
+  repos?: ReadonlyArray<[string, Keep?]>;
+  /** The tools whose allow rules go, from such a file. */
+  allow?: readonly string[];
+}
+
+/**
+ * Whether `key` is on, or with `relaxed: true` off. Claude Code reads a managed value it can't use as the strict one, and a
+ * quoted one as the boolean, so anything but the relaxed value counts. (In a user's or repo's file such a value costs the whole file.)
+ */
+const strict = (key: string, relaxed = false) => (settings: Json) => {
+  const v = at(settings, key);
+  return v !== undefined && v !== null && v !== relaxed && v !== String(relaxed);
+};
+const isOn = (key: string, ...whose: Array<keyof typeof WHOSE>) => whose.map((w): Cause => [w, `${key} is on`, w === 'managed' ? strict(key) : (s) => at(s, key) === true]);
+/** A list or an object with nothing in it: it gives nothing, so there is nothing to leave out. */
+const isEmpty = (v: unknown) => (Array.isArray(v) ? !v.length : isObject(v) && !Object.keys(v).length);
+const holds = (v: unknown) => (Array.isArray(v) || typeof v === 'string' ? !!v.length : isObject(v));
+const denies = (settings: Json, tool: RegExp) => [at(settings, 'permissions.deny')].flat().some((r) => typeof r === 'string' && tool.test(r));
+/** A repo's `false` goes when the user has `true`. */
+const unlessUsersTrue = (key: string) => (v: unknown, o: CarryInput) => v !== false || (o.user !== 'unknown' && at(o.user, key) !== true);
+
+const PORTS: ReadonlyArray<[string]> = [['sandbox.network.httpProxyPort'], ['sandbox.network.socksProxyPort']];
+const ALLOW = 'permissions.allow';
+const FOLDERS = 'permissions.additionalDirectories';
+const READ_BLOCK = 'permissions.blockReadsOutsideWorkingDirectories';
+const WRITE_BLOCK = 'permissions.blockWritesOutsideWorkingDirectories';
+
+/**
+ * The settings that make Claude Code ignore entries in a repo's files that it takes from `--settings` (SA-610), and which ones.
+ *
+ * "Run" is with Claude Code 2.1.347, 2.1.354 and 2.1.357 on Windows (docs/dev/vault-integration.md has what was seen, and
+ * scripts/check-settings-locks.mjs runs it again). "Read" is only in the docs, /sandbox-admin-config ("Limit how a repository can loosen
+ * Bash sandboxing") and /settings-reference, 2026-12-28: Windows has no Bash sandbox to run it in. Where they say Claude Code ignores
+ * "some" entries of a key, all of them go: a worker then asks or is refused more than a session in the repo.
+ */
+const LOCKS: readonly Lock[] = [
+  {
+    // Run: either cause, by `enabled` and `failIfUnavailable`. The docs also want a managed `sandbox.enabled`; the user's own was enough.
+    causes: [
+      ['managed', 'sandbox.allowUnsandboxedCommands is off', strict('sandbox.allowUnsandboxedCommands', true)],
+      ...isOn('sandbox.network.allowManagedDomainsOnly', 'managed'),
+    ],
+    sandbox: [
+      // Run.
+      ['sandbox.enabled', unlessUsersTrue('sandbox.enabled')],
+      ['sandbox.failIfUnavailable', unlessUsersTrue('sandbox.failIfUnavailable')],
+      // Read.
+      ['sandbox.excludedCommands'], ['sandbox.ignoreViolations'], ['sandbox.filesystem.allowRead'], ['sandbox.filesystem.allowWrite'],
+      ['sandbox.network.allowedDomains'], ['sandbox.network.allowUnixSockets'], ['sandbox.network.allowMachLookup'], ...PORTS,
+      ['sandbox.enableWeakerNestedSandbox', isFalse], ['sandbox.enableWeakerNetworkIsolation', isFalse],
+      ['sandbox.network.allowAllUnixSockets', isFalse], ['sandbox.network.allowLocalBinding', isFalse],
+    ],
+    // Read.
+    repos: [[FOLDERS]],
+    allow: ['Edit', 'WebFetch'],
+  },
+  {
+    // Run: `autoMemoryDirectory`, for each of the three causes. Read: the others, `autoAllowBashIfSandboxed` in /permission-modes.
+    causes: isOn(READ_BLOCK, 'managed', 'user', 'repo'),
+    sandbox: [['sandbox.filesystem.allowRead'], ['sandbox.filesystem.allowWrite']],
+    repos: [['autoMemoryDirectory'], [FOLDERS], ['sandbox.autoAllowBashIfSandboxed', isFalse]],
+    allow: ['Edit'],
+  },
+  {
+    // Read. Run: with this block alone, Claude Code still reads a repo's memory folder. By the docs it refuses writes there.
+    causes: isOn(WRITE_BLOCK, 'managed', 'user', 'repo'),
+    repos: [['autoMemoryDirectory'], [FOLDERS]],
+  },
+  {
+    // Read. Run (2.1.357 only): neither this nor a managed `denyRead` changes what `failIfUnavailable` does.
+    causes: isOn('sandbox.network.strictAllowlist', 'managed', 'user'),
+    sandbox: [['sandbox.network.allowedDomains'], ...PORTS],
+    allow: ['WebFetch'],
+  },
+  {
+    // Read.
+    causes: [
+      [
+        'managed',
+        'reading a path is denied',
+        (s) =>
+          ['filesystem.denyRead', 'filesystem.deny', 'filesystem.ask', 'credentials.files', 'credentials.preset'].some((k) => holds(at(s, `sandbox.${k}`))) || denies(s, /^\s*Read\b/),
+      ],
+    ],
+    sandbox: [['sandbox.filesystem.allowRead'], ['sandbox.filesystem.allowWrite']],
+    allow: ['Edit'],
+  },
+  {
+    // Read.
+    causes: [['managed', 'a domain is denied', (s) => holds(at(s, 'sandbox.network.deniedDomains')) || denies(s, /^\s*WebFetch\b/)]],
+    sandbox: PORTS,
+  },
+  {
+    // Read.
+    causes: [['user', 'sandbox.filesystem.ask is set', (s) => holds(at(s, 'sandbox.filesystem.ask'))]],
+    sandbox: [['sandbox.filesystem.allowRead']],
+  },
+];
+
+/**
+ * Why `lock` is on, or may be; undefined when it is off. A block in the user's own file counts even when Claude Code refuses that
+ * file, and the block with it: the user wants it. One in a repo's file that is refused doesn't (`carriedSettings`).
+ */
+function lockedBy({ causes }: Lock, o: CarryInput): Pick<LeftOut, 'because' | 'unsure'> | undefined {
+  const from = { managed: [o.managed], user: [o.user], repo: [o.shared, o.local] };
+  const on = causes.find(([whose, , test]) => from[whose].some((s) => isObject(s) && test(s)));
+  if (on) {
+    return { because: `${on[1]} in ${WHOSE[on[0]]}` };
+  }
+  const whose = (['managed', 'user'] as const).find((w) => o[w] === 'unknown' && causes.some(([c]) => c === w));
+  return whose && { because: NOT_TOLD[whose], unsure: true };
+}
 
 /** Every key a repo's file can set, at least in part. Each has a shape in workerSettingsShapes.ts. */
 export const KNOWN: ReadonlySet<string> = new Set([
@@ -545,22 +684,22 @@ function changed(settings: Json, dotted: string[], change: (value: unknown) => u
  */
 function filtered(file: SettingsFileName, input: Json, own: boolean, o: CarryInput, leftOut: LeftOut[]): { fits: Json; out: Json } {
   let out = input;
-  const gone = (key: string, untilTrusted = false, asBlock = false) => {
-    if (!leftOut.some((l) => l.file === file && l.key === key && !l.unknown && !l.wrongType)) {
-      leftOut.push({ file, key, ...(untilTrusted ? { untilTrusted } : {}), ...(asBlock ? { asBlock } : {}) });
+  const gone = (key: string, untilTrusted = false, asBlock = false, lock: Pick<LeftOut, 'because' | 'unsure' | 'part'> = {}) => {
+    if (!leftOut.some((l) => l.file === file && l.key === key && !l.unknown && !l.wrongType && l.because === lock.because && l.part === lock.part)) {
+      leftOut.push({ file, key, ...(untilTrusted ? { untilTrusted } : {}), ...(asBlock ? { asBlock } : {}), ...lock });
     }
   };
-  const drop = (key: string, keep?: Keep, untilTrusted = false) => {
-    out = without(out, key.split('.'), keep, () => gone(key, untilTrusted));
+  const drop = (key: string, keep?: Keep, untilTrusted = false, lock?: ReturnType<typeof lockedBy>) => {
+    out = without(out, key.split('.'), keep, () => gone(key, untilTrusted, false, lock));
   };
   /** Keeps the entries of the list at `key` that `keep` allows. */
-  const entries = (key: string, keep: Keep) => {
+  const entries = (key: string, keep: Keep, lock?: Pick<LeftOut, 'because' | 'unsure' | 'part'>) => {
     out = changed(out, key.split('.'), (v) => {
       const kept = Array.isArray(v) ? v.filter(keep) : v;
       if (!Array.isArray(v) || (kept as unknown[]).length === v.length) {
         return v;
       }
-      gone(key);
+      gone(key, false, false, lock);
       return kept;
     });
   };
@@ -599,15 +738,34 @@ function filtered(file: SettingsFileName, input: Json, own: boolean, o: CarryInp
     // `--settings` can make Claude Code fetch a plugin the user never installed; a repo's file cannot.
     names('enabledPlugins', (_, v) => v === false, false);
   }
+  /** Leaves out what the locks take that are on, or with `unsure` the ones that may be. */
+  const locked = (unsure: boolean) => {
+    for (const lock of LOCKS) {
+      const why = lockedBy(lock, o);
+      if (why && !!why.unsure === unsure) {
+        lock.sandbox?.forEach(([key, keep]) => drop(key, (v) => isEmpty(v) || !!keep?.(v, o), false, why));
+        if (!own) {
+          lock.repos?.forEach(([key, keep]) => drop(key, (v) => isEmpty(v) || !!keep?.(v), false, why));
+          lock.allow?.forEach((tool) => {
+            const its = new RegExp(`^\\s*${tool}\\b`);
+            entries(ALLOW, (r) => typeof r !== 'string' || !its.test(r), { ...why, part: `${tool} rules` });
+          });
+        }
+      }
+    }
+  };
+  // Before the ones that wait for trust, which would not bring these back. After those, the ones that only may be on.
+  locked(false);
   if (!o.trusted) {
-    AFTER_TRUST_ANY.forEach((key) => drop(key, undefined, true));
+    AFTER_TRUST_ANY.forEach((key) => drop(key, isEmpty, true));
     if (!own) {
-      AFTER_TRUST.forEach(([key, keep]) => drop(key, keep, true));
+      AFTER_TRUST.forEach(([key, keep]) => drop(key, (v) => isEmpty(v) || !!keep?.(v), true));
       if (o.terminal) {
-        AFTER_TRUST_IN_TERMINAL.forEach((key) => drop(key, undefined, true));
+        AFTER_TRUST_IN_TERMINAL.forEach((key) => drop(key, isEmpty, true));
       }
     }
   }
+  locked(true);
   names('env', envKept, true);
   out = changed(out, [MARKETPLACES], (all) => {
     let lost = false;
@@ -742,21 +900,26 @@ export function overreach(passed: Json, local: Json | undefined, localMode: unkn
   const keys = new Set<string>();
   withoutProto(passed, () => keys.add(PROTO));
   const lost = (own: boolean) => {
-    const out: LeftOut[] = [];
-    filtered('settings.json', passed, own, o, out);
-    return out.map((l) => l.key);
+    const leftOut: LeftOut[] = [];
+    const { out } = filtered('settings.json', passed, own, o, leftOut);
+    return { keys: leftOut.map((l) => l.key), out };
   };
   // What neither file can give.
-  const never = lost(true);
+  const never = lost(true).keys;
   never.forEach((k) => keys.add(k));
   // What only the user's own file can give: it has to be that file's value, with nothing added.
   const own = o.localIsOwn ? local : undefined;
-  for (const key of lost(false).filter((k) => !never.includes(k))) {
+  const repos = lost(false);
+  const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+  for (const key of repos.keys.filter((k) => !never.includes(k))) {
     const [value, theirs] = [at(passed, key), at(own, key)];
     const same =
       key === 'enabledPlugins' && isObject(value)
         ? Object.keys(value).every((n) => value[n] === false || (isObject(theirs) && Object.hasOwn(theirs, n) && isDeepStrictEqual(value[n], theirs[n])))
-        : isDeepStrictEqual(value, theirs);
+        : key === ALLOW
+          ? // The repo's file may give some of them: only the others have to be the user's.
+            list(value).every((r) => list(at(repos.out, key)).includes(r) || list(theirs).includes(r))
+          : isDeepStrictEqual(value, theirs);
     if (!same) {
       keys.add(key);
     }
@@ -809,7 +972,7 @@ function missing(all: Json, part: Json | undefined, prefix = ''): string[] {
  */
 export function carriedSettings(o: CarryInput): Carried {
   let unrooted = false;
-  const read = (file: SettingsFileName, v: unknown, own: boolean) => {
+  const read = (file: SettingsFileName, v: unknown, own: boolean, rules: CarryInput) => {
     const leftOut: LeftOut[] = [];
     if (!isObject(v)) {
       return { leftOut };
@@ -828,7 +991,7 @@ export function carriedSettings(o: CarryInput): Carried {
       plain = { [MARKETPLACES]: marketplaces, ...others };
     }
     // Before the merge, so that every step after it, the last check too, has the rules as they are passed.
-    const as = filtered(file, plain, own, o, leftOut);
+    const as = filtered(file, plain, own, rules, leftOut);
     const fits = rooted(as.fits, o, () => undefined);
     const out = rooted(as.out, o, () => (unrooted = true));
     const refused = leftOut.some((l) => l.wrongType === 'file');
@@ -841,8 +1004,11 @@ export function carriedSettings(o: CarryInput): Carried {
     leftOut.push(...missing(out, kept).map((key) => ({ file, key, withFile: true })));
     return { leftOut, fits, out: kept, refused };
   };
-  const sharedFile = read('settings.json', o.shared, false);
-  const localFile = read('settings.local.json', o.local, o.localIsOwn);
+  // A block in a file Claude Code refuses is off there too (run), so it locks nothing. What it refuses doesn't depend on the locks.
+  const counts = (file: SettingsFileName, v: unknown, own: boolean) => (read(file, v, own, o).refused ? undefined : v);
+  const rules = { ...o, shared: counts('settings.json', o.shared, false), local: counts('settings.local.json', o.local, o.localIsOwn) };
+  const sharedFile = read('settings.json', o.shared, false, rules);
+  const localFile = read('settings.local.json', o.local, o.localIsOwn, rules);
   const leftOut = [...sharedFile.leftOut, ...localFile.leftOut];
   let shared = sharedFile.out;
   const local = localFile.out;
@@ -856,7 +1022,7 @@ export function carriedSettings(o: CarryInput): Carried {
   shared &&= changed(shared, [MARKETPLACES], (v) => (isObject(v) && Object.keys(v).some((n) => Object.hasOwn(theirs, n)) ? Object.fromEntries(Object.entries(v).filter(([n]) => !Object.hasOwn(theirs, n))) : v));
   const asPassed = (v: Json | undefined) => v && (JSON.parse(JSON.stringify(v)) as Json);
   const passed = asPassed(withLowestCaps(mergeSettings(shared, local), [shared, local]));
-  const stopped = passed ? overreach(passed, asPassed(local), localMode, o) : [];
+  const stopped = passed ? overreach(passed, asPassed(local), localMode, rules) : [];
   if (!stopped.length) {
     return { settings: passed, leftOut, ...(unrooted ? { unrooted } : {}) };
   }
@@ -875,6 +1041,12 @@ export function carriedSettings(o: CarryInput): Carried {
   fitted(passed ?? {}, wrong);
   const rest = asPassed(joined(a, b));
   return { settings: rest && fitted(rest, wrong), leftOut, stopped: [...found], wrongTypes: [...wrongTypes], ...(unrooted ? { unrooted } : {}) };
+}
+
+/** Whether what is passed on depends on the managed settings, so that a start has to know them. */
+export function needsManaged(o: Omit<CarryInput, 'managed'>): boolean {
+  const [none, unknown] = ([undefined, 'unknown'] as const).map((managed) => carriedSettings({ ...o, managed }).settings);
+  return !isDeepStrictEqual(none, unknown);
 }
 
 /** Two files' `restrictions` as one: every list of both. Not `mergeSettings`, whose result the last check just refused. */
@@ -900,6 +1072,8 @@ export function leftOutLine(leftOut: readonly LeftOut[]): string {
       l.unknown && 'not known to SessionsAI',
       l.wrongType && `wrong type${l.wrongType === 'file' ? ', for which Claude Code refuses the file' : ''}`,
       l.withFile && 'left out with the refused file',
+      l.part,
+      l.because && (l.unsure ? l.because : `ignored in a repo's file while ${l.because}`),
     ].filter(Boolean);
   return leftOut.map((l) => `${l.key} (${[l.file, ...why(l)].join(', ')})`).join(', ');
 }
@@ -954,7 +1128,7 @@ export function refusedKeys(response: unknown, file: string): { keys: string[]; 
  */
 export function refusedNotice(keys: readonly string[], worktree: string, repo: string, stopped: boolean): string {
   const [why, fix] = keys.length
-    ? [`it doesn't accept ${some(keys)}`, `take ${keys.length === 1 ? 'it' : 'them'} out of the repo's .claude settings files`]
+    ? [`it doesn't accept ${some(keys)}`, `take ${some(keys)} out of the repo's .claude settings files`]
     : ["it couldn't read them", "check the repo's .claude settings files"];
   const now = stopped ? 'so the turn was stopped. If you send the message again, it runs without them, unless Claude Code has restarted since then, which a change of permission mode or effort can do: the first turn after a restart is stopped again.' : 'and the session goes on without them.';
   return `Claude Code refused the settings passed to the Claude Code session in ${worktree}: ${why}. None of the hooks and permission rules passed on from ${repo} apply there, ${now} To have them apply, first ${fix} and end the chat.`;
@@ -980,7 +1154,8 @@ export function leftOutNotice({ leftOut, stopped, wrongTypes = [] }: Pick<Carrie
       parts.push(`Claude Code doesn't accept ${wrong} in ${path.join(repo, '.claude', file)}, so only that file's ${other}rules, hooks and blocked paths were passed on.`);
     }
   }
-  const seen = leftOut.filter((l) => !l.unknown && !l.wrongType && !refused.has(l.file) && NOTICED.test(l.key));
+  const theirs = leftOut.filter((l) => !l.unknown && !l.wrongType && !refused.has(l.file));
+  const seen = theirs.filter((l) => !l.because && NOTICED.test(l.key));
   const keys = (list: readonly LeftOut[]) => [...new Set(list.map((l) => l.key))];
   const untrusted = keys(seen.filter((l) => l.untilTrusted));
   const never = keys(seen.filter((l) => !l.untilTrusted));
@@ -989,6 +1164,12 @@ export function leftOutNotice({ leftOut, stopped, wrongTypes = [] }: Pick<Carrie
   }
   if (never.length) {
     parts.push(`Left out, since Claude Code doesn't take ${never.length === 1 ? 'it' : 'them'} from a repo's settings files: ${some(never)}.`);
+  }
+  // A sandbox entry gone is a command refused, or one more question: all of these are noticed.
+  for (const because of new Set(theirs.flatMap((l) => l.because ?? []))) {
+    const those = theirs.filter((l) => l.because === because);
+    const names = [...new Set(those.map((l) => (l.part ? `${l.key} (${l.part})` : l.key)))];
+    parts.push(`Left out, since ${those[0].unsure ? because : `Claude Code ignores ${names.length === 1 ? 'it' : 'them'} in a repo's settings files while ${because}`}: ${some(names)}.`);
   }
   return parts.length ? parts.join(' ') : undefined;
 }

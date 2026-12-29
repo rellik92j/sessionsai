@@ -242,6 +242,9 @@ ${cwd}\
     realFolder: (p) => (opts.realFolder ? opts.realFolder(p) : p),
     trusted: () => (typeof opts.trusted === 'function' ? opts.trusted() : (opts.trusted ?? true)),
     git: runGit,
+    userFile: () => '/no/user/settings.json',
+    askManaged: async () => true,
+    managed: () => null,
     log: (line) => void (calls.log = [...(calls.log ?? []), line]),
     warn: (m) => void calls.warn.push(m),
   });

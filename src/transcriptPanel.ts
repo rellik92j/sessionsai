@@ -4139,31 +4139,39 @@ export class TranscriptPanels {
     if (wanted.size && !tab.disposed) {
       const stamp = this.defaultsStamp();
       for (const model of wanted) {
-        if (this.defaultsProber.busy(model)) {
-          continue;
-        }
-        const tierText = (): string => {
-          const tier = this.managedTier();
-          return tier === undefined ? '(the files)' : JSON.stringify(tier);
-        };
-        const managedBefore = model === undefined ? tierText() : undefined;
-        void this.defaultsProber.probe(model, stamp)?.then((r) => {
-          if (r.ok) {
-            // SA-192: Claude Code said which managed settings it applies, and that changed what the tabs read.
-            const managedMoved = managedBefore !== undefined && tierText() !== managedBefore;
-            for (const t of this.tabs()) {
-              if (!t.disposed && !t.run && isClaude(t.session)) {
-                if (managedMoved) {
-                  this.rereadDefaults(t, true);
-                }
-                this.postChatState(t);
-              }
-            }
-          }
-        });
+        void this.probeDefaults(model, stamp);
       }
     }
     return shownDefaults(tab, (model) => this.defaultsProber.answer(model));
+  }
+
+  /**
+   * Asks Claude Code what it applies for `model`, when that is worth asking (DefaultsProber.probe), and draws every tab again
+   * once it answers: a tab drawn meanwhile starts no question of its own. With one under way, only waits for it.
+   */
+  private async probeDefaults(model: string | undefined, stamp: string): Promise<void> {
+    if (this.defaultsProber.busy(model)) {
+      await this.defaultsProber.probe(model, stamp);
+      return;
+    }
+    const tierText = (): string => {
+      const tier = this.managedTier();
+      return tier === undefined ? '(the files)' : JSON.stringify(tier);
+    };
+    const managedBefore = model === undefined ? tierText() : undefined;
+    const r = await this.defaultsProber.probe(model, stamp);
+    if (r?.ok) {
+      // SA-192: Claude Code said which managed settings it applies, and that changed what the tabs read.
+      const managedMoved = managedBefore !== undefined && tierText() !== managedBefore;
+      for (const t of this.tabs()) {
+        if (!t.disposed && !t.run && isClaude(t.session)) {
+          if (managedMoved) {
+            this.rereadDefaults(t, true);
+          }
+          this.postChatState(t);
+        }
+      }
+    }
   }
 
   /**
@@ -4174,6 +4182,13 @@ export class TranscriptPanels {
    */
   managedTier(): ManagedSettings | null | undefined {
     return this.defaultsProber.managed(undefined, this.defaultsStamp());
+  }
+
+  /** Asks Claude Code for managedTier, unless a fresh answer is there (SA-610). Resolves to whether there is one. */
+  async askManagedTier(): Promise<boolean> {
+    const stamp = this.defaultsStamp();
+    await this.probeDefaults(undefined, stamp);
+    return this.defaultsProber.managed(undefined, stamp, true) !== undefined;
   }
 
   /**
