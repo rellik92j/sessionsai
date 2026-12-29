@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { stopStandInsAndRemove, waitFor, writeSession, relocate, activateWithSidebar } = require('./helpers/activation');
+const { stopStandInsAndRemove, waitFor, wholeLines, writeSession, relocate, activateWithSidebar } = require('./helpers/activation');
 
 test('subagent runs render as their own collapsible speakers in the transcript', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-subagents-'));
@@ -416,7 +416,7 @@ setInterval(() => {}, 1000);
     };
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
     const panel = state.panels[0];
-    const files = () => (fs.existsSync(got) ? fs.readFileSync(got, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []).filter((r) => /^rewind_/.test(r.subtype));
+    const files = () => wholeLines(got).map((l) => JSON.parse(l)).filter((r) => /^rewind_/.test(r.subtype));
     const buttonOf = (text) => {
       const m = new RegExp(`<div class="msg-meta">(?:(?!</div>)[\\s\\S])*?data-rewind="([^"]*)" data-mid-turn="1"(?: data-turn-prompt="([^"]*)")?(?:(?!</div>)[\\s\\S])*</div><div class="bubble">(?:(?!</div>)[\\s\\S])*${text}`).exec(panel.webview.html);
       assert.ok(m, `no mid-turn Rewind button on "${text}"`);

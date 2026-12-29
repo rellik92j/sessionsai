@@ -299,7 +299,8 @@ test('against the stand-in claude: the model and its own level come back, and no
     const r = await prober.probe('opus');
     assert.equal(r.ok, true, r.error);
     assert.deepEqual(r.applied, { model: 'claude-opus-stand-in', effort: 'medium' });
-    const seen = () => fs.readFileSync(eventsFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).event);
+    // Without a line the stand-in has not ended yet: this is read while it writes (SA-638).
+    const seen = () => fs.readFileSync(eventsFile, 'utf8').split('\n').slice(0, -1).map((l) => JSON.parse(l).event);
     for (let i = 0; i < 100 && !seen().includes('defaults-probe-exit'); i++) await new Promise((res) => setTimeout(res, 50));
     assert.deepEqual(seen(), ['defaults-probe-start', 'defaults-probe-asked', 'defaults-probe-exit']);
     // No session: nothing new under the config folder (no projects folder, so no log), and the probe's folder is gone.
