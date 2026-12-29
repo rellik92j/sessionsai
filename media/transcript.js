@@ -404,15 +404,22 @@
     let chosenMode = null;
     let sending = false;
     /**
-     * While a send waits to be taken (`sent` or `sendFailed`): what it took from the box, the text as sent and the image
-     * objects, and where it went (`target`). The box keeps both until then, and is emptied of them only if they are
-     * still what it holds (SA-265). `lifted` is set when the page itself put text in the box meanwhile (a restore, Quote
-     * in reply): the sent text left the box then, and a `sendFailed` puts it back, before (`start`) or after (`end`)
-     * what the box holds (SA-275).
+     * While a send waits to be taken (`sent` or `sendFailed`): the message, as `takeMessage` made it from the box. The box
+     * keeps its text and images until then, and is emptied of them only if they are still what it holds (SA-265).
+     * `lifted` is set when the sent text left the box meanwhile, as the page itself put text in it (a restore, Quote in
+     * reply; SA-275) or a message was queued behind it: a `sendFailed` puts it back, before (`start`) or after (`end`)
+     * what the box holds. `imagesOut` says its images left the box too, `contextOut` that the box's context chip is no
+     * longer the one it went with, and `inside` is the queued message that starts with its text, if one does.
      */
     let pending = null;
-    /** Enter (or Send) pressed on new text while a send was pending: it goes once that send is taken. */
-    let queued = null;
+    /**
+     * Enter (or Send) pressed on new text while a send was pending: the messages, as they were then (SA-703). They leave
+     * the box for bubbles of their own (renderUnsent), and go one by one, each once the one before it is taken.
+     */
+    let waiting = [];
+    let waitingSeq = 0;
+    /** The text of a send that was pending when this page took the place of an earlier one: the draft still has it. */
+    let early = null;
     /** Enter (or Send) pressed on new text while a send to another tool was pending: not sent, and the note says so. */
     let held = false;
 
@@ -434,14 +441,13 @@
      * message with an `@` mention: Claude Code reads a mention only in a message of text alone, and the context makes it
      * a list of blocks (docs/dev/claude-stream-json.md section 22).
      */
-    const contextHeld = () => {
-      const text = input.value.trim();
+    const contextHeld = (text = input.value.trim()) => {
       if (text.startsWith('/')) return 'Not sent with a slash command.';
       if (/(^|\s)@("[^"\n]+"|[^\s"]+)/.test(text)) return 'Not sent with an @ mention: Claude Code reads the mentioned file only in a message of text alone.';
       return '';
     };
     /** The context goes with a Chat here message now: shown, not dismissed, and not held back by what was typed. */
-    const contextSent = () => contextShown() && !contextHeld();
+    const contextSent = (text) => contextShown() && !contextHeld(text);
     function renderContext() {
       if (!contextBox) return;
       const show = contextShown();
@@ -1686,8 +1692,15 @@
         const card = b?.closest('.chat-ask.active');
         if (card && !(e.detail > 1 && b.dataset.ask === 'submit' && askOne() && card.matches('.ask-many'))) askSend(card, b.dataset.ask);
       });
-      chatStop.addEventListener('click', () => vscode.postMessage({ command: 'chatStop' }));
-      chatEnd.addEventListener('click', () => vscode.postMessage({ command: 'chatEnd' }));
+      // Messages still waiting in the page come back to the box, as the extension's own queue does on both.
+      chatStop.addEventListener('click', () => {
+        takeBack(waiting);
+        vscode.postMessage({ command: 'chatStop' });
+      });
+      chatEnd.addEventListener('click', () => {
+        takeBack(waiting);
+        vscode.postMessage({ command: 'chatEnd' });
+      });
       chatRemote?.addEventListener('click', () => {
         const r = (chatStatus && chatStatus.remote) || { state: 'off' };
         vscode.postMessage({ command: 'chatRemote', on: r.state === 'off' });
@@ -1728,15 +1741,20 @@
       input.style.height = 'auto';
       input.style.height = `${input.scrollHeight}px`;
       sendBtn.disabled =
-        (sending && (!!queued || unchanged())) ||
-        (!input.value.trim() && !images.length) ||
+        (sending && unchanged()) ||
+        (!input.value.trim() && !newImages().length) ||
         // A rewind under way (SA-324): a message now would land on the branch it leaves. The box keeps the text.
         (target === 'here' && !!(chatStatus && chatStatus.rewinding));
     }
 
+    /** The box still holds the text of the pending send, and no other. */
+    const holdsPending = () => !!pending && !pending.lifted && input.value.trim() === pending.text;
+    /** The images in the box that are not on their way with the pending send. */
+    const newImages = () => (pending ? images.filter((im) => !pending.images.includes(im)) : images);
+
     /** The box holds just what the pending send took from it: nothing typed or added since. */
     function unchanged() {
-      return !!pending && !pending.lifted && input.value.trim() === pending.text && images.every((im) => pending.images.includes(im));
+      return holdsPending() && !newImages().length;
     }
 
     /**
@@ -1746,9 +1764,125 @@
      * since is the person's and stays. `where` is where a `sendFailed` puts it back: `start` or `end` of the box.
      */
     function liftPending(where) {
-      if (!pending || pending.lifted || !pending.text || input.value.trim() !== pending.text) return;
+      if (!pending || !pending.text || !holdsPending()) return;
       input.value = '';
       pending.lifted = where;
+    }
+
+    /**
+     * What the box would hold if nothing on its way or waiting went: the pending send's text (unless the box or a waiting
+     * message still starts with it), the waiting messages, then the draft. A refused send leaves the box so, and it is
+     * what the tab's saved state keeps, so a page drawn anew during the wait loses no text.
+     */
+    function allText() {
+      const p = pending;
+      const box = input.value;
+      const has = !p || !p.text || (p.lifted ? !!p.inside && (waiting.includes(p.inside) || box.includes(p.text)) : box.trim().startsWith(p.text));
+      if (has && !waiting.length) return box;
+      const rest = [...waiting.map((m) => m.text), box.replace(/\s+$/, '')];
+      const all = has ? rest : p.lifted === 'end' ? [...rest, p.text] : [p.text, ...rest];
+      return all.filter((t) => t.trim()).join('\n\n');
+    }
+
+    /** What the note says while messages wait behind the pending send; '' when none does. */
+    const waitingNote = () =>
+      waiting.length > 1
+        ? `${waiting.length} messages queued. They send in order once the message before them is taken.`
+        : waiting.length
+          ? 'Queued. Sends once the message before it is taken.'
+          : '';
+
+    /**
+     * The messages waiting in the page, as bubbles below the chat's pending part, with the pill, Edit and Remove that a
+     * message queued behind a turn has (renderLive in src/chatView.ts). They are in a section of their own, since the
+     * extension draws #chat-live whole. One that has gone to the extension keeps its bubble until it is taken, without
+     * the buttons: it cannot be taken back then.
+     */
+    let unsentBox = null;
+    function renderUnsent() {
+      const list = pending && pending.queued ? [pending, ...waiting] : waiting;
+      if (!chatLive || (!unsentBox && !list.length)) return;
+      if (!unsentBox) {
+        unsentBox = document.createElement('section');
+        unsentBox.id = 'chat-unsent';
+        unsentBox.className = 'chat-live';
+        unsentBox.setAttribute('aria-label', 'Messages waiting to be sent');
+        unsentBox.setAttribute('aria-live', 'polite');
+        chatLive.after(unsentBox);
+        unsentBox.addEventListener('click', (e) => {
+          const b = e.target.closest('button[data-unsent]');
+          const m = b && waiting.find((x) => x.id === Number(b.dataset.id));
+          if (!m) return;
+          if (b.dataset.unsent === 'edit') takeBack([m]);
+          else {
+            waiting = waiting.filter((x) => x !== m);
+            waitingChanged();
+          }
+          input.focus();
+        });
+      }
+      const following = followsEnd();
+      // The keyboard on one of the buttons: they are all drawn anew, and it would fall to the page's body.
+      const f = document.activeElement;
+      const had = f && unsentBox.contains(f) ? f.dataset : null;
+      unsentBox.innerHTML = list
+        .map((m) => {
+          const n = m.images.length;
+          const buttons =
+            m === pending
+              ? ''
+              : `<span class="queued-actions"><button class="icon-btn" data-unsent="edit" data-id="${m.id}" title="Edit: back to the message box, out of the queue" aria-label="Edit queued message"><i class="codicon codicon-edit"></i></button>` +
+                `<button class="icon-btn" data-unsent="remove" data-id="${m.id}" title="Remove from the queue" aria-label="Remove queued message"><i class="codicon codicon-trash"></i></button></span>`;
+          return (
+            `<div class="msg user chat-pending queued"><div class="msg-meta"><span class="pill" title="Sent once the message before it is taken"><i class="codicon codicon-history"></i>queued</span>${buttons}You</div>` +
+            `<div class="bubble">${m.text ? `<div class="unsent-text">${esc(m.text)}</div>` : ''}` +
+            (n ? `<div class="chat-images"><i class="codicon codicon-file-media"></i>${n === 1 ? '1 image' : `${n} images`}</div>` : '') +
+            (m.contextLabel
+              ? `<div class="prompt-context"><span class="prompt-context-chip" title="Sent with the message: the open file, and the selected lines if any"><i class="codicon codicon-file-code" aria-hidden="true"></i><span>${esc(m.contextLabel)}</span></span></div>`
+              : '') +
+            '</div></div>'
+          );
+        })
+        .join('');
+      if (had) {
+        unsentBox.querySelector(`button[data-unsent="${had.unsent}"][data-id="${had.id}"]`)?.focus({ preventScroll: true });
+        keepKeyboardInChat();
+      }
+      if (following) followToEnd();
+    }
+
+    /** `waiting` or the box changed with no input event: the bubbles, the menus, the saved draft and the note follow. */
+    function waitingChanged() {
+      renderUnsent();
+      renderContext();
+      renderSlash();
+      renderMention();
+      saveDraft();
+      if (!held) note(waitingNote());
+      renderImages();
+    }
+
+    /**
+     * Messages come back to the box: a context chip taken off for any of them, or for the draft, stays off, so no file
+     * lines go that the person took off. A file or selection that changed since has a new number, and its chip shows.
+     */
+    function keepDismissed(list) {
+      const off = [dismissedCtx, ...list.map((m) => m.dismissed)];
+      dismissedCtx = editorCtx && off.includes(editorCtx.id) ? editorCtx.id : Math.max(...off);
+    }
+
+    /** Puts waiting messages back in the box, before what it holds, with their images (Edit, Stop, End chat). */
+    function takeBack(list) {
+      if (!list.length) return;
+      const texts = list.map((m) => m.text).filter(Boolean);
+      if (texts.length) {
+        liftPending('start');
+        input.value = [...texts, ...(input.value.trim() ? [input.value] : [])].join('\n\n');
+      }
+      images = [...list.flatMap((m) => m.images), ...images];
+      waiting = waiting.filter((m) => !list.includes(m));
+      keepDismissed(list);
+      waitingChanged();
     }
 
     // ---------- images pasted or dropped into the box ----------
@@ -1886,67 +2020,117 @@
     }
 
     function saveDraft() {
-      if (input.value) drafts[key] = input.value;
+      const text = allText();
+      if (text) drafts[key] = text;
       else delete drafts[key];
       saved.drafts = drafts;
+      // The part of the draft that is on its way: a page drawn anew takes it out once it hears `sent`.
+      const going = pending ? pending.text : early;
+      if (going) saved.onItsWay = { key, text: going };
+      else delete saved.onItsWay;
       vscode.setState({ ...saved });
     }
 
+    /**
+     * A message made of `text` and `imgs`, with all that goes with it as it is now but the permission mode (dispatch);
+     * `post` is what the extension gets.
+     */
+    function takeMessage(text, imgs, pickModel) {
+      const m = { text, images: imgs.slice(), target, dismissed: dismissedCtx };
+      if (target !== 'here') {
+        m.post = { command: 'send', text, target, mode: mode(), pickModel: !!pickModel };
+        return m;
+      }
+      // The editor context goes by the number of the snapshot its chip shows, so it is the one seen (SA-345). A slash
+      // command or an @ mention takes none (contextHeld); the extension checks that again.
+      const context = contextSent(text);
+      if (context) m.contextLabel = editorCtx.label;
+      m.post = {
+        command: 'chatSend',
+        text,
+        images: imgs.length ? imgs.map((im) => ({ mediaType: im.mediaType, data: im.data })) : undefined,
+        context: context ? editorCtx.id : undefined,
+      };
+      return m;
+    }
+
+    /** Hands a message to the extension; `sent` or `sendFailed` answers it. */
+    function dispatch(m) {
+      sending = true;
+      pending = m;
+      early = null;
+      if (m.post.command === 'chatSend') {
+        // The mode the picker shows now, not at Enter: it can have changed while the message waited, by a pick or as the
+        // session went on elsewhere, and an older one would count as a new pick and switch the tab back (SA-703).
+        m.post.permissionMode = modePick ? modePick.value : undefined;
+        m.post.modeSeq = pendingMode ? pendingMode.seq : (chatStatus && chatStatus.modeSeq) || 0;
+      }
+      vscode.postMessage(m.post);
+    }
+
     function send(pickModel) {
-      const text = input.value.trim();
-      if (!text && !images.length) return;
-      if (images.length && target !== 'here') {
+      // While a send is pending the box can still hold what it took: that is on its way, and is not sent again.
+      const text = holdsPending() ? '' : input.value.trim();
+      const imgs = newImages();
+      if (!text && !imgs.length) {
+        setMenu(false);
+        return;
+      }
+      if (imgs.length && target !== 'here') {
         note('Images go only with Chat here. Remove them, or pick Chat here in the ⌃ menu next to Send.');
         return;
       }
       // Messages taken back unsent can bring more back to the box than one message takes.
       const max = chat && chat.images ? chat.images.max : 0;
-      if (images.length > max) {
-        note(`A message can take up to ${max} images. Remove ${images.length - max} to send.`);
+      if (imgs.length > max) {
+        note(`A message can take up to ${max} images. Remove ${imgs.length - max} to send.`);
         return;
       }
       const maxTotal = chat && chat.images ? chat.images.maxTotalBytes : 0;
-      if (images.length && imageBytes() > maxTotal) {
-        note(`This message's images come to ${mb(imageBytes())}; one message takes up to ${mb(maxTotal)}. Remove some to send.`);
+      const bytes = imgs.reduce((n, im) => n + im.size, 0);
+      if (imgs.length && bytes > maxTotal) {
+        note(`This message's images come to ${mb(bytes)}; one message takes up to ${mb(maxTotal)}. Remove some to send.`);
         return;
       }
       if (sending) {
         // The send before is not taken yet. Enter again on the same text does nothing (it is on its way); new text waits
         // its turn and goes once that one is taken, so a quick follow-up is neither dropped nor wiped (SA-265).
-        if (pending && pending.target !== 'here' && !unchanged()) {
+        const before = waiting.at(-1) || pending;
+        if (before && before.target !== 'here') {
           // Except behind a send to another tool: that one usually closes this tab once it has gone
           // (closeTranscriptOnResume), which would drop a queued message, and with the tab kept the queued one would
           // start a second hand-off. So new text stays in the box, unsent, and the note promises nothing (SA-275).
-          const to = cfg.targets.find((t) => t.id === pending.target);
+          const to = cfg.targets.find((t) => t.id === before.target);
           held = true;
           note(`Not sent, as the message before it is still on its way${to ? ` to ${to.label}` : ''}. This tab may close once it has gone.`);
-        } else if (!queued && !unchanged()) {
-          queued = { pickModel: !!pickModel };
-          note('Sends once the message before it is taken.');
+          setMenu(false);
+          grow();
+          return;
         }
+        // It goes as it is now, and leaves the box to what is typed next (SA-703).
+        const m = takeMessage(text, imgs, pickModel);
+        m.id = ++waitingSeq;
+        waiting.push(m);
+        if (text) {
+          if (pending && !pending.lifted) {
+            if (pending.text && text.startsWith(pending.text)) pending.inside = m;
+            pending.lifted = 'start';
+          }
+          if (pending) pending.imagesOut = true;
+          input.value = '';
+          images = [];
+        } else images = images.filter((im) => !imgs.includes(im));
+        // A chip dismissed for that message shows again for the next one.
+        dismissedCtx = 0;
+        if (pending) pending.contextOut = true;
         setMenu(false);
-        grow();
+        waitingChanged();
         return;
       }
-      sending = true;
-      pending = { text, images: images.slice(), target };
+      dispatch(takeMessage(text, imgs, pickModel));
       sendBtn.disabled = true;
       setMenu(false);
-      if (target === 'here') {
-        const sent = images.length ? images.map((im) => ({ mediaType: im.mediaType, data: im.data })) : undefined;
-        // The editor context goes by the number of the snapshot its chip shows, so it is the one seen (SA-345). A slash
-        // command or an @ mention takes none (contextHeld); the extension checks that again.
-        vscode.postMessage({
-          command: 'chatSend',
-          text,
-          images: sent,
-          context: contextSent() ? editorCtx.id : undefined,
-          permissionMode: modePick ? modePick.value : undefined,
-          modeSeq: pendingMode ? pendingMode.seq : (chatStatus && chatStatus.modeSeq) || 0,
-        });
-        return;
-      }
-      vscode.postMessage({ command: 'send', text, target, mode: mode(), pickModel: !!pickModel });
+      saveDraft();
     }
 
     function renderMenu() {
@@ -2423,44 +2607,49 @@
         // What was sent leaves the box. Anything typed or added while it waited to be taken stays (SA-265). Text the
         // page put in meanwhile is all that is left once the sent text has been lifted out (SA-275).
         const took = pending;
-        if (!took || (!took.lifted && input.value.trim() === took.text)) input.value = '';
-        images = took ? images.filter((im) => !took.images.includes(im)) : [];
+        if (took) {
+          if (holdsPending()) input.value = '';
+          images = newImages();
+          // A chip dismissed for that message shows again for the next one; one dismissed since stays so.
+          if (!took.contextOut && dismissedCtx === took.dismissed) dismissedCtx = 0;
+        } else if (early) {
+          // Sent from the page this one took the place of: the draft brought the text along.
+          const box = input.value;
+          if (box.trim() === early) input.value = '';
+          else if (box.startsWith(`${early}\n\n`)) input.value = box.slice(early.length + 2);
+          else if (box.endsWith(`\n\n${early}`)) input.value = box.slice(0, -early.length - 2);
+        }
+        early = null;
         sending = false;
         pending = null;
-        held = false;
-        // A chip dismissed for that message shows again for the next one.
-        dismissedCtx = 0;
-        renderContext();
+        const next = waiting.shift();
+        if (next) {
+          // Out of the box since it was queued, so it is neither looked for there nor lost if it fails.
+          Object.assign(next, { queued: true, lifted: 'start', imagesOut: true, contextOut: true });
+          dispatch(next);
+        } else held = false;
         // The box changed with no input event: the / and @ menus follow what it holds now, closed once it is empty
         // (SA-409).
-        renderSlash();
-        renderMention();
-        saveDraft();
-        note('');
-        renderImages();
-        const next = queued;
-        queued = null;
-        if (next) send(next.pickModel);
+        waitingChanged();
       } else if (e.data?.type === 'sendFailed') {
-        // Cancelled or refused: the text stays, ready to send again. A message queued behind it is not sent: it stays in
-        // the box, and the note says why.
+        // Cancelled or refused: the text stays, ready to send again. The messages queued behind it are not sent: they
+        // come back to the box after it, before what was typed since, and the note says why.
         const took = pending;
+        const behind = waiting.length;
+        const text = allText();
+        if (text !== input.value) input.value = text;
+        images = [...(took && took.imagesOut ? took.images : []).filter((im) => !images.includes(im)), ...waiting.flatMap((m) => m.images), ...images];
+        keepDismissed([...(took ? [took] : []), ...waiting]);
         sending = false;
         pending = null;
-        if (took && took.lifted) {
-          // The page put text in the box meanwhile, and the sent text left it then: it comes back beside that text.
-          const rest = input.value.replace(/\s+$/, '');
-          input.value = !rest.trim() ? took.text : took.lifted === 'start' ? `${took.text}\n\n${rest}` : `${rest}\n\n${took.text}`;
-          saveDraft();
-        }
-        if (queued) {
-          queued = null;
-          note('Not sent, as the message before it was not taken. Press Enter to send it.');
-        } else if (held) {
-          note('');
-        }
+        early = null;
+        waiting = [];
+        const told = held;
         held = false;
-        grow();
+        const said = noteBox.textContent;
+        waitingChanged();
+        if (behind) note('Not sent, as the message before it was not taken. It is all back in the box.');
+        else if (!told && !(took && took.queued)) note(said);
         input.focus();
       } else if (e.data?.type === 'editorContext') {
         // The last editor's file and lines changed, or the setting was turned off (no id): the chip follows.
@@ -2502,6 +2691,12 @@
           // it fail, it comes back after them.
           liftPending('end');
           input.value = input.value.trim() ? `${e.data.text}\n\n${input.value}` : e.data.text;
+        }
+        // The send still waiting to be taken can be what comes back (Stop): its `sent` then leaves the chip off.
+        if (pending && (e.data.text || '').includes(pending.text)) {
+          keepDismissed([pending]);
+          pending.contextOut = true;
+          renderContext();
         }
         saveDraft();
         if (Array.isArray(e.data.images) && e.data.images.length) {
@@ -2593,9 +2788,11 @@
       if (drafts[from] && !drafts[key]) drafts[key] = drafts[from];
       delete drafts[from];
       saved.drafts = drafts;
+      if (saved.onItsWay && saved.onItsWay.key === from) saved.onItsWay.key = key;
       vscode.setState({ ...saved });
     }
     input.value = drafts[key] || '';
+    if (saved.onItsWay && saved.onItsWay.key === key && input.value.includes(saved.onItsWay.text)) early = saved.onItsWay.text;
     document.body.classList.add('has-composer');
     describe();
     grow();
