@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
+const fsp = require('fs/promises');
 const { copilotUserAgentsDir, listCopilotAgents, parseCopilotAgent } = require('../out/copilotAgents');
 const { isCopilotAgent, copilotAgentRule, unsafeCopilotAgent } = require('../out/copilotChat');
 
@@ -65,6 +66,100 @@ test('parseCopilotAgent never throws, and a very long line does not hold it up',
   }
   assert.ok(Date.now() - started < 5000, `${Date.now() - started} ms`);
 });
+
+/** `depth` maps or lists in each other, as the field `x`: with the frontmatter itself, one level more. */
+const NESTED = {
+  'lists in brackets': (depth) => `x: ${'['.repeat(depth)}${']'.repeat(depth)}`,
+  'lists in brackets, with text': (depth) => `x: ${'[a, '.repeat(depth)}${']'.repeat(depth)}`,
+  maps: (depth) => `x:\n${Array.from({ length: depth }, (_, i) => `${' '.repeat(i + 1)}a:\n`).join('')}${' '.repeat(depth + 1)}b`,
+  lists: (depth) => `x:\n${Array.from({ length: depth }, (_, i) => `${' '.repeat(i + 1)}-\n`).join('')}${' '.repeat(depth + 1)}b`,
+  'maps in lists': (depth) => `x:\n${Array.from({ length: depth / 2 }, (_, i) => `${'  '.repeat(i + 1)}- a:\n`).join('')}${'  '.repeat(depth / 2 + 1)} b`,
+};
+
+test('parseCopilotAgent: maps and lists more than 20 deep, closed or not, are refused rather than gone into', () => {
+  const read = (front) => parseCopilotAgent(`---\ndescription: d\n${front}\n---\n`);
+  for (const [what, of] of Object.entries(NESTED)) {
+    assert.ok(read(of(18)), `${what}, 18 deep`);
+    // Without the limit these load. 40 KB of the first took seconds, and 200 KB all the memory there was.
+    for (const depth of [20, 100]) {
+      assert.equal(read(of(depth)), undefined, `${what}, ${depth} deep`);
+    }
+  }
+  assert.ok(read(NESTED.maps(19)));
+  assert.ok(read(NESTED['lists in brackets'](19)));
+  assert.ok(read(`hooks:\n  PreToolUse:\n    - matcher: a\n      hooks:\n        - type: command\n          command: b`), 'as deep as real files go');
+});
+
+test('parseCopilotAgent: more than 64 KB of frontmatter is refused; the text below it does not count', () => {
+  const of = (length) => {
+    const front = 'description: d\nx: ';
+    // Each line's end counts too.
+    return `---\n${front}${'a'.repeat(length - front.length - 1)}\n---\n${'body\n'.repeat(50_000)}`;
+  };
+  assert.ok(parseCopilotAgent(of(64 * 1024)));
+  assert.equal(parseCopilotAgent(of(64 * 1024 + 1)), undefined);
+  assert.equal(parseCopilotAgent(`---\ndescription: d\n${'# note\n'.repeat(10_000)}---\n`), undefined, 'comments count');
+});
+
+test('parseCopilotAgent: quotes in a nested list are read as before', () => {
+  const read = (value) => !!parseCopilotAgent(`---\ndescription: d\nx: ${value}\n---\n`);
+  for (const good of [`[ 'a, ]' , "b\\", [" ]`, `['a', 'b',]`, `[ it's, b"c ]`, `[['a', 'b'], "c"]`, `['']`, '[]']) {
+    assert.ok(read(good), good);
+  }
+  for (const bad of [`['a]`, `[a, , b]`, `['a' b]`, `[[a}]`, '[a: b: c, ]]']) {
+    assert.ok(!read(bad), bad);
+  }
+});
+
+test('listCopilotAgents: a file nested too deep is left out, and the ones beside it are listed', () =>
+  withFolders(async ({ root, write, list }) => {
+    fs.mkdirSync(path.join(root, 'home/repo/.git'), { recursive: true });
+    const dir = 'home/repo/.github/agents';
+    write(`${dir}/a.md`);
+    write(`${dir}/b.md`, `---\ndescription: d\n${NESTED['lists in brackets'](30)}\n---\n`);
+    write(`${dir}/c.md`, `---\ndescription: d\n${NESTED.maps(30)}\n---\n`);
+    write(`${dir}/d.md`);
+    assert.deepEqual(await list('home/repo'), [`a ${dir}/a.md`, `d ${dir}/d.md`]);
+  }));
+
+test('listCopilotAgents looks at 1000 files and folders at most, over all agents folders, and keeps what it found', async (t) => {
+  await withFolders(async ({ root, write, list }) => {
+    fs.mkdirSync(path.join(root, 'home/repo/.git'), { recursive: true });
+    const dir = 'home/repo/.github/agents';
+    write('user/agents/mine.md');
+    write(`${dir}/a.md`);
+    write(`${dir}/y.md`);
+    write(`${dir}/z/in.md`);
+    write('home/repo/.claude/agents/role.md');
+    // Names that are gone when they are looked at, as they count too: a thousand real files take many seconds to write.
+    let gone = 0;
+    const real = fsp.readdir;
+    t.mock.method(fsp, 'readdir', async (folder, ...rest) => {
+      const names = await real(folder, ...rest);
+      return folder === path.join(root, dir) ? [...names, ...Array.from({ length: gone }, (_, i) => `gone${i}.md`)] : names;
+    });
+    const [mine, a, y, sub, role] = ['mine user/agents/mine.md', `a ${dir}/a.md`, `y ${dir}/y.md`, `z--in ${dir}/z/in.md`, 'role home/repo/.claude/agents/role.md'];
+    // mine, a, y, the folder z, in and role are six names.
+    gone = 994;
+    assert.deepEqual(await list('home/repo'), [mine, a, y, sub, role]);
+    gone = 995;
+    assert.deepEqual(await list('home/repo'), [mine, a, y, sub]);
+  });
+});
+
+test('listCopilotAgents reads 8 MB at most, and nothing after the file that would go over it', () =>
+  withFolders(async ({ root, write, list }) => {
+    fs.mkdirSync(path.join(root, 'home/repo/.git'), { recursive: true });
+    const dir = 'home/repo/.github/agents';
+    const full = GOOD + 'x'.repeat(1024 * 1024 - GOOD.length);
+    for (let i = 0; i < 9; i++) {
+      write(`${dir}/f${i}.md`, full);
+    }
+    write('home/repo/.claude/agents/f8.md');
+    write('home/repo/.claude/agents/role.md');
+    // The small f8 further down is not what Copilot CLI would start as f8, so it is not listed either.
+    assert.deepEqual(await list('home/repo'), Array.from({ length: 8 }, (_, i) => `f${i} ${dir}/f${i}.md`));
+  }));
 
 test('listCopilotAgents: personal first, then .github/agents and .claude/agents, each nearest first, up to the repository', () =>
   withFolders(async ({ root, write, list }) => {

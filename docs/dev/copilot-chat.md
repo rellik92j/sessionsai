@@ -1087,6 +1087,16 @@ called no model. `src/copilotAgents.ts` lists the agents, `agentStepFor` in `src
   out, because starting as one goes on without the role.
 - `user-invocable: false` keeps an agent out of Copilot CLI's list; `--agent` still starts it.
 
+**Our own limits.** The picker waits for this list, in the extension host, and a repository can hold anything: without limits one
+200 KB file of brackets in brackets takes all of its memory. So `src/copilotAgents.ts` stops at limits Copilot CLI does not have.
+- One file: 1 MB, 64 KB (65,536 characters) of frontmatter, and maps and lists 20 deep, counting the frontmatter itself. The
+  hooks and MCP servers of a real file go about 6 deep. A file past one of these is left out, like one that does not load.
+- The whole list, over every agents folder: 1000 files and folders looked at, whatever they are, and 8 MB read. Past one of
+  these the list ends with what was found so far. Personal agents come first, so a repository cannot push them out.
+- Folders in each other: 20.
+
+These are counts, not a time limit, so that a slow disk does not change the list. An agent left out by one can still be typed.
+
 `node scripts/check-copilot-agents.mjs` compares all of this with a real `copilot`, over the files of
 `test/fixtures/copilot-agents/shapes.json` and several folder layouts. It sends no message, so it costs nothing. Run it when a
 new Copilot CLI is out; `--write` records what that one says of the files, which the unit tests then hold the reader to.

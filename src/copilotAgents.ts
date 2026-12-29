@@ -29,7 +29,8 @@ export function copilotUserAgentsDir(env: NodeJS.ProcessEnv = process.env, home 
  * The agents a Copilot CLI session started in `folder` can use, in the order that decides which file an id means: the
  * user's in `userDir`, then every `.github/agents`, the nearest first, then every `.claude/agents`. An id met again is
  * left out. A file Copilot CLI does not load is left out too, and does not hide a later one: with such a file it would
- * start without the role. Hidden agents are listed, marked. Never throws; a folder that cannot be read has none.
+ * start without the role. Hidden agents are listed, marked. Never throws; a folder that cannot be read has none. Past
+ * MAX_NAMES or MAX_TOTAL_BYTES the list ends with what was found so far.
  */
 export async function listCopilotAgents(folder: string | undefined, userDir: string, home = os.homedir()): Promise<CopilotAgentInfo[]> {
   const folders = folder ? await projectFolders(path.resolve(folder), home) : [];
@@ -40,9 +41,18 @@ export async function listCopilotAgents(folder: string | undefined, userDir: str
     ...folders.filter((dir) => path.relative(dir, home) !== '').map((dir): [string, CopilotAgentFolder] => [path.join(dir, '.claude', 'agents'), '.claude/agents']),
   ];
   const agents = new Map<string, CopilotAgentInfo>();
+  const left = { names: MAX_NAMES, bytes: MAX_TOTAL_BYTES };
   for (const [root, from] of roots) {
-    for (const { id, filePath } of await agentFiles(root)) {
-      const meta = agents.has(id) ? undefined : await readAgent(filePath);
+    for (const { id, filePath, size } of await agentFiles(root, left)) {
+      if (agents.has(id)) {
+        continue;
+      }
+      left.bytes -= size;
+      if (left.bytes < 0) {
+        // Nothing after it either: a later file with the same id would be listed in place of this one.
+        return [...agents.values()];
+      }
+      const meta = await readAgent(filePath);
       if (meta) {
         agents.set(id, {
           name: id,
@@ -72,22 +82,32 @@ async function projectFolders(folder: string, home: string): Promise<string[]> {
   }
 }
 
-/** Far deeper than anyone nests agents; it only bounds the walk. */
+// A repository can hold anything, and the picker waits for this list, so there is a limit on all of it. Each is far above what
+// a folder of agents has.
+/** How deep the folders under an agents folder may go. */
 const MAX_DEPTH = 20;
-const MAX_FOLDERS = 1000;
+/** Files and folders looked at, over every agents folder together. Each costs up to about a millisecond. */
+const MAX_NAMES = 1000;
 /** A role is a page or two. Copilot CLI itself refuses a file of 2 MB and takes one of 1 MB. */
 const MAX_AGENT_BYTES = 1024 * 1024;
+/** What is read of all files together. */
+const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+/** Characters of frontmatter, which is read in one go; the text of the role below it only counts for the file's size. */
+const MAX_FRONTMATTER = 64 * 1024;
+/** Maps and lists in each other, the frontmatter itself included. Every level is gone over again for the one above it. */
+const MAX_NESTING = 20;
 
 /**
  * The agent files under `root`, the one that wins first when two have the same id: `x.agent.md` before `x.md`, and a file
  * before one in a subfolder. Linked folders are followed, as Copilot CLI follows them, but a folder counts once, so a link
- * back to a folder it is in ends there. Names that start with a dot are skipped.
+ * back to a folder it is in ends there. Names that start with a dot are skipped. Each other name is taken off `left.names`,
+ * and the walk ends when none are left.
  */
-async function agentFiles(root: string): Promise<{ id: string; filePath: string }[]> {
-  const files: { id: string; filePath: string }[] = [];
+async function agentFiles(root: string, left: { names: number }): Promise<{ id: string; filePath: string; size: number }[]> {
+  const files: { id: string; filePath: string; size: number }[] = [];
   const seen = new Set<string>();
   const walk = async (dir: string, prefix: string, depth: number): Promise<void> => {
-    if (depth > MAX_DEPTH || seen.size >= MAX_FOLDERS) {
+    if (depth > MAX_DEPTH || left.names <= 0) {
       return;
     }
     let real: string;
@@ -103,15 +123,16 @@ async function agentFiles(root: string): Promise<{ id: string; filePath: string 
     }
     seen.add(real);
     const folders: string[] = [];
-    const found: { id: string; filePath: string; plain: boolean }[] = [];
-    for (const name of names) {
+    const found: { id: string; filePath: string; size: number; plain: boolean }[] = [];
+    for (const name of names.slice(0, left.names)) {
+      left.names--;
       const filePath = path.join(dir, name);
       const stat = await fs.stat(filePath).catch(() => undefined);
       if (stat?.isDirectory()) {
         folders.push(name);
       } else if (stat?.isFile() && stat.size <= MAX_AGENT_BYTES && name.endsWith('.md')) {
         const plain = !name.endsWith('.agent.md');
-        found.push({ id: prefix + name.slice(0, plain ? -'.md'.length : -'.agent.md'.length), filePath, plain });
+        found.push({ id: prefix + name.slice(0, plain ? -'.md'.length : -'.agent.md'.length), filePath, size: stat.size, plain });
       }
     }
     files.push(...found.filter((f) => !f.plain), ...found.filter((f) => f.plain));
@@ -164,15 +185,20 @@ const FIELD_KINDS = new Map<string, readonly Value['kind'][]>([
  * What an agent file says of itself, or undefined for one Copilot CLI would not load: no frontmatter, no description, a
  * field of the wrong kind, or YAML it cannot read, such as a description with `: ` in it and no quotes. This is no YAML
  * parser. It knows the shapes agent files have (test/fixtures/copilot-agents), and takes one it doesn't know as unreadable:
- * the agent is then missing from a list, where its name can still be typed.
+ * the agent is then missing from a list, where its name can still be typed. The same goes for one past MAX_FRONTMATTER or
+ * MAX_NESTING.
  */
 export function parseCopilotAgent(text: string): CopilotAgentMeta | undefined {
   // Without blank lines and whole-line comments, which mean nothing outside a block of text, and with one space for several
   // after the indent: a very long run of them would keep the patterns below busy for minutes.
-  const lines = frontmatterLines(text, /^---\s*$/)
-    ?.filter((l) => l.trim() && !/^\s*#/.test(l))
+  const front = frontmatterLines(text, /^---\s*$/);
+  if (!front || front.reduce((sum, l) => sum + l.length + 1, 0) > MAX_FRONTMATTER) {
+    return undefined;
+  }
+  const lines = front
+    .filter((l) => l.trim() && !/^\s*#/.test(l))
     .map((l) => l.replace(/(\S)\s+/g, '$1 '));
-  const fields = lines?.length ? readMap(lines)?.values : undefined;
+  const fields = lines.length ? readMap(lines, 1)?.values : undefined;
   const description = fields?.get('description');
   if (!fields || description?.kind !== 'text') {
     return undefined;
@@ -201,8 +227,14 @@ const isItem = (line: string) => /^ *-(\s|$)/.test(line);
 /** A key, plain or in quotes, then a colon and what follows it. */
 const MAP_ENTRY = /^("[^"]*"|'[^']*'|[^\s"'[\]{},#&*!|>%@`-](?:[^:#]*[^\s:#])?)\s*:(?:\s+(.*))?$/;
 
-/** The `key: value` lines that start at the first one's indent. Undefined, as below, when YAML could not read them. */
-function readMap(lines: readonly string[]): { kind: 'map'; values: Map<string, Value> } | undefined {
+/**
+ * The `key: value` lines that start at the first one's indent. Undefined, as below, when YAML could not read them. `depth`,
+ * here and below, is how many maps and lists the value is in, this one included.
+ */
+function readMap(lines: readonly string[], depth: number): { kind: 'map'; values: Map<string, Value> } | undefined {
+  if (depth > MAX_NESTING) {
+    return undefined;
+  }
   const indent = indentOf(lines[0]);
   const values = new Map<string, Value>();
   for (let i = 0; i < lines.length; ) {
@@ -215,7 +247,7 @@ function readMap(lines: readonly string[]): { kind: 'map'; values: Map<string, V
     // A list may stand at its key's own indent.
     const under = linesUnder(lines, i, (l) => indentOf(l) > indent || (!first && indentOf(l) === indent && isItem(l)));
     const key = m[1].replace(/^(["'])(.*)\1$/, '$2');
-    const value = readValue(first, under);
+    const value = readValue(first, under, depth + 1);
     if (!value || values.has(key)) {
       return undefined;
     }
@@ -226,7 +258,10 @@ function readMap(lines: readonly string[]): { kind: 'map'; values: Map<string, V
 }
 
 /** The `- item` lines at the first one's indent. */
-function readList(lines: readonly string[]): Value | undefined {
+function readList(lines: readonly string[], depth: number): Value | undefined {
+  if (depth > MAX_NESTING) {
+    return undefined;
+  }
   const indent = indentOf(lines[0]);
   let texts = true;
   for (let i = 0; i < lines.length; ) {
@@ -236,7 +271,9 @@ function readList(lines: readonly string[]): Value | undefined {
     }
     const under = linesUnder(lines, i, (l) => indentOf(l) > indent);
     // `- key: value` starts a map, whose other keys line up with the first.
-    const value = MAP_ENTRY.test(m[2]) ? readMap([' '.repeat(indent + 1 + m[1].length) + m[2], ...under]) : readValue(m[2], under);
+    const value = MAP_ENTRY.test(m[2])
+      ? readMap([' '.repeat(indent + 1 + m[1].length) + m[2], ...under], depth + 1)
+      : readValue(m[2], under, depth + 1);
     if (!value) {
       return undefined;
     }
@@ -254,8 +291,8 @@ function linesUnder(lines: readonly string[], at: number, belongs: (line: string
   return lines.slice(at + 1, end);
 }
 
-/** The value after a key or a dash: `first`, on its line, and the lines `under` it. */
-function readValue(first: string, under: readonly string[]): Value | undefined {
+/** The value after a key or a dash: `first`, on its line, and the lines `under` it. A map or list there is at `depth`. */
+function readValue(first: string, under: readonly string[], depth: number): Value | undefined {
   const text = under.map((l) => l.trim());
   if (/^[|>]([+-]?\d?|\d[+-])(\s+#.*)?$/.test(first)) {
     return { kind: 'text', text: text.join('\n') };
@@ -264,13 +301,13 @@ function readValue(first: string, under: readonly string[]): Value | undefined {
     return undefined;
   }
   if (first || !under.length) {
-    return first ? readScalar([first, ...text].join(' ')) : { kind: 'null' };
+    return first ? readScalar([first, ...text].join(' '), depth) : { kind: 'null' };
   }
-  return isItem(under[0]) ? readList(under) : MAP_ENTRY.test(text[0]) ? readMap(under) : readScalar(text.join(' '));
+  return isItem(under[0]) ? readList(under, depth) : MAP_ENTRY.test(text[0]) ? readMap(under, depth) : readScalar(text.join(' '), depth);
 }
 
 /** A value on one line, or several joined by spaces: quoted, a `[list]` or `{map}`, or plain. */
-function readScalar(whole: string): Value | undefined {
+function readScalar(whole: string, depth: number): Value | undefined {
   if (whole.startsWith('"')) {
     const m = /^"((?:[^"\\]|\\.)*)"(?:\s+#.*)?$/.exec(whole);
     // The escapes YAML has and JSON lacks are rare enough to leave out.
@@ -282,7 +319,7 @@ function readScalar(whole: string): Value | undefined {
   }
   const plain = whole.replace(/\s+#.*$/, '').trim();
   if (/^[[{]/.test(plain)) {
-    return readFlow(plain);
+    return readFlow(plain, depth);
   }
   // `&name` and `!!str` before a value are left out of what this reads, like anything it doesn't know.
   if (/^[&*!|>%@`,\]}]|^[-?:](\s|$)/.test(plain) || /:(\s|$)/.test(plain)) {
@@ -299,20 +336,25 @@ function readScalar(whole: string): Value | undefined {
 }
 
 /** A `[list]` or `{map}` on one line. Its items are only told apart as far as a list of strings needs. */
-function readFlow(text: string): Value | undefined {
+function readFlow(text: string, depth: number): Value | undefined {
+  if (depth > MAX_NESTING) {
+    return undefined;
+  }
   const map = text.startsWith('{');
   if (!text.endsWith(map ? '}' : ']')) {
     return undefined;
   }
   const items: string[] = [];
-  let item = '';
+  // Where the item starts, and whether more than spaces of it has come: a long item is not gone over again at each quote in it.
+  let from = 1;
+  let begun = false;
   const open: string[] = [];
   let quote = '';
   for (let i = 1; i < text.length - 1; i++) {
     const ch = text[i];
     if (quote) {
       quote = ch === quote && !(quote === '"' && text[i - 1] === '\\') ? '' : quote;
-    } else if ((ch === '"' || ch === "'") && !item.trim()) {
+    } else if ((ch === '"' || ch === "'") && !begun) {
       quote = ch;
     } else if (ch === '[' || ch === '{') {
       open.push(ch === '[' ? ']' : '}');
@@ -321,25 +363,27 @@ function readFlow(text: string): Value | undefined {
         return undefined;
       }
     } else if (ch === ',' && !open.length) {
-      items.push(item.trim());
-      item = '';
+      items.push(text.slice(from, i).trim());
+      from = i + 1;
+      begun = false;
       continue;
     }
-    item += ch;
+    begun ||= ch.trim() !== '';
   }
   if (quote || open.length) {
     return undefined;
   }
   // A comma may end the last item.
-  if (item.trim()) {
-    items.push(item.trim());
+  const last = text.slice(from, -1).trim();
+  if (last) {
+    items.push(last);
   }
   if (map) {
     return items.every((i) => i) ? { kind: 'map', values: new Map() } : undefined;
   }
   let texts = true;
   for (const i of items) {
-    const value = i ? readScalar(i) : undefined;
+    const value = i ? readScalar(i, depth + 1) : undefined;
     if (!value) {
       return undefined;
     }
