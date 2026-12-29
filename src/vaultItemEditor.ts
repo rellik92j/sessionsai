@@ -1,7 +1,10 @@
 import * as vscode from 'vscode';
 import { e2eRecord } from './e2eEnv';
+import { normalizePath } from './format';
 import { KEYBOARD_SETTLES_MS } from './rowPickers';
 import type { AgentVaultHost, Disposable } from './vaultHost';
+import { realFolder } from './vaultServer';
+import { recordedVault } from './workerWorktrees';
 import type { Item, Status } from '../vendor/vault/host.cjs';
 import { checkAssignee, checkLabel, coreErrorText, isPriority, KnownValues, knownValues, labelDiff, legalMoves, rankBetween, RankPlace, SLOW_MOVE_MS, SLOW_WRITE_MS, withSlowNotice } from './vaultItemEdits';
 
@@ -91,14 +94,25 @@ export interface EditFrom {
 
 /** Runs the edits, one at a time for each item, however many places ask for them. One per window. */
 export class VaultItemEditor {
-  /** The keys of the items being edited now. */
+  /** The `itemId`s of the items being edited now. */
   private readonly editing = new Set<string>();
   /** Settles when the last edit of `editInTurn` is over. */
   private turn: Promise<unknown> = Promise.resolve();
-  /** The last edit of each item in `editInTurn` that is not over yet. */
+  /** `itemId` -> the last edit of that item in `editInTurn` that is not over yet. */
   private readonly inTurn = new Map<string, { op: EditOp; page: number; result: Promise<Outcome> }>();
 
   constructor(private readonly deps: { host: AgentVaultHost; log: (line: string) => void }) {}
+
+  /**
+   * An item across vaults (SA-644): another vault can have an item with the same key. The vault is the one the row was
+   * drawn from, or for a panel the one open now, and goes by its real folder, as for a worker's start (SA-556). Worked out
+   * once for each edit, as it is asked for: by the edit's end the folder can be another one, or gone.
+   */
+  private itemId(key: string, from?: EditFrom): string {
+    const { state } = this.deps.host;
+    const root = from?.root ?? ('root' in state ? state.root : undefined);
+    return `${normalizePath(recordedVault(root, realFolder).vault)}\0${key}`;
+  }
 
   /**
    * Runs one edit of `key`, and says why when it was refused. The edit has its own hold on the vault: it re-reads the
@@ -110,7 +124,8 @@ export class VaultItemEditor {
    * with the same key. It waits for a vault still opening, since a list shown again draws its rows before that.
    */
   async edit(key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, from?: EditFrom): Promise<Outcome> {
-    return this.inTurn.has(key) ? BUSY : this.start(key, op, run, from);
+    const id = this.itemId(key, from);
+    return this.inTurn.has(id) ? BUSY : this.start(id, key, op, run, from);
   }
 
   /**
@@ -128,23 +143,24 @@ export class VaultItemEditor {
     if (host.closing) {
       return this.refused(key, op, 'The window is closing. Nothing was changed.');
     }
+    const id = this.itemId(key, from);
     // The vault stays open while this waits, also when the tab or the window is closed meanwhile.
     const hold = host.acquire();
-    const before = this.inTurn.get(key);
+    const before = this.inTurn.get(id);
     const result = this.turn
       .then(async () => {
         if (!before || (await before.result).outcome === 'saved') {
-          return this.start(key, op, run, from);
+          return this.start(id, key, op, run, from);
         }
         return before.op === op && before.page === page ? CANCELLED : this.refused(key, op, 'its move before this one was not saved, so this one was not made.');
       })
       .finally(() => {
         hold.dispose();
-        if (this.inTurn.get(key)?.result === result) {
-          this.inTurn.delete(key);
+        if (this.inTurn.get(id)?.result === result) {
+          this.inTurn.delete(id);
         }
       });
-    this.inTurn.set(key, { op, page, result });
+    this.inTurn.set(id, { op, page, result });
     this.turn = result.catch(() => undefined);
     host.finishFirst(this.turn);
     return result;
@@ -157,11 +173,11 @@ export class VaultItemEditor {
     return { outcome: 'failed', error };
   }
 
-  private async start(key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, from?: EditFrom): Promise<Outcome> {
-    if (this.editing.has(key)) {
+  private async start(id: string, key: string, op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, from?: EditFrom): Promise<Outcome> {
+    if (this.editing.has(id)) {
       return BUSY;
     }
-    this.editing.add(key);
+    this.editing.add(id);
     let result: Outcome;
     let hold: Disposable | undefined;
     try {
@@ -182,7 +198,7 @@ export class VaultItemEditor {
       result = { outcome: 'failed', error: coreErrorText(err) };
     } finally {
       hold?.dispose();
-      this.editing.delete(key);
+      this.editing.delete(id);
     }
     if (result.outcome === 'failed') {
       this.refused(key, op, result.error);
