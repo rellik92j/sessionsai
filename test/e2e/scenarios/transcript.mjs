@@ -2063,14 +2063,18 @@ export default {
           await waitFor('Home to reach the top', async () => (await scrolledBy(ctx)) < 5, 5_000);
           await press('End');
           await waitFor('End to reach the bottom again', async () => (await fromBottom(ctx)) <= 80, 5_000);
-          // From a click into the panel, the keys scroll the panel, as before.
+          // From a click into the panel, the keys scroll the panel, as before. The conversation is put partway first: End
+          // scrolls smoothly, and its last 80 px, which the wait above lets through, take about 0.2 s more and can
+          // count as movement here (SA-650). At its end it also could not show a Page Down that did reach it.
+          await scrollPage(ctx, 300);
           const sideTop = () => page(ctx).then((f) => f.evaluate(() => document.getElementById('side').scrollTop));
           await (await page(ctx)).evaluate(() => (document.getElementById('side').scrollTop = 0));
           await (await page(ctx)).click('#side .side-head');
           const pageAt = await scrolledBy(ctx);
           await press('PageDown');
           await waitFor('Page Down to scroll the panel', async () => (await sideTop()) > 50, 5_000);
-          assert(Math.abs((await scrolledBy(ctx)) - pageAt) < 2, 'Page Down in the panel left the conversation where it was');
+          const moved = (await scrolledBy(ctx)) - pageAt;
+          assert(Math.abs(moved) < 2, `Page Down in the panel moved the conversation by ${moved.toFixed(1)}px, from ${pageAt.toFixed(1)}px`);
           // With the message box focused, the keys leave the keyboard there.
           await (await page(ctx)).focus('#composer-input');
           await press('PageUp');

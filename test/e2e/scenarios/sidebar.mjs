@@ -928,7 +928,10 @@ const scenarios = [
 
           // By keyboard, down past a few cards and up again: the focused card starts inside the list and nothing covers it.
           await list((l) => (l.scrollTop = 0));
-          await frame.focus('.list .group:not(.collapsed) .group-header');
+          // Focused without scrolling, as the sidebar's own keys focus. In a full run a second row of source chips leaves
+          // the list 19 px, so the 40 px header reaches past the view's end, and Playwright's focus() then scrolls VS
+          // Code's box around the webview (by 0.67 px), which the check at the end would blame on the keys (SA-625).
+          await list((l) => l.querySelector('.group:not(.collapsed) .group-header').focus({ preventScroll: true }));
           for (const key of [...Array(6).fill('ArrowDown'), ...Array(5).fill('ArrowUp')]) {
             await frame.press('.list :focus', key);
             const at = await list((l) => {
@@ -958,10 +961,17 @@ const scenarios = [
           await expectTabs(ctx.page, [ctx.title], 'a click on the card in the short list');
           const boxes = await scrolledWebviews(ctx.page);
           assert(!boxes.length, `a box around a webview was left scrolled: ${JSON.stringify(boxes)}`);
+        } catch (err) {
+          // Reported here, while the window is still short: the cleanup puts its size and the vault view back.
+          await ctx.failed?.(err);
+          throw err;
         } finally {
           await closeMyTabs(ctx.page).catch(() => undefined);
           await setVault(wasOpen).catch(() => undefined);
           await setSize(was);
+          // The view grows back over several frames. The next scenario to centre a card in a list still growing got it cut
+          // off at the view's end, and its click scrolled VS Code's box around the webview (SA-625).
+          await waitFor('the list to get its height back', async () => Math.abs((await height()) - tall) <= 1, 10_000).catch(() => undefined);
           await list((l) => (l.scrollTop = 0)).catch(() => undefined);
         }
       },
