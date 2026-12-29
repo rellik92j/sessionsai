@@ -48,6 +48,8 @@ test('buildHandoff: sections, relative paths, git status, and the wait instructi
   const f = { lastPrompt: 'Do it', previousPrompt: 'Fix the login bug', lastReply: 'Done', modified, read: [], todos: [] };
   const text = buildHandoff(session, f, 'C:\\repo', '## main\n M src/a.ts\n');
   assert.match(text, /^I'm continuing work from an earlier Claude Code session \("Fix login", on branch main\)/);
+  assert.ok(text.includes('That session ran in C:\\repo, and file names below are relative to that folder.'), 'the session\'s folder is named');
+  assert.doesNotMatch(buildHandoff(session, f, undefined), /That session ran in/, 'no known folder, nothing said');
   assert.match(text, /## My last request\nDo it/);
   assert.match(text, /## The request before that\nFix the login bug/, 'a short request comes with the one before it');
   assert.match(text, /## Your last reply\nDone/);

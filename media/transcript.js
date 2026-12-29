@@ -521,7 +521,9 @@
       } else if (t.id === 'chat-here') {
         text = 'Starts a new Claude Code session in a tab of its own here, with a handoff of this one, and sends your message.';
       } else {
-        text = `Starts a new session in ${t.label} with a handoff of this one, then sends your message.`;
+        // The extension leaves it unsent for a folder this window doesn't have open: a VS Code chat works in the window's.
+        const unless = t.id === 'vscode-chat' ? ", unless the session's folder isn't open in this window" : '';
+        text = `Starts a new session in ${t.label} with a handoff of this one, then sends your message${unless}.`;
       }
       const why = mode() === 'handoff' && !chosenMode ? (t.same ? reason() : cfg.targets[0].id === t.id ? `${t.label} can't take a message into an existing chat.` : '') : '';
       status.innerHTML = `<i class="codicon codicon-${t.icon}"></i><span>${esc(text)}</span>${why ? `<span class="why">${esc(why)}</span>` : ''}`;

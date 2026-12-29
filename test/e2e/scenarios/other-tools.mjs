@@ -14,7 +14,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { assert, clickCardAction, clickMenuItem, copied, events, frameWith, isExtensionTrace, logPath, selectText, waitFor, sidebar } from '../harness.mjs';
-import { assertVaultEntry, assertVaultRules, CHAT_HERE_CONTINUE_TIP, withAgentVault, withSetting } from './resume.mjs';
+import { assertVaultEntry, assertVaultRules, CHAT_HERE_CONTINUE_TIP, setSetting, withAgentVault, withSetting } from './resume.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DAY = 24 * 3600 * 1000;
@@ -548,6 +548,46 @@ const text = async (frame, selector) => frame.$$eval(selector, (els) => els.map(
 const clean = (t) => (t || '').replace(/\s+/g, ' ').trim();
 const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
 const has = async (frame, selector) => (await frame.$(selector)) !== null;
+
+const CHAT_BOX = '.interactive-session .interactive-input-editor';
+
+/** Runs `fn` with VS Code's own chat on, which the sandbox turns off, then puts that back. Nobody is signed in to it. */
+async function withVsCodeChat(ctx, fn) {
+  const file = path.join(ctx.s.userData, 'User', 'settings.json');
+  const set = (off) => writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), 'chat.disableAIFeatures': off }, null, 2));
+  set(false);
+  try {
+    return await fn();
+  } catch (err) {
+    await ctx.failed?.(err);
+    throw err;
+  } finally {
+    set(true);
+    await waitFor('the VS Code chat to go', async () => !(await ctx.page.locator(CHAT_BOX).isVisible()), 10_000);
+  }
+}
+
+/** Waits until VS Code Chat's box holds text `is` accepts, and checks that it stays there: the chat has no request. */
+async function heldInChat(ctx, is) {
+  const box = ctx.page.locator(CHAT_BOX).first();
+  await box.waitFor({ state: 'visible', timeout: 20_000 });
+  let held = '';
+  const read = async () => {
+    await box.click();
+    held = await copied(ctx, async () => {
+      await ctx.page.keyboard.press('ControlOrMeta+A');
+      await ctx.page.keyboard.press('ControlOrMeta+C');
+    }, "the chat box's text");
+    return is(held);
+  };
+  await waitFor("VS Code Chat's box to hold the text", read, 20_000).catch((err) => {
+    throw new Error(`${err.message}. It holds: ${held.slice(0, 80)} … ${held.slice(-80)}`);
+  });
+  await sleep(1_500);
+  assert(await read(), `the text left VS Code Chat's box, which now holds: ${held.slice(-80)}`);
+  const sent = await ctx.page.locator('.interactive-session .interactive-request').count();
+  assert(sent === 0, `VS Code Chat was sent ${sent} requests`);
+}
 
 // ---------- the scenarios ----------
 
@@ -1181,6 +1221,42 @@ const scenarios = [
           await closeTab(ctx.page, VSCHAT_TITLE);
         }
       });
+    },
+  },
+  {
+    // SA-719: a chat works in this window's folder, so a message for a session of another folder waits in its box, and
+    // the transcript stays open with it too, though closeTranscriptOnResume is on (off in the sandbox).
+    name: 'other-tools-vscode-chat-other-folder',
+    prompt: 'E2E other tools send to VS Code Chat from another folder',
+    async run(ctx) {
+      await withVsCodeChat(ctx, () =>
+        withEveryTool(ctx, async (side) => {
+          await searchShows(side, 'source:chat otools', [VSCHAT]);
+          // Send, from the transcript's message box: VS Code Chat is where it goes unless another tool is picked.
+          const frame = await open(ctx, side, VSCHAT, VSCHAT_TITLE);
+          const message = 'Ofolder now rename the guard.';
+          await setSetting(ctx, 'claudeSessions.closeTranscriptOnResume', true);
+          try {
+            assert((await frame.textContent('#composer-status')).includes("unless the session's folder isn't open in this window"), 'the line under the box does not say when a message stays unsent');
+            await frame.fill('#composer-input', message);
+            await frame.press('#composer-input', 'Enter');
+            await waitFor('the notice that the message was not sent', async () => /Your message was not sent\. It is in a new chat's message box, and still in the transcript's too\. .*otools-chat, which isn't open in this window/s.test(await toastText(ctx)), 20_000);
+            await heldInChat(ctx, (box) => box.trimEnd().endsWith(message) && /That session ran in .*otools-chat/.test(box));
+            assert((await tabsWith(ctx.page, VSCHAT_TITLE).count()) === 1, 'the transcript tab closed with a message left unsent');
+            const kept = await frame.inputValue('#composer-input');
+            assert(kept === message, `the transcript's box does not hold the message left unsent, but: ${kept}`);
+          } finally {
+            await setSetting(ctx, 'claudeSessions.closeTranscriptOnResume', false);
+            await closeTab(ctx.page, VSCHAT_TITLE);
+          }
+          // Continue in New Session, from the card's menu, which never sends: the same box, with its own notice.
+          await withSetting(ctx, 'continueInNewSessionTarget', 'sameTool', async () => {
+            await cardMenu(ctx, side, VSCHAT, 'Continue in New Session');
+            await waitFor('the notice that the handoff is in a new chat', async () => /The handoff is in a new chat's message box\. .*otools-chat, which isn't open/s.test(await toastText(ctx)), 20_000);
+            await heldInChat(ctx, (box) => box.trimEnd().endsWith('then wait for my instruction.') && !box.includes(message));
+          });
+        }),
+      );
     },
   },
   {
