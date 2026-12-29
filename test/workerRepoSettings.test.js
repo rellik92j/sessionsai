@@ -56,8 +56,10 @@ function setup(t, opts = {}) {
   write(repo, 'settings.json', { permissions: { ask: ['SHARED'] } });
   write(repo, 'settings.local.json', { permissions: { deny: ['LOCAL'] } });
   const rec = worktree(repo);
-  const calls = { git: [], log: [], warn: [] };
-  const state = { records: [rec], trusted: true };
+  const calls = { git: [], log: [], warn: [], asked: 0 };
+  // `managed`: what Claude Code last answered; `answer`: whether it answers when it is asked.
+  const state = { records: [rec], trusted: true, managed: null, answer: async () => true };
+  const userFile = path.join(root, 'user-settings.json');
   const storage = opts.storage ?? path.join(root, 'storage', 'worker-settings');
   const files = new WorkerSettingsFiles(storage, (l) => calls.log.push(l));
   const settings = new WorkerRepoSettings({
@@ -74,6 +76,10 @@ function setup(t, opts = {}) {
       done.catch(() => undefined).then(() => running.delete(done));
       return done;
     },
+    userFile: () => userFile,
+    askManaged: () => (calls.asked++, state.answer()),
+    managed: () => state.managed,
+    managedWaitMs: opts.managedWaitMs,
     log: (l) => calls.log.push(l),
     warn: (m) => calls.warn.push(m),
   });
@@ -87,7 +93,7 @@ function setup(t, opts = {}) {
     assert.equal(args[0], '--settings');
     return JSON.parse(fs.readFileSync(args[1], 'utf8'));
   };
-  return { root, repo, rec, calls, state, files, settings, given };
+  return { root, repo, rec, calls, state, files, settings, given, userFile };
 }
 
 const BOTH = { permissions: { ask: ['SHARED'], deny: ['LOCAL'] } };
@@ -144,11 +150,12 @@ test("a rule with a leading slash is passed for the worktree's root, also for a 
 });
 
 test("a worktree whose path a rule can't name is logged, once and by its path only (SA-609)", { skip: process.platform !== 'win32' && 'Windows paths' }, async (t) => {
-  const { repo, rec, calls, state, given } = setup(t);
+  const { repo, rec, calls, state, settings, given } = setup(t);
   fs.rmSync(path.join(repo, '.claude', 'settings.local.json'));
   write(repo, 'settings.json', { permissions: { allow: ['Edit(/SECRET/**)'] } });
   const long = (p) => `\\\\?\\${p}`;
   state.records = [{ ...rec, repo: long(repo), path: long(rec.path) }];
+  await settings.prepare(long(rec.path));
   assert.deepEqual(given(long(rec.path)), { permissions: { allow: ['Edit(/SECRET/**)'] } });
   given(long(rec.path));
   const lines = calls.log.filter((l) => l.includes('may not apply'));
@@ -366,6 +373,86 @@ test('trust and the kind of start are read at each start, and what is left out i
   assert.equal(calls.log.length, lines, 'the same line is not logged again');
   assert.ok(calls.log.every((l) => l.startsWith('Worker on DEMO-1: left out of the settings of ')), calls.log.join('\n'));
   assert.ok(!/ALLOWED|bypassPermissions|VALUE/.test(calls.log.join('\n')));
+});
+
+const LOOSE = { sandbox: { failIfUnavailable: false, excludedCommands: ['VALUE'] }, permissions: { ask: ['ASK'] } };
+/** What is left of both files. Only a user's `true` takes out `failIfUnavailable: false`. */
+const TIGHT = { permissions: { ask: ['ASK'], deny: ['LOCAL'] }, sandbox: { failIfUnavailable: false } };
+const LOOSE_BOTH = { ...LOOSE, permissions: TIGHT.permissions };
+
+test('Claude Code is asked for the managed settings only when the repo has an entry they can take out, once for starts at the same time (SA-610)', async (t) => {
+  const { root, repo, rec, calls, state, settings, given } = setup(t);
+  await settings.prepare(rec.path);
+  assert.deepEqual(given(rec.path), BOTH);
+  assert.equal(calls.asked, 0, 'no such entry');
+  write(repo, 'settings.json', LOOSE);
+  await settings.prepare(root);
+  assert.equal(calls.asked, 0, "not a worker's folder");
+  await Promise.all([settings.prepare(rec.path), settings.prepare(rec.path)]);
+  assert.equal(calls.asked, 1);
+  assert.deepEqual(given(rec.path), LOOSE_BOTH);
+  assert.deepEqual(calls.log, []);
+  // What Claude Code says then counts at the next process, also between two of one tab.
+  state.managed = { sandbox: { allowUnsandboxedCommands: false } };
+  assert.deepEqual(given(rec.path), TIGHT);
+  assert.match(calls.log.join('\n'), /^Worker on DEMO-1: left out of the settings of .*: sandbox\.excludedCommands \(settings\.json, ignored in a repo's file while sandbox\.allowUnsandboxedCommands is off in the managed settings\)\.$/);
+  assert.equal(calls.asked, 1);
+  assert.deepEqual(calls.warn, []);
+});
+
+test("the user's own settings are read at each start, and one that can't be read makes the entries go (SA-610)", async (t) => {
+  const { repo, rec, state, settings, given, userFile } = setup(t);
+  write(repo, 'settings.json', LOOSE);
+  state.managed = { sandbox: { allowUnsandboxedCommands: false } };
+  await settings.prepare(rec.path);
+  const user = (text) => (fs.writeFileSync(userFile, text), given(rec.path).sandbox);
+  assert.deepEqual(given(rec.path).sandbox, { failIfUnavailable: false }, 'no file');
+  assert.equal(user('\uFEFF{"sandbox":{"failIfUnavailable":true}}'), undefined);
+  assert.deepEqual(user('{}'), { failIfUnavailable: false });
+  assert.deepEqual(user(''), { failIfUnavailable: false });
+  assert.equal(user('{"sandbox":'), undefined);
+  fs.rmSync(userFile);
+  fs.mkdirSync(userFile);
+  assert.equal(given(rec.path).sandbox, undefined);
+});
+
+test('with no answer about the managed settings, or a late one, the entries go and the start goes on (SA-610)', { timeout: 60_000 }, async (t) => {
+  const { repo, rec, calls, state, settings, given } = setup(t, { managedWaitMs: 60 });
+  write(repo, 'settings.json', LOOSE);
+  // Never asked before this start: it doesn't wait, and the next one has the answer.
+  assert.deepEqual(given(rec.path), TIGHT);
+  assert.equal(calls.asked, 1);
+  await settings.prepare(rec.path);
+  assert.deepEqual(given(rec.path), LOOSE_BOTH);
+  // It can't say, or fails: an answer from before doesn't count.
+  for (const answer of [async () => false, async () => Promise.reject(new Error('gone'))]) {
+    state.answer = answer;
+    await settings.prepare(rec.path);
+    assert.deepEqual(given(rec.path), TIGHT);
+    assert.match(calls.log.join('\n'), /excludedCommands \(settings\.json, Claude Code didn't say which managed settings apply\)/);
+    state.answer = async () => true;
+    await settings.prepare(rec.path);
+    assert.deepEqual(given(rec.path), LOOSE_BOTH);
+  }
+  // It answered, but something it depends on has changed since.
+  state.managed = undefined;
+  assert.deepEqual(given(rec.path), TIGHT);
+  state.managed = null;
+  await settings.prepare(rec.path);
+  // It hangs: the start goes on without, and the answer counts once it comes.
+  let answer;
+  state.answer = () => new Promise((resolve) => (answer = resolve));
+  const asked = calls.asked;
+  await settings.prepare(rec.path);
+  assert.deepEqual(given(rec.path), TIGHT);
+  assert.ok(calls.log.some((l) => /did not say within 0\.06 s which managed settings apply/.test(l)));
+  await settings.prepare(rec.path);
+  assert.equal(calls.asked, asked + 1, 'still the same question');
+  answer(true);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(given(rec.path), LOOSE_BOTH);
+  assert.ok(!/VALUE/.test(calls.log.join('\n')));
+  assert.deepEqual(calls.warn, []);
 });
 
 test('a path that can\'t be on the line, or a file that can\'t be written, is said once, and only logged for a ping', async (t) => {

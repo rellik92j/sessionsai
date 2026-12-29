@@ -583,7 +583,8 @@ Worker passes them with `--settings`. It takes more from there than from the fil
 
 **Every start in a worker's worktree gets them, not only the first** (SA-604). `WorkerRepoSettings` (`src/workerRepoSettings.ts`)
 does it for all of them: a chat, a terminal, a typed `claude --resume`, a keep-warm ping. Such a start awaits `prepare(folder)`,
-which asks Git, then makes its arguments with a `handle`, which reads the files and trust again. The worktree must be one
+which asks Git, and Claude Code when the managed settings matter (SA-610), then makes its arguments with a `handle`, which reads the
+files and trust again. The worktree must be one
 SessionsAI recorded when it made it, and its `.git` must still lead to the recorded repo, since a folder at that path could by
 now be another repo's. When the settings can't be passed, the session starts without them and a warning says so once.
 
@@ -820,10 +821,43 @@ writes the worktree's root into it: `Read(//c/code/repo/.claude/worktrees/…/se
 - Not run: the form off Windows (`//home/…`, from the docs), and `\` before `*`, `?` and `\`, which only names off Windows have.
 - Relative paths of the sandbox may have the same problem. Windows has no sandbox to run it in (SA-637).
 
-Still passed on, since whether Claude Code ignores it in a repo's file depends on the user's or the organization's other
-settings: the sandbox entries it drops under `network.strictAllowlist`, `network.allowManagedDomainsOnly` or a managed
-`allowUnsandboxedCommands: false` (`excludedCommands`, `allowedDomains`, `allowWrite`, the proxy ports and more), and
-`additionalDirectories` of a trusted repo under `permissions.blockReadsOutsideWorkingDirectories`.
+**Some entries go only while the user's or the organization's settings lock them** (SA-610). Claude Code ignores them in a repo's
+file then, but takes them from `--settings`. `LOCKS` in `src/workerSettings.ts` has what each setting takes out, and the last check
+uses it too. When Claude Code can't say which managed settings apply, everything they could take out goes.
+
+Run on 2.1.347, 2.1.354 and 2.1.357, Windows, 2026-12-28 (control requests only, managed settings from `--managed-settings`). Windows has
+no Bash sandbox, so with `enabled` and `failIfUnavailable` on in the user's settings Claude Code exits, unless the repo's `false`
+for one of them counts:
+
+| What is on | The repo's `false`, in its file | Passed as it is | As SessionsAI passes it |
+|---|---|---|---|
+| Nothing | Counts | Counts | Counts |
+| Managed `sandbox.allowUnsandboxedCommands: false`, with or without a managed `enabled`; also `"false"` or `1` | Ignored | **Counts** | Ignored |
+| Managed `sandbox.network.allowManagedDomainsOnly: true`, with or without `enabled` | Ignored | **Counts** | Ignored |
+| The user's own `allowUnsandboxedCommands: false` | Counts | Counts | Counts |
+
+| What is on | The repo's `autoMemoryDirectory`, in its file | Passed as it is | As SessionsAI passes it |
+|---|---|---|---|
+| Nothing | Used | Used | Used |
+| `permissions.blockReadsOutsideWorkingDirectories`: the user's, managed or the repo's own | No memory folder | **Used** | Not used |
+| The user's `blockWritesOutsideWorkingDirectories` | Used; by the docs, not written to | Used | Not used |
+
+In a linked worktree with the file committed, what SessionsAI passes gives the same as the file in the repo, in every row.
+`node scripts/check-settings-locks.mjs [--claude <path>]` runs all of this again.
+
+- **Only read** (/sandbox-admin-config and /settings-reference, 2026-12-28): every other sandbox entry in `LOCKS`, the `Edit` and
+  `WebFetch` allow rules, and the rows for `strictAllowlist`, denied paths and domains, and the user's `filesystem.ask`. They need
+  macOS, Linux or WSL2 to run.
+- **Not proven:** that a passed `additionalDirectories` opens a folder under the read or write block. That needs a real turn. It is left out
+  because the docs say a repo's doesn't count there.
+- Where the docs say "some" entries of a key, all go. So a worker can be asked or refused more than a session in the repo.
+- **The user's own `settings.local.json`** keeps what also counts outside the sandbox (`additionalDirectories`, `autoMemoryDirectory`,
+  `autoAllowBashIfSandboxed`, allow rules): the user could put it in `~/.claude/settings.json` as well. The sandbox's own entries go from it too, as in
+  Claude Code.
+- **The managed settings are what Claude Code reports** (`DefaultsProber`, no model), asked for only when `needsManaged` finds an entry they could take
+  out, and kept for 30 minutes. A start waits 5 seconds at most (`MANAGED_WAIT_MS`); measured, it was under one. A user who requires the sandbox on a computer
+  without one gets no answer, since Claude Code exits.
+- Not seen: managed settings from a file, the registry or a server.
 
 ## 5. What the integration adds beyond moving the UI
 

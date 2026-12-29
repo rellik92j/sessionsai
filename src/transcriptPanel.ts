@@ -4176,6 +4176,13 @@ export class TranscriptPanels {
     return this.defaultsProber.managed(undefined, this.defaultsStamp());
   }
 
+  /** Asks Claude Code for managedTier, unless a fresh answer is there (SA-610). Resolves to whether there is one. */
+  async askManagedTier(): Promise<boolean> {
+    const stamp = this.defaultsStamp();
+    await this.defaultsProber.probe(undefined, stamp);
+    return this.defaultsProber.managed(undefined, stamp, true) !== undefined;
+  }
+
   /**
    * Reads Claude Code's settings for a tab again, as a terminal's return does: picks made in the tab stay, and with no
    * chat and no mode picked the mode follows them again. `onlyIfChanged`: a tab whose settings read the same is left
