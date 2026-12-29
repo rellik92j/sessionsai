@@ -498,7 +498,7 @@
     if (first.matches('.commit')) return placeOf(first, `[data-commit="${CSS.escape(first.dataset.commit)}"]`);
     const section = first.closest('.sec')?.dataset.section;
     // The draft's editor is still to come, and long: what is under it, unless its title is in the window.
-    if (reopening && section === 'description' && first.getBoundingClientRect().top < 0) return placeOf(descActions, '.desc-editor .editor-actions');
+    if (reopening && descActions.isConnected && section === 'description' && first.getBoundingClientRect().top < 0) return placeOf(descActions, '.desc-editor .editor-actions');
     return placeOf(first, !section ? `.${first.classList[0]}` : `[data-section="${section}"]${section === 'history' ? ' .sec-top' : ''}`);
   }
 
@@ -1591,6 +1591,9 @@
     // Done once nothing more is to come that moves the page.
     const done = !past.loading && !reopening && document.fonts.status === 'loaded';
     returningAt = done ? null : window.scrollY;
+    // The text can be another than when the tab was hidden, and nothing may scroll. Not at the top: the page can be too
+    // short to go back now, and long again the next time.
+    if (done && window.scrollY > 0) notePlace();
   }
   window.addEventListener('message', (e) => {
     const msg = e.data;

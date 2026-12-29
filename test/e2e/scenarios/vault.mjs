@@ -2290,7 +2290,7 @@ function timelineScenarios() {
     {
       // A new width wraps the text anew and folds comments. The line being read stays where it is in the window: made
       // narrow and wide again, twice, by Ctrl+B, with the tab hidden and shown, and when the width changes while it is
-      // hidden, with a HANDOFF pinned above it meanwhile too.
+      // hidden, with a HANDOFF pinned above it meanwhile too, and after the text being read changed while it was hidden.
       name: 'vault-item-new-width',
       prompt: 'E2E vault item new width',
       async run(ctx) {
@@ -2363,6 +2363,32 @@ function timelineScenarios() {
             });
             assert(await frame.$('.pinned'), 'the HANDOFF is not pinned');
             await stays('made narrow while hidden, with a HANDOFF pinned above');
+
+            // The text being read is another one when the tab is shown: the first new width goes by the line that is at the
+            // top then, not by the one from before.
+            await setPanelWidth(ctx, frame, 920);
+            const has = (text) => waitFor(`"${text}" in the description`, () => frame.evaluate((t) => !!document.querySelector('[data-section="description"]')?.textContent.includes(t), text), 15_000);
+            await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: wide('Text', 40) }));
+            await has('Text, line 39,');
+            await frame.evaluate(() => window.scrollBy(0, document.querySelector('[data-section="description"] .md > p:nth-child(30)').getBoundingClientRect().top - 20));
+            await settle(400);
+            await hidden(920, 5, async () => {
+              await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: `${wide('Added', 2)}\n\n${wide('Text', 40)}` }));
+              // A live update once the tab is shown would note the place, and hide the fault.
+              await settle(5_000);
+            });
+            await has('Added, line 1,');
+            await settle(1_000);
+            const shown = await frame.evaluate(() => {
+              window.lineRead = [...document.querySelectorAll('[data-section="description"] .md > p')].find((e) => e.getBoundingClientRect().top >= -1);
+              return { text: window.lineRead.textContent.slice(0, 14), top: window.lineRead.getBoundingClientRect().top };
+            });
+            assert(shown.top < 100 && /^Text, line 2\d,/.test(shown.text), `the tab came back to another place: "${shown.text}" at ${shown.top}`);
+            await setPanelWidth(ctx, frame, 480);
+            await settle();
+            const narrowed = await frame.evaluate(() => (window.lineRead.isConnected ? window.lineRead.getBoundingClientRect().top : null));
+            assert(narrowed !== null, 'the page was redrawn, so the check says nothing');
+            assert(Math.abs(narrowed - shown.top) <= 2, `made narrow after the text changed while hidden, the line being read moved from ${shown.top} to ${narrowed}`);
           });
         } finally {
           await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
