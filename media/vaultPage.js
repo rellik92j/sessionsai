@@ -11,12 +11,13 @@
 
   // ---------- pieces of a row ----------
 
-  /** The "waiting on N" chip, whose tooltip lists each unmet dependency with its status. */
+  /** The items a row waits on, each with its status, one per line. */
+  const waitingLines = (r) => `Waiting on:\n${r.waitingOn.map((w) => `${w.key}: ${w.status ? STATUS_WORDS[w.status] || w.status : 'no such item'}`).join('\n')}`;
+
+  /** The "waiting on N" chip, whose tooltip lists each unmet dependency. The view hides `.words` when it is narrow. */
   const waitingChip = (r) =>
     r.waitingOn.length
-      ? `<span class="waiting" title="${esc(
-          `Waiting on:\n${r.waitingOn.map((w) => `${w.key}: ${w.status ? STATUS_WORDS[w.status] || w.status : 'no such item'}`).join('\n')}`,
-        )}"><i class="codicon codicon-debug-pause"></i><span>waiting on ${r.waitingOn.length}</span></span>`
+      ? `<span class="waiting" title="${esc(waitingLines(r))}"><i class="codicon codicon-debug-pause"></i><span><span class="words">waiting on </span>${r.waitingOn.length}</span></span>`
       : '';
 
   /** A ready item's Start a Worker (SA-438); `attrs` is more attributes for it. */
@@ -262,5 +263,5 @@
     return { focusables, findMark, markOf, place, redraw, reveal, seen };
   }
 
-  window.SessionsVaultPage = { TYPE_ICONS, PRIORITY_ICONS, STATUS_WORDS, cap, esc, waitingChip, startButton, drawProjects, errorsLine, message, notOpen, reduceMotion, keepPlace };
+  window.SessionsVaultPage = { TYPE_ICONS, PRIORITY_ICONS, STATUS_WORDS, cap, esc, waitingLines, waitingChip, startButton, drawProjects, errorsLine, message, notOpen, reduceMotion, keepPlace };
 })();

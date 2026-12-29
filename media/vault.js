@@ -8,7 +8,10 @@
   const vscode = acquireVsCodeApi();
   const F = window.SessionsVaultFilter;
   const M = window.SessionsVaultRowMenu;
-  const { TYPE_ICONS, PRIORITY_ICONS, cap, esc, waitingChip, startButton, drawProjects, errorsLine, message, notOpen, reduceMotion, keepPlace } = window.SessionsVaultPage;
+  const { TYPE_ICONS, cap, esc, waitingLines, waitingChip, startButton, drawProjects, errorsLine, message, notOpen, reduceMotion, keepPlace } = window.SessionsVaultPage;
+  // A group's and a priority's icon, as in the tab's table (vaultTab.js).
+  const GROUP_ICONS = { ready: 'play', todo: 'circle-large-outline', in_progress: 'play-circle', in_review: 'eye', blocked: 'debug-pause', done: 'pass', disregard: 'circle-slash' };
+  const PRIORITY_ICONS = { ...window.SessionsVaultPage.PRIORITY_ICONS, medium: 'dash' };
   const saved = vscode.getState() || {};
   /** Group key ('ready' or a status) -> true when collapsed, false when opened; missing keys take the default. */
   const collapsed = saved.collapsed || {};
@@ -69,33 +72,52 @@
 
   // ---------- rendering ----------
 
+  /** An assignee's role: what comes before the "@". */
+  const roleOf = (r) => (r.assignee ? r.assignee.split('@')[0] : '');
+
+  /** Everything a row says, for its tooltip: a narrow view shortens or leaves out what does not fit. */
+  function rowTip(r) {
+    const lines = [`${r.key}: ${r.summary}`, `${cap(r.type)}, ${r.priority} priority`];
+    if (r.assignee) lines.push(`Assignee: ${r.assignee}`);
+    if (r.waitingOn.length) lines.push(waitingLines(r));
+    return lines.join('\n');
+  }
+
+  /** What a screen reader hears for a row, whatever its width. */
+  function rowName(r) {
+    const parts = [`${r.key}: ${r.summary}`, cap(r.type), `${r.priority} priority`];
+    if (r.waitingOn.length) parts.push(`waiting on ${r.waitingOn.length}`);
+    if (r.assignee) parts.push(`assigned to ${roleOf(r)}`);
+    return parts.join(', ');
+  }
+
+  /** Two lines: the summary beside the type icon, and under it the key, priority, "waiting on" and assignee. */
   function row(r) {
     const typeIcon = TYPE_ICONS[r.type] || 'circle-outline';
-    const prioIcon = PRIORITY_ICONS[r.priority];
-    const role = r.assignee ? r.assignee.split('@')[0] : '';
     const assignee = r.assignee
-      ? `<span class="assignee" title="${esc(`Assignee: ${r.assignee}`)}"><i class="codicon codicon-account"></i><span>${esc(role)}</span></span>`
+      ? `<span class="assignee" title="${esc(`Assignee: ${r.assignee}`)}"><i class="codicon codicon-account"></i><span>${esc(roleOf(r))}</span></span>`
       : '';
-    // A ready item's Start a Worker (SA-438): beside the row, not in it, since a button can't hold another. It shows
-    // on hover and on focus, and Tab reaches it from the row.
-    const start = startButton(r);
-    return `<div class="row-wrap${r.ready ? ' has-start' : ''}" data-vscode-context="${esc(M.rowContext(r.key))}"><button class="row" data-key="${esc(r.key)}" data-status="${esc(r.status)}" title="${esc(`${r.key}: ${r.summary}`)}">
+    // A ready item's Start a Worker (SA-438): beside the row, not in it, since a button can't hold another. Tab reaches
+    // it from the row. The empty aria-description keeps the tooltip, which says what the name does, from being read too.
+    return `<div class="row-wrap${r.ready ? ' has-start' : ''}" data-vscode-context="${esc(M.rowContext(r.key))}"><button class="row" data-key="${esc(r.key)}" data-status="${esc(r.status)}" title="${esc(rowTip(r))}" aria-label="${esc(rowName(r))}" aria-description="">
       <i class="codicon codicon-${typeIcon} type t-${esc(r.type)}" title="${esc(cap(r.type))}"></i>
-      <span class="prio p-${esc(r.priority)}" title="${esc(`${cap(r.priority)} priority`)}">${prioIcon ? `<i class="codicon codicon-${prioIcon}"></i>` : ''}</span>
-      <span class="key">${esc(r.key)}</span>
       <span class="text">${esc(r.summary)}</span>
-      ${waitingChip(r)}${assignee}
-    </button>${start}</div>`;
+      <span class="under">
+        <span class="key">${esc(r.key)}</span>
+        <span class="prio p-${esc(r.priority)}" title="${esc(`${cap(r.priority)} priority`)}"><i class="codicon codicon-${PRIORITY_ICONS[r.priority] || 'dash'}"></i><span class="word">${esc(cap(r.priority))}</span></span>
+        ${waitingChip(r)}${assignee}
+      </span>
+    </button>${startButton(r)}</div>`;
   }
 
   /** One collapsible section: its header with the count, and its rows unless collapsed. */
-  function section(key, label, icon, rows, closed, emptyText) {
+  function section(key, label, rows, closed, emptyText) {
     const shut = isCollapsed(key, closed);
     const body = shut ? '' : rows.length ? rows.map(row).join('') : emptyText ? `<div class="none">${esc(emptyText)}</div>` : '';
-    return `<section class="group s-${esc(key)}" data-group="${esc(key)}">
+    return `<section class="group s-${esc(key)}${rows.length ? '' : ' zero'}" data-group="${esc(key)}">
       <button class="group-header" data-toggle="${esc(key)}" aria-expanded="${!shut}">
         <i class="codicon codicon-chevron-${shut ? 'right' : 'down'} twisty"></i>
-        <i class="codicon codicon-${icon}"></i>
+        <i class="codicon codicon-${GROUP_ICONS[key] || 'circle-large-outline'}"></i>
         <span class="label">${esc(label)}</span>
         <span class="n">${rows.length}</span>
       </button>
@@ -124,8 +146,8 @@
     const total = groups.reduce((n, g) => n + g.rows.length, 0);
 
     const parts = [];
-    if (!filtering || ready.length) parts.push(section('ready', 'Ready', 'play-circle', ready, false, 'Nothing is ready to pick up.'));
-    for (const g of shownGroups) parts.push(section(g.status, g.label, g.closed ? 'pass' : 'circle-large-outline', g.rows, g.closed));
+    if (!filtering || ready.length) parts.push(section('ready', 'Ready', ready, false, 'Nothing is ready to pick up.'));
+    for (const g of shownGroups) parts.push(section(g.status, g.label, g.rows, g.closed));
     const errors = errorsLine(model.errors);
     $summary.textContent = filtering ? `${total} of ${model.groups.reduce((n, g) => n + g.rows.length, 0)} items` : '';
     $list.innerHTML = filtering && !total && !ready.length ? message('search', 'Nothing matches', 'No item matches this filter.', '<button class="btn" data-action="clearFilters">Clear Filters</button>') + errors : errors + parts.join('');
@@ -208,17 +230,33 @@
   $list.addEventListener('keydown', (e) => {
     const row = e.target.closest('.row-wrap')?.querySelector('.row');
     if (row && M.openOnMac(e, row, $list)) return;
+    // On a row's Start a Worker, the keys go from its row.
+    const onButton = !!row && document.activeElement !== row;
+    const el = onButton ? row : document.activeElement;
     const all = focusables();
-    const i = all.indexOf(document.activeElement);
-    if (i < 0) return;
+    const i = all.indexOf(el);
+    // Ctrl+Page Up and Down are VS Code's own.
+    if (i < 0 || (e.key.startsWith('Page') && (e.ctrlKey || e.metaKey || e.altKey))) return;
+    /** The place a page away, by the heights of rows and headings. The row's own heading takes its height off the room. */
+    const page = (way) => {
+      const room = $list.clientHeight - $list.querySelector('.group-header').offsetHeight;
+      let to = i;
+      for (let used = el.offsetHeight; all[to + way]; to += way) {
+        used += all[to + way].offsetHeight;
+        if (used > room) break;
+      }
+      return all[to === i ? i + way : to];
+    };
     let next;
     if (e.key === 'ArrowDown') next = all[i + 1];
     else if (e.key === 'ArrowUp') next = i === 0 ? $q : all[i - 1];
     else if (e.key === 'Home') next = all[0];
     else if (e.key === 'End') next = all[all.length - 1];
+    else if (e.key === 'PageDown') next = page(1);
+    else if (e.key === 'PageUp') next = page(-1);
+    else if (e.key === 'ArrowLeft' && onButton) next = row;
     else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       // As in a tree: Left on a row goes to its group's header, Left on an open header closes it, Right opens it.
-      const el = document.activeElement;
       const header = el.closest('.group')?.querySelector('.group-header');
       if (!header) return;
       const open = header.getAttribute('aria-expanded') === 'true';

@@ -217,7 +217,7 @@ export class VaultView implements vscode.WebviewViewProvider {
     this.view = view;
     this.pageReady = false;
     view.webview.options = { enableScripts: true, localResourceRoots: vaultPageRoots(this.extensionUri) };
-    view.webview.html = vaultPageHtml(view.webview, this.extensionUri, { styles: [], scripts: ['viewKeyboard.js', 'vault.js'] });
+    view.webview.html = vaultPageHtml(view.webview, this.extensionUri, { styles: ['vaultView.css'], scripts: ['viewKeyboard.js', 'vault.js'] });
     view.webview.onDidReceiveMessage((msg) => this.onMessage(msg));
     view.onDidChangeVisibility(() => {
       // Hidden, the page is gone (no retainContextWhenHidden) and comes back with a new `ready`.
