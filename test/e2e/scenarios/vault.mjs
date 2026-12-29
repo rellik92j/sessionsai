@@ -1393,6 +1393,7 @@ const scenarios = [
   ...itemLookScenarios(),
   ...descriptionEditorScenarios(),
   ...commentScenarios(),
+  ...timelineScenarios(),
   ...otherVaultScenarios(),
   ...sessionLinkScenarios(),
   ...startWorkerScenarios(),
@@ -1561,6 +1562,187 @@ function itemLookScenarios() {
             await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false));
             await waitFor('the panel to say the item is gone', () => frame.$('.is-gone .gone').catch(() => null), 15_000);
             assert(!(await frame.$('[data-edit]')) && (await frame.$$('.stale .field')).length > 5, 'an item that is gone can be edited, or shows no fields');
+          });
+        } finally {
+          await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
+        }
+      },
+    },
+  ];
+}
+
+// ---------- the comments' timeline (SA-664) ----------
+
+/** A made-up thread: [author, time, body, what its row says: role, sentence, icon or letter, number, tag]. */
+const THREAD = (() => {
+  const one = 'ext-worker@e2e-first-synthetic-branch';
+  const two = 'ext-worker@e2e-second-synthetic-branch-with-a-name-longer-than-a-narrow-panel-has-room-for';
+  const cells = (name) => `| ${Array.from({ length: 20 }, (_, i) => name(i + 1)).join(' | ')} |`;
+  const table = `${cells((i) => `H${i}`)}\n${cells(() => '---')}\n${cells((i) => `cell${i}`)}`;
+  const handoff = (n) => `HANDOFF\nState: synthetic handoff ${n}\nDone this session:\n- one thing\n\nNext step: none`;
+  return [
+    ['orchestrator', '2026-11-03T12:00:00.000Z', 'User, in chat: "Show the waiting part." The row comes later.', ['orchestrator', 'recorded what the user said', 'compass', '', '']],
+    [one, '2026-11-03T12:10:00.000Z', `PLAN\n\n# Approach\nA synthetic approach.\n\n## Cards\n${table}\n\n\`\`\`js\nconst synthetic = true;\n\`\`\``, ['ext-worker', 'wrote a plan', 'tools', '1', '']],
+    ['orchestrator', '2026-11-03T12:20:00.000Z', 'PLAN: approved with one change.\n\n- Hide it under 10 seconds.', ['orchestrator', 'approved the plan', 'compass', '', '']],
+    [one, '2026-11-03T12:30:00.000Z', 'PR #12 is open. CI is running.', ['ext-worker', 'commented', 'tools', '1', '']],
+    [one, '2026-11-03T12:40:00.000Z', handoff(1), ['ext-worker', 'handed off', 'tools', '1', 'HANDOFF (earlier)']],
+    ['reviewer', '2026-11-04T12:00:00.000Z', 'REVIEW: changes needed\n\n1. A synthetic point.', ['reviewer', 'asked for changes', 'law', '', '']],
+    ['perf-auditor@nightly', '2026-11-04T12:10:00.000Z', 'Measured: 3 ms more.', ['perf-auditor', 'commented', 'P', '', '']],
+    [two, '2026-11-04T12:20:00.000Z', handoff(2), ['ext-worker', 'handed off', 'tools', '2', 'HANDOFF']],
+    ['reviewer', '2026-11-04T12:30:00.000Z', 'REVIEW: approve\n\nThe point is fixed.', ['reviewer', 'reviewed it as ready', 'law', '', '']],
+    ['user', '2026-11-04T12:40:00.000Z', 'Looks right to me.', ['user', 'commented', 'person', '', '']],
+    ['reviewer', '2026-11-04T12:50:00.000Z', 'Review of the plan: ready', ['reviewer', 'reviewed the plan as ready', 'law', '', '']],
+    ['reviewer', '2026-11-04T12:55:00.000Z', 'Review of the plan: changes needed', ['reviewer', 'asked for changes to the plan', 'law', '', '']],
+    // An invisible direction mark first, and a long time that can't be read; then a name that is only a space.
+    ['\u200fzeta', `2026-11-04T12:56:00.${'1'.repeat(180)}+99:99`, 'An odd name and time.', ['\u200fzeta', 'commented', 'Z', '', '']],
+    [' ', '2026-11-04T12:58:00.000Z', 'A name of one space.', ['', 'commented', '?', '', '']],
+    ['release-manager', '2026-11-06T12:00:00.000Z', 'Released in v0.9.12.', ['release-manager', 'released it', 'package', '', '']],
+  ];
+})();
+
+/** What each comment's row says, in order, with the days between them. */
+const timelineRows = (frame) =>
+  frame.$$eval('.thread > *', (els) =>
+    els.map((e) => {
+      const text = (sel) => e.querySelector(sel)?.textContent.trim() ?? '';
+      if (e.classList.contains('day')) return e.textContent.trim();
+      const icon = [...(e.querySelector('.mark .codicon')?.classList ?? [])].find((c) => c.startsWith('codicon-'));
+      return [text('.role'), text('.says'), icon?.slice(8) ?? text('.mark b'), text('.nth'), text('.tag')];
+    }),
+  );
+
+/** The timeline as drawn: what sticks out, the marks on their line, the edges, and the text that is in view. */
+const timelineLook = (frame) =>
+  frame.evaluate(() => {
+    const all = (sel) => [...document.querySelectorAll(sel)];
+    const room = document.documentElement.clientWidth;
+    const css = (el, pseudo) => getComputedStyle(el, pseudo);
+    const box = (el) => el.getBoundingClientRect();
+    const thread = document.querySelector('.thread');
+    const line = css(thread, '::before');
+    const x = box(thread).left + parseFloat(line.left) + parseFloat(line.width) / 2;
+    const edges = (sel) => all(sel).map((e) => ({ px: parseFloat(css(e).borderTopWidth), color: css(e).borderTopColor, style: css(e).borderTopStyle }));
+    return {
+      width: innerWidth,
+      sideways: document.documentElement.scrollWidth > room,
+      out: all('[data-section="comments"] *').filter((e) => box(e).right > room + 1 && !e.closest('pre') && !e.parentElement.closest('.md table')).map((e) => e.className || e.tagName),
+      line: { width: line.width, color: line.backgroundColor },
+      offLine: [
+        ...all('.mark').map((e) => box(e).left + box(e).width / 2),
+        // A pseudo-element has no box to ask for; its border is outside its width unless it is sized by the border.
+        ...all('.day').map((e) => {
+          const c = css(e, '::before');
+          return box(e).left + parseFloat(c.left) + parseFloat(c.width) / 2 + (c.boxSizing === 'border-box' ? 0 : parseFloat(c.borderLeftWidth));
+        }),
+      ].filter((mid) => Math.abs(mid - x) > 1).length,
+      marks: edges('.mark'),
+      colors: new Set(all('.comment .mark').map((e) => css(e).borderTopColor)).size,
+      tags: edges('.tag.handoff'),
+      latest: edges('.is-latest .comment-body'),
+      // Each time is at the right end of a line of its row's head, clear of the sentence.
+      times: all('.comment time').filter((e) => Math.abs(box(e).right - box(e.closest('.comment')).right) > 1).length,
+      heading: Math.max(...all('.comment .md :is(h1, h2, h3, h4)').map((e) => parseFloat(css(e).fontSize))),
+      title: parseFloat(css(document.querySelector('[data-section="comments"] .sec-header .label')).fontSize),
+    };
+  });
+
+function timelineScenarios() {
+  return [
+    {
+      // Every role and kind of comment on one item: its mark, its sentence and its day, in three themes at two widths.
+      // Then the composer at the end of the line keeps its draft while an agent writes, and adds the next comment.
+      name: 'vault-item-comment-timeline',
+      prompt: 'E2E vault item comment timeline',
+      async run(ctx) {
+        const size = await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
+        try {
+          await withThrowaway(ctx, 'E2E vault comment timeline', {}, async (frame, key) => {
+            await withOutsideWriter(ctx.s, async (svc) => {
+              for (const [author, , body] of THREAD) await svc.addComment(key, body, author.trim() || 'blank');
+            });
+            // The service stamps a comment with the time it is added, so the days are put in the file, and the odd names.
+            const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
+            let n = 0;
+            let a = 0;
+            const dated = readFileSync(file, 'utf8')
+              .replace(/^(\s+at: ).*$/gm, (_all, at) => `${at}${JSON.stringify(THREAD[n++][1])}`)
+              .replace(/^(\s+- author: ).*$/gm, (_all, by) => `${by}${JSON.stringify(THREAD[a++][0])}`);
+            assert(n === THREAD.length && a === n, `${n} times and ${a} names in the file, not ${THREAD.length}`);
+            writeFileSync(file, dated);
+
+            const days = await frame.evaluate(
+              (ats) => ats.map((at) => new Date(at).toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' })),
+              THREAD.map((c) => c[1]),
+            );
+            // A time that can't be read stays under the day before it.
+            days.forEach((d, i) => { if (d === 'Invalid Date') days[i] = days[i - 1]; });
+            const want = THREAD.flatMap((c, i) => (days[i] === days[i - 1] ? [c[3]] : [days[i], c[3]]));
+            assert(want.length === THREAD.length + 3, 'the thread does not cover three days');
+            await waitFor('the timeline', async () => JSON.stringify(await timelineRows(frame)) === JSON.stringify(want), 15_000).catch(async () => {
+              throw new Error(`the timeline is ${JSON.stringify(await timelineRows(frame))}`);
+            });
+
+            // A screen reader hears the author, the kind and the whole time; the branch and the hour are drawn.
+            const plan = await frame.$eval('.comment[data-comment="1"]', (el, at) => {
+              const time = new Date(at);
+              return {
+                label: el.getAttribute('aria-label'),
+                when: time.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+                hour: time.toLocaleString(undefined, { hour: '2-digit', minute: '2-digit' }),
+                time: el.querySelector('time').textContent,
+                tip: el.querySelector('time').dataset.tip || el.querySelector('time').title,
+                whole: time.toLocaleString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+                where: el.querySelector('.where').textContent,
+                text: el.querySelector('.md').textContent.trim(),
+                hidden: el.querySelector('.mark').getAttribute('aria-hidden'),
+              };
+            }, THREAD[1][1]);
+            assert(plan.label === `${THREAD[1][0]} wrote a plan, ${plan.when}` && plan.hidden === 'true', `the plan is read as ${JSON.stringify(plan)}`);
+            assert(plan.time === plan.hour && plan.tip === plan.whole && plan.tip.startsWith(days[1]) && plan.where === 'e2e-first-synthetic-branch', `the plan's head is ${JSON.stringify(plan)}`);
+            assert(plan.text.startsWith('Approach'), `the plan says PLAN again: ${plan.text.slice(0, 40)}`);
+            assert(/^State: synthetic handoff 2/.test(await frame.$eval('.is-latest .md', (el) => el.textContent.trim())), 'the HANDOFF says HANDOFF again');
+
+            const check = async (theme) => {
+              for (const width of [920, 480]) {
+                await setPanelWidth(ctx, frame, width);
+                const d = await timelineLook(frame);
+                const where = `${theme}, ${width} px: ${JSON.stringify(d)}`;
+                assert(!d.sideways && !d.out.length, `something runs over sideways: ${where}`);
+                assert(d.line.width === '2px' && !isClear(d.line.color) && !d.offLine && d.marks.length === THREAD.length + 1, `a mark is off the line: ${where}`);
+                assert([...d.marks, ...d.tags, ...d.latest].every((e) => e.px > 0 && !isClear(e.color)), `an edge is missing: ${where}`);
+                assert(d.marks.pop().style === 'dashed' && d.marks.every((e) => e.style === 'solid'), `the composer's mark is not the dashed one: ${where}`);
+                assert(d.colors === 6 && d.tags.length === 2 && d.latest.length === 1 && !d.times, `the marks, the tags or the times are wrong: ${where}`);
+                assert(d.heading < d.title, `a comment's heading is as large as the section's title: ${where}`);
+              }
+            };
+            await check('dark');
+            await inTheme(ctx, frame, 'Default Light Modern', 'vscode-light', () => check('light'));
+            await inHighContrast(ctx, frame, () => check('high contrast'));
+
+            // Still 480 px wide: the plan's table is wider than its comment, and the keyboard scrolls it to its last cell.
+            const past = () => frame.$eval('.comment .md table', (el) => Math.round([...el.querySelectorAll('td')].pop().getBoundingClientRect().right - el.getBoundingClientRect().right));
+            assert((await past()) > 20, 'the wide table fits its comment, so scrolling it would show nothing');
+            await frame.focus('.comment .md table');
+            await waitFor('the arrow key to scroll the last cell into view', async () => {
+              if ((await past()) <= 1) return true;
+              await ctx.page.keyboard.press('ArrowRight');
+              return false;
+            }, 15_000);
+
+            // The composer ends the timeline, and an agent's comment meanwhile leaves the draft and the keyboard in it.
+            assert(await frame.$eval('.thread', (el) => el.nextElementSibling?.classList.contains('comment-composer')), 'the composer is not after the timeline');
+            const head = await frame.$eval('.composer-head', (el) => [el.querySelector('.role').textContent, el.querySelector('.new').textContent, !!el.querySelector('.codicon-person')]);
+            const lefts = await frame.$$eval('.composer-head .role, .comment-input', (els) => els.map((e) => Math.round(e.getBoundingClientRect().left)));
+            assert(lefts.length === 2 && lefts[0] === lefts[1], `the composer's name is not over its box: ${lefts}`);
+            assert(JSON.stringify(head) === '["user","new comment",true]', `the composer's head is ${JSON.stringify(head)}`);
+            await frame.fill('.comment-input', 'A synthetic draft');
+            await withOutsideWriter(ctx.s, (svc) => svc.addComment(key, 'Written meanwhile', 'constructor'));
+            const last = async () => (await timelineRows(frame)).pop();
+            await waitFor("the agent's comment, by a role with no mark of its own", async () => JSON.stringify(await last()) === '["constructor","commented","C","",""]', 15_000);
+            assert((await frame.inputValue('.comment-input')) === 'A synthetic draft', 'the draft was lost');
+            await panelKeyboardOn(ctx, frame, '.comment-input', "after an agent's comment");
+            await frame.press('.comment-input', 'Control+Enter');
+            await waitFor('the comment at the end of the timeline, and the box empty', async () => JSON.stringify(await last()) === '["user","commented","person","",""]' && (await frame.inputValue('.comment-input')) === '', 15_000);
           });
         } finally {
           await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);

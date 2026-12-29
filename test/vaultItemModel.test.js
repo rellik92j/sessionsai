@@ -60,6 +60,8 @@ test('the latest HANDOFF is pinned by its place in the list, older ones are mark
   assert.equal(m.pinned, 2);
   assert.deepEqual(m.comments.map((c) => c.handoff), [true, false, true, false]);
   assert.deepEqual(m.comments.map((c) => c.author), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(m.comments.map((c) => c.kind), ['handoff', undefined, 'handoff', undefined]);
+  assert.equal(build(item('SA-1', { comments: [{ author: 'reviewer', at: 'x', body: 'REVIEW: approve\nAll met.' }] })).comments[0].kind, 'ready');
   // Comments keep their line breaks.
   assert.match(m.comments[2].html, /HANDOFF<br>\s*second/);
   assert.equal(build(item('SA-1', { comments: [comments[1]] })).pinned, null);
