@@ -6,7 +6,6 @@ import {
   SessionInfo,
   TranscriptEntry,
   TranscriptPart,
-  joinSearchText,
   oneLine,
   records,
   shortArgs,
@@ -354,7 +353,7 @@ export function parseChatSession(text: string, filePath: string, id: string, cwd
     info.startTime = Math.min(...times);
     info.lastTime = Math.max(...times);
   }
-  info.searchText = joinSearchText(searchParts);
+  info.searchText = searchParts.join('\n');
 
   if (typeof session.customTitle === 'string' && session.customTitle.trim()) {
     info.title = oneLine(session.customTitle);

@@ -11,7 +11,6 @@ import {
   base64ImageUri,
   base64Size,
   imagesLabel,
-  joinSearchText,
   marksImages,
   numberedRecords,
   oneLine,
@@ -755,7 +754,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   if (ws.branch) {
     info.gitBranch = ws.branch;
   }
-  info.searchText = joinSearchText(searchParts);
+  info.searchText = searchParts.join('\n');
   if (firstPeer) {
     info.firstPeerMessage = { from: (firstPeer.sender && runNames.get(firstPeer.sender)) || AGENT_MESSAGE_FROM, text: firstPeer.text };
   }
