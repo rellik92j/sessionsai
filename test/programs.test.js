@@ -1,8 +1,9 @@
-// How SessionsAI finds and starts git and gh (src/programs.ts): the lookup, that each caller gets the PATH's program, and
-// that no file starts one some other way.
+// How SessionsAI finds and starts git and gh (src/programs.ts): the lookup, that each caller gets the PATH's program, the
+// settings Git gets, and that no file starts one some other way.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
+const childProcess = require('node:child_process');
+const { execFileSync } = childProcess;
 const fs = require('node:fs');
 const Module = require('node:module');
 const os = require('node:os');
@@ -10,7 +11,7 @@ const path = require('node:path');
 const ts = require('typescript');
 const { waitFor, writeSession, activateWithSidebar, deactivateBundle, vaultFlagFixture } = require('./helpers/activation');
 const { connect } = require('./helpers/mcpClient');
-const { asAsked, pathFolders, programPath, runProgram } = require('../out/programs');
+const { asAsked, pathFolders, programPath, runGit, runProgram } = require('../out/programs');
 const { listMentionFiles } = require('../out/fileMentions');
 const { git: agentsGit } = require('../out/vaultAgents');
 const { checkFolder } = require('../out/vaultCreate');
@@ -41,6 +42,8 @@ const folder = () => {
 const GIT = programPath('git');
 const git = (dir, ...args) => execFileSync(GIT, args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
 const run = (name, args, options = {}) => new Promise((resolve) => runProgram(name, args, options, (err, stdout, stderr) => resolve({ err, stdout, stderr })));
+/** Git in `dir` as the callers with a repository of the user's start it. */
+const own = (dir, args, options = {}) => new Promise((resolve) => runGit(args, { cwd: dir, ...options }, (err, stdout, stderr) => resolve({ err, stdout, stderr })));
 /** Runs `body` with `vars` in the environment. */
 async function withEnv(vars, body) {
   const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
@@ -114,6 +117,9 @@ test('an error names the program and arguments that were asked for, as Node does
   });
   const failed = await run('git', ['rev-parse', '--verify', '-q', 'no-such-thing'], { cwd: EXT });
   assert.deepEqual([failed.err.message, failed.err.cmd, failed.err.code], ['Command failed: git rev-parse --verify -q no-such-thing\n', 'git rev-parse --verify -q no-such-thing', 1]);
+  // The settings of ours are left out too.
+  const { err } = await own(EXT, ['rev-parse', '--verify', '-q', 'no-such-thing']);
+  assert.deepEqual([err.message, err.cmd], [failed.err.message, failed.err.cmd]);
   assert.match((await run('git', ['--version'])).stdout, /^git version /);
   assert.equal(asAsked(null, ['a'], ['b']), null);
 });
@@ -157,6 +163,22 @@ function ownPrograms(dir) {
 }
 const caller = (name, body) => test(`each caller gets the PATH's program: ${name}`, { skip: !WINDOWS && 'the programs are Windows ones' }, body);
 
+const SETTINGS = ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', '-c', 'safe.bareRepository=explicit'];
+/** What SessionsAI starts Git with from now until `t` ends. */
+function gitStarts(t) {
+  const starts = [];
+  const real = childProcess.execFile;
+  childProcess.execFile = (file, args, options, done) => {
+    if (path.parse(file).name === 'git') {
+      const at = args.findIndex((a, i) => i % 2 === 0 && a !== '-c');
+      starts.push({ settings: args.slice(0, at), command: args[at], locks: options.env?.GIT_OPTIONAL_LOCKS, localOnly: options.env?.GIT_NO_LAZY_FETCH === '1' });
+    }
+    return real(file, args, options, done);
+  };
+  t.after(() => (childProcess.execFile = real));
+  return starts;
+}
+
 /** A repository with one commit and an ignored file. */
 function repoWith(programs = true) {
   const dir = folder();
@@ -169,8 +191,11 @@ function repoWith(programs = true) {
   return programs ? ownPrograms(dir) : dir;
 }
 
-caller('the @ menu', async () => {
-  assert.deepEqual((await listMentionFiles(repoWith())).entries, ['.gitignore', 'notes.md']);
+caller('the @ menu', async (t) => {
+  const dir = repoWith();
+  const starts = gitStarts(t);
+  assert.deepEqual((await listMentionFiles(dir)).entries, ['.gitignore', 'notes.md']);
+  assert.deepEqual(starts, [{ settings: SETTINGS, command: 'ls-files', locks: '0', localOnly: true }]);
 });
 
 caller('Add Agents to a Repo', async () => {
@@ -238,6 +263,7 @@ caller("a session's vault server", async () => {
 });
 
 caller('quiet commits, commit pages, Compare with before the session, and a handoff', async (t) => {
+  const starts = gitStarts(t);
   const repo = repoWith(false);
   const before = new Date(Date.now() - 48 * 3600_000).toISOString();
   const at = new Date(Date.now() - 3600_000).toISOString();
@@ -296,6 +322,9 @@ caller('quiet commits, commit pages, Compare with before the session, and a hand
   });
   assert.deepEqual(state.errors, []);
   await deactivateBundle();
+  // Each has the settings, and only what runs without a click fetches nothing.
+  assert.deepEqual([...new Set(starts.map((s) => s.command))].sort(), ['diff-tree', 'log', 'rev-list', 'rev-parse', 'show', 'status']);
+  for (const s of starts) assert.deepEqual([s.settings, s.locks, s.localOnly], [SETTINGS, '0', s.command === 'log'], s.command);
 });
 
 caller("a worker's worktree", async () => {
@@ -333,6 +362,75 @@ caller("a worker's worktree", async () => {
   }
 });
 
+// ------------------------------------------------------------------ Git's settings
+
+const slashes = (p) => p.replace(/\\/g, '/');
+
+test('Git reads a repository the same way whatever its settings, and leaves its index as it was', async () => {
+  const dir = repoWith(false);
+  const mark = path.join(TEMP, 'mark');
+  // Each notes that Git started it: a file-system monitor and a signature program, and a hook.
+  const script = path.join(TEMP, 'note.sh');
+  fs.writeFileSync(script, `#!/bin/sh\necho "$0" >> "${slashes(mark)}"\nprintf 'mark:1\\0/\\0'\n`, { mode: 0o755 });
+  fs.mkdirSync(path.join(dir, '.git', 'hooks'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.git', 'hooks', 'post-index-change'), `#!/bin/sh\necho hook >> "${slashes(mark)}"\n`, { mode: 0o755 });
+  const signed = git(dir, 'cat-file', 'commit', 'HEAD').replace('\n\n', '\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n c3ludGhldGlj\n -----END PGP SIGNATURE-----\n\n');
+  const hash = execFileSync(GIT, ['hash-object', '-t', 'commit', '-w', '--stdin'], { cwd: dir, input: `${signed}\n`, encoding: 'utf8' }).trim();
+  git(dir, 'update-ref', 'HEAD', hash);
+  for (const [name, value] of Object.entries({ 'core.fsmonitor': slashes(script), 'gpg.program': slashes(script), 'log.showSignature': 'true' })) git(dir, 'config', name, value);
+  /** What noted a start while `body` ran, on an index that is behind. */
+  const noted = async (body) => {
+    fs.rmSync(mark, { force: true });
+    fs.utimesSync(path.join(dir, 'notes.md'), new Date(), new Date(Date.now() - ++made * 60_000));
+    await body();
+    return fs.existsSync(mark) ? fs.readFileSync(mark, 'utf8') : '';
+  };
+  // The settings and the hook do work.
+  assert.match(await noted(() => git(dir, 'status')), /note\.sh[\s\S]*hook/);
+  assert.match(await noted(() => git(dir, 'show', '--stat', hash)), /note\.sh/);
+  const index = () => fs.readFileSync(path.join(dir, '.git', 'index'));
+  const before = index();
+  assert.ok(before.includes('FSMN'), 'the index has what the monitor said');
+  for (const args of [
+    ['status', '--short', '--branch'],
+    ['ls-files', '--cached', '--others', '--exclude-standard'],
+    ['log', '--all', '--format=%H'],
+    ['show', '--stat', '--format=fuller', hash],
+    ['diff-tree', '-r', '--name-status', '--root', hash],
+  ]) {
+    assert.equal(await noted(async () => assert.equal((await own(dir, args)).err, null)), '', args.join(' '));
+    assert.deepEqual(index(), before, args.join(' '));
+  }
+});
+
+test('a bare repository is read through its worktrees or a .git file, not from inside it', async () => {
+  const [bare, beside] = [folder(), folder()];
+  const tree = path.join(TEMP, `f${++made}`);
+  git(TEMP, 'clone', '-q', '--bare', repoWith(false), bare);
+  git(bare, 'worktree', 'add', '-q', tree, 'main');
+  assert.equal(path.resolve((await own(tree, ['rev-parse', '--show-toplevel'])).stdout.trim()), tree);
+  assert.match((await own(bare, ['log'])).stderr, /cannot use bare repository/);
+  // `<folder>/.bare` with a `.git` file that names it.
+  git(TEMP, 'clone', '-q', '--bare', tree, path.join(beside, '.bare'));
+  fs.writeFileSync(path.join(beside, '.git'), 'gitdir: ./.bare\n');
+  assert.equal((await own(beside, ['log', '--format=%s'])).stdout, 'First\n');
+});
+
+test('what a partial clone left out is fetched for a click, and not for what runs by itself', async () => {
+  const origin = repoWith(false);
+  git(origin, 'config', 'uploadpack.allowFilter', 'true');
+  git(origin, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+  fs.writeFileSync(path.join(origin, 'notes.md'), 'one\ntwo\n');
+  git(origin, 'commit', '-qam', 'Second');
+  const clone = path.join(TEMP, `f${++made}`);
+  git(TEMP, 'clone', '-q', '--filter=blob:none', `file://${WINDOWS ? '/' : ''}${slashes(origin)}`, clone);
+  const before = ['show', 'HEAD~1:notes.md'];
+  assert.ok((await own(clone, before, { localOnly: true })).err);
+  assert.equal((await own(clone, ['log', '--format=%s'], { localOnly: true })).stdout, 'Second\nFirst\n');
+  assert.equal((await own(clone, ['ls-files'], { localOnly: true })).stdout, '.gitignore\nnotes.md\n');
+  assert.equal((await own(clone, before)).stdout, 'one\n');
+});
+
 // ------------------------------------------------------------------ no other way
 
 /** The files that start programs, and what of `child_process` each uses for it. */
@@ -346,6 +444,8 @@ const STARTERS = {
   'copilotProcess.ts': ['execFile'],
   'transcriptPanel.ts': ['spawn'],
 };
+/** The files whose Git works in the vault, without the settings of `runGit`. */
+const VAULT_GIT = ['programs.ts', 'vaultCreate.ts', 'vaultHistory.ts'];
 /** The programs given by name: Windows' own. */
 const BY_NAME = ['taskkill', 'powershell.exe'];
 const STARTS = ['execFile', 'execFileSync', 'spawn', 'spawnSync', 'exec', 'execSync', 'fork'];
@@ -370,6 +470,7 @@ function otherWays(file, text, starters = STARTERS) {
       const callee = ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : node.expression.getText();
       const [program] = node.arguments;
       if (STARTS.includes(callee) && program && ts.isStringLiteralLike(program) && program.text && !BY_NAME.includes(program.text)) wrong.push(`starts ${program.text} by name`);
+      if (callee === 'runProgram' && program?.text !== 'gh' && !VAULT_GIT.includes(file)) wrong.push('starts git without the settings of runGit (VAULT_GIT)');
     }
     if (/^(getBuiltinModule|_linkedBinding)$/.test(node.text ?? '')) wrong.push(`uses ${node.text}`);
     ts.forEachChild(node, visit);
@@ -378,7 +479,7 @@ function otherWays(file, text, starters = STARTERS) {
   // The types of child_process are named like classes.
   const extra = [...used].filter((name) => !/^[A-Z]/.test(name) && !starters[file]?.includes(name));
   if (extra.length) wrong.push(`uses child_process's ${extra.join(', ')}`);
-  return wrong.map((w) => `src/${file} ${w}. Start git and gh with src/programs.ts; for another program, change STARTERS or BY_NAME in test/programs.test.js.`);
+  return wrong.map((w) => `src/${file} ${w}. Start git and gh with src/programs.ts; for another program, change STARTERS, VAULT_GIT or BY_NAME in test/programs.test.js.`);
 }
 
 test('no file starts git or gh except through programs.ts', () => {
@@ -396,6 +497,7 @@ test('that check sees each way to start a program, and names the file to change'
     assert.match(otherWays('other.ts', `${name}('git', ['status'])`).join(), /starts git by name/);
     assert.match(otherWays('other.ts', `d.${name}('gh')`).join(), /starts gh by name/);
   }
+  assert.match(otherWays('other.ts', "runProgram('git', [])").join(), /without the settings of runGit/);
   for (const text of ["const cp = require('child_process');", "await import('node:child_process');", "import cp from 'child_process';", "import cp = require('child_process');", "import * as cp from 'child_process';\ncp[name]('x');", "process.getBuiltinModule('fs')"]) {
     assert.equal(otherWays('other.ts', text).length, 1, text);
   }

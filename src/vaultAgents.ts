@@ -3,7 +3,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { listAgents, parseAgentFrontmatter } from './agents';
 import { isInside, normalizePath } from './format';
-import { runProgram } from './programs';
+import { runGit } from './programs';
 import { vaultGitEnv } from './vaultGitEnv';
 import { FolderProbe, realFolder, vaultFolderState } from './vaultServer';
 import { codeSpan, mainCheckoutFrom } from './vaultWorker';
@@ -32,7 +32,7 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  */
 export const git = (args: string[], cwd: string): Promise<string> =>
   new Promise((resolve, reject) =>
-    runProgram('git', args, { cwd, timeout: 30_000, windowsHide: true, env: { ...vaultGitEnv(process.env), LC_ALL: 'C' } }, (err, stdout, stderr) =>
+    runGit(args, { cwd, timeout: 30_000, windowsHide: true, env: { ...vaultGitEnv(process.env), LC_ALL: 'C' } }, (err, stdout, stderr) =>
       err ? reject(Object.assign(new Error((stderr || err.message).trim()), { code: err.code })) : resolve(stdout),
     ),
   );

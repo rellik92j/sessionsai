@@ -70,8 +70,29 @@ export function asAsked<E>(err: E, started: readonly string[], asked: readonly s
 
 type Done = (err: ExecFileException | null, stdout: string, stderr: string) => void;
 
-/** `execFile` for `git` or `gh`, found on the PATH. */
-export function runProgram(name: 'git' | 'gh', args: readonly string[], options: ExecFileOptions, done: Done): ChildProcess {
+/** `execFile` for `git` or `gh`, found on the PATH. `settings` go before the arguments, and an error leaves them out. */
+export function runProgram(name: 'git' | 'gh', args: readonly string[], options: ExecFileOptions, done: Done, settings: readonly string[] = []): ChildProcess {
   const exe = programPath(name);
-  return execFile(exe, args, { ...options, encoding: 'utf8' }, (err, stdout, stderr) => done(err && asAsked(err, [exe, ...args], [name, ...args]), stdout, stderr));
+  const all = [...settings, ...args];
+  return execFile(exe, all, { ...options, encoding: 'utf8' }, (err, stdout, stderr) => done(err && asAsked(err, [exe, ...all], [name, ...args]), stdout, stderr));
+}
+
+/**
+ * The same few settings in every repository, whatever its own config or the user's says: no file-system monitor, no
+ * signature lines in what is read, and a bare repository only when Git is told of it (a worktree of one still works).
+ */
+const GIT_SETTINGS: readonly string[] = ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', '-c', 'safe.bareRepository=explicit'];
+
+export interface GitOptions extends ExecFileOptions {
+  /** Reads only what the repository has, and fetches nothing a partial clone left out: for what runs without being asked for. */
+  localOnly?: boolean;
+}
+
+/**
+ * Git in a repository of the user's, with GIT_SETTINGS. It takes no lock it can do without, so reading leaves the index as
+ * it was. The vault's own calls use `runProgram`: its folder is there for SessionsAI to commit in.
+ */
+export function runGit(args: readonly string[], { localOnly, ...options }: GitOptions, done: Done): ChildProcess {
+  const env = { ...(options.env ?? process.env), GIT_OPTIONAL_LOCKS: '0', ...(localOnly ? { GIT_NO_LAZY_FETCH: '1' } : {}) };
+  return runProgram('git', args, { ...options, env }, done, GIT_SETTINGS);
 }
