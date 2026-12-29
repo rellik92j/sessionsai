@@ -412,22 +412,33 @@ async function waitFor(condition, what, timeout = 10000) {
   }
 }
 
+/**
+ * The lines written so far to a file another process is still adding to, without one it has not ended yet: a file is
+ * there, empty, before its first line is, and a line can be read half written (SA-638). None if there is no file.
+ */
+function wholeLines(file) {
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').slice(0, -1) : [];
+}
+
 /** The last activation's context.subscriptions, until its window closes. */
 let subscriptions = [];
+
+/** Disposes what the last activation left in its subscriptions, its timers among them, once. */
+function disposeSubscriptions() {
+  for (const s of subscriptions.splice(0)) {
+    s?.dispose?.();
+  }
+}
 
 /**
  * Closes the window of the last activateWithSidebar: the extension's deactivate, then its subscriptions disposed, as VS
  * Code does. Without the second, a closed window's timers run on beside those of the next one (SA-669).
  */
 async function deactivateBundle() {
-  const closing = subscriptions;
-  subscriptions = [];
   try {
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..', '..'), 'dist', 'extension.js')).deactivate();
   } finally {
-    for (const s of closing) {
-      s?.dispose?.();
-    }
+    disposeSubscriptions();
   }
 }
 
@@ -481,8 +492,12 @@ function relocate(dir, from, to) {
   }
 }
 
-/** Activates the bundle against fake VS Code with the given state; returns the sidebar's posts and message handler. */
+/**
+ * Activates the bundle against fake VS Code with the given state; returns the sidebar's posts and message handler. One
+ * window is open at a time: the timers of one a test closed by calling `deactivate` itself end here (SA-669).
+ */
 async function activateWithSidebar(state) {
+  disposeSubscriptions();
   const extDir = process.env.EXT_DIR || path.join(__dirname, '..', '..');
   const bundle = path.join(extDir, 'dist', 'extension.js');
   const vscode = fakeVscode(state);
@@ -642,6 +657,7 @@ module.exports = {
   stopStandInsAndRemove,
   fakeVscode,
   waitFor,
+  wholeLines,
   deactivateBundle,
   removeTempFolder,
   waitForLoadedState,

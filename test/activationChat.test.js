@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { stopStandInsAndRemove, waitFor, writeSession, activateWithSidebar } = require('./helpers/activation');
+const { stopStandInsAndRemove, waitFor, wholeLines, writeSession, activateWithSidebar } = require('./helpers/activation');
 
 test('Chat here: refuses a second writer, shows start errors in the tab, and spawns the CLI without a shell', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
@@ -296,15 +296,14 @@ process.stdin.on('end', () => {
       await panel.onMessage({ command: 'chatSend', text, permissionMode });
       return state.panelPosts.find((m) => m.type === 'sent' || m.type === 'sendFailed')?.type;
     };
-    // Only the files written to their last newline: one is there, empty, before the stand-in has filled it (SA-638).
+    // One file for each turn, of one line.
     const turns = () =>
       fs
         .readdirSync(root)
         .filter((f) => f.startsWith('turn-'))
         .sort()
-        .map((f) => fs.readFileSync(path.join(root, f), 'utf8'))
-        .filter((text) => text.endsWith('\n'))
-        .map((text) => JSON.parse(text));
+        .flatMap((f) => wholeLines(path.join(root, f)))
+        .map((l) => JSON.parse(l));
     const turnDone = (n) => waitFor(() => spawned.length >= n && !alive(spawned[n - 1].child) && posted('chatState').at(-1)?.busy === false, `turn ${n} to end`);
 
     // The message arrives intact on stdin; the command line has only the session and the output flags, no shell.
@@ -676,7 +675,7 @@ setInterval(() => {}, 1000);
       [['5-hour', 55], ['Weekly', 11]],
     ]);
     assert.ok(limitsPosts()[2].limits.windows[0].resetsAt > Date.now(), 'with its reset time');
-    const asked = fs.readFileSync(path.join(root, `stdin-${spawned[0].pid}.log`), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    const asked = wholeLines(path.join(root, `stdin-${spawned[0].pid}.log`)).map((l) => JSON.parse(l));
     assert.equal(asked.filter((m) => m.request?.subtype === 'get_usage').length, 1);
     // Stored for the next window, and a tab opened now starts with them.
     assert.deepEqual(state.memento.usageLimits.windows.map((w) => w.usedPct), [55, 11]);
@@ -1714,7 +1713,7 @@ setInterval(() => {}, 1000);
 
     // The next message goes to the same process, and a restart (another mode) resumes the new session.
     assert.equal(await chatSend('And another thing'), 'sent');
-    await waitFor(() => fs.readFileSync(log, 'utf8').includes('And another thing'), 'the second prompt in the log');
+    await waitFor(() => wholeLines(log).some((l) => l.includes('And another thing')), 'the second prompt in the log');
     assert.equal(spawned.length, 1);
     await panel.onMessage({ command: 'chatMode', mode: 'plan' });
     await waitFor(() => spawned[0].exitCode !== null, 'the first process to exit for the new mode');
@@ -2287,7 +2286,7 @@ setInterval(() => {}, 1000);
     for (const text of ['what is 1+1', 'and 2+2', 'then 3+3']) {
       state.panelPosts.length = 0;
       await panel.onMessage({ command: 'chatSend', text });
-      await waitFor(() => fs.existsSync(log) && fs.readFileSync(log, 'utf8').includes(text), `"${text}" in the log`);
+      await waitFor(() => wholeLines(log).some((l) => l.includes(text)), `"${text}" in the log`);
       // The log is read (Reload, or the watcher) after the prompt was logged and before Claude Code replays it.
       await waitFor(() => !fresh || panel.webview.html.includes(`data-session="claude:${ID}"`), 'the new tab to take its session');
       state.panelPosts.length = 0;
@@ -2785,7 +2784,7 @@ setInterval(() => {}, 1000);
   const alive = (child) => child.exitCode === null && child.signalCode === null;
   const answers = (child) => {
     const file = path.join(root, `stdin-${child.pid}.log`);
-    const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    const lines = wholeLines(file).map((l) => JSON.parse(l));
     // The chat's own get_usage request after a turn (SA-83), and its initialize as a process starts (SA-142), are not answers.
     return lines
       .filter((m) => m.type !== 'user' && m.request?.subtype !== 'get_usage' && m.request?.subtype !== 'initialize')
@@ -2847,6 +2846,8 @@ setInterval(() => {}, 1000);
     await waitFor(() => /data-request="q3"/.test(lastLive()) && /data-request="q4"/.test(lastLive()), 'two more cards');
     await panel.onMessage({ command: 'chatStop' });
     await waitFor(() => posted('chatState').at(-1)?.busy === false, 'the stopped turn to end');
+    // The turn ends with the second deny, before the stand-in has written down the interrupt.
+    await waitFor(() => answers(child).length >= 5, 'the stand-in to note the interrupt');
     assert.deepEqual(answers(child).slice(2).map((a) => a.split(':').slice(0, 2).join(':')), ['q3:deny', 'q4:deny', 'interrupt']);
     assert.match(answers(child)[2], /stopped the turn before answering/);
     assert.ok(alive(child));
@@ -2862,7 +2863,7 @@ setInterval(() => {}, 1000);
     await panel.onMessage({ command: 'chatAnswer', requestId: 'q5', picks: [{ options: [], other: 'Green' }] });
     await waitFor(() => posted('chatState').at(-1)?.busy === false, 'the answered turn to end');
     assert.equal(answers(child)[5], 'q5:allow:');
-    const stdin = fs.readFileSync(path.join(root, `stdin-${child.pid}.log`), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    const stdin = wholeLines(path.join(root, `stdin-${child.pid}.log`)).map((l) => JSON.parse(l));
     assert.deepEqual(stdin.find((m) => m.response?.request_id === 'q5').response.response.updatedInput.answers, { 'Which colour?': 'Green' });
     assert.ok(posted('chatLive').some((m) => /Answers sent/.test(m.html)), 'the card said the answers went');
 
@@ -2944,7 +2945,7 @@ setInterval(() => {}, 1000);
   };
   const replies = (child) => {
     const file = path.join(root, `stdin-${child.pid}.log`);
-    return (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []).filter((m) => m.type === 'control_response');
+    return wholeLines(file).map((l) => JSON.parse(l)).filter((m) => m.type === 'control_response');
   };
   // Editor tabs: vscode.diff opens one, close() and a test's own close fire onDidChangeTabs.
   const tabs = [];
@@ -3440,10 +3441,7 @@ setInterval(() => {}, 1000);
     const panel = state.panels[0];
     assert.match(panel.webview.html, /id="composer-context"/);
     const posted = (type) => state.panelPosts.filter((m) => m.type === type);
-    const stdin = (n) => {
-      const f = path.join(root, `stdin-${spawned[n].child.pid}.log`);
-      return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
-    };
+    const stdin = (n) => wholeLines(path.join(root, `stdin-${spawned[n].child.pid}.log`)).map((l) => JSON.parse(l));
     const sentUsers = () => stdin(0).filter((m) => m.type === 'user').map((m) => m.message.content);
 
     // The page loads: its chip names the file as the session's folder does, and the lines.
@@ -4115,7 +4113,7 @@ process.stdin.on('end', () => {
     assert.equal(await chatSend('And a second one'), 'sent');
     await waitFor(() => spawned.length === 2, 'the second turn to start');
     assert.equal(spawned[1].args[0], `--resume=${NEW_ID}`);
-    await waitFor(() => fs.readFileSync(log, 'utf8').includes('And a second one'), 'the second prompt in the log');
+    await waitFor(() => wholeLines(log).some((l) => l.includes('And a second one')), 'the second prompt in the log');
     assert.equal(fs.readFileSync(log, 'utf8').split('\n').filter((l) => l.includes('"type":"user.message"')).length, 2);
     assert.deepEqual(fs.readdirSync(path.join(copilotDir, 'session-state')), [NEW_ID], 'one session');
     await waitFor(() => spawned[1].exitCode !== null, 'the second turn to end');
