@@ -263,6 +263,8 @@ const strict = (key: string, relaxed = false) => (settings: Json) => {
   return v !== undefined && v !== null && v !== relaxed && v !== String(relaxed);
 };
 const isOn = (key: string, ...whose: Array<keyof typeof WHOSE>) => whose.map((w): Cause => [w, `${key} is on`, w === 'managed' ? strict(key) : (s) => at(s, key) === true]);
+/** A list or an object with nothing in it: it gives nothing, so there is nothing to leave out. */
+const isEmpty = (v: unknown) => (Array.isArray(v) ? !v.length : isObject(v) && !Object.keys(v).length);
 const holds = (v: unknown) => (Array.isArray(v) || typeof v === 'string' ? !!v.length : isObject(v));
 const denies = (settings: Json, tool: RegExp) => [at(settings, 'permissions.deny')].flat().some((r) => typeof r === 'string' && tool.test(r));
 /** A repo's `false` goes when the user has `true`. */
@@ -346,7 +348,10 @@ const LOCKS: readonly Lock[] = [
   },
 ];
 
-/** Why `lock` is on, or may be; undefined when it is off. */
+/**
+ * Why `lock` is on, or may be; undefined when it is off. A block in the user's own file counts even when Claude Code refuses that
+ * file, and the block with it: the user wants it. One in a repo's file that is refused doesn't (`carriedSettings`).
+ */
 function lockedBy({ causes }: Lock, o: CarryInput): Pick<LeftOut, 'because' | 'unsure'> | undefined {
   const from = { managed: [o.managed], user: [o.user], repo: [o.shared, o.local] };
   const on = causes.find(([whose, , test]) => from[whose].some((s) => isObject(s) && test(s)));
@@ -733,20 +738,24 @@ function filtered(file: SettingsFileName, input: Json, own: boolean, o: CarryInp
     // `--settings` can make Claude Code fetch a plugin the user never installed; a repo's file cannot.
     names('enabledPlugins', (_, v) => v === false, false);
   }
-  // Before the ones that wait for trust, which would not bring these back.
-  for (const lock of LOCKS) {
-    const why = lockedBy(lock, o);
-    if (why) {
-      lock.sandbox?.forEach(([key, keep]) => drop(key, keep && ((v) => keep(v, o)), false, why));
-      if (!own) {
-        lock.repos?.forEach(([key, keep]) => drop(key, keep, false, why));
-        lock.allow?.forEach((tool) => {
-          const its = new RegExp(`^\\s*${tool}\\b`);
-          entries(ALLOW, (r) => typeof r !== 'string' || !its.test(r), { ...why, part: `${tool} rules` });
-        });
+  /** Leaves out what the locks take that are on, or with `unsure` the ones that may be. */
+  const locked = (unsure: boolean) => {
+    for (const lock of LOCKS) {
+      const why = lockedBy(lock, o);
+      if (why && !!why.unsure === unsure) {
+        lock.sandbox?.forEach(([key, keep]) => drop(key, (v) => isEmpty(v) || !!keep?.(v, o), false, why));
+        if (!own) {
+          lock.repos?.forEach(([key, keep]) => drop(key, (v) => isEmpty(v) || !!keep?.(v), false, why));
+          lock.allow?.forEach((tool) => {
+            const its = new RegExp(`^\\s*${tool}\\b`);
+            entries(ALLOW, (r) => typeof r !== 'string' || !its.test(r), { ...why, part: `${tool} rules` });
+          });
+        }
       }
     }
-  }
+  };
+  // Before the ones that wait for trust, which would not bring these back. After those, the ones that only may be on.
+  locked(false);
   if (!o.trusted) {
     AFTER_TRUST_ANY.forEach((key) => drop(key, undefined, true));
     if (!own) {
@@ -756,6 +765,7 @@ function filtered(file: SettingsFileName, input: Json, own: boolean, o: CarryInp
       }
     }
   }
+  locked(true);
   names('env', envKept, true);
   out = changed(out, [MARKETPLACES], (all) => {
     let lost = false;
@@ -962,7 +972,7 @@ function missing(all: Json, part: Json | undefined, prefix = ''): string[] {
  */
 export function carriedSettings(o: CarryInput): Carried {
   let unrooted = false;
-  const read = (file: SettingsFileName, v: unknown, own: boolean) => {
+  const read = (file: SettingsFileName, v: unknown, own: boolean, rules: CarryInput) => {
     const leftOut: LeftOut[] = [];
     if (!isObject(v)) {
       return { leftOut };
@@ -981,7 +991,7 @@ export function carriedSettings(o: CarryInput): Carried {
       plain = { [MARKETPLACES]: marketplaces, ...others };
     }
     // Before the merge, so that every step after it, the last check too, has the rules as they are passed.
-    const as = filtered(file, plain, own, o, leftOut);
+    const as = filtered(file, plain, own, rules, leftOut);
     const fits = rooted(as.fits, o, () => undefined);
     const out = rooted(as.out, o, () => (unrooted = true));
     const refused = leftOut.some((l) => l.wrongType === 'file');
@@ -994,8 +1004,11 @@ export function carriedSettings(o: CarryInput): Carried {
     leftOut.push(...missing(out, kept).map((key) => ({ file, key, withFile: true })));
     return { leftOut, fits, out: kept, refused };
   };
-  const sharedFile = read('settings.json', o.shared, false);
-  const localFile = read('settings.local.json', o.local, o.localIsOwn);
+  // A block in a file Claude Code refuses is off there too (run), so it locks nothing. What it refuses doesn't depend on the locks.
+  const counts = (file: SettingsFileName, v: unknown, own: boolean) => (read(file, v, own, o).refused ? undefined : v);
+  const rules = { ...o, shared: counts('settings.json', o.shared, false), local: counts('settings.local.json', o.local, o.localIsOwn) };
+  const sharedFile = read('settings.json', o.shared, false, rules);
+  const localFile = read('settings.local.json', o.local, o.localIsOwn, rules);
   const leftOut = [...sharedFile.leftOut, ...localFile.leftOut];
   let shared = sharedFile.out;
   const local = localFile.out;
@@ -1009,7 +1022,7 @@ export function carriedSettings(o: CarryInput): Carried {
   shared &&= changed(shared, [MARKETPLACES], (v) => (isObject(v) && Object.keys(v).some((n) => Object.hasOwn(theirs, n)) ? Object.fromEntries(Object.entries(v).filter(([n]) => !Object.hasOwn(theirs, n))) : v));
   const asPassed = (v: Json | undefined) => v && (JSON.parse(JSON.stringify(v)) as Json);
   const passed = asPassed(withLowestCaps(mergeSettings(shared, local), [shared, local]));
-  const stopped = passed ? overreach(passed, asPassed(local), localMode, o) : [];
+  const stopped = passed ? overreach(passed, asPassed(local), localMode, rules) : [];
   if (!stopped.length) {
     return { settings: passed, leftOut, ...(unrooted ? { unrooted } : {}) };
   }

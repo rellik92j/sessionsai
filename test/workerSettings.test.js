@@ -1150,6 +1150,7 @@ const PORTS = { 'sandbox.network.httpProxyPort': 8080, 'sandbox.network.socksPro
 const PATHS = { 'sandbox.filesystem.allowRead': ['/srv/r'], 'sandbox.filesystem.allowWrite': ['/srv/w'] };
 const HOSTS = { 'sandbox.network.allowedDomains': ['example.com'] };
 const FOLDERS = { 'permissions.additionalDirectories': ['../x'] };
+const FOLDERS_IN = put('permissions.additionalDirectories', ['../x']);
 const MEMORY = { autoMemoryDirectory: '/srv/memory' };
 /** What each setting makes Claude Code ignore in a repo's file (SA-610). `both`: in the user's own local file too. `tools`: whose allow rules. */
 const ADMIN = {
@@ -1270,7 +1271,36 @@ test("without an answer about the managed settings, or the user's, all that may 
   assert.deepEqual([u.settings.autoMemoryDirectory, u.settings.permissions.additionalDirectories, u.settings.sandbox.network.allowedDomains], [undefined, undefined, undefined]);
   // A setting that is known to be on is named, not the missing answer.
   const known = carry({ ...MEMORY, sandbox: { excludedCommands: ['x'] } }, undefined, { managed: 'unknown', user: { permissions: { blockReadsOutsideWorkingDirectories: true } } });
-  assert.deepEqual(known.leftOut.map((l) => [l.key, !!l.unsure]), [['sandbox.excludedCommands', true], ['autoMemoryDirectory', false]]);
+  assert.deepEqual(known.leftOut.map((l) => [l.key, !!l.unsure]), [['autoMemoryDirectory', false], ['sandbox.excludedCommands', true]]);
+  // So is the missing trust, for what waits for that anyway.
+  const untrusted = carry({ ...FOLDERS_IN, sandbox: { excludedCommands: ['x'] } }, undefined, { managed: 'unknown', trusted: false });
+  assert.deepEqual(untrusted.leftOut, [
+    { file: 'settings.json', key: 'permissions.additionalDirectories', untilTrusted: true },
+    { file: 'settings.json', key: 'sandbox.excludedCommands', because: "Claude Code didn't say which managed settings apply", unsure: true },
+  ]);
+});
+
+test('a block in a repo file Claude Code refuses takes nothing out of the other file; one in the user\'s own file still does (SA-610)', () => {
+  for (const key of ['blockReadsOutsideWorkingDirectories', 'blockWritesOutsideWorkingDirectories']) {
+    const block = { permissions: { [key]: true } };
+    const refused = { ...block, cleanupPeriodDays: '30' };
+    for (const localIsOwn of [false, true]) {
+      const r = carry(FOLDERS_IN, refused, { localIsOwn });
+      assert.deepEqual(r.settings, FOLDERS_IN);
+      assert.ok(r.leftOut.every((l) => l.file === 'settings.local.json' && !l.because), JSON.stringify(r.leftOut));
+      assert.equal(carry(FOLDERS_IN, { ...block, cleanupPeriodDays: 30 }, { localIsOwn }).settings.permissions.additionalDirectories, undefined);
+    }
+    assert.deepEqual(carry(refused, FOLDERS_IN, { localIsOwn: false }).settings, FOLDERS_IN);
+    assert.equal(carry(FOLDERS_IN, undefined, { user: refused }).settings, undefined);
+  }
+});
+
+test('an empty list gives nothing, so it is neither left out nor a reason to ask for the managed settings (SA-610)', () => {
+  const empty = { permissions: { allow: [], additionalDirectories: [] }, sandbox: { excludedCommands: [], ignoreViolations: {}, filesystem: { allowRead: [], allowWrite: [] }, network: { allowedDomains: [] } } };
+  for (const o of [{ managed: 'unknown' }, { user: 'unknown' }, { managed: { sandbox: { allowUnsandboxedCommands: false } } }, { user: { permissions: { blockReadsOutsideWorkingDirectories: true } } }]) {
+    assert.deepEqual(carry(empty, undefined, o), { settings: empty, leftOut: [] }, JSON.stringify(o));
+  }
+  assert.equal(needsManaged({ shared: empty, local: empty, user: undefined, trusted: true, localIsOwn: true, terminal: false, home: HOME, worktree: [] }), false);
 });
 
 test('a start asks for the managed settings only when they can change what is passed on (SA-610)', () => {
@@ -1335,7 +1365,8 @@ test('the log and the message name the key and the setting that is on, never a v
   r = carry(s, undefined, { managed: 'unknown', user: { permissions: { blockWritesOutsideWorkingDirectories: true } } });
   assert.equal(
     leftOutNotice(r, '/r'),
-    "Left out, since Claude Code didn't say which managed settings apply: sandbox.excludedCommands, permissions.additionalDirectories, permissions.allow (Edit rules).",
+    "Left out, since Claude Code ignores it in a repo's settings files while permissions.blockWritesOutsideWorkingDirectories is on in your own settings: permissions.additionalDirectories. " +
+      "Left out, since Claude Code didn't say which managed settings apply: sandbox.excludedCommands, permissions.allow (Edit rules).",
   );
   assert.match(leftOutLine(r.leftOut), /sandbox\.excludedCommands \(settings\.json, Claude Code didn't say which managed settings apply\)/);
   // What waits for trust as well is told by itself; a folder that trust wouldn't bring back is not.

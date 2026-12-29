@@ -8,7 +8,7 @@ const path = require('node:path');
 const { execFile, execFileSync } = require('node:child_process');
 const { WorkerRepoSettings } = require('../out/workerRepoSettings.js');
 const { WorkerSettingsFiles } = require('../out/vaultWorkerFiles.js');
-const { readIfThere, ruleFolder } = require('../out/workerSettings.js');
+const { leftOutNotice, readIfThere, ruleFolder } = require('../out/workerSettings.js');
 const { realFolder } = require('../out/vaultServer.js');
 
 /** Claude Code's replies to `get_settings`, by case. */
@@ -398,6 +398,25 @@ test('Claude Code is asked for the managed settings only when the repo has an en
   assert.match(calls.log.join('\n'), /^Worker on DEMO-1: left out of the settings of .*: sandbox\.excludedCommands \(settings\.json, ignored in a repo's file while sandbox\.allowUnsandboxedCommands is off in the managed settings\)\.$/);
   assert.equal(calls.asked, 1);
   assert.deepEqual(calls.warn, []);
+});
+
+test("the first start says why an entry goes that goes whatever the managed settings are, and doesn't ask for them (SA-610)", async (t) => {
+  const { repo, rec, calls, state, settings, given, userFile } = setup(t);
+  const first = async () => leftOutNotice(await settings.first(rec.path, false), repo);
+  write(repo, 'settings.json', { permissions: { additionalDirectories: ['../x'], allow: ['Edit(src/**)', 'WebFetch'] } });
+  state.trusted = false;
+  assert.equal(await first(), `Left out until you trust the repo in Claude Code: permissions.allow, permissions.additionalDirectories. To trust it, run claude in ${repo} once and accept its question.`);
+  state.trusted = true;
+  write(repo, 'settings.json', { permissions: { additionalDirectories: ['../x'] } });
+  fs.writeFileSync(userFile, JSON.stringify({ permissions: { blockReadsOutsideWorkingDirectories: true } }));
+  assert.equal(
+    await first(),
+    "Left out, since Claude Code ignores it in a repo's settings files while permissions.blockReadsOutsideWorkingDirectories is on in your own settings: permissions.additionalDirectories.",
+  );
+  // Nor does a start that didn't wait for `prepare`.
+  assert.deepEqual(given(rec.path), { permissions: { deny: ['LOCAL'] } });
+  assert.equal(calls.asked, 0);
+  assert.ok(!/didn't say/.test(calls.log.join('\n')));
 });
 
 test("the user's own settings are read at each start, and one that can't be read makes the entries go (SA-610)", async (t) => {

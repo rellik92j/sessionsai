@@ -259,8 +259,10 @@ export class WorkerRepoSettings {
     const d = this.deps;
     const { input, problems, paths } = this.input(folder, at, terminal);
     const managed = this.managedKnown ? d.managed() : undefined;
-    const carried = carriedSettings({ ...input, managed: managed === undefined ? 'unknown' : (managed ?? undefined) });
-    if (managed === undefined && carried.leftOut.some((l) => l.unsure)) {
+    // When they can't change what is passed on, they are no reason for what is left out, and nothing is asked.
+    const unknown = managed === undefined && needsManaged(input);
+    const carried = carriedSettings({ ...input, managed: unknown ? 'unknown' : (managed ?? undefined) });
+    if (unknown) {
       // Too late for this start, as with git.
       void this.askManaged();
     }
