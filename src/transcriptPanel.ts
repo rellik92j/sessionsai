@@ -181,8 +181,7 @@ import { spendLimit, SpendView, spendView } from './apiSpend';
 import { openTextDiff } from './textDiff';
 import { filePathOf } from './tools';
 import { AGENT_VAULT_SERVER, copilotAgentVaultStatus, copilotMcpConfigArgs, embedVersionLabel, mcpConfigArgs, VaultServerRecord, withEnv } from './vaultServer';
-import type { WorkerSettingsHandle } from './vaultWorkerFiles';
-import type { WorkerRepoSettings } from './workerRepoSettings';
+import type { WorkerRepoSettings, WorkerRepoSettingsHandle } from './workerRepoSettings';
 import { LatestHandoff, SessionChip, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
 import { OPEN_VAULT_ITEM_COMMAND as OPEN_VAULT_ITEM } from './vaultRowMenu';
 import { SESSION_VAULT_ITEM_COMMAND } from './sidebarView';
@@ -404,7 +403,7 @@ interface TranscriptTab {
    * start. Only the file's path goes on the command line, so the settings never reach the "Starting:" log line. The file is
    * held for the tab's life.
    */
-  workerSettings?: WorkerSettingsHandle;
+  workerSettings?: WorkerRepoSettingsHandle;
 }
 
 /** The most image ids one request from the page may name; the page asks for what has come into view. */
@@ -3535,6 +3534,8 @@ export class TranscriptPanels {
                 }
                 return [...(inline ? mcpConfigArgs(inline.json) : []), ...(tab.workerSettings?.args() ?? [])];
               },
+              // Whether Claude Code took them (SA-622).
+              onSettings: (response, file, running) => tab.workerSettings?.refused(response, file, running),
               onInit: (init) => {
                 if (!vaultStart || !init.agentVault) {
                   return;

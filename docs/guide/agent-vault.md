@@ -158,7 +158,7 @@ SessionsAI checks the folder before every start. If it is not given the server, 
 
 - The folder setting is empty, is not an absolute path, or names a folder that does not exist.
 - The folder is not a vault: it has no `items` folder.
-- The vault has no `PROTOCOL.md`, so it may be your personal vault rather than an agent vault. SessionsAI asks before it gives such a vault to sessions. **Use It** gives it, and is remembered for that folder. **Not Now** gives nothing, and the next start asks again. **Cancel** gives nothing either, and you are not asked again until you reload the window. **Not Now** has the keyboard, so a key you are still typing can't give the vault away.
+- The vault has no `PROTOCOL.md`, so it may be your personal vault rather than an agent vault. SessionsAI asks before it gives such a vault to sessions. **Use It** gives it, and is remembered for that folder. **Not Now** gives nothing, and the next start asks again. So does setting a different folder, or turning `giveToSessions` off and on. **Cancel** gives nothing either, and you are not asked again until you reload the window. **Not Now** has the keyboard, so a key you are still typing can't give the vault away.
 - The path of the server's config file, under VS Code's storage for SessionsAI, has a character a shell could act on. The file's path goes on the command line SessionsAI types into a terminal, and on Copilot CLI's command line, so such a path is never used.
 
 **Keep prompt cache warm** never asks or warns: its refreshes get the server only when a chat start would get it without a question, and otherwise go without it. The reason is written to the **SessionsAI Chat** output channel.
@@ -445,6 +445,8 @@ When something you would notice is left out, the message that says the worker st
 You can close a worker's tab or terminal and go on later, also after a restart of VS Code. As long as the worktree is there, SessionsAI reads the repo's settings files again and passes them in as it did [when the worker started](#starting-a-worker-on-an-item), whenever it starts Claude Code there: for **Chat here**, **Resume Session**, **Continue in terminal**, a message sent to a terminal, a new session or handoff in the worktree, and [keeping a session warm](usage-and-cost.md#keep-the-prompt-cache-warm). They are the settings as they are now, so a rule you added since the worker started counts too.
 
 SessionsAI can't pass them when it doesn't start Claude Code itself: in the Claude Code extension's own chat, with **Copy Resume Command**, or when you type `claude --resume` yourself. A session there has only what Claude Code loads in the worktree. The same goes for a worktree you made yourself. If the settings can't be read or passed, the session starts without them, and a warning says why.
+
+A newer Claude Code can also refuse the settings SessionsAI passes, and then none of the repo's hooks and permission rules passed on apply. In **Chat here**, SessionsAI stops the reply when that happens, and the tab and a warning name the key that Claude Code doesn't accept. If you send the message again, it runs without those hooks and rules. When Claude Code restarts in the same tab, which a change of permission mode or effort can do, the first reply after that is stopped again. To have them apply, first take the key out of the repo's `.claude` settings files and choose **End chat**; your next message starts Claude Code with the rest. In a terminal, SessionsAI can't tell.
 
 ### Removing a worker's worktree
 

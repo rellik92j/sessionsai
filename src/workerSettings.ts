@@ -921,6 +921,45 @@ export function lostRules(leftOut: readonly LeftOut[], file: SettingsFileName, w
     : undefined;
 }
 
+/**
+ * What `response`, Claude Code's reply to `get_settings`, says of `file`, the one passed with `--settings` (SA-622): the keys
+ * it refused in it, and whether that cost `all` of it. Undefined when it refused none, 'unknown' when the reply can't
+ * say. Errors in the user's, the repo's or managed files don't count. The file is compared by its name, which is made
+ * from its content (vaultWorkerFiles.ts). A key ends before the first number in the path, and is left out when the file
+ * couldn't be read as JSON.
+ *
+ * It must be asked before any `apply_flag_settings`, whose settings then count as `flagSettings`.
+ */
+export function refusedKeys(response: unknown, file: string): { keys: string[]; all: boolean } | 'unknown' | undefined {
+  const { sources, errors } = isObject(response) ? response : ({} as Json);
+  if (!Array.isArray(sources)) {
+    return 'unknown';
+  }
+  const name = (p: unknown) => (typeof p === 'string' ? p.split(/[\\/]/).pop()?.toLowerCase() : undefined);
+  const ours = (Array.isArray(errors) ? (errors as unknown[]) : []).filter((e): e is Json => isObject(e) && name(e.file) === name(file));
+  if (!ours.length) {
+    return undefined;
+  }
+  const keys = ours.map((e) => {
+    const parts = typeof e.path === 'string' ? e.path.split('.') : [];
+    const number = parts.findIndex((p) => /^\d+$/.test(p));
+    return parts.slice(0, number < 0 ? undefined : number).join('.');
+  });
+  return { keys: [...new Set(keys.filter(Boolean).map(loggable))], all: !sources.some((s) => isObject(s) && s.source === 'flagSettings') };
+}
+
+/**
+ * What the user is told when Claude Code refused all that was passed to a session in `worktree`, a worktree of `repo`,
+ * for `keys`. `stopped`: the running turn is stopped for it.
+ */
+export function refusedNotice(keys: readonly string[], worktree: string, repo: string, stopped: boolean): string {
+  const [why, fix] = keys.length
+    ? [`it doesn't accept ${some(keys)}`, `take ${keys.length === 1 ? 'it' : 'them'} out of the repo's .claude settings files`]
+    : ["it couldn't read them", "check the repo's .claude settings files"];
+  const now = stopped ? 'so the turn was stopped. If you send the message again, it runs without them, unless Claude Code has restarted since then, which a change of permission mode or effort can do: the first turn after a restart is stopped again.' : 'and the session goes on without them.';
+  return `Claude Code refused the settings passed to the Claude Code session in ${worktree}: ${why}. None of the hooks and permission rules passed on from ${repo} apply there, ${now} To have them apply, first ${fix} and end the chat.`;
+}
+
 /** The keys whose absence a user would notice in a worker. */
 const NOTICED = /^(permissions\.(allow|additionalDirectories|defaultMode)|env(\..*)?|apiKeyHelper|aws\w+|gcpAuthRefresh|proxyAuthHelper|enabledPlugins|enableAllProjectMcpServers|enabledMcpjsonServers|extraKnownMarketplaces|additionalMarketplaces)$/;
 

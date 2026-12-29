@@ -2625,6 +2625,45 @@ function startWorkerScenarios() {
       },
     },
     {
+      // SA-622: a value the table of shapes lets through, which Claude Code then refuses.
+      name: 'vault-worker-settings-refused',
+      prompt: 'E2E vault worker settings refused',
+      async run(ctx) {
+        const { key } = await withOutsideWriter(ctx.s, (svc) => svc.createItem({ project: 'DEMO', summary: 'E2E worker settings refused' }));
+        try {
+          await withWorkerRepo(
+            ctx,
+            async () => {
+              const since = markNow(ctx);
+              const from = Date.now();
+              await openItemFromPalette(ctx, key);
+              await (await itemPanel(ctx, key)).locator('.start-worker').click();
+              const asked = await waitFor('the settings to be asked about', () => eventsSince(ctx, since).find((e) => e.event === 'settings-asked'), 30_000);
+              assert(asked.refused, 'the stand-in took the settings');
+              const ended = (n) => waitFor(`turn ${n} to end`, () => eventsSince(ctx, since).filter((e) => e.event === 'turn-end' && e.session === asked.session)[n - 1], 30_000);
+              assert((await ended(1)).how === 'interrupted', 'the first turn was not stopped');
+
+              const says = (text) => /it doesn't accept language\. None of the hooks and permission rules passed on from .* apply there, so the turn was stopped\./.test(text) && !text.includes('e2e-refused');
+              await waitFor('the warning', async () => (await toastsSince(ctx, from)).some((t) => says(t.text)), 10_000);
+              const worker = { ...ctx, id: asked.session, title: `${key} worker` };
+              const page = async () => (await transcript(worker)).evaluate(() => document.body.innerText.replace(/\s+/g, ' '));
+              await waitFor('the tab to say why', async () => says(await page()), 10_000);
+
+              await sendChecked(worker, 'Go on without them.');
+              assert((await ended(2)).how !== 'interrupted', 'the next turn was stopped too');
+              const mine = eventsSince(ctx, since).filter((e) => e.session === asked.session);
+              assert(mine.filter((e) => e.event === 'start').length === 1, 'the next message started another process');
+              assert(mine.filter((e) => e.event === 'settings-asked').length === 1, 'the process was asked twice');
+              await resetWorkbench(ctx.page);
+            },
+            { local: { language: 'e2e-refused' } },
+          );
+        } finally {
+          await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false));
+        }
+      },
+    },
+    {
       // SA-530: Default (no agent) picked for each start. The vault is one of its own, in a folder whose name has spaces
       // and characters a shell or Markdown acts on, so the path must arrive as it is in Chat here and in a terminal.
       name: 'vault-worker-no-agent',
