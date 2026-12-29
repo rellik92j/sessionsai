@@ -3309,6 +3309,43 @@ const COPILOT_SCENARIOS = [
     },
   },
   {
+    // SA-703, as send-before-taken-kept-and-queued: messages sent before the page hears the first was taken. No "edit" or
+    // "hold" in the texts: those words change the stand-in's turn.
+    name: 'copilot-send-before-taken',
+    source: COPILOT,
+    prompt: 'E2E Copilot messages sent before the first is taken',
+    async run(ctx) {
+      const first = 'Tell me twelve lines.';
+      const second = 'Goes as it is at Enter.';
+      const drop = 'Drop this one.';
+      const change = 'Change this one first.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await holdSent(ctx);
+      await send(await transcript(ctx), first);
+      await waitFor('the extension to take the first message', async () => (await heldSent(ctx)) === 1, 15_000);
+      for (const text of [second, drop, change]) await send(await transcript(ctx), text);
+      assert(JSON.stringify(await waitingInPage(ctx)) === JSON.stringify([second, drop, change]), `waiting in the page: ${JSON.stringify(await waitingInPage(ctx))}`);
+      assert(/^3 messages queued\./.test(await composerNote(ctx)), `the note says "${await composerNote(ctx)}"`);
+      await waitingAction(ctx, drop, 'remove');
+      assert((await composerText(ctx)) === '', 'Remove put something in the box');
+      await (await transcript(ctx)).locator('#composer-input').pressSequentially('And a dra');
+      await waitingAction(ctx, change, 'edit');
+      const box = `${change}\n\nAnd a dra`;
+      assert((await composerText(ctx)) === box, `the box holds ${JSON.stringify(await composerText(ctx))} after Edit`);
+      assert((await heldSent(ctx)) === 1, 'a message was sent before the first was taken');
+      assert((await releaseSent(ctx)) === 1, 'no sent message was held for the first');
+      await waitFor('the second to go, taking its bubble and the note away', async () => !(await waitingInPage(ctx)).length && !(await composerNote(ctx)), 5_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === second, 45_000);
+      await waitFor('both turns to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 45_000);
+      await new Promise((r) => setTimeout(r, 1_000));
+      const turns = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').map((e) => e.text);
+      assert(JSON.stringify(turns) === JSON.stringify([first, second]), `the turns were ${JSON.stringify(turns)}`);
+      assert((await composerText(ctx)) === box, 'the box changed');
+      await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
     name: 'copilot-message-intact',
     source: COPILOT,
     prompt: 'E2E Copilot message arrives intact',
@@ -4708,6 +4745,16 @@ const releaseSent = async (ctx) =>
     for (const data of held) window.dispatchEvent(new MessageEvent('message', { data }));
     return held.length;
   });
+
+/**
+ * The messages waiting in the page behind a send not taken yet (SA-703), and `waitingAction`, Edit or Remove on the one
+ * showing `text`. Nothing streams into their section, so a plain click will do.
+ */
+const waitingInPage = async (ctx) => (await transcript(ctx)).$$eval('#chat-unsent .chat-pending.queued .bubble', (els) => els.map((el) => el.textContent || ''));
+async function waitingAction(ctx, text, action) {
+  await (await transcript(ctx)).locator('#chat-unsent .chat-pending', { hasText: text }).locator(`button[data-unsent="${action}"]`).click({ timeout: 5_000 });
+  await waitFor(`"${text}" to leave the queue`, async () => !(await waitingInPage(ctx)).some((t) => t.includes(text)), 5_000);
+}
 
 /** The running turn was not touched: it ran to its end, and nothing interrupted it. */
 async function turnCarriedOn(ctx, source = 'claude') {
@@ -11668,6 +11715,7 @@ const SCENARIOS = [
       const first = 'Tell me twelve lines.';
       const second = 'Typed while the first was being taken.';
       const third = 'Sent before the second was taken.';
+      const draft = 'Half typed, not sub';
       const frame = await openTranscript(ctx);
       await chatHere(frame);
 
@@ -11685,22 +11733,78 @@ const SCENARIOS = [
       assert((await composerText(ctx)) === second, `the box holds "${await composerText(ctx)}" after the first was taken, not the text typed meanwhile`);
       assert(!(await composerNote(ctx)), `a note shows after the first was taken: "${await composerNote(ctx)}"`);
 
-      // The second is sent, and a third with Enter before the second is taken: the third waits in the box, saying why,
-      // and goes once the second is taken.
+      // The second is sent, and a third with Enter before the second is taken: the third waits as a queued bubble, with
+      // the note saying why, and leaves the box to what is typed next. Once the second is taken the third goes as it was
+      // at Enter, and the text typed since stays in the box, unsent (SA-703).
       await holdSent(ctx);
       await (await transcript(ctx)).press('#composer-input', 'Enter');
       await waitFor('the extension to take the second message', async () => (await heldSent(ctx)) === 1, 15_000);
       await send(await transcript(ctx), third);
       await waitFor('the note to say the third waits for the second', async () => /Sends once the message before it is taken/.test(await composerNote(ctx)), 5_000);
-      assert((await composerText(ctx)) === third, `the box holds "${await composerText(ctx)}" while the third waits`);
+      assert(JSON.stringify(await waitingInPage(ctx)) === JSON.stringify([third]), `waiting in the page: ${JSON.stringify(await waitingInPage(ctx))}`);
+      assert((await composerText(ctx)) === '', `the box holds "${await composerText(ctx)}" while the third waits`);
+      await (await transcript(ctx)).locator('#composer-input').pressSequentially(draft);
       assert((await heldSent(ctx)) === 1, 'the third was sent before the second was taken');
       assert((await releaseSent(ctx)) === 1, 'no sent message was held for the second');
-      await waitFor('the third to go, emptying the box and taking the note away', async () => (await composerText(ctx)) === '' && !(await composerNote(ctx)), 5_000);
+      await waitFor('the third to go, taking its bubble and the note away', async () => !(await waitingInPage(ctx)).length && !(await composerNote(ctx)), 5_000);
+      assert((await composerText(ctx)) === draft, `the box holds "${await composerText(ctx)}" after the third went, not the draft`);
 
       // Claude gets each message once, in order.
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === third, 45_000);
       const turns = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').map((e) => e.text);
       assert(JSON.stringify(turns) === JSON.stringify([first, second, third]), `the turns were ${JSON.stringify(turns)}`);
+      assert((await composerText(ctx)) === draft, 'the draft left the box');
+      await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
+    // SA-703: nothing is lost when what was queued behind a send not taken yet cannot go.
+    name: 'send-before-taken-refused-and-stopped',
+    prompt: 'E2E a message waits behind one that is refused, then stopped',
+    async run(ctx) {
+      const waiting = 'Waits behind a refused one.';
+      const draft = 'Typed after it.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+
+      // The first is refused (/clear here): it, the waiting one with its image, and the draft are all in the box.
+      await holdSent(ctx);
+      await send(await transcript(ctx), '/clear');
+      await waitFor('the extension to refuse /clear', async () => (await heldSent(ctx)) === 1, 15_000);
+      await (await transcript(ctx)).fill('#composer-input', waiting);
+      await giveImages(await transcript(ctx), [{ name: 'a.png', type: 'image/png', data: PNG }]);
+      await waitFor('the thumbnail', async () => (await thumbnails(ctx)).length === 1, 5_000);
+      await (await transcript(ctx)).press('#composer-input', 'Enter');
+      await waitFor('it to wait with its image', async () => /Waits behind a refused one\..*1 image/.test((await waitingInPage(ctx))[0] || ''), 5_000);
+      assert((await thumbnails(ctx)).length === 0, 'its image is still in the box');
+      await (await transcript(ctx)).fill('#composer-input', draft);
+      assert((await releaseSent(ctx)) === 1, 'no sendFailed was held for /clear');
+      await waitFor('all three back in the box', async () => (await composerText(ctx)) === `/clear\n\n${waiting}\n\n${draft}`, 5_000);
+      assert((await thumbnails(ctx)).length === 1, 'the image did not come back');
+      assert(!(await waitingInPage(ctx)).length && /^Not sent/.test(await composerNote(ctx)), `the note says "${await composerNote(ctx)}"`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'a message was sent');
+      await (await transcript(ctx)).click('#composer-images button[data-remove-image]');
+
+      // Stop while one waits in the page behind one the extension has queued: both come back, in order, before the draft.
+      await send(await transcript(ctx), HELD_REPLY);
+      await midReply(ctx);
+      await holdSent(ctx);
+      const queued = 'Queued behind the reply.';
+      await send(await transcript(ctx), queued);
+      await waitFor('the extension to queue it', async () => (await heldSent(ctx)) === 1, 15_000);
+      await send(await transcript(ctx), waiting);
+      await waitFor('the other to wait in the page', async () => (await waitingInPage(ctx)).length === 1, 5_000);
+      await (await transcript(ctx)).fill('#composer-input', draft);
+      await click(ctx, '#chat-stop');
+      const all = `${queued}\n\n${waiting}\n\n${draft}`;
+      await waitFor('both back in the box before the draft', async () => (await composerText(ctx)) === all, 5_000);
+      assert((await releaseSent(ctx)) === 1, 'no sent message was held');
+      await waitFor('the chat bar to say the turn stopped', async () => /Last turn stopped/.test(await chatState(ctx)), 10_000);
+      await new Promise((r) => setTimeout(r, 1_000));
+      assert((await composerText(ctx)) === all, `the box holds ${JSON.stringify(await composerText(ctx))} after the stop`);
+      const turns = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').map((e) => e.text);
+      assert(JSON.stringify(turns) === JSON.stringify([HELD_REPLY]), `the turns were ${JSON.stringify(turns)}`);
+      await (await transcript(ctx)).fill('#composer-input', '');
     },
   },
   {
