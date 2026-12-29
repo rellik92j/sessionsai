@@ -949,6 +949,75 @@ test('a path a shell would expand is not taken as inside the folder', () => {
   assert.ok(!isInFolder(root, path.resolve('/w/other/x.txt')));
 });
 
+test('in a WSL folder opened from Windows, a path that differs in case is outside it', () => {
+  const { isInFolder } = require('../out/copilotChat');
+  for (const host of ['wsl.localhost', 'wsl$']) {
+    const root = `\\\\${host}\\Ubuntu\\home\\me\\proj`;
+    const inside = (p, want) => assert.equal(isInFolder(root, p, false), want, `${p} in ${root}`);
+    inside(root, true);
+    inside(`${root}\\`, true);
+    inside(`${root}\\src\\A.txt`, true);
+    inside('src/A.txt', true);
+    inside('/home/me/proj/x', true);
+    // The host's and the distribution's names have no case, and slashes of either kind are one.
+    inside(`//${host.toUpperCase()}/ubuntu/home/me\\proj/x`, true);
+    // Below them, every folder's name does.
+    inside(`\\\\${host}\\Ubuntu\\home\\me\\Proj\\x`, false);
+    inside(`\\\\${host}\\Ubuntu\\home\\me\\Proj`, false);
+    inside(`//${host}/Ubuntu/Home/me/proj/x`, false);
+    inside('/home/me/Proj/x', false);
+    // `..` is followed before the case is compared.
+    inside(`${root}\\src\\..\\x`, true);
+    inside(`\\\\${host}\\Ubuntu\\home\\me\\Proj\\..\\proj\\x`, true);
+    inside('../proj/x', true);
+    inside('../Proj/x', false);
+    inside(`${root}/../Proj\\x`, false);
+    inside(`${root}\\..\\..\\..\\..\\..\\x`, false);
+    inside(`\\\\${host}\\Ubuntu\\home\\me\\proj2\\x`, false);
+    inside(`\\\\${host}\\Debian\\home\\me\\proj\\x`, false);
+    // Other ways to spell the folder are not matched to it.
+    inside(`\\\\${host === 'wsl$' ? 'wsl.localhost' : 'wsl$'}\\Ubuntu\\home\\me\\proj\\x`, false);
+    inside(`\\\\?\\UNC\\${host}\\Ubuntu\\home\\me\\proj\\x`, false);
+    inside('C:\\home\\me\\proj\\x', false);
+    // The whole distribution, whose root ends in a slash.
+    assert.ok(isInFolder(`\\\\${host}\\Ubuntu`, '//' + host + '/ubuntu/Etc/x', false));
+    // A Windows folder seen through WSL is held to its case too, though Windows would ignore it.
+    const mounted = `\\\\${host}\\Ubuntu\\mnt\\c\\Work`;
+    assert.ok(isInFolder(mounted, `${mounted}\\x`, false));
+    assert.ok(!isInFolder(mounted, `\\\\${host}\\Ubuntu\\mnt\\c\\work\\x`, false));
+  }
+});
+
+test('drive and network folders ignore case; a POSIX folder does not', () => {
+  const { isInFolder } = require('../out/copilotChat');
+  assert.ok(isInFolder('C:\\W\\Proj', 'c:/w/proj/a.txt', false));
+  assert.ok(isInFolder('C:\\W\\Proj', '..\\PROJ\\a.txt', false));
+  assert.ok(isInFolder('c:\\', 'C:\\a.txt', false));
+  assert.ok(!isInFolder('C:\\W\\Proj', 'C:\\w\\proj2\\a.txt', false));
+  assert.ok(!isInFolder('C:\\W\\Proj', 'D:\\w\\proj\\a.txt', false));
+  assert.ok(isInFolder('\\\\Server\\Share\\Proj', '//server/share/proj/a.txt', false));
+  assert.ok(isInFolder('\\\\Server\\Share', '//server/share/a.txt', false));
+  assert.ok(!isInFolder('\\\\Server\\Share\\Proj', '\\\\server\\share\\proj\\..\\a.txt', false));
+  assert.ok(isInFolder('/w/proj', '/w/proj/a.txt', true));
+  assert.ok(isInFolder('/', '/a.txt', true));
+  assert.ok(!isInFolder('/w/proj', '/w/Proj/a.txt', true));
+});
+
+test('Allow edits declines a write in a WSL folder of another case, also as a second file', { skip: process.platform !== 'win32' }, () => {
+  const { isInFolder } = require('../out/copilotChat');
+  const root = '\\\\wsl.localhost\\Ubuntu\\home\\me\\proj';
+  const other = '\\\\wsl.localhost\\Ubuntu\\home\\me\\Proj';
+  const answer = (...files) => {
+    const fileEdits = files.map((file) => ({ before: { path: file, content: 'a' }, after: { path: file, content: 'b' } }));
+    return permissionAnswer('edits', { kind: 'write', fileName: files[0], fileEdits }, (p) => isInFolder(root, p)).kind;
+  };
+  assert.equal(answer(`${root}\\x`), 'approve-once');
+  assert.equal(answer(`${other}\\x`), 'user-not-available');
+  assert.equal(answer(`${root}\\x`, `${other}\\x`), 'user-not-available');
+  // Three slashes are one here: neither file may stand for the other.
+  assert.equal(answer('\\\\\\home\\me\\proj\\x', '\\\\\\home\\me\\Proj\\x'), 'user-not-available');
+});
+
 test('the runtime dying mid-turn ends the turn with an error; the next message starts a new one', async () => {
   const procs = [];
   const spawn = () => {
