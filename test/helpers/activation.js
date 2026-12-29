@@ -412,9 +412,23 @@ async function waitFor(condition, what, timeout = 10000) {
   }
 }
 
-/** The extension's deactivate, on the bundle the last activateWithSidebar loaded: what closing the window runs. */
-function deactivateBundle() {
-  return require(path.join(process.env.EXT_DIR || path.join(__dirname, '..', '..'), 'dist', 'extension.js')).deactivate();
+/** The last activation's context.subscriptions, until its window closes. */
+let subscriptions = [];
+
+/**
+ * Closes the window of the last activateWithSidebar: the extension's deactivate, then its subscriptions disposed, as VS
+ * Code does. Without the second, a closed window's timers run on beside those of the next one (SA-669).
+ */
+async function deactivateBundle() {
+  const closing = subscriptions;
+  subscriptions = [];
+  try {
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..', '..'), 'dist', 'extension.js')).deactivate();
+  } finally {
+    for (const s of closing) {
+      s?.dispose?.();
+    }
+  }
 }
 
 /**
@@ -484,8 +498,9 @@ async function activateWithSidebar(state) {
       update: state.mementoUpdate ?? (async (k, v) => (v === undefined ? delete state.memento[k] : (state.memento[k] = v))),
       keys: () => Object.keys(state.memento),
     };
+    subscriptions = [];
     require(bundle).activate({
-      subscriptions: [],
+      subscriptions,
       extensionUri: vscode.Uri.file(extDir),
       ...(globalState ? { globalState } : {}),
       ...(state.globalStorage ? { globalStorageUri: vscode.Uri.file(state.globalStorage) } : {}),
