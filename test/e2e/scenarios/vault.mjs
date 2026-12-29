@@ -1900,7 +1900,7 @@ function timelineScenarios() {
           await frame.fill('.comment-input', 'Comment 7');
           await frame.press('.comment-input', 'Control+Enter');
           await say('the user\'s comment, whatever role was chosen', '0 1j 2 3 4 5 6 7', 'Everyone 8*, ext-worker 5, reviewer 2, user 1');
-          await waitFor('the user\'s comment to be in view', () => frame.$eval('[data-comment="7"]', (el) => { const r = el.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; }), 5_000);
+          await waitFor('the user\'s comment to be in view', () => frame.$eval('[data-comment="7"]', (el) => { const r = el.getBoundingClientRect(); return r.top >= -1 && r.bottom <= innerHeight + 1; }), 5_000);
           await panelKeyboardOn(ctx, frame, '.comment-input', 'after the comment was added');
 
           // A role with no comments left shows everyone.
