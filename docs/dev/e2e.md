@@ -1,6 +1,6 @@
 # End-to-end tests of the transcript view's chat
 
-`npm test` checks logic: `activation.test.js` drives the bundle against a fake VS Code API, but nothing there opens VS
+`npm test` checks logic: `activation*.test.js` drive the bundle against a fake VS Code API, but nothing there opens VS
 Code or clicks in a webview. `npm run test:e2e` does: it starts a real VS Code with this extension, opens transcripts
 from the sidebar, chats with a stand-in `claude`, and clicks the buttons a person would (Send, Stop, End chat, Allow,
 Deny, the tab's close button, the sidebar's right-click menu and the modal it opens).

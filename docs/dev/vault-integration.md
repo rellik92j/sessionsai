@@ -594,7 +594,7 @@ wait for one reply to end go on together, however far apart they were clicked (S
 very step that opens its terminal or starts its chat (`takenMeanwhile` in `src/extension.ts`, `terminalFor` in
 `src/transcriptPanel.ts`). If the session is taken by then, the start begins again and finds the other one, as a later click
 would, and takes along what the user has already answered (`Answered`), so nothing is asked twice. A new way to continue a
-session must do the same. The tests `… puts one process on it …` in `test/activation.test.js` run every pair.
+session must do the same. The tests `… puts one process on it …` in `test/activationWorkers.test.js` and `test/activationStarts.test.js` run every pair.
 
 It works in four steps: `__proto__` keys go from both files, each file is held against the shapes of its values (below), then
 filtered, and the merged JSON is checked against the same shapes and rules (`overreach`), with the user's own
