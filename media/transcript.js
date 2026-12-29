@@ -549,6 +549,8 @@
         ? `${yours} a new chat once the ended one has stopped…`
         : s.awaiting
         ? `Waiting for your answer${s.awaiting > 1 ? ` (${s.awaiting} requests)` : ''}…${s.queued ? ` ${s.queued} queued.` : ''}`
+        : s.busy && s.stopping
+        ? `Stopping…${s.queued ? ` ${s.queued} queued.` : ''}`
         : s.busy
         ? `${who} is working…${s.queued ? ` ${s.queued} queued.` : ''}`
         : s.running
