@@ -89,6 +89,37 @@ export function copilotModelInputError(value: string): string | undefined {
 }
 
 /**
+ * Whether `v` can go on a line typed into a terminal as `--agent "<v>"` (SA-676). An agent's id is a file name, so it may
+ * have more than a model's: letters, marks and digits in any script, spaces and `. _ - :` (`plugin:agent`), starting with a
+ * letter, a digit or `_`, at most 100 characters. None of these acts in double quotes in PowerShell, cmd or a POSIX shell,
+ * nor bare in a .cmd script; letters Windows turns into one that does are refused (unsafeShellPath). With `other`, for a
+ * script that may put quotes of its own round it, it is one word (actsInOtherScript).
+ */
+export function isCopilotAgent(v: unknown, windows = process.platform === 'win32', other = false): v is string {
+  return (
+    typeof v === 'string' &&
+    /^[\p{L}\p{N}_][\p{L}\p{M}\p{N} ._:-]{0,99}$/u.test(v) &&
+    unsafeShellPath(v, windows) === undefined &&
+    !(other && actsInOtherScript(v, 'word') !== undefined)
+  );
+}
+
+/** Why `agent`, which isCopilotAgent refuses, cannot be an agent's name here. Shown under the box it is typed in. */
+export function copilotAgentRule(agent: string, other = false): string {
+  if ([...agent].length > 100) {
+    return "An agent's name is at most 100 characters.";
+  }
+  return other && isCopilotAgent(agent)
+    ? "An agent's name can't have a space here: copilot may run through a script that SessionsAI doesn't recognise."
+    : 'An agent\'s name may only have letters, digits, spaces, ".", "_", "-" and ":", and starts with a letter, a digit or "_".';
+}
+
+/** What is said when an agent's name cannot be passed, and why. */
+export function unsafeCopilotAgent(agent: string, other = false): string {
+  return `The agent ${JSON.stringify(agent.slice(0, 120))} is not put on a command line, where a shell could act on it, and Copilot CLI is not started. ${copilotAgentRule(agent, other)}`;
+}
+
+/**
  * The reasoning-effort levels Copilot CLI's `--reasoning-effort` takes (1.0.123, SA-338), lowest first. Which of them a
  * model has depends on the model, and Copilot CLI lists that nowhere, so the chat's effort picker offers them all; a
  * level the model lacks is refused (refusesEffort). Auto takes none of them. No level is Default: no flag, so Copilot

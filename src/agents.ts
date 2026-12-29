@@ -24,7 +24,7 @@ export interface AgentInfo {
 export interface Overrides {
   model?: string;
   effort?: string;
-  /** Claude Code only. */
+  /** What `--agent` gets: a Claude Code agent's name, for a new session only, or a Copilot CLI one's id (copilotAgents.ts). */
   agent?: string;
 }
 
@@ -34,16 +34,11 @@ export interface Overrides {
  * indented continuation lines. Anything else (lists, nested maps, comments) is skipped, never thrown on.
  */
 export function parseAgentFrontmatter(text: string): { name?: string; description?: string } | undefined {
-  const lines = text.replace(/^﻿/, '').split(/\r?\n/);
-  if (lines[0]?.trim() !== '---') {
-    return undefined;
-  }
-  const end = lines.findIndex((l, i) => i > 0 && /^(---|\.\.\.)\s*$/.test(l));
-  if (end < 0) {
+  const body = frontmatterLines(text, /^(---|\.\.\.)\s*$/);
+  if (!body) {
     return undefined;
   }
   const fields: Record<string, string> = {};
-  const body = lines.slice(1, end);
   for (let i = 0; i < body.length; i++) {
     const m = /^([A-Za-z_][\w-]*)[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/.exec(body[i]);
     if (!m) {
@@ -62,6 +57,16 @@ export function parseAgentFrontmatter(text: string): { name?: string; descriptio
   const name = fields.name?.trim();
   const description = fields.description?.replace(/\s+/g, ' ').trim();
   return { name: name || undefined, description: description || undefined };
+}
+
+/** The lines between the `---` a file starts with and the first that `end` matches, or undefined without both. */
+export function frontmatterLines(text: string, end: RegExp): string[] | undefined {
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  if (lines[0]?.trim() !== '---') {
+    return undefined;
+  }
+  const at = lines.findIndex((l, i) => i > 0 && end.test(l));
+  return at < 0 ? undefined : lines.slice(1, at);
 }
 
 function scalar(first: string, more: string[]): string | undefined {
