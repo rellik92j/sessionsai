@@ -44,6 +44,25 @@
   /** The key a parent row's collapsed state is kept under, apart from the status groups'. */
   const parentToggle = (key) => `parent:${key}`;
 
+  /** The key the "No parent" box's collapsed state is kept under. */
+  const NO_PARENT = 'no-parent';
+
+  /**
+   * The rows of a tree in boxes: one for each root with rows under it, which its row heads, in the order they came. Then
+   * one for the roots with nothing under them, `{ noParent, open, count, rows }`, when there are any.
+   */
+  function boxes(drawn, collapsed) {
+    const out = [];
+    const loose = [];
+    for (const row of drawn) {
+      if (row.depth) out[out.length - 1].rows.push(row);
+      else if (row.expanded === undefined) loose.push(row);
+      else out.push({ rows: [row] });
+    }
+    const open = !collapsed[NO_PARENT];
+    return loose.length ? [...out, { noParent: true, open, count: loose.length, rows: open ? loose : [] }] : out;
+  }
+
   /**
    * The rows to draw, section by section, from the host's `sections` (each a list of `{ key, depth }`, children after
    * their parent and one deeper).
@@ -52,15 +71,16 @@
    * - `collapsed`: a status, or `parentToggle(key)` -> true when collapsed, false when opened. Missing ones take the
    *   default: a closed status is collapsed, everything else is open.
    * - `showClosed`: whether done and disregarded items show where they have no group of their own to be collapsed in.
+   * - `byParent`: whether to return a tree as `boxes` has it, rather than as one section.
    *
    * A row that shows keeps every parent above it, as `context` when the parent would not show by itself; those are not
    * counted. Each row is `{ key, depth, context }`, with `expanded` when it has rows under it, and `inside`, how many of
-   * those pass, when it is collapsed.
+   * those pass, when it is collapsed or heads a box.
    *
    * Also returns `shown` (rows that pass, collapsed ones included), `total` (what `shown` would be with no filter) and
    * `closedMatches` (done and disregarded rows that pass the filters, 0 when they have groups of their own).
    */
-  function visibleRows({ sections, rows, passes, collapsed, showClosed }) {
+  function visibleRows({ sections, rows, passes, collapsed, showClosed, byParent = false }) {
     const out = [];
     let shown = 0;
     let total = 0;
@@ -109,12 +129,26 @@
           depth: e.depth,
           context: !pass[i],
           ...(under[i] ? { expanded: !shut } : {}),
-          ...(under[i] && shut ? { inside: under[i] } : {}),
+          ...(under[i] && (shut || (byParent && !e.depth)) ? { inside: under[i] } : {}),
         });
       });
-      out.push({ rows: drawn });
+      out.push(...(byParent ? boxes(drawn, collapsed) : [{ rows: drawn }]));
     }
     return { sections: out, shown, total, closedMatches };
+  }
+
+  /**
+   * Where Page Down (`way` 1) or Page Up (-1) goes from row `i`: the farthest row that fits in `room` pixels with it.
+   * `tall` is each row's height, with the space above its box when it is the first one there.
+   */
+  function pageFrom(tall, i, way, room) {
+    let to = i;
+    let used = tall[i];
+    while (to + way in tall && used + tall[to + way] <= room) {
+      to += way;
+      used += tall[to];
+    }
+    return to === i && i + way in tall ? i + way : to;
   }
 
   /** The key a card column's collapsed state is kept under, apart from the list's status groups. */
@@ -296,5 +330,5 @@
     return all[to] === undefined ? undefined : { key: all[to] };
   }
 
-  return { today, isLater, isOverdue, foldName, passesFilters, keepReporter, nextSort, parentToggle, columnToggle, visibleRows, dropOn, cellOf, ownCards, rankOver, rankStep, backInPlace, visibleBoard, nextOnBoard };
+  return { today, isLater, isOverdue, foldName, passesFilters, keepReporter, nextSort, parentToggle, NO_PARENT, columnToggle, visibleRows, pageFrom, dropOn, cellOf, ownCards, rankOver, rankStep, backInPlace, visibleBoard, nextOnBoard };
 });
