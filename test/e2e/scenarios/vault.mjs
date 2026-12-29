@@ -983,7 +983,28 @@ const scenarios = [
             const where = JSON.stringify({ scroll, at, ...d });
             assert(d.key === at.key && (d.tip[0] >= d.row[1] || d.tip[1] <= d.row[0]), `the tooltip is over its row: ${where}`);
             assert(d.tip[0] >= 0 && d.tip[1] <= d.view && Math.abs(d.lines - Math.round(d.lines)) < 0.05, `the tooltip is cut: ${where}`);
-            if (d.more) shortened++;
+            if (d.more) {
+              shortened++;
+              // The wheel over the tooltip reaches the end of its text. No "…" is left, and the tooltip keeps its place and size.
+              const { box: tip } = await tooltipState(frame);
+              await page.mouse.move(tip.x + 20, tip.y + tip.height / 2, { steps: 3 });
+              const read = () => frame.evaluate(() => {
+                const { element: tip, shown } = window.__sessionsTooltip;
+                const end = document.createRange();
+                end.setStart(tip.firstChild, tip.firstChild.length - 1);
+                end.setEnd(tip.firstChild, tip.firstChild.length);
+                const [t, e] = [tip.getBoundingClientRect(), end.getBoundingClientRect()];
+                return { key: shown()?.dataset.key, dots: getComputedStyle(tip).webkitLineClamp !== 'none', end: e.top >= t.top && e.bottom <= t.bottom };
+              });
+              const before = await read();
+              assert(before.dots && !before.end, `a shortened tooltip does not end in "…": ${JSON.stringify(before)}`);
+              await page.mouse.wheel(0, 1_000);
+              const after = await waitFor('the end of the tooltip\'s text', async () => { const r = await read(); return r.end ? r : undefined; }, 3_000);
+              assert(after.key === at.key && !after.dots, `the scrolled tooltip still hides text: ${JSON.stringify(after)}`);
+              const { box: now } = await tooltipState(frame);
+              assert(['x', 'y', 'width', 'height'].every((k) => Math.abs(now[k] - tip[k]) < 0.5), `the tooltip changed when scrolled: ${JSON.stringify([tip, now])}`);
+              await page.mouse.move(box.x + at.x, box.y + at.dy, { steps: 3 });
+            }
             await page.mouse.down();
             await page.mouse.up();
             await itemPanel(ctx, at.key);

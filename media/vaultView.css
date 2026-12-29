@@ -152,8 +152,11 @@ body.vscode-high-contrast .row .prio { border-color: var(--tone); }
 body.vscode-high-contrast .row .prio.p-medium { --tone: var(--vscode-foreground); }
 body.vscode-high-contrast :is(.row .waiting, .group:not(.zero) .group-header .n) { outline: 1px solid var(--vscode-contrastBorder); outline-offset: -1px; background: none; }
 
-/* A row's tooltip may use all the room beside the row, not half the view: a low view would cut that through a line. */
+/* A row's tooltip may use all the room beside the row, not half the view: a low view would cut that through a line.
+   One that lies over its row, since not even one line fits beside it, ends inside the view and scrolls (8 px at each end,
+   MARGIN in tooltip.js). */
 html .sessions-tip { max-height: none; }
+html .sessions-tip.over { max-height: calc(100vh - 16px); }
 
 /* ---------- a narrow view ---------- */
 

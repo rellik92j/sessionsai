@@ -124,8 +124,9 @@
    * cross the bottom of `view` and fits above; when it fits on neither side, on the side with more room. Kept MARGIN
    * inside the view.
    *
-   * On neither side, `top` puts it over `anchor`, where it would take the click meant for it. `room`, there only then,
-   * is the height that side has, for the caller to shorten the tooltip to and place it again.
+   * Kept inside, it may have less than GAP to `anchor`, or lie over it, where it would take the click meant for it.
+   * `room`, there only when it lies over it, is the height that side has, for the caller to shorten the tooltip to and
+   * place it again.
    */
   function place(anchor, tip, view, pointerX) {
     const wide = anchor.width > WIDE && typeof pointerX === 'number';
@@ -135,17 +136,16 @@
     const above = anchor.top - GAP - tip.height;
     let top = below;
     let side = 'below';
-    let room;
     if (below + tip.height > view.height - MARGIN) {
       if (above >= MARGIN || anchor.top > view.height - anchor.bottom) {
         top = above;
         side = 'above';
-        if (above < MARGIN) room = anchor.top - GAP - MARGIN;
-      } else room = view.height - MARGIN - below;
+      }
     }
-    top = Math.max(MARGIN, Math.min(top, view.height - MARGIN - tip.height));
-    const at = { left: Math.round(left), top: Math.round(top), side };
-    return room === undefined ? at : { ...at, room };
+    top = Math.round(Math.max(MARGIN, Math.min(top, view.height - MARGIN - tip.height)));
+    const at = { left: Math.round(left), top, side };
+    if (top >= anchor.bottom || top + tip.height <= anchor.top) return at;
+    return { ...at, room: side === 'above' ? anchor.top - GAP - MARGIN : view.height - MARGIN - below };
   }
 
   /** How many whole lines of `line` px fit in `room`, with `frame` px of padding and border around them. */
@@ -302,23 +302,23 @@
       tip.style.zoom = String(zoom);
       tip.style.left = '0px';
       tip.style.top = '0px';
-      tip.classList.remove('short');
+      tip.classList.remove('short', 'over');
+      tip.style.maxHeight = '';
       tip.hidden = false;
+      tip.scrollTop = 0;
       const r = el.getBoundingClientRect();
       anchorAt = { left: r.left, top: r.top };
       const placed = () => place(r, tip.getBoundingClientRect(), { width: win.innerWidth, height: win.innerHeight }, focus || !pointer ? undefined : pointer.x);
       let at = placed();
       if (at.room !== undefined) {
         // Shortened to the lines that fit beside the element, the last one ending in "…". With no room for even one (an
-        // element about as tall as the view), it stays whole, over the element.
+        // element about as tall as the view), it stays over the element.
         const s = win.getComputedStyle(tip);
         const px = (...names) => names.reduce((sum, n) => sum + parseFloat(s[n]), 0);
         const lines = linesIn(at.room / zoom, px('lineHeight'), px('paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth'));
-        if (lines) {
-          tip.style.setProperty('--lines', String(lines));
-          tip.classList.add('short');
-          at = placed();
-        }
+        tip.style.setProperty('--lines', String(lines));
+        tip.classList.add(lines ? 'short' : 'over');
+        at = placed();
       }
       // Positions inside a zoomed box are multiplied by its zoom.
       tip.style.left = `${at.left / zoom}px`;
@@ -329,6 +329,13 @@
       clearInterval(anchorTimer);
       anchorTimer = setInterval(anchorMoved, ANCHOR_CHECK);
     }
+
+    // The "…" of a shortened tooltip hides the end of its line, so it goes on the first scroll, and the height stays.
+    tip.addEventListener('scroll', () => {
+      if (!tip.scrollTop || !tip.classList.contains('short')) return;
+      tip.style.maxHeight = win.getComputedStyle(tip).height;
+      tip.classList.remove('short');
+    });
 
     /** Closes the tooltip if its element has gone or moved since it opened. */
     function anchorMoved() {
