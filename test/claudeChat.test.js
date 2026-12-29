@@ -4231,3 +4231,345 @@ test("a chat's errors can be taken to another chat, and go with its next message
   chat.send('again');
   assert.deepEqual(chat.live.pieces.map((p) => p.text), ['again']);
 });
+
+// ---------- a worker's settings that Claude Code refused (SA-622) ----------
+
+const WORKER_FILE = path.join(path.sep, 'storage', 'worker-settings', 'settings-0123456789abcdef.json');
+const settingsReplies = Object.fromEntries(readStream('worker-settings.jsonl').map(({ case: name, ...reply }) => [name, reply]));
+const settingsRequests = (child) => child.controls().filter((c) => c.request?.subtype === 'get_settings');
+const interrupts = (child) => child.controls().filter((c) => c.request?.subtype === 'interrupt').length;
+const subtypes = (child) => child.written.map((l) => JSON.parse(l)).map((m) => (m.type === 'user' ? 'user' : m.request.subtype));
+const errorNotices = (chat) => chat.live.pieces.filter((p) => p.kind === 'notice' && p.tone === 'error').map((p) => p.text);
+const turnInit = (mode = 'default') => ({ type: 'system', subtype: 'init', session_id: 'sess-0001', model: 'm', permissionMode: mode });
+const replayed = (text, uuid) => ({ type: 'user', message: { role: 'user', content: text }, session_id: 'sess-0001', uuid, isReplay: true });
+const stoppedResult = () => result({ subtype: 'error_during_execution', is_error: true, stop_reason: null, terminal_reason: 'aborted_streaming', errors: ['[ede_diagnostic]'] });
+
+/** A chat whose processes get WORKER_FILE, and refuse it when the reply says so. `answer` replies to its process's request. */
+function workerChat(overrides = {}) {
+  const asked = [];
+  const made = makeChat({
+    onCommands: () => undefined,
+    startArgs: () => ['--mcp-config', '{}', '--settings', WORKER_FILE],
+    onSettings: (response, file, running) => {
+      asked.push({ file, running });
+      return response.errors ? `REFUSED${running ? ', stopped' : ''}` : undefined;
+    },
+    ...overrides,
+  });
+  const answer = (child, name) => child.say(withRequestId(settingsReplies[name], settingsRequests(child)[0].request_id));
+  const answerInitialize = (child) => child.say({ type: 'control_response', response: { subtype: 'success', request_id: child.controls()[0].request_id, response: { commands: [] } } });
+  return { ...made, asked, answer, answerInitialize };
+}
+
+test('a process given --settings is asked once whether it took them, ahead of the message, which waits for no reply; any other is not asked', async () => {
+  const { chat, spawns, asked, answer, unsent } = workerChat();
+  chat.setEffort('high');
+  chat.send('one');
+  await tick();
+  const { child } = spawns[0];
+  assert.deepEqual(subtypes(child), ['initialize', 'get_settings', 'user']);
+  answer(child, 'good');
+  assert.deepEqual(asked, [{ file: WORKER_FILE, running: true }]);
+  child.say(turnInit(), replayed('one', 'u-1'), result());
+  await tick();
+  chat.send('two');
+  await tick();
+  child.say(turnInit(), replayed('two', 'u-2'), result());
+  await tick();
+  assert.deepEqual([settingsRequests(child).length, interrupts(child), errorNotices(chat), unsent], [1, 0, [], []]);
+  // A restart asks its own process.
+  chat.setMode('plan');
+  await tick();
+  chat.send('three');
+  await tick();
+  assert.deepEqual(subtypes(spawns[1].child), ['initialize', 'get_settings', 'user']);
+  assert.notEqual(settingsRequests(spawns[1].child)[0].request_id, settingsRequests(child)[0].request_id);
+
+  for (const other of [workerChat({ startArgs: () => ['--mcp-config', '{}'] }), workerChat({ startArgs: undefined }), workerChat({ onSettings: undefined })]) {
+    other.chat.send('one');
+    await tick();
+    assert.deepEqual(subtypes(other.spawns[0].child), ['initialize', 'user']);
+  }
+});
+
+test('refused settings stop the running turn as Stop does, say so, and the next message runs in the same process', async () => {
+  const { chat, spawns, unsent, asked, answer, answerInitialize } = workerChat();
+  chat.send('one');
+  chat.send('waiting');
+  await tick();
+  const { child } = spawns[0];
+  answerInitialize(child);
+  answer(child, 'refused');
+  assert.deepEqual(asked, [{ file: WORKER_FILE, running: true }]);
+  assert.equal(interrupts(child), 1);
+  assert.deepEqual([child.killed, child.ended], [false, false]);
+  assert.deepEqual(unsent, ['waiting'], 'the queue comes back, as with Stop');
+  assert.deepEqual(errorNotices(chat), ['REFUSED, stopped']);
+  // The turn that begins after the interrupt was read gets one of its own.
+  child.say({ type: 'control_response', response: { subtype: 'success', request_id: 'interrupt-3', response: { still_queued: [] } } }, turnInit(), replayed('one', 'u-1'));
+  assert.equal(interrupts(child), 2);
+  // One sent after the warning waits for the turn to end, and can't be sent into it.
+  chat.send('again');
+  assert.equal(chat.status.sendNow ?? false, false);
+  assert.equal(chat.sendNow(chat.live.pieces.find((p) => p.kind === 'user' && p.queued).id), false);
+  child.say(stoppedResult());
+  await tick();
+  assert.equal(chat.status.lastTurn.interrupted, true);
+  assert.deepEqual(unsent, ['waiting'], 'Claude Code had taken the first message in: it is in the session');
+  assert.deepEqual(child.users(), ['one', 'again']);
+  child.say(turnInit(), replayed('again', 'u-2'));
+  assert.equal(interrupts(child), 2, 'not stopped again');
+  child.say(result());
+  await tick();
+  assert.equal(chat.status.lastTurn.interrupted, undefined);
+  assert.equal(spawns.length, 1);
+
+  // A new process that refuses them again stops its first turn again.
+  chat.setMode('plan');
+  await tick();
+  chat.send('later');
+  await tick();
+  answer(spawns[1].child, 'refused');
+  assert.equal(interrupts(spawns[1].child), 1);
+});
+
+test('a reply that comes in the middle of the turn stops it too, and an open card is denied', async () => {
+  const { chat, spawns, answer } = workerChat();
+  chat.send('one');
+  await tick();
+  const { child } = spawns[0];
+  child.say(turnInit(), replayed('one', 'u-1'), { type: 'control_request', request_id: 'ask-1', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' }, tool_use_id: 'toolu_1' } });
+  assert.equal(chat.live.pendingPermissions().length, 1);
+  answer(child, 'refused');
+  assert.equal(chat.live.pendingPermissions().length, 0);
+  assert.equal(interrupts(child), 1);
+  child.say(stoppedResult());
+  await tick();
+  assert.equal(chat.status.busy, false);
+  assert.deepEqual(errorNotices(chat), ['REFUSED, stopped']);
+});
+
+test('a message Claude Code had not taken in when refused settings stopped the turn goes back to the box, once', async () => {
+  const log = (text) => JSON.stringify({ type: 'user', message: { role: 'user', content: text }, uuid: 'u-1', timestamp: new Date().toISOString() });
+  for (const [name, readLog, back] of [
+    ['no log to read', undefined, ['one']],
+    ['not in the log', () => '', ['one']],
+    ['in the log', () => log('one'), []],
+  ]) {
+    const { chat, spawns, unsent, answer } = workerChat({ readLog });
+    chat.send('one');
+    await tick();
+    const { child } = spawns[0];
+    answer(child, 'refused');
+    child.say(stoppedResult());
+    await tick();
+    assert.deepEqual(unsent, back, name);
+    assert.equal(chat.live.pieces.filter((p) => p.kind === 'user').length, back.length ? 0 : 1, name);
+    assert.equal(chat.status.busy, false, name);
+    assert.deepEqual(errorNotices(chat), ['REFUSED, stopped'], name);
+    assert.deepEqual(child.users(), ['one'], `${name}: never sent twice`);
+    // Its process ending later gives nothing back again.
+    child.emit('exit', 1, null);
+    assert.deepEqual(unsent, back, name);
+  }
+  // One for a subagent goes back to the run, never to the box.
+  const relays = [];
+  const { chat, spawns, unsent, answer } = workerChat({ onRelayUnsent: (r) => relays.push(...r) });
+  chat.sendToSubagent('agent-1', 'demo', 'to the run');
+  await tick();
+  answer(spawns[0].child, 'refused');
+  spawns[0].child.say(stoppedResult());
+  await tick();
+  assert.deepEqual([unsent, relays], [[], [{ agentId: 'agent-1', text: 'to the run', why: 'stop' }]]);
+});
+
+test("a turn of Claude Code's own ends first: the message behind it is stopped as its turn begins, not given back", async () => {
+  const { chat, spawns, unsent, answer } = workerChat();
+  chat.send('one');
+  await tick();
+  const { child } = spawns[0];
+  child.say(turnInit(), { type: 'user', message: { role: 'user', content: '<task-notification>done</task-notification>' }, uuid: 'n-1', isReplay: true, isSynthetic: true, origin: { kind: 'task-notification' } });
+  answer(child, 'refused');
+  child.say(stoppedResult());
+  await tick();
+  assert.equal(chat.status.busy, true);
+  assert.deepEqual(unsent, []);
+  child.say(turnInit(), replayed('one', 'u-1'));
+  assert.equal(interrupts(child), 2);
+  child.say(stoppedResult());
+  await tick();
+  assert.deepEqual([chat.status.busy, unsent], [false, []]);
+});
+
+test('a process started without a message (Remote Control) only warns, and what is sent after that runs', async () => {
+  const { chat, spawns, asked, answer } = workerChat();
+  chat.setRemoteControl(true);
+  await tick();
+  const { child } = spawns[0];
+  assert.deepEqual(subtypes(child), ['initialize', 'get_settings', 'remote_control']);
+  answer(child, 'refused');
+  assert.deepEqual(asked, [{ file: WORKER_FILE, running: false }]);
+  assert.deepEqual([interrupts(child), errorNotices(chat)], [0, ['REFUSED']]);
+  chat.send('one');
+  await tick();
+  child.say(turnInit(), replayed('one', 'u-1'), result());
+  await tick();
+  assert.deepEqual([interrupts(child), chat.status.lastTurn.interrupted], [0, undefined]);
+});
+
+test('a refused, odd, late or missing get_settings reply shows nothing and stops nothing', async () => {
+  const quiet = async (say, passed = []) => {
+    const { chat, spawns, asked, unsent, logs } = workerChat();
+    chat.send('one');
+    await tick();
+    const { child } = spawns[0];
+    say(child, settingsRequests(child)[0].request_id);
+    child.say(turnInit(), replayed('one', 'u-1'), result());
+    await tick();
+    assert.deepEqual([interrupts(child), errorNotices(chat), unsent, chat.status.busy], [0, [], [], false]);
+    assert.equal(asked.length, passed.length);
+    return logs;
+  };
+  await quiet(() => undefined);
+  const logs = await quiet((child, id) => child.say({ type: 'control_response', response: { subtype: 'error', request_id: id, error: 'Unsupported control request subtype: get_settings' } }));
+  // Claude Code's text could hold a value: it is not logged.
+  assert.ok(logs.some((l) => /^get_settings: an error reply/.test(l)) && !logs.some((l) => l.includes('Unsupported')), logs.join('\n'));
+  await quiet((child) => child.say(withRequestId(settingsReplies.refused, 'settings-of-an-older-process')));
+  await quiet((child, id) => child.say({ type: 'control_response', response: { subtype: 'success', request_id: id, response: {} } }), ['odd']);
+
+  // The process has exited: its reply is not about the next one.
+  const { chat, spawns, asked, answer } = workerChat();
+  chat.send('one');
+  await tick();
+  {
+    const { child } = spawns[0];
+    child.say(turnInit(), replayed('one', 'u-1'), result());
+    await tick();
+    child.emit('exit', 0, null);
+    answer(child, 'refused');
+  }
+  assert.deepEqual(asked, []);
+});
+
+test('a process that dies after only the replies to initialize and get_settings gives the message back', async () => {
+  for (const name of ['good', 'refused']) {
+    const { chat, spawns, unsent, answer, answerInitialize } = workerChat();
+    chat.send('one');
+    await tick();
+    const { child } = spawns[0];
+    answerInitialize(child);
+    answer(child, name);
+    child.emit('exit', 1, null);
+    assert.deepEqual(unsent, ['one'], name);
+    assert.equal(chat.status.busy, false);
+  }
+});
+const interruptReplies = (child, from = 0) =>
+  child
+    .controls()
+    .filter((c) => c.request?.subtype === 'interrupt')
+    .slice(from)
+    .map((c) => ({ type: 'control_response', response: { subtype: 'success', request_id: c.request_id, response: { still_queued: [] } } }));
+
+test("a process that dies after the reply to the refused settings' own interrupt gives the message back, once", async () => {
+  const other = JSON.stringify({ type: 'user', message: { role: 'user', content: 'something else' }, uuid: 'u-9', timestamp: new Date().toISOString() });
+  for (const [name, text, overrides] of [
+    ['a new session, no log to read', 'one', { sessionId: undefined }],
+    ['a command, with a log', '/review the change', { readLog: () => other }],
+    ['a plain message, with a log', 'one', { readLog: () => other }],
+  ]) {
+    const { chat, spawns, unsent, answer, answerInitialize } = workerChat(overrides);
+    chat.send(text);
+    await tick();
+    const { child } = spawns[0];
+    answerInitialize(child);
+    answer(child, 'refused');
+    child.say(...interruptReplies(child));
+    child.emit('exit', 1, null);
+    assert.deepEqual(unsent, [text], name);
+    assert.equal(chat.live.pieces.filter((p) => p.kind === 'user').length, 0, name);
+    assert.equal(chat.status.busy, false, name);
+  }
+});
+
+test("a late reply to the refused settings' interrupts is no sign that the next message was read", async () => {
+  const { chat, spawns, unsent, answer } = workerChat();
+  chat.send('one');
+  await tick();
+  const { child } = spawns[0];
+  answer(child, 'refused');
+  child.say(turnInit(), replayed('one', 'u-1'));
+  chat.send('again');
+  child.say(stoppedResult());
+  await tick();
+  assert.deepEqual(child.users(), ['one', 'again']);
+  assert.equal(interruptReplies(child).length, 2);
+  child.say(...interruptReplies(child));
+  child.emit('exit', 1, null);
+  assert.deepEqual(unsent, ['again']);
+});
+
+test('End chat now while refused settings stop the turn gives a message never taken in back, unless the log has it', async () => {
+  const record = JSON.stringify({ type: 'user', message: { role: 'user', content: 'one' }, uuid: 'u-1', timestamp: new Date().toISOString() });
+  for (const [name, readLog, back] of [
+    ['no log to read', undefined, ['one']],
+    ['not in the log', () => '', ['one']],
+    ['in the log', () => record, []],
+  ]) {
+    const { chat, spawns, unsent, answer } = workerChat({ readLog });
+    chat.send('one');
+    await tick();
+    const { child } = spawns[0];
+    answer(child, 'refused');
+    const ended = chat.stopNow();
+    child.say(...interruptReplies(child));
+    child.emit('exit', 0, null);
+    await ended;
+    assert.deepEqual(unsent, back, name);
+  }
+});
+
+test('a Send now message that refused settings stopped is given back when neither a replay nor the log has it', async () => {
+  const record = JSON.stringify({ type: 'user', message: { role: 'user', content: 'two' }, uuid: 'u-2', timestamp: new Date().toISOString() });
+  const run = async ({ readLog, say = [], refuse = true }) => {
+    const made = workerChat({ readLog, earlyTurnWaitMs: 20 });
+    const { chat, spawns, answer } = made;
+    chat.send('one');
+    await tick();
+    chat.send('two');
+    assert.equal(chat.sendNow(chat.live.pieces.find((p) => p.kind === 'user' && p.queued).id), true);
+    const { child } = spawns[0];
+    answer(child, refuse ? 'refused' : 'good');
+    child.say(turnInit(), replayed('one', 'u-1'), stoppedResult());
+    await tick();
+    assert.deepEqual([chat.status.busy, made.unsent], [true, []], 'Claude Code may still run it');
+    child.say(turnInit(), ...say, stoppedResult());
+    assert.equal(interrupts(child), refuse ? 3 : 0, 'its turn is stopped as well');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(chat.status.busy, false);
+    assert.deepEqual(child.users(), ['one', 'two'], 'never sent twice');
+    return made;
+  };
+  for (const readLog of [undefined, () => '']) {
+    const { chat, unsent } = await run({ readLog });
+    assert.deepEqual(unsent, ['two']);
+    assert.equal(chat.live.pieces.filter((p) => p.kind === 'user' && p.text === 'two').length, 0);
+  }
+  assert.deepEqual((await run({ readLog: () => record })).unsent, []);
+  assert.deepEqual((await run({ say: [replayed('two', 'u-2')] })).unsent, []);
+  // Settings that were taken: as before, it counts as answered.
+  assert.deepEqual((await run({ refuse: false })).unsent, []);
+});
+
+test("a message still waiting behind a turn of Claude Code's own that refused settings stopped is given back when no turn comes for it", async () => {
+  const { chat, spawns, unsent, answer } = workerChat({ earlyTurnWaitMs: 20 });
+  chat.send('one');
+  await tick();
+  const { child } = spawns[0];
+  child.say(turnInit(), { type: 'user', message: { role: 'user', content: '<task-notification>done</task-notification>' }, uuid: 'n-1', isReplay: true, isSynthetic: true, origin: { kind: 'task-notification' } });
+  answer(child, 'refused');
+  child.say(stoppedResult());
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual([chat.status.busy, unsent], [false, ['one']]);
+  assert.equal(chat.live.pieces.filter((p) => p.kind === 'user').length, 0);
+});

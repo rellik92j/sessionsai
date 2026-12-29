@@ -1,7 +1,7 @@
 import * as path from 'path';
 import { isInside, normalizePath } from './format';
 import type { WorkerSettingsFiles, WorkerSettingsHandle } from './vaultWorkerFiles';
-import { carriedSettings, Carried, leftOutLine, lostRules } from './workerSettings';
+import { carriedSettings, Carried, leftOutLine, lostRules, refusedKeys, refusedNotice } from './workerSettings';
 import { namedLikeOurs, samePath, WorkerWorktreeRecord } from './workerWorktrees';
 
 /**
@@ -44,6 +44,15 @@ export interface WorkerSettingsStart {
   quiet?: boolean;
   /** Why the settings file at `file` can't be on this start's command line, as the end of a sentence; undefined when it can. */
   refuse?(file: string): string | undefined;
+}
+
+/** A `WorkerSettingsHandle` that can also tell whether Claude Code took what the last `args()` gave. */
+export interface WorkerRepoSettingsHandle extends WorkerSettingsHandle {
+  /**
+   * What the user is told when `response`, the process's `get_settings` reply, says that it refused `file` (SA-622), for the
+   * tab to show: also a warning, once. `stopped`: the running turn is stopped for it. Undefined when it took the file.
+   */
+  refused(response: unknown, file: string, stopped: boolean): string | undefined;
 }
 
 /** Settings that can't be passed on: those of `of`, a repo or one of its files, and why; or the whole text when it isn't all of them. */
@@ -90,7 +99,7 @@ export class WorkerRepoSettings {
    * The settings of the processes started in the folder `folder` gives, for a tab or a terminal: each `args()` reads
    * everything again. Its file is held until `dispose`.
    */
-  handle(folder: () => string | undefined, start: WorkerSettingsStart): WorkerSettingsHandle {
+  handle(folder: () => string | undefined, start: WorkerSettingsStart): WorkerRepoSettingsHandle {
     let now: { read?: Read; json?: string } = {};
     const held = this.deps.files.handle(() => {
       const at = folder();
@@ -118,6 +127,20 @@ export class WorkerRepoSettings {
           return [];
         }
         return args;
+      },
+      refused: (response, file, stopped) => {
+        const rec = now.read?.rec;
+        const refused = rec && refusedKeys(response, file);
+        if (!refused) {
+          return undefined;
+        }
+        if (refused === 'unknown' || !refused.all) {
+          this.deps.log(`Worker on ${rec.key}: ${refused === 'unknown' ? "Claude Code didn't say whether it took the settings passed to it" : `Claude Code refused some of the settings passed to it: ${refused.keys.join(', ')}`}.`);
+          return undefined;
+        }
+        const text = refusedNotice(refused.keys, rec.path, rec.repo, stopped);
+        this.tell(rec, { text }, start.quiet);
+        return text;
       },
       dispose: () => held.dispose(),
     };

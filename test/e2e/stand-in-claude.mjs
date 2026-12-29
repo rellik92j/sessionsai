@@ -64,6 +64,8 @@
 // account) and get_usage; see below. Started so without --setting-sources (the `/` menu's probe, SA-187), it only
 // answers initialize with the commands below. Started so with `--setting-sources user` (the chat bar's defaults probe,
 // SA-266), it only answers get_settings, with the model and the model's own default effort.
+// In a chat, get_settings says that it took the `--settings` file, or, for one with `language: "e2e-refused"`, that it
+// refused it for that key (SA-622). Noted as `settings-asked`, with `refused`.
 // A remote_control control request turns Remote Control on or off (docs/dev/claude-stream-json.md section 10), with a
 // synthetic link on example.invalid; it never connects anywhere.
 // `--model` and the set_model control request pick the model init and the assistant records report: an alias resolves
@@ -2490,6 +2492,25 @@ function onLine(line) {
     rewindFiles(msg.request_id, String(msg.request.user_message_id ?? ''), msg.request.dry_run === true);
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'rewind_conversation') {
     rewindConversation(msg.request_id, String(msg.request.target_message_uuid ?? ''), msg.request.last_seen_user_message_uuid);
+  } else if (msg.type === 'control_request' && msg.request?.subtype === 'get_settings') {
+    // The shape Claude Code 2.1.357 answers with: of a file it refuses, nothing is in `sources`.
+    const file = args.includes('--settings') ? args[args.indexOf('--settings') + 1] : undefined;
+    const settings = file ? JSON.parse(readFileSync(file, 'utf8')) : {};
+    const refused = settings.language === 'e2e-refused';
+    note('settings-asked', { refused });
+    const taken = file && !refused;
+    out({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: msg.request_id,
+        response: {
+          effective: taken ? settings : {},
+          sources: taken ? [{ source: 'flagSettings', settings }] : [],
+          ...(refused ? { errors: [{ file, path: 'language', message: 'Synthetic: not accepted, received "e2e-refused"' }] } : {}),
+        },
+      },
+    });
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'get_usage') {
     usageReply(msg.request_id);
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'remote_control') {

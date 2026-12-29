@@ -647,7 +647,8 @@ arrive there too. `claude` versions are in `~/.local/share/claude/versions`.
 What is left:
 
 - A type that a newer Claude Code no longer accepts, or a field of a hook that the table doesn't know, can still cost a worker
-  everything, without a word, until the table is changed. `onFailure` was such a field.
+  everything until the table is changed. `onFailure` was such a field. In Chat here the user is told (below). In a terminal and
+  in a keep-warm ping nothing says so.
 - In three odd cases a worker gets the allow rules, `env` and mode of a file Claude Code refuses. They stay so on purpose (SA-632): no ask
   or deny rule, hook or block is lost by them, and a repo gains nothing that a valid file wouldn't give it.
   - **A wrong type for a key in neither table**, such as `quietHours`, `autoUploadSessions` or `sandbox.network.allowLocalPorts`. The
@@ -657,6 +658,53 @@ What is left:
     are the machine itself, link-local or a cloud's metadata, also written as a number or inside an IPv6 address (run). Which
     ones is its own list, which can grow, and a copy would never be known to be complete. The two keys are never passed.
   - **A word the table doesn't have**, as in the table above. That goes for `decode` and `onExtractNoMatch` of a masked credential too.
+
+**Chat here asks whether the settings were taken** (SA-622). A process that got a `--settings` file is sent `get_settings` right
+after `initialize`, before the message. Nothing waits for the reply, and a chat that passes no such file asks nothing. The reply
+means that the file was refused when `errors` has an entry for it and `sources` has no `flagSettings` (`refusedKeys`). Run with
+2.1.357, and the first two rows also with 2.1.347, on Windows, 2026-12-27 and 28 (no login, no turn); a deny rule was in each file:
+
+| Case | `errors` | `flagSettings` in `sources` |
+|---|---|---|
+| The file is good | Not there | Yes |
+| `cleanupPeriodDays: "x"` in it | One entry, `{ file, path, message }` | No, and the deny rule is gone |
+| It is good; the user's, the repo's and its local file are not | An entry for each of those, with its own `file` | Yes |
+| All of them are bad | An entry for each | No |
+| Bad managed settings (`--managed-settings`) | Not there, only a line on stderr | Yes |
+| A bad entry in `deny`, a bad `Stop` hook or a bad `env` value | Not there | Yes, and the rest applies |
+| Not JSON | One entry, with an empty `path` | No |
+| `{}` | Not there | No |
+| `sandbox.enabled: true` and a wrong value | No reply: it exits with 1 and names the key on stderr | |
+| Refused, then `apply_flag_settings` with an effort | Still there | Yes, though the rules are still gone |
+
+So the question goes before any `apply_flag_settings`. `message` can hold a value, so it is neither shown nor logged. The reply came
+4 to 91 ms after the one to `initialize`.
+
+When the file was refused, the chat stops the turn, then says why in the tab and in a warning, once per window and worktree. The
+user decided that it is stopped, not only told: in Accept edits or Auto, the lost deny rules would have been what stopped a
+command. The next message runs without the rules in the same process. A new process that refuses the file stops its first turn
+again, also one that a change of permission mode or effort starts in the same tab.
+
+- An interrupt sent before the turn begins is answered, and the turn begins anyway. So each turn that begins before the chat is
+  idle again gets one more, after its `init`. Run once with a real turn (2.1.357, `haiku`, Windows, with a login, 2026-12-28):
+
+  | Time after the start | What happened |
+  |---|---|
+  | 0.02 s | The message was written |
+  | 3.20 s | The reply to `get_settings`, 17 ms after the one to `initialize`; the first interrupt was sent |
+  | 3.36 s | The reply to that interrupt |
+  | 3.94 s | The turn's `init` all the same; the second interrupt was sent |
+  | 4.15 s | The turn was stopped, 0.2 s after `init`, with no text and no tool call. It had replayed and logged the message |
+
+  The same message, sent again, ran to its end in that process. A new process on the session, with a good file, applied the deny
+  rule.
+- If the stopped turn neither replayed the message nor logged it, the message goes back to the box. A log record can come up to
+  half a second late (claude-stream-json.md, section 1a), so in rare cases it is in the transcript and in the box.
+- A message sent with Send now before the reply is stopped too. Claude Code runs a written line as the next turn whatever was
+  interrupted (claude-stream-json.md, section 1), so it goes back to the box only when no further turn has come for 10 s, and only
+  if neither a replay nor the log has it.
+- Neither that reply nor the replies to these interrupts count as a sign that the process read the message (`heard`). All of
+  them can come before it is read, and a process that dies then would lose it.
 
 **What is not known is not passed.** A top-level key, and a key anywhere inside `permissions` or `sandbox`, is passed only when
 Claude Code's settings reference says a repo's file may set it, wholly or in part. Three keys without an entry there are passed
