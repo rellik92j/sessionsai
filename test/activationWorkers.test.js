@@ -5,6 +5,8 @@ const assert = require('node:assert/strict');
 const path = require('path');
 const fs = require('fs');
 const {
+  defaultsProbes,
+  defaultsProbe,
   stopStandInsAndRemove,
   waitFor,
   deactivateBundle,
@@ -402,6 +404,32 @@ test("a message sent from the preview tab of a worker's session goes to that ses
     } finally {
       cp.execFile = realExecFile;
       spawned.forEach((c) => c.kill());
+    }
+  });
+});
+
+test('a tab opened while a worker start asks Claude Code for the managed settings shows what it said (SA-610)', async () => {
+  await withContinuedWorker('storage', async ({ state, worker, other, open, ways, dotClaude }) => {
+    // An entry the managed settings could take out, so that the start asks for them, and nothing else has yet.
+    fs.writeFileSync(path.join(dotClaude, 'settings.json'), JSON.stringify({ sandbox: { excludedCommands: ['synthetic'] } }));
+    const before = defaultsProbes.length;
+    let release;
+    Object.assign(defaultsProbe, { applied: { model: 'claude-opus-5-5', effort: 'medium' }, managed: { permissions: { defaultMode: 'plan' } }, hold: new Promise((resolve) => (release = resolve)) });
+    try {
+      const started = ways.Resume(worker);
+      await waitFor(() => defaultsProbes.length > before, 'the question about the managed settings');
+      assert.ok(!defaultsProbes[before].args.includes('--model'));
+      const panel = await open(other);
+      const last = () => state.panelPosts.filter((m) => m.type === 'chatState').at(-1);
+      assert.notEqual(last()?.defaultModel, 'claude-opus-5-5');
+      release();
+      assert.deepEqual(settingsGiven(await started).sandbox, { excludedCommands: ['synthetic'] });
+      await waitFor(() => last()?.defaultModel === 'claude-opus-5-5' && last().mode === 'plan', 'the tab to show the model and the mode');
+      assert.equal(defaultsProbes.slice(before).filter((p) => !p.args.includes('--model')).length, 1, 'it was asked once');
+      panel.dispose();
+    } finally {
+      release();
+      Object.assign(defaultsProbe, { applied: undefined, managed: undefined, hold: undefined });
     }
   });
 });
