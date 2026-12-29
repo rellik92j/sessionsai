@@ -48,6 +48,38 @@ function withAgents(run) {
   };
 }
 
+const COPILOT_CLAUDE_NOTE = '.claude/agents · written for Claude Code, some tools may not work';
+
+/**
+ * The same for the agents Copilot CLI finds (SA-676): two of the project's, one of the user's in COPILOT_HOME, and one that
+ * is not offered. Copilot CLI looks in the parents of a folder too, up to a repository's root, so the work folder has a
+ * `.git` meanwhile: without one the list would go on into the real home folder.
+ */
+function withCopilotAgents(run) {
+  return async (ctx) => {
+    const git = path.join(ctx.s.work, '.git');
+    const github = path.join(ctx.s.work, '.github');
+    const agent = (file, front) => {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, `---\n${front}\n---\nYou are a synthetic agent for the end-to-end tests.\n`);
+      return file;
+    };
+    mkdirSync(git);
+    const files = [
+      agent(path.join(ctx.s.work, '.claude', 'agents', 'e2e-role.md'), 'name: another-name\ndescription: A synthetic role written for Claude Code.'),
+      agent(path.join(ctx.s.copilot, 'agents', 'e2e-mine.md'), 'description: A synthetic personal agent.'),
+    ];
+    agent(path.join(github, 'agents', 'e2e-docs.agent.md'), 'description: Writes the docs (a synthetic project agent).');
+    agent(path.join(github, 'agents', 'e2e-quiet.md'), 'description: Not offered.\nuser-invocable: false');
+    try {
+      await run(ctx);
+    } finally {
+      for (const file of files) rmSync(file, { force: true });
+      for (const dir of [github, git]) rmSync(dir, { recursive: true, force: true });
+    }
+  };
+}
+
 /**
  * A Claude Code session whose log file name has a `&`, which Windows allows. Its id is that name, and the terminal's
  * shell would run what follows the `&` if Resume typed it. Its id differs from the chat area's Copilot CLI one
@@ -310,6 +342,26 @@ async function rowLabels(ctx) {
   const rows = ctx.page.locator('.quick-input-widget .quick-input-list .monaco-list-row');
   return rows.evaluateAll((els) => els.map((r) => (r.querySelector('.label-name')?.textContent ?? '').replace(/\s+/g, ' ').trim()));
 }
+
+/** The open picker's rows as [label, description], and whether the description is cut off at the row's end. */
+async function describedRows(ctx) {
+  const rows = ctx.page.locator('.quick-input-widget .quick-input-list .monaco-list-row');
+  return rows.evaluateAll((els) =>
+    els.map((r) => {
+      const description = r.querySelector('.label-description');
+      const range = document.createRange();
+      if (description) range.selectNodeContents(description);
+      return {
+        label: (r.querySelector('.label-name')?.textContent ?? '').trim(),
+        description: (description?.textContent ?? '').trim(),
+        cut: !!description && range.getBoundingClientRect().right > r.getBoundingClientRect().right,
+      };
+    }),
+  );
+}
+
+/** The option's value among the terminal's arguments, or undefined without the option. */
+const valueOf = (argv, option) => (argv.includes(option) ? argv[argv.indexOf(option) + 1] : undefined);
 
 const exact = (label) => new RegExp(`^\\s*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`);
 
@@ -727,28 +779,30 @@ export default {
         assertHandoff(ctx, opened.prompt);
         await sleep(500);
         assert(!(await widget(ctx).isVisible()), 'a picker is still open after choosing the chat');
-        // GitHub Copilot CLI: model and effort (two steps, no agent), then a handoff file its prompt points at.
+        // GitHub Copilot CLI: model, effort and agent, here with no agent, then a handoff file its prompt points at.
         since = mark(ctx);
         await sidebarMenu(ctx, 'Continue in New Session with Tool or Model');
         await choose(ctx, `${CONTINUE_TITLE}: tool`, 'GitHub Copilot CLI');
-        await atStep(ctx, `${CONTINUE_TITLE} (1/2): model`);
+        await atStep(ctx, `${CONTINUE_TITLE} (1/3): model`);
         const models = await rowLabels(ctx);
         assert(!models.includes('Opus'), `Copilot CLI's model picker offers Claude aliases: ${JSON.stringify(models)}`);
-        await choose(ctx, `${CONTINUE_TITLE} (1/2): model`, 'Other model…');
+        await choose(ctx, `${CONTINUE_TITLE} (1/3): model`, 'Other model…');
         // An id with shell syntax is refused in the box itself (SA-362): Enter does not take it.
         await typeRefused(ctx, CONTINUE_TITLE, 'x&calc', 'A model id may only have letters, digits');
         await typeIn(ctx, CONTINUE_TITLE, 'gpt-e2e');
         // Copilot CLI's own levels, None and Minimal as well (SA-388).
-        await atStep(ctx, `${CONTINUE_TITLE} (2/2): effort`, 'list');
+        await atStep(ctx, `${CONTINUE_TITLE} (2/3): effort`, 'list');
         const efforts = await rowLabels(ctx);
         for (const level of ['None', 'Minimal', 'Low', 'High', 'Max']) {
           assert(efforts.includes(level), `Copilot CLI's effort picker has no ${level}: ${JSON.stringify(efforts)}`);
         }
-        await choose(ctx, `${CONTINUE_TITLE} (2/2): effort`, 'High');
+        await choose(ctx, `${CONTINUE_TITLE} (2/3): effort`, 'High');
+        await choose(ctx, `${CONTINUE_TITLE} (3/3): agent`, 'Default (no agent)');
         const ev = await terminalSince(ctx, since);
         const { argv } = ev;
         assert(argv[argv.indexOf('--model') + 1] === 'gpt-e2e', `no --model gpt-e2e: ${JSON.stringify(argv)}`);
         assert(argv[argv.indexOf('--reasoning-effort') + 1] === 'high', `no --reasoning-effort high: ${JSON.stringify(argv)}`);
+        assert(!argv.includes('--agent'), `Default passed an agent: ${JSON.stringify(argv)}`);
         assert(argv.includes('--add-dir') && argv.includes('--name') && argv.includes('-i'), `missing --add-dir, --name or -i: ${JSON.stringify(argv)}`);
         assert(argv[argv.indexOf('--name') + 1] === `Continued: ${ctx.title}`, `the session is not named Continued: ${JSON.stringify(argv)}`);
         const file = /Read the handoff in (.+\.md): it describes/.exec(argv[argv.indexOf('-i') + 1])?.[1];
@@ -761,19 +815,54 @@ export default {
       name: 'continue-with-model-copilot-auto',
       prompt: 'E2E continue in Copilot CLI on Auto',
       async run(ctx) {
-        // Copilot CLI's Auto refuses every reasoning effort (SA-388), so typing it in skips the effort step and the
-        // terminal gets no --reasoning-effort.
+        // Copilot CLI's Auto refuses every reasoning effort (SA-388), so typing it in goes straight to the agent step and
+        // the terminal gets no --reasoning-effort.
         const since = mark(ctx);
         await sidebarMenu(ctx, 'Continue in New Session with Tool or Model');
         await choose(ctx, `${CONTINUE_TITLE}: tool`, 'GitHub Copilot CLI');
-        await choose(ctx, `${CONTINUE_TITLE} (1/2): model`, 'Other model…');
+        await choose(ctx, `${CONTINUE_TITLE} (1/3): model`, 'Other model…');
         await typeIn(ctx, CONTINUE_TITLE, 'auto');
+        await choose(ctx, `${CONTINUE_TITLE} (3/3): agent`, 'Default (no agent)');
         const { argv } = await terminalSince(ctx, since);
         assert(argv[argv.indexOf('--model') + 1] === 'auto', `no --model auto: ${JSON.stringify(argv)}`);
         assert(!argv.includes('--reasoning-effort'), `Auto was given a reasoning effort: ${JSON.stringify(argv)}`);
         await sleep(500);
         assert(!(await widget(ctx).isVisible()), 'a picker is still open after choosing Auto');
       },
+    },
+    {
+      // SA-676: the agents Copilot CLI finds, each saying where its file is.
+      name: 'continue-with-model-copilot-agent',
+      prompt: 'E2E continue in Copilot CLI as an agent',
+      run: withCopilotAgents(async (ctx) => {
+        const agentStep = `${CONTINUE_TITLE} (3/3): agent`;
+        const since = mark(ctx);
+        await sidebarMenu(ctx, 'Continue in New Session with Tool or Model');
+        await choose(ctx, `${CONTINUE_TITLE}: tool`, 'GitHub Copilot CLI');
+        await choose(ctx, `${CONTINUE_TITLE} (1/3): model`, 'Default');
+        await choose(ctx, `${CONTINUE_TITLE} (2/3): effort`, 'Low');
+        await atStep(ctx, agentStep, 'list');
+        const rows = await describedRows(ctx);
+        const wanted = [
+          ['Default (no agent)', 'Copilot CLI without a role'],
+          ['e2e-mine', 'personal agent'],
+          ['e2e-docs', '.github/agents'],
+          ['e2e-role', COPILOT_CLAUDE_NOTE],
+          ['Enter an agent name…', 'any agent Copilot CLI knows, as for copilot --agent'],
+        ];
+        assert(same(rows.map((r) => [r.label, r.description]), wanted), `the agent picker lists ${JSON.stringify(rows)}`);
+        assert(!rows.some((r) => r.cut), `a description is cut off: ${JSON.stringify(rows)}`);
+        // The name box refuses what a shell could act on. Escape goes back to the list.
+        await choose(ctx, agentStep, 'Enter an agent name…');
+        await typeRefused(ctx, agentStep, 'x&calc', "An agent's name may only have letters, digits");
+        await ctx.page.keyboard.press('Escape');
+        await choose(ctx, agentStep, 'e2e-role');
+        const ev = await terminalSince(ctx, since);
+        assert(valueOf(ev.argv, '--agent') === 'e2e-role', `no --agent e2e-role: ${JSON.stringify(ev.argv)}`);
+        assert(valueOf(ev.argv, '--reasoning-effort') === 'low' && !ev.argv.includes('--model'), `not the effort alone: ${JSON.stringify(ev.argv)}`);
+        assert(valueOf(ev.argv, '--name') === `Continued: ${ctx.title}`, `the session is not named Continued: ${JSON.stringify(ev.argv)}`);
+        assertInWorkFolder(ctx, ev);
+      }),
     },
     {
       name: 'continue-chat-here-sidebar-menu',
@@ -999,6 +1088,61 @@ export default {
         const kept = await (await transcript(ctx)).inputValue('#composer-input');
         assert(kept === text, `the message box holds "${kept}"`);
       },
+    },
+    // SA-676. The message goes in the handoff's file, as it does for Continue in Copilot CLI.
+    ...[
+      { name: 'send-copilot-handoff-agent', prompt: 'E2E send a handoff to Copilot CLI as an agent', row: 'e2e-docs', agent: 'e2e-docs' },
+      { name: 'send-copilot-handoff-default-agent', prompt: 'E2E send a handoff to Copilot CLI with no agent', row: 'Default (no agent)', agent: undefined },
+    ].map(({ name, prompt, row, agent }) => ({
+      name,
+      prompt,
+      run: withCopilotAgents(async (ctx) => {
+        const frame = await openTranscript(ctx);
+        const text = 'Write down what changed.';
+        const since = mark(ctx);
+        await routeTo(frame, text, 'copilot-cli', 'handoff');
+        await menuItem(frame, '[data-pick-model]');
+        await choose(ctx, 'Send (1/3): model', 'Default');
+        await choose(ctx, 'Send (2/3): effort', 'Default');
+        await choose(ctx, 'Send (3/3): agent', row);
+        const ev = await terminalSince(ctx, since);
+        const { argv } = ev;
+        assert(!argv.includes('--resume') && valueOf(argv, '--agent') === agent, `not a new session with agent ${agent}: ${JSON.stringify(argv)}`);
+        const file = /Read the handoff in (.+\.md): it describes/.exec(argv.at(-1))?.[1];
+        assert(file, `the prompt does not point at a handoff file: ${argv.at(-1)}`);
+        const handoff = readFileSync(file, 'utf8');
+        assertHandoff(ctx, handoff);
+        assert(handoff.trimEnd().endsWith(text), `the handoff does not end with the message: ...${handoff.slice(-120)}`);
+        assertInWorkFolder(ctx, ev);
+      }),
+    })),
+    {
+      // Copilot CLI takes --agent with --resume, as Claude Code does not (checked with the real CLI, docs/dev/copilot-chat.md).
+      name: 'send-copilot-resume-agent',
+      prompt: 'E2E send to the same Copilot CLI session as an agent',
+      source: 'copilot-cli',
+      run: withCopilotAgents(async (ctx) => {
+        const frame = await openTranscript(ctx);
+        const text = 'Go on as someone else.';
+        const since = mark(ctx);
+        await routeTo(frame, text, 'copilot-cli', 'same');
+        await menuItem(frame, '[data-pick-model]');
+        await choose(ctx, 'Send (1/3): model', 'Default');
+        await choose(ctx, 'Send (2/3): effort', 'Default');
+        await atStep(ctx, 'Send (3/3): agent', 'list');
+        const rows = await rowLabels(ctx);
+        assert(same(rows, ["Keep the session's agent", 'e2e-mine', 'e2e-docs', 'e2e-role', 'Enter an agent name…']), `the agent picker lists ${JSON.stringify(rows)}`);
+        await choose(ctx, 'Send (3/3): agent', 'Enter an agent name…');
+        // A name that was not found is warned about, and still taken: a plugin's agent is not in the list.
+        await atStep(ctx, 'Send (3/3): agent', 'input');
+        await widget(ctx).locator('.quick-input-box input').fill('e2e:typed');
+        const note = widget(ctx).locator('.quick-input-message');
+        await waitFor('the box to warn of a name it did not find', async () => ((await note.isVisible()) ? await note.innerText() : '').includes('No agent "e2e:typed" was found here.'), 10_000, 150);
+        await ctx.page.keyboard.press('Enter');
+        const ev = await terminalSince(ctx, since);
+        assert(same(ev.argv, ['--resume', ctx.id, '--agent', 'e2e:typed', '-i', text]), `the terminal ran ${JSON.stringify(ev.argv)}`);
+        assertInWorkFolder(ctx, ev);
+      }),
     },
     {
       name: 'send-to-claude-code-chat',

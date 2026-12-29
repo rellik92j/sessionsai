@@ -1439,14 +1439,15 @@ test('a Copilot CLI model id is checked before Send (resume with a message) or C
     assert.equal(r.ok, true);
     assert.match(r.t.sent, / --model "gpt-example-2" --reasoning-effort none --name "Continued: /);
     // Auto, typed in any case, refuses every level: there is no effort step, and no --reasoning-effort.
-    r = await run(send, [OTHER, 'high'], ' Auto ');
+    r = await run(send, [OTHER, undefined], ' Auto ');
     assert.equal(r.ok, true);
-    assert.equal(shown.length, 1, 'no effort step for Auto');
+    assert.equal(shown.length, 2, 'no effort step for Auto, only the model and the agent (SA-676)');
+    assert.ok(!shown[1].some((i) => i.value === 'high'));
     assert.match(r.t.sent, / --model "Auto" -i "/);
     assert.doesNotMatch(r.t.sent, /--reasoning-effort/);
-    r = await run(cont, ['copilot-cli', OTHER, 'high'], 'auto');
+    r = await run(cont, ['copilot-cli', OTHER, undefined], 'auto');
     assert.equal(r.ok, true);
-    assert.equal(shown.length, 2, 'the tool and model steps only');
+    assert.equal(shown.length, 3, 'the tool, model and agent steps only');
     assert.match(r.t.sent, / --model "auto" --name "Continued: /);
     assert.doesNotMatch(r.t.sent, /--reasoning-effort/);
     // SA-541: one word with a bracket is typed with quotes that PowerShell and Git Bash drop again before a .cmd script
@@ -1474,6 +1475,226 @@ test('a Copilot CLI model id is checked before Send (resume with a message) or C
     cp.spawn = realSpawn;
     fsp.readFile = realReadFile;
     await stopStandInsAndRemove(root, spawned);
+  }
+});
+
+test('Copilot CLI agents: an agent step on both routes and when resuming, typed as --agent, and refused before anything starts when a shell could act on it (SA-676)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-agents-'));
+  const repo = path.join(root, 'repo');
+  const copilotDir = path.join(root, 'copilot');
+  const projectsDir = path.join(root, 'claude');
+  const tmp = path.join(root, 'tmp');
+  const bin = path.join(root, 'bin');
+  const ID = 'c676c676-1111-4222-8333-944455556666';
+  const GONE = 'c676c676-3333-4444-8555-b66677778888';
+  const CLAUDE_ID = 'aaaa-6760';
+  const fsp = require('fs/promises');
+  const realReadFile = fsp.readFile;
+  const reads = [];
+  fsp.readFile = (file, ...rest) => (reads.push(String(file)), realReadFile(file, ...rest));
+  const saved = { COPILOT_HOME: process.env.COPILOT_HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
+  let undoTmp;
+  process.env.COPILOT_HOME = path.join(root, 'copilot-home');
+  process.env.CLAUDE_CONFIG_DIR = path.join(root, 'config');
+  const agent = (dir, name, front = 'description: Does a job.') => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, name), `---\n${front}\n---\nBody.\n`);
+  };
+  try {
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(tmp);
+    fs.mkdirSync(bin);
+    agent(path.join(repo, '.github', 'agents'), 'docs.agent.md', 'name: Docs Writer\ndescription: Writes the docs.');
+    agent(path.join(repo, '.github', 'agents'), 'two words.md');
+    agent(path.join(repo, '.github', 'agents'), 'quiet.md', 'description: Not offered.\nuser-invocable: false');
+    agent(path.join(repo, '.github', 'agents'), 'a&calc.md');
+    agent(path.join(repo, '.github', 'agents'), 'broken.md', 'description: Use when: broken');
+    agent(path.join(repo, '.claude', 'agents'), 'reviewer.md', 'name: reviewer\ndescription: Reviews a diff.\ntools: Read, Bash');
+    agent(path.join(process.env.COPILOT_HOME, 'agents'), 'mine.md');
+    agent(path.join(process.env.CLAUDE_CONFIG_DIR, 'agents'), 'claude-only.md', 'name: claude-only');
+    const t0 = new Date(Date.now() - 600_000).toISOString();
+    for (const id of [ID, GONE]) {
+      const dir = path.join(copilotDir, 'session-state', id);
+      const cwd = id === GONE ? path.join(root, 'gone') : repo;
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'workspace.yaml'), `id: ${id}\ncwd: ${cwd}\nsummary: "Copilot agents ${id.slice(-4)}"\n`);
+      fs.writeFileSync(
+        path.join(dir, 'events.jsonl'),
+        [
+          { type: 'session.start', data: { sessionId: id, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd } }, id: 'e-1', timestamp: t0 },
+          { type: 'user.message', data: { content: 'Start the agent check' }, id: 'e-2', timestamp: t0 },
+          { type: 'assistant.message', data: { messageId: 'm0', content: 'Ready.', toolRequests: [] }, id: 'e-3', timestamp: t0 },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+      );
+    }
+    writeSession(path.join(projectsDir, 'repo'), CLAUDE_ID, [{ type: 'user', message: { content: 'A Claude Code session' }, cwd: repo, timestamp: t0 }]);
+    const state = {
+      projectsDir,
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), copilotCommand: 'copilot' },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    undoTmp = useTmpDir(tmp);
+    const written = () => {
+      const dir = path.join(tmp, 'claude-sessions-handoffs');
+      return fs.existsSync(dir) ? fs.readdirSync(dir).length : 0;
+    };
+    const OTHER = '\0other-agent';
+    let shown;
+    let boxes;
+    const run = async (start, picks, typed) => {
+      shown = [];
+      boxes = [];
+      const answers = [...picks];
+      state.pick = (items, options) => {
+        shown.push({ items, ...options });
+        const value = answers.shift();
+        return items.find((i) => i.value === value);
+      };
+      state.input = (options) => (boxes.push(options), typed);
+      const before = state.terminals.length;
+      const ok = await start();
+      const t = state.terminals.length > before ? state.terminals.at(-1) : undefined;
+      if (t) {
+        t.terminal.exitStatus = { code: 0 };
+      }
+      return { ok, t };
+    };
+    const session = (id = ID) => ({ sessionKey: `copilot-cli:${id}` });
+    const send = (mode, s = session()) => state.commands['claudeSessions.sendMessage'](s, 'Say "next"', 'copilot-cli', mode, true);
+    const cont = (s = session()) => state.commands['claudeSessions.continueInNewSessionWithModel'](s);
+    const CLAUDE_ROW = '.claude/agents · written for Claude Code, some tools may not work';
+    const rows = [
+      ['mine', 'personal agent', 'Does a job.'],
+      ['docs', '.github/agents', 'Docs Writer · Writes the docs.'],
+      ['two words', '.github/agents', 'Does a job.'],
+      ['reviewer', CLAUDE_ROW, 'Reviews a diff.'],
+    ];
+    const listed = () => shown.at(-1).items.map((i) => [i.value, i.description, i.detail]);
+
+    // Continue in New Session with Tool or Model. Hidden, broken and unsafe ones, and Claude Code's own user agents, are not offered.
+    let r = await run(cont, ['copilot-cli', undefined, 'low', 'reviewer']);
+    assert.equal(r.ok, true);
+    assert.deepEqual(shown.map((s) => s.title), ['Continue in New Session: tool', 'Continue in New Session (1/3): model', 'Continue in New Session (2/3): effort', 'Continue in New Session (3/3): agent']);
+    assert.match(shown[3].items[0].label, /Default \(no agent\)$/);
+    assert.deepEqual(listed().slice(1, -1), rows);
+    assert.deepEqual(listed().at(-1).slice(0, 2), [OTHER, 'any agent Copilot CLI knows, as for copilot --agent']);
+    assert.equal(shown[3].placeHolder, 'GitHub Copilot CLI agent for the new session (copilot --agent)');
+    assert.match(r.t.sent, /^copilot --add-dir "[^"]+" --reasoning-effort low --agent "reviewer" --name "Continued: [^"]+" -i "/);
+    r = await run(cont, ['copilot-cli', undefined, undefined, undefined]);
+    assert.equal(r.ok, true);
+    assert.doesNotMatch(r.t.sent, /--agent/, 'Default passes none');
+    // From a Claude Code session too, and with Auto, which has no effort step.
+    r = await run(() => cont({ sessionKey: `claude:${CLAUDE_ID}` }), ['copilot-cli', '\0other', 'two words'], 'auto');
+    assert.match(r.t.sent, / --model "auto" --agent "two words" --name "/);
+    // Cancelled at the agent step: nothing starts.
+    r = await run(cont, ['copilot-cli', undefined, undefined, '(no such row)']);
+    assert.equal(r.t, undefined, 'no terminal');
+    assert.equal(shown.length, 4);
+
+    // Send with a model and effort into a new session.
+    r = await run(() => send('handoff'), [undefined, undefined, 'mine']);
+    assert.deepEqual(shown.map((s) => s.title), ['Send (1/3): model', 'Send (2/3): effort', 'Send (3/3): agent']);
+    assert.match(r.t.sent, /^copilot --add-dir "[^"]+" --agent "mine" --name "Continued: /);
+
+    // Into this same session: the first row keeps what the session has, by passing nothing.
+    r = await run(() => send('same'), [undefined, undefined, undefined]);
+    assert.match(shown[2].items[0].label, /Keep the session's agent$/);
+    assert.deepEqual(listed().slice(1, -1), rows);
+    assert.equal(shown[2].placeHolder, 'GitHub Copilot CLI agent for this session (copilot --agent)');
+    assert.match(r.t.sent, new RegExp(`^copilot --resume ${ID} --add-dir "[^"]+" -i "`));
+    r = await run(() => send('same'), [undefined, 'high', 'docs']);
+    assert.match(r.t.sent, new RegExp(`^copilot --resume ${ID} --add-dir "[^"]+" --reasoning-effort high --agent "docs" -i "`));
+
+    // A typed name. The box refuses what cannot be typed into a shell, and warns of a name that isn't found here.
+    r = await run(cont, ['copilot-cli', undefined, undefined, OTHER], '  plugin:helper ');
+    assert.match(r.t.sent, / --agent "plugin:helper" --name "/);
+    const { validateInput, prompt } = boxes[0];
+    assert.equal(prompt, 'Agent name, as for copilot --agent');
+    for (const fine of ['', '  ', 'docs', ' reviewer ', 'Docs Writer']) {
+      assert.equal(validateInput(fine), undefined, JSON.stringify(fine));
+    }
+    assert.deepEqual(validateInput('plugin:helper'), {
+      message: 'No agent "plugin:helper" was found here. If Copilot CLI doesn\'t know the name either, it goes ahead without an agent.',
+      severity: vscode.InputBoxValidationSeverity.Warning,
+    });
+    assert.equal(validateInput('Docs').severity, vscode.InputBoxValidationSeverity.Warning, 'ids are case-sensitive');
+    assert.deepEqual(validateInput('quiet'), {
+      message: '"quiet" is set not to be offered (user-invocable: false), but Copilot CLI starts with it.',
+      severity: vscode.InputBoxValidationSeverity.Info,
+    });
+    for (const bad of ['a&calc', 'a"b', '$(x)', '-x', 'a/b']) {
+      assert.match(validateInput(bad), /^An agent's name may only have letters/, bad);
+    }
+
+    // Past the box all the same: refused before a file is written, the folder is warned about or a log is read.
+    const files = written();
+    for (const [tool, start] of [
+      [['copilot-cli'], () => cont()],
+      [['copilot-cli'], () => cont(session(GONE))],
+      [[], () => send('handoff')],
+      [[], () => send('same')],
+      [[], () => send('same', session(GONE))],
+    ]) {
+      reads.length = 0;
+      warnings.length = 0;
+      r = await run(start, [...tool, undefined, undefined, OTHER], 'a&calc');
+      assert.equal(r.ok, false);
+      assert.equal(r.t, undefined, 'no terminal');
+      assert.match(state.errors.pop(), /^The agent "a&calc" is not put on a command line, where a shell could act on it, and Copilot CLI is not started\. An agent's name may only have /);
+      assert.deepEqual(warnings, []);
+      assert.deepEqual(reads.filter((f) => f.endsWith('events.jsonl')), [], 'no log is read');
+    }
+    assert.equal(written(), files, 'no file is written');
+
+    // The session's folder is gone: only the user's own agents, and those of the folder the terminal starts in instead.
+    vscode.workspace.workspaceFolders = [{ uri: { scheme: 'file', fsPath: repo }, name: 'repo' }];
+    r = await run(() => cont(session(GONE)), ['copilot-cli', undefined, undefined, 'docs']);
+    assert.match(r.t.sent, / --agent "docs" --name "/);
+
+    // copilot is a script SessionsAI doesn't know: a name with a space is neither offered nor taken (SA-565).
+    if (process.platform === 'win32') {
+      const own = path.join(bin, 'copilot.cmd');
+      fs.writeFileSync(own, '@echo off\r\nset "args=%*"\r\nif defined args echo %args%\r\n');
+      state.config.copilotCommand = own;
+      r = await run(cont, ['copilot-cli', undefined, undefined, OTHER], 'two words');
+      assert.equal(r.ok, false);
+      assert.deepEqual(listed().slice(1, -1).map(([v]) => v), ['mine', 'docs', 'reviewer']);
+      assert.match(boxes[0].validateInput('two words'), /^An agent's name can't have a space here/);
+      assert.match(state.errors.pop(), /^The agent "two words" is not put on a command line.* can't have a space here/);
+      state.config.copilotCommand = 'copilot';
+    }
+
+    // No agents at all: the step still has the default and a typed name.
+    fs.rmSync(path.join(repo, '.github'), { recursive: true });
+    fs.rmSync(path.join(repo, '.claude'), { recursive: true });
+    fs.rmSync(process.env.COPILOT_HOME, { recursive: true });
+    r = await run(cont, ['copilot-cli', undefined, undefined, undefined]);
+    assert.equal(r.ok, true);
+    assert.deepEqual(listed().map(([v]) => v), [undefined, OTHER]);
+    assert.equal(shown[3].placeHolder, "No agents found in this project or Copilot CLI's own agents folder");
+    assert.deepEqual(state.errors, []);
+  } finally {
+    undoTmp?.();
+    fsp.readFile = realReadFile;
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) {
+        delete process.env[k];
+      } else {
+        process.env[k] = v;
+      }
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -2694,10 +2915,11 @@ test('through a script that adds quotes of its own, Send and Continue put one wo
     assert.equal(r.t.sent, `${good} --resume ${f.ID} -i "${text}"`);
     r = await run(cont('copilot-cli'));
     assert.match(r.t.sent, / --name "Continued: /);
-    // The command typed is the one that was checked, also when the setting changes before the line is typed.
-    for (const start of [send('copilot-cli', text), cont('copilot-cli')]) {
+    // The command typed is the one that was checked, also when the setting changes before the line is typed. The agent step
+    // reads it once of its own, before the start does, to know which names it can offer (SA-676).
+    for (const [start, before] of [[send('copilot-cli', text), 0], [cont('copilot-cli'), 1]]) {
       let reads = 0;
-      Object.defineProperty(state.config, 'copilotCommand', { configurable: true, enumerable: true, get: () => (reads++ ? copilot : good) });
+      Object.defineProperty(state.config, 'copilotCommand', { configurable: true, enumerable: true, get: () => (reads++ > before ? copilot : good) });
       r = await run(start);
       assert.ok(r.t.sent.startsWith(`${good} `), r.t.sent);
     }

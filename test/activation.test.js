@@ -1728,7 +1728,11 @@ test('Claude Code agents: an agent step after effort for a new Claude Code CLI s
   const configDir = path.join(root, 'config');
   const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = configDir;
+  // And Copilot CLI's from COPILOT_HOME/agents. The repo has a .git, so the walk up from it ends there.
+  const savedCopilotHome = process.env.COPILOT_HOME;
+  process.env.COPILOT_HOME = path.join(root, 'copilot-home');
   try {
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
     fs.cpSync(path.join(fixtures, 'project'), path.join(repo, '.claude', 'agents'), { recursive: true });
     fs.cpSync(path.join(fixtures, 'user'), path.join(configDir, 'agents'), { recursive: true });
     fs.mkdirSync(bare);
@@ -1813,12 +1817,14 @@ test('Claude Code agents: an agent step after effort for a new Claude Code CLI s
     assert.deepEqual(shown[3].items.map((i) => i.value), [undefined, OTHER]);
     assert.deepEqual(state.terminals.pop().shellArgs.slice(0, 2), ['--name', 'Continued: No agents here']);
 
-    // Copilot CLI as the target: no agent step (its custom agents are a different thing), and the count says so.
+    // Copilot CLI as the target has a list of its own (SA-676): the id is the file's name, not its `name:`, and Claude
+    // Code's user agents are not in it.
     shown = [];
-    state.pick = answer(['copilot-cli', undefined, undefined, 'planner']);
+    state.pick = answer(['copilot-cli', undefined, undefined, 'release-checker']);
     await continueWithModel();
-    assert.deepEqual(shown.slice(1).map((s) => s.title), ['Continue in New Session (1/2): model', 'Continue in New Session (2/2): effort']);
-    assert.doesNotMatch(state.terminals.pop().sent, /--agent/);
+    assert.deepEqual(shown.slice(1).map((s) => s.title), ['Continue in New Session (1/3): model', 'Continue in New Session (2/3): effort', 'Continue in New Session (3/3): agent']);
+    assert.deepEqual(shown[3].items.map((i) => i.value), [undefined, 'no-name', 'planner', 'release-checker', OTHER]);
+    assert.match(state.terminals.pop().sent, / --agent "release-checker" --name "/);
 
     // Send with a model into a new Claude Code session: model, effort, agent.
     await state.commands['claudeSessions.openTranscript'](session);
@@ -1842,6 +1848,11 @@ test('Claude Code agents: an agent step after effort for a new Claude Code CLI s
       delete process.env.CLAUDE_CONFIG_DIR;
     } else {
       process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+    }
+    if (savedCopilotHome === undefined) {
+      delete process.env.COPILOT_HOME;
+    } else {
+      process.env.COPILOT_HOME = savedCopilotHome;
     }
     fs.rmSync(root, { recursive: true, force: true });
   }

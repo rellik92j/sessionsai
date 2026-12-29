@@ -1022,7 +1022,9 @@ Area `resume`, `test/e2e/scenarios/resume.mjs`: resuming, continuing and startin
 two-record sessions, one per scenario. `seed` adds a Claude Code session whose log file name has a `&` for
 `resume-shell-id-refused`. The scenarios whose agent step lists agents (`continue-with-model-sidebar-menu`,
 `continue-chat-here-sidebar-menu`, `send-with-model-effort-and-agent`, `new-session-palette`), and `continue-card-button`, which checks the one-click asks for none, are wrapped in `withAgents`, which writes a project agent
-(`e2e-reviewer`) and a user agent (`e2e-planner`) as the scenario starts and removes them when it ends. They are not
+(`e2e-reviewer`) and a user agent (`e2e-planner`) as the scenario starts and removes them when it ends. `withCopilotAgents` does
+the same with Copilot CLI's, and gives the work folder an empty `.git` meanwhile: Copilot CLI looks in a folder's parents up to
+the repository's root, so without one the list would reach the real home folder. They are not
 seeded for the whole run: with any agent on disk, New Session, Chat Here asks for one first, and the `chat` area's
 new-session scenarios do not expect that step. Each scenario reads the terminal stub's `argv` and `cwd` (or the Claude Code stub's
 `claude-code-open`) recorded since its own action. The pickers are the workbench's quick picks, clicked by their exact
@@ -1041,8 +1043,9 @@ Search Sessions… (whose rows have a Resume button).
 | `continue-with-model-topbar-chevron` | The top bar's ⌄: a typed model name, effort left on Default (no `--effort`), an empty agent name goes back to the list, a typed agent name is passed. |
 | `continue-with-model-defaults` | Every step on Default leaves all three flags out. |
 | `continue-with-model-cancel` | Escape at the tool, model, effort, agent and typed-model steps opens nothing. |
-| `continue-with-model-other-tools` | Claude Code Chat gets the handoff as a new chat (no further steps); GitHub Copilot CLI has two steps, its effort step lists Copilot CLI's own levels (None and Minimal too), and it gets `--model`, `--reasoning-effort`, `--name` and a prompt pointing at a handoff file that holds the handoff. |
-| `continue-with-model-copilot-auto` | GitHub Copilot CLI with `auto` typed as the model: no effort step, and the terminal gets `--model auto` and no `--reasoning-effort`. |
+| `continue-with-model-other-tools` | Claude Code Chat gets the handoff as a new chat (no further steps); GitHub Copilot CLI has three steps, its effort step lists Copilot CLI's own levels (None and Minimal too), its agent step is left on Default, and it gets `--model`, `--reasoning-effort`, no `--agent`, `--name` and a prompt pointing at a handoff file that holds the handoff. |
+| `continue-with-model-copilot-auto` | GitHub Copilot CLI with `auto` typed as the model: the agent step comes next, with no effort step, and the terminal gets `--model auto` and no `--reasoning-effort`. |
+| `continue-with-model-copilot-agent` | GitHub Copilot CLI's agent step (SA-676): Default, then the agents Copilot CLI would find, each with where its file is, none cut off, and without the one that is `user-invocable: false`. A typed name with a `&` is refused in the box; Escape goes back to the list, and the agent picked there becomes `--agent`. |
 | `continue-chat-here-sidebar-menu`, `continue-chat-here-topbar-chevron` | Chat here from the sidebar's right-click "with Tool or Model…" (with agents on disk, so its agent step lists them and the pick becomes `--agent`) and from the top bar's ⌄ (no agents, no further step): the stand-in `claude` starts with no `--resume` and its first turn is the handoff, the new tab takes that session and shows the handoff as its first prompt, and no terminal or Claude Code chat opens. The ⌄ one also checks the source tab stays open. |
 | `send-to-chat-here-new-tab` | Send to New Chat here session: the same checks, with the handoff ending in the message; the box empties. The box is then sent to the CLI's same session, so the remembered target goes back to one that counts as no choice. |
 | `send-to-cli-resumes-session`, `send-to-cli-with-handoff` | The message box's Send menu to the Claude Code CLI: `--resume <id> <message>`, or with "A new session, with a handoff" a handoff that ends with the message. |
@@ -1052,6 +1055,8 @@ Search Sessions… (whose rows have a Resume button).
 | `send-to-cli-cmd-shim` | Windows only (SA-532). Send to the CLI with a message of two lines that has `"`, `&`, `%TEMP%` and `^`, with `claudeCommand` a `.cmd` file: through npm's it arrives whole; through one written by hand it is unchanged in a file in a folder of its own, which `--add-dir` gives the session, and a notification says so. |
 | `send-with-model-and-effort`, `send-with-model-effort-and-agent` | Send with a model and effort…: two steps for the same session (no agent), three for a handoff, and the flags come before the message. |
 | `send-with-model-cancel` | Cancelling either step opens nothing and leaves the message in the box. |
+| `send-copilot-handoff-agent`, `send-copilot-handoff-default-agent` | Send with a model and effort… to a new GitHub Copilot CLI session: the agent picked becomes `--agent`, Default passes none, and the handoff in the file ends with the message. |
+| `send-copilot-resume-agent` | The same into this same Copilot CLI session: the first row keeps the session's agent, a typed name that was not found is warned about and still taken, and the terminal gets `--resume <id> --agent <name>`. |
 | `send-to-claude-code-chat` | Send to the Claude Code chat: this session with the message in its input box, then a new chat with a handoff ending in it; the box empties each time. |
 | `vault-server-terminal-resume` | With a throwaway agent vault given to sessions (`withAgentVault`, SA-430): Resume Session from the sidebar menu types `--mcp-config "<file>" --resume <id>`, the file an `agent-vault-<12 hex>.json` under the extension's storage, and the terminal stub's parsed `mcpConfig` is the same entry `vault-server-chat-here` checks. |
 | `vault-server-new-session-terminal` | The same, for New Claude Code Session… from the palette with every default: the arguments are exactly `--mcp-config <file> --session-id <uuid>`, so the session's id is known before Claude Code writes anything, and the file holds the entry. |

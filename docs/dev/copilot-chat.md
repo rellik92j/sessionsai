@@ -1065,6 +1065,59 @@ so and tells the user to let the reply finish or stop it in the terminal, then t
 queues it, ignores it, or exits). `copilot help commands` lists `/exit`, and the e2e stand-in exits on it, but it has
 not been tried against a running turn of the real CLI.
 
+## Agents (SA-676)
+
+Checked against GitHub Copilot CLI 1.0.123 on Windows (native `copilot.exe`), 2026-12-28 and 29, in throwaway repos with
+`COPILOT_HOME` and `COPILOT_CACHE_HOME` in a temp folder. The runs that answered a prompt used about 28 AI credits; the rest
+called no model. `src/copilotAgents.ts` lists the agents, `agentStepFor` in `src/extension.ts` offers them.
+
+**Which files.** `copilot help agents` says most of it; the rest is from the runtime's own list.
+- Personal agents (`$COPILOT_HOME/agents`, else `~/.copilot/agents`) win, then every `.github/agents`, the nearest first, then
+  every `.claude/agents`, the nearest first. It looks in the start folder and its parents up to the repository's root (a
+  worktree is its own), else up to the home folder, or to the drive's root for a folder outside home. `~/.claude/agents` is
+  never read, not even when the session starts in the home folder.
+- The id is the file's name without `.agent.md` or `.md`, case-sensitive; `.MD` is not read. Subfolders count, which the help
+  does not say: `sub/nested.md` is `sub--nested`. In one folder `x.agent.md` beats `x.md`, and a file beats one in a subfolder.
+  Names that start with a dot are skipped.
+- Linked folders are followed (junctions; a link to a single file was not checked, since making one needs rights the test
+  account lacks). A folder linked twice counts once, and a link back to a parent ends there.
+- Not loaded: no frontmatter, no `description` or one that is no string, YAML that does not parse (an unquoted `description`
+  with `: ` in it is common), a known field of the wrong kind (`tools` as a map, `skills` as a string), a file that is not
+  UTF-8, or one of 2 MB. A file that does not load does not hide another with its id. `parseCopilotAgent` leaves the same ones
+  out, because starting as one goes on without the role.
+- `user-invocable: false` keeps an agent out of Copilot CLI's list; `--agent` still starts it.
+
+`node scripts/check-copilot-agents.mjs` compares all of this with a real `copilot`, over the files of
+`test/fixtures/copilot-agents/shapes.json` and several folder layouts. It sends no message, so it costs nothing. Run it when a
+new Copilot CLI is out; `--write` records what that one says of the files, which the unit tests then hold the reader to.
+
+**`--agent`.** It takes the id, and the frontmatter's `name:` too.
+- **A name it doesn't know:** with `-p` it exits with 1. Interactively, which is how SessionsAI starts it, it prints
+  `Custom agent "x" not found`, then sends the `-i` message all the same, with no role and every tool. A file it cannot load does
+  the same. Claude Code stops instead. That is why the name box warns about a name that was not found.
+- **With `--resume`:** it switches the session to that agent, and later plain resumes keep it. A plain resume keeps the agent
+  the session has, read again by its name. There is no `--agent default`, so a command line cannot take a role off.
+- **With `--model` and `--reasoning-effort`:** both beat the role's own, and the role's own beat the user's settings. With
+  `--model auto` the role's model is not used and its effort does no harm. On a resume, a role with a model changes the
+  session's model.
+- **Folders not yet trusted:** project agents load once the user answers the trust question.
+
+**A role written for Claude Code** starts and follows its instructions, but:
+- `model: opus` or `haiku` is no Copilot id: Copilot CLI warns and uses the current model. `effort:` and `isolation:` are
+  ignored with a warning (its own field is `reasoning-effort`).
+- `Read`, `Edit`, `Write`, `Grep`, `Glob`, `WebFetch`, `Skill` and `TodoWrite` work as tool names. One it doesn't know is
+  dropped without a word, and a list of only such names leaves almost no tools.
+- On Windows `Bash` gives no shell; `shell` does. `mcp__server__tool` gives no tool; `server/tool` does.
+
+So a row from `.claude/agents` says that some tools may not work. Which ones is not worked out.
+
+**On the command line.** The id is typed into the terminal's shell as `--agent "<id>"`. `isCopilotAgent` says which ones can be,
+and the same check runs again before a chat ends, a log is read or a file is written. `--agent "with space"` arrived whole
+from PowerShell 5.1, cmd and Git Bash.
+
+**Not checked:** macOS and Linux; Copilot CLI installed as an npm `.cmd` script; agents from plugins and organizations; agent
+files that are links themselves; the Opus models; answering No to the trust question.
+
 ## The agent vault server (SA-431)
 
 With `claudeSessions.agentVault.giveToSessions` on, every Copilot CLI process SessionsAI starts gets the bundled vault

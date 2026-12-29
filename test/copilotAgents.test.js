@@ -1,0 +1,206 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const os = require('node:os');
+const path = require('node:path');
+const fs = require('node:fs');
+const { copilotUserAgentsDir, listCopilotAgents, parseCopilotAgent } = require('../out/copilotAgents');
+const { isCopilotAgent, copilotAgentRule, unsafeCopilotAgent } = require('../out/copilotChat');
+
+const GOOD = '---\ndescription: d\n---\nSay ok.\n';
+
+/** A temp folder with a home, the user's agents folder and `write(<path under it>, text)`; removed after `body`. */
+async function withFolders(body) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-agents-'));
+  const write = (file, text = GOOD) => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  };
+  const list = async (folder) => {
+    const agents = await listCopilotAgents(folder && path.join(root, folder), path.join(root, 'user', 'agents'), path.join(root, 'home'));
+    return agents.map((a) => `${a.name} ${path.relative(root, a.filePath).split(path.sep).join('/')}`);
+  };
+  try {
+    await body({ root, write, list });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('parseCopilotAgent agrees with what Copilot CLI said of each recorded file', () => {
+  const { copilotCli, files } = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-agents', 'shapes.json'), 'utf8'));
+  assert.match(copilotCli, /^\d+\.\d+\.\d+/);
+  assert.ok(files.length > 200);
+  for (const f of files) {
+    const read = parseCopilotAgent(f.text);
+    // `unread`: rare YAML this reader leaves out, though Copilot CLI loads it.
+    assert.equal(read ? (read.hidden ? 'hidden' : 'loads') : 'refused', f.unread ? 'refused' : f.result, `${f.name}: ${JSON.stringify(f.text)}`);
+  }
+});
+
+test('parseCopilotAgent: the name and description it gives', () => {
+  const of = (front) => parseCopilotAgent(`---\n${front}\n---\n`);
+  assert.deepEqual(of('name: Docs Writer\ndescription: Writes docs. # not this'), { name: 'Docs Writer', description: 'Writes docs.', hidden: false });
+  assert.deepEqual(of('description: >-\n  Use when: a\n  and b\nuser-invocable: false'), { name: undefined, description: 'Use when: a and b', hidden: true });
+  assert.equal(of('description: "a: \\"b\\"\\nc"').description, 'a: "b" c');
+  assert.equal(of("description: 'it''s'").description, "it's");
+  assert.equal(of('description: ""').description, undefined);
+  assert.ok(of('constructor: a\ntoString: b\n__proto__: c\ndescription: d'), 'no key means anything it should not');
+});
+
+test('parseCopilotAgent never throws, and a very long line does not hold it up', () => {
+  for (let i = 0; i < 500; i++) {
+    const junk = Array.from({ length: 60 }, () => '-:"\'|>#\n \t[]{}ab,&'[Math.floor(Math.random() * 20)]).join('');
+    parseCopilotAgent(`---\n${junk}\n---\n`);
+    parseCopilotAgent(`---\ndescription: d\n${junk}\n---\n`);
+  }
+  const started = Date.now();
+  const long = 200_000;
+  for (const line of [`a${' '.repeat(long)}b`, `description: a${' '.repeat(long)}b`, `description: a${' #'.repeat(long)}`, `description: [${'['.repeat(long)}`, `description: "${'\\'.repeat(long)}`, `${'a '.repeat(long)}`]) {
+    try {
+      parseCopilotAgent(`---\n${line}\n---\n`);
+    } catch (err) {
+      // The regular expression engine's own stack limit, which listCopilotAgents catches.
+      assert.ok(err instanceof RangeError, String(err));
+    }
+  }
+  assert.ok(Date.now() - started < 5000, `${Date.now() - started} ms`);
+});
+
+test('listCopilotAgents: personal first, then .github/agents and .claude/agents, each nearest first, up to the repository', () =>
+  withFolders(async ({ root, write, list }) => {
+    fs.mkdirSync(path.join(root, 'home/work/repo/.git'), { recursive: true });
+    write('user/agents/mine.md');
+    write('user/agents/both.md');
+    write('home/work/.github/agents/above.md');
+    write('home/work/repo/.github/agents/both.md');
+    write('home/work/repo/.github/agents/top.md');
+    write('home/work/repo/.claude/agents/top.md');
+    write('home/work/repo/.claude/agents/role.md');
+    write('home/work/repo/.claude/agents/near.md');
+    write('home/work/repo/pkg/.claude/agents/near.md');
+    write('home/work/repo/pkg/.claude/agents/top.md');
+    fs.mkdirSync(path.join(root, 'home/work/repo/pkg/src'));
+    const repo = 'home/work/repo';
+    const personal = ['both user/agents/both.md', 'mine user/agents/mine.md'];
+    const top = `top ${repo}/.github/agents/top.md`;
+    assert.deepEqual(await list(repo), [...personal, top, `near ${repo}/.claude/agents/near.md`, `role ${repo}/.claude/agents/role.md`]);
+    // A .github/agents further up still comes before a nearer .claude/agents.
+    assert.deepEqual(await list(`${repo}/pkg/src`), [...personal, top, `near ${repo}/pkg/.claude/agents/near.md`, `role ${repo}/.claude/agents/role.md`]);
+    // A worktree has a .git file, and ends at itself.
+    write('home/work/repo/tree/.git', 'gitdir: elsewhere\n');
+    assert.deepEqual(await list(`${repo}/tree`), personal);
+    assert.deepEqual(await list(undefined), personal);
+    const [mine] = (await listCopilotAgents(undefined, path.join(root, 'user/agents'), path.join(root, 'home'))).slice(1);
+    assert.deepEqual(mine, { name: 'mine', description: 'd', scope: 'user', filePath: path.join(root, 'user/agents/mine.md'), folder: 'personal' });
+  }));
+
+test("listCopilotAgents: outside a repository it stops at the home folder, whose .claude/agents are Claude Code's own", () =>
+  withFolders(async ({ write, list }) => {
+    write('.github/agents/above-home.md');
+    write('home/.github/agents/at-home.md');
+    write('home/.claude/agents/claude-user.md');
+    write('home/loose/.github/agents/loose.md');
+    write('home/loose/folder/.claude/agents/near.md');
+    const atHome = 'at-home home/.github/agents/at-home.md';
+    assert.deepEqual(await list('home/loose/folder'), ['loose home/loose/.github/agents/loose.md', atHome, 'near home/loose/folder/.claude/agents/near.md']);
+    assert.deepEqual(await list('home'), [atHome]);
+    // Not under home: up to the root.
+    write('other/deep/.github/agents/here.md');
+    assert.deepEqual((await list('other/deep')).slice(0, 2), ['here other/deep/.github/agents/here.md', 'above-home .github/agents/above-home.md']);
+  }));
+
+test('listCopilotAgents: the id is the file name, subfolders joined with --; which of two files in one folder wins', () =>
+  withFolders(async ({ root, write, list }) => {
+    fs.mkdirSync(path.join(root, 'home/repo/.git'), { recursive: true });
+    const dir = 'home/repo/.github/agents';
+    write(`${dir}/x.md`);
+    write(`${dir}/x.agent.md`);
+    write(`${dir}/sub/nested.md`);
+    write(`${dir}/sub/flat.md`);
+    write(`${dir}/sub--flat.md`);
+    write(`${dir}/z.agent.agent.md`);
+    write(`${dir}/with space.md`);
+    for (const skipped of ['UPPER.MD', 'notes.txt', '.dot.md', '.dot/in.md', '.md', '.agent.md', 'm.mdx']) {
+      write(`${dir}/${skipped}`);
+    }
+    assert.deepEqual((await list('home/repo')).sort(), [
+      `sub--flat ${dir}/sub--flat.md`,
+      `sub--nested ${dir}/sub/nested.md`,
+      `with space ${dir}/with space.md`,
+      `x ${dir}/x.agent.md`,
+      `z.agent ${dir}/z.agent.agent.md`,
+    ]);
+  }));
+
+test('listCopilotAgents: hidden agents are marked and still win; a file that does not load, or cannot be read, hides nothing', () =>
+  withFolders(async ({ root, write }) => {
+    fs.mkdirSync(path.join(root, 'home/repo/.git'), { recursive: true });
+    write('home/repo/.github/agents/quiet.md', '---\nname: Quiet One\ndescription: d\nuser-invocable: false\n---\n');
+    write('home/repo/.claude/agents/quiet.md');
+    write('home/repo/.github/agents/broken.md', '---\ndescription: Use when: x\n---\n');
+    write('home/repo/.claude/agents/broken.md');
+    write('home/repo/.github/agents/big.md', `${GOOD}${'x'.repeat(1024 * 1024)}`);
+    write('home/repo/.github/agents/latin.md', Buffer.concat([Buffer.from('---\ndescription: caf'), Buffer.from([0xe9]), Buffer.from('\n---\n')]));
+    fs.mkdirSync(path.join(root, 'home/repo/.github/agents/folder.md'));
+    // The user's agents folder is a file here.
+    write('user/agents', 'not a folder');
+    const agents = await listCopilotAgents(path.join(root, 'home/repo'), path.join(root, 'user/agents'), path.join(root, 'home'));
+    assert.deepEqual(agents.map((a) => [a.name, a.folder, a.hidden, a.displayName]), [
+      ['quiet', '.github/agents', true, 'Quiet One'],
+      ['broken', '.claude/agents', undefined, undefined],
+    ]);
+  }));
+
+test('listCopilotAgents follows linked folders, once each, and a link back to its own folder ends there', () =>
+  withFolders(async ({ root, write, list }) => {
+    fs.mkdirSync(path.join(root, 'home/repo/.git'), { recursive: true });
+    const dir = 'home/repo/.github/agents';
+    write(`${dir}/plain.md`);
+    write('shared/in.md');
+    const links = [
+      ['shared', `${dir}/one`],
+      ['shared', `${dir}/two`],
+      [dir, `${dir}/loop`],
+      ['nowhere', `${dir}/dangling`],
+      ['shared', 'home/repo/.claude/agents'],
+    ];
+    fs.mkdirSync(path.join(root, 'home/repo/.claude'));
+    for (const [target, link] of links) {
+      // A junction on Windows, which needs no special rights; an ordinary symbolic link elsewhere.
+      fs.symlinkSync(path.join(root, target), path.join(root, link), 'junction');
+    }
+    assert.deepEqual(await list('home/repo'), [`plain ${dir}/plain.md`, `one--in ${dir}/one/in.md`, 'in home/repo/.claude/agents/in.md']);
+  }));
+
+test('copilotUserAgentsDir: agents under COPILOT_HOME, else ~/.copilot/agents', () => {
+  const home = path.join('C:', 'Users', 'me');
+  assert.equal(copilotUserAgentsDir({}, home), path.join(home, '.copilot', 'agents'));
+  assert.equal(copilotUserAgentsDir({ COPILOT_HOME: '' }, home), path.join(home, '.copilot', 'agents'));
+  assert.equal(copilotUserAgentsDir({ COPILOT_HOME: path.join('D:', 'copilot') }, home), path.join('D:', 'copilot', 'agents'));
+});
+
+test('isCopilotAgent: only names no shell acts on, and one word for a script of the user\'s own', () => {
+  for (const name of ['reviewer', 'sub--nested', 'a b', 'plugin:agent', '_x', 'z.agent', '7up', 'révision', '文書', 'x'.repeat(100)]) {
+    assert.ok(isCopilotAgent(name, true), name);
+    assert.ok(isCopilotAgent(name, false), name);
+    assert.equal(isCopilotAgent(name, true, true), !name.includes(' '), name);
+  }
+  // PowerShell, cmd and POSIX shells between them act on these; Git Bash rewrites what looks like a path.
+  for (const ch of '"\'`$%!&|<>^;,=()[]{}*?~#@+/\\\n\r\t\0\u201c\u2019') {
+    assert.ok(!isCopilotAgent(`a${ch}b`, true), JSON.stringify(ch));
+    assert.ok(!isCopilotAgent(`a${ch}b`, false), JSON.stringify(ch));
+  }
+  // Letters Windows can turn into a quote, a backtick, `!`, `^` or `|`.
+  for (const ch of '\u02ba\u030e\u02cb\u0300\u01c3\u02c6\u01c0') {
+    assert.ok(!isCopilotAgent(`a${ch}b`, false), ch.codePointAt(0).toString(16));
+  }
+  assert.ok(!isCopilotAgent('u\u0308ber', true));
+  assert.ok(isCopilotAgent('u\u0308ber', false), 'a decomposed letter, as macOS may store it');
+  for (const bad of ['', ' a', '-a', '.a', ':a', 'x'.repeat(101), undefined, 5]) {
+    assert.ok(!isCopilotAgent(bad), String(bad));
+  }
+  assert.equal(copilotAgentRule('x'.repeat(101)), "An agent's name is at most 100 characters.");
+  assert.match(copilotAgentRule('a b', true), /can't have a space here/);
+  assert.match(copilotAgentRule('a&b', true), /may only have letters, digits, spaces/);
+  assert.match(unsafeCopilotAgent('a&b'), /^The agent "a&b" is not put on a command line/);
+});

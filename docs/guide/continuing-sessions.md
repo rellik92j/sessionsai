@@ -47,7 +47,7 @@ To have it continue in the session's own tool instead, as earlier versions did, 
 - GitHub Copilot CLI;
 - VS Code Chat.
 
-For a CLI it then asks which model and effort level to use, instead of that CLI's settings. A model name you type for GitHub Copilot CLI, here or in **Send with a model and effort…**, may only have letters, digits, `.`, `_` and `-`, up to 100 characters, since it is typed into a terminal; the box tells you when it has anything else. GitHub Copilot CLI offers its own effort levels, which include None and Minimal. Its `auto` model takes no effort level, so typing `auto` skips the effort step. If your Copilot CLI is set to Auto and you pick Default for the model, keep Default for the effort too, or Copilot CLI stops at once with an error. The two chats open with the handoff in the input box, so you can pick a model there and press Enter. This also lets you move work between tools, for example from a Copilot chat to Claude Code.
+For a CLI it then asks which model and effort level to use, instead of that CLI's settings. A model name you type for GitHub Copilot CLI, here or in **Send with a model and effort…**, may only have letters, digits, `.`, `_` and `-`, up to 100 characters, since it is typed into a terminal; the box tells you when it has anything else. GitHub Copilot CLI offers its own effort levels, which include None and Minimal. Its `auto` model takes no effort level, so typing `auto` skips the effort step. A CLI then asks which [agent](#pick-an-agent) to start as. If your Copilot CLI is set to Auto and you pick Default for the model, keep Default for the effort too, or Copilot CLI stops at once with an error. The two chats open with the handoff in the input box, so you can pick a model there and press Enter. This also lets you move work between tools, for example from a Copilot chat to Claude Code.
 
 GitHub Copilot CLI gets the handoff in a file in your temporary folder, and the line typed into its terminal names that folder. So does a message you send to a Copilot CLI session when it is long or has any character a shell could act on, such as quotes, `/`, `!`, `\`, `$`, `%`, `&` or a line break (only letters, digits, spaces and `. , : ; ? - _ ( ) [ ] @ # + = ~ '` go on the line itself, and on Windows a message with no space goes in a file when it has any of `( ) , ; =`; if [`copilot` is a script of your own](#when-copilot-is-a-script), only a message of one word goes on the line), unless the session is still open in a terminal, where the message goes to the clipboard instead. If the temporary folder's path has a character a shell could act on, such as `$`, `%`, `!` or `&`, nothing starts and an error names the character. The folder comes from the `TEMP` and `TMP` environment variables (`TMPDIR` on macOS and Linux); pointing them at a folder whose path has only letters, digits, spaces and `. - _ ( )` fixes it.
 
@@ -60,6 +60,21 @@ Find it in a card's right-click menu, or click the ⌄ next to **Continue in new
 A new Claude Code CLI session (from **Continue in New Session with Tool or Model…** or **Send with a model and effort…**) also asks which agent to start as: none, one from the session folder's `.claude/agents/` or your `~/.claude/agents/`, or any name you type. It is passed as `claude --agent <name>`.
 
 Resuming doesn't ask, because Claude Code ignores `--agent` with `--resume`.
+
+#### For GitHub Copilot CLI
+
+A new Copilot CLI session asks the same, and passes your choice as `copilot --agent <name>`. The list has the agents Copilot CLI itself finds, and each row says where its file is:
+
+- **personal agent**: your own, in `~/.copilot/agents/` (or `agents` in the folder `COPILOT_HOME` names);
+- **.github/agents** and **.claude/agents**: the project's, from the session's folder and its parent folders, up to the top of the repository.
+
+An agent goes by its file's name here, not by the `name:` inside it: `docs.agent.md` and `docs.md` are both `docs`. If several files have the same name, Copilot CLI uses the personal one first, then `.github/agents`, then `.claude/agents`.
+
+**Agents written for Claude Code** are in the list too, with a note. They start and follow their instructions, but Copilot CLI has other names for some tools and models, and drops the ones it doesn't know without saying so in the session. For example, on Windows an agent whose `tools:` has `Bash` gets no terminal, and MCP tools written as `mcp__server__tool` are missing. To use such an agent fully, put a version for Copilot CLI in `~/.copilot/agents/` under the same file name. Copilot CLI prefers it, and Claude Code doesn't read that folder.
+
+An agent isn't listed when its file says `user-invocable: false`, when Copilot CLI couldn't load it (it needs a `description:`, in quotes if there is a colon and a space in it), or when a plugin or your organization provides it. You can still type its name. The box warns you about a name it didn't find, because Copilot CLI doesn't stop at one it doesn't know: it sends your message without an agent. A name may only have letters, digits, spaces and `. _ - :`, up to 100 characters, since it is typed into a terminal. If [`copilot` is a script of your own](#when-copilot-is-a-script), it can't have a space.
+
+**Send with a model and effort…** also asks when it resumes a Copilot CLI session. **Keep the session's agent**, the first row, changes nothing. Pick another agent and the session goes on as that one, also when you resume it later. You can switch agents this way, but you can't take the agent off a session: for that, start a new session with **Default (no agent)**.
 
 ## Start a new session
 
