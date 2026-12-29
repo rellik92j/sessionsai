@@ -5133,3 +5133,60 @@ test('a stop outlives a restart without the hook flag, and nothing else', async 
   assert.deepEqual([interrupts(third), chat.status.lastTurn.interrupted, chat.status.lastTurn.error], [0, undefined, true]);
   assert.deepEqual(unsent, []);
 });
+
+test('a Stop pressed while the chat waits for a turn that never comes is not for the next message', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // The wait after a stopped turn with no replay, and the one for a message sent with Send now that a turn took in.
+  for (const how of ['stopped, no replay', 'Send now']) {
+    const { chat, spawns } = makeChat({ earlyTurnWaitMs: 20 });
+    chat.send('one');
+    await tick();
+    const { child } = spawns[0];
+    if (how === 'Send now') {
+      child.say(turnInit(), replayed('one', 'u-1'));
+      chat.send('early');
+      assert.equal(chat.sendNow(queuedId(chat)), true);
+      child.say(result());
+    } else {
+      chat.interrupt();
+      child.say(turnInit(), stoppedResult());
+    }
+    await tick();
+    assert.equal(chat.status.busy, true, how);
+    chat.interrupt();
+    chat.send('two');
+    const sent = interrupts(child);
+    t.mock.timers.tick(20);
+    await tick();
+    assert.equal(child.users().at(-1), 'two', how);
+    assert.deepEqual([chat.status.busy, chat.status.stopping], [true, undefined], how);
+    child.say(turnInit(), replayed('two', 'u-2'));
+    assert.equal(chat.status.stopping, undefined, how);
+    child.say(result({ is_error: true, result: 'API Error: 529 overloaded' }));
+    await tick();
+    assert.deepEqual([interrupts(child), chat.status.busy, chat.status.lastTurn.error, chat.status.lastTurn.interrupted], [sent, false, true, undefined], how);
+    assert.ok(chat.live.pieces.some((p) => p.kind === 'notice' && p.tone === 'error' && p.text.includes('529 overloaded')), how);
+  }
+});
+
+test('a command Claude Code answers itself is over at its result, also after an early Stop', async () => {
+  for (const [text, extra, over] of [
+    ['/context', { num_turns: 0, result: 'Synthetic table' }, true],
+    ['/context', { num_turns: 0, result: '', local_command: 'context' }, true],
+    // These can be a task notification's turn, with the message still to run.
+    ['/context', { num_turns: 0, result: '' }, false],
+    ['/context', { num_turns: 1, result: 'ok' }, false],
+    ['one', { num_turns: 0, result: 'ok' }, false],
+  ]) {
+    const { chat, spawns, unsent } = makeChat();
+    chat.send(text);
+    await tick();
+    const { child } = spawns[0];
+    chat.interrupt();
+    chat.send('two');
+    child.say(turnInit(), result(extra));
+    await tick();
+    const about = JSON.stringify([text, extra]);
+    assert.deepEqual([child.users(), chat.status.stopping, unsent], [over ? [text, 'two'] : [text], over ? undefined : true, []], about);
+  }
+});

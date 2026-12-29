@@ -710,13 +710,23 @@ has ended.
 |---|---|
 | The running turn has replayed the message | That turn, with one interrupt. Nothing stays due |
 | The message was written, and no replay has come yet | Any running turn, and each one that begins until the message's own has ended. A turn of Claude Code's own ahead of it doesn't use up the stop |
-| Between a `result` and the turn of a message sent with Send now | That message's turn. Otherwise Stop leaves a message sent with Send now alone |
+| Between a `result` and the turn of a message sent with Send now | That message's turn. Otherwise Stop leaves a message sent with Send now alone, but for the two cases below |
 | Claude Code refused a worker's settings, whenever its reply comes (SA-622) | Everything written so far, those sent with Send now too |
 
 - What is typed after the Stop waits in the chat's queue, without Send now, and runs once the stopped turn has ended.
+- **A message sent with Send now before the Stop is stopped with the other one in two cases.** It is then in the transcript as
+  stopped, or back in the box:
+  - The other message's turn was stopped with no replay, and this one's turn begins next. Nothing on stdout tells it from the
+    turn that is to be stopped.
+  - Claude Code runs both in one turn, as it does with lines that wait together (section 1).
 - **A turn that ends with no replay may be a task notification's.** The chat then waits up to 10 s for another `init`, and
   stops that turn too. If none comes, the message goes back to the box unless the log has it. The three real turns that were
-  stopped at their `init` or soon after all had a replay (section 1a), so this wait should be rare.
+  stopped at their `init` or soon after all had a replay (section 1a), so this wait should be rare. A Stop
+  pressed during the wait ends with it, and does not count for the next message's turn.
+- **A command that Claude Code answers itself (`/context`) isn't waited for,** though it has no replay either. A `result`
+  with `num_turns: 0` (section 18) and a text or a `local_command` ends the turn of a message that starts with `/`. The text was
+  seen for `/rc` (section 10), not checked for `/context`: with neither, the chat waits as above, since an empty `result` can be a
+  task notification's.
 - **A turn whose `result` is read together with its `init` gets no interrupt:** it could stop the turn after it.
 - **After End chat now nothing more can be written.** A turn that begins after stdin has closed can run until the process is
   killed, 3 s later. **End chat** keeps stdin open until the turn has ended, so there the stop still works.

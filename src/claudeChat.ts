@@ -2289,7 +2289,9 @@ export class LiveChat {
     // With a stop still to reach the message, the turn is not taken for its own without a replay: a task notification's
     // that was stopped looks the same, and its prompt may not be in the log yet. That the log has the message as a prompt
     // does not settle it either (above). A result with no `init` before it is of no turn that Claude Code began itself.
-    const unsure = stopping && this.opened && !!waiting && !foreign && !ordinary && log?.record !== 'takenIn';
+    // Nor is one of a command that Claude Code answered itself (`/context`): it asked no model and still has a result.
+    const local = !isError && ev.num_turns === 0 && !!(str(ev.local_command) || str(ev.result)) && !!waiting?.text.trim().startsWith('/');
+    const unsure = stopping && this.opened && !!waiting && !foreign && !ordinary && !local && log?.record !== 'takenIn';
     this.turnReplays = {};
     this.opened = false;
     this.afterOther = foreign || unsure;
@@ -4603,6 +4605,8 @@ export class ClaudeChat implements SessionChat {
   private afterTurn(): void {
     this.busy = false;
     this.stopping = undefined;
+    // A Stop pressed while the chat waited for a turn that never came (earlyWait) is not for the next message's.
+    this.live.interrupting = false;
     this.askUsage();
     // An ended chat's last turn is in: now its stdin closes.
     this.letGo?.();
