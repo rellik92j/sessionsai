@@ -4,7 +4,19 @@
 import * as os from 'os';
 import * as path from 'path';
 import { isInside } from './format';
-import { classifyUserContent, commandSkillName, isTypedSkillLoad, records, rewoundRecords, SessionInfo, TranscriptEntry } from './sessionParser';
+import {
+  classifyUserContent,
+  commandSkillName,
+  isTypedSkillLoad,
+  parseAgentMessage,
+  parseQueuedPrompt,
+  QueuedRepeats,
+  records,
+  rewoundRecords,
+  SessionInfo,
+  TranscriptEntry,
+  TurnOwners,
+} from './sessionParser';
 import { SessionSource, SOURCES, sourceOf } from './sources';
 import { SkillCalls } from './tools';
 
@@ -172,6 +184,15 @@ function contentText(content: unknown): string {
   return typeof first?.text === 'string' ? first.text : '';
 }
 
+/** What a turn holds that the handoff may quote. */
+interface HandoffTurn {
+  /** The prompt that started it (none when that only repeats a queued one), then those typed while it ran. */
+  prompts: string[];
+  /** What Claude said since the last of them, and the part of it after the last tool call. */
+  text: string[];
+  final: string[];
+}
+
 /** Collects what the handoff needs from a session log (main thread only, like the transcript). */
 export function collectHandoffFacts(text: string): HandoffFacts {
   const facts: HandoffFacts = { modified: [], read: [], todos: [], skills: [], mcpServers: [] };
@@ -186,17 +207,21 @@ export function collectHandoffFacts(text: string): HandoffFacts {
   };
   // The reply is the turn's final message (the text after its last tool call), which is what the user read. An
   // interrupted turn may end on a one-line "Now tests.", so the whole turn is kept too as a fallback.
-  let turn: string[] = [];
-  let final: string[] = [];
-  const newPrompt = (prompt: string) => {
-    facts.previousPrompt = facts.lastPrompt;
-    facts.lastPrompt = prompt;
-    turn = [];
-    final = [];
+  // What comes before the first prompt goes in a turn of its own.
+  const all: HandoffTurn[] = [{ prompts: [], text: [], final: [] }];
+  // As in the transcript: a late reply to an older prompt stays with that prompt, and a prompt typed while Claude
+  // worked is a request like any other, whose reply is what Claude said after taking it in.
+  const turns = new TurnOwners<HandoffTurn>();
+  const queuedPrompts = new QueuedRepeats<true>();
+  const startTurn = (r: any, prompts: string[]) => {
+    const turn: HandoffTurn = { prompts, text: [], final: [] };
+    all.push(turn);
+    turns.start(r, turn);
+    return turn;
   };
   // A slash command the user typed ("/ship-change looks good"). It is a skill, and so a request, only if the next
   // record loads a skill; built-ins like /effort or /clear load nothing.
-  let command: string | undefined;
+  let command: { text: string; record: any } | undefined;
   const handoff = new HandoffTracker();
   // Publish calls made in a handoff turn, waiting for the result that names their URL.
   const publishes = new Set<string>();
@@ -205,7 +230,7 @@ export function collectHandoffFacts(text: string): HandoffFacts {
   // Turns a rewind took out of the conversation, which Claude no longer knows (as in the transcript).
   const cut = rewoundRecords(text);
   for (const r of records(text)) {
-    if (!r || typeof r !== 'object' || r.isSidechain || r.isCompactSummary) {
+    if (!r || typeof r !== 'object' || r.isSidechain) {
       continue;
     }
     const content = r.message?.content;
@@ -220,21 +245,26 @@ export function collectHandoffFacts(text: string): HandoffFacts {
       command = undefined;
       continue;
     }
+    const owner = turns.goesOn(r) ?? all[0];
+    if (r.isCompactSummary) {
+      continue;
+    }
     if (r.isMeta) {
       if (command && isTypedSkillLoad(r)) {
-        skills.add(commandSkillName(command));
-        newPrompt(command);
-        handoff.prompt(command);
-        handoff.skill(command.split(/\s/)[0]);
+        skills.add(commandSkillName(command.text));
+        turns.set(command.record, startTurn(r, [command.text]));
+        handoff.prompt(command.text);
+        handoff.skill(command.text.split(/\s/)[0]);
       }
       command = undefined;
       continue;
     }
     if (r.type === 'user') {
       const c = classifyUserContent(content);
-      command = c.kind === 'command' ? c.text : undefined;
+      command = c.kind === 'command' ? { text: c.text, record: r } : undefined;
+      const repeats = c.kind !== 'noise' && queuedPrompts.next(c.kind === 'prompt' ? c.text : undefined);
       if (c.kind === 'prompt') {
-        newPrompt(c.text);
+        startTurn(r, repeats ? [] : [c.text]);
         handoff.prompt(c.text);
       }
       for (const p of Array.isArray(content) ? content : []) {
@@ -254,15 +284,25 @@ export function collectHandoffFacts(text: string): HandoffFacts {
       continue;
     }
     command = undefined;
+    // A background subagent's report is logged in the same way, and is no request.
+    const queued = r.type === 'attachment' && !parseAgentMessage(r) ? parseQueuedPrompt(r) : undefined;
+    if (queued) {
+      owner.prompts.push(queued);
+      owner.text = [];
+      owner.final = [];
+      queuedPrompts.add(queued, true);
+      // The turn goes on, so `handoff` is left as it is: one that is writing a handoff still is.
+      continue;
+    }
     if (r.type !== 'assistant' || !Array.isArray(content)) {
       continue;
     }
     for (const p of content) {
       if (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
-        turn.push(p.text.trim());
-        final.push(p.text.trim());
+        owner.text.push(p.text.trim());
+        owner.final.push(p.text.trim());
       } else if (p?.type === 'tool_use') {
-        final = [];
+        owner.final = [];
         skillCalls.call(p);
         if (handoff.active && typeof p.id === 'string' && typeof p.name === 'string' && isPublishTool(p.name, p.input)) {
           publishes.add(p.id);
@@ -291,8 +331,12 @@ export function collectHandoffFacts(text: string): HandoffFacts {
       }
     }
   }
-  const finalText = final.join('\n\n');
-  const turnText = turn.join('\n\n');
+  const prompts = all.flatMap((t) => t.prompts);
+  facts.lastPrompt = prompts[prompts.length - 1];
+  facts.previousPrompt = prompts[prompts.length - 2];
+  const latest = turns.latest ?? all[0];
+  const finalText = latest.final.join('\n\n');
+  const turnText = latest.text.join('\n\n');
   if (finalText.length >= MIN_FINAL_REPLY || (finalText && finalText === turnText)) {
     facts.lastReply = finalText;
   } else if (turnText) {
