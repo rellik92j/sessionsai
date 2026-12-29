@@ -3689,7 +3689,7 @@ export class TranscriptPanels {
    * no file checkpoint: the dry run and Code Only go to the prompt that started the turn (its `uuid` and `text`), and the
    * conversation to the message (SA-418). With no such prompt there is no dry run, and only Conversation Only. With
    * background shells started in the turns the rewind cuts, Stop Them and Rewind (SA-421) stops them first, then rewinds
-   * as the first button does; if the rewind still can't go, the chat says so and the conversation stays as it was.
+   * as the second button does; if the rewind still can't go, the chat says so and the conversation stays as it was.
    */
   private async chatRewind(tab: TranscriptTab, uuid: string, seen: string | undefined, prompt: string, imageIds: unknown, midTurn?: { uuid: string | undefined; text: string }): Promise<void> {
     const state = this.rewindState(tab);

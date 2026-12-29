@@ -12577,6 +12577,7 @@ test("a background run's Send and Stop are off while another process has the ses
   const noSources = path.join(root, 'none');
   const id = '3c3c3c3c-1111-4222-8333-930555556666';
   const BG = 'a3050000000000001';
+  const SHELL = 'b647shell';
   const INNER = 'a3050000000000002';
   const LATE = 'a3050000000000003';
   const FIXTURE_ID = '0e0e0e0e-1111-4222-8333-944455556666';
@@ -12686,6 +12687,31 @@ setInterval(() => {}, 1000);
         toolUseResult: { isAsync: true, status: 'async_launched', agentId: BG, description: 'Watch the release' },
         uuid: 'm3',
         timestamp: '2026-10-05T09:59:52.000Z',
+      },
+      // And a background shell, for the confirm of its Stop (SA-647).
+      {
+        ...common,
+        isSidechain: false,
+        type: 'assistant',
+        message: {
+          id: 'msg_m4',
+          role: 'assistant',
+          model: 'claude-opus-4-1',
+          content: [{ type: 'tool_use', id: 'toolu_shell', name: 'Bash', input: { command: 'npx serve docs', description: 'Serve the docs', run_in_background: true } }],
+          stop_reason: 'tool_use',
+          usage: { input_tokens: 3, output_tokens: 5 },
+        },
+        uuid: 'm4',
+        timestamp: '2026-10-05T09:59:52.100Z',
+      },
+      {
+        ...common,
+        isSidechain: false,
+        type: 'user',
+        message: { role: 'user', content: [{ tool_use_id: 'toolu_shell', type: 'tool_result', content: `Command running in background with ID: ${SHELL}.` }] },
+        toolUseResult: { stdout: '', stderr: '', interrupted: false, isImage: false, noOutputExpected: false, backgroundTaskId: SHELL },
+        uuid: 'm5',
+        timestamp: '2026-10-05T09:59:52.200Z',
       },
     ]);
     const sub = path.join(dir, id, 'subagents');
@@ -12817,6 +12843,20 @@ setInterval(() => {}, 1000);
     warnings.length = 0;
     await new Promise((r) => setTimeout(r, 300));
     assert.doesNotMatch(await settledLines(), /stop_task/, 'no stop_task was sent');
+
+    // The same for the background shell's confirm. Its Stop also needs the live scan to see this window's chat.
+    const ownFile = path.join(registry, `${spawned[0].pid}.json`);
+    fs.writeFileSync(ownFile, JSON.stringify({ ...entry, pid: spawned[0].pid }));
+    liveChanged();
+    await waitFor(() => postsOf.get(main).some((m) => JSON.stringify(m).includes('stopShell')), "the shell's Stop to show");
+    confirm = async (_m, [, ...buttons]) => (assert.deepEqual(buttons, ['Keep It Running', 'Stop Shell']), buttons[0]);
+    await main.onMessage({ command: 'stopShell', arg: SHELL });
+    assert.deepEqual(warnings, ['Stop the background shell "Serve the docs"?'], 'the confirm opened');
+    warnings.length = 0;
+    await new Promise((r) => setTimeout(r, 300));
+    assert.doesNotMatch(await settledLines(), /stop_task/, 'no stop_task was sent');
+    fs.rmSync(ownFile);
+    liveChanged();
 
     // (c) Stop pressed, and the terminal opens the session while its confirm is up: checked again after it, so no
     // stop_task goes, and the message says why.
