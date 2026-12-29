@@ -60,7 +60,8 @@ that turn's `result`. If no `init` follows within 10 s, the chat takes the line 
 once, so the next queued message's replay cannot land on it (SA-143); a late replay of the line names no bubble. A log read matches a sent
 bubble to the `queued_command` attachment by its `source_uuid` (`claimLogged`, `forget`), so the prompt shows once.
 That goes for every sent bubble, not only one sent with Send now (SA-534, section 1a).
-Stop gives back the messages still queued but not a sent one, which runs next. A process that exits before taking it
+Stop gives back the messages still queued but not a sent one, which runs next (but see section 4 for a Stop pressed when
+nothing else is left to stop). A process that exits before taking it
 in hands it back to the box, unless the log has it: its turn may have begun before its replay came.
 
 `--replay-user-messages` echoes each user line back on stdout with `"isReplay":true` and the `uuid` the CLI gave it
@@ -205,9 +206,10 @@ run an `init` and a `result` with nothing between them followed.
 - A message the chat writes just as such a turn starts runs after it, as its own turn, also when that turn was stopped
   or failed (below). A `result` whose turn replayed only Claude Code's own message, and not the one the chat sent, is
   that other turn's. The chat stays busy, as it does for Send now, until the message's own `result`, or until no `init`
-  has come within 10 s. When the end of the log (`src/logTail.ts`) has the message as a `queued_command`, that turn took it
-  in though its replay never came, and nothing is left to wait for. A `user` record of the message there is no such sign:
-  its own turn has then begun before this `result` was read.
+  has come within 10 s. If Stop was pressed meanwhile, the message's turn is stopped as it begins (section 4). When the
+  end of the log (`src/logTail.ts`) has the message as a `queued_command`, that turn took it in though its replay never
+  came, and nothing is left to wait for. A `user` record of the message there is no such sign: its own turn has then
+  begun before this `result` was read.
 - A `result` with no replay at all can be a local command's, so the chat's own, or a task notification's turn's. The
   chat then reads the end of the log too: the turn is Claude Code's own when the log has that turn's prompt and no record
   of the message. With neither there yet, or no log to read, the turn is the chat's.
@@ -693,6 +695,45 @@ to 0.7 s before the exit, and the log's last write came 0.3 to 0.5 s before it. 
 left the partial reply and the interrupted record there 0.5 s before the exit. A process killed mid-reply logged nothing
 of the reply. So once an ended chat's process has exited, the tab reads the log at once and keeps the live reply on
 screen until that read is drawn (`dropEnded` in `src/transcriptPanel.ts`). A live reply that read did not bring then goes.
+
+**An interrupt read before the turn has begun doesn't stop it (SA-622, SA-670).** Claude Code answers it and begins the
+turn anyway. Seen with `2.1.357`: a message was written 0.02 s after the start, an interrupt at 3.20 s was answered at
+3.36 s, `init` came at 3.94 s all the same, and a second interrupt then stopped the turn 0.2 s later (the table in
+[vault-integration.md](vault-integration.md)). A new process needs about 3 to 4 s to its first `init`, so this is a chat's
+first message, or the first after a restart.
+
+So a Stop that may have come too early stays due (`stopping` in `src/claudeChat.ts`), and every turn that begins while it
+does gets one more interrupt after its `init`. The status line says "Stopping…" and the Stop button stays until the turn
+has ended.
+
+| Stop is pressed | What is stopped |
+|---|---|
+| The running turn has replayed the message | That turn, with one interrupt. Nothing stays due |
+| The message was written, and no replay has come yet | Any running turn, and each one that begins until the message's own has ended. A turn of Claude Code's own ahead of it doesn't use up the stop |
+| Between a `result` and the turn of a message sent with Send now | That message's turn. Otherwise Stop leaves a message sent with Send now alone, but for the two cases below |
+| Claude Code refused a worker's settings, whenever its reply comes (SA-622) | Everything written so far, those sent with Send now too |
+
+- What is typed after the Stop waits in the chat's queue, without Send now, and runs once the stopped turn has ended.
+- **A message sent with Send now before the Stop is stopped with the other one in two cases.** It is then in the transcript as
+  stopped, or back in the box:
+  - The other message's turn was stopped with no replay, and this one's turn begins next. Nothing on stdout tells it from the
+    turn that is to be stopped.
+  - Claude Code runs both in one turn, as it does with lines that wait together (section 1).
+- **A turn that ends with no replay may be a task notification's.** The chat then waits up to 10 s for another `init`, and
+  stops that turn too. If none comes, the message goes back to the box unless the log has it. The three real turns that were
+  stopped at their `init` or soon after all had a replay (section 1a), so this wait should be rare. A Stop
+  pressed during the wait ends with it, and does not count for the next message's turn.
+- **A command that Claude Code answers itself (`/context`) isn't waited for,** though it has no replay either. A `result`
+  with `num_turns: 0` (section 18) and a text or a `local_command` ends the turn of a message that starts with `/`. The text was
+  seen for `/rc` (section 10), not checked for `/context`: with neither, the chat waits as above, since an empty `result` can be a
+  task notification's.
+- **A turn whose `result` is read together with its `init` gets no interrupt:** it could stop the turn after it.
+- **After End chat now nothing more can be written.** A turn that begins after stdin has closed can run until the process is
+  killed, 3 s later. **End chat** keeps stdin open until the turn has ended, so there the stop still works.
+- **A turn that begins more than 10 s after the last `result` is not stopped,** and its message is in the box as well.
+
+`node scripts/check-chat-stop.mjs` runs random sequences of all this against a made-up Claude Code. With real turns, only
+the case in the first paragraph was run, for refused settings and not for the Stop button.
 
 On Windows, signals are not real signals: Node's `kill` calls `TerminateProcess`, so only the control request gives a
 clean stop.

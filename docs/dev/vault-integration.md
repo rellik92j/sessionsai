@@ -687,7 +687,8 @@ command. The next message runs without the rules in the same process. A new proc
 again, also one that a change of permission mode or effort starts in the same tab.
 
 - An interrupt sent before the turn begins is answered, and the turn begins anyway. So each turn that begins before the chat is
-  idle again gets one more, after its `init`. Run once with a real turn (2.1.357, `haiku`, Windows, with a login, 2026-12-28):
+  idle again gets one more, after its `init`, as after the Stop button ([claude-stream-json.md](claude-stream-json.md),
+  section 4). Run once with a real turn (2.1.357, `haiku`, Windows, with a login, 2026-12-28):
 
   | Time after the start | What happened |
   |---|---|

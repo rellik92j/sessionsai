@@ -721,6 +721,7 @@ export function chatStateMessage(
     queued: status?.queued ?? 0,
     awaiting: status?.awaiting ?? 0,
     finishing: !!status?.finishing,
+    stopping: !!status?.stopping,
     waiting,
     mode: status?.mode ?? mode,
     modeSeq,
