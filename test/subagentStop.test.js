@@ -130,6 +130,7 @@ test('the confirm names the subagent, and its button is the only way on', () => 
   assert.match(c.detail, /main session carries on/);
   assert.match(c.detail, /subagents it started/);
   assert.equal(c.button, 'Stop Subagent');
+  assert.equal(c.keep, 'Keep It Running');
   assert.equal(stopNotRunningNote('subagent "Count the notes"'), 'The subagent "Count the notes" had already finished, so there was nothing to stop.');
 });
 

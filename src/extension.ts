@@ -575,6 +575,7 @@ export function activate(context: vscode.ExtensionContext): void {
    * `view`: the sidebar, when its menu was used. It has the keyboard again when the user gives up or chooses to wait.
    * `answered`: what the user said yes to in this click. Once that is to end the chat, one that a message has started
    * since is not asked about again: its reply is waited for.
+   * Keep Chatting is first in both questions, so that a stray key does nothing (askFrom).
    */
   const freeFromChat = async (session: SessionInfo, ask = true, view?: MenuView, answered: Answered = {}): Promise<boolean> => {
     if (!transcripts.chatHolds(session)) {
@@ -582,6 +583,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const tool = SOURCES[sourceOf(session)].label;
     const who = SOURCES[sourceOf(session)].assistant;
+    const KEEP = 'Keep Chatting';
     if (transcripts.chatReplying(session)) {
       const WAIT = 'Wait for the Reply';
       const STOP = 'Stop It Now';
@@ -593,6 +595,7 @@ export function activate(context: vscode.ExtensionContext): void {
               vscode.window.showWarningMessage(
                 `${who} is still replying in the chat with "${session.title}". Resuming it somewhere else before the reply ends would put two ${tool} processes on one session, and they fork its log. Wait for the reply to finish, or stop it now (the reply ends where it is).`,
                 { modal: true },
+                KEEP,
                 WAIT,
                 STOP,
               ),
@@ -628,18 +631,20 @@ export function activate(context: vscode.ExtensionContext): void {
       await transcripts.endChat(session);
       return true;
     }
+    const END = 'End Chat and Resume';
     const choice = await askFrom(
       view,
       () =>
         vscode.window.showWarningMessage(
           `"${session.title}" is being chatted with in its transcript tab. Resuming it somewhere else at the same time would put two ${tool} processes on one session, and they fork its log.`,
           { modal: true },
-          'End Chat and Resume',
+          KEEP,
+          END,
         ),
-      (answer) => !answer,
+      (answer) => answer !== END,
       true,
     );
-    if (choice !== 'End Chat and Resume') {
+    if (choice !== END) {
       return false;
     }
     answered.endChat = true;
@@ -650,8 +655,8 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * A session open in another Claude Code process (a terminal, even one idle at its prompt with subagents still
    * running) would get a second writer, and its log forks (doc section 8). Asks first, naming what runs there; `verb`
-   * is the button ("Resume" gives "Resume Anyway") and `doing` what the action does ("Resuming it here as well"). True
-   * when the session is not live elsewhere, or the user goes ahead anyway. `view` and `answered` as for freeFromChat.
+   * is the button ("Resume" gives "Resume Anyway", after a "Don't Resume" that does nothing) and `doing` what the action
+   * does ("Resuming it here as well"). True when the session is not live elsewhere, or the user goes ahead anyway. `view` and `answered` as for freeFromChat.
    */
   const notLiveElsewhere = async (session: SessionInfo, verb: string, doing: string, view?: MenuView, answered: Answered = {}): Promise<boolean> => {
     if (!isClaude(session) || answered.anyway) {
@@ -665,7 +670,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const log = await fs.readFile(session.filePath, 'utf8').catch(() => '');
     const anyway = `${verb} Anyway`;
     const warning = liveWarning(session.title, elsewhere[0], tasksOf(await readRunningTasks(log, session.filePath, session.id), elsewhere[0], live.forSession(session.id)), doing);
-    const choice = await askFrom(view, () => vscode.window.showWarningMessage(warning, { modal: true }, anyway), (answer) => !answer);
+    const choice = await askFrom(view, () => vscode.window.showWarningMessage(warning, { modal: true }, `Don't ${verb}`, anyway), (answer) => answer !== anyway);
     answered.anyway = choice === anyway;
     return answered.anyway;
   };

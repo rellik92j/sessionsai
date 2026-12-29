@@ -3330,9 +3330,10 @@ setInterval(() => {}, 1000);
     };
     const { vscode } = await activateWithSidebar(state);
     const asked = [];
+    let stray = false;
     vscode.window.showWarningMessage = async (message, options, ...buttons) => {
       asked.push({ message, detail: options?.detail, buttons });
-      return buttons.includes('Code Only') ? 'Code Only' : undefined;
+      return stray ? buttons[0] : buttons.includes('Code Only') ? 'Code Only' : undefined;
     };
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
     const panel = state.panels[0];
@@ -3349,7 +3350,7 @@ setInterval(() => {}, 1000);
     assert.equal(three.uuid, '5a418000-0000-4000-8000-0000000000c3');
     assert.ok(three.turnPrompt);
     await press(three, '/mk');
-    assert.deepEqual(asked.at(-1).buttons, ['Conversation Only', 'Code Only']);
+    assert.deepEqual(asked.at(-1).buttons, ["Don't Rewind", 'Conversation Only', 'Code Only']);
     assert.match(asked.at(-1).detail, /It puts back 1 file Claude changed since “\/mk”, in later turns too/);
     assert.deepEqual(files().map((r) => [r.subtype, r.user_message_id, !!r.dry_run]), [
       ['rewind_files', three.turnPrompt, true],
@@ -3368,10 +3369,16 @@ setInterval(() => {}, 1000);
     const four = buttonOf('Mid-turn four');
     assert.equal(four.turnPrompt, '');
     await press(four, '');
-    assert.deepEqual(asked.at(-1).buttons, ['Conversation Only']);
+    assert.deepEqual(asked.at(-1).buttons, ["Don't Rewind", 'Conversation Only']);
     assert.match(asked.at(-1).detail, /this turn wasn't started by one/);
     assert.equal(files().length, 4);
     assert.equal(asked.length, 3);
+
+    // A stray key presses the first button: after the dry run, nothing is asked of Claude Code (SA-647).
+    stray = true;
+    await press(three, '/mk');
+    assert.equal(asked.length, 4);
+    assert.deepEqual(files().slice(4).map((r) => [r.subtype, !!r.dry_run]), [['rewind_files', true]]);
     assert.deepEqual(state.errors, []);
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
   } finally {
@@ -4271,7 +4278,9 @@ test('Chat here: refuses a second writer, shows start errors in the tab, and spa
     };
     const { vscode } = await activateWithSidebar(state);
     const warnings = [];
-    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    // The first button, as a stray key presses it, refuses like Cancel (SA-647).
+    const buttons = [];
+    vscode.window.showWarningMessage = async (m, _options, ...items) => (warnings.push(m), buttons.push(items), buttons.length > 1 ? undefined : items[0]);
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
     const panel = state.panels[0];
     const chatSend = async (text) => {
@@ -4284,6 +4293,7 @@ test('Chat here: refuses a second writer, shows start errors in the tab, and spa
     // The log was written moments ago, perhaps by another Claude Code: asked first, and refused when not confirmed.
     assert.equal(await chatSend('hello'), 'sendFailed');
     assert.match(warnings.pop(), /written \d+s ago.*fork its log/);
+    assert.deepEqual(buttons, [["Don't Chat", 'Chat Anyway']]);
     // `/rc` then: taken at once (the box empties) and shown as turning on while the question is up (SA-94). Not
     // confirmed, it is off again, and `/rc` comes back only to an empty box, so nothing typed meanwhile is lost.
     assert.equal(await chatSend('/rc'), 'sent');
@@ -6614,7 +6624,8 @@ setInterval(() => {}, 1000);
     const { vscode } = await activateWithSidebar(state);
     const warnings = [];
     let answer;
-    vscode.window.showWarningMessage = async (m) => (warnings.push(m), answer);
+    let buttons;
+    vscode.window.showWarningMessage = async (m, _options, ...items) => (warnings.push(m), (buttons = items), answer);
     const opened = [];
     state.commands['claude-vscode.editor.open'] = (...a) => opened.push(a);
     const session = { sessionKey: `claude:${ID}` };
@@ -6636,8 +6647,17 @@ setInterval(() => {}, 1000);
     const held = /being chatted with in its transcript tab.*fork its log/;
     assert.equal(await state.commands['claudeSessions.resume'](session), false);
     assert.match(warnings.pop(), held);
+    assert.deepEqual(buttons, ['Keep Chatting', 'End Chat and Resume']);
+    // The first button, as a stray key presses it, declines like Cancel, and the sidebar has the keyboard again (SA-647).
+    answer = 'Keep Chatting';
+    let keyboards = 0;
+    state.commands['claudeSessions.list.focus'] = () => void keyboards++;
+    assert.equal(await state.commands['claudeSessions.resume']({ ...session, webview: 'claudeSessions.list' }), false);
+    assert.match(warnings.pop(), held);
+    assert.equal(keyboards, 1);
     assert.equal(await state.commands['claudeSessions.sendMessage'](session, 'to the CLI', 'claude', 'same', false), false);
     assert.match(warnings.pop(), held);
+    answer = undefined;
     assert.equal(await state.commands['claudeSessions.openInClaudeCode'](session), false);
     assert.match(warnings.pop(), held);
     assert.deepEqual(state.terminals, []);
@@ -7927,7 +7947,15 @@ setInterval(() => {}, 1000);
     assert.equal(keyboards, 1);
     const asked = warnings.pop();
     assert.match(asked.m, replying);
-    assert.deepEqual(asked.buttons, ['Wait for the Reply', 'Stop It Now']);
+    assert.deepEqual(asked.buttons, ['Keep Chatting', 'Wait for the Reply', 'Stop It Now']);
+    assert.ok(alive(child) && !interrupted(child));
+    // The first button, as a stray key presses it, does the same (SA-647): the chat is not even ending.
+    answer = 'Keep Chatting';
+    assert.equal(await state.commands['claudeSessions.resume'](fromMenu), false);
+    assert.equal(keyboards, 2);
+    assert.equal(warnings.length, 1);
+    warnings.length = 0;
+    assert.ok(!state.progress?.length, 'nothing waits for the reply');
     assert.ok(alive(child) && !interrupted(child));
     // Wait, then cancel the wait: nothing opens, and the reply still finishes.
     answer = 'Wait for the Reply';
@@ -7941,7 +7969,7 @@ setInterval(() => {}, 1000);
     const waiting = state.commands['claudeSessions.openInClaudeCode'](fromMenu).then((r) => ((done = true), r));
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(done, false, 'waits for the reply');
-    assert.equal(keyboards, 2, 'the sidebar has the keyboard while it waits');
+    assert.equal(keyboards, 3, 'the sidebar has the keyboard while it waits');
     assert.match(state.progress.at(-1).title, /Waiting for Claude to finish replying/);
     assert.equal(state.progress.at(-1).cancellable, true);
     fs.writeFileSync(release, '');
@@ -7949,7 +7977,7 @@ setInterval(() => {}, 1000);
     assert.ok(!alive(child), 'exited before the session opened elsewhere');
     assert.ok(!interrupted(child), 'the reply was never interrupted');
     assert.equal(opened.length, 1);
-    assert.equal(keyboards, 2, 'and the chat keeps it when it opens');
+    assert.equal(keyboards, 3, 'and the chat keeps it when it opens');
 
     // 2. End chat mid-reply, with the tab open: the reply finishes there. Stop It Now interrupts it.
     ({ child } = await openChat('slow two'));
@@ -11814,7 +11842,7 @@ test('a session live in another Claude Code process: shown on its card and trans
     };
     const { vscode, last } = await activateWithSidebar(state);
     // Modal warnings are recorded; state.answer picks the button.
-    vscode.window.showWarningMessage = async (message, ...items) => (state.warnings.push(message), state.answer?.(message, items));
+    vscode.window.showWarningMessage = async (message, ...items) => (state.warnings.push(message), (state.buttons = items.slice(1)), state.answer?.(message, items));
     const card = () => last('state').groups.flatMap((g) => g.sessions).find((c) => c.id === `claude:${id}`);
     await waitFor(() => card()?.live, 'the card to show the session live');
     assert.deepEqual(card().live, { label: 'Live in a terminal · idle', busy: false });
@@ -11848,6 +11876,25 @@ test('a session live in another Claude Code process: shown on its card and trans
     await state.panels[0].onMessage({ command: 'chatSend', text: 'hello' });
     assert.match(state.warnings.pop(), /Chatting here as well would put a second Claude Code process/);
     assert.deepEqual(state.panelPosts.map((m) => m.type), ['promoted', 'sendFailed']);
+    // The first button of each, as a stray key presses it, does nothing either, and the sidebar has the keyboard again
+    // when its menu asked (SA-647).
+    state.answer = (_m, items) => items[1];
+    let keyboards = 0;
+    state.commands['claudeSessions.list.focus'] = () => void keyboards++;
+    assert.equal(await state.commands['claudeSessions.resume']({ ...session, webview: 'claudeSessions.list' }), false);
+    assert.deepEqual(state.buttons, ["Don't Resume", 'Resume Anyway']);
+    assert.equal(keyboards, 1);
+    assert.equal(await state.commands['claudeSessions.openInClaudeCode'](session), false);
+    assert.deepEqual(state.buttons, ["Don't Open", 'Open Anyway']);
+    assert.equal(await state.commands['claudeSessions.sendMessage'](session, 'Carry on', 'claude', 'same', false), false);
+    assert.deepEqual(state.buttons, ["Don't Send", 'Send Anyway']);
+    assert.equal(state.terminals.length, 0);
+    state.panelPosts.length = 0;
+    await state.panels[0].onMessage({ command: 'chatSend', text: 'hello' });
+    assert.deepEqual(state.buttons, ["Don't Chat", 'Chat Anyway']);
+    assert.deepEqual(state.panelPosts.map((m) => m.type), ['sendFailed']);
+    assert.equal(state.warnings.length, 4);
+    state.warnings.length = 0;
     // Going ahead anyway resumes.
     state.answer = (_m, items) => items.find((i) => i === 'Resume Anyway');
     assert.equal(await state.commands['claudeSessions.resume'](session), true);
@@ -12762,6 +12809,14 @@ setInterval(() => {}, 1000);
     fs.rmSync(regFile);
     liveChanged();
     await waitFor(() => runView().send === '' && runView().stop === '', 'the box and Stop to come back on');
+
+    // The confirm's first button, as a stray key presses it, stops nothing (SA-647).
+    confirm = async (_m, [, ...buttons]) => (assert.deepEqual(buttons, ['Keep It Running', 'Stop Subagent']), buttons[0]);
+    await run.onMessage({ command: 'stopSubagent', arg: BG });
+    assert.equal(warnings.length, 1, 'the confirm opened');
+    warnings.length = 0;
+    await new Promise((r) => setTimeout(r, 300));
+    assert.doesNotMatch(await settledLines(), /stop_task/, 'no stop_task was sent');
 
     // (c) Stop pressed, and the terminal opens the session while its confirm is up: checked again after it, so no
     // stop_task goes, and the message says why.
@@ -15897,7 +15952,9 @@ test("SA-528: what a session's right-click menu opens gives the sidebar the keyb
       ['openSessionVaultItem', 'given up', [undefined], picker],
       ['openSessionVaultItem', 'chosen', [first], picker],
       ['resume', 'given up', [undefined], ['question', 'keyboard']],
-      ['resume', 'gone ahead', [first], ['question']],
+      // The first button does nothing, as a stray key presses it (SA-647).
+      ['resume', 'given up by the first button', [first], ['question', 'keyboard']],
+      ['resume', 'gone ahead', [(buttons) => buttons.find((b) => b === 'Resume Anyway')], ['question']],
       ['openInClaudeCode', 'given up', [undefined], ['question', 'keyboard']],
     ];
     for (const [command, what, given, expected] of cases) {
@@ -15918,7 +15975,8 @@ test("SA-528: what a session's right-click menu opens gives the sidebar the keyb
     await click('pickVaultItem', [undefined], picker, 'given up');
     await click('pickVaultItem', [first], picker, 'chosen');
     await click('resume', [undefined], ['question', 'keyboard'], 'given up');
-    await click('resume', [first], ['question'], 'gone ahead');
+    await click('resume', [first], ['question', 'keyboard'], 'given up by the first button');
+    await click('resume', [(buttons) => buttons.find((b) => b === 'Resume Anyway')], ['question'], 'gone ahead');
     await click('openInClaudeCode', [undefined], ['question', 'keyboard'], 'given up');
     // As a transcript's menu runs them, with no sidebar: only what is asked, as before.
     for (const [command, what, given, expected] of cases) {

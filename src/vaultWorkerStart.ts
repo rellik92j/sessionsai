@@ -30,7 +30,7 @@ import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAG
  * 2. A second start on the same item within 15 minutes, while it is still unassigned, asks first. So does a plan whose
  *    5-hour or weekly usage is at or over the user's thresholds (SA-460); figures that cannot be read never stop it.
  * 3. The folder: the projects setting's, else a picker. The agent: the setting's, else a picker of the agents found.
- * 4. With `agentVault.giveToSessions` off, a modal: turn it on, start anyway, or cancel.
+ * 4. With `agentVault.giveToSessions` off, a modal: turn it on, start anyway, or don't start.
  * 5. The item is read fresh again (the pickers took time), then a git worktree is made for the worker (by default),
  *    recorded, and the session starts there. The record is what makes every process started in that folder get the
  *    repo's `.claude` settings, this first one and each later one alike (workerRepoSettings.ts, SA-604).
@@ -112,7 +112,7 @@ export interface WorkerStartDeps {
   discarding?(title: string, done: Promise<void>): void;
   pick<T>(rows: PickRow<T>[], opts: { title: string; placeHolder: string }): Promise<PickRow<T> | undefined>;
   chooseFolder(title: string): Promise<string | undefined>;
-  /** A modal question: the action chosen, or undefined for Cancel. */
+  /** A modal question: the action chosen, or undefined for Cancel. The first action has the keyboard. */
   ask(message: string, detail: string | undefined, actions: string[]): Promise<string | undefined>;
   warn(message: string): void;
   /** A non-modal note, with buttons: the one clicked, if any. */
@@ -127,6 +127,9 @@ export interface WorkerStartDeps {
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 const CHOOSE = '\0choose';
+
+/** The first button of each question here: a stray Space or Enter presses it, and nothing starts, as with Cancel (SA-647). */
+const DONT_START = "Don't Start";
 
 /** An item across vaults: another vault can have an item with the same key (SA-547). A vault goes by its real folder (SA-556). */
 const startId = (home: RecordedVault, key: string) => `${normalizePath(home.vault)}\0${key}`;
@@ -240,7 +243,7 @@ export class WorkerStarter {
     if (minutes !== undefined) {
       const AGAIN = 'Start Another';
       const ago = minutes < 1 ? 'less than a minute ago' : minutes === 1 ? '1 minute ago' : `${minutes} minutes ago`;
-      if ((await d.ask(`A worker was started on ${key} ${ago} and has not claimed it yet. Start another?`, undefined, [AGAIN])) !== AGAIN) {
+      if ((await d.ask(`A worker was started on ${key} ${ago} and has not claimed it yet. Start another?`, undefined, [DONT_START, AGAIN])) !== AGAIN) {
         return false;
       }
     }
@@ -320,7 +323,7 @@ export class WorkerStarter {
       const choice = await d.ask(
         `SessionsAI is not giving its sessions the agent vault server, so the worker on ${key} would need its own agent-vault MCP server to claim it.`,
         'Turn It On and Start turns on the claudeSessions.agentVault.giveToSessions setting. Start Anyway relies on an agent-vault server in your own Claude Code config.',
-        [ON, ANYWAY],
+        [DONT_START, ON, ANYWAY],
       );
       if (choice === ON) {
         await d.setGiveToSessions(true);
@@ -459,7 +462,7 @@ export class WorkerStarter {
     }
     const ANYWAY = 'Start Anyway';
     const { message: text, detail } = usageWarning(key, hits, t, now);
-    const choice = await d.ask(text, detail, [ANYWAY]);
+    const choice = await d.ask(text, detail, [DONT_START, ANYWAY]);
     d.log(`Start a worker on ${key}: plan usage ${hits.map((w) => windowText(w, now)).join(', ')}; ${choice === ANYWAY ? 'started anyway' : 'cancelled'}.`);
     return choice === ANYWAY;
   }
@@ -486,7 +489,7 @@ export class WorkerStarter {
           ? `git could not be run (${message(err)}), so SessionsAI cannot make the worker a worktree of its own. Is git installed and on the PATH?`
           : `${folder} is not a git repo, so SessionsAI cannot make the worker a worktree of its own.`,
         'A worker that branches would then work in this folder directly.',
-        [HERE],
+        [DONT_START, HERE],
       );
       return choice === HERE ? { repo: folder, worktree: false } : undefined;
     }

@@ -10,7 +10,7 @@ You'll find these actions on each card in the sidebar (hover it, or right-click 
 
 ### A session that is live somewhere else
 
-If a session is live in another Claude Code process, a second process on it would fork its log. So **Resume**, **Open in Claude Code Chat**, **Chat here** and sending to the CLI first show a warning that names what is still running there. Choose the button that ends in **Anyway** (for example **Resume Anyway**) to go ahead, or Cancel to do nothing.
+If a session is live in another Claude Code process, a second process on it would fork its log. So **Resume**, **Open in Claude Code Chat**, **Chat here** and sending to the CLI first show a warning that names what is still running there. Choose the button that ends in **Anyway** (for example **Resume Anyway**) to go ahead. The first button (**Don't Resume**, say) and Cancel do nothing.
 
 **Continue in New Session** doesn't ask, because it starts a separate session.
 

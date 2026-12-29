@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, chatHere, click, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, resetWorkbench, ROOT, sendChecked, sidebar, sidebarMenu, toastsSince, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
+import { assert, chatHere, click, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, resetWorkbench, ROOT, sendChecked, sidebar, sidebarMenu, strayKey, toastsSince, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
 import { assertVaultEntry, messageFile, withCmdShim, withSetting } from './resume.mjs';
 import { cardKeyboard, openTextEditor } from './sidebar.mjs';
 
@@ -2804,7 +2804,7 @@ function startWorkerScenarios() {
       : []),
     {
       // SA-460: at 1% for both windows, any figure warns: the stand-in's Check now answer (23% and 64%) when nothing is
-      // stored, or what an earlier scenario left. Cancel starts nothing. DEMO-2, which no scenario starts in this vault: a
+      // stored, or what an earlier scenario left. A stray Space, which presses Don't Start, starts nothing. DEMO-2, which no scenario starts in this vault: a
       // start on DEMO-5 (chat-here's) within 15 minutes would ask "Start another?" first. vault-worker-no-agent starts
       // its own vault's DEMO-2, which must not ask here (SA-547).
       name: 'vault-start-worker-usage-warn',
@@ -2821,8 +2821,8 @@ function startWorkerScenarios() {
             assert(/resets /.test(text), `the warning does not show a reset time: ${text}`);
             assert(text.includes('Start a worker on DEMO-2 anyway?'), `the warning does not name DEMO-2: ${text}`);
             const buttons = await box.locator('.monaco-button').allTextContents();
-            assert(JSON.stringify(buttons.map((b) => b.trim()).filter((b) => b !== 'Cancel')) === JSON.stringify(['Start Anyway']), `the buttons: ${buttons.join(', ')}`);
-            await box.locator('.monaco-button', { hasText: 'Cancel' }).first().click();
+            assert(JSON.stringify(buttons.map((b) => b.trim()).filter((b) => b !== 'Cancel')) === JSON.stringify(["Don't Start", 'Start Anyway']), `the buttons: ${buttons.join(', ')}`);
+            await strayKey(ctx, box, "Don't Start");
             await new Promise((r) => setTimeout(r, 2_000));
             const opened = eventsSince(ctx, since).filter((e) => ['vault-start-worker', 'start', 'terminal-resume'].includes(e.event));
             assert(!opened.length, `something started anyway: ${JSON.stringify(opened)}`);

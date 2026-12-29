@@ -14,8 +14,8 @@ Chat here needs the `claude` executable itself: `claude.exe` on Windows, from th
 
 Two Claude Code processes on one session fork its log, so:
 
-- Chat here refuses while the session is open in one of SessionsAI's terminals, and asks first when something else wrote its log in the last few seconds.
-- **Resume** (or sending to the CLI, or **Open in Claude Code Chat**) asks to end the chat first. While Claude is still replying in the chat, it offers to **wait for the reply** (a notification shows the wait, which you can cancel; the session opens once the reply is in) or to **stop it now**.
+- Chat here refuses while the session is open in one of SessionsAI's terminals, and asks first when something else wrote its log in the last few seconds. **Chat Anyway** goes ahead; **Don't Chat**, the first button, and Cancel start nothing, and your message stays in the box.
+- **Resume** (or sending to the CLI, or **Open in Claude Code Chat**) asks to end the chat first: **End Chat and Resume** goes ahead, and **Keep Chatting**, the first button, and Cancel leave the chat as it is. While Claude is still replying in the chat, it offers **Keep Chatting**, to **wait for the reply** (a notification shows the wait, which you can cancel; the session opens once the reply is in) or to **stop it now**.
 
 ## Queued messages and Send now
 
@@ -67,7 +67,7 @@ A message for an agent that's still waiting in the main session's queue can be t
 - on its line in the notice above the message box, before **Open run**;
 - beside **Send** in its own run's tab.
 
-It works for a subagent Claude waits on and for one started in the background. SessionsAI asks first, naming the subagent, and stops nothing unless you click **Stop Subagent**. The subagent stops where it is, along with any subagents it started, and doesn't send a reply. A subagent Claude was waiting on ends Claude's wait, and Claude carries on with the rest of its turn. For one in the background, Claude Code starts a short turn of its own to tell Claude that it was stopped. Stopping can't be undone.
+It works for a subagent Claude waits on and for one started in the background. SessionsAI asks first, naming the subagent, and stops nothing unless you click **Stop Subagent**. **Keep It Running**, the first button, does the same as Cancel. The subagent stops where it is, along with any subagents it started, and doesn't send a reply. A subagent Claude was waiting on ends Claude's wait, and Claude carries on with the rest of its turn. For one in the background, Claude Code starts a short turn of its own to tell Claude that it was stopped. Stopping can't be undone.
 
 The button says **Stopping…** until Claude Code confirms the stop. The card then says **stopped**. If the subagent finished on its own first, a message says there was nothing to stop.
 
@@ -77,7 +77,7 @@ A subagent can be stopped only from the window where the session runs in Chat he
 
 A command Claude started in the background, such as a watcher or a dev server, is listed in the notice above the message box while it runs. Its line ends with a **Stop** button that stops that command only. Claude's turn, other shells and subagents keep running.
 
-SessionsAI asks first, naming the shell and the command it runs, and stops nothing unless you click **Stop Shell**. The button says **Stopping…** until Claude Code confirms the stop, and then the line leaves the notice. If the command finished on its own first, a message says there was nothing to stop. Stopping can't be undone.
+SessionsAI asks first, naming the shell and the command it runs, and stops nothing unless you click **Stop Shell**. **Keep It Running**, the first button, does the same as Cancel. The button says **Stopping…** until Claude Code confirms the stop, and then the line leaves the notice. If the command finished on its own first, a message says there was nothing to stop. Stopping can't be undone.
 
 Claude isn't interrupted to hear about it. If Claude is working, it learns the shell was stopped at its next step. If the chat is idle, it learns with your next message, so no reply comes right away.
 
@@ -101,6 +101,7 @@ To take the conversation back to before one of your prompts, as `/rewind` does i
 
 A dialog asks first. It quotes the prompt and offers:
 
+- **Don't Rewind**: nothing changes, as with Cancel. It's always the first button, so a key you were still typing can't start a rewind.
 - **Conversation and Code**: the conversation goes back to before the prompt, and the files Claude changed since then go back too. The dialog lists them, with how many lines change. A file Claude created since then is deleted. Changes made by shell commands (Bash) are not undone.
 - **Conversation Only**: the conversation goes back, and the files stay as they are.
 - **Code Only**: the files go back, and the conversation stays as it is. The transcript and the message box don't change, and the chat says how many files were restored.
@@ -130,7 +131,7 @@ Rewind is greyed out, and its tooltip says why, while:
 Background subagents or shells that are still running don't stop a rewind. The dialog says what happens to each of them:
 
 - **Agents started since the prompt** are stopped by Claude Code when the conversation goes back. They don't report back, and the notice above the message box no longer lists them. **Code Only** leaves them running.
-- **Shells started since the prompt** (a watcher, a dev server) keep running. When one ends, its result reaches a Claude that no longer knows it started it. The dialog then also offers **Stop Them and Rewind**: it stops those shells, as each one's own **Stop** does, and then rewinds as the first button would (**Conversation and Code** when it's offered, otherwise **Conversation Only**). If the rewind still can't go after the stops, the chat says so and the conversation and files stay as they were.
+- **Shells started since the prompt** (a watcher, a dev server) keep running. When one ends, its result reaches a Claude that no longer knows it started it. The dialog then also offers **Stop Them and Rewind**: it stops those shells, as each one's own **Stop** does, and then rewinds the conversation, and the files too when they can go back (**Conversation and Code** when it's offered, otherwise **Conversation Only**). If the rewind still can't go after the stops, the chat says so and the conversation and files stay as they were.
 - **Agents and shells started before the prompt** keep running, and their results reach the rewound conversation. **Stop Them and Rewind** doesn't stop them. Use their own **Stop** if you want them gone.
 
 Files a background task changes after a rewind are not put back by it. With Remote Control on, the claude.ai page may need a reload to show the rewind.

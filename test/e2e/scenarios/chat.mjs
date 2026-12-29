@@ -5,7 +5,7 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, clickCardAction, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
-import { leaveWindowAndReturn, sendChecked, workbenchActive } from '../harness.mjs';
+import { leaveWindowAndReturn, sendChecked, strayKey, workbenchActive } from '../harness.mjs';
 import { assertVaultEntry, assertVaultRules, withAgentVault } from './resume.mjs';
 import { cardKeyboard, openTextEditor, pickInCardMenu } from './sidebar.mjs';
 import { asAPersonWould, clickEditor, editorHasFocus, runCommand, staysInEditor } from './vault.mjs';
@@ -1071,13 +1071,14 @@ const openSide = (ctx) => setSide(ctx, true);
 const closeSide = (ctx) => setSide(ctx, false);
 
 /**
- * Presses a subagent's Stop (`press`), waits for the confirm, which names it as `name`, and answers it: `Cancel` or
- * `Stop Subagent` (SA-280). Returns once the extension has the answer.
+ * Presses a subagent's Stop (`press`), waits for the confirm, which names it as `name`, and answers it: a stray Space
+ * for `Keep It Running`, or a click on `Stop Subagent` (SA-280). Returns once the extension has the answer.
  */
 async function confirmStop(ctx, press, name, answer) {
   await press();
   const box = await modal(ctx, `Stop the ${name}?`);
-  await box.locator('.monaco-button', { hasText: answer }).first().click();
+  if (answer === 'Keep It Running') await strayKey(ctx, box, answer);
+  else await box.locator('.monaco-button', { hasText: answer }).first().click();
   await waitEvent(ctx.s, ctx.id, 'subagent-stop-confirm', (e) => e.stop === (answer === 'Stop Subagent'), 5_000);
 }
 
@@ -1255,14 +1256,15 @@ const noticeRows = async (ctx) => {
 };
 const cardLive = async (ctx) => (await sidebar(ctx)).$eval(`.card[data-id$=":${ctx.id}"]`, (el) => el.querySelector('.tag.live-elsewhere')?.textContent || '');
 
-/** Waits for the "live elsewhere" modal, checks it names what runs, and closes it with Cancel or `button`. */
+/** Waits for the "live elsewhere" modal, checks it names what runs, and closes it with Cancel or `button`; a "Don't …" by a stray Space. */
 async function liveModal(ctx, doing, button = 'Cancel') {
   const box = await modal(ctx, 'is live in a terminal');
   const text = (await box.textContent()) || '';
   assert(text.includes(doing), `the warning does not say "${doing}": ${text}`);
   assert(text.includes(`reviewer "${SUBAGENT}"`) && text.includes(`background shell "${SHELL}"`), `the warning does not name what is running: ${text}`);
   assert(/idle at its prompt/.test(text), `the warning does not say it is idle: ${text}`);
-  await box.locator('.monaco-button', { hasText: button }).first().click();
+  if (button.startsWith("Don't ")) await strayKey(ctx, box, button);
+  else await box.locator('.monaco-button', { hasText: button }).first().click();
 }
 
 /** Nothing opened the session: no terminal resume and no Claude Code chat, given time for one to show up. */
@@ -1494,8 +1496,8 @@ const LIVE_SCENARIOS = [
         await pickInCardMenu(ctx, frame, 'Open in Claude Code Chat');
         await modal(ctx, 'is live in a terminal');
         await asAPersonWould();
-        await liveModal(ctx, 'Opening it in the Claude Code chat as well');
-        await cardKeyboard(ctx, frame, 'after Cancel in the question from Open in Claude Code Chat');
+        await liveModal(ctx, 'Opening it in the Claude Code chat as well', "Don't Open");
+        await cardKeyboard(ctx, frame, "after Don't Open in the question from Open in Claude Code Chat");
         await nothingOpened(ctx);
         live.exit();
         await waitFor('the card tag to go', async () => !(await cardLive(ctx)), 20_000);
@@ -1539,6 +1541,13 @@ const LIVE_SCENARIOS = [
         live.exit();
         await waitFor('the card tag to go', async () => !(await cardLive(ctx)), 20_000);
         live = await chatAndGoLive(ctx, 'Say ok quickly.');
+        const chatting = events(ctx.s).length;
+        await clickCardAction(frame, card, 'resume');
+        const first = await modal(ctx, 'is being chatted with in its transcript tab');
+        await asAPersonWould();
+        await strayKey(ctx, first, 'Keep Chatting');
+        await cardKeyboard(ctx, frame, 'after Keep Chatting');
+        assert(!events(ctx.s, ctx.id).some((e) => e.i >= chatting && ['stdin-end', 'exit', 'terminal-resume'].includes(e.event)), 'Keep Chatting ended the chat');
         await clickCardAction(frame, card, 'resume');
         await endChatAndResume(ctx);
         await giveUp(LIVE_QUESTION, 'after End Chat and Resume, then Escape in the second question');
@@ -1578,7 +1587,7 @@ const LIVE_SCENARIOS = [
         await click(ctx, '[data-cmd="openInClaudeCode"]');
         await liveModal(ctx, 'Opening it in the Claude Code chat as well');
         await click(ctx, '[data-cmd="resume"]');
-        await liveModal(ctx, 'Resuming it here as well');
+        await liveModal(ctx, 'Resuming it here as well', "Don't Resume");
         await nothingOpened(ctx);
         // Resume Anyway goes ahead.
         await click(ctx, '[data-cmd="resume"]');
@@ -2181,7 +2190,7 @@ const LIVE_SCENARIOS = [
         await waitFor('the transcript notice', async () => (await noticeText(ctx)).includes(LIVE_LABEL), 20_000);
         await chatHere(frame);
         await send(await transcript(ctx), text);
-        await liveModal(ctx, 'Chatting here as well');
+        await liveModal(ctx, 'Chatting here as well', "Don't Chat");
         await nothingOpened(ctx);
         await waitFor('the message to stay in the box', async () => (await composerText(ctx)) === text, 5_000);
       } finally {
@@ -2440,7 +2449,7 @@ const REWIND_SCENARIOS = [
       assert(text.includes(path.basename(asked.file)), `the confirm does not list the file: ${text}`);
       assert(text.includes('+1 −1 lines'), `the confirm does not give the line counts: ${text}`);
       assert(text.includes('Changes made by shell commands are not undone.'), `the confirm does not say shell changes stay: ${text}`);
-      assert(buttons[0] === 'Conversation and Code' && buttons.includes('Conversation Only'), `the buttons: ${buttons.join(', ')}`);
+      assert(buttons[0] === "Don't Rewind" && buttons[1] === 'Conversation and Code' && buttons.includes('Conversation Only'), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Conversation and Code' }).first().click();
       await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 10_000);
       assert(readFileSync(asked.file, 'utf8') === 'alpha\nhelo world\nomega\n', `the file was not put back: ${JSON.stringify(readFileSync(asked.file, 'utf8'))}`);
@@ -2473,7 +2482,7 @@ const REWIND_SCENARIOS = [
       assert(readFileSync(asked.file, 'utf8') === 'alpha\nhello world\nomega\n', 'the edit did not change the file');
       await waitFor('the prompt in the logged conversation', () => logged(ctx, prompt), 15_000);
       const { box, buttons } = await rewindConfirmShown(ctx, prompt);
-      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation and Code', 'Conversation Only', 'Code Only']), `the buttons: ${buttons.join(', ')}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(["Don't Rewind", 'Conversation and Code', 'Conversation Only', 'Code Only']), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Code Only' }).first().click();
       await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 10_000);
       assert(readFileSync(asked.file, 'utf8') === 'alpha\nhelo world\nomega\n', `the file was not put back: ${JSON.stringify(readFileSync(asked.file, 'utf8'))}`);
@@ -2538,7 +2547,7 @@ const REWIND_SCENARIOS = [
       assert(prompts === 2, `the stand-in ran ${prompts} turns`);
       const { box, text, buttons } = await rewindConfirmShown(ctx, first);
       assert(text.includes('Claude changed no files since this prompt.'), `the confirm says: ${text}`);
-      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only']), `the buttons: ${buttons.join(', ')}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(["Don't Rewind", 'Conversation Only']), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Conversation Only' }).first().click();
       await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 15_000);
       const starts = events(ctx.s, ctx.id).filter((e) => e.event === 'start');
@@ -2626,7 +2635,7 @@ const REWIND_SCENARIOS = [
       const { attachment, source, starter } = await messageTakenIn(ctx, prompt, now);
       const { box, text, buttons } = await rewindConfirmShown(ctx, now, 'Rewind to before this message?');
       assert(text.includes(`Claude changed no files since “${prompt}”, the prompt that started this turn.`), `the confirm says: ${text}`);
-      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only']), `the buttons: ${buttons.join(', ')}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(["Don't Rewind", 'Conversation Only']), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Conversation Only' }).first().click();
       await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 15_000);
       const files = rewindEvents(ctx).filter((e) => e.event === 'rewind-files');
@@ -2661,7 +2670,7 @@ const REWIND_SCENARIOS = [
       assert(text.includes("Code Only undoes the whole turn's file changes, not just those after this message"), `the confirm does not say the whole turn goes: ${text}`);
       assert(text.includes(`It puts back 1 file Claude changed since “${prompt}”, in later turns too (+0 −1 lines):`), `the confirm says: ${text}`);
       assert(text.includes(path.basename(file)), `the confirm does not list the file: ${text}`);
-      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only', 'Code Only']), `the buttons: ${buttons.join(', ')}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(["Don't Rewind", 'Conversation Only', 'Code Only']), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Code Only' }).first().click();
       await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 10_000);
       assert(readFileSync(file, 'utf8') === 'alpha\n', `the file was not put back to before the turn: ${JSON.stringify(readFileSync(file, 'utf8'))}`);
@@ -2676,7 +2685,7 @@ const REWIND_SCENARIOS = [
   },
   {
     // A prompt with no file checkpoint (made before checkpoints were on): the confirm says why the code can't go back
-    // and offers Conversation Only. Cancel changes nothing.
+    // and offers Conversation Only. A stray Space, which presses Don't Rewind, changes nothing.
     name: 'rewind-no-checkpoint',
     prompt: 'E2E rewind a prompt made before file checkpoints',
     async run(ctx) {
@@ -2684,15 +2693,14 @@ const REWIND_SCENARIOS = [
       await chatHere(await transcript(ctx));
       const { box, text, buttons } = await rewindConfirmShown(ctx, ctx.title);
       assert(text.includes("Code can't be restored for this prompt: it was made before SessionsAI turned file checkpoints on"), `the confirm says: ${text}`);
-      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only']), `the buttons: ${buttons.join(', ')}`);
-      await box.locator('.monaco-button', { hasText: 'Cancel' }).first().click();
-      await waitFor('the confirm to close', async () => !(await box.isVisible()), 5_000);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(["Don't Rewind", 'Conversation Only']), `the buttons: ${buttons.join(', ')}`);
+      await strayKey(ctx, box, "Don't Rewind");
       await new Promise((r) => setTimeout(r, 1_000));
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'rewind-conversation'), 'Cancel rewound the conversation');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'rewind-conversation'), "Don't Rewind rewound the conversation");
       assert((await composerText(ctx)) === '', `the box holds "${await composerText(ctx)}"`);
       assert((await loggedPrompts(ctx)).prompts.some((p) => p.includes(ctx.title)), 'the prompt left the transcript');
       const shown = await rewindShown(ctx, ctx.title);
-      assert(shown && !shown.disabled, `the Rewind button after Cancel: ${JSON.stringify(shown)}`);
+      assert(shown && !shown.disabled, `the Rewind button after Don't Rewind: ${JSON.stringify(shown)}`);
     },
   },
   {
@@ -2779,7 +2787,7 @@ const REWIND_SCENARIOS = [
       assert(text.includes('Claude Code stops the 1 background agent started since this prompt when the conversation goes back.'), `the confirm says: ${text}`);
       assert(text.includes('2 background shells started since this prompt keep running after the rewind'), `the confirm says: ${text}`);
       assert(text.includes('Stop Them and Rewind stops them first, then rewinds the conversation.'), `the confirm says: ${text}`);
-      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only', 'Stop Them and Rewind']), `the buttons: ${buttons.join(', ')}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(["Don't Rewind", 'Conversation Only', 'Stop Them and Rewind']), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Stop Them and Rewind' }).first().click();
       const done = await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 20_000);
       assert(done.stopped === 2, `the rewind's record: ${JSON.stringify(done)}`);
@@ -5889,11 +5897,11 @@ const SCENARIOS = [
       assert(c.afterChip && c.oneLine && c.running, `the card's speaker line: ${JSON.stringify(c)}`);
       assert(c.label === 'Stop subagent "Count the stand-in notes"', `Stop's accessible name reads "${c.label}"`);
       // No: nothing is stopped.
-      await confirmStop(ctx, () => click(ctx, stopSel), 'subagent "Count the stand-in notes"', 'Cancel');
+      await confirmStop(ctx, () => click(ctx, stopSel), 'subagent "Count the stand-in notes"', 'Keep It Running');
       await new Promise((r) => setTimeout(r, 1_500));
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'stop-task'), 'Cancel in the confirm stopped it');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'stop-task'), 'Keep It Running in the confirm stopped it');
       c = await card();
-      assert(c.running && c.stop, `after Cancel the card no longer runs: ${JSON.stringify(c)}`);
+      assert(c.running && c.stop, `after Keep It Running the card no longer runs: ${JSON.stringify(c)}`);
       // Stop Subagent: that subagent stops, and the turn goes on to its end.
       await confirmStop(ctx, () => click(ctx, stopSel), 'subagent "Count the stand-in notes"', 'Stop Subagent');
       const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
@@ -6158,15 +6166,16 @@ const SCENARIOS = [
         const box = await modal(ctx, 'Stop the background shell "Watch the stand-in notes"?');
         const text = (await box.textContent()) || '';
         assert(text.includes('Command: npm run watch -- --notes'), `the confirm says: ${text}`);
-        await box.locator('.monaco-button', { hasText: answer }).first().click();
+        if (answer === 'Keep It Running') await strayKey(ctx, box, answer);
+        else await box.locator('.monaco-button', { hasText: answer }).first().click();
         await waitEvent(ctx.s, ctx.id, 'shell-stop-confirm', (e) => e.taskId === first && e.stop === (answer === 'Stop Shell'), 5_000);
       };
       // No: nothing is stopped.
-      await ask('Cancel');
+      await ask('Keep It Running');
       await new Promise((res) => setTimeout(res, 1_500));
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'stop-task'), 'Cancel in the confirm stopped it');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'stop-task'), 'Keep It Running in the confirm stopped it');
       r = await rows();
-      assert(r.filter((x) => x.stop).length === 2, `after Cancel: ${JSON.stringify(r)}`);
+      assert(r.filter((x) => x.stop).length === 2, `after Keep It Running: ${JSON.stringify(r)}`);
       // Stop Shell: that shell stops, its row goes, the other stays.
       await ask('Stop Shell');
       const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
@@ -9227,6 +9236,12 @@ const SCENARIOS = [
       // Held, never released (SA-384): Stop It Now always lands before the reply's last line.
       await send(frame, HELD_REPLY);
       await midReply(ctx);
+      // A stray key keeps the chat: the reply runs on, and the chat is not ending.
+      await sidebarMenu(ctx, 'Resume Session');
+      await strayKey(ctx, await modal(ctx, 'Claude is still replying'), 'Keep Chatting');
+      await new Promise((r) => setTimeout(r, 1_000));
+      assert(!events(ctx.s, ctx.id).some((e) => ['interrupt', 'stdin-end', 'exit', 'terminal-resume'].includes(e.event)), 'Keep Chatting ended the chat');
+      assert(!/Chat ended/.test(await chatState(ctx)), `the chat bar says: ${await chatState(ctx)}`);
       await sidebarMenu(ctx, 'Resume Session');
       const box = await modal(ctx, 'Claude is still replying');
       await box.locator('.monaco-button', { hasText: 'Stop It Now' }).click();
