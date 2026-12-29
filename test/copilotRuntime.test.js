@@ -1160,6 +1160,25 @@ for (const how of ['session.resume', 'session.create']) {
   });
 }
 
+test('messages sent while the question is open wait behind the first; each goes once, in order, with one question', async () => {
+  for (const answer of ['session', 'no']) {
+    const child = fakeRuntime(trusting);
+    const t = askingChat(child);
+    for (const text of ['one', 'two', 'three']) t.chat.send(text);
+    await settle(16);
+    assert.ok(!child.methods().includes('session.send'));
+    t.asks[0](answer);
+    await settle(16);
+    const sent = () => child.requests.filter((m) => m.method === 'session.send').map((m) => m.params.prompt);
+    assert.deepEqual(sent(), ['one']);
+    for (let i = 0; i < 3; i++) {
+      await endTurn(child);
+      await settle(16);
+    }
+    assert.deepEqual([sent().join('\n\n').split('\n\n'), t.asks.length, t.calls.unsent], [['one', 'two', 'three'], 1, []]);
+  }
+});
+
 test('ending the chat (its tab closed) while the question is open: the message goes after the answer, then the runtime closes', async () => {
   const child = fakeRuntime(trusting);
   const t = askingChat(child);
