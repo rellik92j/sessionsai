@@ -767,6 +767,9 @@ not `userInvocable: false` and whose frontmatter does not rule them out; every r
 name is `commandName` when it is a valid name, else `name`. *Unverified:* a plugin skill's `commandName`
 (`<plugin>:<skill>` is assumed; no plugin was installed for the probe).
 
+This check ran one process per message. In the long-lived runtime a session has only the built-in skills, so the menu is
+empty after a turn and `/name` does nothing (SA-691, see "Real work on a paid plan" below).
+
 ## `@path` mentions: a menu without spaced paths (SA-124, SA-318)
 
 Chat here offers the `@` menu in Copilot CLI tabs (SA-318), the same list as in Claude Code tabs with every path that
@@ -991,9 +994,11 @@ still only `mode` and `allow_all`), and nothing cached under `~/.copilot`.
 `Error: Model "auto" does not support reasoning effort configuration (requested: "low").`, exit code 1, and no
 `user.message`: the message is not taken. The same refusal on a `--resume` was not probed; it is expected to match.
 
-**Not checked.** The test account refuses every explicit model (as in SA-357), and the model check comes first
-(`gpt-6.2-sol` with `low` gives the `session.error` "Model ... is not available"). So which explicit models take which
-levels, and how a level a model lacks is reported, could not be checked. The chat assumes the same wording.
+**A level the model lacks (2026-12-29, in the runtime).** `session.create` with `claude-haiku-4.5` and `high` fails with
+"session construction failed: Model 'claude-haiku-4.5' does not support reasoning effort configuration. Use models.list to
+check which models support reasoning effort." The tab puts the effort back on Default and the message back in the box.
+`gpt-6-luna` and `gpt-5.6-luna` ran at `low`, `claude-sonnet-5.5` at `medium`. Other models and levels, and the wording
+with one process per message, were not checked.
 
 **The logs already carry the level:** `session.model_change.reasoningEffort` and the usage records' `reasoningEffort`
 (`usage.effort`, see Usage records).
@@ -1061,9 +1066,8 @@ Copilot CLI keeps no registry of running sessions with a busy or idle state, as 
 So **Back to chat here** types `/exit` at once, with no question. If the process is still up 10 s later, the tab says
 so and tells the user to let the reply finish or stop it in the terminal, then type `/exit` there.
 
-**Unverified (CLI 1.0.122, 2026-12-07):** what Copilot CLI does with `/exit` typed while a turn is running (whether it
-queues it, ignores it, or exits). `copilot help commands` lists `/exit`, and the e2e stand-in exits on it, but it has
-not been tried against a running turn of the real CLI.
+**During a turn (CLI 1.0.123, 2026-12-29, one try):** Copilot CLI takes `/exit` at once. It was gone in about 2 s and the
+reply was lost: the log has the prompt, then `session.shutdown`. The tab said nothing about it (SA-694).
 
 ## Agents (SA-676)
 
@@ -1342,3 +1346,65 @@ So Rename Session (`src/copilotRename.ts`):
 
 Not covered: Copilot CLI starting on the session in the few milliseconds between the last lock check and the rename.
 The worst case is that Copilot CLI writes its old name back later; nothing else is lost.
+
+## Real work on a paid plan (SA-677)
+
+A test run, not a build, on 2026-12-29: Copilot CLI 1.0.123 on Windows 11, the extension at `febdbd1`, VS Code 1.151.1,
+and an account on a paid Copilot plan. Nothing was fixed. The work was a small throwaway repo with three failing tests:
+read the code, change two files, run the tests. Every session, log and setting was in a sandbox made by the e2e harness,
+with the real `copilot` in place of the stand-in, and `COPILOT_HOME` and `COPILOT_CACHE_HOME` in the sandbox (the login
+works there).
+
+**Cost:** 21.3 AI credits by Copilot's own logs, which also count 48.3 premium requests (a plan bills one or the other).
+A one-word answer from `claude-sonnet-5.5` cost about 5.9 credits, and the first request of a `gpt-6.1-sol` session 4.7. A turn
+on `gpt-6-luna` cost well under one.
+
+**Models:** `claude-haiku-4.5`, `claude-sonnet-5.5`, `gpt-6-luna`, `gpt-5.6-luna` and `gpt-6.1-sol` ran.
+`claude-mythos-5` was refused. No Opus, Gemini or Grok model was tried.
+
+"Luna" below is `gpt-6-luna` at Low, and "Haiku" is `claude-haiku-4.5`.
+
+| Tried | Model | What happened |
+|---|---|---|
+| New Session, Chat Here, several turns | Haiku, then Luna | Worked. |
+| Change the model and effort part way | Haiku to Luna; Auto to Sonnet at Medium and back | Worked. Each request ran on what was picked. |
+| Auto | `mai-code-2-flash`, picked by Auto | Worked. The model button's tooltip names the model. |
+| A model the account lacks | `claude-mythos-5` | Refused. The tab says so, goes back to Auto and returns the message. |
+| An effort the model lacks | Haiku at High | Refused at `session.create`. Effort back on Default, message returned. |
+| Reopen a session after closing VS Code | Luna | The chat carried on. The effort button says Default, but the session still runs at Low (SA-695). |
+| Ask me: allow an edit, View diff, deny a command | Haiku | Worked. |
+| Ask me: Deny with note, Allow for this session (edits, a command), a command not covered by it | Luna | Worked. Copilot followed the note, and only the last one asked again. |
+| Ask me: an MCP tool, a web page | Luna | One card each. |
+| Ask me: read a file outside the folder | Luna | Two cards that look the same, for one call (SA-696). |
+| Read only, Allow edits, Allow all tools | Luna | Each let through and declined what it should. The tab says which mode would allow a declined call. |
+| Stop during a reply, a command, a waiting card | Luna | Stopped each time, and the chat went on. The part of the reply already written is not in Copilot's log, so it goes from the page. |
+| Queue messages; change one, remove one | Luna | Worked. |
+| `@` menu | Luna | Worked. |
+| `/` menu and a repo's skill | Luna, Haiku | Offered before a tab's first turn only, and never runs in Chat here. Works in the terminal (SA-691). |
+| To-do list | Luna | The panel followed each step. Session details keeps the list. |
+| Subagents: one waited for, two in the background, one that asks to write | Luna | Worked. The card says a subagent asks. |
+| Copilot's `ask_user` tool | Luna | Not there in Chat here; Copilot says so. |
+| Continue in terminal between turns, and during a reply with Stop It Now | Luna | Worked. |
+| Back to chat here | Luna | The first message, if sent within 10 s, asks if the session is open elsewhere (SA-693). During a reply, the reply is lost (SA-694). |
+| Continue in New Session from a Claude Code session (synthetic) into Copilot CLI | Luna | Worked, with a typed model and Low. |
+| Continue from a Copilot CLI session to Claude Code, in a terminal and in Chat here | stand-in `claude` | The handoff arrives, but leaves out files changed with `apply_patch` (SA-692). |
+| Send into the same session in a terminal | Luna | Worked. The chat is ended first, after asking. |
+| Send with a model and effort, same session | `gpt-5.6-luna` at Low | Worked. |
+| Send to a new session with a handoff | Default (`gpt-6.1-sol`) | Started and read the handoff. The window was closed before it answered. |
+| Rename with an idle chat | Luna | Worked, and the next message kept the name. |
+| Close the tab during a reply | Luna | The reply finished in the log. |
+| Sidebar, search, Session details | all | `file:`, `skill:`, text and `source:` found the sessions. Files changed leaves out `apply_patch` files (SA-692), and those rows name no file (SA-697). |
+| Cost and tokens | all | Session details and the Overview matched Copilot's log. |
+
+**Why skills don't load.** The chat opens its sessions without `enableConfigDiscovery`, which the SDK's types give as `false`
+by default. Asked directly, the runtime then loaded no skills or custom agents but the built-in ones, from the repo or the
+user's home. With `enableConfigDiscovery: true` it loaded both, in a folder never marked as trusted. `AGENTS.md`, the user's
+own instructions and the user's MCP servers loaded either way. A repo's `.mcp.json` loaded neither way in that untrusted
+folder; a trusted one was not tried.
+
+**Not tried:** macOS and Linux; an npm install of Copilot CLI; a large repo or a long session (so no context
+compaction); a write or a command outside the folder; typing a model in the chat's own model picker; moving the terminal
+between panels; the sidebar's own Resume; End chat during a reply; hooks and plugins; the agent vault server; VS Code Chat as
+a target; New Chat here session from the message box; a real Claude Code session. Agent roles were checked in SA-676.
+Known gaps were left alone: Send now (SA-391), rewind (SA-392), the account's own model list (SA-393), editor context
+(SA-356) and images (SA-109).
