@@ -345,7 +345,7 @@ test('a Send now message with an image is logged as a block list and shows once,
   const now = Date.now();
   const shifted = IMG_LOG.map((x) => x.replace(/"timestamp":"([^"]+)"/g, (_, ts) => `"timestamp":"${new Date(now + Date.parse(ts) - base).toISOString()}"`)).join('\n') + '\n';
   l.addUser(FIRST, false);
-  l.addUser(ASKED, true, 1);
+  l.addUser(ASKED, true, [{ mediaType: 'image/png', data: 'AA==' }]);
   l.apply({ type: 'user', message: { role: 'user', content: FIRST }, uuid: '5e4d0021-0000-4000-8000-000000000001', isReplay: true });
   l.sendEarly(l.pieces[1].id, 1);
   l.forget(shifted);
@@ -540,15 +540,16 @@ test('a replay that is no sent message\'s text names no Send now message and no 
 
 test('messages with images that ran together have no line break after an image; one with no text counts only between two others', () => {
   const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } };
+  const sent = { mediaType: 'image/png', data: 'AA==' };
   const make = (...list) => {
     const l = new LiveChat();
-    list.forEach((t) => l.addUser(t, true, t ? 0 : 1));
+    list.forEach((t) => l.addUser(t, true, t ? [] : [sent]));
     l.pieces.slice().forEach((p, i) => l.sendEarly(p.id, list.length - i));
     return l;
   };
   // Real 2.1.354 shape: a message's blocks, then the next one's; only a text block at a message's end gets a line break.
   let l = new LiveChat();
-  [[SECOND, 1], [THIRD, 0], ['Last.', 1]].forEach(([t, n]) => l.addUser(t, true, n));
+  [[SECOND, [sent]], [THIRD, []], ['Last.', [sent]]].forEach(([t, images]) => l.addUser(t, true, images));
   l.pieces.slice().forEach((p, i) => l.sendEarly(p.id, 3 - i));
   l.apply(replay([{ type: 'text', text: SECOND }, image, { type: 'text', text: `${THIRD}\n` }, { type: 'text', text: 'Last.' }, image], 'u-1'));
   assert.deepEqual(l.pieces.map((p) => p.uuid), ['u-1', 'u-1', 'u-1']);
@@ -1182,6 +1183,36 @@ test('a Claude Code that refuses the hook events flag gets the message again, an
   await tick();
   assert.deepEqual(c.unsent, [FIRST]);
   resetHookEventsSupport();
+});
+
+test('a Claude Code that refuses the hook events flag as its chat is ended gives the message back, and nothing starts again', async () => {
+  resetHookEventsSupport();
+  const c = await waiting();
+  const done = c.chat.stopNow();
+  c.child.stderr.emit('data', "error: unknown option '--include-hook-events'\n");
+  await c.die();
+  await done;
+  assert.deepEqual([c.unsent, c.spawns.length], [[FIRST], 1]);
+  resetHookEventsSupport();
+});
+
+test('a Send now message whose own turn had begun is not given back when the log has it, though its replay never came', async () => {
+  for (const [name, log, back] of [
+    ['in the log', () => record(SECOND, 'u-second'), []],
+    ['not in the log', () => record(FIRST, 'u-first'), [SECOND]],
+    ['no log to read', undefined, [SECOND]],
+  ]) {
+    for (const [how, end] of [['it dies', (c) => c.child.emit('exit', 1, null)], ['the chat is ended', (c) => c.chat.stopNow()]]) {
+      const c = await running({ readLog: log }, [SECOND]);
+      c.child.say(INIT, replay(FIRST, 'u-first'));
+      c.chat.sendNow(bubble(c.chat, SECOND).id);
+      c.child.say(RESULT, INIT);
+      await end(c);
+      await tick();
+      assert.deepEqual(c.unsent, back, `${name}; ${how}`);
+      assert.equal(!!bubble(c.chat, SECOND), !back.length, `${name}; ${how}: in the box or in the chat, never both`);
+    }
+  }
 });
 
 test('a log read between a taken-in message\'s record and its replay leaves the one that waits to run next', async () => {

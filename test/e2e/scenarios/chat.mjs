@@ -4866,6 +4866,33 @@ const QUEUED_SCENARIOS = [
     },
   },
   {
+    // Stop It Now before Claude Code has printed anything about the message (SA-576): it never ran, so it comes back.
+    name: 'message-never-began-comes-back',
+    prompt: 'E2E a message that Claude Code never begins',
+    async run(ctx) {
+      const typed = 'Answer this, though it never begins a turn.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, typed);
+      const { pid } = await waitEvent(ctx.s, ctx.id, 'silent', undefined, 15_000);
+      await waitFor('the message to show in the chat', async () => (await liveText(ctx)).includes(typed), 5_000);
+      assert(/working…/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
+      assert((await composerText(ctx)) === '', 'the box still has the message');
+      await sidebarMenu(ctx, 'Resume Session');
+      const box = await modal(ctx, 'Claude is still replying');
+      await box.locator('.monaco-button', { hasText: 'Stop It Now' }).click();
+      await waitEvent(ctx.s, ctx.id, 'stdin-end', undefined, 5_000);
+      // It never exits by itself: the extension kills it once the 3 s it gets are over.
+      await waitFor('the silent process to be killed', () => pidGone(pid), 15_000);
+      await waitFor('the message to be back in the box', async () => (await composerText(ctx)) === typed, 10_000);
+      assert((await userBubbles(ctx, typed)) === 0, 'the message shows in the chat as well');
+      await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
+      await neverSent(ctx, typed);
+      assert((await composerText(ctx)) === typed, 'the message left the box again');
+      assert(!logText(ctx.s, ctx.id).includes(typed), 'the message is in the log');
+    },
+  },
+  {
     // A message that a turn of Claude Code's own takes in at a tool result (SA-534): logged only as a queued command.
     name: 'message-taken-in-by-own-turn-shows-once',
     prompt: 'E2E a turn of Claude Code itself takes a message in',

@@ -154,7 +154,7 @@ test('a prompt logged before its replay leaves the pending part at that log read
   assert.equal(live.pieces.find((p) => p.kind === 'user').uuid, undefined);
   // The queued one, once sent, is matched by its own record; a text with images matches its text blocks.
   live.markSent();
-  live.addUser('look', false, 1);
+  live.addUser('look', false, [IMAGE]);
   const later = Date.now() + 40;
   assert.equal(live.forget([rec('u-next', 'next one', later), rec('u-img', [{ type: 'text', text: 'look' }, { type: 'image', source: {} }], later + 1)].join('\n')), true);
   assert.deepEqual(live.pieces.filter((p) => p.kind === 'user'), []);
@@ -982,11 +982,13 @@ test('window close: a running turn gets a grace period, then the interrupt; a pr
   assert.equal(stuck.killed, true);
   assert.ok(Date.now() - started < 5000);
   assert.ok(c.logs.some((l) => /No exit reported after the kill/.test(l)));
-  // Its exit, reported after all, is only logged: nothing shows in the closed tab, nothing comes back.
+  // The message it never began came back as the chat let go of it.
+  assert.deepEqual(c.unsent, ['hi']);
+  // Its exit, reported after all, is only logged: nothing shows in the closed tab, nothing more comes back.
   stuck.emit('exit', null, 'SIGTERM');
   await tick();
   assert.ok(!c.chat.live.pieces.some((p) => p.kind === 'notice'));
-  assert.deepEqual(c.unsent, []);
+  assert.deepEqual(c.unsent, ['hi']);
   assert.ok(c.logs.some((l) => /Exited after the chat let go of it/.test(l)));
 });
 
@@ -4529,7 +4531,9 @@ test('End chat now while refused settings stop the turn gives a message never ta
   }
 });
 
-test('a Send now message that refused settings stopped is given back when neither a replay nor the log has it', async () => {
+test('a Send now message that refused settings stopped is given back when neither a replay nor the log has it', async (t) => {
+  // The wait for its turn is moved by hand, so a slow machine can't end it early (SA-661).
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const record = JSON.stringify({ type: 'user', message: { role: 'user', content: 'two' }, uuid: 'u-2', timestamp: new Date().toISOString() });
   const run = async ({ readLog, say = [], refuse = true }) => {
     const made = workerChat({ readLog, earlyTurnWaitMs: 20 });
@@ -4545,7 +4549,9 @@ test('a Send now message that refused settings stopped is given back when neithe
     assert.deepEqual([chat.status.busy, made.unsent], [true, []], 'Claude Code may still run it');
     child.say(turnInit(), ...say, stoppedResult());
     assert.equal(interrupts(child), refuse ? 3 : 0, 'its turn is stopped as well');
-    await new Promise((r) => setTimeout(r, 60));
+    t.mock.timers.tick(19);
+    assert.deepEqual(made.unsent, [], 'not before the wait is over');
+    t.mock.timers.tick(1);
     assert.equal(chat.status.busy, false);
     assert.deepEqual(child.users(), ['one', 'two'], 'never sent twice');
     return made;
@@ -4572,4 +4578,306 @@ test("a message still waiting behind a turn of Claude Code's own that refused se
   await new Promise((r) => setTimeout(r, 60));
   assert.deepEqual([chat.status.busy, unsent], [false, ['one']]);
   assert.equal(chat.live.pieces.filter((p) => p.kind === 'user').length, 0);
+});
+
+// ---------- a message that never began comes back (SA-576, SA-653) ----------
+
+const TASK_NOTE = { type: 'user', message: { role: 'user', content: '<task-notification>done</task-notification>' }, uuid: 'n-1', isReplay: true, isSynthetic: true, origin: { kind: 'task-notification' } };
+/** The log's record of a prompt with this text, logged now. */
+const promptRecord = (text) => JSON.stringify({ type: 'user', message: { role: 'user', content: text }, uuid: 'u-1', timestamp: new Date().toISOString() });
+const reply = (id, response = {}) => ({ type: 'control_response', response: { subtype: 'success', request_id: id, response } });
+/** Claude Code's replies to the requests of this kind it was sent. */
+const repliesTo = (child, subtype) => child.controls().filter((c) => c.request?.subtype === subtype).map((c) => reply(c.request_id));
+const hookLines = (event) => ['hook_started', 'hook_response'].map((subtype) => ({ type: 'system', subtype, hook_id: 'h-1', hook_name: event, hook_event: event, output: '', stdout: '', stderr: '', exit_code: 0, outcome: 'success', uuid: `h-${subtype}` }));
+
+/** How the process ends: by itself, or with the chat, which the process then exits from or is killed for. */
+const ENDINGS = {
+  'it dies': async (chat, child) => void child.emit('exit', 1, null),
+  'Stop It Now': (chat) => chat.stopNow(),
+  'End chat': async (chat, child) => {
+    const done = chat.end();
+    child.emit('exit', 0, null);
+    await done;
+  },
+  'Stop It Now, and it has to be killed': (chat, child) => {
+    child.exitOnEnd = false;
+    return chat.stopNow(1);
+  },
+};
+
+test('a message that Claude Code never began is back in the box once, whatever was printed before and however the process ends', async () => {
+  // What is printed after the message is written, and whether it comes back: with a log that lacks it, with none to read
+  // (a new session), and the same two for one that starts with `/`.
+  const always = [true, true, true, true];
+  const never = [false, false, false, false];
+  const rows = [
+    ['nothing', () => [], always],
+    ['the replies to initialize and get_settings', (child) => [...repliesTo(child, 'initialize'), withRequestId(settingsReplies.good, settingsRequests(child)[0].request_id)], always],
+    ['the reply to Stop', (child, chat) => (chat.interrupt(), repliesTo(child, 'interrupt')), always],
+    ['the reply to remote_control', (child, chat) => (chat.setRemoteControl(true), repliesTo(child, 'remote_control')), always],
+    ['a SessionStart hook', () => hookLines('SessionStart'), always],
+    ['a UserPromptSubmit hook', () => hookLines('UserPromptSubmit'), always],
+    ['commands_changed', () => [{ type: 'system', subtype: 'commands_changed', commands: [] }], always],
+    ['a line that is not JSON', () => ['a stray line'], always],
+    ["a background subagent's line", () => [{ type: 'assistant', parent_tool_use_id: 'toolu_1', message: { id: 'm-1', content: [] } }], always],
+    // `init` opens a turn, but not always this message's.
+    ["init, with nothing that says whose turn it is", () => [turnInit()], [true, false, false, false]],
+    ["the init and replay of Claude Code's own turn", () => [turnInit(), TASK_NOTE], always],
+    ['its init and replay', (child, chat, text) => [turnInit(), replayed(text, 'u-1')], never],
+    ['its init and a stopped result', () => [turnInit(), stoppedResult()], never],
+  ];
+  for (const [printed, lines, back] of rows) {
+    for (const [i, [text, readLog]] of [['one', () => ''], ['one', undefined], ['/review it', () => ''], ['/review it', undefined]].entries()) {
+      for (const [how, end] of Object.entries(ENDINGS)) {
+        const name = `${printed}; "${text}", ${readLog ? 'a log' : 'no log'}; ${how}`;
+        const { chat, spawns, unsent } = workerChat({ readLog, ...(readLog ? {} : { sessionId: undefined }) });
+        chat.send(text);
+        await tick();
+        const { child } = spawns[0];
+        child.say(...lines(child, chat, text));
+        await end(chat, child);
+        assert.deepEqual(unsent, back[i] ? [text] : [], name);
+        assert.equal(chat.live.pieces.some((p) => p.kind === 'user' && p.text === text), !back[i], `${name}: in the box or in the chat, never both`);
+        assert.equal(chat.status.busy, false, name);
+        assert.deepEqual([spawns.length, child.users()], [1, [text]], `${name}: never sent again`);
+        child.emit('exit', 1, null);
+        assert.equal(unsent.length, back[i] ? 1 : 0, `${name}: once`);
+      }
+    }
+  }
+});
+
+test("replies to what the chat asked as the turn before ended are no sign that the next message began", async () => {
+  for (const [name, overrides, text] of [
+    ['a new session, no log to read', { sessionId: undefined }, 'two'],
+    ['a command, no log', {}, '/review it'],
+    ['a command, with a log', { readLog: () => '' }, '/review it'],
+  ]) {
+    for (const subtype of ['get_usage', 'set_model', 'apply_flag_settings']) {
+      const { chat, spawns, unsent } = makeChat({ onLimits: () => undefined, ...overrides });
+      chat.send('one');
+      await tick();
+      const { child } = spawns[0];
+      child.say(turnInit(), replayed('one', 'u-0'));
+      chat.setModel('sonnet');
+      chat.setEffort('high');
+      chat.send(text);
+      child.say(result());
+      await tick();
+      assert.deepEqual(child.users(), ['one', text]);
+      const replies = repliesTo(child, subtype);
+      assert.equal(replies.length, 1, subtype);
+      child.say(...replies);
+      child.emit('exit', 1, null);
+      assert.deepEqual(unsent, [text], `${name}, ${subtype}`);
+    }
+  }
+});
+
+test('a message that the log has is never given back, also when the process printed nothing', async () => {
+  for (const text of ['one', '/review it']) {
+    for (const [how, end] of Object.entries(ENDINGS)) {
+      let log = '';
+      const { chat, spawns, unsent } = makeChat({ readLog: () => log });
+      chat.send(text);
+      await tick();
+      // Claude Code ran it after stdin had closed, say, and what it printed was never read.
+      log = promptRecord(text);
+      await end(chat, spawns[0].child);
+      assert.deepEqual(unsent, [], `${text}; ${how}`);
+      chat.live.forget(log);
+      assert.equal(chat.live.pieces.filter((p) => p.kind === 'user').length, 0, `${text}; ${how}: only the log shows it`);
+    }
+  }
+  // The turn it begins between End chat and the exit counts as well.
+  const { chat, spawns, unsent } = makeChat();
+  chat.send('one');
+  await tick();
+  const done = chat.stopNow();
+  spawns[0].child.say(turnInit());
+  await done;
+  assert.deepEqual(unsent, []);
+});
+
+const IMAGE = { mediaType: 'image/png', data: 'iVBORw0KGgo=' };
+const OTHER_IMAGE = { mediaType: 'image/png', data: 'iVBORw0KGgoB' };
+const blocksOf = (...images) => images.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mediaType, data: i.data } }));
+/** The log's record of a prompt that is an image alone, logged now. */
+const imageRecord = (extra = {}, content = blocksOf(IMAGE)) =>
+  JSON.stringify({ type: 'user', message: { role: 'user', content }, uuid: 'u-1', timestamp: new Date().toISOString(), ...extra });
+const queuedImage = (prompt = blocksOf(IMAGE), uuid = 'u-1') =>
+  JSON.stringify({ type: 'attachment', attachment: { type: 'queued_command', prompt, source_uuid: uuid, commandMode: 'prompt' }, uuid: 'a-1', timestamp: new Date().toISOString() });
+/** A chat whose images given back are kept, and the texts of the messages they went with. */
+function imageChat(overrides) {
+  const back = [];
+  return { ...makeChat({ onUnsent: (texts, images) => back.push({ texts, images }), ...overrides }), back };
+}
+
+test('an image sent with no text is not given back when the log has its record, and is when the log has none', async () => {
+  const has = {
+    'its prompt': () => imageRecord(),
+    'its prompt, sent with an open file': () => imageRecord({}, [{ type: 'text', text: '<ide_opened_file>The user opened the file /work/demo/a.ts in the IDE.</ide_opened_file>' }, ...blocksOf(IMAGE)]),
+    'its queued command': () => queuedImage(),
+    "its prompt after another image's": () => [imageRecord({ uuid: 'u-0' }, blocksOf(OTHER_IMAGE)), imageRecord()].join('\n'),
+  };
+  const lacks = {
+    nothing: () => '',
+    "another image's prompt": () => imageRecord({}, blocksOf(OTHER_IMAGE)),
+    "another image's queued command": () => queuedImage(blocksOf(OTHER_IMAGE)),
+    'a prompt with one image more': () => imageRecord({}, blocksOf(IMAGE, OTHER_IMAGE)),
+    'a prompt whose image is not in the record': () => imageRecord({}, [{ type: 'image', source: { type: 'file', file_id: 'f-1' } }]),
+    'an image with a text': () => imageRecord({}, [{ type: 'text', text: 'look' }, ...blocksOf(IMAGE)]),
+    'a prompt with neither': () => imageRecord({}, []),
+    'a queued command with neither': () => queuedImage([]),
+    'the same image from before it was sent': (sentAt) => imageRecord({ timestamp: new Date(sentAt - 1).toISOString() }),
+    "Claude Code's own message": () => imageRecord({ origin: { kind: 'peer' } }),
+    'a note of Claude Code': () => imageRecord({ isMeta: true }),
+    "a tool's result": () => imageRecord({}, [{ type: 'tool_result', tool_use_id: 'toolu_1', content: blocksOf(IMAGE) }, ...blocksOf(IMAGE)]),
+  };
+  for (const [records, comesBack] of [[has, false], [lacks, true]]) {
+    for (const [what, record] of Object.entries(records)) {
+      for (const [printed, lines] of [['nothing', []], ['a hook', hookLines('UserPromptSubmit')]]) {
+        for (const [how, end] of Object.entries(ENDINGS)) {
+          const name = `the log has ${what}; printed: ${printed}; ${how}`;
+          let log = '';
+          const { chat, spawns, back } = imageChat({ readLog: () => log });
+          chat.send('', [IMAGE]);
+          await tick();
+          log = record(chat.live.pieces.find((p) => p.kind === 'user').sentAt);
+          const { child } = spawns[0];
+          child.say(...lines);
+          await end(chat, child);
+          child.emit('exit', 1, null);
+          assert.deepEqual(back, comesBack ? [{ texts: [''], images: [IMAGE] }] : [], name);
+          chat.live.forget(log);
+          assert.equal(chat.live.pieces.filter((p) => p.kind === 'user').length, 0, `${name}: in the box or in the log, never in the chat as well`);
+        }
+      }
+    }
+  }
+});
+
+test('images sent with no text are known by all of them, in their order', async () => {
+  for (const [logged, comesBack] of [[[IMAGE, OTHER_IMAGE], false], [[OTHER_IMAGE, IMAGE], true], [[IMAGE], true], [[OTHER_IMAGE], true]]) {
+    let log = '';
+    const { chat, spawns, back } = imageChat({ readLog: () => log });
+    chat.send('', [IMAGE, OTHER_IMAGE]);
+    await tick();
+    log = imageRecord({}, blocksOf(...logged));
+    spawns[0].child.emit('exit', 1, null);
+    assert.deepEqual(back, comesBack ? [{ texts: [''], images: [IMAGE, OTHER_IMAGE] }] : []);
+  }
+});
+
+test('one record of an image alone never counts for two messages', async () => {
+  const own = (uuid) => imageRecord({ uuid });
+  // The first ran, and its replay named its record. The same image, sent again, has one of its own or has not.
+  for (const [log, comesBack] of [[() => own('u-1'), true], [() => [own('u-1'), own('u-2')].join('\n'), false]]) {
+    let text = '';
+    const { chat, spawns, back } = imageChat({ readLog: () => text });
+    chat.send('', [IMAGE]);
+    await tick();
+    const { child } = spawns[0];
+    child.say(turnInit(), replayed(blocksOf(IMAGE), 'u-1'), result());
+    chat.send('', [IMAGE]);
+    await tick();
+    assert.equal(child.users().length, 2);
+    text = log();
+    await chat.stopNow();
+    assert.deepEqual(back, comesBack ? [{ texts: [''], images: [IMAGE] }] : []);
+  }
+  // Neither has a replay, and the second was sent with Send now: the one record is the first's.
+  for (const [log, comesBack] of [[() => own('u-1'), true], [() => [own('u-1'), queuedImage(undefined, 'u-2')].join('\n'), false]]) {
+    let text = '';
+    const { chat, spawns, back } = imageChat({ readLog: () => text });
+    chat.send('', [IMAGE]);
+    chat.send('', [IMAGE]);
+    await tick();
+    chat.sendNow(chat.live.pieces.find((p) => p.kind === 'user' && p.queued).id);
+    assert.equal(spawns[0].child.users().length, 2);
+    text = log();
+    spawns[0].child.emit('exit', 1, null);
+    assert.deepEqual(back, comesBack ? [{ texts: [''], images: [IMAGE] }] : []);
+  }
+});
+
+test('of two images sent with no text, the one that never ran comes back, whichever the log has', async (t) => {
+  // The second was sent with Send now, and neither has a replay.
+  for (const [record, lost] of [
+    [() => imageRecord(), OTHER_IMAGE],
+    [() => imageRecord({}, blocksOf(OTHER_IMAGE)), IMAGE],
+    [() => queuedImage(blocksOf(OTHER_IMAGE)), IMAGE],
+  ]) {
+    let log = '';
+    const { chat, spawns, back } = imageChat({ readLog: () => log });
+    chat.send('', [IMAGE]);
+    chat.send('', [OTHER_IMAGE]);
+    await tick();
+    chat.sendNow(chat.live.pieces.find((p) => p.kind === 'user' && p.queued).id);
+    log = record();
+    spawns[0].child.emit('exit', 1, null);
+    assert.deepEqual(back, [{ texts: [''], images: [lost] }]);
+  }
+
+  // The first one's replay named a uuid the log lacks (SA-195), and its record came after the second was sent, also when
+  // that is the same image.
+  let log = '';
+  for (const second of [OTHER_IMAGE, IMAGE]) {
+    log = '';
+    const { chat, spawns, back } = imageChat({ readLog: () => log });
+    chat.send('', [IMAGE]);
+    await tick();
+    spawns[0].child.say(turnInit(), replayed(blocksOf(IMAGE), 'u-elsewhere'));
+    chat.send('', [second]);
+    chat.sendNow(chat.live.pieces.find((p) => p.kind === 'user' && p.queued).id);
+    log = imageRecord();
+    spawns[0].child.emit('exit', 1, null);
+    assert.deepEqual(back, [{ texts: [''], images: [second] }]);
+  }
+
+  // The first was sent with Send now and taken as answered after the wait, and is logged only after the second was sent.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  log = '';
+  const settled = imageChat({ readLog: () => log, earlyTurnWaitMs: 20 });
+  settled.chat.send('one');
+  await tick();
+  const { child } = settled.spawns[0];
+  child.say(turnInit(), replayed('one', 'u-0'));
+  settled.chat.send('', [IMAGE]);
+  settled.chat.sendNow(settled.chat.live.pieces.find((p) => p.kind === 'user' && p.queued).id);
+  child.say(result());
+  t.mock.timers.tick(20);
+  await tick();
+  assert.equal(settled.chat.status.busy, false, 'taken as answered');
+  settled.chat.send('', [OTHER_IMAGE]);
+  await tick();
+  assert.equal(child.users().length, 3);
+  log = imageRecord();
+  child.emit('exit', 1, null);
+  assert.deepEqual(settled.back, [{ texts: [''], images: [OTHER_IMAGE] }]);
+});
+
+test('an image that Claude Code scaled down is known by its replay', () => {
+  const live = new LiveChat();
+  live.addUser('', false, [IMAGE]);
+  const scaled = blocksOf({ mediaType: 'image/jpeg', data: '/9j/4AAQ' });
+  // The log has the scaled copy: before the replay nothing says that it is this message's, so it shows twice (SA-684).
+  live.forget(imageRecord({ uuid: 'u-log' }, scaled));
+  assert.equal(live.pieces.length, 1);
+  // The replay has it too, so the record is found also when the uuid it names is not the log's (SA-195).
+  live.apply(replayed(scaled, 'u-elsewhere'));
+  live.forget(imageRecord({ uuid: 'u-log' }, scaled));
+  assert.deepEqual(live.pieces, []);
+});
+
+test('a message for a subagent that never began goes back to its run, never to the box', async () => {
+  for (const [how, why] of [['it dies', 'exit'], ['Stop It Now', 'end']]) {
+    const relays = [];
+    const { chat, spawns, unsent } = makeChat({ onRelayUnsent: (r) => relays.push(...r) });
+    chat.sendToSubagent('agent-1', 'demo', 'to the run');
+    await tick();
+    spawns[0].child.say(...hookLines('SessionStart'));
+    await ENDINGS[how](chat, spawns[0].child);
+    assert.deepEqual([unsent, relays], [[], [{ agentId: 'agent-1', text: 'to the run', why }]], how);
+  }
 });
