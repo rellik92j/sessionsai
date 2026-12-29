@@ -10,6 +10,7 @@ const {
   defaultsProbe,
   stopStandInsAndRemove,
   waitFor,
+  wholeLines,
   deactivateBundle,
   writeSession,
   activateWithSidebar,
@@ -889,10 +890,7 @@ setInterval(() => {}, 1000);
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
     const panel = state.panels[0];
     const posted = (type) => state.panelPosts.filter((m) => m.type === type);
-    const stdin = (n) => {
-      const file = path.join(root, `stdin-${spawned[n].child.pid}.log`);
-      return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
-    };
+    const stdin = (n) => wholeLines(path.join(root, `stdin-${spawned[n].child.pid}.log`)).map((l) => JSON.parse(l));
     const effortSets = (n) => stdin(n).filter((m) => m.request?.subtype === 'apply_flag_settings');
 
     await panel.onMessage({ command: 'chatSend', text: 'hello' });
@@ -1038,8 +1036,7 @@ setInterval(() => {}, 1000);
     const effortOf = (args) => (args.includes('--effort') ? args[args.lastIndexOf('--effort') + 1] : undefined);
     const users = (n) => {
       const file = path.join(root, `stdin-${spawned[n].child.pid}.log`);
-      const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean) : [];
-      return lines.map((l) => JSON.parse(l)).filter((m) => m.type === 'user').map((m) => m.message.content);
+      return wholeLines(file).map((l) => JSON.parse(l)).filter((m) => m.type === 'user').map((m) => m.message.content);
     };
     await body({
       state,
