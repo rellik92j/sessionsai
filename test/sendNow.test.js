@@ -1184,6 +1184,36 @@ test('a Claude Code that refuses the hook events flag gets the message again, an
   resetHookEventsSupport();
 });
 
+test('a Claude Code that refuses the hook events flag as its chat is ended gives the message back, and nothing starts again', async () => {
+  resetHookEventsSupport();
+  const c = await waiting();
+  const done = c.chat.stopNow();
+  c.child.stderr.emit('data', "error: unknown option '--include-hook-events'\n");
+  await c.die();
+  await done;
+  assert.deepEqual([c.unsent, c.spawns.length], [[FIRST], 1]);
+  resetHookEventsSupport();
+});
+
+test('a Send now message whose own turn had begun is not given back when the log has it, though its replay never came', async () => {
+  for (const [name, log, back] of [
+    ['in the log', () => record(SECOND, 'u-second'), []],
+    ['not in the log', () => record(FIRST, 'u-first'), [SECOND]],
+    ['no log to read', undefined, [SECOND]],
+  ]) {
+    for (const [how, end] of [['it dies', (c) => c.child.emit('exit', 1, null)], ['the chat is ended', (c) => c.chat.stopNow()]]) {
+      const c = await running({ readLog: log }, [SECOND]);
+      c.child.say(INIT, replay(FIRST, 'u-first'));
+      c.chat.sendNow(bubble(c.chat, SECOND).id);
+      c.child.say(RESULT, INIT);
+      await end(c);
+      await tick();
+      assert.deepEqual(c.unsent, back, `${name}; ${how}`);
+      assert.equal(!!bubble(c.chat, SECOND), !back.length, `${name}; ${how}: in the box or in the chat, never both`);
+    }
+  }
+});
+
 test('a log read between a taken-in message\'s record and its replay leaves the one that waits to run next', async () => {
   const c = await waiting(FIRST, [SECOND, THIRD]);
   c.child.say(INIT, NOTE);

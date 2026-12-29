@@ -982,11 +982,13 @@ test('window close: a running turn gets a grace period, then the interrupt; a pr
   assert.equal(stuck.killed, true);
   assert.ok(Date.now() - started < 5000);
   assert.ok(c.logs.some((l) => /No exit reported after the kill/.test(l)));
-  // Its exit, reported after all, is only logged: nothing shows in the closed tab, nothing comes back.
+  // The message it never began came back as the chat let go of it.
+  assert.deepEqual(c.unsent, ['hi']);
+  // Its exit, reported after all, is only logged: nothing shows in the closed tab, nothing more comes back.
   stuck.emit('exit', null, 'SIGTERM');
   await tick();
   assert.ok(!c.chat.live.pieces.some((p) => p.kind === 'notice'));
-  assert.deepEqual(c.unsent, []);
+  assert.deepEqual(c.unsent, ['hi']);
   assert.ok(c.logs.some((l) => /Exited after the chat let go of it/.test(l)));
 });
 
@@ -4572,4 +4574,135 @@ test("a message still waiting behind a turn of Claude Code's own that refused se
   await new Promise((r) => setTimeout(r, 60));
   assert.deepEqual([chat.status.busy, unsent], [false, ['one']]);
   assert.equal(chat.live.pieces.filter((p) => p.kind === 'user').length, 0);
+});
+
+// ---------- a message that never began comes back (SA-576, SA-653) ----------
+
+const TASK_NOTE = { type: 'user', message: { role: 'user', content: '<task-notification>done</task-notification>' }, uuid: 'n-1', isReplay: true, isSynthetic: true, origin: { kind: 'task-notification' } };
+/** The log's record of a prompt with this text, logged now. */
+const promptRecord = (text) => JSON.stringify({ type: 'user', message: { role: 'user', content: text }, uuid: 'u-1', timestamp: new Date().toISOString() });
+const reply = (id, response = {}) => ({ type: 'control_response', response: { subtype: 'success', request_id: id, response } });
+/** Claude Code's replies to the requests of this kind it was sent. */
+const repliesTo = (child, subtype) => child.controls().filter((c) => c.request?.subtype === subtype).map((c) => reply(c.request_id));
+const hookLines = (event) => ['hook_started', 'hook_response'].map((subtype) => ({ type: 'system', subtype, hook_id: 'h-1', hook_name: event, hook_event: event, output: '', stdout: '', stderr: '', exit_code: 0, outcome: 'success', uuid: `h-${subtype}` }));
+
+/** How the process ends: by itself, or with the chat, which the process then exits from or is killed for. */
+const ENDINGS = {
+  'it dies': async (chat, child) => void child.emit('exit', 1, null),
+  'Stop It Now': (chat) => chat.stopNow(),
+  'End chat': async (chat, child) => {
+    const done = chat.end();
+    child.emit('exit', 0, null);
+    await done;
+  },
+  'Stop It Now, and it has to be killed': (chat, child) => {
+    child.exitOnEnd = false;
+    return chat.stopNow(1);
+  },
+};
+
+test('a message that Claude Code never began is back in the box once, whatever was printed before and however the process ends', async () => {
+  // What is printed after the message is written, and whether it comes back: with a log that lacks it, with none to read
+  // (a new session), and the same two for one that starts with `/`.
+  const always = [true, true, true, true];
+  const never = [false, false, false, false];
+  const rows = [
+    ['nothing', () => [], always],
+    ['the replies to initialize and get_settings', (child) => [...repliesTo(child, 'initialize'), withRequestId(settingsReplies.good, settingsRequests(child)[0].request_id)], always],
+    ['the reply to Stop', (child, chat) => (chat.interrupt(), repliesTo(child, 'interrupt')), always],
+    ['the reply to remote_control', (child, chat) => (chat.setRemoteControl(true), repliesTo(child, 'remote_control')), always],
+    ['a SessionStart hook', () => hookLines('SessionStart'), always],
+    ['a UserPromptSubmit hook', () => hookLines('UserPromptSubmit'), always],
+    ['commands_changed', () => [{ type: 'system', subtype: 'commands_changed', commands: [] }], always],
+    ['a line that is not JSON', () => ['a stray line'], always],
+    ["a background subagent's line", () => [{ type: 'assistant', parent_tool_use_id: 'toolu_1', message: { id: 'm-1', content: [] } }], always],
+    // `init` opens a turn, but not always this message's.
+    ["init, with nothing that says whose turn it is", () => [turnInit()], [true, false, false, false]],
+    ["the init and replay of Claude Code's own turn", () => [turnInit(), TASK_NOTE], always],
+    ['its init and replay', (child, chat, text) => [turnInit(), replayed(text, 'u-1')], never],
+    ['its init and a stopped result', () => [turnInit(), stoppedResult()], never],
+  ];
+  for (const [printed, lines, back] of rows) {
+    for (const [i, [text, readLog]] of [['one', () => ''], ['one', undefined], ['/review it', () => ''], ['/review it', undefined]].entries()) {
+      for (const [how, end] of Object.entries(ENDINGS)) {
+        const name = `${printed}; "${text}", ${readLog ? 'a log' : 'no log'}; ${how}`;
+        const { chat, spawns, unsent } = workerChat({ readLog, ...(readLog ? {} : { sessionId: undefined }) });
+        chat.send(text);
+        await tick();
+        const { child } = spawns[0];
+        child.say(...lines(child, chat, text));
+        await end(chat, child);
+        assert.deepEqual(unsent, back[i] ? [text] : [], name);
+        assert.equal(chat.live.pieces.some((p) => p.kind === 'user' && p.text === text), !back[i], `${name}: in the box or in the chat, never both`);
+        assert.equal(chat.status.busy, false, name);
+        assert.deepEqual([spawns.length, child.users()], [1, [text]], `${name}: never sent again`);
+        child.emit('exit', 1, null);
+        assert.equal(unsent.length, back[i] ? 1 : 0, `${name}: once`);
+      }
+    }
+  }
+});
+
+test("replies to what the chat asked as the turn before ended are no sign that the next message began", async () => {
+  for (const [name, overrides, text] of [
+    ['a new session, no log to read', { sessionId: undefined }, 'two'],
+    ['a command, no log', {}, '/review it'],
+    ['a command, with a log', { readLog: () => '' }, '/review it'],
+  ]) {
+    for (const subtype of ['get_usage', 'set_model', 'apply_flag_settings']) {
+      const { chat, spawns, unsent } = makeChat({ onLimits: () => undefined, ...overrides });
+      chat.send('one');
+      await tick();
+      const { child } = spawns[0];
+      child.say(turnInit(), replayed('one', 'u-0'));
+      chat.setModel('sonnet');
+      chat.setEffort('high');
+      chat.send(text);
+      child.say(result());
+      await tick();
+      assert.deepEqual(child.users(), ['one', text]);
+      const replies = repliesTo(child, subtype);
+      assert.equal(replies.length, 1, subtype);
+      child.say(...replies);
+      child.emit('exit', 1, null);
+      assert.deepEqual(unsent, [text], `${name}, ${subtype}`);
+    }
+  }
+});
+
+test('a message that the log has is never given back, also when the process printed nothing', async () => {
+  for (const text of ['one', '/review it']) {
+    for (const [how, end] of Object.entries(ENDINGS)) {
+      let log = '';
+      const { chat, spawns, unsent } = makeChat({ readLog: () => log });
+      chat.send(text);
+      await tick();
+      // Claude Code ran it after stdin had closed, say, and what it printed was never read.
+      log = promptRecord(text);
+      await end(chat, spawns[0].child);
+      assert.deepEqual(unsent, [], `${text}; ${how}`);
+      chat.live.forget(log);
+      assert.equal(chat.live.pieces.filter((p) => p.kind === 'user').length, 0, `${text}; ${how}: only the log shows it`);
+    }
+  }
+  // The turn it begins between End chat and the exit counts as well.
+  const { chat, spawns, unsent } = makeChat();
+  chat.send('one');
+  await tick();
+  const done = chat.stopNow();
+  spawns[0].child.say(turnInit());
+  await done;
+  assert.deepEqual(unsent, []);
+});
+
+test('a message for a subagent that never began goes back to its run, never to the box', async () => {
+  for (const [how, why] of [['it dies', 'exit'], ['Stop It Now', 'end']]) {
+    const relays = [];
+    const { chat, spawns, unsent } = makeChat({ onRelayUnsent: (r) => relays.push(...r) });
+    chat.sendToSubagent('agent-1', 'demo', 'to the run');
+    await tick();
+    spawns[0].child.say(...hookLines('SessionStart'));
+    await ENDINGS[how](chat, spawns[0].child);
+    assert.deepEqual([unsent, relays], [[], [{ agentId: 'agent-1', text: 'to the run', why }]], how);
+  }
 });

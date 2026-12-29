@@ -61,7 +61,7 @@ once, so the next queued message's replay cannot land on it (SA-143); a late rep
 bubble to the `queued_command` attachment by its `source_uuid` (`claimLogged`, `forget`), so the prompt shows once.
 That goes for every sent bubble, not only one sent with Send now (SA-534, section 1a).
 Stop gives back the messages still queued but not a sent one, which runs next. A process that exits before taking it
-in hands it back to the box.
+in hands it back to the box, unless the log has it: its turn may have begun before its replay came.
 
 `--replay-user-messages` echoes each user line back on stdout with `"isReplay":true` and the `uuid` the CLI gave it
 in the session log. The echo comes late, just before the first assistant message, so show the user's bubble
@@ -142,9 +142,9 @@ message typed with that name and those arguments (a plugin's skill may be typed 
 other text for the first messages, in the order written, whose texts make up all of it. They all get the replay's
 `uuid`. A log read before the replay matches a record the same way, a command's by its tags too. A text that matches
 nothing is taken for the message sent the ordinary way, never for one sent with Send now. When the process dies, the
-chat gives back each message sent with Send now that no replay or record has named. That can include one that ran but
-has no replay, such as `/context`. A message sent the ordinary way comes back too when it never ran, because it waited
-behind a turn of Claude Code's own (section 1a).
+chat gives back each message sent with Send now that no replay or record has named. That can include one that ran with
+no replay, such as `/context`, when the log does not have its record yet. A message sent the ordinary way comes back too
+when it never ran: no turn had begun since it was written, or it waited behind a turn of Claude Code's own (section 1a).
 
 So a line written mid-turn reaches Claude at the next tool-result boundary inside the turn if there is one, and
 after the `result` otherwise. Writing a queued message early would get it to Claude sooner during tool work. Once it
@@ -211,12 +211,13 @@ run an `init` and a `result` with nothing between them followed.
 - A `result` with no replay at all can be a local command's, so the chat's own, or a task notification's turn's. The
   chat then reads the end of the log too: the turn is Claude Code's own when the log has that turn's prompt and no record
   of the message. With neither there yet, or no log to read, the turn is the chat's.
-- When the process dies, or End chat now ends it, a message still waiting behind such a turn comes back to the box
-  (`takeBackWaiting`, SA-533). A record of it in the log, a `user` or a `queued_command` one, means that it was taken in,
-  and it stays out of the box. Otherwise the turn's replays tell, or the turn that has just ended. Where they don't, the
-  log does: no record of the message means it never ran. For a message that starts with `/`, the log must also have the
-  prompt of Claude Code's own turn, since `/context` is logged late. An image sent with no text is only judged by the
-  replays.
+- When the process dies, or the chat is ended, a message that never ran comes back to the box (`takeBackWaiting`, SA-533).
+  A record of it in the log, a `user` or a `queued_command` one, means that it was taken in, and it stays out of the box.
+  Otherwise, a process that has begun no turn since the message was written never got to it (below, SA-576). If one has
+  begun, it can be such a turn, with the message behind it: its replays tell, or the turn that has just ended. Where they
+  don't, the log does: no record of the message means it never ran. For a message that starts with `/`, the log must also
+  have the prompt of Claude Code's own turn, since `/context` is logged late. An image sent with no text is never looked
+  for in the log.
 - When such a turn has a tool call, it can take in, at the tool result, a message sent the ordinary way. The log then
   has the message only as a `queued_command`, as for Send now (section 1). Its bubble goes at the first log read after
   its replay that has that record by its `source_uuid` (`inLog`, SA-534). It is never matched by text, since the record
@@ -253,6 +254,26 @@ run an `init` and a `result` with nothing between them followed.
   at a quick turn's `result` may find neither its prompt nor anything else of it.
 - **`/context` does leave a record,** `<command-name>/context</command-name>` and then its message and args tags, with no
   replay. Its `result` comes about 2 ms after its `init`, before that record is in the file.
+
+**What says that a turn has begun (SA-576, SA-653).** Only a line of a turn does (`beginsTurn` in `src/claudeChat.ts`): its
+`init`, which opens every turn (section 2), or an `assistant`, `user`, `result` or `stream_event` line with no
+`parent_tool_use_id`. The replies to the chat's own requests (`initialize`, `get_settings`, `interrupt`, `remote_control`,
+`get_usage`, `set_model`, `apply_flag_settings`), hook events, `commands_changed` and lines that are not JSON can all come
+before Claude Code gets to the message, so a process that dies after only those gives it back. The chat decides at the
+exit, not when it is ended, since Claude Code still runs what it has read after stdin closes. These cases can't be told
+apart for certain:
+
+| When the process is gone | What the chat does |
+|---|---|
+| No `init` since the message, and no log to read (a new session's tab has none before its first `init`) | Gives it back |
+| `init`, and a log with no record of the message | Gives it back: the session doesn't have it |
+| `init`, no replay, and no log to read, or a message that starts with `/` and no prompt of Claude Code's own turn in the log | Takes it to have run |
+| `init` was printed, but the chat had not read it when the exit came, and there is no log to read | Gives it back **though its turn had begun**. Node can deliver a process's last output after its `exit`: with a real Node child on Windows, in 3 of 30 runs with the parent busy for 200 ms, and in none of 30 with it idle. With a log, the record tells |
+| The exit is never reported, even after the kill | Gives it back, though the process may still run it |
+| A message sent with Send now, no replay, and no log to read | Gives it back: it may still have been waiting |
+
+A UserPromptSubmit hook runs before `init`. When the process dies between the two, the message comes back though the
+user's hook has run. All of this was run with a fake process, not with Claude Code itself.
 
 ## 1b. A message for a running subagent, and stopping one (SA-279, SA-280)
 
@@ -2614,7 +2635,7 @@ and `withDetails` in `src/slashCommands.ts`):
    plain names) go with every `init` list that process reports. A reply after the `init` sends that list again.
 3. A refusal (`subtype: "error"`), a reply without a `commands` array, or no reply at all (an older CLI) leaves the
    lists names only, as before. A process that writes only that reply and dies still gives the message back to the
-   box: the reply does not count as having heard from it.
+   box (section 1a).
 4. The details are stored with the list per folder. A list stored before SA-142 has none and loads as names only.
 5. The menu row shows the description (else Chat here's own note) and the argument hint; the tooltip has the full
    description, the terminal note and the aliases. Typing an alias finds its command, after the names typed out in
