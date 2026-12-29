@@ -118,6 +118,19 @@ h1 { margin: 0; font-size: 20px; font-weight: 600; }
 }
 .chip:hover { color: var(--vscode-foreground); background: var(--subtle); }
 .chip.on { color: var(--vscode-foreground); border-color: var(--vscode-focusBorder); }
+/* The high-contrast themes give a button no fill of its own, so there a chip has an edge, and a button that is on is
+   filled with a thicker edge, as in the sessions list (sidebar.css). */
+body.vscode-high-contrast .chip { border-color: var(--vscode-contrastBorder); }
+body.vscode-high-contrast :is(.chip.on, .segmented button.active) {
+  color: var(--vscode-editor-background);
+  background: var(--vscode-foreground);
+  border: 2px solid var(--vscode-focusBorder);
+  box-shadow: none;
+}
+body.vscode-high-contrast .chip.on { padding: 3px 9px; }
+body.vscode-high-contrast .segmented button.active { padding: 2px 8px; }
+body.vscode-high-contrast .segmented.small button.active { padding: 0 6px; }
+body.vscode-high-contrast .chip:focus-visible { outline-offset: 2px; }
 .chip .codicon { font-size: 13px; }
 
 .menu {

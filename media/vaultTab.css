@@ -31,6 +31,10 @@
   font-size: 11px;
 }
 .reporter.on { border-color: var(--accent); }
+/* As a chip that is on (vault.css). */
+body.vscode-high-contrast .reporter.on { padding: 0 3px; color: var(--page-bg); background: var(--vscode-foreground); border: 2px solid var(--vscode-focusBorder); }
+body.vscode-high-contrast .reporter.on option { color: var(--vscode-dropdown-foreground); background: var(--vscode-dropdown-background); }
+body.vscode-high-contrast .reporter:focus-visible { outline-offset: 2px; }
 .reporter[hidden] { display: none; }
 .found { gap: 4px 10px; }
 .found .link { font-size: 11px; }
