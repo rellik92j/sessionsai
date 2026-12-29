@@ -59,6 +59,8 @@ Find it in a card's right-click menu, or click the ⌄ next to **Continue in new
 
 A VS Code chat works in the folders open in its window, not in the folder the session ran in. So when that folder isn't open in this window, nothing is sent: the handoff, with your message at its end if you typed one, waits in the new chat's input box, and a notice names the folder. To work there, open that folder in VS Code and continue the session from that window. To go on in this window's folder, press Enter in the chat.
 
+A message you typed stays in the transcript's message box as well, and the transcript tab stays open. So you still have it if the chat's box turns out empty: VS Code before 1.151 can clear that box while it loads an earlier chat. Once you've sent the message from the chat, close the transcript tab or clear its box.
+
 The folder counts as open when it is one of the window's folders or is inside one. That includes a Git worktree inside the open repository, though the chat still works from the folder that is open. A session with no known folder, such as a chat from a window with no folder or with several, counts as open anywhere, so your message is sent.
 
 The handoff goes in a new chat. If the chat that was showing had messages, text you hadn't sent stays with it, and you'll find it when you go back to that chat. If it had none, VS Code drops it along with that text, so copy anything you want to keep first.
@@ -155,7 +157,7 @@ The ⌃ next to **Send** changes both: this session or a new one, and which tool
 
 The CLIs and a new Chat here session send your message at once. So does VS Code Chat, when the session's folder [is open in this window](#vs-code-chat-and-the-sessions-folder). The Claude Code chat can only put it in its input box, so press Enter there.
 
-Once it's sent, the transcript tab closes, as it does after **Resume** (see `claudeSessions.closeTranscriptOnResume`). To move a Claude Code or Copilot CLI session to a terminal and keep its tab, use **Continue in terminal** in the same menu instead; see [Step out to a terminal and back](chat-here.md#step-out-to-a-terminal-and-back). If the session is already running in one of SessionsAI's terminals, that terminal comes forward and your message is copied to the clipboard to paste there.
+Once your message is sent, or is in the Claude Code chat's input box, the transcript tab closes, as it does after **Resume** (see `claudeSessions.closeTranscriptOnResume`). If a message for VS Code Chat is left unsent, or a send fails, the tab stays open with your message still in its box. To move a Claude Code or Copilot CLI session to a terminal and keep its tab, use **Continue in terminal** in the same menu instead; see [Step out to a terminal and back](chat-here.md#step-out-to-a-terminal-and-back). If the session is already running in one of SessionsAI's terminals, that terminal comes forward and your message is copied to the clipboard to paste there.
 
 A message to the Claude Code CLI goes on the command line that starts it, so two kinds of message are passed a little differently:
 

@@ -169,7 +169,7 @@ export function vscodeChatHandoff(cwd: string, exists: boolean, folders: readonl
   return {
     send: false,
     notice:
-      `${send ? 'Your message was not sent. It' : 'The handoff'} is in a new chat's message box. ` +
+      `${send ? "Your message was not sent. It is in a new chat's message box, and still in the transcript's too." : "The handoff is in a new chat's message box."} ` +
       (exists
         ? `The session ran in ${cwd}, which isn't open in this window, so the chat would work ${where}. To work there, open that folder in VS Code and continue the session from that window.`
         : `The session ran in ${cwd}, which no longer exists, so the chat would work ${where}.`) +

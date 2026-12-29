@@ -409,7 +409,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     let chatOpen;
     state.commands['workbench.action.chat.newChat'] = () => {};
     state.commands['workbench.action.chat.open'] = (o) => (chatOpen = o);
-    // Its folder isn't open in this window, whose folder the chat would work in: the message waits in the chat's box (SA-719).
+    // Its folder isn't open in this window, whose folder the chat would work in: the message waits in the chat's box, and stays in this one (SA-719).
     const other = path.join(path.dirname(repo), 'other-folder');
     const folders = (...dirs) => (vscode.workspace.workspaceFolders = dirs.map((d) => ({ name: path.basename(d), uri: vscode.Uri.file(d) })));
     for (const [dirs, sends] of [
@@ -420,7 +420,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     ]) {
       folders(...dirs);
       state.infos = [];
-      assert.equal(await sendBox({ text: 'Over to chat', target: 'vscode-chat', mode: 'same' }), 'sent');
+      assert.equal(await sendBox({ text: 'Over to chat', target: 'vscode-chat', mode: 'same' }), sends ? 'sent' : 'sendFailed');
       assert.equal(chatOpen.isPartialQuery, !sends, `folders: ${dirs}`);
       assert.match(chatOpen.query, /Over to chat$/);
       assert.deepEqual(state.infos.map((i) => /^Your message was not sent/.test(i)), sends ? [] : [true]);
@@ -1475,7 +1475,7 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
       terminals: [],
       infos: [],
     };
-    const { posted, send, last } = await activateWithSidebar(state);
+    const { vscode, posted, send, last } = await activateWithSidebar(state);
     let msg = last('state');
     const cards = msg.groups.flatMap((g) => g.sessions);
     const bySource = (src) => cards.filter((c) => c.source === src);
@@ -1607,6 +1607,66 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     assert.match(state.infos.pop(), /^The handoff is in a new chat's message box\. The session ran in .*site, which isn't open in this window/);
     assert.match(chatOpens[1].query, /That session ran in .*site, and file names below/);
     assert.match(chatOpens[1].query, /^I'm continuing work from an earlier VS Code Chat session \("Chat session overview"\)/);
+
+    // SA-719: a typed message left unsent keeps its transcript open (closeTranscriptOnResume is on, its default) with
+    // the text: the page keeps it on `sendFailed`. From each tool's session, by each way the message box sends.
+    const sentFrom = async (sessionKey, message) => {
+      await state.commands['claudeSessions.openTranscript']({ sessionKey });
+      const panel = state.panels[0];
+      const close = panel.dispose;
+      let closed = false;
+      panel.dispose = () => (closed = true);
+      state.panelPosts.length = 0;
+      state.infos.length = 0;
+      state.errors.length = 0;
+      chatOpens.length = 0;
+      try {
+        await panel.onMessage(message);
+      } finally {
+        panel.dispose = close;
+      }
+      return { closed, answers: state.panelPosts.map((m) => m.type).filter((x) => x === 'sent' || x === 'sendFailed') };
+    };
+    const keys = [`claude:${shared}`, `copilot-cli:${shared}`, chat.id];
+    const toChat = { command: 'send', text: 'Carry on there', target: 'vscode-chat' };
+    const kept = { closed: false, answers: ['sendFailed'] };
+    for (const key of keys) {
+      for (const how of [{ mode: 'same' }, { mode: 'handoff' }, { mode: 'handoff', pickModel: true }]) {
+        assert.deepEqual(await sentFrom(key, { ...toChat, ...how }), kept, `${key} ${JSON.stringify(how)}`);
+        assert.equal(chatOpens[1].isPartialQuery, true);
+        assert.match(chatOpens[1].query, /Carry on there$/);
+        assert.match(state.infos.join('\n'), /^Your message was not sent\. It is in a new chat's message box, and still in the transcript's too\. /);
+      }
+      // A handoff with no typed message: the tab closes, as before.
+      if (key === chat.id) {
+        assert.deepEqual(await sentFrom(key, { command: 'continueInNewSession' }), { closed: true, answers: [] });
+        assert.match(state.infos.join('\n'), /^The handoff is in a new chat's message box\. The session ran/);
+      }
+    }
+    // With its folder open here, the message is sent and the tab closes.
+    vscode.workspace.workspaceFolders = [{ name: 'site', uri: vscode.Uri.file(site) }];
+    assert.deepEqual(await sentFrom(chat.id, { ...toChat, mode: 'handoff' }), { closed: true, answers: [] });
+    assert.equal(chatOpens[1].isPartialQuery, false);
+    assert.deepEqual(state.infos, []);
+    // A chat command that fails, whether the message was to be sent or not: an error, no notice, and the tab stays.
+    for (const command of ['newChat', 'open']) {
+      const id = `workbench.action.chat.${command}`;
+      const works = state.commands[id];
+      state.commands[id] = async () => {
+        throw new Error('no chat here');
+      };
+      for (const folder of [site, repo]) {
+        vscode.workspace.workspaceFolders = [{ name: 'open', uri: vscode.Uri.file(folder) }];
+        assert.deepEqual(await sentFrom(chat.id, { ...toChat, mode: 'handoff' }), kept, `${command} in ${folder}`);
+        assert.deepEqual(state.errors.splice(0), ['Could not open a VS Code chat: no chat here']);
+        assert.deepEqual(state.infos, []);
+      }
+      assert.deepEqual(await sentFrom(chat.id, { command: 'continueInNewSession' }), { closed: false, answers: [] });
+      assert.deepEqual(state.errors.splice(0), ['Could not open a VS Code chat: no chat here']);
+      state.commands[id] = works;
+    }
+    vscode.workspace.workspaceFolders = undefined;
+    chatOpens.length = 0;
 
     // Into another tool: pick Claude Code for the Copilot session; the earlier replies are Copilot's, not "yours".
     state.pick = (items) => items.find((i) => i.value === 'claude') ?? items[0];

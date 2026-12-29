@@ -1790,7 +1790,8 @@ export function activate(context: vscode.ExtensionContext): void {
    * as does a new Chat here tab, and VS Code Chat when the session's folder is open in this window (continueInChat); the
    * Claude Code chat can only place it in its input box. `pickModel`
    * asks for a model, an effort and an agent first (CLIs only; no agent when resuming in Claude Code). Resolves to true once it
-   * has gone, so the transcript can close.
+   * has gone, so the transcript can close; to false when it was refused, or left unsent in VS Code Chat, so the
+   * transcript stays open with the text in its box.
    */
   const sendMessage = async (
     session: SessionInfo,
@@ -2079,16 +2080,23 @@ export function activate(context: vscode.ExtensionContext): void {
    * A new VS Code chat in agent mode with the handoff in its input box, for you to review, pick a model and send; or,
    * with `send` (the handoff ends with a request from the message box), sent straight away. Every way into VS Code Chat
    * ends here, so this is where a request for a folder that isn't open in this window stays unsent (vscodeChatHandoff).
+   * Resolves to false then, and when VS Code's chat commands fail: what was typed stays in the transcript, since VS Code
+   * before 1.151 can empty the chat's box again while it loads an earlier chat.
    */
   const continueInChat = async (session: SessionInfo, handoff: string, send = false): Promise<boolean> => {
     const cwd = projectPath(session);
     const plan = vscodeChatHandoff(cwd, !!cwd && existsSync(cwd), workspaceFolderPaths(), send);
-    await vscode.commands.executeCommand('workbench.action.chat.newChat');
-    await vscode.commands.executeCommand('workbench.action.chat.open', { mode: 'agent', query: handoff, isPartialQuery: !plan.send });
+    try {
+      await vscode.commands.executeCommand('workbench.action.chat.newChat');
+      await vscode.commands.executeCommand('workbench.action.chat.open', { mode: 'agent', query: handoff, isPartialQuery: !plan.send });
+    } catch (err) {
+      vscode.window.showErrorMessage(`Could not open a VS Code chat: ${(err as Error).message}`);
+      return false;
+    }
     if (plan.notice) {
       vscode.window.showInformationMessage(plan.notice);
     }
-    return true;
+    return plan.send || !send;
   };
 
   /**

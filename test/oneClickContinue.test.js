@@ -137,7 +137,7 @@ test('a request for VS Code Chat is sent only when its folder is open here, and 
   assert.equal(sent.send, false);
   assert.equal(
     sent.notice,
-    `Your message was not sent. It is in a new chat's message box. The session ran in ${p('app')}, which isn't open in this window, so the chat would work in this window's folder instead. To work there, open that folder in VS Code and continue the session from that window. To go on here, send it from the chat.`,
+    `Your message was not sent. It is in a new chat's message box, and still in the transcript's too. The session ran in ${p('app')}, which isn't open in this window, so the chat would work in this window's folder instead. To work there, open that folder in VS Code and continue the session from that window. To go on here, send it from the chat.`,
   );
   const handoff = vscodeChatHandoff(p('app'), true, [p('site'), p('api')], false);
   assert.equal(handoff.send, false);

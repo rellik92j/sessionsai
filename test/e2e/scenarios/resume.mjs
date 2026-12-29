@@ -459,7 +459,7 @@ async function sidebarPlus(ctx) {
 const transcriptTab = (ctx) => ctx.page.locator('.tabs-container .tab', { hasText: ctx.title }).filter({ hasNotText: 'Claude Code' });
 
 /** Changes one user setting in the sandbox's settings.json (VS Code picks it up from disk). */
-async function setSetting(ctx, key, value) {
+export async function setSetting(ctx, key, value) {
   const file = path.join(ctx.s.userData, 'User', 'settings.json');
   const settings = JSON.parse(readFileSync(file, 'utf8'));
   settings[key] = value;
