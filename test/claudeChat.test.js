@@ -4531,7 +4531,9 @@ test('End chat now while refused settings stop the turn gives a message never ta
   }
 });
 
-test('a Send now message that refused settings stopped is given back when neither a replay nor the log has it', async () => {
+test('a Send now message that refused settings stopped is given back when neither a replay nor the log has it', async (t) => {
+  // The wait for its turn is moved by hand, so a slow machine can't end it early (SA-661).
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const record = JSON.stringify({ type: 'user', message: { role: 'user', content: 'two' }, uuid: 'u-2', timestamp: new Date().toISOString() });
   const run = async ({ readLog, say = [], refuse = true }) => {
     const made = workerChat({ readLog, earlyTurnWaitMs: 20 });
@@ -4547,7 +4549,9 @@ test('a Send now message that refused settings stopped is given back when neithe
     assert.deepEqual([chat.status.busy, made.unsent], [true, []], 'Claude Code may still run it');
     child.say(turnInit(), ...say, stoppedResult());
     assert.equal(interrupts(child), refuse ? 3 : 0, 'its turn is stopped as well');
-    await new Promise((r) => setTimeout(r, 60));
+    t.mock.timers.tick(19);
+    assert.deepEqual(made.unsent, [], 'not before the wait is over');
+    t.mock.timers.tick(1);
     assert.equal(chat.status.busy, false);
     assert.deepEqual(child.users(), ['one', 'two'], 'never sent twice');
     return made;
