@@ -2002,7 +2002,7 @@ const THREAD = (() => {
   const two = 'ext-worker@e2e-second-synthetic-branch-with-a-name-longer-than-a-narrow-panel-has-room-for';
   const cells = (name) => `| ${Array.from({ length: 20 }, (_, i) => name(i + 1)).join(' | ')} |`;
   const table = `${cells((i) => `H${i}`)}\n${cells(() => '---')}\n${cells((i) => `cell${i}`)}`;
-  const handoff = (n) => `HANDOFF\nState: synthetic handoff ${n}\nDone this session:\n- one thing\n\nNext step: none`;
+  const handoff = (n) => `HANDOFF\nState: synthetic handoff ${n}\nDone this session:\n- one thing\n- another, which goes on\n  here\nNext step: none\nOpen questions: none\nBranch/PR: a synthetic branch`;
   return [
     ['orchestrator', '2026-11-03T12:00:00.000Z', 'User, in chat: "Show the waiting part." The row comes later.', ['orchestrator', 'recorded what the user said', 'compass', '', '']],
     [one, '2026-11-03T12:10:00.000Z', `PLAN\n\n# Approach\nA synthetic approach.\n\n## Cards\n${table}\n\n\`\`\`js\nconst synthetic = true;\n\`\`\``, ['ext-worker', 'wrote a plan', 'tools', '1', '']],
@@ -2137,6 +2137,29 @@ function timelineScenarios() {
             assert(plan.text.startsWith('Approach'), `the plan says PLAN again: ${plan.text.slice(0, 40)}`);
             assert(/^State: synthetic handoff 2/.test(await frame.$eval('.is-latest .md', (el) => el.textContent.trim())), 'the HANDOFF says HANDOFF again');
 
+            // In the pinned card and in both HANDOFFs, the lines after the bullets start where the first line does (SA-660).
+            const atLeft = async (where) => {
+              const drawn = await frame.$$eval('.pinned .md, .is-handoff .md', (els) => els.map((el) => {
+                const left = (text) => {
+                  const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                  while (walk.nextNode()) {
+                    const at = walk.currentNode.data.indexOf(text);
+                    if (at < 0) continue;
+                    const range = document.createRange();
+                    range.setStart(walk.currentNode, at);
+                    range.setEnd(walk.currentNode, at + text.length);
+                    return Math.round(range.getBoundingClientRect().left);
+                  }
+                  return null;
+                };
+                return { state: left('State:'), lines: ['Next step:', 'Open questions:', 'Branch/PR:'].map(left), bullets: ['one thing', 'here'].map(left) };
+              }));
+              assert(
+                drawn.length === 3 && drawn.every((d) => d.state !== null && d.lines.every((x) => x === d.state) && d.bullets.every((x) => x > d.state + 5)),
+                `a HANDOFF's lines do not start at the left edge: ${where}: ${JSON.stringify(drawn)}`,
+              );
+            };
+
             const check = async (theme) => {
               for (const width of [920, 480]) {
                 await setPanelWidth(ctx, frame, width);
@@ -2151,6 +2174,7 @@ function timelineScenarios() {
                 assert(d.marks.pop().style === 'dashed' && d.marks.every((e) => e.style === 'solid'), `the composer's mark is not the dashed one: ${where}`);
                 assert(d.colors === 6 && d.tags.length === 2 && d.latest.length === 1 && !d.times, `the marks, the tags or the times are wrong: ${where}`);
                 assert(d.heading < d.title, `a comment's heading is as large as the section's title: ${where}`);
+                await atLeft(`${theme}, ${width} px`);
               }
             };
             await check('dark');
