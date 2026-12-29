@@ -257,7 +257,7 @@ const CASES = {
     await p.say(failed);
     assert.equal(await p.box(), 'A\n\nB');
   },
-  'mode: the one shown at Enter goes with it, numbered, so a later pick still wins': async (p, tool) => {
+  'mode: one picked during the wait goes with what waits, numbered as the pick': async (p, tool) => {
     await p.send('A');
     await p.send('B');
     await p.pick(tool.other);
@@ -265,8 +265,38 @@ const CASES = {
     await p.say(sent);
     await p.say(sent);
     const [a, b, c] = await p.out();
-    assert.deepEqual([a, b, c].map((m) => m.permissionMode), [tool.mode, tool.mode, tool.other]);
-    assert.ok(b.modeSeq === a.modeSeq && c.modeSeq > b.modeSeq, 'the extension can tell the pick is newer');
+    assert.deepEqual([a, b, c].map((m) => m.permissionMode), [tool.mode, tool.other, tool.other]);
+    assert.ok(b.modeSeq > a.modeSeq && c.modeSeq === b.modeSeq, 'the extension can tell the pick is newer');
+  },
+  'mode: one that changed during the wait with no pick goes with what waits': async (p, tool) => {
+    await p.send('A');
+    await p.send('B');
+    // The session went on elsewhere, in the other mode: the picker follows, with no new number.
+    await p.say(chatStateMessage(undefined, tool.other));
+    assert.equal(await p.page.$eval('#chat-mode', (el) => el.dataset.value), tool.other);
+    await p.say(sent);
+    const [a, b] = await p.out();
+    assert.deepEqual([a.permissionMode, b.permissionMode], [tool.mode, tool.other]);
+    assert.equal(b.modeSeq, a.modeSeq);
+  },
+  'mode: a pick wins over a state from before it that arrives during the wait': async (p, tool) => {
+    await p.send('A');
+    await p.send('B');
+    await p.pick(tool.other);
+    await p.say(chatStateMessage(undefined, tool.mode));
+    await p.say(sent);
+    assert.equal((await p.out())[1].permissionMode, tool.other);
+  },
+  'the keyboard on a waiting message stays there, or goes to the box once the message is taken': async (p) => {
+    const at = () => p.page.evaluate(() => `${document.activeElement.id}${document.activeElement.dataset.unsent || ''}${document.activeElement.dataset.id || ''}`);
+    await p.send('A');
+    await p.send('B');
+    await p.send('C');
+    await p.page.focus('#chat-unsent [data-unsent="remove"][data-id="2"]');
+    await p.say(sent);
+    assert.equal(await at(), 'remove2');
+    await p.say(sent);
+    assert.equal(await at(), 'composer-input');
   },
   'target: a follow-up for a terminal goes there with its options, and nothing queues behind it': async (p, tool) => {
     const cli = await p.page.$eval('#composer', (el) => JSON.parse(el.dataset.composer).targets.find((t) => t.cli).id);
@@ -337,6 +367,59 @@ const CLAUDE_CASES = {
     await p.send('D');
     for (let i = 0; i < 5; i++) await p.say(sent);
     assert.deepEqual((await p.out()).map((m) => m.context), [1, 1, undefined, undefined, 2]);
+  },
+  'a chip dismissed for a message stays off when the message comes back': async (p) => {
+    const chip = () => p.page.$eval('#composer-context', (el) => (el.hidden ? '' : el.textContent.trim()));
+    let id = 0;
+    /** A and B on their way, with the chip taken off for the ones named; then a fresh box. */
+    const start = async (off) => {
+      await p.type('');
+      await p.say({ type: 'editorContext', id: ++id, label: `f${id}.ts` });
+      assert.equal(await chip(), `f${id}.ts`);
+      for (const t of ['A', 'B']) {
+        if (off.includes(t)) await p.page.click('#composer-context [data-dismiss-context]');
+        await p.send(t);
+      }
+      assert.equal(await chip(), `f${id}.ts`, 'the chip is there for the next message');
+    };
+    await p.say({ ...chatStateMessage({ running: true, busy: true }, 'default') });
+    // Refused: off when it was off for either. (B is typed with the chip still off for A, so it has none either.)
+    for (const off of ['A', 'B']) {
+      await start(off);
+      await p.say(failed);
+      assert.equal(await p.box(), 'A\n\nB');
+      assert.equal(await chip(), '', `refused, off for ${off}`);
+      await p.enter();
+      assert.equal((await p.out()).at(-1).context, undefined);
+      await p.say(sent);
+      assert.equal(await chip(), `f${id}.ts`);
+    }
+    // Refused with none taken off: the chip shows.
+    await start('');
+    await p.say(failed);
+    assert.equal(await chip(), `f${id}.ts`);
+    // Edit, and the first one's `sent` after it.
+    await start('B');
+    await p.press('edit', 'B');
+    assert.equal(await chip(), '');
+    await p.say(sent);
+    assert.equal(await chip(), '', 'the box still holds B');
+    // Stop and End chat, with the first given back by the extension.
+    for (const button of ['#chat-stop', '#chat-end']) {
+      for (const off of ['A', 'B']) {
+        await start(off);
+        await p.page.click(button);
+        await p.say({ type: 'chatRestore', text: 'A' });
+        await p.say(sent);
+        assert.equal(await p.box(), 'A\n\nB');
+        assert.equal(await chip(), '', `${button}, off for ${off}`);
+      }
+    }
+    // Another file since: its chip was not taken off, so it shows.
+    await start('B');
+    await p.say({ type: 'editorContext', id: ++id, label: 'other.ts' });
+    await p.say(failed);
+    assert.equal(await chip(), 'other.ts');
   },
 };
 

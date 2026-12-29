@@ -408,8 +408,8 @@
      * keeps its text and images until then, and is emptied of them only if they are still what it holds (SA-265).
      * `lifted` is set when the sent text left the box meanwhile, as the page itself put text in it (a restore, Quote in
      * reply; SA-275) or a message was queued behind it: a `sendFailed` puts it back, before (`start`) or after (`end`)
-     * what the box holds. `imagesOut` says its images left the box too, and `inside` is the queued message that starts
-     * with its text, if one does.
+     * what the box holds. `imagesOut` says its images left the box too, `contextOut` that the box's context chip is no
+     * longer the one it went with, and `inside` is the queued message that starts with its text, if one does.
      */
     let pending = null;
     /**
@@ -1822,6 +1822,9 @@
         });
       }
       const following = followsEnd();
+      // The keyboard on one of the buttons: they are all drawn anew, and it would fall to the page's body.
+      const f = document.activeElement;
+      const had = f && unsentBox.contains(f) ? f.dataset : null;
       unsentBox.innerHTML = list
         .map((m) => {
           const n = m.images.length;
@@ -1841,6 +1844,10 @@
           );
         })
         .join('');
+      if (had) {
+        unsentBox.querySelector(`button[data-unsent="${had.unsent}"][data-id="${had.id}"]`)?.focus({ preventScroll: true });
+        keepKeyboardInChat();
+      }
       if (following) followToEnd();
     }
 
@@ -1855,6 +1862,15 @@
       renderImages();
     }
 
+    /**
+     * Messages come back to the box: a context chip taken off for any of them, or for the draft, stays off, so no file
+     * lines go that the person took off. A file or selection that changed since has a new number, and its chip shows.
+     */
+    function keepDismissed(list) {
+      const off = [dismissedCtx, ...list.map((m) => m.dismissed)];
+      dismissedCtx = editorCtx && off.includes(editorCtx.id) ? editorCtx.id : Math.max(...off);
+    }
+
     /** Puts waiting messages back in the box, before what it holds, with their images (Edit, Stop, End chat). */
     function takeBack(list) {
       if (!list.length) return;
@@ -1865,6 +1881,7 @@
       }
       images = [...list.flatMap((m) => m.images), ...images];
       waiting = waiting.filter((m) => !list.includes(m));
+      keepDismissed(list);
       waitingChanged();
     }
 
@@ -2014,7 +2031,10 @@
       vscode.setState({ ...saved });
     }
 
-    /** A message made of `text` and `imgs`, with all that goes with it as it is now; `post` is what the extension gets. */
+    /**
+     * A message made of `text` and `imgs`, with all that goes with it as it is now but the permission mode (dispatch);
+     * `post` is what the extension gets.
+     */
     function takeMessage(text, imgs, pickModel) {
       const m = { text, images: imgs.slice(), target, dismissed: dismissedCtx };
       if (target !== 'here') {
@@ -2030,10 +2050,6 @@
         text,
         images: imgs.length ? imgs.map((im) => ({ mediaType: im.mediaType, data: im.data })) : undefined,
         context: context ? editorCtx.id : undefined,
-        // A mode picked after this has a later number, and the extension then goes by that pick, as it does for a
-        // message queued behind a turn (SA-257).
-        permissionMode: modePick ? modePick.value : undefined,
-        modeSeq: pendingMode ? pendingMode.seq : (chatStatus && chatStatus.modeSeq) || 0,
       };
       return m;
     }
@@ -2043,6 +2059,12 @@
       sending = true;
       pending = m;
       early = null;
+      if (m.post.command === 'chatSend') {
+        // The mode the picker shows now, not at Enter: it can have changed while the message waited, by a pick or as the
+        // session went on elsewhere, and an older one would count as a new pick and switch the tab back (SA-703).
+        m.post.permissionMode = modePick ? modePick.value : undefined;
+        m.post.modeSeq = pendingMode ? pendingMode.seq : (chatStatus && chatStatus.modeSeq) || 0;
+      }
       vscode.postMessage(m.post);
     }
 
@@ -2100,7 +2122,7 @@
         } else images = images.filter((im) => !imgs.includes(im));
         // A chip dismissed for that message shows again for the next one.
         dismissedCtx = 0;
-        if (pending) pending.dismissed = undefined;
+        if (pending) pending.contextOut = true;
         setMenu(false);
         waitingChanged();
         return;
@@ -2589,7 +2611,7 @@
           if (holdsPending()) input.value = '';
           images = newImages();
           // A chip dismissed for that message shows again for the next one; one dismissed since stays so.
-          if (dismissedCtx === took.dismissed) dismissedCtx = 0;
+          if (!took.contextOut && dismissedCtx === took.dismissed) dismissedCtx = 0;
         } else if (early) {
           // Sent from the page this one took the place of: the draft brought the text along.
           const box = input.value;
@@ -2603,7 +2625,7 @@
         const next = waiting.shift();
         if (next) {
           // Out of the box since it was queued, so it is neither looked for there nor lost if it fails.
-          Object.assign(next, { queued: true, lifted: 'start', imagesOut: true, dismissed: undefined });
+          Object.assign(next, { queued: true, lifted: 'start', imagesOut: true, contextOut: true });
           dispatch(next);
         } else held = false;
         // The box changed with no input event: the / and @ menus follow what it holds now, closed once it is empty
@@ -2617,6 +2639,7 @@
         const text = allText();
         if (text !== input.value) input.value = text;
         images = [...(took && took.imagesOut ? took.images : []).filter((im) => !images.includes(im)), ...waiting.flatMap((m) => m.images), ...images];
+        keepDismissed([...(took ? [took] : []), ...waiting]);
         sending = false;
         pending = null;
         early = null;
@@ -2668,6 +2691,12 @@
           // it fail, it comes back after them.
           liftPending('end');
           input.value = input.value.trim() ? `${e.data.text}\n\n${input.value}` : e.data.text;
+        }
+        // The send still waiting to be taken can be what comes back (Stop): its `sent` then leaves the chip off.
+        if (pending && (e.data.text || '').includes(pending.text)) {
+          keepDismissed([pending]);
+          pending.contextOut = true;
+          renderContext();
         }
         saveDraft();
         if (Array.isArray(e.data.images) && e.data.images.length) {
