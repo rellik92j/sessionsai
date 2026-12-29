@@ -70,12 +70,21 @@
   const esc = (s) =>
     String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
-  /** A time as a short local date and time; the ISO time goes in the tooltip. */
-  function when(iso) {
+  const DATE_AND_TIME = { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' };
+  /** A time as short local text; one that can't be read stays as it is. */
+  function timeText(iso, parts = DATE_AND_TIME) {
     const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return esc(iso);
-    const text = d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-    return `<time datetime="${esc(iso)}" title="${esc(iso)}">${esc(text)}</time>`;
+    return Number.isNaN(d.getTime()) ? String(iso ?? '') : d.toLocaleString(undefined, parts);
+  }
+
+  /**
+   * A time as a short local date and time, with the ISO time in its tooltip. With only some `parts` shown, the tooltip is
+   * the whole local time instead, on the same day as the timeline's divider.
+   */
+  function when(iso, parts) {
+    if (Number.isNaN(new Date(iso).getTime())) return `<span class="odd-time">${esc(iso)}</span>`;
+    const tip = parts ? timeText(iso, { weekday: 'short', ...DATE_AND_TIME }) : iso;
+    return `<time datetime="${esc(iso)}" title="${esc(tip)}">${esc(timeText(iso, parts))}</time>`;
   }
 
   /** A date with no time, such as a due date, as a short local date; one that can't be read stays as it is. */
@@ -137,23 +146,97 @@
     </header>`;
   }
 
-  function comment(c, i, pinned) {
+  // ---------- the comments' timeline (SA-664) ----------
+
+  /** The marks of the known roles: [icon, class]. Any other role has its first letter, on grey. */
+  const ROLE_MARKS = new Map([
+    ['orchestrator', ['compass', 'r-orchestrator']],
+    ['reviewer', ['law', 'r-reviewer']],
+    ['release-manager', ['package', 'r-release']],
+    ['user', ['person', 'r-user']],
+  ]);
+  /** What the host says a comment is (src/vaultCommentKind.ts), as the sentence after its role. */
+  const KIND_SAYS = {
+    handoff: 'handed off',
+    plan: 'wrote a plan',
+    approved: 'approved the plan',
+    changes: 'asked for changes',
+    ready: 'reviewed it as ready',
+    'plan-changes': 'asked for changes to the plan',
+    'plan-ready': 'reviewed the plan as ready',
+    said: 'recorded what the user said',
+    released: 'released it',
+  };
+
+  /** `ext-worker@a-branch` is the role ext-worker on a branch; a name with no @ is all role. */
+  function splitAuthor(author) {
+    const at = author.indexOf('@');
+    return at > 0 ? { role: author.slice(0, at), where: author.slice(at + 1) } : { role: author, where: '' };
+  }
+
+  const roleMark = (role) => ROLE_MARKS.get(role) || (/.-worker$/.test(role) ? ['tools', 'r-worker'] : [null, 'r-other']);
+
+  /** A role's first character that can be seen, past spaces and invisible marks such as those that set the direction. */
+  const firstLetter = (role) => (/[^\p{C}\p{Z}\p{M}\p{DI}\u2800]/u.exec(role)?.[0] ?? '?').toUpperCase();
+
+  /** A role's round mark. `nth` tells apart two of one role on different branches. */
+  function mark(role, nth) {
+    const [icon] = roleMark(role);
+    const inner = icon ? `<i class="codicon codicon-${icon}"></i>` : `<b>${esc(firstLetter(role))}</b>`;
+    return `<span class="mark" aria-hidden="true">${inner}${nth ? `<span class="nth">${nth}</span>` : ''}</span>`;
+  }
+
+  /** Author -> its number, for each role that wrote from more than one branch, in the order they first wrote. */
+  function numberAuthors(comments) {
+    const byRole = new Map();
+    for (const c of comments) {
+      const { role, where } = splitAuthor(c.author);
+      if (!where) continue;
+      if (!byRole.has(role)) byRole.set(role, new Set());
+      byRole.get(role).add(c.author);
+    }
+    const nth = new Map();
+    for (const authors of byRole.values()) if (authors.size > 1) [...authors].forEach((a, i) => nth.set(a, i + 1));
+    return nth;
+  }
+
+  /** A comment's HTML without a first line that is only `word`, where that is already said beside it. */
+  const withoutTitle = (html, word) =>
+    html.replace(new RegExp(`^\\s*<p>${word}\\s*(</p>|<br\\s*/?>)\\s*`), (_all, end) => (end === '</p>' ? '' : '<p>'));
+
+  function comment(c, i, pinned, nth) {
+    const { role, where } = splitAuthor(c.author);
+    const says = KIND_SAYS[c.kind] || 'commented';
+    const latest = i === pinned;
     const tag = c.handoff
-      ? i === pinned
-        ? '<span class="tag handoff" title="The latest HANDOFF, pinned at the top">HANDOFF</span>'
-        : '<span class="tag handoff earlier" title="An earlier HANDOFF; the latest is pinned at the top">HANDOFF (earlier)</span>'
+      ? `<span class="tag handoff${latest ? '' : ' earlier'}" title="${latest ? 'The latest HANDOFF, pinned at the top' : 'An earlier HANDOFF; the latest is pinned at the top'}"><i class="codicon codicon-arrow-swap" aria-hidden="true"></i>${latest ? 'HANDOFF' : 'HANDOFF (earlier)'}</span>`
       : '';
-    return `<article class="comment${c.handoff ? ' is-handoff' : ''}" data-comment="${i}">
-      <div class="comment-head"><i class="codicon codicon-account"></i><span class="author">${esc(c.author)}</span>${when(c.at)}${tag}</div>
-      <div class="md">${c.html}</div>
+    const html = c.kind === 'handoff' ? withoutTitle(c.html, 'HANDOFF') : c.kind === 'plan' ? withoutTitle(c.html, 'PLAN') : c.html;
+    return `<article class="comment ${roleMark(role)[1]} k-${esc(c.kind || 'none')}${c.handoff ? ' is-handoff' : ''}${latest ? ' is-latest' : ''}" data-comment="${i}" aria-label="${esc(`${c.author} ${says}, ${timeText(c.at)}`)}">
+      <div class="comment-head">${mark(role, nth.get(c.author))}<span class="author" title="${esc(c.author)}"><span class="role">${esc(role)}</span>${where ? `<span class="at">@</span><span class="where"><i class="codicon codicon-git-branch" aria-hidden="true"></i>${esc(where)}</span>` : ''}</span><span class="says">${says}</span>${tag}${when(c.at, { hour: '2-digit', minute: '2-digit' })}</div>
+      <div class="comment-body"><div class="md">${html}</div></div>
     </article>`;
+  }
+
+  /** The comments in stored order, oldest first, with a divider before the first one of each local day. */
+  function timeline(m) {
+    const nth = numberAuthors(m.comments);
+    let last = '';
+    const rows = m.comments.map((c, i) => {
+      const d = new Date(c.at);
+      const date = Number.isNaN(d.getTime()) ? last : d.toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' });
+      const divider = date === last ? '' : `<div class="day"><span>${esc(date)}</span></div>`;
+      last = date;
+      return divider + comment(c, i, m.pinned, nth);
+    });
+    return `<div class="thread">${rows.join('')}</div>`;
   }
 
   function pinnedCard(m) {
     if (m.pinned === null || m.pinned === undefined) return '';
     const c = m.comments[m.pinned];
     // The card's title says HANDOFF, so the comment's first line, which is only that word, is left out.
-    const html = c.html.replace(/^\s*<p>HANDOFF\s*(<\/p>|<br\s*\/?>)\s*/, (_all, end) => (end === '</p>' ? '' : '<p>'));
+    const html = withoutTitle(c.html, 'HANDOFF');
     return `<section class="pinned" aria-label="Latest HANDOFF">
       <div class="pinned-head"><i class="codicon codicon-pinned"></i><span class="label">Latest HANDOFF</span><span class="author">${esc(c.author)}</span>${when(c.at)}</div>
       <div class="pinned-body"><div class="md">${html}</div></div>
@@ -365,7 +448,7 @@
         'comments',
         'Comments',
         m.comments.length,
-        (m.comments.length ? m.comments.map((c, i) => comment(c, i, m.pinned)).join('') : '<div class="none">No comments.</div>') +
+        (m.comments.length ? timeline(m) : '<div class="none">No comments.</div>') +
           (live ? '<div class="slot" data-slot="composer"></div>' : ''),
       ),
     );
@@ -825,7 +908,9 @@
   const commentInput = el('textarea', { class: 'comment-input', 'aria-label': 'Add a comment, in Markdown', rows: '3', spellcheck: 'true', placeholder: 'Add a comment…' });
   const composerActions = el('div', { class: 'editor-actions' });
   const composerNote = el('div', { class: 'editor-note' });
-  composer.append(commentInput, composerActions, composerNote);
+  // The next mark on the timeline, dashed: who the comment will be by.
+  const composerHead = el('div', { class: 'composer-head' });
+  composer.append(composerHead, commentInput, composerActions, composerNote);
   commentInput.value = drafts.comment;
 
   /** Who the comment is signed as, from the host's last state; null when the setting is not a name. */
@@ -840,6 +925,10 @@
       : `<span class="composer-problem" role="status"><i class="codicon codicon-warning"></i>${esc(state?.commentAs?.problem || 'Comment Author is not set.')} Set Agent Vault: Comment Author to sign comments.</span><button class="btn" data-action="openCommentSetting"><i class="codicon codicon-gear"></i>Open Setting</button>`;
     // Only when it changed, so a focused button is not swapped for a copy on every keystroke.
     if (composerActions.innerHTML !== html) composerActions.innerHTML = html;
+    const { role, where } = splitAuthor(author || '');
+    const head = `${mark(role)}${author ? `<span class="role">${esc(role)}</span>` : ''}<span class="new">new comment</span>${where ? `<span class="where"><i class="codicon codicon-git-branch" aria-hidden="true"></i>${esc(where)}</span>` : ''}`;
+    composerHead.className = `composer-head ${author ? roleMark(role)[1] : 'r-other'}`;
+    if (composerHead.innerHTML !== head) composerHead.innerHTML = head;
     commentInput.readOnly = sending;
     composer.classList.toggle('busy', sending);
     const refused = errors.comment ? `<span class="edit-error" role="alert" data-error="comment"><i class="codicon codicon-error"></i>${esc(errors.comment)}</span>` : '';
