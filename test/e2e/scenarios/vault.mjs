@@ -1393,6 +1393,7 @@ const scenarios = [
   ...itemLookScenarios(),
   ...descriptionEditorScenarios(),
   ...commentScenarios(),
+  ...timelineScenarios(),
   ...otherVaultScenarios(),
   ...sessionLinkScenarios(),
   ...startWorkerScenarios(),
@@ -1564,6 +1565,472 @@ function itemLookScenarios() {
           });
         } finally {
           await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
+        }
+      },
+    },
+  ];
+}
+
+// ---------- the comments' timeline (SA-664) ----------
+
+/** A made-up thread: [author, time, body, what its row says: role, sentence, icon or letter, number, tag]. A row right
+ *  after another by the same author on the same day has no role, icon or number (SA-665). */
+const THREAD = (() => {
+  const one = 'ext-worker@e2e-first-synthetic-branch';
+  const two = 'ext-worker@e2e-second-synthetic-branch-with-a-name-longer-than-a-narrow-panel-has-room-for';
+  const cells = (name) => `| ${Array.from({ length: 20 }, (_, i) => name(i + 1)).join(' | ')} |`;
+  const table = `${cells((i) => `H${i}`)}\n${cells(() => '---')}\n${cells((i) => `cell${i}`)}`;
+  const handoff = (n) => `HANDOFF\nState: synthetic handoff ${n}\nDone this session:\n- one thing\n\nNext step: none`;
+  return [
+    ['orchestrator', '2026-11-03T12:00:00.000Z', 'User, in chat: "Show the waiting part." The row comes later.', ['orchestrator', 'recorded what the user said', 'compass', '', '']],
+    [one, '2026-11-03T12:10:00.000Z', `PLAN\n\n# Approach\nA synthetic approach.\n\n## Cards\n${table}\n\n\`\`\`js\nconst synthetic = true;\n\`\`\``, ['ext-worker', 'wrote a plan', 'tools', '1', '']],
+    ['orchestrator', '2026-11-03T12:20:00.000Z', 'PLAN: approved with one change.\n\n- Hide it under 10 seconds.', ['orchestrator', 'approved the plan', 'compass', '', '']],
+    [one, '2026-11-03T12:30:00.000Z', 'PR #12 is open. CI is running.', ['ext-worker', 'commented', 'tools', '1', '']],
+    [one, '2026-11-03T12:40:00.000Z', handoff(1), ['', 'handed off', '', '', 'HANDOFF (earlier)']],
+    ['reviewer', '2026-11-04T12:00:00.000Z', 'REVIEW: changes needed\n\n1. A synthetic point.', ['reviewer', 'asked for changes', 'law', '', '']],
+    ['perf-auditor@nightly', '2026-11-04T12:10:00.000Z', 'Measured: 3 ms more.', ['perf-auditor', 'commented', 'P', '', '']],
+    [two, '2026-11-04T12:20:00.000Z', handoff(2), ['ext-worker', 'handed off', 'tools', '2', 'HANDOFF']],
+    ['reviewer', '2026-11-04T12:30:00.000Z', 'REVIEW: approve\n\nThe point is fixed.', ['reviewer', 'reviewed it as ready', 'law', '', '']],
+    ['user', '2026-11-04T12:40:00.000Z', 'Looks right to me.', ['user', 'commented', 'person', '', '']],
+    ['reviewer', '2026-11-04T12:50:00.000Z', 'Review of the plan: ready', ['reviewer', 'reviewed the plan as ready', 'law', '', '']],
+    ['reviewer', '2026-11-04T12:55:00.000Z', 'Review of the plan: changes needed', ['', 'asked for changes to the plan', '', '', '']],
+    // An invisible direction mark first, and a long time that can't be read; then a name that is only a space.
+    ['\u200fzeta', `2026-11-04T12:56:00.${'1'.repeat(180)}+99:99`, 'An odd name and time.', ['\u200fzeta', 'commented', 'Z', '', '']],
+    [' ', '2026-11-04T12:58:00.000Z', 'A name of one space.', ['', 'commented', '?', '', '']],
+    ['release-manager', '2026-11-06T12:00:00.000Z', 'Released in v0.9.12.', ['release-manager', 'released it', 'package', '', '']],
+  ];
+})();
+
+/**
+ * Adds a thread of [author, time, body, …] to an item. The service stamps a comment with the time it is added, so the
+ * times are put in the file, and names the service would not take.
+ */
+async function addThread(ctx, key, thread) {
+  await withOutsideWriter(ctx.s, async (svc) => {
+    for (const [author, , body] of thread) await svc.addComment(key, body, author.trim() || 'blank');
+  });
+  const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
+  let n = 0;
+  let a = 0;
+  const dated = readFileSync(file, 'utf8')
+    .replace(/^(\s+at: ).*$/gm, (_all, at) => `${at}${JSON.stringify(thread[n++][1])}`)
+    .replace(/^(\s+- author: ).*$/gm, (_all, by) => `${by}${JSON.stringify(thread[a++][0])}`);
+  assert(n === thread.length && a === n, `${n} times and ${a} names in the file, not ${thread.length}`);
+  writeFileSync(file, dated);
+}
+
+/** What each comment's row says, in order, with the days between them. */
+const timelineRows = (frame) =>
+  frame.$$eval('.thread > *', (els) =>
+    els.map((e) => {
+      const text = (sel) => e.querySelector(sel)?.textContent.trim() ?? '';
+      if (e.classList.contains('day')) return e.textContent.trim();
+      const icon = [...(e.querySelector('.mark .codicon')?.classList ?? [])].find((c) => c.startsWith('codicon-'));
+      return [text('.role'), text('.says'), icon?.slice(8) ?? text('.mark b'), text('.nth'), text('.tag')];
+    }),
+  );
+
+/** The timeline as drawn: what sticks out, the marks on their line, the edges, and the text that is in view. */
+const timelineLook = (frame) =>
+  frame.evaluate(() => {
+    const all = (sel) => [...document.querySelectorAll(sel)];
+    const room = document.documentElement.clientWidth;
+    const css = (el, pseudo) => getComputedStyle(el, pseudo);
+    const box = (el) => el.getBoundingClientRect();
+    const thread = document.querySelector('.thread');
+    const line = css(thread, '::before');
+    const x = box(thread).left + parseFloat(line.left) + parseFloat(line.width) / 2;
+    const edges = (sel) => all(sel).map((e) => ({ px: parseFloat(css(e).borderTopWidth), color: css(e).borderTopColor, style: css(e).borderTopStyle }));
+    return {
+      width: innerWidth,
+      sideways: document.documentElement.scrollWidth > room,
+      out: all('[data-section="comments"] *').filter((e) => box(e).right > room + 1 && !e.closest('pre') && !e.parentElement.closest('.md table')).map((e) => e.className || e.tagName),
+      line: { width: line.width, color: line.backgroundColor },
+      offLine: [
+        ...all('.thread .mark, .composer-head .mark').map((e) => box(e).left + box(e).width / 2),
+        // A pseudo-element has no box to ask for; its border is outside its width unless it is sized by the border.
+        ...all('.day').map((e) => {
+          const c = css(e, '::before');
+          return box(e).left + parseFloat(c.left) + parseFloat(c.width) / 2 + (c.boxSizing === 'border-box' ? 0 : parseFloat(c.borderLeftWidth));
+        }),
+      ].filter((mid) => Math.abs(mid - x) > 1).length,
+      marks: edges('.comment:not(.joined) .mark, .composer-head .mark'),
+      dots: all('.joined .mark').map((e) => ({ width: box(e).width, color: css(e).backgroundColor })),
+      chosen: all('.who-chip').map((e) => ({ on: e.getAttribute('aria-pressed') === 'true', background: css(e).backgroundColor, border: css(e).borderTopColor })),
+      colors: new Set(all('.comment .mark').map((e) => css(e).borderTopColor)).size,
+      tags: edges('.tag.handoff'),
+      latest: edges('.is-latest .comment-body'),
+      // Each time is at the right end of a line of its row's head, clear of the sentence.
+      times: all('.comment time').filter((e) => Math.abs(box(e).right - box(e.closest('.comment')).right) > 1).length,
+      heading: Math.max(...all('.comment .md :is(h1, h2, h3, h4)').map((e) => parseFloat(css(e).fontSize))),
+      title: parseFloat(css(document.querySelector('[data-section="comments"] .sec-header .label')).fontSize),
+    };
+  });
+
+/** A comment far longer than one is shown at first, with a link in each paragraph. */
+const longText = (name) => Array.from({ length: 30 }, (_, i) => `${name}, line ${i}, with [a link](https://example.com/${i}).`).join('\n\n');
+
+function timelineScenarios() {
+  return [
+    {
+      // Every role and kind of comment on one item: its mark, its sentence and its day, in three themes at two widths.
+      // Then the composer at the end of the line keeps its draft while an agent writes, and adds the next comment.
+      name: 'vault-item-comment-timeline',
+      prompt: 'E2E vault item comment timeline',
+      async run(ctx) {
+        const size = await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
+        try {
+          await withThrowaway(ctx, 'E2E vault comment timeline', {}, async (frame, key) => {
+            await addThread(ctx, key, THREAD);
+
+            const days = await frame.evaluate(
+              (ats) => ats.map((at) => new Date(at).toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' })),
+              THREAD.map((c) => c[1]),
+            );
+            // A time that can't be read stays under the day before it.
+            days.forEach((d, i) => { if (d === 'Invalid Date') days[i] = days[i - 1]; });
+            const want = THREAD.flatMap((c, i) => (days[i] === days[i - 1] ? [c[3]] : [days[i], c[3]]));
+            assert(want.length === THREAD.length + 3, 'the thread does not cover three days');
+            await waitFor('the timeline', async () => JSON.stringify(await timelineRows(frame)) === JSON.stringify(want), 15_000).catch(async () => {
+              throw new Error(`the timeline is ${JSON.stringify(await timelineRows(frame))}`);
+            });
+
+            // A screen reader hears the author, the kind and the whole time; the branch and the hour are drawn.
+            const plan = await frame.$eval('.comment[data-comment="1"]', (el, at) => {
+              const time = new Date(at);
+              return {
+                label: el.getAttribute('aria-label'),
+                when: time.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+                hour: time.toLocaleString(undefined, { hour: '2-digit', minute: '2-digit' }),
+                time: el.querySelector('time').textContent,
+                tip: el.querySelector('time').dataset.tip || el.querySelector('time').title,
+                whole: time.toLocaleString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+                where: el.querySelector('.where').textContent,
+                text: el.querySelector('.md').textContent.trim(),
+                hidden: el.querySelector('.mark').getAttribute('aria-hidden'),
+              };
+            }, THREAD[1][1]);
+            assert(plan.label === `${THREAD[1][0]} wrote a plan, ${plan.when}` && plan.hidden === 'true', `the plan is read as ${JSON.stringify(plan)}`);
+            assert(plan.time === plan.hour && plan.tip === plan.whole && plan.tip.startsWith(days[1]) && plan.where === 'e2e-first-synthetic-branch', `the plan's head is ${JSON.stringify(plan)}`);
+            assert(plan.text.startsWith('Approach'), `the plan says PLAN again: ${plan.text.slice(0, 40)}`);
+            assert(/^State: synthetic handoff 2/.test(await frame.$eval('.is-latest .md', (el) => el.textContent.trim())), 'the HANDOFF says HANDOFF again');
+
+            const check = async (theme) => {
+              for (const width of [920, 480]) {
+                await setPanelWidth(ctx, frame, width);
+                const d = await timelineLook(frame);
+                const where = `${theme}, ${width} px: ${JSON.stringify(d)}`;
+                assert(!d.sideways && !d.out.length, `something runs over sideways: ${where}`);
+                assert(d.line.width === '2px' && !isClear(d.line.color) && !d.offLine && d.marks.length === THREAD.length - 1, `a mark is off the line: ${where}`);
+                assert([...d.marks, ...d.tags, ...d.latest].every((e) => e.px > 0 && !isClear(e.color)), `an edge is missing: ${where}`);
+                assert(d.dots.length === 2 && d.dots.every((e) => e.width === 10 && !isClear(e.color)), `a joined comment has no dot: ${where}`);
+                const [on, ...off] = d.chosen;
+                assert(on?.on && off.length === 8 && off.every((e) => !e.on && e.border !== on.border && e.background !== on.background), `the button that is on looks like the others: ${where}`);
+                assert(d.marks.pop().style === 'dashed' && d.marks.every((e) => e.style === 'solid'), `the composer's mark is not the dashed one: ${where}`);
+                assert(d.colors === 6 && d.tags.length === 2 && d.latest.length === 1 && !d.times, `the marks, the tags or the times are wrong: ${where}`);
+                assert(d.heading < d.title, `a comment's heading is as large as the section's title: ${where}`);
+              }
+            };
+            await check('dark');
+            await inTheme(ctx, frame, 'Default Light Modern', 'vscode-light', () => check('light'));
+            await inHighContrast(ctx, frame, () => check('high contrast'));
+
+            // Still 480 px wide: the plan's table is wider than its comment, and the keyboard scrolls it to its last cell.
+            const past = () => frame.$eval('.comment .md table', (el) => Math.round([...el.querySelectorAll('td')].pop().getBoundingClientRect().right - el.getBoundingClientRect().right));
+            assert((await past()) > 20, 'the wide table fits its comment, so scrolling it would show nothing');
+            await frame.focus('.comment .md table');
+            await waitFor('the arrow key to scroll the last cell into view', async () => {
+              if ((await past()) <= 1) return true;
+              await ctx.page.keyboard.press('ArrowRight');
+              return false;
+            }, 15_000);
+
+            // The composer ends the timeline, and an agent's comment meanwhile leaves the draft and the keyboard in it.
+            assert(await frame.$eval('.thread', (el) => el.nextElementSibling?.classList.contains('comment-composer')), 'the composer is not after the timeline');
+            const head = await frame.$eval('.composer-head', (el) => [el.querySelector('.role').textContent, el.querySelector('.new').textContent, !!el.querySelector('.codicon-person')]);
+            const lefts = await frame.$$eval('.composer-head .role, .comment-input', (els) => els.map((e) => Math.round(e.getBoundingClientRect().left)));
+            assert(lefts.length === 2 && lefts[0] === lefts[1], `the composer's name is not over its box: ${lefts}`);
+            assert(JSON.stringify(head) === '["user","new comment",true]', `the composer's head is ${JSON.stringify(head)}`);
+            await frame.fill('.comment-input', 'A synthetic draft');
+            await withOutsideWriter(ctx.s, (svc) => svc.addComment(key, 'Written meanwhile', 'constructor'));
+            const last = async () => (await timelineRows(frame)).pop();
+            await waitFor("the agent's comment, by a role with no mark of its own", async () => JSON.stringify(await last()) === '["constructor","commented","C","",""]', 15_000);
+            assert((await frame.inputValue('.comment-input')) === 'A synthetic draft', 'the draft was lost');
+            await panelKeyboardOn(ctx, frame, '.comment-input', "after an agent's comment");
+            await frame.press('.comment-input', 'Control+Enter');
+            await waitFor('the comment at the end of the timeline, and the box empty', async () => JSON.stringify(await last()) === '["user","commented","person","",""]' && (await frame.inputValue('.comment-input')) === '', 15_000);
+          });
+        } finally {
+          await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
+        }
+      },
+    },
+    {
+      // A long comment shows its start and opens with the keyboard; what is open and what is being read stay through a
+      // new HANDOFF, which is pinned above, and through the tab being hidden.
+      name: 'vault-item-comment-fold',
+      prompt: 'E2E vault item comment fold',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        await withThrowaway(ctx, 'E2E vault comment fold', {}, async (first, key) => {
+          let frame = first;
+          const on = (minute) => `2026-11-03T12:${minute}:00.000Z`;
+          await addThread(ctx, key, [
+            ['reviewer', on('00'), longText('one')],
+            ['orchestrator', on('10'), 'A short one'],
+            ['ext-worker@e2e-branch', on('20'), `HANDOFF\n${longText('handoff')}`],
+            ['reviewer', on('30'), `${longText('two')}\n\n${longText('two again')}`],
+            ['orchestrator', on('40'), longText('three')],
+          ]);
+          const folds = () => frame.$$eval('.comment', (els) => els.map((e) => e.querySelector('.fold-toggle')?.getAttribute('aria-expanded') ?? ''));
+          const say = async (what, want) =>
+            waitFor(what, async () => JSON.stringify(await folds()) === JSON.stringify(want), 15_000).catch(async () => {
+              throw new Error(`${what}: the comments are ${JSON.stringify(await folds())}`);
+            });
+          await say('the long comments to be folded, and only those', ['false', '', 'false', 'false', 'false']);
+          const drawn = await frame.$eval('[data-comment="0"]', (el) => {
+            const box = el.querySelector('.fold');
+            const button = el.querySelector('.fold-toggle');
+            return { text: button.textContent, of: button.getAttribute('aria-controls') === box.id, shown: box.offsetHeight, whole: box.firstElementChild.offsetHeight, em: parseFloat(getComputedStyle(box).fontSize) };
+          });
+          assert(drawn.text === 'Show the whole comment' && drawn.of && Math.abs(drawn.shown - 13 * drawn.em) <= 1 && drawn.whole > 18 * drawn.em, `the long comment is ${JSON.stringify(drawn)}`);
+          const pinned = await frame.$eval('.pinned', (el) => ({ last: el.querySelector('.md > :last-child').getBoundingClientRect().bottom <= el.getBoundingClientRect().bottom, hidden: el.querySelectorAll('.fold, .under-fold').length }));
+          assert(pinned.last && !pinned.hidden, `the pinned HANDOFF is folded: ${JSON.stringify(pinned)}`);
+
+          // Tab goes over the links in view and on to the control, never to one that is folded away.
+          await frame.focus('[data-comment="0"] a');
+          for (let i = 0; !(await frame.evaluate(() => !!document.activeElement?.matches('.fold-toggle'))); i++) {
+            assert(i < 12, 'Tab did not reach the control');
+            const past = await frame.evaluate(() => document.activeElement.getBoundingClientRect().bottom - document.activeElement.closest('.fold').getBoundingClientRect().bottom);
+            assert(past <= 1, `the keyboard is on a link ${past} px under the fold`);
+            await keyboard.press('Tab');
+          }
+          await frame.focus('[data-comment="3"] .fold-toggle');
+          await keyboard.press('Enter');
+          await say('Enter to open the fourth comment', ['false', '', 'false', 'true', 'false']);
+          await panelKeyboardOn(ctx, frame, '[data-comment="3"] .fold-toggle', 'after it opened a comment');
+          assert((await frame.$eval('[data-comment="3"] .fold-toggle', (el) => el.textContent)) === 'Show less', 'the control does not offer to fold it again');
+
+          // Reading in the middle of it, a longer HANDOFF is pinned above.
+          const top = () => frame.$eval('[data-comment="3"] .md', (el) => el.getBoundingClientRect().top);
+          await frame.evaluate(() => window.scrollBy(0, document.querySelector('[data-comment="3"] .md').getBoundingClientRect().top + 200));
+          const before = await top();
+          assert(Math.abs(before + 200) <= 1, `the page did not scroll into the comment: ${before}`);
+          await withOutsideWriter(ctx.s, (svc) => svc.addComment(key, `HANDOFF\n${longText('newer')}\n\n${longText('and longer')}`, 'ext-worker@e2e-other'));
+          await say('the new HANDOFF, with the fourth comment still open', ['false', '', 'false', 'true', 'false', 'false']);
+          assert(Math.abs((await top()) - before) <= 1, `the comment being read moved from ${before} to ${await top()}`);
+          await settle();
+
+          await openItemFromPalette(ctx, 'DEMO-1');
+          await itemPanel(ctx, 'DEMO-1');
+          await tabs(ctx, key).first().click();
+          frame = await itemPanel(ctx, key);
+          await say('the tab to come back with the fourth comment open', ['false', '', 'false', 'true', 'false', 'false']);
+          await waitFor('the comment to be where it was', async () => Math.abs((await top()) - before) <= 1, 10_000).catch(async () => {
+            throw new Error(`the tab came back with the comment at ${await top()}, not ${before}`);
+          });
+
+          // Folded from its end, its start comes back into view, and the control keeps the keyboard.
+          await frame.$eval('[data-comment="3"] .fold-toggle', (el) => { el.scrollIntoView({ block: 'end' }); el.focus({ preventScroll: true }); });
+          assert((await top()) < 0, 'the open comment fits the window, so folding it would show nothing');
+          await keyboard.press('Enter');
+          await say('Enter to fold it again', ['false', '', 'false', 'false', 'false', 'false']);
+          await panelKeyboardOn(ctx, frame, '[data-comment="3"] .fold-toggle', 'after it folded a comment');
+          assert((await top()) >= 0, `the folded comment starts ${await top()} px from the top of the window`);
+        });
+      },
+    },
+    {
+      // One role's comments at a time, chosen with the keyboard, with those in a row by one author joined by what is
+      // shown; the choice stays through a redraw and the tab being hidden, and gives way to the user's own comment.
+      name: 'vault-item-comment-roles',
+      prompt: 'E2E vault item comment roles',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        await withThrowaway(ctx, 'E2E vault comment roles', {}, async (first, key) => {
+          let frame = first;
+          const one = 'ext-worker@e2e-one';
+          const two = 'ext-worker@e2e-two';
+          await addThread(ctx, key, [
+            [one, '2026-11-03T12:00:00.000Z', 'Comment 0'],
+            [one, '2026-11-03T12:10:00.000Z', longText('Comment 1')],
+          ]);
+          // Each comment shown, by its place in the item, with a j when it is joined to the one before it.
+          const shown = () => frame.$$eval('.comment', (els) => els.map((e) => `${e.dataset.comment}${e.querySelector('.author') ? '' : 'j'}`).join(' '));
+          const chips = () => frame.$$eval('.who-chip', (els) => els.map((e) => `${e.querySelector('.name').textContent} ${e.querySelector('.n').textContent}${e.getAttribute('aria-pressed') === 'true' ? '*' : ''}`).join(', '));
+          const say = async (what, comments, buttons) =>
+            waitFor(what, async () => (await shown()) === comments && (await chips()) === buttons, 15_000).catch(async () => {
+              throw new Error(`${what}: the comments are "${await shown()}" and the buttons "${await chips()}"`);
+            });
+          await say('two comments of one role, joined, with no buttons', '0 1j', '');
+          const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
+          const alone = readFileSync(file, 'utf8');
+          await withOutsideWriter(ctx.s, async (svc) => {
+            await svc.addComment(key, 'Comment 2', 'reviewer');
+            await svc.addComment(key, 'Comment 3', one);
+            await svc.addComment(key, 'Comment 4', two);
+          });
+          const at = ['12:00', '12:10', '12:20', '12:30', '12:40'];
+          let n = 0;
+          writeFileSync(file, readFileSync(file, 'utf8').replace(/^(\s+at: ).*$/gm, (_all, is) => `${is}"2026-11-03T${at[n++]}:00.000Z"`));
+          await say('the buttons, now that two roles have commented', '0 1j 2 3 4', 'Everyone 5*, ext-worker 4, reviewer 1');
+          assert((await frame.getAttribute('.who-bar', 'aria-label')) === 'Show comments by', 'the buttons are not named as a group');
+
+          await frame.focus('[data-who=""]');
+          await keyboard.press('Tab');
+          await keyboard.press('Enter');
+          await say('only the workers, joined by what is shown', '0 1j 3j 4', 'Everyone 5, ext-worker 4*, reviewer 1');
+          await panelKeyboardOn(ctx, frame, '[data-who="ext-worker"]', 'after a role was chosen');
+
+          // A redraw with the filter on: another role's comment only counts, and one on a new day starts a new block.
+          await withOutsideWriter(ctx.s, async (svc) => {
+            await svc.addComment(key, 'Comment 5', 'reviewer');
+            await svc.addComment(key, 'Comment 6', two);
+          });
+          await say('the agents\' new comments, with the role still chosen', '0 1j 3j 4 6', 'Everyone 7, ext-worker 5*, reviewer 2');
+          await panelKeyboardOn(ctx, frame, '[data-who="ext-worker"]', 'after a redraw');
+
+          await openItemFromPalette(ctx, 'DEMO-1');
+          await itemPanel(ctx, 'DEMO-1');
+          await tabs(ctx, key).first().click();
+          frame = await itemPanel(ctx, key);
+          await say('the tab to come back with the role chosen', '0 1j 3j 4 6', 'Everyone 7, ext-worker 5*, reviewer 2');
+
+          // The user's own comment shows everyone again, and is in view.
+          await frame.fill('.comment-input', 'Comment 7');
+          await frame.press('.comment-input', 'Control+Enter');
+          await say('the user\'s comment, whatever role was chosen', '0 1j 2 3 4 5 6 7', 'Everyone 8*, ext-worker 5, reviewer 2, user 1');
+          await waitFor('the user\'s comment to be in view', () => frame.$eval('[data-comment="7"]', (el) => { const r = el.getBoundingClientRect(); return r.top >= -1 && r.bottom <= innerHeight + 1; }), 5_000);
+          await panelKeyboardOn(ctx, frame, '.comment-input', 'after the comment was added');
+
+          // A role with no comments left shows everyone.
+          await frame.click('[data-who="reviewer"]');
+          await say('only the reviewer, on two days', '2 5', 'Everyone 8, ext-worker 5, reviewer 2*, user 1');
+          writeFileSync(file, alone);
+          await say('everyone, once the reviewer has no comments', '0 1j', '');
+        });
+      },
+    },
+    {
+      // What is being read stays where it is in the window while others write: with the keyboard left in the empty comment
+      // box, in the description's editor and at its end, and when the tab comes back with History open. Each check first
+      // makes sure the page is where the place could be lost.
+      name: 'vault-item-reading-place',
+      prompt: 'E2E vault item reading place',
+      async run(ctx) {
+        const dir = await makeBigVault([{ summary: 'Synthetic item 1', status: 'todo' }, { summary: 'Synthetic item 2', status: 'todo' }], ctx.s.dir);
+        try {
+          await turnOnHistory(dir);
+          addCommits(dir, 40, () => 1);
+          const lines = (name, n) => Array.from({ length: n }, (_, i) => `${name}, line ${i}`).join('\n\n');
+          const write = (fn) => withOutsideWriter(ctx.s, fn, dir);
+          await write(async (svc) => {
+            await svc.updateItem('SA-1', { description: lines('First', 1) });
+            // Long ones and HANDOFFs, for the icons above the comment that is read.
+            for (let i = 0; i < 8; i++) {
+              const body = i % 3 ? lines(`Comment ${i}`, i % 2 ? 30 : 6) : `HANDOFF\n${lines(`Comment ${i}`, 20)}`;
+              await svc.addComment('SA-1', body, i % 2 ? 'reviewer' : 'orchestrator');
+            }
+          });
+          await withSetting(ctx, FOLDER, dir, async () => {
+            await openItemFromPalette(ctx, 'SA-1');
+            let frame = await itemPanel(ctx, 'SA-1');
+            const top = (sel) => frame.evaluate((q) => document.querySelector(q)?.getBoundingClientRect().top ?? null, sel).catch(() => null);
+            /** Scrolls until `sel` starts `y` px below the window's top, middle or bottom. */
+            const put = async (sel, edge, y) => {
+              const off = await frame.evaluate(([q, from, n]) => {
+                const want = { top: 0, middle: innerHeight / 2, bottom: innerHeight }[from] + n;
+                window.scrollBy(0, document.querySelector(q).getBoundingClientRect().top - want);
+                return document.querySelector(q).getBoundingClientRect().top - want;
+              }, [sel, edge, y]);
+              assert(Math.abs(off) <= 1, `the page did not scroll to ${sel}: it is ${off} px off`);
+              await settle(200);
+            };
+            const comments = (n) => waitFor(`${n} comments`, async () => (await frame.$$('.comment')).length === n, 15_000);
+            /** Runs `act`, which must leave `sel` where it is in the window. */
+            const stays = async (what, sel, act) => {
+              const before = await top(sel);
+              await act();
+              await settle();
+              const after = await top(sel);
+              assert(before !== null && after !== null && Math.abs(after - before) <= 1, `${what} moved from ${before} to ${after}`);
+            };
+            await comments(8);
+            await frame.click(HISTORY);
+            await waitFor('the newest 25 changes', async () => (await historyRows(frame)).length === 25, 15_000);
+
+            // The empty box has the keyboard, with only its edge in view: the comment above it is what is read.
+            await frame.focus('.comment-input');
+            await put('.comment-composer', 'bottom', -20);
+            await stays('the last comment, with the keyboard in the empty box,', '[data-comment="7"]', async () => {
+              await write((svc) => svc.addComment('SA-1', lines('Reply', 8), 'reviewer'));
+              await comments(9);
+            });
+            await panelKeyboardOn(ctx, frame, '.comment-input', 'after a reply');
+            await frame.fill('.comment-input', 'A draft');
+            await put('.comment-composer', 'middle', 0);
+            await stays('the box with a draft in it', '.comment-composer', async () => {
+              await write((svc) => svc.addComment('SA-1', lines('Another reply', 8), 'orchestrator'));
+              await comments(10);
+            });
+            await frame.fill('.comment-input', '');
+
+            // The first comment starts in the top half of the window, under what is read.
+            await editDescription(ctx, frame, 'formatted');
+            await ctx.page.keyboard.type('Typed ');
+            await put('[data-comment="0"]', 'middle', -40);
+            const seen = await frame.$eval(RICH, (el) => { const r = el.getBoundingClientRect(); return Math.min(r.bottom, innerHeight) - Math.max(r.top, 0); });
+            assert(seen > 100, `only ${seen} px of the editor is in view`);
+            await stays('the description\'s editor', '.desc-editor', async () => {
+              await write((svc) => svc.updateItem('SA-1', { description: lines('Second', 30) }));
+              await waitFor('the text on disk under the editor', () => frame.$('.on-disk'), 15_000);
+            });
+            await inRich(ctx, frame, 'after the text changed on disk');
+            await frame.click('[data-editor="cancel-description"]');
+            await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 10_000);
+            await put('[data-comment="0"]', 'middle', -40);
+            const end = '[data-section="description"] .md > p:nth-child(30)';
+            assert((await top(end)) > 0, 'the end of the description is not in view');
+            await stays('the end of the description', end, async () => {
+              await write((svc) => svc.updateItem('SA-1', { description: `${lines('Second', 30)}\n\n${lines('Third', 12)}` }));
+              await waitFor('the longer description', () => frame.$('[data-section="description"] .md > p:nth-child(42)'), 15_000);
+            });
+
+            // Near the end of the comments, where the page is long enough only with its history.
+            await put('[data-comment="9"]', 'top', 60);
+            const spare = await frame.evaluate(() => document.documentElement.scrollHeight - innerHeight - window.scrollY - document.querySelector('.commits').offsetHeight);
+            assert(spare < 0, `the page is long enough without its history, by ${spare} px`);
+            const hideAndShow = async () => {
+              await openItemFromPalette(ctx, 'SA-2');
+              await itemPanel(ctx, 'SA-2');
+              await openItemFromPalette(ctx, 'SA-1');
+              frame = await itemPanel(ctx, 'SA-1');
+              await waitFor('the changes again', async () => (await historyRows(frame)).length === 25, 15_000);
+            };
+            await stays('the last comment, with the tab hidden and shown,', '[data-comment="9"]', hideAndShow);
+
+            // What moves the text with no scrolling: an editor above the window that closes, and a section that opens.
+            await editDescription(ctx, frame, 'markdown');
+            await waitFor('the preview', () => frame.$('.desc-editor p:nth-child(42)'), 10_000);
+            await put('[data-comment="4"]', 'top', 60);
+            await ctx.page.keyboard.press('Escape');
+            await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 10_000);
+            await settle(200);
+            const moved = (await top('[data-comment="4"]')) - 60;
+            assert(Math.abs(moved) > 20, `the comment moved by only ${moved} px when the editor closed`);
+            await stays('a comment, with the tab hidden and shown after Escape in the editor,', '[data-comment="4"]', hideAndShow);
+            const title = '[data-toggle="comments"]';
+            await frame.click(title);
+            await put(title, 'top', 2);
+            await stays('the title of Comments, opened, with the tab hidden and shown,', title, async () => {
+              await frame.click(title);
+              await comments(10);
+              await settle(200);
+              await hideAndShow();
+            });
+          });
+        } finally {
+          await removeOtherVault(dir);
         }
       },
     },
@@ -4763,6 +5230,126 @@ function vaultCardScenarios() {
           await frame.click('#lanes');
           await waitFor('one lane again', async () => same(await lanes(), [null]), 5_000);
         });
+      },
+    },
+    {
+      // SA-671: the columns' frames, and the line that names a card's parent.
+      name: 'vault-cards-frames-and-parents',
+      prompt: 'E2E vault cards frames and parents',
+      async run(ctx) {
+        const items = [
+          { summary: 'Synthetic plan with a name long enough to be cut off in a card', status: 'in_progress', type: 'epic', priority: 'high' },
+          { summary: 'Synthetic item under an open plan', status: 'todo', type: 'bug', parent: 1, priority: 'highest' },
+          { summary: 'Synthetic item under an open plan with all a card can have, in words that go on for more than two lines of it, so they are cut off there', status: 'in_progress', parent: 1 },
+          { summary: 'Synthetic finished plan', status: 'done', type: 'epic' },
+          { summary: 'Synthetic item under a finished plan', status: 'todo', parent: 4 },
+          { summary: 'Synthetic plan that goes', status: 'blocked', type: 'epic' },
+          { summary: 'Synthetic item under a plan that goes', status: 'todo', parent: 6, priority: 'low' },
+          { summary: 'Synthetic item with no parent', status: 'blocked' },
+          { summary: 'Synthetic blocked item under an open plan', status: 'blocked', type: 'story', parent: 1 },
+        ];
+        const dir = await makeBigVault(items, ctx.s.dir);
+        const write = (change) => withOutsideWriter(ctx.s, change, dir);
+        try {
+          await write(async (svc) => {
+            await svc.updateItem('SA-3', { assignee: 'an-agent@a-long-branch-name-that-is-cut-off', labels: ['one', 'two', 'three'], dueDate: '2027-01-15' });
+            await svc.createProject({ key: 'TWO', name: 'Second' });
+            await svc.createItem({ project: 'TWO', summary: 'Synthetic item of another project' });
+          });
+          await withSetting(ctx, FOLDER, dir, async () => {
+            await runCommand(ctx, TAB_COMMAND);
+            const frame = await vaultTab(ctx, '.item[data-key="SA-2"]');
+            await showAs(frame, 'cards');
+            const parentOf = (key) => frame.$eval(at(key), (e) => e.querySelector('.card-parent')?.textContent ?? null);
+            await becomes('an open parent', () => parentOf('SA-2'), `Parent: SA-1${items[0].summary}`);
+            await becomes('a finished parent', () => parentOf('SA-5'), `Parent: SA-4${items[3].summary}`);
+            await becomes('no parent', () => parentOf('SA-8'), null);
+
+            // A card is as tall as its class says, which the scroll bar counts on, and nothing on it is cut off or lies over another.
+            const cardsAre = async (where) => {
+              const wrong = await frame.$$eval('.card', (els) =>
+                els.flatMap((e) => {
+                  const has = (c) => e.classList.contains(c);
+                  const want = 72 + 22 * ((has('lines-1') ? 1 : has('lines-2') ? 2 : 0) + (has('has-parent') ? 1 : 0));
+                  const [card, pill] = [e, e.querySelector('.pill')].map((x) => x.getBoundingClientRect());
+                  const start = e.querySelector('.card-start')?.getBoundingClientRect();
+                  const word = e.querySelector('.pill .word').getBoundingClientRect();
+                  const bad = {
+                    height: Math.abs(card.height - want) > 0.5 && [card.height, want],
+                    cut: e.querySelector('.card-main').getBoundingClientRect().bottom > card.bottom + 1,
+                    pill: !(word.width > 10 && pill.right <= (start ? start.left + 1 : card.right)),
+                    line: !!e.querySelector('.card-parent') !== has('has-parent'),
+                  };
+                  return Object.values(bad).some(Boolean) ? [[e.dataset.key, bad]] : [];
+                }),
+              );
+              assert(!wrong.length, `${where}, these cards are wrong: ${JSON.stringify(wrong)}`);
+            };
+            // Each heading is the top of its column's box, or stands above the lanes' boxes.
+            const framesAre = async (where, laned) => {
+              const boxes = await frame.evaluate(() =>
+                [...document.querySelectorAll('.col-head')].map((h) => {
+                  const c = document.querySelector(`.cell[data-column="${h.dataset.column}"]`);
+                  const [a, b] = [h, c].map((e) => e.getBoundingClientRect());
+                  const line = (e, side) => parseFloat(getComputedStyle(e)[`border${side}Width`]);
+                  return { off: Math.max(Math.abs(a.left - b.left), Math.abs(a.right - b.right)), gap: b.top - a.bottom, lines: [line(h, 'Left'), line(h, 'Top'), line(c, 'Left'), line(c, 'Bottom')] };
+                }),
+              );
+              assert(boxes.every((b) => b.off <= 1 && b.lines.every((l) => l > 0) && (laned ? b.gap > 30 : Math.abs(b.gap) <= 1)), `${where}, the columns are ${JSON.stringify(boxes)}`);
+            };
+            await cardsAre('in one lane');
+            await framesAre('in one lane', false);
+
+            // Renamed on disk, and then gone from it.
+            await write((svc) => svc.updateItem('SA-1', { summary: 'Synthetic renamed plan' }));
+            await becomes('the new name', () => parentOf('SA-2'), 'Parent: SA-1Synthetic renamed plan', 15_000);
+            rmSync(path.join(dir, 'items', 'SA-6.md'));
+            await becomes('a parent the vault no longer has', () => parentOf('SA-7'), 'Parent: SA-6not in the vault', 15_000);
+            // A filter hides the parent's card, not its name.
+            await typeFilter(frame, 'SA-2');
+            await becomes('the one card', () => frame.$$eval('.card', (els) => els.map((e) => e.dataset.key)), ['SA-2']);
+            assert((await parentOf('SA-2')) === 'Parent: SA-1Synthetic renamed plan' && (await frame.$$('.none')).length === 3, 'with a filter, the parent is gone, or an empty column does not say so');
+            await typeFilter(frame, '');
+            await waitFor('every card back', async () => (await frame.$$('.card')).length === 8, 5_000);
+
+            await frame.click('#lanes');
+            await waitFor('the lanes', async () => (await frame.$$('.lane')).length === 2, 5_000);
+            await cardsAre('in lanes');
+            await framesAre('in lanes', true);
+            await frame.click('#lanes');
+
+            // High contrast has lines where the other themes have shades, and a column that takes no drop a dotted one.
+            await inHighContrast(ctx, frame, async () => {
+              const lines = await frame.evaluate(() =>
+                Object.fromEntries(['.col-head', '.cell', '.card', '.card .pill'].map((sel) => [sel, getComputedStyle(document.querySelector(sel)).borderRightColor])),
+              );
+              for (const [what, color] of Object.entries(lines)) assert(!isClear(color), `in high contrast, ${what} has no line: ${JSON.stringify(lines)}`);
+              await pickUp(ctx, frame, 'SA-2');
+              await moveOver(ctx, frame, 'in_progress', 60);
+              const drag = await frame.evaluate(() => {
+                const of = (sel) => {
+                  const s = getComputedStyle(document.querySelector(sel));
+                  return [s.outlineStyle, parseFloat(s.outlineWidth), s.borderRightColor];
+                };
+                return { refused: of('.cell.no-drop'), refusedHead: of('.col-head.no-drop'), here: of('.cell.drop-here'), copy: of('.drag-copy') };
+              });
+              await ctx.page.keyboard.press('Escape');
+              await ctx.page.mouse.up();
+              assert(
+                [drag.refused, drag.refusedHead].every(([style, , border]) => style === 'dotted' && isClear(border)) && drag.here[0] === 'solid' && drag.here[1] > 2 && !isClear(drag.copy[2]),
+                `in high contrast, a drag shows ${JSON.stringify(drag)}`,
+              );
+            });
+
+            // Beside another editor the columns are at their narrowest, and the pills keep their words.
+            await runCommand(ctx, 'View: New Editor Group to the Right');
+            await waitFor('the columns to need scrolling', async () => (await cardPlace(frame)).maxLeft > 100, 10_000);
+            await cardsAre('in a narrow tab');
+            await framesAre('in a narrow tab', false);
+          });
+        } finally {
+          await removeOtherVault(dir);
+        }
       },
     },
     {

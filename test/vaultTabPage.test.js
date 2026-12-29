@@ -197,6 +197,26 @@ test('a filter undone during a drag is drawn when the drag ends', () => {
   }
 });
 
+// ---------- the item a card is under (SA-671) ----------
+
+test('a card names its parent, whatever became of that one, and has no line for it without one', () => {
+  const p = openPage({ 'AA-1': { status: 'done', type: 'epic' }, 'AA-2': { status: 'todo', parent: 'AA-1' }, 'AA-3': { status: 'todo', parent: 'AA-9' }, 'AA-4': 'todo' });
+  p.click('[data-layout]', { layout: 'cards' });
+  const card = (key) => p.$('list').innerHTML.split('<div class="card ').find((c) => c.includes(`data-key="${key}"`));
+  const parent = (key) => {
+    const [, tip, line] = /<div class="card-parent" title="([^"]*)">(.*?)<\/div>/.exec(card(key)) ?? [];
+    return line && { tip, read: line.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim(), icon: /codicon-([\w-]+)/.exec(line)[1] };
+  };
+  // Done is collapsed, so AA-1 has no card of its own.
+  assert.equal(card('AA-1'), undefined);
+  assert.deepEqual(parent('AA-2'), { tip: 'Parent: AA-1 Summary of AA-1 (Done)', read: 'Parent: AA-1 Summary of AA-1', icon: 'rocket' });
+  assert.deepEqual(parent('AA-3'), { tip: 'Parent: AA-9, not in the vault', read: 'Parent: AA-9 not in the vault', icon: 'question' });
+  assert.equal(parent('AA-4'), undefined);
+  // The height goes by the class.
+  assert.deepEqual(['AA-2', 'AA-3', 'AA-4'].map((k) => /^[^"]*\bhas-parent\b/.test(card(k))), [true, true, false]);
+  assert.match(card('AA-4').replace(/<[^>]*>/g, ''), /Medium priority/);
+});
+
 // ---------- ranking a card within its column (SA-527) ----------
 
 const TODO = { 'AA-1': 'todo', 'AA-2': 'todo', 'AA-3': 'todo', 'AA-4': 'todo', 'BB-1': 'todo' };

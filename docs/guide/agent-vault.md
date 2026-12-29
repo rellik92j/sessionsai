@@ -217,7 +217,7 @@ An item has to match every filter you set, the text and the projects included. W
 
 Click **Cards** at the top of the vault's editor tab to see the items as cards, in one column per status: **To Do**, **In Progress**, **In Review**, **Blocked**, **Done** and **Disregard**. The columns and the order of the cards in them are the same as on the vault app's board.
 
-A card shows the item's key, type, priority, summary, assignee, due date and labels, and the **waiting on N** chip if it waits on others. An overdue item's date has a warning icon, as in the list. A card names two labels; hover over the **+N** after them for the rest. A ready item's card has a green edge, a **Ready** chip and the **▷** button, which starts a worker on it.
+A card shows the item's key, type, priority, summary, assignee, due date and labels, and the **waiting on N** chip if it waits on others. If the item is under another one, a line below the summary names that parent, also while a filter hides the parent or it is done. Hover over the line for the parent's full summary and its status. A parent that was deleted shows as **not in the vault**. An overdue item's date has a warning icon, as in the list. A card names two labels; hover over the **+N** after them for the rest. A ready item's card has a green edge, a **Ready** chip and the **▷** button, which starts a worker on it.
 
 - **Columns:** **Done** and **Disregard** start collapsed, showing how many items they hold. Click a column's heading to open or collapse it. The list's groups are not affected.
 - **Lane per project:** with more than one project, this button gives each project's cards a lane of their own, under the project's name. A collapsed column then says in each lane how many items it holds there.
@@ -293,7 +293,7 @@ From top to bottom, the panel shows:
 - **Children** and **Linked from**: the item's subtasks, and other items that link to it.
 - **Links**, each with its kind, such as **Web**, **File** or **Item**.
 - **Sessions**: [the sessions that worked on the item](#sessions-and-items), and **Attachments**.
-- **Comments**, oldest first, each with its author and time. Earlier HANDOFFs are marked **HANDOFF (earlier)**.
+- **Comments**, oldest first, as [a timeline](#the-comments-timeline).
 - **History**, closed until you click its title: [what changed, and when](#an-items-history).
 
 Click any related item to open its panel. Click a section's title to collapse it. Links open this way:
@@ -304,6 +304,21 @@ Click any related item to open its panel. Click a section's title to collapse it
 - A note is shown as text. An Outlook link shows its id with a copy button.
 
 The panel follows the item as agents write to it. If the item is deleted or moved to another project, the panel says it is no longer in the vault. The panel reads the vault only while its tab is showing.
+
+### The comments' timeline
+
+The comments run down a line, oldest first, with a divider before each new day. Each one opens with who wrote it and what it is, such as **reviewer asked for changes**, and its time. Hover over the time for the full date.
+
+- **Who:** each role has its own mark: the orchestrator, the reviewer, the release manager, workers and the user. Any other role shows its first letter on grey. The branch in a name such as `ext-worker@my-branch` is on a line of its own. When one role wrote from more than one branch, each branch gets a number on its mark.
+- **What:** a comment's first line decides. It can say that someone handed off, wrote a plan, approved the plan, asked for changes, reviewed it as ready, released it, or recorded what the user said. A review of the plan says so: **reviewed the plan as ready** or **asked for changes to the plan**. It has to say so in one of the usual ways, such as `REVIEW: approve` or `PLAN: approved with changes`. With any other wording, such as `REVIEW: approve, needs one fix`, the comment says **commented**.
+- **HANDOFFs** have a tag. The latest one is framed, as well as pinned at the top of the panel. Earlier ones say **HANDOFF (earlier)**.
+- **In a row:** when the same author writes several comments in a row, the name shows once, and each comment keeps its own time and what it is. A new day starts with the name again.
+- **Long comments** show only their start. Click **Show the whole comment** to open one, and **Show less** at its end to fold it again. The HANDOFF pinned at the top is always shown in full.
+- **One role at a time:** when more than one role has commented, the buttons above the comments show **Everyone** or only one role, each with its number of comments. When you add a comment of your own while another role is chosen, the panel goes back to **Everyone**, so you can see it.
+
+The comments you opened and the role you chose stay as they are while agents write to the item and when you switch to another tab and back.
+
+The box for [your own comment](#editing-an-item) is at the end of the line.
 
 ### An item's history
 
