@@ -108,11 +108,12 @@
    * (`header`, each with `data-toggle`) sit in `.group[data-group]` sections, while `redraw(draw)` replaces them.
    * `covered(el)` is how many pixels at the list's top something sticky covers `el` with; none when left out.
    * `within` is a selector for a control inside a row that can have the focus too (a row's button), by its row.
+   * `around` is one for what holds both, when that control is beside its row rather than in it; the row when left out.
    * `board()` is whether the list shows columns side by side (the vault tab's cards). One scroll position then belongs to
    * every column, so a redraw leaves it as it is rather than follow the focused card, and `reveal` scrolls sideways too.
    * `whenEmpty()` is what gets the focus when a redraw leaves no row or header to have it; nothing when left out.
    */
-  function keepPlace({ list, row, header, covered = () => 0, within, board = () => false, whenEmpty = () => null }) {
+  function keepPlace({ list, row, header, covered = () => 0, within, around = row, board = () => false, whenEmpty = () => null }) {
     /**
      * Where the list's focus was when a redraw replaced it while the view did not have focus (say a row was clicked and
      * its item panel took focus, then the vault changed). Put back when the view gets focus again, not before, so a
@@ -143,7 +144,8 @@
      */
     function markOf(el) {
       const inner = within && el.closest(within) ? within : undefined;
-      const at = inner ? el.closest(row) : el;
+      const holder = inner && el.closest(around);
+      const at = holder && !holder.matches(row) ? holder.querySelector(row) : holder || el;
       if (!at) return null;
       const all = focusables();
       const where = { index: all.indexOf(at), top: at.getBoundingClientRect().top - list.getBoundingClientRect().top, seen: seen(at) };
@@ -211,8 +213,8 @@
         whenEmpty()?.focus({ preventScroll: true });
         return;
       }
-      // A control inside the row, when the row still has it.
-      ((m.inner && el.dataset.key === m.key && el.querySelector(m.inner)) || el).focus({ preventScroll: true });
+      // The row's control, when the row still has it.
+      ((m.inner && el.dataset.key === m.key && el.closest(around).querySelector(m.inner)) || el).focus({ preventScroll: true });
       if (!m.seen || board()) return;
       if (typeof m.top === 'number') list.scrollTop += el.getBoundingClientRect().top - list.getBoundingClientRect().top - m.top;
       if (m.seen === 'whole') reveal(el);

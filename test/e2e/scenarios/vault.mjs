@@ -242,6 +242,43 @@ async function changeOnDisk(frame, write) {
   await waitFor('the change on disk to show', () => frame.$eval('main#list', (el, text) => el.textContent.includes(text), summary), 15_000);
 }
 
+/**
+ * What has the keyboard in the view, or the element `sel`, and whether all of it shows: in the list, and not under its
+ * group's heading. `on` is an item's key, `start SA-1` for its Start a Worker, a group for its heading, or an id.
+ */
+const viewPlace = (frame, sel = null) =>
+  frame.evaluate((sel) => {
+    const el = sel ? document.querySelector(sel) : document.activeElement;
+    const list = document.querySelector('main#list');
+    const view = list.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    const heading = el.closest('.group')?.querySelector('.group-header');
+    const under = heading && heading !== el ? heading.getBoundingClientRect().bottom : view.top;
+    const over = (y) => el.contains(document.elementFromPoint(r.left + r.width / 2, y));
+    return {
+      on: el.dataset.key ?? el.dataset.toggle ?? (el.dataset.start ? `start ${el.dataset.start}` : el.id),
+      group: el.closest('.group')?.dataset.group,
+      top: r.top,
+      bottom: r.bottom,
+      under,
+      listBottom: view.bottom,
+      clear: r.top >= under - 1 && r.bottom <= view.bottom + 1 && over(r.top + 2) && over((r.top + r.bottom) / 2) && over(r.bottom - 2),
+      scrollTop: list.scrollTop,
+      max: list.scrollHeight - list.clientHeight,
+    };
+  }, sel);
+
+/** Presses `key` in the view and checks that it takes the keyboard to `on` (as in `viewPlace`), which shows whole. */
+async function pressInView(ctx, frame, key, on) {
+  await ctx.page.keyboard.press(key);
+  await waitFor(`${key} to reach ${on}`, async () => (await viewPlace(frame)).on === on, 5_000).catch(async () => {
+    throw new Error(`${key} did not reach ${on}: ${JSON.stringify(await viewPlace(frame))}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+  });
+  const now = await viewPlace(frame);
+  assert(now.clear, `${key} left ${on} at ${JSON.stringify(now)}`);
+  return now;
+}
+
 /** With the keyboard on `row` and the list scrolled away from it, a change on disk moves neither. */
 async function keepsScrollWhenFocusIsOffScreen(ctx, frame, write, row) {
   await frame.focus(row);
@@ -776,36 +813,8 @@ const scenarios = [
         const frame = await vaultView(ctx);
         const inReady = (key) => `.group[data-group="ready"] .row[data-key="${key}"]`;
         await waitFor("the long vault's rows", () => frame.$(inReady('SA-40')).catch(() => null), 20_000);
-        /** What has the keyboard, and whether all of it shows: in the list, and not under its group's heading. */
-        const place = () =>
-          frame.evaluate(() => {
-            const el = document.activeElement;
-            const list = document.querySelector('main#list');
-            const view = list.getBoundingClientRect();
-            const r = el.getBoundingClientRect();
-            const heading = el.closest('.group')?.querySelector('.group-header');
-            const under = heading && heading !== el ? heading.getBoundingClientRect().bottom : view.top;
-            const over = (y) => el.contains(document.elementFromPoint(r.left + r.width / 2, y));
-            return {
-              on: el.dataset.key ?? el.dataset.toggle ?? el.id,
-              top: r.top,
-              bottom: r.bottom,
-              under,
-              listBottom: view.bottom,
-              clear: r.top >= under - 1 && r.bottom <= view.bottom + 1 && over(r.top + 2) && over((r.top + r.bottom) / 2) && over(r.bottom - 2),
-              scrollTop: list.scrollTop,
-              max: list.scrollHeight - list.clientHeight,
-            };
-          });
-        const press = async (key, on) => {
-          await ctx.page.keyboard.press(key);
-          await waitFor(`${key} to reach ${on}`, async () => (await place()).on === on, 5_000).catch(async () => {
-            throw new Error(`${key} did not reach ${on}: ${JSON.stringify(await place())}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
-          });
-          const now = await place();
-          assert(now.clear, `${key} left ${on} at ${JSON.stringify(now)}`);
-          return now;
-        };
+        const place = () => viewPlace(frame);
+        const press = (key, on) => pressInView(ctx, frame, key, on);
         /** Scrolls the list so the focused row's top is `below` px under the bottom of its group's heading. */
         const putUnderHeading = async (below) => {
           const now = await place();
@@ -879,6 +888,129 @@ const scenarios = [
           await press('ArrowDown', 'SA-21');
           await frame.focus(`${inReady('SA-20')} + .start-worker`);
           await press('ArrowLeft', 'SA-20');
+        });
+      });
+    },
+  },
+  {
+    // SA-681: Tab and Shift+Tab show what they move the keyboard to, clear of its group's heading, and a row's Start a
+    // Worker keeps the keyboard through a change on disk.
+    name: 'vault-row-start-worker-keyboard',
+    prompt: 'E2E vault row start worker keyboard',
+    async run(ctx) {
+      await withLongVault(ctx, async (write) => {
+        const frame = await vaultView(ctx);
+        const row = (n) => `.group[data-group="ready"] .row[data-key="SA-${n}"]`;
+        const start = (n) => `${row(n)} + .start-worker`;
+        await waitFor("the long vault's rows", () => frame.$(row(40)).catch(() => null), 20_000);
+        const place = () => viewPlace(frame);
+        /** Scrolls the list so the top of `sel` is `below` px under the bottom of the heading at the list's top. */
+        const putUnderHeading = async (sel, below) => {
+          const at = await frame.$eval(sel, (el) => {
+            const list = document.querySelector('main#list');
+            return el.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop - el.closest('.group').querySelector('.group-header').offsetHeight;
+          });
+          await scrollListTo(frame, Math.round(at - below));
+        };
+        const hasKeyboard = (what) => waitForKeyboard(ctx, () => frame, `the view to have the keyboard ${what}`, Date.now());
+
+        // At the view's smallest height, where the heading does not stay.
+        await frame.click('#q');
+        await hasKeyboard('while it is short');
+        await frame.focus(row(4));
+        for (const [key, on] of [['Shift+Tab', 'start SA-3'], ['Shift+Tab', 'SA-3'], ['Tab', 'start SA-3'], ['Tab', 'SA-4']]) await pressInView(ctx, frame, key, on);
+        // With a filter typed in, the list is lower than a row: each Start a Worker still shows whole.
+        await typeFilter(frame, 'synthetic');
+        try {
+          const low = await frame.$eval('main#list', (l) => l.clientHeight);
+          // The button ends 43 px below its row's top: in a list higher than this, showing the row shows it too.
+          assert(low < 42, `with a filter the list is ${low} px high, enough for a row's Start a Worker`);
+          await frame.focus(row(4));
+          for (const [key, n] of [['Shift+Tab', 3], ['Shift+Tab', 2], ['Tab', 3], ['Tab', 4]]) {
+            // From a Start a Worker, the first press goes to a row, which cannot show whole here.
+            if ((await place()).on.startsWith('start ')) await ctx.page.keyboard.press(key);
+            await pressInView(ctx, frame, key, `start SA-${n}`);
+          }
+        } finally {
+          await typeFilter(frame, '');
+        }
+
+        await withTallVaultView(ctx, frame, async () => {
+          await frame.click('#q');
+          await hasKeyboard('for Tab');
+          for (const [key, from, to, on, scrollTo, below] of [
+            ['Shift+Tab', row(40), start(39), 'start SA-39', row(40), 0],
+            ['Shift+Tab', start(39), row(39), 'SA-39', row(39), -10],
+            ['Shift+Tab', start(39), row(39), 'SA-39', row(39), -46],
+            ['Tab', row(39), start(39), 'start SA-39', row(39), -44],
+            ['Tab', start(39), row(40), 'SA-40', row(40), -10],
+          ]) {
+            await frame.focus(from);
+            await putUnderHeading(scrollTo, below);
+            const before = await viewPlace(frame, to);
+            assert(!before.clear, `before ${key}, ${on} is not under the heading: ${JSON.stringify(before)}`);
+            await pressInView(ctx, frame, key, on);
+          }
+          // Past the bottom edge.
+          await frame.focus(start(40));
+          const low = await viewPlace(frame, row(40));
+          await scrollListTo(frame, Math.round(low.scrollTop + low.bottom - low.listBottom));
+          await pressInView(ctx, frame, 'Tab', 'SA-41');
+
+          // A press of the mouse on a row partly under the heading scrolls nothing. Let go elsewhere, it opens nothing.
+          await putUnderHeading(row(30), -10);
+          const still = await place();
+          const box = await (await frame.$(row(30))).boundingBox();
+          await ctx.page.mouse.move(box.x + 60, box.y + box.height - 8);
+          await ctx.page.mouse.down();
+          try {
+            await waitFor('the press to give SA-30 the keyboard', async () => (await place()).on === 'SA-30', 5_000);
+            const pressed = await place();
+            assert(!pressed.clear && Math.abs(pressed.scrollTop - still.scrollTop) <= 1, `a press of the mouse scrolled the list from ${still.scrollTop}: ${JSON.stringify(pressed)}`);
+          } finally {
+            const q = await (await frame.$('#q')).boundingBox();
+            await ctx.page.mouse.move(q.x + 5, q.y + 5);
+            await ctx.page.mouse.up();
+          }
+
+          // A change on disk: the button keeps the keyboard, and the list stays, wherever its row is.
+          for (const below of [100, -10, -200]) {
+            await frame.focus(start(20));
+            await putUnderHeading(row(20), below);
+            await hasKeyboard('before a change on disk');
+            const before = await place();
+            await changeOnDisk(frame, write);
+            const after = await place();
+            assert(after.on === 'start SA-20' && after.group === 'ready' && Math.abs(after.scrollTop - before.scrollTop) <= 1, `the keyboard was at ${JSON.stringify(before)} and is at ${JSON.stringify(after)}`);
+          }
+          // A row more above it: it stays where it was on screen.
+          await putUnderHeading(row(20), 100);
+          await hasKeyboard('before a row more above it');
+          const { top } = await place();
+          const created = await write(async (svc) => (await svc.createItem({ project: 'SA', summary: 'Synthetic urgent item', priority: 'highest' })).key);
+          await waitFor(`${created} first in Ready`, async () => (await groupKeys(frame, 'ready'))[0] === created, 15_000);
+          const moved = await place();
+          assert(moved.on === 'start SA-20' && Math.abs(moved.top - top) <= 1, `with a row more above it, the button went from ${top} to ${JSON.stringify(moved)}`);
+
+          // No longer ready: the item's row has the keyboard, in its status group.
+          for (const [n, change, group] of [[20, { assignee: 'sam' }, 'todo'], [21, { status: 'blocked' }, 'blocked']]) {
+            await frame.focus(start(n));
+            await hasKeyboard(`before SA-${n} is no longer ready`);
+            await write((svc) => svc.updateItem(`SA-${n}`, change));
+            await waitFor(`SA-${n} to leave Ready`, async () => !(await groupKeys(frame, 'ready')).includes(`SA-${n}`), 15_000);
+            const now = await place();
+            assert(now.on === `SA-${n}` && now.group === group, `with SA-${n} no longer ready, the keyboard is at ${JSON.stringify(now)}`);
+          }
+
+          // Changed while an item's panel has the keyboard: back in the view, it is on the button again.
+          await frame.focus(start(22));
+          await openItemFromPalette(ctx, 'SA-5');
+          await itemPanel(ctx, 'SA-5');
+          await changeOnDisk(frame, write);
+          await runCommand(ctx, 'Focus on Agent Vault View');
+          await waitFor("the keyboard back on SA-22's Start a Worker", async () => (await place()).on === 'start SA-22', 10_000).catch(async (err) => {
+            throw new Error(`${err.message}: ${JSON.stringify(await place())}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+          });
         });
       });
     },
