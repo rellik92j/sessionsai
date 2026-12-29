@@ -175,10 +175,11 @@ The **Agent Vault** view sits in the SessionsAI side bar under **Sessions**. It 
 
 - **Ready** comes first: the items an agent could pick up next, in the order agents take them. These are the same items the vault server's `vault_ready` lists. The view's title shows how many there are, such as "3 ready".
 - Below Ready, the items are grouped by status: **In Progress**, **In Review**, **Blocked** and **To Do**. **Done** and **Disregard** start collapsed. Within a group, items are in project order, then in the order they were ranked on the board.
-- Each row shows the item's type and priority icons, its key and summary, and who it is assigned to. The assignee chip shows the role, such as `ext-worker`, and its tooltip shows the full name. An item that waits on other items that are still open shows a **waiting on N** chip, whose tooltip lists each one with its status.
+- Each item has two lines. The first has its type icon and its summary. The second has its key, its priority and who it is assigned to, by role, such as `ext-worker`. An item that waits on other items that are still open also shows **waiting on N** there.
+- In a narrow side bar, the second line gets shorter: **waiting on N** becomes an icon and the number, the priority becomes its icon, and a long role is cut short or left out. Hover over a row for all of it: the whole summary, the type and priority, the assignee's full name, and each item it waits on with its status.
 - Type in the filter box to show only the items whose key, summary, assignee, labels or category contain every word you type. **Esc** clears it. With more than one project, chips under the box show one project or several, as the source chips in **Sessions** do. Items in archived projects are not shown.
 - The view follows the vault as agents write to it, so you don't need to refresh it. An update keeps your place: the row you were on keeps the keyboard focus, even when it moves to another group, and the list doesn't jump. When you come back to the view from an item's panel, the focus is back on the row you opened.
-- Click a row, or press **Enter** on it, to open the item in its own panel (see below). The arrow keys move between rows, and **Left** and **Right** close and open a group.
+- Click a row, or press **Enter** on it, to open the item in its own panel (see below). The arrow keys move between rows, **Page Up** and **Page Down** move a page at a time, and **Home** and **End** go to the first and last. **Left** and **Right** close and open a group.
 - Right-click a row to change its item without opening it (see [Changing an item from its row or card](#changing-an-item-from-its-row-or-card)).
 - The table icon in the view's title opens the whole vault in an editor tab (see [The vault in an editor tab](#the-vault-in-an-editor-tab)).
 
@@ -400,7 +401,7 @@ Comments only add to an item, so an agent writing to it at the same time can't c
 
 A ready item can be handed to a new Claude Code session that claims it and works it, the way an orchestrator agent starts its workers. Start one from any of these:
 
-- the **▷** button on a ready item's row in the **Agent Vault** view. It shows when you hover over the row or move to it with the keyboard, then **Tab**. It is on every ready item, in **Ready** and in its status group;
+- the **▷** button on a ready item's row in the **Agent Vault** view. With the keyboard, move to the row and press **Tab**. The button is on every ready item, in **Ready** and in its status group;
 - **Start a Worker** in a ready item's panel, under its fields;
 - **SessionsAI: Start a Worker on Vault Item…** from the Command Palette, which lists the ready items to pick from. It shows once a vault folder is set.
 

@@ -1,5 +1,6 @@
 /* The Agent Vault view's own look, on top of vault.css: shaded headings from edge to edge, and items on two lines. */
 .list {
+  container: vault-list / size;
   /* Rows scroll under a heading, so nothing may show above it. */
   padding-top: 0;
   /* Light Modern has one colour for descriptionForeground and foreground, so quieter text is mixed here. */
@@ -39,6 +40,11 @@ body.vscode-high-contrast .list {
   color: var(--vscode-foreground);
 }
 .group-header:hover { background: color-mix(in srgb, var(--vscode-foreground) 15%, var(--page-bg)); }
+/* Too short for a heading and a whole row (28 + 45 px), as at VS Code's smallest view height: the heading scrolls away,
+   or it would always hide part of the row. */
+@container vault-list (height < 73px) {
+  .group-header { position: static; }
+}
 .group-header > .codicon { flex: none; color: var(--tone); }
 .group-header > .twisty { color: var(--muted); }
 .group-header .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -44,12 +44,14 @@
 
   const save = () => vscode.setState({ collapsed, query, projects, scroll });
 
+  /** How much of the list's top a group's heading covers: nothing in a list too short for it to stay (vaultView.css). */
+  const stuckHeight = (header) => (header && getComputedStyle(header).position === 'sticky' ? header.offsetHeight : 0);
   const place = keepPlace({
     list: $list,
     row: '.row[data-key]',
     header: '.group-header',
     // A row's group heading stays at the top, below the list's own padding.
-    covered: (el) => (el.dataset.toggle ? 0 : parseFloat(getComputedStyle($list).paddingTop) + (el.closest('.group')?.querySelector('.group-header')?.offsetHeight ?? 0)),
+    covered: (el) => (el.dataset.toggle ? 0 : parseFloat(getComputedStyle($list).paddingTop) + stuckHeight(el.closest('.group')?.querySelector('.group-header'))),
     // Nothing matches the filter: the box it is typed in, which stays when a match comes back.
     whenEmpty: () => ($toolbar.hidden ? null : $q),
   });
@@ -239,7 +241,7 @@
     if (i < 0 || (e.key.startsWith('Page') && (e.ctrlKey || e.metaKey || e.altKey))) return;
     /** The place a page away, by the heights of rows and headings. The row's own heading takes its height off the room. */
     const page = (way) => {
-      const room = $list.clientHeight - $list.querySelector('.group-header').offsetHeight;
+      const room = $list.clientHeight - stuckHeight($list.querySelector('.group-header'));
       let to = i;
       for (let used = el.offsetHeight; all[to + way]; to += way) {
         used += all[to + way].offsetHeight;

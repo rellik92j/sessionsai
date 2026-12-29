@@ -189,11 +189,11 @@ const AWAY = 500;
 
 /**
  * Runs `fn(write)` with the folder setting on a throwaway vault whose list is longer than any window here: SA-1 to
- * SA-80, all to do, and TWO-1, so the project chips show. `write(fn)` runs `fn(svc)` on it from outside VS Code, and
- * `fn` gets the vault's folder too.
+ * SA-80 (or `count` of them), all to do, and TWO-1, so the project chips show. `write(fn)` runs `fn(svc)` on it from
+ * outside VS Code, and `fn` gets the vault's folder too.
  */
-async function withLongVault(ctx, fn) {
-  const dir = await makeBigVault(Array.from({ length: 80 }, (_, i) => ({ summary: `Synthetic item ${i + 1}`, status: 'todo' })), ctx.s.dir);
+async function withLongVault(ctx, fn, count = 80) {
+  const dir = await makeBigVault(Array.from({ length: count }, (_, i) => ({ summary: `Synthetic item ${i + 1}`, status: 'todo' })), ctx.s.dir);
   const write = (change) => withOutsideWriter(ctx.s, change, dir);
   try {
     await write(async (svc) => {
@@ -402,7 +402,8 @@ const twoLines = (frame) =>
       faults,
       sideways: list.scrollWidth > list.clientWidth,
       heights: [...new Set([...list.querySelectorAll('.row')].map((e) => box(e).height))],
-      rows: Object.fromEntries(Object.entries(rows).filter(([k]) => Number(k.split('-')[1]) > 80)),
+      scrolls: list.scrollHeight > list.clientHeight,
+      rows,
       band: { color: s.backgroundColor, edge: s.borderBottomColor, opaque: !/^rgba.*, 0(\.\d+)?\)$|\/ 0/.test(s.backgroundColor) },
       page: getComputedStyle(document.body).backgroundColor,
       contrast,
@@ -817,6 +818,14 @@ const scenarios = [
           assert(after.on === before.on && Math.abs(after.scrollTop - before.scrollTop) <= 1, `${what}: the list was at ${JSON.stringify(before)} and is at ${JSON.stringify(after)}`);
         };
 
+        // Beside the Sessions view the list is too short for a heading and a row, so the heading does not stay (SA-672).
+        const short = await frame.$eval('main#list', (l) => l.clientHeight);
+        assert(short < 73, `the list is ${short} px high, enough for a heading and a row`);
+        await frame.click('#q');
+        await waitForKeyboard(ctx, () => frame, 'the short view to have the keyboard', Date.now());
+        await frame.focus(inReady('SA-3'));
+        for (const [key, on] of [['ArrowDown', 'SA-4'], ['ArrowDown', 'SA-5'], ['ArrowUp', 'SA-4'], ['PageDown', 'SA-5'], ['ArrowLeft', 'ready'], ['ArrowDown', 'SA-1']]) await press(key, on);
+
         await withTallVaultView(ctx, frame, async () => {
           await frame.click('#q');
           await waitForKeyboard(ctx, () => frame, 'the view to have the keyboard', Date.now());
@@ -897,12 +906,12 @@ const scenarios = [
           await frame.click('#q');
           await typeFilter(frame, 'synthetic');
           await frame.focus(viewRow('in_progress', made.medium));
-          const check = async (theme) => {
-            for (const width of [170, 220, 300, 450]) {
+          const check = async (theme, widths) => {
+            for (const width of widths) {
               await setWidth(width);
               const d = await twoLines(frame);
               const where = `${theme}, ${width} px: ${JSON.stringify(d)}`;
-              assert(!d.faults.length && !d.sideways, `a row's parts are out of place: ${where}`);
+              assert(!d.faults.length && !d.sideways && d.scrolls, `a row's parts are out of place: ${where}`);
               const { full, short } = { full: d.rows[made.full], short: d.rows[made.short] };
               assert(same(d.heights, [45]) && full.prio && full.waiting, `a row is not two lines with its pills: ${where}`);
               assert(full.word === width > 260 && full.waitingWords === width > 380, `the pills have the wrong words: ${where}`);
@@ -912,16 +921,17 @@ const scenarios = [
             }
           };
           try {
-            await check('dark');
-            await inTheme(ctx, frame, 'Default Light Modern', 'vscode-light', () => check('light'));
-            await inHighContrast(ctx, frame, () => check('high contrast'));
+            // Where a row changes its shape too: just above each cut-off its parts have the least room.
+            await check('dark', [170, 201, 220, 261, 300, 381, 450]);
+            await inTheme(ctx, frame, 'Default Light Modern', 'vscode-light', () => check('light', [170, 220, 300, 450]));
+            await inHighContrast(ctx, frame, () => check('high contrast', [170, 220, 300, 450]));
           } finally {
             await typeFilter(frame, '');
             // The view keeps what is open for the scenarios after this one.
             if ((await frame.getAttribute('[data-toggle="disregard"]', 'aria-expanded')) === 'true') await frame.click('[data-toggle="disregard"]');
           }
         }));
-      });
+      }, 20);
     },
   },
   {
