@@ -112,7 +112,7 @@ test("which skills need the folder's trust: a project's, a plugin's and unknown 
   const link = (target, p) => (fs.symlinkSync(target, p, 'junction'), p);
   const at = async (source, p) => {
     const entries = [{ name: 'x', source, path: p }];
-    return copilotSkillsFrom(entries, () => undefined, await skillsInRepository(entries, folder, [own]))[0].needsTrust;
+    return copilotSkillsFrom(entries, () => undefined, await skillsInRepository(entries, folder, [own]), [own, base])[0].needsTrust;
   };
   for (const source of ['project', 'plugin', 'something-new', undefined]) {
     assert.equal(await at(source, outside), true, String(source));
@@ -281,13 +281,13 @@ test("catalog: a turn's own list replaces the folder's, counts as read, and only
   const { c, reads, changed } = catalog([LIST]);
   c.ask('f');
   await c.settled('f');
-  c.set('f', [{ name: 'one' }]);
+  c.set('f', () => [{ name: 'one' }]);
   assert.deepEqual(changed, ['f']);
-  c.set('f', [{ name: 'three' }]);
+  c.set('f', () => [{ name: 'three' }]);
   assert.deepEqual(c.peek('f'), [{ name: 'three' }]);
   assert.deepEqual(changed, ['f', 'f']);
   // A folder no tab asked for yet takes it, and a `/` then reads nothing.
-  c.set('h', [{ name: 'x' }]);
+  c.set('h', () => [{ name: 'x' }]);
   c.ask('h');
   assert.deepEqual(c.peek('h'), [{ name: 'x' }]);
   assert.deepEqual(reads, ['f']);
@@ -302,7 +302,7 @@ test("catalog: while a folder's chats run untrusted only the user's own skills a
   ]);
   const { c, reads, changed, advance } = catalog([mixed, mixed]);
   const names = () => c.peek('f').map((s) => s.name);
-  c.setTrusted('f', false);
+  c.setTrusted('f', false, []);
   assert.deepEqual([reads, changed], [[], []], 'nothing to tell yet, and nothing is read for it');
   c.ask('f');
   await c.settled('f');
@@ -314,12 +314,12 @@ test("catalog: while a folder's chats run untrusted only the user's own skills a
   await c.settled('f');
   assert.equal(reads.length, 2);
   assert.deepEqual([names(), changed], [['mine', 'both'], ['f']]);
-  c.set('f', copilotSkillsFrom([{ name: 'theirs', source: 'project' }, { name: 'mine', source: 'custom' }], () => undefined));
+  await c.loaded('f', { skills: [{ name: 'theirs', source: 'project' }, { name: 'mine', source: 'personal-copilot' }] });
   assert.deepEqual(names(), ['mine']);
   // Trusted later: they are all there, and told once. Other folders were never touched.
-  c.setTrusted('f', true);
+  c.setTrusted('f', true, []);
   assert.deepEqual([names(), changed], [['theirs', 'mine'], ['f', 'f', 'f']]);
-  c.setTrusted('f', true);
+  c.setTrusted('f', true, []);
   assert.equal(changed.length, 3);
   assert.deepEqual(c.peek('g'), []);
 });
@@ -332,7 +332,7 @@ test("catalog: skills of an added folder in the repository are left out while un
   const skills = [{ name: 'theirs', source: 'custom', path: path.join(repo, 'team', 'theirs') }, { name: 'mine', source: 'personal-copilot' }];
   const { c } = catalog([JSON.stringify(skills)]);
   const names = () => c.peek(folder).map((s) => s.name);
-  c.setTrusted(folder, false);
+  c.setTrusted(folder, false, [path.join(repo, 'team')]);
   c.ask(folder);
   await c.settled(folder);
   assert.deepEqual(names(), ['mine']);
@@ -341,8 +341,44 @@ test("catalog: skills of an added folder in the repository are left out while un
   assert.deepEqual(names(), ['mine', 'new']);
   await c.loaded(folder, {});
   assert.deepEqual(names(), ['mine', 'new']);
-  c.setTrusted(folder, true);
+  c.setTrusted(folder, true, []);
   assert.deepEqual(names(), ['theirs', 'mine', 'new']);
+});
+
+test("catalog: an added folder's skills are left out while untrusted unless the session has that folder without trust, from skill list and from a turn's event", async (t) => {
+  // Real folders, with no repository: where a skill is, is read from the disk.
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-copilot-relative-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const at = (...names) => path.join(base, ...names);
+  for (const dir of ['copy/packages/a', 'copy/team/both', 'copy/team/theirs', 'added/deep/added']) fs.mkdirSync(at(dir), { recursive: true });
+  const folder = at('copy', 'packages', 'a');
+  const skills = [
+    // From the entry ../../team, by its full path (the setting) and as given (COPILOT_SKILLS_DIRS).
+    { name: 'both', description: 'theirs', source: 'custom', path: at('copy', 'team', 'both') },
+    { name: 'theirs', source: 'custom', path: at('copy', 'team', 'theirs') },
+    { name: 'as-given', source: 'custom', path: path.join('..', '..', 'team', 'as-given') },
+    { name: 'no-path', source: 'custom' },
+    { name: 'added', source: 'custom', path: at('added', 'deep', 'added') },
+    { name: 'both', description: 'mine', source: 'personal-copilot', path: at('home', 'skills', 'both') },
+  ];
+  const all = ['both', 'theirs', 'as-given', 'no-path', 'added'];
+  for (const how of ['list', 'event']) {
+    const { c, changed } = catalog([JSON.stringify(skills)]);
+    const names = () => c.peek(folder).map((s) => s.name);
+    if (how === 'list') {
+      c.ask(folder);
+      await c.settled(folder);
+    } else {
+      await c.loaded(folder, { skills });
+    }
+    assert.deepEqual(names(), all, `${how}: before a chat was set up`);
+    // The list came first, so what is in no folder of the session is told apart only now.
+    c.setTrusted(folder, false, [at('home', 'skills'), at('added')]);
+    assert.deepEqual([names(), changed.length], [['added', 'both'], 2], how);
+    assert.equal(c.peek(folder)[1].description, 'mine', how);
+    c.setTrusted(folder, true, [at('home', 'skills'), at('added')]);
+    assert.deepEqual(names(), all, `${how}: once trusted`);
+  }
 });
 
 test('catalog: a reader that throws is a failed read, not a crash', async () => {

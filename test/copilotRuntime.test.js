@@ -1261,7 +1261,8 @@ test("a session opens with the user's own skill settings, read before it; withou
   for (const dir of [added, folder]) fs.mkdirSync(dir);
   const settings = { skillDirectories: { value: [added, 'in-the-repo'] }, disabledSkills: { value: ['off'] }, ignoredSkillsLocations: { value: null } };
   const child = fakeRuntime({ ...trusting, [IS_TRUSTED]: { trusted: true }, [SETTINGS]: { settings } });
-  const { chat } = makeChat(child, { launch: () => ({ exe: 'copilot', cwd: folder }) });
+  const told = [];
+  const { chat } = makeChat(child, { launch: () => ({ exe: 'copilot', cwd: folder }), onFolderTrust: (...args) => told.push(args) });
   chat.send('one');
   for (const start = Date.now(); !child.methods().includes('session.send') && Date.now() - start < 10_000; ) await settle();
   const all = child.requests.map((m) => m.method);
@@ -1269,6 +1270,7 @@ test("a session opens with the user's own skill settings, read before it; withou
   assert.deepEqual(optionsOf(child.requests[2].params), { ...OPENING, skills: { directories: [path.join(HOME, 'skills'), added], disabledSkills: ['off'] } });
   // The one in the session's folder comes with trust.
   assert.deepEqual(child.requests.find((m) => m.method === UPDATE).params.skills, { directories: [path.join(HOME, 'skills'), added, path.join(folder, 'in-the-repo')], disabledSkills: ['off'] });
+  assert.deepEqual(told, [[folder, true, [path.join(HOME, 'skills'), added]]], 'told which skill folders need no trust');
   const silent = fakeRuntime({ ...trusting, [SETTINGS]: 'hang' });
   const s = makeChat(silent);
   s.chat.send('one');

@@ -142,15 +142,14 @@ const loadedSkills = (entries) =>
     path: s.path,
   }));
 
-/** The SKILLS as `skill list --json` lists them, each SKILL.md written first under COPILOT_HOME. */
+/** The SKILLS as `skill list --json` lists them, each SKILL.md written first: the user's own in COPILOT_HOME/skills. */
 function skillEntries() {
-  const root = path.join(process.env.COPILOT_HOME ?? '', 'e2e-skills');
   // A skill added while a tab stays open (SA-404): present once a scenario writes the marker file.
   const late = existsSync(path.join(process.env.COPILOT_HOME ?? '', 'e2e-skills-late'))
     ? [{ name: 'e2e-copilot-late', source: 'project', description: 'Added while the tab stayed open.', frontmatter: '' }]
     : [];
   return [...SKILLS, ...late].map((s) => {
-    const dir = path.join(root, s.name);
+    const dir = path.join(process.env.COPILOT_HOME ?? '', s.source.startsWith('personal') ? 'skills' : 'e2e-skills', s.name);
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${s.name}\ndescription: ${s.description}\n${s.frontmatter}---\nSay hello.\n`);
     return { name: s.name, description: s.description, source: s.source, path: dir, enabled: s.enabled ?? true };

@@ -926,8 +926,11 @@ export interface CopilotChatOptions {
   askTrust?: (folder: string) => Promise<TrustAnswer | undefined>;
   /** `folder` was added to Copilot CLI's own list of trusted folders, as the user answered. */
   onRemembered?: (folder: string) => void;
-  /** A session in `folder` is set up: whether it has what the folder's repository holds, or only the user's own. */
-  onFolderTrust?: (folder: string, trusted: boolean) => void;
+  /**
+   * A session in `folder` is set up: whether it has what the folder's repository holds, or only the user's own, and the
+   * skill folders it has without trust.
+   */
+  onFolderTrust?: (folder: string, trusted: boolean, skillFolders: readonly string[]) => void;
   /** The environment the processes inherit, for tests. */
   env?: NodeJS.ProcessEnv;
   /** A `session.mcp_server_status_changed` record (SA-431), with its `data` as written: an MCP server's status. */
@@ -1091,9 +1094,9 @@ export class CopilotChat implements SessionChat {
   private perMessage = false;
   /**
    * The session the runtime has open, and the model and effort it is set to as far as this chat knows. `trusted` is what
-   * it gets in a trusted folder, until that is settled (followFolderTrust).
+   * it gets in a trusted folder, until that is settled (followFolderTrust); `skillFolders` are those it has without trust.
    */
-  private rtSession?: { id: string; model?: string; effort?: string; trusted?: SessionSetup['trusted'] };
+  private rtSession?: { id: string; model?: string; effort?: string; trusted?: SessionSetup['trusted']; skillFolders: readonly string[] };
   /** Ends the wait for the user's answer about the folder, as if the question had been closed. */
   private stopAsking?: () => void;
   /** The running runtime turn's `session.send` has gone out; before that, Stop ends the turn without asking. */
@@ -2150,7 +2153,7 @@ export class CopilotChat implements SessionChat {
       const id = this.sessionId;
       const reply = obj(await proc.rt.request('session.resume', { ...base, sessionId: id }));
       const state = obj(reply?.modelState);
-      this.rtSession = { id, model: str(state?.modelId)?.trim() || undefined, effort: str(state?.reasoningEffort), trusted };
+      this.rtSession = { id, model: str(state?.modelId)?.trim() || undefined, effort: str(state?.reasoningEffort), trusted, skillFolders: opening.skills.directories };
       this.turnSessionModel = this.rtSession.model;
       return id;
     }
@@ -2174,7 +2177,7 @@ export class CopilotChat implements SessionChat {
     if (dropped) {
       this.dropEffortOnAuto(effort);
     }
-    this.rtSession = { id, model: onModel, effort: dropped ? undefined : effort, trusted };
+    this.rtSession = { id, model: onModel, effort: dropped ? undefined : effort, trusted, skillFolders: opening.skills.directories };
     this.newId ??= id;
     this.bindNew();
     return id;
@@ -2231,7 +2234,7 @@ export class CopilotChat implements SessionChat {
       session.trusted = undefined;
     }
     if (folder && (settled || !this.stopping)) {
-      this.opts.onFolderTrust?.(folder, on);
+      this.opts.onFolderTrust?.(folder, on, session.skillFolders);
     }
   }
 

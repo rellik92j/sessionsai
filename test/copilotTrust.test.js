@@ -33,17 +33,17 @@ test("the user's own folders: under COPILOT_HOME, else ~/.copilot and ~/.agents/
   }
 });
 
-test('skill folders the user added: from the setting and COPILOT_SKILLS_DIRS; one inside the session folder waits for trust', async () => {
+test('skill folders the user added: from the setting and COPILOT_SKILLS_DIRS; relative ones and one inside the session folder wait for trust', async () => {
   const [one, two] = [path.resolve('/added/one'), path.resolve('/added/two')];
   const own = [path.join(HOME, '.copilot', 'skills'), path.join(HOME, '.agents', 'skills')];
   const inside = path.join(FOLDER, 'tools', 'skills');
   const { opening, trusted } = await setup(
-    { COPILOT_SKILLS_DIRS: `${two}, ,rel` },
+    { COPILOT_SKILLS_DIRS: `${two}, ,rel,../beside` },
     { skillDirectories: { value: [one, '~/more', inside, 7, ''] }, disabledSkills: { value: ['off'] }, ignoredSkillsLocations: { value: ['~/ignored'] } },
   );
   const rest = { disabledSkills: ['off'], ignoredLocations: ['~/ignored'] };
   assert.deepEqual(opening.skills, { directories: [...own, one, path.join(HOME, 'more'), two], ...rest });
-  assert.deepEqual(trusted, { ...TRUSTED_OPTIONS, skills: { directories: [...own, one, path.join(HOME, 'more'), inside, two, path.join(FOLDER, 'rel')], ...rest } });
+  assert.deepEqual(trusted, { ...TRUSTED_OPTIONS, skills: { directories: [...own, one, path.join(HOME, 'more'), inside, two, path.join(FOLDER, 'rel'), path.resolve('/w/beside')], ...rest } });
 });
 
 /** Real folders: a repository with `team` and `packages/a`, `outside` beside it, and links to both. */
@@ -51,7 +51,7 @@ function world(t) {
   const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sa-copilot-trust-')));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const at = (...names) => path.join(base, ...names);
-  for (const dir of ['repo/.git', 'repo/team/x', 'repo/packages/a', 'outside', 'plain/a', 'plain/team']) fs.mkdirSync(at(dir), { recursive: true });
+  for (const dir of ['repo/.git', 'repo/team/x', 'repo/packages/a', 'outside', 'plain/a', 'plain/team', 'copy/team', 'copy/packages/a/.git']) fs.mkdirSync(at(dir), { recursive: true });
   const link = (target, name) => (fs.symlinkSync(target, at(name), 'junction'), at(name));
   return { at, link };
 }
@@ -62,12 +62,14 @@ test('an added skill folder anywhere in the repository waits for trust, by real 
   const toRepo = link(at('repo'), 'to-repo');
   const toOutside = link(at('outside'), 'to-outside');
   const inRepoOut = link(at('outside'), 'repo/out');
+  const toPackage = link(at('repo/packages/a'), 'to-package');
   for (const [name, folder, added, waits] of [
     ['elsewhere in the repository', at('repo/packages/a'), at('repo/team'), true],
     ['relative', at('repo/packages/a'), '../../team', true],
     ['a link into the repository', at('repo'), toTeam, true],
     ['the session folder a link', toRepo, at('repo/team'), true],
     ['a session folder below a link', path.join(toRepo, 'packages', 'a'), at('repo/team'), true],
+    ['a session folder that is a link to a subfolder', toPackage, at('repo/team'), true],
     ['written as in the repository, a link out of it', at('repo'), inRepoOut, true],
     ['the repository itself', at('repo/packages/a'), at('repo'), true],
     ['one that is not there', at('repo'), at('gone'), true],
@@ -77,12 +79,23 @@ test('an added skill folder anywhere in the repository waits for trust, by real 
     ['no repository, beside the session folder', at('plain/a'), at('plain/team'), false],
     ['no repository, in the session folder', at('plain'), at('plain/team'), true],
     ['no repository, a drive root', path.parse(at()).root, at('outside'), true],
+    ['relative, no repository', at('plain/a'), '../team', true],
+    ['relative, a .git folder in the session folder', at('copy/packages/a'), '../../team', true],
+    ['relative, beside the repository', at('repo'), '../outside', true],
+    // The root of whichever drive the session's folder is on.
+    ...(process.platform === 'win32' ? [['no drive', at('plain/a'), at('plain/team').slice(2), true]] : []),
   ]) {
     const { opening, trusted } = await sessionSetup(async () => ({ settings: { skillDirectories: { value: [added] } } }), folder, () => undefined, {}, HOME);
     const full = path.resolve(folder, added);
     assert.equal(opening.skills.directories.includes(full), !waits, name);
     assert.ok((trusted.skills ?? opening.skills).directories.includes(full), `${name}: there once trusted`);
   }
+});
+
+test('a skill folder added by its full path outside the repository loads without trust, also when a relative entry leads to it', async (t) => {
+  const { at } = world(t);
+  const { opening } = await sessionSetup(async () => ({ settings: { skillDirectories: { value: ['../outside', at('outside')] } } }), at('repo'), () => undefined, {}, HOME);
+  assert.equal(opening.skills.directories.filter((d) => d === at('outside')).length, 1);
 });
 
 test("the repository of a submodule or a linked worktree: the one further up that holds it, else its own folder", async (t) => {

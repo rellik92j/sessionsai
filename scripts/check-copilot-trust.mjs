@@ -1,6 +1,7 @@
 // Checks what a Copilot CLI chat loads, against a real `copilot`: for a new session, a resumed one and one opened with no
 // skill options, and each answer to the question about its folder (docs/dev/copilot-chat.md, "Folder trust"). Then for
-// skill folders the user added that are in the repository, by what the session has and what the `/` menu offers, and for
+// skill folders the user added, in the repository or by a relative path, by what the session has and what the `/` menu
+// offers (from `skill list`, and from the event of a chat that has them all), and for
 // two folders whose names differ only by case (skipped where the disk can't have them).
 //
 //   npx tsc -p . && node scripts/check-copilot-trust.mjs [--keep]
@@ -11,7 +12,7 @@
 // folder. One "authentication changed" error on a busy machine is Copilot CLI's login lookup being late: run it again.
 
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -111,7 +112,8 @@ function open(w, sessionId, answers, plain = false) {
     launch: () => ({ exe: 'copilot', cwd: w.cwd ?? w.repo }),
     onSessionId: (id) => (st.id = id),
     askTrust: (folder) => (typeof answers === 'function' ? answers(folder) : Promise.resolve((st.asked++, answers.shift()))),
-    onSkillsLoaded: (data) => (st.loaded = data.skills.filter((s) => /^(repo|user|team|added)-skill$/.test(s.name)).map((s) => s.name).sort().join(' ')),
+    onFolderTrust: (_folder, _trusted, skillFolders) => (st.skillFolders = skillFolders),
+    onSkillsLoaded: (data) => (st.loaded = (st.event = data).skills.filter((s) => /^(repo|user|team|added)-skill$/.test(s.name)).map((s) => s.name).sort().join(' ')),
     onChange: () => undefined,
     onUnsent: (texts) => st.log.push(`unsent: ${texts}`),
     log: (line) => st.log.push(line),
@@ -188,25 +190,43 @@ for (const kind of ['new', 'resumed', 'older']) {
     }
   }
 }
-/** What the `/` menu offers in the session's folder while its chats run untrusted, from the real `copilot skill list`. */
-async function menu(w) {
+/**
+ * What the `/` menu offers in the session's folder while its chats run untrusted, `skillFolders` being those they have:
+ * from the real `copilot skill list`, or from `event`, a `session.skills_loaded`.
+ */
+async function menu(w, skillFolders, event) {
   const read = async () => execFileSync('copilot', ['skill', 'list', '--json'], { cwd: w.cwd, env: w.env, encoding: 'utf8', windowsHide: true });
   // The catalog finds the user's own folders by this process's environment.
   process.env.COPILOT_HOME = w.home;
   const catalog = new CopilotSkillCatalog(read, () => undefined);
-  catalog.setTrusted(w.cwd, false);
-  catalog.ask(w.cwd);
-  await catalog.settled(w.cwd);
+  catalog.setTrusted(w.cwd, false, skillFolders);
+  if (event) {
+    await catalog.loaded(w.cwd, event);
+  } else {
+    catalog.ask(w.cwd);
+    await catalog.settled(w.cwd);
+  }
   delete process.env.COPILOT_HOME;
   return catalog.peek(w.cwd).map((s) => s.name).sort().join(' ');
 }
 
 const link = (target, at) => (symlinkSync(target, at, 'junction'), at);
-// Each gives the session's folder and the added one. `waits`: it is in the repository, so it comes with trust only.
+/** The repository as a copy with no `.git` at its root, as from a ZIP file; the session's folder is a subfolder. */
+const copied = (w) => (rmSync(path.join(w.repo, '.git'), { recursive: true, force: true }), path.join(w.repo, 'packages/a'));
+// Each gives the session's folder and the added one, and `env` when that is in COPILOT_SKILLS_DIRS and not in the
+// setting. `waits`: it is in the repository or a relative path, so it comes with trust only.
 for (const [name, waits, where] of [
   ['under the session folder', true, (w) => [w.repo, path.join(w.repo, 'team')]],
   ['elsewhere in the repository', true, (w) => [path.join(w.repo, 'packages/a'), path.join(w.repo, 'team')]],
   ['elsewhere in the repository, relative', true, (w) => [path.join(w.repo, 'packages/a'), '../../team']],
+  ['relative, in a copy with no .git', true, (w) => [copied(w), '../../team']],
+  ['relative, in a copy with a .git folder in the session folder', true, (w) => {
+    const cwd = copied(w);
+    execFileSync('git', ['init', '-q'], { cwd });
+    return [cwd, '../../team'];
+  }],
+  ['relative, in a copy with no .git, by COPILOT_SKILLS_DIRS', true, (w) => [copied(w), '../../team', 'env']],
+  ['relative, beside the repository', true, (w, base) => (cpSync(path.join(w.repo, 'team'), path.join(base, 'beside'), { recursive: true }), [w.repo, '../beside'])],
   ['a link into the repository', true, (w, base) => [w.repo, link(path.join(w.repo, 'team'), path.join(base, 'link'))]],
   ['a link to one skill in the repository', true, (w, base) => [w.repo, link(path.join(w.repo, 'team/team-skill'), path.join(base, 'link'))]],
   ['in the repository, the session folder a link to it', true, (w, base) => [link(w.repo, path.join(base, 'link')), path.join(w.repo, 'team')]],
@@ -221,17 +241,23 @@ for (const [name, waits, where] of [
       mkdirSync(path.join(w.repo, 'packages/a'), { recursive: true });
       put(path.join(w.repo, 'team/team-skill/SKILL.md'), skill('team-skill'));
       put(path.join(base, 'added/added-skill/SKILL.md'), skill('added-skill'));
-      const [cwd, added] = where(w, base);
+      const [cwd, added, by] = where(w, base);
       w.cwd = cwd;
-      put(path.join(w.home, 'settings.json'), JSON.stringify({ skillDirectories: [added] }));
+      if (by === 'env') w.env.COPILOT_SKILLS_DIRS = added;
+      else put(path.join(w.home, 'settings.json'), JSON.stringify({ skillDirectories: [added] }));
       chat = open(w, undefined, [answer]);
       const said = await chat.say(`use /${waits ? 'team' : 'added'}-skill now`);
       const trusted = answer === 'session';
       // Copilot CLI looks for .github/hooks in the session's own folder only.
       const hooks = trusted ? (cwd.endsWith('a') ? 'user' : 'repo user') : 'none';
-      const has = [...(waits ? [] : ['added-skill']), ...(trusted ? ['repo-skill'] : []), ...(waits && trusted ? ['team-skill'] : []), 'user-skill'].join(' ');
+      // It takes skills from the folders above the session's up to a .git, so a .git in that one leaves the repository's out.
+      const repo = !existsSync(path.join(cwd, '.git')) || !cwd.endsWith('a') ? ['repo-skill'] : [];
+      const own = [...(waits ? [] : ['added-skill']), 'user-skill'].join(' ');
+      const has = trusted ? [...(waits ? [] : ['added-skill']), ...repo, ...(waits ? ['team-skill'] : []), 'user-skill'].join(' ') : own;
       check(at, said, `${waits && !trusted ? 'not found' : 'ran'}; has ${has}; hooks ${hooks}`);
-      if (!trusted) check(`${at}: the / menu`, await menu(w), has);
+      // Once trusted the session's list has them all: this is what is left of it for a later chat that isn't.
+      check(`${at}: the / menu, from the session's list`, await menu(w, chat.st.skillFolders, chat.st.event), own);
+      if (!trusted) check(`${at}: the / menu, from skill list`, await menu(w, chat.st.skillFolders), own);
       await chat.end();
     } catch (err) {
       check(at, err.message, 'no error');

@@ -128,7 +128,7 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   the sandbox's `COPILOT_HOME` (`copilotDir`), and the `sources` setting lists them only when a scenario has one. It
   also answers `help config` with a short model list for the model picker (`copilotModelsLaunch`), and fails a turn with
   `--model=e2e-refused`, or the unlisted `--model=e2e-typed-refused`, as a model the account does not have. It answers
-  `skill list --json` with six skills, their `SKILL.md` files made under `COPILOT_HOME/e2e-skills`, of which the `/`
+  `skill list --json` with six skills, their `SKILL.md` files made under `COPILOT_HOME` (`skills` and `e2e-skills`), of which the `/`
   menu offers two (SA-339), and writes the same list as a `session.skills_loaded` on each turn's stdout. A message with
   the word `todos` makes two `sql` calls that write the session's `session.db` to-do list and send
   `session.todos_changed` (SA-389), noting `todos` (`step`, `phase` `changed` then `complete`); the second holds its

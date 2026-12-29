@@ -3507,10 +3507,10 @@ export class TranscriptPanels {
               // SA-691: a tab closed meanwhile asks nothing, and its message runs as in a folder that is not trusted.
               askTrust: (folder) => (tab.disposed ? Promise.resolve(undefined) : this.copilotTrust.ask(folder)),
               onRemembered: (folder) => this.copilotTrust.remembered(folder),
-              onFolderTrust: (_folder, trusted) => {
+              onFolderTrust: (_folder, trusted, skillFolders) => {
                 const folder = commandsFolder(tab.session);
                 if (folder) {
-                  this.copilotSkills.setTrusted(folder, trusted);
+                  this.copilotSkills.setTrusted(folder, trusted, skillFolders);
                 }
               },
               launch: () => copilotLaunch(tab.session),

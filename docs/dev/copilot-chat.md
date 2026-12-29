@@ -100,6 +100,8 @@ doesn't trust the folder. The options and the questions are in `src/copilotTrust
      doesn't end the search, but its folder counts when nothing further up has one. With neither, it is the session's folder.
    - Both folders are compared as written and by their real paths, so a link hides neither. An added folder also waits when
      the root or a real path can't be read, or isn't within 2 s (`REAL_PATH_WAIT_MS`), as on a server that is away.
+   - One added as a relative path always waits for step 6, wherever it leads: with it, the folder the chat is in decides
+     what loads. On Windows a path with no drive (`\team`) counts as one.
    - A skill in the user's own skills folder that links into a repository counts as the user's own: the user made the link.
 3. With `COPILOT_ALLOW_ALL` at exactly `true`, go to step 5 as if the user had answered Trust for This Session.
    `copilot help environment` gives folder trust to that value only; `1`, `yes`, `TRUE` and the like approve tools and
@@ -127,7 +129,10 @@ before the send (above). A dialog can't be closed from code, so it stays, and it
 
 **The `/` menu** leaves out what the session doesn't have. After any answer but a trusted one, `CopilotSkillCatalog` hides
 the rows that need trust: those not known to be the user's own, plugins' included, and those of an added folder that are in
-the repository, by the rule of step 2 (`skillsInRepository`). That one looks at each skill's real path, so a skill linked
+the repository, by the rule of step 2 (`skillsInRepository`). A list gives a skill's path but not the entry it came from, so
+one of an added folder must also be in one of the `skills.directories` the session was opened with (`onFolderTrust` passes
+them on). A relative entry's skill is in none of them, and neither is one listed with a relative path, as `skill list` does
+for a relative `COPILOT_SKILLS_DIRS` (1.0.123). `skillsInRepository` looks at each skill's real path, so a skill linked
 from the repository into an added folder outside it is hidden, though it loads. This also holds for a list read again with
 `skill list`, which reads the project's skills whatever the trust.
 

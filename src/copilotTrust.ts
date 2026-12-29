@@ -156,11 +156,15 @@ export function ownSkillFolders(env: NodeJS.ProcessEnv = process.env, home = os.
   return path.isAbsolute(agents) ? [path.join(path.dirname(agents), 'skills'), ...(env.COPILOT_HOME ? [] : [path.join(home, '.agents', 'skills')])] : [];
 }
 
+/** Whether an entry names a folder by itself. Any other leads somewhere by the session's folder: `../team`, `C:team`, `\team`. */
+const isFullPath = (p: string): boolean => path.isAbsolute(p) && (path.sep === '/' || path.parse(p).root.length > 1);
+
 /**
  * How to set up a session in `folder`. The runtime reads none of the user's folders by itself while discovery is off, so
  * they are named: `skills` and `agents` under COPILOT_HOME (else ~/.copilot, with ~/.agents/skills), and the skill
  * folders the user added (the `skillDirectories` setting and COPILOT_SKILLS_DIRS). An added one in the repository that
- * holds `folder` waits for trust with the rest of it (inRepository). `env` is the process's.
+ * holds `folder` waits for trust with the rest of it (inRepository), and so does every one given as a relative path,
+ * wherever it leads. `env` is the process's.
  */
 export async function sessionSetup(
   request: Request,
@@ -176,11 +180,12 @@ export async function sessionSetup(
   const added = [...(settings.skillDirectories ?? []), ...(env.COPILOT_SKILLS_DIRS ?? '').split(',')]
     .map((d) => d.trim().replace(/^~(?=[\\/]|$)/, () => home))
     .filter(Boolean)
-    .map((d) => path.resolve(folder ?? home, d));
-  const held = await inRepository(folder, added, disk);
-  const outside = added.filter((d) => !held.has(d));
-  if (held.size) {
-    log(`skill folders that wait until the folder is trusted: ${[...held].join(', ')}`);
+    .map((d) => ({ dir: path.resolve(folder ?? home, d), full: isFullPath(d) }));
+  const held = await inRepository(folder, added.flatMap((a) => (a.full ? [a.dir] : [])), disk);
+  const waits = (a: { dir: string; full: boolean }) => !a.full || held.has(a.dir);
+  const outside = added.filter((a) => !waits(a)).map((a) => a.dir);
+  if (outside.length < added.length) {
+    log(`skill folders that wait until the folder is trusted: ${added.filter(waits).map((a) => a.dir).join(', ')}`);
   }
   const skillOptions = (directories: string[]) => ({
     directories,
@@ -195,7 +200,7 @@ export async function sessionSetup(
       hooks: { enableRepositoryHooks: false },
       tools: { excludedTools: ['lsp'] },
     },
-    trusted: outside.length === added.length ? TRUSTED_OPTIONS : { ...TRUSTED_OPTIONS, skills: skillOptions([...skills, ...added]) },
+    trusted: outside.length === added.length ? TRUSTED_OPTIONS : { ...TRUSTED_OPTIONS, skills: skillOptions([...skills, ...added.map((a) => a.dir)]) },
   };
 }
 
