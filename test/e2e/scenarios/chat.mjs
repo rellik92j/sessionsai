@@ -2248,6 +2248,21 @@ async function withRuntimeProtocol(ctx, version, fn) {
     rmSync(file, { force: true });
   }
 }
+/** Makes the stand-in's runtime say the session's folder is not trusted in Copilot CLI, for `fn`. */
+async function withFolderUntrusted(ctx, fn) {
+  const file = path.join(ctx.s.copilot, 'e2e-folder-untrusted.txt');
+  writeFileSync(file, '');
+  try {
+    return await fn();
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
+/** Whether a turn's `start` says the options that follow Copilot CLI's folder trust are 'on', 'off' or neither. */
+const repositoryOptions = (start) => {
+  const [hooks, excluded] = [start.options?.hooks?.enableRepositoryHooks, JSON.stringify(start.options?.tools?.excludedTools)];
+  return hooks === true && excluded === '[]' ? 'on' : hooks === false && excluded === '["lsp"]' ? 'off' : undefined;
+};
 const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
 
 // ---------- Continue in terminal and back (SA-218) ----------
@@ -3125,6 +3140,8 @@ const COPILOT_SCENARIOS = [
       const [a, b] = starts(ctx);
       assert(a && b && a.runtime && a.pid === b.pid, `the turns ran in ${JSON.stringify([a, b].map((s) => s && { pid: s.pid, runtime: s.runtime }))}`);
       assert(a.args[0] === `--resume=${ctx.id}` && !b.args.some((x) => x.startsWith('--resume')), `the turns started with ${JSON.stringify([a.args, b.args])}`);
+      // The stand-in says the folder is trusted, so both turns have what that turns on.
+      assert([a, b].every((s) => repositoryOptions(s) === 'on'), `the turns ran with the options ${JSON.stringify([a.options, b.options])}`);
       const users = copilotUsers(ctx);
       assert(JSON.stringify(users.slice(-2)) === JSON.stringify(['Tell me twelve lines.', 'And twelve more.']), `the session log has ${JSON.stringify(users)}`);
       await waitFor('both prompts in the logged conversation', async () => (await logged(ctx, 'Tell me twelve lines.')) && (await logged(ctx, 'And twelve more.')), 15_000);
@@ -3152,8 +3169,10 @@ const COPILOT_SCENARIOS = [
       await new Promise((r) => setTimeout(r, 1_500));
       assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start'), 'copilot started before the first message');
       const first = 'Start a new Copilot session.';
-      await send(frame, first);
-      const start = await waitFor('a copilot turn with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+      const start = await withFolderUntrusted(ctx, async () => {
+        await send(frame, first);
+        return waitFor('a copilot turn with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+      });
       assert(start.newSession && !start.args.some((a) => a.startsWith('--resume')), `the first turn started with ${JSON.stringify(start.args)}`);
       const made = { ...ctx, id: start.session, title: first };
       await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="copilot-cli:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
@@ -3161,6 +3180,7 @@ const COPILOT_SCENARIOS = [
       await waitFor('the first prompt in the logged conversation', () => logged(made, first), 15_000);
       await waitFor('the tab to be titled by the first prompt', async () => (await tab(made).count()) === 1, 10_000);
       await sidebar(made);
+      assert(repositoryOptions(start) === 'off', `in a folder that is not trusted the turn ran with the options ${JSON.stringify(start.options)}`);
       // The second message goes on in the session the first one started, in the same runtime process (SA-395).
       await send(await transcript(made), 'And a second message.');
       await waitFor('the second turn to end', () => events(ctx.s, made.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);

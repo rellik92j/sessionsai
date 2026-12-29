@@ -9,6 +9,7 @@ const path = require('path');
 const { EventEmitter } = require('events');
 const { FrameReader, frame, outsidePath, permissionAnswer, RUNTIME_ARGS, sessionApproval, wireAnswer, writeTargets } = require('../out/copilotRuntime');
 const { CopilotChat, ABORT_WAIT_MS, KILL_WAIT_MS, RUNTIME_CLOSE_MS } = require('../out/copilotChat');
+const { TRUST_WAIT_MS } = require('../out/copilotTrust');
 
 const { copilotFiles } = require('../out/proposedEdit');
 const { COPILOT_DENY_FEEDBACK, ENDED_DENY_MESSAGE } = require('../out/denyMessages');
@@ -480,6 +481,7 @@ function fakeRuntime(replies = {}) {
 }
 
 const ready = { connect: { ok: true, protocolVersion: 4, version: '1.0.123' } };
+const IS_TRUSTED = 'session.permissions.folderTrust.isTrusted';
 
 function makeChat(child, extra = {}) {
   const calls = { unsent: [], log: [], spawned: [] };
@@ -532,7 +534,7 @@ test('one process for every turn: spawned once with the runtime flags, resumed o
   assert.ok(chat.status.busy, 'starting counts as busy, so Stop is offered');
   await settle();
   assert.deepEqual(calls.spawned.map((s) => s.args), [[...RUNTIME_ARGS]]);
-  assert.deepEqual(child.methods(), ['connect', 'session.resume', 'session.send']);
+  assert.deepEqual(child.methods(), ['connect', 'session.resume', IS_TRUSTED, 'session.send']);
   const resume = child.requests.find((m) => m.method === 'session.resume').params;
   assert.equal(resume.sessionId, 'sess-1');
   assert.equal(resume.workingDirectory, path.resolve('/w/proj'));
@@ -874,6 +876,148 @@ test('Stop before the send, with the resume answering in time: no kill, and the 
   assert.ok(!child.methods().includes('session.send'));
 });
 
+// ---------- Copilot CLI's folder trust (docs/dev/copilot-chat.md, "Folder trust") ----------
+
+const OPENING = { hooks: { enableRepositoryHooks: false }, tools: { excludedTools: ['lsp'] } };
+const TRUSTED = { hooks: { enableRepositoryHooks: true }, tools: { excludedTools: [] } };
+const opened = { 'session.resume': (p) => ({ sessionId: p.sessionId }), 'session.create': (p) => ({ sessionId: p.sessionId }), 'session.send': {} };
+
+for (const how of ['session.resume', 'session.create']) {
+  const sessionId = how === 'session.resume' ? 'sess-1' : undefined;
+  /** The methods after the handshake, and the options the session was opened with and given later. */
+  const seen = (child) => {
+    const open = child.requests.find((m) => m.method === how).params;
+    return { methods: child.methods().slice(1), open: { hooks: open.hooks, tools: open.tools }, id: open.sessionId };
+  };
+
+  test(`${how}: a folder trusted in Copilot CLI gets its repository options before the message, asked once per session`, async () => {
+    const child = fakeRuntime({ ...ready, ...opened, [IS_TRUSTED]: { trusted: true }, 'session.options.update': { success: true } });
+    const { chat } = makeChat(child, { sessionId });
+    chat.send('one');
+    await settle(12);
+    const { methods, open, id } = seen(child);
+    assert.deepEqual(methods, [how, IS_TRUSTED, 'session.options.update', 'session.send']);
+    assert.deepEqual(open, OPENING);
+    assert.deepEqual(child.requests.find((m) => m.method === IS_TRUSTED).params, { sessionId: id, path: path.resolve('/w/proj') });
+    assert.deepEqual(child.requests.find((m) => m.method === 'session.options.update').params, { sessionId: id, ...TRUSTED });
+    child.event({ type: 'user.message', id: 'rec-u', data: { content: 'one' } }, id);
+    child.event({ type: 'session.idle', data: {} }, id);
+    await settle();
+    chat.send('two');
+    await settle(12);
+    assert.deepEqual(child.methods().slice(5), ['session.send'], 'the open session is not asked about again');
+  });
+
+  for (const [what, answer] of [
+    ['not trusted', { trusted: false }],
+    ['an error', new Error('boom')],
+    ['a method it does not have', Object.assign(new Error('Unhandled method'), { code: -32601 })],
+    ['no answer in it', {}],
+    ['an empty reply', null],
+    ['a yes in another form', { trusted: 'true' }],
+  ]) {
+    test(`${how}: ${what} leaves the options as the session was opened, and the message goes`, async () => {
+      const child = fakeRuntime({ ...ready, ...opened, [IS_TRUSTED]: answer, 'session.options.update': { success: true } });
+      const { chat, calls } = makeChat(child, { sessionId });
+      chat.send('one');
+      await settle(12);
+      const { methods, open } = seen(child);
+      assert.deepEqual(methods, [how, IS_TRUSTED, 'session.send']);
+      assert.deepEqual(open, OPENING);
+      assert.deepEqual(calls.unsent, []);
+    });
+  }
+
+  test(`${how}: a trust answer that does not come holds the message TRUST_WAIT_MS, and one that comes later changes nothing`, async () => {
+    let late;
+    const child = fakeRuntime({
+      ...ready,
+      ...opened,
+      [IS_TRUSTED]: (p, c, id) => {
+        late = () => c.stdout.emit('data', Buffer.from(frame({ jsonrpc: '2.0', id, result: { trusted: true } })));
+        return 'hang';
+      },
+    });
+    const { chat, fire } = makeChat(child, { sessionId });
+    chat.send('one');
+    await settle(12);
+    assert.deepEqual(seen(child).methods, [how, IS_TRUSTED]);
+    fire(TRUST_WAIT_MS);
+    await settle();
+    assert.deepEqual(seen(child).methods, [how, IS_TRUSTED, 'session.send']);
+    late();
+    await settle();
+    assert.ok(!child.methods().includes('session.options.update'));
+    assert.equal(child.killed, 0);
+  });
+
+  test(`${how}: Stop during the trust check gives the message back unsent, and a check that never answers ends with the runtime`, async () => {
+    for (const answers of [true, false]) {
+      let answer;
+      const child = fakeRuntime({
+        ...ready,
+        ...opened,
+        [IS_TRUSTED]: (p, c, id) => {
+          if (answer) {
+            return { trusted: true };
+          }
+          answer = () => c.stdout.emit('data', Buffer.from(frame({ jsonrpc: '2.0', id, result: { trusted: true } })));
+          return 'hang';
+        },
+        'session.options.update': { success: true },
+        'session.detach': { success: true },
+      });
+      const { chat, calls, fire } = makeChat(child, { sessionId });
+      chat.send('stopped early');
+      await settle(12);
+      chat.interrupt();
+      if (answers) {
+        answer();
+      }
+      await settle(12);
+      fire(ABORT_WAIT_MS);
+      await settle(12);
+      assert.equal(child.killed, answers ? 0 : 1);
+      assert.deepEqual(calls.unsent, ['stopped early']);
+      assert.ok(!chat.status.busy && chat.active === answers);
+      assert.ok(!child.methods().includes('session.send'));
+      if (!answers) {
+        continue;
+      }
+      // The session a tab keeps is set up for its next message; a new one that took none is made again.
+      chat.send('again');
+      await settle(12);
+      const after = child.methods().slice(1);
+      const first = [how, IS_TRUSTED, 'session.options.update'];
+      assert.deepEqual(after, sessionId ? [...first, 'session.send'] : [...first, 'session.detach', ...first, 'session.send']);
+    }
+  });
+}
+
+test('an options update that fails, is not confirmed or does not answer does not stop the message', async () => {
+  for (const reply of [new Error('boom'), { success: false }, null, 'hang']) {
+    const child = fakeRuntime({ ...ready, ...opened, [IS_TRUSTED]: { trusted: true }, 'session.options.update': reply });
+    const { chat, calls, fire } = makeChat(child);
+    chat.send('one');
+    await settle(12);
+    if (reply === 'hang') {
+      assert.ok(!child.methods().includes('session.send'));
+      fire(TRUST_WAIT_MS);
+      await settle();
+    }
+    assert.deepEqual(child.methods().slice(-2), ['session.options.update', 'session.send']);
+    assert.ok(calls.log.some((l) => /^Folder trust: trusted in Copilot CLI; .* left off\.$/.test(l)), calls.log.join('\n'));
+  }
+});
+
+test('a chat with no folder of its own does not ask, and keeps the options its session was opened with', async () => {
+  const child = fakeRuntime({ ...ready, ...opened, [IS_TRUSTED]: { trusted: true }, 'session.options.update': { success: true } });
+  const { chat } = makeChat(child, { launch: () => ({ exe: 'copilot' }) });
+  chat.send('one');
+  await settle(12);
+  assert.deepEqual(child.methods(), ['connect', 'session.resume', 'session.send']);
+});
+
 test('closing the runtime ends its stdin after runtime.shutdown; one that still does not exit is killed', async () => {
   const child = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {}, 'session.detach': {}, 'runtime.shutdown': 'hang' });
   const { chat, fire } = makeChat(child);
@@ -896,7 +1040,7 @@ test('a runtime with no connect answers its version to ping', async () => {
   const { chat } = makeChat(child);
   chat.send('hello');
   await settle(10);
-  assert.deepEqual(child.methods(), ['connect', 'ping', 'session.resume', 'session.send']);
+  assert.deepEqual(child.methods(), ['connect', 'ping', 'session.resume', IS_TRUSTED, 'session.send']);
   assert.ok(chat.active && child.killed === 0);
   // A ping that names no version is a failed handshake: the chat falls back.
   const silent = fakeRuntime({ connect: notFound, ping: { message: 'pong' } });
@@ -1036,7 +1180,7 @@ test('the runtime dying mid-turn ends the turn with an error; the next message s
   chat.send('two');
   await settle();
   assert.equal(procs.length, 2);
-  assert.deepEqual(procs[1].methods(), ['connect', 'session.resume', 'session.send']);
+  assert.deepEqual(procs[1].methods(), ['connect', 'session.resume', IS_TRUSTED, 'session.send']);
   // Window close with no turn running kills nothing it does not own, and waits for the exit.
   void KILL_WAIT_MS;
 });
