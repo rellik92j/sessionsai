@@ -483,7 +483,8 @@
     const placeOf = (e, sel) => ({ sel, top: e.getBoundingClientRect().top });
     const typing = document.activeElement;
     // The comment box keeps the keyboard after a comment is sent, so an empty one says nothing.
-    const editor = [summaryEditor, descEditor, ...(commentInput.value.trim() ? [composer] : [])].find((e) => e.contains(typing));
+    // With the draft's editor still to come, the page is new, so the reader has just gone to the box.
+    const editor = [summaryEditor, descEditor, ...(commentInput.value.trim() || reopening ? [composer] : [])].find((e) => e.contains(typing));
     if (editor) {
       const { top, bottom, height } = typing.getBoundingClientRect();
       // Half of it, or a few lines of a tall one.
@@ -496,6 +497,8 @@
     if (first.matches('.comment')) return placeOf(first.querySelector('.md'), `[data-comment-key="${CSS.escape(first.dataset.commentKey)}"] .md`);
     if (first.matches('.commit')) return placeOf(first, `[data-commit="${CSS.escape(first.dataset.commit)}"]`);
     const section = first.closest('.sec')?.dataset.section;
+    // The draft's editor is still to come, and long: what is under it, unless its title is in the window.
+    if (reopening && descActions.isConnected && section === 'description' && first.getBoundingClientRect().top < 0) return placeOf(descActions, '.desc-editor .editor-actions');
     return placeOf(first, !section ? `.${first.classList[0]}` : `[data-section="${section}"]${section === 'history' ? ' .sec-top' : ''}`);
   }
 
@@ -542,12 +545,14 @@
     redraw();
     findFocus(focused)?.focus({ preventScroll: true });
     goBack(was, y);
-    if (scrollBack?.at === y) scrollBack.at = window.scrollY;
+    if (returningAt === y) returningAt = window.scrollY;
     // What is held can be elsewhere on the page with no scrolling, so with no scroll event to note it.
-    if (restored) notePlace();
+    else if (restored) notePlace();
   }
 
+  /** Notes where the reader is now: they have scrolled, or used something that changes the page. */
   function notePlace() {
+    returningAt = null;
     scroll = window.scrollY;
     place = readingPlace();
     heldAt = null;
@@ -573,10 +578,10 @@
     width = innerWidth;
     if (!restored) return;
     // Their scrolling goes on, wherever the browser has it.
-    if (performance.now() - scrolledAt < 300) return notePlace();
+    if (returningAt === null && performance.now() - scrolledAt < 300) return notePlace();
     goBack(place, scroll);
-    // Not the reader's scrolling, for `restorePlace`, unless they had scrolled before it.
-    if (scrollBack && [scroll, heldAt].includes(scrollBack.at)) scrollBack.at = window.scrollY;
+    // Not the reader's scrolling, for `restorePlace`.
+    if (returningAt !== null) returningAt = window.scrollY;
     heldAt = window.scrollY;
   }).observe(app);
 
@@ -926,13 +931,24 @@
     reopening = true;
     descRich.innerHTML = '<div class="none" role="status">Opening the editor…</div>';
     await loadRich();
-    reopening = false;
     const d = drafts.description;
-    if (d?.mode !== 'formatted' || rich) return;
-    openRich(d);
-    save();
-    keepPlace(render);
-    if (d.mode === 'markdown') requestPreview();
+    const due = d?.mode === 'formatted' && !rich;
+    // All of it in `keepPlace`, since the browser scrolls when a long text comes in above what it shows.
+    keepPlace(() => {
+      reopening = false;
+      if (!due) return;
+      openRich(d);
+      save();
+      render();
+    });
+    if (due && d.mode === 'markdown') {
+      requestPreview();
+      // Its box scrolls by itself, so a place far into the text is not on the page: the editor's top, which says why.
+      if (returningAt !== null && place && descEditor.closest(place.sel)) place = { sel: '.desc-editor', top: Math.max(place.top, 0) };
+      save();
+    }
+    // Shown again with the draft open, the text the reader was in is only now there.
+    restorePlace();
   }
 
   /** The description editor's own parts for the draft now, the textarea's text aside. */
@@ -970,7 +986,7 @@
       syncText();
       // As in the Markdown editor: only an untouched draft.
       if (drafts.description?.text !== drafts.description?.base) return false;
-      stopEdit('description');
+      cancelEdit('description');
       return true;
     }
     if (e.keyCode === 75 && !e.shiftKey && !e.altKey && richLib().isEditorKey(e)) {
@@ -1220,7 +1236,11 @@
     save();
     render();
     app.querySelector(field === 'summary' ? '[data-edit="summary"]' : '[data-edit="description"]')?.focus({ preventScroll: true });
-    if (restored) notePlace();
+  }
+
+  function cancelEdit(field) {
+    stopEdit(field);
+    notePlace();
   }
 
   /** Before a save disables its button, which would leave the keyboard nowhere: from the button to the text it saves. */
@@ -1280,7 +1300,7 @@
       saveEdit('summary');
     } else if (e.key === 'Escape') {
       e.preventDefault();
-      stopEdit('summary');
+      cancelEdit('summary');
     }
   });
   descInput.addEventListener('input', () => {
@@ -1297,7 +1317,7 @@
     } else if (e.key === 'Escape' && drafts.description && drafts.description.text === drafts.description.base) {
       // Escape leaves only an untouched draft; a changed one needs Cancel, so a stray key loses nothing.
       e.preventDefault();
-      stopEdit('description');
+      cancelEdit('description');
     }
   });
 
@@ -1416,7 +1436,7 @@
       const [verb, field] = editor.dataset.editor.split('-');
       if (verb === 'send') sendComment();
       else if (verb === 'save') saveEdit(field);
-      else stopEdit(field);
+      else cancelEdit(field);
       return;
     }
     const edit = e.target.closest('[data-edit]');
@@ -1477,8 +1497,8 @@
 
   window.addEventListener(
     'scroll',
-    // Not when it is the browser's own, for a new width, or `goBack`'s after it.
-    () => innerWidth === width && window.scrollY !== heldAt && notePlace(),
+    // Not when it is the browser's own, for a new width, or `goBack`'s after it or on the way back to `place`.
+    () => innerWidth === width && ![heldAt, returningAt].includes(window.scrollY) && notePlace(),
     { passive: true },
   );
   // Neither scrolls, and each can change what is held: the editor being typed in is, once it has the keyboard.
@@ -1558,18 +1578,22 @@
 
   let restored = false;
   /**
-   * Where the reader was before the tab was hidden, what was there, and where the page is now, until it has its history
-   * and its font; or null.
+   * Where the page is while the tab, shown again, is on its way back to `place`: until it has its history, its font and
+   * the formatted editor of a draft, or `notePlace` notes another place; else null. `place` stays as it was saved till
+   * then, so nothing is lost when the tab is hidden again first.
    */
-  let scrollBack = null;
+  let returningAt = null;
   /** Goes there as far as the page is long enough now, unless the reader has scrolled meanwhile. */
   function restorePlace() {
-    if (scrollBack && window.scrollY !== scrollBack.at) scrollBack = null;
-    if (!scrollBack) return;
-    goBack(scrollBack.place, scrollBack.to);
-    scrollBack.at = window.scrollY;
+    if (window.scrollY !== returningAt) returningAt = null;
+    if (returningAt === null) return;
+    goBack(place, scroll);
     // Done once nothing more is to come that moves the page.
-    if (!past.loading && document.fonts.status === 'loaded') scrollBack = null;
+    const done = !past.loading && !reopening && document.fonts.status === 'loaded';
+    returningAt = done ? null : window.scrollY;
+    // The text can be another than when the tab was hidden, and nothing may scroll. Not at the top: the page can be too
+    // short to go back now, and long again the next time.
+    if (done && window.scrollY > 0) notePlace();
   }
   window.addEventListener('message', (e) => {
     const msg = e.data;
@@ -1616,7 +1640,7 @@
       // A live redraw keeps the reader where they were; the saved position comes back once, with the first item.
       if (!restored && state.kind === 'open') {
         restored = true;
-        scrollBack = { to: scroll, place, at: window.scrollY };
+        returningAt = window.scrollY;
         if (!collapsed.history) askHistory(past.limit);
         restorePlace();
         // The icons' font comes later, and moves some lines by a pixel or two.
