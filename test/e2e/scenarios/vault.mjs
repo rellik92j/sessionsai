@@ -2591,6 +2591,24 @@ function timelineScenarios() {
               await waitFor('the changes again', async () => (await historyRows(frame)).length === 25, 15_000);
             };
             await stays('the last comment, with the tab hidden and shown,', '[data-comment="9"]', hideAndShow);
+            // A click on plain text goes nowhere, so it changes nothing. From in the page, to come before the history does.
+            const script = await ctx.page.context().addInitScript(() => {
+              if (!window.frameElement) return;
+              const drawn = new MutationObserver(() => {
+                const text = document.querySelector('[data-section="history"] .reading') && document.querySelector('.comment .md p');
+                if (!text) return;
+                drawn.disconnect();
+                text.click();
+                window.__clickedText = true;
+              });
+              drawn.observe(document, { childList: true, subtree: true });
+            });
+            try {
+              await stays('the last comment, with a click on text while the history was read,', '[data-comment="9"]', hideAndShow);
+            } finally {
+              await script.dispose();
+            }
+            assert(await frame.evaluate(() => window.__clickedText), 'nothing was clicked before the history came');
 
             // What moves the text with no scrolling: an editor above the window that closes, and a section that opens.
             await editDescription(ctx, frame, 'markdown');
