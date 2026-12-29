@@ -435,14 +435,15 @@ process.stdin.on('end', async () => {
  * drives it. JSON-RPC with Content-Length framing on stdin and stdout. It answers `connect` with protocol version 4, or
  * the number in COPILOT_HOME/e2e-runtime-protocol.txt (a scenario writes it to make the chat fall back to a process per
  * message); `session.resume`, `session.create`, `session.model.switchTo`, `session.send`, `session.abort`,
- * `session.detach`, `runtime.shutdown`, and the chat's permission answers. Records go out as `session.event`
+ * `session.detach`, `runtime.shutdown`, the chat's permission answers, `session.options.update`, and whether the folder is
+ * trusted (yes, unless COPILOT_HOME/e2e-folder-untrusted.txt exists). Records go out as `session.event`
  * notifications and to the session's events.jsonl, as in prompt mode, with the same scripts ("hold", "edit") and
  * the ones that ask ("change notes", "run a command").
  *
  * Notes: `runtime-start` (once per process), then per message `start` with `runtime: true` and `args` written as the
  * per-message flags the turn's requests amount to (`--resume=<id>` when the turn resumed the session, `--model=` and
  * `--reasoning-effort=` when it set them), so the scenarios read both modes alike, and `model`, the model the turn runs
- * on; `turn-start`, `tool` (allowed: the
+ * on, and `options`, the hook and tool options the session has by then; `turn-start`, `tool` (allowed: the
  * chat's answer to the write's permission request), `turn-end` for a turn that ran to its end, `aborted` for one
  * session.abort ended, `model-refused`, and `exit` when the runtime is shut down. A killed runtime notes nothing more.
  */
@@ -461,6 +462,9 @@ async function runtimeMain() {
   let pending = [];
   /** The model the session is on, as this process set it. */
   let current;
+  /** The `hooks` and `tools` options the session was opened with, as updated since. */
+  let options = {};
+  const setOptions = (p) => (options = { hooks: { ...options.hooks, ...p.hooks }, tools: { ...options.tools, ...p.tools } });
   let aborted = false;
   let turn = null;
   const answers = new Map();
@@ -580,7 +584,7 @@ async function runtimeMain() {
   async function runTurn(prompt) {
     const model = current?.model ?? modelOfLog();
     const flags = [...pending.filter((a) => a.startsWith('--resume=')), '--output-format', 'json', '--stream', 'on', ...pending.filter((a) => !a.startsWith('--resume='))];
-    note('start', { args: flags, runtime: true, model, session: sid, ...mcpNote, ...(pending.newSession ? { newSession: true } : {}) });
+    note('start', { args: flags, runtime: true, model, options, session: sid, ...mcpNote, ...(pending.newSession ? { newSession: true } : {}) });
     pending = [];
     if (!mcpStarted) {
       mcpStarted = true;
@@ -708,6 +712,8 @@ async function runtimeMain() {
         file = path.join(home, 'session-state', sid, 'events.jsonl');
         const before = modelOfLog();
         current = { model: before };
+        options = {};
+        setOptions(p);
         pending = [`--resume=${sid}`];
         holdSession();
         event('session.resume', { resumeTime: new Date().toISOString(), selectedModel: before, context: { cwd: process.cwd() }, alreadyInUse: false });
@@ -721,6 +727,8 @@ async function runtimeMain() {
         current = { model: p.model || DEFAULT_MODEL };
         pending = [...(p.model ? [`--model=${p.model}`] : []), ...(p.inference?.reasoningEffort ? [`--reasoning-effort=${p.inference.reasoningEffort}`] : [])];
         pending.newSession = true;
+        options = {};
+        setOptions(p);
         holdSession();
         event('session.start', { sessionId: sid, version: 1, producer: 'copilot-agent', copilotVersion: '0.0.0-stand-in', startTime: new Date().toISOString(), selectedModel: current.model, context: { cwd: process.cwd() } });
         return reply({ sessionId: sid });
@@ -755,6 +763,11 @@ async function runtimeMain() {
         resolve?.({ ...p.result, requestId: p.requestId });
         return reply({ success: !!resolve });
       }
+      case 'session.permissions.folderTrust.isTrusted':
+        return reply({ trusted: !existsSync(path.join(home, 'e2e-folder-untrusted.txt')) });
+      case 'session.options.update':
+        setOptions(p);
+        return reply({ success: true });
       case 'session.detach':
         if (file) {
           event('session.shutdown', { shutdownType: 'routine' });
