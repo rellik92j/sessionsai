@@ -149,6 +149,9 @@ on `gpt-6-luna` (SA-702) all five of the repository's hooks tried ran in a trust
 runtime starts it at the first send. Both `add` calls can be repeated: the list keeps one entry. `isTrusted` took 1 to
 31 ms, the update 24 to 112 ms and the settings about 5 ms.
 
+`node scripts/check-copilot-trust.mjs` runs the chat's own code against a real `copilot`, for each answer and for new and
+resumed sessions, with a stand-in model. It costs nothing. Run it when a new Copilot CLI is out.
+
 ### Approval cards (SA-390)
 
 In Ask me a `permission.requested` the mode does not answer itself becomes a card in the tab, the same card Claude Code's
