@@ -8,7 +8,7 @@ import * as vscode from 'vscode';
 import { AgentInfo, claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs, listAgents, Overrides, userAgentsDir } from './agents';
 import { EFFORTS, unsafeClaudeSessionId, userSetValue } from './claudeChat';
 import { claudeDefaults, settingsFiles } from './claudeSettings';
-import { CopilotAgentInfo, copilotTerminalAgentsDir, listCopilotAgents } from './copilotAgents';
+import { CopilotAgentInfo, copilotTerminalAgentsDir, copilotTerminalHome, listCopilotAgents } from './copilotAgents';
 import { e2eEnv, e2eRecord, honourE2eEnv } from './e2eEnv';
 import {
   COPILOT_EFFORTS,
@@ -2695,8 +2695,9 @@ async function agentStepFor(session: SessionInfo, target: SessionSource, resumes
   }
   // The folder the terminal starts in, which is where Copilot CLI looks: VS Code's own choice when the session's is gone.
   const folder = existingFolder(session);
-  const userDir = copilotTerminalAgentsDir(terminalEnvSettings());
-  const agents = await listCopilotAgents(folder ?? defaultTerminalFolder(), userDir);
+  const settings = terminalEnvSettings();
+  const userDir = copilotTerminalAgentsDir(settings);
+  const agents = await listCopilotAgents(folder ?? defaultTerminalFolder(), userDir, copilotTerminalHome(settings));
   return copilotAgentStep(agents, copilotTyped(folder).other, resumes, userDir !== undefined);
 }
 
@@ -2722,8 +2723,8 @@ function claudeAgentStep(agents: AgentInfo[]): AgentStep {
  * means for one in .claude/agents. Hidden agents, and names a shell could act on (isCopilotAgent), are not offered. Unlike
  * Claude Code, Copilot CLI goes on without a role when it doesn't know the name, so the box says so for one not found here;
  * a plugin's or an organization's is not, and still works. `resumes`: a session keeps the agent it has when none is passed,
- * and no argument takes it off, so the first row keeps it. Without `personal` the terminal's COPILOT_HOME could not be
- * told, so `agents` has none of the user's own, and the step says so.
+ * and no argument takes it off, so the first row keeps it. Without `personal` the terminal's COPILOT_HOME, or its
+ * home folder, could not be told, so `agents` has none of the user's own, and the step says so.
  */
 function copilotAgentStep(agents: CopilotAgentInfo[], other: boolean, resumes: boolean, personal: boolean): AgentStep {
   const offered = agents.filter((a) => !a.hidden && isCopilotAgent(a.name, undefined, other));
@@ -2739,7 +2740,7 @@ function copilotAgentStep(agents: CopilotAgentInfo[], other: boolean, resumes: b
       value: a.name,
     })),
     placeHolder: !personal
-      ? "Your personal agents aren't listed: can't tell the terminal's COPILOT_HOME"
+      ? "Your personal agents aren't listed: can't tell which folder the terminal has them in"
       : offered.length
         ? `GitHub Copilot CLI agent for ${resumes ? 'this' : 'the new'} session (copilot --agent)`
         : "No agents found in this project or Copilot CLI's own agents folder",

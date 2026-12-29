@@ -874,6 +874,8 @@ export default {
         const agentStep = `${CONTINUE_TITLE} (3/3): agent`;
         mkdirSync(path.join(home, 'agents'), { recursive: true });
         writeFileSync(path.join(home, 'agents', 'e2e-terminal.md'), '---\ndescription: A synthetic personal agent of the terminal.\n---\nBody.\n');
+        mkdirSync(path.join(home, '.copilot', 'agents'), { recursive: true });
+        writeFileSync(path.join(home, '.copilot', 'agents', 'e2e-at-home.md'), '---\ndescription: A synthetic personal agent of the terminal\'s home folder.\n---\nBody.\n');
         const toAgentStep = async () => {
           await sidebarMenu(ctx, 'Continue in New Session with Tool or Model');
           await choose(ctx, `${CONTINUE_TITLE}: tool`, 'GitHub Copilot CLI');
@@ -896,8 +898,17 @@ export default {
           rows = await toAgentStep();
           assert(same(rows, ['Default (no agent)', 'e2e-docs', 'e2e-role', 'Enter an agent name…']), `the agent picker lists ${JSON.stringify(rows)}`);
           const said = await widget(ctx).locator('.quick-input-box input').getAttribute('placeholder');
-          assert(said === "Your personal agents aren't listed: can't tell the terminal's COPILOT_HOME", `the picker says ${JSON.stringify(said)}`);
+          assert(said === "Your personal agents aren't listed: can't tell which folder the terminal has them in", `the picker says ${JSON.stringify(said)}`);
           await cancelStep(ctx);
+          // With no COPILOT_HOME they are in the home folder, and the terminal can have one of its own.
+          await setSetting(ctx, key, { COPILOT_HOME: null, [process.platform === 'win32' ? 'USERPROFILE' : 'HOME']: '${env:COPILOT_HOME}/terminal-home' });
+          const sinceHome = mark(ctx);
+          rows = await toAgentStep();
+          assert(same(rows, ['Default (no agent)', 'e2e-at-home', 'e2e-docs', 'e2e-role', 'Enter an agent name…']), `the agent picker lists ${JSON.stringify(rows)}`);
+          await choose(ctx, agentStep, 'e2e-at-home');
+          const atHome = await terminalSince(ctx, sinceHome);
+          assert(valueOf(atHome.argv, '--agent') === 'e2e-at-home', `no --agent e2e-at-home: ${JSON.stringify(atHome.argv)}`);
+          assert(!atHome.copilotHome, `the terminal still had a COPILOT_HOME: ${atHome.copilotHome}`);
         } finally {
           await setSetting(ctx, key, undefined);
           rmSync(home, { recursive: true, force: true });

@@ -40,7 +40,30 @@ export function copilotTerminalAgentsDir(
   if (!found || (found.value && !path.isAbsolute(found.value))) {
     return undefined;
   }
-  return copilotUserAgentsDir({ COPILOT_HOME: found.value }, home);
+  if (found.value) {
+    return copilotUserAgentsDir({ COPILOT_HOME: found.value });
+  }
+  const terminalHome = copilotTerminalHome(settings, env, home, platform);
+  return terminalHome === null ? undefined : copilotUserAgentsDir({}, terminalHome);
+}
+
+/**
+ * The home folder of a Copilot CLI in a VS Code terminal: `home`, the extension's own, unless the terminal's settings change
+ * the variable it comes from. On Windows that is USERPROFILE; HOME is not looked at. Null when it can't be told, which
+ * includes a variable taken away: the system then says where home is.
+ */
+export function copilotTerminalHome(
+  settings: TerminalEnvSettings,
+  env: NodeJS.ProcessEnv = process.env,
+  home = os.homedir(),
+  platform: string = process.platform,
+): string | null {
+  const name = platform === 'win32' ? 'USERPROFILE' : 'HOME';
+  const found = terminalVariable(name, settings, env, platform);
+  if (found && found.value === terminalVariable(name, {}, env, platform)?.value) {
+    return home;
+  }
+  return found?.value && path.isAbsolute(found.value) ? path.resolve(found.value) : null;
 }
 
 /**
@@ -48,16 +71,17 @@ export function copilotTerminalAgentsDir(
  * user's in `userDir` (undefined when it isn't known: only the project's are listed), then every `.github/agents`, the
  * nearest first, then every `.claude/agents`. An id met again is left out. A file Copilot CLI does not load is left out
  * too, and does not hide a later one: with such a file it would start without the role. Hidden agents are listed, marked.
+ * With `home` null, not known, a folder outside a repository is looked in without its parents: where they end can't be told.
  * Never throws; a folder that cannot be read has none. Past MAX_NAMES or MAX_TOTAL_BYTES the list ends with what was found
  * so far.
  */
-export async function listCopilotAgents(folder: string | undefined, userDir: string | undefined, home = os.homedir()): Promise<CopilotAgentInfo[]> {
+export async function listCopilotAgents(folder: string | undefined, userDir: string | undefined, home: string | null = os.homedir()): Promise<CopilotAgentInfo[]> {
   const folders = folder ? await projectFolders(path.resolve(folder), home) : [];
   const roots: [string, CopilotAgentFolder][] = [
     ...(userDir === undefined ? [] : [[userDir, 'personal'] as [string, CopilotAgentFolder]]),
     ...folders.map((dir): [string, CopilotAgentFolder] => [path.join(dir, '.github', 'agents'), '.github/agents']),
     // Never the home folder's own: those are Claude Code's personal agents.
-    ...folders.filter((dir) => path.relative(dir, home) !== '').map((dir): [string, CopilotAgentFolder] => [path.join(dir, '.claude', 'agents'), '.claude/agents']),
+    ...folders.filter((dir) => path.relative(dir, home ?? os.homedir()) !== '').map((dir): [string, CopilotAgentFolder] => [path.join(dir, '.claude', 'agents'), '.claude/agents']),
   ];
   const agents = new Map<string, CopilotAgentInfo>();
   const left = { names: MAX_NAMES, bytes: MAX_TOTAL_BYTES };
@@ -88,15 +112,18 @@ export async function listCopilotAgents(folder: string | undefined, userDir: str
   return [...agents.values()];
 }
 
-/** `folder` and its parents, nearest first, up to the repository's root; outside a repository, up to the home folder. */
-async function projectFolders(folder: string, home: string): Promise<string[]> {
+/** `folder` and its parents, nearest first, up to the repository's root; outside a repository, up to `home`. */
+async function projectFolders(folder: string, home: string | null): Promise<string[]> {
   const folders: string[] = [];
-  const underHome = isInside(folder, home);
+  const end = home !== null && isInside(folder, home) ? home : undefined;
   for (let dir = folder; ; dir = path.dirname(dir)) {
     folders.push(dir);
     // `.git` is a file in a worktree, which therefore ends at its own folder.
-    if ((await fs.lstat(path.join(dir, '.git')).catch(() => undefined)) || (underHome && !isInside(path.dirname(dir), home)) || path.dirname(dir) === dir) {
+    if ((await fs.lstat(path.join(dir, '.git')).catch(() => undefined)) || (end !== undefined && !isInside(path.dirname(dir), end))) {
       return folders;
+    }
+    if (path.dirname(dir) === dir) {
+      return home === null ? [folder] : folders;
     }
   }
 }
@@ -178,10 +205,14 @@ export interface CopilotAgentMeta {
   hidden: boolean;
 }
 
-/** What a YAML value is. `other` is a number, or a list that holds anything but strings. */
+/**
+ * What a YAML value is. `other` is a list that holds anything but strings. The `value` of a number is NaN unless it is above 0
+ * and written as a whole number, the only kind a field takes: not `5.0`, `1e3` or `010`.
+ */
 type Value =
   | { kind: 'text'; text: string }
   | { kind: 'boolean'; value: boolean }
+  | { kind: 'number'; value: number }
   | { kind: 'map'; values: Map<string, Value> }
   | { kind: 'texts' | 'null' | 'other' };
 
@@ -237,7 +268,10 @@ export function parseCopilotAgent(text: string): CopilotAgentMeta | undefined {
   };
 }
 
-/** Whether Copilot CLI takes one of `mcp-servers`. It wants `tools` for each, and `args` for one it runs, if only empty lists. */
+/**
+ * Whether Copilot CLI takes one of `mcp-servers`. It wants `tools` for each, and `args` for one it runs, if only empty lists;
+ * a `timeout` is a whole number above 0.
+ */
 function isServer(server: Value): boolean {
   if (server.kind !== 'map') {
     return false;
@@ -250,7 +284,8 @@ function isServer(server: Value): boolean {
     return !map || (map.kind === 'map' && [...map.values.values()].every((v) => v.kind === 'text'));
   };
   const type = field('type') ?? { kind: 'text', text: 'local' };
-  if (type.kind !== 'text' || !is('tools', 'texts') || !(none('timeout') || is('timeout', 'other'))) {
+  const timeout = field('timeout') ?? { kind: 'number', value: 1 };
+  if (type.kind !== 'text' || !is('tools', 'texts') || timeout.kind !== 'number' || !Number.isSafeInteger(timeout.value) || timeout.value <= 0) {
     return false;
   }
   return type.text === 'http' || type.text === 'sse'
@@ -359,10 +394,10 @@ function readScalar(whole: string, depth: number): Value | undefined {
     const m = /^'((?:[^']|'')*)'(?:\s+#.*)?$/.exec(whole);
     return m ? { kind: 'text', text: m[1].replace(/''/g, "'") } : undefined;
   }
-  const plain = whole.replace(/\s+#.*$/, '').trim();
-  if (/^[[{]/.test(plain)) {
-    return readFlow(plain, depth);
+  if (/^[[{]/.test(whole)) {
+    return readFlow(whole, depth);
   }
+  const plain = whole.replace(/\s+#.*$/, '').trim();
   // `&name` and `!!str` before a value are left out of what this reads, like anything it doesn't know.
   if (/^[&*!|>%@`#,\]}]|^[-?:](\s|$)/.test(plain) || /:(\s|$)/.test(plain)) {
     return undefined;
@@ -374,7 +409,10 @@ function readScalar(whole: string, depth: number): Value | undefined {
     return { kind: 'null' };
   }
   const number = /^[-+]?(\d+|0x[\da-f]+|0o[0-7]+|(\d+\.\d*|\.\d+|\d+)(e[-+]?\d+)?|\.inf)$|^\.nan$/i;
-  return number.test(plain) ? { kind: 'other' } : { kind: 'text', text: plain };
+  if (!number.test(plain)) {
+    return { kind: 'text', text: plain };
+  }
+  return { kind: 'number', value: /^(\+?[1-9]\d*|0x[\da-f]+|0o[0-7]+)$/i.test(plain) ? Number(plain) : NaN };
 }
 
 /** Where the quoted text that starts at `at` ends, or the end of `text`. */
@@ -396,9 +434,6 @@ function readFlow(text: string, depth: number): Value | undefined {
     return undefined;
   }
   const map = text.startsWith('{');
-  if (!text.endsWith(map ? '}' : ']')) {
-    return undefined;
-  }
   const items: string[] = [];
   let from = 1;
   // Whether a value may start here: only there does a quote or a bracket open one. In `it's` the quote is text.
@@ -418,7 +453,13 @@ function readFlow(text: string, depth: number): Value | undefined {
         return undefined;
       }
       open.push(ch === '[' ? ']' : '}');
+    } else if (ch === '#' && !text[i - 1].trim()) {
+      // A comment, and the bracket is still open.
+      return undefined;
     } else if (ch === ']' || ch === '}') {
+      if (!open.length && /^\s+#/.test(text.slice(i + 1))) {
+        return readFlow(text.slice(0, i + 1), depth);
+      }
       if (open.pop() !== ch) {
         return undefined;
       }
@@ -434,7 +475,7 @@ function readFlow(text: string, depth: number): Value | undefined {
       start = ch === ':' && (!text[i + 1].trim() || i === quoted + 1);
     }
   }
-  if (quoted >= text.length - 1 || open.length) {
+  if (quoted >= text.length - 1 || open.length || !text.endsWith(map ? '}' : ']')) {
     return undefined;
   }
   // A comma may end the last item.

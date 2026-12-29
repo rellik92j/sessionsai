@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
 const fsp = require('fs/promises');
-const { copilotTerminalAgentsDir, copilotUserAgentsDir, listCopilotAgents, parseCopilotAgent } = require('../out/copilotAgents');
+const { copilotTerminalAgentsDir, copilotTerminalHome, copilotUserAgentsDir, listCopilotAgents, parseCopilotAgent } = require('../out/copilotAgents');
 const { isCopilotAgent, copilotAgentRule, unsafeCopilotAgent } = require('../out/copilotChat');
 
 const GOOD = '---\ndescription: d\n---\nSay ok.\n';
@@ -127,15 +127,15 @@ test('parseCopilotAgent: a map in braces is read as one on lines is, and refused
   }
 });
 
-test('listCopilotAgents: a file with a broken map in braces does not hide a good one with its id', () =>
+test('listCopilotAgents: a file with a broken map in braces, or a server Copilot CLI refuses, does not hide a good one with its id', () =>
   withFolders(async ({ root, write, list }) => {
     fs.mkdirSync(path.join(root, 'home/repo/.git'), { recursive: true });
     const [gh, cl] = ['home/repo/.github/agents', 'home/repo/.claude/agents'];
-    for (const [id, front] of [['servers', 'mcp-servers: {a: 1}'], ['twice', 'x: {a: 1, a: 2}'], ['broken', 'x: {a: "b" c}'], ['fine', 'x: {a: "b, c"}']]) {
+    for (const [id, front] of [['servers', 'mcp-servers: {a: 1}'], ['twice', 'x: {a: 1, a: 2}'], ['broken', 'x: {a: "b" c}'], ['timeout', 'mcp-servers: {a: {command: x, args: [], tools: [], timeout: 0}}'], ['fine', 'x: {a: "b, #c"}']]) {
       write(`${gh}/${id}.md`, `---\ndescription: d\n${front}\n---\n`);
       write(`${cl}/${id}.md`);
     }
-    assert.deepEqual((await list('home/repo')).sort(), [`broken ${cl}/broken.md`, `fine ${gh}/fine.md`, `servers ${cl}/servers.md`, `twice ${cl}/twice.md`]);
+    assert.deepEqual((await list('home/repo')).sort(), [`broken ${cl}/broken.md`, `fine ${gh}/fine.md`, `servers ${cl}/servers.md`, `timeout ${cl}/timeout.md`, `twice ${cl}/twice.md`]);
   }));
 
 test('listCopilotAgents: a file nested too deep is left out, and the ones beside it are listed', () =>
@@ -317,6 +317,47 @@ test("copilotTerminalAgentsDir: the terminal's COPILOT_HOME, and none when it ca
     assert.equal(of({ env: { COPILOT_HOME: unknown } }), undefined, unknown);
   }
 });
+
+test("copilotTerminalHome: the terminal's home folder, by the variable of the system, and null when it can't be told (SA-676)", () => {
+  const root = path.resolve('/');
+  const [own, set] = [path.join(root, 'own'), path.join(root, 'set')];
+  for (const [platform, name, other] of [['win32', 'USERPROFILE', 'HOME'], ['linux', 'HOME', 'USERPROFILE'], ['darwin', 'HOME', 'USERPROFILE']]) {
+    const env = { [name]: own, [other]: set };
+    const of = (settings) => copilotTerminalHome(settings, env, own, platform);
+    const personal = (settings) => copilotTerminalAgentsDir(settings, env, own, platform);
+    for (const same of [{}, { env: { [other]: set } }, { env: { [name]: `\${env:${name}}` } }]) {
+      assert.equal(of(same), own, platform);
+      assert.equal(personal(same), path.join(own, '.copilot', 'agents'), platform);
+    }
+    for (const changed of [{ env: { [name]: set } }, { env: { [name]: `\${env:${other}}` } }, { defaultProfile: 'x', profiles: { x: { env: { [name]: path.join(own, '..', 'set') } } } }]) {
+      assert.equal(of(changed), set, platform);
+      assert.equal(personal(changed), path.join(set, '.copilot', 'agents'), platform);
+    }
+    for (const value of [null, '', 'rel', '~', '${userHome}', '${workspaceFolder}/x']) {
+      const unknown = { env: { [name]: value } };
+      assert.equal(of(unknown), null, `${platform}, ${value}`);
+      assert.equal(personal(unknown), undefined, `${platform}, ${value}`);
+      // COPILOT_HOME does not need it.
+      assert.equal(personal({ env: { ...unknown.env, COPILOT_HOME: set } }), path.join(set, 'agents'), `${platform}, ${value}`);
+    }
+    assert.equal(copilotTerminalHome({ env: { [name]: null } }, {}, own, platform), own, 'the extension has none either');
+  }
+});
+
+test('listCopilotAgents: with the home folder not known, parents count in a repository only (SA-676)', () =>
+  withFolders(async ({ root, write }) => {
+    for (const dir of ['home/repo/.git', 'home/repo/pkg', 'home/loose/folder']) {
+      fs.mkdirSync(path.join(root, dir), { recursive: true });
+    }
+    for (const dir of ['home/repo', 'home/repo/pkg', 'home/loose', 'home/loose/folder']) {
+      write(`${dir}/.github/agents/gh-${path.basename(dir)}.md`);
+      write(`${dir}/.claude/agents/cl-${path.basename(dir)}.md`);
+    }
+    const names = async (folder, home) => (await listCopilotAgents(path.join(root, folder), undefined, home)).map((a) => a.name);
+    assert.deepEqual(await names('home/repo/pkg', null), ['gh-pkg', 'gh-repo', 'cl-pkg', 'cl-repo']);
+    assert.deepEqual(await names('home/loose/folder', null), ['gh-folder', 'cl-folder']);
+    assert.deepEqual(await names('home/loose/folder', path.join(root, 'home', 'loose')), ['gh-folder', 'gh-loose', 'cl-folder'], 'up to the home it is given');
+  }));
 
 test('listCopilotAgents without a user folder lists the project\'s agents', () =>
   withFolders(async ({ root, write }) => {

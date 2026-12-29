@@ -1087,6 +1087,11 @@ called no model. `src/copilotAgents.ts` lists the agents, `agentStepFor` in `src
   only the project's agents and says so. What a shell's startup file or another extension sets can't be seen, so such a
   folder is not listed. `copilotUserAgentsDir` is the folder for a Copilot CLI the extension starts itself, with VS Code's
   own environment.
+- **Its home folder is the terminal's too** (`copilotTerminalHome`), read from the same settings: `USERPROFILE` on Windows,
+  where `HOME` changes nothing, and `HOME` elsewhere. Checked on Windows with `COPILOT_HOME` unset or empty: Copilot CLI
+  read its agents and wrote its `.copilot` under `USERPROFILE`, and walked up to that folder and no further. macOS and
+  Linux were not checked. When the variable is taken away or can't be told, no personal agents are listed unless
+  `COPILOT_HOME` is set, and outside a repository only the start folder is looked in, not its parents.
 - The id is the file's name without `.agent.md` or `.md`, case-sensitive; `.MD` is not read. Subfolders count, which the help
   does not say: `sub/nested.md` is `sub--nested`. In one folder `x.agent.md` beats `x.md`, and a file beats one in a subfolder.
   Names that start with a dot are skipped.
@@ -1094,11 +1099,13 @@ called no model. `src/copilotAgents.ts` lists the agents, `agentStepFor` in `src
   account lacks). A folder linked twice counts once, and a link back to a parent ends there.
 - Not loaded: no frontmatter, no `description` or one that is no string, YAML that does not parse (an unquoted `description`
   with `: ` in it is common), a known field of the wrong kind (`tools` as a map, `skills` as a string), a server in
-  `mcp-servers` without `tools`, or without `command` and `args` (`url` for `http` and `sse`), a file that is not UTF-8, or
+  `mcp-servers` without `tools`, without `command` and `args` (`url` for `http` and `sse`), or with a `timeout` that isn't a
+  whole number above 0 (`5.0` isn't one), a file that is not UTF-8, or
   one of 2 MB. A file that does not load does not hide another with its id. `parseCopilotAgent` leaves the same ones out,
-  because starting as one goes on without the role. A map in braces is read like one on lines. Two things it doesn't follow:
-  it refuses `{a}`, a key with no colon, which Copilot CLI takes (`unread` in the recorded files), and it doesn't look into
-  `hooks`, some of which Copilot CLI refuses.
+  because starting as one goes on without the role. A map in braces is read like one on lines. What it doesn't follow:
+  it refuses some rare YAML that Copilot CLI takes (`unread` in the recorded files), such as `{a}`, a key with no colon, and a
+  comment at the end of a line inside brackets or braces that go on below it. And it doesn't look into `hooks`, some of which
+  Copilot CLI refuses.
 - `user-invocable: false` keeps an agent out of Copilot CLI's list; `--agent` still starts it.
 
 **Our own limits.** The picker waits for this list, in the extension host, and a repository can hold anything: without limits one

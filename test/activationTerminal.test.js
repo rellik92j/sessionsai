@@ -1478,9 +1478,9 @@ test('a Copilot CLI model id is checked before Send (resume with a message) or C
   }
 });
 
-test("Copilot CLI agents: the personal ones are of the terminal's COPILOT_HOME, on both routes and when resuming, and are left out when that can't be told (SA-676)", async () => {
+test("Copilot CLI agents: the personal ones are of the terminal's COPILOT_HOME, or else its home folder, on both routes and when resuming, and are left out when that can't be told (SA-676)", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-home-'));
-  const [repo, copilotDir, own, terminal, home, tmp] = ['repo', 'copilot', 'own', 'terminal', 'home', 'tmp'].map((d) => path.join(root, d));
+  const [repo, copilotDir, own, terminal, home, away, tmp] = ['repo', 'copilot', 'own', 'terminal', 'home', 'away', 'tmp'].map((d) => path.join(root, d));
   const ID = 'c676c676-5555-4666-8777-d88899990000';
   const homeVariable = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';
   const saved = { COPILOT_HOME: process.env.COPILOT_HOME, [homeVariable]: process.env[homeVariable] };
@@ -1489,7 +1489,7 @@ test("Copilot CLI agents: the personal ones are of the terminal's COPILOT_HOME, 
   try {
     fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
     fs.mkdirSync(tmp);
-    for (const [dir, name] of [[own, 'vscode-one'], [terminal, 'terminal-one'], [path.join(own, 'sub'), 'sub-one'], [path.join(home, '.copilot'), 'home-one'], [path.join(repo, '.github'), 'project-one']]) {
+    for (const [dir, name] of [[own, 'vscode-one'], [terminal, 'terminal-one'], [path.join(own, 'sub'), 'sub-one'], [path.join(home, '.copilot'), 'home-one'], [path.join(away, '.copilot'), 'away-one'], [path.join(root, '.github'), 'above-one'], [path.join(repo, '.github'), 'project-one']]) {
       fs.mkdirSync(path.join(dir, 'agents'), { recursive: true });
       fs.writeFileSync(path.join(dir, 'agents', `${name}.md`), '---\ndescription: d\n---\nBody.\n');
     }
@@ -1530,7 +1530,7 @@ test("Copilot CLI agents: the personal ones are of the terminal's COPILOT_HOME, 
       'Send to this session': [send('same'), [undefined, undefined]],
     };
     const profile = (env) => ({ defaultProfile: 'Mine', profiles: { Mine: { path: 'sh', env } } });
-    const unknown = "Your personal agents aren't listed: can't tell the terminal's COPILOT_HOME";
+    const unknown = "Your personal agents aren't listed: can't tell which folder the terminal has them in";
     for (const [what, set, personal] of [
       ['no setting', {}, 'vscode-one'],
       ['a folder of its own', { env: { COPILOT_HOME: terminal } }, 'terminal-one'],
@@ -1539,6 +1539,10 @@ test("Copilot CLI agents: the personal ones are of the terminal's COPILOT_HOME, 
       ["the default profile's", { env: { COPILOT_HOME: own }, ...profile({ COPILOT_HOME: terminal }) }, 'terminal-one'],
       ['a variable only VS Code knows', { env: { COPILOT_HOME: '${workspaceFolder}/x' } }, undefined],
       ['one of the profiles, and no default', { profiles: profile({ COPILOT_HOME: terminal }).profiles }, undefined],
+      ['a home folder of its own', { env: { COPILOT_HOME: null, [homeVariable]: away } }, 'away-one'],
+      ['a home folder only VS Code knows', { env: { COPILOT_HOME: null, [homeVariable]: '${userHome}' } }, undefined],
+      ['no home folder', { env: { COPILOT_HOME: null, [homeVariable]: null } }, undefined],
+      ['a home folder of its own that COPILOT_HOME goes before', { env: { COPILOT_HOME: terminal, [homeVariable]: away } }, 'terminal-one'],
     ]) {
       settings = set;
       for (const [route, [start, answers]] of Object.entries(routes)) {
@@ -1565,6 +1569,22 @@ test("Copilot CLI agents: the personal ones are of the terminal's COPILOT_HOME, 
           assert.equal(box.validateInput('project-one'), undefined, about);
         }
       }
+    }
+    // Outside a repository Copilot CLI looks in the parents up to the terminal's home folder. It is the session's own folder
+    // here, or not known; the folder above has an agent, and is not to be looked in.
+    fs.rmdirSync(path.join(repo, '.git'));
+    for (const value of [repo, '${userHome}']) {
+      settings = { env: { COPILOT_HOME: terminal, [homeVariable]: value } };
+      const picks = ['copilot-cli', undefined, undefined, undefined];
+      let step;
+      state.pick = (items) => {
+        step = items;
+        const pick = picks.shift();
+        return items.find((i) => i.value === pick);
+      };
+      assert.equal(await routes['Continue in New Session'][0](), true, value);
+      state.terminals.at(-1).terminal.exitStatus = { code: 0 };
+      assert.deepEqual(step.slice(1, -1).map((i) => i.value), ['terminal-one', 'project-one'], value);
     }
     assert.deepEqual(state.errors, []);
   } finally {
