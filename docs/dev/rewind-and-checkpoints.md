@@ -391,5 +391,5 @@ What the extension does with it:
   (`tasksLaunchedFrom`, the same subtree rule): agents there are stopped by Claude Code, shells there keep running, and
   anything from before the prompt keeps running and reports to the rewound conversation. With cut-turn shells it
   offers **Stop Them and Rewind**: `stop_task` for each of those shells, a wait until nothing refuses a rewind, then
-  the first button's rewind. A `commands_queued` or `turn_running` refusal is retried once, after the turn Claude Code
+  the second button's rewind. A `commands_queued` or `turn_running` refusal is retried once, after the turn Claude Code
   runs by itself has ended (60 s at most). Tasks from kept turns are never stopped by it (the user's call).

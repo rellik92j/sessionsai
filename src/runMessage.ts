@@ -127,12 +127,16 @@ export function stopName(type: string | undefined, description: string | undefin
   return description ? `${named} "${description}"` : named;
 }
 
-/** The confirm before a subagent is stopped: what is asked, what follows, and the one button that stops it. */
-export function stopConfirm(name: string): { message: string; detail: string; button: string } {
+/** The first button of both stop confirms: a stray Space or Enter presses it, and it stops nothing (SA-647). */
+const KEEP_RUNNING = 'Keep It Running';
+
+/** The confirm before a subagent is stopped: what is asked, what follows, and the one button that stops it, after `keep`. */
+export function stopConfirm(name: string): { message: string; detail: string; keep: string; button: string } {
   return {
     message: `Stop the ${name}?`,
     detail:
       'It stops where it is, with any subagents it started, and does not send its reply. The main session carries on without it. This cannot be undone.',
+    keep: KEEP_RUNNING,
     button: 'Stop Subagent',
   };
 }
@@ -174,9 +178,9 @@ const CONFIRM_COMMAND_MAX = 300;
 
 /**
  * The confirm before a background shell is stopped (SA-294): it names the shell and the command it runs, says what
- * follows, and has the one button that stops it.
+ * follows, and has the one button that stops it, after `keep`.
  */
-export function shellStopConfirm(name: string, command: string | undefined): { message: string; detail: string; button: string } {
+export function shellStopConfirm(name: string, command: string | undefined): { message: string; detail: string; keep: string; button: string } {
   const cmd = command?.trim();
   const quoted = cmd ? (cmd.length > CONFIRM_COMMAND_MAX ? `${cmd.slice(0, CONFIRM_COMMAND_MAX - 1)}…` : cmd) : '';
   return {
@@ -184,6 +188,7 @@ export function shellStopConfirm(name: string, command: string | undefined): { m
     detail:
       `${quoted ? `Command: ${quoted}\n\n` : ''}` +
       'It ends where it is, and the main session carries on. Claude is told it was stopped at its next step, or with your next message when it is idle. This cannot be undone.',
+    keep: KEEP_RUNNING,
     button: 'Stop Shell',
   };
 }

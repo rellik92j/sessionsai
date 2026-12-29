@@ -50,6 +50,7 @@ import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
 import {
   REWIND_BOTH,
   REWIND_CODE,
+  REWIND_KEEP,
   REWIND_COMMAND_NOTICE,
   REWIND_ELSEWHERE_REASON,
   REWIND_STOP_FIRST,
@@ -475,6 +476,9 @@ const LIVE_REDRAW_MS = 60;
 
 /** The button on a Chat here notification (chatNotify.ts) that brings its tab back. */
 const SHOW_CHAT_TAB = 'Show';
+
+/** The first button of the questions before a chat starts: a stray Space or Enter presses it, and no chat starts (SA-647). */
+const DONT_CHAT = "Don't Chat";
 
 /**
  * A new tab takes the keyboard when its first page loads only if that happens this soon after the page was set. The
@@ -3685,7 +3689,7 @@ export class TranscriptPanels {
    * no file checkpoint: the dry run and Code Only go to the prompt that started the turn (its `uuid` and `text`), and the
    * conversation to the message (SA-418). With no such prompt there is no dry run, and only Conversation Only. With
    * background shells started in the turns the rewind cuts, Stop Them and Rewind (SA-421) stops them first, then rewinds
-   * as the first button does; if the rewind still can't go, the chat says so and the conversation stays as it was.
+   * as the second button does; if the rewind still can't go, the chat says so and the conversation stays as it was.
    */
   private async chatRewind(tab: TranscriptTab, uuid: string, seen: string | undefined, prompt: string, imageIds: unknown, midTurn?: { uuid: string | undefined; text: string }): Promise<void> {
     const state = this.rewindState(tab);
@@ -3750,14 +3754,14 @@ export class TranscriptPanels {
       const ask = rewindConfirm(prompt, dry, tab.session.cwd, background, midTurn && { start: midTurn.uuid ? midTurn.text : undefined });
       e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'confirm', buttons: ask.buttons, files: dry?.filesChanged.length ?? 0, canRewind: dry?.canRewind ?? false, midTurn: !!midTurn, background });
       const asked = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ...ask.buttons);
-      if (!asked || tab.disposed) {
+      if (!asked || asked === REWIND_KEEP || tab.disposed) {
         return;
       }
       let pick = asked;
       let stopped: number | undefined;
       if (asked === REWIND_STOP_FIRST && ask.stopThen) {
         // Stop Them and Rewind (SA-421): the shells from the cut turns are stopped as each one's own Stop does, then the
-        // rewind goes as the first button's, once Claude Code has finished any turn of its own the stops started.
+        // rewind goes as the first rewind button's, once Claude Code has finished any turn of its own the stops started.
         stopped = await this.stopForRewind(tab, chat, cutShells);
         if (tab.disposed) {
           return;
@@ -3918,6 +3922,7 @@ export class TranscriptPanels {
         const choice = await vscode.window.showWarningMessage(
           liveWarning(session.title, elsewhere[0], tasksOf(await readRunningTasks(log, session.filePath, session.id), elsewhere[0], this.holders(session)), 'Chatting here as well'),
           { modal: true },
+          DONT_CHAT,
           'Chat Anyway',
         );
         return { ok: choice === 'Chat Anyway', why: 'live-elsewhere' };
@@ -3930,6 +3935,7 @@ export class TranscriptPanels {
       const choice = await vscode.window.showWarningMessage(
         `This session's log was written ${Math.max(1, Math.round((Date.now() - mtime) / 1000))}s ago, so it may be open somewhere else (${isClaude(session) ? 'a terminal or the Claude Code chat' : 'a terminal'}). Two ${tool} processes on one session fork its log.`,
         { modal: true },
+        DONT_CHAT,
         'Chat Anyway',
       );
       return { ok: choice === 'Chat Anyway', why: 'recent-write' };
@@ -4585,7 +4591,7 @@ export class TranscriptPanels {
       return;
     }
     const ask = stopConfirm(name);
-    const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ask.button);
+    const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ask.keep, ask.button);
     e2eRecord({ event: 'subagent-stop-confirm', session: session.id, agentId, stop: pick === ask.button });
     if (pick !== ask.button || this.stopping.has(key)) {
       return;
@@ -4639,7 +4645,7 @@ export class TranscriptPanels {
       return;
     }
     const ask = shellStopConfirm(name, shell?.command);
-    const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ask.button);
+    const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ask.keep, ask.button);
     e2eRecord({ event: 'shell-stop-confirm', session: session.id, taskId, stop: pick === ask.button });
     if (pick !== ask.button || this.shellStopping.has(key)) {
       return;

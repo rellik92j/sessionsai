@@ -1657,6 +1657,13 @@ export async function modal(ctx, text) {
   return box;
 }
 
+/** Presses Space in the modal `box` as it came up, as a stray key would: its first button, `first`, has the keyboard (SA-647). */
+export async function strayKey(ctx, box, first) {
+  await waitFor(`the keyboard on ${first}`, () => box.evaluate((el, want) => el.contains(document.activeElement) && document.activeElement.textContent.trim() === want, first), 5_000);
+  await ctx.page.keyboard.press('Space');
+  await box.waitFor({ state: 'hidden', timeout: 5_000 });
+}
+
 /**
  * Runs `copy` (a click that copies something) and returns what it put on the clipboard. The clipboard is emptied
  * first, so text left there by an earlier step is never taken for the copy. Read in VS Code's main process

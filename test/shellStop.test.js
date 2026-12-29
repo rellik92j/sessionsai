@@ -215,6 +215,7 @@ test('the confirm names the shell and its command, and its button is the only wa
   assert.match(c.detail, /main session carries on/);
   assert.match(c.detail, /cannot be undone/);
   assert.equal(c.button, 'Stop Shell');
+  assert.equal(c.keep, 'Keep It Running');
   assert.doesNotMatch(shellStopConfirm('tail', undefined).detail, /Command:/);
   const long = shellStopConfirm('x', 'y'.repeat(1000)).detail.split('\n')[0];
   assert.ok(long.length < 320 && long.endsWith('…'), 'a long command is cut');
