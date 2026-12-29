@@ -162,7 +162,7 @@ export function makeSandbox(sessions) {
       `if (mcpAt >= 0) { const raw = argv[mcpAt + 1] ?? ''; const file = mcpFlag === '--additional-mcp-config' ? raw.replace(/^@/, '') : raw; try { const c = JSON.parse(readFileSync(file, 'utf8')); mcpConfig = { flag: mcpFlag, raw, file, servers: Object.keys(c.mcpServers ?? {}), agentVault: c.mcpServers?.['agent-vault'] }; } catch (err) { mcpConfig = { flag: mcpFlag, raw, file, error: err.message }; } }\n` +
       // And the folders a Copilot CLI would read instructions from, if any (SA-523).
       `const instructionsDirs = process.env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS;\n` +
-      `record({ event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd(), ...(mcpConfig ? { mcpConfig } : {}), ...(instructionsDirs === undefined ? {} : { instructionsDirs }) });\n` +
+      `record({ event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd(), ...(mcpConfig ? { mcpConfig } : {}), ...(instructionsDirs === undefined ? {} : { instructionsDirs }), copilotHome: process.env.COPILOT_HOME });\n` +
       `console.log('stand-in claude terminal', argv.join(' ').slice(0, 200));\n` +
       `const resumeAt = argv.indexOf('--resume');\n` +
       `if (resumeAt >= 0 && existsSync(${JSON.stringify(s.terminalStayUp)})) {\n` +
