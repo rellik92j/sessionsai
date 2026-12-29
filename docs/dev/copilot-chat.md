@@ -123,6 +123,10 @@ Windows: edits of an existing file (`test/fixtures/copilot-runtime/edit-rejected
   understood, Allow edits and Allow all tools decline the write, and its card says so and shows what was sent. A hunk
   whose line counts are too large can hide the next file's `---` and `+++` lines from this check; the card still shows them,
   with no Allow for this session.
+- **Inside the folder** (`isInFolder`) ignores case on a drive or a network share, but not below the distribution's name in
+  `\\wsl.localhost\…` or `\\wsl$\…`, where `Proj` and `proj` are two folders. `/mnt/c/…` in such a path keeps its case
+  too, and the two host names do not match each other: either may decline a file that is inside, never approve one that
+  is not. A drive letter mapped to WSL looks like any other drive, so there case is still ignored.
 - **Closing a card.** A mode picked while it waits answers it by that mode. Stop sends `session.abort`, then a bare
   `reject`. End chat rejects it with `ENDED_DENY_MESSAGE`, so the running turn can finish; a request after that is
   declined with `user-not-available`. A `permission.completed` for a waiting card closes it as answered elsewhere.

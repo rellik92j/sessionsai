@@ -30,6 +30,7 @@ import {
   wireAnswer,
 } from './copilotRuntime';
 import { COPILOT_DENY_FEEDBACK, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS } from './denyMessages';
+import { pathKey } from './diffPaths';
 import { copilotFiles } from './proposedEdit';
 
 /**
@@ -2365,14 +2366,22 @@ export class CopilotChat implements SessionChat {
 }
 
 /**
- * Whether `p` (absolute, or relative to `root`) is `root` or inside it. Case-insensitive on Windows, as path.relative is.
+ * Whether `p` (absolute, or relative to `root`) is `root` or inside it. Case-insensitive on Windows, but for a folder in
+ * WSL, where Linux tells `Proj` from `proj`: path.relative ignores that, so pathKey has to agree. That goes for a Windows
+ * folder seen through WSL (`/mnt/c/…`) too, and `\\wsl$\…` is outside `\\wsl.localhost\…`: both strict, never too wide.
  * A path a shell would expand (`~/…`, `%VAR%\…`) is taken as outside, since where it points is not known here. Links
  * and junctions are not resolved.
  */
-export function isInFolder(root: string | undefined, p: string): boolean {
+export function isInFolder(root: string | undefined, p: string, posix = process.platform !== 'win32'): boolean {
   if (!root || /^~/.test(p.trim()) || /%[^%\\/]+%/.test(p)) {
     return false;
   }
-  const rel = path.relative(root, path.resolve(root, p));
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  const os = posix ? path.posix : path.win32;
+  const full = os.resolve(root, p);
+  const rel = os.relative(root, full);
+  if (rel !== '' && (rel.startsWith('..') || os.isAbsolute(rel))) {
+    return false;
+  }
+  const folder = pathKey(os.resolve(root), posix).replace(/\/$/, '');
+  return `${pathKey(full, posix)}/`.startsWith(`${folder}/`);
 }
