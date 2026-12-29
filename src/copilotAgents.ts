@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { AgentInfo, frontmatterLines } from './agents';
 import { isInside } from './format';
+import { TerminalEnvSettings, terminalVariable } from './terminalEnv';
 
 // The custom agents GitHub Copilot CLI can start a session as (`copilot --agent <id>`), found where it finds them itself.
 // Checked with 1.0.123 (docs/dev/copilot-chat.md, "Agents"). Not listed: agents a plugin or an organization adds.
@@ -20,22 +21,40 @@ export interface CopilotAgentInfo extends AgentInfo {
   hidden?: true;
 }
 
-/** The user's own agents folder: `agents` under COPILOT_HOME, or ~/.copilot/agents. */
+/**
+ * The user's own agents folder for a Copilot CLI that this extension starts itself, with its environment: `agents` under
+ * COPILOT_HOME, or ~/.copilot/agents. One in a terminal may have another (copilotTerminalAgentsDir).
+ */
 export function copilotUserAgentsDir(env: NodeJS.ProcessEnv = process.env, home = os.homedir()): string {
   return path.join(env.COPILOT_HOME || path.join(home, '.copilot'), 'agents');
 }
 
+/** The same for one started in a VS Code terminal; undefined when the settings don't tell which folder that is. */
+export function copilotTerminalAgentsDir(
+  settings: TerminalEnvSettings,
+  env: NodeJS.ProcessEnv = process.env,
+  home = os.homedir(),
+  platform: string = process.platform,
+): string | undefined {
+  const found = terminalVariable('COPILOT_HOME', settings, env, platform);
+  if (!found || (found.value && !path.isAbsolute(found.value))) {
+    return undefined;
+  }
+  return copilotUserAgentsDir({ COPILOT_HOME: found.value }, home);
+}
+
 /**
  * The agents a Copilot CLI session started in `folder` can use, in the order that decides which file an id means: the
- * user's in `userDir`, then every `.github/agents`, the nearest first, then every `.claude/agents`. An id met again is
- * left out. A file Copilot CLI does not load is left out too, and does not hide a later one: with such a file it would
- * start without the role. Hidden agents are listed, marked. Never throws; a folder that cannot be read has none. Past
- * MAX_NAMES or MAX_TOTAL_BYTES the list ends with what was found so far.
+ * user's in `userDir` (undefined when it isn't known: only the project's are listed), then every `.github/agents`, the
+ * nearest first, then every `.claude/agents`. An id met again is left out. A file Copilot CLI does not load is left out
+ * too, and does not hide a later one: with such a file it would start without the role. Hidden agents are listed, marked.
+ * Never throws; a folder that cannot be read has none. Past MAX_NAMES or MAX_TOTAL_BYTES the list ends with what was found
+ * so far.
  */
-export async function listCopilotAgents(folder: string | undefined, userDir: string, home = os.homedir()): Promise<CopilotAgentInfo[]> {
+export async function listCopilotAgents(folder: string | undefined, userDir: string | undefined, home = os.homedir()): Promise<CopilotAgentInfo[]> {
   const folders = folder ? await projectFolders(path.resolve(folder), home) : [];
   const roots: [string, CopilotAgentFolder][] = [
-    [userDir, 'personal'],
+    ...(userDir === undefined ? [] : [[userDir, 'personal'] as [string, CopilotAgentFolder]]),
     ...folders.map((dir): [string, CopilotAgentFolder] => [path.join(dir, '.github', 'agents'), '.github/agents']),
     // Never the home folder's own: those are Claude Code's personal agents.
     ...folders.filter((dir) => path.relative(dir, home) !== '').map((dir): [string, CopilotAgentFolder] => [path.join(dir, '.claude', 'agents'), '.claude/agents']),
@@ -205,7 +224,7 @@ export function parseCopilotAgent(text: string): CopilotAgentMeta | undefined {
   }
   for (const [key, value] of fields) {
     const servers = key === 'mcp-servers' && value.kind === 'map' ? [...value.values.values()] : [];
-    if (FIELD_KINDS.get(key)?.includes(value.kind) === false || servers.some((s) => s.kind !== 'map')) {
+    if (FIELD_KINDS.get(key)?.includes(value.kind) === false || !servers.every(isServer)) {
       return undefined;
     }
   }
@@ -218,6 +237,27 @@ export function parseCopilotAgent(text: string): CopilotAgentMeta | undefined {
   };
 }
 
+/** Whether Copilot CLI takes one of `mcp-servers`. It wants `tools` for each, and `args` for one it runs, if only empty lists. */
+function isServer(server: Value): boolean {
+  if (server.kind !== 'map') {
+    return false;
+  }
+  const field = (name: string) => server.values.get(name);
+  const is = (name: string, kind: Value['kind']) => field(name)?.kind === kind;
+  const none = (name: string) => field(name) === undefined;
+  const texts = (name: string) => {
+    const map = field(name);
+    return !map || (map.kind === 'map' && [...map.values.values()].every((v) => v.kind === 'text'));
+  };
+  const type = field('type') ?? { kind: 'text', text: 'local' };
+  if (type.kind !== 'text' || !is('tools', 'texts') || !(none('timeout') || is('timeout', 'other'))) {
+    return false;
+  }
+  return type.text === 'http' || type.text === 'sse'
+    ? is('url', 'text') && texts('headers')
+    : (type.text === 'local' || type.text === 'stdio') && is('command', 'text') && is('args', 'texts') && texts('env') && (none('cwd') || is('cwd', 'text'));
+}
+
 const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
 
 const indentOf = (line: string) => /^ */.exec(line)![0].length;
@@ -225,7 +265,9 @@ const indentOf = (line: string) => /^ */.exec(line)![0].length;
 const isItem = (line: string) => /^ *-(\s|$)/.test(line);
 
 /** A key, plain or in quotes, then a colon and what follows it. */
-const MAP_ENTRY = /^("[^"]*"|'[^']*'|[^\s"'[\]{},#&*!|>%@`-](?:[^:#]*[^\s:#])?)\s*:(?:\s+(.*))?$/;
+const MAP_ENTRY = /^("[^"]*"|'[^']*'|[^\s"'[\]{},:#&*!|>%@`-](?:[^:#]*[^\s:#])?)\s*:(?:\s+(.*))?$/;
+
+const keyOf = (entry: RegExpExecArray) => entry[1].replace(/^(["'])(.*)\1$/, '$2');
 
 /**
  * The `key: value` lines that start at the first one's indent. Undefined, as below, when YAML could not read them. `depth`,
@@ -246,7 +288,7 @@ function readMap(lines: readonly string[], depth: number): { kind: 'map'; values
     const first = (m[2] ?? '').replace(/^#.*$/, '');
     // A list may stand at its key's own indent.
     const under = linesUnder(lines, i, (l) => indentOf(l) > indent || (!first && indentOf(l) === indent && isItem(l)));
-    const key = m[1].replace(/^(["'])(.*)\1$/, '$2');
+    const key = keyOf(m);
     const value = readValue(first, under, depth + 1);
     if (!value || values.has(key)) {
       return undefined;
@@ -322,7 +364,7 @@ function readScalar(whole: string, depth: number): Value | undefined {
     return readFlow(plain, depth);
   }
   // `&name` and `!!str` before a value are left out of what this reads, like anything it doesn't know.
-  if (/^[&*!|>%@`,\]}]|^[-?:](\s|$)/.test(plain) || /:(\s|$)/.test(plain)) {
+  if (/^[&*!|>%@`#,\]}]|^[-?:](\s|$)/.test(plain) || /:(\s|$)/.test(plain)) {
     return undefined;
   }
   if (/^(true|True|TRUE|false|False|FALSE)$/.test(plain)) {
@@ -335,7 +377,20 @@ function readScalar(whole: string, depth: number): Value | undefined {
   return number.test(plain) ? { kind: 'other' } : { kind: 'text', text: plain };
 }
 
-/** A `[list]` or `{map}` on one line. Its items are only told apart as far as a list of strings needs. */
+/** Where the quoted text that starts at `at` ends, or the end of `text`. */
+function quoteEnd(text: string, at: number): number {
+  const quote = text[at];
+  for (let i = at + 1; i < text.length; i++) {
+    if ((quote === '"' && text[i] === '\\') || (quote === "'" && text.startsWith("''", i))) {
+      i++;
+    } else if (text[i] === quote) {
+      return i;
+    }
+  }
+  return text.length;
+}
+
+/** A `[list]` or `{map}` on one line. Each entry of a map is read as a line of readMap is, so one with no colon is refused. */
 function readFlow(text: string, depth: number): Value | undefined {
   if (depth > MAX_NESTING) {
     return undefined;
@@ -345,32 +400,41 @@ function readFlow(text: string, depth: number): Value | undefined {
     return undefined;
   }
   const items: string[] = [];
-  // Where the item starts, and whether more than spaces of it has come: a long item is not gone over again at each quote in it.
   let from = 1;
-  let begun = false;
+  // Whether a value may start here: only there does a quote or a bracket open one. In `it's` the quote is text.
+  let start = true;
+  let quoted = -1;
   const open: string[] = [];
-  let quote = '';
   for (let i = 1; i < text.length - 1; i++) {
     const ch = text[i];
-    if (quote) {
-      quote = ch === quote && !(quote === '"' && text[i - 1] === '\\') ? '' : quote;
-    } else if ((ch === '"' || ch === "'") && !begun) {
-      quote = ch;
+    if (!ch.trim()) {
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && start) {
+      i = quoted = quoteEnd(text, i);
+      start = false;
     } else if (ch === '[' || ch === '{') {
+      if (!start) {
+        return undefined;
+      }
       open.push(ch === '[' ? ']' : '}');
     } else if (ch === ']' || ch === '}') {
       if (open.pop() !== ch) {
         return undefined;
       }
-    } else if (ch === ',' && !open.length) {
-      items.push(text.slice(from, i).trim());
-      from = i + 1;
-      begun = false;
-      continue;
+      start = false;
+    } else if (ch === ',') {
+      if (!open.length) {
+        items.push(text.slice(from, i).trim());
+        from = i + 1;
+      }
+      start = true;
+    } else {
+      // After a key. The space may be missing after one in quotes, as JSON has it.
+      start = ch === ':' && (!text[i + 1].trim() || i === quoted + 1);
     }
-    begun ||= ch.trim() !== '';
   }
-  if (quote || open.length) {
+  if (quoted >= text.length - 1 || open.length) {
     return undefined;
   }
   // A comma may end the last item.
@@ -379,7 +443,16 @@ function readFlow(text: string, depth: number): Value | undefined {
     items.push(last);
   }
   if (map) {
-    return items.every((i) => i) ? { kind: 'map', values: new Map() } : undefined;
+    const values = new Map<string, Value>();
+    for (const i of items) {
+      const m = MAP_ENTRY.exec(i.replace(/^("[^"]*"|'[^']*'):/, '$1: '));
+      const value = m && (m[2] ? readScalar(m[2], depth + 1) : { kind: 'null' as const });
+      if (!value || values.has(keyOf(m))) {
+        return undefined;
+      }
+      values.set(keyOf(m), value);
+    }
+    return { kind: 'map', values };
   }
   let texts = true;
   for (const i of items) {

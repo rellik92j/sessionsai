@@ -865,6 +865,46 @@ export default {
       }),
     },
     {
+      // SA-676: Copilot CLI in a terminal has the COPILOT_HOME of VS Code's terminal setting, so its personal agents are there.
+      name: 'continue-with-model-copilot-agent-terminal-home',
+      prompt: 'E2E continue in Copilot CLI with a home of the terminal\'s own',
+      run: withCopilotAgents(async (ctx) => {
+        const key = `terminal.integrated.env.${{ win32: 'windows', darwin: 'osx' }[process.platform] ?? 'linux'}`;
+        const home = path.join(ctx.s.copilot, 'terminal-home');
+        const agentStep = `${CONTINUE_TITLE} (3/3): agent`;
+        mkdirSync(path.join(home, 'agents'), { recursive: true });
+        writeFileSync(path.join(home, 'agents', 'e2e-terminal.md'), '---\ndescription: A synthetic personal agent of the terminal.\n---\nBody.\n');
+        const toAgentStep = async () => {
+          await sidebarMenu(ctx, 'Continue in New Session with Tool or Model');
+          await choose(ctx, `${CONTINUE_TITLE}: tool`, 'GitHub Copilot CLI');
+          await choose(ctx, `${CONTINUE_TITLE} (1/3): model`, 'Default');
+          await choose(ctx, `${CONTINUE_TITLE} (2/3): effort`, 'Default');
+          await atStep(ctx, agentStep, 'list');
+          return rowLabels(ctx);
+        };
+        try {
+          await setSetting(ctx, key, { COPILOT_HOME: '${env:COPILOT_HOME}/terminal-home' });
+          const since = mark(ctx);
+          let rows = await toAgentStep();
+          assert(same(rows, ['Default (no agent)', 'e2e-terminal', 'e2e-docs', 'e2e-role', 'Enter an agent name…']), `the agent picker lists ${JSON.stringify(rows)}`);
+          await choose(ctx, agentStep, 'e2e-terminal');
+          const ev = await terminalSince(ctx, since);
+          assert(valueOf(ev.argv, '--agent') === 'e2e-terminal', `no --agent e2e-terminal: ${JSON.stringify(ev.argv)}`);
+          assert(ev.copilotHome && path.relative(ev.copilotHome, home) === '', `the terminal's COPILOT_HOME was ${ev.copilotHome}, not ${home}`);
+          // A value only VS Code can fill in: no personal agents, and the step says so.
+          await setSetting(ctx, key, { COPILOT_HOME: '${workspaceFolder}/terminal-home' });
+          rows = await toAgentStep();
+          assert(same(rows, ['Default (no agent)', 'e2e-docs', 'e2e-role', 'Enter an agent name…']), `the agent picker lists ${JSON.stringify(rows)}`);
+          const said = await widget(ctx).locator('.quick-input-box input').getAttribute('placeholder');
+          assert(said === "Your personal agents aren't listed: can't tell the terminal's COPILOT_HOME", `the picker says ${JSON.stringify(said)}`);
+          await cancelStep(ctx);
+        } finally {
+          await setSetting(ctx, key, undefined);
+          rmSync(home, { recursive: true, force: true });
+        }
+      }),
+    },
+    {
       name: 'continue-chat-here-sidebar-menu',
       prompt: 'E2E continue in a new Chat here tab from the sidebar menu',
       run: withAgents(async (ctx) => {

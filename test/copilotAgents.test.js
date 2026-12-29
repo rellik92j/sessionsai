@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
 const fsp = require('fs/promises');
-const { copilotUserAgentsDir, listCopilotAgents, parseCopilotAgent } = require('../out/copilotAgents');
+const { copilotTerminalAgentsDir, copilotUserAgentsDir, listCopilotAgents, parseCopilotAgent } = require('../out/copilotAgents');
 const { isCopilotAgent, copilotAgentRule, unsafeCopilotAgent } = require('../out/copilotChat');
 
 const GOOD = '---\ndescription: d\n---\nSay ok.\n';
@@ -71,6 +71,7 @@ test('parseCopilotAgent never throws, and a very long line does not hold it up',
 const NESTED = {
   'lists in brackets': (depth) => `x: ${'['.repeat(depth)}${']'.repeat(depth)}`,
   'lists in brackets, with text': (depth) => `x: ${'[a, '.repeat(depth)}${']'.repeat(depth)}`,
+  'maps in braces': (depth) => `x: ${'{a: '.repeat(depth)}b${'}'.repeat(depth)}`,
   maps: (depth) => `x:\n${Array.from({ length: depth }, (_, i) => `${' '.repeat(i + 1)}a:\n`).join('')}${' '.repeat(depth + 1)}b`,
   lists: (depth) => `x:\n${Array.from({ length: depth }, (_, i) => `${' '.repeat(i + 1)}-\n`).join('')}${' '.repeat(depth + 1)}b`,
   'maps in lists': (depth) => `x:\n${Array.from({ length: depth / 2 }, (_, i) => `${'  '.repeat(i + 1)}- a:\n`).join('')}${'  '.repeat(depth / 2 + 1)} b`,
@@ -110,6 +111,32 @@ test('parseCopilotAgent: quotes in a nested list are read as before', () => {
     assert.ok(!read(bad), bad);
   }
 });
+
+test('parseCopilotAgent: a map in braces is read as one on lines is, and refused when an entry is no `key: value` or comes twice', () => {
+  const read = (front) => !!parseCopilotAgent(`---\ndescription: d\n${front}\n---\n`);
+  const server = '{type: local, command: x, args: [], tools: ["*"]}';
+  for (const good of ['x: {}', 'x: {a: 1}', 'x: {a: , b: [c, {d: e}],}', 'x: {"a, b": "c: d}", \'e\': \'it\'\'s, f\'}', 'x: {"a":"b, c"}', 'x: [{a: "]"}, ["}"]]', `mcp-servers: {a: ${server}}`]) {
+    assert.ok(read(good), good);
+  }
+  for (const bad of ['{a: 1, a: 2}', '{a: 1, "a": 2}', '[{b: {a: 1, a: 2}}]', '{a: "b" c}', '{a: [b] c}', '{a: b: c}', '{a: b[c]}', '{a: 1, , b: 2}', '{a: 1, b}', '{a}', '{: a: b}', '{a: [1}]', '{a: "b}']) {
+    assert.ok(!read(`x: ${bad}`), bad);
+  }
+  for (const bad of ['{a: 1}', '{a: }', '{a: [x]}', `{a: ${server}, b: 1}`, `{a: ${server}, a: ${server}}`, '{a: {type: local, command: x}}']) {
+    assert.ok(!read(`mcp-servers: ${bad}`), bad);
+    assert.ok(!read(`mcp-servers:\n  ${bad}`), `${bad}, on the next line`);
+  }
+});
+
+test('listCopilotAgents: a file with a broken map in braces does not hide a good one with its id', () =>
+  withFolders(async ({ root, write, list }) => {
+    fs.mkdirSync(path.join(root, 'home/repo/.git'), { recursive: true });
+    const [gh, cl] = ['home/repo/.github/agents', 'home/repo/.claude/agents'];
+    for (const [id, front] of [['servers', 'mcp-servers: {a: 1}'], ['twice', 'x: {a: 1, a: 2}'], ['broken', 'x: {a: "b" c}'], ['fine', 'x: {a: "b, c"}']]) {
+      write(`${gh}/${id}.md`, `---\ndescription: d\n${front}\n---\n`);
+      write(`${cl}/${id}.md`);
+    }
+    assert.deepEqual((await list('home/repo')).sort(), [`broken ${cl}/broken.md`, `fine ${gh}/fine.md`, `servers ${cl}/servers.md`, `twice ${cl}/twice.md`]);
+  }));
 
 test('listCopilotAgents: a file nested too deep is left out, and the ones beside it are listed', () =>
   withFolders(async ({ root, write, list }) => {
@@ -273,6 +300,31 @@ test('copilotUserAgentsDir: agents under COPILOT_HOME, else ~/.copilot/agents', 
   assert.equal(copilotUserAgentsDir({ COPILOT_HOME: '' }, home), path.join(home, '.copilot', 'agents'));
   assert.equal(copilotUserAgentsDir({ COPILOT_HOME: path.join('D:', 'copilot') }, home), path.join('D:', 'copilot', 'agents'));
 });
+
+test("copilotTerminalAgentsDir: the terminal's COPILOT_HOME, and none when it can't be told", () => {
+  const root = path.resolve('/');
+  const home = path.join(root, 'home');
+  const [own, set] = [path.join(root, 'own'), path.join(root, 'set')];
+  const of = (settings) => copilotTerminalAgentsDir(settings, { COPILOT_HOME: own }, home);
+  assert.equal(of({}), path.join(own, 'agents'));
+  assert.equal(of({ env: { COPILOT_HOME: set } }), path.join(set, 'agents'));
+  assert.equal(of({ env: { COPILOT_HOME: '${env:COPILOT_HOME}/sub' } }), path.join(own, 'sub', 'agents'));
+  for (const none of [null, '', '${env:SA_676_NOT_SET}']) {
+    assert.equal(of({ env: { COPILOT_HOME: none } }), path.join(home, '.copilot', 'agents'), String(none));
+  }
+  // The folder of a relative path is wherever Copilot CLI starts.
+  for (const unknown of ['${userHome}/copilot', 'copilot', '~/copilot', '%USERPROFILE%\\copilot']) {
+    assert.equal(of({ env: { COPILOT_HOME: unknown } }), undefined, unknown);
+  }
+});
+
+test('listCopilotAgents without a user folder lists the project\'s agents', () =>
+  withFolders(async ({ root, write }) => {
+    fs.mkdirSync(path.join(root, 'home/repo/.git'), { recursive: true });
+    write('home/repo/.github/agents/a.md');
+    write('home/.copilot/agents/mine.md');
+    assert.deepEqual((await listCopilotAgents(path.join(root, 'home/repo'), undefined, path.join(root, 'home'))).map((a) => a.name), ['a']);
+  }));
 
 test('isCopilotAgent: only names no shell acts on, and one word for a script of the user\'s own', () => {
   for (const name of ['reviewer', 'sub--nested', 'a b', 'plugin:agent', '_x', 'z.agent', '7up', 'révision', '文書', 'x'.repeat(100)]) {

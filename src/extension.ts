@@ -8,7 +8,7 @@ import * as vscode from 'vscode';
 import { AgentInfo, claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs, listAgents, Overrides, userAgentsDir } from './agents';
 import { EFFORTS, unsafeClaudeSessionId, userSetValue } from './claudeChat';
 import { claudeDefaults, settingsFiles } from './claudeSettings';
-import { CopilotAgentInfo, copilotUserAgentsDir, listCopilotAgents } from './copilotAgents';
+import { CopilotAgentInfo, copilotTerminalAgentsDir, listCopilotAgents } from './copilotAgents';
 import { e2eEnv, e2eRecord, honourE2eEnv } from './e2eEnv';
 import {
   COPILOT_EFFORTS,
@@ -85,6 +85,7 @@ import {
   typedThroughOtherScript,
   unsafeInScript,
 } from './terminalCommand';
+import { TerminalEnvSettings } from './terminalEnv';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, logChat, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
 import { requireOnOwnRepo } from './vaultGitEnv';
@@ -333,6 +334,13 @@ function commandEnv(): CommandEnv {
 function defaultTerminalFolder(): string {
   const first = vscode.workspace.workspaceFolders?.find((f) => f.uri.scheme === 'file')?.uri.fsPath;
   return launchFolder(first && existsSync(first) ? first : os.homedir());
+}
+
+/** VS Code's settings for a terminal's environment, as they are for this platform. */
+function terminalEnvSettings(): TerminalEnvSettings {
+  const platform = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'osx' : 'linux';
+  const get = (what: string) => vscode.workspace.getConfiguration(`terminal.integrated.${what}`).get(platform);
+  return { env: get('env'), defaultProfile: get('defaultProfile'), profiles: get('profiles') };
 }
 
 function claudeCommandEnv(cwd: string | undefined): ClaudeCommandEnv {
@@ -1158,9 +1166,7 @@ export function activate(context: vscode.ExtensionContext): void {
    * none with no file. They win over the user's `terminal.integrated.env.*` setting, so its value is passed on.
    */
   const copilotTerminalEnv = (file: VaultConfigFile | undefined): Pick<vscode.TerminalOptions, 'env'> => {
-    const platform = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'osx' : 'linux';
-    const setting = vscode.workspace.getConfiguration('terminal.integrated.env').get(platform);
-    const env = file && vault.copilotEnv(file, terminalInstructionsDirs(setting, process.env));
+    const env = file && vault.copilotEnv(file, terminalInstructionsDirs(terminalEnvSettings().env, process.env));
     return env ? { env } : {};
   };
 
@@ -2689,8 +2695,9 @@ async function agentStepFor(session: SessionInfo, target: SessionSource, resumes
   }
   // The folder the terminal starts in, which is where Copilot CLI looks: VS Code's own choice when the session's is gone.
   const folder = existingFolder(session);
-  const agents = await listCopilotAgents(folder ?? defaultTerminalFolder(), copilotUserAgentsDir());
-  return copilotAgentStep(agents, copilotTyped(folder).other, resumes);
+  const userDir = copilotTerminalAgentsDir(terminalEnvSettings());
+  const agents = await listCopilotAgents(folder ?? defaultTerminalFolder(), userDir);
+  return copilotAgentStep(agents, copilotTyped(folder).other, resumes, userDir !== undefined);
 }
 
 const shortDetail = (text: string | undefined) => text && (text.length > 200 ? `${text.slice(0, 199)}…` : text);
@@ -2715,9 +2722,10 @@ function claudeAgentStep(agents: AgentInfo[]): AgentStep {
  * means for one in .claude/agents. Hidden agents, and names a shell could act on (isCopilotAgent), are not offered. Unlike
  * Claude Code, Copilot CLI goes on without a role when it doesn't know the name, so the box says so for one not found here;
  * a plugin's or an organization's is not, and still works. `resumes`: a session keeps the agent it has when none is passed,
- * and no argument takes it off, so the first row keeps it.
+ * and no argument takes it off, so the first row keeps it. Without `personal` the terminal's COPILOT_HOME could not be
+ * told, so `agents` has none of the user's own, and the step says so.
  */
-function copilotAgentStep(agents: CopilotAgentInfo[], other: boolean, resumes: boolean): AgentStep {
+function copilotAgentStep(agents: CopilotAgentInfo[], other: boolean, resumes: boolean, personal: boolean): AgentStep {
   const offered = agents.filter((a) => !a.hidden && isCopilotAgent(a.name, undefined, other));
   return {
     first: resumes
@@ -2730,9 +2738,11 @@ function copilotAgentStep(agents: CopilotAgentInfo[], other: boolean, resumes: b
       detail: shortDetail([a.displayName, a.description].filter(Boolean).join(' · ')) || undefined,
       value: a.name,
     })),
-    placeHolder: offered.length
-      ? `GitHub Copilot CLI agent for ${resumes ? 'this' : 'the new'} session (copilot --agent)`
-      : "No agents found in this project or Copilot CLI's own agents folder",
+    placeHolder: !personal
+      ? "Your personal agents aren't listed: can't tell the terminal's COPILOT_HOME"
+      : offered.length
+        ? `GitHub Copilot CLI agent for ${resumes ? 'this' : 'the new'} session (copilot --agent)`
+        : "No agents found in this project or Copilot CLI's own agents folder",
     typed: {
       description: 'any agent Copilot CLI knows, as for copilot --agent',
       prompt: 'Agent name, as for copilot --agent',
@@ -2747,7 +2757,7 @@ function copilotAgentStep(agents: CopilotAgentInfo[], other: boolean, resumes: b
         const found = agents.find((a) => a.name === name) ?? agents.find((a) => a.displayName === name);
         if (!found) {
           return {
-            message: `No agent "${name}" was found here. If Copilot CLI doesn't know the name either, it goes ahead without an agent.`,
+            message: `No agent "${name}" was found here${personal ? '' : ", and your personal agents couldn't be looked up"}. If Copilot CLI doesn't know the name either, it goes ahead without an agent.`,
             severity: vscode.InputBoxValidationSeverity.Warning,
           };
         }

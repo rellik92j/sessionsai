@@ -1478,6 +1478,108 @@ test('a Copilot CLI model id is checked before Send (resume with a message) or C
   }
 });
 
+test("Copilot CLI agents: the personal ones are of the terminal's COPILOT_HOME, on both routes and when resuming, and are left out when that can't be told (SA-676)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-home-'));
+  const [repo, copilotDir, own, terminal, home, tmp] = ['repo', 'copilot', 'own', 'terminal', 'home', 'tmp'].map((d) => path.join(root, d));
+  const ID = 'c676c676-5555-4666-8777-d88899990000';
+  const homeVariable = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';
+  const saved = { COPILOT_HOME: process.env.COPILOT_HOME, [homeVariable]: process.env[homeVariable] };
+  let undoTmp;
+  Object.assign(process.env, { COPILOT_HOME: own, [homeVariable]: home });
+  try {
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(tmp);
+    for (const [dir, name] of [[own, 'vscode-one'], [terminal, 'terminal-one'], [path.join(own, 'sub'), 'sub-one'], [path.join(home, '.copilot'), 'home-one'], [path.join(repo, '.github'), 'project-one']]) {
+      fs.mkdirSync(path.join(dir, 'agents'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'agents', `${name}.md`), '---\ndescription: d\n---\nBody.\n');
+    }
+    const dir = path.join(copilotDir, 'session-state', ID);
+    const t0 = new Date(Date.now() - 600_000).toISOString();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'workspace.yaml'), `id: ${ID}\ncwd: ${repo}\nsummary: "Copilot home check"\n`);
+    const records = [
+      { type: 'session.start', data: { sessionId: ID, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd: repo } }, id: 'e-1', timestamp: t0 },
+      { type: 'user.message', data: { content: 'Start the home check' }, id: 'e-2', timestamp: t0 },
+      { type: 'assistant.message', data: { messageId: 'm0', content: 'Ready.', toolRequests: [] }, id: 'e-3', timestamp: t0 },
+    ];
+    fs.writeFileSync(path.join(dir, 'events.jsonl'), records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    const state = {
+      projectsDir: path.join(root, 'claude'),
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), copilotCommand: 'copilot' },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    undoTmp = useTmpDir(tmp);
+    // VS Code's terminal settings, by the part after `terminal.integrated.`; each is read for this platform.
+    let settings = {};
+    const { getConfiguration } = vscode.workspace;
+    vscode.workspace.getConfiguration = (section, ...rest) =>
+      String(section).startsWith('terminal.integrated.') ? { get: () => settings[section.slice('terminal.integrated.'.length)] } : getConfiguration(section, ...rest);
+
+    const session = { sessionKey: `copilot-cli:${ID}` };
+    const send = (mode) => () => state.commands['claudeSessions.sendMessage'](session, 'Go on', 'copilot-cli', mode, true);
+    const routes = {
+      'Continue in New Session': [() => state.commands['claudeSessions.continueInNewSessionWithModel'](session), ['copilot-cli', undefined, undefined]],
+      'Send to a new session': [send('handoff'), [undefined, undefined]],
+      'Send to this session': [send('same'), [undefined, undefined]],
+    };
+    const profile = (env) => ({ defaultProfile: 'Mine', profiles: { Mine: { path: 'sh', env } } });
+    const unknown = "Your personal agents aren't listed: can't tell the terminal's COPILOT_HOME";
+    for (const [what, set, personal] of [
+      ['no setting', {}, 'vscode-one'],
+      ['a folder of its own', { env: { COPILOT_HOME: terminal } }, 'terminal-one'],
+      ['a variable', { env: { COPILOT_HOME: '${env:COPILOT_HOME}/sub' } }, 'sub-one'],
+      ['taken away', { env: { COPILOT_HOME: null } }, 'home-one'],
+      ["the default profile's", { env: { COPILOT_HOME: own }, ...profile({ COPILOT_HOME: terminal }) }, 'terminal-one'],
+      ['a variable only VS Code knows', { env: { COPILOT_HOME: '${workspaceFolder}/x' } }, undefined],
+      ['one of the profiles, and no default', { profiles: profile({ COPILOT_HOME: terminal }).profiles }, undefined],
+    ]) {
+      settings = set;
+      for (const [route, [start, answers]] of Object.entries(routes)) {
+        const about = `${route}, ${what}`;
+        const picks = [...answers, personal ?? '\0other-agent'];
+        let step;
+        let box;
+        state.pick = (items, options) => {
+          step = { items, ...options };
+          const value = picks.shift();
+          return items.find((i) => i.value === value);
+        };
+        state.input = (options) => ((box = options), 'typed-one');
+        assert.equal(await start(), true, about);
+        const t = state.terminals.at(-1);
+        t.terminal.exitStatus = { code: 0 };
+        assert.deepEqual(step.items.slice(1, -1).map((i) => i.value), [...(personal ? [personal] : []), 'project-one'], about);
+        assert.match(t.sent, new RegExp(` --agent "${personal ?? 'typed-one'}" `), about);
+        if (personal) {
+          assert.match(step.placeHolder, /^GitHub Copilot CLI agent for /, about);
+        } else {
+          assert.equal(step.placeHolder, unknown, about);
+          assert.match(box.validateInput('typed-one').message, /^No agent "typed-one" was found here, and your personal agents couldn't be looked up\. /, about);
+          assert.equal(box.validateInput('project-one'), undefined, about);
+        }
+      }
+    }
+    assert.deepEqual(state.errors, []);
+  } finally {
+    undoTmp?.();
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) {
+        delete process.env[k];
+      } else {
+        process.env[k] = v;
+      }
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test('Copilot CLI agents: an agent step on both routes and when resuming, typed as --agent, and refused before anything starts when a shell could act on it (SA-676)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-agents-'));
   const repo = path.join(root, 'repo');

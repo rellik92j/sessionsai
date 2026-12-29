@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import { existsSync, realpathSync } from 'fs';
 import * as path from 'path';
+import { envKey } from './terminalEnv';
 
 /**
  * The agent vault's MCP server for the Claude Code (SA-430) and GitHub Copilot CLI (SA-431) processes SessionsAI starts
@@ -230,10 +231,6 @@ export function copilotInstructionsDirs(own: string | undefined, dir: string): s
   // VS Code started from a terminal that had the variable has it too.
   return own.split(',').some((d) => d.trim() === dir) ? own : `${own},${dir}`;
 }
-
-/** `name` as `env` has it, if it does; Windows variable names ignore case. */
-const envKey = (env: object, name: string, platform: string): string | undefined =>
-  Object.keys(env).find((k) => (platform === 'win32' ? k.toUpperCase() === name.toUpperCase() : k === name));
 
 /**
  * The user's own COPILOT_INSTRUCTIONS_DIRS in a VS Code terminal: the one in `settingEnv` (the
