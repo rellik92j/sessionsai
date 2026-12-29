@@ -676,8 +676,9 @@ button.rel:hover, button.link:hover, .session-row:hover { background: var(--vsco
 .vscode-high-contrast .chip:is(.status, .label), .vscode-high-contrast .rstatus, .vscode-high-contrast .stag,
 .vscode-high-contrast .llabel, .vscode-high-contrast .sec-header .n { border: 1px solid var(--frame); }
 .vscode-high-contrast :is(.chip.s-in_review, .pinned, .tag.handoff, .is-latest .comment-body) { border-color: var(--purple); }
-/* Every button has an edge here, so the one that is on is filled. */
-.vscode-high-contrast .who-chip[aria-pressed="true"] { --who: var(--vscode-editor-background); color: var(--vscode-editor-background); background: var(--vscode-foreground); }
+/* Every button has an edge here, so the one that is on is filled, with a thicker edge. */
+.vscode-high-contrast .who-chip[aria-pressed="true"] { --who: var(--vscode-editor-background); padding: 1px 8px 1px 3px; color: var(--vscode-editor-background); background: var(--vscode-foreground); border-width: 2px; }
+.vscode-high-contrast .who-chip[data-who=""][aria-pressed="true"] { padding-left: 9px; }
 .vscode-high-contrast .btn { border: 1px solid var(--vscode-button-border, var(--frame)); }
 .vscode-high-contrast .gone { border: 1px solid var(--vscode-editorWarning-foreground, var(--orange)); }
 .vscode-high-contrast :is(.code-block, .md code, .md pre, .md th, .md td) { border-color: var(--frame); }

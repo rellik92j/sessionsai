@@ -608,6 +608,7 @@ const scenarios = [
             return keys.length > 0 && keys.every((k) => k.startsWith('OTHER-'));
           }, 5_000);
           assert((await frame.getAttribute('[data-project="OTHER"]', 'aria-pressed')) === 'true', 'the OTHER chip is not pressed');
+          await showsWhichIsOn(ctx, frame, '[data-project="OTHER"]', '[data-project="*"]');
           await frame.click('[data-project="*"]');
           await waitFor('every project to show again', async () => (await shownKeys(frame)).includes('DEMO-4'), 5_000);
 
@@ -2639,6 +2640,42 @@ async function inTheme(ctx, frame, name, cls, fn) {
   } finally {
     await set(before, false);
   }
+}
+
+/**
+ * In both high-contrast themes, the button `on` is filled with a thick edge, and `off`, beside it, is hollow with a thin
+ * edge or none: at rest, and with the pointer or the keyboard on it (SA-659).
+ */
+export async function showsWhichIsOn(ctx, frame, on, off) {
+  const check = async (theme) => {
+    const looks = (state, wantOff) => {
+      let seen;
+      return waitFor(`${on} to look on, and ${off} off, ${state} in ${theme}`, async () => {
+        seen = await frame.evaluate((sels) => {
+          const [lit, unlit] = sels.map((sel) => {
+            const el = document.querySelector(sel);
+            const s = getComputedStyle(el);
+            return { fill: s.backgroundColor, text: s.color, edge: s.borderTopColor, px: parseFloat(s.borderTopWidth), chip: el.classList.contains('chip'), hover: el.matches(':hover'), focus: el === document.activeElement };
+          });
+          const body = getComputedStyle(document.body);
+          return { lit, unlit, page: body.backgroundColor, text: body.color };
+        }, [on, off]);
+        const { lit, unlit } = seen;
+        return lit.fill === seen.text && lit.text === seen.page && lit.px === 2 && !isClear(lit.edge) && unlit.fill !== lit.fill && unlit.px === (unlit.chip ? 1 : 0) && !(unlit.chip && isClear(unlit.edge)) && wantOff(unlit);
+      }, 5_000).catch((err) => {
+        throw new Error(`${err.message}: ${JSON.stringify(seen)}`);
+      });
+    };
+    await frame.hover(on);
+    await looks('at rest', (b) => !b.hover && isClear(b.fill));
+    await frame.hover(off);
+    await looks('under the pointer', (b) => b.hover);
+    await frame.hover(on);
+    await frame.focus(off);
+    await looks('with the keyboard', (b) => b.focus && !b.hover && isClear(b.fill));
+  };
+  await inHighContrast(ctx, frame, () => check('Dark High Contrast'));
+  await inTheme(ctx, frame, 'Default High Contrast Light', 'vscode-high-contrast-light', () => check('Light High Contrast'));
 }
 
 /**
@@ -5624,8 +5661,10 @@ function vaultCardScenarios() {
         await withTab(ctx, async (frame) => {
           assert(await layoutIs(frame, 'list'), 'the tab does not start as a list');
           const listed = Object.fromEntries(await Promise.all(COLUMN_ORDER.map(async (s) => [s, await tabKeys(frame, s)])));
+          await showsWhichIsOn(ctx, frame, '[data-layout="list"]', '[data-layout="cards"]');
           await showAs(frame, 'cards');
           assert((await tabKeys(frame)).length === 0, 'rows of the list are left');
+          await showsWhichIsOn(ctx, frame, '[data-layout="cards"]', '[data-layout="list"]');
           const heads = await frame.$$eval('.col-head', (els) => els.map((e) => [e.dataset.toggle.replace('column:', ''), e.getAttribute('aria-expanded'), Number(e.querySelector('.n').textContent)]));
           assert(same(heads.map((h) => h[0]), COLUMN_ORDER), `the columns are ${JSON.stringify(heads)}`);
           for (const [status, open, count] of heads) {

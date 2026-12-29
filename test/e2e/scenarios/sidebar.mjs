@@ -11,7 +11,7 @@
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, centreCard, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, clickMenuItem, copied, events, focusState, frameWith, logPath, openCommandPalette, projectDirName, scrolledWebviews, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
-import { asAPersonWould, clickEditor, editorHasFocus, runCommand, textEditor, vaultExpanded, vaultHeader } from './vault.mjs';
+import { asAPersonWould, clickEditor, editorHasFocus, runCommand, showsWhichIsOn, textEditor, vaultExpanded, vaultHeader } from './vault.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MIN = 60_000;
@@ -246,7 +246,8 @@ const groupCardIds = (g) => g.locator('.card').evaluateAll((els) => els.map((e) 
 async function chip(frame, source) {
   await frame.click(`#sources .chip[data-source="${source}"]`);
 }
-const chipPressed = async (frame, source) => (await frame.getAttribute(`#sources .chip[data-source="${source}"]`, 'aria-pressed')) === 'true';
+const chipSel = (source) => `#sources .chip[data-source="${source}"]`;
+const chipPressed = async (frame, source) => (await frame.getAttribute(chipSel(source), 'aria-pressed')) === 'true';
 
 /** The source chips that are lit, besides All (with All lit, none of the others is). */
 const litSources = (frame) => frame.$$eval('#sources .chip[aria-pressed="true"]', (els) => els.map((e) => e.dataset.source).filter((id) => id !== '*'));
@@ -639,6 +640,9 @@ const scenarios = [
         assert(await chipPressed(frame, 'claude'), 'the Claude chip is not lit with Claude Code alone shown');
         assert(!(await chipPressed(frame, 'copilot-cli')), 'the Copilot CLI chip is lit with Claude Code alone shown');
         await expectSeeds(frame, CLAUDE_SEEDS, 'Claude Code alone');
+        await showsWhichIsOn(ctx, frame, chipSel('claude'), chipSel('*'));
+        const grouping = (on) => `[data-group][aria-checked="${on}"]`;
+        await showsWhichIsOn(ctx, frame, grouping(true), grouping(false));
         try {
           // Adding the other source turns everything on, and All lights.
           await chip(frame, 'copilot-cli');
