@@ -1294,6 +1294,11 @@ function promptText(content: unknown): string {
   return Array.isArray(rest) ? rest.map((b) => obj(b)).map((b) => (b?.type === 'text' ? str(b.text) ?? '' : '')).join('') : '';
 }
 
+/** Whether a user message carries an image: with no text, that is all there is to know its record by. */
+function hasImage(content: unknown): boolean {
+  return Array.isArray(content) && content.some((b) => obj(b)?.type === 'image');
+}
+
 type UserPiece = Extract<LivePiece, { kind: 'user' }>;
 
 /**
@@ -1301,6 +1306,14 @@ type UserPiece = Extract<LivePiece, { kind: 'user' }>;
  * read does not reach back that far.
  */
 export type LogReader = (since: number) => string | undefined;
+
+/**
+ * The earliest a record of this message can be dated. An image sent with no text gets no slack: any image alone looks
+ * like its record, and one from just before would keep it out of the box though it never ran.
+ */
+function claimFrom(m: { text: string; at: number }): number {
+  return m.text.trim() ? m.at - CLAIM_SLACK_MS : m.at;
+}
 
 /** A message written to the process that no replay or log record has named yet (LiveChat.sent). */
 interface SentMessage {
@@ -1752,16 +1765,19 @@ export class LiveChat {
   /**
    * What the log has of a message written to the process: the `prompt` of a turn of its own, or a queued command, when a
    * running turn took it in (`takenIn`). `otherTurn`: it has the prompt of a turn Claude Code started by itself since
-   * the last turn that ended. Undefined when the log cannot tell: it was not read, or the message has no text to find
-   * its record by (an image alone).
+   * the last turn that ended. Undefined when the log cannot tell: it was not read, or the message is an image alone and has
+   * no record there. A record of one is looked for (claimLogged), but that there is none is not taken to say anything.
    */
   private lookUp(p: UserPiece, readLog?: LogReader): { record?: 'prompt' | 'takenIn'; otherTurn: boolean } | undefined {
     const since = (p.sentAt ?? 0) - CLAIM_SLACK_MS;
-    const log = p.text.trim() ? readLog?.(since) : undefined;
+    const log = readLog?.(since);
     if (log === undefined) {
       return undefined;
     }
     this.claimLogged(log, p);
+    if (!p.uuid && !p.text.trim()) {
+      return undefined;
+    }
     return { record: p.uuid ? (p.early ? 'takenIn' : 'prompt') : undefined, otherTurn: !p.uuid && this.otherTurnLogged(log, since) };
   }
 
@@ -2419,6 +2435,9 @@ export class LiveChat {
    * One record can be of several messages that ran as one turn (joinedAs): all of them take its uuid (SA-529). A skill or
    * command with no replay yet is matched by its tags (commandAs), as its replay is.
    *
+   * An image sent with no text is matched by a record that has an image and no text either, dated no earlier than it was
+   * sent (claimFrom) and not of a message Claude Code put in itself. Each such record is of one message, the first sent.
+   *
    * `decide`: whether this message ran hangs on this read (lookUp), so it goes through all of `logText`, a part of the
    * log that is short enough. A queued command that no message sent with Send now claims can then be this one's.
    */
@@ -2475,8 +2494,9 @@ export class LiveChat {
       const a = rec?.type === 'attachment' ? obj(rec.attachment) : undefined;
       if (a && a.type === 'queued_command' && a.commandMode === 'prompt' && a.isMeta !== true && rec?.isMeta !== true && (a.origin == null || obj(a.origin)?.kind === 'human')) {
         const uuid = str(a.source_uuid) ?? str(rec?.uuid);
-        if (uuid && !taken.has(uuid)) {
-          records.unshift({ uuid, text: promptText(a.prompt).trim(), at, queued: true });
+        const text = promptText(a.prompt).trim();
+        if (uuid && !taken.has(uuid) && (text || hasImage(a.prompt))) {
+          records.unshift({ uuid, text, at, queued: true });
         }
         continue;
       }
@@ -2488,12 +2508,16 @@ export class LiveChat {
       if (Array.isArray(content) && content.some((b) => obj(b)?.type === 'tool_result')) {
         continue;
       }
-      records.unshift({ uuid, text: promptText(content).trim(), at });
+      const text = promptText(content).trim();
+      if (text || (hasImage(content) && ownReplay(rec))) {
+        records.unshift({ uuid, text, at });
+      }
     }
     // Replayed ones whose uuid the log lacks. Messages that ran as one turn have one replay, so they take one record.
     const recordOf = new Map<string, string>();
     for (const p of waiting) {
-      if (!p.uuid) {
+      // An image alone would take any later one's record, and that can be the one `decide` hangs on.
+      if (!p.uuid || (decide && !p.text.trim())) {
         continue;
       }
       const replayed = p.uuid;
@@ -2515,7 +2539,7 @@ export class LiveChat {
     // The ones with no replay yet, record by record in the log's order.
     for (const r of records) {
       if (!taken.has(r.uuid)) {
-        const sent = this.sent().filter((m) => (!r.queued || m.early) && r.at >= m.at - CLAIM_SLACK_MS);
+        const sent = this.sent().filter((m) => (!r.queued || m.early) && r.at >= claimFrom(m));
         // The bubbles shown first: one taken as answered may have no record at all, and must not take a bubble's.
         const bubbles = sent.filter((m) => m.bubble);
         const command = commandAs(r.text, bubbles);
@@ -2524,7 +2548,7 @@ export class LiveChat {
         this.nameSent(named, r.uuid);
         if (r.queued && named.length) {
           this.takenIn.add(r.uuid);
-        } else if (r.queued && decide && !decide.uuid && r.at >= decide.sentAt! - CLAIM_SLACK_MS && r.text === decide.text.trim()) {
+        } else if (r.queued && decide && !decide.uuid && r.at >= claimFrom({ text: decide.text, at: decide.sentAt! }) && r.text === decide.text.trim()) {
           // From here on it goes by the rules of one sent with Send now that a turn took in.
           decide.uuid = r.uuid;
           decide.early = true;

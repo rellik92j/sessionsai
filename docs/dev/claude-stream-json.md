@@ -216,8 +216,9 @@ run an `init` and a `result` with nothing between them followed.
   Otherwise, a process that has begun no turn since the message was written never got to it (below, SA-576). If one has
   begun, it can be such a turn, with the message behind it: its replays tell, or the turn that has just ended. Where they
   don't, the log does: no record of the message means it never ran. For a message that starts with `/`, the log must also
-  have the prompt of Claude Code's own turn, since `/context` is logged late. An image sent with no text is never looked
-  for in the log.
+  have the prompt of Claude Code's own turn, since `/context` is logged late. An image sent with no text is known by a
+  record that has an image and no text either, dated no earlier than the image was sent, and one record counts for one
+  message. That the log has no such record is not taken to say that the image never ran.
 - When such a turn has a tool call, it can take in, at the tool result, a message sent the ordinary way. The log then
   has the message only as a `queued_command`, as for Send now (section 1). Its bubble goes at the first log read after
   its replay that has that record by its `source_uuid` (`inLog`, SA-534). It is never matched by text, since the record
@@ -267,13 +268,43 @@ apart for certain:
 |---|---|
 | No `init` since the message, and no log to read (a new session's tab has none before its first `init`) | Gives it back |
 | `init`, and a log with no record of the message | Gives it back: the session doesn't have it |
-| `init`, no replay, and no log to read, or a message that starts with `/` and no prompt of Claude Code's own turn in the log | Takes it to have run |
-| `init` was printed, but the chat had not read it when the exit came, and there is no log to read | Gives it back **though its turn had begun**. Node can deliver a process's last output after its `exit`: with a real Node child on Windows, in 3 of 30 runs with the parent busy for 200 ms, and in none of 30 with it idle. With a log, the record tells |
+| `init`, no replay, and no log that can tell: none to read, no record of an image sent with no text, or neither a record of a message that starts with `/` nor the prompt of a turn of Claude Code's own | Takes it to have run |
+| `init` was printed, but the chat had not read it when the exit came, and no log can tell (below) | Gives it back **though its turn had begun**. Node can deliver a process's last output after its `exit`: with a real Node child on Windows, in 3 of 30 runs with the parent busy for 200 ms, and in none of 30 with it idle |
 | The exit is never reported, even after the kill | Gives it back, though the process may still run it |
 | A message sent with Send now, no replay, and no log to read | Gives it back: it may still have been waiting |
 
+A log that can be read does not always tell. In two cases a message whose `init` was not read comes back though the
+log has it:
+
+- **The record is beyond the end of the log that is read,** at most 4 MiB (`src/logTail.ts`). A message can carry 25 MB of
+  images, and one line longer than 4 MiB is enough: the log then counts as one that can't be read.
+- **An image sent with no text ran as one turn with a message that has text.** Their one record has that text, and
+  nothing in it says that the image was a message of its own.
+
 A UserPromptSubmit hook runs before `init`. When the process dies between the two, the message comes back though the
-user's hook has run. All of this was run with a fake process, not with Claude Code itself.
+user's hook has run.
+
+**Seen with Claude Code itself.** Seven `haiku` turns on 2026-12-28 with Claude Code `2.1.357` on Windows, each a plain
+message in a new session unless the table says otherwise, sent by the chat's own code, with a reader on the log. Times are
+from the start of the process.
+
+| Run | What happened | In the box | In the log |
+|---|---|---|---|
+| Stop It Now at 0.3 s | The turn began after stdin had closed: `init` at 3.1 s, replay at 3.3 s, killed at 3.4 s | no | yes |
+| Stop It Now at 1 s | Two control replies and no `init`, killed at 4.1 s | **yes, once** | no |
+| Stop It Now at 2.5 s | `init` at 3.4 s, replay, stopped `result`, exit by itself | no | yes |
+| Killed at `init` | No replay | **yes, once** | no |
+| Killed at `init`, a `/` skill | No replay | no | no |
+| Stop at `init` | Replay, then a stopped `result` | no | yes |
+| Stop 40 ms after `init` | Replay, then a stopped `result` | no | yes |
+
+- **The skill is the one message that was in neither.** That is the third row of the table before this one: the log lacked
+  its record at that moment just as it lacked the plain message's, but a command's missing record is not taken to say
+  anything.
+- **A turn that was stopped left a replay and a record,** all three times.
+- **At the `init` the file had the prompt's record in one run of six,** the last one.
+
+The other cases of this part, an image sent with no text among them, were run only with a fake process.
 
 ## 1b. A message for a running subagent, and stopping one (SA-279, SA-280)
 
