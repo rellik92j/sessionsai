@@ -2370,6 +2370,60 @@ function timelineScenarios() {
       },
     },
     {
+      // The formatted editor comes a moment after the tab is shown again. The paragraph being typed in, far into a long
+      // draft, is then where it was in the window, at one width and at a new one, and so is a comment under the editor.
+      name: 'vault-item-long-draft-place',
+      prompt: 'E2E vault item long draft place',
+      async run(ctx) {
+        const size = await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
+        const wide = (name, n) => Array.from({ length: n }, (_, i) => `${name}, line ${i}, ${'with some more words to wrap '.repeat(6)}`).join('\n\n');
+        try {
+          await withThrowaway(ctx, 'E2E vault long draft place', { description: wide('Text', 40) }, async (first, key) => {
+            let frame = first;
+            // Long enough below the editor for the page to scroll with no editor in it.
+            await addThread(ctx, key, [0, 1, 2, 3].map((i) => [i % 2 ? 'reviewer' : 'orchestrator', `2026-11-03T12:${i}0:00.000Z`, wide(`Comment ${i}`, 6)]));
+            await waitFor('the comments', async () => (await frame.$$('.comment')).length === 4, 15_000);
+            await setPanelWidth(ctx, frame, 920);
+            const top = (sel) => frame.$eval(sel, (el) => el.getBoundingClientRect().top);
+            const put = async (sel, y) => {
+              await frame.evaluate(([q, n]) => window.scrollBy(0, document.querySelector(q).getBoundingClientRect().top - n), [sel, y]);
+              await settle(200);
+              const is = await top(sel);
+              assert(Math.abs(is - y) <= 1, `the page did not scroll to ${sel}: it is at ${is}`);
+              return is;
+            };
+            /** Hides the tab, gives the panel a width, and shows the tab, which must have `sel` where it was. */
+            const stays = async (what, sel, before, width) => {
+              await openItemFromPalette(ctx, 'DEMO-1');
+              await setPanelWidth(ctx, await itemPanel(ctx, 'DEMO-1'), width);
+              await tabs(ctx, key).first().click();
+              frame = await itemPanel(ctx, key);
+              await waitFor('the draft in the formatted editor', () => frame.$(`${RICH} > p:nth-child(40)`), 15_000);
+              await settle();
+              const now = await top(sel);
+              assert(Math.abs(now - before) <= 2, `${what}, moved from ${before} to ${now}`);
+            };
+            await editDescription(ctx, frame, 'formatted');
+            const line = `${RICH} > p:nth-child(30)`;
+            await put(line, 200);
+            await frame.click(line);
+            await ctx.page.keyboard.type('Typed ');
+            const before = await put(line, 40);
+            await stays('the paragraph typed in, with the tab hidden and shown', line, before, 920);
+            assert((await frame.$eval(line, (el) => el.textContent)).includes('Typed '), 'the draft lost what was typed');
+            await stays('the paragraph, with the panel made narrow while hidden', line, before, 480);
+            await stays('the paragraph, with the panel made wide while hidden', line, before, 920);
+            const comment = '[data-comment="1"] .md';
+            await stays('a comment under the editor', comment, await put(comment, 60), 920);
+            await frame.click('[data-editor="cancel-description"]');
+            await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 10_000);
+          });
+        } finally {
+          await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
+        }
+      },
+    },
+    {
       // One role's comments at a time, chosen with the keyboard, with those in a row by one author joined by what is
       // shown; the choice stays through a redraw and the tab being hidden, and gives way to the user's own comment.
       name: 'vault-item-comment-roles',

@@ -483,7 +483,8 @@
     const placeOf = (e, sel) => ({ sel, top: e.getBoundingClientRect().top });
     const typing = document.activeElement;
     // The comment box keeps the keyboard after a comment is sent, so an empty one says nothing.
-    const editor = [summaryEditor, descEditor, ...(commentInput.value.trim() ? [composer] : [])].find((e) => e.contains(typing));
+    // With the draft's editor still to come, the page is new, so the reader has just gone to the box.
+    const editor = [summaryEditor, descEditor, ...(commentInput.value.trim() || reopening ? [composer] : [])].find((e) => e.contains(typing));
     if (editor) {
       const { top, bottom, height } = typing.getBoundingClientRect();
       // Half of it, or a few lines of a tall one.
@@ -548,6 +549,9 @@
   }
 
   function notePlace() {
+    // The place from before the tab was hidden stays noted until the page is back there: it can be hidden again first.
+    if (scrollBack?.at === window.scrollY) return;
+    scrollBack = null;
     scroll = window.scrollY;
     place = readingPlace();
     heldAt = null;
@@ -564,7 +568,16 @@
   const scrolls = (e) =>
     SCROLL_KEYS.test(`${e.ctrlKey ? 'Ctrl+' : ''}${e.altKey ? 'Alt+' : ''}${e.metaKey ? 'Cmd+' : ''}${e.key}`) && !(e.key === ' ' && e.target.matches('textarea, input, .ProseMirror'));
   for (const type of ['wheel', 'keydown', 'touchmove']) {
-    window.addEventListener(type, (e) => { if (type !== 'keydown' || scrolls(e)) scrolledAt = performance.now(); }, { passive: true });
+    window.addEventListener(
+      type,
+      (e) => {
+        if (type === 'keydown' && !scrolls(e)) return;
+        scrolledAt = performance.now();
+        // Also when the page is too short yet to scroll.
+        scrollBack = null;
+      },
+      { passive: true },
+    );
   }
   // A new width moves the text with no redraw. What was noted before it stays noted until the reader scrolls, so that
   // nothing is lost by dragging the edge back and forth. After `refold`, whose observer is told first.
@@ -575,8 +588,8 @@
     // Their scrolling goes on, wherever the browser has it.
     if (performance.now() - scrolledAt < 300) return notePlace();
     goBack(place, scroll);
-    // Not the reader's scrolling, for `restorePlace`, unless they had scrolled before it.
-    if (scrollBack && [scroll, heldAt].includes(scrollBack.at)) scrollBack.at = window.scrollY;
+    // Not the reader's scrolling, for `restorePlace`.
+    if (scrollBack) scrollBack.at = window.scrollY;
     heldAt = window.scrollY;
   }).observe(app);
 
@@ -926,13 +939,24 @@
     reopening = true;
     descRich.innerHTML = '<div class="none" role="status">Opening the editor…</div>';
     await loadRich();
-    reopening = false;
     const d = drafts.description;
-    if (d?.mode !== 'formatted' || rich) return;
-    openRich(d);
-    save();
-    keepPlace(render);
-    if (d.mode === 'markdown') requestPreview();
+    if (d?.mode === 'formatted' && !rich) {
+      // In `keepPlace` too, since the browser scrolls when a long text comes in above what it shows.
+      keepPlace(() => {
+        openRich(d);
+        save();
+        render();
+      });
+      if (d.mode === 'markdown') {
+        requestPreview();
+        // Its box scrolls by itself, so a place far into the text is not on the page: the editor's top, which says why.
+        const was = scrollBack?.place;
+        if (was && descEditor.closest(was.sel)) scrollBack.place = { sel: '.desc-editor', top: Math.max(was.top, 0) };
+      }
+    }
+    reopening = false;
+    // Shown again with the draft open, the text the reader was in is only now there.
+    restorePlace();
   }
 
   /** The description editor's own parts for the draft now, the textarea's text aside. */
@@ -1483,8 +1507,14 @@
   );
   // Neither scrolls, and each can change what is held: the editor being typed in is, once it has the keyboard.
   for (const type of ['focusin', 'input']) {
-    app.addEventListener(type, (e) => restored && e.target.matches('textarea, input, .ProseMirror') && notePlace());
+    app.addEventListener(type, (e) => {
+      if (!restored || !e.target.matches('textarea, input, .ProseMirror')) return;
+      scrollBack = null;
+      notePlace();
+    });
   }
+  // What the reader does before the page is back where it was wins over that. Before the click's own work.
+  app.addEventListener('click', () => (scrollBack = null), true);
 
   /** Selectors that find a control again after a redraw, the first that matches being the one; none for no control. */
   function focusKeys(el) {
@@ -1558,8 +1588,8 @@
 
   let restored = false;
   /**
-   * Where the reader was before the tab was hidden, what was there, and where the page is now, until it has its history
-   * and its font; or null.
+   * Where the reader was before the tab was hidden, what was there, and where the page is now, until it has its history,
+   * its font and the formatted editor of a draft, or the reader does something; or null.
    */
   let scrollBack = null;
   /** Goes there as far as the page is long enough now, unless the reader has scrolled meanwhile. */
@@ -1569,7 +1599,7 @@
     goBack(scrollBack.place, scrollBack.to);
     scrollBack.at = window.scrollY;
     // Done once nothing more is to come that moves the page.
-    if (!past.loading && document.fonts.status === 'loaded') scrollBack = null;
+    if (!past.loading && !reopening && document.fonts.status === 'loaded') scrollBack = null;
   }
   window.addEventListener('message', (e) => {
     const msg = e.data;
