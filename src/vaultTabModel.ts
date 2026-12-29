@@ -47,6 +47,10 @@ export interface TabRow extends VaultRow {
   /** The day the work is meant to begin, and the day it is due (YYYY-MM-DD). The page compares them with its own today. */
   startDate?: string;
   dueDate?: string;
+  /** The key of the item it is under. The page reads what that item is from its own row. */
+  parent?: string;
+  /** No item of the vault has that key. A parent with neither this nor a row is in an archived project. */
+  parentMissing?: true;
 }
 
 /** A row's place: its key, and how deep it sits under its parents (0 unless grouped by parent). */
@@ -123,8 +127,10 @@ type Dependencies = (key: string) => Array<{ key: string; item: Item | undefined
 /** An item without its texts. */
 const bare = (i: Item): Item => ({ ...i, description: '', comments: [], links: [], attachments: [] });
 
-function tabRows(items: readonly Item[], ready: readonly Item[], dependencies: Dependencies, rules: TabRules): TabRow[] {
+/** The rows of `items`, which are those of `all`, the whole vault, outside archived projects. */
+function tabRows(items: readonly Item[], all: readonly Item[], ready: readonly Item[], dependencies: Dependencies, rules: TabRules): TabRow[] {
   const toRow = rowBuilder(ready, dependencies, rules);
+  const known = new Set(all.map((i) => i.key));
   return items.map((i) => ({
     ...toRow(i),
     closed: rules.isClosed(i.status),
@@ -132,6 +138,7 @@ function tabRows(items: readonly Item[], ready: readonly Item[], dependencies: D
     ...(i.reporter ? { reporter: i.reporter } : {}),
     ...(i.startDate ? { startDate: i.startDate } : {}),
     ...(i.dueDate ? { dueDate: i.dueDate } : {}),
+    ...(i.parent ? { parent: i.parent, ...(known.has(i.parent) ? {} : { parentMissing: true as const }) } : {}),
   }));
 }
 
@@ -226,7 +233,7 @@ export function buildTabBase(
     root,
     projects: projects.map((p) => ({ key: p.key, name: p.name, open: p.openItems })),
     items: items.map(bare),
-    rows: tabRows(items, ready, dependencies, rules),
+    rows: tabRows(items, snapshot.items, ready, dependencies, rules),
     known: knownValues(snapshot.items),
     errors: snapshot.errors.length,
     rules,
@@ -245,7 +252,7 @@ export function withItems(base: VaultTabBase, all: readonly Item[], ready: reado
     ...base,
     projects: base.projects.map((p) => ({ ...p, open: open.get(p.key) ?? 0 })),
     items: items.map(bare),
-    rows: tabRows(items, ready, dependencies, rules),
+    rows: tabRows(items, all, ready, dependencies, rules),
     known: knownValues(all),
   };
 }
