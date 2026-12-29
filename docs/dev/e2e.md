@@ -128,7 +128,7 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   the sandbox's `COPILOT_HOME` (`copilotDir`), and the `sources` setting lists them only when a scenario has one. It
   also answers `help config` with a short model list for the model picker (`copilotModelsLaunch`), and fails a turn with
   `--model=e2e-refused`, or the unlisted `--model=e2e-typed-refused`, as a model the account does not have. It answers
-  `skill list --json` with six skills, their `SKILL.md` files made under `COPILOT_HOME/e2e-skills`, of which the `/`
+  `skill list --json` with six skills, their `SKILL.md` files made under `COPILOT_HOME` (`skills` and `e2e-skills`), of which the `/`
   menu offers two (SA-339), and writes the same list as a `session.skills_loaded` on each turn's stdout. A message with
   the word `todos` makes two `sql` calls that write the session's `session.db` to-do list and send
   `session.todos_changed` (SA-389), noting `todos` (`step`, `phase` `changed` then `complete`); the second holds its
@@ -690,6 +690,16 @@ Its events: `start` (with `args`, and `newSession: true` for a new session's tur
 `turn-end`, `exit`. Stop kills the process, so a stopped turn records neither `turn-end` nor `exit`; scenarios check
 that its `pid` is gone instead.
 
+Started with `--headless` it is the long-lived runtime instead (docs/dev/copilot-chat.md, "Long-lived chat"). There a
+folder is trusted unless a scenario runs inside `withFolderUntrusted` (`COPILOT_HOME/e2e-folder-untrusted.txt`), and a
+session has the skills its options give it: all of them with `enableConfigDiscovery`, else the user's own and the built-in
+ones (SA-691). Three more notes go with that. A `start` has `options`, what the session was opened and updated with
+(`repositoryOptions` reads it). `skill` (`name`, `loaded`) says whether the session has each `/e2e-…` skill a message names.
+`folder-trusted` (`how` `session` or `remember`, `path`) is a request to trust a folder; a remembered one is listed in
+`COPILOT_HOME/e2e-trusted-folders.txt`. The extension records `copilot-trust-answer` (`answer`, null when closed) for its
+question. The window keeps the answer for a folder, so a scenario that gets the question seeds its session in a folder of
+its own (`inFolder`, `withGroupOpen`).
+
 ## Areas
 
 Scenarios are grouped by what they exercise, one module per area in `test/e2e/scenarios/`: `chat`, `transcript`,
@@ -916,6 +926,9 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `live-chat-here` | Chat here on the live session: the modal shows, Space presses Don't Chat and starts no chat process, and the message stays in the box. |
 | `copilot-stream` | A Copilot CLI session: Chat here starts `--resume=<id> --output-format json --stream on` with no allowances, the reply streams in (the bar says Copilot is working), lands in the logged conversation, and the bar shows the last turn. |
 | `copilot-second-message` | A second message is a new process resuming the same session id, and the session log has both prompts. |
+| `copilot-slash-menu` | `/` in a Copilot CLI tab lists the two skills Copilot's model may load, from `skill list`, and starts no turn. One picked and sent is a skill the session has (SA-691), and the menu lists the same two after the turn. |
+| `copilot-trust-ask` | A folder Copilot CLI doesn't trust (SA-691): the message waits for the question. Escape sends it with the user's own skills only, and the next message asks again. Trust and Remember reaches the runtime as `addTrusted`, that message has the project's skill, the menu lists both, and a runtime started later doesn't ask. |
+| `copilot-trust-refused` | Space as the question opens is Don't Trust: the turn has the user's skill and not the project's, the menu lists only the user's, also once `skill list` is read again, and neither the next message nor a runtime started later asks. |
 | `copilot-paste-text-beside-image` | A Copilot CLI tab, which takes no images, with Excel's three formats on the clipboard: Ctrl+V puts the cells in the box as text, and Paste as Plain Text from the box's menu adds them again at the end, with no note that a picture was refused either time. Copilot is not started. |
 | `copilot-stop` | Stop kills the turn's process (its pid is gone, no `turn-end`), the bar says "Last turn stopped", the reply never finishes in the log, and the next message starts a new turn. |
 | `copilot-queued-change-and-remove` | Three messages queued behind a running Copilot reply. Edit on the first puts it back in the box; Remove on the second drops it and leaves the box as it was. The running turn still ends (`turn-end`, so its process was not killed) with the whole reply in the log, the next turn is the third message, no other turn starts, and the session log has neither of the other two. |

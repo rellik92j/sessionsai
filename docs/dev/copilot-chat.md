@@ -78,34 +78,97 @@ the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards
 
 The e2e stand-in (`test/e2e/stand-in-copilot.mjs`) speaks this protocol when started with `--headless`.
 `COPILOT_HOME/e2e-runtime-protocol.txt` sets the version it reports, so `copilot-runtime-fallback` can force the fallback.
-It says a session's folder is trusted, unless `COPILOT_HOME/e2e-folder-untrusted.txt` exists.
+It says a session's folder is trusted, unless `COPILOT_HOME/e2e-folder-untrusted.txt` exists (docs/dev/e2e.md, "The stand-in
+copilot").
 
-### Folder trust (SA-702)
+### Folder trust (SA-702, SA-691)
 
-Chat here follows the folders trusted in Copilot CLI (`trustedFolders` in `COPILOT_HOME/config.json`) for a repository's
-hooks and the `lsp` tool. The options and the question are in `src/copilotTrust.ts`; `openRuntimeSession` uses them.
+What a repository brings to a chat (its skills, custom agents, hooks and MCP servers, and the `lsp` tool) follows the
+folders trusted in Copilot CLI (`trustedFolders` in `COPILOT_HOME/config.json`), or the user's answer when Copilot CLI
+doesn't trust the folder. The options and the questions are in `src/copilotTrust.ts`; `openRuntimeSession` and
+`followFolderTrust` use them.
 
-1. `session.create` and `session.resume` always pass `OPENING_OPTIONS`: `hooks: { enableRepositoryHooks: false }` and
-   `tools: { excludedTools: ['lsp'] }`. The session does not store them, so every open passes them.
-2. `session.permissions.folderTrust.isTrusted { sessionId, path }` with the session's folder. It needs an open session.
-3. On `{ trusted: true }`, `session.options.update` with `TRUSTED_OPTIONS`: `enableRepositoryHooks: true` and
-   `excludedTools: []`. Any other answer, an error, a runtime without the method, no folder, or no answer within
-   `TRUST_WAIT_MS` (5 s, for each of the two requests) leaves the session as it was opened. The output channel says which.
-4. `session.model.switchTo` if needed, then `session.send`.
+1. `user.settings.get {}` for `skillDirectories`, `disabledSkills` and `ignoredSkillsLocations`: the runtime applies none
+   of the three to a session by itself. No answer means none of them.
+2. `session.create` and `session.resume` always pass the options of `sessionSetup`: `enableConfigDiscovery: false`,
+   `hooks: { enableRepositoryHooks: false }`, `tools: { excludedTools: ['lsp'] }`, and the user's own folders as
+   `skills.directories` and `agents.directories`. Those are `skills` and `agents` under `COPILOT_HOME`, else under
+   `~/.copilot` with `~/.agents/skills`, plus `skillDirectories` and `COPILOT_SKILLS_DIRS`. An added folder that is in
+   the repository holding the session's folder waits for step 6 (`inRepository`). The session stores none of these, so
+   every open passes them.
+   - The repository's root is the nearest folder up with a `.git` folder. A `.git` file (a submodule, a linked worktree)
+     doesn't end the search, but its folder counts when nothing further up has one. With neither, it is the session's folder.
+   - Both folders are compared as written and by their real paths, so a link hides neither. An added folder also waits when
+     the root or a real path can't be read, or isn't within 2 s (`REAL_PATH_WAIT_MS`), as on a server that is away.
+   - One added as a relative path always waits for step 6, wherever it leads: with it, the folder the chat is in decides
+     what loads. On Windows a path with no drive (`\team`) counts as one.
+   - A `COPILOT_HOME` with no drive (`\copilot-home`) is on the drive of the session's folder, for Copilot CLI and for
+     the skill folder named here (`ownSkillFolders`), which has the drive as the paths of the session's skills do.
+   - With a relative `COPILOT_HOME` neither folder is named, since the folder the chat is in decides where it leads. The
+     session then has no skills, also once the folder is trusted (1.0.123).
+   - A skill in the user's own skills folder that links into a repository counts as the user's own: the user made the link.
+3. With `COPILOT_ALLOW_ALL` at exactly `true`, go to step 5 as if the user had answered Trust for This Session.
+   `copilot help environment` gives folder trust to that value only; `1`, `yes`, `TRUE` and the like approve tools and
+   nothing else. `isTrusted` answers false all the same.
+4. `session.permissions.folderTrust.isTrusted { sessionId, path }` with the session's folder. It needs an open session.
+   On `{ trusted: true }`, go to step 6. On `{ trusted: false }`, ask the user (below). Anything else (an error, a runtime
+   without the method, no answer within `TRUST_WAIT_MS`, 5 s for each request) leaves the session as it was opened, asks
+   nothing, and the tab says so.
+5. `session.permissions.folderTrust.addTrusted` for Trust and Remember, which writes the folder to Copilot CLI's own list,
+   or `addSessionTrusted` for Trust for This Session. **This comes before step 6:** updated first, the session's
+   repository hooks stay off (seen). If `addTrusted` fails, `addSessionTrusted` is tried and the tab says so.
+6. `session.options.update` with `TRUSTED_OPTIONS`: `enableConfigDiscovery: true`, `enableRepositoryHooks: true` and
+   `excludedTools: []`.
+7. `session.model.switchTo` if needed, then `session.send`.
 
-Stop during 2 or 3 is Stop before the send (above): the message goes back to the box, and a runtime that has not answered
-`ABORT_WAIT_MS` later is killed.
+**The question** is a modal with Don't Trust, Trust for This Session, Trust and Remember, and VS Code's own Cancel. Don't
+Trust is first, so it has the keyboard when the dialog opens. `TrustAnswers` keeps the answer for the window, by the
+folder's real path as the disk spells it, so two folders whose names differ only by case are asked about separately. Chats
+that ask while it is open share it, and later ones don't ask. Closing it is no answer, so that message runs as after
+Don't Trust and the next one asks again. After Trust and Remember the window goes on trusting the folder without adding it
+to the list again, so one the user takes off the list stays off it.
 
-**A folder trusted, or no longer trusted, while its tab is open:** nothing changes for the session the runtime has open,
-which is asked about once. The runtime also keeps its own answer: it was the same 40 s after a change, and for a second
-session in the same process, and in one run a change showed only later. So a change is sure to apply from the chat's next
-runtime process: after End chat, Continue in terminal, closing the tab or a window reload.
+**While it is open:** Stop, and a runtime that exits, end the wait at once. The message goes back to the box, as with Stop
+before the send (above). A dialog can't be closed from code, so it stays, and its answer counts for the next message.
 
-**Checked 2026-12-29 with 1.0.123 on Windows**, throwaway repos and homes, a stand-in model on localhost, and four turns
-on `gpt-6-luna`: new and resumed sessions, in a trusted folder and one that is not. In the trusted one all five of the
-repository's hooks tried ran, `sessionStart` too, since the runtime starts it at the first send, after step 3. Without
-`lsp` the model gets every other tool as before, and so does a subagent; after step 3 the tool definitions are the same
-as with neither option passed. `isTrusted` took 1 to 31 ms and the update 24 to 112 ms.
+**The `/` menu** leaves out what the session doesn't have. After any answer but a trusted one, `CopilotSkillCatalog` hides
+the rows that need trust: those not known to be the user's own, plugins' included, and those of an added folder that are in
+the repository, by the rule of step 2 (`skillsInRepository`). A list gives a skill's path but not the entry it came from, so
+one of an added folder must also be in one of the `skills.directories` the session was opened with (`onFolderTrust` passes
+them on). A relative entry's skill is in none of them, and neither is one listed with a relative path, as `skill list` does
+for a relative `COPILOT_SKILLS_DIRS` (1.0.123). `skillsInRepository` looks at each skill's real path, so a skill linked
+from the repository into an added folder outside it is hidden, though it loads. This also holds for a list read again with
+`skill list`, which reads the project's skills whatever the trust.
+
+**A folder trusted, or no longer trusted, while its tab is open:** nothing changes for the session the runtime has open.
+It is settled once per opened session. The runtime also keeps its own answer: it was the same 40 s after a change, and for a
+second session in the same process, and in one run a change showed only later. So a change is sure to apply from the chat's
+next runtime process: after End chat, Continue in terminal, closing the tab or a window reload.
+
+**What it doesn't cover:**
+- Skills and agents from the user's plugins load with step 6 only: there is no option that names them.
+- A chat that runs a process per message has no session to set up. Copilot CLI's own rules apply there.
+- Trusted part way through a session, the repository's `sessionStart` hook doesn't run: that session has started.
+
+**Checked 2026-12-29 with 1.0.123 on Windows**, throwaway repos and homes, and a stand-in model on localhost, for new and
+resumed sessions:
+
+| | As opened | After steps 5 and 6 |
+|---|---|---|
+| The user's skills and agents | loaded (`source: "custom"`) | loaded (`personal-copilot`) |
+| The repository's, in `.github` and `.claude` | "not found" | loaded, and the skill ran |
+| Hooks in `.github/hooks` and `.claude/settings.json` | none ran | ran |
+| The user's own hooks (`COPILOT_HOME/hooks`) | none ran | ran |
+| The repository's `.mcp.json` | not started | connected |
+| `lsp` | not offered | offered |
+
+GitHub's own MCP server, `AGENTS.md`, the user's instructions and the user's MCP servers are there either way. In four turns
+on `gpt-6-luna` (SA-702) all five of the repository's hooks tried ran in a trusted folder, `sessionStart` too, since the
+runtime starts it at the first send. Both `add` calls can be repeated: the list keeps one entry. `isTrusted` took 1 to
+31 ms, the update 24 to 112 ms and the settings about 5 ms.
+
+`node scripts/check-copilot-trust.mjs` runs the chat's own code against a real `copilot`, for each answer, for new and
+resumed sessions and for skill folders the user added, with a stand-in model. It costs nothing. Run it when a new Copilot CLI is out.
 
 ### Approval cards (SA-390)
 
@@ -795,8 +858,8 @@ not `userInvocable: false` and whose frontmatter does not rule them out; every r
 name is `commandName` when it is a valid name, else `name`. *Unverified:* a plugin skill's `commandName`
 (`<plugin>:<skill>` is assumed; no plugin was installed for the probe).
 
-This check ran one process per message. In the long-lived runtime a session has only the built-in skills, so the menu is
-empty after a turn and `/name` does nothing (SA-691, see "Real work on a paid plan" below).
+This check ran one process per message. In the long-lived runtime a session has the skills "Folder trust" above gives it, and
+the menu shows those (SA-691).
 
 ## `@path` mentions: a menu without spaced paths (SA-124, SA-318)
 
@@ -1425,7 +1488,7 @@ on `gpt-6-luna` cost well under one.
 | Stop during a reply, a command, a waiting card | Luna | Stopped each time, and the chat went on. The part of the reply already written is not in Copilot's log, so it goes from the page. |
 | Queue messages; change one, remove one | Luna | Worked. |
 | `@` menu | Luna | Worked. |
-| `/` menu and a repo's skill | Luna, Haiku | Offered before a tab's first turn only, and never runs in Chat here. Works in the terminal (SA-691). |
+| `/` menu and a repo's skill | Luna, Haiku | Offered before a tab's first turn only, and never ran in Chat here. Worked in the terminal. Fixed since (SA-691). |
 | To-do list | Luna | The panel followed each step. Session details keeps the list. |
 | Subagents: one waited for, two in the background, one that asks to write | Luna | Worked. The card says a subagent asks. |
 | Copilot's `ask_user` tool | Luna | Not there in Chat here; Copilot says so. |
@@ -1441,11 +1504,9 @@ on `gpt-6-luna` cost well under one.
 | Sidebar, search, Session details | all | `file:`, `skill:`, text and `source:` found the sessions. Files changed leaves out `apply_patch` files (SA-692), and those rows name no file (SA-697). |
 | Cost and tokens | all | Session details and the Overview matched Copilot's log. |
 
-**Why skills don't load.** The chat opens its sessions without `enableConfigDiscovery`, which the SDK's types give as `false`
-by default. Asked directly, the runtime then loaded no skills or custom agents but the built-in ones, from the repo or the
-user's home. With `enableConfigDiscovery: true` it loaded both, in a folder never marked as trusted. `AGENTS.md`, the user's
-own instructions and the user's MCP servers loaded either way. A repo's `.mcp.json` loaded neither way in that untrusted
-folder; a trusted one was not tried.
+**Why skills didn't load.** The chat opened its sessions without `enableConfigDiscovery`, which the SDK's types give as
+`false` by default. The runtime then loads no skills or custom agents but the built-in ones. "Folder trust" above has what
+the chat passes since SA-691.
 
 **Not tried:** macOS and Linux; an npm install of Copilot CLI; a large repo or a long session (so no context
 compaction); a write or a command outside the folder; typing a model in the chat's own model picker; moving the terminal

@@ -2260,9 +2260,55 @@ async function withFolderUntrusted(ctx, fn) {
 }
 /** Whether a turn's `start` says the options that follow Copilot CLI's folder trust are 'on', 'off' or neither. */
 const repositoryOptions = (start) => {
-  const [hooks, excluded] = [start.options?.hooks?.enableRepositoryHooks, JSON.stringify(start.options?.tools?.excludedTools)];
-  return hooks === true && excluded === '[]' ? 'on' : hooks === false && excluded === '["lsp"]' ? 'off' : undefined;
+  const [discovery, hooks, excluded] = [start.options?.enableConfigDiscovery, start.options?.hooks?.enableRepositoryHooks, JSON.stringify(start.options?.tools?.excludedTools)];
+  return discovery === true && hooks === true && excluded === '[]' ? 'on' : discovery === false && hooks === false && excluded === '["lsp"]' ? 'off' : undefined;
 };
+/** Seeds a Copilot CLI session in a folder of its own, `name`, so what the window keeps about the folder is this scenario's alone. */
+const inFolder = (name) => ({
+  files: ({ id, cwd }) => {
+    const folder = path.join(path.dirname(cwd), name);
+    mkdirSync(folder, { recursive: true });
+    return { 'workspace.yaml': `id: ${id}\ncwd: ${folder}\n` };
+  },
+});
+/** Runs `fn` with the sidebar's project group `name` open: it starts closed, as it is not the window's folder. */
+async function withGroupOpen(ctx, name, fn) {
+  const item = ctx.page.locator('.activitybar .action-item', { has: ctx.page.locator('[aria-label^="SessionsAI"]') }).first();
+  if (!/\bchecked\b/.test((await item.getAttribute('class')) ?? '')) await item.click();
+  const side = await frameWith(ctx.page, '#list.list', 'the sidebar');
+  const group = side.locator('.group').filter({ has: side.locator('.group-label', { hasText: new RegExp(`^${name}$`) }) });
+  const closed = async () => /\bcollapsed\b/.test((await group.getAttribute('class')) ?? '');
+  await group.waitFor({ timeout: 10_000 });
+  const wasClosed = await closed();
+  if (wasClosed) {
+    await group.locator('.group-header').click();
+    await waitFor(`the ${name} group to open`, async () => !(await closed()));
+  }
+  try {
+    return await fn();
+  } finally {
+    if (wasClosed && !(await closed().catch(() => true))) await group.locator('.group-header').click().catch(() => undefined);
+  }
+}
+/** The dialog about the folder `name`, checked for what it says. */
+async function trustDialog(ctx, name) {
+  const box = await modal(ctx, `Trust the folder "${name}" in GitHub Copilot CLI?`);
+  const text = (await box.textContent()) || '';
+  assert(text.includes("the repository's skills, custom agents, hooks and MCP servers"), `the dialog does not say what trusting loads: ${text}`);
+  return box;
+}
+const trustAnswers = (ctx, since) => events(ctx.s).filter((e) => e.i >= since && e.event === 'copilot-trust-answer').map((e) => e.answer);
+const turnEnds = (ctx) => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
+/** Empties the box and types `/` in it, and gives the menu's rows. */
+async function slashRowsNow(ctx) {
+  await (await transcript(ctx)).click('#composer-input');
+  await ctx.page.keyboard.press('Control+A');
+  await ctx.page.keyboard.press('Backspace');
+  await waitFor('the menu to be closed', async () => !(await slashOpen(ctx)), 3_000);
+  await ctx.page.keyboard.type('/');
+  await waitFor('the / menu to open', () => slashOpen(ctx), 10_000);
+  return slashRows(ctx);
+}
 const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
 
 // ---------- Continue in terminal and back (SA-218) ----------
@@ -3169,10 +3215,8 @@ const COPILOT_SCENARIOS = [
       await new Promise((r) => setTimeout(r, 1_500));
       assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start'), 'copilot started before the first message');
       const first = 'Start a new Copilot session.';
-      const start = await withFolderUntrusted(ctx, async () => {
-        await send(frame, first);
-        return waitFor('a copilot turn with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
-      });
+      await send(frame, first);
+      const start = await waitFor('a copilot turn with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
       assert(start.newSession && !start.args.some((a) => a.startsWith('--resume')), `the first turn started with ${JSON.stringify(start.args)}`);
       const made = { ...ctx, id: start.session, title: first };
       await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="copilot-cli:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
@@ -3180,7 +3224,7 @@ const COPILOT_SCENARIOS = [
       await waitFor('the first prompt in the logged conversation', () => logged(made, first), 15_000);
       await waitFor('the tab to be titled by the first prompt', async () => (await tab(made).count()) === 1, 10_000);
       await sidebar(made);
-      assert(repositoryOptions(start) === 'off', `in a folder that is not trusted the turn ran with the options ${JSON.stringify(start.options)}`);
+      assert(repositoryOptions(start) === 'on', `in a trusted folder the turn ran with the options ${JSON.stringify(start.options)}`);
       // The second message goes on in the session the first one started, in the same runtime process (SA-395).
       await send(await transcript(made), 'And a second message.');
       await waitFor('the second turn to end', () => events(ctx.s, made.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
@@ -3436,12 +3480,116 @@ const COPILOT_SCENARIOS = [
       const got = await waitEvent(ctx.s, ctx.id, 'turn-start', undefined, 15_000);
       assert(got.text === '/e2e-copilot-skill please', `the stand-in got ${JSON.stringify(got.text)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      // SA-691: the session has the project's skill that the menu offered.
+      const used = await waitEvent(ctx.s, ctx.id, 'skill', undefined, 5_000);
+      assert(used.name === 'e2e-copilot-skill' && used.loaded === true, `the session's skill: ${JSON.stringify(used)}`);
       // The turn's session.skills_loaded keeps the same list.
       const after = await transcript(ctx);
       await after.click('#composer-input');
       await ctx.page.keyboard.type('/');
       await waitFor('the / menu to open after the turn', () => slashOpen(ctx), 5_000);
       assert(JSON.stringify(await slashRows(ctx)) === JSON.stringify(COPILOT_SKILL_ROWS), `the rows after the turn: ${JSON.stringify(await slashRows(ctx))}`);
+    },
+  },
+  {
+    // SA-691: the question about a folder Copilot CLI doesn't trust. Escape is no answer: the message runs with the
+    // user's own skills only, and the next one asks again. Trust and Remember goes through the runtime, and the same
+    // message then has the project's skills; no question after that, also in a runtime started later.
+    name: 'copilot-trust-ask',
+    source: COPILOT,
+    prompt: 'E2E Copilot trust the folder when asked',
+    ...inFolder('e2e-trust-ask'),
+    async run(ctx) {
+      const NAME = 'e2e-trust-ask';
+      const since = eventMark(ctx);
+      await withFolderUntrusted(ctx, () =>
+        withGroupOpen(ctx, NAME, async () => {
+          await chatHere(await openTranscript(ctx));
+          await send(await transcript(ctx), 'Use /e2e-copilot-skill please');
+          const box = await trustDialog(ctx, NAME);
+          assert(!starts(ctx).length, 'the message ran before the question was answered');
+          await ctx.page.keyboard.press('Escape');
+          await box.waitFor({ state: 'hidden', timeout: 5_000 });
+          await waitFor('the first turn to end', () => turnEnds(ctx) === 1, 30_000);
+          assert(repositoryOptions(starts(ctx)[0]) === 'off', `after Escape the turn ran with the options ${JSON.stringify(starts(ctx)[0].options)}`);
+          assert(!events(ctx.s, ctx.id).some((e) => e.event === 'folder-trusted'), 'Escape trusted the folder');
+
+          await send(await transcript(ctx), 'Again /e2e-copilot-skill please');
+          const again = await trustDialog(ctx, NAME);
+          await again.locator('.monaco-button', { hasText: 'Trust and Remember' }).first().click();
+          await waitFor('the second turn to end', () => turnEnds(ctx) === 2, 30_000);
+          const trusted = events(ctx.s, ctx.id).filter((e) => e.event === 'folder-trusted');
+          assert(trusted.length === 1 && trusted[0].how === 'remember' && path.basename(trusted[0].path) === NAME, `the runtime was told ${JSON.stringify(trusted)}`);
+          assert(repositoryOptions(starts(ctx)[1]) === 'on', `once trusted the turn ran with the options ${JSON.stringify(starts(ctx)[1].options)}`);
+          const skills = events(ctx.s, ctx.id).filter((e) => e.event === 'skill').map((e) => e.loaded);
+          assert(JSON.stringify(skills) === '[false,true]', `the project's skill was loaded: ${JSON.stringify(skills)}`);
+          const rows = await slashRowsNow(ctx);
+          assert(JSON.stringify(rows) === JSON.stringify(COPILOT_SKILL_ROWS), `the rows once trusted: ${JSON.stringify(rows)}`);
+
+          // A new runtime process finds the folder on Copilot CLI's list. The open menu covers End chat, so it closes first.
+          await ctx.page.keyboard.press('Escape');
+          await waitFor('the menu to close', async () => !(await slashOpen(ctx)), 3_000);
+          await click(ctx, '#chat-end');
+          await chatHere(await transcript(ctx));
+          await send(await transcript(ctx), 'And once more.');
+          await waitFor('the third turn to end', () => turnEnds(ctx) === 3, 30_000);
+          assert(starts(ctx)[2].pid !== starts(ctx)[1].pid && repositoryOptions(starts(ctx)[2]) === 'on', `the third turn: ${JSON.stringify(starts(ctx)[2])}`);
+          assert(JSON.stringify(trustAnswers(ctx, since)) === '[null,"remember"]', `the answers: ${JSON.stringify(trustAnswers(ctx, since))}`);
+          const users = copilotUsers(ctx).slice(-3);
+          assert(JSON.stringify(users) === JSON.stringify(['Use /e2e-copilot-skill please', 'Again /e2e-copilot-skill please', 'And once more.']), `the session log has ${JSON.stringify(users)}`);
+        }),
+      );
+    },
+  },
+  {
+    // SA-691: a stray key in the question is Don't Trust. The chat then has the user's own skills only, in its menu too
+    // and when the list is read again, and the folder isn't asked about again in this window.
+    name: 'copilot-trust-refused',
+    source: COPILOT,
+    prompt: "E2E Copilot don't trust the folder",
+    ...inFolder('e2e-trust-refused'),
+    async run(ctx) {
+      const NAME = 'e2e-trust-refused';
+      const OWN = JSON.stringify(COPILOT_SKILL_ROWS.filter((r) => r.name === '/e2e-copilot-notes'));
+      const since = eventMark(ctx);
+      const clock = path.join(ctx.s.copilot, 'e2e-skills-clock');
+      await withFolderUntrusted(ctx, () =>
+        withGroupOpen(ctx, NAME, async () => {
+          await chatHere(await openTranscript(ctx));
+          await send(await transcript(ctx), 'Use /e2e-copilot-skill and /e2e-copilot-notes please');
+          await strayKey(ctx, await trustDialog(ctx, NAME), "Don't Trust");
+          await waitFor('the first turn to end', () => turnEnds(ctx) === 1, 30_000);
+          assert(repositoryOptions(starts(ctx)[0]) === 'off', `the turn ran with the options ${JSON.stringify(starts(ctx)[0].options)}`);
+          const skills = events(ctx.s, ctx.id).filter((e) => e.event === 'skill').map((e) => [e.name, e.loaded]);
+          assert(JSON.stringify(skills) === '[["e2e-copilot-skill",false],["e2e-copilot-notes",true]]', `the skills loaded: ${JSON.stringify(skills)}`);
+          const rows = JSON.stringify(await slashRowsNow(ctx));
+          assert(rows === OWN, `the rows after Don't Trust: ${rows}`);
+          try {
+            // The list is ten minutes old, so / reads it again: skill list names the project's skills too.
+            const read = events(ctx.s).filter((e) => e.event === 'skill-list').length;
+            writeFileSync(clock, String(12 * 60_000));
+            await slashRowsNow(ctx);
+            await waitFor('the list to be read again', () => events(ctx.s).filter((e) => e.event === 'skill-list').length > read, 10_000);
+            await new Promise((r) => setTimeout(r, 1_500));
+            const later = JSON.stringify(await slashRows(ctx));
+            assert(later === OWN, `the rows once read again: ${later}`);
+          } finally {
+            rmSync(clock, { force: true });
+          }
+          // Neither the next message nor a runtime started later asks again.
+          await ctx.page.keyboard.press('Control+A');
+          await ctx.page.keyboard.press('Backspace');
+          await send(await transcript(ctx), 'And a second message.');
+          await waitFor('the second turn to end', () => turnEnds(ctx) === 2, 30_000);
+          await click(ctx, '#chat-end');
+          await chatHere(await transcript(ctx));
+          await send(await transcript(ctx), 'And a third.');
+          await waitFor('the third turn to end', () => turnEnds(ctx) === 3, 30_000);
+          assert(starts(ctx).every((s) => repositoryOptions(s) === 'off'), `the turns ran with the options ${JSON.stringify(starts(ctx).map((s) => s.options))}`);
+          assert(JSON.stringify(trustAnswers(ctx, since)) === '["no"]', `the answers: ${JSON.stringify(trustAnswers(ctx, since))}`);
+          assert(!events(ctx.s, ctx.id).some((e) => e.event === 'folder-trusted'), 'the runtime was told to trust the folder');
+        }),
+      );
     },
   },
   {
