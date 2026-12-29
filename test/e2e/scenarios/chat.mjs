@@ -3489,7 +3489,9 @@ const COPILOT_SCENARIOS = [
           const rows = await slashRowsNow(ctx);
           assert(JSON.stringify(rows) === JSON.stringify(COPILOT_SKILL_ROWS), `the rows once trusted: ${JSON.stringify(rows)}`);
 
-          // A new runtime process finds the folder on Copilot CLI's list.
+          // A new runtime process finds the folder on Copilot CLI's list. The open menu covers End chat, so it closes first.
+          await ctx.page.keyboard.press('Escape');
+          await waitFor('the menu to close', async () => !(await slashOpen(ctx)), 3_000);
           await click(ctx, '#chat-end');
           await chatHere(await transcript(ctx));
           await send(await transcript(ctx), 'And once more.');
