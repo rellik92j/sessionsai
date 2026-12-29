@@ -1,7 +1,7 @@
 // Token usage and an estimated cost from GitHub Copilot CLI session logs (docs/dev/copilot-chat.md, "Usage records").
 // No VS Code imports here so it can be unit-tested with plain Node.
 
-import { TokenCounts, UsageSummary, dayKey } from './usage';
+import { RequestCost, TokenCounts, UsageSummary, dayKey } from './usage';
 
 /**
  * Copilot CLI logs what each request cost in nano AI credits (`totalNanoAiu`): 1e9 per AI credit, and GitHub prices an
@@ -30,6 +30,8 @@ const TOKEN_TYPES: Record<string, keyof TokenCounts> = {
 
 /** One API request, from a `session.usage_record`. */
 export interface CopilotCall {
+  /** What the record is counted once by; absent when it has none of the ids. */
+  key?: string;
   time?: number;
   model: string;
   /** Made by a subagent (`agentId`, `initiator: "sub-agent"`): counted in the session, not in a prompt's figure. */
@@ -144,6 +146,7 @@ export class CopilotUsageCollector {
     }
     const subagent = !!r.agentId || u.initiator === 'sub-agent' || u.interactionType === 'conversation-subagent';
     const call: CopilotCall = {
+      key,
       time,
       model: u.model,
       subagent,
@@ -260,6 +263,23 @@ export class CopilotUsageCollector {
     return undefined;
   }
 
+  /** What was spent and when: each request, then each gap, which has no id. One with no time or no cost is left out. */
+  requestCosts(): RequestCost[] {
+    const out: RequestCost[] = [];
+    const add = (id: string | undefined, time: number | undefined, model: string | undefined, nano: number) => {
+      if (time !== undefined && model && nano > 0) {
+        out.push({ ...(id ? { id } : {}), time, model, cost: nano / NANO_AIU_PER_USD });
+      }
+    };
+    for (const c of this.calls) {
+      add(c.key, c.time, c.model, c.nano ?? 0);
+    }
+    for (const g of this.gaps) {
+      add(undefined, g.time, g.model ?? this.knownModel ?? 'unknown model', g.nano);
+    }
+    return out;
+  }
+
   /** The session's usage; undefined when the log records none (no request records, and no total above zero). */
   summary(): UsageSummary | undefined {
     const gapNano = this.gaps.reduce((n, g) => n + g.nano, 0);
@@ -274,12 +294,10 @@ export class CopilotUsageCollector {
     let subagentNano = 0;
     const unpriced = new Set<string>();
     const daily: Record<string, Record<string, number>> = {};
-    const addDay = (time: number | undefined, model: string | undefined, nano: number) => {
-      if (time !== undefined && model && nano > 0) {
-        const day = (daily[dayKey(time)] ??= {});
-        day[model] = (day[model] ?? 0) + usd(nano);
-      }
-    };
+    for (const { time, model, cost } of this.requestCosts()) {
+      const day = (daily[dayKey(time)] ??= {});
+      day[model] = (day[model] ?? 0) + cost;
+    }
     for (const c of this.calls) {
       for (const k of Object.keys(tokens) as (keyof TokenCounts)[]) {
         tokens[k] += c.tokens[k];
@@ -300,10 +318,6 @@ export class CopilotUsageCollector {
       if (c.subagent) {
         subagentNano += c.nano;
       }
-      addDay(c.time, c.model, c.nano);
-    }
-    for (const g of this.gaps) {
-      addDay(g.time, g.model ?? this.knownModel ?? 'unknown model', g.nano);
     }
     for (const k of Object.keys(tokens) as (keyof TokenCounts)[]) {
       tokens[k] += this.gapTokens[k];

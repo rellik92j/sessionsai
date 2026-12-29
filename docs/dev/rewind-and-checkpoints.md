@@ -158,7 +158,11 @@ result. Resumed at turn 1's reply, Claude knew only turn 1.
 - **With `--fork-session`** it writes a new session file with a new id. The kept records are copied in with their
   `uuid`s but the new `sessionId`, and the file's `derived-from` record names the original with `"via":"fork"`. The
   `file-history-*` records were not copied, so a file rewind in the fork is not expected to work (not tried). The
-  original file is untouched.
+  original file is untouched. Copied assistant records keep their message ids and times too, so `repeatedRequests.ts`
+  counts each request once when sessions are added together (SA-714). In 8 forks on this machine (2.1.296 to 2.1.337):
+  the oldest had no `derived-from` record; one fork's copied records, `derived-from` ones included, still had the
+  original's `sessionId`; and the fork's file was always the one made later. An `api-request` record is not always
+  copied, so the send time worked out for a copied request can be later in the fork.
 
 **It only takes an entry on the live chain, so no branch can start inside a rewound cut** (SA-328, `2.1.340`,
 2026-12-09, set up as above). `RewindIndex` cuts a marker's whole `cutUuid` subtree without asking when each record was written, so
