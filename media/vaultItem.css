@@ -288,7 +288,8 @@ button.rel:hover, button.link:hover, .session-row:hover { background: var(--vsco
   border: 1px solid var(--hairline);
 }
 .md blockquote { margin: 0.5em 0; padding: 0 12px; border-left: 3px solid var(--hairline); color: var(--muted); }
-.md table { border-collapse: collapse; }
+/* A table wider than its frame scrolls in its own box, as code does: the frame would cut it off. */
+.md table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
 .md th, .md td { border: 1px solid var(--hairline); padding: 3px 8px; }
 
 .code-block {

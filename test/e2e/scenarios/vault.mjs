@@ -1426,7 +1426,7 @@ const panelLook = (frame) =>
     return {
       width: innerWidth,
       sideways: document.documentElement.scrollWidth > room,
-      out: all('.page *').filter((e) => box(e).right > room + 1 && !e.closest('pre')).map((e) => e.className || e.tagName),
+      out: all('.page *').filter((e) => box(e).right > room + 1 && !e.closest('pre') && !e.parentElement.closest('.md table')).map((e) => e.className || e.tagName),
       columns: status.top === priority.top ? 2 : 1,
       title: Math.min(...all('.sec-header .label').map(size)),
       heading: Math.max(0, ...all('.md :is(h1, h2, h3, h4)').map(size)),
@@ -1466,8 +1466,9 @@ function itemLookScenarios() {
       async run(ctx) {
         const size = await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
         const text = '# A first heading\n\nSome `code`.\n\n## A second one\n\n```js\nconst synthetic = "a line of code that is longer than a narrow panel has room for, so it scrolls in its own box";\n```';
+        const cells = (name) => `| ${Array.from({ length: 20 }, (_, i) => name(i + 1)).join(' | ')} |`;
         const full = {
-          description: text,
+          description: `${text}\n\n${cells((i) => `H${i}`)}\n${cells(() => '---')}\n${cells((i) => `cell${i}`)}`,
           type: 'subtask',
           parent: 'DEMO-4',
           assignee: 'ext-worker@a-synthetic-branch-name-that-is-longer-than-its-column-has-room-for',
@@ -1514,6 +1515,18 @@ function itemLookScenarios() {
             });
             await waitFor('the links and the pinned HANDOFF', async () => (await frame.$$('.link')).length === 3 && !!(await frame.$('.pinned')), 15_000);
             await looks(frame, key, true);
+
+            // Still 480 px wide: the table is wider than its frame, and the keyboard scrolls it to its last cell.
+            const table = '[data-section="description"] .md table';
+            const past = () => frame.$eval(table, (el) => Math.round([...el.querySelectorAll('td')].pop().getBoundingClientRect().right - el.getBoundingClientRect().right));
+            const hidden = await past();
+            assert(hidden > 20, `the wide table fits its frame, so scrolling it would show nothing: ${hidden}`);
+            await frame.focus(table);
+            await waitFor('the arrow key to scroll the last cell into the frame', async () => {
+              if ((await past()) <= 1) return true;
+              await ctx.page.keyboard.press('ArrowRight');
+              return false;
+            }, 15_000);
 
             // Each field that can be changed has a control in view, which opens with Enter and has the keyboard again after.
             const picker = ctx.page.locator('.quick-input-widget');
