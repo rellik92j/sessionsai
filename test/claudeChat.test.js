@@ -154,7 +154,7 @@ test('a prompt logged before its replay leaves the pending part at that log read
   assert.equal(live.pieces.find((p) => p.kind === 'user').uuid, undefined);
   // The queued one, once sent, is matched by its own record; a text with images matches its text blocks.
   live.markSent();
-  live.addUser('look', false, 1);
+  live.addUser('look', false, [IMAGE]);
   const later = Date.now() + 40;
   assert.equal(live.forget([rec('u-next', 'next one', later), rec('u-img', [{ type: 'text', text: 'look' }, { type: 'image', source: {} }], later + 1)].join('\n')), true);
   assert.deepEqual(live.pieces.filter((p) => p.kind === 'user'), []);
@@ -4700,33 +4700,39 @@ test('a message that the log has is never given back, also when the process prin
 });
 
 const IMAGE = { mediaType: 'image/png', data: 'iVBORw0KGgo=' };
-const IMAGE_BLOCK = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: IMAGE.data } };
+const OTHER_IMAGE = { mediaType: 'image/png', data: 'iVBORw0KGgoB' };
+const blocksOf = (...images) => images.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mediaType, data: i.data } }));
 /** The log's record of a prompt that is an image alone, logged now. */
-const imageRecord = (extra = {}, content = [IMAGE_BLOCK]) =>
+const imageRecord = (extra = {}, content = blocksOf(IMAGE)) =>
   JSON.stringify({ type: 'user', message: { role: 'user', content }, uuid: 'u-1', timestamp: new Date().toISOString(), ...extra });
-const queuedImage = (prompt = [IMAGE_BLOCK]) =>
-  JSON.stringify({ type: 'attachment', attachment: { type: 'queued_command', prompt, source_uuid: 'u-1', commandMode: 'prompt' }, uuid: 'a-1', timestamp: new Date().toISOString() });
-/** A chat whose images given back are counted, and the texts of the messages they went with. */
+const queuedImage = (prompt = blocksOf(IMAGE), uuid = 'u-1') =>
+  JSON.stringify({ type: 'attachment', attachment: { type: 'queued_command', prompt, source_uuid: uuid, commandMode: 'prompt' }, uuid: 'a-1', timestamp: new Date().toISOString() });
+/** A chat whose images given back are kept, and the texts of the messages they went with. */
 function imageChat(overrides) {
   const back = [];
-  return { ...makeChat({ onUnsent: (texts, images) => back.push({ texts, images: images.length }), ...overrides }), back };
+  return { ...makeChat({ onUnsent: (texts, images) => back.push({ texts, images }), ...overrides }), back };
 }
 
 test('an image sent with no text is not given back when the log has its record, and is when the log has none', async () => {
   const has = {
     'its prompt': () => imageRecord(),
-    'its prompt, sent with an open file': () => imageRecord({}, [{ type: 'text', text: '<ide_opened_file>The user opened the file /work/demo/a.ts in the IDE.</ide_opened_file>' }, IMAGE_BLOCK]),
+    'its prompt, sent with an open file': () => imageRecord({}, [{ type: 'text', text: '<ide_opened_file>The user opened the file /work/demo/a.ts in the IDE.</ide_opened_file>' }, ...blocksOf(IMAGE)]),
     'its queued command': () => queuedImage(),
+    "its prompt after another image's": () => [imageRecord({ uuid: 'u-0' }, blocksOf(OTHER_IMAGE)), imageRecord()].join('\n'),
   };
   const lacks = {
     nothing: () => '',
-    'an image with a text': () => imageRecord({}, [{ type: 'text', text: 'look' }, IMAGE_BLOCK]),
+    "another image's prompt": () => imageRecord({}, blocksOf(OTHER_IMAGE)),
+    "another image's queued command": () => queuedImage(blocksOf(OTHER_IMAGE)),
+    'a prompt with one image more': () => imageRecord({}, blocksOf(IMAGE, OTHER_IMAGE)),
+    'a prompt whose image is not in the record': () => imageRecord({}, [{ type: 'image', source: { type: 'file', file_id: 'f-1' } }]),
+    'an image with a text': () => imageRecord({}, [{ type: 'text', text: 'look' }, ...blocksOf(IMAGE)]),
     'a prompt with neither': () => imageRecord({}, []),
     'a queued command with neither': () => queuedImage([]),
-    'an image from before it was sent': (sentAt) => imageRecord({ timestamp: new Date(sentAt - 1).toISOString() }),
+    'the same image from before it was sent': (sentAt) => imageRecord({ timestamp: new Date(sentAt - 1).toISOString() }),
     "Claude Code's own message": () => imageRecord({ origin: { kind: 'peer' } }),
     'a note of Claude Code': () => imageRecord({ isMeta: true }),
-    "a tool's result": () => imageRecord({}, [{ type: 'tool_result', tool_use_id: 'toolu_1', content: [IMAGE_BLOCK] }, IMAGE_BLOCK]),
+    "a tool's result": () => imageRecord({}, [{ type: 'tool_result', tool_use_id: 'toolu_1', content: blocksOf(IMAGE) }, ...blocksOf(IMAGE)]),
   };
   for (const [records, comesBack] of [[has, false], [lacks, true]]) {
     for (const [what, record] of Object.entries(records)) {
@@ -4742,7 +4748,7 @@ test('an image sent with no text is not given back when the log has its record, 
           child.say(...lines);
           await end(chat, child);
           child.emit('exit', 1, null);
-          assert.deepEqual(back, comesBack ? [{ texts: [''], images: 1 }] : [], name);
+          assert.deepEqual(back, comesBack ? [{ texts: [''], images: [IMAGE] }] : [], name);
           chat.live.forget(log);
           assert.equal(chat.live.pieces.filter((p) => p.kind === 'user').length, 0, `${name}: in the box or in the log, never in the chat as well`);
         }
@@ -4751,36 +4757,117 @@ test('an image sent with no text is not given back when the log has its record, 
   }
 });
 
+test('images sent with no text are known by all of them, in their order', async () => {
+  for (const [logged, comesBack] of [[[IMAGE, OTHER_IMAGE], false], [[OTHER_IMAGE, IMAGE], true], [[IMAGE], true], [[OTHER_IMAGE], true]]) {
+    let log = '';
+    const { chat, spawns, back } = imageChat({ readLog: () => log });
+    chat.send('', [IMAGE, OTHER_IMAGE]);
+    await tick();
+    log = imageRecord({}, blocksOf(...logged));
+    spawns[0].child.emit('exit', 1, null);
+    assert.deepEqual(back, comesBack ? [{ texts: [''], images: [IMAGE, OTHER_IMAGE] }] : []);
+  }
+});
+
 test('one record of an image alone never counts for two messages', async () => {
   const own = (uuid) => imageRecord({ uuid });
-  // The first ran and its replay named its record. The log's tail may no longer reach that one.
-  for (const [log, comesBack] of [[() => own('u-1'), true], [() => [own('u-1'), own('u-2')].join('\n'), false], [() => own('u-2'), false]]) {
+  // The first ran, and its replay named its record. The same image, sent again, has one of its own or has not.
+  for (const [log, comesBack] of [[() => own('u-1'), true], [() => [own('u-1'), own('u-2')].join('\n'), false]]) {
     let text = '';
     const { chat, spawns, back } = imageChat({ readLog: () => text });
     chat.send('', [IMAGE]);
     await tick();
     const { child } = spawns[0];
-    child.say(turnInit(), replayed([IMAGE_BLOCK], 'u-1'), result());
-    chat.send('', [IMAGE, IMAGE]);
+    child.say(turnInit(), replayed(blocksOf(IMAGE), 'u-1'), result());
+    chat.send('', [IMAGE]);
     await tick();
     assert.equal(child.users().length, 2);
     text = log();
     await chat.stopNow();
-    assert.deepEqual(back, comesBack ? [{ texts: [''], images: 2 }] : []);
+    assert.deepEqual(back, comesBack ? [{ texts: [''], images: [IMAGE] }] : []);
   }
   // Neither has a replay, and the second was sent with Send now: the one record is the first's.
-  for (const [log, comesBack] of [[() => own('u-1'), true], [() => [own('u-1'), queuedImage().replace('u-1', 'u-2')].join('\n'), false]]) {
+  for (const [log, comesBack] of [[() => own('u-1'), true], [() => [own('u-1'), queuedImage(undefined, 'u-2')].join('\n'), false]]) {
     let text = '';
     const { chat, spawns, back } = imageChat({ readLog: () => text });
     chat.send('', [IMAGE]);
-    chat.send('', [IMAGE, IMAGE]);
+    chat.send('', [IMAGE]);
     await tick();
     chat.sendNow(chat.live.pieces.find((p) => p.kind === 'user' && p.queued).id);
     assert.equal(spawns[0].child.users().length, 2);
     text = log();
     spawns[0].child.emit('exit', 1, null);
-    assert.deepEqual(back, comesBack ? [{ texts: [''], images: 2 }] : []);
+    assert.deepEqual(back, comesBack ? [{ texts: [''], images: [IMAGE] }] : []);
   }
+});
+
+test('of two images sent with no text, the one that never ran comes back, whichever the log has', async (t) => {
+  // The second was sent with Send now, and neither has a replay.
+  for (const [record, lost] of [
+    [() => imageRecord(), OTHER_IMAGE],
+    [() => imageRecord({}, blocksOf(OTHER_IMAGE)), IMAGE],
+    [() => queuedImage(blocksOf(OTHER_IMAGE)), IMAGE],
+  ]) {
+    let log = '';
+    const { chat, spawns, back } = imageChat({ readLog: () => log });
+    chat.send('', [IMAGE]);
+    chat.send('', [OTHER_IMAGE]);
+    await tick();
+    chat.sendNow(chat.live.pieces.find((p) => p.kind === 'user' && p.queued).id);
+    log = record();
+    spawns[0].child.emit('exit', 1, null);
+    assert.deepEqual(back, [{ texts: [''], images: [lost] }]);
+  }
+
+  // The first one's replay named a uuid the log lacks (SA-195), and its record came after the second was sent, also when
+  // that is the same image.
+  let log = '';
+  for (const second of [OTHER_IMAGE, IMAGE]) {
+    log = '';
+    const { chat, spawns, back } = imageChat({ readLog: () => log });
+    chat.send('', [IMAGE]);
+    await tick();
+    spawns[0].child.say(turnInit(), replayed(blocksOf(IMAGE), 'u-elsewhere'));
+    chat.send('', [second]);
+    chat.sendNow(chat.live.pieces.find((p) => p.kind === 'user' && p.queued).id);
+    log = imageRecord();
+    spawns[0].child.emit('exit', 1, null);
+    assert.deepEqual(back, [{ texts: [''], images: [second] }]);
+  }
+
+  // The first was sent with Send now and taken as answered after the wait, and is logged only after the second was sent.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  log = '';
+  const settled = imageChat({ readLog: () => log, earlyTurnWaitMs: 20 });
+  settled.chat.send('one');
+  await tick();
+  const { child } = settled.spawns[0];
+  child.say(turnInit(), replayed('one', 'u-0'));
+  settled.chat.send('', [IMAGE]);
+  settled.chat.sendNow(settled.chat.live.pieces.find((p) => p.kind === 'user' && p.queued).id);
+  child.say(result());
+  t.mock.timers.tick(20);
+  await tick();
+  assert.equal(settled.chat.status.busy, false, 'taken as answered');
+  settled.chat.send('', [OTHER_IMAGE]);
+  await tick();
+  assert.equal(child.users().length, 3);
+  log = imageRecord();
+  child.emit('exit', 1, null);
+  assert.deepEqual(settled.back, [{ texts: [''], images: [OTHER_IMAGE] }]);
+});
+
+test('an image that Claude Code scaled down is known by its replay', () => {
+  const live = new LiveChat();
+  live.addUser('', false, [IMAGE]);
+  const scaled = blocksOf({ mediaType: 'image/jpeg', data: '/9j/4AAQ' });
+  // The log has the scaled copy: before the replay nothing says that it is this message's.
+  live.forget(imageRecord({ uuid: 'u-log' }, scaled));
+  assert.equal(live.pieces.length, 1);
+  // The replay has it too, so the record is found also when the uuid it names is not the log's (SA-195).
+  live.apply(replayed(scaled, 'u-elsewhere'));
+  live.forget(imageRecord({ uuid: 'u-log' }, scaled));
+  assert.deepEqual(live.pieces, []);
 });
 
 test('a message for a subagent that never began goes back to its run, never to the box', async () => {

@@ -217,8 +217,9 @@ run an `init` and a `result` with nothing between them followed.
   begun, it can be such a turn, with the message behind it: its replays tell, or the turn that has just ended. Where they
   don't, the log does: no record of the message means it never ran. For a message that starts with `/`, the log must also
   have the prompt of Claude Code's own turn, since `/context` is logged late. An image sent with no text is known by a
-  record that has an image and no text either, dated no earlier than the image was sent, and one record counts for one
-  message. That the log has no such record is not taken to say that the image never ran.
+  record with no text either and the same image data (all of the message's images, in their order), dated no earlier
+  than the image was sent, and one record counts for one message. That the log has no such record is not taken to say
+  that the image never ran.
 - When such a turn has a tool call, it can take in, at the tool result, a message sent the ordinary way. The log then
   has the message only as a `queued_command`, as for Send now (section 1). Its bubble goes at the first log read after
   its replay that has that record by its `source_uuid` (`inLog`, SA-534). It is never matched by text, since the record
@@ -227,10 +228,10 @@ run an `init` and a `result` with nothing between them followed.
   a bubble does not go by a `source_uuid`, since that record can be of a message from elsewhere, taken in while the
   chat's own still waits. It goes by a record's own `uuid`, or by a `user` record with its text, and the guess ends
   there. If the turn takes it in as well, it has no such record, and it stays on screen below its logged copy.
-- **A limit that stays:** a message from elsewhere (Remote Control, for example) with the same text as a waiting one
-  can't be told from the chat's own. If such a turn takes it in and it is replayed as the chat's are, its
-  `queued_command` drops the waiting bubble, which until SA-534 only a `user` record did. Whether a message from Remote
-  Control is replayed that way is unknown (section 10).
+- **A limit that stays:** a message from elsewhere (Remote Control, for example) with the same text as a waiting one, or
+  the same image and no text, can't be told from the chat's own. If such a turn takes it in and it is replayed as the
+  chat's are, its `queued_command` drops the waiting bubble, which until SA-534 only a `user` record did. Whether a
+  message from Remote Control is replayed that way is unknown (section 10).
 
 **A message behind such a turn (SA-533).** Probed on 2026-12-23 with Claude Code `2.1.357`, `haiku`, the chat's flags plus
 `--setting-sources project`, and a throwaway folder and sessions: two runs. Each had two `sleep 6` Bash calls with
@@ -273,13 +274,25 @@ apart for certain:
 | The exit is never reported, even after the kill | Gives it back, though the process may still run it |
 | A message sent with Send now, no replay, and no log to read | Gives it back: it may still have been waiting |
 
-A log that can be read does not always tell. In two cases a message whose `init` was not read comes back though the
-log has it:
+A log that can be read does not always tell. In these cases a message comes back **though the log has it**. One sent the
+ordinary way does so only when no `init` was read since it was sent, or the last one was of a turn of Claude Code's own.
+One sent with Send now also does after its own `init`, until a replay names it:
 
 - **The record is beyond the end of the log that is read,** at most 4 MiB (`src/logTail.ts`). A message can carry 25 MB of
   images, and one line longer than 4 MiB is enough: the log then counts as one that can't be read.
-- **An image sent with no text ran as one turn with a message that has text.** Their one record has that text, and
-  nothing in it says that the image was a message of its own.
+- **An image sent with no text was scaled down by Claude Code** (section 12). The record then has other image data than
+  the message. As far as is known, a small one is logged as it was sent.
+- **An image sent with no text ran as one turn with other messages.** Their one record has all their blocks, and nothing
+  in it says that the image was a message of its own. Beside a message with text, the image comes back. Of two images
+  alone, both do.
+- **An image sent with no text, or a message that starts with `/`, was sent twice, and the first time the process died
+  after its `init`.** The first one's bubble is still there until the next log read, and takes the second one's record.
+
+In the third case, reading the replay does not help one sent with Send now, since it names only the message with text, or
+only the first of the images. That one comes back though its `init` and its replay were read.
+
+The rule goes this way on purpose: a message in both places can be seen and deleted, and one in neither is lost.
+Until it compared the image data, any image alone in the log could keep one that never ran out of the box.
 
 A UserPromptSubmit hook runs before `init`. When the process dies between the two, the message comes back though the
 user's hook has run.
@@ -304,7 +317,7 @@ from the start of the process.
 - **A turn that was stopped left a replay and a record,** all three times.
 - **At the `init` the file had the prompt's record in one run of six,** the last one.
 
-The other cases of this part, an image sent with no text among them, were run only with a fake process.
+The other cases of this part, all those of an image sent with no text among them, were run only with a fake process.
 
 ## 1b. A message for a running subagent, and stopping one (SA-279, SA-280)
 
@@ -1690,6 +1703,12 @@ the text where the image went (seen in existing logs; only their shape was read)
 **A large image is scaled down by Claude Code, not refused.** A 3000x2500 PNG of 6.4 MB (noise, so it would not
 compress) was answered correctly at $0.0026. Claude Code re-encoded it before sending: the replay and the log both have
 `"media_type":"image/jpeg"` and about 470 KB of image. So the log keeps the scaled copy, not the original.
+
+**An ordinary one is not re-encoded, as far as the logs show.** The small PNGs of the probes here and in section 1 were
+logged as sent. Of 53 images in the prompts of one machine's logs (2026-12-29, only media types and sizes read), 49 are
+PNG, of 2 to 346 KB and up to 2,145 pixels on the longer side. The other 4 are JPEG of 217 to 471 KB, with 1,999 to 2,408
+pixels. Whether each was sent that way can't be told from the log. The size at which Claude Code starts to scale wasn't
+measured, and has changed between its versions.
 
 ### What the chat does with this
 

@@ -1004,6 +1004,8 @@ export type LivePiece =
       id: number;
       text: string;
       images?: number;
+      /** Sent with no text: the base64 of its images, the message's own strings, which its log record is known by (claimLogged). */
+      pictures?: readonly string[];
       /** The chip label of the editor context sent with it (SA-345). */
       context?: string;
       uuid?: string;
@@ -1294,9 +1296,16 @@ function promptText(content: unknown): string {
   return Array.isArray(rest) ? rest.map((b) => obj(b)).map((b) => (b?.type === 'text' ? str(b.text) ?? '' : '')).join('') : '';
 }
 
-/** Whether a user message carries an image: with no text, that is all there is to know its record by. */
-function hasImage(content: unknown): boolean {
-  return Array.isArray(content) && content.some((b) => obj(b)?.type === 'image');
+/** The base64 of a user message's images, in order, when it has no text: that is what its record is known by. */
+function picturesAlone(content: unknown): string[] | undefined {
+  const images = Array.isArray(content) ? content.map(obj).filter((b) => b?.type === 'image') : [];
+  return images.length && !promptText(content).trim() ? images.map((b) => str(obj(b?.source)?.data) ?? '') : undefined;
+}
+
+/** Whether a record is of a message with this text or, when it is of images alone, with the same ones in the same order. */
+function sameMessage(record: { text: string; pictures?: readonly string[] }, m: { text: string; pictures?: readonly string[] }): boolean {
+  const { pictures } = record;
+  return pictures ? pictures.length === m.pictures?.length && pictures.every((data, i) => data === m.pictures![i]) : record.text === m.text.trim();
 }
 
 type UserPiece = Extract<LivePiece, { kind: 'user' }>;
@@ -1308,8 +1317,8 @@ type UserPiece = Extract<LivePiece, { kind: 'user' }>;
 export type LogReader = (since: number) => string | undefined;
 
 /**
- * The earliest a record of this message can be dated. An image sent with no text gets no slack: any image alone looks
- * like its record, and one from just before would keep it out of the box though it never ran.
+ * The earliest a record of this message can be dated. An image sent with no text gets no slack: the same image from just
+ * before would keep it out of the box though it never ran.
  */
 function claimFrom(m: { text: string; at: number }): number {
   return m.text.trim() ? m.at - CLAIM_SLACK_MS : m.at;
@@ -1320,6 +1329,7 @@ interface SentMessage {
   order: number;
   at: number;
   text: string;
+  pictures?: readonly string[];
   early?: boolean;
   /** Its content is a list of blocks (images, editor context), so its text may have no line break after it when joined. */
   blocks?: boolean;
@@ -1561,7 +1571,7 @@ export class LiveChat {
     return denyLine(card.requestId, message);
   }
 
-  addUser(text: string, queued: boolean, images = 0, context?: string): void {
+  addUser(text: string, queued: boolean, images: readonly ChatImage[] = [], context?: string): void {
     // A new turn clears errors and notes from earlier ones; one queued behind a running turn leaves that turn's alone.
     if (!queued) {
       // A SessionStart row stays while its bubble does (startHook).
@@ -1571,7 +1581,8 @@ export class LiveChat {
       );
     }
     const id = this.nextId++;
-    this.pieces.push({ kind: 'user', id, text, images: images || undefined, context: context || undefined, queued: queued || undefined, ...(queued ? {} : this.nowSent()) });
+    const pictures = images.length && !text.trim() ? images.map((i) => i.data) : undefined;
+    this.pieces.push({ kind: 'user', id, text, images: images.length || undefined, pictures, context: context || undefined, queued: queued || undefined, ...(queued ? {} : this.nowSent()) });
     if (!queued) {
       this.lastSent = id;
     }
@@ -1684,7 +1695,7 @@ export class LiveChat {
   private sent(): SentMessage[] {
     const bubbles = this.pieces.flatMap((p): SentMessage[] =>
       p.kind === 'user' && !p.uuid && !p.queued
-        ? [{ order: p.order ?? 0, at: p.sentAt ?? 0, text: p.text.trim(), early: p.early, blocks: !!p.images || !!p.context, bubble: p }]
+        ? [{ order: p.order ?? 0, at: p.sentAt ?? 0, text: p.text.trim(), pictures: p.pictures, early: p.early, blocks: !!p.images || !!p.context, bubble: p }]
         : [],
     );
     return [...this.settled, ...bubbles].sort((a, b) => a.order - b.order);
@@ -2080,6 +2091,8 @@ export class LiveChat {
         if (echo && echo !== p.text.trim()) {
           p.echo = echo;
         }
+        // As Claude Code logs them: a large image is scaled down (doc section 12).
+        p.pictures &&= picturesAlone(obj(ev.message)?.content) ?? p.pictures;
       }
       return bubbles.length > 0;
     }
@@ -2435,8 +2448,10 @@ export class LiveChat {
    * One record can be of several messages that ran as one turn (joinedAs): all of them take its uuid (SA-529). A skill or
    * command with no replay yet is matched by its tags (commandAs), as its replay is.
    *
-   * An image sent with no text is matched by a record that has an image and no text either, dated no earlier than it was
-   * sent (claimFrom) and not of a message Claude Code put in itself. Each such record is of one message, the first sent.
+   * An image sent with no text is matched by a record with no text either and the same image data, all of its images in
+   * the same order (sameMessage), dated no earlier than it was sent (claimFrom) and not of a message Claude Code put in
+   * itself. Each such record is of one message, the first sent. One that Claude Code scaled down has other data in the
+   * log, so only its replay names its record (user).
    *
    * `decide`: whether this message ran hangs on this read (lookUp), so it goes through all of `logText`, a part of the
    * log that is short enough. A queued command that no message sent with Send now claims can then be this one's.
@@ -2465,7 +2480,7 @@ export class LiveChat {
     }
     // `queued`: a queued command, a message that a running turn took in: one sent with Send now (SA-136), or `decide`. It
     // has no user record (doc section 1). Its uuid is the replay's, `source_uuid`, so that replay names no other bubble.
-    const records: { uuid: string; text: string; at: number; queued?: boolean }[] = [];
+    const records: { uuid: string; text: string; pictures?: string[]; at: number; queued?: boolean }[] = [];
     let end = logText.length;
     for (let n = 0; end > 0 && (decide || n < CLAIM_MAX_LINES); n++) {
       const start = logText.lastIndexOf('\n', end - 1) + 1;
@@ -2495,8 +2510,9 @@ export class LiveChat {
       if (a && a.type === 'queued_command' && a.commandMode === 'prompt' && a.isMeta !== true && rec?.isMeta !== true && (a.origin == null || obj(a.origin)?.kind === 'human')) {
         const uuid = str(a.source_uuid) ?? str(rec?.uuid);
         const text = promptText(a.prompt).trim();
-        if (uuid && !taken.has(uuid) && (text || hasImage(a.prompt))) {
-          records.unshift({ uuid, text, at, queued: true });
+        const pictures = picturesAlone(a.prompt);
+        if (uuid && !taken.has(uuid) && (text || pictures)) {
+          records.unshift({ uuid, text, pictures, at, queued: true });
         }
         continue;
       }
@@ -2509,21 +2525,21 @@ export class LiveChat {
         continue;
       }
       const text = promptText(content).trim();
-      if (text || (hasImage(content) && ownReplay(rec))) {
-        records.unshift({ uuid, text, at });
+      const pictures = picturesAlone(content);
+      if (text || (pictures && ownReplay(rec))) {
+        records.unshift({ uuid, text, pictures, at });
       }
     }
     // Replayed ones whose uuid the log lacks. Messages that ran as one turn have one replay, so they take one record.
     const recordOf = new Map<string, string>();
     for (const p of waiting) {
-      // An image alone would take any later one's record, and that can be the one `decide` hangs on.
-      if (!p.uuid || (decide && !p.text.trim())) {
+      if (!p.uuid) {
         continue;
       }
       const replayed = p.uuid;
       const record =
         recordOf.get(replayed) ??
-        records.find((x) => !taken.has(x.uuid) && !x.queued && (x.text === p.text.trim() || x.text === p.echo) && x.at >= p.sentAt! - CLAIM_SLACK_MS)?.uuid;
+        records.find((x) => !taken.has(x.uuid) && !x.queued && (sameMessage(x, p) || x.text === p.echo) && x.at >= claimFrom({ text: p.text, at: p.sentAt! }))?.uuid;
       if (record) {
         recordOf.set(replayed, record);
         // Its replay's uuid stays known, so a later event naming it lands on no other bubble.
@@ -2543,12 +2559,13 @@ export class LiveChat {
         // The bubbles shown first: one taken as answered may have no record at all, and must not take a bubble's.
         const bubbles = sent.filter((m) => m.bubble);
         const command = commandAs(r.text, bubbles);
-        const shown = command ? [command] : joinedAs(r.text, bubbles);
-        const named = shown.length ? shown : joinedAs(r.text, sent);
+        const ranAs = (of: SentMessage[]) => (r.pictures ? of.filter((m) => sameMessage(r, m)).slice(0, 1) : joinedAs(r.text, of));
+        const shown = command ? [command] : ranAs(bubbles);
+        const named = shown.length ? shown : ranAs(sent);
         this.nameSent(named, r.uuid);
         if (r.queued && named.length) {
           this.takenIn.add(r.uuid);
-        } else if (r.queued && decide && !decide.uuid && r.at >= claimFrom({ text: decide.text, at: decide.sentAt! }) && r.text === decide.text.trim()) {
+        } else if (r.queued && decide && !decide.uuid && r.at >= claimFrom({ text: decide.text, at: decide.sentAt! }) && sameMessage(r, decide)) {
           // From here on it goes by the rules of one sent with Send now that a turn took in.
           decide.uuid = r.uuid;
           decide.early = true;
@@ -3394,7 +3411,7 @@ export class ClaudeChat implements SessionChat {
       return;
     }
     const withContext = context?.blocks.length ? context : undefined;
-    this.live.addUser(text, this.busy || this.queue.length > 0 || !!this.closing, images.length, withContext?.label);
+    this.live.addUser(text, this.busy || this.queue.length > 0 || !!this.closing, images, withContext?.label);
     this.queue.push({ text, ...(images.length ? { images } : {}), ...(withContext ? { context: withContext.blocks, contextLabel: withContext.label } : {}) });
     this.opts.onChange();
     void this.pump();
@@ -3410,7 +3427,7 @@ export class ClaudeChat implements SessionChat {
       return;
     }
     const prompt = relayPrompt(agentId, name, text);
-    this.live.addUser(prompt, this.busy || this.queue.length > 0 || !!this.closing, 0);
+    this.live.addUser(prompt, this.busy || this.queue.length > 0 || !!this.closing);
     this.queue.push({ text: prompt, composed: true, relay: { agentId, text } });
     this.opts.log(`A message for subagent ${agentId} goes through the main session (${prompt.length} characters).`);
     this.opts.onChange();
