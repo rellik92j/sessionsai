@@ -2288,7 +2288,8 @@ function timelineScenarios() {
     },
     {
       // A new width wraps the text anew and folds comments. The line being read stays where it is in the window: made
-      // narrow and wide again, twice, with the tab hidden and shown, and when the width changes while it is hidden.
+      // narrow and wide again, twice, by Ctrl+B, with the tab hidden and shown, and when the width changes while it is
+      // hidden, with a HANDOFF pinned above it meanwhile too.
       name: 'vault-item-new-width',
       prompt: 'E2E vault item new width',
       async run(ctx) {
@@ -2299,7 +2300,7 @@ function timelineScenarios() {
             const wide = (name, n) => Array.from({ length: n }, (_, i) => `${name}, line ${i}, ${'with some more words to wrap '.repeat(6)}`).join('\n\n');
             // The short ones are folded only in a narrow panel.
             await addThread(ctx, key, [3, 3, 16, 3].map((n, i) => [i % 2 ? 'reviewer' : 'orchestrator', `2026-11-03T12:${i}0:00.000Z`, wide(`Comment ${i}`, n)]));
-            const comments = () => waitFor('the four comments', async () => (await frame.$$('.comment')).length === 4, 15_000);
+            const comments = (n = 4) => waitFor(`the ${n} comments`, async () => (await frame.$$('.comment')).length === n, 15_000);
             await comments();
             const folds = (want) => waitFor(`the folded comments to be ${want}`, async () => (await frame.$$eval('.comment', (els) => els.map((e) => !!e.querySelector('.folded')).join())) === want, 5_000);
             await setPanelWidth(ctx, frame, 920);
@@ -2328,13 +2329,26 @@ function timelineScenarios() {
               await stays(`made wide${time}`);
             }
 
-            /** Hides the tab, gives the panel a width, and shows the tab. */
-            const hidden = async (width) => {
+            // The side bar hidden and shown from the panel: a key right before the new width that is not scrolling.
+            await setPanelWidth(ctx, frame, 480);
+            for (const what of ['', ' again']) {
+              const was = await frame.evaluate(() => innerWidth);
+              await ctx.page.keyboard.press('Control+b');
+              await waitFor('Ctrl+B to change the width of the panel', async () => Math.abs((await frame.evaluate(() => innerWidth)) - was) > 100, 5_000);
+              await stays(`Ctrl+B pressed${what}`);
+            }
+            await setPanelWidth(ctx, frame, 920);
+            await stays('made wide after Ctrl+B');
+
+            /** Hides the tab, runs `meanwhile`, gives the panel a width, and shows the tab, with `n` comments. */
+            const hidden = async (width, n = 4, meanwhile = () => undefined) => {
               await openItemFromPalette(ctx, 'DEMO-1');
-              await setPanelWidth(ctx, await itemPanel(ctx, 'DEMO-1'), width);
+              const other = await itemPanel(ctx, 'DEMO-1');
+              await meanwhile();
+              await setPanelWidth(ctx, other, width);
               await tabs(ctx, key).first().click();
               frame = await itemPanel(ctx, key);
-              await comments();
+              await comments(n);
             };
             await hidden(480);
             await stays('made narrow while hidden');
@@ -2342,6 +2356,12 @@ function timelineScenarios() {
             await stays('hidden and shown at one width');
             await hidden(920);
             await stays('made wide while hidden');
+            await hidden(480, 5, async () => {
+              await withOutsideWriter(ctx.s, (svc) => svc.addComment(key, `HANDOFF\n${wide('Pinned', 7)}`, 'ext-worker@e2e-branch'));
+              await settle(1_000);
+            });
+            assert(await frame.$('.pinned'), 'the HANDOFF is not pinned');
+            await stays('made narrow while hidden, with a HANDOFF pinned above');
           });
         } finally {
           await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);

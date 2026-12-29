@@ -502,27 +502,32 @@
   /** What starts a line of its own: the titles, the paragraphs, and the rows of the lists. */
   const lines = () => [...app.querySelectorAll('.head, .pinned, .sec-top, .comment, .md > *, .ProseMirror > *, .sec-body > :not(.md, .thread), .commit')];
 
+  /** Where in `all` a block starts. */
+  const startOf = (all, block) => all.findIndex((e) => e.contains(block) || block.contains(e));
+
   /**
-   * The first line that starts in the window, for a new width, which wraps the text anew: as { i, text, top }. Its block
-   * won't do then, as what is above it in the block gets longer or shorter. Null when none starts there.
+   * The first line that starts in the window, for a new width, which wraps the text anew: as { i, text, top }, `i` counted
+   * from its block, since a HANDOFF pinned above adds lines there. The block won't do then, as what is above the line in
+   * it gets longer or shorter. Null when none starts there.
    */
   function readingLine() {
     const all = lines();
     // From the block at the top on, as measuring all of a long item takes too long for each scroll.
     const block = app.querySelector(place.sel);
-    const from = all.findIndex((e) => e.contains(block) || block.contains(e));
+    const from = startOf(all, block);
     // An editor being typed in is held by a line of its own. A pixel is what going back to a line can be off by.
     const i = all.findIndex((e, n) => n >= from && (!place.typing || block.contains(e)) && !e.matches('.under-fold') && e.getBoundingClientRect().top >= -1);
     const top = all[i]?.getBoundingClientRect().top;
-    return top < innerHeight ? { i, text: all[i].textContent.slice(0, 40), top } : null;
+    return top < innerHeight ? { i: i - from, text: all[i].textContent.slice(0, 40), top } : null;
   }
 
   /** Scrolls so that `was` is where it was in the window, or to `y` when it is null or gone. */
   function goBack(was, y) {
     let to = was;
     let e = was && app.querySelector(was.sel);
-    if (was?.line && was.width !== innerWidth) {
-      const line = lines()[was.line.i];
+    if (e && was.line && was.width !== innerWidth) {
+      const all = lines();
+      const line = all[startOf(all, e) + was.line.i];
       // Not one that is another now, or that a fold hides.
       if (line?.textContent.startsWith(was.line.text) && !line.matches('.under-fold')) [e, to] = [line, was.line];
     }
@@ -554,7 +559,13 @@
   let width = innerWidth;
   let heldAt = null;
   let scrolledAt = -Infinity;
-  for (const type of ['wheel', 'keydown', 'touchmove']) window.addEventListener(type, () => (scrolledAt = performance.now()), { passive: true });
+  /** The keys that can scroll the page. Ctrl+B can't, but it hides the side bar, which is a new width right after it. */
+  const SCROLL_KEYS = /^(Ctrl\+(Home|End)|(Alt\+)?Arrow(Up|Down)|Page(Up|Down)|Home|End|Tab| )$/;
+  const scrolls = (e) =>
+    SCROLL_KEYS.test(`${e.ctrlKey ? 'Ctrl+' : ''}${e.altKey ? 'Alt+' : ''}${e.metaKey ? 'Cmd+' : ''}${e.key}`) && !(e.key === ' ' && e.target.matches('textarea, input, .ProseMirror'));
+  for (const type of ['wheel', 'keydown', 'touchmove']) {
+    window.addEventListener(type, (e) => { if (type !== 'keydown' || scrolls(e)) scrolledAt = performance.now(); }, { passive: true });
+  }
   // A new width moves the text with no redraw. What was noted before it stays noted until the reader scrolls, so that
   // nothing is lost by dragging the edge back and forth. After `refold`, whose observer is told first.
   new ResizeObserver(() => {
@@ -564,6 +575,8 @@
     // Their scrolling goes on, wherever the browser has it.
     if (performance.now() - scrolledAt < 300) return notePlace();
     goBack(place, scroll);
+    // Not the reader's scrolling, for `restorePlace`, unless they had scrolled before it.
+    if (scrollBack && [scroll, heldAt].includes(scrollBack.at)) scrollBack.at = window.scrollY;
     heldAt = window.scrollY;
   }).observe(app);
 
