@@ -293,7 +293,7 @@ From top to bottom, the panel shows:
 - **Children** and **Linked from**: the item's subtasks, and other items that link to it.
 - **Links**, each with its kind, such as **Web**, **File** or **Item**.
 - **Sessions**: [the sessions that worked on the item](#sessions-and-items), and **Attachments**.
-- **Comments**, oldest first, each with its author and time. Earlier HANDOFFs are marked **HANDOFF (earlier)**.
+- **Comments**, oldest first, as [a timeline](#the-comments-timeline).
 - **History**, closed until you click its title: [what changed, and when](#an-items-history).
 
 Click any related item to open its panel. Click a section's title to collapse it. Links open this way:
@@ -304,6 +304,16 @@ Click any related item to open its panel. Click a section's title to collapse it
 - A note is shown as text. An Outlook link shows its id with a copy button.
 
 The panel follows the item as agents write to it. If the item is deleted or moved to another project, the panel says it is no longer in the vault. The panel reads the vault only while its tab is showing.
+
+### The comments' timeline
+
+The comments run down a line, oldest first, with a divider before each new day. Each one opens with who wrote it and what it is, such as **reviewer asked for changes**, and its time. Hover over the time for the full date.
+
+- **Who:** each role has its own mark: the orchestrator, the reviewer, the release manager, workers and the user. Any other role shows its first letter on grey. The branch in a name such as `ext-worker@my-branch` is on a line of its own. When one role wrote from more than one branch, each branch gets a number on its mark.
+- **What:** a comment's first line decides. It can say that someone handed off, wrote a plan, approved the plan, asked for changes, reviewed it as ready, released it, or recorded what the user said. If the first line doesn't clearly say one of these, the comment says **commented**.
+- **HANDOFFs** have a tag. The latest one is framed, as well as pinned at the top of the panel. Earlier ones say **HANDOFF (earlier)**.
+
+The box for [your own comment](#editing-an-item) is at the end of the line.
 
 ### An item's history
 
