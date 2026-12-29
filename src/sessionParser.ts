@@ -2,7 +2,7 @@
 // No VS Code imports here so it can be unit-tested with plain Node.
 
 import { fileAccess, filePathOf, isCommitCommand, isShellTool, SkillCalls } from './tools';
-import { UsageCollector, UsageSummary } from './usage';
+import { RequestCost, UsageCollector, UsageSummary } from './usage';
 import { answerLoggedAsk, ASK_TOOL_NAME, LoggedAsk, loggedAsk } from './loggedQuestions';
 import { LoggedPlan, loggedPlan, PLAN_TOOL_NAME, settleLoggedPlan } from './loggedPlans';
 import { denialNote, isUserDenial } from './denyMessages';
@@ -113,6 +113,12 @@ export interface SessionInfo {
   searchText: string;
   /** Tokens, cost, context and cache state; undefined when the log records no API usage. */
   usage?: UsageSummary;
+  /** The requests in `usage`'s daily figures, so one that another session's log repeats is counted once (repeatedRequests.ts). */
+  requestCosts?: RequestCost[];
+  /** Claude Code only: the id of the session this one was forked from, when its log says so. */
+  forkedFrom?: string;
+  /** When its log file was made, ms since epoch, where the file system keeps that. */
+  fileCreated?: number;
   /** Files its tools wrote or edited, for the `file:` search filter (Claude Code and Copilot CLI). */
   changedFiles?: string[];
   /** Skills it invoked, for the `skill:` search filter (Claude Code and Copilot CLI). */
@@ -1111,6 +1117,12 @@ export function parseSession(
           info.agentName = r.agentName;
         }
         continue;
+      case 'derived-from':
+        // A fork's own record. Those it copied from the original still carry the original's id.
+        if (r.sessionId === id && Array.isArray(r.sessions)) {
+          info.forkedFrom ??= r.sessions.map((s: any) => (s?.via === 'fork' ? str(s.id) : undefined)).find((from: string | undefined) => from && from !== id);
+        }
+        continue;
       case 'agent-setting':
         if (typeof r.agentSetting === 'string' && r.agentSetting.trim()) {
           info.agent = r.agentSetting.trim();
@@ -1306,7 +1318,11 @@ export function parseSession(
     }
   }
   owner = undefined;
-  info.usage = usage.summary();
+  const requestCosts: RequestCost[] = [];
+  info.usage = usage.summary(requestCosts);
+  if (requestCosts.length) {
+    info.requestCosts = requestCosts;
+  }
   if (info.permissionMode === 'plan' && lastNonPlan) {
     info.modeBeforePlan = lastNonPlan;
   }

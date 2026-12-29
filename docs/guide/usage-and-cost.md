@@ -41,7 +41,7 @@ If Claude Code is billed through the Claude API rather than a Pro or Max plan, t
 
 To see it against a budget, set a monthly limit in `claudeSessions.apiSpendLimitUsd` (the line's **Set a monthly limit** link opens the setting). The line then shows a bar, the share of the limit used, and when the month starts again. The bar is coloured as the plan's are, and the top bar shows it as `mo 25%`. With no limit set, the line shows the amount alone. If you set a limit before Claude Code has said how you're billed, the line shows API spend straight away, unless a check has already found a Pro or Max login.
 
-Claude Code doesn't report an API login's actual spend or its Console spend limit, so the figure is summed from the Claude Code sessions on this computer only, and the line says "on this computer". Use on other computers, in other apps or straight through the API isn't counted. Set the limit to match your Console spend limit, or lower to leave room for that other use.
+Claude Code doesn't report an API login's actual spend or its Console spend limit, so the figure is summed from the Claude Code sessions on this computer only, and the line says "on this computer". Use on other computers, in other apps or straight through the API isn't counted. A request that a [forked session](#the-overview) repeats counts once. Set the limit to match your Console spend limit, or lower to leave room for that other use.
 
 #### Plans billed by usage: Usage spend
 
@@ -146,5 +146,7 @@ Click the dashboard button at the top of the sidebar, or run **SessionsAI: Open 
 The overview starts with the projects in your current workspace. Use the **Projects** menu to switch to **All projects** or tick the ones you want, or click a project's name in the table to show just that one. The page remembers your range, projects and color choice.
 
 Cost is counted on the day each request was made, so a session that ran over several days is split across them.
+
+**Forked sessions.** A fork (`claude --fork-session`) starts with a copy of the original's conversation, so its card and transcript show a cost that includes what it inherited. The Overview counts each request once, in the session that made it. The original keeps the shared part and the fork's row shows only what the fork added, so it can be lower than the fork's card. This holds when the original is in a project you aren't showing: its share isn't moved to the fork, so your projects always add up to **All projects**. If the original's log has been deleted, the shared part counts in the earliest fork that is left. **API spend** counts the same way. Prompts aren't split: a fork's count includes the ones it inherited.
 
 Copilot CLI sessions count at their [estimated cost](#copilot-cli-sessions), so the cost reads **Estimated cost** when only Copilot CLI sessions are shown and **Cost (Copilot estimated)** when they are shown with Claude Code sessions. Their models are listed under the names Copilot CLI uses, such as `claude-sonnet-4.5`, apart from Claude Code's. Hover the cost to see how each tool's sessions are priced. When VS Code Chat sessions are shown, the cost is labelled **VS Code Chat not counted**, because their logs record no token usage. The overview has its own [source chips](copilot-and-vscode-chat.md#source-chips).

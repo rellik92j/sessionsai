@@ -5,6 +5,7 @@
 // Code's own figure is used when it reports one. No VS Code imports here, so it can be unit-tested with plain Node.
 
 import type { StoredBilling } from './loginBilling';
+import { countedOnce } from './repeatedRequests';
 import { SessionInfo } from './sessionParser';
 import { utcMonthKey, utcMonthStart } from './usage';
 import { monthReset } from './usageLimits';
@@ -48,18 +49,20 @@ export interface SpendView {
  * The cost of every Claude Code session in `now`'s month, in UTC (each session's `usage.monthly`, which is by UTC
  * month): a session started last month counts only what it spent this month, split at the request. So for someone in
  * UTC-7 a request at 6 PM on the 31st counts in the next month, as the account's own figure does. Sessions of other
- * tools, which are not billed to the account, are left out. A session with no usage, and a figure that is not a finite
+ * tools, which are not billed to the account, are left out. A request that a fork's log repeats counts once, in the
+ * original (repeatedRequests.ts), so a fork that made none of its own this month is not one of the sessions. A session with no usage, and a figure that is not a finite
  * number, are skipped.
  */
 export function monthSpend(sessions: readonly SessionInfo[], now = Date.now()): { usd: number; sessions: number; from: number; resetsAt: number } {
   const month = utcMonthKey(now);
+  const once = countedOnce(sessions);
   let usd = 0;
   let count = 0;
   for (const s of sessions) {
     if (s.source !== 'claude') {
       continue;
     }
-    const c = s.usage?.monthly?.[month];
+    const c = (once.get(s) ?? s.usage)?.monthly?.[month];
     if (typeof c === 'number' && Number.isFinite(c) && c > 0) {
       usd += c;
       count++;
