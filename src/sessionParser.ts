@@ -1702,6 +1702,63 @@ export const startsTurn = (r: any): 'prompt' | 'other' | undefined => {
   return /^\s*<(task-notification|bash-input)>/.test(text) ? 'other' : undefined;
 };
 
+/**
+ * The turn each main-thread record belongs to, found through its `parentUuid`. Two Claude Code processes resuming the
+ * same session both append to its log, so one writer's reply can land after the other's next prompt, parented on the
+ * record it answers. Following the parent keeps that reply with its own prompt. The transcript and the handoff share
+ * this, so that both call the same prompt and reply the latest. A log is read in order: `goesOn` for each record, and
+ * `start` for one that opens a turn.
+ */
+export class TurnOwners<T> {
+  private readonly owners = new Map<string, T | undefined>();
+  /** The turn opened last: where records whose parent is unknown go. */
+  latest: T | undefined;
+
+  /** The turn of the record with this uuid; the latest one when it is unknown or has none. */
+  of(uuid: unknown): T | undefined {
+    return (typeof uuid === 'string' ? this.owners.get(uuid) : undefined) ?? this.latest;
+  }
+
+  /** Notes that a record belongs to a turn, for the records parented on it. */
+  set(r: any, turn: T | undefined): void {
+    if (typeof r.uuid === 'string') {
+      this.owners.set(r.uuid, turn);
+    }
+  }
+
+  /** The turn a record goes on with: its parent's. */
+  goesOn(r: any): T | undefined {
+    const owner = this.of(r.parentUuid);
+    this.set(r, owner);
+    return owner;
+  }
+
+  /** Opens a turn with a record. */
+  start(r: any, turn: T): void {
+    this.latest = turn;
+    this.set(r, turn);
+  }
+}
+
+/**
+ * Prompts queued mid-turn since the last typed prompt or command, so that a user record repeating one is not taken for
+ * another prompt. That record still starts a turn of its own. Shared by the transcript and the handoff.
+ */
+export class QueuedRepeats<T> {
+  private queued: { text: string; item: T }[] = [];
+
+  add(text: string, item: T): void {
+    this.queued.push({ text, item });
+  }
+
+  /** At a typed prompt (its text) or a command (undefined): the queued prompt it repeats, if any. None waits after it. */
+  next(text: string | undefined): T | undefined {
+    const repeated = this.queued.find((q) => q.text === text)?.item;
+    this.queued = [];
+    return repeated;
+  }
+}
+
 /** One stretch of the conversation a rewind took away: how many prompts it held, and whether anything in it shows. */
 interface RewoundGroup {
   prompts: number;
@@ -1972,14 +2029,8 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     synthetic?: TranscriptEntry;
   }
   const turns: Turn[] = [];
-  /** The latest prompt's turn: where records whose parent is unknown go. */
-  let turn: Turn | undefined;
-  /**
-   * The turn each record belongs to, by uuid, found through its `parentUuid`. Two Claude Code processes resuming the
-   * same session both append to its log, so one writer's reply can land after the other's next prompt, parented on
-   * the record it answers. Following the parent keeps that reply with its own prompt.
-   */
-  const owners = new Map<string, Turn | undefined>();
+  /** The turn each record belongs to. */
+  const owners = new TurnOwners<Turn>();
   /**
    * The prompt or command that started each main-log record's turn, by uuid (SA-418), found through its chainParent, so
    * a compact boundary inside the turn is crossed. Undefined when something else started it. Apart from `owners`, whose
@@ -1988,8 +2039,8 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
   const turnPrompts = new Map<string, string | undefined>();
   /** Rewound-away records at or after a cut prompt: their turn is not shown, so their cost goes to no shown prompt. */
   const cutTurns = new Set<string>();
-  /** Prompts queued mid-turn since the last typed prompt, so a user record repeating one shows once. */
-  let queuedEntries: TranscriptEntry[] = [];
+  /** The entries of prompts queued mid-turn, so a user record repeating one shows once. */
+  const queuedEntries = new QueuedRepeats<TranscriptEntry>();
   /** A slash command's entry, until the next user or assistant record says whether it loaded a skill. */
   let pendingCommand: { entry: TranscriptEntry; text: string } | undefined;
   /**
@@ -1997,7 +2048,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
    * shown for that turn (before the next prompt), so an answer from the other branch sits under its own question.
    */
   const place = (entry: TranscriptEntry, owner: Turn | undefined) => {
-    if (!owner || owner === turn) {
+    if (!owner || owner === owners.latest) {
       entries.push(entry);
       if (owner) {
         owner.tail = entry;
@@ -2115,7 +2166,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     const group = rewound && typeof r.uuid === 'string' ? rewound.get(r.uuid) : undefined;
     if (group) {
       const parentUuid = chainParent(r);
-      const parentOwner = (parentUuid ? owners.get(parentUuid) : undefined) ?? turn;
+      const parentOwner = owners.of(parentUuid);
       if (group.visible && !group.shown) {
         group.shown = true;
         place({ role: 'system', timestamp: r.timestamp, parts: [{ kind: 'text', text: rewoundText(group.prompts) }] }, parentOwner);
@@ -2126,7 +2177,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       if (kind === 'prompt' || kind === 'command' || (parentUuid && cutTurns.has(parentUuid))) {
         cutTurns.add(r.uuid);
       } else {
-        owners.set(r.uuid, parentOwner);
+        owners.set(r, parentOwner);
         if (r.type === 'assistant' && parentOwner) {
           parentOwner.usage.add(r, false);
           parentOwner.last = parseTime(r.timestamp) ?? parentOwner.last;
@@ -2134,10 +2185,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       }
       continue;
     }
-    const owner = (typeof r.parentUuid === 'string' ? owners.get(r.parentUuid) : undefined) ?? turn;
-    if (typeof r.uuid === 'string') {
-      owners.set(r.uuid, owner);
-    }
+    const owner = owners.goesOn(r);
     if (r.type === 'assistant' && owner) {
       owner.usage.add(r, false);
       owner.last = parseTime(r.timestamp) ?? owner.last;
@@ -2205,7 +2253,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       // A subagent's reply in between starts a new one, so the conversation reads main AI, subagent, main AI.
       let target: TranscriptEntry | undefined;
       const synthetic = r.message?.model === '<synthetic>';
-      if (!owner || owner === turn) {
+      if (!owner || owner === owners.latest) {
         target = entries[entries.length - 1];
         if (target?.role === 'assistant') {
           // The SessionStart hooks row placed at the prompt (SA-417) holds nothing of Claude's yet: this record is the
@@ -2344,7 +2392,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
           }
         }
         place(entry, owner);
-        queuedEntries.push(entry);
+        queuedEntries.add(queued.text, entry);
         continue;
       }
     }
@@ -2428,8 +2476,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     // The mode logged after a later prompt or command may be one the user picked since, not the plan's.
     approvedPlan = undefined;
     // A prompt already shown where it was queued mid-turn is not shown again, but it still starts the turn it opens.
-    const repeated = c.kind === 'prompt' ? queuedEntries.find((e) => e.parts[0]?.kind === 'text' && e.parts[0].text === c.text) : undefined;
-    queuedEntries = [];
+    const repeated = queuedEntries.next(c.kind === 'prompt' ? c.text : undefined);
     const parts: TranscriptPart[] = [{ kind: 'text', text: c.text }];
     // The images are not drawn: a placeholder says they were there, unless the text already says so.
     if (c.kind === 'prompt' && c.images && c.text !== imagesLabel(c.images) && !marksImages(c.text)) {
@@ -2469,11 +2516,9 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     if (images.length && !entry.images) {
       entry.images = images;
     }
-    turn = { entry, usage: new UsageCollector(), start: parseTime(r.timestamp), tail: entries[entries.length - 1] ?? entry };
+    const turn: Turn = { entry, usage: new UsageCollector(), start: parseTime(r.timestamp), tail: entries[entries.length - 1] ?? entry };
     turns.push(turn);
-    if (typeof r.uuid === 'string') {
-      owners.set(r.uuid, turn);
-    }
+    owners.start(r, turn);
     // The hooks of the start before this prompt open its reply, before Claude's first word is logged, so the row is
     // there as soon as the prompt is: the reply's records are merged into this entry as they come.
     if (startHooks?.hooks.length) {
