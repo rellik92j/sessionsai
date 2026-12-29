@@ -1,5 +1,5 @@
 import { execFile, type ChildProcess, type ExecFileException, type ExecFileOptions } from 'child_process';
-import { accessSync, constants, statSync } from 'fs';
+import { accessSync, constants, lstatSync, statSync } from 'fs';
 import * as path from 'path';
 
 /**
@@ -13,9 +13,8 @@ const inFull = (dir: string, windows: boolean) => (windows ? /^(?:[a-z]:[\\/]|[\
 
 /**
  * The folders the PATH `value` names in full, in order. Any other entry (empty, `.`, `tools`) names a different folder
- * for each folder a program works in, so it is left out. One named in full counts wherever it is, a session's folder
- * included: whoever put it there wants every program to look in it, and a Git installed for one user is in the home
- * folder, which can be a session's too.
+ * for each folder a program works in, so it is left out. One named in full counts wherever it is: a Git installed for one
+ * user is in the home folder.
  */
 export function pathFolders(value: string, windows = process.platform === 'win32'): string[] {
   // Windows takes quotes round an entry, which may then have a `;` in it.
@@ -23,7 +22,7 @@ export function pathFolders(value: string, windows = process.platform === 'win32
   return entries.filter((dir) => inFull(dir, windows));
 }
 
-/** Whether `file` is there to be started. Windows won't say what an app alias points to, but it starts. */
+/** Whether `file` is there to be started. */
 function canStart(file: string, windows: boolean): boolean {
   try {
     const found = statSync(file).isFile();
@@ -32,7 +31,16 @@ function canStart(file: string, windows: boolean): boolean {
     }
     return found;
   } catch (err) {
-    return windows && !/^(ENOENT|ENOTDIR)$/.test((err as NodeJS.ErrnoException).code ?? '');
+    if (!windows || /^(ENOENT|ENOTDIR)$/.test((err as NodeJS.ErrnoException).code ?? '')) {
+      return false;
+    }
+    // Windows won't say what an app alias points to, but the alias is there, and it starts. In a network folder that
+    // can't be reached there is nothing, and the next folder on the PATH is looked in.
+    try {
+      return !lstatSync(file).isDirectory();
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -90,9 +98,13 @@ export interface GitOptions extends ExecFileOptions {
 
 /**
  * Git in a repository of the user's, with GIT_SETTINGS. It takes no lock it can do without, so reading leaves the index as
- * it was. The vault's own calls use `runProgram`: its folder is there for SessionsAI to commit in.
+ * it was. The vault's own calls use `runProgram`: its folder is there for SessionsAI to commit in. `worktree add` gets none
+ * of this, since Git hands it all on to the repository's checkout hooks and filters, which are to run as they always do.
  */
 export function runGit(args: readonly string[], { localOnly, ...options }: GitOptions, done: Done): ChildProcess {
+  if (args[0] === 'worktree' && args[1] === 'add') {
+    return runProgram('git', args, options, done);
+  }
   const env = { ...(options.env ?? process.env), GIT_OPTIONAL_LOCKS: '0', ...(localOnly ? { GIT_NO_LAZY_FETCH: '1' } : {}) };
   return runProgram('git', args, { ...options, env }, done, GIT_SETTINGS);
 }

@@ -25,7 +25,7 @@ const WINDOWS = process.platform === 'win32';
 const TEMP = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'sessionsai-programs-'));
 test.after(() => fs.rmSync(TEMP, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
-// Claude Code sets this for the tests it runs, and VS Code doesn't.
+// Not set in VS Code.
 delete process.env.NoDefaultCurrentDirectoryInExePath;
 // A Git config of the tests' own.
 process.env.GIT_CONFIG_NOSYSTEM = '1';
@@ -109,6 +109,29 @@ test('a Windows app alias is a program too', (t) => {
   return withEnv({ PATH: apps }, () => assert.equal(programPath(alias.slice(0, -4)), path.join(apps, alias)));
 });
 
+test('a file Windows says little about counts if it is there', { skip: !WINDOWS && 'the errors are Windows ones' }, async (t) => {
+  // The errors are made up: what statSync says of an app alias, and of a file in a network folder that can't be reached.
+  const real = fs.statSync;
+  t.after(() => (fs.statSync = real));
+  const [dir, next] = [folder(), folder()];
+  fs.mkdirSync(path.join(dir, 'git.com'));
+  const later = path.join(next, 'git.exe');
+  fs.writeFileSync(later, '');
+  await withEnv({ PATH: [dir, next].join(';') }, () => {
+    for (const code of ['EACCES', 'UNKNOWN']) {
+      fs.statSync = (file, ...rest) => {
+        if (path.dirname(String(file)) === dir) throw Object.assign(new Error(code), { code });
+        return real(file, ...rest);
+      };
+      assert.equal(programPath('git'), later, code);
+      const alias = path.join(dir, 'git.exe');
+      fs.writeFileSync(alias, '');
+      assert.equal(programPath('git'), alias, code);
+      fs.rmSync(alias);
+    }
+  });
+});
+
 test('an error names the program and arguments that were asked for, as Node does for a plain name', async () => {
   await withEnv({ PATH: folder() }, async () => {
     const { err } = await run('git', ['show', 'abc']);
@@ -151,8 +174,7 @@ function ghIn(dir) {
 
 const SYSTEM = path.join(process.env.SystemRoot ?? '', 'System32');
 /**
- * Puts a git and a gh in `dir` that only print this computer's name, so an answer tells which program gave it. Checks that
- * they work, or the tests below would show nothing.
+ * Puts a git and a gh in `dir` that print this computer's name, and checks that they do.
  */
 function ownPrograms(dir) {
   for (const name of ['git.exe', 'git.com', 'gh.exe', 'gh.com']) fs.copyFileSync(path.join(SYSTEM, 'hostname.exe'), path.join(dir, name));
@@ -219,8 +241,45 @@ caller('gh', async () => {
   const bin = folder();
   fs.copyFileSync(path.join(SYSTEM, 'whoami.exe'), path.join(bin, 'gh.exe'));
   const dir = ownPrograms(folder());
-  await withEnv({ PATH: [bin, process.env.PATH].join(';') }, async () => assert.equal(await ghIn(dir), execFileSync(path.join(SYSTEM, 'whoami.exe'), { encoding: 'utf8' })));
+  const name = execFileSync(path.join(SYSTEM, 'whoami.exe'), { encoding: 'utf8' });
+  await withEnv({ PATH: [bin, process.env.PATH].join(';') }, async () => assert.equal(await ghIn(dir), name));
+  await withEnv({ PATH: [NO_SHARE, bin].join(';') }, async () => assert.equal(await ghIn(dir), name, 'after a share that is not there'));
 });
+
+/** A network folder that can't be reached. This computer answers for it, so at once. */
+const NO_SHARE = '\\\\localhost\\sessionsai-no-such-share\\bin';
+const afterNoShare = (body) => withEnv({ PATH: [NO_SHARE, process.env.PATH].join(';') }, body);
+
+caller('Git after a network folder that is not there', async () => {
+  assert.throws(() => fs.statSync(path.join(NO_SHARE, 'git.com')));
+  await afterNoShare(async () => {
+    assert.equal(programPath('git'), GIT);
+    assert.match((await own(repoWith(), ['log', '--format=%s'])).stdout, /^First\n$/);
+  });
+});
+
+const slashes = (p) => p.replace(/\\/g, '/');
+/**
+ * Gives `repo` a checkout hook that goes into a bare repository, and a filter for .md files. Each notes the settings Git
+ * hands it. Returns what gives the notes, and clears them.
+ */
+function checkoutHook(repo) {
+  const [bare, notes] = [folder(), path.join(TEMP, `notes${++made}`)];
+  git(TEMP, 'clone', '-q', '--bare', repo, bare);
+  const note = (who) => `echo "${who} $GIT_CONFIG_PARAMETERS $GIT_OPTIONAL_LOCKS $GIT_NO_LAZY_FETCH" >> '${slashes(notes)}'`;
+  const filter = path.join(TEMP, `filter${made}.sh`);
+  fs.writeFileSync(filter, `#!/bin/sh\n${note('filter')}\ncat\n`, { mode: 0o755 });
+  git(repo, 'config', 'filter.synthetic.smudge', `sh '${slashes(filter)}'`);
+  fs.mkdirSync(path.join(repo, '.git', 'info'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.git', 'info', 'attributes'), '*.md filter=synthetic\n');
+  fs.mkdirSync(path.join(repo, '.git', 'hooks'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.git', 'hooks', 'post-checkout'), `#!/bin/sh\nset -e\n${note('hook')}\ncd '${slashes(bare)}'\ngit rev-parse HEAD >> '${slashes(notes)}'\n`, { mode: 0o755 });
+  return () => {
+    const text = fs.readFileSync(notes, 'utf8');
+    fs.rmSync(notes);
+    return text;
+  };
+}
 
 /** A vault with a history and one item, DEMO-1, and programs of its own. */
 async function newVault(VaultService) {
@@ -243,16 +302,16 @@ async function newVault(VaultService) {
   return root;
 }
 
-caller("the vault views' edits and history", async () => {
-  await newVault(requireOnOwnRepo(path.join(EXT, BUNDLED_HOST_PATH)).VaultService);
-});
+const vaultViews = () => newVault(requireOnOwnRepo(path.join(EXT, BUNDLED_HOST_PATH)).VaultService);
+caller("the vault views' edits and history", vaultViews);
+caller("the vault views' edits and history, after a network folder that is not there", () => afterNoShare(vaultViews));
 
-caller("a session's vault server", async () => {
-  const root = await newVault(requireOnOwnRepo(path.join(EXT, BUNDLED_HOST_PATH)).VaultService);
+/** An edit through a session's vault server, with `vars` in the environment, in the vault `root`. */
+async function serverEdit(root, vars) {
   const entry = agentVaultEntry({ execPath: process.execPath, serverPath: path.join(EXT, SERVER_MAIN_PATH), vaultDir: root, history: true });
   const before = Number(git(root, 'rev-list', '--count', 'HEAD'));
   // It works in the session's folder, not the vault's.
-  const server = await connect(entry, ownPrograms(folder()));
+  const server = await withEnv(vars, () => connect(entry, ownPrograms(folder())));
   try {
     const reply = await server.call('vault_update_item', { key: 'DEMO-1', summary: 'From a session' });
     assert.ok(!reply.isError, JSON.stringify(reply));
@@ -260,7 +319,9 @@ caller("a session's vault server", async () => {
     await server.close();
   }
   assert.equal(Number(git(root, 'rev-list', '--count', 'HEAD')), before + 1);
-});
+}
+caller("a session's vault server", async () => serverEdit(await vaultViews(), {}));
+caller("a session's vault server, after a network folder that is not there", async () => serverEdit(await vaultViews(), { PATH: [NO_SHARE, process.env.PATH].join(';') }));
 
 caller('quiet commits, commit pages, Compare with before the session, and a handoff', async (t) => {
   const starts = gitStarts(t);
@@ -341,6 +402,7 @@ caller("a worker's worktree", async () => {
     fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
     git(f.repo, 'init', '-q');
     git(f.repo, 'commit', '-q', '--allow-empty', '-m', 'Synthetic');
+    const noted = checkoutHook(f.repo);
     ownPrograms(f.repo);
     Object.assign(state.config, {
       claudeCommand: 'demo-claude',
@@ -356,6 +418,7 @@ caller("a worker's worktree", async () => {
     assert.deepEqual(state.errors, []);
     assert.equal(git(f.repo, 'worktree', 'list', '--porcelain').match(/^worktree /gm).length, 2);
     assert.equal(state.terminals.length, 1);
+    assert.match(noted(), /^hook /);
   } finally {
     await deactivateBundle();
     fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -364,12 +427,21 @@ caller("a worker's worktree", async () => {
 
 // ------------------------------------------------------------------ Git's settings
 
-const slashes = (p) => p.replace(/\\/g, '/');
+test("a new worktree's checkout hook and filter run as Git runs them", async () => {
+  const dir = repoWith(false);
+  const noted = checkoutHook(dir);
+  git(dir, 'worktree', 'add', '-q', '--detach', path.join(TEMP, `f${++made}`), 'HEAD');
+  const byGit = noted();
+  assert.match(byGit, /^filter [\s\S]*^hook .*\n[0-9a-f]{40}\n$/m);
+  const { err } = await own(dir, ['worktree', 'add', '--detach', path.join(TEMP, `f${++made}`), 'HEAD']);
+  assert.equal(err, null);
+  assert.equal(noted(), byGit);
+});
 
 test('Git reads a repository the same way whatever its settings, and leaves its index as it was', async () => {
   const dir = repoWith(false);
   const mark = path.join(TEMP, 'mark');
-  // Each notes that Git started it: a file-system monitor and a signature program, and a hook.
+  // Notes each start.
   const script = path.join(TEMP, 'note.sh');
   fs.writeFileSync(script, `#!/bin/sh\necho "$0" >> "${slashes(mark)}"\nprintf 'mark:1\\0/\\0'\n`, { mode: 0o755 });
   fs.mkdirSync(path.join(dir, '.git', 'hooks'), { recursive: true });
