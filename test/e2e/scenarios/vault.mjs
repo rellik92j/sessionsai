@@ -2287,6 +2287,68 @@ function timelineScenarios() {
       },
     },
     {
+      // A new width wraps the text anew and folds comments. The line being read stays where it is in the window: made
+      // narrow and wide again, twice, with the tab hidden and shown, and when the width changes while it is hidden.
+      name: 'vault-item-new-width',
+      prompt: 'E2E vault item new width',
+      async run(ctx) {
+        const size = await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
+        try {
+          await withThrowaway(ctx, 'E2E vault new width', {}, async (first, key) => {
+            let frame = first;
+            const wide = (name, n) => Array.from({ length: n }, (_, i) => `${name}, line ${i}, ${'with some more words to wrap '.repeat(6)}`).join('\n\n');
+            // The short ones are folded only in a narrow panel.
+            await addThread(ctx, key, [3, 3, 16, 3].map((n, i) => [i % 2 ? 'reviewer' : 'orchestrator', `2026-11-03T12:${i}0:00.000Z`, wide(`Comment ${i}`, n)]));
+            const comments = () => waitFor('the four comments', async () => (await frame.$$('.comment')).length === 4, 15_000);
+            await comments();
+            const folds = (want) => waitFor(`the folded comments to be ${want}`, async () => (await frame.$$eval('.comment', (els) => els.map((e) => !!e.querySelector('.folded')).join())) === want, 5_000);
+            await setPanelWidth(ctx, frame, 920);
+            await folds('false,false,true,false');
+            await frame.click('[data-comment="2"] .fold-toggle');
+
+            const line = '[data-comment="2"] .md > p:nth-child(9)';
+            const top = (sel) => frame.$eval(sel, (el) => el.getBoundingClientRect().top);
+            await frame.evaluate((sel) => window.scrollBy(0, document.querySelector(sel).getBoundingClientRect().top - 20), line);
+            await settle(200);
+            const before = await top(line);
+            assert(Math.abs(before - 20) <= 1, `the page did not scroll to the line: it is at ${before}`);
+            const start = await top('[data-comment="2"]');
+            const stays = async (what) => {
+              await settle();
+              const now = await top(line);
+              assert(Math.abs(now - before) <= 2, `${what}, the line being read moved from ${before} to ${now}`);
+            };
+            for (const time of ['', ' again']) {
+              await setPanelWidth(ctx, frame, 480);
+              await folds('true,true,false,true');
+              await stays(`made narrow${time}`);
+              assert(start - (await top('[data-comment="2"]')) > 100, 'the text above the line did not get longer');
+              await setPanelWidth(ctx, frame, 920);
+              await folds('false,false,false,false');
+              await stays(`made wide${time}`);
+            }
+
+            /** Hides the tab, gives the panel a width, and shows the tab. */
+            const hidden = async (width) => {
+              await openItemFromPalette(ctx, 'DEMO-1');
+              await setPanelWidth(ctx, await itemPanel(ctx, 'DEMO-1'), width);
+              await tabs(ctx, key).first().click();
+              frame = await itemPanel(ctx, key);
+              await comments();
+            };
+            await hidden(480);
+            await stays('made narrow while hidden');
+            await hidden(480);
+            await stays('hidden and shown at one width');
+            await hidden(920);
+            await stays('made wide while hidden');
+          });
+        } finally {
+          await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
+        }
+      },
+    },
+    {
       // One role's comments at a time, chosen with the keyboard, with those in a row by one author joined by what is
       // shown; the choice stays through a redraw and the tab being hidden, and gives way to the user's own comment.
       name: 'vault-item-comment-roles',

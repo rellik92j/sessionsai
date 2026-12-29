@@ -487,7 +487,7 @@
     if (editor) {
       const { top, bottom, height } = typing.getBoundingClientRect();
       // Half of it, or a few lines of a tall one.
-      if (Math.min(bottom, innerHeight) - Math.max(top, 0) >= Math.min(height / 2, 100)) return placeOf(editor, `.${editor.classList[0]}`);
+      if (Math.min(bottom, innerHeight) - Math.max(top, 0) >= Math.min(height / 2, 100)) return { ...placeOf(editor, `.${editor.classList[0]}`), typing: true };
     }
     if (window.scrollY <= 0) return null;
     const first = [...app.querySelectorAll('.head, .pinned, .sec:not([data-section="comments"], [data-section="history"]), .comment, [data-section="history"] .sec-top, .commit')].find((e) => e.getBoundingClientRect().bottom > 0);
@@ -499,10 +499,34 @@
     return placeOf(first, !section ? `.${first.classList[0]}` : `[data-section="${section}"]${section === 'history' ? ' .sec-top' : ''}`);
   }
 
+  /** What starts a line of its own: the titles, the paragraphs, and the rows of the lists. */
+  const lines = () => [...app.querySelectorAll('.head, .pinned, .sec-top, .comment, .md > *, .ProseMirror > *, .sec-body > :not(.md, .thread), .commit')];
+
+  /**
+   * The first line that starts in the window, for a new width, which wraps the text anew: as { i, text, top }. Its block
+   * won't do then, as what is above it in the block gets longer or shorter. Null when none starts there.
+   */
+  function readingLine() {
+    const all = lines();
+    // From the block at the top on, as measuring all of a long item takes too long for each scroll.
+    const block = app.querySelector(place.sel);
+    const from = all.findIndex((e) => e.contains(block) || block.contains(e));
+    // An editor being typed in is held by a line of its own. A pixel is what going back to a line can be off by.
+    const i = all.findIndex((e, n) => n >= from && (!place.typing || block.contains(e)) && !e.matches('.under-fold') && e.getBoundingClientRect().top >= -1);
+    const top = all[i]?.getBoundingClientRect().top;
+    return top < innerHeight ? { i, text: all[i].textContent.slice(0, 40), top } : null;
+  }
+
   /** Scrolls so that `was` is where it was in the window, or to `y` when it is null or gone. */
   function goBack(was, y) {
-    const e = was && app.querySelector(was.sel);
-    window.scrollTo(0, e ? window.scrollY + e.getBoundingClientRect().top - was.top : y);
+    let to = was;
+    let e = was && app.querySelector(was.sel);
+    if (was?.line && was.width !== innerWidth) {
+      const line = lines()[was.line.i];
+      // Not one that is another now, or that a fold hides.
+      if (line?.textContent.startsWith(was.line.text) && !line.matches('.under-fold')) [e, to] = [line, was.line];
+    }
+    window.scrollTo(0, e ? window.scrollY + e.getBoundingClientRect().top - to.top : y);
   }
 
   /** Runs `redraw`, then puts the focus and the reader's place back. */
@@ -521,8 +545,27 @@
   function notePlace() {
     scroll = window.scrollY;
     place = readingPlace();
+    heldAt = null;
+    if (place) Object.assign(place, { width: innerWidth, line: readingLine() });
     save();
   }
+
+  /** The panel's width as last seen, where the page was put for it, or null, and when the reader last scrolled, or may have. */
+  let width = innerWidth;
+  let heldAt = null;
+  let scrolledAt = -Infinity;
+  for (const type of ['wheel', 'keydown', 'touchmove']) window.addEventListener(type, () => (scrolledAt = performance.now()), { passive: true });
+  // A new width moves the text with no redraw. What was noted before it stays noted until the reader scrolls, so that
+  // nothing is lost by dragging the edge back and forth. After `refold`, whose observer is told first.
+  new ResizeObserver(() => {
+    if (innerWidth === width) return;
+    width = innerWidth;
+    if (!restored) return;
+    // Their scrolling goes on, wherever the browser has it.
+    if (performance.now() - scrolledAt < 300) return notePlace();
+    goBack(place, scroll);
+    heldAt = window.scrollY;
+  }).observe(app);
 
   function bytes(n) {
     if (n < 1024) return `${n} B`;
@@ -1421,9 +1464,14 @@
 
   window.addEventListener(
     'scroll',
-    notePlace,
+    // Not when it is the browser's own, for a new width, or `goBack`'s after it.
+    () => innerWidth === width && window.scrollY !== heldAt && notePlace(),
     { passive: true },
   );
+  // Neither scrolls, and each can change what is held: the editor being typed in is, once it has the keyboard.
+  for (const type of ['focusin', 'input']) {
+    app.addEventListener(type, (e) => restored && e.target.matches('textarea, input, .ProseMirror') && notePlace());
+  }
 
   /** Selectors that find a control again after a redraw, the first that matches being the one; none for no control. */
   function focusKeys(el) {
