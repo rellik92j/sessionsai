@@ -1,5 +1,5 @@
 // Session details can be dragged wider (SA-292). Dragging, the keys, the limits in a narrower tab and the setting
-// reaching other tabs are covered by the e2e scenario `transcript-details-resize`; activation.test.js covers the
+// reaching other tabs are covered by the e2e scenario `transcript-details-resize`; activationTranscript.test.js covers the
 // setting's writes. This covers the width the setting can hold, and guards the handle's place in the sources.
 const test = require('node:test');
 const assert = require('node:assert/strict');

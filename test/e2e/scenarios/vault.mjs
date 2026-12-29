@@ -967,14 +967,18 @@ const scenarios = [
         assert(JSON.stringify(await chip('.chip.label')) === '["e2e-label"]', `labels: ${await chip('.chip.label')}`);
         assert(JSON.stringify(await chip('.chip.category')) === '["ui"]', `category: ${await chip('.chip.category')}`);
         assert(JSON.stringify(await chip('.chip.reporter')) === '["user"]', `reporter: ${await chip('.chip.reporter')}`);
-        assert(JSON.stringify(await chip('.chip.due')) === '["Due 2027-01-15"]', `due: ${await chip('.chip.due')}`);
-        assert((await chip('.chip.start')).length === 1, 'no start date chip');
+        // Each field has its name. The dates are in the page's own language, with the date as the file has it in the tooltip.
+        assert(JSON.stringify(await chip('.field dt')) === JSON.stringify(['Status', 'Priority', 'Assignee', 'Reporter', 'Category', 'Start', 'Due', 'Updated', 'Labels']), `the fields are ${await chip('.field dt')}`);
+        const due = await frame.$eval('.f-due .chip', (el) => ({ text: el.textContent.trim(), tip: el.dataset.tip, want: new Date(2027, 0, 15).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) }));
+        assert(due.text === due.want && due.tip === 'Due date: 2027-01-15', `due: ${JSON.stringify(due)}`);
+        assert((await chip('.eyebrow .key')).join() === 'DEMO-4', 'the key is not above the title');
         const tip = await frame.$eval('.chip.assignee', (el) => el.dataset.tip);
         assert(tip === 'Assignee: ext-worker@e2e-branch', `the assignee tooltip is ${tip}`);
 
         // The pinned card is the latest HANDOFF, by its author and text; the older one is marked in the list.
         const pinned = await frame.$eval('.pinned', (el) => ({ author: el.querySelector('.author').textContent, text: el.querySelector('.md').textContent, time: el.querySelector('time')?.dataset.tip ?? el.querySelector('time')?.getAttribute('datetime') }));
         assert(pinned.author === 'ext-worker@e2e-branch', `the pinned author is ${pinned.author}`);
+        assert(!/HANDOFF/.test(pinned.text), 'the pinned text says HANDOFF again under its title');
         assert(/State: second synthetic handoff/.test(pinned.text) && /Next step: none/.test(pinned.text), `the pinned text is ${pinned.text}`);
         assert(/^\d{4}-\d{2}-\d{2}T/.test(pinned.time ?? ''), `the pinned time's tooltip is ${pinned.time}`);
         const comments = await frame.$$eval('.comment', (els) => els.map((e) => [e.querySelector('.author').textContent, e.querySelector('.tag')?.textContent ?? '']));
@@ -1005,12 +1009,14 @@ const scenarios = [
         await view.click('.row[data-key="DEMO-4"]');
         const frame = await itemPanel(ctx, 'DEMO-4');
         const rows = (section) =>
-          frame.$$eval(`[data-section="${section}"] [data-rel]`, (els) => els.map((e) => [e.dataset.rel, e.querySelector('.rstatus').textContent.trim(), e.querySelector('.met') ? 'met' : e.querySelector('.unmet') ? 'unmet' : '']));
-        assert(JSON.stringify(await rows('dependsOn')) === '[["DEMO-1","Done","met"]]', `Depends on: ${JSON.stringify(await rows('dependsOn'))}`);
+          frame.$$eval(`[data-section="${section}"] [data-rel]`, (els) => els.map((e) => [e.dataset.rel, e.querySelector('.rstatus').textContent.trim(), e.querySelector('.met, .unmet')?.textContent.trim() ?? '']));
+        assert(JSON.stringify(await rows('dependsOn')) === '[["DEMO-1","Done","Met"]]', `Depends on: ${JSON.stringify(await rows('dependsOn'))}`);
         assert(JSON.stringify(await rows('dependents')) === '[["DEMO-3","To do",""]]', `Needed by: ${JSON.stringify(await rows('dependents'))}`);
         assert(JSON.stringify(await rows('children')) === '[["DEMO-14","To do",""]]', `Children: ${JSON.stringify(await rows('children'))}`);
         assert(JSON.stringify(await rows('backlinks')) === '[["DEMO-8","In review",""]]', `Linked from: ${JSON.stringify(await rows('backlinks'))}`);
         const itemLinks = await frame.$$eval('[data-section="links"] .link.t-item', (els) => els.map((e) => [e.querySelector('.ltext').textContent, e.querySelector('.rstatus').textContent]));
+        const kinds = await frame.$$eval('[data-section="links"] .lkind', (els) => els.map((e) => e.textContent));
+        assert(kinds.join() === 'Web,Web,File,File,File,Folder,Item,Item,Note,Outlook', `the links' kinds are ${kinds}`);
         assert(JSON.stringify(itemLinks) === '[["DEMO-7","Blocked"],["DEMO-13","no such item"]]', `item links: ${JSON.stringify(itemLinks)}`);
 
         // A dependency opens its own panel.
@@ -1021,8 +1027,8 @@ const scenarios = [
         // The child's parent chip, and a dependency that names nothing.
         await view.click('.row[data-key="DEMO-11"]');
         const eleven = await itemPanel(ctx, 'DEMO-11');
-        const gone = await eleven.$eval('[data-section="dependsOn"] [data-rel="DEMO-12"]', (el) => [el.tagName, el.querySelector('.rstatus').textContent.trim(), !!el.querySelector('.unmet')]);
-        assert(JSON.stringify(gone) === '["DIV","no such item",true]', `DEMO-12 shows as ${JSON.stringify(gone)}`);
+        const gone = await eleven.$eval('[data-section="dependsOn"] [data-rel="DEMO-12"]', (el) => [el.tagName, el.querySelector('.rstatus').textContent.trim(), el.querySelector('.unmet')?.textContent.trim()]);
+        assert(JSON.stringify(gone) === '["DIV","no such item","Waiting"]', `DEMO-12 shows as ${JSON.stringify(gone)}`);
       });
     },
   },
@@ -1384,6 +1390,7 @@ const scenarios = [
       });
     },
   },
+  ...itemLookScenarios(),
   ...descriptionEditorScenarios(),
   ...commentScenarios(),
   ...otherVaultScenarios(),
@@ -1399,6 +1406,169 @@ const scenarios = [
   ...vaultRankScenarios(),
   ...vaultFilterScenarios(),
 ];
+
+// ---------- the item panel's look (SA-663) ----------
+
+/** The panel as drawn: its width, what sticks out of it, the fields' columns, the titles' and headings' sizes, the frames. */
+const panelLook = (frame) =>
+  frame.evaluate(() => {
+    const room = document.documentElement.clientWidth;
+    const all = (sel) => [...document.querySelectorAll(sel)];
+    const box = (el) => el.getBoundingClientRect();
+    const size = (el) => parseFloat(getComputedStyle(el).fontSize);
+    const edge = (el) => ({ px: parseFloat(getComputedStyle(el).borderTopWidth), color: getComputedStyle(el).borderTopColor });
+    const [status, priority] = ['status', 'priority'].map((f) => box(document.querySelector(`.f-${f}`)));
+    // A probe, since a variable's own value need not be written as a computed colour is.
+    const probe = document.body.appendChild(document.createElement('i'));
+    probe.style.color = 'var(--vscode-contrastBorder, transparent)';
+    const contrast = getComputedStyle(probe).color;
+    probe.remove();
+    return {
+      width: innerWidth,
+      sideways: document.documentElement.scrollWidth > room,
+      out: all('.page *').filter((e) => box(e).right > room + 1 && !e.closest('pre') && !e.parentElement.closest('.md table')).map((e) => e.className || e.tagName),
+      columns: status.top === priority.top ? 2 : 1,
+      title: Math.min(...all('.sec-header .label').map(size)),
+      heading: Math.max(0, ...all('.md :is(h1, h2, h3, h4)').map(size)),
+      contrast,
+      frames: all('.sec:not([data-section="comments"]) > .sec-body, .pinned').map((e) => ({ of: e.parentElement.dataset.section ?? 'pinned', ...edge(e) })),
+      // A row after the first has a line over it, in whichever section it is.
+      lines: all('.rel + .rel, .link + .link').map((e) => edge(e)),
+      button: edge(document.querySelector('[data-editor="send-comment"]')),
+    };
+  });
+
+/** Resizes the window until the panel's page is `width` px wide. */
+async function setPanelWidth(ctx, frame, width) {
+  const now = () => frame.evaluate(() => innerWidth);
+  for (let i = 0; i < 6 && Math.abs((await now()) - width) > 2; i++) {
+    const was = await now();
+    await ctx.app.evaluate(({ BrowserWindow }, more) => {
+      const win = BrowserWindow.getAllWindows()[0];
+      if (win.isMaximized()) win.unmaximize();
+      const [w, h] = win.getContentSize();
+      win.setContentSize(Math.round(w + more), h);
+    }, width - was);
+    await waitFor('the panel to take its new width', async () => (await now()) !== was, 5_000).catch(() => undefined);
+    await settle(300);
+  }
+  const is = await now();
+  assert(Math.abs(is - width) <= 2, `the panel is ${is} px wide, not ${width}`);
+}
+
+function itemLookScenarios() {
+  return [
+    {
+      // A full item and a nearly empty one, in three themes at three widths: named fields, a frame per section, titles
+      // larger than any heading in the text, and nothing past the edge. Then each control with the keyboard alone.
+      name: 'vault-item-look',
+      prompt: 'E2E vault item look',
+      async run(ctx) {
+        const size = await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
+        const text = '# A first heading\n\nSome `code`.\n\n## A second one\n\n```js\nconst synthetic = "a line of code that is longer than a narrow panel has room for, so it scrolls in its own box";\n```';
+        const cells = (name) => `| ${Array.from({ length: 20 }, (_, i) => name(i + 1)).join(' | ')} |`;
+        const full = {
+          description: `${text}\n\n${cells((i) => `H${i}`)}\n${cells(() => '---')}\n${cells((i) => `cell${i}`)}`,
+          type: 'subtask',
+          parent: 'DEMO-4',
+          assignee: 'ext-worker@a-synthetic-branch-name-that-is-longer-than-its-column-has-room-for',
+          reporter: 'user',
+          category: 'ui',
+          labels: ['e2e-one', 'e2e-two', 'e2e-a-label-that-is-almost-as-long-as-one-is-allowed-to-be'],
+          startDate: '2026-12-14',
+          dueDate: '2027-01-15',
+          cadence: 'weekly',
+          estimate: 5,
+          dependsOn: ['DEMO-1', 'DEMO-7'],
+        };
+        const looks = async (frame, key, isFull) => {
+          const check = async (theme) => {
+            for (const width of [1200, 920, 480]) {
+              await setPanelWidth(ctx, frame, width);
+              const d = await panelLook(frame);
+              const where = `${key}, ${theme}, ${width} px: ${JSON.stringify(d)}`;
+              assert(!d.sideways && !d.out.length, `something runs over sideways: ${where}`);
+              assert(d.columns === (width > 640 ? 2 : 1), `the fields have the wrong number of columns: ${where}`);
+              assert(d.heading < d.title && (d.heading > 0) === isFull, `a heading in the text is as large as a section's title: ${where}`);
+              assert(d.frames.length === (isFull ? 5 : 2) && [...d.frames, ...d.lines].every((e) => e.px > 0 && !isClear(e.color)), `a frame or a line is missing: ${where}`);
+              if (isFull) assert(d.lines.length === 3, `not every row has a line before it: ${where}`);
+              if (theme === 'high contrast') {
+                const real = [...d.frames.filter((e) => e.of !== 'pinned'), ...d.lines];
+                assert(!isClear(d.contrast) && real.every((e) => e.color === d.contrast) && d.button.px > 0 && !isClear(d.button.color), `an edge does not show: ${where}`);
+              }
+            }
+          };
+          await frame.click('[data-toggle="history"]');
+          await waitFor('History to be read', () => frame.$('[data-section="history"] .sec-body > .none:not(.reading)').catch(() => null), 15_000);
+          await check('dark');
+          await inTheme(ctx, frame, 'Default Light Modern', 'vscode-light', () => check('light'));
+          await inHighContrast(ctx, frame, () => check('high contrast'));
+        };
+        try {
+          await withThrowaway(ctx, 'E2E vault look of a nearly empty item', {}, (frame, key) => looks(frame, key, false));
+          await withThrowaway(ctx, 'E2E vault look of a full item', full, async (frame, key) => {
+            await withOutsideWriter(ctx.s, async (svc) => {
+              await svc.addLink(key, { type: 'url', target: 'https://example.com/a-synthetic-address-with-a-long-path/that-goes-on/for-a-while', label: 'a label that is far longer than most of the labels that a link has' });
+              await svc.addLink(key, { type: 'outlook', target: 'AAMkAGSyntheticId'.repeat(12) });
+              await svc.addLink(key, { type: 'note', target: 'A synthetic note' });
+              await svc.addComment(key, `HANDOFF\nState: synthetic\n\n${text}`, full.assignee);
+            });
+            await waitFor('the links and the pinned HANDOFF', async () => (await frame.$$('.link')).length === 3 && !!(await frame.$('.pinned')), 15_000);
+            await looks(frame, key, true);
+
+            // Still 480 px wide: the table is wider than its frame, and the keyboard scrolls it to its last cell.
+            const table = '[data-section="description"] .md table';
+            const past = () => frame.$eval(table, (el) => Math.round([...el.querySelectorAll('td')].pop().getBoundingClientRect().right - el.getBoundingClientRect().right));
+            const hidden = await past();
+            assert(hidden > 20, `the wide table fits its frame, so scrolling it would show nothing: ${hidden}`);
+            await frame.focus(table);
+            await waitFor('the arrow key to scroll the last cell into the frame', async () => {
+              if ((await past()) <= 1) return true;
+              await ctx.page.keyboard.press('ArrowRight');
+              return false;
+            }, 15_000);
+
+            // Each field that can be changed has a control in view, which opens with Enter and has the keyboard again after.
+            const picker = ctx.page.locator('.quick-input-widget');
+            for (const [sel, opened, mark] of [
+              ['.chip.status', null, '.edit-hint'],
+              ['.chip.prio', null, '.edit-hint'],
+              ['.chip.assignee', null, '.edit-hint'],
+              ['.chip.add-label', null, '.codicon-add'],
+              ['[data-edit="summary"]', '.summary-input', '.codicon-edit'],
+              ['[data-edit="description"]', '.desc-editor', '.codicon-edit'],
+            ]) {
+              const shown = await frame.$eval(`${sel} ${mark}`, (el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 5 && r.height > 5 && Number(getComputedStyle(el).opacity) * Number(getComputedStyle(el.parentElement).opacity) >= 0.5;
+              });
+              assert(shown, `${sel} does not show that it can be changed`);
+              await frame.focus(sel);
+              await ctx.page.keyboard.press('Enter');
+              if (opened) await frame.waitForSelector(opened, { timeout: 10_000 });
+              else await picker.waitFor({ state: 'visible', timeout: 10_000 });
+              await settle(500);
+              await ctx.page.keyboard.press('Escape');
+              await panelKeyboardOn(ctx, frame, sel, `after ${sel} was opened with Enter and left with Escape`);
+            }
+
+            // Edit goes away with the section's text, and comes back with it.
+            await frame.click('[data-toggle="description"]');
+            assert(!(await frame.$('[data-edit="description"]')) && !(await frame.$('[data-section="description"] .sec-body')), 'Edit or the text shows in a closed section');
+            await frame.click('[data-toggle="description"]');
+            assert(await frame.isVisible('[data-edit="description"]'), 'Edit did not come back');
+
+            await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false));
+            await waitFor('the panel to say the item is gone', () => frame.$('.is-gone .gone').catch(() => null), 15_000);
+            assert(!(await frame.$('[data-edit]')) && (await frame.$$('.stale .field')).length > 5, 'an item that is gone can be edited, or shows no fields');
+          });
+        } finally {
+          await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
+        }
+      },
+    },
+  ];
+}
 
 // ---------- the formatted description editor (SA-522) ----------
 
@@ -1454,7 +1624,10 @@ async function pasteRich(ctx, frame, clip) {
 const isClear = (color) => color === 'transparent' || /^rgba\(.*, 0\)$/.test(color);
 
 /** Runs `fn` with VS Code in its dark high-contrast theme, then puts the theme back. */
-async function inHighContrast(ctx, frame, fn) {
+const inHighContrast = (ctx, frame, fn) => inTheme(ctx, frame, 'Default High Contrast', 'vscode-high-contrast', fn);
+
+/** Runs `fn` with VS Code in `theme`, which gives the page the class `cls`, then puts the theme back. */
+async function inTheme(ctx, frame, name, cls, fn) {
   const file = path.join(ctx.s.userData, 'User', 'settings.json');
   const KEY = 'workbench.colorTheme';
   const before = JSON.parse(readFileSync(file, 'utf8'))[KEY];
@@ -1463,10 +1636,10 @@ async function inHighContrast(ctx, frame, fn) {
     if (theme === undefined) delete settings[KEY];
     else settings[KEY] = theme;
     writeFileSync(file, JSON.stringify(settings, null, 2));
-    await waitFor(`the page to be ${on ? 'in' : 'out of'} high contrast`, async () => (await frame.evaluate(() => document.body.classList.contains('vscode-high-contrast'))) === on, 15_000);
+    await waitFor(`the page to be ${on ? 'in' : 'out of'} ${name}`, async () => (await frame.evaluate((c) => document.body.classList.contains(c), cls)) === on, 15_000);
   };
   try {
-    await set('Default High Contrast', true);
+    await set(name, true);
     await fn();
   } finally {
     await set(before, false);
@@ -3707,6 +3880,55 @@ const tabFocus = (frame) =>
   });
 const byNumber = (a, b) => a.localeCompare(b, undefined, { numeric: true });
 
+/**
+ * Runs `fn(frame, write)` with the tab grouped by parent on a throwaway vault longer than any window here. SA-1 is an epic
+ * with SA-2 to SA-30 under it, and SA-31 a done one with SA-32 to SA-45, of which SA-33 to SA-35 are under SA-32. SA-46,
+ * an epic with nothing under it, and SA-47 to SA-60 have no parent.
+ */
+async function withFamilyVault(ctx, fn) {
+  const parentOf = (n) => (n > 1 && n < 31 ? 1 : n > 32 && n < 36 ? 32 : n > 31 && n < 46 ? 31 : undefined);
+  const items = Array.from({ length: 60 }, (_, i) => {
+    const n = i + 1;
+    return { summary: `Synthetic item ${n}`, status: n === 31 ? 'done' : n % 5 ? 'todo' : 'in_progress', type: [1, 31, 46].includes(n) ? 'epic' : n === 32 ? 'story' : parentOf(n) === 32 ? 'subtask' : 'task', parent: parentOf(n), priority: [1, 31, 46].includes(n) ? 'high' : 'medium' };
+  });
+  const dir = await makeBigVault(items, ctx.s.dir);
+  try {
+    return await withSetting(ctx, FOLDER, dir, async () => {
+      await runCommand(ctx, TAB_COMMAND);
+      const frame = await vaultTab(ctx, '.item[data-key="SA-5"]');
+      await groupBy(frame, 'parent');
+      return fn(frame, (change) => withOutsideWriter(ctx.s, change, dir));
+    });
+  } finally {
+    await removeOtherVault(dir);
+  }
+}
+/** SA-`from` to SA-`to`. */
+const saKeys = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => `SA-${from + i}`);
+/** The list's boxes in order, each as the keys of its rows; one with a heading of its own has that first, with its count. */
+const boxesOf = (frame) =>
+  frame.$$eval('.grid .group', (els) => els.map((g) => [...g.children].map((e) => e.dataset.key ?? `${e.dataset.toggle} ${e.querySelector('.n').textContent}`)));
+/** Where the tab's keyboard is, and whether all of that row shows: in the list, and under no heading that stays in view. */
+const tabPlace = (frame) =>
+  frame.evaluate(() => {
+    const el = document.activeElement;
+    const list = document.querySelector('main#list');
+    const r = el.getBoundingClientRect();
+    const head = el.closest('.group')?.querySelector('.group-header, .band');
+    const under = (head && head !== el ? head : list.querySelector('.head')).getBoundingClientRect().bottom;
+    const over = (y) => el.contains(document.elementFromPoint(r.left + r.width / 2, y));
+    const listBottom = list.getBoundingClientRect().top + list.clientHeight;
+    return {
+      on: el.dataset.key ?? el.dataset.toggle ?? el.id,
+      top: r.top,
+      under,
+      // Between the column headings and a parent or heading that stays under them, rows would show.
+      gap: head ? Math.max(0, head.getBoundingClientRect().top - list.querySelector('.head').getBoundingClientRect().bottom) : 0,
+      clear: r.top >= under - 1 && r.bottom <= listBottom + 1 && over(r.top + 2) && over((r.top + r.bottom) / 2) && over(r.bottom - 2),
+      scrollTop: list.scrollTop,
+    };
+  });
+
 function vaultTabScenarios() {
   return [
     {
@@ -3824,11 +4046,138 @@ function vaultTabScenarios() {
           await ctx.page.keyboard.press('ArrowRight');
           await waitFor('Right to open the parent', async () => (await tabKeys(frame)).includes('DEMO-14'), 5_000);
 
-          // A filter that matches only the child keeps its parent, dimmed and not counted.
+          // A filter that matches only the child keeps its parent, which says why it is there and is not counted.
           await typeFilter(frame, 'child of open');
           await becomes('the child under its parent', () => tabKeys(frame), ['DEMO-4', 'DEMO-14']);
-          assert((await row('DEMO-4')).context && !(await row('DEMO-14')).context, 'the parent is not dimmed, or the child is');
+          assert((await row('DEMO-4')).context && !(await row('DEMO-14')).context, 'the parent does not show for its child, or the child is counted out');
+          assert((await frame.$eval('.item[data-key="DEMO-4"] .as-parent', (e) => e.textContent)) === 'shown as parent', 'the parent does not say why it shows');
           assert(/^1 of \d+ items$/.test(await frame.$eval('#summary', (e) => e.textContent)), `the count says ${await frame.$eval('#summary', (e) => e.textContent)}`);
+        });
+      },
+    },
+    {
+      // SA-666.
+      name: 'vault-tab-boxes',
+      prompt: 'E2E vault tab boxes',
+      async run(ctx) {
+        await withFamilyVault(ctx, async (frame) => {
+          const one = saKeys(1, 30);
+          const two = saKeys(31, 45);
+          const loose = saKeys(46, 60);
+          // A box for each parent, headed by its own row, and one at the end for the items with no parent.
+          await becomes('the boxes', () => boxesOf(frame), [one, two, ['no-parent 15', ...loose]]);
+          await frame.click('[data-sort="key"]');
+          await frame.click('[data-sort="key"]');
+          const [first, ...rest] = await waitFor('the boxes the other way round', async () => {
+            const b = await boxesOf(frame);
+            return b[0][0] === 'SA-31' && b;
+          }, 5_000);
+          assert(first[1] === 'SA-45' && same(rest, [[one[0], ...one.slice(1).reverse()], ['no-parent 15', ...[...loose].reverse()]]), `sorted, the boxes are ${JSON.stringify([first, ...rest])}`);
+          await frame.click('[data-sort="key"]');
+          await becomes('the boxes unsorted', () => boxesOf(frame), [one, two, ['no-parent 15', ...loose]]);
+
+          // What a row says to a screen reader, and what shows on a parent: its count, and that it is there for its items.
+          const row = (key) =>
+            frame.$eval(`.item[data-key="${key}"]`, (e) => {
+              const count = e.querySelector('.inside');
+              return [e.getAttribute('aria-level'), e.getAttribute('aria-expanded'), count && `${count.textContent}${count.getAttribute('aria-hidden') ? '' : ' read'}`, !!e.querySelector('.as-parent')];
+            });
+          for (const [key, want] of [['SA-1', ['1', 'true', '29', false]], ['SA-31', ['1', 'true', '14', true]], ['SA-32', ['2', 'true', null, false]], ['SA-33', ['3', null, null, false]], ['SA-46', ['2', null, null, false]]]) {
+            assert(same(await row(key), want), `${key} is ${JSON.stringify(await row(key))}, not ${JSON.stringify(want)}`);
+          }
+
+          // "No parent" closes and opens as a status's group does.
+          await frame.focus('.item[data-key="SA-50"]');
+          await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard before Left', Date.now());
+          await ctx.page.keyboard.press('ArrowLeft');
+          await waitFor('Left to go to the heading', async () => (await tabPlace(frame)).on === 'no-parent', 5_000);
+          assert((await tabPlace(frame)).clear, `the heading is at ${JSON.stringify(await tabPlace(frame))}`);
+          await ctx.page.keyboard.press('ArrowLeft');
+          await becomes('No parent closed', () => boxesOf(frame), [one, two, ['no-parent 15']]);
+          assert((await frame.getAttribute('[data-toggle="no-parent"]', 'aria-expanded')) === 'false' && (await tabPlace(frame)).on === 'no-parent', 'the closed heading does not say so, or lost the keyboard');
+          await frame.click('[data-toggle="no-parent"]');
+          await becomes('No parent open', () => boxesOf(frame), [one, two, ['no-parent 15', ...loose]]);
+          // A closed parent says how many are under it.
+          await frame.click('.item[data-key="SA-31"] [data-twist]');
+          await becomes('SA-31 closed', async () => (await boxesOf(frame))[1], ['SA-31']);
+          assert(same(await row('SA-31'), ['1', 'false', '14 read', true]), `the closed SA-31 is ${JSON.stringify(await row('SA-31'))}`);
+
+          // High contrast has lines where the other themes have shades: round each box, under its heading, round each pill.
+          await inHighContrast(ctx, frame, async () => {
+            const lines = await frame.evaluate(() => {
+              const line = (sel, side) => {
+                const s = getComputedStyle(document.querySelector(sel));
+                return [s[`border${side}Color`], parseFloat(s[`border${side}Width`])];
+              };
+              return { box: line('.group', 'Left'), heading: line('.band:not(:only-child)', 'Bottom'), status: line('.c-status .pill', 'Left'), priority: line('.c-priority .pill', 'Left') };
+            });
+            for (const [what, [color, width]] of Object.entries(lines)) assert(!isClear(color) && width > 0, `in high contrast, the ${what} has no line: ${JSON.stringify(lines)}`);
+          });
+        });
+      },
+    },
+    {
+      // SA-666: a parent stays in view over its rows, and no key leaves the row it moves to under it.
+      name: 'vault-tab-keys-clear-parent',
+      prompt: 'E2E vault tab keys clear parent',
+      async run(ctx) {
+        await withFamilyVault(ctx, async (frame, write) => {
+          const keys = () => frame.$$eval('.item[data-key], .group-header', (els) => els.map((e) => e.dataset.key ?? e.dataset.toggle));
+          const press = async (key, on) => {
+            const from = (await tabPlace(frame)).on;
+            await ctx.page.keyboard.press(key);
+            await waitFor(`${key} to leave ${from}`, async () => (await tabPlace(frame)).on !== from, 5_000).catch(async () => {
+              throw new Error(`${key} did not leave ${from}: ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+            });
+            const now = await tabPlace(frame);
+            assert(now.clear, `${key} from ${from} left ${now.on} at ${JSON.stringify(now)}`);
+            assert(on === undefined || now.on === on, `${key} from ${from} went to ${now.on}, not ${on}`);
+            return now.on;
+          };
+          for (const group of ['parent', 'status']) {
+            await groupBy(frame, group);
+            const all = await keys();
+            await frame.focus(group === 'parent' ? '.item[data-key="SA-1"]' : `[data-toggle="${all[0]}"]`);
+            await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard', Date.now());
+            // Down and up by pages, to either end, passing over no row that was not in view.
+            for (let at = all[0], n = 0; at !== all.at(-1); n++) {
+              assert(n < 40, `Page Down never reached ${all.at(-1)}`);
+              at = await press('PageDown');
+            }
+            for (let at = all.at(-1), n = 0; at !== all[0]; n++) {
+              assert(n < 40, `Page Up never reached ${all[0]}`);
+              at = await press('PageUp');
+            }
+            await press('End', all.at(-1));
+            await press('Home', all[0]);
+          }
+          await groupBy(frame, 'parent');
+          const all = await keys();
+          await frame.focus('.item[data-key="SA-26"]');
+          for (const next of all.slice(all.indexOf('SA-26') + 1, all.indexOf('SA-36') + 1)) await press('ArrowDown', next);
+          await press('End', all.at(-1));
+          for (const next of all.slice(0, -1).reverse()) await press('ArrowUp', next);
+
+          // Rows of both heights come above it with a change on disk: the row stays where it is, just under its parent.
+          await frame.click('[data-sort="key"]');
+          await waitFor('Key to be sorted', async () => same(await ariaSort(frame), [['key', 'ascending']]), 5_000);
+          await frame.click('[data-sort="key"]');
+          await waitFor('the last parent first', async () => (await tabKeys(frame))[0] === 'SA-31', 5_000);
+          await frame.focus('.item[data-key="SA-40"]');
+          const low = await tabPlace(frame);
+          await frame.evaluate((y) => (document.querySelector('main#list').scrollTop += y), Math.round(low.top - low.under));
+          const before = await tabPlace(frame);
+          assert(before.gap < 0.1, `rows show between the column headings and the parent: ${JSON.stringify(before)}`);
+          assert(before.on === 'SA-40' && before.clear && before.top - before.under < 3, `SA-40 is not just under its parent: ${JSON.stringify(before)}`);
+          const parent = await write(async (svc) => {
+            const { key } = await svc.createItem({ project: 'SA', type: 'epic', summary: 'Synthetic parent above' });
+            await svc.updateItem('SA-47', { parent: 'SA-31' });
+            await svc.updateItem('SA-48', { parent: key });
+            return key;
+          });
+          await becomes(`${parent} over SA-48, and SA-47 first under SA-31`, async () => (await boxesOf(frame)).slice(0, 2).map((b) => b.slice(0, 2)), [[parent, 'SA-48'], ['SA-31', 'SA-47']], 15_000);
+          const after = await tabPlace(frame);
+          assert(after.on === 'SA-40' && after.clear && Math.abs(after.top - before.top) <= 1, `SA-40 was at ${JSON.stringify(before)} and is at ${JSON.stringify(after)}`);
         });
       },
     },
@@ -4099,6 +4448,10 @@ function vaultTabScenarios() {
                 columns: [...document.querySelectorAll('[role="columnheader"]')].filter((e) => e.getBoundingClientRect().width > 8).length,
                 typeWord: shows('.c-type .word'),
                 statusIcon: shows('.c-status .codicon'),
+                pills: ['status', 'priority'].map((c) => {
+                  const [pill, cell] = [row.querySelector(`.c-${c} .pill`), row.querySelector(`.c-${c}`)].map((e) => e.getBoundingClientRect());
+                  return { word: shows(`.c-${c} .word`), whole: pill.left >= cell.left - 1 && pill.right <= cell.right + 1, wide: pill.width > 30 };
+                }),
                 branch: shows('.branch'),
                 summary: Math.round(row.querySelector('.c-summary').getBoundingClientRect().width),
                 sideways: list.scrollWidth > list.clientWidth,
@@ -4108,6 +4461,7 @@ function vaultTabScenarios() {
           const check = (d, wide) => {
             const where = JSON.stringify(d);
             assert(d.columns === 10 && d.statusIcon && d.summary >= 60, `a column is gone or the summary has no room: ${where}`);
+            assert(d.pills.every((p) => p.whole && p.word === wide && p.wide === wide), `a pill is cut off, or ${wide ? 'has no word' : 'did not shrink to its icon'}: ${where}`);
             assert(d.typeWord === wide && d.branch === wide, `the words are ${wide ? 'not ' : ''}shown: ${where}`);
             // Hidden or not, the words are there for a screen reader.
             assert(same(d.cells, ['DEMO-4', 'Task', 'E2E vault open work', 'In Progress', 'High']), `the cells say ${where}`);

@@ -1043,7 +1043,7 @@ So every launch goes through `launchFolder` (`src/launchFolder.ts`), which upper
 two spawners in `transcriptPanel.ts` (`spawnChat` for the chat, keep-warm pings and Check now; `spawnCopilot` for
 Copilot CLI turns), `claudeTerminalOptions` in `extension.ts` for every terminal, and the copied resume command,
 whose `cd "…"` cmd.exe would otherwise keep as typed. VS Code also upper-cases a terminal's drive letter itself, but
-the extension does not rely on that. `activation.test.js` starts each of these from a `c:\…` folder and checks that
+the extension does not rely on that. `activationTerminal.test.js` starts each of these from a `c:\…` folder and checks that
 the process or terminal starts in `C:\…`.
 
 **The same session open twice.** Two stream-json processes resumed the same session at once (one mid-turn, the other

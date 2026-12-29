@@ -2,7 +2,7 @@
 // loaded by the page as is).
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { backInPlace, cellOf, columnToggle, dropOn, foldName, isLater, isOverdue, keepReporter, nextOnBoard, nextSort, parentToggle, passesFilters, rankOver, rankStep, today, visibleBoard, visibleRows } = require('../media/vaultTabRows.js');
+const { backInPlace, cellOf, columnToggle, dropOn, foldName, isLater, isOverdue, keepReporter, NO_PARENT, nextOnBoard, nextSort, pageFrom, parentToggle, passesFilters, rankOver, rankStep, today, visibleBoard, visibleRows } = require('../media/vaultTabRows.js');
 
 const CLOSED = new Set(['done', 'disregard']);
 /** key -> row, from [key, status] pairs. */
@@ -149,6 +149,59 @@ test('by parent: a collapsed row hides everything under it and says how many mat
   assert.deepEqual([shut.shown, shut.total], [4, 4], 'collapsed rows are counted');
   // A status of the same name is another key.
   assert.notEqual(parentToggle('done'), 'done');
+});
+
+/** Each box as its keys, the "No parent" one with its heading's words first: whether it is open, and its count. */
+const boxesOf = (found) => found.sections.map((s) => (s.noParent ? [s.open ? 'open' : 'shut', s.count] : []).concat(s.rows.map((r) => r.key)));
+
+test('by parent, in boxes: one for each parent in the order given, then the items with no parent, always last (SA-666)', () => {
+  const rows = rowsOf([['T-1'], ['E-1'], ['S-1'], ['S-2'], ['T-2'], ['E-2'], ['T-3'], ['E-3']]);
+  const sections = tree(['T-1', 0], ['E-1', 0], ['S-1', 1], ['S-2', 2], ['T-2', 0], ['E-2', 0], ['T-3', 1], ['E-3', 0]);
+  const found = show({ sections, rows, byParent: true });
+  assert.deepEqual(boxesOf(found), [['E-1', 'S-1', 'S-2'], ['E-2', 'T-3'], ['open', 3, 'T-1', 'T-2', 'E-3']]);
+  assert.deepEqual([found.shown, found.total], [8, 8]);
+  // The parent that heads a box says how many are under it, at every depth. An open one inside a box does not.
+  assert.deepEqual(found.sections[0].rows, [
+    { key: 'E-1', depth: 0, context: false, expanded: true, inside: 2 },
+    { key: 'S-1', depth: 1, context: false, expanded: true },
+    { key: 'S-2', depth: 2, context: false },
+  ]);
+  // Another order, as a sort gives: the boxes and the rows in them follow it, and "No parent" is still last.
+  const turned = tree(['E-3', 0], ['E-2', 0], ['T-3', 1], ['T-2', 0], ['E-1', 0], ['S-1', 1], ['S-2', 2], ['T-1', 0]);
+  assert.deepEqual(boxesOf(show({ sections: turned, rows, byParent: true })), [['E-2', 'T-3'], ['E-1', 'S-1', 'S-2'], ['open', 3, 'E-3', 'T-2', 'T-1']]);
+  // Ungrouped, the same rows are one section.
+  assert.equal(show({ sections, rows }).sections.length, 1);
+});
+
+test('by parent, in boxes: collapsing, and no box with nothing in it (SA-666)', () => {
+  const rows = rowsOf([['E-1'], ['S-1'], ['T-1']]);
+  const sections = tree(['E-1', 0], ['S-1', 1], ['T-1', 0]);
+  const shut = show({ sections, rows, byParent: true, collapsed: { [NO_PARENT]: true, [parentToggle('E-1')]: true } });
+  assert.deepEqual(boxesOf(shut), [['E-1'], ['shut', 1]]);
+  assert.equal(shut.sections[0].rows[0].inside, 1);
+  assert.equal(shut.shown, 3, 'collapsed rows are counted');
+  assert.deepEqual(boxesOf(show({ sections: tree(['E-1', 0], ['S-1', 1]), rows, byParent: true })), [['E-1', 'S-1']], 'no items without a parent');
+  assert.deepEqual(boxesOf(show({ sections: tree(['T-1', 0]), rows, byParent: true })), [['open', 1, 'T-1']], 'no parents');
+  assert.deepEqual(show({ sections, rows, byParent: true, passes: () => false }).sections, []);
+});
+
+test('by parent, in boxes: a filter keeps a parent for its items, and one left with none under it has no box of its own (SA-666)', () => {
+  const rows = rowsOf([['E-1', 'done'], ['S-1'], ['E-2'], ['S-2', 'done'], ['T-1']]);
+  const sections = tree(['E-1', 0], ['S-1', 1], ['E-2', 0], ['S-2', 1], ['T-1', 0]);
+  const found = show({ sections, rows, byParent: true });
+  assert.deepEqual(boxesOf(found), [['E-1', 'S-1'], ['open', 2, 'E-2', 'T-1']]);
+  assert.deepEqual(found.sections[0].rows[0], { key: 'E-1', depth: 0, context: true, expanded: true, inside: 1 });
+  assert.deepEqual(boxesOf(show({ sections, rows, byParent: true, passes: only('S-1') })), [['E-1', 'S-1']]);
+});
+
+test('Page Down and Page Up go as many rows as fit, by their heights (SA-666)', () => {
+  const tall = [46, 28, 28, 28, 46, 28];
+  assert.equal(pageFrom(tall, 0, 1, 102), 2);
+  assert.equal(pageFrom(tall, 0, 1, 101), 1);
+  assert.equal(pageFrom(tall, 5, -1, 102), 3);
+  assert.equal(pageFrom(tall, 0, 1, 10), 1, 'one row at least');
+  assert.deepEqual([pageFrom(tall, 4, 1, 999), pageFrom(tall, 1, -1, 999)], [5, 0], 'to the ends');
+  assert.deepEqual([pageFrom(tall, 5, 1, 999), pageFrom(tall, 0, -1, 999)], [5, 0], 'and no farther');
 });
 
 test('a key the rows do not have is skipped', () => {
