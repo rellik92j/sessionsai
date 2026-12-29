@@ -3,8 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { copilotSkillName, copilotSkillSpellings, parseCopilotSession, parseCopilotTranscript, readYamlScalars } = require('../out/copilotCliParser');
-const { parseSession, MAX_SEARCH_TEXT } = require('../out/sessionParser');
-const { parseQuery, fieldsMatch } = require('../out/query');
+const { parseSession } = require('../out/sessionParser');
+const { evaluate, parseQuery, fieldsMatch, snippet } = require('../out/query');
 const { patchFiles } = require('../out/tools');
 
 const ID = '3f2a9c1e-0b7d-4e55-9a41-6c2d8e1f7a10';
@@ -792,11 +792,15 @@ test('patchFiles reads every file a patch touches', () => {
   assert.deepEqual(patchFiles('no patch here'), []);
 });
 
-test('search text is capped', () => {
-  const big = 'x'.repeat(150_000);
-  const s = parseCopilotSession(jsonl(ev('user.message', { content: big }), ev('assistant.message', { content: big })), 'f', 'x');
-  assert.equal(s.searchText.length, MAX_SEARCH_TEXT);
-  assert.equal(s.promptCount, 1);
+test('search covers all of a long session, past 200,000 characters (SA-717)', () => {
+  const long = 'filler words '.repeat(20_000);
+  const s = parseCopilotSession(jsonl(ev('user.message', { content: long }), ev('assistant.message', { content: 'a zebrafish at the end' })), 'f', 'x');
+  assert.ok(s.searchText.indexOf('zebrafish') > 200_000);
+  const found = (q) => evaluate(parseQuery(q), [s.searchText]);
+  assert.ok(found('zebrafish'));
+  assert.ok(!found('-zebrafish'), 'a - term sees the word too');
+  assert.ok(found('-notthere'));
+  assert.match(snippet(s.searchText, parseQuery('zebrafish')), /a zebrafish at the end/);
 });
 
 test('same id in two sources gets distinct keys', () => {
