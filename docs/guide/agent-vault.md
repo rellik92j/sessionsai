@@ -313,6 +313,11 @@ The comments run down a line, oldest first, with a divider before each new day. 
 - **Who:** each role has its own mark: the orchestrator, the reviewer, the release manager, workers and the user. Any other role shows its first letter on grey. The branch in a name such as `ext-worker@my-branch` is on a line of its own. When one role wrote from more than one branch, each branch gets a number on its mark.
 - **What:** a comment's first line decides. It can say that someone handed off, wrote a plan, approved the plan, asked for changes, reviewed it as ready, released it, or recorded what the user said. A review of the plan says so: **reviewed the plan as ready** or **asked for changes to the plan**. It has to say so in one of the usual ways, such as `REVIEW: approve` or `PLAN: approved with changes`. With any other wording, such as `REVIEW: approve, needs one fix`, the comment says **commented**.
 - **HANDOFFs** have a tag. The latest one is framed, as well as pinned at the top of the panel. Earlier ones say **HANDOFF (earlier)**.
+- **In a row:** when the same author writes several comments in a row, the name shows once, and each comment keeps its own time and what it is. A new day starts with the name again.
+- **Long comments** show only their start. Click **Show the whole comment** to open one, and **Show less** at its end to fold it again. The HANDOFF pinned at the top is always shown in full.
+- **One role at a time:** when more than one role has commented, the buttons above the comments show **Everyone** or only one role, each with its number of comments. When you add a comment of your own while another role is chosen, the panel goes back to **Everyone**, so you can see it.
+
+The comments you opened and the role you chose stay as they are while agents write to the item and when you switch to another tab and back.
 
 The box for [your own comment](#editing-an-item) is at the end of the line.
 

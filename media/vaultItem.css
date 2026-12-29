@@ -320,6 +320,30 @@ button.rel:hover, button.link:hover, .session-row:hover { background: var(--vsco
 .comment .md > :first-child { margin-top: 0; }
 .comment .md > :last-child { margin-bottom: 0; }
 .comment .md :is(th, td), .comment .code-block { border-color: var(--frame); }
+
+/* Right after another by the same author (SA-665): a dot for the mark, and what it is starts the row. */
+.joined { margin-top: -8px; }
+.joined .mark { left: 10px; top: 5px; width: 10px; height: 10px; border: none; background: var(--who); }
+.joined .says::first-letter { text-transform: uppercase; }
+
+/* A long comment's start. The height is FOLD_TO in vaultItem.js. */
+.folded { max-height: 13em; overflow-y: clip; -webkit-mask-image: linear-gradient(#000 65%, transparent); mask-image: linear-gradient(#000 65%, transparent); }
+.under-fold { visibility: hidden; }
+.fold-toggle.tool-btn { margin: 4px 0 0 -8px; color: var(--vscode-textLink-foreground); }
+
+/* The buttons that show one role's comments. The one that is on is bold with a border of its own. */
+.who-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 12px; }
+.who-chip { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; min-height: 26px; padding: 2px 9px 2px 4px; border: 1px solid var(--frame); border-radius: 999px; background: transparent; color: var(--quiet); font-size: 12px; cursor: pointer; }
+.who-chip[data-who=""] { padding-left: 10px; }
+.who-chip:hover { color: var(--vscode-foreground); background: var(--subtle); }
+.who-chip .name { min-width: 0; overflow-wrap: anywhere; }
+.who-chip .n { font-variant-numeric: tabular-nums; }
+.who-chip .mark { position: static; flex: none; width: 18px; height: 18px; border: none; background: color-mix(in srgb, var(--who) 18%, transparent); font-size: 10px; }
+.who-chip .mark .codicon { font-size: 11px; }
+.who-chip[aria-pressed="true"] { color: var(--vscode-foreground); background: var(--subtle-2); border-color: var(--vscode-focusBorder); font-weight: 600; }
+.who-chip:focus-visible { outline-offset: 2px; }
+/* An item that is gone can still be read in full. */
+.stale :is(.fold-toggle, .who-chip) { pointer-events: auto; }
 .tag {
   padding: 0 6px;
   border-radius: 999px;
@@ -652,6 +676,8 @@ button.rel:hover, button.link:hover, .session-row:hover { background: var(--vsco
 .vscode-high-contrast .chip:is(.status, .label), .vscode-high-contrast .rstatus, .vscode-high-contrast .stag,
 .vscode-high-contrast .llabel, .vscode-high-contrast .sec-header .n { border: 1px solid var(--frame); }
 .vscode-high-contrast :is(.chip.s-in_review, .pinned, .tag.handoff, .is-latest .comment-body) { border-color: var(--purple); }
+/* Every button has an edge here, so the one that is on is filled. */
+.vscode-high-contrast .who-chip[aria-pressed="true"] { --who: var(--vscode-editor-background); color: var(--vscode-editor-background); background: var(--vscode-foreground); }
 .vscode-high-contrast .btn { border: 1px solid var(--vscode-button-border, var(--frame)); }
 .vscode-high-contrast .gone { border: 1px solid var(--vscode-editorWarning-foreground, var(--orange)); }
 .vscode-high-contrast :is(.code-block, .md code, .md pre, .md th, .md td) { border-color: var(--frame); }
