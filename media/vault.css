@@ -97,6 +97,11 @@ body.scrolled .toolbar { border-bottom-color: var(--hairline); }
 }
 .chip:hover { color: var(--vscode-foreground); background: var(--subtle); }
 .chip[aria-pressed='true'] { color: var(--accent-fg); background: var(--accent); border-color: transparent; }
+/* The high-contrast themes give a button no fill of its own, so there a chip has an edge, and one that is on is filled
+   with a thicker edge, as in the item panel (.who-chip). The keyboard's ring is clear of that edge. */
+body.vscode-high-contrast .chip { border-color: var(--vscode-contrastBorder); }
+body.vscode-high-contrast .chip[aria-pressed='true'] { padding: 1px 7px; color: var(--page-bg); background: var(--vscode-foreground); border: 2px solid var(--vscode-focusBorder); }
+body.vscode-high-contrast .chip:focus-visible { outline-offset: 2px; }
 .chip .n { opacity: 0.75; font-variant-numeric: tabular-nums; }
 
 .summary { font-size: 11px; color: var(--muted); padding: 0 2px; min-height: 14px; }

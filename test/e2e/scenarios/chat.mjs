@@ -7090,6 +7090,36 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-670: Claude Code answers an interrupt it reads before the turn has begun, and begins the turn all the same.
+    name: 'stop-before-turn-begins',
+    prompt: 'E2E stop before the turn begins',
+    async run(ctx) {
+      const first = `${HELD_REPLY} This one starts late.`;
+      const next = 'Tell me twelve lines after that.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, first);
+      await waitEvent(ctx.s, ctx.id, 'turn-waiting');
+      await click(ctx, '#chat-stop');
+      await waitEvent(ctx.s, ctx.id, 'interrupt', undefined, 5_000);
+      await waitFor('the chat bar to say that it stops', async () => /^Stopping…/.test(await chatState(ctx)), 5_000);
+      assert(await (await transcript(ctx)).isVisible('#chat-stop'), 'Stop is hidden before the turn has ended');
+      // Sent after Stop: it waits for the turn that is stopped, with no Send now, and then runs.
+      await send(await transcript(ctx), next);
+      await waitFor('the next message to be queued', async () => (await queuedShown(ctx)).some((t) => t.includes(next)), 5_000);
+      assert((await (await transcript(ctx)).$$('#chat-live button[data-queued="send"]')).length === 0, 'Send now is offered while the stop is under way');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the turn began before it was let go');
+      writeFileSync(path.join(ctx.s.claudeConfig, `e2e-start-${ctx.id}`), '');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'interrupted', 10_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
+      const count = (event) => events(ctx.s, ctx.id).filter((e) => e.event === event).length;
+      assert(count('interrupt') === 2 && count('turn-start') === 2 && count('start') === 1, `interrupts, turns, processes: ${count('interrupt')}, ${count('turn-start')}, ${count('start')}`);
+      await waitFor('the chat bar to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+      assert((await composerText(ctx)) === '', 'a message is back in the box though both are in the session');
+      assert(logText(ctx.s, ctx.id).includes(first) && logText(ctx.s, ctx.id).includes(next), 'a message is not in the log');
+    },
+  },
+  {
     name: 'permission-allow',
     prompt: 'E2E allow a permission',
     async run(ctx) {

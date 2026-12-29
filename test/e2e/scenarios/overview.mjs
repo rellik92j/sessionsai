@@ -13,6 +13,7 @@
 import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { ROOT, assert, checkTooltipAccessibility, checkTooltipHover, openCommandPalette, projectDirName, sidebar, transcript, waitFor } from '../harness.mjs';
+import { showsWhichIsOn } from './vault.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MIN = 60_000;
@@ -802,6 +803,7 @@ const scenarios = [
         await frame.click(`.link[data-only]:has-text("${NORTH}")`);
         await waitForTotals(frame, expectOverview(7, [NORTH]), '7 days on north');
         assert((await frame.getAttribute('[data-range="7"]', 'aria-checked')) === 'true', 'choosing a project changed the range');
+        await showsWhichIsOn(ctx, frame, '[data-range="7"]', '[data-range="30"]');
       } finally {
         await closeTabs(ctx.page, OVERVIEW_TAB);
       }

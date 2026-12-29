@@ -89,6 +89,9 @@
 // closes, so the extension has to kill it (SA-576). Noted as `silent`, and what it is then sent as `unanswered`.
 // "during a task notification" makes it run such a turn with a Bash call in it, which runs until released: the message
 // joins that turn at the tool result and never has one of its own (SA-534).
+// "starts late" makes the message's turn begin only once <CLAUDE_CONFIG_DIR>/e2e-start-<session id> exists: no `init`
+// until then, and an interrupt is answered but stops nothing, as with Claude Code before a turn has begun (SA-670).
+// Noted as `turn-waiting`.
 // "until released" in a slow reply's message makes it hold after HELD_LINES lines, in a "long tool" message makes
 // its tool run, in a "background agent" message makes the report's own turn hold after its first line (SA-466), and
 // in a "todo" message makes the turn hold after each TodoWrite (SA-470),
@@ -2261,7 +2264,23 @@ function handBack(agentId, report, handbackToolUseId, ownTurn) {
   note('handback', { agentId });
 }
 
+/**
+ * Waits before a turn begins ("starts late", SA-670) until <CLAUDE_CONFIG_DIR>/e2e-start-<session id> exists. There is no
+ * `turn` yet, so an interrupt is answered and stops nothing.
+ */
+async function waitToStart() {
+  note('turn-waiting');
+  const file = path.join(process.env.CLAUDE_CONFIG_DIR ?? '', `e2e-start-${sessionId}`);
+  const until = Date.now() + HOLD_MAX_MS;
+  while (!existsSync(file) && Date.now() < until) {
+    await sleep(50);
+  }
+}
+
 async function runTurn(text, blocks, composed = false) {
+  if (/\bstarts late\b/i.test(text)) {
+    await waitToStart();
+  }
   const n = ++turnSeq;
   const started = Date.now();
   turn = { interrupted: false };
