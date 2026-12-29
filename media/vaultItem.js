@@ -77,10 +77,14 @@
     return Number.isNaN(d.getTime()) ? String(iso ?? '') : d.toLocaleString(undefined, parts);
   }
 
-  /** A time as a short local date and time, or only the `parts` asked for; the ISO time goes in the tooltip. */
+  /**
+   * A time as a short local date and time, with the ISO time in its tooltip. With only some `parts` shown, the tooltip is
+   * the whole local time instead, on the same day as the timeline's divider.
+   */
   function when(iso, parts) {
-    if (Number.isNaN(new Date(iso).getTime())) return esc(iso);
-    return `<time datetime="${esc(iso)}" title="${esc(iso)}">${esc(timeText(iso, parts))}</time>`;
+    if (Number.isNaN(new Date(iso).getTime())) return `<span class="odd-time">${esc(iso)}</span>`;
+    const tip = parts ? timeText(iso, { weekday: 'short', ...DATE_AND_TIME }) : iso;
+    return `<time datetime="${esc(iso)}" title="${esc(tip)}">${esc(timeText(iso, parts))}</time>`;
   }
 
   /** A date with no time, such as a due date, as a short local date; one that can't be read stays as it is. */
@@ -158,6 +162,8 @@
     approved: 'approved the plan',
     changes: 'asked for changes',
     ready: 'reviewed it as ready',
+    'plan-changes': 'asked for changes to the plan',
+    'plan-ready': 'reviewed the plan as ready',
     said: 'recorded what the user said',
     released: 'released it',
   };
@@ -170,10 +176,13 @@
 
   const roleMark = (role) => ROLE_MARKS.get(role) || (/.-worker$/.test(role) ? ['tools', 'r-worker'] : [null, 'r-other']);
 
+  /** A role's first character that can be seen, past spaces and invisible marks such as those that set the direction. */
+  const firstLetter = (role) => (/[^\p{C}\p{Z}\p{M}\p{DI}\u2800]/u.exec(role)?.[0] ?? '?').toUpperCase();
+
   /** A role's round mark. `nth` tells apart two of one role on different branches. */
   function mark(role, nth) {
     const [icon] = roleMark(role);
-    const inner = icon ? `<i class="codicon codicon-${icon}"></i>` : `<b>${esc(([...role][0] || '?').toUpperCase())}</b>`;
+    const inner = icon ? `<i class="codicon codicon-${icon}"></i>` : `<b>${esc(firstLetter(role))}</b>`;
     return `<span class="mark" aria-hidden="true">${inner}${nth ? `<span class="nth">${nth}</span>` : ''}</span>`;
   }
 

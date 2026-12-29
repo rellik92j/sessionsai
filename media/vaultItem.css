@@ -247,8 +247,8 @@ button.rel:hover, button.link:hover, .session-row:hover { background: var(--vsco
 .r-other { --who: var(--quiet); }
 .k-handoff { --kind: var(--purple); }
 .k-plan { --kind: var(--blue); }
-.k-approved, .k-ready { --kind: var(--green); }
-.k-changes { --kind: var(--orange); }
+.k-approved, .k-ready, .k-plan-ready { --kind: var(--green); }
+.k-changes, .k-plan-changes { --kind: var(--orange); }
 
 .thread { position: relative; padding-top: 2px; }
 .thread::before, .thread + .comment-composer::before { content: ""; position: absolute; left: 14px; top: 14px; bottom: 0; width: 2px; background: var(--frame); }
@@ -299,9 +299,11 @@ button.rel:hover, button.link:hover, .session-row:hover { background: var(--vsco
 .role { font-weight: 600; overflow-wrap: anywhere; }
 .says, .new { color: var(--quiet); }
 .new { font-size: 12px; }
-:is(.k-handoff, .k-plan, .k-approved, .k-ready, .k-changes) .says { color: color-mix(in srgb, var(--kind) 72%, var(--vscode-foreground)); font-weight: 600; }
+:is(.k-handoff, .k-plan, .k-approved, .k-ready, .k-changes, .k-plan-ready, .k-plan-changes) .says { color: color-mix(in srgb, var(--kind) 72%, var(--vscode-foreground)); font-weight: 600; }
 .k-said .says { color: var(--vscode-foreground); font-weight: 600; }
 .comment-head time { margin-left: auto; color: var(--quiet); font-size: 12px; font-variant-numeric: tabular-nums; }
+/* A time that can't be read is shown as it is, however long. */
+.odd-time { min-width: 0; overflow-wrap: anywhere; }
 .where { order: 1; flex: 1 0 100%; min-width: 0; color: var(--quiet); font-size: 12px; overflow-wrap: anywhere; }
 .where .codicon { margin-right: 3px; font-size: 12px; vertical-align: -2px; }
 .comment-body { padding-top: 8px; }

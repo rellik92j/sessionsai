@@ -1591,6 +1591,11 @@ const THREAD = (() => {
     [two, '2026-11-04T12:20:00.000Z', handoff(2), ['ext-worker', 'handed off', 'tools', '2', 'HANDOFF']],
     ['reviewer', '2026-11-04T12:30:00.000Z', 'REVIEW: approve\n\nThe point is fixed.', ['reviewer', 'reviewed it as ready', 'law', '', '']],
     ['user', '2026-11-04T12:40:00.000Z', 'Looks right to me.', ['user', 'commented', 'person', '', '']],
+    ['reviewer', '2026-11-04T12:50:00.000Z', 'Review of the plan: ready', ['reviewer', 'reviewed the plan as ready', 'law', '', '']],
+    ['reviewer', '2026-11-04T12:55:00.000Z', 'Review of the plan: changes needed', ['reviewer', 'asked for changes to the plan', 'law', '', '']],
+    // An invisible direction mark first, and a long time that can't be read; then a name that is only a space.
+    ['\u200fzeta', `2026-11-04T12:56:00.${'1'.repeat(180)}+99:99`, 'An odd name and time.', ['\u200fzeta', 'commented', 'Z', '', '']],
+    [' ', '2026-11-04T12:58:00.000Z', 'A name of one space.', ['', 'commented', '?', '', '']],
     ['release-manager', '2026-11-06T12:00:00.000Z', 'Released in v0.9.12.', ['release-manager', 'released it', 'package', '', '']],
   ];
 })();
@@ -1653,19 +1658,24 @@ function timelineScenarios() {
         try {
           await withThrowaway(ctx, 'E2E vault comment timeline', {}, async (frame, key) => {
             await withOutsideWriter(ctx.s, async (svc) => {
-              for (const [author, , body] of THREAD) await svc.addComment(key, body, author);
+              for (const [author, , body] of THREAD) await svc.addComment(key, body, author.trim() || 'blank');
             });
-            // The service stamps a comment with the time it is added, so the days are put in the file.
+            // The service stamps a comment with the time it is added, so the days are put in the file, and the odd names.
             const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
             let n = 0;
-            const dated = readFileSync(file, 'utf8').replace(/^(\s+at: ).*$/gm, (_all, at) => `${at}${THREAD[n++][1]}`);
-            assert(n === THREAD.length, `${n} times in the file, not ${THREAD.length}`);
+            let a = 0;
+            const dated = readFileSync(file, 'utf8')
+              .replace(/^(\s+at: ).*$/gm, (_all, at) => `${at}${JSON.stringify(THREAD[n++][1])}`)
+              .replace(/^(\s+- author: ).*$/gm, (_all, by) => `${by}${JSON.stringify(THREAD[a++][0])}`);
+            assert(n === THREAD.length && a === n, `${n} times and ${a} names in the file, not ${THREAD.length}`);
             writeFileSync(file, dated);
 
             const days = await frame.evaluate(
               (ats) => ats.map((at) => new Date(at).toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' })),
               THREAD.map((c) => c[1]),
             );
+            // A time that can't be read stays under the day before it.
+            days.forEach((d, i) => { if (d === 'Invalid Date') days[i] = days[i - 1]; });
             const want = THREAD.flatMap((c, i) => (days[i] === days[i - 1] ? [c[3]] : [days[i], c[3]]));
             assert(want.length === THREAD.length + 3, 'the thread does not cover three days');
             await waitFor('the timeline', async () => JSON.stringify(await timelineRows(frame)) === JSON.stringify(want), 15_000).catch(async () => {
@@ -1680,13 +1690,15 @@ function timelineScenarios() {
                 when: time.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
                 hour: time.toLocaleString(undefined, { hour: '2-digit', minute: '2-digit' }),
                 time: el.querySelector('time').textContent,
+                tip: el.querySelector('time').dataset.tip || el.querySelector('time').title,
+                whole: time.toLocaleString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
                 where: el.querySelector('.where').textContent,
                 text: el.querySelector('.md').textContent.trim(),
                 hidden: el.querySelector('.mark').getAttribute('aria-hidden'),
               };
             }, THREAD[1][1]);
             assert(plan.label === `${THREAD[1][0]} wrote a plan, ${plan.when}` && plan.hidden === 'true', `the plan is read as ${JSON.stringify(plan)}`);
-            assert(plan.time === plan.hour && plan.where === 'e2e-first-synthetic-branch', `the plan's head is ${JSON.stringify(plan)}`);
+            assert(plan.time === plan.hour && plan.tip === plan.whole && plan.tip.startsWith(days[1]) && plan.where === 'e2e-first-synthetic-branch', `the plan's head is ${JSON.stringify(plan)}`);
             assert(plan.text.startsWith('Approach'), `the plan says PLAN again: ${plan.text.slice(0, 40)}`);
             assert(/^State: synthetic handoff 2/.test(await frame.$eval('.is-latest .md', (el) => el.textContent.trim())), 'the HANDOFF says HANDOFF again');
 
