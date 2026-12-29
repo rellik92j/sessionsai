@@ -175,6 +175,19 @@ test('by parent, siblings sort at every level and children stay under their pare
   assert.deepEqual(order(FAMILY, 'parent', 'summary', 'desc'), ['AA-1', 'AA-3', 'AA-5', 'AA-4', 'AA-2', 'AA-6', 'AA-7']);
 });
 
+test('by parent, sorted either way, the items with no parent are in the last box (SA-666)', () => {
+  const b = base([...FAMILY, item('AA-8', { type: 'epic', summary: 'm' })]);
+  const rows = new Map(b.rows.map((r) => [r.key, r]));
+  for (const [dir, want] of [
+    ['asc', [['AA-2', 'AA-6'], ['AA-1', 'AA-4', 'AA-3', 'AA-5'], ['AA-8', 'AA-7']]],
+    ['desc', [['AA-1', 'AA-3', 'AA-5', 'AA-4'], ['AA-2', 'AA-6'], ['AA-7', 'AA-8']]],
+  ]) {
+    const { sections } = visibleRows({ sections: arrange(b, { group: 'parent', sort: { column: 'summary', dir } }), rows, passes: () => true, collapsed: {}, showClosed: true, byParent: true });
+    assert.deepEqual(sections.map((s) => s.rows.map((r) => r.key)), want, dir);
+    assert.deepEqual(sections.map((s) => !!s.noParent), [false, false, true]);
+  }
+});
+
 test('by parent, items whose parents form a loop come last, as roots, with what is under them', () => {
   const items = [item('AA-1', { parent: 'AA-2' }), item('AA-2', { parent: 'AA-1' }), item('AA-3', { parent: 'AA-2' }), item('AA-4', { parent: 'AA-4' }), item('AA-5')];
   assert.deepEqual(rules.backlogOrder(items).map((r) => r.item.key), ['AA-5'], 'core leaves the loops out');

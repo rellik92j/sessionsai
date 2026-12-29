@@ -3707,6 +3707,55 @@ const tabFocus = (frame) =>
   });
 const byNumber = (a, b) => a.localeCompare(b, undefined, { numeric: true });
 
+/**
+ * Runs `fn(frame, write)` with the tab grouped by parent on a throwaway vault longer than any window here. SA-1 is an epic
+ * with SA-2 to SA-30 under it, and SA-31 a done one with SA-32 to SA-45, of which SA-33 to SA-35 are under SA-32. SA-46,
+ * an epic with nothing under it, and SA-47 to SA-60 have no parent.
+ */
+async function withFamilyVault(ctx, fn) {
+  const parentOf = (n) => (n > 1 && n < 31 ? 1 : n > 32 && n < 36 ? 32 : n > 31 && n < 46 ? 31 : undefined);
+  const items = Array.from({ length: 60 }, (_, i) => {
+    const n = i + 1;
+    return { summary: `Synthetic item ${n}`, status: n === 31 ? 'done' : n % 5 ? 'todo' : 'in_progress', type: [1, 31, 46].includes(n) ? 'epic' : n === 32 ? 'story' : parentOf(n) === 32 ? 'subtask' : 'task', parent: parentOf(n), priority: [1, 31, 46].includes(n) ? 'high' : 'medium' };
+  });
+  const dir = await makeBigVault(items, ctx.s.dir);
+  try {
+    return await withSetting(ctx, FOLDER, dir, async () => {
+      await runCommand(ctx, TAB_COMMAND);
+      const frame = await vaultTab(ctx, '.item[data-key="SA-5"]');
+      await groupBy(frame, 'parent');
+      return fn(frame, (change) => withOutsideWriter(ctx.s, change, dir));
+    });
+  } finally {
+    await removeOtherVault(dir);
+  }
+}
+/** SA-`from` to SA-`to`. */
+const saKeys = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => `SA-${from + i}`);
+/** The list's boxes in order, each as the keys of its rows; one with a heading of its own has that first, with its count. */
+const boxesOf = (frame) =>
+  frame.$$eval('.grid .group', (els) => els.map((g) => [...g.children].map((e) => e.dataset.key ?? `${e.dataset.toggle} ${e.querySelector('.n').textContent}`)));
+/** Where the tab's keyboard is, and whether all of that row shows: in the list, and under no heading that stays in view. */
+const tabPlace = (frame) =>
+  frame.evaluate(() => {
+    const el = document.activeElement;
+    const list = document.querySelector('main#list');
+    const r = el.getBoundingClientRect();
+    const head = el.closest('.group')?.querySelector('.group-header, .band');
+    const under = (head && head !== el ? head : list.querySelector('.head')).getBoundingClientRect().bottom;
+    const over = (y) => el.contains(document.elementFromPoint(r.left + r.width / 2, y));
+    const listBottom = list.getBoundingClientRect().top + list.clientHeight;
+    return {
+      on: el.dataset.key ?? el.dataset.toggle ?? el.id,
+      top: r.top,
+      under,
+      // Between the column headings and a parent or heading that stays under them, rows would show.
+      gap: head ? Math.max(0, head.getBoundingClientRect().top - list.querySelector('.head').getBoundingClientRect().bottom) : 0,
+      clear: r.top >= under - 1 && r.bottom <= listBottom + 1 && over(r.top + 2) && over((r.top + r.bottom) / 2) && over(r.bottom - 2),
+      scrollTop: list.scrollTop,
+    };
+  });
+
 function vaultTabScenarios() {
   return [
     {
@@ -3824,11 +3873,138 @@ function vaultTabScenarios() {
           await ctx.page.keyboard.press('ArrowRight');
           await waitFor('Right to open the parent', async () => (await tabKeys(frame)).includes('DEMO-14'), 5_000);
 
-          // A filter that matches only the child keeps its parent, dimmed and not counted.
+          // A filter that matches only the child keeps its parent, which says why it is there and is not counted.
           await typeFilter(frame, 'child of open');
           await becomes('the child under its parent', () => tabKeys(frame), ['DEMO-4', 'DEMO-14']);
-          assert((await row('DEMO-4')).context && !(await row('DEMO-14')).context, 'the parent is not dimmed, or the child is');
+          assert((await row('DEMO-4')).context && !(await row('DEMO-14')).context, 'the parent does not show for its child, or the child is counted out');
+          assert((await frame.$eval('.item[data-key="DEMO-4"] .as-parent', (e) => e.textContent)) === 'shown as parent', 'the parent does not say why it shows');
           assert(/^1 of \d+ items$/.test(await frame.$eval('#summary', (e) => e.textContent)), `the count says ${await frame.$eval('#summary', (e) => e.textContent)}`);
+        });
+      },
+    },
+    {
+      // SA-666.
+      name: 'vault-tab-boxes',
+      prompt: 'E2E vault tab boxes',
+      async run(ctx) {
+        await withFamilyVault(ctx, async (frame) => {
+          const one = saKeys(1, 30);
+          const two = saKeys(31, 45);
+          const loose = saKeys(46, 60);
+          // A box for each parent, headed by its own row, and one at the end for the items with no parent.
+          await becomes('the boxes', () => boxesOf(frame), [one, two, ['no-parent 15', ...loose]]);
+          await frame.click('[data-sort="key"]');
+          await frame.click('[data-sort="key"]');
+          const [first, ...rest] = await waitFor('the boxes the other way round', async () => {
+            const b = await boxesOf(frame);
+            return b[0][0] === 'SA-31' && b;
+          }, 5_000);
+          assert(first[1] === 'SA-45' && same(rest, [[one[0], ...one.slice(1).reverse()], ['no-parent 15', ...[...loose].reverse()]]), `sorted, the boxes are ${JSON.stringify([first, ...rest])}`);
+          await frame.click('[data-sort="key"]');
+          await becomes('the boxes unsorted', () => boxesOf(frame), [one, two, ['no-parent 15', ...loose]]);
+
+          // What a row says to a screen reader, and what shows on a parent: its count, and that it is there for its items.
+          const row = (key) =>
+            frame.$eval(`.item[data-key="${key}"]`, (e) => {
+              const count = e.querySelector('.inside');
+              return [e.getAttribute('aria-level'), e.getAttribute('aria-expanded'), count && `${count.textContent}${count.getAttribute('aria-hidden') ? '' : ' read'}`, !!e.querySelector('.as-parent')];
+            });
+          for (const [key, want] of [['SA-1', ['1', 'true', '29', false]], ['SA-31', ['1', 'true', '14', true]], ['SA-32', ['2', 'true', null, false]], ['SA-33', ['3', null, null, false]], ['SA-46', ['2', null, null, false]]]) {
+            assert(same(await row(key), want), `${key} is ${JSON.stringify(await row(key))}, not ${JSON.stringify(want)}`);
+          }
+
+          // "No parent" closes and opens as a status's group does.
+          await frame.focus('.item[data-key="SA-50"]');
+          await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard before Left', Date.now());
+          await ctx.page.keyboard.press('ArrowLeft');
+          await waitFor('Left to go to the heading', async () => (await tabPlace(frame)).on === 'no-parent', 5_000);
+          assert((await tabPlace(frame)).clear, `the heading is at ${JSON.stringify(await tabPlace(frame))}`);
+          await ctx.page.keyboard.press('ArrowLeft');
+          await becomes('No parent closed', () => boxesOf(frame), [one, two, ['no-parent 15']]);
+          assert((await frame.getAttribute('[data-toggle="no-parent"]', 'aria-expanded')) === 'false' && (await tabPlace(frame)).on === 'no-parent', 'the closed heading does not say so, or lost the keyboard');
+          await frame.click('[data-toggle="no-parent"]');
+          await becomes('No parent open', () => boxesOf(frame), [one, two, ['no-parent 15', ...loose]]);
+          // A closed parent says how many are under it.
+          await frame.click('.item[data-key="SA-31"] [data-twist]');
+          await becomes('SA-31 closed', async () => (await boxesOf(frame))[1], ['SA-31']);
+          assert(same(await row('SA-31'), ['1', 'false', '14 read', true]), `the closed SA-31 is ${JSON.stringify(await row('SA-31'))}`);
+
+          // High contrast has lines where the other themes have shades: round each box, under its heading, round each pill.
+          await inHighContrast(ctx, frame, async () => {
+            const lines = await frame.evaluate(() => {
+              const line = (sel, side) => {
+                const s = getComputedStyle(document.querySelector(sel));
+                return [s[`border${side}Color`], parseFloat(s[`border${side}Width`])];
+              };
+              return { box: line('.group', 'Left'), heading: line('.band:not(:only-child)', 'Bottom'), status: line('.c-status .pill', 'Left'), priority: line('.c-priority .pill', 'Left') };
+            });
+            for (const [what, [color, width]] of Object.entries(lines)) assert(!isClear(color) && width > 0, `in high contrast, the ${what} has no line: ${JSON.stringify(lines)}`);
+          });
+        });
+      },
+    },
+    {
+      // SA-666: a parent stays in view over its rows, and no key leaves the row it moves to under it.
+      name: 'vault-tab-keys-clear-parent',
+      prompt: 'E2E vault tab keys clear parent',
+      async run(ctx) {
+        await withFamilyVault(ctx, async (frame, write) => {
+          const keys = () => frame.$$eval('.item[data-key], .group-header', (els) => els.map((e) => e.dataset.key ?? e.dataset.toggle));
+          const press = async (key, on) => {
+            const from = (await tabPlace(frame)).on;
+            await ctx.page.keyboard.press(key);
+            await waitFor(`${key} to leave ${from}`, async () => (await tabPlace(frame)).on !== from, 5_000).catch(async () => {
+              throw new Error(`${key} did not leave ${from}: ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+            });
+            const now = await tabPlace(frame);
+            assert(now.clear, `${key} from ${from} left ${now.on} at ${JSON.stringify(now)}`);
+            assert(on === undefined || now.on === on, `${key} from ${from} went to ${now.on}, not ${on}`);
+            return now.on;
+          };
+          for (const group of ['parent', 'status']) {
+            await groupBy(frame, group);
+            const all = await keys();
+            await frame.focus(group === 'parent' ? '.item[data-key="SA-1"]' : `[data-toggle="${all[0]}"]`);
+            await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard', Date.now());
+            // Down and up by pages, to either end, passing over no row that was not in view.
+            for (let at = all[0], n = 0; at !== all.at(-1); n++) {
+              assert(n < 40, `Page Down never reached ${all.at(-1)}`);
+              at = await press('PageDown');
+            }
+            for (let at = all.at(-1), n = 0; at !== all[0]; n++) {
+              assert(n < 40, `Page Up never reached ${all[0]}`);
+              at = await press('PageUp');
+            }
+            await press('End', all.at(-1));
+            await press('Home', all[0]);
+          }
+          await groupBy(frame, 'parent');
+          const all = await keys();
+          await frame.focus('.item[data-key="SA-26"]');
+          for (const next of all.slice(all.indexOf('SA-26') + 1, all.indexOf('SA-36') + 1)) await press('ArrowDown', next);
+          await press('End', all.at(-1));
+          for (const next of all.slice(0, -1).reverse()) await press('ArrowUp', next);
+
+          // Rows of both heights come above it with a change on disk: the row stays where it is, just under its parent.
+          await frame.click('[data-sort="key"]');
+          await waitFor('Key to be sorted', async () => same(await ariaSort(frame), [['key', 'ascending']]), 5_000);
+          await frame.click('[data-sort="key"]');
+          await waitFor('the last parent first', async () => (await tabKeys(frame))[0] === 'SA-31', 5_000);
+          await frame.focus('.item[data-key="SA-40"]');
+          const low = await tabPlace(frame);
+          await frame.evaluate((y) => (document.querySelector('main#list').scrollTop += y), Math.round(low.top - low.under));
+          const before = await tabPlace(frame);
+          assert(before.gap < 0.1, `rows show between the column headings and the parent: ${JSON.stringify(before)}`);
+          assert(before.on === 'SA-40' && before.clear && before.top - before.under < 3, `SA-40 is not just under its parent: ${JSON.stringify(before)}`);
+          const parent = await write(async (svc) => {
+            const { key } = await svc.createItem({ project: 'SA', type: 'epic', summary: 'Synthetic parent above' });
+            await svc.updateItem('SA-47', { parent: 'SA-31' });
+            await svc.updateItem('SA-48', { parent: key });
+            return key;
+          });
+          await becomes(`${parent} over SA-48, and SA-47 first under SA-31`, async () => (await boxesOf(frame)).slice(0, 2).map((b) => b.slice(0, 2)), [[parent, 'SA-48'], ['SA-31', 'SA-47']], 15_000);
+          const after = await tabPlace(frame);
+          assert(after.on === 'SA-40' && after.clear && Math.abs(after.top - before.top) <= 1, `SA-40 was at ${JSON.stringify(before)} and is at ${JSON.stringify(after)}`);
         });
       },
     },
@@ -4099,6 +4275,10 @@ function vaultTabScenarios() {
                 columns: [...document.querySelectorAll('[role="columnheader"]')].filter((e) => e.getBoundingClientRect().width > 8).length,
                 typeWord: shows('.c-type .word'),
                 statusIcon: shows('.c-status .codicon'),
+                pills: ['status', 'priority'].map((c) => {
+                  const [pill, cell] = [row.querySelector(`.c-${c} .pill`), row.querySelector(`.c-${c}`)].map((e) => e.getBoundingClientRect());
+                  return { word: shows(`.c-${c} .word`), whole: pill.left >= cell.left - 1 && pill.right <= cell.right + 1, wide: pill.width > 30 };
+                }),
                 branch: shows('.branch'),
                 summary: Math.round(row.querySelector('.c-summary').getBoundingClientRect().width),
                 sideways: list.scrollWidth > list.clientWidth,
@@ -4108,6 +4288,7 @@ function vaultTabScenarios() {
           const check = (d, wide) => {
             const where = JSON.stringify(d);
             assert(d.columns === 10 && d.statusIcon && d.summary >= 60, `a column is gone or the summary has no room: ${where}`);
+            assert(d.pills.every((p) => p.whole && p.word === wide && p.wide === wide), `a pill is cut off, or ${wide ? 'has no word' : 'did not shrink to its icon'}: ${where}`);
             assert(d.typeWord === wide && d.branch === wide, `the words are ${wide ? 'not ' : ''}shown: ${where}`);
             // Hidden or not, the words are there for a screen reader.
             assert(same(d.cells, ['DEMO-4', 'Task', 'E2E vault open work', 'In Progress', 'High']), `the cells say ${where}`);
