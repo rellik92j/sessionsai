@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, chatHere, click, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, resetWorkbench, ROOT, sendChecked, sidebar, sidebarMenu, strayKey, toastsSince, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
+import { assert, chatHere, click, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, resetWorkbench, ROOT, sendChecked, sidebar, sidebarMenu, strayKey, toastsSince, tooltipState, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
 import { assertVaultEntry, messageFile, withCmdShim, withSetting } from './resume.mjs';
 import { cardKeyboard, openTextEditor } from './sidebar.mjs';
 
@@ -189,11 +189,11 @@ const AWAY = 500;
 
 /**
  * Runs `fn(write)` with the folder setting on a throwaway vault whose list is longer than any window here: SA-1 to
- * SA-80, all to do, and TWO-1, so the project chips show. `write(fn)` runs `fn(svc)` on it from outside VS Code, and
- * `fn` gets the vault's folder too.
+ * SA-80 (or `count` of them), all to do, and TWO-1, so the project chips show. `write(fn)` runs `fn(svc)` on it from
+ * outside VS Code, and `fn` gets the vault's folder too.
  */
-async function withLongVault(ctx, fn) {
-  const dir = await makeBigVault(Array.from({ length: 80 }, (_, i) => ({ summary: `Synthetic item ${i + 1}`, status: 'todo' })), ctx.s.dir);
+async function withLongVault(ctx, fn, count = 80) {
+  const dir = await makeBigVault(Array.from({ length: count }, (_, i) => ({ summary: `Synthetic item ${i + 1}`, status: 'todo' })), ctx.s.dir);
   const write = (change) => withOutsideWriter(ctx.s, change, dir);
   try {
     await write(async (svc) => {
@@ -324,6 +324,92 @@ async function withTallVaultView(ctx, frame, fn) {
     await expand(true);
   }
 }
+/** Runs `fn(setWidth)`, where `setWidth(px)` drags the side bar's edge until the view is that wide, then puts it back. */
+async function withSideBarWidth(ctx, frame, fn) {
+  const now = () => frame.evaluate(() => innerWidth);
+  const setWidth = async (width) => {
+    for (let i = 0; i < 6 && (await now()) !== width; i++) {
+      const was = await now();
+      const box = await ctx.page.locator('.part.sidebar').boundingBox();
+      const [x, y] = [box.x + box.width, box.y + box.height / 2];
+      await ctx.page.mouse.move(x, y);
+      await ctx.page.mouse.down();
+      await ctx.page.mouse.move(x + width - was, y, { steps: 4 });
+      await ctx.page.mouse.up();
+      await waitFor('the view to take its new width', async () => (await now()) !== was, 2_000).catch(() => undefined);
+    }
+    const is = await now();
+    assert(Math.abs(is - width) <= 1, `the view is ${is} px wide, not ${width}`);
+  };
+  const before = await now();
+  try {
+    return await fn(setWidth);
+  } catch (err) {
+    await ctx.failed(err, ctx.failedMore);
+    throw err;
+  } finally {
+    await setWidth(before);
+  }
+}
+
+/** How the view's two-line rows lie: which parts show, and `faults` for each that is cut, or over another. */
+const twoLines = (frame) =>
+  frame.evaluate(() => {
+    const list = document.querySelector('main#list');
+    const faults = [];
+    const rows = {};
+    const box = (el) => el.getBoundingClientRect();
+    const inside = (a, b) => a.left >= b.left - 0.5 && a.right <= b.right + 0.5 && a.top >= b.top - 0.5 && a.bottom <= b.bottom + 0.5;
+    const drawn = (el) => !!el && box(el).width > 0;
+    for (const row of list.querySelectorAll('.row')) {
+      const { key } = row.dataset;
+      const under = row.querySelector('.under');
+      const u = box(under);
+      const text = box(row.querySelector('.text'));
+      const type = box(row.querySelector('.type'));
+      if (type.right > text.left || text.bottom > u.top + 0.5 || Math.abs(text.left - u.left) > 1 || u.bottom > box(row).bottom) faults.push([key, 'lines']);
+      const shows = {};
+      let right = 0;
+      for (const part of ['key', 'prio', 'waiting', 'assignee']) {
+        const el = under.querySelector(`.${part}`);
+        if (!el) continue;
+        const r = box(el);
+        // Whole on the line, or whole below it, where nothing shows.
+        shows[part] = inside(r, u);
+        if (!shows[part] && r.top < u.bottom) faults.push([key, part, 'is cut']);
+        if (!shows[part]) continue;
+        if (r.left < right) faults.push([key, part, 'is over another']);
+        right = r.right;
+        const icon = el.querySelector('.codicon');
+        if (icon && !inside(box(icon), r)) faults.push([key, part, 'icon is cut']);
+        if (part !== 'assignee' && el.scrollWidth > el.clientWidth + 1) faults.push([key, part, 'text is cut']);
+      }
+      const start = row.parentElement.querySelector('.start-worker');
+      if (start && (box(start).left < right || !inside(box(start), box(row)))) faults.push([key, 'start-worker']);
+      const role = under.querySelector('.assignee span');
+      const roleShows = !!shows.assignee && box(role).top < u.bottom;
+      if (roleShows && box(role).width < Math.min(20, role.scrollWidth) - 1) faults.push([key, 'role is cut']);
+      rows[key] = { ...shows, role: roleShows, word: drawn(under.querySelector('.word')), waitingWords: drawn(under.querySelector('.words')) };
+    }
+    const head = list.querySelector('.group-header');
+    const s = getComputedStyle(head);
+    const probe = document.createElement('i');
+    probe.style.color = 'var(--vscode-contrastBorder)';
+    list.append(probe);
+    const contrast = getComputedStyle(probe).color;
+    probe.remove();
+    return {
+      faults,
+      sideways: list.scrollWidth > list.clientWidth,
+      heights: [...new Set([...list.querySelectorAll('.row')].map((e) => box(e).height))],
+      scrolls: list.scrollHeight > list.clientHeight,
+      rows,
+      band: { color: s.backgroundColor, edge: s.borderBottomColor, opaque: !/^rgba.*, 0(\.\d+)?\)$|\/ 0/.test(s.backgroundColor) },
+      page: getComputedStyle(document.body).backgroundColor,
+      contrast,
+    };
+  });
+
 /** Whether the keyboard is in a text editor (not in a view or a webview). */
 export const editorHasFocus = (ctx) => ctx.page.evaluate(() => !!document.activeElement?.closest('.editor-group-container .monaco-editor'));
 
@@ -429,7 +515,20 @@ const scenarios = [
         assert(open.text === 'E2E vault open work', `DEMO-4's summary is ${open.text}`);
         const bug = await frame.$eval('.group[data-group="ready"] .row[data-key="DEMO-5"]', (el) => el.querySelector('.type').className + ' ' + el.querySelector('.prio .codicon').className);
         assert(/codicon-bug/.test(bug) && /codicon-arrow-up/.test(bug), `DEMO-5's icons are ${bug}`);
-        assert(!(await frame.$('.row[data-key="DEMO-2"] .prio .codicon')), 'a medium priority shows an icon');
+        const medium = await frame.$eval('.row[data-key="DEMO-2"] .prio', (el) => el.querySelector('.codicon').className + ' ' + el.textContent.trim());
+        assert(/codicon-dash/.test(medium) && /Medium$/.test(medium), `DEMO-2's medium priority is ${medium}`);
+
+        // Each heading has its status's own icon, as in the tab's table.
+        const icons = await frame.$$eval('.group-header', (els) => els.map((e) => /codicon-(\S+)/.exec(e.querySelector('.codicon:not(.twisty)').className)[1]));
+        assert(same(icons, ['play', 'play-circle', 'eye', 'debug-pause', 'circle-large-outline', 'pass', 'circle-slash']), `the headings' icons are ${JSON.stringify(icons)}`);
+
+        // What a screen reader hears for a row, and its tooltip, which has what a narrow view leaves out.
+        const words = (key) => frame.$eval(`.row[data-key="${key}"]`, (el) => ({ name: el.getAttribute('aria-label'), tip: el.dataset.tip, more: el.getAttribute('aria-description') }));
+        const four = await words('DEMO-4');
+        assert(four.name === 'DEMO-4: E2E vault open work, Task, high priority, assigned to ext-worker' && four.more === '', `a screen reader hears ${JSON.stringify(four)}`);
+        assert(four.tip === 'DEMO-4: E2E vault open work\nTask, high priority\nAssignee: ext-worker@e2e-branch', `DEMO-4's tooltip is ${JSON.stringify(four)}`);
+        const three = await words('DEMO-3');
+        assert(/, medium priority, waiting on 1$/.test(three.name) && three.tip.endsWith('\nWaiting on:\nDEMO-4: in progress'), `DEMO-3 says ${JSON.stringify(three)}`);
 
         // Waiting on: the count, and each key with its status in the tooltip.
         const waiting = (key) => frame.$eval(`.row[data-key="${key}"] .waiting`, (el) => ({ text: el.textContent.trim(), tip: el.dataset.tip }));
@@ -719,6 +818,14 @@ const scenarios = [
           assert(after.on === before.on && Math.abs(after.scrollTop - before.scrollTop) <= 1, `${what}: the list was at ${JSON.stringify(before)} and is at ${JSON.stringify(after)}`);
         };
 
+        // Beside the Sessions view the list is too short for a heading and a row, so the heading does not stay (SA-672).
+        const short = await frame.$eval('main#list', (l) => l.clientHeight);
+        assert(short < 73, `the list is ${short} px high, enough for a heading and a row`);
+        await frame.click('#q');
+        await waitForKeyboard(ctx, () => frame, 'the short view to have the keyboard', Date.now());
+        await frame.focus(inReady('SA-3'));
+        for (const [key, on] of [['ArrowDown', 'SA-4'], ['ArrowDown', 'SA-5'], ['ArrowUp', 'SA-4'], ['PageDown', 'SA-5'], ['ArrowLeft', 'ready'], ['ArrowDown', 'SA-1']]) await press(key, on);
+
         await withTallVaultView(ctx, frame, async () => {
           await frame.click('#q');
           await waitForKeyboard(ctx, () => frame, 'the view to have the keyboard', Date.now());
@@ -733,7 +840,8 @@ const scenarios = [
           await putUnderHeading(-10);
           assert(!(await place()).clear, 'SA-38 is not partly under the heading');
           await staysOnChange('SA-38 partly under the heading');
-          await putUnderHeading(-25);
+          const whole = await place();
+          await putUnderHeading(-Math.ceil(whole.bottom - whole.top) - 1);
           await staysOnChange('SA-38 under the heading');
           // Down onto a row under the heading, and onto Ready's first row from its heading, both scrolled away from.
           await press('ArrowDown', 'SA-39');
@@ -747,10 +855,192 @@ const scenarios = [
           await press('ArrowDown', 'SA-41');
           // Home and End reach the first and last headings.
           await press('Home', 'ready');
-          const last = await frame.$$eval('.group-header, .row[data-key]', (els) => els.at(-1).dataset.key ?? els.at(-1).dataset.toggle);
+          const all = await frame.$$eval('.group-header, .row[data-key]', (els) => els.map((e) => ({ on: e.dataset.key ?? e.dataset.toggle, group: e.closest('.group').dataset.group })));
+          const last = all.at(-1).on;
           await press('End', last);
+
+          // Page Up and Page Down go to either end, a page at a time, each time to a row that shows whole.
+          const here = () => frame.evaluate(() => document.activeElement.dataset.key ?? document.activeElement.dataset.toggle);
+          for (const [key, end] of [['PageUp', 'ready'], ['PageDown', last]]) {
+            let pages = 0;
+            for (let at = await here(); at !== end; pages++) {
+              assert(pages < 100, `${key} never reached ${end}`);
+              await ctx.page.keyboard.press(key);
+              await waitFor(`${key} to leave ${at}`, async () => (await here()) !== at || (await place()).on === end, 5_000);
+              const now = await place();
+              assert(now.clear, `${key} left ${now.on} at ${JSON.stringify(now)}`);
+              at = now.on;
+            }
+            assert(pages > 2 && pages < all.length / 2, `${key} took ${pages} presses for ${all.length} rows`);
+          }
+
+          // From a row's Start a Worker, the keys go on from its row.
+          await frame.focus(`${inReady('SA-20')} + .start-worker`);
+          await press('ArrowDown', 'SA-21');
+          await frame.focus(`${inReady('SA-20')} + .start-worker`);
+          await press('ArrowLeft', 'SA-20');
         });
       });
+    },
+  },
+  {
+    // SA-672: an item on two lines, under shaded headings, at the widths and in the themes people have.
+    name: 'vault-two-lines',
+    prompt: 'E2E vault two lines',
+    async run(ctx) {
+      await withLongVault(ctx, async (write) => {
+        const made = await write(async (svc) => {
+          const make = async (summary, more) => (await svc.createItem({ project: 'SA', summary, ...more })).key;
+          return {
+            full: await make('Synthetic blocked item with a summary that is far too long for any side bar to show whole on its line', { type: 'story', status: 'blocked', priority: 'highest', assignee: 'accounts-and-billing-worker@e2e-branch', dependsOn: ['SA-1', 'SA-2'] }),
+            short: await make('Synthetic epic', { type: 'epic', status: 'in_progress', priority: 'high', assignee: 'sam' }),
+            medium: await make('Synthetic item somebody works on', { status: 'in_progress', assignee: 'orchestrator' }),
+            ready: await make('Synthetic bug that is ready, with a summary longer than a narrow side bar has room for', { type: 'bug', priority: 'low' }),
+            dropped: await make('Synthetic dropped item', { status: 'disregard', priority: 'lowest' }),
+          };
+        });
+        const frame = await vaultView(ctx);
+        await waitFor('the new rows', () => frame.$(viewRow('in_progress', made.medium)).catch(() => null), 20_000);
+        await withTallVaultView(ctx, frame, () => withSideBarWidth(ctx, frame, async (setWidth) => {
+          if ((await frame.getAttribute('[data-toggle="disregard"]', 'aria-expanded')) === 'false') await frame.click('[data-toggle="disregard"]');
+          await frame.click('#q');
+          await typeFilter(frame, 'synthetic');
+          await frame.focus(viewRow('in_progress', made.medium));
+          const check = async (theme, widths) => {
+            for (const width of widths) {
+              await setWidth(width);
+              const d = await twoLines(frame);
+              const where = `${theme}, ${width} px: ${JSON.stringify(d)}`;
+              assert(!d.faults.length && !d.sideways && d.scrolls, `a row's parts are out of place: ${where}`);
+              const { full, short } = { full: d.rows[made.full], short: d.rows[made.short] };
+              assert(same(d.heights, [45]) && full.prio && full.waiting, `a row is not two lines with its pills: ${where}`);
+              assert(full.word === width > 260 && full.waitingWords === width > 380, `the pills have the wrong words: ${where}`);
+              // The assignee's role shows from 220 px, and at least the person from 170.
+              assert(short.assignee && (width < 220 || (short.role && full.role)), `the assignee does not show: ${where}`);
+              assert(d.band.opaque && (theme === 'high contrast' ? d.band.edge === d.contrast : d.band.color !== d.page), `a heading does not stand out: ${where}`);
+            }
+          };
+          try {
+            // Where a row changes its shape too: just above each cut-off its parts have the least room.
+            await check('dark', [170, 201, 220, 261, 300, 381, 450]);
+            await inTheme(ctx, frame, 'Default Light Modern', 'vscode-light', () => check('light', [170, 220, 300, 450]));
+            await inHighContrast(ctx, frame, async () => {
+              await check('high contrast', [170, 220, 300, 450]);
+              await frame.hover('.group-header');
+              const under = await frame.$eval('.group-header', (h) => ({ hover: h.matches(':hover'), color: getComputedStyle(h).backgroundColor, page: getComputedStyle(document.body).backgroundColor }));
+              assert(under.hover && under.color === under.page, `a heading under the pointer changes colour in high contrast: ${JSON.stringify(under)}`);
+            });
+          } finally {
+            await typeFilter(frame, '');
+            // The view keeps what is open for the scenarios after this one.
+            if ((await frame.getAttribute('[data-toggle="disregard"]', 'aria-expanded')) === 'true') await frame.click('[data-toggle="disregard"]');
+          }
+        }));
+      }, 20);
+    },
+  },
+  {
+    // SA-672: at the view's smallest height a row's tooltip has no room for all of it beside the row. Over the row it
+    // would take the click. With one project, so no chips push the rows down.
+    name: 'vault-row-tooltip-clear-of-row',
+    prompt: 'E2E vault row tooltip clear of row',
+    async run(ctx) {
+      const summary = 'Synthetic item with a summary that takes several lines of a tooltip in a side bar, so that a low view has no room for all of it above the row or below it';
+      const dir = await makeBigVault(Array.from({ length: 12 }, () => ({ summary, status: 'todo' })), ctx.s.dir);
+      try {
+        await withVault(ctx, async (frame) => {
+          const { page } = ctx;
+          const list = frame.locator('main#list');
+          const filter = await frame.locator('#q').boundingBox();
+          let shortened = 0;
+          let dragged = 0;
+          for (const [scroll, part] of [[0, 0.8], [40, 0.5], [95, 0.2], [150, 0.5]]) {
+            await page.mouse.move(filter.x + 5, filter.y + 5);
+            await waitFor('no tooltip', async () => !(await tooltipState(frame)).open, 3_000);
+            const box = await list.boundingBox();
+            // The point nearest `part` of the way down the list that has a row's own tooltip, not a pill's.
+            const at = await list.evaluate((el, [top, part]) => {
+              el.scrollTop = top;
+              const r = el.getBoundingClientRect();
+              const x = r.width * 0.4;
+              const y = Math.round(el.clientHeight * part);
+              for (let d = 0; d < el.clientHeight; d++) {
+                for (const dy of [y + d, y - d]) {
+                  const row = dy > 0 && dy < el.clientHeight && document.elementFromPoint(r.left + x, r.top + dy)?.closest('[data-tip]');
+                  if (row?.matches('.row[data-key]')) return { x, dy, key: row.dataset.key };
+                }
+              }
+            }, [scroll, part]);
+            assert(at, `no row shows with the list at ${scroll}`);
+            await page.mouse.move(box.x + at.x, box.y + at.dy, { steps: 3 });
+            await waitFor('the row\'s tooltip', async () => (await tooltipState(frame)).open, 5_000);
+            const d = await frame.evaluate(() => {
+              const { element: tip, shown } = window.__sessionsTooltip;
+              const s = getComputedStyle(tip);
+              const [t, r] = [tip.getBoundingClientRect(), shown().getBoundingClientRect()];
+              const lines = (tip.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / parseFloat(s.lineHeight);
+              return { key: shown().dataset.key, view: innerHeight, tip: [t.top, t.bottom], row: [r.top, r.bottom], lines, more: tip.scrollHeight > tip.clientHeight + 1 };
+            });
+            const where = JSON.stringify({ scroll, at, ...d });
+            assert(d.key === at.key && (d.tip[0] >= d.row[1] || d.tip[1] <= d.row[0]), `the tooltip is over its row: ${where}`);
+            assert(d.tip[0] >= 0 && d.tip[1] <= d.view && Math.abs(d.lines - Math.round(d.lines)) < 0.05, `the tooltip is cut: ${where}`);
+            if (d.more) {
+              shortened++;
+              // Dragging its scroll bar scrolls it on, and the wheel over it reaches the end of its text. No "…" is left, and
+              // the tooltip keeps its place and size.
+              const { box: tip } = await tooltipState(frame);
+              await page.mouse.move(tip.x + 20, tip.y + tip.height / 2, { steps: 3 });
+              const read = () => frame.evaluate(() => {
+                const { element: tip, shown } = window.__sessionsTooltip;
+                const end = document.createRange();
+                end.setStart(tip.firstChild, tip.firstChild.length - 1);
+                end.setEnd(tip.firstChild, tip.firstChild.length);
+                const [t, e] = [tip.getBoundingClientRect(), end.getBoundingClientRect()];
+                const s = getComputedStyle(tip);
+                const lines = (tip.scrollHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / parseFloat(s.lineHeight);
+                return { key: shown()?.dataset.key, dots: Number(s.webkitLineClamp) < lines - 0.5, end: e.top >= t.top && e.bottom <= t.bottom, top: tip.scrollTop, max: tip.scrollHeight - tip.clientHeight, bar: tip.offsetWidth - tip.clientWidth - 2 };
+              });
+              const before = await read();
+              assert(before.dots && !before.end, `a shortened tooltip does not end in "…": ${JSON.stringify(before)}`);
+              // The scroll bar first, in steps: taking the "…" away must not stop the scroll under way at its first step. A
+              // tooltip of two lines has only a few pixels of bar between the arrow buttons, too little to drag.
+              if (d.lines > 2.5) {
+                dragged++;
+                assert(before.bar > 4, `a shortened tooltip has no scroll bar to drag: ${JSON.stringify(before)}`);
+                // The thumb starts under the bar's arrow button, which is as high as the bar is wide.
+                const [barX, barY] = [tip.x + tip.width - 1 - before.bar / 2, tip.y + 1 + before.bar + 6];
+                await page.mouse.move(barX, barY, { steps: 3 });
+                await page.mouse.down();
+                const tops = [];
+                for (let i = 1; i <= 8; i++) {
+                  await page.mouse.move(barX, barY + ((tip.y + tip.height - 2 - barY) * i) / 8);
+                  await page.waitForTimeout(50);
+                  tops.push(Math.round((await read()).top));
+                }
+                await page.mouse.up();
+                const now = await read();
+                assert(now.top > now.max * 0.8 && now.key === at.key, `the drag of the scroll bar stopped early: ${JSON.stringify({ tops, ...now })}`);
+                await page.mouse.move(tip.x + 20, tip.y + tip.height / 2, { steps: 3 });
+                await page.mouse.wheel(0, -1_000);
+                await waitFor('the tooltip at its top again', async () => (await read()).top === 0, 3_000);
+              }
+              await page.mouse.wheel(0, 1_000);
+              const after = await waitFor('the end of the tooltip\'s text', async () => { const r = await read(); return r.end ? r : undefined; }, 3_000);
+              assert(after.key === at.key && !after.dots, `the scrolled tooltip still hides text: ${JSON.stringify(after)}`);
+              const { box: now } = await tooltipState(frame);
+              assert(['x', 'y', 'width', 'height'].every((k) => Math.abs(now[k] - tip[k]) < 0.5), `the tooltip changed when scrolled: ${JSON.stringify([tip, now])}`);
+              await page.mouse.move(box.x + at.x, box.y + at.dy, { steps: 3 });
+            }
+            await page.mouse.down();
+            await page.mouse.up();
+            await itemPanel(ctx, at.key);
+          }
+          assert(shortened, 'every tooltip had room for all of it, so nothing was tested');
+          assert(dragged, 'no shortened tooltip was tall enough to drag its scroll bar');
+        }, dir, 'SA-1');
+      } finally {
+        await removeOtherVault(dir);
+      }
     },
   },
   {
