@@ -1,5 +1,7 @@
 // Checks what a Copilot CLI chat loads, against a real `copilot`: for a new session, a resumed one and one opened with no
-// skill options, and each answer to the question about its folder (docs/dev/copilot-chat.md, "Folder trust").
+// skill options, and each answer to the question about its folder (docs/dev/copilot-chat.md, "Folder trust"). Then for
+// skill folders the user added that are in the repository, by what the session has and what the `/` menu offers, and for
+// two folders whose names differ only by case (skipped where the disk can't have them).
 //
 //   npx tsc -p . && node scripts/check-copilot-trust.mjs [--keep]
 //
@@ -9,7 +11,7 @@
 // folder. One "authentication changed" error on a busy machine is Copilot CLI's login lookup being late: run it again.
 
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -21,7 +23,10 @@ if (!existsSync(path.join(out, 'copilotChat.js'))) {
   console.error('No out/copilotChat.js. Run `npx tsc -p .` first.');
   process.exit(1);
 }
-const { CopilotChat } = createRequire(import.meta.url)(path.join(out, 'copilotChat.js'));
+const load = createRequire(import.meta.url);
+const { CopilotChat } = load(path.join(out, 'copilotChat.js'));
+const { CopilotSkillCatalog } = load(path.join(out, 'copilotSkills.js'));
+const { TrustAnswers } = load(path.join(out, 'copilotTrust.js'));
 const root = mkdtempSync(path.join(os.tmpdir(), 'check-copilot-trust-'));
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -103,10 +108,10 @@ function open(w, sessionId, answers, plain = false) {
     mode: 'all',
     runtime: true,
     env: w.env,
-    launch: () => ({ exe: 'copilot', cwd: w.repo }),
+    launch: () => ({ exe: 'copilot', cwd: w.cwd ?? w.repo }),
     onSessionId: (id) => (st.id = id),
-    askTrust: async () => (st.asked++, answers.shift()),
-    onSkillsLoaded: (data) => (st.loaded = data.skills.filter((s) => /^(repo|user)-skill$/.test(s.name)).map((s) => s.name).sort().join(' ')),
+    askTrust: (folder) => (typeof answers === 'function' ? answers(folder) : Promise.resolve((st.asked++, answers.shift()))),
+    onSkillsLoaded: (data) => (st.loaded = data.skills.filter((s) => /^(repo|user|team|added)-skill$/.test(s.name)).map((s) => s.name).sort().join(' ')),
     onChange: () => undefined,
     onUnsent: (texts) => st.log.push(`unsent: ${texts}`),
     log: (line) => st.log.push(line),
@@ -182,6 +187,86 @@ for (const kind of ['new', 'resumed', 'older']) {
       chat?.st.child?.kill();
     }
   }
+}
+/** What the `/` menu offers in the session's folder while its chats run untrusted, from the real `copilot skill list`. */
+async function menu(w) {
+  const read = async () => execFileSync('copilot', ['skill', 'list', '--json'], { cwd: w.cwd, env: w.env, encoding: 'utf8', windowsHide: true });
+  // The catalog finds the user's own folders by this process's environment.
+  process.env.COPILOT_HOME = w.home;
+  const catalog = new CopilotSkillCatalog(read, () => undefined);
+  catalog.setTrusted(w.cwd, false);
+  catalog.ask(w.cwd);
+  await catalog.settled(w.cwd);
+  delete process.env.COPILOT_HOME;
+  return catalog.peek(w.cwd).map((s) => s.name).sort().join(' ');
+}
+
+const link = (target, at) => (symlinkSync(target, at, 'junction'), at);
+// Each gives the session's folder and the added one. `waits`: it is in the repository, so it comes with trust only.
+for (const [name, waits, where] of [
+  ['under the session folder', true, (w) => [w.repo, path.join(w.repo, 'team')]],
+  ['elsewhere in the repository', true, (w) => [path.join(w.repo, 'packages/a'), path.join(w.repo, 'team')]],
+  ['elsewhere in the repository, relative', true, (w) => [path.join(w.repo, 'packages/a'), '../../team']],
+  ['a link into the repository', true, (w, base) => [w.repo, link(path.join(w.repo, 'team'), path.join(base, 'link'))]],
+  ['a link to one skill in the repository', true, (w, base) => [w.repo, link(path.join(w.repo, 'team/team-skill'), path.join(base, 'link'))]],
+  ['in the repository, the session folder a link to it', true, (w, base) => [link(w.repo, path.join(base, 'link')), path.join(w.repo, 'team')]],
+  ['outside the repository', false, (w, base) => [w.repo, path.join(base, 'added')]],
+]) {
+  for (const answer of ['no', 'session']) {
+    const at = `added folder ${name}, ${answer}`;
+    let chat;
+    try {
+      const w = makeWorld(`${name.replace(/\W+/g, '-')}-${answer}`);
+      const base = path.dirname(w.repo);
+      mkdirSync(path.join(w.repo, 'packages/a'), { recursive: true });
+      put(path.join(w.repo, 'team/team-skill/SKILL.md'), skill('team-skill'));
+      put(path.join(base, 'added/added-skill/SKILL.md'), skill('added-skill'));
+      const [cwd, added] = where(w, base);
+      w.cwd = cwd;
+      put(path.join(w.home, 'settings.json'), JSON.stringify({ skillDirectories: [added] }));
+      chat = open(w, undefined, [answer]);
+      const said = await chat.say(`use /${waits ? 'team' : 'added'}-skill now`);
+      const trusted = answer === 'session';
+      // Copilot CLI looks for .github/hooks in the session's own folder only.
+      const hooks = trusted ? (cwd.endsWith('a') ? 'user' : 'repo user') : 'none';
+      const has = [...(waits ? [] : ['added-skill']), ...(trusted ? ['repo-skill'] : []), ...(waits && trusted ? ['team-skill'] : []), 'user-skill'].join(' ');
+      check(at, said, `${waits && !trusted ? 'not found' : 'ran'}; has ${has}; hooks ${hooks}`);
+      if (!trusted) check(`${at}: the / menu`, await menu(w), has);
+      await chat.end();
+    } catch (err) {
+      check(at, err.message, 'no error');
+      chat?.st.child?.kill();
+    }
+  }
+}
+
+// Two repositories, Proj and proj: an answer about one is none about the other.
+const cased = path.join(root, 'cased');
+const [one, two] = ['Proj', 'proj'].map((n) => path.join(cased, n));
+let apart = true;
+try {
+  mkdirSync(cased);
+  if (process.platform === 'win32') execFileSync('fsutil', ['file', 'setCaseSensitiveInfo', cased, 'enable'], { stdio: 'ignore' });
+  mkdirSync(one);
+  mkdirSync(two); // fails where the disk ignores case
+} catch (err) {
+  apart = false;
+  console.log(`skip two folders that differ by case: ${err.message}`);
+}
+if (apart) {
+  const w = makeWorld('case');
+  const shown = [];
+  const answers = new TrustAnswers(async (folder) => (shown.push(path.basename(folder)), folder === one ? 'session' : 'no'));
+  for (const [cwd, has] of [[one, 'has repo-skill user-skill; hooks repo user'], [two, 'has user-skill; hooks none']]) {
+    execFileSync('git', ['init', '-q'], { cwd });
+    for (const file of ['.github/skills/repo-skill/SKILL.md', '.github/hooks/repo.json']) put(path.join(cwd, file), readFileSync(path.join(w.repo, file), 'utf8'));
+    w.cwd = cwd;
+    const chat = open(w, undefined, (folder) => answers.ask(folder));
+    const said = await chat.say('hello').catch((err) => err.message);
+    check(`${path.basename(cwd)}, beside a folder of that name in another case`, said, `; ${has}`);
+    await chat.end();
+  }
+  check('folders asked about', shown.join(' '), 'Proj proj');
 }
 server.close();
 if (process.argv.includes('--keep')) console.log(`Kept ${root}`);

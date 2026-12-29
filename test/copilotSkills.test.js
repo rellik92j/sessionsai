@@ -18,6 +18,7 @@ const {
   readSkillFlags,
   sameSkills,
   skillsFromSkillsLoaded,
+  skillsInRepository,
 } = require('../out/copilotSkills');
 const { copilotSlashMenu, slashMenu } = require('../out/slashCommands');
 const { CopilotChat } = require('../out/copilotChat');
@@ -100,17 +101,31 @@ test('names are kept once, case aside, and the first wins', () => {
   );
 });
 
-test("which skills need the folder's trust: a project's, a plugin's and unknown sources; not the user's own, or an added folder outside it", () => {
-  const folder = path.resolve('/w/proj');
-  const at = (source, p) => copilotSkillsFrom([{ name: 'x', source, path: p }], () => undefined, folder)[0].needsTrust;
+test("which skills need the folder's trust: a project's, a plugin's and unknown sources; not the user's own, or an added folder outside the repository", async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-copilot-own-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const folder = path.join(base, 'repo', 'packages', 'a');
+  const team = path.join(base, 'repo', 'team');
+  const own = path.join(base, 'home', 'skills');
+  const outside = path.join(base, 'outside', 'x');
+  for (const dir of [folder, path.join(team, 'x'), path.join(base, 'repo', '.git'), own, outside]) fs.mkdirSync(dir, { recursive: true });
+  const link = (target, p) => (fs.symlinkSync(target, p, 'junction'), p);
+  const at = async (source, p) => {
+    const entries = [{ name: 'x', source, path: p }];
+    return copilotSkillsFrom(entries, () => undefined, await skillsInRepository(entries, folder, [own]))[0].needsTrust;
+  };
   for (const source of ['project', 'plugin', 'something-new', undefined]) {
-    assert.equal(at(source, path.resolve('/elsewhere/x')), true, String(source));
+    assert.equal(await at(source, outside), true, String(source));
   }
   for (const source of ['personal-copilot', 'personal-agents']) {
-    assert.equal(at(source, path.join(folder, '.copilot', 'skills', 'x')), undefined, source);
+    assert.equal(await at(source, path.join(folder, '.copilot', 'skills', 'x')), undefined, source);
   }
-  assert.equal(at('custom', path.resolve('/w/projects/x')), undefined);
-  assert.equal(at('custom', path.join(folder, 'tools', 'x')), true);
+  assert.equal(await at('custom', outside), undefined);
+  assert.equal(await at('custom', path.join(folder, 'tools', 'x')), true);
+  assert.equal(await at('custom', path.join(team, 'x')), true, 'elsewhere in the repository');
+  assert.equal(await at('custom', path.join(link(team, path.join(base, 'to-team')), 'x')), true, 'through a link');
+  // The user made that link, in a folder that is theirs.
+  assert.equal(await at('custom', link(path.join(team, 'x'), path.join(own, 'x'))), undefined, "in the user's own skills folder");
 });
 
 test('a long description is cut to one row', () => {
@@ -307,6 +322,27 @@ test("catalog: while a folder's chats run untrusted only the user's own skills a
   c.setTrusted('f', true);
   assert.equal(changed.length, 3);
   assert.deepEqual(c.peek('g'), []);
+});
+
+test("catalog: skills of an added folder in the repository are left out while untrusted, from skill list and from a turn's event", async (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-copilot-list-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const folder = path.join(repo, 'packages', 'a');
+  for (const dir of ['.git', 'packages/a', 'team/theirs']) fs.mkdirSync(path.join(repo, dir), { recursive: true });
+  const skills = [{ name: 'theirs', source: 'custom', path: path.join(repo, 'team', 'theirs') }, { name: 'mine', source: 'personal-copilot' }];
+  const { c } = catalog([JSON.stringify(skills)]);
+  const names = () => c.peek(folder).map((s) => s.name);
+  c.setTrusted(folder, false);
+  c.ask(folder);
+  await c.settled(folder);
+  assert.deepEqual(names(), ['mine']);
+  // Of two events at once the later one counts; data with no list changes nothing.
+  await Promise.all([c.loaded(folder, { skills: skills.slice(0, 1) }), c.loaded(folder, { skills: [...skills, { name: 'new', source: 'personal-copilot' }] })]);
+  assert.deepEqual(names(), ['mine', 'new']);
+  await c.loaded(folder, {});
+  assert.deepEqual(names(), ['mine', 'new']);
+  c.setTrusted(folder, true);
+  assert.deepEqual(names(), ['theirs', 'mine', 'new']);
 });
 
 test('catalog: a reader that throws is a failed read, not a crash', async () => {

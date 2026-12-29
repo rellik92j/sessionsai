@@ -93,8 +93,14 @@ doesn't trust the folder. The options and the questions are in `src/copilotTrust
 2. `session.create` and `session.resume` always pass the options of `sessionSetup`: `enableConfigDiscovery: false`,
    `hooks: { enableRepositoryHooks: false }`, `tools: { excludedTools: ['lsp'] }`, and the user's own folders as
    `skills.directories` and `agents.directories`. Those are `skills` and `agents` under `COPILOT_HOME`, else under
-   `~/.copilot` with `~/.agents/skills`, plus `skillDirectories` and `COPILOT_SKILLS_DIRS`. An added folder that is inside
-   the session's folder waits for step 6. The session stores none of these, so every open passes them.
+   `~/.copilot` with `~/.agents/skills`, plus `skillDirectories` and `COPILOT_SKILLS_DIRS`. An added folder that is in
+   the repository holding the session's folder waits for step 6 (`inRepository`). The session stores none of these, so
+   every open passes them.
+   - The repository's root is the nearest folder up with a `.git` folder. A `.git` file (a submodule, a linked worktree)
+     doesn't end the search, but its folder counts when nothing further up has one. With neither, it is the session's folder.
+   - Both folders are compared as written and by their real paths, so a link hides neither. An added folder also waits when
+     the root or a real path can't be read, or isn't within 2 s (`REAL_PATH_WAIT_MS`), as on a server that is away.
+   - A skill in the user's own skills folder that links into a repository counts as the user's own: the user made the link.
 3. With `COPILOT_ALLOW_ALL` at exactly `true`, go to step 5 as if the user had answered Trust for This Session.
    `copilot help environment` gives folder trust to that value only; `1`, `yes`, `TRUE` and the like approve tools and
    nothing else. `isTrusted` answers false all the same.
@@ -110,8 +116,9 @@ doesn't trust the folder. The options and the questions are in `src/copilotTrust
 7. `session.model.switchTo` if needed, then `session.send`.
 
 **The question** is a modal with Don't Trust, Trust for This Session, Trust and Remember, and VS Code's own Cancel. Don't
-Trust is first, so it has the keyboard when the dialog opens. `TrustAnswers` keeps the answer for the window, by folder:
-chats that ask while it is open share it, and later ones don't ask. Closing it is no answer, so that message runs as after
+Trust is first, so it has the keyboard when the dialog opens. `TrustAnswers` keeps the answer for the window, by the
+folder's real path as the disk spells it, so two folders whose names differ only by case are asked about separately. Chats
+that ask while it is open share it, and later ones don't ask. Closing it is no answer, so that message runs as after
 Don't Trust and the next one asks again. After Trust and Remember the window goes on trusting the folder without adding it
 to the list again, so one the user takes off the list stays off it.
 
@@ -119,8 +126,10 @@ to the list again, so one the user takes off the list stays off it.
 before the send (above). A dialog can't be closed from code, so it stays, and its answer counts for the next message.
 
 **The `/` menu** leaves out what the session doesn't have. After any answer but a trusted one, `CopilotSkillCatalog` hides
-the rows that need trust: those not known to be the user's own, plugins' included, and those whose `SKILL.md` is in the
-folder. This also holds for a list read again with `skill list`, which reads the project's skills whatever the trust.
+the rows that need trust: those not known to be the user's own, plugins' included, and those of an added folder that are in
+the repository, by the rule of step 2 (`skillsInRepository`). That one looks at each skill's real path, so a skill linked
+from the repository into an added folder outside it is hidden, though it loads. This also holds for a list read again with
+`skill list`, which reads the project's skills whatever the trust.
 
 **A folder trusted, or no longer trusted, while its tab is open:** nothing changes for the session the runtime has open.
 It is settled once per opened session. The runtime also keeps its own answer: it was the same 40 s after a change, and for a
@@ -149,8 +158,8 @@ on `gpt-6-luna` (SA-702) all five of the repository's hooks tried ran in a trust
 runtime starts it at the first send. Both `add` calls can be repeated: the list keeps one entry. `isTrusted` took 1 to
 31 ms, the update 24 to 112 ms and the settings about 5 ms.
 
-`node scripts/check-copilot-trust.mjs` runs the chat's own code against a real `copilot`, for each answer and for new and
-resumed sessions, with a stand-in model. It costs nothing. Run it when a new Copilot CLI is out.
+`node scripts/check-copilot-trust.mjs` runs the chat's own code against a real `copilot`, for each answer, for new and
+resumed sessions and for skill folders the user added, with a stand-in model. It costs nothing. Run it when a new Copilot CLI is out.
 
 ### Approval cards (SA-390)
 

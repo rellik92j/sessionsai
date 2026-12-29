@@ -451,6 +451,7 @@ If you already trust the folder in Copilot CLI, nothing asks. Otherwise your fir
 You are asked once per folder. Other Copilot CLI chats on that folder use the same answer until you close or reload the window.
 
 - **To change your mind,** reload the window (**Developer: Reload Window**) and send a message: it asks again. To stop trusting a folder you had remembered, take it out of `trustedFolders` in Copilot CLI's `config.json` first.
+- **A skill folder you added to Copilot CLI** (`skillDirectories` or `COPILOT_SKILLS_DIRS`) waits for your trust too when it's in the same repository as the chat's folder, or when SessionsAI can't tell where it is.
 - **In a trusted folder your own hooks run too,** the ones in your Copilot CLI folder.
 - **In a folder you don't trust, Copilot has no `lsp` tool.** That turns off the language servers you set up yourself as well. Skills and agents from your Copilot CLI plugins don't load either.
 - **If `COPILOT_ALLOW_ALL` is `true`** in the environment VS Code runs in, Copilot CLI counts every folder as trusted, and so does Chat here, without asking.

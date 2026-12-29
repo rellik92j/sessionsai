@@ -2,10 +2,11 @@
 // is opened with, those a trusted folder gets on top, asking Copilot CLI and then the user whether it is one, and what
 // the user answered. No VS Code imports here, so it can be unit-tested with plain Node.
 
+import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { copilotUserAgentsDir } from './copilotAgents';
-import { isInside, normalizePath } from './format';
+import { isInside } from './format';
 
 /** The user's own skills and agents, as the options `session.create`, `session.resume` and `session.options.update` take. */
 export interface OwnOptions {
@@ -67,23 +68,120 @@ async function skillSettings(request: Request, log: Log): Promise<SkillSettings>
   }
 }
 
+/** How long finding out where folders really are may take, before they count as unknown. */
+export const REAL_PATH_WAIT_MS = 2000;
+
+/** What is asked of the disk. Injectable for tests. */
+export interface Disk {
+  /** The path with its links followed, each name spelled as the disk has it. Rejects when it can't be read. */
+  realpath(p: string): Promise<string>;
+  lstat(p: string): Promise<{ isDirectory(): boolean }>;
+}
+
+const reading = new Map<string, Promise<string>>();
+const DISK: Disk = {
+  // One read of a path at a time: each one of a server that can't be reached keeps a thread that all file reads share.
+  realpath: (p) => {
+    const read = reading.get(p) ?? fs.realpath(p).finally(() => reading.delete(p));
+    reading.set(p, read);
+    return read;
+  },
+  lstat: (p) => fs.lstat(p),
+};
+
+/** What `work` resolves to; undefined when it fails or takes longer than REAL_PATH_WAIT_MS. */
+function inTime<T>(work: Promise<T>): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), REAL_PATH_WAIT_MS);
+    void work.then(resolve, () => resolve(undefined)).then(() => clearTimeout(timer));
+  });
+}
+
+/**
+ * The root of the repository `folder` is in: the nearest folder up from it with a `.git` folder. A `.git` file is a
+ * submodule's or a linked worktree's, whose repository may be further up, so the search goes on. With none, the last
+ * folder that had the file, else `folder`. Rejects when a folder on the way can't be read.
+ */
+async function repositoryRoot(folder: string, disk: Disk): Promise<string> {
+  let root = folder;
+  for (let dir = folder; ; dir = path.dirname(dir)) {
+    const git = await disk.lstat(path.join(dir, '.git')).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
+        return undefined;
+      }
+      throw err;
+    });
+    if (git?.isDirectory()) {
+      return dir;
+    }
+    root = git ? dir : root;
+    if (path.dirname(dir) === dir) {
+      return root;
+    }
+  }
+}
+
+/**
+ * Those of `paths` (absolute) that are in the repository a session in `folder` works in, and so load with trust only.
+ * Both are looked at as written and by their real paths, so a link hides neither. One that can't be told, in
+ * REAL_PATH_WAIT_MS for all together, counts as in it. This never rejects.
+ */
+export async function inRepository(folder: string | undefined, paths: readonly string[], disk: Disk = DISK): Promise<Set<string>> {
+  const held = new Set(paths);
+  if (!folder || !held.size) {
+    return held;
+  }
+  const look = async (): Promise<void> => {
+    const written = path.resolve(folder);
+    const root = await repositoryRoot(written, disk);
+    const roots = [root, await disk.realpath(root), await repositoryRoot(await disk.realpath(written), disk)];
+    const inside = (p: string) => roots.some((r) => isInside(p, r));
+    // Those on a server last: one that can't be reached then holds up no other.
+    for (const p of [...held].sort((a, b) => Number(/^[\\/]{2}/.test(a)) - Number(/^[\\/]{2}/.test(b)))) {
+      const real = inside(p) ? undefined : await disk.realpath(p).catch(() => undefined);
+      if (real !== undefined && !inside(real)) {
+        held.delete(p);
+      }
+    }
+  };
+  await inTime(look());
+  // A copy: a late answer changes nothing.
+  return new Set(held);
+}
+
+/** The user's own skill folders: under COPILOT_HOME, else ~/.copilot with ~/.agents/skills. None when they can't be told. */
+export function ownSkillFolders(env: NodeJS.ProcessEnv = process.env, home = os.homedir()): string[] {
+  const agents = copilotUserAgentsDir(env, home);
+  // Copilot CLI takes a relative COPILOT_HOME from the folder it runs in, so what is there is not the user's own.
+  return path.isAbsolute(agents) ? [path.join(path.dirname(agents), 'skills'), ...(env.COPILOT_HOME ? [] : [path.join(home, '.agents', 'skills')])] : [];
+}
+
 /**
  * How to set up a session in `folder`. The runtime reads none of the user's folders by itself while discovery is off, so
  * they are named: `skills` and `agents` under COPILOT_HOME (else ~/.copilot, with ~/.agents/skills), and the skill
- * folders the user added (the `skillDirectories` setting and COPILOT_SKILLS_DIRS). An added one inside `folder` waits for
- * trust with the rest of what the folder holds. `env` is the process's.
+ * folders the user added (the `skillDirectories` setting and COPILOT_SKILLS_DIRS). An added one in the repository that
+ * holds `folder` waits for trust with the rest of it (inRepository). `env` is the process's.
  */
-export async function sessionSetup(request: Request, folder: string | undefined, log: Log, env: NodeJS.ProcessEnv = process.env, home = os.homedir()): Promise<SessionSetup> {
+export async function sessionSetup(
+  request: Request,
+  folder: string | undefined,
+  log: Log,
+  env: NodeJS.ProcessEnv = process.env,
+  home = os.homedir(),
+  disk?: Disk,
+): Promise<SessionSetup> {
   const settings = await skillSettings(request, log);
   const agents = copilotUserAgentsDir(env, home);
-  // Copilot CLI takes a relative COPILOT_HOME from the folder it runs in, so what is there is not the user's own.
-  const own = path.isAbsolute(agents);
-  const skills = own ? [path.join(path.dirname(agents), 'skills'), ...(env.COPILOT_HOME ? [] : [path.join(home, '.agents', 'skills')])] : [];
+  const skills = ownSkillFolders(env, home);
   const added = [...(settings.skillDirectories ?? []), ...(env.COPILOT_SKILLS_DIRS ?? '').split(',')]
     .map((d) => d.trim().replace(/^~(?=[\\/]|$)/, () => home))
     .filter(Boolean)
     .map((d) => path.resolve(folder ?? home, d));
-  const outside = added.filter((d) => folder && !isInside(d, folder));
+  const held = await inRepository(folder, added, disk);
+  const outside = added.filter((d) => !held.has(d));
+  if (held.size) {
+    log(`skill folders that wait until the folder is trusted: ${[...held].join(', ')}`);
+  }
   const skillOptions = (directories: string[]) => ({
     directories,
     ...(settings.disabledSkills?.length ? { disabledSkills: settings.disabledSkills } : {}),
@@ -93,7 +191,7 @@ export async function sessionSetup(request: Request, folder: string | undefined,
     opening: {
       enableConfigDiscovery: false,
       skills: skillOptions([...skills, ...outside]),
-      agents: { directories: own ? [agents] : [] },
+      agents: { directories: path.isAbsolute(agents) ? [agents] : [] },
       hooks: { enableRepositoryHooks: false },
       tools: { excludedTools: ['lsp'] },
     },
@@ -180,18 +278,23 @@ export function trustQuestion(folder: string): { message: string; detail: string
 /**
  * What the user answered about each folder, kept for the window, so that every chat of it asks once per folder. Chats
  * that ask while the question is open share it, and its answer. One closed without an answer is no answer: the next
- * message asks again. `show` asks the user; a failure counts as closed.
+ * message asks again. `show` asks the user; a failure counts as closed. A folder is known by its real path as the disk
+ * spells it, so two whose names differ only by case are two; by the path as written when that can't be read.
  */
 export class TrustAnswers {
   private readonly asked = new Map<string, Promise<TrustAnswer | undefined>>();
+  /** The key each folder was last asked about under. */
+  private readonly keys = new Map<string, string>();
 
   constructor(
     private readonly show: (folder: string) => Promise<TrustAnswer | undefined>,
     private readonly log: Log = () => undefined,
+    private readonly disk: Disk = DISK,
   ) {}
 
-  ask(folder: string): Promise<TrustAnswer | undefined> {
-    const key = normalizePath(path.resolve(folder));
+  async ask(folder: string): Promise<TrustAnswer | undefined> {
+    const key = (await inTime(this.disk.realpath(path.resolve(folder)))) ?? path.resolve(folder);
+    this.keys.set(folder, key);
     const known = this.asked.get(key);
     if (known) {
       return known;
@@ -216,6 +319,6 @@ export class TrustAnswers {
    * the user takes off the list later stays off it.
    */
   remembered(folder: string): void {
-    this.asked.set(normalizePath(path.resolve(folder)), Promise.resolve('session'));
+    this.asked.set(this.keys.get(folder) ?? path.resolve(folder), Promise.resolve('session'));
   }
 }

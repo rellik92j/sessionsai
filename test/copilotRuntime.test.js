@@ -5,6 +5,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { FrameReader, frame, outsidePath, permissionAnswer, RUNTIME_ARGS, sessionApproval, wireAnswer, writeTargets } = require('../out/copilotRuntime');
@@ -1145,6 +1146,7 @@ for (const how of ['session.resume', 'session.create']) {
     await settle();
     assert.deepEqual(t.calls.unsent, ['one']);
     assert.ok(!t.chat.active);
+    assert.ok(t.calls.log.includes('Folder trust: the user answered: nothing.'), 'nothing waits for the answer any more');
     const sent = procs[0].requests.length;
     t.asks[0]('session');
     await settle(16);
@@ -1232,18 +1234,22 @@ test('COPILOT_ALLOW_ALL trusts the folder with no question at exactly "true", an
   }
 });
 
-test("a session opens with the user's own skill settings, read before it; without them it opens all the same", async () => {
-  const added = path.resolve('/added/skills');
+test("a session opens with the user's own skill settings, read before it; without them it opens all the same", async (t) => {
+  // Real folders: where an added one is, is read from the disk.
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-copilot-added-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const [added, folder] = [path.join(base, 'skills'), path.join(base, 'proj')];
+  for (const dir of [added, folder]) fs.mkdirSync(dir);
   const settings = { skillDirectories: { value: [added, 'in-the-repo'] }, disabledSkills: { value: ['off'] }, ignoredSkillsLocations: { value: null } };
   const child = fakeRuntime({ ...trusting, [IS_TRUSTED]: { trusted: true }, [SETTINGS]: { settings } });
-  const { chat } = makeChat(child);
+  const { chat } = makeChat(child, { launch: () => ({ exe: 'copilot', cwd: folder }) });
   chat.send('one');
-  await settle(16);
+  for (const start = Date.now(); !child.methods().includes('session.send') && Date.now() - start < 10_000; ) await settle();
   const all = child.requests.map((m) => m.method);
   assert.deepEqual(all.slice(0, 3), ['connect', SETTINGS, 'session.resume']);
   assert.deepEqual(optionsOf(child.requests[2].params), { ...OPENING, skills: { directories: [path.join(HOME, 'skills'), added], disabledSkills: ['off'] } });
   // The one in the session's folder comes with trust.
-  assert.deepEqual(child.requests.find((m) => m.method === UPDATE).params.skills, { directories: [path.join(HOME, 'skills'), added, path.join(FOLDER, 'in-the-repo')], disabledSkills: ['off'] });
+  assert.deepEqual(child.requests.find((m) => m.method === UPDATE).params.skills, { directories: [path.join(HOME, 'skills'), added, path.join(folder, 'in-the-repo')], disabledSkills: ['off'] });
   const silent = fakeRuntime({ ...trusting, [SETTINGS]: 'hang' });
   const s = makeChat(silent);
   s.chat.send('one');

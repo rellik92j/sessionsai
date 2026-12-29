@@ -153,7 +153,7 @@ import { AutoOnlyState, autoOnlyHolds, imagesLabel, LoggedImage, LOGGED_IMAGE_TY
 import { findSubagentRun, readNestedRuns, readSubagentRuns, runParent } from './sessionStore';
 import { commandsFromInitialize, copilotSlashMenu, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
 import { trustQuestion, TrustAnswer, TrustAnswers } from './copilotTrust';
-import { COPILOT_SKILLS_MAX_BYTES, COPILOT_SKILLS_TIMEOUT_MS, CopilotSkillCatalog, skillsFromSkillsLoaded } from './copilotSkills';
+import { COPILOT_SKILLS_MAX_BYTES, COPILOT_SKILLS_TIMEOUT_MS, CopilotSkillCatalog } from './copilotSkills';
 import { skillFolders } from './skillFolders';
 import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts, SubagentProgress, SubagentProgressReader, type ModelEffort } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
@@ -3500,9 +3500,8 @@ export class TranscriptPanels {
               // SA-339: the skills the turn loaded are the folder's `/` menu from now on.
               onSkillsLoaded: (data) => {
                 const folder = commandsFolder(tab.session);
-                const skills = folder ? skillsFromSkillsLoaded(data, undefined, folder) : undefined;
-                if (folder && skills) {
-                  this.copilotSkills.set(folder, skills);
+                if (folder) {
+                  void this.copilotSkills.loaded(folder, data);
                 }
               },
               // SA-691: a tab closed meanwhile asks nothing, and its message runs as in a folder that is not trusted.

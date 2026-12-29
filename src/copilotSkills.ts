@@ -9,6 +9,7 @@
 
 import { closeSync, openSync, readSync } from 'fs';
 import * as path from 'path';
+import { inRepository, ownSkillFolders } from './copilotTrust';
 import { isInside } from './format';
 
 /** One skill the menu offers. */
@@ -135,16 +136,30 @@ export function readSkillFlags(skillPath: string): SkillFlags | undefined {
 }
 
 /**
+ * The paths of the skills in `entries` that come from a folder the user added and are in the repository of `folder`, so
+ * the session has them with trust only (inRepository). One in the user's own skill folders is theirs, wherever it links to.
+ */
+export function skillsInRepository(entries: unknown, folder: string, own: readonly string[] = ownSkillFolders()): Promise<ReadonlySet<string>> {
+  const paths = (Array.isArray(entries) ? entries : []).flatMap((e) => {
+    const o = obj(e);
+    return o?.source === 'custom' && typeof o.path === 'string' && !own.some((d) => isInside(o.path as string, d)) ? [o.path] : [];
+  });
+  return inRepository(folder, paths);
+}
+
+/**
  * Whether an entry is one of the user's own skills, which load in a folder that is not trusted too: `personal-copilot`,
- * `personal-agents`, or `custom` (a folder the user added, and every one the chat names itself) outside `folder`.
+ * `personal-agents`, or `custom` (a folder the user added, and every one the chat names itself) not in `held`.
  * A project's, a plugin's and any source not known here are not.
  */
-function ownSkill(source: unknown, skillPath: unknown, folder: string | undefined): boolean {
+function ownSkill(source: unknown, skillPath: unknown, held: ReadonlySet<string>): boolean {
   if (source === 'custom') {
-    return folder === undefined || typeof skillPath !== 'string' || !isInside(skillPath, folder);
+    return typeof skillPath !== 'string' || !held.has(skillPath);
   }
   return typeof source === 'string' && source.startsWith('personal');
 }
+
+const NONE: ReadonlySet<string> = new Set();
 
 /**
  * The skills of a list of entries as Copilot CLI writes them, in its order: from `skill list --json`
@@ -153,9 +168,9 @@ function ownSkill(source: unknown, skillPath: unknown, folder: string | undefine
  * (`source: "builtin"`), not disabled (`enabled: false`), not marked `userInvocable: false`, and whose SKILL.md (read
  * with `flags`) does not say `disable-model-invocation: true` or `user-invocable: false`. A SKILL.md that cannot be
  * read keeps the skill. The name is `commandName` when it is a valid one, else `name`; a name seen already is skipped,
- * unless only this one is the user's own (`shadowed`). `folder` is the session's, for `needsTrust`.
+ * unless only this one is the user's own (`shadowed`). `held` is what skillsInRepository found, for `needsTrust`.
  */
-export function copilotSkillsFrom(entries: unknown, flags: FlagReader = readSkillFlags, folder?: string): CopilotSkill[] {
+export function copilotSkillsFrom(entries: unknown, flags: FlagReader = readSkillFlags, held = NONE): CopilotSkill[] {
   if (!Array.isArray(entries)) {
     return [];
   }
@@ -168,7 +183,7 @@ export function copilotSkillsFrom(entries: unknown, flags: FlagReader = readSkil
     }
     const name = typeof o.commandName === 'string' && NAME.test(o.commandName) ? o.commandName : typeof o.name === 'string' && NAME.test(o.name) ? o.name : undefined;
     const first = name === undefined ? undefined : seen.get(name.toLowerCase());
-    const own = ownSkill(o.source, o.path, folder);
+    const own = ownSkill(o.source, o.path, held);
     if (!name || (first && !(own && first.needsTrust))) {
       continue;
     }
@@ -187,27 +202,32 @@ export function copilotSkillsFrom(entries: unknown, flags: FlagReader = readSkil
   return out;
 }
 
+/** The JSON array in `copilot skill list --json`'s output; undefined when the text is none. */
+function listEntries(text: string): unknown[] | undefined {
+  if (typeof text !== 'string') {
+    return undefined;
+  }
+  try {
+    const v: unknown = JSON.parse(text.replace(/^﻿/, '').trim());
+    return Array.isArray(v) ? v : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The skills in `copilot skill list --json`'s output: a JSON array (copilotSkillsFrom). Undefined when the text is not
  * a JSON array (an error, an older Copilot CLI with no `skill list`), so a failed read is told apart from no skills.
  */
-export function parseCopilotSkillList(text: string, flags: FlagReader = readSkillFlags, folder?: string): CopilotSkill[] | undefined {
-  if (typeof text !== 'string') {
-    return undefined;
-  }
-  let v: unknown;
-  try {
-    v = JSON.parse(text.replace(/^﻿/, '').trim());
-  } catch {
-    return undefined;
-  }
-  return Array.isArray(v) ? copilotSkillsFrom(v, flags, folder) : undefined;
+export function parseCopilotSkillList(text: string, flags: FlagReader = readSkillFlags, held = NONE): CopilotSkill[] | undefined {
+  const entries = listEntries(text);
+  return entries && copilotSkillsFrom(entries, flags, held);
 }
 
 /** The skills in a `session.skills_loaded` event's `data` (`{skills: […]}`); undefined when it has no `skills` array. */
-export function skillsFromSkillsLoaded(data: unknown, flags: FlagReader = readSkillFlags, folder?: string): CopilotSkill[] | undefined {
+export function skillsFromSkillsLoaded(data: unknown, flags: FlagReader = readSkillFlags, held = NONE): CopilotSkill[] | undefined {
   const skills = obj(data)?.skills;
-  return Array.isArray(skills) ? copilotSkillsFrom(skills, flags, folder) : undefined;
+  return Array.isArray(skills) ? copilotSkillsFrom(skills, flags, held) : undefined;
 }
 
 /** Whether two lists are the same, so a turn that reports the list it had changes nothing. */
@@ -215,7 +235,7 @@ export function sameSkills(a: CopilotSkill[] | undefined, b: CopilotSkill[] | un
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }
 
-type Entry = { skills: CopilotSkill[]; untrusted?: boolean; readAt?: number; pending?: Promise<void>; failedAt?: number };
+type Entry = { skills: CopilotSkill[]; untrusted?: boolean; loads?: number; readAt?: number; pending?: Promise<void>; failedAt?: number };
 
 /** What the menu offers of a folder's skills. */
 const offered = (entry: Entry): CopilotSkill[] => entry.skills.filter((s) => (entry.untrusted ? !s.needsTrust : !s.shadowed));
@@ -287,6 +307,17 @@ export class CopilotSkillCatalog {
     this.replace(folder, entry, skills);
   }
 
+  /** `set`, from a `session.skills_loaded` event's data, once it is known which skills need trust. The latest event wins. */
+  async loaded(folder: string, data: unknown): Promise<void> {
+    const entry = this.entries.get(folder) ?? { skills: [] };
+    this.entries.set(folder, entry);
+    const load = (entry.loads = (entry.loads ?? 0) + 1);
+    const skills = skillsFromSkillsLoaded(data, this.flags, await skillsInRepository(obj(data)?.skills, folder));
+    if (skills && entry.loads === load) {
+      this.set(folder, skills);
+    }
+  }
+
   private replace(folder: string, entry: Entry, skills: CopilotSkill[]): void {
     this.change(folder, entry, () => (entry.skills = skills));
   }
@@ -309,8 +340,8 @@ export class CopilotSkillCatalog {
       run = Promise.reject(err);
     }
     const pending = run.then(
-      (text) => {
-        const skills = parseCopilotSkillList(text, this.flags, folder);
+      async (text) => {
+        const skills = parseCopilotSkillList(text, this.flags, await skillsInRepository(listEntries(text), folder));
         if (!skills) {
           entry.failedAt = this.now();
           this.log(`copilot skill list in ${folder}: its output is not a list.`);
