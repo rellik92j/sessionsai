@@ -285,12 +285,14 @@ Each vault item opens in an editor tab of its own, for reading and reviewing. Op
 
 From top to bottom, the panel shows:
 
-- **The key and summary**, with the fields as chips: type, status, priority, assignee, reporter, category, labels, parent, and start and due dates. Hover over the key to see when the item was created and last changed. Click the parent chip to open the parent.
-- **The latest HANDOFF**, pinned above everything else, with its author and time. A HANDOFF is a comment whose first line is exactly `HANDOFF`, the same rule the vault server uses.
+- **The type and key, then the summary.** Hover over the key to see when the item was created and last changed.
+- **The fields**, each with its name: status, priority, assignee, reporter, category, estimate, start and due dates, how often it repeats, when it was last updated, parent and labels. A field the item doesn't have is left out. Those you can change have a pencil or a button. Click the parent to open it.
+- **The latest HANDOFF**, pinned above the sections, with its author and time. A HANDOFF is a comment whose first line is exactly `HANDOFF`, the same rule the vault server uses.
 - **Description**, rendered as Markdown. Images are shown as links, not loaded.
-- **Depends on** and **Needed by**: the items this one waits on, and the items that wait on it, each with its status. A dependency that is done or disregarded shows a check mark. A key that names no item says so.
+- **Depends on** and **Needed by**: the items this one waits on, and the items that wait on it, each with its status. A dependency says **Met** when it is done or disregarded, and **Waiting** until then. A key that names no item says so.
 - **Children** and **Linked from**: the item's subtasks, and other items that link to it.
-- **Links** and **Attachments**.
+- **Links**, each with its kind, such as **Web**, **File** or **Item**.
+- **Sessions**: [the sessions that worked on the item](#sessions-and-items), and **Attachments**.
 - **Comments**, oldest first, each with its author and time. Earlier HANDOFFs are marked **HANDOFF (earlier)**.
 - **History**, closed until you click its title: [what changed, and when](#an-items-history).
 
@@ -332,12 +334,12 @@ To open the search with a key of your own, choose one for **SessionsAI: Open Age
 
 You can change an item from its panel, and its status, priority, assignee and labels also [from its row or card](#changing-an-item-from-its-row-or-card). Each change is written to the vault straight away, the same way an agent's change is, and the item's other fields are left as they are.
 
-- **Status:** click the status chip. The list offers only the moves the vault's workflow allows from the item's current status. For example, a to-do item can't go straight to In review.
-- **Priority:** click the priority chip and pick one.
-- **Assignee:** click the assignee chip, or **Assign…** when there is none. Pick **Unassigned**, a name already used in the vault, or **Someone else…** to type one. Replacing an assignee asks first, since an agent finds its work by its own name.
-- **Labels:** click a label chip, or **Labels…** / **Add label…**. Tick the labels the item should have, and tick **New label…** to type one. A label has at most 60 characters and no comma.
+- **Status:** click the status. The list offers only the moves the vault's workflow allows from the item's current status. For example, a to-do item can't go straight to In review.
+- **Priority:** click the priority and pick one.
+- **Assignee:** click the assignee, or **Assign…** when there is none. Pick **Unassigned**, a name already used in the vault, or **Someone else…** to type one. Replacing an assignee asks first, since an agent finds its work by its own name.
+- **Labels:** click a label, or **Labels…** / **Add label…**. Tick the labels the item should have, and tick **New label…** to type one. A label has at most 60 characters and no comma.
 - **Summary:** double-click it, or click the pencil beside it. **Enter** saves, **Escape** cancels.
-- **Description:** click **Edit** in the Description section. You edit it as [formatted text or as Markdown](#editing-a-description). **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
+- **Description:** click **Edit** beside the Description section's title. You edit it as [formatted text or as Markdown](#editing-a-description). **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
 - **Comment:** type in the box at the end of the Comments section and click **Comment as user** (or press **Ctrl+Enter**). A comment can't be edited or removed afterwards, by you or by an agent.
 
 If the vault refuses a change, the panel shows the vault's reason.

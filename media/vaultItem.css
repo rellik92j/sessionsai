@@ -6,6 +6,12 @@
   --subtle: color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
   --subtle-2: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
   --hairline: color-mix(in srgb, var(--vscode-foreground) 9%, transparent);
+  /* contrastBorder has a value in the high-contrast themes only, so there every frame and line is a real one. */
+  --frame: var(--vscode-contrastBorder, color-mix(in srgb, var(--vscode-foreground) 20%, transparent));
+  --line: var(--vscode-contrastBorder, color-mix(in srgb, var(--vscode-foreground) 11%, transparent));
+  --strong: var(--vscode-settings-headerForeground, var(--vscode-foreground));
+  --quiet: color-mix(in srgb, var(--vscode-foreground) 72%, var(--vscode-editor-background));
+  --inset: var(--vscode-sideBar-background, var(--vscode-editor-background));
   --muted: var(--vscode-descriptionForeground);
   --accent: var(--vscode-button-background);
   --accent-fg: var(--vscode-button-foreground);
@@ -35,14 +41,24 @@ button { font: inherit; color: inherit; }
 
 /* ---------- header ---------- */
 
-.head { margin-bottom: 14px; }
+.eyebrow { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; color: var(--quiet); font-size: 12px; }
+.eyebrow .chip.type { padding: 0; border: none; background: none; color: inherit; font-size: 12px; }
+.eyebrow .key { font-weight: 600; font-variant-numeric: tabular-nums; }
 .title-line { display: flex; align-items: baseline; gap: 10px; }
-.title-line .key { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
-.summary { margin: 0; font-size: 1.45em; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
-.chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; }
+.summary { margin: 0; font-size: 1.6em; font-weight: 600; line-height: 1.3; color: var(--strong); overflow-wrap: anywhere; }
+
+/* The fields: names and values, in two columns where there is room. */
+.fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 2px 32px; margin: 14px 0 0; }
+.field { display: grid; grid-template-columns: 76px minmax(0, 1fr); align-items: baseline; min-width: 0; min-height: 26px; }
+.field.f-parent, .field.f-labels { grid-column: 1 / -1; }
+.field dt { color: var(--quiet); font-size: 12px; }
+.field dd { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; margin: 0; }
+@media (max-width: 640px) {
+  .fields { grid-template-columns: minmax(0, 1fr); }
+}
 /* A ready item's Start a Worker (SA-438). */
 .head-actions { display: flex; gap: 6px; }
-.head-actions .btn { margin-top: 12px; }
+.head-actions .btn { margin-top: 14px; }
 .chip {
   display: inline-flex;
   align-items: center;
@@ -67,72 +83,91 @@ button.chip:hover { color: var(--vscode-foreground); background: var(--subtle-2)
 .chip.s-in_review { color: var(--purple); border-color: color-mix(in srgb, var(--purple) 40%, transparent); }
 .chip.s-blocked { color: var(--orange); border-color: color-mix(in srgb, var(--orange) 40%, transparent); }
 .chip.s-done { color: var(--green); border-color: color-mix(in srgb, var(--green) 40%, transparent); }
-.chip.p-highest .codicon, .chip.p-high .codicon { color: var(--red); }
-.chip.p-low .codicon, .chip.p-lowest .codicon { color: var(--blue); }
+.field .chip { color: var(--vscode-foreground); font-size: 12px; }
+.field .chip.status { font-weight: 600; }
+.field .chip.s-in_progress { color: var(--blue); }
+.field .chip.s-in_review { color: var(--purple); }
+.field .chip.s-blocked { color: var(--orange); }
+.field .chip.s-done { color: var(--green); }
+/* A value drawn as text: only the status and the labels keep a pill's shape. */
+.field .chip.plain { margin-left: -5px; padding: 0 4px; border-color: transparent; border-radius: 4px; background: none; font-size: 13px; line-height: 20px; }
+.field button.chip:hover { background: var(--subtle-2); }
+.field .chip.parent { color: var(--vscode-textLink-foreground); }
+.field .chip.parent b { font-weight: 600; }
+.chip.p-highest .codicon:first-child, .chip.p-high .codicon:first-child { color: var(--red); }
+.chip.p-low .codicon:first-child, .chip.p-lowest .codicon:first-child { color: var(--blue); }
 
 /* ---------- the pinned HANDOFF ---------- */
 
 .pinned {
-  margin: 4px 0 16px;
-  padding: 10px 14px 4px;
+  margin-top: 24px;
   border-radius: var(--radius);
   border: 1px solid color-mix(in srgb, var(--purple) 45%, transparent);
   background: color-mix(in srgb, var(--purple) 8%, transparent);
 }
-.pinned-head { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
-.pinned-head .label { font-weight: 600; color: var(--purple); text-transform: uppercase; letter-spacing: 0.04em; font-size: 11px; }
+.pinned-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 14px 0; font-size: 12px; color: var(--quiet); }
+.pinned-head .label { font-weight: 600; color: var(--purple); font-size: 13px; white-space: nowrap; }
+.pinned-body { padding: 0 14px 6px; }
 .pinned-head .codicon { color: var(--purple); }
-.pinned-head .author { color: var(--vscode-foreground); }
+.pinned-head .author { min-width: 0; color: var(--vscode-foreground); overflow-wrap: anywhere; }
 
 /* ---------- sections ---------- */
 
-.sec { margin-top: 10px; border-top: 1px solid var(--hairline); }
+/* The title is the largest text after the summary, so it outranks any heading in the text under it. */
+.sec { margin-top: 28px; }
+.sec-top { display: flex; align-items: center; gap: 8px; }
+.sec-top .tool-btn { flex: none; margin-bottom: 8px; color: var(--vscode-textLink-foreground); }
 .sec-header {
   display: flex;
   align-items: center;
   gap: 6px;
-  width: 100%;
-  padding: 8px 2px 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 0 8px;
   border: none;
   background: transparent;
   cursor: pointer;
   text-align: left;
-  font-size: 11px;
+  font-size: 1.2em;
   font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--muted);
+  color: var(--strong);
 }
 .sec-header:hover { color: var(--vscode-foreground); }
-.sec-header .twisty { font-size: 12px; }
+.sec-header .twisty { font-size: 16px; }
 .sec-header .n {
   padding: 0 6px;
   border-radius: 999px;
   background: var(--subtle-2);
+  font-size: 12px;
   font-weight: normal;
-  letter-spacing: 0;
+  line-height: 18px;
+  color: var(--vscode-foreground);
   font-variant-numeric: tabular-nums;
 }
-.sec-body { padding: 0 2px 6px; }
+/* One frame around what belongs to a section. Comments have none: each is a block of its own. `clip` and not `hidden`,
+   which would stop the description editor's bar from staying in view. */
+.sec:not([data-section="comments"]) > .sec-body { border: 1px solid var(--frame); border-radius: 6px; background: var(--inset); overflow: clip; }
+[data-section="description"] > .sec-body { padding: 6px 16px 10px; }
 .none { font-size: 12px; color: var(--muted); padding: 2px 0 6px; }
+.sec:not([data-section="comments"], [data-section="description"]) > .sec-body > .none { padding: 8px 12px; }
 
-.rel, .link {
+.rel, .link, .session-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
-  min-height: 26px;
-  padding: 2px 8px;
+  min-height: 34px;
+  padding: 4px 12px;
   border: none;
-  border-radius: 6px;
   background: transparent;
   text-align: left;
   white-space: nowrap;
 }
-button.rel, button.link { cursor: pointer; }
-button.rel:hover, button.link:hover { background: var(--vscode-list-hoverBackground, var(--subtle)); }
+.rel + .rel, .link + .link, .session-row + .session-row, .touched { border-top: 1px solid var(--line); }
+button.rel, button.link, .session-row { cursor: pointer; }
+button.rel:hover, button.link:hover, .session-row:hover { background: var(--vscode-list-hoverBackground, var(--subtle)); }
 .rel .type { color: var(--muted); flex: none; }
-.rel .rkey { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; }
+.rel .rkey { flex: none; font-weight: 600; font-variant-numeric: tabular-nums; font-size: 12px; }
 .rel .text, .link .ltext { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .rel.missing { color: var(--muted); }
 .rstatus {
@@ -152,44 +187,34 @@ button.rel:hover, button.link:hover { background: var(--vscode-list-hoverBackgro
 .rstatus.s-in_review { color: var(--purple); }
 .rstatus.s-blocked, .rstatus.s-missing { color: var(--orange); }
 .rstatus.s-done { color: var(--green); }
-.met { color: var(--green); flex: none; display: inline-flex; }
-.unmet { color: var(--orange); flex: none; display: inline-flex; }
+.met, .unmet { flex: none; display: inline-flex; align-items: center; gap: 3px; width: 68px; font-size: 12px; }
+.met { color: var(--green); }
+.unmet { color: var(--orange); }
 .link .codicon { flex: none; color: var(--muted); }
+.lkind { flex: none; width: 44px; font-size: 12px; color: var(--quiet); }
+.link.t-url .ltext, .link.t-file .ltext, .link.t-folder .ltext, .link.attachment .ltext { color: var(--vscode-textLink-foreground); }
 .link .llabel {
   flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 0 6px;
   border-radius: 999px;
   font-size: 11px;
   line-height: 16px;
   background: var(--subtle-2);
-  color: var(--muted);
 }
-.link.note, .link.outlook { white-space: normal; }
+.link.note, .link.outlook { white-space: normal; overflow-wrap: anywhere; }
 
 /* The sessions that worked on the item (SA-437): one row each, opening its transcript or its run. */
-.session-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  min-height: 26px;
-  padding: 2px 8px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.session-row:hover { background: var(--vscode-list-hoverBackground, var(--subtle)); }
 .session-row > .codicon { flex: none; color: var(--muted); }
 .session-row .stitle { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .session-row .stag { flex: none; color: var(--muted); background: var(--subtle-2); font-weight: 500; letter-spacing: 0; font-size: 11px; }
 .session-row .stag.t-claimed { color: var(--blue); background: color-mix(in srgb, var(--blue) 14%, transparent); }
 .session-row time { flex: none; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.touched-toggle { margin: 4px 0 2px 2px; }
-.touched { margin-top: 2px; }
+.touched-toggle { margin: 6px; }
+.session-row + .touched-toggle { display: flex; }
 .link .size { flex: none; font-size: 11px; color: var(--muted); }
 .icon-btn {
   display: inline-flex;
@@ -227,9 +252,15 @@ button.rel:hover, button.link:hover { background: var(--vscode-list-hoverBackgro
 /* ---------- history (SA-520) ---------- */
 
 .commits { margin: 0; padding: 0; list-style: none; }
-.commit { padding: 6px 0; border-bottom: 1px solid var(--hairline); }
+.commit { display: grid; grid-template-columns: 168px minmax(0, 1fr); padding: 7px 12px; border-bottom: 1px solid var(--line); }
 .commit:last-child { border-bottom: none; }
-.commit time { font-size: 12px; color: var(--muted); }
+.commits:has(+ .tool-btn, + .none, + .edit-error) { border-bottom: 1px solid var(--line); }
+.commit time { font-size: 12px; color: var(--quiet); }
+[data-section="history"] > .sec-body > .tool-btn { margin: 6px; }
+[data-section="history"] > .sec-body > .edit-error { margin: 8px 12px 0; }
+@media (max-width: 640px) {
+  .commit { grid-template-columns: minmax(0, 1fr); }
+}
 .change { overflow-wrap: anywhere; }
 .change .cfield, .change .before, .change .codicon { color: var(--muted); }
 .change .codicon { font-size: 12px; vertical-align: middle; }
@@ -242,8 +273,8 @@ button.rel:hover, button.link:hover { background: var(--vscode-list-hoverBackgro
 .md > :first-child { margin-top: 0.4em; }
 .md p, .md ul, .md ol { margin: 0.5em 0; }
 .md h1, .md h2, .md h3, .md h4 { margin: 0.9em 0 0.4em; line-height: 1.3; }
-.md h1 { font-size: 1.3em; }
-.md h2 { font-size: 1.15em; }
+.md h1 { font-size: 1.08em; }
+.md h2 { font-size: 1.04em; }
 .md h3, .md h4 { font-size: 1em; }
 .md a { color: var(--vscode-textLink-foreground); text-decoration: none; cursor: pointer; }
 .md a:hover { text-decoration: underline; }
@@ -349,12 +380,13 @@ button.rel:hover, button.link:hover { background: var(--vscode-list-hoverBackgro
 
 /* ---------- edits (SA-436) ---------- */
 
-/* A chip that opens a picker: its pencil shows on hover and focus. */
-.chip.editable .edit-hint { display: none; font-size: 11px; margin-left: 1px; }
-.chip.editable:hover .edit-hint, .chip.editable:focus-visible .edit-hint { display: inline-block; }
+/* A chip that opens a picker has a pencil. A label's shows on hover and focus: Labels… after them is always there. */
+.chip.editable .edit-hint { font-size: 12px; margin-left: 4px; color: var(--vscode-foreground); opacity: 0.75; }
+.chip.label .edit-hint, .chip.add-label .edit-hint, .chip.add-assignee .edit-hint { display: none; }
+.chip.label:hover .edit-hint, .chip.label:focus-visible .edit-hint { display: inline-block; }
 .chip.editable.busy { opacity: 0.6; cursor: progress; }
-.chip.add-assignee, .chip.add-label { border-style: dashed; background: transparent; }
-.title-line .edit-summary { flex: none; align-self: center; opacity: 0; }
+.chip.add-assignee, .chip.add-label { border: 1px dashed var(--frame); background: transparent; }
+.title-line .edit-summary { flex: none; align-self: flex-start; margin-top: 3px; opacity: 0.75; }
 .title-line:hover .edit-summary, .title-line .edit-summary:focus-visible { opacity: 1; }
 .title-line .slot, .summary-editor { flex: 1 1 auto; min-width: 0; }
 
@@ -387,7 +419,6 @@ button.rel:hover, button.link:hover { background: var(--vscode-list-hoverBackgro
 .edit-error { display: flex; align-items: center; gap: 5px; margin-top: 6px; font-size: 12px; color: var(--vscode-errorForeground, var(--red)); overflow-wrap: anywhere; }
 .edit-error .codicon { flex: none; font-size: 12px; }
 
-.desc-tools { display: flex; justify-content: flex-end; }
 .tool-btn {
   display: inline-flex;
   align-items: center;
@@ -412,7 +443,7 @@ button.rel:hover, button.link:hover { background: var(--vscode-list-hoverBackgro
   align-items: center;
   gap: 6px;
   padding: 4px 0;
-  background: var(--vscode-editor-background);
+  background: var(--inset);
 }
 .desc-formats { display: flex; flex-wrap: wrap; gap: 2px; }
 /* VS Code's high-contrast themes mark a button that is on with this border, and give it no background. */
@@ -514,6 +545,17 @@ button.rel:hover, button.link:hover { background: var(--vscode-list-hoverBackgro
 .comment-composer.busy .comment-input { cursor: progress; }
 .composer-problem { display: inline-flex; align-items: center; gap: 5px; margin-top: 6px; font-size: 12px; color: var(--vscode-editorWarning-foreground, var(--orange)); }
 .composer-problem .codicon { font-size: 12px; }
+
+/* ---------- high contrast ---------- */
+
+/* These themes give most fills no colour, so what is told apart by one elsewhere gets an edge. */
+.vscode-high-contrast .chip:is(.status, .label), .vscode-high-contrast .rstatus, .vscode-high-contrast .stag,
+.vscode-high-contrast .llabel, .vscode-high-contrast .sec-header .n { border: 1px solid var(--frame); }
+.vscode-high-contrast .chip.s-in_review, .vscode-high-contrast .pinned { border-color: var(--purple); }
+.vscode-high-contrast .btn { border: 1px solid var(--vscode-button-border, var(--frame)); }
+.vscode-high-contrast .gone { border: 1px solid var(--vscode-editorWarning-foreground, var(--orange)); }
+.vscode-high-contrast :is(.code-block, .md code, .md pre, .md th, .md td) { border-color: var(--frame); }
+.vscode-high-contrast .md .code-block code, .vscode-high-contrast .desc-rich .ProseMirror pre code { border: none; }
 
 /* Reduced motion follows VS Code's Reduce Motion (workbench.reduceMotion), as in sidebar.css. */
 body.reduce-motion-on, body.reduce-motion-on *, body.reduce-motion-on *::before, body.reduce-motion-on *::after {

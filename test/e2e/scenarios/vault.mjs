@@ -967,14 +967,18 @@ const scenarios = [
         assert(JSON.stringify(await chip('.chip.label')) === '["e2e-label"]', `labels: ${await chip('.chip.label')}`);
         assert(JSON.stringify(await chip('.chip.category')) === '["ui"]', `category: ${await chip('.chip.category')}`);
         assert(JSON.stringify(await chip('.chip.reporter')) === '["user"]', `reporter: ${await chip('.chip.reporter')}`);
-        assert(JSON.stringify(await chip('.chip.due')) === '["Due 2027-01-15"]', `due: ${await chip('.chip.due')}`);
-        assert((await chip('.chip.start')).length === 1, 'no start date chip');
+        // Each field has its name. The dates are in the page's own language, with the date as the file has it in the tooltip.
+        assert(JSON.stringify(await chip('.field dt')) === JSON.stringify(['Status', 'Priority', 'Assignee', 'Reporter', 'Category', 'Start', 'Due', 'Updated', 'Labels']), `the fields are ${await chip('.field dt')}`);
+        const due = await frame.$eval('.f-due .chip', (el) => ({ text: el.textContent.trim(), tip: el.dataset.tip, want: new Date(2027, 0, 15).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) }));
+        assert(due.text === due.want && due.tip === 'Due date: 2027-01-15', `due: ${JSON.stringify(due)}`);
+        assert((await chip('.eyebrow .key')).join() === 'DEMO-4', 'the key is not above the title');
         const tip = await frame.$eval('.chip.assignee', (el) => el.dataset.tip);
         assert(tip === 'Assignee: ext-worker@e2e-branch', `the assignee tooltip is ${tip}`);
 
         // The pinned card is the latest HANDOFF, by its author and text; the older one is marked in the list.
         const pinned = await frame.$eval('.pinned', (el) => ({ author: el.querySelector('.author').textContent, text: el.querySelector('.md').textContent, time: el.querySelector('time')?.dataset.tip ?? el.querySelector('time')?.getAttribute('datetime') }));
         assert(pinned.author === 'ext-worker@e2e-branch', `the pinned author is ${pinned.author}`);
+        assert(!/HANDOFF/.test(pinned.text), 'the pinned text says HANDOFF again under its title');
         assert(/State: second synthetic handoff/.test(pinned.text) && /Next step: none/.test(pinned.text), `the pinned text is ${pinned.text}`);
         assert(/^\d{4}-\d{2}-\d{2}T/.test(pinned.time ?? ''), `the pinned time's tooltip is ${pinned.time}`);
         const comments = await frame.$$eval('.comment', (els) => els.map((e) => [e.querySelector('.author').textContent, e.querySelector('.tag')?.textContent ?? '']));
@@ -1005,12 +1009,14 @@ const scenarios = [
         await view.click('.row[data-key="DEMO-4"]');
         const frame = await itemPanel(ctx, 'DEMO-4');
         const rows = (section) =>
-          frame.$$eval(`[data-section="${section}"] [data-rel]`, (els) => els.map((e) => [e.dataset.rel, e.querySelector('.rstatus').textContent.trim(), e.querySelector('.met') ? 'met' : e.querySelector('.unmet') ? 'unmet' : '']));
-        assert(JSON.stringify(await rows('dependsOn')) === '[["DEMO-1","Done","met"]]', `Depends on: ${JSON.stringify(await rows('dependsOn'))}`);
+          frame.$$eval(`[data-section="${section}"] [data-rel]`, (els) => els.map((e) => [e.dataset.rel, e.querySelector('.rstatus').textContent.trim(), e.querySelector('.met, .unmet')?.textContent.trim() ?? '']));
+        assert(JSON.stringify(await rows('dependsOn')) === '[["DEMO-1","Done","Met"]]', `Depends on: ${JSON.stringify(await rows('dependsOn'))}`);
         assert(JSON.stringify(await rows('dependents')) === '[["DEMO-3","To do",""]]', `Needed by: ${JSON.stringify(await rows('dependents'))}`);
         assert(JSON.stringify(await rows('children')) === '[["DEMO-14","To do",""]]', `Children: ${JSON.stringify(await rows('children'))}`);
         assert(JSON.stringify(await rows('backlinks')) === '[["DEMO-8","In review",""]]', `Linked from: ${JSON.stringify(await rows('backlinks'))}`);
         const itemLinks = await frame.$$eval('[data-section="links"] .link.t-item', (els) => els.map((e) => [e.querySelector('.ltext').textContent, e.querySelector('.rstatus').textContent]));
+        const kinds = await frame.$$eval('[data-section="links"] .lkind', (els) => els.map((e) => e.textContent));
+        assert(kinds.join() === 'Web,Web,File,File,File,Folder,Item,Item,Note,Outlook', `the links' kinds are ${kinds}`);
         assert(JSON.stringify(itemLinks) === '[["DEMO-7","Blocked"],["DEMO-13","no such item"]]', `item links: ${JSON.stringify(itemLinks)}`);
 
         // A dependency opens its own panel.
@@ -1021,8 +1027,8 @@ const scenarios = [
         // The child's parent chip, and a dependency that names nothing.
         await view.click('.row[data-key="DEMO-11"]');
         const eleven = await itemPanel(ctx, 'DEMO-11');
-        const gone = await eleven.$eval('[data-section="dependsOn"] [data-rel="DEMO-12"]', (el) => [el.tagName, el.querySelector('.rstatus').textContent.trim(), !!el.querySelector('.unmet')]);
-        assert(JSON.stringify(gone) === '["DIV","no such item",true]', `DEMO-12 shows as ${JSON.stringify(gone)}`);
+        const gone = await eleven.$eval('[data-section="dependsOn"] [data-rel="DEMO-12"]', (el) => [el.tagName, el.querySelector('.rstatus').textContent.trim(), el.querySelector('.unmet')?.textContent.trim()]);
+        assert(JSON.stringify(gone) === '["DIV","no such item","Waiting"]', `DEMO-12 shows as ${JSON.stringify(gone)}`);
       });
     },
   },
@@ -1384,6 +1390,7 @@ const scenarios = [
       });
     },
   },
+  ...itemLookScenarios(),
   ...descriptionEditorScenarios(),
   ...commentScenarios(),
   ...otherVaultScenarios(),
@@ -1399,6 +1406,156 @@ const scenarios = [
   ...vaultRankScenarios(),
   ...vaultFilterScenarios(),
 ];
+
+// ---------- the item panel's look (SA-663) ----------
+
+/** The panel as drawn: its width, what sticks out of it, the fields' columns, the titles' and headings' sizes, the frames. */
+const panelLook = (frame) =>
+  frame.evaluate(() => {
+    const room = document.documentElement.clientWidth;
+    const all = (sel) => [...document.querySelectorAll(sel)];
+    const box = (el) => el.getBoundingClientRect();
+    const size = (el) => parseFloat(getComputedStyle(el).fontSize);
+    const edge = (el) => ({ px: parseFloat(getComputedStyle(el).borderTopWidth), color: getComputedStyle(el).borderTopColor });
+    const [status, priority] = ['status', 'priority'].map((f) => box(document.querySelector(`.f-${f}`)));
+    // A probe, since a variable's own value need not be written as a computed colour is.
+    const probe = document.body.appendChild(document.createElement('i'));
+    probe.style.color = 'var(--vscode-contrastBorder, transparent)';
+    const contrast = getComputedStyle(probe).color;
+    probe.remove();
+    return {
+      width: innerWidth,
+      sideways: document.documentElement.scrollWidth > room,
+      out: all('.page *').filter((e) => box(e).right > room + 1 && !e.closest('pre')).map((e) => e.className || e.tagName),
+      columns: status.top === priority.top ? 2 : 1,
+      title: Math.min(...all('.sec-header .label').map(size)),
+      heading: Math.max(0, ...all('.md :is(h1, h2, h3, h4)').map(size)),
+      contrast,
+      frames: all('.sec:not([data-section="comments"]) > .sec-body, .pinned').map((e) => ({ of: e.parentElement.dataset.section ?? 'pinned', ...edge(e) })),
+      // A row after the first has a line over it, in whichever section it is.
+      lines: all('.rel + .rel, .link + .link').map((e) => edge(e)),
+      button: edge(document.querySelector('[data-editor="send-comment"]')),
+    };
+  });
+
+/** Resizes the window until the panel's page is `width` px wide. */
+async function setPanelWidth(ctx, frame, width) {
+  const now = () => frame.evaluate(() => innerWidth);
+  for (let i = 0; i < 6 && Math.abs((await now()) - width) > 2; i++) {
+    const was = await now();
+    await ctx.app.evaluate(({ BrowserWindow }, more) => {
+      const win = BrowserWindow.getAllWindows()[0];
+      if (win.isMaximized()) win.unmaximize();
+      const [w, h] = win.getContentSize();
+      win.setContentSize(Math.round(w + more), h);
+    }, width - was);
+    await waitFor('the panel to take its new width', async () => (await now()) !== was, 5_000).catch(() => undefined);
+    await settle(300);
+  }
+  const is = await now();
+  assert(Math.abs(is - width) <= 2, `the panel is ${is} px wide, not ${width}`);
+}
+
+function itemLookScenarios() {
+  return [
+    {
+      // A full item and a nearly empty one, in three themes at three widths: named fields, a frame per section, titles
+      // larger than any heading in the text, and nothing past the edge. Then each control with the keyboard alone.
+      name: 'vault-item-look',
+      prompt: 'E2E vault item look',
+      async run(ctx) {
+        const size = await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
+        const text = '# A first heading\n\nSome `code`.\n\n## A second one\n\n```js\nconst synthetic = "a line of code that is longer than a narrow panel has room for, so it scrolls in its own box";\n```';
+        const full = {
+          description: text,
+          type: 'subtask',
+          parent: 'DEMO-4',
+          assignee: 'ext-worker@a-synthetic-branch-name-that-is-longer-than-its-column-has-room-for',
+          reporter: 'user',
+          category: 'ui',
+          labels: ['e2e-one', 'e2e-two', 'e2e-a-label-that-is-almost-as-long-as-one-is-allowed-to-be'],
+          startDate: '2026-12-14',
+          dueDate: '2027-01-15',
+          cadence: 'weekly',
+          estimate: 5,
+          dependsOn: ['DEMO-1', 'DEMO-7'],
+        };
+        const looks = async (frame, key, isFull) => {
+          const check = async (theme) => {
+            for (const width of [1200, 920, 480]) {
+              await setPanelWidth(ctx, frame, width);
+              const d = await panelLook(frame);
+              const where = `${key}, ${theme}, ${width} px: ${JSON.stringify(d)}`;
+              assert(!d.sideways && !d.out.length, `something runs over sideways: ${where}`);
+              assert(d.columns === (width > 640 ? 2 : 1), `the fields have the wrong number of columns: ${where}`);
+              assert(d.heading < d.title && (d.heading > 0) === isFull, `a heading in the text is as large as a section's title: ${where}`);
+              assert(d.frames.length === (isFull ? 5 : 2) && [...d.frames, ...d.lines].every((e) => e.px > 0 && !isClear(e.color)), `a frame or a line is missing: ${where}`);
+              if (isFull) assert(d.lines.length === 3, `not every row has a line before it: ${where}`);
+              if (theme === 'high contrast') {
+                const real = [...d.frames.filter((e) => e.of !== 'pinned'), ...d.lines];
+                assert(!isClear(d.contrast) && real.every((e) => e.color === d.contrast) && d.button.px > 0 && !isClear(d.button.color), `an edge does not show: ${where}`);
+              }
+            }
+          };
+          await frame.click('[data-toggle="history"]');
+          await waitFor('History to be read', () => frame.$('[data-section="history"] .sec-body > .none:not(.reading)').catch(() => null), 15_000);
+          await check('dark');
+          await inTheme(ctx, frame, 'Default Light Modern', 'vscode-light', () => check('light'));
+          await inHighContrast(ctx, frame, () => check('high contrast'));
+        };
+        try {
+          await withThrowaway(ctx, 'E2E vault look of a nearly empty item', {}, (frame, key) => looks(frame, key, false));
+          await withThrowaway(ctx, 'E2E vault look of a full item', full, async (frame, key) => {
+            await withOutsideWriter(ctx.s, async (svc) => {
+              await svc.addLink(key, { type: 'url', target: 'https://example.com/a-synthetic-address-with-a-long-path/that-goes-on/for-a-while', label: 'a label that is far longer than most of the labels that a link has' });
+              await svc.addLink(key, { type: 'outlook', target: 'AAMkAGSyntheticId'.repeat(12) });
+              await svc.addLink(key, { type: 'note', target: 'A synthetic note' });
+              await svc.addComment(key, `HANDOFF\nState: synthetic\n\n${text}`, full.assignee);
+            });
+            await waitFor('the links and the pinned HANDOFF', async () => (await frame.$$('.link')).length === 3 && !!(await frame.$('.pinned')), 15_000);
+            await looks(frame, key, true);
+
+            // Each field that can be changed has a control in view, which opens with Enter and has the keyboard again after.
+            const picker = ctx.page.locator('.quick-input-widget');
+            for (const [sel, opened, mark] of [
+              ['.chip.status', null, '.edit-hint'],
+              ['.chip.prio', null, '.edit-hint'],
+              ['.chip.assignee', null, '.edit-hint'],
+              ['.chip.add-label', null, '.codicon-add'],
+              ['[data-edit="summary"]', '.summary-input', '.codicon-edit'],
+              ['[data-edit="description"]', '.desc-editor', '.codicon-edit'],
+            ]) {
+              const shown = await frame.$eval(`${sel} ${mark}`, (el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 5 && r.height > 5 && Number(getComputedStyle(el).opacity) * Number(getComputedStyle(el.parentElement).opacity) >= 0.5;
+              });
+              assert(shown, `${sel} does not show that it can be changed`);
+              await frame.focus(sel);
+              await ctx.page.keyboard.press('Enter');
+              if (opened) await frame.waitForSelector(opened, { timeout: 10_000 });
+              else await picker.waitFor({ state: 'visible', timeout: 10_000 });
+              await settle(500);
+              await ctx.page.keyboard.press('Escape');
+              await panelKeyboardOn(ctx, frame, sel, `after ${sel} was opened with Enter and left with Escape`);
+            }
+
+            // Edit goes away with the section's text, and comes back with it.
+            await frame.click('[data-toggle="description"]');
+            assert(!(await frame.$('[data-edit="description"]')) && !(await frame.$('[data-section="description"] .sec-body')), 'Edit or the text shows in a closed section');
+            await frame.click('[data-toggle="description"]');
+            assert(await frame.isVisible('[data-edit="description"]'), 'Edit did not come back');
+
+            await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false));
+            await waitFor('the panel to say the item is gone', () => frame.$('.is-gone .gone').catch(() => null), 15_000);
+            assert(!(await frame.$('[data-edit]')) && (await frame.$$('.stale .field')).length > 5, 'an item that is gone can be edited, or shows no fields');
+          });
+        } finally {
+          await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
+        }
+      },
+    },
+  ];
+}
 
 // ---------- the formatted description editor (SA-522) ----------
 
@@ -1454,7 +1611,10 @@ async function pasteRich(ctx, frame, clip) {
 const isClear = (color) => color === 'transparent' || /^rgba\(.*, 0\)$/.test(color);
 
 /** Runs `fn` with VS Code in its dark high-contrast theme, then puts the theme back. */
-async function inHighContrast(ctx, frame, fn) {
+const inHighContrast = (ctx, frame, fn) => inTheme(ctx, frame, 'Default High Contrast', 'vscode-high-contrast', fn);
+
+/** Runs `fn` with VS Code in `theme`, which gives the page the class `cls`, then puts the theme back. */
+async function inTheme(ctx, frame, name, cls, fn) {
   const file = path.join(ctx.s.userData, 'User', 'settings.json');
   const KEY = 'workbench.colorTheme';
   const before = JSON.parse(readFileSync(file, 'utf8'))[KEY];
@@ -1463,10 +1623,10 @@ async function inHighContrast(ctx, frame, fn) {
     if (theme === undefined) delete settings[KEY];
     else settings[KEY] = theme;
     writeFileSync(file, JSON.stringify(settings, null, 2));
-    await waitFor(`the page to be ${on ? 'in' : 'out of'} high contrast`, async () => (await frame.evaluate(() => document.body.classList.contains('vscode-high-contrast'))) === on, 15_000);
+    await waitFor(`the page to be ${on ? 'in' : 'out of'} ${name}`, async () => (await frame.evaluate((c) => document.body.classList.contains(c), cls)) === on, 15_000);
   };
   try {
-    await set('Default High Contrast', true);
+    await set(name, true);
     await fn();
   } finally {
     await set(before, false);
