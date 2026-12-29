@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, chatHere, click, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, resetWorkbench, ROOT, sendChecked, sidebar, sidebarMenu, strayKey, toastsSince, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
+import { assert, chatHere, click, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, resetWorkbench, ROOT, sendChecked, sidebar, sidebarMenu, strayKey, toastsSince, tooltipState, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
 import { assertVaultEntry, messageFile, withCmdShim, withSetting } from './resume.mjs';
 import { cardKeyboard, openTextEditor } from './sidebar.mjs';
 
@@ -924,7 +924,12 @@ const scenarios = [
             // Where a row changes its shape too: just above each cut-off its parts have the least room.
             await check('dark', [170, 201, 220, 261, 300, 381, 450]);
             await inTheme(ctx, frame, 'Default Light Modern', 'vscode-light', () => check('light', [170, 220, 300, 450]));
-            await inHighContrast(ctx, frame, () => check('high contrast', [170, 220, 300, 450]));
+            await inHighContrast(ctx, frame, async () => {
+              await check('high contrast', [170, 220, 300, 450]);
+              await frame.hover('.group-header');
+              const under = await frame.$eval('.group-header', (h) => ({ hover: h.matches(':hover'), color: getComputedStyle(h).backgroundColor, page: getComputedStyle(document.body).backgroundColor }));
+              assert(under.hover && under.color === under.page, `a heading under the pointer changes colour in high contrast: ${JSON.stringify(under)}`);
+            });
           } finally {
             await typeFilter(frame, '');
             // The view keeps what is open for the scenarios after this one.
@@ -932,6 +937,62 @@ const scenarios = [
           }
         }));
       }, 20);
+    },
+  },
+  {
+    // SA-672: at the view's smallest height a row's tooltip has no room for all of it beside the row. Over the row it
+    // would take the click. With one project, so no chips push the rows down.
+    name: 'vault-row-tooltip-clear-of-row',
+    prompt: 'E2E vault row tooltip clear of row',
+    async run(ctx) {
+      const summary = 'Synthetic item with a summary that takes several lines of a tooltip in a side bar, so that a low view has no room for all of it above the row or below it';
+      const dir = await makeBigVault(Array.from({ length: 12 }, () => ({ summary, status: 'todo' })), ctx.s.dir);
+      try {
+        await withVault(ctx, async (frame) => {
+          const { page } = ctx;
+          const list = frame.locator('main#list');
+          const filter = await frame.locator('#q').boundingBox();
+          let shortened = 0;
+          for (const [scroll, part] of [[0, 0.8], [40, 0.5], [95, 0.2], [150, 0.5]]) {
+            await page.mouse.move(filter.x + 5, filter.y + 5);
+            await waitFor('no tooltip', async () => !(await tooltipState(frame)).open, 3_000);
+            const box = await list.boundingBox();
+            // The point nearest `part` of the way down the list that has a row's own tooltip, not a pill's.
+            const at = await list.evaluate((el, [top, part]) => {
+              el.scrollTop = top;
+              const r = el.getBoundingClientRect();
+              const x = r.width * 0.4;
+              const y = Math.round(el.clientHeight * part);
+              for (let d = 0; d < el.clientHeight; d++) {
+                for (const dy of [y + d, y - d]) {
+                  const row = dy > 0 && dy < el.clientHeight && document.elementFromPoint(r.left + x, r.top + dy)?.closest('[data-tip]');
+                  if (row?.matches('.row[data-key]')) return { x, dy, key: row.dataset.key };
+                }
+              }
+            }, [scroll, part]);
+            assert(at, `no row shows with the list at ${scroll}`);
+            await page.mouse.move(box.x + at.x, box.y + at.dy, { steps: 3 });
+            await waitFor('the row\'s tooltip', async () => (await tooltipState(frame)).open, 5_000);
+            const d = await frame.evaluate(() => {
+              const { element: tip, shown } = window.__sessionsTooltip;
+              const s = getComputedStyle(tip);
+              const [t, r] = [tip.getBoundingClientRect(), shown().getBoundingClientRect()];
+              const lines = (tip.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / parseFloat(s.lineHeight);
+              return { key: shown().dataset.key, view: innerHeight, tip: [t.top, t.bottom], row: [r.top, r.bottom], lines, more: tip.scrollHeight > tip.clientHeight + 1 };
+            });
+            const where = JSON.stringify({ scroll, at, ...d });
+            assert(d.key === at.key && (d.tip[0] >= d.row[1] || d.tip[1] <= d.row[0]), `the tooltip is over its row: ${where}`);
+            assert(d.tip[0] >= 0 && d.tip[1] <= d.view && Math.abs(d.lines - Math.round(d.lines)) < 0.05, `the tooltip is cut: ${where}`);
+            if (d.more) shortened++;
+            await page.mouse.down();
+            await page.mouse.up();
+            await itemPanel(ctx, at.key);
+          }
+          assert(shortened, 'every tooltip had room for all of it, so nothing was tested');
+        }, dir, 'SA-1');
+      } finally {
+        await removeOtherVault(dir);
+      }
     },
   },
   {

@@ -10,8 +10,8 @@
 // What `title` gave screen readers is kept: the text becomes the element's `aria-label` where `title` was its name, and
 // its `aria-description` where it was a description (see `ariaKind`). docs/dev/tooltips.md has the rule for new UI.
 //
-// The pure parts (`ariaKind`, `place`, `opensOnFocus`, `moved`) have no DOM, so test/tooltip.test.js requires this file
-// as a module; the page loads it before its own script, as `window.SessionsTooltip`, and calls `install()`.
+// The pure parts (`ariaKind`, `place`, `linesIn`, `opensOnFocus`, `moved`) have no DOM, so test/tooltip.test.js requires
+// this file as a module; the page loads it before its own script, as `window.SessionsTooltip`, and calls `install()`.
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else {
@@ -123,6 +123,9 @@
    * `pointerX` + 10 for an element wider than WIDE (VS Code's "mouse" placement, for rows). Above it only when it would
    * cross the bottom of `view` and fits above; when it fits on neither side, on the side with more room. Kept MARGIN
    * inside the view.
+   *
+   * On neither side, `top` puts it over `anchor`, where it would take the click meant for it. `room`, there only then,
+   * is the height that side has, for the caller to shorten the tooltip to and place it again.
    */
   function place(anchor, tip, view, pointerX) {
     const wide = anchor.width > WIDE && typeof pointerX === 'number';
@@ -132,15 +135,21 @@
     const above = anchor.top - GAP - tip.height;
     let top = below;
     let side = 'below';
+    let room;
     if (below + tip.height > view.height - MARGIN) {
       if (above >= MARGIN || anchor.top > view.height - anchor.bottom) {
         top = above;
         side = 'above';
-      }
+        if (above < MARGIN) room = anchor.top - GAP - MARGIN;
+      } else room = view.height - MARGIN - below;
     }
     top = Math.max(MARGIN, Math.min(top, view.height - MARGIN - tip.height));
-    return { left: Math.round(left), top: Math.round(top), side };
+    const at = { left: Math.round(left), top: Math.round(top), side };
+    return room === undefined ? at : { ...at, room };
   }
+
+  /** How many whole lines of `line` px fit in `room`, with `frame` px of padding and border around them. */
+  const linesIn = (room, line, frame) => Math.max(0, Math.floor((room - frame) / line));
 
   /** The facts `ariaKind` needs about a live element, leaving out the ARIA this module set on it. */
   function describe(el) {
@@ -293,11 +302,24 @@
       tip.style.zoom = String(zoom);
       tip.style.left = '0px';
       tip.style.top = '0px';
+      tip.classList.remove('short');
       tip.hidden = false;
       const r = el.getBoundingClientRect();
       anchorAt = { left: r.left, top: r.top };
-      const t = tip.getBoundingClientRect();
-      const at = place(r, t, { width: win.innerWidth, height: win.innerHeight }, focus || !pointer ? undefined : pointer.x);
+      const placed = () => place(r, tip.getBoundingClientRect(), { width: win.innerWidth, height: win.innerHeight }, focus || !pointer ? undefined : pointer.x);
+      let at = placed();
+      if (at.room !== undefined) {
+        // Shortened to the lines that fit beside the element, the last one ending in "…". With no room for even one (an
+        // element about as tall as the view), it stays whole, over the element.
+        const s = win.getComputedStyle(tip);
+        const px = (...names) => names.reduce((sum, n) => sum + parseFloat(s[n]), 0);
+        const lines = linesIn(at.room / zoom, px('lineHeight'), px('paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth'));
+        if (lines) {
+          tip.style.setProperty('--lines', String(lines));
+          tip.classList.add('short');
+          at = placed();
+        }
+      }
       // Positions inside a zoomed box are multiplied by its zoom.
       tip.style.left = `${at.left / zoom}px`;
       tip.style.top = `${at.top / zoom}px`;
@@ -491,5 +513,5 @@
     return api;
   }
 
-  return { ariaKind, place, opensOnFocus, moved, install, DEFAULT_DELAY, GRACE, GAP, MARGIN, WIDE };
+  return { ariaKind, place, linesIn, opensOnFocus, moved, install, DEFAULT_DELAY, GRACE, GAP, MARGIN, WIDE };
 });

@@ -40,8 +40,10 @@ body.vscode-high-contrast .list {
   color: var(--vscode-foreground);
 }
 .group-header:hover { background: color-mix(in srgb, var(--vscode-foreground) 15%, var(--page-bg)); }
+body.vscode-high-contrast .group-header:hover { background: var(--band); }
 /* Too short for a heading and a whole row (28 + 45 px), as at VS Code's smallest view height: the heading scrolls away,
-   or it would always hide part of the row. */
+   or it would always hide part of the row. The height here leaves out the list's 16 px of padding at the bottom, so
+   this holds for a list under 89 px high. */
 @container vault-list (height < 73px) {
   .group-header { position: static; }
 }
@@ -149,6 +151,9 @@ body.vscode-high-contrast .list {
 body.vscode-high-contrast .row .prio { border-color: var(--tone); }
 body.vscode-high-contrast .row .prio.p-medium { --tone: var(--vscode-foreground); }
 body.vscode-high-contrast :is(.row .waiting, .group:not(.zero) .group-header .n) { outline: 1px solid var(--vscode-contrastBorder); outline-offset: -1px; background: none; }
+
+/* A row's tooltip may use all the room beside the row, not half the view: a low view would cut that through a line. */
+html .sessions-tip { max-height: none; }
 
 /* ---------- a narrow view ---------- */
 
