@@ -59,6 +59,7 @@
     disregard: 'circle-slash',
   };
   const STATUS_WORDS = { todo: 'To do', in_progress: 'In progress', in_review: 'In review', blocked: 'Blocked', done: 'Done', disregard: 'Disregarded' };
+  const LINK_KINDS = { url: 'Web', file: 'File', folder: 'Folder', item: 'Item', outlook: 'Outlook', note: 'Note' };
   const LINK_ICONS = { url: 'link-external', file: 'file', folder: 'folder', item: 'link', outlook: 'mail', note: 'note' };
   const cap = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
   const statusWord = (s) => STATUS_WORDS[s] || cap(String(s).replace(/_/g, ' '));
@@ -77,6 +78,12 @@
     return `<time datetime="${esc(iso)}" title="${esc(iso)}">${esc(text)}</time>`;
   }
 
+  /** A date with no time, such as a due date, as a short local date; one that can't be read stays as it is. */
+  function day(date) {
+    const d = new Date(`${date}T12:00`);
+    return Number.isNaN(d.getTime()) ? String(date) : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  }
+
   // ---------- rendering ----------
 
   function chip(cls, icon, text, tip) {
@@ -89,41 +96,42 @@
     return `<button class="chip editable ${cls}${busy[op] ? ' busy' : ''}" data-edit="${esc(op)}"${attrs} title="${esc(tip)}" aria-label="${esc(label)}">${icon ? `<i class="codicon codicon-${icon}"></i>` : ''}<span>${esc(text)}</span><i class="codicon codicon-edit edit-hint" aria-hidden="true"></i></button>`;
   }
 
+  /** The type and key, the summary, and the fields as names and values. A `plain` chip's value is drawn as text. */
   function header(m, live) {
     const f = m.fields;
-    const chips = [
-      chip(`type t-${esc(f.type)}`, TYPE_ICONS[f.type] || 'circle-outline', cap(f.type), `Type: ${cap(f.type)}`),
-      editChip(live, 'status', `status s-${esc(f.status)}`, STATUS_ICONS[f.status] || 'circle-outline', statusWord(f.status), `Status: ${statusWord(f.status)}`, `Status: ${statusWord(f.status)}. Change the status`),
-      editChip(live, 'priority', `prio p-${esc(f.priority)}`, PRIORITY_ICONS[f.priority], cap(f.priority), `Priority: ${cap(f.priority)}`, `Priority: ${cap(f.priority)}. Change the priority`),
-    ];
-    if (f.assignee) chips.push(editChip(live, 'assignee', 'assignee', 'account', f.assignee, `Assignee: ${f.assignee}`, `Assignee: ${f.assignee}. Change the assignee`));
-    else if (live) chips.push(editChip(live, 'assignee', 'add-assignee', 'person-add', 'Assign…', 'Unassigned. Assign it', 'Assign it'));
-    if (f.reporter) chips.push(chip('reporter', 'person', f.reporter, `Reporter: ${f.reporter}`));
-    if (f.category) chips.push(chip('category', 'folder-library', f.category, `Category: ${f.category}`));
-    for (const l of f.labels) chips.push(editChip(live, 'labels', 'label', 'tag', l, `Label: ${l}`, `Label: ${l}. Change the labels`, ` data-label="${esc(l)}"`));
-    if (live) chips.push(editChip(live, 'labels', 'add-label', 'add', f.labels.length ? 'Labels…' : 'Add label…', 'Add or remove labels', 'Add or remove labels'));
+    const rows = [];
+    const field = (key, name, ...values) => rows.push(`<div class="field f-${key}"><dt>${name}</dt><dd>${values.join('')}</dd></div>`);
+    field('status', 'Status', editChip(live, 'status', `status s-${esc(f.status)}`, STATUS_ICONS[f.status] || 'circle-outline', statusWord(f.status), `Status: ${statusWord(f.status)}`, `Status: ${statusWord(f.status)}. Change the status`));
+    field('priority', 'Priority', editChip(live, 'priority', `plain prio p-${esc(f.priority)}`, PRIORITY_ICONS[f.priority], cap(f.priority), `Priority: ${cap(f.priority)}`, `Priority: ${cap(f.priority)}. Change the priority`));
+    if (f.assignee) field('assignee', 'Assignee', editChip(live, 'assignee', 'plain assignee', '', f.assignee, `Assignee: ${f.assignee}`, `Assignee: ${f.assignee}. Change the assignee`));
+    else if (live) field('assignee', 'Assignee', editChip(live, 'assignee', 'add-assignee', 'person-add', 'Assign…', 'Unassigned. Assign it', 'Assign it'));
+    if (f.reporter) field('reporter', 'Reporter', chip('plain reporter', '', f.reporter, `Reporter: ${f.reporter}`));
+    if (f.category) field('category', 'Category', chip('plain category', '', f.category, `Category: ${f.category}`));
+    if (typeof f.estimate === 'number') field('estimate', 'Estimate', chip('plain estimate', '', String(f.estimate), `Estimate: ${f.estimate}`));
+    if (f.startDate) field('start', 'Start', chip('plain start', '', day(f.startDate), `Start date: ${f.startDate}`));
+    if (f.dueDate) field('due', 'Due', chip('plain due', '', day(f.dueDate), `Due date: ${f.dueDate}`));
+    if (f.cadence) field('cadence', 'Repeats', chip('plain cadence', '', cap(f.cadence), `Repeats: ${f.cadence}`));
+    if (f.updated) field('updated', 'Updated', `<span class="chip plain updated">${when(f.updated)}</span>`);
     if (f.parent) {
       const p = f.parent;
-      const tip = p.missing ? `Parent: ${p.key} (no such item)` : `Parent: ${p.key} ${p.summary}`;
-      chips.push(
-        `<button class="chip parent" data-item="${esc(p.key)}" title="${esc(tip)}"><i class="codicon codicon-arrow-up"></i><span>${esc(p.key)}</span></button>`,
-      );
+      const about = p.missing ? '(no such item)' : p.summary;
+      field('parent', 'Parent', `<button class="chip plain parent" data-item="${esc(p.key)}" title="${esc(`Parent: ${p.key} ${about}`)}"><i class="codicon codicon-arrow-up"></i><span><b>${esc(p.key)}</b> ${esc(about)}</span></button>`);
     }
-    if (f.startDate) chips.push(chip('date start', 'calendar', `Start ${f.startDate}`, `Start date: ${f.startDate}`));
-    if (f.dueDate) chips.push(chip('date due', 'watch', `Due ${f.dueDate}`, `Due date: ${f.dueDate}`));
-    if (f.cadence) chips.push(chip('cadence', 'sync', cap(f.cadence), `Repeats: ${f.cadence}`));
-    if (typeof f.estimate === 'number') chips.push(chip('estimate', 'dashboard', String(f.estimate), `Estimate: ${f.estimate}`));
+    const labels = f.labels.map((l) => editChip(live, 'labels', 'label', 'tag', l, `Label: ${l}`, `Label: ${l}. Change the labels`, ` data-label="${esc(l)}"`));
+    if (live) labels.push(editChip(live, 'labels', 'add-label', 'add', f.labels.length ? 'Labels…' : 'Add label…', 'Add or remove labels', 'Add or remove labels'));
+    if (labels.length) field('labels', 'Labels', ...labels);
     const times = [f.created && `Created ${f.created}`, f.updated && `Updated ${f.updated}`].filter(Boolean).join('\n');
     const title =
       live && drafts.summary
         ? '<div class="slot" data-slot="summary"></div>'
         : `<h1 class="summary">${esc(m.summary)}</h1>${live ? '<button class="icon-btn edit-summary" data-edit="summary" title="Edit the summary" aria-label="Edit the summary"><i class="codicon codicon-edit"></i></button>' : ''}`;
     return `<header class="head">
-      <div class="title-line">
+      <div class="eyebrow">
+        ${chip(`type t-${esc(f.type)}`, TYPE_ICONS[f.type] || 'circle-outline', cap(f.type), `Type: ${cap(f.type)}`)}
         <span class="key" title="${esc(times || m.key)}">${esc(m.key)}</span>
-        ${title}
       </div>
-      <div class="chips" aria-label="Fields">${chips.join('')}</div>
+      <div class="title-line">${title}</div>
+      <dl class="fields" aria-label="Fields">${rows.join('')}</dl>
       ${m.ready ? '<div class="head-actions"><button class="btn start-worker" data-action="startWorker" title="Start a Claude Code session that claims this item and works it"><i class="codicon codicon-play"></i>Start a Worker</button></div>' : ''}
       ${errorLine('picker')}
     </header>`;
@@ -144,9 +152,11 @@
   function pinnedCard(m) {
     if (m.pinned === null || m.pinned === undefined) return '';
     const c = m.comments[m.pinned];
+    // The card's title says HANDOFF, so the comment's first line, which is only that word, is left out.
+    const html = c.html.replace(/^\s*<p>HANDOFF\s*(<\/p>|<br\s*\/?>)\s*/, (_all, end) => (end === '</p>' ? '' : '<p>'));
     return `<section class="pinned" aria-label="Latest HANDOFF">
       <div class="pinned-head"><i class="codicon codicon-pinned"></i><span class="label">Latest HANDOFF</span><span class="author">${esc(c.author)}</span>${when(c.at)}</div>
-      <div class="md">${c.html}</div>
+      <div class="pinned-body"><div class="md">${html}</div></div>
     </section>`;
   }
 
@@ -154,7 +164,7 @@
   function relatedRow(r, dep) {
     const status = r.missing ? 'no such item' : statusWord(r.status);
     const icon = r.missing ? 'question' : STATUS_ICONS[r.status] || 'circle-outline';
-    const met = dep ? (r.met ? '<span class="met" title="Met: the item is closed"><i class="codicon codicon-check"></i></span>' : '<span class="unmet" title="Not met yet"><i class="codicon codicon-debug-pause"></i></span>') : '';
+    const met = dep ? (r.met ? '<span class="met" title="Met: the item is closed"><i class="codicon codicon-check"></i><span>Met</span></span>' : '<span class="unmet" title="Not met yet"><i class="codicon codicon-debug-pause"></i><span>Waiting</span></span>') : '';
     const tip = r.missing ? `${r.key}: no such item` : `${r.key}: ${r.summary} (${status})`;
     const inner = `${met}<i class="codicon codicon-${TYPE_ICONS[r.type] || 'circle-outline'} type"></i>
       <span class="rkey">${esc(r.key)}</span>
@@ -167,7 +177,7 @@
 
   function linkRow(l, i) {
     const icon = LINK_ICONS[l.type] || 'link';
-    const label = l.label ? `<span class="llabel">${esc(l.label)}</span>` : '';
+    const label = `<span class="lkind">${esc(LINK_KINDS[l.type] || 'Link')}</span>${l.label ? `<span class="llabel" title="${esc(l.label)}">${esc(l.label)}</span>` : ''}`;
     if (l.type === 'note') {
       return `<div class="link note" data-link="${i}"><i class="codicon codicon-${icon}"></i>${label}<span class="ltext">${esc(l.target)}</span></div>`;
     }
@@ -231,7 +241,7 @@
       (owned.length ? owned.map((x) => sessionRow(x.r, x.i)).join('') : '<div class="none">No session worked on it on its branch.</div>') +
       toggle +
       (showTouched ? `<div class="touched">${touched.map((x) => sessionRow(x.r, x.i)).join('')}</div>` : '');
-    return section('sessions', 'Sessions', 'history', owned.length, body);
+    return section('sessions', 'Sessions', owned.length, body);
   }
 
   // ---------- history (SA-520) ----------
@@ -271,7 +281,7 @@
         body += `<button class="tool-btn" data-history="more" aria-disabled="${past.loading}">${past.loading ? '<i class="codicon codicon-loading codicon-modifier-spin"></i>Reading older changes…' : 'Show Older Changes'}</button>`;
       } else if (a.capped) body += `<div class="none">Only the latest ${a.rows.length} changes are shown.</div>`;
     }
-    return section('history', 'History', 'git-commit', null, body);
+    return section('history', 'History', null, body);
   }
 
   /**
@@ -302,15 +312,17 @@
     return `${(n / 1024 / 1024).toFixed(1)} MB`;
   }
 
-  function section(key, label, icon, count, body) {
+  /** A section: its title, which opens and closes it, then its content in a frame. `tools` go beside the title while it is open. */
+  function section(key, label, count, body, tools = '') {
     const shut = !!collapsed[key];
     return `<section class="sec" data-section="${esc(key)}">
-      <button class="sec-header" data-toggle="${esc(key)}" aria-expanded="${!shut}">
-        <i class="codicon codicon-chevron-${shut ? 'right' : 'down'} twisty"></i>
-        <i class="codicon codicon-${icon}"></i>
-        <span class="label">${esc(label)}</span>
-        ${count === null ? '' : `<span class="n">${count}</span>`}
-      </button>
+      <div class="sec-top">
+        <button class="sec-header" data-toggle="${esc(key)}" aria-expanded="${!shut}">
+          <i class="codicon codicon-chevron-${shut ? 'right' : 'down'} twisty"></i>
+          <span class="label">${esc(label)}</span>
+          ${count === null ? '' : `<span class="n">${count}</span>`}
+        </button>${shut ? '' : tools}
+      </div>
       ${shut ? '' : `<div class="sec-body">${body}</div>`}
     </section>`;
   }
@@ -333,24 +345,25 @@
         changed ? `<div class="on-disk"><div class="on-disk-head"><i class="codicon codicon-warning"></i>Changed on disk since you started editing. It says now:</div>${rendered}</div>` : ''
       }`;
     }
-    return `<div class="desc-tools"><button class="tool-btn" data-edit="description" title="Edit the description"><i class="codicon codicon-edit"></i><span>Edit</span></button></div>${rendered}`;
+    return rendered;
   }
+
+  const EDIT_DESCRIPTION = '<button class="tool-btn" data-edit="description" title="Edit the description"><i class="codicon codicon-edit"></i><span>Edit</span></button>';
 
   function item(m, live) {
     const parts = [header(m, live), pinnedCard(m)];
-    parts.push(section('description', 'Description', 'note', null, descriptionBody(m, live)));
-    if (m.dependsOn.length) parts.push(section('dependsOn', 'Depends on', 'debug-pause', m.dependsOn.length, m.dependsOn.map((r) => relatedRow(r, true)).join('')));
-    if (m.dependents.length) parts.push(section('dependents', 'Needed by', 'debug-step-out', m.dependents.length, m.dependents.map((r) => relatedRow(r)).join('')));
-    if (m.children.length) parts.push(section('children', 'Children', 'list-tree', m.children.length, m.children.map((r) => relatedRow(r)).join('')));
-    if (m.backlinks.length) parts.push(section('backlinks', 'Linked from', 'references', m.backlinks.length, m.backlinks.map((r) => relatedRow(r)).join('')));
-    if (m.links.length) parts.push(section('links', 'Links', 'link', m.links.length, m.links.map(linkRow).join('')));
+    parts.push(section('description', 'Description', null, descriptionBody(m, live), live && !drafts.description ? EDIT_DESCRIPTION : ''));
+    if (m.dependsOn.length) parts.push(section('dependsOn', 'Depends on', m.dependsOn.length, m.dependsOn.map((r) => relatedRow(r, true)).join('')));
+    if (m.dependents.length) parts.push(section('dependents', 'Needed by', m.dependents.length, m.dependents.map((r) => relatedRow(r)).join('')));
+    if (m.children.length) parts.push(section('children', 'Children', m.children.length, m.children.map((r) => relatedRow(r)).join('')));
+    if (m.backlinks.length) parts.push(section('backlinks', 'Linked from', m.backlinks.length, m.backlinks.map((r) => relatedRow(r)).join('')));
+    if (m.links.length) parts.push(section('links', 'Links', m.links.length, m.links.map(linkRow).join('')));
     if (m.sessions?.length) parts.push(renderSessions(m));
-    if (m.attachments.length) parts.push(section('attachments', 'Attachments', 'file-binary', m.attachments.length, m.attachments.map(attachmentRow).join('')));
+    if (m.attachments.length) parts.push(section('attachments', 'Attachments', m.attachments.length, m.attachments.map(attachmentRow).join('')));
     parts.push(
       section(
         'comments',
         'Comments',
-        'comment-discussion',
         m.comments.length,
         (m.comments.length ? m.comments.map((c, i) => comment(c, i, m.pinned)).join('') : '<div class="none">No comments.</div>') +
           (live ? '<div class="slot" data-slot="composer"></div>' : ''),
