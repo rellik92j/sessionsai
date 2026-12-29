@@ -408,25 +408,48 @@ test("a message sent from the preview tab of a worker's session goes to that ses
   });
 });
 
-test('a tab opened while a worker start asks Claude Code for the managed settings shows what it said (SA-610)', async () => {
+test('a tab opened while a worker start asks Claude Code for the managed settings shows what it said, keeps what the user did, and asks nothing again (SA-610)', async () => {
   await withContinuedWorker('storage', async ({ state, worker, other, open, ways, dotClaude }) => {
     // An entry the managed settings could take out, so that the start asks for them, and nothing else has yet.
     fs.writeFileSync(path.join(dotClaude, 'settings.json'), JSON.stringify({ sandbox: { excludedCommands: ['synthetic'] } }));
     const before = defaultsProbes.length;
+    const asked = () => defaultsProbes.slice(before).filter((p) => !p.args.includes('--model')).length;
+    /** Opens a tab; `posts` is what its page is sent from then on, and `drawn` how often the page itself is set again. */
+    const tab = async (session) => {
+      const panel = await open(session);
+      const t = { panel, posts: [], drawn: 0, last: () => t.posts.filter((m) => m.type === 'chatState').at(-1) };
+      const { postMessage, html } = panel.webview;
+      panel.webview.postMessage = (m) => (t.posts.push(m), postMessage(m));
+      Object.defineProperty(panel.webview, 'html', { get: () => html, set: () => t.drawn++ });
+      return t;
+    };
     let release;
     Object.assign(defaultsProbe, { applied: { model: 'claude-opus-5-5', effort: 'medium' }, managed: { permissions: { defaultMode: 'plan' } }, hold: new Promise((resolve) => (release = resolve)) });
     try {
       const started = ways.Resume(worker);
       await waitFor(() => defaultsProbes.length > before, 'the question about the managed settings');
       assert.ok(!defaultsProbes[before].args.includes('--model'));
-      const panel = await open(other);
-      const last = () => state.panelPosts.filter((m) => m.type === 'chatState').at(-1);
-      assert.notEqual(last()?.defaultModel, 'claude-opus-5-5');
+      const plain = await tab(other);
+      const picked = await tab({ sessionKey: 'claude:aaaa-4490' });
+      await picked.panel.onMessage({ command: 'chatMode', mode: 'acceptEdits', seq: 1 });
+      assert.notEqual(picked.last().defaultModel, 'claude-opus-5-5');
+      const posts = [plain, picked].map((t) => t.posts.length);
       release();
       assert.deepEqual(settingsGiven(await started).sandbox, { excludedCommands: ['synthetic'] });
-      await waitFor(() => last()?.defaultModel === 'claude-opus-5-5' && last().mode === 'plan', 'the tab to show the model and the mode');
-      assert.equal(defaultsProbes.slice(before).filter((p) => !p.args.includes('--model')).length, 1, 'it was asked once');
-      panel.dispose();
+      await waitFor(() => plain.last()?.defaultModel === 'claude-opus-5-5' && plain.last().mode === 'plan', 'the tab to show the model and the mode');
+      await waitFor(() => picked.last().defaultModel === 'claude-opus-5-5', 'the other tab to show the model');
+      assert.deepEqual([picked.last().mode, picked.last().modeSeq], ['acceptEdits', 1], 'the mode picked stays');
+      // The pages get the state of the chat bar, and nothing that would touch the message box or draw them anew.
+      await new Promise((r) => setTimeout(r, 200));
+      for (const [i, t] of [plain, picked].entries()) {
+        const sent = t.posts.slice(posts[i]);
+        assert.deepEqual([...new Set(sent.map((m) => m.type))], ['chatState']);
+        assert.ok(sent.length <= 3, `drawn ${sent.length} times`);
+        assert.equal(t.drawn, 0);
+      }
+      assert.equal(asked(), 1, 'it was asked once');
+      plain.panel.dispose();
+      picked.panel.dispose();
     } finally {
       release();
       Object.assign(defaultsProbe, { applied: undefined, managed: undefined, hold: undefined });

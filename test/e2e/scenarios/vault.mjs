@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, chatHere, click, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, resetWorkbench, ROOT, sendChecked, sidebar, sidebarMenu, strayKey, toastsSince, tooltipState, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
+import { assert, chatHere, chatPicker, click, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, projectDirName, resetWorkbench, ROOT, sendChecked, sidebar, sidebarMenu, strayKey, toastsSince, tooltipState, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
 import { assertVaultEntry, messageFile, withCmdShim, withSetting } from './resume.mjs';
 import { cardKeyboard, openTextEditor } from './sidebar.mjs';
 
@@ -3491,14 +3491,54 @@ function startWorkerScenarios() {
           assert(argv.filter((a) => a === '--settings').length <= 1, `--settings is there twice: ${JSON.stringify(argv)}`);
           return argv.includes('--settings') ? argv[argv.indexOf('--settings') + 1] : undefined;
         };
-        const chatStart = async (session, text) => {
+        const chatStart = async (session, text, before = async () => undefined) => {
           const since = markNow(ctx);
-          await chatHere(await openTranscript(session));
+          const frame = await openTranscript(session);
+          await chatHere(frame);
+          await before(frame);
           await sendChecked(session, text);
           const start = await waitFor('the chat to start', () => eventsSince(ctx, since).find((e) => e.event === 'start' && e.args.includes('--resume') && e.args.includes(session.id)), 20_000);
           // A chat still replying asks before it is continued elsewhere.
           await waitFor('its reply to end', () => eventsSince(ctx, since).find((e) => e.event === 'turn-end' && e.session === session.id), 20_000);
           return start;
+        };
+        /**
+         * SA-610: once Claude Code has said which managed settings apply, every tab's chat bar is drawn again. The page gets what the
+         * extension last sent it, with another mode: the draft, the focus and an open picker stay, and the picker shows the new mode.
+         */
+        const keepsWhatTheUserDoes = async (frame) => {
+          await frame.evaluate(() => window.addEventListener('message', (e) => e.data?.type === 'chatState' && (window.e2eState = e.data)));
+          await pickChatOption(frame, 'effort', 'low');
+          await waitFor('the state of the chat bar', () => frame.evaluate(() => window.e2eState?.effort === 'low'), 5_000);
+          const sent = await frame.evaluate(() => window.e2eState);
+          const other = sent.mode === 'plan' ? 'ask' : 'plan';
+          const draw = async (mode) => {
+            await frame.evaluate((state) => window.postMessage(state, '*'), { ...sent, mode });
+            await waitFor(`the chip to show ${mode}`, async () => (await chatPicker(frame, 'mode')).value === mode, 5_000);
+          };
+          const now = () => frame.evaluate(() => {
+            const [box, menu, at] = [document.getElementById('composer-input'), document.getElementById('chat-pick-menu'), document.activeElement];
+            return { text: box.value, caret: box.selectionStart, open: !menu.hidden, focus: at?.id || at?.dataset.value, shown: menu.querySelector('[aria-selected="true"]')?.dataset.value };
+          });
+          const is = async (what, want) => {
+            const got = await now();
+            assert(JSON.stringify(got) === JSON.stringify(want), `${what}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+          };
+          await frame.fill('#composer-input', 'Half a message');
+          await frame.$eval('#composer-input', (el) => (el.focus(), el.setSelectionRange(4, 4)));
+          await draw(other);
+          await is('drawn again while typing', { text: 'Half a message', caret: 4, open: false, focus: 'composer-input' });
+          await draw(sent.mode);
+          await openChatPicker(frame, 'mode');
+          await ctx.page.keyboard.press('End');
+          const { focus } = await now();
+          assert(focus && focus !== sent.mode && focus !== 'chat-mode', `End went to ${focus}`);
+          await draw(other);
+          await is('drawn again with the mode list open', { text: 'Half a message', caret: 4, open: true, focus, shown: other });
+          await draw(sent.mode);
+          await ctx.page.keyboard.press('Escape');
+          await waitFor('the list to close', async () => !(await now()).open, 5_000);
+          await frame.fill('#composer-input', '');
         };
         try {
           await withWorkerRepo(ctx, async (repo) => {
@@ -3512,7 +3552,7 @@ function startWorkerScenarios() {
             await waitFor("the worker's process to end with its tab", () => eventsSince(ctx, since).find((e) => e.event === 'exit' && e.session === first.session), 20_000);
 
             const worker = { ...ctx, id: first.session, title: `${key} worker` };
-            const chat = await chatStart(worker, 'Go on in a new tab.');
+            const chat = await chatStart(worker, 'Go on in a new tab.', keepsWhatTheUserDoes);
             assertSettings(settingsFile(chat.args) ?? '{}', 'Chat here in a new tab');
 
             let at = markNow(ctx);
