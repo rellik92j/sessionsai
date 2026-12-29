@@ -1547,6 +1547,8 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .queued-actions .icon-btn { width: 22px; height: 22px; color: var(--muted); }
 .queued-actions .icon-btn:hover, .queued-actions .icon-btn:focus-visible { color: var(--vscode-foreground); }
 .queued-actions .icon-btn .codicon { font-size: 13px; }
+/* A message queued while the one before it is being taken (SA-703): its text as typed, not drawn as Markdown. */
+.unsent-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Held until an ended chat has stopped: not sent yet. */
 .chat-pending.waiting .bubble { opacity: 0.75; }
 .chat-tool {
