@@ -197,7 +197,7 @@ for (const kind of ['new', 'resumed', 'older']) {
 async function menu(w, skillFolders, event) {
   const read = async () => execFileSync('copilot', ['skill', 'list', '--json'], { cwd: w.cwd, env: w.env, encoding: 'utf8', windowsHide: true });
   // The catalog finds the user's own folders by this process's environment.
-  process.env.COPILOT_HOME = w.home;
+  process.env.COPILOT_HOME = w.env.COPILOT_HOME;
   const catalog = new CopilotSkillCatalog(read, () => undefined);
   catalog.setTrusted(w.cwd, false, skillFolders);
   if (event) {
@@ -231,6 +231,10 @@ for (const [name, waits, where] of [
   ['a link to one skill in the repository', true, (w, base) => [w.repo, link(path.join(w.repo, 'team/team-skill'), path.join(base, 'link'))]],
   ['in the repository, the session folder a link to it', true, (w, base) => [link(w.repo, path.join(base, 'link')), path.join(w.repo, 'team')]],
   ['outside the repository', false, (w, base) => [w.repo, path.join(base, 'added')]],
+  // The user's own folders are then on the drive of the session's folder.
+  ...(process.platform === 'win32'
+    ? [['outside the repository, COPILOT_HOME with no drive', false, (w, base) => ((w.env.COPILOT_HOME = w.home.slice(2)), [w.repo, path.join(base, 'added')])]]
+    : []),
 ]) {
   for (const answer of ['no', 'session']) {
     const at = `added folder ${name}, ${answer}`;

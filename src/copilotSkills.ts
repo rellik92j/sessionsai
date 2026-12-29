@@ -139,7 +139,7 @@ export function readSkillFlags(skillPath: string): SkillFlags | undefined {
  * The paths of the skills in `entries` that come from a folder the user added and are in the repository of `folder`, so
  * the session has them with trust only (inRepository). One in the user's own skill folders is theirs, wherever it links to.
  */
-export function skillsInRepository(entries: unknown, folder: string, own: readonly string[] = ownSkillFolders()): Promise<ReadonlySet<string>> {
+export function skillsInRepository(entries: unknown, folder: string, own: readonly string[] = ownSkillFolders(folder)): Promise<ReadonlySet<string>> {
   const paths = (Array.isArray(entries) ? entries : []).flatMap((e) => {
     const o = obj(e);
     return o?.source === 'custom' && typeof o.path === 'string' && !own.some((d) => isInside(o.path as string, d)) ? [o.path] : [];

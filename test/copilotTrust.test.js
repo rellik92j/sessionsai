@@ -33,6 +33,20 @@ test("the user's own folders: under COPILOT_HOME, else ~/.copilot and ~/.agents/
   }
 });
 
+test("a COPILOT_HOME with no drive: the user's own skill folder is on the drive of the session's folder", { skip: process.platform !== 'win32' }, async () => {
+  for (const [folder, skills] of [
+    ['Q:\\w\\proj', 'Q:\\copilot-home\\skills'],
+    ['\\\\server\\share\\proj', '\\\\server\\share\\copilot-home\\skills'],
+  ]) {
+    for (const home of ['\\copilot-home', '/copilot-home/']) {
+      const { opening } = await setup({ COPILOT_HOME: home }, {}, folder);
+      assert.deepEqual(opening.skills.directories, [skills], `${home} in ${folder}`);
+    }
+    // By the drive's current folder, which the session's folder decides: not the user's own, as any relative path.
+    assert.deepEqual((await setup({ COPILOT_HOME: 'Q:copilot-home' }, {}, folder)).opening.skills.directories, []);
+  }
+});
+
 test('skill folders the user added: from the setting and COPILOT_SKILLS_DIRS; relative ones and one inside the session folder wait for trust', async () => {
   const [one, two] = [path.resolve('/added/one'), path.resolve('/added/two')];
   const own = [path.join(HOME, '.copilot', 'skills'), path.join(HOME, '.agents', 'skills')];

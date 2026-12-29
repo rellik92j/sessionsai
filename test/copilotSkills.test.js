@@ -20,6 +20,7 @@ const {
   skillsFromSkillsLoaded,
   skillsInRepository,
 } = require('../out/copilotSkills');
+const { sessionSetup } = require('../out/copilotTrust');
 const { copilotSlashMenu, slashMenu } = require('../out/slashCommands');
 const { CopilotChat } = require('../out/copilotChat');
 
@@ -378,7 +379,38 @@ test("catalog: an added folder's skills are left out while untrusted unless the 
     assert.equal(c.peek(folder)[1].description, 'mine', how);
     c.setTrusted(folder, true, [at('home', 'skills'), at('added')]);
     assert.deepEqual(names(), all, `${how}: once trusted`);
+    // The chat was set up first: a list that comes later goes by its folders too.
+    const later = catalog([JSON.stringify(skills)]).c;
+    later.setTrusted(folder, false, [at('home', 'skills'), at('added')]);
+    if (how === 'list') {
+      later.ask(folder);
+      await later.settled(folder);
+    } else {
+      await later.loaded(folder, { skills });
+    }
+    assert.deepEqual(later.peek(folder).map((s) => s.name), ['added', 'both'], `${how}: after the chat was set up`);
   }
+});
+
+test("catalog: with a COPILOT_HOME that has no drive the user's own skills are offered while untrusted, one that links into the repository too", { skip: process.platform !== 'win32' }, async (t) => {
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sa-copilot-no-drive-')));
+  const before = process.env.COPILOT_HOME;
+  t.after(() => {
+    if (before === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = before;
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+  const at = (...names) => path.join(base, ...names);
+  for (const dir of ['repo/.git', 'repo/team/theirs', 'repo/team/linked', 'home/skills/mine']) fs.mkdirSync(at(dir), { recursive: true });
+  fs.symlinkSync(at('repo', 'team', 'linked'), at('home', 'skills', 'linked'), 'junction');
+  process.env.COPILOT_HOME = at('home').slice(2);
+  const { opening } = await sessionSetup(async () => ({ settings: {} }), at('repo'), () => undefined);
+  const { c } = catalog([]);
+  c.setTrusted(at('repo'), false, opening.skills.directories);
+  // As Copilot CLI's event gives them: with the drive.
+  const skill = (...names) => ({ name: names.at(-1), source: 'custom', path: at(...names) });
+  await c.loaded(at('repo'), { skills: [skill('home', 'skills', 'mine'), skill('home', 'skills', 'linked'), skill('repo', 'team', 'theirs')] });
+  assert.deepEqual(c.peek(at('repo')).map((s) => s.name), ['mine', 'linked']);
 });
 
 test('catalog: a reader that throws is a failed read, not a crash', async () => {

@@ -149,11 +149,16 @@ export async function inRepository(folder: string | undefined, paths: readonly s
   return new Set(held);
 }
 
-/** The user's own skill folders: under COPILOT_HOME, else ~/.copilot with ~/.agents/skills. None when they can't be told. */
-export function ownSkillFolders(env: NodeJS.ProcessEnv = process.env, home = os.homedir()): string[] {
+/**
+ * The user's own skill folders for a chat in `folder`: under COPILOT_HOME, else ~/.copilot with ~/.agents/skills. None
+ * when they can't be told. Full paths, as Copilot CLI gives a skill's: a COPILOT_HOME with no drive (`\copilot`) is on
+ * the drive of the folder it runs in.
+ */
+export function ownSkillFolders(folder: string | undefined, env: NodeJS.ProcessEnv = process.env, home = os.homedir()): string[] {
   const agents = copilotUserAgentsDir(env, home);
   // Copilot CLI takes a relative COPILOT_HOME from the folder it runs in, so what is there is not the user's own.
-  return path.isAbsolute(agents) ? [path.join(path.dirname(agents), 'skills'), ...(env.COPILOT_HOME ? [] : [path.join(home, '.agents', 'skills')])] : [];
+  const own = path.isAbsolute(agents) ? [path.join(path.dirname(agents), 'skills'), ...(env.COPILOT_HOME ? [] : [path.join(home, '.agents', 'skills')])] : [];
+  return own.map((d) => path.resolve(folder ?? home, d));
 }
 
 /** Whether an entry names a folder by itself. Any other leads somewhere by the session's folder: `../team`, `C:team`, `\team`. */
@@ -176,7 +181,7 @@ export async function sessionSetup(
 ): Promise<SessionSetup> {
   const settings = await skillSettings(request, log);
   const agents = copilotUserAgentsDir(env, home);
-  const skills = ownSkillFolders(env, home);
+  const skills = ownSkillFolders(folder, env, home);
   const added = [...(settings.skillDirectories ?? []), ...(env.COPILOT_SKILLS_DIRS ?? '').split(',')]
     .map((d) => d.trim().replace(/^~(?=[\\/]|$)/, () => home))
     .filter(Boolean)

@@ -102,6 +102,10 @@ doesn't trust the folder. The options and the questions are in `src/copilotTrust
      the root or a real path can't be read, or isn't within 2 s (`REAL_PATH_WAIT_MS`), as on a server that is away.
    - One added as a relative path always waits for step 6, wherever it leads: with it, the folder the chat is in decides
      what loads. On Windows a path with no drive (`\team`) counts as one.
+   - A `COPILOT_HOME` with no drive (`\copilot-home`) is on the drive of the session's folder, for Copilot CLI and for
+     the skill folder named here (`ownSkillFolders`), which has the drive as the paths of the session's skills do.
+   - With a relative `COPILOT_HOME` neither folder is named, since the folder the chat is in decides where it leads. The
+     session then has no skills, also once the folder is trusted (1.0.123).
    - A skill in the user's own skills folder that links into a repository counts as the user's own: the user made the link.
 3. With `COPILOT_ALLOW_ALL` at exactly `true`, go to step 5 as if the user had answered Trust for This Session.
    `copilot help environment` gives folder trust to that value only; `1`, `yes`, `TRUE` and the like approve tools and
