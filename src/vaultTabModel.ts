@@ -1,5 +1,5 @@
 import type { Item, Status, VaultSnapshot } from '../vendor/vault/host.cjs';
-import type { VaultRules } from './vaultHost';
+import { unreadKeys, type VaultRules } from './vaultHost';
 import type { PickStart, RowOp } from './vaultItemEditor';
 import { KnownValues, knownValues, RankPlace } from './vaultItemEdits';
 import { parseItemKey } from './vaultItemModel';
@@ -49,8 +49,10 @@ export interface TabRow extends VaultRow {
   dueDate?: string;
   /** The key of the item it is under. The page reads what that item is from its own row. */
   parent?: string;
-  /** No item of the vault has that key. A parent with neither this nor a row is in an archived project. */
+  /** No item of the vault has that key. A parent with neither of these two nor a row is in an archived project. */
   parentMissing?: true;
+  /** The vault has a file for that item, but it could not be read. */
+  parentUnread?: true;
 }
 
 /** A row's place: its key, and how deep it sits under its parents (0 unless grouped by parent). */
@@ -119,6 +121,8 @@ export interface VaultTabBase {
   /** The assignees and labels of the whole vault, archived projects included, for the pickers. */
   known: KnownValues;
   errors: number;
+  /** The keys of the items whose files could not be read. */
+  unread: ReadonlySet<string>;
   rules: TabRules;
 }
 
@@ -127,10 +131,11 @@ type Dependencies = (key: string) => Array<{ key: string; item: Item | undefined
 /** An item without its texts. */
 const bare = (i: Item): Item => ({ ...i, description: '', comments: [], links: [], attachments: [] });
 
-/** The rows of `items`, which are those of `all`, the whole vault, outside archived projects. */
-function tabRows(items: readonly Item[], all: readonly Item[], ready: readonly Item[], dependencies: Dependencies, rules: TabRules): TabRow[] {
+/** The rows of `items`, which are those of `all`, the whole vault, outside archived projects. `unread` is the base's. */
+function tabRows(items: readonly Item[], all: readonly Item[], unread: ReadonlySet<string>, ready: readonly Item[], dependencies: Dependencies, rules: TabRules): TabRow[] {
   const toRow = rowBuilder(ready, dependencies, rules);
   const known = new Set(all.map((i) => i.key));
+  const lost = (parent: string) => (known.has(parent) ? {} : unread.has(parent) ? { parentUnread: true as const } : { parentMissing: true as const });
   return items.map((i) => ({
     ...toRow(i),
     closed: rules.isClosed(i.status),
@@ -138,7 +143,7 @@ function tabRows(items: readonly Item[], all: readonly Item[], ready: readonly I
     ...(i.reporter ? { reporter: i.reporter } : {}),
     ...(i.startDate ? { startDate: i.startDate } : {}),
     ...(i.dueDate ? { dueDate: i.dueDate } : {}),
-    ...(i.parent ? { parent: i.parent, ...(known.has(i.parent) ? {} : { parentMissing: true as const }) } : {}),
+    ...(i.parent ? { parent: i.parent, ...lost(i.parent) } : {}),
   }));
 }
 
@@ -229,13 +234,15 @@ export function buildTabBase(
   const projects = snapshot.projects.filter((p) => !p.hidden);
   const hidden = new Set(snapshot.projects.filter((p) => p.hidden).map((p) => p.key));
   const items = snapshot.items.filter((i) => !hidden.has(i.project));
+  const unread = new Set(unreadKeys(snapshot.errors));
   return {
     root,
     projects: projects.map((p) => ({ key: p.key, name: p.name, open: p.openItems })),
     items: items.map(bare),
-    rows: tabRows(items, snapshot.items, ready, dependencies, rules),
+    rows: tabRows(items, snapshot.items, unread, ready, dependencies, rules),
     known: knownValues(snapshot.items),
     errors: snapshot.errors.length,
+    unread,
     rules,
   };
 }
@@ -252,7 +259,7 @@ export function withItems(base: VaultTabBase, all: readonly Item[], ready: reado
     ...base,
     projects: base.projects.map((p) => ({ ...p, open: open.get(p.key) ?? 0 })),
     items: items.map(bare),
-    rows: tabRows(items, all, ready, dependencies, rules),
+    rows: tabRows(items, all, base.unread, ready, dependencies, rules),
     known: knownValues(all),
   };
 }

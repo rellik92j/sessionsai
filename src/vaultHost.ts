@@ -178,6 +178,12 @@ const FINISH_WAIT_MS = 30_000;
 export const itemsUnlisted = (errors: readonly string[]): string | undefined => errors.find((e) => e.startsWith('items:'));
 
 /**
+ * The keys of the items whose files could not be read, of the `errors` a snapshot reports. Such a file may not tell its
+ * key, so it goes by the file's name, in any case, as core does.
+ */
+export const unreadKeys = (errors: readonly string[]): string[] => errors.flatMap((e) => /^items[\\/](.+?)\.md: /.exec(e)?.[1].toUpperCase() ?? []);
+
+/**
  * One per window. A view holds it with `acquire()` while it needs the vault and disposes that when it stops; the
  * vault is opened, and watched, only while at least one holder has it. The last release, a change of the folder
  * setting, `dispose()` and the extension's deactivate each close the service, which is final: the next open makes a new

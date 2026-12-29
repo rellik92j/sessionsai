@@ -5633,6 +5633,8 @@ function vaultCardScenarios() {
             // Renamed on disk, and then gone from it.
             await write((svc) => svc.updateItem('SA-1', { summary: 'Synthetic renamed plan' }));
             await becomes('the new name', () => parentOf('SA-2'), 'Parent: SA-1Synthetic renamed plan', 15_000);
+            writeFileSync(path.join(dir, 'items', 'SA-6.md'), '---\nkey: [\n---\n');
+            await becomes("a parent whose file can't be read", () => parentOf('SA-7'), "Parent: SA-6its file can't be read", 15_000);
             rmSync(path.join(dir, 'items', 'SA-6.md'));
             await becomes('a parent the vault no longer has', () => parentOf('SA-7'), 'Parent: SA-6not in the vault', 15_000);
             // A filter hides the parent's card, not its name.
