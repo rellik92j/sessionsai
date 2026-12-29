@@ -2,9 +2,9 @@
 // Claude Code reads in when a message names one as `@path` (docs/dev/claude-stream-json.md section 19).
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
-import { execFile } from 'child_process';
 import { promises as fs } from 'fs';
 import * as path from 'path';
+import { runGit } from './programs';
 
 /** At most this many entries are offered: enough for any folder a person picks from by typing, small for the page. */
 export const MAX_MENTION_ENTRIES = 5000;
@@ -30,9 +30,9 @@ export interface ListOptions {
   git?: (cwd: string, args: string[], timeoutMs: number) => Promise<string | null>;
 }
 
-const runGit = (cwd: string, args: string[], timeoutMs: number): Promise<string | null> =>
+const listWithGit = (cwd: string, args: string[], timeoutMs: number): Promise<string | null> =>
   new Promise((resolve) => {
-    execFile('git', args, { cwd, timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8' }, (err, stdout) =>
+    runGit(args, { cwd, localOnly: true, timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout) =>
       resolve(err ? null : stdout),
     );
   });
@@ -99,7 +99,7 @@ export async function listMentionFiles(cwd: string, o: ListOptions = {}): Promis
   const max = o.max ?? MAX_MENTION_ENTRIES;
   const stat = cwd ? await fs.stat(cwd).catch(() => undefined) : undefined;
   if (!stat?.isDirectory()) return { entries: [], truncated: false };
-  const all = await fromGit(cwd, o.git ?? runGit, o.gitMs ?? MENTION_GIT_MS);
+  const all = await fromGit(cwd, o.git ?? listWithGit, o.gitMs ?? MENTION_GIT_MS);
   // Git listing nothing (a folder that is itself ignored, say) or failing (not a repository, too slow) walks instead.
   if (all?.length) {
     all.sort(byDepthThenPath);

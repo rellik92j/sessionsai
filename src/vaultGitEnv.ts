@@ -3,7 +3,8 @@ import { readFileSync } from 'fs';
 import Module = require('module');
 import * as path from 'path';
 import { promisify } from 'util';
-import { compileFunction } from 'vm';
+import { compileFunction, constants } from 'vm';
+import { asAsked, programPath } from './programs';
 
 /**
  * Keeps the agent vault's Git commands to the vault's own folder (SA-554) and settings (SA-570). Core runs `git` with the
@@ -54,30 +55,41 @@ export function withoutCommandVars(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 /** A copy of `env` for the vault's own Git commands: without REPO_VARS too. */
 export const vaultGitEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => withoutCommandVars(without(env, REPO_VARS));
 
-/** `execFile`'s arguments with the environment the command gets put through `vaultGitEnv`. */
-function onOwnRepo(args: unknown[]): unknown[] {
-  const at = Array.isArray(args[1]) ? 2 : 1;
-  const given = !!args[at] && typeof args[at] === 'object';
-  const options = (given ? args[at] : {}) as childProcess.ExecFileOptions;
-  return [...args.slice(0, at), { ...options, env: vaultGitEnv(options.env ?? process.env) }, ...args.slice(given ? at + 1 : at)];
-}
-
 type Loose = (...args: unknown[]) => unknown;
 
-/** `child_process` as host.cjs gets it. Promisified, `execFile` answers `{ stdout, stderr }` only through its own hook. */
+/**
+ * `execFile`'s arguments with a program given by name found on the PATH, and the environment it gets put through
+ * `vaultGitEnv`. `named` puts the name back in an error.
+ */
+function onOwnRepo([file, ...rest]: unknown[]): { args: unknown[]; named: <E>(err: E) => E } {
+  const given = Array.isArray(rest[0]) ? (rest.shift() as string[]) : [];
+  const options = (rest[0] && typeof rest[0] === 'object' ? rest.shift() : {}) as childProcess.ExecFileOptions;
+  const name = String(file);
+  const exe = /[\\/]/.test(name) ? name : programPath(name);
+  const named = <E>(err: E): E => asAsked(err, [exe, ...given], [name, ...given]);
+  const answers = rest.map((done) => (typeof done === 'function' ? (err: unknown, ...out: unknown[]) => (done as Loose)(named(err), ...out) : done));
+  return { args: [exe, given, { ...options, env: vaultGitEnv(options.env ?? process.env) }, ...answers], named };
+}
+
+/** `child_process` as host.cjs and mcp-server.cjs get it. Promisified, `execFile` answers `{ stdout, stderr }` only through its own hook. */
 const ownRepoChildProcess = {
   ...childProcess,
-  execFile: Object.assign((...args: unknown[]) => (childProcess.execFile as unknown as Loose)(...onOwnRepo(args)), {
-    [promisify.custom]: (...args: unknown[]) => (promisify(childProcess.execFile) as unknown as Loose)(...onOwnRepo(args)),
+  execFile: Object.assign((...args: unknown[]) => (childProcess.execFile as unknown as Loose)(...onOwnRepo(args).args), {
+    [promisify.custom]: (...all: unknown[]) => {
+      const { args, named } = onOwnRepo(all);
+      const running = (promisify(childProcess.execFile) as unknown as Loose)(...args) as childProcess.PromiseWithChild<unknown>;
+      return Object.assign(running.catch((err) => Promise.reject(named(err))), { child: running.child });
+    },
   }),
 };
 
 const loaded = new Map<string, unknown>();
 
 /**
- * What the CommonJS file `file` exports, as `require` would give it, except that its `execFile` runs with `vaultGitEnv`.
- * For the bundled host.cjs, which is one file and starts Git with nothing else (test/vaultGitEnv.test.js checks that of
- * each pin). Loaded once per file, and put in `require.cache` as `require` does.
+ * What the CommonJS file `file` exports, as `require` would give it, except that its `execFile` runs with `vaultGitEnv`
+ * and finds Git as the rest of SessionsAI does (programs.ts). For the bundled host.cjs and mcp-server.cjs, which are one
+ * file each and start Git with nothing else (test/vaultGitEnv.test.js checks that of each pin). Loaded once per file, and
+ * put in `require.cache` as `require` does.
  */
 export function requireOnOwnRepo(file: string): unknown {
   if (!loaded.has(file)) {
@@ -85,7 +97,11 @@ export function requireOnOwnRepo(file: string): unknown {
     const req = Object.assign((id: string) => (/^(node:)?child_process$/.test(id) ? ownRepoChildProcess : own(id)), own);
     const module = new Module(file);
     module.filename = file;
-    const run = compileFunction(readFileSync(file, 'utf8'), ['exports', 'require', 'module', '__filename', '__dirname'], { filename: file });
+    const run = compileFunction(readFileSync(file, 'utf8'), ['exports', 'require', 'module', '__filename', '__dirname'], {
+      filename: file,
+      // The server has an `import()` of its own, which fails without this.
+      importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+    });
     run.call(module.exports, module.exports, req, module, file, path.dirname(file));
     module.loaded = true;
     own.cache[file] ??= module;
