@@ -476,12 +476,20 @@ function fakeRuntime(replies = {}) {
     setImmediate(() => child.emit('exit', null, 'SIGTERM'));
   };
   child.event = (event, sessionId = 'sess-1') => child.stdout.emit('data', Buffer.from(frame({ jsonrpc: '2.0', method: 'session.event', params: { sessionId, event } })));
-  child.methods = () => child.requests.filter((m) => m.method).map((m) => m.method);
+  // Without the one read of the user's settings before a session is opened, which has tests of its own.
+  child.methods = () => child.requests.filter((m) => m.method && m.method !== SETTINGS).map((m) => m.method);
   return child;
 }
 
-const ready = { connect: { ok: true, protocolVersion: 4, version: '1.0.123' } };
 const IS_TRUSTED = 'session.permissions.folderTrust.isTrusted';
+const ADD_SESSION = 'session.permissions.folderTrust.addSessionTrusted';
+const ADD = 'session.permissions.folderTrust.addTrusted';
+const UPDATE = 'session.options.update';
+const SETTINGS = 'user.settings.get';
+const ready = { connect: { ok: true, protocolVersion: 4, version: '1.0.123' }, [IS_TRUSTED]: { trusted: false } };
+
+/** COPILOT_HOME of the chats under test. */
+const HOME = path.resolve('/copilot-home');
 
 function makeChat(child, extra = {}) {
   const calls = { unsent: [], log: [], spawned: [] };
@@ -498,6 +506,7 @@ function makeChat(child, extra = {}) {
     onChange: () => undefined,
     onUnsent: (t) => calls.unsent.push(...t),
     log: (l) => calls.log.push(l),
+    env: { COPILOT_HOME: HOME },
     clock: {
       setTimeout: (f, ms) => {
         const t = { f, ms, done: false };
@@ -518,7 +527,7 @@ function makeChat(child, extra = {}) {
 }
 
 const tick = () => new Promise((r) => setImmediate(r));
-async function settle(n = 6) {
+async function settle(n = 10) {
   for (let i = 0; i < n; i++) await tick();
 }
 
@@ -807,7 +816,7 @@ test('Stop It Now (Resume, Continue in terminal) and closing the tab mid-turn, o
     child.event({ type: 'user.message', id: 'rec-u', data: { content: 'long one' } });
     let ended = false;
     void (how === 'stopNow' ? chat.stopNow() : chat.dispose(0)).then(() => (ended = true));
-    await settle(12);
+    await settle(16);
     assert.deepEqual(child.methods().slice(-3), ['session.abort', 'session.detach', 'runtime.shutdown'], how);
     assert.equal(child.killed, 0, `${how}: it shut down by itself`);
     assert.ok(ended && !chat.active && chat.pid === undefined, `${how}: nothing holds the session`);
@@ -878,8 +887,17 @@ test('Stop before the send, with the resume answering in time: no kill, and the 
 
 // ---------- Copilot CLI's folder trust (docs/dev/copilot-chat.md, "Folder trust") ----------
 
-const OPENING = { hooks: { enableRepositoryHooks: false }, tools: { excludedTools: ['lsp'] } };
-const TRUSTED = { hooks: { enableRepositoryHooks: true }, tools: { excludedTools: [] } };
+const OPENING = {
+  enableConfigDiscovery: false,
+  skills: { directories: [path.join(HOME, 'skills')] },
+  agents: { directories: [path.join(HOME, 'agents')] },
+  hooks: { enableRepositoryHooks: false },
+  tools: { excludedTools: ['lsp'] },
+};
+const TRUSTED = { enableConfigDiscovery: true, hooks: { enableRepositoryHooks: true }, tools: { excludedTools: [] } };
+/** The options in OPENING, as `params` has them. */
+const optionsOf = (params) => Object.fromEntries(Object.keys(OPENING).map((k) => [k, params[k]]));
+const notices = (chat) => chat.live.pieces.filter((p) => p.kind === 'notice').map((p) => p.text);
 const opened = { 'session.resume': (p) => ({ sessionId: p.sessionId }), 'session.create': (p) => ({ sessionId: p.sessionId }), 'session.send': {} };
 
 for (const how of ['session.resume', 'session.create']) {
@@ -887,14 +905,14 @@ for (const how of ['session.resume', 'session.create']) {
   /** The methods after the handshake, and the options the session was opened with and given later. */
   const seen = (child) => {
     const open = child.requests.find((m) => m.method === how).params;
-    return { methods: child.methods().slice(1), open: { hooks: open.hooks, tools: open.tools }, id: open.sessionId };
+    return { methods: child.methods().slice(1), open: optionsOf(open), id: open.sessionId };
   };
 
   test(`${how}: a folder trusted in Copilot CLI gets its repository options before the message, asked once per session`, async () => {
     const child = fakeRuntime({ ...ready, ...opened, [IS_TRUSTED]: { trusted: true }, 'session.options.update': { success: true } });
     const { chat } = makeChat(child, { sessionId });
     chat.send('one');
-    await settle(12);
+    await settle(16);
     const { methods, open, id } = seen(child);
     assert.deepEqual(methods, [how, IS_TRUSTED, 'session.options.update', 'session.send']);
     assert.deepEqual(open, OPENING);
@@ -904,7 +922,7 @@ for (const how of ['session.resume', 'session.create']) {
     child.event({ type: 'session.idle', data: {} }, id);
     await settle();
     chat.send('two');
-    await settle(12);
+    await settle(16);
     assert.deepEqual(child.methods().slice(5), ['session.send'], 'the open session is not asked about again');
   });
 
@@ -920,11 +938,20 @@ for (const how of ['session.resume', 'session.create']) {
       const child = fakeRuntime({ ...ready, ...opened, [IS_TRUSTED]: answer, 'session.options.update': { success: true } });
       const { chat, calls } = makeChat(child, { sessionId });
       chat.send('one');
-      await settle(12);
+      await settle(16);
       const { methods, open } = seen(child);
       assert.deepEqual(methods, [how, IS_TRUSTED, 'session.send']);
       assert.deepEqual(open, OPENING);
       assert.deepEqual(calls.unsent, []);
+      // The tab says so when Copilot CLI did not answer, once for the session.
+      const said = what === 'not trusted' ? [] : ["Copilot CLI didn't say whether it trusts this folder, so this chat has only your own skills and custom agents."];
+      assert.deepEqual(notices(chat), said);
+      child.event({ type: 'user.message', id: 'rec-u', data: { content: 'one' } }, child.requests.find((m) => m.method === how).params.sessionId);
+      child.event({ type: 'session.idle', data: {} }, child.requests.find((m) => m.method === how).params.sessionId);
+      await settle();
+      chat.send('two');
+      await settle(16);
+      assert.deepEqual(child.methods().slice(4), ['session.send'], 'the open session is not asked about again');
     });
   }
 
@@ -940,7 +967,7 @@ for (const how of ['session.resume', 'session.create']) {
     });
     const { chat, fire } = makeChat(child, { sessionId });
     chat.send('one');
-    await settle(12);
+    await settle(16);
     assert.deepEqual(seen(child).methods, [how, IS_TRUSTED]);
     fire(TRUST_WAIT_MS);
     await settle();
@@ -969,14 +996,14 @@ for (const how of ['session.resume', 'session.create']) {
       });
       const { chat, calls, fire } = makeChat(child, { sessionId });
       chat.send('stopped early');
-      await settle(12);
+      await settle(16);
       chat.interrupt();
       if (answers) {
         answer();
       }
-      await settle(12);
+      await settle(16);
       fire(ABORT_WAIT_MS);
-      await settle(12);
+      await settle(16);
       assert.equal(child.killed, answers ? 0 : 1);
       assert.deepEqual(calls.unsent, ['stopped early']);
       assert.ok(!chat.status.busy && chat.active === answers);
@@ -986,7 +1013,7 @@ for (const how of ['session.resume', 'session.create']) {
       }
       // The session a tab keeps is set up for its next message; a new one that took none is made again.
       chat.send('again');
-      await settle(12);
+      await settle(16);
       const after = child.methods().slice(1);
       const first = [how, IS_TRUSTED, 'session.options.update'];
       assert.deepEqual(after, sessionId ? [...first, 'session.send'] : [...first, 'session.detach', ...first, 'session.send']);
@@ -999,7 +1026,7 @@ test('an options update that fails, is not confirmed or does not answer does not
     const child = fakeRuntime({ ...ready, ...opened, [IS_TRUSTED]: { trusted: true }, 'session.options.update': reply });
     const { chat, calls, fire } = makeChat(child);
     chat.send('one');
-    await settle(12);
+    await settle(16);
     if (reply === 'hang') {
       assert.ok(!child.methods().includes('session.send'));
       fire(TRUST_WAIT_MS);
@@ -1007,6 +1034,7 @@ test('an options update that fails, is not confirmed or does not answer does not
     }
     assert.deepEqual(child.methods().slice(-2), ['session.options.update', 'session.send']);
     assert.ok(calls.log.some((l) => /^Folder trust: trusted in Copilot CLI; .* left off\.$/.test(l)), calls.log.join('\n'));
+    assert.deepEqual(notices(chat), ["Copilot CLI didn't confirm that this folder is trusted, so this chat has only your own skills and custom agents."]);
   }
 });
 
@@ -1014,8 +1042,216 @@ test('a chat with no folder of its own does not ask, and keeps the options its s
   const child = fakeRuntime({ ...ready, ...opened, [IS_TRUSTED]: { trusted: true }, 'session.options.update': { success: true } });
   const { chat } = makeChat(child, { launch: () => ({ exe: 'copilot' }) });
   chat.send('one');
-  await settle(12);
+  await settle(16);
   assert.deepEqual(child.methods(), ['connect', 'session.resume', 'session.send']);
+});
+
+// ---------- the question about a folder that is not trusted (SA-691) ----------
+
+const FOLDER = path.resolve('/w/proj');
+/** A chat whose question is answered by hand: `asks` has a function for each time it was asked. */
+function askingChat(child, extra = {}) {
+  const asks = [];
+  const told = [];
+  const made = makeChat(child, {
+    askTrust: (folder) => new Promise((resolve) => asks.push((answer) => (assert.equal(folder, FOLDER), resolve(answer)))),
+    onRemembered: (folder) => told.push(['remembered', folder]),
+    onFolderTrust: (folder, trusted) => told.push([trusted, folder]),
+    ...extra,
+  });
+  return { ...made, asks, told };
+}
+const trusting = { ...ready, ...opened, [ADD]: { success: true }, [ADD_SESSION]: { success: true }, [UPDATE]: { success: true }, 'session.detach': { success: true }, 'runtime.shutdown': {} };
+/** Ends the running turn as the runtime does, its message taken. */
+async function endTurn(child, id = 'sess-1') {
+  child.event({ type: 'user.message', id: 'rec-u', data: { content: 'x' } }, id);
+  child.event({ type: 'session.idle', data: {} }, id);
+  await settle();
+}
+
+for (const how of ['session.resume', 'session.create']) {
+  for (const [answer, after, told] of [
+    ['remember', [ADD, UPDATE], [['remembered', FOLDER], [true, FOLDER]]],
+    ['session', [ADD_SESSION, UPDATE], [[true, FOLDER]]],
+    ['no', [], [[false, FOLDER]]],
+    [undefined, [], [[false, FOLDER]]],
+  ]) {
+    test(`${how}: a folder not trusted is asked about before the message goes; answer ${answer}`, async () => {
+      const child = fakeRuntime(trusting);
+      const t = askingChat(child, how === 'session.create' ? { sessionId: undefined } : {});
+      t.chat.send('one');
+      await settle(16);
+      assert.equal(t.asks.length, 1);
+      assert.deepEqual(child.methods().slice(1), [how, IS_TRUSTED], 'the message waits for the answer');
+      assert.ok(t.chat.status.busy);
+      t.asks[0](answer);
+      await settle(16);
+      assert.deepEqual(child.methods().slice(3), [...after, 'session.send']);
+      const id = child.requests.find((m) => m.method === how).params.sessionId;
+      for (const m of child.requests.filter((r) => [ADD, ADD_SESSION].includes(r.method))) {
+        assert.deepEqual(m.params, { sessionId: id, path: FOLDER });
+      }
+      if (after.length) {
+        assert.deepEqual(child.requests.find((m) => m.method === UPDATE).params, { sessionId: id, ...TRUSTED });
+      }
+      assert.deepEqual(t.told, told);
+      assert.deepEqual([t.calls.unsent, notices(t.chat)], [[], []]);
+      // An answer holds for the open session. A question closed without one counts for that message: the next asks again.
+      await endTurn(child, id);
+      const at = child.methods().length;
+      t.chat.send('two');
+      await settle(16);
+      if (answer) {
+        assert.deepEqual([t.asks.length, child.methods().slice(at)], [1, ['session.send']]);
+      } else {
+        assert.deepEqual([t.asks.length, child.methods().slice(at)], [2, [IS_TRUSTED]]);
+        t.asks[1]('session');
+        await settle(16);
+        assert.deepEqual(child.methods().slice(at), [IS_TRUSTED, ADD_SESSION, UPDATE, 'session.send']);
+      }
+    });
+  }
+
+  test(`${how}: Stop while the question is open gives the message back at once; the runtime stays, and a late answer sends nothing`, async () => {
+    const child = fakeRuntime(trusting);
+    const t = askingChat(child, how === 'session.create' ? { sessionId: undefined } : {});
+    t.chat.send('stopped early');
+    await settle(16);
+    t.chat.send('and this one');
+    t.chat.interrupt();
+    await settle(16);
+    t.fire(ABORT_WAIT_MS);
+    assert.deepEqual([...t.calls.unsent].sort(), ['and this one', 'stopped early']);
+    assert.ok(!t.chat.status.busy && t.chat.active && child.killed === 0);
+    t.asks[0]('remember');
+    await settle(16);
+    assert.ok(!child.methods().some((m) => ['session.send', ADD, UPDATE].includes(m)));
+    assert.deepEqual(t.told, []);
+    // The next message asks again (TrustAnswers has the answer by then).
+    t.chat.send('again');
+    await settle(16);
+    assert.equal(t.asks.length, 2);
+    t.asks[1]('remember');
+    await settle(16);
+    assert.deepEqual(child.methods().slice(-3), [ADD, UPDATE, 'session.send']);
+  });
+
+  test(`${how}: the runtime dying while the question is open gives the message back; a late answer reaches no runtime`, async () => {
+    const procs = [];
+    const t = askingChat(() => (procs.push(fakeRuntime(trusting)), procs.at(-1)), how === 'session.create' ? { sessionId: undefined } : {});
+    t.chat.send('one');
+    await settle(16);
+    procs[0].emit('exit', 1, null);
+    await settle();
+    assert.deepEqual(t.calls.unsent, ['one']);
+    assert.ok(!t.chat.active);
+    const sent = procs[0].requests.length;
+    t.asks[0]('session');
+    await settle(16);
+    assert.deepEqual([procs.length, procs[0].requests.length], [1, sent]);
+    t.chat.send('one');
+    await settle(16);
+    assert.equal(procs.length, 2);
+    t.asks[1]('session');
+    await settle(16);
+    assert.deepEqual(procs[1].methods(), ['connect', how, IS_TRUSTED, ADD_SESSION, UPDATE, 'session.send']);
+  });
+}
+
+test('ending the chat (its tab closed) while the question is open: the message goes after the answer, then the runtime closes', async () => {
+  const child = fakeRuntime(trusting);
+  const t = askingChat(child);
+  t.chat.send('one');
+  await settle(16);
+  void t.chat.end();
+  await settle(16);
+  assert.ok(!child.methods().includes('session.send') && child.killed === 0);
+  t.asks[0]('no');
+  await settle(16);
+  assert.equal(child.methods().at(-1), 'session.send');
+  assert.deepEqual(t.calls.unsent, []);
+  await endTurn(child);
+  await settle(16);
+  assert.deepEqual(child.methods().slice(-2), ['session.detach', 'runtime.shutdown']);
+});
+
+test('window close while the question is open does not wait for an answer', async () => {
+  const child = fakeRuntime(trusting);
+  const t = askingChat(child);
+  t.chat.send('one');
+  await settle(16);
+  void t.chat.dispose(0);
+  await settle(16);
+  assert.deepEqual(child.methods().slice(-2), ['session.detach', 'runtime.shutdown']);
+  assert.ok(!child.methods().includes('session.send'));
+  assert.deepEqual(t.calls.unsent, ['one']);
+});
+
+test('a list that takes no folder leaves it trusted for the session, and the tab says so; one that cannot be trusted at all stays closed', async () => {
+  for (const [replies, after, said, told] of [
+    [{ [ADD]: new Error('locked') }, [ADD, ADD_SESSION, UPDATE], /^Copilot CLI couldn't add this folder to the ones it trusts/, true],
+    [{ [ADD]: { success: false }, [ADD_SESSION]: { success: false } }, [ADD, ADD_SESSION], /^Copilot CLI didn't confirm that this folder is trusted/, false],
+    [{ [UPDATE]: { success: false } }, [ADD, UPDATE], /^Copilot CLI didn't confirm that this folder is trusted/, false],
+  ]) {
+    const child = fakeRuntime({ ...trusting, ...replies });
+    const t = askingChat(child);
+    t.chat.send('one');
+    await settle(16);
+    t.asks[0]('remember');
+    await settle(20);
+    assert.deepEqual(child.methods().slice(3), [...after, 'session.send']);
+    assert.equal(notices(t.chat).length, 1);
+    assert.match(notices(t.chat)[0], said);
+    assert.deepEqual(t.told.at(-1), [told, FOLDER]);
+  }
+});
+
+test('a question that fails counts as closed, and a trusted folder or no answer from Copilot CLI asks nobody', async () => {
+  const failing = fakeRuntime(trusting);
+  const f = makeChat(failing, { askTrust: () => Promise.reject(new Error('no window')) });
+  f.chat.send('one');
+  await settle(16);
+  assert.deepEqual(failing.methods().slice(1), ['session.resume', IS_TRUSTED, 'session.send']);
+  for (const reply of [{ trusted: true }, new Error('boom')]) {
+    const child = fakeRuntime({ ...trusting, [IS_TRUSTED]: reply });
+    const t = askingChat(child);
+    t.chat.send('one');
+    await settle(16);
+    assert.deepEqual([t.asks.length, child.methods().at(-1)], [0, 'session.send']);
+  }
+});
+
+test('COPILOT_ALLOW_ALL trusts the folder with no question at exactly "true", and at no other value', async () => {
+  for (const [value, by] of [['true', true], ['TRUE', false], ['1', false], ['yes', false], [' true', false], ['', false]]) {
+    const child = fakeRuntime(trusting);
+    const t = askingChat(child, { env: { COPILOT_HOME: HOME, COPILOT_ALLOW_ALL: value } });
+    t.chat.send('one');
+    await settle(16);
+    assert.deepEqual(child.methods().slice(2), by ? [ADD_SESSION, UPDATE, 'session.send'] : [IS_TRUSTED], JSON.stringify(value));
+    assert.equal(t.asks.length, by ? 0 : 1);
+  }
+});
+
+test("a session opens with the user's own skill settings, read before it; without them it opens all the same", async () => {
+  const added = path.resolve('/added/skills');
+  const settings = { skillDirectories: { value: [added, 'in-the-repo'] }, disabledSkills: { value: ['off'] }, ignoredSkillsLocations: { value: null } };
+  const child = fakeRuntime({ ...trusting, [IS_TRUSTED]: { trusted: true }, [SETTINGS]: { settings } });
+  const { chat } = makeChat(child);
+  chat.send('one');
+  await settle(16);
+  const all = child.requests.map((m) => m.method);
+  assert.deepEqual(all.slice(0, 3), ['connect', SETTINGS, 'session.resume']);
+  assert.deepEqual(optionsOf(child.requests[2].params), { ...OPENING, skills: { directories: [path.join(HOME, 'skills'), added], disabledSkills: ['off'] } });
+  // The one in the session's folder comes with trust.
+  assert.deepEqual(child.requests.find((m) => m.method === UPDATE).params.skills, { directories: [path.join(HOME, 'skills'), added, path.join(FOLDER, 'in-the-repo')], disabledSkills: ['off'] });
+  const silent = fakeRuntime({ ...trusting, [SETTINGS]: 'hang' });
+  const s = makeChat(silent);
+  s.chat.send('one');
+  await settle(16);
+  s.fire(TRUST_WAIT_MS);
+  await settle(16);
+  assert.deepEqual(optionsOf(silent.requests.find((m) => m.method === 'session.resume').params), OPENING);
+  assert.equal(silent.methods().at(-1), 'session.send');
 });
 
 test('closing the runtime ends its stdin after runtime.shutdown; one that still does not exit is killed', async () => {

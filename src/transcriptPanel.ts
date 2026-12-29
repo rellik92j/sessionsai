@@ -151,6 +151,7 @@ import { type MenuView, showFrom } from './rowPickers';
 import { AutoOnlyState, autoOnlyHolds, imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readNestedRuns, readSubagentRuns, runParent } from './sessionStore';
 import { commandsFromInitialize, copilotSlashMenu, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
+import { trustQuestion, TrustAnswer, TrustAnswers } from './copilotTrust';
 import { COPILOT_SKILLS_MAX_BYTES, COPILOT_SKILLS_TIMEOUT_MS, CopilotSkillCatalog, skillsFromSkillsLoaded } from './copilotSkills';
 import { skillFolders } from './skillFolders';
 import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts, SubagentProgress, SubagentProgressReader, type ModelEffort } from './subagentProgress';
@@ -1268,6 +1269,11 @@ export class TranscriptPanels {
     },
     (line) => logChat(line),
     e2eSkillsClock(),
+  );
+  /** SA-691: what the user answered about each folder Copilot CLI doesn't trust, for every Copilot CLI chat of this window. */
+  private readonly copilotTrust = new TrustAnswers(
+    (folder) => this.askCopilotTrust(folder),
+    (line) => logChat(line),
   );
   /** Where `copilot help config` runs (copilotModelsLaunch), worked out again at most once a minute. */
   private copilotModelsWhere?: { at: number; key?: string };
@@ -3493,9 +3499,18 @@ export class TranscriptPanels {
               // SA-339: the skills the turn loaded are the folder's `/` menu from now on.
               onSkillsLoaded: (data) => {
                 const folder = commandsFolder(tab.session);
-                const skills = folder ? skillsFromSkillsLoaded(data) : undefined;
+                const skills = folder ? skillsFromSkillsLoaded(data, undefined, folder) : undefined;
                 if (folder && skills) {
                   this.copilotSkills.set(folder, skills);
+                }
+              },
+              // SA-691: a tab closed meanwhile asks nothing, and its message runs as in a folder that is not trusted.
+              askTrust: (folder) => (tab.disposed ? Promise.resolve(undefined) : this.copilotTrust.ask(folder)),
+              onRemembered: (folder) => this.copilotTrust.remembered(folder),
+              onFolderTrust: (_folder, trusted) => {
+                const folder = commandsFolder(tab.session);
+                if (folder) {
+                  this.copilotSkills.setTrusted(folder, trusted);
                 }
               },
               launch: () => copilotLaunch(tab.session),
@@ -4221,6 +4236,15 @@ export class TranscriptPanels {
     }
     const key = this.copilotModelsWhere.key;
     return key ? this.copilotModels.get(key) : { state: 'failed', models: [] };
+  }
+
+  /** The dialog about a folder Copilot CLI doesn't trust (SA-691). Undefined when it is closed with Cancel or Escape. */
+  private async askCopilotTrust(folder: string): Promise<TrustAnswer | undefined> {
+    const ask = trustQuestion(folder);
+    const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ...ask.buttons.map((b) => b.label));
+    const answer = ask.buttons.find((b) => b.label === pick)?.answer;
+    e2eRecord({ event: 'copilot-trust-answer', answer: answer ?? null });
+    return answer;
   }
 
   /**

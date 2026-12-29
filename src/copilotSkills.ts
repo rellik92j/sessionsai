@@ -4,16 +4,22 @@
 // session's folder (no model call), and each turn's `session.skills_loaded` event refreshes it. Left out: Copilot CLI's
 // built-in skills, disabled ones, and those whose SKILL.md says `disable-model-invocation: true` (the model does not
 // load them, so the name went to the model as text) or `user-invocable: false`.
+// In a folder whose chats run untrusted (copilotTrust.ts) only the user's own skills are offered, as only those load.
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
 import { closeSync, openSync, readSync } from 'fs';
 import * as path from 'path';
+import { isInside } from './format';
 
 /** One skill the menu offers. */
 export interface CopilotSkill {
   /** What follows the `/`. */
   name: string;
   description?: string;
+  /** Loads only in a trusted folder: not one of the user's own (ownSkill). */
+  needsTrust?: true;
+  /** One of the user's own whose name an earlier row with `needsTrust` has: offered only where that one is not. */
+  shadowed?: true;
 }
 
 /** How long `copilot skill list --json` may take before the list is given up on. */
@@ -129,35 +135,51 @@ export function readSkillFlags(skillPath: string): SkillFlags | undefined {
 }
 
 /**
+ * Whether an entry is one of the user's own skills, which load in a folder that is not trusted too: `personal-copilot`,
+ * `personal-agents`, or `custom` (a folder the user added, and every one the chat names itself) outside `folder`.
+ * A project's, a plugin's and any source not known here are not.
+ */
+function ownSkill(source: unknown, skillPath: unknown, folder: string | undefined): boolean {
+  if (source === 'custom') {
+    return folder === undefined || typeof skillPath !== 'string' || !isInside(skillPath, folder);
+  }
+  return typeof source === 'string' && source.startsWith('personal');
+}
+
+/**
  * The skills of a list of entries as Copilot CLI writes them, in its order: from `skill list --json`
  * (`{name, description, source, path, enabled}`) or a `session.skills_loaded` event (`{name, commandName,
  * description, source, userInvocable, enabled, path}`). Kept: an entry with a valid name that is not built in
  * (`source: "builtin"`), not disabled (`enabled: false`), not marked `userInvocable: false`, and whose SKILL.md (read
  * with `flags`) does not say `disable-model-invocation: true` or `user-invocable: false`. A SKILL.md that cannot be
- * read keeps the skill. The name is `commandName` when it is a valid one, else `name`; a name seen already is skipped.
+ * read keeps the skill. The name is `commandName` when it is a valid one, else `name`; a name seen already is skipped,
+ * unless only this one is the user's own (`shadowed`). `folder` is the session's, for `needsTrust`.
  */
-export function copilotSkillsFrom(entries: unknown, flags: FlagReader = readSkillFlags): CopilotSkill[] {
+export function copilotSkillsFrom(entries: unknown, flags: FlagReader = readSkillFlags, folder?: string): CopilotSkill[] {
   if (!Array.isArray(entries)) {
     return [];
   }
   const out: CopilotSkill[] = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, CopilotSkill>();
   for (const e of entries) {
     const o = obj(e);
     if (!o || o.source === 'builtin' || o.enabled === false || o.userInvocable === false) {
       continue;
     }
     const name = typeof o.commandName === 'string' && NAME.test(o.commandName) ? o.commandName : typeof o.name === 'string' && NAME.test(o.name) ? o.name : undefined;
-    if (!name || seen.has(name.toLowerCase())) {
+    const first = name === undefined ? undefined : seen.get(name.toLowerCase());
+    const own = ownSkill(o.source, o.path, folder);
+    if (!name || (first && !(own && first.needsTrust))) {
       continue;
     }
     const f = typeof o.path === 'string' ? flags(o.path) : undefined;
     if (f?.disableModelInvocation === true || f?.userInvocable === false) {
       continue;
     }
-    seen.add(name.toLowerCase());
     const description = oneLine(o.description, MAX_DESCRIPTION);
-    out.push(description ? { name, description } : { name });
+    const row: CopilotSkill = { name, ...(description ? { description } : {}), ...(own ? {} : { needsTrust: true }), ...(first ? { shadowed: true } : {}) };
+    seen.set(name.toLowerCase(), row);
+    out.push(row);
     if (out.length >= MAX_SKILLS) {
       break;
     }
@@ -169,7 +191,7 @@ export function copilotSkillsFrom(entries: unknown, flags: FlagReader = readSkil
  * The skills in `copilot skill list --json`'s output: a JSON array (copilotSkillsFrom). Undefined when the text is not
  * a JSON array (an error, an older Copilot CLI with no `skill list`), so a failed read is told apart from no skills.
  */
-export function parseCopilotSkillList(text: string, flags: FlagReader = readSkillFlags): CopilotSkill[] | undefined {
+export function parseCopilotSkillList(text: string, flags: FlagReader = readSkillFlags, folder?: string): CopilotSkill[] | undefined {
   if (typeof text !== 'string') {
     return undefined;
   }
@@ -179,13 +201,13 @@ export function parseCopilotSkillList(text: string, flags: FlagReader = readSkil
   } catch {
     return undefined;
   }
-  return Array.isArray(v) ? copilotSkillsFrom(v, flags) : undefined;
+  return Array.isArray(v) ? copilotSkillsFrom(v, flags, folder) : undefined;
 }
 
 /** The skills in a `session.skills_loaded` event's `data` (`{skills: […]}`); undefined when it has no `skills` array. */
-export function skillsFromSkillsLoaded(data: unknown, flags: FlagReader = readSkillFlags): CopilotSkill[] | undefined {
+export function skillsFromSkillsLoaded(data: unknown, flags: FlagReader = readSkillFlags, folder?: string): CopilotSkill[] | undefined {
   const skills = obj(data)?.skills;
-  return Array.isArray(skills) ? copilotSkillsFrom(skills, flags) : undefined;
+  return Array.isArray(skills) ? copilotSkillsFrom(skills, flags, folder) : undefined;
 }
 
 /** Whether two lists are the same, so a turn that reports the list it had changes nothing. */
@@ -193,7 +215,10 @@ export function sameSkills(a: CopilotSkill[] | undefined, b: CopilotSkill[] | un
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }
 
-type Entry = { skills: CopilotSkill[]; readAt?: number; pending?: Promise<void>; failedAt?: number };
+type Entry = { skills: CopilotSkill[]; untrusted?: boolean; readAt?: number; pending?: Promise<void>; failedAt?: number };
+
+/** What the menu offers of a folder's skills. */
+const offered = (entry: Entry): CopilotSkill[] => entry.skills.filter((s) => (entry.untrusted ? !s.needsTrust : !s.shadowed));
 
 /**
  * The skills of each folder, kept for the window. Nothing is read until the `/` menu is opened in a tab of the folder
@@ -202,6 +227,8 @@ type Entry = { skills: CopilotSkill[]; readAt?: number; pending?: Promise<void>;
  * per folder at a time. `set` takes a turn's own list, which
  * counts as read. `peek` is the list as known, with no read. `read` runs `copilot skill list --json` in the folder and
  * resolves to its stdout, or rejects. `onChange` is called when a folder's list changes, so its tabs can be sent it.
+ * `setTrusted` says how the folder's latest chat runs: while that is untrusted, `peek` leaves out what needs trust,
+ * whichever way the list came, since `skill list` names a project's skills in any folder.
  * `now` is the clock, for tests.
  */
 export class CopilotSkillCatalog {
@@ -217,7 +244,15 @@ export class CopilotSkillCatalog {
 
   /** The folder's skills as known now (empty when none were read); reads nothing. */
   peek(folder: string): CopilotSkill[] {
-    return this.entries.get(folder)?.skills ?? [];
+    const entry = this.entries.get(folder);
+    return entry ? offered(entry) : [];
+  }
+
+  /** A chat in `folder` was set up trusted, or not: the menu offers what it loads. */
+  setTrusted(folder: string, trusted: boolean): void {
+    const entry = this.entries.get(folder) ?? { skills: [] };
+    this.entries.set(folder, entry);
+    this.change(folder, entry, () => (entry.untrusted = !trusted));
   }
 
   /** The `/` menu opened in a tab of `folder`: its list is read when it is due (see the class). */
@@ -253,11 +288,16 @@ export class CopilotSkillCatalog {
   }
 
   private replace(folder: string, entry: Entry, skills: CopilotSkill[]): void {
-    if (sameSkills(entry.skills, skills)) {
-      return;
+    this.change(folder, entry, () => (entry.skills = skills));
+  }
+
+  /** Runs `apply` on the entry, and tells when what the menu offers is another list after it. */
+  private change(folder: string, entry: Entry, apply: () => void): void {
+    const before = offered(entry);
+    apply();
+    if (!sameSkills(before, offered(entry))) {
+      this.onChange(folder);
     }
-    entry.skills = skills;
-    this.onChange(folder);
   }
 
   private start(folder: string, entry: Entry): void {
@@ -270,7 +310,7 @@ export class CopilotSkillCatalog {
     }
     const pending = run.then(
       (text) => {
-        const skills = parseCopilotSkillList(text, this.flags);
+        const skills = parseCopilotSkillList(text, this.flags, folder);
         if (!skills) {
           entry.failedAt = this.now();
           this.log(`copilot skill list in ${folder}: its output is not a list.`);

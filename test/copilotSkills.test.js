@@ -52,9 +52,11 @@ test('skill list --json: the skills the model loads from a message, in order; bu
   const skills = parseCopilotSkillList(fixture('skill-list.json'));
   assert.deepEqual(skills, [
     // A description is put on one line.
-    { name: 'house-notes', description: 'Write notes in the house style. Keep them short.' },
+    { name: 'house-notes', description: 'Write notes in the house style. Keep them short.', needsTrust: true },
     // No frontmatter: nothing says it may not run. An unknown field is skipped.
     { name: 'personal-helper', description: "A skill of the user's own." },
+    // The user's own of a name the project has: for a folder that is not trusted.
+    { name: 'house-notes', description: 'The same name again, from another folder.', shadowed: true },
   ]);
 });
 
@@ -64,14 +66,14 @@ test('skill list --json: text that is not a JSON array is no list (a failed read
   }
   assert.deepEqual(parseCopilotSkillList('[]'), []);
   // A byte-order mark and surrounding blank lines are fine.
-  assert.deepEqual(parseCopilotSkillList('\uFEFF\n[{"name":"a-skill","source":"project","enabled":true}]\n'), [{ name: 'a-skill' }]);
+  assert.deepEqual(parseCopilotSkillList('\uFEFF\n[{"name":"a-skill","source":"project","enabled":true}]\n'), [{ name: 'a-skill', needsTrust: true }]);
 });
 
 test('session.skills_loaded: commandName is the name (a plugin skill), userInvocable false is left out', () => {
   const ev = JSON.parse(fixture('skills-loaded.jsonl').trim());
   assert.deepEqual(skillsFromSkillsLoaded(ev.data), [
-    { name: 'house-notes', description: 'Write notes in the house style.' },
-    { name: 'example-plugin:tidy', description: 'Tidy the notes.' },
+    { name: 'house-notes', description: 'Write notes in the house style.', needsTrust: true },
+    { name: 'example-plugin:tidy', description: 'Tidy the notes.', needsTrust: true },
   ]);
   assert.equal(skillsFromSkillsLoaded({}), undefined);
   assert.equal(skillsFromSkillsLoaded(null), undefined);
@@ -79,9 +81,9 @@ test('session.skills_loaded: commandName is the name (a plugin skill), userInvoc
 });
 
 test('an older skills_loaded entry with no path, commandName or userInvocable is kept on its name', () => {
-  assert.deepEqual(copilotSkillsFrom([{ name: 'only-available', source: 'project' }]), [{ name: 'only-available' }]);
+  assert.deepEqual(copilotSkillsFrom([{ name: 'only-available', source: 'project' }]), [{ name: 'only-available', needsTrust: true }]);
   // An invalid commandName falls back to the name.
-  assert.deepEqual(copilotSkillsFrom([{ name: 'ok-name', commandName: 'bad name', source: 'project' }]), [{ name: 'ok-name' }]);
+  assert.deepEqual(copilotSkillsFrom([{ name: 'ok-name', commandName: 'bad name', source: 'project' }]), [{ name: 'ok-name', needsTrust: true }]);
 });
 
 test('names are kept once, case aside, and the first wins', () => {
@@ -90,12 +92,25 @@ test('names are kept once, case aside, and the first wins', () => {
     copilotSkillsFrom(
       [
         { name: 'Notes', description: 'first', source: 'project' },
-        { name: 'notes', description: 'second', source: 'personal-agents' },
+        { name: 'notes', description: 'second', source: 'project' },
       ],
       flags,
     ),
-    [{ name: 'Notes', description: 'first' }],
+    [{ name: 'Notes', description: 'first', needsTrust: true }],
   );
+});
+
+test("which skills need the folder's trust: a project's, a plugin's and unknown sources; not the user's own, or an added folder outside it", () => {
+  const folder = path.resolve('/w/proj');
+  const at = (source, p) => copilotSkillsFrom([{ name: 'x', source, path: p }], () => undefined, folder)[0].needsTrust;
+  for (const source of ['project', 'plugin', 'something-new', undefined]) {
+    assert.equal(at(source, path.resolve('/elsewhere/x')), true, String(source));
+  }
+  for (const source of ['personal-copilot', 'personal-agents']) {
+    assert.equal(at(source, path.join(folder, '.copilot', 'skills', 'x')), undefined, source);
+  }
+  assert.equal(at('custom', path.resolve('/w/projects/x')), undefined);
+  assert.equal(at('custom', path.join(folder, 'tools', 'x')), true);
 });
 
 test('a long description is cut to one row', () => {
@@ -108,7 +123,7 @@ test('fuzz: odd entries never throw and never add a row', () => {
   const odd = [undefined, null, 0, 'x', [], {}, { name: 5 }, { name: '' }, { name: '/x' }, { name: 'a'.repeat(200) }, { name: { a: 1 } }, { name: 'x y', path: 7 }];
   assert.deepEqual(copilotSkillsFrom(odd), []);
   // A path of another type is not read; the skill stays.
-  assert.deepEqual(copilotSkillsFrom([{ name: 'x', path: 7 }]), [{ name: 'x' }]);
+  assert.deepEqual(copilotSkillsFrom([{ name: 'x', path: 7 }]), [{ name: 'x', needsTrust: true }]);
   assert.deepEqual(copilotSkillsFrom('not an array'), []);
 });
 
@@ -177,8 +192,8 @@ function catalog(answers) {
   return { c, reads, changed, logs, advance: (ms) => (now += ms) };
 }
 
-const LIST = JSON.stringify([{ name: 'one', source: 'project', enabled: true }]);
-const LIST2 = JSON.stringify([{ name: 'one', source: 'project' }, { name: 'two', source: 'project' }]);
+const LIST = JSON.stringify([{ name: 'one', source: 'personal-copilot', enabled: true }]);
+const LIST2 = JSON.stringify([{ name: 'one', source: 'personal-copilot' }, { name: 'two', source: 'personal-copilot' }]);
 
 test('catalog: peek reads nothing; the first ask reads, and the folder hears once the list comes', async () => {
   const { c, reads, changed } = catalog([LIST]);
@@ -261,6 +276,37 @@ test("catalog: a turn's own list replaces the folder's, counts as read, and only
   c.ask('h');
   assert.deepEqual(c.peek('h'), [{ name: 'x' }]);
   assert.deepEqual(reads, ['f']);
+});
+
+test("catalog: while a folder's chats run untrusted only the user's own skills are offered, however the list comes", async () => {
+  const mixed = JSON.stringify([
+    { name: 'both', description: 'theirs', source: 'project' },
+    { name: 'theirs', source: 'project' },
+    { name: 'mine', source: 'personal-copilot' },
+    { name: 'both', description: 'mine', source: 'personal-agents' },
+  ]);
+  const { c, reads, changed, advance } = catalog([mixed, mixed]);
+  const names = () => c.peek('f').map((s) => s.name);
+  c.setTrusted('f', false);
+  assert.deepEqual([reads, changed], [[], []], 'nothing to tell yet, and nothing is read for it');
+  c.ask('f');
+  await c.settled('f');
+  assert.deepEqual(names(), ['mine', 'both']);
+  assert.equal(c.peek('f')[1].description, 'mine');
+  // Read again, and then a turn's own list: still so.
+  advance(COPILOT_SKILLS_STALE_MS);
+  c.ask('f');
+  await c.settled('f');
+  assert.equal(reads.length, 2);
+  assert.deepEqual([names(), changed], [['mine', 'both'], ['f']]);
+  c.set('f', copilotSkillsFrom([{ name: 'theirs', source: 'project' }, { name: 'mine', source: 'custom' }], () => undefined));
+  assert.deepEqual(names(), ['mine']);
+  // Trusted later: they are all there, and told once. Other folders were never touched.
+  c.setTrusted('f', true);
+  assert.deepEqual([names(), changed], [['theirs', 'mine'], ['f', 'f', 'f']]);
+  c.setTrusted('f', true);
+  assert.equal(changed.length, 3);
+  assert.deepEqual(c.peek('g'), []);
 });
 
 test('catalog: a reader that throws is a failed read, not a crash', async () => {

@@ -30,7 +30,7 @@ import {
   wireAnswer,
 } from './copilotRuntime';
 import { COPILOT_DENY_FEEDBACK, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS } from './denyMessages';
-import { applyTrusted, folderTrust, OPENING_OPTIONS, TRUST_WAIT_MS } from './copilotTrust';
+import { applyTrusted, folderTrust, sessionSetup, SessionSetup, TRUST_WAIT_MS, TrustAnswer, trustedByEnvironment, trustFolder } from './copilotTrust';
 import { pathKey } from './diffPaths';
 import { copilotFiles } from './proposedEdit';
 
@@ -451,6 +451,8 @@ export function unsafeCopilotSessionId(sessionId: string): string | undefined {
 
 /** What the tab says when Ask me cannot work, since the chat runs a process per message, which has no way to ask. */
 const NO_ASKING = "Copilot CLI can't ask for approval that way: Ask me is not available, and this chat is in Read only.";
+/** What a session that stays as it was opened has of the user's and the repository's (openRuntimeSession). */
+const OWN_ONLY = 'so this chat has only your own skills and custom agents.';
 const NO_ASKING_PICKED = `Each message of this chat runs in a Copilot CLI process of its own. ${NO_ASKING}`;
 
 export const COPILOT_EXECUTABLE: ExecutableSpec = {
@@ -917,6 +919,17 @@ export interface CopilotChatOptions {
    * which quotes nothing.
    */
   startWith?: (shell: boolean) => CopilotStart;
+  /**
+   * Asks the user whether to trust `folder`, which Copilot CLI doesn't (SA-691); undefined when the question was closed
+   * without an answer. Without it nobody is asked, and such a folder stays untrusted.
+   */
+  askTrust?: (folder: string) => Promise<TrustAnswer | undefined>;
+  /** `folder` was added to Copilot CLI's own list of trusted folders, as the user answered. */
+  onRemembered?: (folder: string) => void;
+  /** A session in `folder` is set up: whether it has what the folder's repository holds, or only the user's own. */
+  onFolderTrust?: (folder: string, trusted: boolean) => void;
+  /** The environment the processes inherit, for tests. */
+  env?: NodeJS.ProcessEnv;
   /** A `session.mcp_server_status_changed` record (SA-431), with its `data` as written: an MCP server's status. */
   onMcpStatus?: (ev: unknown) => void;
   spawn: CopilotSpawner;
@@ -1076,8 +1089,13 @@ export class CopilotChat implements SessionChat {
   private proc?: RuntimeProc;
   /** This chat runs a process per message: the runtime spoke a version not tested here, or did not start. */
   private perMessage = false;
-  /** The session the runtime has open, and the model and effort it is set to as far as this chat knows. */
-  private rtSession?: { id: string; model?: string; effort?: string };
+  /**
+   * The session the runtime has open, and the model and effort it is set to as far as this chat knows. `trusted` is what
+   * it gets in a trusted folder, until that is settled (followFolderTrust).
+   */
+  private rtSession?: { id: string; model?: string; effort?: string; trusted?: SessionSetup['trusted'] };
+  /** Ends the wait for the user's answer about the folder, as if the question had been closed. */
+  private stopAsking?: () => void;
   /** The running runtime turn's `session.send` has gone out; before that, Stop ends the turn without asking. */
   private rtSent = false;
   private abortTimer?: unknown;
@@ -2084,6 +2102,7 @@ export class CopilotChat implements SessionChat {
     const current = () => this.proc === proc && this.busy && this.turns === turn;
     try {
       const sessionId = await this.openRuntimeSession(proc);
+      await this.followFolderTrust(proc, sessionId);
       if (current() && !this.stopping) {
         await this.setRuntimeModel(proc, sessionId);
       }
@@ -2117,21 +2136,22 @@ export class CopilotChat implements SessionChat {
    * The session the runtime works on. A tab's session is resumed with no model, as a turn with no --model resumes it,
    * and the model it is on (`modelState`) is the one the turn's own change replaces. A new session's tab creates one,
    * with the turn's model and effort, as a first turn with --model does (SA-336); it is bound once it takes the message.
-   * Either way Copilot CLI's folder trust is asked for here, once per opened session (followFolderTrust).
+   * Either way it is opened with only the user's own skills and agents (sessionSetup), and followFolderTrust comes next.
    */
   private async openRuntimeSession(proc: RuntimeProc): Promise<string> {
     if (this.rtSession) {
       this.turnSessionModel = this.rtSession.model;
       return this.rtSession.id;
     }
-    const base = { workingDirectory: proc.cwd, permissions: { request: true }, events: { streaming: true }, ...OPENING_OPTIONS };
+    const log = (line: string) => this.opts.log(`Folder trust: ${line}`);
+    const { opening, trusted } = await sessionSetup((method, params) => this.requestWithin(proc, method, params, TRUST_WAIT_MS), proc.cwd, log, this.opts.env);
+    const base = { workingDirectory: proc.cwd, permissions: { request: true }, events: { streaming: true }, ...opening };
     if (this.sessionId !== undefined) {
       const id = this.sessionId;
       const reply = obj(await proc.rt.request('session.resume', { ...base, sessionId: id }));
       const state = obj(reply?.modelState);
-      this.rtSession = { id, model: str(state?.modelId)?.trim() || undefined, effort: str(state?.reasoningEffort) };
+      this.rtSession = { id, model: str(state?.modelId)?.trim() || undefined, effort: str(state?.reasoningEffort), trusted };
       this.turnSessionModel = this.rtSession.model;
-      await this.followFolderTrust(proc, id);
       return id;
     }
     const model = this.turnModel;
@@ -2154,24 +2174,76 @@ export class CopilotChat implements SessionChat {
     if (dropped) {
       this.dropEffortOnAuto(effort);
     }
-    this.rtSession = { id, model: onModel, effort: dropped ? undefined : effort };
+    this.rtSession = { id, model: onModel, effort: dropped ? undefined : effort, trusted };
     this.newId ??= id;
     this.bindNew();
-    await this.followFolderTrust(proc, id);
     return id;
   }
 
   /**
-   * Turns on what OPENING_OPTIONS left off, when Copilot CLI says the session's folder is trusted. Any other answer,
-   * an error, or none within TRUST_WAIT_MS changes nothing, and the message goes on. A Stop meanwhile is runtimeTurn's
-   * to see afterwards, so a session that stays open for the next message is set up either way.
+   * Gives the open session what its folder's repository holds, once the folder is trusted: in Copilot CLI, by the
+   * environment, or by the user, who is asked when neither says so (askTrust). Settled once per opened session, but for a
+   * Stop and a question closed without an answer: the message goes back, or goes on with only the user's own skills and
+   * agents, and the next one asks again. After an error the session stays as it was opened, and the tab says so.
    */
   private async followFolderTrust(proc: RuntimeProc, sessionId: string): Promise<void> {
+    const session = this.rtSession;
+    const folder = proc.cwd;
+    if (!session?.trusted) {
+      return;
+    }
     const request = (method: string, params: unknown) => this.requestWithin(proc, method, params, TRUST_WAIT_MS);
     const log = (line: string) => this.opts.log(`Folder trust: ${line}`);
-    const trust = await folderTrust(request, sessionId, proc.cwd, log);
-    const on = trust === 'trusted' && (await applyTrusted(request, sessionId, log));
-    log(`${trust} in Copilot CLI; repository hooks and the lsp tool ${on ? 'turned on' : 'left off'}.`);
+    const byEnvironment = trustedByEnvironment(this.opts.env);
+    const trust = byEnvironment ? 'untrusted' : await folderTrust(request, sessionId, folder, log);
+    let answer: TrustAnswer | undefined = byEnvironment ? 'session' : undefined;
+    if (trust === 'untrusted' && !answer && folder && this.opts.askTrust && this.rtSession === session && !this.stopping) {
+      log('untrusted in Copilot CLI; asking the user.');
+      answer = await this.askTrust(this.opts.askTrust, folder);
+      this.started = Date.now();
+      log(`the user answered: ${answer ?? 'nothing'}.`);
+    }
+    // The runtime went meanwhile, and the session with it.
+    if (this.rtSession !== session) {
+      return;
+    }
+    let on = trust === 'trusted';
+    if (folder && (answer === 'session' || answer === 'remember')) {
+      const how = await trustFolder(request, sessionId, folder, answer, log);
+      on = how !== undefined;
+      if (how === 'remember') {
+        this.opts.onRemembered?.(folder);
+      } else if (how && answer === 'remember') {
+        this.live.notice("Copilot CLI couldn't add this folder to the ones it trusts, so it is trusted for this session only.", 'info');
+      }
+    }
+    const wanted = on || answer === 'session' || answer === 'remember';
+    on &&= await applyTrusted(request, sessionId, log, session.trusted);
+    log(`${byEnvironment ? 'trusted by COPILOT_ALLOW_ALL' : `${trust} in Copilot CLI`}; what the repository holds ${on ? 'turned on' : 'left off'}.`);
+    if (this.rtSession !== session) {
+      return;
+    }
+    if (trust === 'unknown' || (wanted && !on)) {
+      this.live.notice(`Copilot CLI didn't ${trust === 'unknown' ? 'say whether it trusts this folder' : 'confirm that this folder is trusted'}, ${OWN_ONLY}`, 'info');
+    }
+    const settled = trust !== 'untrusted' || !!answer || !this.opts.askTrust;
+    if (settled) {
+      session.trusted = undefined;
+    }
+    if (folder && (settled || !this.stopping)) {
+      this.opts.onFolderTrust?.(folder, on);
+    }
+  }
+
+  /** The user's answer about `folder`; undefined when there is none, also once the turn is stopped or the runtime gone. */
+  private askTrust(ask: (folder: string) => Promise<TrustAnswer | undefined>, folder: string): Promise<TrustAnswer | undefined> {
+    return new Promise((resolve) => {
+      this.stopAsking = () => resolve(undefined);
+      ask(folder).then(resolve, (err: Error) => {
+        this.opts.log(`Folder trust: ${err.message}`);
+        resolve(undefined);
+      });
+    });
   }
 
   /** A request whose promise rejects when no answer comes within `ms`; an answer after that is dropped. */
@@ -2348,6 +2420,7 @@ export class CopilotChat implements SessionChat {
       // Nothing sent yet: runtimeTurn sees `stopping` once the request it waits on (resume, create, switchTo) answers,
       // and ends the turn there. One that never answers is what the kill below is for.
       this.opts.log('Stopping the turn before its message was sent.');
+      this.stopAsking?.();
     }
     this.abortTimer = this.clock.setTimeout(() => {
       if (this.proc === proc && this.busy && this.stopping) {
@@ -2410,6 +2483,7 @@ export class CopilotChat implements SessionChat {
       return;
     }
     this.opts.log(`Runtime exited: ${why}`);
+    this.stopAsking?.();
     this.answerWaiting({ kind: 'user-not-available' }, 'GitHub Copilot CLI exited before it was answered.');
     if (this.busy) {
       const stopped = this.stopping;

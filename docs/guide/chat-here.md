@@ -412,8 +412,9 @@ Use the arrow keys and Enter or Tab, or click, to put a command in place of what
 
 ### In a Copilot CLI session
 
-GitHub Copilot CLI runs no slash command sent from Chat here, so the list has your skills only: your project's and your own, each marked as a skill. Copilot loads a skill you name in the message, at the start or later on, as in "tidy this up following /my-style". It's Copilot's model that loads it, not a command that runs, so the reply decides how it follows it.
+GitHub Copilot CLI runs no slash command sent from Chat here, so the list has skills only: your own and, in a folder you trust, your project's, each marked as a skill. Copilot loads a skill you name in the message, at the start or later on, as in "tidy this up following /my-style". It's Copilot's model that loads it, not a command that runs, so the reply decides how it follows it.
 
+- After you answer **Don't Trust** for a folder, the list has only your own skills there. See [Trusting a folder](#trusting-a-folder).
 - Left out: Copilot CLI's built-in skills, skills turned off in its settings, and skills whose `SKILL.md` says `disable-model-invocation: true` (Copilot runs those only when you type them in its own terminal) or `user-invocable: false`.
 - The first time you type `/` in a folder, Copilot CLI is asked for the list in the background, without starting a session or sending anything, and the menu opens within a few seconds. Each message a chat sends brings the list up to date, and after ten minutes the next `/` asks again, in a tab that stays open too, so a skill you add shows. A list that could not be read is asked for again by the next `/` once a minute has passed. If Copilot CLI cannot be asked, there is no list, and the **SessionsAI Chat** output channel says why.
 
@@ -436,9 +437,28 @@ A GitHub Copilot CLI session's message box starts on **Chat here** as well. Your
 
 The reply streams into the tab; one message typed while Copilot is working is queued for the next turn. **Edit** and **Remove** on a queued message work as they do for Claude Code. **Stop** asks Copilot CLI to stop the running turn, and ends its process if the turn hasn't stopped a few seconds later; the next message starts a new one. While the chat is open its process holds the session, so **Resume** and **Continue in terminal** end the chat first, as they do for Claude Code, and closing the tab or **End chat** ends the process.
 
+### Trusting a folder
+
+A repository can bring its own skills, custom agents, hooks and MCP servers. Chat here loads them only in a folder you trust. Hooks and MCP servers can run commands on your computer without asking you, whatever the permission mode, so trust only folders whose contents you know.
+
+If you already trust the folder in Copilot CLI, nothing asks. Otherwise your first message there opens a question, and is sent once you answer:
+
+- **Don't Trust** sends the message with your own skills and custom agents only. The `/` menu then leaves out the project's skills.
+- **Trust for This Session** loads what the repository has.
+- **Trust and Remember** does the same, and adds the folder to the ones Copilot CLI trusts, so its terminal doesn't ask either.
+- **Cancel**, or Escape, sends this message as **Don't Trust** does. The next message asks again.
+
+You are asked once per folder. Other Copilot CLI chats on that folder use the same answer until you close or reload the window.
+
+- **To change your mind,** reload the window (**Developer: Reload Window**) and send a message: it asks again. To stop trusting a folder you had remembered, take it out of `trustedFolders` in Copilot CLI's `config.json` first.
+- **In a trusted folder your own hooks run too,** the ones in your Copilot CLI folder.
+- **In a folder you don't trust, Copilot has no `lsp` tool.** That turns off the language servers you set up yourself as well. Skills and agents from your Copilot CLI plugins don't load either.
+- **If `COPILOT_ALLOW_ALL` is `true`** in the environment VS Code runs in, Copilot CLI counts every folder as trusted, and so does Chat here, without asking.
+- **If Copilot CLI doesn't say whether it trusts the folder,** the chat has your own skills and agents only, and the tab says so.
+
 ### When the long-lived mode can't be used
 
-If your Copilot CLI speaks a version of its long-lived mode that SessionsAI hasn't been tested with, or that mode doesn't start, the tab says so once and the chat carries on the way older versions of SessionsAI ran it: each message runs one `copilot --resume=<id> --output-format json` process of its own, with your message on its standard input. Everything below works the same, with three exceptions. Copilot CLI has no way to ask you for approval then, so **Ask me** is not available: the chat goes to **Read only**, and the tab says so. A change of permission mode applies from the next message. And between turns no process holds the session, so Resume works without ending anything.
+If your Copilot CLI speaks a version of its long-lived mode that SessionsAI hasn't been tested with, or that mode doesn't start, the tab says so once and the chat carries on the way older versions of SessionsAI ran it: each message runs one `copilot --resume=<id> --output-format json` process of its own, with your message on its standard input. Everything below works the same, with four exceptions. Chat here can't ask you about a folder, so Copilot CLI's own rules for one you haven't trusted apply. Copilot CLI has no way to ask you for approval then, so **Ask me** is not available: the chat goes to **Read only**, and the tab says so. A change of permission mode applies from the next message. And between turns no process holds the session, so Resume works without ending anything.
 
 Images can't be sent to a Copilot CLI session from here: pasting or dropping one shows a note in the box, and only Claude Code sessions take them.
 

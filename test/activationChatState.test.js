@@ -818,6 +818,99 @@ test('The e2e stand-in variables for copilot and Reveal Log count in development
   }
 });
 
+test("Chat here with Copilot CLI: a folder it doesn't trust is asked about once for two tabs; after Don't Trust only the user's own skills are there (SA-691)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-trust-'));
+  const repo = path.join(root, 'repo');
+  const copilotDir = path.join(root, 'copilot');
+  const eventsFile = path.join(root, 'events.jsonl');
+  const IDS = ['c0c0c0c0-1111-4222-8333-944455556691', 'c0c0c0c0-1111-4222-8333-944455556692'];
+  const env = { SESSIONSAI_E2E_COPILOT: path.join(__dirname, 'e2e', 'stand-in-copilot.mjs'), SESSIONSAI_E2E_EVENTS: eventsFile, COPILOT_HOME: copilotDir, COPILOT_ALLOW_ALL: undefined, SESSIONSAI_E2E_SKILLS_CLOCK: path.join(copilotDir, 'e2e-skills-clock') };
+  const savedEnv = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+  const setEnv = (values) => {
+    for (const [k, v] of Object.entries(values)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+  setEnv(env);
+  const events = (name) => wholeLines(eventsFile).map((l) => JSON.parse(l)).filter((e) => e.event === name);
+  try {
+    fs.mkdirSync(repo);
+    fs.writeFileSync(eventsFile, '');
+    const old = new Date(Date.now() - 60_000);
+    for (const id of IDS) {
+      const dir = path.join(copilotDir, 'session-state', id);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'workspace.yaml'), `id: ${id}\ncwd: ${repo}\nsummary: "Folder trust ${id.at(-1)}"\n`);
+      const at = new Date(Date.now() - 120_000).toISOString();
+      const records = [
+        { type: 'session.start', data: { sessionId: id, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd: repo } }, id: 'e-1', timestamp: at },
+        { type: 'user.message', data: { content: 'Folder trust test' }, id: 'e-2', timestamp: at },
+      ];
+      fs.writeFileSync(path.join(dir, 'events.jsonl'), records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+      fs.utimesSync(path.join(dir, 'events.jsonl'), old, old);
+    }
+    fs.writeFileSync(path.join(copilotDir, 'e2e-folder-untrusted.txt'), '');
+    const state = {
+      projectsDir: path.join(root, 'claude'),
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), copilotCommand: process.execPath, reuseTranscriptTab: false },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+      extensionMode: 2,
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const asked = [];
+    vscode.window.showWarningMessage = (message, options, ...buttons) => new Promise((answer) => asked.push({ message, options, buttons, answer }));
+    for (const id of IDS) await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${id}` });
+    const [one, two] = state.panels;
+    /** The names in the `/` menu, as last sent to the pages. */
+    const menu = () => state.panelPosts.filter((m) => m.type === 'chatCommands').at(-1)?.commands.map((c) => c.name);
+    // Before anything is asked the menu has the project's skill too: picking it is how the question comes up.
+    await one.onMessage({ command: 'slashCommands' });
+    await waitFor(() => menu()?.length === 2, "the menu's list");
+    assert.deepEqual(menu(), ['e2e-copilot-skill', 'e2e-copilot-notes']);
+
+    await one.onMessage({ command: 'chatSend', text: '/e2e-copilot-skill and /e2e-copilot-notes', permissionMode: 'ask' });
+    await two.onMessage({ command: 'chatSend', text: 'hello', permissionMode: 'ask' });
+    await waitFor(() => events('runtime-start').length === 2 && asked.length > 0, 'both runtimes, and the question');
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(asked.length, 1, 'both tabs share the question');
+    assert.deepEqual(asked[0].buttons, ["Don't Trust", 'Trust for This Session', 'Trust and Remember']);
+    assert.equal(asked[0].options.modal, true);
+    assert.ok(asked[0].options.detail.includes(repo));
+    assert.deepEqual(events('start'), [], 'neither message goes before the answer');
+    asked[0].answer("Don't Trust");
+    await waitFor(() => events('start').length === 2, 'both messages to go');
+    for (const s of events('start')) {
+      assert.equal(s.options.enableConfigDiscovery, false);
+      assert.deepEqual(s.options.hooks, { enableRepositoryHooks: false });
+      assert.deepEqual(s.options.skills.directories.slice(0, 1), [path.join(copilotDir, 'skills')]);
+    }
+    await waitFor(() => events('skill').length === 2, 'the skills the message names');
+    assert.deepEqual(events('skill').map((e) => [e.name, e.loaded]), [['e2e-copilot-skill', false], ['e2e-copilot-notes', true]]);
+    await waitFor(() => menu()?.length === 1, 'the menu to follow');
+    assert.deepEqual(menu(), ['e2e-copilot-notes']);
+    // `skill list` names the project's skills whatever the trust: read again, the menu still leaves them out.
+    const reads = events('skill-list').length;
+    fs.writeFileSync(path.join(copilotDir, 'e2e-skills-clock'), String(12 * 60_000));
+    await two.onMessage({ command: 'slashCommands' });
+    await waitFor(() => events('skill-list').length === reads + 1, 'the list to be read again');
+    await new Promise((r) => setTimeout(r, 500));
+    assert.deepEqual(menu(), ['e2e-copilot-notes']);
+    assert.deepEqual(events('folder-trusted'), []);
+    assert.equal(asked.length, 1);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+  } finally {
+    setEnv(savedEnv);
+    await stopStandInsAndRemove(root);
+  }
+});
+
 test("Chat here: Default on the effort chip restarts a process that was given a level, with no --effort, so it runs at its settings' level (SA-242)", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-effort-default-'));
   const projectsDir = path.join(root, 'claude');
