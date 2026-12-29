@@ -2287,6 +2287,88 @@ function timelineScenarios() {
       },
     },
     {
+      // A new width wraps the text anew and folds comments. The line being read stays where it is in the window: made
+      // narrow and wide again, twice, by Ctrl+B, with the tab hidden and shown, and when the width changes while it is
+      // hidden, with a HANDOFF pinned above it meanwhile too.
+      name: 'vault-item-new-width',
+      prompt: 'E2E vault item new width',
+      async run(ctx) {
+        const size = await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
+        try {
+          await withThrowaway(ctx, 'E2E vault new width', {}, async (first, key) => {
+            let frame = first;
+            const wide = (name, n) => Array.from({ length: n }, (_, i) => `${name}, line ${i}, ${'with some more words to wrap '.repeat(6)}`).join('\n\n');
+            // The short ones are folded only in a narrow panel.
+            await addThread(ctx, key, [3, 3, 16, 3].map((n, i) => [i % 2 ? 'reviewer' : 'orchestrator', `2026-11-03T12:${i}0:00.000Z`, wide(`Comment ${i}`, n)]));
+            const comments = (n = 4) => waitFor(`the ${n} comments`, async () => (await frame.$$('.comment')).length === n, 15_000);
+            await comments();
+            const folds = (want) => waitFor(`the folded comments to be ${want}`, async () => (await frame.$$eval('.comment', (els) => els.map((e) => !!e.querySelector('.folded')).join())) === want, 5_000);
+            await setPanelWidth(ctx, frame, 920);
+            await folds('false,false,true,false');
+            await frame.click('[data-comment="2"] .fold-toggle');
+
+            const line = '[data-comment="2"] .md > p:nth-child(9)';
+            const top = (sel) => frame.$eval(sel, (el) => el.getBoundingClientRect().top);
+            await frame.evaluate((sel) => window.scrollBy(0, document.querySelector(sel).getBoundingClientRect().top - 20), line);
+            await settle(200);
+            const before = await top(line);
+            assert(Math.abs(before - 20) <= 1, `the page did not scroll to the line: it is at ${before}`);
+            const start = await top('[data-comment="2"]');
+            const stays = async (what) => {
+              await settle();
+              const now = await top(line);
+              assert(Math.abs(now - before) <= 2, `${what}, the line being read moved from ${before} to ${now}`);
+            };
+            for (const time of ['', ' again']) {
+              await setPanelWidth(ctx, frame, 480);
+              await folds('true,true,false,true');
+              await stays(`made narrow${time}`);
+              assert(start - (await top('[data-comment="2"]')) > 100, 'the text above the line did not get longer');
+              await setPanelWidth(ctx, frame, 920);
+              await folds('false,false,false,false');
+              await stays(`made wide${time}`);
+            }
+
+            // The side bar hidden and shown from the panel: a key right before the new width that is not scrolling.
+            await setPanelWidth(ctx, frame, 480);
+            for (const what of ['', ' again']) {
+              const was = await frame.evaluate(() => innerWidth);
+              await ctx.page.keyboard.press('Control+b');
+              await waitFor('Ctrl+B to change the width of the panel', async () => Math.abs((await frame.evaluate(() => innerWidth)) - was) > 100, 5_000);
+              await stays(`Ctrl+B pressed${what}`);
+            }
+            await setPanelWidth(ctx, frame, 920);
+            await stays('made wide after Ctrl+B');
+
+            /** Hides the tab, runs `meanwhile`, gives the panel a width, and shows the tab, with `n` comments. */
+            const hidden = async (width, n = 4, meanwhile = () => undefined) => {
+              await openItemFromPalette(ctx, 'DEMO-1');
+              const other = await itemPanel(ctx, 'DEMO-1');
+              await meanwhile();
+              await setPanelWidth(ctx, other, width);
+              await tabs(ctx, key).first().click();
+              frame = await itemPanel(ctx, key);
+              await comments(n);
+            };
+            await hidden(480);
+            await stays('made narrow while hidden');
+            await hidden(480);
+            await stays('hidden and shown at one width');
+            await hidden(920);
+            await stays('made wide while hidden');
+            await hidden(480, 5, async () => {
+              await withOutsideWriter(ctx.s, (svc) => svc.addComment(key, `HANDOFF\n${wide('Pinned', 7)}`, 'ext-worker@e2e-branch'));
+              await settle(1_000);
+            });
+            assert(await frame.$('.pinned'), 'the HANDOFF is not pinned');
+            await stays('made narrow while hidden, with a HANDOFF pinned above');
+          });
+        } finally {
+          await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
+        }
+      },
+    },
+    {
       // One role's comments at a time, chosen with the keyboard, with those in a row by one author joined by what is
       // shown; the choice stays through a redraw and the tab being hidden, and gives way to the user's own comment.
       name: 'vault-item-comment-roles',
