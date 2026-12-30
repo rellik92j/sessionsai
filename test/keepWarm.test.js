@@ -444,6 +444,16 @@ test('skips a ping while another writer has the session, then pings once it is f
   assert.equal(c.spawns.length, 1);
 });
 
+test("a ping that Claude Code refuses to start stops with its reason, not the chat's words about a message box (SA-809)", async () => {
+  const gone = 'No conversation found with session ID: s';
+  const refused = [{ type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0, stop_reason: null, errors: [gone], startup_failure_reason: 'resume_target_not_found' }];
+  const { kw, clock, spawns } = setup({ plan: () => ({ events: refused }) });
+  kw.start('s');
+  await clock.to(T0 - 5 * MIN + TTL_1H - MIN_LEFT_MS - C);
+  assert.equal(spawns.length, 2);
+  assert.equal(kw.get('s').stopped.message, `Stopped keeping the cache warm: the refresh failed twice (${gone}).`);
+});
+
 test('a failed ping is retried once after 30s; a second failure stops it', async () => {
   const { kw, clock, spawns } = setup({ plan: (i) => (i === 0 ? { events: failedResult } : {}) });
   kw.start('s');

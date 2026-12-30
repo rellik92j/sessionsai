@@ -364,7 +364,8 @@ that the turn still runs, or was cut short. Several tools at once, hooks in the 
 ended in a reply that nothing older came after.
 
 **A refusal is a `result` with no `init` before it,** with `is_error`, `errors` and a `startup_failure_reason`
-(`resume_target_not_found` when the original is gone). A plain `--resume` of a session that is gone gives the same.
+(`resume_target_not_found` when the original is gone). A plain `--resume` of a session that is gone gives the same, and the
+chat then gives the message back too ([claude-stream-json.md](claude-stream-json.md), "Errors" in section 2).
 
 **With no `--model` the last model is not always kept,** in a fork or in a resume. An original that ran on Sonnet went on
 on Haiku once the settings named `haiku`, but stayed on Sonnet when they named `opus` or nothing. One that ran on Opus

@@ -5656,3 +5656,182 @@ test("half a character from a process that ended does not reach the next one's o
   assert.equal(chat.status.busy, false, 'the first line of the new process is read');
   assert.ok(logs.includes('stderr: a warning'), logs.join('\n'));
 });
+
+// ---------- a session that Claude Code refuses to resume (SA-809) ----------
+
+const { sessionRefused } = require('../out/claudeChat');
+const LOG_GONE = 'No conversation found with session ID: sess-0001';
+const GONE_BACK = `Claude Code could not resume this session: ${LOG_GONE}. Its log may have been deleted or moved. Your message is back in the box. To carry on without it, use New Session.`;
+
+test('a session that Claude Code refuses to resume gives every message back once, in order, with the reason', async () => {
+  for (const readLog of [undefined, () => undefined, () => '']) {
+    const { chat, spawns, back } = imageChat({ readLog });
+    chat.send('one', [IMAGE]);
+    chat.send('two');
+    chat.send('three', [OTHER_IMAGE]);
+    await tick();
+    const { child } = spawns[0];
+    assert.equal(chat.sendNow(chat.live.pieces.find((p) => p.text === 'two').id), true);
+    child.say(refusal(LOG_GONE));
+    child.stderr.emit('data', `${LOG_GONE}\n`);
+    child.emit('exit', 1, null);
+    await tick();
+    assert.deepEqual(back, [{ texts: ['one', 'two', 'three'], images: [IMAGE, OTHER_IMAGE] }]);
+    assert.deepEqual([sentHere(chat), chat.status.busy, chat.status.queued, spawns.length], [[], false, 0, 1]);
+    assert.deepEqual(chat.live.pieces.map((p) => p.text), [GONE_BACK], 'the reason once, and no second line about the exit');
+  }
+});
+
+test('a message sent after a refused resume starts one new process, whether the old one has exited or not', async () => {
+  for (const exited of [true, false]) {
+    const { chat, spawns, unsent } = makeChat();
+    chat.send('one');
+    await tick();
+    const { child } = spawns[0];
+    child.exitOnEnd = false;
+    child.say(refusal(LOG_GONE));
+    if (exited) {
+      child.emit('exit', 1, null);
+      await tick();
+    }
+    chat.send('again');
+    await tick();
+    if (!exited) {
+      assert.deepEqual([spawns.length, child.users()], [1, ['one']], 'it waits for the exit');
+      child.emit('exit', 1, null);
+      await tick();
+    }
+    assert.deepEqual([starts(spawns), spawns[1].child.users(), unsent], [['resume sess-0001', 'resume sess-0001'], ['again'], ['one']]);
+    // The log is there again: the turn runs as any other.
+    spawns[1].child.say(turnInit(), replayed('again', 'u-1'), result());
+    await tick();
+    assert.deepEqual([spawns.length, unsent, sentHere(chat), chat.status.busy, chat.status.lastTurn.error], [2, ['one'], ['again'], false, undefined]);
+  }
+});
+
+test('a session whose log goes while its tab is open is refused at the next start, not before', async () => {
+  const { chat, spawns, unsent } = makeChat();
+  chat.send('one');
+  await tick();
+  spawns[0].child.say(turnInit(), replayed('one', 'u-1'), result());
+  spawns[0].child.emit('exit', 0, null);
+  chat.send('two');
+  await tick();
+  spawns[1].child.say(refusal(LOG_GONE));
+  spawns[1].child.emit('exit', 1, null);
+  await tick();
+  assert.deepEqual([unsent, sentHere(chat), errorNotices(chat), spawns.length], [['two'], ['one'], [GONE_BACK], 2]);
+});
+
+test('a refusal read after the exit takes nothing from the next process, and its reason shows once', async () => {
+  for (const [name, stderr] of [['stderr was read first', true], ['stderr was not read', false]]) {
+    const { chat, spawns, unsent } = makeChat();
+    chat.send('one');
+    await tick();
+    const { child } = spawns[0];
+    if (stderr) {
+      child.stderr.emit('data', `${LOG_GONE}\n`);
+    }
+    child.emit('exit', 1, null);
+    chat.send('two');
+    await tick();
+    child.say(refusal(LOG_GONE));
+    await tick();
+    assert.deepEqual([unsent, spawns.length, spawns[1].child.users(), chat.status.busy, sentHere(chat)], [['one'], 2, ['two'], true, ['two']], name);
+    assert.equal(chat.live.pieces.filter((p) => p.kind === 'notice' && p.text.includes(LOG_GONE)).length, 1, name);
+  }
+});
+
+test("a refusal read after the next process's init leaves that one's turn alone", async () => {
+  const { chat, spawns, unsent } = makeChat();
+  chat.send('one');
+  await tick();
+  const old = spawns[0].child;
+  old.emit('exit', 1, null);
+  chat.send('two');
+  await tick();
+  spawns[1].child.say(turnInit(), replayed('two', 'u-2'));
+  old.say(refusal(LOG_GONE));
+  await tick();
+  assert.deepEqual([unsent, chat.status.busy, chat.status.lastTurn], [['one'], true, undefined]);
+  spawns[1].child.say(result());
+  await tick();
+  assert.deepEqual([chat.status.busy, chat.status.lastTurn.error, sentHere(chat)], [false, undefined, ['two']]);
+});
+
+test('a refused start is told about once, as a failed turn is, unless Stop was pressed; so is a fork that is refused', async () => {
+  const { chatAttention } = require('../out/chatNotify');
+  for (const [name, make] of [['a session', makeChat], ['a fork', forkChat]]) {
+    for (const stop of [false, true]) {
+      const { chat, spawns } = make();
+      const before = chatAttention(undefined, chat, chat.status, chat.live.pieces).seen;
+      chat.send('one');
+      await tick();
+      if (stop) {
+        chat.interrupt();
+      }
+      spawns[0].child.say(refusal(LOG_GONE));
+      const first = chatAttention(before, chat, chat.status, chat.live.pieces);
+      assert.deepEqual(first.events, stop ? [] : [{ kind: 'turn', error: true }], `${name}, stopped: ${stop}`);
+      spawns[0].child.emit('exit', 1, null);
+      await tick();
+      assert.deepEqual(chatAttention(first.seen, chat, chat.status, chat.live.pieces).events, [], name);
+    }
+  }
+});
+
+test("a refused one-shot run reports Claude Code's reason alone, and its process ends", async () => {
+  const { spawns, done } = oneShot();
+  await tick();
+  spawns[0].child.say(refusal(LOG_GONE));
+  assert.deepEqual(await done, { ok: false, error: LOG_GONE, model: undefined });
+  assert.deepEqual([spawns.length, spawns[0].child.ended], [1, true]);
+});
+
+test('Remote Control asked for on a session that is gone is off, with the reason and no message to give back', async () => {
+  const { chat, spawns, unsent } = makeChat();
+  chat.setRemoteControl(true);
+  await tick();
+  spawns[0].child.say(refusal(LOG_GONE));
+  spawns[0].child.emit('exit', 1, null);
+  await tick();
+  assert.deepEqual([chat.status.remote?.state ?? 'off', unsent, spawns.length], ['off', [], 1]);
+  assert.deepEqual(errorNotices(chat), [GONE_BACK.replace(BACK, '')]);
+});
+
+test("an error after init, one of a turn that ran, and a stopped turn's are the turn's own", async () => {
+  const cases = {
+    'after init': [turnInit(), result({ is_error: true, num_turns: 0, errors: ['Synthetic failure'] })],
+    'after a reply, with no init': [{ type: 'assistant', message: { id: 'm-1', content: [{ type: 'text', text: 'Hi' }] } }, result({ is_error: true, num_turns: 0, errors: ['Synthetic failure'] })],
+    'a turn that ran, with no init': [result({ is_error: true, num_turns: 1, errors: ['Synthetic failure'] })],
+    'a stopped turn, with no init': [{ ...stoppedResult(), num_turns: 0 }],
+  };
+  for (const [name, lines] of Object.entries(cases)) {
+    const { chat, spawns, unsent } = makeChat();
+    chat.send('one');
+    await tick();
+    spawns[0].child.say(...lines);
+    await tick();
+    assert.deepEqual([unsent, sentHere(chat), chat.status.busy, spawns[0].child.ended ?? false], [[], ['one'], false, false], name);
+    assert.deepEqual(errorNotices(chat), name.startsWith('a stopped') ? [] : ['Synthetic failure'], name);
+  }
+});
+
+test("an error result of a turn of Claude Code's own, with no init, leaves the message waiting for its turn", async () => {
+  const { chat, spawns, unsent } = makeChat();
+  chat.send('one');
+  await tick();
+  const { child } = spawns[0];
+  child.say(result({ is_error: true, num_turns: 0, errors: ['Synthetic failure'], origin: { kind: 'task-notification' } }));
+  await tick();
+  assert.deepEqual([unsent, sentHere(chat), chat.status.busy, child.ended], [[], ['one'], true, false]);
+  child.say(turnInit(), replayed('one', 'u-1'), result());
+  await tick();
+  assert.deepEqual([unsent, chat.status.busy, spawns.length], [[], false, 1]);
+});
+
+test('the words for a refused start say which it was, and point at New Session only when the log is gone', () => {
+  assert.equal(sessionRefused('Synthetic reason', false, true), 'Claude Code could not start this session: Synthetic reason. Your message is back in the box.');
+  assert.equal(sessionRefused('Failed to resume session!', true, false), 'Claude Code could not resume this session: Failed to resume session!');
+  assert.equal(sessionRefused(LOG_GONE, true, true), GONE_BACK);
+});

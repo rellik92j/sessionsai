@@ -3,7 +3,7 @@
 // session is live in another Claude Code process. See docs/dev/e2e.md for how to add a scenario.
 
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -10753,6 +10753,42 @@ const SCENARIOS = [
       await eachOnce(3);
       const starts = events(ctx.s, made.id).filter((e) => e.event === 'start');
       assert(starts.length === 2 && argAfter(starts[1].args, '--resume') === made.id, `expected the mode change to resume ${made.id}: ${JSON.stringify(starts.map((s) => s.args))}`);
+    },
+  },
+  {
+    // SA-809: the session's log is moved away while its tab is open, so Claude Code refuses to resume it.
+    name: 'chat-resume-refused',
+    prompt: 'E2E give the message back when the resume is refused',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const since = eventMark(ctx);
+      const log = logPath(ctx.s, ctx.id);
+      const away = path.join(ctx.s.work, 'resume-refused.jsonl.away');
+      const text = 'Come back to me, quick reply.';
+      const reason = `No conversation found with session ID: ${ctx.id}`;
+      renameSync(log, away);
+      try {
+        await send(frame, text);
+        await waitEvent(ctx.s, ctx.id, 'resume-refused', (e) => e.i >= since, 20_000);
+        await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 10_000);
+        // Long enough for the exit to add a line of its own, or for a second start.
+        await new Promise((r) => setTimeout(r, 1_500));
+        const live = await liveText(ctx);
+        assert(live.split(reason).length === 2, `the reason should show once: ${JSON.stringify(live)}`);
+        assert(/Your message is back in the box\./.test(live) && !/exit code/.test(live), `the tab says ${JSON.stringify(live)}`);
+        assert((await userBubbles(ctx, text)) === 0, 'the message still shows as sent');
+        assert((await composerText(ctx)) === text, 'the box changed after the message came back');
+        assert(events(ctx.s, ctx.id).filter((e) => e.i >= since && e.event === 'resume-refused').length === 1, 'the chat started Claude Code again by itself');
+      } finally {
+        renameSync(away, log);
+      }
+      // Sent again from the box, it runs once.
+      await click(ctx, '#composer-send');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= since && e.how === 'completed', 30_000);
+      await waitFor('the message to show once', async () => (await userBubbles(ctx, text)) === 1 && /^Ready/.test(await chatState(ctx)), 15_000);
+      assert(events(ctx.s, ctx.id).filter((e) => e.i >= since && e.event === 'turn-start').length === 1, 'the message ran more than once');
+      assert((await composerText(ctx)) === '', 'the box still has the message');
     },
   },
   {

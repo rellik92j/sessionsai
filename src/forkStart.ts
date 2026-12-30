@@ -414,7 +414,8 @@ export const BACK_IN_BOX = ' Your message is back in the box.';
 export const forkStillStarting = (pids: readonly number[]): string =>
   `The fork was not started again: the Claude Code process that was starting it (process ${pids.join(', ')}) was stopped but is still running. Once it is gone you can send again. If it stays, end that process yourself.`;
 
-const sentence = (text: string) => (/[.!?]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`);
+/** `text`, ended with a full stop unless it ends a sentence already. */
+export const sentence = (text: string) => (/[.!?]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`);
 
 /** Claude Code made no fork, and why. `back`: the message is in the box again. */
 export const forkFailed = (why: string, back: boolean): string => `The fork was not started: ${sentence(why)}${back ? BACK_IN_BOX : ''}`;

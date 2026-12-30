@@ -11,7 +11,7 @@ import { KEPT_MESSAGE, type EditedAnswer, type FileProposal } from './proposedEd
 import { hookRun, hookText, type HookRun, isSessionStart } from './loggedHooks';
 import { type SessionInfo, startsTurn, toolHint } from './sessionParser';
 import { splitIdeContext } from './editorContext';
-import { BACK_IN_BOX, FORK_SAME_ID, FORK_UNSURE, forkExists, forkFailed, forkResumeFailed, type ForkSource, forkStillStarting, sessionIdInUse } from './forkStart';
+import { BACK_IN_BOX, FORK_SAME_ID, FORK_UNSURE, forkExists, forkFailed, forkResumeFailed, type ForkSource, forkStillStarting, sentence, sessionIdInUse } from './forkStart';
 import { processAlive } from './copilotRename';
 import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, mcpDetailsFromCommandsChanged, ReportedCommands, withDetails } from './slashCommands';
 import { accountFromInitialize, accountFromInitKeySource, BillingInfo, billingFrom, LoginAccount, noApiKeyInUse } from './loginBilling';
@@ -1291,6 +1291,30 @@ function beginsTurn(line: unknown): boolean {
 function refusedStart(line: unknown): string | undefined {
   const ev = obj(line);
   return ev?.type === 'result' && ev.is_error === true && !ev.parent_tool_use_id ? resultError(ev) : undefined;
+}
+
+/**
+ * As refusedStart, for a process that is not to make or resume a fork: only a `result` that says itself that no turn ran
+ * (`num_turns` 0), as every refusal seen does. One of a turn that was stopped is that turn's own, and so is one that
+ * names something other than the user's message as what started its turn (`origin`).
+ */
+function refusedSession(line: unknown): string | undefined {
+  const ev = obj(line);
+  const origin = obj(ev?.origin);
+  if (ev?.num_turns !== 0 || (origin && origin.kind !== 'human') || str(ev.terminal_reason)?.startsWith('aborted')) {
+    return undefined;
+  }
+  return refusedStart(ev);
+}
+
+/**
+ * What the chat says when Claude Code refused to start on the session, with its reason. `resumed`: there was a session to
+ * go on in, not a new one. `back`: a message is in the box again.
+ */
+export function sessionRefused(why: string, resumed: boolean, back: boolean): string {
+  const said = `Claude Code could not ${resumed ? 'resume' : 'start'} this session: ${sentence(why)}`;
+  const gone = resumed && /\bno conversation found\b/i.test(why);
+  return [said, gone ? ' Its log may have been deleted or moved.' : '', back ? BACK_IN_BOX : '', gone ? ' To carry on without it, use New Session.' : ''].join('');
 }
 
 /** The text of a tool result's content: a string, or text blocks. */
@@ -2788,6 +2812,8 @@ export interface ChatOptions {
   onInit?: (init: { permissionMode?: string; model?: string; agentVault?: string }) => void;
   /** A turn ended: its result, the model `init` reported, and the usage of each API request it made. */
   onTurnEnd?: (turn: TurnReport) => void;
+  /** Claude Code refused to start on the session, for the reason `why` in its own words. The chat has said so already. */
+  onStartRefused?: (why: string) => void;
   /**
    * The plan's usage limits, from a `rate_limit_event` or a `get_usage` reply (doc section 11). When set, the chat also
    * asks for them after a turn ends, at most once every USAGE_ASK_MS, since the event comes only when they change.
@@ -3158,6 +3184,8 @@ export class ClaudeChat implements SessionChat {
   private forkAsked?: string;
   /** The running process has sent an `init`. */
   private initSeen = false;
+  /** The processes that sent an `init`, whichever runs now. */
+  private readonly inited = new WeakSet<ChatChild>();
   /**
    * Messages sent with Send now (SA-136), by bubble id, until Claude has taken them in: handed back to the box if the
    * process dies first. Stop leaves them be, since Claude Code keeps a line once written (doc section 1).
@@ -4144,7 +4172,7 @@ export class ClaudeChat implements SessionChat {
     // checked against this.child, since Node can deliver a process's last output after its exit.
     onText(child.stdout, (text) => {
       if (!this.abandoned.has(child)) {
-        this.onStdout(text);
+        this.onStdout(text, child);
       }
     });
     onText(child.stderr, (text) => {
@@ -4229,11 +4257,12 @@ export class ClaudeChat implements SessionChat {
   }
 
   /**
-   * A fork's process said why it can't go on, before any `init`: the original is not there, say, or not the point to fork
-   * at. That comes as a turn's `result`, but no turn began (docs/dev/claude-fork.md section 2), so what was sent goes back
-   * to the box. The process exits by itself; what is sent meanwhile waits for that.
+   * The process said why it can't go on, before any `init`: the session's log is gone, say (SA-809), or a fork's original,
+   * or the point to fork at. That comes as a turn's `result`, but no turn began (docs/dev/claude-fork.md section 2), so
+   * what was sent goes back to the box. The process exits by itself; what is sent meanwhile waits for that.
    */
   private startRefused(why: string): void {
+    const stopped = !!this.stopping || this.live.interrupting;
     const waited = this.inFlight !== undefined && this.live.takeBackWaiting(false, this.opts.readLog) ? [this.inFlight] : [];
     const unsent = [...waited, ...this.takeBackEarly(), ...this.queue.splice(0)];
     this.live.dropQueued();
@@ -4246,10 +4275,17 @@ export class ClaudeChat implements SessionChat {
     this.forkKnown = undefined;
     this.stopEarlyWait();
     this.remoteOffNow();
-    this.live.notice((this.forkMade ? forkResumeFailed : forkFailed)(why, unsent.length > 0), 'error');
+    const back = unsent.some((m) => !m.relay);
+    const said = !this.opts.fork
+      ? sessionRefused(why, this.sessionId !== undefined, back)
+      : (this.forkMade ? forkResumeFailed : forkFailed)(why, unsent.length > 0);
+    this.live.notice(said, 'error');
+    // Whoever switched away is told, as of a turn that failed (chatAttention).
+    this.lastTurn = stopped ? { interrupted: true } : { error: true };
     this.giveBack(unsent, 'start');
     this.letGo?.();
     void this.close();
+    this.opts.onStartRefused?.(why);
   }
 
   /**
@@ -4523,7 +4559,17 @@ export class ClaudeChat implements SessionChat {
     return true;
   }
 
-  private onStdout(chunk: string): void {
+  /** Why `child` refused to start, when this line of its stdout says so. */
+  private refusal(ev: unknown, child: ChatChild): string | undefined {
+    if (this.opts.fork) {
+      return this.initSeen ? undefined : refusedStart(ev);
+    }
+    // Read after its exit, `initSeen` and `began` may be of the process started since.
+    const began = this.child === child && this.busy && this.began;
+    return this.inited.has(child) || began ? undefined : refusedSession(ev);
+  }
+
+  private onStdout(chunk: string, child: ChatChild): void {
     this.lastActivity = Date.now();
     this.stdout += chunk;
     let nl: number;
@@ -4547,7 +4593,15 @@ export class ClaudeChat implements SessionChat {
       if (reply) {
         this.ownReplies.add(reply);
       }
-      const refused = this.opts.fork && !this.initSeen ? refusedStart(ev) : undefined;
+      const refused = this.refusal(ev, child);
+      if (refused !== undefined && !this.opts.fork && this.child !== child) {
+        // Read after the process's exit, which gave the messages back. What was sent since is for the next process.
+        if (!this.live.pieces.some((p) => p.kind === 'notice' && p.text.includes(refused))) {
+          this.live.notice(sessionRefused(refused, this.sessionId !== undefined, false), 'error');
+          changed = true;
+        }
+        continue;
+      }
       if (refused !== undefined) {
         this.startRefused(refused);
         changed = true;
@@ -4623,6 +4677,7 @@ export class ClaudeChat implements SessionChat {
       }
       if (r.init) {
         this.initSeen = true;
+        this.inited.add(child);
         this.initModel = r.init.model ?? this.initModel;
         if (r.init.model && r.init.model !== this.reportedModel) {
           this.reportedModel = r.init.model;
@@ -5061,6 +5116,8 @@ export function runOneShot(o: OneShotOptions): Promise<OneShotResult> {
           finish({ ok: false, error: why, model }, true);
         }
       },
+      // The bare reason: the chat's own words are about a message box, and nobody typed this message.
+      onStartRefused: (why) => finish({ ok: false, error: why, model }),
       onTurnEnd: (turn) =>
         finish(turn.isError || turn.interrupted ? { ok: false, error: turn.error ?? 'The turn was stopped.', turn, model: turn.model } : { ok: true, turn }),
     });

@@ -87,6 +87,11 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
       onDidDispose: () => ({ dispose() {} }),
       show() {},
     };
+    // Focus Session Search before the view was ever opened: it is opened, and its page told once it is there.
+    let focused = 0;
+    state.commands['claudeSessions.list.focus'] = () => void focused++;
+    await state.commands['claudeSessions.focusSearch']();
+    assert.equal(focused, 1, 'the view is opened');
     provider.resolveWebviewView(view);
     assert.match(view.webview.html, /sidebar\.js/);
     assert.match(view.webview.html, /codicon\.css/);
@@ -95,6 +100,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.match(view.webview.html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*viewKeyboard\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*sidebar\.js"/);
 
     handler({ type: 'ready' });
+    assert.equal(posted.filter((m) => m.type === 'focusSearch').length, 1, 'the search box gets the keyboard once the page is there');
     const msg = await waitForLoadedState(posted);
     assert.ok(msg, 'state posted to sidebar');
     assert.equal(msg.loaded, true);
@@ -146,6 +152,14 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.deepEqual(posted.filter((m) => m.type === 'setQuery').pop(), { type: 'setQuery', query: 'toggle.ts' });
     await state.commands['claudeSessions.searchForFile'](vscode.Uri.file(path.join(repo, 'dark mode.md')));
     assert.equal(posted.filter((m) => m.type === 'setQuery').pop().query, '"dark mode.md"');
+
+    // Focus Session Search right after it, with the page not there yet: the file's name is not lost.
+    provider.resolveWebviewView(view);
+    const before = posted.length;
+    await state.commands['claudeSessions.searchForFile'](vscode.Uri.file(path.join(repo, 'toggle.ts')));
+    await state.commands['claudeSessions.focusSearch']();
+    handler({ type: 'ready' });
+    assert.deepEqual(posted.slice(before).filter((m) => m.type === 'setQuery' || m.type === 'focusSearch'), [{ type: 'setQuery', query: 'toggle.ts' }]);
 
     // Opening from a search passes the words on to the transcript page.
     handler({ type: 'run', command: 'openTranscript', id: 'aaaa-1111', highlight: ['const', 42] });
