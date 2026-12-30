@@ -470,7 +470,8 @@ test('a never-pushed commit keeps its worktree and branch unless its change is u
     // Its own commit is upstream too, so only the merge can hold it back.
     const rebased = add('agent-rebased', 'rebased');
     const copy = detached('copy');
-    for (const p of [edited, rebased, copy]) commit(p, 'list.txt', lines.with(20, 'changed\n').join(''), 'Change the list');
+    // Each has its own subject, or they would be one commit when made within the same second.
+    for (const p of [edited, rebased, copy]) commit(p, 'list.txt', lines.with(20, 'changed\n').join(''), `Change the list in ${path.basename(p)}`);
     const reset = add('agent-reset', 'reset');
     commit(reset, 'r.txt', 'work', 'Dropped by a reset');
     const dropped = git(reset, 'rev-parse', 'HEAD').trim();
@@ -532,7 +533,7 @@ test('a commit made on a detached HEAD while its folder is looked through keeps 
     let done = false;
     fs.readdirSync = (dir, ...rest) => {
       const list = real(dir, ...rest);
-      if (!done && path.resolve(String(dir)) === path.resolve(p)) {
+      if (!done && path.basename(String(dir)) === 'agent-late') {
         done = true;
         commit(p, 'late.txt', 'work', 'Made just now');
       }
