@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
+const { emitCut, halves, insideCharacter } = require('./helpers/splitOutput');
 const {
   chatArgs,
   ClaudeChat,
@@ -558,9 +559,7 @@ function fakeSpawner() {
     /** Writes events to stdout, split across chunks the way a pipe may. */
     child.say = (...events) => {
       const text = events.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n') + '\n';
-      const mid = Math.floor(text.length / 2);
-      child.stdout.emit('data', Buffer.from(text.slice(0, mid)));
-      child.stdout.emit('data', Buffer.from(text.slice(mid)));
+      halves(text).forEach((chunk) => child.stdout.emit('data', chunk));
     };
     child.users = () => child.written.map((l) => JSON.parse(l)).filter((m) => m.type === 'user').map((m) => m.message.content);
     child.controls = () => child.written.map((l) => JSON.parse(l)).filter((m) => m.type !== 'user');
@@ -5604,4 +5603,56 @@ test("a turn whose result names a person as its origin is the message's own, wit
     await tick();
     assert.deepEqual(spawns[0].child.users(), ['/context', 'next'], JSON.stringify(origin));
   }
+});
+
+// ---------- output cut inside a character (SA-750) ----------
+
+/** A Write request for `content`, as a stdout line. */
+const writeRequest = (content) => JSON.stringify({ type: 'control_request', request_id: 'r-w', request: { subtype: 'can_use_tool', tool_name: 'Write', input: { file_path: '/work/demo/notes.md', content }, tool_use_id: 'toolu_W' } }) + '\n';
+
+test('Allow on a large write sends back exactly the text that came, though its characters were cut between chunks', async () => {
+  const { chat, spawns } = makeChat();
+  chat.send('write it');
+  await tick();
+  const { child } = spawns[0];
+  // Over 100 KB of 2, 3 and 4 byte characters, in chunks of 64 KB as a pipe gives them.
+  let content = '';
+  for (let i = 0; Buffer.byteLength(content) < 100 * 1024; i++) content += `${i} 日本語の文章です é ü 🎨 end\n`;
+  const CHUNK = 64 * 1024;
+  let line = writeRequest(content);
+  // A few letters more, until the first cut is inside a character.
+  while (!insideCharacter(Buffer.from(line), CHUNK)) line = writeRequest((content = `x${content}`));
+  const bytes = Buffer.from(line);
+  for (let at = 0; at < bytes.length; at += CHUNK) child.stdout.emit('data', bytes.subarray(at, at + CHUNK));
+  assert.equal(chat.answer('r-w', true), true);
+  const { behavior, updatedInput } = child.controls().at(-1).response.response;
+  assert.equal(behavior, 'allow');
+  assert.deepEqual(updatedInput, { file_path: '/work/demo/notes.md', content });
+});
+
+test("a crash notice's stderr is whole when a character was cut between chunks", async () => {
+  const { chat, spawns, logs } = makeChat();
+  chat.send('hello');
+  await tick();
+  emitCut(spawns[0].child.stderr, 'fatal: it broke\n日本 is gone\n', '日');
+  spawns[0].child.emit('exit', 1, null);
+  assert.match(chat.live.pieces.find((p) => p.kind === 'notice').text, /fatal: it broke 日本 is gone/);
+  assert.ok(!logs.join('').includes('\uFFFD'), logs.join('\n'));
+});
+
+test("half a character from a process that ended does not reach the next one's output", async () => {
+  const { chat, spawns, logs } = makeChat();
+  chat.send('one');
+  await tick();
+  const half = Buffer.from('é').subarray(0, 1);
+  spawns[0].child.stdout.emit('data', half);
+  spawns[0].child.stderr.emit('data', half);
+  spawns[0].child.emit('exit', 1, null);
+  chat.send('two');
+  await tick();
+  assert.equal(spawns.length, 2);
+  spawns[1].child.stdout.emit('data', Buffer.from(JSON.stringify(result()) + '\n'));
+  spawns[1].child.stderr.emit('data', Buffer.from('a warning\n'));
+  assert.equal(chat.status.busy, false, 'the first line of the new process is read');
+  assert.ok(logs.includes('stderr: a warning'), logs.join('\n'));
 });

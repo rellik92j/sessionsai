@@ -47,6 +47,7 @@ import {
   userSetValue,
 } from './claudeChat';
 import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
+import { onText } from './childOutput';
 import {
   REWIND_BOTH,
   REWIND_CODE,
@@ -6006,11 +6007,9 @@ function readCopilotOutput(where: { exe: string; shell?: boolean }, args: string
       killTurnTree(child);
       finish(new Error(`no answer in ${timeoutMs / 1000} s`));
     }, timeoutMs);
-    // Decoded as a stream, so a character split across two chunks (a skill's description) arrives whole.
-    child.stdout?.setEncoding('utf8');
-    child.stdout?.on('data', (d) => {
+    onText(child.stdout, (text) => {
       if (out.length < maxBytes) {
-        out += String(d);
+        out += text;
       }
     });
     child.on('error', (err) => finish(err));

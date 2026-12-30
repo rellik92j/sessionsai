@@ -4,6 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('events');
+const { emitCut, halves } = require('./helpers/splitOutput');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
@@ -44,9 +45,7 @@ function fakeSpawner() {
     /** Writes lines to stdout, split across chunks the way a pipe may. */
     child.say = (...lines) => {
       const text = lines.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n') + '\n';
-      const mid = Math.floor(text.length / 2);
-      child.stdout.emit('data', Buffer.from(text.slice(0, mid)));
-      child.stdout.emit('data', Buffer.from(text.slice(mid)));
+      halves(text).forEach((chunk) => child.stdout.emit('data', chunk));
     };
     child.answer = (r = reply('own-level')) => child.say({ ...r, response: { ...r.response, request_id: child.requestId() } });
     spawns.push({ exe, args, cwd, child });
@@ -312,5 +311,23 @@ test('against the stand-in claude: the model and its own level come back, and no
     } catch (err) {
       console.warn(`Left the test folder ${root} behind: ${err.code ?? err.message}`);
     }
+  }
+});
+
+test('a refusal and an error are whole when a character was cut between chunks (SA-750)', async () => {
+  const { prober, spawns, logs, tempRoot } = makeProber();
+  try {
+    const refused = prober.probe('claude-a', 's');
+    emitCut(spawns[0].child.stdout, JSON.stringify({ type: 'control_response', response: { subtype: 'error', request_id: spawns[0].child.requestId(), error: 'réglages 🎨' } }) + '\n', '🎨');
+    assert.match((await refused).error, /réglages 🎨$/);
+
+    const failed = prober.probe('claude-b', 's');
+    emitCut(spawns[1].child.stderr, 'Error: it broke\n日本 is gone\n', '日');
+    spawns[1].child.emit('exit', 1, null);
+    assert.match((await failed).error, / before it answered: 日本 is gone$/);
+    assert.ok(!logs.join('').includes('\uFFFD'), logs.join('\n'));
+    await until(() => !fs.existsSync(spawns[0].cwd) && !fs.existsSync(spawns[1].cwd), 'both folders to be removed');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });

@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('events');
+const { emitCut, halves } = require('./helpers/splitOutput');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -66,9 +67,7 @@ function fakeSpawner({ exitOnEnd = true } = {}) {
     /** Writes lines to stdout, split across chunks the way a pipe may. */
     child.say = (...lines) => {
       const text = lines.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n') + '\n';
-      const mid = Math.floor(text.length / 2);
-      child.stdout.emit('data', Buffer.from(text.slice(0, mid)));
-      child.stdout.emit('data', Buffer.from(text.slice(mid)));
+      halves(text).forEach((chunk) => child.stdout.emit('data', chunk));
     };
     /** A fixture reply, answering the check's own request. */
     child.answer = (reply) => child.say({ ...reply, response: { ...reply.response, request_id: child.requestId() } });
@@ -370,4 +369,18 @@ test('the check by itself is due once the figures are older than the threshold, 
   assert.equal(autoCheckDue(now, undefined, undefined), false);
   // A shorter threshold is honoured.
   assert.equal(autoCheckDue(T + 2 * MIN, T, undefined, MIN), true);
+});
+
+test('a refusal and an error are whole when a character was cut between chunks (SA-750)', async () => {
+  let c = makeChecker();
+  let done = c.checker.check();
+  emitCut(c.spawns[0].child.stdout, JSON.stringify({ ...REFUSED, response: { ...REFUSED.response, request_id: c.spawns[0].child.requestId(), error: 'usage indisponible 🎨' } }) + '\n', '🎨');
+  assert.deepEqual(await done, { ok: false, error: 'Claude Code could not report usage: usage indisponible 🎨' });
+
+  c = makeChecker();
+  done = c.checker.check();
+  emitCut(c.spawns[0].child.stderr, 'Error: it broke\n日本 is gone\n', '日');
+  c.spawns[0].child.emit('exit', 1, null);
+  assert.match((await done).error, / before it answered: 日本 is gone$/);
+  assert.ok(!c.logs.join('').includes('\uFFFD'), c.logs.join('\n'));
 });
