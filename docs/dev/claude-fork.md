@@ -235,6 +235,8 @@ but not that another session made the change. The changelog has such fixes for V
 **Subagent logs are not copied.** The fork has no `subagents` folder. Its log still has the calls and their results, but
 the runs are only in the original's folder. When Claude in the fork writes to such an agent, it is told `could not be
 resumed: No transcript found for agent ID`. The changelog says that VS Code's own fork copies them (2.1.347).
+The fork's transcript reads them from the original's folder (SA-785, `readShownRuns` in `src/sessionStore.ts`). They are
+only shown: what the fork costs still comes from its own folder.
 
 **Large tool outputs are not copied either.** The fork's log names the file under the original's `tool-results` folder.
 
