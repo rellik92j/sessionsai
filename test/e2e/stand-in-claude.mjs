@@ -71,6 +71,10 @@
 // `--model` and the set_model control request pick the model init and the assistant records report: an alias resolves
 // to claude-<alias>-stand-in, a name with "unknown" in it is refused, and with neither it is claude-stand-in.
 // A new session started with `--name` logs the name as its custom title before anything else (doc section 15a).
+// `--fork-session` with `--resume` makes the session a fork (docs/dev/claude-fork.md, SA-737): at its first message a new
+// log, under `--session-id` when given, gets the original's conversation, up to `--resume-session-at` when given, and the
+// original's log is left alone. An original or a point that is not there is an error result with no init and exit 1, and
+// an id that has a log is refused on stderr. Noted as `forked` or `fork-refused`.
 // With no --permission-mode, --model or --effort, the folder's `.claude/settings.json` decides each, if it sets one;
 // for the mode, `<CLAUDE_CONFIG_DIR>/settings.json` (the user's settings) decides next.
 // `--effort` and an apply_flag_settings control request with `effortLevel` set the level each assistant record logs as
@@ -149,7 +153,10 @@ const args = process.argv.slice(2);
 // process (New Session, Chat Here; docs/dev/claude-stream-json.md section 15): its id is made up now, and its log is
 // written only once the first message comes, before that turn's init names the session, as Claude Code does.
 const newSession = !args.includes('--resume') && !args.includes('--no-session-persistence');
-const sessionId = newSession ? randomUUID() : args[args.indexOf('--resume') + 1];
+const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+/** The session this process forks. With the original's own id there is no fork: the turn goes to its log, as in Claude Code. */
+const forkOf = args.includes('--fork-session') && flag('--session-id') !== flag('--resume') ? flag('--resume') : undefined;
+const sessionId = newSession ? randomUUID() : forkOf ? (flag('--session-id') ?? randomUUID()) : args[args.indexOf('--resume') + 1];
 /** A settings file's object, or {} when it is missing or not one. */
 const readSettings = (file) => {
   try {
@@ -289,10 +296,10 @@ function note(event, extra = {}) {
 }
 
 /** The session's log: <CLAUDE_CONFIG_DIR>/projects/<any folder>/<id>.jsonl. */
-function findLog() {
+function findLog(id = sessionId) {
   const projects = path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'projects');
   for (const dir of existsSync(projects) ? readdirSync(projects) : []) {
-    const file = path.join(projects, dir, `${sessionId}.jsonl`);
+    const file = path.join(projects, dir, `${id}.jsonl`);
     if (existsSync(file)) {
       return file;
     }
@@ -538,37 +545,15 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
 
 /** A new session's log: <CLAUDE_CONFIG_DIR>/projects/<the folder, every other character a dash>/<id>.jsonl. */
 const newLog = () => path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), `${sessionId}.jsonl`);
-const logFile = newSession ? newLog() : findLog();
+const logFile = newSession || forkOf ? newLog() : findLog();
 if (!sessionId || !args.includes('-p') || !logFile) {
   process.stderr.write(`stand-in claude: no session ${sessionId} under CLAUDE_CONFIG_DIR, or not started with -p\n`);
   note('refused', { args });
   process.exit(1);
 }
 
-/** `--name` (Continue in New Session into Chat here, SA-353): the name a new session starts with. */
-const sessionName = newSession && args.includes('--name') ? args[args.indexOf('--name') + 1] : undefined;
-
-/**
- * A new session's log is created by its first message (ensureLog), as Claude Code creates it. Started with `--name`,
- * its first records are the name, as a custom-title and an agent-name, as Claude Code 2.1.339 writes them in print
- * mode (docs/dev/claude-stream-json.md section 15a). A later process resumes it with no `--name`, and writes none.
- */
-function ensureLog() {
-  if (newSession && !existsSync(logFile)) {
-    mkdirSync(path.dirname(logFile), { recursive: true });
-    if (sessionName) {
-      appendFileSync(logFile, JSON.stringify({ type: 'custom-title', customTitle: sessionName, sessionId }) + '\n');
-      appendFileSync(logFile, JSON.stringify({ type: 'agent-name', agentName: sessionName, sessionId }) + '\n');
-      note('named', { name: sessionName });
-    }
-    appendFileSync(logFile, JSON.stringify({ type: 'session-owner', sessionId }) + '\n');
-    note('log-created', { file: logFile });
-  }
-}
-
-let lastUuid = (() => {
-  if (!existsSync(logFile)) return null;
-  const lines = readFileSync(logFile, 'utf8').split('\n').filter((l) => l.trim());
+/** The uuid the conversation in these log lines goes on from. */
+function leafOf(lines) {
   for (let i = lines.length - 1; i >= 0; i--) {
     try {
       const r = JSON.parse(lines[i]);
@@ -580,7 +565,70 @@ let lastUuid = (() => {
     }
   }
   return null;
+}
+
+/** What a fork copies of the original: the records its conversation goes through, up to the point given, in the log's order. */
+const forkCopy = await (async () => {
+  if (!forkOf) return undefined;
+  const refuse = async (why, asResult) => {
+    note('fork-refused', { why });
+    if (asResult) {
+      const result = { type: 'result', subtype: 'error_during_execution', duration_ms: 0, is_error: true, num_turns: 0, stop_reason: null, session_id: sessionId, errors: [why], result_index: 0 };
+      await new Promise((r) => process.stdout.write(JSON.stringify(result) + '\n', r));
+    }
+    await new Promise((r) => process.stderr.write(`${why}\n`, r));
+    process.exit(1);
+  };
+  if (findLog()) return refuse(`Error: Session ID ${sessionId} is already in use.`, false);
+  const original = findLog(forkOf);
+  if (!original) return refuse(`No conversation found with session ID: ${forkOf}`, true);
+  const lines = readFileSync(original, 'utf8').split('\n').filter((l) => l.trim());
+  const byId = new Map();
+  for (const line of lines) {
+    try {
+      const r = JSON.parse(line);
+      if (r.uuid && !r.isSidechain) byId.set(r.uuid, r);
+    } catch {
+      // A torn line: not copied.
+    }
+  }
+  const onChain = new Set();
+  for (let id = leafOf(lines); id && !onChain.has(id); id = byId.get(id)?.parentUuid ?? byId.get(id)?.logicalParentUuid) onChain.add(id);
+  const at = flag('--resume-session-at');
+  if (at !== undefined && !onChain.has(at)) return refuse(`No message found with message.uuid of: ${at}`, true);
+  for (let id = at === undefined ? undefined : leafOf(lines); id && id !== at; id = byId.get(id)?.parentUuid ?? byId.get(id)?.logicalParentUuid) onChain.delete(id);
+  return { at, records: [...byId.values()].filter((r) => onChain.has(r.uuid)).map((r) => ({ ...r, sessionId })) };
 })();
+
+/** `--name` (Continue in New Session into Chat here, SA-353): the name a new session or a fork starts with. */
+const sessionName = (newSession || forkOf) && args.includes('--name') ? args[args.indexOf('--name') + 1] : undefined;
+
+/**
+ * A new session's log is created by its first message (ensureLog), as Claude Code creates it. Started with `--name`,
+ * its first records are the name, as a custom-title and an agent-name, as Claude Code 2.1.339 writes them in print
+ * mode (docs/dev/claude-stream-json.md section 15a). A later process resumes it with no `--name`, and writes none.
+ */
+function ensureLog() {
+  if ((newSession || forkOf) && !existsSync(logFile)) {
+    mkdirSync(path.dirname(logFile), { recursive: true });
+    if (sessionName) {
+      appendFileSync(logFile, JSON.stringify({ type: 'custom-title', customTitle: sessionName, sessionId }) + '\n');
+      appendFileSync(logFile, JSON.stringify({ type: 'agent-name', agentName: sessionName, sessionId }) + '\n');
+      note('named', { name: sessionName });
+    }
+    appendFileSync(logFile, JSON.stringify({ type: 'session-owner', sessionId }) + '\n');
+    note('log-created', { file: logFile });
+    if (forkCopy) {
+      const { at, records } = forkCopy;
+      const lines = [{ type: 'derived-from', v: 1, sessionId, sessions: [{ type: 'claude_code_session', id: forkOf, via: 'fork' }] }, ...records];
+      appendFileSync(logFile, lines.map((r) => JSON.stringify(r) + '\n').join(''));
+      lastUuid = records.at(-1)?.uuid ?? null;
+      note('forked', { original: forkOf, ...(at === undefined ? {} : { at }), records: records.length });
+    }
+  }
+}
+
+let lastUuid = existsSync(logFile) ? leafOf(readFileSync(logFile, 'utf8').split('\n').filter((l) => l.trim())) : null;
 const cwd = process.cwd();
 
 // A session whose log says "no auto mode" plays a Claude Code that does not offer auto (an older version, or an account

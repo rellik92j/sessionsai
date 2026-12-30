@@ -3,7 +3,9 @@
 //
 //   node scripts/trial-claude-fork.mjs --dir <scratch-dir> [--real] <case>...
 //
-// Cases: flags, points, compact, midturn, rewind, tasks, schedule, plan, failures, origin (run in the order given).
+// Cases: flags, points, compact, midturn, rewind, tasks, schedule, plan, failures, model, kill, origin (run in the order
+// given). `kill` drives Chat here's own code (out/, so `npm run compile` first): it kills a fork's process at one moment
+// after another, sends again, and checks that there is one fork with the message in it once.
 //
 // By default no model is reached. The CLI talks to a small server in this script (`ANTHROPIC_BASE_URL`, a made-up key),
 // and keeps its logs under <scratch-dir>/config (`CLAUDE_CONFIG_DIR`), so ~/.claude is not touched. The server answers
@@ -420,6 +422,85 @@ const cases = {
     mkdirSync(other, { recursive: true });
     const c = await fork('from another folder', a.id, [], { folder: other });
     console.log('   its log is in', logOf(c.id).split(/[\\/]/).at(-2));
+  },
+
+  async model() {
+    const settings = (model) => writeFileSync(join(cwd, '.claude/settings.json'), JSON.stringify({ model }));
+    settings('opus');
+    const a = new Chat({ model: 'sonnet' });
+    await a.turn('P1');
+    await a.end();
+    settings('haiku');
+    for (const [label, extra] of [['a resume', []], ['a fork', [FORK]]]) {
+      const c = new Chat({ resume: a.id, model: null, extra });
+      await c.turn('NEW');
+      await c.end();
+      say(`${label} with no --model`, c.init.model, '| the original', a.init.model);
+    }
+  },
+
+  async kill() {
+    const load = async (name) => (await import(new URL(`../out/${name}.js`, import.meta.url))).default;
+    const { ClaudeChat } = await load('claudeChat');
+    const { newFork, forkStart, findForkLog, readForkTail } = await load('forkStart');
+    // One original as it is, and one that was killed with a shell in the background: its fork runs a turn of its own first.
+    const originals = [];
+    for (const background of [false, true]) {
+      const a = new Chat();
+      await a.turn(`P1 ${'lorem '.repeat(60_000)}`);
+      if (background) {
+        await a.turn(`P2 ${doing({ tools: [{ name: 'Bash', input: { command: 'node wait.js 600000', run_in_background: true } }] })}`);
+        a.child.kill();
+      }
+      await a.end();
+      originals.push({ id: a.id, file: logOf(a.id), before: snapshot(a.id) });
+    }
+    const flags = ['--setting-sources', 'project', '--strict-mcp-config', '--settings', '{"disableAllHooks":true}'];
+    const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLAUDE|ANTHROPIC)/.test(k))), ANTHROPIC_BASE_URL: API, ANTHROPIC_API_KEY: 'made-up', CLAUDE_CONFIG_DIR: CONFIG };
+    const tally = {};
+    const trial = async (n, ms) => {
+      const { id, file } = originals[n % 2];
+      const text = `F${n} hello`;
+      const [draft, ids, back, starts] = [newFork(id), new Set(), [], []];
+      let child;
+      const chat = new ClaudeChat({
+        sessionId: undefined, mode: 'acceptEdits', model: 'haiku', name: 'Fork: trial', launch: () => ({ exe: 'claude', cwd }),
+        spawn: (exe, args, folder) => {
+          starts.push(args.includes(FORK) ? 'fork' : 'resume');
+          running.add((child = spawn(exe, [...args, ...flags], { cwd: folder, env, windowsHide: true })));
+          return child;
+        },
+        onChange() {}, onUnsent: (texts) => back.push(...texts), log() {}, readLog: (since) => readForkTail(draft, file, since),
+        fork: {
+          start: () => {
+            const start = forkStart(draft, (f) => findForkLog(f, file), () => ({ text: readFileSync(file, 'utf8'), working: false }));
+            ids.add(draft.id);
+            return start;
+          },
+          made: () => (findForkLog(draft.id, file)?.messages ? draft.id : undefined),
+        },
+      });
+      chat.send(text);
+      await sleep(ms);
+      child.kill();
+      while (chat.active) await sleep(20);
+      const log = findForkLog(draft.id, file);
+      const found = !log ? 'no log' : log.messages ? 'the conversation logged' : 'a log just begun';
+      const where = back.length ? 'message back in the box' : 'message in the log';
+      chat.send(back[0] ?? 'NEXT');
+      for (const end = Date.now() + 40_000; chat.status.busy && Date.now() < end; ) await sleep(30);
+      await chat.end();
+      const forks = [...ids].filter((f) => logOf(f) && records(f).some((r) => r.type === 'user'));
+      const times = forks.flatMap(records).filter((r) => r.type === 'user' && textOf(r.message).startsWith(text)).length;
+      const row = `${found}, ${where}, then ${starts.at(-1)}: ${forks.length} fork(s), the message ${times} time(s)`;
+      tally[row] = (tally[row] ?? 0) + 1;
+    };
+    // The log appears about 1.5 to 2.2 s after the start here, with four at a time.
+    const moments = Array.from({ length: 64 }, (_, i) => 1450 + i * 12);
+    await Promise.all([0, 1, 2, 3].map(async (w) => {
+      for (let i = w; i < moments.length; i += 4) await trial(i, moments[i]);
+    }));
+    say('killed at 64 moments', tally, 'originals', originals.map((o) => kept(o.id, o.before)));
   },
 
   async origin() {

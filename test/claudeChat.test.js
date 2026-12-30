@@ -39,6 +39,7 @@ const {
   isClearCommand,
   remoteControlLine,
   requestUsage,
+  resetHookEventsSupport,
   runOneShot,
   chatEnv,
   FILE_CHECKPOINT_ENV,
@@ -5189,4 +5190,288 @@ test('a command Claude Code answers itself is over at its result, also after an 
     const about = JSON.stringify([text, extra]);
     assert.deepEqual([child.users(), chat.status.stopping, unsent], [over ? [text, 'two'] : [text], over ? undefined : true, []], about);
   }
+});
+
+// ---------- a fork: one or none, and the message in one place (SA-737) ----------
+
+const { forkStart, FORK_FIRST_TURN, FORK_ORIGINAL_GONE, FORK_SAME_ID, FORK_STILL_STARTING } = require('../out/forkStart');
+
+const ORIGINAL = 'a0000000-1111-4222-8333-000000000001';
+const forkInit = (id, extra = {}) => ({ ...turnInit(), session_id: id, ...extra });
+/** Claude Code refuses to fork: an error result, no init, and exit 1 (docs/dev/claude-fork.md section 2). */
+const refusal = (why) => ({ type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0, stop_reason: null, errors: [why], startup_failure_reason: 'resume_target_not_found' });
+/** The turn that a fork of a session with unfinished background work runs before the message's. */
+const extraTurn = (id) => [
+  { type: 'system', subtype: 'task_notification', task_id: 'b1', status: 'stopped', reason: 'unfinished_at_resume' },
+  forkInit(id),
+  result({ num_turns: 0, result: '', stop_reason: null, origin: { kind: 'task-notification' } }),
+];
+
+/**
+ * A fork's chat with a made-up disk: `disk.logs` has the text of each log by id, and `disk.original` false takes the
+ * original away. As in the tab, the chat reads the fork's own log only.
+ */
+function forkChat({ now, ...overrides } = {}) {
+  const disk = { original: true, logs: new Map() };
+  const fork = { original: ORIGINAL, id: 'f0000000-1111-4222-8333-000000000001' };
+  const named = [];
+  const first = JSON.stringify({ type: 'user', message: { role: 'user', content: 'first' }, uuid: 'o-1', timestamp: '2026-01-01T00:00:00Z' });
+  const original = { text: `${first}\n`, working: false };
+  const find = (id) => (disk.logs.has(id) ? { file: id, messages: disk.logs.get(id).includes('"user"') } : undefined);
+  const made = makeChat({
+    sessionId: undefined,
+    name: 'Fork: Plan the release',
+    agent: 'planner',
+    onSessionId: (id) => named.push(id),
+    readLog: () => disk.logs.get(fork.id) ?? '',
+    fork: {
+      start: () => forkStart(fork, find, now ?? (() => ({ ...original, text: disk.original ? original.text : undefined }))),
+      made: () => (find(fork.id)?.messages ? fork.id : undefined),
+    },
+    ...overrides,
+  });
+  /** The log Claude Code writes for the fork: the copied conversation, and what is said in it. */
+  const write = (...lines) => disk.logs.set(fork.id, [first, ...lines, ''].join('\n'));
+  return { ...made, disk, fork, named, write };
+}
+/** What each process was started to do: `fork <id>`, or `resume <id>`. */
+const starts = (spawns) =>
+  spawns.map(({ args }) => {
+    const after = (flag) => args[args.indexOf(flag) + 1];
+    return args.includes('--fork-session') ? (assert.equal(after('--resume'), ORIGINAL), `fork ${after('--session-id')}`) : `resume ${after('--resume')}`;
+  });
+const sentHere = (chat) => chat.live.pieces.filter((p) => p.kind === 'user').map((p) => p.text);
+
+test('a fork starts with the original resumed into its own id and name; every later process resumes the fork alone', () => {
+  const plain = ['-p', '--resume', 'f-1', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages', '--verbose', '--replay-user-messages', '--include-hook-events', '--permission-prompt-tool', 'stdio', '--permission-mode', 'plan', '--model', 'opus', '--effort', 'low'];
+  const args = (id, fork) => chatArgs(id, 'plan', 'opus', 'planner', true, 'low', 'Fork: Plan the release', fork);
+  const original = plain.with(2, 'o-1');
+  // No --agent: the fork keeps the original's.
+  assert.deepEqual(args(undefined, { original: 'o-1', id: 'f-1' }), [...original, '--fork-session', '--session-id', 'f-1', '--name', 'Fork: Plan the release']);
+  assert.deepEqual(args(undefined, { original: 'o-1', id: 'f-1', at: 'u-9' }).slice(-2), ['--resume-session-at', 'u-9']);
+  assert.deepEqual(args('f-1', undefined), plain);
+  assert.deepEqual(args('f-1', { original: 'o-1', id: 'f-1', at: 'u-9' }), plain, 'a fork that is there is never made again');
+});
+
+test('a fork is made once: a restart, another mode and a later process resume it', async () => {
+  const { chat, spawns, fork, named, write, unsent } = forkChat();
+  assert.equal(spawns.length, 0, 'nothing runs before the first message');
+  chat.send('one');
+  await tick();
+  const { child } = spawns[0];
+  child.say(forkInit(fork.id), replayed('one', 'u-1'), result());
+  write(promptRecord('one'));
+  assert.deepEqual(named, [fork.id]);
+  chat.setMode('plan');
+  await tick();
+  chat.send('two');
+  await tick();
+  spawns[1].child.say(forkInit(fork.id), replayed('two', 'u-2'), result());
+  spawns[1].child.emit('exit', 0, null);
+  chat.send('three');
+  await tick();
+  assert.deepEqual(starts(spawns), [`fork ${fork.id}`, `resume ${fork.id}`, `resume ${fork.id}`]);
+  assert.deepEqual([named, unsent], [[fork.id], []]);
+});
+
+test('a fork that Claude Code refuses gives every message back, with the reason, and the next one forks again', async () => {
+  for (const [how, stop] of [['it is refused', false], ['Stop was pressed first', true]]) {
+    const { chat, spawns, fork, unsent, named } = forkChat();
+    chat.send('one');
+    chat.send('two');
+    await tick();
+    if (stop) {
+      chat.interrupt();
+      assert.deepEqual(unsent.splice(0), ['two']);
+      chat.send('two');
+    }
+    const { child } = spawns[0];
+    child.say(refusal('No message found with message.uuid of: x'));
+    assert.deepEqual(unsent, ['one', 'two'], `${how}: in the order sent`);
+    assert.deepEqual([sentHere(chat), chat.status.busy, named], [[], false, []], how);
+    // One sent before the process is gone waits for that, and isn't written to it.
+    chat.send('three');
+    assert.deepEqual(child.users(), ['one'], how);
+    child.emit('exit', 1, null);
+    await tick();
+    assert.deepEqual(starts(spawns), [`fork ${fork.id}`, `fork ${fork.id}`], how);
+    assert.deepEqual([spawns[1].child.users(), unsent], [['three'], ['one', 'two']], how);
+  }
+  const { chat, spawns } = forkChat();
+  chat.send('one');
+  await tick();
+  spawns[0].child.say(refusal('No conversation found with session ID: x'));
+  spawns[0].child.emit('exit', 1, null);
+  await tick();
+  assert.deepEqual(errorNotices(chat), ['The fork was not started: No conversation found with session ID: x. Your message is back in the box.'], 'and no second line about the exit');
+});
+
+test("the turn that the original's unfinished work adds first is not the message's, with or without a log to read", async () => {
+  for (const [name, overrides] of [['a log', {}], ['no log', { readLog: undefined }]]) {
+    const { chat, spawns, fork, unsent, write } = forkChat(overrides);
+    chat.send('one');
+    chat.send('two');
+    await tick();
+    const { child } = spawns[0];
+    write();
+    child.say(...extraTurn(fork.id));
+    await tick();
+    assert.deepEqual([chat.status.busy, child.users(), sentHere(chat)], [true, ['one'], ['one', 'two']], `${name}: it still waits`);
+    // The message then runs as the next turn, and the queue goes on after it.
+    const other = forkChat(overrides);
+    other.chat.send('one');
+    await tick();
+    other.write();
+    other.spawns[0].child.say(...extraTurn(other.fork.id), forkInit(other.fork.id), replayed('one', 'u-1'), result());
+    assert.equal(other.chat.status.busy, false, name);
+    // Or the process dies with the message still to run.
+    child.emit('exit', 1, null);
+    assert.deepEqual([unsent, sentHere(chat)], [['one', 'two'], []], name);
+    chat.send('one');
+    await tick();
+    assert.deepEqual(starts(spawns), [`fork ${fork.id}`, `resume ${fork.id}`], `${name}: the extra turn had made the fork`);
+  }
+});
+
+test('however a process ends before a turn has: one fork or none, and the message in the box or in the log', async () => {
+  // What had been printed, what is on the disk at the exit (nothing, a log that was just begun, the copied conversation,
+  // or that with the message), whether the message comes back, and how the next process starts.
+  const begun = JSON.stringify({ type: 'mode', mode: 'default' });
+  const rows = [
+    ['nothing', () => [], 'none', true, 'fork'],
+    ['nothing', () => [], 'begun', true, 'new id'],
+    ['nothing', () => [], 'copied', true, 'resume'],
+    ['nothing', () => [], 'with the message', false, 'resume'],
+    ['init', (id) => [forkInit(id)], 'none', true, 'fork'],
+    ['init', (id) => [forkInit(id)], 'begun', true, 'new id'],
+    ['init', (id) => [forkInit(id)], 'copied', true, 'resume'],
+    ['init', (id) => [forkInit(id)], 'with the message', false, 'resume'],
+    ['the extra turn', extraTurn, 'copied', true, 'resume'],
+    ['init and the replay', (id) => [forkInit(id), replayed('one', 'u-1')], 'with the message', false, 'resume'],
+  ];
+  for (const [printed, lines, onDisk, back, next] of rows) {
+    for (const [how, end] of Object.entries(ENDINGS)) {
+      const name = `${printed}; ${onDisk}; ${how}`;
+      const { chat, spawns, fork, disk, write, unsent, named } = forkChat();
+      const { id } = fork;
+      chat.send('one');
+      await tick();
+      const { child } = spawns[0];
+      child.say(...lines(id));
+      if (onDisk === 'begun') {
+        disk.logs.set(id, begun);
+      } else if (onDisk !== 'none') {
+        write(...(onDisk === 'copied' ? [] : [promptRecord('one')]));
+      }
+      await end(chat, child);
+      assert.deepEqual(unsent, back ? ['one'] : [], name);
+      assert.ok(!back || !sentHere(chat).length, `${name}: never in both`);
+      assert.equal(named.at(-1), next === 'resume' || printed !== 'nothing' ? id : undefined, `${name}: the tab knows the fork that is there`);
+      if (how !== 'it dies') {
+        // The tab makes a new chat after this one. Its id, if it had one, comes from the disk again.
+        assert.equal(forkStart(fork, (x) => (disk.logs.has(x) ? { file: x, messages: disk.logs.get(x).includes('"user"') } : undefined), () => ({ text: promptRecord('first'), working: false })).kind, next === 'resume' ? 'resume' : 'fork', name);
+        continue;
+      }
+      const [said] = errorNotices(chat);
+      assert.match(said, next === 'resume' ? /^Claude Code (stopped in the middle of the turn|exited) / : /^The fork was not started: Claude Code exited \(exit code 1\)\. Your message is back in the box\.$/, name);
+      chat.send('two');
+      await tick();
+      assert.deepEqual(starts(spawns), [`fork ${id}`, `${next === 'resume' ? 'resume' : 'fork'} ${fork.id}`], name);
+      assert.equal(fork.id !== id, next === 'new id', name);
+      assert.deepEqual(spawns[1].child.users(), ['two'], name);
+    }
+  }
+});
+
+test('a command that a fork never got to comes back too, as no session has it', async () => {
+  const { chat, spawns, fork, unsent } = forkChat();
+  chat.send('/review it');
+  await tick();
+  spawns[0].child.say(forkInit(fork.id));
+  spawns[0].child.emit('exit', 1, null);
+  assert.deepEqual(unsent, ['/review it']);
+});
+
+test('an id that Claude Code says is in use is a fork that is there: the next process resumes it, found or not', async () => {
+  const { chat, spawns, fork, unsent } = forkChat();
+  chat.send('one');
+  await tick();
+  spawns[0].child.stderr.emit('data', `Error: Session ID ${fork.id} is already in use.\n`);
+  spawns[0].child.emit('exit', 1, null);
+  assert.deepEqual(unsent, ['one']);
+  assert.deepEqual(errorNotices(chat), ['This fork has been started before. Your message is back in the box. Send it again to go on in the fork.']);
+  chat.send('one');
+  await tick();
+  assert.deepEqual(starts(spawns), [`fork ${fork.id}`, `resume ${fork.id}`]);
+  // It can't be resumed after all: the message comes back again, and the disk decides the next time.
+  spawns[1].child.say(refusal(`No conversation found with session ID: ${fork.id}`));
+  spawns[1].child.emit('exit', 1, null);
+  await tick();
+  assert.deepEqual(unsent, ['one', 'one']);
+  chat.send('one');
+  await tick();
+  assert.equal(starts(spawns)[2], `fork ${fork.id}`);
+});
+
+test('a turn that ended in the fork says it is there, even when its log is not found', async () => {
+  const { chat, spawns, fork, unsent } = forkChat();
+  chat.send('one');
+  await tick();
+  spawns[0].child.say(forkInit(fork.id), result({ is_error: true, result: 'API Error: Unable to connect' }));
+  assert.deepEqual(errorNotices(chat), ['API Error: Unable to connect'], 'an error after init is the turn’s own');
+  spawns[0].child.emit('exit', 1, null);
+  chat.send('two');
+  await tick();
+  assert.deepEqual([starts(spawns), unsent], [[`fork ${fork.id}`, `resume ${fork.id}`], []]);
+});
+
+test('a process that does not know the hook flag has forked nothing: it starts again with the same id and message', async () => {
+  resetHookEventsSupport();
+  const { chat, spawns, fork, unsent } = forkChat();
+  chat.send('one');
+  await tick();
+  spawns[0].child.stderr.emit('data', "error: unknown option '--include-hook-events'\n");
+  spawns[0].child.emit('exit', 1, null);
+  assert.deepEqual(starts(spawns), [`fork ${fork.id}`, `fork ${fork.id}`]);
+  assert.deepEqual([spawns[1].child.users(), unsent, spawns[1].args.includes('--include-hook-events')], [['one'], [], false]);
+  resetHookEventsSupport();
+});
+
+test('nothing starts for a fork that cannot be made, and the message comes back with the reason', async () => {
+  const running = { text: `${promptRecord('first')}\n`, working: true };
+  for (const [name, setup, why] of [
+    ['the original is gone', ({ disk }) => (disk.original = false), FORK_ORIGINAL_GONE],
+    ['its first turn is running', () => undefined, FORK_FIRST_TURN],
+    ["the original's id", ({ fork }) => (fork.id = ORIGINAL.toUpperCase()), FORK_SAME_ID],
+  ]) {
+    const made = forkChat(why === FORK_FIRST_TURN ? { now: () => running } : {});
+    setup(made);
+    made.chat.send('one');
+    await tick();
+    assert.deepEqual([made.spawns.length, made.unsent, errorNotices(made.chat), sentHere(made.chat)], [0, ['one'], [why], []], name);
+  }
+});
+
+test('a fork is not started again while the process that was starting it may still be there', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { chat, spawns, fork, unsent, write } = forkChat();
+  chat.send('one');
+  await tick();
+  const { child } = spawns[0];
+  child.exitOnEnd = false;
+  child.kill = () => (child.killed = true);
+  child.say(refusal('No conversation found with session ID: x'));
+  t.mock.timers.tick(3_000);
+  assert.ok(child.killed);
+  t.mock.timers.tick(1_000);
+  await tick();
+  chat.send('one');
+  await tick();
+  assert.deepEqual([spawns.length, unsent, errorNotices(chat)], [1, ['one', 'one'], [FORK_STILL_STARTING]]);
+  // Its exit is heard after all, and what it left decides.
+  write();
+  child.emit('exit', 1, null);
+  chat.send('one');
+  await tick();
+  assert.deepEqual(starts(spawns), [`fork ${fork.id}`, `resume ${fork.id}`]);
 });
