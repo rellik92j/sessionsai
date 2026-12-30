@@ -8,7 +8,7 @@
 // so they hold whichever other areas run beside them. Each scenario puts back what it
 // changed (grouping, filters, search box, tabs) so the next one, in this area or another, starts from the same place.
 
-import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, centreCard, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, clickMenuItem, copied, events, focusState, frameWith, logPath, openCommandPalette, projectDirName, scrolledWebviews, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
 import { asAPersonWould, clickEditor, editorHasFocus, runCommand, showsWhichIsOn, textEditor, vaultExpanded, vaultHeader } from './vault.mjs';
@@ -66,12 +66,12 @@ const TITLES = {
 /** A request's usage that wrote a 1-hour prompt cache of 120 000 tokens. */
 const WARM_USAGE = { input_tokens: 10, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 120_000, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 120_000 } };
 
-/** A Claude Code log: `steps` are { user }, { assistant: [blocks], usage? } or { results: [[toolUseId, text]] }. */
-function claudeLog(id, cwd, branch, steps, extra = []) {
+/** A Claude Code log: `steps` are { user }, { assistant: [blocks], usage? } or { results: [[toolUseId, text]] }, the last at `ended`. */
+function claudeLog(id, cwd, branch, steps, extra = [], ended = timeOf(id)) {
   const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.332', gitBranch: branch };
   const records = [...extra];
   let parent = null;
-  let t = timeOf(id) - steps.length * 1000;
+  let t = ended - steps.length * 1000;
   steps.forEach((step, i) => {
     const uuid = `${id.slice(0, 8)}-0000-4000-8000-${String(100 + i).padStart(12, '0')}`;
     const timestamp = new Date((t += 1000)).toISOString();
@@ -116,6 +116,42 @@ function writeClaude(s, id, cwd, records) {
   const file = path.join(dir, `${id}.jsonl`);
   writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
   utimesSync(file, new Date(timeOf(id)), new Date(timeOf(id)));
+}
+
+const SEARCHED_FILE = 'e2e-searched-file.ts';
+const SEARCHED_AGENT = 'ae2esearched00001';
+
+/**
+ * The logs of `sidebar-search-for-this-file`: the session's own, which starts a subagent and never names the file, or
+ * that subagent's, which edits SEARCHED_FILE in a worktree and commits it.
+ */
+function searchedLog(id, cwd, subagent) {
+  const file = path.join(cwd, '.claude', 'worktrees', 'agent-gone', SEARCHED_FILE);
+  const steps = subagent
+    ? [
+        { user: 'Change the file and commit it.' },
+        { assistant: [tool('toolu_s1', 'Edit', { file_path: file, old_string: 'a', new_string: 'b' })] },
+        { results: [['toolu_s1', 'The file has been updated.']] },
+        { assistant: [tool('toolu_s2', 'Bash', { command: 'git commit -am "Change it"', description: 'Commit' })] },
+        { results: [['toolu_s2', '[worker abc1234] Change it']] },
+        { assistant: [text('Changed and committed.')] },
+      ]
+    : [
+        { user: 'E2E sidebar search for this file' },
+        { assistant: [tool('toolu_s0', 'Agent', { description: 'Change the file', prompt: 'Change the file and commit it.' })] },
+        { results: [['toolu_s0', 'Changed and committed.']] },
+        { assistant: [text('It is done.')] },
+      ];
+  return (
+    claudeLog(id, cwd, 'main', steps, [], NOW - DAY)
+      .map((r) => {
+        if (!subagent) return JSON.stringify(r);
+        // Its requests are its own, not the main log's.
+        const message = r.message.id ? { ...r.message, id: `${r.message.id}_run` } : r.message;
+        return JSON.stringify({ ...r, message, isSidechain: true, agentId: SEARCHED_AGENT });
+      })
+      .join('\n') + '\n'
+  );
 }
 
 /** Writes the seeded sessions into the sandbox. Run by the runner once, before VS Code starts. */
@@ -557,6 +593,7 @@ const NEEDS_OPEN_GROUPS = new Set([
   'sidebar-card-details',
   'sidebar-search-words',
   'sidebar-search-filters',
+  'sidebar-search-for-this-file',
   'sidebar-search-help',
   'sidebar-search-enter',
   // The cold session's card is in beta-web.
@@ -571,6 +608,7 @@ const NEEDS_CLAUDE_ONLY = new Set([
   'sidebar-source-chips',
   'sidebar-search-words',
   'sidebar-search-filters',
+  'sidebar-search-for-this-file',
   'sidebar-search-enter',
 ]);
 
@@ -872,6 +910,70 @@ const scenarios = [
         } finally {
           await clearSearch(frame);
           await claudeOnly(frame);
+        }
+      },
+    },
+    {
+      // The scenario's own session: only its subagent changed the file and made a commit, in a worktree that is gone
+      // since (SA-772). The same file is in the open folder.
+      name: 'sidebar-search-for-this-file',
+      prompt: 'E2E sidebar search for this file',
+      log: ({ id, cwd }) => searchedLog(id, cwd, false),
+      files: ({ id, cwd }) => ({ [`${id}/subagents/agent-${SEARCHED_AGENT}.jsonl`]: searchedLog(id, cwd, true) }),
+      async run(ctx) {
+        const { page } = ctx;
+        const COMMAND = 'Search Sessions for This File';
+        const file = path.join(ctx.s.work, SEARCHED_FILE);
+        writeFileSync(file, 'export {};\n');
+        /** The command opened the sidebar with the file's name, and the list shows this session for the subagent's path. */
+        const finds = async (from) => {
+          const frame = await sidebar(ctx);
+          await waitFor(`${from} to put the file's name in the search box`, async () => (await frame.inputValue('#q')) === SEARCHED_FILE, 10_000);
+          await expectSeeds(frame, [], `the search ${from} started`);
+          const passage = await frame.locator(`${cardSel(ctx.id)} .transcript-match`).textContent({ timeout: 10_000 });
+          assert(passage.includes('worktrees') && passage.includes(SEARCHED_FILE), `the card's passage is not the subagent's file: ${passage}`);
+          await clearSearch(frame);
+        };
+        /** The file's row in the Explorer. */
+        const inExplorer = async () => {
+          const item = page.locator('.activitybar .action-item', { has: page.locator('[aria-label^="Explorer"]') }).first();
+          if (!/\bchecked\b/.test((await item.getAttribute('class')) ?? '')) await item.click();
+          const row = page.locator('.explorer-folders-view .monaco-list-row', { hasText: SEARCHED_FILE }).first();
+          await row.waitFor({ state: 'visible', timeout: 15_000 });
+          return row;
+        };
+        const pickInMenu = async (target, what) => {
+          await target.click({ button: 'right' });
+          await clickMenuItem(page.locator('.monaco-menu .action-item', { hasText: COMMAND }).first(), { what: `"${COMMAND}" in ${what}` });
+        };
+        try {
+          await pickInMenu(await inExplorer(), "the Explorer's menu");
+          await finds("the Explorer's menu");
+
+          // From the Command Palette it takes the file in the active editor.
+          await (await inExplorer()).dblclick();
+          const tab = page.locator('.tabs-container .tab', { hasText: SEARCHED_FILE }).first();
+          await tab.waitFor({ state: 'visible', timeout: 10_000 });
+          await runCommand(ctx, COMMAND);
+          await finds('the Command Palette');
+          await pickInMenu(tab, "the tab's menu");
+          await finds("the tab's menu");
+
+          // The filters, each after one that shows the opposite.
+          const frame = await sidebar(ctx);
+          const listed = async (query, want) => {
+            await frame.fill('#q', query);
+            await waitFor(`${query} to ${want ? 'find' : 'leave out'} the session`, async () => !!(await frame.$(cardSel(ctx.id))) === want, 10_000);
+          };
+          await listed('-has:edits', false);
+          await listed('has:edits', true);
+          await listed('-has:commits', false);
+          await listed('has:commits', true);
+          await listed(`-file:${SEARCHED_FILE}`, false);
+          await listed(`file:${SEARCHED_FILE}`, true);
+        } finally {
+          rmSync(file, { force: true });
+          await clearSearch(await sidebar(ctx));
         }
       },
     },
