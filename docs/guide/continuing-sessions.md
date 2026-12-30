@@ -104,6 +104,8 @@ An npm install of Claude Code on Windows puts a script, `claude.cmd`, on your PA
 
 An agent, a model or a folder path has to arrive exactly. If one has a character Windows could act on, nothing starts, and an error says which one. Through a script of the last kind, that includes a folder path with a bracket, a `,`, `;` or `=`, or with a space and one of the words `EQU`, `NEQ`, `LSS`, `LEQ`, `GTR` and `GEQ`. If it is the path of the [agent vault](agent-vault.md) server's file, the session starts without that server, and a warning says so.
 
+When `claudeSessions.claudeCommand` names the script with a VS Code variable, such as `${env:MY_CLAUDE}`, all of this holds for the file it stands for, except that an agent or a model may have a space in its name through any script, and the script's own path may have most characters. An error says so when Windows would not run that script: when its path has two `%`, or has no space but an `&`, `^`, `(`, `,`, `;` or `=`. Through npm's own script, an `&` or `^` in a path with a space doesn't work either.
+
 To see which you have, run `where.exe claude` in a terminal: the first line that ends in `.exe`, `.cmd` or `.bat` is the one that runs. To avoid all of this, set `claudeSessions.claudeCommand` to the full path of `claude.exe`. In an npm install it is `node_modules\@anthropic-ai\claude-code\bin\claude.exe`, in the folder `npm prefix -g` prints.
 
 ### When `copilot` is a script

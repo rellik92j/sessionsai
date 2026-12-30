@@ -31,7 +31,21 @@ import {
   wireAnswer,
 } from './copilotRuntime';
 import { COPILOT_DENY_FEEDBACK, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS } from './denyMessages';
-import { applyTrusted, folderTrust, sessionSetup, SessionSetup, TRUST_WAIT_MS, TrustAnswer, trustedByEnvironment, trustFolder } from './copilotTrust';
+import {
+  asksToLeave,
+  canChangeSettings,
+  readSandbox,
+  sameSandbox,
+  SANDBOX_NOT_APPLIED,
+  SANDBOX_OFF_NOTE,
+  SandboxConfig,
+  sandboxKeptNote,
+  SandboxOnBy,
+  sandboxOnNote,
+  sandboxUnknownText,
+  userSettingsFile,
+} from './copilotSandbox';
+import { applyTrusted, folderTrust, sessionSetup, SessionSetup, TRUST_WAIT_MS, TrustAnswer, trustedByEnvironment, trustFolder, userSettings } from './copilotTrust';
 import { pathKey } from './diffPaths';
 import { copilotFiles } from './proposedEdit';
 
@@ -60,7 +74,7 @@ export function copilotModeArgs(mode: CopilotMode): string[] {
 /**
  * Whether `v` can go on a command line as `--model=<v>`: letters, digits, `.`, `_` and `-`, starting with a letter or
  * digit, at most 100 characters. Copilot CLI's model ids (`gpt-6.2-sol`, `claude-sonnet-5.5`, `auto`) all fit. A turn
- * runs through cmd.exe when copilot is an npm .cmd shim, so anything else (a space, `&`, `"`, `%`, `^`) is never passed.
+ * runs through cmd.exe when copilot is a .cmd script that isn't npm's, so anything else (a space, `&`, `"`, `%`, `^`) is never passed.
  */
 export const isCopilotModel = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(v);
 
@@ -166,7 +180,7 @@ export function copilotChatArgs(sessionId: string | undefined, mode: CopilotMode
 
 /**
  * The command line of Continue in terminal for a Copilot CLI session (SA-335): `--resume <id>`, then `--model <model>`
- * when the tab has one picked. An npm .cmd shim runs the terminal's process through cmd.exe too, so a model
+ * when the tab has one picked. A .cmd script runs the terminal's process through cmd.exe too, so a model
  * isCopilotModel refuses is left out and the terminal starts on Copilot CLI's own model; none (Default) passes none.
  */
 export function copilotTerminalArgs(sessionId: string, model?: string): string[] {
@@ -454,6 +468,16 @@ export function unsafeCopilotSessionId(sessionId: string): string | undefined {
 const NO_ASKING = "Copilot CLI can't ask for approval that way: Ask me is not available, and this chat is in Read only.";
 /** What a session that stays as it was opened has of the user's and the repository's (openRuntimeSession). */
 const OWN_ONLY = 'so this chat has only your own skills and custom agents.';
+/** The permission mode in which Copilot CLI asks about each tool call, so that the permission button answers it. */
+const ASKING_MODE = 'manual';
+/** Its other modes, as its terminal names them. */
+const TERMINAL_MODES: Record<string, string> = { 'allow-all': 'Allow All', assisted: 'Assisted' };
+/** `mode` is undefined when Copilot CLI didn't say which one the session was in before it was cleared. */
+const terminalModeNote = (mode: string | undefined): string =>
+  `In the terminal, this session ${mode ? `runs with ${TERMINAL_MODES[mode] ?? 'its own'} permissions` : 'may run with permissions of its own'}. Here, the permission button decides what Copilot asks you. The terminal keeps its setting.`;
+const NOT_SWITCHED =
+  "Copilot CLI didn't switch this session to the permission button's setting, so your message wasn't sent. " +
+  'Type /permissions manual in the session in a terminal, or update Copilot CLI, then send it again.';
 const NO_ASKING_PICKED = `Each message of this chat runs in a Copilot CLI process of its own. ${NO_ASKING}`;
 
 export const COPILOT_EXECUTABLE: ExecutableSpec = {
@@ -461,8 +485,9 @@ export const COPILOT_EXECUTABLE: ExecutableSpec = {
   tool: 'GitHub Copilot CLI',
   setting: 'claudeSessions.copilotCommand',
   extraDirs: [],
-  // npm installs Copilot CLI as a .cmd shim on Windows. The chat passes it only fixed flags and the session id, and
-  // the message on stdin, so cmd.exe has nothing to rewrite; Stop kills the whole process tree.
+  // npm installs Copilot CLI as a .cmd shim on Windows. The chat starts what npm's names itself (shimProgram). Any other
+  // runs through cmd.exe: it gets only fixed flags and the session id, and the message on stdin, so cmd.exe has nothing
+  // to rewrite, and Stop kills the whole process tree.
   shims: 'shell',
 };
 
@@ -485,6 +510,10 @@ function declinedText(tool: string, mode: CopilotMode, asks: boolean): string {
   const next = mode === 'read' ? '"Allow edits" lets file edits run; "Allow all tools" lets commands run too' : '"Allow all tools" lets it run';
   return `Declined ${tool}: Copilot CLI cannot ask for approval here, and the chat's tool setting does not allow it. ${next}, from the next message.`;
 }
+
+/** What the chat says of tools whose request to leave the sandbox a mode declined. No other mode lets them. */
+const sandboxDeclinedText = (tools: string, many: boolean): string =>
+  `Declined ${tools}: ${many ? 'they' : 'it'} asked to run outside the sandbox. "Ask me" shows you such requests, from the next tool call.`;
 
 function obj(v: unknown): Record<string, unknown> | undefined {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
@@ -537,6 +566,8 @@ export class CopilotLive extends LiveChat {
   asks = false;
   /** Calls a card has declined (SA-390): the card says so, so no note explains them. */
   private readonly cardDenied = new Set<string>();
+  /** Calls the mode kept in the sandbox (noteKeptIn), whose note is not the one of other declined calls. */
+  private readonly keptIn = new Set<string>();
   /**
    * The model the last turn's replies came from, as Copilot CLI reported it: an `assistant.message`'s `model`, or the
    * one Auto chose (`session.auto_mode_resolved`). For the model picker's tooltip.
@@ -660,8 +691,8 @@ export class CopilotLive extends LiveChat {
         } else if (error?.code === 'denied' || error?.code === 'rejected' || this.cardDenied.has(p.toolUseId ?? '')) {
           p.status = 'denied';
           // A call the user denied on a card is explained there; `rejected` is only ever the user's own no.
-          if (error?.code === 'denied' && !this.cardDenied.has(p.toolUseId ?? '')) {
-            this.noteDeclined(p.name);
+          if (error?.code === 'denied' && !this.cardDenied.has(p.toolUseId ?? '') && !this.keptIn.has(p.toolUseId ?? '')) {
+            this.noteDeclined('mode', p.name);
           }
         } else {
           p.status = 'failed';
@@ -684,23 +715,35 @@ export class CopilotLive extends LiveChat {
   }
 
   /**
-   * One note for the calls declined since the last message, naming each tool once. It stays until the next message,
-   * like an error: what to pick to let the call run is worth reading after the reply has landed in the transcript.
+   * One note for the calls declined since the last message, naming each tool once, and one of its own for those that asked
+   * to leave the sandbox. It stays until the next message, like an error: what to pick to let the call run is worth
+   * reading after the reply has landed in the transcript.
    */
-  private noteDeclined(tool: string): void {
-    const note = this.declined && this.pieces.includes(this.declined.piece) ? this.declined : undefined;
-    if (note) {
-      if (!note.tools.includes(tool)) {
-        note.tools.push(tool);
-      }
-    } else {
+  private noteDeclined(why: 'mode' | 'sandbox', tool: string): void {
+    let d = this.declined[why];
+    if (!d || !this.pieces.includes(d.piece)) {
       const piece = { kind: 'notice' as const, id: this.nextId++, text: '', tone: 'info' as const };
       this.pieces.push(piece);
-      this.declined = { piece, tools: [tool] };
+      this.declined[why] = d = { piece, tools: [] };
     }
-    const d = this.declined!;
+    if (!d.tools.includes(tool)) {
+      d.tools.push(tool);
+    }
     const names = d.tools.length > 1 ? `${d.tools.slice(0, -1).join(', ')} and ${d.tools[d.tools.length - 1]}` : d.tools[0];
-    d.piece.text = declinedText(names, this.mode, this.asks);
+    d.piece.text = why === 'sandbox' ? sandboxDeclinedText(names, d.tools.length > 1) : declinedText(names, this.mode, this.asks);
+  }
+
+  /**
+   * The mode declined a request to leave the sandbox. Noted as it is answered: a shell command that is kept in ends as
+   * one that ran, so its result says nothing of it. A subagent's call has no row here to name.
+   */
+  noteKeptIn(ask: PermissionAsk & { toolCallId?: unknown }): void {
+    const callId = str(ask.toolCallId);
+    const call = callId ? this.pieces.find((p) => p.kind === 'tool' && p.toolUseId === callId) : undefined;
+    if (callId) {
+      this.keptIn.add(callId);
+    }
+    this.noteDeclined('sandbox', call?.kind === 'tool' ? call.name : str(ask.toolName)?.trim() || String(ask.kind));
   }
 
   /**
@@ -771,10 +814,10 @@ export class CopilotLive extends LiveChat {
   /** A new turn starts: its declined calls get a note of their own. */
   markSent(): void {
     super.markSent();
-    this.declined = undefined;
+    this.declined = {};
   }
 
-  private declined?: { piece: Extract<LivePiece, { kind: 'notice' }>; tools: string[] };
+  private declined: { [why in 'mode' | 'sandbox']?: { piece: Extract<LivePiece, { kind: 'notice' }>; tools: string[] } } = {};
 
   private textPiece(messageId: string) {
     const p = this.pieces.find((x) => x.kind === 'text' && x.messageId === messageId && !x.uuid);
@@ -847,13 +890,23 @@ export class CopilotLive extends LiveChat {
 
 /** What a process starting now gets besides the chat's own arguments (CopilotChatOptions.startWith). */
 export interface CopilotStart {
-  /** Arguments that go first. */
+  /** Arguments that go first, after the program's own (CopilotProgram). */
   args: string[];
   /** Variables for its environment, each in place of the one it would inherit. */
   env?: Readonly<Record<string, string>>;
 }
 
-/** One turn's process; `shell` when the executable is a Windows script shim, `env` as in CopilotStart. */
+/**
+ * Where copilot is: the program, the arguments that go before any other (the file node runs, for npm's shim), and `shell`
+ * when it is a Windows script that runs through cmd.exe.
+ */
+export interface CopilotProgram {
+  exe: string;
+  args?: string[];
+  shell?: boolean;
+}
+
+/** One turn's process; `shell` as in CopilotProgram, `env` as in CopilotStart. */
 export type CopilotSpawner = (
   exe: string,
   args: string[],
@@ -871,8 +924,8 @@ export interface CopilotChatOptions {
   sessionId?: string;
   /** A new session's first turn named the session it started, and the session took its message (SA-336). */
   onSessionId?: (sessionId: string) => void;
-  /** Where to start a turn's process: the executable, the session's folder, whether it is a shim; or why it cannot. */
-  launch: () => { exe: string; cwd?: string; shell?: boolean } | { error: string };
+  /** Where to start a turn's process: the program and the session's folder; or why it cannot. */
+  launch: () => (CopilotProgram & { cwd?: string }) | { error: string };
   mode: CopilotMode;
   /** The model each turn passes as `--model`; none leaves it to Copilot CLI. */
   model?: string;
@@ -983,6 +1036,20 @@ export const RUNTIME_CONNECT_MS = 60_000;
 export const ABORT_WAIT_MS = 3000;
 /** How long the runtime gets to exit after the chat asks it to shut down, before it is killed. */
 export const RUNTIME_CLOSE_MS = 3000;
+
+/** How long the runtime gets for each request about the session's permission mode (followModeButton). */
+export const MODE_WAIT_MS = 5000;
+/** How long it gets for each request about the sandbox (followSandbox). */
+export const SANDBOX_WAIT_MS = 5000;
+
+/** Why a message was not sent, in words for the tab as they are. */
+class NotSent extends Error {}
+
+/** The sandbox a message is to run in. `kept`: the settings say `off` or have other `rules` now, which has to wait. */
+interface WantedSandbox {
+  config: SandboxConfig;
+  kept?: 'off' | 'rules';
+}
 
 /** One runtime process (SA-395) and what the chat knows of it. */
 interface RuntimeProc {
@@ -1096,8 +1163,24 @@ export class CopilotChat implements SessionChat {
   /**
    * The session the runtime has open, and the model and effort it is set to as far as this chat knows. `trusted` is what
    * it gets in a trusted folder, until that is settled (followFolderTrust); `skillFolders` are those it has without trust.
+   * `sandbox` is the one it was given, none when that isn't sure, and `wanted` the one of the message that opened it.
    */
-  private rtSession?: { id: string; model?: string; effort?: string; trusted?: SessionSetup['trusted']; skillFolders: readonly string[] };
+  private rtSession?: {
+    id: string;
+    model?: string;
+    effort?: string;
+    trusted?: SessionSetup['trusted'];
+    skillFolders: readonly string[];
+    sandbox?: SandboxConfig;
+    wanted?: WantedSandbox;
+  };
+  /** The tab has said that the session's mode in the terminal is not the one here (followModeButton). */
+  private modeNoted = false;
+  /** The sandbox the user's settings have turned on and this chat's last message ran in, also in an earlier process. */
+  private sandbox?: SandboxConfig;
+  /** What the tab last said of the sandbox, and of a change to it that waits (followSandbox). */
+  private sandboxNoted?: SandboxOnBy;
+  private keptNoted?: WantedSandbox['kept'];
   /** Ends the wait for the user's answer about the folder, as if the question had been closed. */
   private stopAsking?: () => void;
   /** The running runtime turn's `session.send` has gone out; before that, Stop ends the turn without asking. */
@@ -1605,7 +1688,7 @@ export class CopilotChat implements SessionChat {
     const text = this.queue.shift()!;
     this.beginTurn(text);
     const lead = this.lead(!!where.shell);
-    const args = [...lead.args, ...copilotChatArgs(this.sessionId, this.mode, this.turnModel, this.turnEffort)];
+    const args = [...(where.args ?? []), ...lead.args, ...copilotChatArgs(this.sessionId, this.mode, this.turnModel, this.turnEffort)];
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
     try {
@@ -1972,7 +2055,7 @@ export class CopilotChat implements SessionChat {
       return;
     }
     const lead = this.lead(!!where.shell);
-    const args = [...lead.args, ...RUNTIME_ARGS];
+    const args = [...(where.args ?? []), ...lead.args, ...RUNTIME_ARGS];
     this.opts.log(`Starting the runtime: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
     try {
@@ -2098,14 +2181,21 @@ export class CopilotChat implements SessionChat {
 
   /**
    * One turn on the runtime: the session opened (resumed, or for a new session's tab created) if this process has not
-   * yet, the picked model and effort set if they changed, then `session.send`. The turn goes on until `session.idle`.
+   * yet, Copilot CLI asking the chat about each tool call, the sandbox as the user's settings have it, the folder's trust,
+   * the picked model and effort set if they changed, then `session.send`. The turn goes on until `session.idle`.
    */
   private async runtimeTurn(proc: RuntimeProc, text: string): Promise<void> {
     const turn = this.turns;
     const current = () => this.proc === proc && this.busy && this.turns === turn;
     try {
       const sessionId = await this.openRuntimeSession(proc);
-      await this.followFolderTrust(proc, sessionId);
+      await this.followModeButton(proc, sessionId);
+      if (current() && !this.stopping) {
+        await this.followSandbox(proc, sessionId);
+      }
+      if (current() && !this.stopping) {
+        await this.followFolderTrust(proc, sessionId);
+      }
       if (current() && !this.stopping) {
         await this.setRuntimeModel(proc, sessionId);
       }
@@ -2130,7 +2220,7 @@ export class CopilotChat implements SessionChat {
         return;
       }
       this.keepTail(message);
-      this.live.notice(`GitHub Copilot CLI: ${message}`, 'error');
+      this.live.notice(err instanceof NotSent ? message : `GitHub Copilot CLI: ${message}`, 'error');
       this.finishRuntimeTurn(true, false);
     }
   }
@@ -2139,21 +2229,29 @@ export class CopilotChat implements SessionChat {
    * The session the runtime works on. A tab's session is resumed with no model, as a turn with no --model resumes it,
    * and the model it is on (`modelState`) is the one the turn's own change replaces. A new session's tab creates one,
    * with the turn's model and effort, as a first turn with --model does (SA-336); it is bound once it takes the message.
-   * Either way it is opened with only the user's own skills and agents (sessionSetup), and followFolderTrust comes next.
+   * Either way it is opened with only the user's own skills and agents (sessionSetup), in the sandbox when the user has it
+   * on; nothing is opened when that can't be told. followModeButton comes next, then followSandbox and followFolderTrust.
    */
   private async openRuntimeSession(proc: RuntimeProc): Promise<string> {
     if (this.rtSession) {
+      // Its reading of the settings counts only for the message that opened it.
+      this.rtSession.wanted = undefined;
       this.turnSessionModel = this.rtSession.model;
       return this.rtSession.id;
     }
     const log = (line: string) => this.opts.log(`Folder trust: ${line}`);
-    const { opening, trusted } = await sessionSetup((method, params) => this.requestWithin(proc, method, params, TRUST_WAIT_MS), proc.cwd, log, this.opts.env);
-    const base = { workingDirectory: proc.cwd, permissions: { request: true }, events: { streaming: true }, ...opening };
+    const settings = await this.settingsNow(proc);
+    const wanted = await this.wantedSandbox(proc, settings);
+    const { opening, trusted } = await sessionSetup(settings, proc.cwd, log, this.opts.env);
+    // A session's sandbox is not in its log, so every open passes it. With it off, nothing is passed.
+    const sandbox = wanted.config.enabled ? { sandbox: wanted.config, sandboxSource: 'user_enabled' } : {};
+    const base = { workingDirectory: proc.cwd, permissions: { request: true, ...sandbox }, events: { streaming: true }, ...opening };
+    const set = { trusted, skillFolders: opening.skills.directories, sandbox: wanted.config, wanted };
     if (this.sessionId !== undefined) {
       const id = this.sessionId;
       const reply = obj(await proc.rt.request('session.resume', { ...base, sessionId: id }));
       const state = obj(reply?.modelState);
-      this.rtSession = { id, model: str(state?.modelId)?.trim() || undefined, effort: str(state?.reasoningEffort), trusted, skillFolders: opening.skills.directories };
+      this.rtSession = { id, model: str(state?.modelId)?.trim() || undefined, effort: str(state?.reasoningEffort), ...set };
       this.turnSessionModel = this.rtSession.model;
       return id;
     }
@@ -2177,10 +2275,143 @@ export class CopilotChat implements SessionChat {
     if (dropped) {
       this.dropEffortOnAuto(effort);
     }
-    this.rtSession = { id, model: onModel, effort: dropped ? undefined : effort, trusted, skillFolders: opening.skills.directories };
+    this.rtSession = { id, model: onModel, effort: dropped ? undefined : effort, ...set };
     this.newId ??= id;
     this.bindNew();
     return id;
+  }
+
+  /**
+   * Has Copilot CLI ask about each tool call, so that the permission button decides. A session keeps the permission mode
+   * it was given in a terminal, and a resume brings it back. It is cleared for the session as it is open here, which
+   * writes nothing to the log, so the terminal keeps it. Checked before every message, and before followFolderTrust,
+   * which can start the repository's servers and hooks. The message is sent only once the runtime says `manual`.
+   */
+  private async followModeButton(proc: RuntimeProc, sessionId: string): Promise<void> {
+    const request = async (name: string): Promise<Record<string, unknown> | undefined> => {
+      try {
+        return obj(await this.requestWithin(proc, `session.permissions.${name}`, { sessionId }, MODE_WAIT_MS));
+      } catch (err) {
+        this.opts.log(`Permission mode: ${err instanceof Error ? err.message : String(err)}`);
+        return undefined;
+      }
+    };
+    const modeNow = async () => str((await request('getMode'))?.mode);
+    const found = await modeNow();
+    if (found === ASKING_MODE || this.stopping) {
+      return;
+    }
+    await request('clearResumeEscalation');
+    const now = this.stopping ? undefined : await modeNow();
+    if (this.stopping) {
+      return;
+    }
+    this.opts.log(`Permission mode: ${found ?? 'unknown'} in the session, ${now ?? 'unknown'} once cleared.`);
+    if (now !== ASKING_MODE) {
+      throw new NotSent(NOT_SWITCHED);
+    }
+    if (!this.modeNoted) {
+      this.modeNoted = true;
+      this.live.notice(terminalModeNote(found), 'info');
+      this.opts.onChange();
+    }
+  }
+
+  /** The user's Copilot CLI settings, read again (copilotTrust.userSettings). */
+  private settingsNow(proc: RuntimeProc): Promise<unknown> {
+    return userSettings(
+      (method, params) => this.requestWithin(proc, method, params, SANDBOX_WAIT_MS),
+      (line) => this.opts.log(line),
+    );
+  }
+
+  /**
+   * The sandbox the next message is to run in, by the user's `settings`; the message isn't sent when they don't tell.
+   * Where commands in the sandbox can change the settings file (canChangeSettings), one that is on stays as it is for as
+   * long as this chat lasts, so that no command can turn it off for the next message.
+   */
+  private async wantedSandbox(proc: RuntimeProc, settings: unknown): Promise<WantedSandbox> {
+    const file = userSettingsFile(proc.cwd, this.opts.env);
+    const setting = await readSandbox(settings, file);
+    if ('unknown' in setting) {
+      throw new NotSent(sandboxUnknownText(setting.file));
+    }
+    const { config } = setting;
+    const had = this.sandbox;
+    if (had && !sameSandbox(had, config) && (await canChangeSettings(proc.cwd, file, had))) {
+      return { config: had, kept: config.enabled ? 'rules' : 'off' };
+    }
+    return { config };
+  }
+
+  /**
+   * Has the open session run in the sandbox the user's settings turn on, or in none, before every message: they are read
+   * again, and a change is passed on. When it should be on, the message is sent only once the runtime says it is. Before
+   * followFolderTrust, which can start the repository's servers and hooks. An organization can have the sandbox on
+   * whatever the user's settings say.
+   */
+  private async followSandbox(proc: RuntimeProc, sessionId: string): Promise<void> {
+    const session = this.rtSession;
+    if (!session) {
+      return;
+    }
+    const { config, kept } = session.wanted ?? (await this.wantedSandbox(proc, await this.settingsNow(proc)));
+    session.wanted = undefined;
+    const gone = () => this.stopping || this.rtSession !== session;
+    const request = async (method: string, params: unknown): Promise<Record<string, unknown> | undefined> => {
+      try {
+        return obj(await this.requestWithin(proc, method, params, SANDBOX_WAIT_MS));
+      } catch (err) {
+        this.opts.log(`Sandbox: ${err instanceof Error ? err.message : String(err)}`);
+        return undefined;
+      }
+    };
+    if (gone()) {
+      return;
+    }
+    if (!session.sandbox || !sameSandbox(session.sandbox, config)) {
+      session.sandbox = undefined;
+      this.opts.log(`Sandbox: ${config.enabled ? 'on' : 'off'} in the user's settings; passing it on.`);
+      const permissions = { sandbox: config, sandboxSource: config.enabled ? 'user_enabled' : 'user_disabled' };
+      const updated = (await request('session.options.update', { sessionId, permissions }))?.success === true;
+      session.sandbox = updated ? config : undefined;
+      if (gone()) {
+        return;
+      }
+      if (!updated) {
+        throw new NotSent(SANDBOX_NOT_APPLIED);
+      }
+    }
+    const state = obj((await request('session.sandbox.getState', { sessionId }))?.config)?.enabled;
+    const on = state === true;
+    if (gone()) {
+      return;
+    }
+    if (config.enabled && !on) {
+      // Passed on again with the next message.
+      session.sandbox = undefined;
+      throw new NotSent(SANDBOX_NOT_APPLIED);
+    }
+    this.sandbox = config.enabled ? config : undefined;
+    const byPolicy = on || (state === undefined && this.sandboxNoted === 'policy');
+    const by: SandboxOnBy | undefined = config.enabled ? 'user' : byPolicy ? 'policy' : undefined;
+    const notes: string[] = [];
+    if (by !== this.sandboxNoted) {
+      const host = by && (await request('sandbox.getHostSupport', {}));
+      if (gone()) {
+        return;
+      }
+      notes.push(by ? sandboxOnNote(by, host?.supported === false ? (str(host.reason) ?? '') : undefined) : SANDBOX_OFF_NOTE);
+      this.sandboxNoted = by;
+    }
+    if (kept && kept !== this.keptNoted) {
+      notes.push(sandboxKeptNote(kept === 'off'));
+    }
+    this.keptNoted = kept;
+    if (notes.length) {
+      notes.forEach((text) => this.live.notice(text, 'info'));
+      this.opts.onChange();
+    }
   }
 
   /**
@@ -2312,7 +2543,7 @@ export class CopilotChat implements SessionChat {
   /**
    * Answers a permission request by the mode the chat is in now (permissionAnswer). In Ask me the user answers it, on a
    * card (SA-390), unless "Allow for this session" covers it. Nobody is there to answer once the chat has ended, so it
-   * is declined then, and one that arrives while the turn is being stopped is rejected with it.
+   * is declined then. One that arrives while the turn is being stopped is rejected with it, in every mode.
    */
   private answerPermission(sessionId: string | undefined, data: Record<string, unknown> | undefined, subagent: boolean): void {
     const requestId = str(data?.requestId);
@@ -2323,13 +2554,17 @@ export class CopilotChat implements SessionChat {
     const ask = obj(data?.permissionRequest) ?? {};
     const inFolder = (p: string) => isInFolder(proc.cwd, p);
     const reply = (answer: PermissionAnswer) => this.sendAnswer(proc, sessionId, requestId, ask, answer);
+    if (this.stopping) {
+      reply({ kind: 'reject' });
+      return;
+    }
     const answer = permissionAnswer(this.mode, ask, inFolder);
     if (answer !== 'ask') {
       reply(answer);
-      return;
-    }
-    if (this.stopping) {
-      reply({ kind: 'reject' });
+      if (this.mode !== 'ask' && asksToLeave(ask)) {
+        this.live.noteKeptIn(ask);
+        this.opts.onChange();
+      }
       return;
     }
     if (this.disposed) {

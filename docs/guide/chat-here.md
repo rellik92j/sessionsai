@@ -491,6 +491,20 @@ The permission button in the message box picks what Copilot may do, and whether 
 
 Only **Ask me** shows cards. In the other three, a tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run, and Copilot carries on without it. A change applies at once, to the next tool call, even while Copilot is replying. Cards that are waiting when you pick another mode are answered by that mode.
 
+The button also decides for a session that runs with Allow All or Assisted permissions in the terminal. The tab says so once, and the terminal keeps its own setting. If Copilot CLI doesn't switch the session to the button's setting, your message isn't sent: it goes back in the box, and the tab says what to do.
+
+What you had Copilot CLI remember in the terminal counts in every mode here, **Read only** included. That is what you answered with "don't ask again … in this repo", and the paths and folders you let it use for the session. For file edits, the answer for the repo covers the session's folder and your computer's Temp folder, not files elsewhere. `/reset-allowed-tools` in the terminal clears the approvals saved for the repo.
+
+**Copilot CLI's sandbox** is on in Chat here when it's on in your Copilot CLI settings, which `/sandbox enable` in the terminal does, with the same rules. The tab says so once.
+
+- **When a change counts:** from your next message, and the tab tells you when the sandbox goes on or off. If Copilot can change your Copilot CLI settings file from inside the sandbox, as in a chat on your home folder, turning the sandbox off or changing its rules counts only once you end the chat and start it again. The tab says that too.
+- **Leaving the sandbox:** Copilot can ask to run something outside it. With **Ask me** you get a card that says so, for that one call. The other three decline it, with a note in the tab. **Allow for this session** and what you had Copilot CLI remember never cover it.
+- **Commands that go on running by themselves,** such as a dev server Copilot starts detached, can only run outside the sandbox, so they need your approval each time.
+- **MCP servers** run in the sandbox too, unless you turned that off in Copilot CLI. The [agent vault](agent-vault.md) server that SessionsAI gives a session can't start in there, so the chat has no vault tools. With `"sandboxMcpServers": false` under `sandbox` in your Copilot CLI settings it works, but then all your MCP servers run outside the sandbox.
+- **If the setting can't be read,** or Copilot CLI doesn't apply it, your message isn't sent: it goes back in the box, and the tab says what to do.
+- **If your computer can't run the sandbox,** commands fail, and the tab says why. `/sandbox disable` in the terminal turns it off.
+- **On for one terminal session only** (`--sandbox`, `/sandbox enable session`): Copilot CLI doesn't save that, so Chat here can't see it.
+
 A card shows what Copilot wants to do: the whole command, or the file with its change. It works as a [Claude Code card](#permission-cards) does:
 
 - **Allow** lets it run this once.
@@ -524,6 +538,8 @@ Which levels a model takes depends on the model, and **Auto** takes none. While 
 
 ### What it needs
 
-Chat here runs `copilot` (`copilot.exe` on Windows) from the PATH, or `claudeSessions.copilotCommand`. An npm `.cmd` shim is run through cmd.exe, which is safe here because the message is not on its command line.
+Chat here runs `copilot` (`copilot.exe` on Windows) from the PATH, or `claudeSessions.copilotCommand`. When npm installed Copilot CLI on Windows, `copilot` is a script, `copilot.cmd`: SessionsAI starts the program it names directly, here and in **Continue in terminal**. If your `terminal.integrated.env.windows` setting has a `PATH`, **Continue in terminal** runs the script instead, so that it finds the Node.js your terminals use. Any other `.cmd` or `.bat`, such as pnpm's, Volta's or one of your own, runs through cmd.exe. That is safe here because your message is not on its command line.
+
+Through a script that runs in cmd.exe, a command that Copilot runs in cmd.exe needs `.\` before the name of a script in the current folder: `.\build` rather than `build`. To avoid that, set `claudeSessions.copilotCommand` to the full path of `copilot.exe`.
 
 The same guards as for Claude Code apply: Chat here refuses while the session is open in one of SessionsAI's terminals, and asks first when something else wrote its log in the last few seconds.
