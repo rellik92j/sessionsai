@@ -1503,14 +1503,14 @@ test('a chat approves a plan into the mode picked: the picker shows it, and the 
     assert.equal(child.ended, false, 'no restart: the process switched itself');
     assert.equal(h.spawns.length, 1);
     assert.ok(!h.chat.live.pieces.some((p) => p.kind === 'notice'), mode);
-    // The mode is the process's: the next one plans again.
+    // The next process goes on in the mode the plan was approved into (SA-829).
     child.say(result());
     await tick();
     child.emit('exit', 0, null);
-    assert.equal(h.chat.status.mode, 'plan');
+    assert.equal(h.chat.status.mode, mode);
     h.chat.send('Next.');
     await tick();
-    assert.equal(modeArg(h.spawns[1]), 'plan');
+    assert.equal(modeArg(h.spawns[1]), cliMode);
   }
 });
 
@@ -2289,7 +2289,7 @@ test('the picker follows the mode Claude Code switches to: a session grant, an a
   assert.equal(cliModeName('bypassPermissions'), 'bypassPermissions');
 });
 
-test('a mode Claude Code switched to ends with its process: the next one starts in the mode the user picked', async () => {
+test('the next process starts in the newest mode, but for one an "Allow for this session" grant switched to, which ends with its process', async () => {
   const events = readStream('session-permissions.jsonl');
   const modeArg = (spawn) => spawn.args[spawn.args.indexOf('--permission-mode') + 1];
   const grantAcceptEdits = async (h) => {
@@ -2338,7 +2338,7 @@ test('a mode Claude Code switched to ends with its process: the next one starts 
   assert.equal(modeArg(c.spawns[1]), 'acceptEdits');
   assert.equal(c.chat.status.mode, 'acceptEdits');
 
-  // An approved plan leaves plan mode for the rest of its process only: the next process plans again.
+  // An approved plan leaves plan mode for the next process too (SA-829).
   const d = makeChat({ mode: 'plan' });
   d.chat.send('Plan a greeting module.');
   await tick();
@@ -2349,10 +2349,10 @@ test('a mode Claude Code switched to ends with its process: the next one starts 
   dChild.say(result());
   await tick();
   dChild.emit('exit', 0, null);
-  assert.equal(d.chat.status.mode, 'plan');
+  assert.equal(d.chat.status.mode, 'ask');
   d.chat.send('Next task.');
   await tick();
-  assert.equal(modeArg(d.spawns[1]), 'plan');
+  assert.equal(modeArg(d.spawns[1]), 'default');
 
   // Decline-prompts comes back with its declining: a card in the next process is answered at once.
   const e = makeChat({ mode: 'deny' });

@@ -41,6 +41,8 @@ test('the scan: a mode from a prompt record alone, none at all, and the mode bef
   const plan = parse(jsonl(prompt('hi', { permissionMode: 'acceptEdits' }), reply('m1'), { type: 'permission-mode', permissionMode: 'plan' }));
   assert.equal(plan.permissionMode, 'plan');
   assert.equal(plan.modeBeforePlan, 'acceptEdits');
+  // Each record that names a mode counts, so a later reading of the same log can be told from an older one (SA-829).
+  assert.deepEqual([none.modeNotes, plan.modeNotes], [undefined, 2]);
   // Plan approved: Claude Code writes the mode it goes on in.
   const approved = parse(jsonl(prompt('hi', { permissionMode: 'plan' }), reply('m1'), { type: 'permission-mode', permissionMode: 'auto' }));
   assert.equal(approved.permissionMode, 'auto');

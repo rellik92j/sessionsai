@@ -27,6 +27,11 @@ import { agentVaultStatus } from './vaultServer';
 export const PERMISSION_MODES = ['ask', 'acceptEdits', 'plan', 'auto', 'deny'] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
+/** The modes as Claude Code names them, from the one that lets the least run unasked to the one that lets the most. */
+const CLI_STRICTEST_FIRST = ['plan', 'default', 'acceptEdits', 'auto'];
+/** Whether CLI mode `a` lets less run unasked than `b`. A mode not known here is not stricter than any. */
+export const stricterMode = (a: string, b: string): boolean => CLI_STRICTEST_FIRST.includes(a) && CLI_STRICTEST_FIRST.indexOf(a) < CLI_STRICTEST_FIRST.indexOf(b);
+
 export const isPermissionMode = (v: unknown): v is PermissionMode => typeof v === 'string' && (PERMISSION_MODES as readonly string[]).includes(v);
 
 /** The --permission-mode Claude Code runs in for a mode of the picker. */
@@ -612,6 +617,9 @@ export const LOCAL_SETTINGS_FILE = '.claude/settings.local.json';
  * the project's settings.local.json ("Always allow").
  */
 export type AllowScope = 'once' | 'session' | 'project';
+
+/** The mode to pass when the picker shows `shown` and Claude Code's settings give `now` by then: never one that lets more run. */
+export const shownStartMode = (shown: string, now: string): PermissionMode => (isPermissionMode(shown) ? shown : now === 'plan' ? 'plan' : 'ask');
 
 /** The CLI modes a `setMode` grant may switch to: the ones the picker can show. */
 const GRANTABLE_MODES = new Set(['acceptEdits', 'default', 'auto']);
@@ -2751,6 +2759,10 @@ export interface ChatOptions {
    * when they name none), which the picker shows until a process's first `init` reports the one it really runs in.
    */
   settingsMode?: string;
+  /** What those settings give now, asked at each start while following them. */
+  settingsNow?: () => string;
+  /** A process that had sent its `init` is gone. */
+  onRanAndExited?: () => void;
   /**
    * When `mode` is Plan: the mode the picker showed before Plan was picked, if the tab knows it. A plan card's main
    * approve button goes back to it (SA-186); setMode keeps it up to date from then on.
@@ -3063,10 +3075,16 @@ export class ClaudeChat implements SessionChat {
   /** The mode the picker shows: the one picked, or one the running process switched itself to (followCliMode). */
   mode: PermissionMode;
   /**
-   * The mode the user picked. Every new process starts in it: a mode Claude Code switched to by itself (an "Allow for
-   * this session" grant, a plan approved) ends with the process that switched (doc section 6a).
+   * The mode the next process starts in: the newest one, whether the user picked it, a plan was approved into it, or
+   * Claude Code changed to it (SA-829). Only an "Allow for this session" grant's ends with its process (doc section 6a).
    */
-  private picked: PermissionMode;
+  private next: PermissionMode;
+  /** The CLI mode an "Allow for this session" grant switched the last process to. */
+  private grantedMode?: string;
+  /** No process has run in the mode the user picked last. */
+  pickPending = true;
+  /** The CLI modes this chat's processes were in. */
+  readonly wasIn = new Set<string>();
   /**
    * No mode was picked: every process starts with no --permission-mode, and Claude Code's settings decide (SA-86).
    * Picking a mode ends it for the rest of the chat.
@@ -3077,6 +3095,8 @@ export class ClaudeChat implements SessionChat {
    * reported it (settingsMode until one has). A new process starts back in it.
    */
   private settingsMode = 'default';
+  /** What the settings files gave when they were last asked (settingsNow). */
+  private settingsRead?: string;
   /** The process's first `init` is still to come, and the chat is following: that report is the settings' mode. */
   private settingsInitPending = false;
   /** While following: the mode the process runs in when the picker has no entry for it (`dontAsk`, say). */
@@ -3203,11 +3223,11 @@ export class ClaudeChat implements SessionChat {
     this.live.log = opts.log;
     this.following = opts.settingsMode !== undefined;
     if (opts.settingsMode !== undefined) {
-      this.settingsMode = opts.settingsMode;
+      this.settingsMode = this.settingsRead = opts.settingsMode;
     }
     const start = this.following ? this.settingsPick() : { mode: opts.mode, unlisted: undefined };
     this.mode = start.mode;
-    this.picked = start.mode;
+    this.next = start.mode;
     this.unlisted = start.unlisted;
     this.pickedModel = isChatModel(opts.model) ? opts.model : undefined;
     this.pickedEffort = isChatEffort(opts.effort) ? opts.effort : undefined;
@@ -3257,6 +3277,26 @@ export class ClaudeChat implements SessionChat {
       }
     }
     this.opts.onChange();
+  }
+
+  /** The mode the next process starts in; undefined for one of the settings' that the picker has no entry for. */
+  get nextMode(): PermissionMode | undefined {
+    return this.following && this.settingsPick().unlisted ? undefined : this.next;
+  }
+
+  /** The mode before Plan was picked (SA-186). */
+  get modeBeforePlan(): PermissionMode | undefined {
+    return this.beforePlan;
+  }
+
+  /** A process is up and has sent its `init`, so the session is in this chat's mode. */
+  get inSession(): boolean {
+    return !!this.child && this.initSeen;
+  }
+
+  /** The last process was left in the mode of an "Allow for this session" grant. */
+  get inGrantedMode(): boolean {
+    return this.grantedMode !== undefined && this.runningCliMode === this.grantedMode && cliPermissionMode(this.next) !== this.grantedMode;
   }
 
   /** The model picked (setModel, or `model` at the start), after any refusal put it back. */
@@ -3737,6 +3777,9 @@ export class ClaudeChat implements SessionChat {
     if (answered.cliMode) {
       // A plan approved into a mode: Claude Code's next mode report says whether it took it (modeReported).
       this.awaitingPlanMode = plan && answered.cliMode !== 'default' ? answered.cliMode : undefined;
+      if (!plan && answered.cliMode !== this.runningCliMode) {
+        this.grantedMode = answered.cliMode;
+      }
       this.followCliMode(answered.cliMode);
     }
     this.opts.onChange();
@@ -3786,20 +3829,27 @@ export class ClaudeChat implements SessionChat {
    * The process is now in `cliMode`, by its own doing: a `setMode` grant, a plan approved, or what a turn's `init`
    * reports. The picker follows it (doc section 6a), so it does not say Plan once the plan is approved, and so a mode
    * change that matches it does not restart the process. A change the user picked during the turn still wins: the
-   * process restarts into it after the turn. The picked mode stays as it was, so the next process starts in it
-   * (backToPicked). True when the picker's mode changed.
+   * process restarts into it after the turn. The next process starts in it too, unless a grant switched to it
+   * (backToPicked), or it is what following the settings gave (`own` false). True when the picker's mode changed.
    */
-  private followCliMode(cliMode: string): boolean {
+  private followCliMode(cliMode: string, own = true): boolean {
     if (cliMode === this.runningCliMode || !this.child) {
       return false;
     }
     this.opts.log(`Claude Code is now in ${cliMode} mode (was ${this.runningCliMode}).`);
     this.runningCliMode = cliMode;
+    this.wasIn.add(cliMode);
     if (this.restartAfterTurn) {
       this.restartAfterTurn = cliPermissionMode(this.mode) !== cliMode;
       return false;
     }
     const mode = pickerMode(cliMode, this.mode);
+    if (mode && own && cliMode !== this.grantedMode) {
+      // The session's own mode from here on, no longer the settings'.
+      this.following = false;
+      this.unlisted = undefined;
+      this.next = pickerMode(cliMode, this.next) ?? this.next;
+    }
     if (this.following) {
       // Following Claude Code's settings, the picker shows whatever mode it runs in, one it has no entry for included.
       const unlisted = mode ? undefined : cliMode;
@@ -3827,10 +3877,10 @@ export class ClaudeChat implements SessionChat {
    * take it: the chat says so, and after a refused Auto its plan cards offer no Auto (SA-186). True when the picker's
    * mode or the pieces changed.
    */
-  private modeReported(cliMode: string): boolean {
+  private modeReported(cliMode: string, own: boolean): boolean {
     const wanted = this.awaitingPlanMode;
     this.awaitingPlanMode = undefined;
-    let changed = this.followCliMode(cliMode);
+    let changed = this.followCliMode(cliMode, own);
     if (wanted && cliMode !== wanted) {
       this.opts.log(`A plan was approved into ${wanted}, but Claude Code reports ${cliMode}.`);
       if (wanted === 'auto') {
@@ -3859,14 +3909,14 @@ export class ClaudeChat implements SessionChat {
   }
 
   /**
-   * The process that followCliMode followed is gone: the picker goes back to the mode the user picked, the one the next
-   * process starts in. A grant's mode or an approved plan's never carries over to a new process.
+   * The process that followCliMode followed is gone: the picker goes back to the mode the next process starts in,
+   * which is the same one unless a grant switched it: a grant's mode never carries over to a new process.
    */
   private backToPicked(): void {
     if (this.following) {
       // A new process starts with no --permission-mode again: in the mode Claude Code's settings give.
       const back = this.settingsPick();
-      this.picked = back.mode;
+      this.next = back.mode;
       if (this.mode === back.mode && this.unlisted === back.unlisted) {
         return;
       }
@@ -3875,14 +3925,29 @@ export class ClaudeChat implements SessionChat {
       this.unlisted = back.unlisted;
       return;
     }
-    if (this.mode === this.picked) {
+    if (this.mode === this.next) {
       return;
     }
-    this.opts.log(`Back to the picked mode, ${this.picked}: the process that switched to ${this.mode} has ended.`);
-    this.mode = this.picked;
+    this.opts.log(`Back to the picked mode, ${this.next}: the process that switched to ${this.mode} has ended.`);
+    this.mode = this.next;
     if (!this.disposed) {
-      this.live.decline = this.picked === 'deny' ? DENY_MESSAGE : undefined;
+      this.live.decline = this.next === 'deny' ? DENY_MESSAGE : undefined;
     }
+  }
+
+  /**
+   * The settings the chat follows changed since the picker last showed what they give: the next process is started in
+   * what the picker shows, not in what they give now (SA-829).
+   */
+  private keepShownMode(): void {
+    const now = this.following ? this.opts.settingsNow?.() : undefined;
+    if (now === undefined || now === this.settingsRead) {
+      return;
+    }
+    this.settingsRead = now;
+    this.following = false;
+    this.mode = this.next = shownStartMode(this.unlisted ?? this.mode, now);
+    this.unlisted = undefined;
   }
 
   /**
@@ -4001,9 +4066,11 @@ export class ClaudeChat implements SessionChat {
     const wasFollowing = this.following;
     this.following = false;
     this.settingsInitPending = false;
+    this.grantedMode = undefined;
     if (mode === this.mode && !this.unlisted) {
       // Already the running process's mode, maybe by its own doing: now it is the user's pick too.
-      this.picked = mode;
+      this.next = mode;
+      this.pickPending = !this.inSession;
       if (wasFollowing) {
         this.opts.onChange();
       }
@@ -4015,7 +4082,8 @@ export class ClaudeChat implements SessionChat {
       this.beforePlan = this.mode;
     }
     this.mode = mode;
-    this.picked = mode;
+    this.next = mode;
+    this.pickPending = true;
     if (!this.disposed) {
       this.live.decline = mode === 'deny' ? DENY_MESSAGE : undefined;
       if (mode === 'deny') {
@@ -4024,6 +4092,7 @@ export class ClaudeChat implements SessionChat {
     }
     if (this.child && !this.closing) {
       const restart = cliPermissionMode(mode) !== this.runningCliMode;
+      this.pickPending = restart || !this.initSeen;
       if (this.busy) {
         this.restartAfterTurn = restart;
       } else if (restart) {
@@ -4127,6 +4196,8 @@ export class ClaudeChat implements SessionChat {
       return false;
     }
     this.backToPicked();
+    this.keepShownMode();
+    this.grantedMode = undefined;
     const exe = where.exe;
     const hookEvents = !noHookEvents.has(exe);
     const first = this.opts.startArgs?.() ?? [];
@@ -4158,6 +4229,7 @@ export class ClaudeChat implements SessionChat {
     }
     this.child = child;
     this.runningCliMode = this.following ? this.settingsMode : cliPermissionMode(this.mode);
+    this.wasIn.add(this.runningCliMode);
     this.awaitingInitMode = argPermissionMode(args);
     this.settingsInitPending = this.following && !this.awaitingInitMode;
     this.awaitingPlanMode = undefined;
@@ -4483,6 +4555,9 @@ export class ClaudeChat implements SessionChat {
     }
     // What the process switched itself to ended with it.
     this.backToPicked();
+    if (this.initSeen) {
+      this.opts.onRanAndExited?.();
+    }
     // A card still open can no longer be answered: nothing hangs on it, and it says why.
     this.live.abandonPending('Claude Code exited before it was answered.');
     if (!expected && this.hookEventsRefused && this.startWithoutHookEvents()) {
@@ -4677,6 +4752,7 @@ export class ClaudeChat implements SessionChat {
       }
       if (r.init) {
         this.initSeen = true;
+        this.pickPending &&= this.restartAfterTurn;
         this.inited.add(child);
         this.initModel = r.init.model ?? this.initModel;
         if (r.init.model && r.init.model !== this.reportedModel) {
@@ -4701,6 +4777,8 @@ export class ClaudeChat implements SessionChat {
         this.forkKnown = r.turnEnd ? this.sessionId : this.forkKnown;
       }
       const asked = r.init?.permissionMode ? this.awaitingInitMode : undefined;
+      // A process's first mode is a change of the session's only when it is stricter than the one asked for.
+      let own = asked === undefined || stricterMode(r.init?.permissionMode ?? asked, asked);
       if (r.init?.permissionMode) {
         this.awaitingInitMode = undefined;
         if (this.settingsInitPending && this.following) {
@@ -4715,12 +4793,13 @@ export class ClaudeChat implements SessionChat {
             changed = true;
           }
           this.settingsMode = r.init.permissionMode;
-          this.picked = this.settingsPick().mode;
+          this.next = this.settingsPick().mode;
+          own = false;
         }
         this.settingsInitPending = false;
       }
       const reportedMode = r.init?.permissionMode ?? r.mode;
-      if (reportedMode && this.modeReported(reportedMode)) {
+      if (reportedMode && this.modeReported(reportedMode, own)) {
         changed = true;
       }
       if (asked === 'auto' && r.init?.permissionMode && r.init.permissionMode !== asked) {

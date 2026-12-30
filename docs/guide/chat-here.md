@@ -182,7 +182,9 @@ Until you pick one, and when the session has no last mode to start on, a chat st
 
 To start every chat in one mode whatever your Claude Code settings say, for example Auto, pick it in **Permission Mode for New Chats…**, in the sidebar's `…` menu or the Command Palette. Its first choice, **Claude Code's settings**, goes back to the mode your Claude Code settings give, and shows which mode that is now and which file sets it. The mode in use is marked **current**. Your pick is saved as `claudeSessions.chatPermissionMode` in your user settings and applies to chats started afterwards; a chat already open keeps its mode. A session that has run before still starts in the mode it was last in (see [Where the pickers start](#where-the-pickers-start)), so the setting decides for new sessions and for sessions with no recorded mode. That setting's default used to be Ask me; pick **Ask me** to keep that. If Claude Code does not take a mode (Auto where your Claude Code version or account does not offer it, say), the chat tells you and the picker shows the mode Claude Code runs in.
 
-Changing between Ask me and Decline prompts takes effect at once; changing to any other mode restarts Claude Code between turns. A mode you pick holds for the rest of the chat, and for chats the tab starts afterwards.
+Changing between Ask me and Decline prompts takes effect at once; changing to any other mode restarts Claude Code between turns. The mode button always shows the mode your next message runs in.
+
+A mode you pick is kept until a chat has used it. From then on, the newest change counts, whoever made it. If Claude goes into Plan by itself, you approve a plan into Accept edits, or you change the mode in a terminal after the chat ended, the next chat starts in that mode, and so does a fork of the session. If it can't be told which change came last, the stricter mode is used. If your Claude Code settings change while the tab is open, the next chat still starts in the mode the button shows.
 
 ### Permission cards
 
@@ -209,7 +211,7 @@ Both diffs open in VS Code's text diff editor, even for a file type you have set
 
 ### Allow for this session
 
-When Claude Code offers a standing permission for the request, the card also has **Allow for this session**. It lets the call run and grants what the card lists (for example every call of a tool, or access to a folder) for as long as this chat runs, so you aren't asked again. The grant ends when you close the tab, press **End chat** or change the permission mode, and nothing is written to your settings files. A mode it switched to stays the session's last mode, though, so after **End chat** the next chat starts in it (see [Where the pickers start](#where-the-pickers-start)), without the grant's other permissions.
+When Claude Code offers a standing permission for the request, the card also has **Allow for this session**. It lets the call run and grants what the card lists (for example every call of a tool, or access to a folder) for as long as this chat runs, so you aren't asked again. The grant ends when you close the tab, press **End chat** or change the permission mode, and nothing is written to your settings files. A mode it switched to stays the session's last mode, though, so after **End chat** the next chat starts in it (see [Where the pickers start](#where-the-pickers-start)), without the grant's other permissions. If Claude Code exits by itself instead, the button goes back to the mode you were in before.
 
 ### Always allow in settings.local.json
 
@@ -225,7 +227,7 @@ In Plan mode the plan itself comes as a card. As in Claude Code's terminal, you 
 - **Approve and accept edits**: file edits in the session folder run without asking; anything else asks you.
 - **Approve and ask me**: everything that needs approval asks you first.
 
-The highlighted button is the mode the chat was in before you picked Plan, or Ask me when the chat started in Plan because your settings say so. The mode picker switches to the mode you approved into, and the card says which one it was. The switch happens in the running chat, without restarting it. The session is then last in the mode you approved into, so after **End chat** the next chat starts in that mode too, unless you pick another. If Claude Code doesn't take the mode, the picker shows the one it runs in and the chat says so.
+The highlighted button is the mode the chat was in before you picked Plan, or Ask me when the chat started in Plan because your settings say so. The mode picker switches to the mode you approved into, and the card says which one it was. The switch happens in the running chat, without restarting it. The session is then last in the mode you approved into, so the next chat starts in that mode too, unless you pick another. If Claude Code doesn't take the mode, the picker shows the one it runs in and the chat says so.
 
 **Keep planning** sends Claude back to planning, and **Keep planning with note…** tells it what to change in the plan.
 
