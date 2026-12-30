@@ -27,8 +27,6 @@
    * open; and the vault they are in, since the same key can name another item after a change of the folder setting.
    */
   const reading = { root: saved.reading?.root ?? null, role: saved.reading?.role || '', open: new Set(saved.reading?.open) };
-  /** The user's comment on its way: { author, from, saved }, `from` being the first index it can get; or null. */
-  let own = null;
   /** The History section: the host's last answer, how many changes were asked for, and whether an answer is due. */
   const past = { answer: null, problem: '', limit: saved.historyLimit || 0, loading: false };
   let state = null;
@@ -47,11 +45,18 @@
     comment: typeof saved.drafts?.comment === 'string' ? saved.drafts.comment : '',
     /** The vault the comment was started in; null while the box is empty. */
     commentRoot: saved.drafts?.commentRoot || null,
+    /**
+     * The comment on its way to the vault: { n, author, from }, its number, its author and the first index it can get;
+     * null for none. The box is locked until its answer. Saved with the text, for a tab hidden meanwhile (SA-787).
+     */
+    commentSent: saved.drafts?.commentSent || null,
   };
+  /** The user's comment to show once it is there: { author, from, saved }; or null. */
+  let own = drafts.commentSent && { author: drafts.commentSent.author, from: drafts.commentSent.from, saved: false };
   // One saved before there were two editors is Markdown.
   if (drafts.description && drafts.description.mode !== 'formatted') drafts.description.mode = 'markdown';
   /** Edits waiting for the host's answer: op -> true. */
-  const busy = {};
+  const busy = { comment: !!drafts.commentSent };
   /** The last refusal per op, shown beside its control until the next try. */
   const errors = {};
   /** A note per text editor, such as "Not saved: your draft is kept". */
@@ -1136,7 +1141,7 @@
     const author = commentAuthorNow();
     const sending = !!busy.comment;
     const html = author
-      ? `<button class="btn primary" data-editor="send-comment"${sending || !commentInput.value.trim() ? ' disabled' : ''} title="${esc(`Add the comment, signed ${author}`)}">Comment as ${esc(author)}</button><span class="hint">Ctrl+Enter sends</span>`
+      ? `<button class="btn primary" data-editor="send-comment"${sending || !commentInput.value.trim() ? ' disabled' : ''} title="${esc(`Add the comment, signed ${author}`)}">Comment as ${esc(author)}</button><span class="hint" role="status">${sending ? 'Adding the comment…' : 'Ctrl+Enter sends'}</span>`
       : `<span class="composer-problem" role="status"><i class="codicon codicon-warning"></i>${esc(state?.commentAs?.problem || 'Comment Author is not set.')} Set Agent Vault: Comment Author to sign comments.</span><button class="btn" data-action="openCommentSetting"><i class="codicon codicon-gear"></i>Open Setting</button>`;
     // Only when it changed, so a focused button is not swapped for a copy on every keystroke.
     if (composerActions.innerHTML !== html) composerActions.innerHTML = html;
@@ -1175,9 +1180,12 @@
     keepInBox(composer, commentInput);
     busy.comment = true;
     errors.comment = '';
-    own = { author: commentAuthorNow(), from: state.model.comments.length, saved: false };
+    const sent = { n: Date.now(), author: commentAuthorNow(), from: state.model.comments.length };
+    drafts.commentSent = sent;
+    own = { author: sent.author, from: sent.from, saved: false };
+    save();
     drawComposer();
-    vscode.postMessage({ type: 'addComment', body, root: drafts.commentRoot });
+    vscode.postMessage({ type: 'addComment', body, root: drafts.commentRoot, n: sent.n });
   }
 
   commentInput.addEventListener('input', () => {
@@ -1328,21 +1336,25 @@
     const sent = text ? drafts[op]?.sent : undefined;
     // The draft this save was of was given up while it ran: one open now is another.
     if (text && (!sent || sent.n !== msg.n)) return;
+    // An answer the page has had already: the host gives it again to a page that still waits for it.
+    if (op === 'comment' && drafts.commentSent?.n !== msg.n) return;
     if (sent) delete drafts[op].sent;
     busy[op] = false;
     if (op === 'comment') {
       // Added: the box empties, and the comment comes with the live update. Refused: the text stays, with the reason.
+      // The box was locked since the comment was sent, so what is in it is what was sent.
+      drafts.commentSent = null;
       if (msg.outcome === 'saved') {
         commentInput.value = '';
         drafts.comment = '';
         drafts.commentRoot = null;
         errors.comment = '';
         if (own) own.saved = true;
-        save();
       } else {
         own = null;
         if (msg.outcome === 'failed') errors.comment = msg.error || 'Not added.';
       }
+      save();
       drawComposer();
       return;
     }
@@ -1654,7 +1666,8 @@
   });
 
   render();
-  vscode.postMessage({ type: 'ready' });
+  // With a comment still on its way when the tab was hidden, the host gives its answer again once there is one.
+  vscode.postMessage({ type: 'ready', ...(drafts.commentSent ? { comment: drafts.commentSent.n } : {}) });
   // A draft kept while the tab was hidden comes back with its preview; a formatted one opens once the item is drawn.
   if (drafts.description?.mode === 'markdown') {
     descInput.value = drafts.description.text;

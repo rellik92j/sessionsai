@@ -3605,6 +3605,106 @@ function commentScenarios() {
       },
     },
     {
+      // The tab is hidden while a comment waits on the write lock (SA-787). Shown again before the save ends, the box
+      // still has the comment, locked, and it goes in once. Shown after a save that ended meanwhile, the box is empty;
+      // after one that failed, it has the text, with the reason, and takes typing.
+      name: 'vault-item-comment-saving-hidden',
+      prompt: 'E2E vault item comment saving hidden',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        await withThrowaway(ctx, 'E2E vault comment saving hidden', {}, async (first, key) => {
+          let frame = first;
+          // Read as it is: a service that opens the vault could wait for the lock.
+          const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
+          const times = (body) => readFileSync(file, 'utf8').split(body).length - 1;
+          const box = () =>
+            frame
+              .$eval('.comment-composer', (el) => ({
+                text: el.querySelector('.comment-input').value,
+                locked: el.querySelector('.comment-input').readOnly,
+                off: el.querySelector('[data-editor="send-comment"]')?.disabled,
+                says: el.querySelector('.hint')?.textContent,
+                error: el.querySelector('[data-error="comment"]')?.textContent.trim() ?? '',
+              }))
+              .catch(() => null);
+          const say = (what, check) =>
+            waitFor(what, async () => check((await box()) ?? {}), 15_000).catch(async () => {
+              throw new Error(`${what}: the box is ${JSON.stringify(await box())}`);
+            });
+          const hide = async () => {
+            await openItemFromPalette(ctx, 'DEMO-1');
+            await itemPanel(ctx, 'DEMO-1');
+          };
+          const show = async () => {
+            await tabs(ctx, key).first().click();
+            frame = await itemPanel(ctx, key);
+          };
+          const sending = (body) => say(`"${body}" to be on its way`, (b) => b.text === body && b.locked && b.off && b.says === 'Adding the comment…');
+          const send = async (body) => {
+            await frame.fill('.comment-input', body);
+            await frame.press('.comment-input', 'Control+Enter');
+            await sending(body);
+          };
+
+          let letGo = await holdVaultLock(ctx);
+          try {
+            await send('Sent, then back early');
+            await hide();
+            await show();
+            await sending('Sent, then back early');
+            await frame.focus('.comment-input');
+            await keyboard.press('Control+Enter');
+            await keyboard.type('More');
+            await settle(300);
+            await sending('Sent, then back early');
+            assert(times('Sent, then back early') === 0, 'the save did not wait for the lock');
+          } finally {
+            letGo();
+          }
+          await say('the box to empty', (b) => b.text === '' && !b.locked);
+          await frame.focus('.comment-input');
+          await keyboard.type('Typed after it');
+          await settle(1000);
+          assert((await box()).text === 'Typed after it', `after the save, the box is ${JSON.stringify(await box())}`);
+          assert(times('Sent, then back early') === 1, `the comment is there ${times('Sent, then back early')} times`);
+
+          letGo = await holdVaultLock(ctx);
+          try {
+            await send('Sent, then back late');
+            await hide();
+          } finally {
+            letGo();
+          }
+          await waitFor('the second comment on disk', () => times('Sent, then back late') === 1, 15_000);
+          await settle(1000);
+          await show();
+          await say('the box to be empty on the way back', (b) => b.text === '' && !b.locked && b.off);
+          await waitFor('the second comment in the panel', async () => (await frame.$$('.comment')).length === 2, 15_000);
+
+          // The item's file can't be read once the lock is free, so the vault refuses the comment.
+          const good = readFileSync(file, 'utf8');
+          letGo = await holdVaultLock(ctx);
+          try {
+            await send('Sent, then refused');
+            await hide();
+            writeFileSync(file, '---\nthis: [is not: valid\n---\n');
+          } finally {
+            letGo();
+          }
+          try {
+            await waitFor('the refusal', async () => (await toastText(ctx)).includes(`Could not add the comment to ${key}`), 15_000).catch(async () => {
+              throw new Error(`the toasts say: ${await toastText(ctx)}`);
+            });
+          } finally {
+            writeFileSync(file, good);
+          }
+          await show();
+          await say('the refused text to be back, with the reason', (b) => b.text === 'Sent, then refused' && !b.locked && !b.off && !!b.error);
+          assert(times('Sent, then refused') === 0, 'the refused comment is on disk');
+        });
+      },
+    },
+    {
       // SA-453's notice: a panel write that waits on another process's write lock says so after a second, the notice
       // goes when the write ends, and the edit lands. The lock is a fresh `.write-lock/` folder, removed after ~3 s.
       name: 'vault-item-write-waits-on-lock',
