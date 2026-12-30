@@ -5,13 +5,14 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { activateWithSidebar, deactivateBundle, stopStandInsAndRemove, useTmpDir, vaultFlagFixture, waitFor } = require('./helpers/activation');
-const { handShim, npm12NodeShim, npmExeShim, npmNodeShim, pnpmNodeShim } = require('./helpers/cmdShims');
+const { handShim, npm12NodeShim, npmExeShim, npmNodeShim, PACKAGE, pnpmNodeShim, quotingShims } = require('./helpers/cmdShims');
 const { resolveExecutable, CLAUDE_EXECUTABLE } = require('../out/claudeChat');
 const { COPILOT_EXECUTABLE } = require('../out/copilotChat');
 const { thisComputer } = require('../out/programs');
-const { claudeCommand, claudeShell, copilotCommand, copilotShell, NPM_PACKAGES, shimProgram, terminalCommandParts, windowsCommandLine } = require('../out/terminalCommand');
+const { actsInScriptPath, claudeCommand, claudeShell, claudeStartRefusal, copilotCommand, copilotShell, NPM_PACKAGES, shimProgram, terminalCommandParts, windowsCommandLine } = require('../out/terminalCommand');
 
 const WINDOWS = process.platform === 'win32';
 const windowsOnly = { skip: !WINDOWS && 'the programs are Windows ones' };
@@ -224,6 +225,165 @@ test("Claude Code terminals through a script run the PATH's programs", windowsOn
     await deactivateBundle();
     undoTmp();
     await stopStandInsAndRemove(f.root);
+  }
+});
+
+// ------------------------------------------------------------------ claudeCommand with a variable for its program
+
+const CLI = `${PACKAGE}\\cli.js`;
+
+/** Runs `body` with folders for scripts, a folder that has programs of its own, and a way to start what a terminal is given. */
+async function withClaudeScripts(body) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-variable-'));
+  const notes = path.join(root, 'notes');
+  const stub = `require('fs').appendFileSync(${JSON.stringify(notes)}, JSON.stringify(process.argv.slice(2)) + '\\n');`;
+  const cwd = path.join(root, 'cwd');
+  const bin = path.join(root, 'bin');
+  for (const dir of [cwd, bin]) fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(bin, 'cli.js'), stub);
+  fs.writeFileSync(path.join(bin, 'volta.cmd'), '@if "%1"=="run" node "%~dp0cli.js" %*\r\n');
+  /** A `claude.cmd` with `text` in a folder `name`, and the file an npm-shaped one names. */
+  const script = (name, text) => {
+    const dir = path.join(root, name);
+    fs.mkdirSync(path.join(dir, path.dirname(CLI)), { recursive: true });
+    fs.writeFileSync(path.join(dir, CLI), stub);
+    fs.writeFileSync(path.join(dir, 'claude.cmd'), text);
+    return path.join(dir, 'claude.cmd');
+  };
+  /** VS Code's and its terminal library's part: variables filled in to the end, and quotes only round what has a space. */
+  const start = (shell, vars) => {
+    const fill = (text) => {
+      for (let last; last !== text; ) {
+        last = text;
+        text = text.replace(/\$\{env:(\w+)\}/g, (_, name) => vars[name] ?? '').replaceAll('${config:a.b}', 'cfg');
+      }
+      return text;
+    };
+    const quoted = (text) => (text === '' || (/[ \t]/.test(text) && !/^".*"$/.test(text)) ? `"${text}"` : text);
+    const file = fill(shell.shellPath);
+    const line = typeof shell.shellArgs === 'string' ? shell.shellArgs : shell.shellArgs.map((a) => quoted(fill(a))).join(' ');
+    const options = { cwd, env: { ...process.env, ...shell.env }, encoding: 'utf8', windowsVerbatimArguments: true, windowsHide: true, timeout: 60_000 };
+    fs.rmSync(notes, { force: true });
+    const run = /\.cmd$/i.test(file) ? spawnSync(process.env.ComSpec, ['/d', '/s', '/c', `"${quoted(file)} ${line}"`], options) : spawnSync(file, [line], { ...options, argv0: `"${file}"` });
+    const ran = fs.existsSync(notes) ? fs.readFileSync(notes, 'utf8').trim() : '';
+    return ran.startsWith('[') ? JSON.parse(ran) : ran || `nothing: ${run.stdout}${run.stderr}`;
+  };
+  try {
+    await withPath([bin, path.dirname(process.execPath), SYSTEM].join(';'), () => body({ root, cwd, notes, script, start }));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+}
+
+const VOLTA = '@echo off\r\nvolta run %~n0 %*\r\n';
+
+test('Claude Code starts through a variable for its script, with the words and the agent as they are', windowsOnly, () =>
+  withClaudeScripts(({ cwd, script, start }) => {
+    ownPrograms(cwd);
+    const vars = {
+      NPM: script('npm', npmNodeShim(CLI)),
+      TWELVE: script('n p m', npm12NodeShim(CLI)),
+      PNPM: script('pnpm', pnpmNodeShim(CLI)),
+      VOLTA: script('volta', VOLTA),
+      SET: script('set', quotingShims('node', `%~dp0${CLI}`).set),
+      TO_PNPM: '${env:PNPM}',
+      TO_NPM: '${env:NPM}',
+      MODEL: 'opus',
+      TO_MODEL: '${env:MODEL}',
+      QUOTED: '"a b"',
+      SPACED: 'a b',
+      ComSpec: process.env.ComSpec,
+    };
+    const env = { ...thisComputer(), cwd, chooseCwd: () => assert.fail('no folder has to be chosen'), env: vars, folders: [] };
+    const agent = ['--agent', 'my agent'];
+    const words = {
+      '': [],
+      ' --model ${config:a.b}': ['--model', 'cfg'],
+      ' --model ${env:MODEL}': ['--model', 'opus'],
+      ' --model ${env:TO_MODEL}': ['--model', 'opus'],
+      ' --model "opus"': ['--model', 'opus'],
+      ' --add-dir "C:\\a b"': ['--add-dir', 'C:\\a b'],
+      ' --add-dir ${env:QUOTED}': ['--add-dir', 'a b'],
+      ' --add-dir ${env:SPACED}': ['--add-dir', 'a b'],
+    };
+    for (const program of ['NPM', 'TWELVE', 'PNPM', 'VOLTA', 'SET', 'TO_PNPM', 'TO_NPM']) {
+      for (const [more, want] of Object.entries(program === 'SET' ? { '': [] } : words)) {
+        const setting = `\${env:${program}}${more}`;
+        const command = claudeCommand(setting, env);
+        assert.equal(claudeStartRefusal(command, { agent: agent[1] }, 'C:\\T'), undefined, setting);
+        const got = start(claudeShell(command, agent, 'win32'), vars);
+        assert.deepEqual(program === 'VOLTA' && Array.isArray(got) ? got.slice(2) : got, [...want, ...agent], setting);
+      }
+    }
+  }));
+
+test('a script whose path came from a variable starts wherever Windows runs that very script', windowsOnly, () =>
+  withClaudeScripts(({ root, cwd, notes, script, start }) => {
+    // What runs instead: the path cut off, or changed.
+    const other = `@>>"${notes}" echo other %~nx0\r\n`;
+    for (const file of [path.join(root, 'a.cmd'), path.join(root, 'ab', 'claude.cmd'), path.join(root, 'azb', 'claude.cmd'), path.join(root, 'a z b', 'claude.cmd'), path.join(cwd, 'b', 'claude.cmd'), path.join(cwd, 'b.cmd')]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, other);
+    }
+    fs.mkdirSync(path.join(root, 'a  b', path.dirname(CLI)), { recursive: true });
+    fs.writeFileSync(path.join(root, 'a  b', CLI), `require('fs').appendFileSync(${JSON.stringify(notes)}, 'other cli.js');`);
+    process.env.SESSIONS_TEST_Z = 'z';
+    try {
+      const plain = "!$`{})[]+@#~'-_\u201c\u{1F600}";
+      const percent = '%SESSIONS_TEST_Z%';
+      const bare = [...'&^(,;=\u00a0\u0085\u180e\u2003\u3000', percent];
+      for (const [name, text, runs, stops] of [
+        ['npm', npmNodeShim(CLI), [plain, '100%', ` ${plain} `, ' 100% ', ' ( , ; = '], [...bare, ` ${percent} `, ' & b & ', ' ^ ']],
+        ['pnpm', pnpmNodeShim(CLI), [plain, '100%', ` ${plain} `, ' 100% ', ' ( , ; = ', ' ^ ', ' & b & '], [...bare, ` ${percent} `]],
+        ['Volta', VOLTA, [plain, ' & b & '], ['&', percent]],
+      ]) {
+        for (const [middle, acts] of [...runs.map((m) => [m]), ...stops.map((m) => [m, m === percent || m.includes(` ${percent}`) ? '%' : m.trim()[0] ?? m])]) {
+          const file = script(`a${middle}b`, text);
+          const vars = { X: file };
+          const what = `${name}: ${file}`;
+          assert.equal(actsInScriptPath(file, () => text), acts, what);
+          const env = { ...thisComputer(), cwd, chooseCwd: () => assert.fail('no folder has to be chosen'), env: vars, folders: [] };
+          // `${config:a.b}` keeps npm's a script.
+          const command = claudeCommand('${env:X} ${config:a.b}', env);
+          assert.equal(command.kind, 'script', what);
+          const got = start({ shellPath: '${env:X}', shellArgs: ['x', '--agent', 'my agent'] }, vars);
+          if (acts === undefined) {
+            assert.deepEqual(Array.isArray(got) && got.slice(-3), ['x', '--agent', 'my agent'], `${what}: ${got}`);
+            assert.equal(claudeStartRefusal(command, {}, 'C:\\T'), undefined, what);
+            claudeShell(command, ['--agent', 'my agent'], 'win32');
+          } else {
+            assert.match(String(got), /^other /, what);
+            assert.match(claudeStartRefusal(command, {}, 'C:\\T'), /the script's path, .* has .*, which the Windows command prompt could act on/, what);
+            assert.throws(() => claudeShell(command, [], 'win32'), /was not started/, what);
+          }
+        }
+      }
+    } finally {
+      delete process.env.SESSIONS_TEST_Z;
+    }
+  }));
+
+test('only the path itself is let by for a script that came from a variable', () => {
+  const odd = 'C:\\a 100% & $b\\claude.cmd';
+  const env = { ...computer({ [odd]: pnpmNodeShim(CLI), 'C:\\v\\claude.cmd': VOLTA, 'C:\\Windows\\cmd.exe': '' }, 'C:\\nodejs'), chooseCwd: () => assert.fail('no folder has to be chosen'), folders: [] };
+  env.env = { ODD: odd, VOLTA: 'C:\\v\\claude.cmd', ComSpec: 'C:\\Windows\\cmd.exe', NESTED: '${env:ODD}', DIR: '${env:PLACE}' };
+  const why = (setting, start = {}) => claudeStartRefusal(claudeCommand(setting, env), start, 'C:\\T');
+  assert.equal(why('${env:ODD}'), undefined);
+  assert.match(why(odd), /the script's path, .* has "%"/, 'written out');
+  assert.match(why(`\${env:ComSpec} /c C:\\100%\\claude.cmd`), /the script's path, .* has "%"/, 'written out after it');
+  // A path that isn't certain is held to what it was.
+  assert.match(why('${env:DIR}\\claude.cmd'), /the script's path, .* has "\$"/);
+  // An agent or a model may have a space, also through a script that isn't recognised, but nothing that could act there.
+  for (const setting of ['${env:ODD}', '${env:VOLTA}', '${env:ComSpec} /c claude']) {
+    assert.equal(why(setting, { agent: 'my agent', model: 'my model' }), undefined, setting);
+    assert.match(why(setting, { agent: 'a & b' }), /the agent name, "a & b", has "&"/, setting);
+    assert.throws(() => claudeShell(claudeCommand(setting, env), ['--agent', 'a & b'], 'win32'), /was not started/, setting);
+  }
+  assert.match(why('${env:VOLTA}', { agent: 'x ) else y' }), /the agent name, .* has "\)"/);
+  assert.match(why('C:\\v\\claude.cmd', { agent: 'my agent' }), /the agent name, "my agent", has a space/, 'written out');
+  // A variable inside a value is VS Code's to fill in: it may be a script, so it gets the variable.
+  for (const of of [claudeCommand, copilotCommand]) {
+    assert.deepEqual(of('${env:NESTED} --x', env), { kind: 'direct', exe: '${env:NESTED}', args: ['--x'], unsure: true });
   }
 });
 

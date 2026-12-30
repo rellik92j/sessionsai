@@ -1163,7 +1163,7 @@ the one they look from. A folder that can't be reached is passed over. How a scr
   has as `copilot.exe`, and each argument arrives whole. Tried with `@github/copilot` 1.0.129: `--version`,
   `skill list --json` and `help config` print the same as through the script.
 - **Any other `.cmd` or `.bat`**, and `cmd /c copilot` in a terminal (also as `${env:ComSpec} /c copilot`: a variable VS
-  Code fills in is filled in here first, and one whose value isn't certain gets the variable below too), runs through cmd.exe with
+  Code fills in is filled in here first, and one whose value isn't certain, or has a variable in it, gets the variable below too), runs through cmd.exe with
   `NoDefaultCurrentDirectoryInExePath=1` (`SCRIPT_ENV`), so cmd.exe looks for the programs the script names on the PATH
   only, as PowerShell does. Copilot CLI and its commands get the variable too: in cmd.exe they need `.\` before a script
   in the current folder, and an `npm run` script that names one without it fails. Claude Code terminals through another

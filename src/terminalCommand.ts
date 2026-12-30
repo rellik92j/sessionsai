@@ -102,6 +102,10 @@ export interface ClaudeCommandEnv extends ShimEnv {
  *
  * `unsure` is set for a `direct` one whose program has a variable VS Code fills in with a value that is not certain here.
  * It may be a script, so it gets SCRIPT_ENV too.
+ *
+ * `filledIn` is set for a `script` whose own path came from such a variable, with a value that is certain. It starts
+ * wherever it can: `acts` is what is in the path when Windows would run something else (actsInScriptPath). A path the
+ * setting has as it is, is held to more (unsafeInScript).
  */
 export interface ClaudeCommand {
   kind: 'direct' | 'npm' | 'script';
@@ -113,6 +117,7 @@ export interface ClaudeCommand {
   filled?: string[];
   unfilled?: { variable: string; several?: true };
   unsure?: true;
+  filledIn?: { acts?: string };
 }
 
 export const claudeCommand = (setting: string | undefined, env: ClaudeCommandEnv): ClaudeCommand => toolCommand('claude', setting, env);
@@ -127,12 +132,17 @@ function toolCommand(tool: 'claude' | 'copilot', setting: string | undefined, en
   }
   let chosen: string | undefined;
   const look: ClaudeCommandEnv = { ...env, chooseCwd: () => (chosen ??= env.chooseCwd()) };
-  // VS Code fills in variables in the program's own word too: `${env:ComSpec} /c copilot`.
-  const filled = exe.includes('${') ? fillWord(exe, env) : exe;
-  const unsure = typeof filled !== 'string';
+  // VS Code fills in variables in the program's own word too: `${env:ComSpec} /c copilot`. It goes on with a variable
+  // inside a value, which is not done here.
+  const variable = exe.includes('${');
+  const filled = variable ? fillWord(exe, env) : exe;
+  const unsure = typeof filled !== 'string' || filled.includes('${');
   const start = unsure ? exe : filled;
   const found = asTerminalFinds(start, look);
-  const program = found && !env.otherPath && shimProgram(found, env, NPM_PACKAGES[tool]);
+  // A line for the program itself is quoted here (claudeShell). Words that can't be filled in, or that have quotes of their
+  // own, would not go on it as VS Code puts them there, so after a variable the shim runs as the script it is.
+  const asWritten = tool === 'claude' && variable && !keptWhole(args, env);
+  const program = found && !env.otherPath && !asWritten && shimProgram(found, env, NPM_PACKAGES[tool]);
   const cwd = chosen === undefined ? {} : { cwd: chosen };
   if (program) {
     return { kind: 'npm', exe: program[0], args: [...program.slice(1), ...args], ...cwd, ...fillWords(args, env, program.slice(1)) };
@@ -142,7 +152,41 @@ function toolCommand(tool: 'claude' | 'copilot', setting: string | undefined, en
     return { kind: 'direct', exe, args, ...cwd, ...fillWords(args, env), ...(unsure ? { unsure } : {}) };
   }
   const known = found !== undefined && passesArgumentsOn(found, env) && startsTheTool(start, args, tool);
-  return { kind: 'script', exe: start, args, file, ...(known ? {} : { other: true }), ...cwd };
+  const acts = variable && !unsure ? actsInScriptPath(file, () => env.readText(file)) : undefined;
+  const filledIn = variable && !unsure ? { filledIn: acts === undefined ? {} : { acts } } : {};
+  return { kind: 'script', exe: start, args, file, ...(known ? {} : { other: true }), ...cwd, ...filledIn };
+}
+
+/** Whether a line quoted here has each of the setting's `words` as VS Code would give it: filled in to the end, and with no quote. */
+function keptWhole(words: readonly string[], env: ClaudeCommandEnv): boolean {
+  const { filled = words, unfilled } = fillWords(words, env);
+  return unfilled === undefined && !filled.some((w) => /"|\$\{/.test(w));
+}
+
+/**
+ * What cmd.exe acts on in a script's own path when it has no space, so no quotes: it goes on with what is before or after
+ * it. Other white space than a space counts, and so do two characters that JavaScript doesn't take for it.
+ */
+const ACTS_IN_BARE_PATH = /[&^(,;=\u0085\u180e]|(?![ \ufeff])\s/;
+
+/**
+ * What makes Windows run something else than the script `file` when it is started by that path, or undefined. Each of
+ * these was tried with npm's, pnpm's, Volta's and hand-written scripts, through VS Code's terminal library: any other
+ * character that a file's name can have starts the script.
+ * - What cmd.exe acts on in a path with no quotes round it (ACTS_IN_BARE_PATH).
+ * - Two `%` with something between them: cmd.exe fills in a variable by that name, in quotes too.
+ * - An `&` or `^` in quotes, when the script's `text` has its own path outside quotes, as npm's does
+ *   (`SET dp0=%~dp0`), or can't be read.
+ */
+export function actsInScriptPath(file: string, text: () => string | undefined): string | undefined {
+  const bare = file.includes(' ') ? undefined : ACTS_IN_BARE_PATH.exec(file)?.[0];
+  if (bare !== undefined || /%[^%]+%/.test(file)) {
+    return bare ?? '%';
+  }
+  const quoted = /[&^]/.exec(file)?.[0];
+  // `%~n0` is only the name.
+  const own = /[&^]/.test(path.win32.basename(file)) ? /%~[a-z]*0/i : /%~(?![nx]+0)[a-z]*0/i;
+  return quoted !== undefined && own.test(text()?.replace(/"[^"\r\n]*"?/g, '') ?? '%~0') ? quoted : undefined;
 }
 
 /** claudeCommand's `filled` or `unfilled` for the setting's `words`, after `lead`, which has none of its own to fill in. */
@@ -165,7 +209,7 @@ function fillWords(words: readonly string[], env: ClaudeCommandEnv, lead: readon
  * One word of the setting with its variables filled in as VS Code does it for an argument in an array on Windows (read in
  * 1.151.1), or the first one whose value is not certain here. A variable runs from `${` to the `}` that closes it, with
  * braces in pairs. When VS Code has an error for one, it leaves the whole word as it was written. A value is taken as it
- * is: a `${` in it is text.
+ * is. VS Code goes on with a `${` in it, so for the program's own word that is not certain (toolCommand).
  */
 function fillWord(word: string, env: ClaudeCommandEnv): string | Required<Pick<ClaudeCommand, 'unfilled'>> {
   let text = '';
@@ -550,7 +594,7 @@ export function copilotShell(command: ClaudeCommand, args: readonly string[]): C
 export function claudeShell(command: ClaudeCommand, args: readonly string[], platform: NodeJS.Platform = process.platform): ClaudeShell {
   // What an argument is can't be told here, and fixed text has spaces, so each is held to what a path is.
   const held = command.other && 'path';
-  const unsafe = () => scriptPaths(command).some((p) => unsafeInScript(p) !== undefined) || args.some((a) => unsafeInScript(a, held) !== undefined);
+  const unsafe = () => refusedScriptPath(command) !== undefined || args.some((a) => unsafeInScript(a, held) !== undefined);
   if (command.kind === 'script' && unsafe()) {
     throw new Error('Claude Code was not started: its command line has a character the Windows command prompt could act on.');
   }
@@ -577,9 +621,14 @@ export function pathRefusal(command: ClaudeCommand, p: string): string | undefin
   return ch === undefined ? undefined : `the folder of its file, ${path.dirname(p)}, has ${shownCharacter(ch)}, which the Windows command prompt could act on`;
 }
 
-/** The paths a script's command line starts with: the script itself, and one the setting has cmd.exe run. */
-function scriptPaths(command: ClaudeCommand): string[] {
-  return [command.file ?? command.exe, ...command.args.filter(isCmdScript)];
+/**
+ * The first path a script's command line can't start with, and what cmd.exe could act on in it: the script itself, and one
+ * the setting has cmd.exe run.
+ */
+function refusedScriptPath(command: ClaudeCommand): [path: string, acts: string] | undefined {
+  const own = command.file ?? command.exe;
+  const acts = [own, ...command.args.filter(isCmdScript)].map((p, i): [string, string | undefined] => [p, i === 0 && command.filledIn ? command.filledIn.acts : unsafeInScript(p)]);
+  return acts.find((found): found is [string, string] => found[1] !== undefined);
 }
 
 /** What cmd.exe acts on in any argument, in quotes or not: all but what one of the Copilot CLI allowlists has. */
@@ -651,7 +700,8 @@ export interface ClaudeStart {
 /**
  * Why Claude Code cannot start with `start`, or undefined when it can. Through a script a message has a file to go in, and
  * a name can lose a character, but an agent, a model or a path has to arrive as it is. A script marked `other` gets no
- * agent or model with a space, and fewer paths (actsInOtherScript). Otherwise only a line that must be
+ * agent or model with a space, and fewer paths (actsInOtherScript); after a variable (ClaudeCommand.filledIn) an agent or
+ * a model is held to what a path is, so it may have a space, as claudeShell has it. Otherwise only a line that must be
  * quoted here is refused, and only for a variable in the setting that cannot be filled in (ClaudeCommand.unfilled).
  */
 export function claudeStartRefusal(command: ClaudeCommand, start: ClaudeStart, tempDir: string): string | undefined {
@@ -661,31 +711,33 @@ export function claudeStartRefusal(command: ClaudeCommand, start: ClaudeStart, t
     return quoteHere && command.unfilled !== undefined ? unfilledRefusal(command.unfilled) : undefined;
   }
   const file = command.file ?? command.exe;
-  const parts: Array<[string, string | undefined, ('word' | 'path')?]> = [
-    ...scriptPaths(command).map((p): [string, string] => ["the script's path", p]),
-    ['the agent name', start.agent, 'word'],
-    ['the model name', start.model, 'word'],
-    ['the effort level', start.effort, 'word'],
+  const word = command.filledIn ? 'path' : 'word';
+  const ownPath = refusedScriptPath(command);
+  const parts: Array<[string, string | undefined, 'word' | 'path']> = [
+    ['the agent name', start.agent, word],
+    ['the model name', start.model, word],
+    ['the effort level', start.effort, word],
     ["the path of SessionsAI's storage folder", start.settingsDir, 'path'],
     ['the path of the temporary folder', start.messageFile ? tempDir : undefined, 'path'],
   ];
+  const refused = (what: string, value: string, why: string) =>
+    `Claude Code was not started. It runs through a script here (${file}), and ${what}, "${value}", has ${why} ` +
+    'To start it, set claudeSessions.claudeCommand to the full path of claude.exe.';
+  const acts = (ch: string) => `${shownCharacter(ch)}, which the Windows command prompt could act on.`;
+  if (ownPath) {
+    return refused("the script's path", ownPath[0], acts(ownPath[1]));
+  }
   for (const [what, value, held] of parts) {
     if (value === undefined) {
       continue;
     }
     const ch = unsafeInScript(value);
-    const inOther = ch === undefined && command.other && held ? unsafeInScript(value, held) : undefined;
-    const why =
-      ch !== undefined
-        ? `${shownCharacter(ch)}, which the Windows command prompt could act on.`
-        : inOther !== undefined
-          ? `${shownCharacter(inOther)}. SessionsAI doesn't recognise this script, and part of that could run as a command in it.`
-          : undefined;
-    if (why) {
-      return (
-        `Claude Code was not started. It runs through a script here (${file}), and ${what}, "${value}", has ${why} ` +
-        'To start it, set claudeSessions.claudeCommand to the full path of claude.exe.'
-      );
+    if (ch !== undefined) {
+      return refused(what, value, acts(ch));
+    }
+    const inOther = command.other && unsafeInScript(value, held);
+    if (inOther !== undefined) {
+      return refused(what, value, `${shownCharacter(inOther)}. SessionsAI doesn't recognise this script, and part of that could run as a command in it.`);
     }
   }
   return undefined;
