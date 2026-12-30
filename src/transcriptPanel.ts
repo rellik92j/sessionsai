@@ -89,7 +89,7 @@ import {
 } from './copilotChat';
 import { COPILOT_MODELS_MAX_BYTES, COPILOT_MODELS_TIMEOUT_MS, CopilotModelCatalog, type CopilotModelList } from './copilotModels';
 import { shortModelName } from './modelNames';
-import { killTurnTree, turnSpawnOptions } from './copilotProcess';
+import { killedWithTree, killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { CommandsProber } from './commandProbe';
 import { AppliedDefaults, DefaultsProber, ManagedSettings } from './defaultsProbe';
 import { lastUsedEffort, lastUsedMode, lastUsedModel } from './lastUsed';
@@ -183,9 +183,9 @@ import {
   sourceOf,
 } from './sources';
 import { UsageSummary } from './usage';
-import { autoCheckDue, shortReason, USAGE_AUTO_LOOK_MS, UsageChecker, UsageCheckResult } from './usageCheck';
+import { autoCheckDue, shortReason, spawnUsageCheck, USAGE_AUTO_LOOK_MS, UsageChecker, UsageCheckResult } from './usageCheck';
 import { usageFresh } from './workerUsageGate';
-import { Billing, BillingInfo, normalizeBilling, sameBilling, StoredBilling } from './loginBilling';
+import { Billing, BillingInfo, learnedBilling, noKeyOverrides, normalizeBilling, sameBilling, StoredBilling } from './loginBilling';
 import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } from './usageLimits';
 import { spendLimit, SpendView, spendView } from './apiSpend';
 import { openTextDiff } from './textDiff';
@@ -1292,7 +1292,7 @@ export class TranscriptPanels {
   /** The slash commands a chat in this window last saw Claude Code list, by folder (commandsFolder). */
   private readonly slashCommands = new Map<string, ReportedCommands>();
   /** "Check now" on the Plan usage line: one short CLI process at a time, started by a click or by autoCheckLimits. */
-  private readonly usageChecker = new UsageChecker({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
+  private readonly usageChecker = new UsageChecker({ launch: usageCheckLaunch, spawn: spawnCheck, log: (line) => logChat(line) });
   /** The `/` menu's probe: one short CLI process per folder at a time, asked `initialize` (SA-187, SA-193). */
   private readonly commandsProber = new CommandsProber({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
   /**
@@ -2085,21 +2085,22 @@ export class TranscriptPanels {
   /**
    * A check, a chat's get_usage or figures read told how the login is billed: kept and stored with the time it was
    * learned (which a check by itself counts from), and the spend line follows when it changed. So does a plan's extra
-   * usage on the Plan usage line, when it was there before or is now.
+   * usage on the Plan usage line, when it was there before or is now. `fromChat`: a chat's get_usage said it.
    */
-  private gotBilling(info: BillingInfo): void {
+  private gotBilling(info: BillingInfo, fromChat = false): void {
     const before = this.currentBillingRecord();
     const changed = !sameBilling(before, info);
-    this.billing = { ...info, at: Date.now() };
+    this.billing = learnedBilling(before, info, Date.now(), fromChat);
     try {
       this.hooks.billing?.save(this.billing);
     } catch {
       // Not stored: this window still knows.
     }
+    // Also when it is the same: a figure read again in a new month is that month's (SA-775).
+    this.refreshSpend();
     if (!changed) {
       return;
     }
-    this.refreshSpend();
     const extra = (b: BillingInfo | undefined) => b?.billing === 'plan' && !!b.reported;
     if (extra(before) || extra(info)) {
       this.postLimits({ type: 'limits', limits: this.currentLimitsView() ?? null });
@@ -2110,10 +2111,10 @@ export class TranscriptPanels {
    * A check or a chat's get_usage found a login that plainly uses no API key (a setup-token subscription,
    * noApiKeyInUse): the login is a plan, here and in storage, even when nothing was known before. So the line is the
    * plan line, even with a spend limit set, until a later check finds API or usage billing. A `plan` already known is
-   * left as it is.
+   * left as it is, and so is an API billing only a chat has found, unless `sure` (noKeyOverrides).
    */
-  private gotNoApiKey(): void {
-    if (this.currentBilling() !== 'plan') {
+  private gotNoApiKey(sure = false): void {
+    if (noKeyOverrides(this.currentBillingRecord(), sure)) {
       this.gotBilling({ billing: 'plan' });
     }
   }
@@ -2318,7 +2319,7 @@ export class TranscriptPanels {
       this.gotBilling(r.billing);
     } else if (r.noApiKey) {
       // A subscription with no figures to give (a setup-token): a plan, whatever was learned or set before.
-      this.gotNoApiKey();
+      this.gotNoApiKey(r.otherLogin);
     }
     // A long reason (a stderr line, a path) is cut to fit the line; the output channel has the whole of it. A check
     // that started by itself fails quietly: the reason is only in the output channel.
@@ -3926,8 +3927,8 @@ export class TranscriptPanels {
                   ? tab.draft.fork && readForkTail(tab.draft.fork.fork, tab.draft.fork.from.filePath, since)
                   : readLogTail(tab.session.filePath, since),
               onLimits: (limits) => this.gotLimits(limits),
-              onBilling: (billing) => this.gotBilling(billing),
-              onNoApiKey: () => this.gotNoApiKey(),
+              onBilling: (billing) => this.gotBilling(billing, true),
+              onNoApiKey: () => this.gotNoApiKey(true),
               onCommands: (commands) => this.gotCommands(tab, commands),
             });
       made = tab.chat;
@@ -6094,6 +6095,11 @@ function usageCheckLaunch(): { exe: string } | { error: string } {
   return 'error' in found ? found : { exe: found.exe };
 }
 
+/** Starts Check now's process: as spawnChat does, but killed with everything it started (spawnUsageCheck). */
+function spawnCheck(exe: string, args: string[], cwd: string | undefined): ChatChild {
+  return exe === e2eEnv(STAND_IN_ENV) ? spawnChat(exe, args, cwd) : spawnUsageCheck(exe, args, cwd && launchFolder(cwd));
+}
+
 function resolveEnv() {
   return { ...thisComputer(), home: os.homedir() };
 }
@@ -6149,18 +6155,7 @@ function spawnCopilot(exe: string, args: string[], cwd: string | undefined, shel
     standIn && exe === standIn
       ? spawn(process.execPath, [standIn, ...args], turnSpawnOptions({ cwd, shell: false, windowsHide: true, stdio: 'pipe', env: { ...(env ?? process.env), ELECTRON_RUN_AS_NODE: '1' } }))
       : spawn(shell ? `"${exe}"` : exe, args, turnSpawnOptions({ cwd, shell, windowsHide: true, stdio: 'pipe', ...(env ? { env } : {}) }));
-  const kill = () => killTurnTree(child);
-  return {
-    stdin: child.stdin,
-    stdout: child.stdout,
-    stderr: child.stderr,
-    get pid() {
-      return child.pid;
-    },
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    on: (event: string, f: (...a: any[]) => void) => child.on(event, f),
-    kill,
-  } as ChatChild;
+  return killedWithTree(child) as ChatChild;
 }
 
 /**

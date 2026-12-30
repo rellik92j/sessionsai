@@ -2,7 +2,8 @@ import { execFile } from 'child_process';
 import { existsSync } from 'fs';
 import * as vscode from 'vscode';
 import { e2eEnv } from './e2eEnv';
-import { asAsked, programPath } from './programs';
+import { asAsked, programPath, runGit } from './programs';
+import { vaultGitEnv } from './vaultGitEnv';
 import { AgentVaultHost } from './vaultHost';
 import { realFolder } from './vaultServer';
 import {
@@ -49,10 +50,26 @@ export interface WorkerWorktreesWiring {
   record(event: Record<string, unknown>): void;
 }
 
-/** The GitHub CLI with `args`, with no shell; rejects when it can't be run, fails or takes too long. */
+/**
+ * git for the workers' worktrees, with no shell. Only `cwd` decides which repository it works on, never a variable VS Code
+ * was started with (SA-788). `timeout` 0 is none, for a removal.
+ */
+export function workerGit(args: string[], cwd: string, timeout = 30_000): Promise<string> {
+  return new Promise((resolve, reject) =>
+    runGit(args, { cwd, timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: vaultGitEnv(process.env) }, (err, stdout, stderr) =>
+      // git missing or not runnable (ENOENT, EACCES) is told apart from git refusing the folder (SA-438).
+      err
+        ? reject(Object.assign(new Error(String(stderr || err.message).trim()), typeof err.code === 'string' ? { notRun: true, code: err.code } : {}))
+        : resolve(stdout),
+    ),
+  );
+}
+
+/** The GitHub CLI with `args`, with no shell; rejects when it can't be run, fails or takes too long. It finds its repository through git, so `cwd` decides that too. */
 export function gh(args: string[], cwd: string): Promise<string> {
   const standIn = e2eEnv(GH_STAND_IN_ENV);
-  const [exe, argv, env] = standIn ? [process.execPath, [standIn, ...args], { ...process.env, ELECTRON_RUN_AS_NODE: '1' }] : [programPath('gh'), args, process.env];
+  const own = vaultGitEnv(process.env);
+  const [exe, argv, env] = standIn ? [process.execPath, [standIn, ...args], { ...own, ELECTRON_RUN_AS_NODE: '1' }] : [programPath('gh'), args, own];
   return new Promise((resolve, reject) =>
     execFile(exe, argv, { cwd, env, timeout: GH_TIMEOUT_MS, windowsHide: true }, (err, stdout, stderr) => {
       if (err) {

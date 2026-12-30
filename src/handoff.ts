@@ -21,7 +21,7 @@ import {
   TurnOwners,
 } from './sessionParser';
 import { SessionSource, SOURCES, sourceOf } from './sources';
-import { changedFilesOf, fileAccess, fileKey, filePathOf, skillCallLoaded, SkillCalls } from './tools';
+import { changedFilesOf, FileCalls, fileKey, isShellTool, readFileOf, shellCommandOf, skillCallLoaded, SkillCalls, withoutHeredocs } from './tools';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -51,8 +51,6 @@ export interface HandoffFacts {
    */
   handoffNotes?: string[];
 }
-
-const MODIFY_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 
 /** A final message shorter than this ("Now tests.") is probably an interrupted turn, so the whole turn is used. */
 const MIN_FINAL_REPLY = 200;
@@ -84,8 +82,15 @@ function isPublishTool(name: string, input: any): boolean {
   return /create|publish|write|update|batch|upload|page|doc/i.test(action) && !/read|get|list|search|query|fetch|guide/i.test(action);
 }
 
-/** A path argument, optionally quoted. */
-const ARG = `(["']?)([^\\s"'|;&<>]+)`;
+/**
+ * A path argument: in quotes, where it may hold spaces, or bare. Three groups, of which one matches. No `<`, `>` or `|`
+ * in quotes either: after a `>` that ends quoted text (`echo "<draft>" > a.md && echo "ok"`), the quote is a closing one,
+ * and what follows it is no path. Nor does a quoted path start with a space or with what ends a command.
+ */
+const ARG = `(?:"(?![\\s;&)])([^"\\n<>|]+)"|'(?![\\s;&)])([^'\\n<>|]+)'|([^\\s"'|;&<>]+))`;
+
+/** The `n`th ARG (from 0) of a match whose pattern holds nothing else in groups. */
+const arg = (m: RegExpExecArray | null, n = 0) => m?.slice(1 + n * 3, 4 + n * 3).find((v) => v !== undefined);
 
 /**
  * Files a shell command writes: redirections ("cat > notes.md <<EOF"), tee, Out-File / Set-Content / Add-Content, and
@@ -93,9 +98,7 @@ const ARG = `(["']?)([^\\s"'|;&<>]+)`;
  */
 export function shellWrites(command: string, cwd?: string): string[] {
   // A heredoc's or here-string's body is text, not commands: "=> x" or "a > b" in a script being written is no write.
-  command = command
-    .replace(/<<-?\s*(["']?)(\w+)\1([^\n]*)\n[\s\S]*?(?:\n\s*\2\s*(?=\n|$)|$)/g, '<<$2$3')
-    .replace(/@(["'])\r?\n[\s\S]*?(?:\r?\n\1@|$)/g, '@$1$1@');
+  command = withoutHeredocs(command);
   const found: string[] = [];
   const add = (target: string | undefined, source?: string) => {
     if (!target || target.startsWith('-') || /[$`%]/.test(target) || /^(?:\/dev\/null|nul|&\d)$/i.test(target)) {
@@ -118,16 +121,21 @@ export function shellWrites(command: string, cwd?: string): string[] {
       f(m);
     }
   };
-  each(new RegExp(`(?<![0-9&>=-])>>?\\s*${ARG}\\1`, 'g'), (m) => add(m[2]));
-  each(new RegExp(`\\btee\\s+(?:-a\\s+)?${ARG}\\1`, 'g'), (m) => add(m[2]));
+  each(new RegExp(`(?<![0-9&>=-])>>?\\s*${ARG}`, 'g'), (m) => add(arg(m)));
+  each(new RegExp(`\\btee\\s+(?:-a\\s+)?${ARG}`, 'g'), (m) => add(arg(m)));
   each(/\b(?:Out-File|Set-Content|Add-Content)\b([^|;\n]*)/gi, (m) => {
-    const named = new RegExp(`-(?:FilePath|LiteralPath|Path)\\s+${ARG}\\1`, 'i').exec(m[1]);
-    add(named?.[2] ?? new RegExp(`^\\s+${ARG}\\1`).exec(m[1])?.[2]);
+    const named = new RegExp(`-(?:FilePath|LiteralPath|Path)\\s+${ARG}`, 'i').exec(m[1]);
+    add(arg(named ?? new RegExp(`^\\s+${ARG}`).exec(m[1])));
   });
-  each(new RegExp(`\\b(?:cp|mv|copy|move|Copy-Item|Move-Item)\\s+(?:-\\S+\\s+)*${ARG}\\1\\s+${ARG}\\3`, 'gi'), (m) => add(m[4], m[2]));
-  each(new RegExp(`\\b(?:Copy-Item|Move-Item)\\b[^|;\\n]*?-Path\\s+${ARG}\\1[^|;\\n]*?-Destination\\s+${ARG}\\3`, 'gi'), (m) =>
-    add(m[4], m[2]),
-  );
+  each(new RegExp(`\\b(?:cp|mv|copy|move|Copy-Item|Move-Item)\\s+(?:-\\S+\\s+){0,20}${ARG}\\s+${ARG}`, 'gi'), (m) => add(arg(m, 1), arg(m)));
+  // One command's arguments at a time, so that a long line of them isn't searched to its end from each.
+  each(/\b(?:Copy-Item|Move-Item)\b((?:(?!\b(?:Copy|Move)-Item\b)[^|;\n])*)/gi, (m) => {
+    const source = new RegExp(`-Path\\s+${ARG}`, 'i').exec(m[1]);
+    const target = source && new RegExp(`-Destination\\s+${ARG}`, 'i').exec(m[1].slice(source.index + source[0].length));
+    if (target) {
+      add(arg(target), arg(source));
+    }
+  });
   return [...new Set(found)];
 }
 
@@ -139,11 +147,12 @@ function firstUrl(text: string): string | undefined {
 /**
  * Follows a handoff the user asked for. A turn whose prompt asks for one, or that loads a handoff skill, is a handoff
  * turn: the notes files it writes and the pages it publishes are the handoff. Later copies (the same file name) count
- * too wherever they go, since a handoff is often saved in more than one place.
+ * too wherever they go, since a handoff is often saved in more than one place. A write that failed or was refused is no
+ * handoff; that is known only from its result, so what was written is sorted out at the end.
  */
 class HandoffTracker {
-  private readonly notes = new Set<string>();
-  private readonly names = new Set<string>();
+  private readonly written: { note: string; asked: boolean; page?: true; call?: string }[] = [];
+  private readonly failed = new Set<string>();
   active = false;
 
   prompt(text: string) {
@@ -154,30 +163,36 @@ class HandoffTracker {
     this.active ||= HANDOFF_SKILL.test(name);
   }
 
-  file(file: string) {
-    if (!isNotesFile(file) || /[\\/]tool-results[\\/]/i.test(file)) {
-      return;
+  /** A file written by the tool call with the id `call`. */
+  file(file: string, call?: string) {
+    if (isNotesFile(file) && !/[\\/]tool-results[\\/]/i.test(file)) {
+      this.written.push({ note: file, asked: this.active, call });
     }
-    const name = path.basename(file).toLowerCase();
-    if (this.active || this.names.has(name)) {
-      this.names.add(name);
-      this.add(file);
-    }
+  }
+
+  /** The tool call with this id did not write its file. */
+  fail(call: string) {
+    this.failed.add(call);
   }
 
   url(url: string | undefined) {
     if (url && this.active) {
-      this.add(url);
+      this.written.push({ note: url, asked: true, page: true });
     }
   }
 
-  private add(note: string) {
-    this.notes.delete(note);
-    this.notes.add(note);
-  }
-
   get list(): string[] {
-    return [...this.notes];
+    const notes = new Set<string>();
+    const names = new Set<string>();
+    for (const { note, asked, page, call } of this.written) {
+      const name = page ? note : path.basename(note).toLowerCase();
+      if ((asked || names.has(name)) && !(call && this.failed.has(call))) {
+        names.add(name);
+        notes.delete(note);
+        notes.add(note);
+      }
+    }
+    return [...notes];
   }
 }
 
@@ -215,13 +230,11 @@ export function collectHandoffFacts(text: string): HandoffFacts {
   const facts: HandoffFacts = { modified: [], read: [], todos: [], skills: [], mcpServers: [] };
   const skills = new Set<string>();
   const mcpServers = new Set<string>();
-  // Insertion order follows first use; re-adding moves a file to the end so the most recent ones survive the cap.
-  const modified = new Set<string>();
-  const read = new Set<string>();
-  const touch = (set: Set<string>, file: string) => {
-    set.delete(file);
-    set.add(file);
-  };
+  // As in Session details, not the files of a call that failed or was denied. Each is listed where it was last used, so
+  // the most recent ones survive the cap.
+  const changes = new FileCalls();
+  const reads = new FileCalls();
+  const byLastUse = (files: string[]) => [...new Set(files.reverse())].reverse();
   // The reply is the turn's final message (the text after its last tool call), which is what the user read. An
   // interrupted turn may end on a one-line "Now tests.", so the whole turn is kept too as a fallback.
   // What comes before the first prompt goes in a turn of its own.
@@ -253,12 +266,18 @@ export function collectHandoffFacts(text: string): HandoffFacts {
       continue;
     }
     const content = r.message?.content;
+    const parts: any[] = Array.isArray(content) ? content : [];
+    for (const p of r.type === 'user' ? parts : []) {
+      if (p?.type === 'tool_result') {
+        changes.result(p.tool_use_id, !!p.is_error);
+        reads.result(p.tool_use_id, !!p.is_error);
+      }
+    }
     if (cut && typeof r.uuid === 'string' && cut.has(r.uuid)) {
       // Not quoted as a request or a reply. A file it changed may still be changed on disk, so it stays listed.
-      for (const p of r.type === 'assistant' && Array.isArray(content) ? content : []) {
-        const file = p?.type === 'tool_use' && MODIFY_TOOLS.has(p.name) ? (p.input?.file_path ?? p.input?.notebook_path) : undefined;
-        if (typeof file === 'string' && file) {
-          touch(modified, file);
+      for (const p of r.type === 'assistant' ? parts : []) {
+        if (p?.type === 'tool_use') {
+          changes.call(p.id, changedFilesOf({ name: String(p.name ?? ''), args: p.input }));
         }
       }
       command = undefined;
@@ -286,7 +305,7 @@ export function collectHandoffFacts(text: string): HandoffFacts {
         startTurn(r, repeats ? [] : [c.text]);
         handoff.prompt(c.text);
       }
-      for (const p of Array.isArray(content) ? content : []) {
+      for (const p of parts) {
         // A skill is listed once it loaded: not an unknown one, a call a hook or the user refused, or one still running.
         const loaded = skillCalls.result(p);
         if (loaded !== undefined) {
@@ -302,7 +321,11 @@ export function collectHandoffFacts(text: string): HandoffFacts {
         if (todoCall) {
           todoCall.result = { text: resultText(p.content), isError: !!p.is_error };
         }
-        if (publishes.delete(p.tool_use_id)) {
+        // A shell command that ran and ended in an error may have written its file before that.
+        if (p.is_error && typeof p.tool_use_id === 'string' && !/^Exit code \d/.test(resultText(p.content))) {
+          handoff.fail(p.tool_use_id);
+        }
+        if (publishes.delete(p.tool_use_id) && !p.is_error) {
           handoff.url(firstUrl(resultText(p.content)));
         }
       }
@@ -333,20 +356,19 @@ export function collectHandoffFacts(text: string): HandoffFacts {
           publishes.add(p.id);
         }
         if ((p.name === 'Bash' || p.name === 'PowerShell') && typeof p.input?.command === 'string') {
-          shellWrites(p.input.command, typeof r.cwd === 'string' ? r.cwd : undefined).forEach((f) => handoff.file(f));
+          shellWrites(p.input.command, typeof r.cwd === 'string' ? r.cwd : undefined).forEach((f) => handoff.file(f, p.id));
         }
         const server = typeof p.name === 'string' && /^mcp__(.+?)__/.exec(p.name)?.[1];
         if (server) {
           mcpServers.add(`mcp__${server}`);
         }
-        const file = p.input?.file_path ?? p.input?.notebook_path;
-        if (typeof file === 'string' && file) {
-          if (MODIFY_TOOLS.has(p.name)) {
-            touch(modified, file);
-            handoff.file(file);
-          } else if (p.name === 'Read') {
-            touch(read, file);
-          }
+        const call = { name: String(p.name ?? ''), args: p.input };
+        const changed = changedFilesOf(call);
+        changes.call(p.id, changed);
+        changed.forEach((file) => handoff.file(file, p.id));
+        const seen = readFileOf(call);
+        if (seen) {
+          reads.call(p.id, [seen]);
         }
         if (TODO_CALLS.has(p.name)) {
           const id = typeof p.id === 'string' ? p.id : undefined;
@@ -381,28 +403,11 @@ export function collectHandoffFacts(text: string): HandoffFacts {
   }
   facts.skills = [...skills];
   facts.mcpServers = [...mcpServers];
-  facts.modified = [...modified];
-  facts.read = [...read].filter((f) => !modified.has(f));
+  facts.modified = byLastUse(changes.files());
+  const changedKeys = new Set(facts.modified.map(fileKey));
+  facts.read = byLastUse(reads.files()).filter((f) => !changedKeys.has(fileKey(f)));
   facts.handoffNotes = handoff.list;
   return facts;
-}
-
-/** Tool names (Claude Code's, Copilot CLI's, VS Code Chat's) that change or read a file. */
-const MODIFY_TOOL = /edit|write|create|replace|patch|insert/i;
-const SHELL_TOOL = /bash|powershell|shell|terminal|run_?in/i;
-const READ_TOOL = /read|view/i;
-
-/**
- * The file a tool call worked on: from its arguments, or failing that its description ("Read c:/repo/a.ts"). Not from
- * `input`, which is cut at 4,000 characters and then no longer parses.
- */
-function toolFile({ args, hint }: ToolPart): string | undefined {
-  const named = filePathOf(args) ?? (args?.filename || args?.file);
-  if (named) {
-    return named;
-  }
-  const m = hint && /^(?:Read|Reading|Edited|Editing|Created|Creating|Viewed|Viewing)\s+(\S+?)[,.]?(?:\s|$)/.exec(hint);
-  return m && (path.isAbsolute(m[1]) || /^[A-Za-z]:[\\/]/.test(m[1])) ? path.normalize(m[1]) : undefined;
 }
 
 /**
@@ -460,24 +465,17 @@ export function collectTranscriptFacts(entries: TranscriptEntry[], cwd?: string,
           skills.add(skill);
           handoff.skill(skill);
         }
-        const access = fileAccess(p.name, p.args);
-        const named = toolFile(p);
-        // The files Session details counts. A tool that rule doesn't know goes by its name, and one that names its file
-        // only in its description by that (SA-768 has what is still wrong there).
-        let changes = changedFilesOf(p);
-        if (!changes.length && named && (access ? access !== 'read' && !p.result?.isError : MODIFY_TOOL.test(p.name))) {
-          changes = [named];
+        // The files Session details lists, by the same rules.
+        for (const file of changedFilesOf(p).map(inFolder)) {
+          touch(modified, file);
+          handoff.file(file);
         }
-        if (changes.length) {
-          for (const file of changes.map(inFolder)) {
-            touch(modified, file);
-            handoff.file(file);
-          }
-        } else if (named && (access === 'read' || (!access && READ_TOOL.test(p.name)))) {
-          touch(read, inFolder(named));
+        const seen = readFileOf(p);
+        if (seen) {
+          touch(read, inFolder(seen));
         }
-        if (SHELL_TOOL.test(p.name)) {
-          shellWrites(shellCommand(p.input) ?? '', cwd).forEach((f) => handoff.file(f));
+        if (isShellTool(p.name) && !p.result?.isError) {
+          shellWrites(p.command ?? shellCommand(p.input) ?? '', cwd).forEach((f) => handoff.file(f));
         }
         if (handoff.active && p.result && !p.result.isError && isPublishTool(p.name, undefined)) {
           handoff.url(firstUrl(p.result.text));
@@ -505,8 +503,7 @@ export function collectTranscriptFacts(entries: TranscriptEntry[], cwd?: string,
 /** The command line of a shell tool call's input. */
 function shellCommand(input: string): string | undefined {
   try {
-    const parsed = JSON.parse(input);
-    return typeof parsed?.command === 'string' ? parsed.command : undefined;
+    return shellCommandOf(JSON.parse(input));
   } catch {
     return undefined;
   }
@@ -549,6 +546,16 @@ function isScratch(file: string): boolean {
 }
 
 /**
+ * A path or file name as the prompt writes it: always on one line. A name can hold a line break or another control
+ * character (on Linux and macOS), which would read as text of the prompt's own; each is written as its escape.
+ */
+function onLine(file: string): string {
+  return file.replace(/[\p{Cc}\u2028\u2029]/gu, (c) =>
+    c === '\n' ? '\\n' : c === '\r' ? '\\r' : c === '\t' ? '\\t' : `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+}
+
+/**
  * Project files relative to the project folder, newest last, then files under ~/.claude (memory, plans, skills), which
  * the next session may need. Scratch files are left out, and anything else outside the project is only counted.
  */
@@ -556,15 +563,16 @@ function fileList(files: string[], cwd: string | undefined, max: number): string
   const home = os.homedir();
   const claudeDir = path.join(home, '.claude');
   const inside = cwd ? files.filter((f) => isInside(f, cwd)) : files;
-  const rest = files.filter((f) => !inside.includes(f) && !isScratch(f));
+  const listed = new Set(inside);
+  const rest = files.filter((f) => !listed.has(f) && !isScratch(f));
   const claude = rest.filter((f) => isInside(f, claudeDir));
-  const shown = inside.slice(-max).map((f) => `- ${(cwd && path.relative(cwd, f)) || f}`);
+  const shown = inside.slice(-max).map((f) => `- ${onLine((cwd && path.relative(cwd, f)) || f)}`);
   const earlier = inside.length - shown.length;
   const other = rest.length - claude.length;
   return [
     earlier > 0 ? `- … ${earlier} earlier` : '',
     ...shown,
-    ...claude.slice(-max).map((f) => `- ~${path.sep}${path.relative(home, f)}`),
+    ...claude.slice(-max).map((f) => `- ~${path.sep}${onLine(path.relative(home, f))}`),
     other > 0 ? `- … and ${other} other file${other === 1 ? '' : 's'} outside the project` : '',
   ]
     .filter(Boolean)
@@ -615,7 +623,7 @@ function render(
   const out = [
     `I'm continuing work from an earlier ${from} session (${about}). This is a handoff of where it left off.` +
       // The new session may run elsewhere, and the file lists are relative to this folder (SA-719).
-      (cwd ? ` That session ran in ${cwd}, and file names below are relative to that folder.` : ''),
+      (cwd ? ` That session ran in ${onLine(cwd)}, and file names below are relative to that folder.` : ''),
   ];
   // Saved wherever I asked, scratch or outside the project included, so shown in full and ahead of everything else.
   const notes = (f.handoffNotes ?? []).slice(-lim.files);
@@ -625,9 +633,9 @@ function render(
     out.push(
       '## Read first: handoff notes\n' +
         'At my request, that session wrote handoff notes to brief you. They say more than this summary, so read them before anything else:\n\n' +
-        `    ${latest}` +
+        `    ${onLine(latest)}` +
         (older.length
-          ? `\n\nOther copies, newest first. Use the first that opens if the one above can't be read:\n${older.map((n) => `- ${n}`).join('\n')}`
+          ? `\n\nOther copies, newest first. Use the first that opens if the one above can't be read:\n${older.map((n) => `- ${onLine(n)}`).join('\n')}`
           : ''),
     );
   }
@@ -666,7 +674,7 @@ function render(
     out.push(`## Working tree now (git status)\n\`\`\`\n${shown.join('\n')}${more > 0 ? `\n… ${more} more` : ''}\n\`\`\``);
   }
   out.push(
-    `The full earlier transcript is at ${session.filePath} (session ${session.id}) if you need more detail.\n\n` +
+    `The full earlier transcript is at ${onLine(session.filePath)} (session ${session.id}) if you need more detail.\n\n` +
       (request
         ? `${latest ? 'First read the handoff notes named at the top. Then carry on' : 'Carry on'} with my next request:
 

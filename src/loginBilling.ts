@@ -48,9 +48,15 @@ export interface BillingInfo {
 export interface LoginAccount {
   /** The plan's display name for a claude.ai login: "Claude Pro", "Claude Enterprise". */
   subscriptionType?: string;
-  /** Where the bearer token comes from when it is not a claude.ai login: `CLAUDE_CODE_OAUTH_TOKEN` (setup-token), `none`. */
+  /**
+   * Where the bearer token comes from when it is not a claude.ai login: `CLAUDE_CODE_OAUTH_TOKEN` (setup-token),
+   * `apiKeyHelper`, or `none` with no login or an API key.
+   */
   tokenSource?: string;
-  /** Where the API key in use comes from: `ANTHROPIC_API_KEY`, `/login managed key` (a Console login), `apiKeyHelper`. */
+  /**
+   * Where the API key in use comes from: `ANTHROPIC_API_KEY`, `/login managed key` (a Console login), `apiKeyHelper`. A
+   * key from apiKeyHelper is named here only once the helper has returned (keyInUse).
+   */
   apiKeySource?: string;
   /** `firstParty`, or a cloud provider (`bedrock`, `vertex`, `foundry`, …). */
   apiProvider?: string;
@@ -261,6 +267,27 @@ function withMonthlyLimit(spend: ReportedSpend, e: Record<string, unknown> | und
   }
 }
 
+/**
+ * Where the API key in use comes from, or undefined with none. Claude Code answers `initialize` without waiting for an
+ * `apiKeyHelper`, and then names the helper as the `tokenSource` alone, with no `apiKeySource` yet (SA-775).
+ */
+function keyInUse(account: LoginAccount | undefined): string | undefined {
+  const key = account?.apiKeySource;
+  if (key && key !== 'none') {
+    return key;
+  }
+  return account?.tokenSource === 'apiKeyHelper' ? 'apiKeyHelper' : undefined;
+}
+
+/**
+ * Whether an `apiKeyHelper` may still have been running when `initialize` answered: no key is named yet, and the token
+ * source is the helper, or a token from the environment, which Claude Code names instead of a helper it has started too.
+ */
+export function keyHelperPending(account: LoginAccount | undefined): boolean {
+  const { apiKeySource: key, tokenSource: token } = account ?? {};
+  return (!key || key === 'none') && !!token && token !== 'none' && token !== 'claude.ai';
+}
+
 /** The kind of API key, as the line names it. */
 function keyKind(source: string): string {
   switch (source) {
@@ -309,9 +336,9 @@ const WINDOWED_PLANS = new Set(['pro', 'max']);
  * - a plan named in the reply (`subscription_type`), whose usage page answered (`rate_limits` an object) with no
  *   windows: `usage`, with Claude Code's spend figure when `extra_usage` has one. Never for Pro or Max, which always
  *   have windows: one with none keeps the plan line;
- * - no plan named and `rate_limits_available: false`, with an API key in use (`apiKeySource` set and not `none`):
- *   `api`. A token from `claude setup-token` (CLAUDE_CODE_OAUTH_TOKEN) gives the very same reply, but no API key: it is
- *   a subscription, so it is left undecided.
+ * - no plan named and `rate_limits_available: false`, with an API key in use (keyInUse): `api`. A token from
+ *   `claude setup-token` (CLAUDE_CODE_OAUTH_TOKEN) gives the very same reply, but no API key: it is a subscription, so it
+ *   is left undecided.
  */
 export function billingFrom(response: unknown, account?: LoginAccount): BillingInfo | undefined {
   const r = obj(response);
@@ -338,8 +365,8 @@ export function billingFrom(response: unknown, account?: LoginAccount): BillingI
     const reported = spendFromUsageReply(r);
     return { billing: 'usage', kind: `${planName(sub, account)}, billed by usage`, ...(reported ? { reported } : {}) };
   }
-  const key = account?.apiKeySource;
-  if (r.rate_limits_available === false && key && key !== 'none') {
+  const key = keyInUse(account);
+  if (r.rate_limits_available === false && key) {
     return { billing: 'api', kind: keyKind(key) };
   }
   return undefined;
@@ -348,7 +375,7 @@ export function billingFrom(response: unknown, account?: LoginAccount): BillingI
 /**
  * Whether a successful `get_usage` reply that has no figures to give (`rate_limits_available: false`) and decides
  * nothing (billingFrom undefined) comes from a login whose `account` plainly has no API key in use on Anthropic's own
- * API: `apiProvider` `firstParty`, and no `apiKeySource` (or `none`), as for a subscription signed in with a
+ * API: `apiProvider` `firstParty`, and no key in use (keyInUse), as for a subscription signed in with a
  * setup-token. A billing learned earlier as `api` or `usage` (an API key used before on this computer) no longer holds
  * then, and goes back to unknown. False when the account is not known, or names a cloud provider or a key.
  */
@@ -357,13 +384,45 @@ export function noApiKeyInUse(response: unknown, account: LoginAccount | undefin
   if (!r || r.rate_limits_available !== false || billingFrom(r, account) !== undefined) {
     return false;
   }
-  const key = account?.apiKeySource;
-  return account?.apiProvider === 'firstParty' && (!key || key === 'none');
+  return account?.apiProvider === 'firstParty' && !keyInUse(account);
+}
+
+/**
+ * Whether `account` names a login that is not an API key: a claude.ai plan, or a bearer token such as a setup-token's.
+ * False when nothing is signed in (`tokenSource` `none`), as a check finds when the key is only in a project's settings.
+ */
+export function otherLoginInUse(account: LoginAccount | undefined): boolean {
+  const token = account?.tokenSource;
+  return !keyInUse(account) && (!!account?.subscriptionType || (!!token && token !== 'none'));
 }
 
 /** The billing as stored (globalState): what was learned, and when, so the newer of two windows' wins. */
 export interface StoredBilling extends BillingInfo {
   at: number;
+  /**
+   * An `api` billing that a chat found and no usage check has: its key or provider may be set in a project's own settings,
+   * which a check does not read. So a check that finds no login at all does not undo it (noKeyOverrides, SA-775).
+   */
+  fromChat?: true;
+}
+
+/**
+ * What to store for a billing just learned at `at`, from a chat (`fromChat`) or a usage check. An `api` billing from a
+ * chat is marked so, unless a check had already found the same one: then the check sees that login too.
+ */
+export function learnedBilling(before: StoredBilling | undefined, info: BillingInfo, at: number, fromChat: boolean): StoredBilling {
+  const checked = before?.billing === 'api' && !before.fromChat && before.kind === info.kind;
+  return { ...info, at, ...(fromChat && info.billing === 'api' && !checked ? { fromChat: true as const } : {}) };
+}
+
+/**
+ * Whether a login that plainly uses no API key (noApiKeyInUse) turns what was learned before into a plan. A `plan` stays
+ * as it is. So does an `api` that only a chat has found, unless `sure`: a check reads no project's settings, so it cannot
+ * see a key set there. `sure` is a chat's own word, or a check that found another login (otherLoginInUse), such as the
+ * setup-token someone has switched to.
+ */
+export function noKeyOverrides(before: StoredBilling | undefined, sure: boolean): boolean {
+  return before?.billing !== 'plan' && (sure || !before?.fromChat);
 }
 
 function normalizeSpend(v: unknown): ReportedSpend | undefined {
@@ -408,6 +467,9 @@ export function normalizeBilling(v: unknown): StoredBilling | undefined {
   const reported = o.billing !== 'api' ? normalizeSpend(o.reported) : undefined;
   if (reported) {
     out.reported = reported;
+  }
+  if (o.fromChat === true && o.billing === 'api') {
+    out.fromChat = true;
   }
   return out;
 }

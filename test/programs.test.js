@@ -549,6 +549,8 @@ const STARTERS = {
   'liveSessions.ts': ['execFile'],
   'copilotProcess.ts': ['execFile'],
   'transcriptPanel.ts': ['spawn'],
+  // Claude Code, for the Plan usage line's check.
+  'usageCheck.ts': ['spawn'],
 };
 /** The files whose Git works in the vault, without the settings of `runGit`. */
 const VAULT_GIT = ['programs.ts', 'vaultCreate.ts', 'vaultHistory.ts'];

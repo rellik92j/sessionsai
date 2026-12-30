@@ -3723,7 +3723,8 @@
    * coloured as the windows are; "API spend · API key · This month $12.50 on this computer · Set a monthly limit"
    * without one. A plan seat billed by
    * usage reads "Usage spend", and Claude Code's own figure, when it reports one, says "per Claude Code" instead. The
-   * top bar shows "mo 25%", or "mo $12.50" with no limit.
+   * top bar shows "mo 25%", or "mo $12.50" with no limit. Claude Code's figure from a month that is over reads "reset"
+   * until the next check, as a window's does after its reset (SA-775).
    */
   function renderSpend(strip) {
     limitsBox.hidden = false;
@@ -3747,7 +3748,17 @@
     let stripText;
     let stripLevel = '';
     let stripTitle;
-    if (limit) {
+    if (fromClaude && typeof spend.resetsAt === 'number' && spend.resetsAt <= Date.now()) {
+      const tip = `This month: started again at 0 on ${monthResetWhen(spend.resetsAt)}. The figure read before that no longer holds.`;
+      row = `<span class="limit reset" data-window="month" title="${escText(tip)}">
+        <span class="limit-label">This month</span>
+        <span class="meter"><span data-fill="0"></span></span>
+        <span class="limit-pct">reset</span>
+      </span>`;
+      stripText = 'mo reset';
+      stripLevel = 'reset';
+      stripTitle = `${title} this month: reset`;
+    } else if (limit) {
       const pct = typeof spend.pct === 'number' && spend.pct >= 0 ? spend.pct : (amount / limit) * 100;
       const shown = Math.round(pct);
       const level = limitLevel(pct);
