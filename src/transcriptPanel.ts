@@ -118,7 +118,7 @@ import {
   stopName,
   stopNotRunningNote,
 } from './runMessage';
-import { collectInsights, Commit, editsAsDiff, FileTouch, SessionInsights, SubagentFile, SubagentWork, subagentWork, Todo, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
+import { collectInsights, Commit, editsAsDiff, FileTouch, historyMark, SessionInsights, SubagentFile, SubagentWork, subagentWork, Todo, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
 import { readCopilotTodos } from './copilotTodos';
 import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, KeptWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
 import {
@@ -5495,6 +5495,7 @@ export class TranscriptPanels {
     let entries: TranscriptEntry[];
     let pullRequests: Set<string> | undefined;
     let bySubagents: SubagentWork | undefined;
+    let runs: SubagentRun[] = [];
     let logText = '';
     try {
       if (draft && !fork) {
@@ -5539,6 +5540,7 @@ export class TranscriptPanels {
           fork.readAfter = Date.now() + Math.max(FORK_READ_PAUSE_MS, FORK_READ_PAUSE_TIMES * (Date.now() - began));
         } else {
           // Not in a fork: like the runs, their files and commits stay with the original.
+          runs = subagents;
           bySubagents = subagentWork(subagents, entries, from.id);
           logText = text;
           tab.tasks = tasks;
@@ -5563,7 +5565,9 @@ export class TranscriptPanels {
     tab.todos = run || !canChatHere(session) ? undefined : dbTodos ? TodoTracker.fromList(dbTodos) : todoTracker(entries);
     const liveNow = (tab.chat ?? tab.ending ?? tab.ended)?.live;
     tab.todosRead = liveNow instanceof CopilotLive ? liveNow.todosChanged : undefined;
-    await resolveQuietCommits(tab, session, insights, full);
+    // A shell that ended in the background may have been a commit or an amend.
+    const shells = (tab.tasks ?? []).filter((t) => t.kind === 'shell').map((t) => t.id);
+    await resolveQuietCommits(tab, session, insights, [historyMark(entries, runs), ...shells].join(' '), full);
     if (tab.disposed && !full) {
       return;
     }
@@ -6124,47 +6128,65 @@ export function liveUpdate(blocks: readonly string[], parts: PageParts, fromLive
   };
 }
 
-/** What git said of a session's quiet commits: the subjects asked for, and the commits found, by subject. */
+/** What git last said of a session's quiet commits (resolveQuietCommits). */
 interface QuietCommits {
   session: string;
-  asked: Set<string>;
-  found: Map<string, Commit>;
+  /** Changes when a git command has run since that can have changed the answer. */
+  mark: string;
+  /** Each row asked for, by its list and subject: since when it has had no hash; undefined for one that has it. */
+  rows: Map<string, number | undefined>;
+  /** Every commit with one of the subjects, oldest first. */
+  found: Map<string, Commit[]>;
 }
 
+/** How long git is asked again for a quiet commit it doesn't have: one made in the background comes after its result. */
+const QUIET_RETRY_MS = 10 * 60_000;
+
 /**
- * Looks up commits made with `git commit -q`, which print no hash, in the session's repository: a commit with the
- * same subject made while the session ran, for its own and its subagents'. Leaves the insights alone when there is no
- * repository or git. git is asked once for a subject, until the tab is drawn in full (`full`): the commit was there
- * before the log had its call's result.
+ * Looks up commits made with `git commit -q`, which print no hash, in the session's repository: the first commit with
+ * the same subject made while the session ran that isn't listed yet, for its own and its subagents'. One without such a
+ * commit, or without a repository or git, stays unresolved.
+ *
+ * git's answer is kept for the tab's live updates. It is asked again for a new subject, when `mark` changed, for some
+ * minutes while a commit is missing, and when the tab is drawn in full (`full`).
  */
-async function resolveQuietCommits(tab: TranscriptTab, session: SessionInfo, insights: SessionInsights, full: boolean): Promise<void> {
+async function resolveQuietCommits(tab: TranscriptTab, session: SessionInfo, insights: SessionInsights, mark: string, full: boolean): Promise<void> {
   const lists = [insights, ...(insights.bySubagents ? [insights.bySubagents] : [])];
-  const wanted = lists.flatMap((l) => l.unresolvedCommits);
   const cwd = projectPath(session);
+  const wanted = [...new Set(lists.flatMap((l) => l.unresolvedCommits))];
   if (!wanted.length || !cwd || session.startTime === undefined) {
     return;
   }
   const key = sessionKey(session);
   const known = !full && tab.quietCommits?.session === key ? tab.quietCommits : undefined;
-  const quiet = known && wanted.every((s) => known.asked.has(s)) ? known : await findCommits(key, cwd, session.startTime, session.lastTime ?? Date.now(), wanted);
-  tab.quietCommits = quiet;
-  if (!quiet) {
-    return;
-  }
+  const now = Date.now();
+  const rowKey = (list: SessionInsights | SubagentWork, subject: string) => `${list === insights ? 'main' : 'subagents'} ${subject}`;
+  const settled = (row: string) => {
+    const since = known?.rows.get(row);
+    return !!known?.rows.has(row) && (since === undefined || now - since >= QUIET_RETRY_MS);
+  };
+  const keep = known?.mark === mark && lists.every((l) => l.unresolvedCommits.every((s) => settled(rowKey(l, s))));
+  const answer = keep ? undefined : await findCommits(cwd, session.startTime, session.lastTime ?? now, wanted);
+  const found = answer ?? known?.found ?? new Map<string, Commit[]>();
+  const rows = new Map<string, number | undefined>();
   for (const list of lists) {
-    for (const subject of list.unresolvedCommits) {
-      const commit = quiet.found.get(subject);
+    list.unresolvedCommits = list.unresolvedCommits.filter((subject) => {
       // Printed hashes are short ones.
-      if (commit && !lists.some((l) => l.commits.some((c) => commit.hash.startsWith(c.hash)))) {
+      const commit = found.get(subject)?.find((c) => !lists.some((l) => l.commits.some((listed) => c.hash.startsWith(listed.hash))));
+      if (commit) {
         list.commits.push(list === insights ? { ...commit, branch: session.gitBranch ?? '' } : commit);
       }
-    }
-    list.unresolvedCommits = list.unresolvedCommits.filter((s) => !quiet.found.has(s));
+      // A git that failed is asked again as for a missing commit: the hash it gave before may be an old one.
+      const row = rowKey(list, subject);
+      rows.set(row, commit && (keep || answer) ? undefined : (known?.rows.get(row) ?? now));
+      return !commit;
+    });
   }
+  tab.quietCommits = { session: key, mark, rows, found };
 }
 
-/** The first commit with each of `subjects` made between two times, give or take an hour; undefined when git fails. */
-function findCommits(session: string, cwd: string, start: number, end: number, subjects: readonly string[]): Promise<QuietCommits | undefined> {
+/** The commits with each of `subjects` made between two times, give or take an hour, oldest first; undefined when git fails. */
+function findCommits(cwd: string, start: number, end: number, subjects: readonly string[]): Promise<Map<string, Commit[]> | undefined> {
   const hour = 3_600_000;
   const since = new Date(start - hour).toISOString();
   const until = new Date(end + hour).toISOString();
@@ -6176,16 +6198,15 @@ function findCommits(session: string, cwd: string, start: number, end: number, s
         resolve(undefined);
         return;
       }
-      const asked = new Set(subjects);
-      const found = new Map<string, Commit>();
-      // git log lists newest first, so the oldest with a subject is the one kept.
-      for (const line of stdout.split(/\r?\n/)) {
+      const found = new Map<string, Commit[]>(subjects.map((s) => [s, []]));
+      // git log lists newest first.
+      for (const line of stdout.split(/\r?\n/).reverse()) {
         const [hash, subject] = line.split('\x1f');
-        if (hash && subject && asked.has(subject)) {
-          found.set(subject, { hash, subject, branch: '' });
+        if (hash && subject) {
+          found.get(subject)?.push({ hash, subject, branch: '' });
         }
       }
-      resolve({ session, asked, found });
+      resolve(found);
     });
   });
 }

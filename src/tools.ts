@@ -57,6 +57,9 @@ export const isShellTool = (name: string) => SHELL_TOOLS.has(name.toLowerCase())
 /** A shell command that runs `git commit`. */
 export const isCommitCommand = (command: string) => /\bgit\b[^|;&\n]*\bcommit\b/.test(command);
 
+/** A shell command that runs a git command that makes, replaces or drops commits, `git commit` among them. */
+export const isHistoryCommand = (command: string) => /\bgit\b[^|;&\n]*\b(?:commit|merge|rebase|cherry-pick|revert|reset|am|pull)\b/.test(command);
+
 /** A GitHub pull request's address, as `gh pr create` prints it. Global: use with `match`/`matchAll`. */
 export const PR_URL = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/g;
 

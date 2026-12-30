@@ -1,7 +1,7 @@
 // Pure parsing of Claude Code session logs (~/.claude/projects/<project>/<sessionId>.jsonl).
 // No VS Code imports here so it can be unit-tested with plain Node.
 
-import { changedFilesOf, Commit, commitsOf, fileAccess, filePathOf, isCommitCommand, isShellTool, SkillCalls } from './tools';
+import { changedFilesOf, Commit, commitsOf, fileAccess, filePathOf, isCommitCommand, isHistoryCommand, isShellTool, SkillCalls } from './tools';
 import { LoggedRequest, RequestCost, UsageCollector, UsageSummary } from './usage';
 import { answerLoggedAsk, ASK_TOOL_NAME, LoggedAsk, loggedAsk } from './loggedQuestions';
 import { LoggedPlan, loggedPlan, PLAN_TOOL_NAME, settleLoggedPlan } from './loggedPlans';
@@ -558,7 +558,7 @@ export interface SubagentRun {
   /** The agent id of the run that started it; unset for one the main session started (set by readSubagentRuns). */
   parent?: string;
   /** What it changed and committed (set by readSubagentRuns). */
-  work?: Pick<SubagentLog, 'changed' | 'made' | 'quiet'>;
+  work?: Pick<SubagentLog, 'changed' | 'made' | 'quiet' | 'historyCommands'>;
 }
 
 /** The text Claude Code puts in where a turn or a run was stopped (a user record, or an interrupted call's result). */
@@ -1575,6 +1575,8 @@ export interface SubagentLog {
   made: Commit[];
   /** The subjects of those that printed none (`git commit -q`). */
   quiet: string[];
+  /** Its calls with a result, failed ones too, that can have changed which commits there are (`isHistoryCommand`). */
+  historyCommands: number;
 }
 
 const REPLY_TYPE = Buffer.from('"assistant"');
@@ -1654,11 +1656,11 @@ function promptText(content: unknown): string {
 /**
  * Reads one subagent log. Most of its bytes are tool results and copies of requests, which nothing here needs, so only
  * these lines are decoded and parsed: every line until the ids and the prompt are known, the replies, the results of
- * the calls it asks for (`awaitResult`: its agent vault calls, edits and commits), and what follows the last reply (for
- * the stop row).
+ * the calls it asks for (`awaitResult`: its agent vault calls, edits and git commands), and what follows the last reply
+ * (for the stop row).
  */
 export function readSubagentLog(bytes: Buffer): SubagentLog {
-  const log: SubagentLog = { stoppedRow: false, requests: [], vault: [], changed: [], commits: 0, made: [], quiet: [] };
+  const log: SubagentLog = { stoppedRow: false, requests: [], vault: [], changed: [], commits: 0, made: [], quiet: [], historyCommands: 0 };
   const usage = new UsageCollector();
   /** What takes the result of each call that is asked for and has not come, by the call's id as JSON. */
   const waiting = new Map<string, (result: any) => void>();
@@ -1690,10 +1692,11 @@ export function readSubagentLog(bytes: Buffer): SubagentLog {
           }
         });
       }
-    } else if (id && isShellTool(name) && typeof p.input.command === 'string' && isCommitCommand(p.input.command)) {
+    } else if (id && isShellTool(name) && typeof p.input.command === 'string' && isHistoryCommand(p.input.command)) {
       const command: string = p.input.command;
       awaitResult(id, (result) => {
-        if (!result.is_error) {
+        log.historyCommands++;
+        if (!result.is_error && isCommitCommand(command)) {
           log.commits++;
           const { commits, quiet } = commitsOf(command, stringifyToolContent(result.content));
           log.made.push(...commits);

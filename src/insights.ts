@@ -3,7 +3,7 @@
 // No VS Code imports here so it can be unit-tested with plain Node.
 
 import { SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
-import { Commit, PR_URL, changedFilesOf, commitsOf, fileAccess, fileKey, filePathOf, isCommitCommand, isPrCreateCommand, isShellTool, projectFileOf, skillCallLoaded } from './tools';
+import { Commit, PR_URL, changedFilesOf, commitsOf, fileAccess, fileKey, filePathOf, isCommitCommand, isHistoryCommand, isPrCreateCommand, isShellTool, projectFileOf, skillCallLoaded } from './tools';
 
 export { commitSubject, type Commit } from './tools';
 
@@ -424,6 +424,24 @@ export function subagentWork(runs: readonly SubagentRun[], entries: readonly Tra
   }
   const subjects = new Set([...commits.values()].map((c) => c.subject));
   return { files: [...files.values()], commits: [...commits.values()], unresolvedCommits: [...quiet].filter((s) => !subjects.has(s)) };
+}
+
+/**
+ * Changes when the session or one of its subagents has run a git command that can have made, replaced or dropped a
+ * commit: how many have a result, and the main thread's last one (a rewind can take one out as another comes).
+ */
+export function historyMark(entries: readonly TranscriptEntry[], runs: readonly SubagentRun[]): string {
+  let count = runs.reduce((n, run) => n + (run.work?.historyCommands ?? 0), 0);
+  let last = '';
+  for (const e of entries) {
+    for (const p of e.parts) {
+      if (p.kind === 'tool_use' && p.result && isShellTool(p.name) && isHistoryCommand(p.args?.command ?? '')) {
+        count++;
+        last = p.id ?? '';
+      }
+    }
+  }
+  return `${count} ${last}`;
 }
 
 /** Said of an Edit or Write the user changed before allowing it, wherever it is shown with what ran. */
