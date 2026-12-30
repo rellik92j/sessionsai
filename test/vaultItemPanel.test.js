@@ -957,7 +957,7 @@ test('a page hidden while its comment is saved gets the answer when it comes bac
       p.posts.length = 0;
       p.show();
       assert.equal((await s.host.whenSettled()).kind, 'open');
-      p.send({ type: 'ready', ...(n === undefined ? {} : { comment: n }) });
+      p.send({ type: 'ready', ...(n === undefined ? {} : { waits: [{ op: 'comment', n, root: s.root }] }) });
       await waitFor(() => p.posts.some((m) => m.type === 'state'), 'the page to be drawn');
       await new Promise((r) => setTimeout(r, 20));
       return p.posts.filter((m) => m.type === 'editResult');
@@ -971,14 +971,14 @@ test('a page hidden while its comment is saved gets the answer when it comes bac
     p.posts.length = 0;
     fs.rmdirSync(lock);
     await waitFor(() => p.posts.some((m) => m.type === 'editResult'), 'the comment to be saved');
-    assert.deepEqual(await back(1), [{ type: 'editResult', op: 'comment', n: 1, outcome: 'saved' }]);
+    assert.deepEqual(await back(1), [{ type: 'editResult', op: 'comment', n: 1, root: s.root, outcome: 'saved' }]);
     assert.deepEqual(await back(), [], 'a page that waits for nothing is told nothing');
     assert.equal(itemFile(s.root).split('A synthetic comment').length, 2, 'it is there once');
 
     p.posts.length = 0;
     p.send({ type: 'addComment', body: '   ', n: 2 });
     await waitFor(() => p.posts.some((m) => m.type === 'editResult'), 'the refusal');
-    assert.deepEqual(await back(2), [{ type: 'editResult', op: 'comment', n: 2, outcome: 'failed', error: 'A comment cannot be empty.' }]);
+    assert.deepEqual(await back(2), [{ type: 'editResult', op: 'comment', n: 2, root: s.root, outcome: 'failed', error: 'A comment cannot be empty.' }]);
 
     // One the panel never heard of: the box must not stay locked.
     const [unknown] = await back(3);
@@ -1266,7 +1266,7 @@ test('a comment being added when its tab closed is still on its way in the next 
     assert.deepEqual(answers(p), [], 'one still being saved is not answered');
     fs.rmdirSync(lock);
     await waitFor(() => answers(p).length, 'the answer in the new tab');
-    assert.deepEqual(answers(p), [{ type: 'editResult', op: 'comment', n: 1, outcome: 'saved' }]);
+    assert.deepEqual(answers(p), [{ type: 'editResult', op: 'comment', n: 1, root: s.root, outcome: 'saved' }]);
     assert.ok(p.posts.findLastIndex((m) => m.type === 'state') < p.posts.indexOf(answers(p)[0]), 'the comment is drawn before the answer');
     assert.equal(itemFile(s.root).split('A synthetic comment').length, 2, 'it is there once');
 
@@ -1317,6 +1317,166 @@ test('text that was saved after all is not given back, and a comment sent before
     assert.deepEqual([answer.n, answer.outcome], [7, 'failed']);
     assert.match(answer.error, /may not have been added/);
     assert.doesNotMatch(stored(unsentDir), /An older one/);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+// ---- the answer to a summary or description save that ended with no page there (SA-827) ----
+
+const TEXTS = {
+  summary: { type: 'saveSummary', base: 'Synthetic item', onDisk: (s) => s.host.item('SA-1')?.summary },
+  description: { type: 'saveDescription', base: '', mode: 'markdown', onDisk: (s) => s.host.item('SA-1')?.description },
+};
+const editAnswers = (p) => p.posts.filter((m) => m.type === 'editResult');
+/** The page saves `text` as its save `n`: it says what it has unsent, then asks. */
+function saveText(p, field, text, n) {
+  const { type, base, mode } = TEXTS[field];
+  typed(p, field, { text, base, mode, saving: n });
+  p.send({ type, text, base, n });
+}
+
+for (const field of ['summary', 'description']) {
+  const { base, mode } = TEXTS[field];
+  const draft = (text, more = {}) => ({ text, base, ...(mode && { mode }), ...more });
+
+  test(`a page hidden while its ${field} is saved gets the answer when it comes back, and the saved text is never kept again (SA-827)`, async () => {
+    const unsentDir = newStore();
+    const s = await setup(undefined, 'SA-1', { unsentDir });
+    const lock = path.join(s.root, '.write-lock');
+    const p = await s.open();
+    /** Shows the panel again, its new page waiting for save `n`, and gives the answers it gets at once. */
+    const back = async (n) => {
+      p.hide();
+      p.posts.length = 0;
+      p.show();
+      assert.equal((await s.host.whenSettled()).kind, 'open');
+      p.send({ type: 'ready', waits: [{ op: field, n, root: s.root }] });
+      await waitFor(() => p.posts.some((m) => m.type === 'state'), 'the page to be drawn');
+      await new Promise((r) => setTimeout(r, 20));
+      return editAnswers(p).slice(0, 1);
+    };
+    try {
+      await given(s, p);
+      fs.mkdirSync(lock);
+      saveText(p, field, 'Saved text', 1);
+      assert.deepEqual(await back(1), [], 'one still running is not answered');
+      p.hide();
+      p.posts.length = 0;
+      fs.rmdirSync(lock);
+      await waitFor(() => editAnswers(p).length, 'the save to end');
+      const saved = { type: 'editResult', op: field, n: 1, root: s.root, text: 'Saved text', outcome: 'saved' };
+      assert.deepEqual(await back(1), [saved]);
+
+      // The page opens its editor again and says what it has, before it reads the answer.
+      typed(p, field, draft('Saved text', { saving: 1 }));
+      assert.deepEqual(fs.readdirSync(unsentDir), [], 'the saved text is kept as unsent');
+      typed(p, field, draft('Saved text, and more', { saving: 1 }));
+      p.close();
+      const next = await s.open();
+      assert.deepEqual((await given(s, next))[field], { ...draft('Saved text, and more'), base: 'Saved text' });
+      assert.deepEqual(editAnswers(next), [], 'nothing is left to answer');
+      typed(next, field, draft('Saved text, and more'));
+      typed(next, field, null);
+
+      // One this window never heard of: Save must not stay off.
+      next.posts.length = 0;
+      next.send({ type: 'ready', waits: [{ op: field, n: 9, root: s.root }] });
+      await waitFor(() => editAnswers(next).length, 'an answer');
+      assert.deepEqual([editAnswers(next)[0].n, editAnswers(next)[0].outcome], [9, 'failed']);
+      assert.match(editAnswers(next)[0].error, /may not have been saved/);
+    } finally {
+      fs.rmSync(lock, { recursive: true, force: true });
+      await s.host.dispose();
+    }
+  });
+
+  test(`a ${field} saved while its tab is closed is answered in the next one: saved, refused, or kept after the question (SA-827)`, async () => {
+    const unsentDir = newStore();
+    const s = await setup(undefined, 'SA-1', { unsentDir });
+    const lock = path.join(s.root, '.write-lock');
+    try {
+      let p = await s.open();
+      await given(s, p);
+
+      // Back to the text it started from, typed during the save: the vault's text is still that one, and it is kept.
+      fs.mkdirSync(lock);
+      saveText(p, field, 'First', 1);
+      typed(p, field, draft(base, { saving: 1 }));
+      p.close();
+      p = await s.open();
+      assert.deepEqual(await given(s, p), { [field]: draft(base, { saving: 1 }) });
+      assert.deepEqual(editAnswers(p), [], 'one still running is not answered');
+      typed(p, field, draft(base, { saving: 1 }));
+      fs.rmdirSync(lock);
+      await waitFor(() => editAnswers(p).length, 'the answer in the new tab');
+      assert.deepEqual(editAnswers(p), [{ type: 'editResult', op: field, n: 1, root: s.root, text: 'First', outcome: 'saved' }]);
+      assert.equal(TEXTS[field].onDisk(s), 'First');
+      assert.ok(p.posts.findLastIndex((m) => m.type === 'state') < p.posts.indexOf(editAnswers(p)[0]), 'the item is drawn before the answer');
+      typed(p, field, null);
+
+      // Saved with no tab open: nothing comes back.
+      fs.mkdirSync(lock);
+      typed(p, field, { ...draft('Second'), base: 'First', saving: 2 });
+      p.send({ type: TEXTS[field].type, text: 'Second', base: 'First', n: 2 });
+      p.close();
+      fs.rmdirSync(lock);
+      await waitFor(() => /Second/.test(itemFile(s.root)) && !fs.readdirSync(unsentDir).length, 'the second save');
+      p = await s.open();
+      assert.equal(await given(s, p), undefined);
+
+      // The question about a newer text, answered with Keep Draft while no tab is open.
+      ui.confirm = async () => {
+        p.close();
+        return undefined;
+      };
+      const third = { ...draft('Third'), base: 'An older text', saving: 3 };
+      typed(p, field, third);
+      p.send({ type: TEXTS[field].type, text: 'Third', base: 'An older text', n: 3 });
+      await waitFor(() => s.host.state.kind === 'closed', 'the vault to be let go of');
+      p = await s.open();
+      assert.deepEqual(await given(s, p), { [field]: third });
+      assert.deepEqual(editAnswers(p).map((m) => [m.n, m.outcome]), [[3, 'cancelled']]);
+
+      // Refused with no tab open: the text is back, with the reason.
+      const good = itemFile(s.root);
+      fs.mkdirSync(lock);
+      const fourth = { ...draft('Fourth'), base: 'Second', saving: 4 };
+      typed(p, field, fourth);
+      p.send({ type: TEXTS[field].type, text: 'Fourth', base: 'Second', n: 4 });
+      p.close();
+      fs.writeFileSync(path.join(s.root, 'items', 'SA-1.md'), '---\nthis: [is not: valid\n---\n');
+      fs.rmdirSync(lock);
+      await waitFor(() => ui.warnings.length, 'the refusal');
+      fs.writeFileSync(path.join(s.root, 'items', 'SA-1.md'), good);
+      p = await s.open();
+      await waitFor(() => s.host.item('SA-1'), 'the item to be read again');
+      assert.deepEqual(await given(s, p), { [field]: fourth });
+      assert.deepEqual(editAnswers(p).map((m) => [m.n, m.outcome]), [[4, 'failed']]);
+      assert.doesNotMatch(editAnswers(p)[0].error, /may not have been saved/);
+      assert.doesNotMatch(itemFile(s.root), /Third|Fourth/);
+    } finally {
+      ui.confirm = undefined;
+      fs.rmSync(lock, { recursive: true, force: true });
+      await s.host.dispose();
+    }
+  });
+}
+
+test('a draft whose save another window made, or this one before a reload, waits for no answer (SA-827)', async () => {
+  const unsentDir = newStore();
+  let s = await setup(undefined, 'SA-1', { unsentDir });
+  const { root } = s;
+  try {
+    const p = await s.open();
+    await given(s, p);
+    typed(p, 'description', { text: 'Typed', base: '', mode: 'markdown', saving: 5 });
+    p.close();
+    await s.host.dispose();
+    s = await setup(root, 'SA-1', { unsentDir });
+    const next = await s.open();
+    assert.deepEqual(await given(s, next), { description: { text: 'Typed', base: '', mode: 'markdown' } });
+    assert.deepEqual(editAnswers(next), []);
   } finally {
     await s.host.dispose();
   }

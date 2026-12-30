@@ -36,8 +36,8 @@
    * The drafts being edited: { text, base, root } for the summary and the description, or null. The description's also
    * has `mode`, the editor it is in: 'markdown', with `why` when the formatted one can't open it, or 'formatted', with
    * `source`, the text that editor was opened on, `doc`, its document since the first change, and `ahead` while `text` is
-   * behind that document. While a save is
-   * running, `sent` is what it took: { n, text, shown }, its number, the text, and the field as the panel had it then.
+   * behind that document. While a save is running, `sent` is { n }, its number. Kept with the draft, for a tab hidden or
+   * closed meanwhile (SA-827).
    */
   // The comment being written (SA-454) is a plain string: comments only append, so it has no text to start from.
   const drafts = {
@@ -58,7 +58,7 @@
   // One saved before there were two editors is Markdown.
   if (drafts.description && drafts.description.mode !== 'formatted') drafts.description.mode = 'markdown';
   /** Edits waiting for the host's answer: op -> true. */
-  const busy = { comment: !!drafts.commentSent };
+  const busy = { summary: !!drafts.summary?.sent, description: !!drafts.description?.sent, comment: !!drafts.commentSent };
   /** The last refusal per op, shown beside its control until the next try. */
   const errors = {};
   /** A note per text editor, such as "Not saved: your draft is kept". */
@@ -85,14 +85,15 @@
 
   /**
    * Saves, and tells the host the text of `field` now, or that there is none unsent: it keeps it for a closed tab and a
-   * reloaded window (SA-794). A summary or description nobody has changed is not unsent.
+   * reloaded window (SA-794). A summary or description nobody has changed is not unsent, unless a save is running: the
+   * vault's text is about to be another one then.
    */
   function keepText(field) {
     save();
     const d = drafts[field];
     let draft = null;
     if (field === 'comment') draft = d.trim() ? { text: d, sent: drafts.commentSent } : null;
-    else if (d && (d.ahead || d.text !== d.base)) draft = { text: d.text, base: d.base, mode: d.mode, saving: d.sent?.n, ahead: d.ahead ? { source: d.source, doc: d.doc } : null };
+    else if (d && (d.ahead || d.sent || d.text !== d.base)) draft = { text: d.text, base: d.base, mode: d.mode, saving: d.sent?.n, ahead: d.ahead ? { source: d.source, doc: d.doc } : null };
     vscode.postMessage({ type: 'unsent', field, root: field === 'comment' ? drafts.commentRoot : d?.root, draft });
   }
 
@@ -948,6 +949,8 @@
     return false;
   }
 
+  /** The answer to a save, while the draft's text is not known until its editor is open again; or null. */
+  let lateAnswer = null;
   let reopening = false;
   /** A draft left in the formatted editor when the tab was hidden: it opens there again, the page being a new one. */
   async function reopenRich() {
@@ -964,6 +967,9 @@
       openRich(d);
       if (d.ahead) syncText();
       keepText('description');
+      const late = lateAnswer;
+      lateAnswer = null;
+      if (late) onEditResult(late);
       render();
     });
     if (due && d.mode === 'markdown') {
@@ -1287,7 +1293,7 @@
     busy[field] = true;
     errors[field] = '';
     notes[field] = '';
-    d.sent = { n: Date.now(), text: d.text };
+    d.sent = { n: Date.now() };
     keepText(field);
     render();
     notePlace();
@@ -1295,15 +1301,14 @@
   }
 
   /**
-   * After a save that took `sent`: when more was typed since, which is not in the file, the editor stays open, on a draft
+   * After a save that took `text`: when more was typed since, which is not in the file, the editor stays open, on a draft
    * that starts from the saved text. Says whether it does.
    */
-  function keepTyping(field, sent, root) {
+  function keepTyping(field, text, root) {
     const d = drafts[field];
     if (field === 'description') syncText();
-    // With the formatted editor still loading, its document can be ahead of `text`.
-    if (d.text === sent.text && !(d.mode === 'formatted' && !rich)) return false;
-    d.base = sent.text;
+    if (d.text === text) return false;
+    d.base = text;
     if (root) d.root = root;
     notes[field] = 'Saved, but without what you typed since then.';
     return true;
@@ -1358,6 +1363,11 @@
     if (text && (!sent || sent.n !== msg.n)) return;
     // An answer the page has had already: the host gives it again to a page that still waits for it.
     if (op === 'comment' && drafts.commentSent?.n !== msg.n) return;
+    // With the formatted editor still to open again, its document is ahead of the text, which may be what was saved or not.
+    if (op === 'description' && drafts.description.ahead && !rich) {
+      lateAnswer = msg;
+      return;
+    }
     if (sent) delete drafts[op].sent;
     busy[op] = false;
     if (op === 'comment') {
@@ -1379,7 +1389,7 @@
       return;
     }
     if (msg.outcome === 'saved') {
-      if (text && !keepTyping(op, sent, msg.root)) {
+      if (text && !keepTyping(op, msg.text, msg.root)) {
         stopEdit(op);
         return;
       }
@@ -1401,9 +1411,11 @@
     for (const field of ['summary', 'description']) {
       const kept = texts[field];
       if (!kept || drafts[field]) continue;
-      const { text, base, mode, ahead } = kept;
-      drafts[field] = { text, base, mode, root, ...(ahead ? { ...ahead, ahead: true } : {}) };
-      notes[field] = 'You typed this earlier and did not save it.';
+      const { text, base, mode, ahead, saving } = kept;
+      drafts[field] = { text, base, mode, root, ...(ahead ? { ...ahead, ahead: true } : {}), ...(saving !== undefined ? { sent: { n: saving } } : {}) };
+      // One whose save is still to be answered here gets its note with the answer.
+      busy[field] = saving !== undefined;
+      notes[field] = busy[field] ? '' : 'You typed this earlier and did not save it.';
       keepText(field);
     }
     if (texts.comment && !drafts.comment.trim()) {
@@ -1716,8 +1728,10 @@
   });
 
   render();
-  // With a comment still on its way when the tab was hidden, the host gives its answer again once there is one.
-  vscode.postMessage({ type: 'ready', ...(drafts.commentSent ? { comment: drafts.commentSent.n, root: drafts.commentRoot } : {}) });
+  // For each save still running when the tab was hidden, the host gives its answer again once there is one.
+  const waits = ['summary', 'description'].filter((op) => drafts[op]?.sent).map((op) => ({ op, n: drafts[op].sent.n, root: drafts[op].root }));
+  if (drafts.commentSent) waits.push({ op: 'comment', n: drafts.commentSent.n, root: drafts.commentRoot });
+  vscode.postMessage({ type: 'ready', waits });
   // A draft kept while the tab was hidden comes back with its preview; a formatted one opens once the item is drawn.
   if (drafts.description?.mode === 'markdown') {
     descInput.value = drafts.description.text;
