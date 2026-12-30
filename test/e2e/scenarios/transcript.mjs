@@ -756,6 +756,24 @@ const changesEntries = (page) =>
     }),
   );
 
+// ---------- pull requests ----------
+
+const PRS_PROMPT = 'E2E transcript every pull request';
+
+/** Three pull requests: one the session opened itself, two its subagents did (only a `pr-link` record each), one of them logged twice. */
+function pullRequestsLog(log) {
+  const link = (sec, n) =>
+    log.lines.push(JSON.stringify({ type: 'pr-link', sessionId: log.id, prNumber: n, prUrl: `https://github.com/example/demo/pull/${n}`, prRepository: 'example/demo', timestamp: new Date(log.start + sec * 1000).toISOString() }));
+  log.user(0, PRS_PROMPT);
+  link(3, 21);
+  const run = log.tool(5, 'Bash', { command: 'gh pr create --fill' });
+  log.result(6, run, 'https://github.com/example/demo/pull/22');
+  link(6, 22);
+  link(7, 21);
+  link(8, 23);
+  log.text(10, 'All three are open.');
+}
+
 // ---------- cost ----------
 
 const COST_PROMPT = 'E2E transcript per-prompt cost';
@@ -2742,6 +2760,19 @@ export default {
         } finally {
           if (wasClosed && !(await closed().catch(() => true))) await group.locator('.group-header').click().catch(() => undefined);
         }
+      },
+    },
+    {
+      // SA-774: every pull request the log records, not only those the main thread's own output shows.
+      name: 'transcript-pull-requests',
+      prompt: PRS_PROMPT,
+      log: (info) => logOf(info, pullRequestsLog),
+      async run(ctx) {
+        await openTranscript(ctx);
+        if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+        await waitFor('the details panel to open', async () => (await page(ctx)).isVisible('#side-body'));
+        const rows = await text(ctx, 'details[data-section="prs"] .side-row');
+        assert(JSON.stringify(rows) === JSON.stringify(['example/demo#21', 'example/demo#22', 'example/demo#23']), `the pull requests: ${JSON.stringify(rows)}`);
       },
     },
     {
