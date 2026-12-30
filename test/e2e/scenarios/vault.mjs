@@ -3705,6 +3705,93 @@ function commentScenarios() {
       },
     },
     {
+      // What is typed in an item's panel outlives its closed tab and a reloaded window, until it is cleared (SA-794). A
+      // tab closed during a comment's save and opened again has the comment, locked, and it goes in once.
+      name: 'vault-item-unsent-text',
+      prompt: 'E2E vault item unsent text',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        await withThrowaway(ctx, 'E2E vault unsent text', { description: 'The first words.' }, async (first, key) => {
+          let frame = first;
+          const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
+          const before = readFileSync(file, 'utf8');
+          const reopen = async () => {
+            await openItemFromPalette(ctx, key);
+            frame = await itemPanel(ctx, key);
+          };
+          const closeTab = async () => {
+            const tab = tabs(ctx, key).first();
+            await tab.hover();
+            await tab.locator('.tab-actions .action-label').first().click();
+            await waitFor(`${key}'s tab to close`, async () => (await tabs(ctx, key).count()) === 0, 10_000);
+          };
+          const shown = () =>
+            frame
+              .evaluate(() => ({
+                summary: document.querySelector('.summary-input')?.value ?? null,
+                description: document.querySelector('.desc-rich .ProseMirror')?.textContent ?? null,
+                comment: document.querySelector('.comment-input').value,
+                locked: document.querySelector('.comment-input').readOnly,
+                notes: [...document.querySelectorAll('.summary-editor .note-text, .desc-editor .note-text')].map((n) => n.textContent),
+                says: document.querySelector('.comment-composer .hint')?.textContent,
+              }))
+              .catch(() => null);
+          const say = (what, check) =>
+            waitFor(what, async () => check((await shown()) ?? {}), 15_000).catch(async () => {
+              throw new Error(`${what}: the panel has ${JSON.stringify(await shown())}`);
+            });
+          const all = (d) => d.summary === 'A new summary' && d.description === 'More. The first words.' && d.comment === 'An unsent comment' && !d.locked && d.notes.length === 2;
+
+          await frame.fill('.comment-input', 'An unsent comment');
+          await frame.click('[data-edit="summary"]');
+          await frame.fill('.summary-input', 'A new summary');
+          await editDescription(ctx, frame, 'formatted');
+          await settle(300);
+          await keyboard.press('Control+Home');
+          await keyboard.type('More. ');
+          await closeTab();
+          await reopen();
+          await say('the typed text after closing the tab', all);
+
+          await ctx.page.evaluate(() => (window.__e2eBeforeReload = true));
+          await runCommand(ctx, 'Developer: Reload Window');
+          await waitFor('the window to be reloaded', () => ctx.page.evaluate(() => !window.__e2eBeforeReload && !!document.querySelector('.monaco-workbench')).catch(() => false), 60_000);
+          // The side bar comes back by itself; `sidebar()` would click its icon before it has, and close it.
+          await frameWith(ctx.page, `.card[data-id$=":${ctx.id}"]`, 'the sidebar after the reload', 60_000);
+          await reopen();
+          await say('the typed text after a reload', all);
+          assert(readFileSync(file, 'utf8') === before, 'the unsent text is in the vault');
+
+          await frame.click('[data-editor="cancel-summary"]');
+          await frame.click('[data-editor="cancel-description"]');
+          await frame.fill('.comment-input', '');
+          await closeTab();
+          await reopen();
+          await settle(1000);
+          await say('nothing to come back once it is cleared', (d) => d.summary === null && d.description === null && d.comment === '');
+
+          const letGo = await holdVaultLock(ctx);
+          try {
+            await frame.fill('.comment-input', 'Sent, then closed');
+            await frame.press('.comment-input', 'Control+Enter');
+            await say('the comment to be on its way', (d) => d.locked);
+            await closeTab();
+            await reopen();
+            await say('the comment to be on its way in the new tab', (d) => d.comment === 'Sent, then closed' && d.locked && d.says === 'Adding the comment…');
+            await frame.focus('.comment-input');
+            await keyboard.press('Control+Enter');
+            await settle(300);
+          } finally {
+            letGo();
+          }
+          await say('the box to empty', (d) => d.comment === '' && !d.locked);
+          await waitFor('the comment in the panel', async () => (await frame.$$('.comment')).length === 1, 15_000);
+          await settle(1000);
+          assert(readFileSync(file, 'utf8').split('Sent, then closed').length === 2, 'the comment is not there exactly once');
+        });
+      },
+    },
+    {
       // SA-453's notice: a panel write that waits on another process's write lock says so after a second, the notice
       // goes when the write ends, and the edit lands. The lock is a fresh `.write-lock/` folder, removed after ~3 s.
       name: 'vault-item-write-waits-on-lock',

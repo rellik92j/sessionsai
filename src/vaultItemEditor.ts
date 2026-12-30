@@ -1,12 +1,9 @@
 import * as vscode from 'vscode';
 import { e2eRecord } from './e2eEnv';
-import { normalizePath } from './format';
 import { KEYBOARD_SETTLES_MS } from './rowPickers';
 import type { AgentVaultHost, Disposable } from './vaultHost';
-import { realFolder } from './vaultServer';
-import { recordedVault } from './workerWorktrees';
 import type { Item, Status } from '../vendor/vault/host.cjs';
-import { checkAssignee, checkLabel, coreErrorText, isPriority, KnownValues, knownValues, labelDiff, legalMoves, rankBetween, RankPlace, SLOW_MOVE_MS, SLOW_WRITE_MS, withSlowNotice } from './vaultItemEdits';
+import { checkAssignee, checkLabel, coreErrorText, isPriority, KnownValues, knownValues, labelDiff, legalMoves, rankBetween, RankPlace, SLOW_MOVE_MS, SLOW_WRITE_MS, vaultItemId, withSlowNotice } from './vaultItemEdits';
 
 /**
  * The edits of the agent vault's items (SA-436), apart from the panel they are asked for in (SA-498). Status, priority,
@@ -104,14 +101,13 @@ export class VaultItemEditor {
   constructor(private readonly deps: { host: AgentVaultHost; log: (line: string) => void }) {}
 
   /**
-   * An item across vaults (SA-644): another vault can have an item with the same key. The vault is the one the row was
-   * drawn from, or for a panel the one open now, and goes by its real folder, as for a worker's start (SA-556). Worked out
-   * once for each edit, as it is asked for: by the edit's end the folder can be another one, or gone.
+   * The item's `vaultItemId`. The vault is the one the row was drawn from, or for a panel the one open now. Worked out once
+   * for each edit, as it is asked for: by the edit's end the folder can be another one, or gone.
    */
   private itemId(key: string, from?: EditFrom): string {
     const { state } = this.deps.host;
     const root = from?.root ?? ('root' in state ? state.root : undefined);
-    return `${normalizePath(recordedVault(root, realFolder).vault)}\0${key}`;
+    return vaultItemId(root, key);
   }
 
   /**
