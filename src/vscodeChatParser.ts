@@ -27,9 +27,12 @@ function linkPath(uri: string): string {
   }
 }
 
+/** A link in a tool message: label and address, with limits so that a long message is not searched from every bracket. */
+const LINK = /\[([^\]]{0,500})\]\(([^)\s]{1,4000})\)/g;
+
 /** A tool message as plain text: VS Code writes file links with empty text ("Read [](file:///…)"), shown as the path. */
 function plainMessage(text: string): string {
-  return text.replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (_, label: string, uri: string) => label || linkPath(uri));
+  return text.replace(LINK, (_, label: string, uri: string) => label || linkPath(uri));
 }
 
 /**
@@ -37,15 +40,16 @@ function plainMessage(text: string): string {
  * [](file:///…), [](file:///…)"); without one, the first link counts (a skill's file, linked by the skill's name).
  */
 function linkedFiles(message: string): string[] {
-  const links = [...message.matchAll(/\[([^\]]*)\]\((file:[^)\s]+)\)/g)];
+  const links = [...message.matchAll(LINK)].filter((m) => m[2].startsWith('file:'));
   const bare = links.filter((m) => !m[1]);
   const files = (bare.length ? bare : links.slice(0, 1)).map((m) => linkPath(m[2]));
   return [...new Set(files)].filter((f) => !f.startsWith('file:'));
 }
 
 /**
- * Whether a saved tool call never ran because the user denied (0) or skipped (5) it: `isConfirmed.type`, or `false` in
- * older logs. It is saved as complete all the same.
+ * Whether the user denied (0) or skipped (5) a saved tool call: `isConfirmed.type`, or `false` in older logs. It is saved
+ * as complete all the same. Mostly the call never ran, but VS Code saves the same when a tool ran (a page fetch, say) and
+ * the user kept its result back, and nothing in the log tells the two apart.
  */
 const wasDeclined = (part: Record<string, any>) => part.isConfirmed === false || part.isConfirmed?.type === 0 || part.isConfirmed?.type === 5;
 
@@ -226,7 +230,7 @@ function toolPart(part: Record<string, any>): ToolUsePart {
   const linked = past.length ? past : linkedFiles(md(part.invocationMessage));
   let result: ToolUsePart['result'];
   if (wasDeclined(part)) {
-    result = { text: 'This tool call was not allowed, so it did not run.', isError: true, declined: true, declinedBy: 'user' };
+    result = { text: 'This tool call, or the use of its result, was not allowed.', isError: true, declined: true, declinedBy: 'user' };
   } else if (part.resultError) {
     // The tool's error, or `true` when it gave none.
     result = { text: truncate(typeof part.resultError === 'string' ? part.resultError : 'The tool call failed.'), isError: true };

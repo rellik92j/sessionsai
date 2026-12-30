@@ -68,11 +68,24 @@ interface ToolCall {
 
 export const isShellTool = (name: string) => SHELL_TOOLS.has(name.toLowerCase());
 
-/** A command without its heredocs and the text of its here-strings: that is what it writes, not commands. */
-export const withoutHeredocs = (command: string) =>
-  command
-    .replace(/<<-?\s*(["']?)(\w+)\1([^\n]*)\n[\s\S]*?(?:\n\s*\2\s*(?=\n|$)|$)/g, '$3')
-    .replace(/@(["'])\r?\n[\s\S]*?(?:\r?\n\1@|$)/g, '@$1$1@');
+/**
+ * A command without its heredocs and the text of its here-strings: that is what it writes, not commands. Line by line,
+ * since one pattern for a whole heredoc takes seconds on a long one.
+ */
+export function withoutHeredocs(command: string): string {
+  const kept: string[] = [];
+  let end: string | undefined;
+  for (const line of command.split('\n')) {
+    if (end !== undefined) {
+      end = line.trim() === end ? undefined : end;
+      continue;
+    }
+    const m = /<<-?\s*(["']?)(\w+)(?!\w)\1/.exec(line);
+    end = m?.[2];
+    kept.push(m ? line.slice(0, m.index) + line.slice(m.index + m[0].length) : line);
+  }
+  return kept.join('\n').replace(/@(["'])\r?\n[\s\S]*?(?:\r?\n\1@|$)/g, '@$1$1@');
+}
 
 /** The command line in a shell call's input. VS Code Chat keeps it as `commandLine`, with what the user made of it. */
 export function shellCommandOf(input: unknown): string | undefined {
@@ -86,11 +99,16 @@ export function longCommand(name: string, input: unknown): { command?: string } 
   return command && command.length > 1000 ? { command: withoutHeredocs(command) } : {};
 }
 
+/** `git` and what may stand before its subcommand. Not another `git`: a long line of them would be searched from each. */
+const GIT = String.raw`\bgit\b(?:(?!\bgit\b)[^|;&\n])*`;
+const COMMIT_COMMAND = new RegExp(String.raw`${GIT}\bcommit\b`);
+const HISTORY_COMMAND = new RegExp(String.raw`${GIT}\b(?:commit|merge|rebase|cherry-pick|revert|reset|am|pull)\b`);
+
 /** A shell command that runs `git commit`. */
-export const isCommitCommand = (command: string) => /\bgit\b[^|;&\n]*\bcommit\b/.test(command);
+export const isCommitCommand = (command: string) => COMMIT_COMMAND.test(command);
 
 /** A shell command that runs a git command that makes, replaces or drops commits, `git commit` among them. */
-export const isHistoryCommand = (command: string) => /\bgit\b[^|;&\n]*\b(?:commit|merge|rebase|cherry-pick|revert|reset|am|pull)\b/.test(command);
+export const isHistoryCommand = (command: string) => HISTORY_COMMAND.test(command);
 
 /** A GitHub pull request's address, as `gh pr create` prints it. Global: use with `match`/`matchAll`. */
 export const PR_URL = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/g;

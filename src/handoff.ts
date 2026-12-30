@@ -84,8 +84,12 @@ function isPublishTool(name: string, input: any): boolean {
   return /create|publish|write|update|batch|upload|page|doc/i.test(action) && !/read|get|list|search|query|fetch|guide/i.test(action);
 }
 
-/** A path argument: in quotes, where it may hold spaces, or bare. Three groups, of which one matches. */
-const ARG = `(?:"([^"\\n]+)"|'([^'\\n]+)'|([^\\s"'|;&<>]+))`;
+/**
+ * A path argument: in quotes, where it may hold spaces, or bare. Three groups, of which one matches. No `<`, `>` or `|`
+ * in quotes either: after a `>` that ends quoted text (`echo "<draft>" > a.md && echo "ok"`), the quote is a closing one,
+ * and what follows it is no path. Nor does a quoted path start with a space or with what ends a command.
+ */
+const ARG = `(?:"(?![\\s;&)])([^"\\n<>|]+)"|'(?![\\s;&)])([^'\\n<>|]+)'|([^\\s"'|;&<>]+))`;
 
 /** The `n`th ARG (from 0) of a match whose pattern holds nothing else in groups. */
 const arg = (m: RegExpExecArray | null, n = 0) => m?.slice(1 + n * 3, 4 + n * 3).find((v) => v !== undefined);
@@ -125,10 +129,15 @@ export function shellWrites(command: string, cwd?: string): string[] {
     const named = new RegExp(`-(?:FilePath|LiteralPath|Path)\\s+${ARG}`, 'i').exec(m[1]);
     add(arg(named ?? new RegExp(`^\\s+${ARG}`).exec(m[1])));
   });
-  each(new RegExp(`\\b(?:cp|mv|copy|move|Copy-Item|Move-Item)\\s+(?:-\\S+\\s+)*${ARG}\\s+${ARG}`, 'gi'), (m) => add(arg(m, 1), arg(m)));
-  each(new RegExp(`\\b(?:Copy-Item|Move-Item)\\b[^|;\\n]*?-Path\\s+${ARG}[^|;\\n]*?-Destination\\s+${ARG}`, 'gi'), (m) =>
-    add(arg(m, 1), arg(m)),
-  );
+  each(new RegExp(`\\b(?:cp|mv|copy|move|Copy-Item|Move-Item)\\s+(?:-\\S+\\s+){0,20}${ARG}\\s+${ARG}`, 'gi'), (m) => add(arg(m, 1), arg(m)));
+  // One command's arguments at a time, so that a long line of them isn't searched to its end from each.
+  each(/\b(?:Copy-Item|Move-Item)\b((?:(?!\b(?:Copy|Move)-Item\b)[^|;\n])*)/gi, (m) => {
+    const source = new RegExp(`-Path\\s+${ARG}`, 'i').exec(m[1]);
+    const target = source && new RegExp(`-Destination\\s+${ARG}`, 'i').exec(m[1].slice(source.index + source[0].length));
+    if (target) {
+      add(arg(target), arg(source));
+    }
+  });
   return [...new Set(found)];
 }
 
@@ -535,6 +544,16 @@ function isScratch(file: string): boolean {
 }
 
 /**
+ * A path or file name as the prompt writes it: always on one line. A name can hold a line break or another control
+ * character (on Linux and macOS), which would read as text of the prompt's own; each is written as its escape.
+ */
+function onLine(file: string): string {
+  return file.replace(/[\p{Cc}\u2028\u2029]/gu, (c) =>
+    c === '\n' ? '\\n' : c === '\r' ? '\\r' : c === '\t' ? '\\t' : `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+}
+
+/**
  * Project files relative to the project folder, newest last, then files under ~/.claude (memory, plans, skills), which
  * the next session may need. Scratch files are left out, and anything else outside the project is only counted.
  */
@@ -545,13 +564,13 @@ function fileList(files: string[], cwd: string | undefined, max: number): string
   const listed = new Set(inside);
   const rest = files.filter((f) => !listed.has(f) && !isScratch(f));
   const claude = rest.filter((f) => isInside(f, claudeDir));
-  const shown = inside.slice(-max).map((f) => `- ${(cwd && path.relative(cwd, f)) || f}`);
+  const shown = inside.slice(-max).map((f) => `- ${onLine((cwd && path.relative(cwd, f)) || f)}`);
   const earlier = inside.length - shown.length;
   const other = rest.length - claude.length;
   return [
     earlier > 0 ? `- … ${earlier} earlier` : '',
     ...shown,
-    ...claude.slice(-max).map((f) => `- ~${path.sep}${path.relative(home, f)}`),
+    ...claude.slice(-max).map((f) => `- ~${path.sep}${onLine(path.relative(home, f))}`),
     other > 0 ? `- … and ${other} other file${other === 1 ? '' : 's'} outside the project` : '',
   ]
     .filter(Boolean)
@@ -602,7 +621,7 @@ function render(
   const out = [
     `I'm continuing work from an earlier ${from} session (${about}). This is a handoff of where it left off.` +
       // The new session may run elsewhere, and the file lists are relative to this folder (SA-719).
-      (cwd ? ` That session ran in ${cwd}, and file names below are relative to that folder.` : ''),
+      (cwd ? ` That session ran in ${onLine(cwd)}, and file names below are relative to that folder.` : ''),
   ];
   // Saved wherever I asked, scratch or outside the project included, so shown in full and ahead of everything else.
   const notes = (f.handoffNotes ?? []).slice(-lim.files);
@@ -612,9 +631,9 @@ function render(
     out.push(
       '## Read first: handoff notes\n' +
         'At my request, that session wrote handoff notes to brief you. They say more than this summary, so read them before anything else:\n\n' +
-        `    ${latest}` +
+        `    ${onLine(latest)}` +
         (older.length
-          ? `\n\nOther copies, newest first. Use the first that opens if the one above can't be read:\n${older.map((n) => `- ${n}`).join('\n')}`
+          ? `\n\nOther copies, newest first. Use the first that opens if the one above can't be read:\n${older.map((n) => `- ${onLine(n)}`).join('\n')}`
           : ''),
     );
   }
@@ -653,7 +672,7 @@ function render(
     out.push(`## Working tree now (git status)\n\`\`\`\n${shown.join('\n')}${more > 0 ? `\n… ${more} more` : ''}\n\`\`\``);
   }
   out.push(
-    `The full earlier transcript is at ${session.filePath} (session ${session.id}) if you need more detail.\n\n` +
+    `The full earlier transcript is at ${onLine(session.filePath)} (session ${session.id}) if you need more detail.\n\n` +
       (request
         ? `${latest ? 'First read the handoff notes named at the top. Then carry on' : 'Carry on'} with my next request:
 

@@ -209,7 +209,7 @@ test('VS Code Chat: files come from the links in its messages, whole, and only t
   assert.deepEqual([...changesByFile(entries).keys()], all);
 
   const results = entries[1].parts.filter((p) => p.kind === 'tool_use' && p.result.isError).map((p) => [p.result.declined, p.result.text]);
-  const declined = [true, 'This tool call was not allowed, so it did not run.'];
+  const declined = [true, 'This tool call, or the use of its result, was not allowed.'];
   assert.deepEqual(results, [declined, declined, [undefined, 'The text to replace was not found.']]);
   if (process.platform === 'win32') {
     const text = buildHandoff({ id: 's', source: 'vscode-chat', filePath: '/l/s.jsonl', title: 'Tidy' }, facts, cwd, undefined, 'claude');
