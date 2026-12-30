@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
+const { syncBuiltinESMExports } = require('node:module');
 const { pathToFileURL } = require('node:url');
 
 const load = () => import(pathToFileURL(path.join(__dirname, '../scripts/prune-worktrees.mjs')).href);
@@ -62,8 +63,8 @@ test('plan keeps dirty, open-PR and unmerged worktrees and unknown files, and re
 
     const merged = add('agent-merged', 'merged-work');
     commit(merged, 'm.txt', 'm', 'Work that landed');
-    // The same subject reaches origin/dev through another commit (a merged PR, or an earlier copy of the work).
-    commit(root, 'm2.txt', 'm', 'Work that landed');
+    // The same change reaches origin/dev through another commit (a rebased PR, or an earlier copy of the work).
+    commit(root, 'm.txt', 'm', 'Work that landed, in other words');
     git(root, 'push', 'origin', 'dev');
 
     const clean = add('agent-clean', 'clean-branch');
@@ -433,6 +434,168 @@ test('an empty unknown folder stays when it is new or got a file after the plan,
     assert.equal(r.removed + r.branchesDeleted, 0);
     assert.equal(read(dir, 'x.txt'), 'work');
     assert.deepEqual(branchesOf(root).sort(), ['dev', 'worktree-agent-one', 'worktree-agent-two']);
+  }));
+
+test('a never-pushed commit keeps its worktree and branch unless its change is upstream, whatever its subject or message', () =>
+  withRepo(({ mod, root, add, plan }) => {
+    const lines = Array.from({ length: 30 }, (_, i) => `line ${i}\n`);
+    commit(root, 'list.txt', lines.join(''), 'Add a list');
+    commit(root, 'img.bin', Buffer.from([0, 1, 2]), 'Add a picture');
+    git(root, 'push', 'origin', 'dev');
+    git(root, 'fetch', 'origin');
+    const detached = (name) => {
+      const p = add(`agent-${name}`, name);
+      git(p, 'switch', '--detach');
+      git(root, 'branch', '-D', name);
+      return p;
+    };
+    const kept = {};
+    const keep = (name, p, reason) => (kept[name] = { p, reason, head: git(p, 'rev-parse', 'HEAD').trim() });
+
+    const subject = add('agent-subject', 'subject');
+    commit(subject, 'other.txt', 'mine', 'Fix tests');
+    keep('subject', subject, /1 unpushed commit\(s\) not merged, e\.g\. [0-9a-f]{9} "Fix tests"/);
+    const space = add('agent-space', 'space');
+    commit(space, 'fix.txt', 'if a:\n    b\n', 'Fix tests');
+    keep('space', space, /unpushed/);
+    const binary = add('agent-binary', 'binary');
+    commit(binary, 'img.bin', Buffer.from([0, 1, 3]), 'New picture');
+    keep('binary', binary, /unpushed/);
+    const silent = add('agent-silent', 'silent');
+    write(silent, 's.txt');
+    git(silent, 'add', 's.txt');
+    git(silent, 'commit', '--allow-empty-message', '-m', '');
+    keep('silent', silent, /unpushed commit.*\(no message\)/);
+    const edited = add('agent-edited', 'edited');
+    // Its own commit is upstream too, so only the merge can hold it back.
+    const rebased = add('agent-rebased', 'rebased');
+    const copy = detached('copy');
+    for (const p of [edited, rebased, copy]) commit(p, 'list.txt', lines.with(20, 'changed\n').join(''), 'Change the list');
+    const reset = add('agent-reset', 'reset');
+    commit(reset, 'r.txt', 'work', 'Dropped by a reset');
+    const dropped = git(reset, 'rev-parse', 'HEAD').trim();
+    git(reset, 'reset', '--hard', 'origin/dev');
+    keep('reset', reset, /only its reflog still has.*"Dropped by a reset"/);
+    const left = detached('left');
+    commit(left, 'l.txt', 'work', 'Left behind');
+    git(left, 'switch', '--detach', 'origin/dev');
+    keep('left', left, /only its reflog still has.*"Left behind"/);
+    const pushed = add('agent-pushed', 'pushed');
+    commit(pushed, 'p.txt', 'p', 'On a remote');
+    git(pushed, 'push', 'origin', 'pushed');
+    // A branch in no worktree, whose own reflog is all that has a commit.
+    const away = add('agent-away', 'worktree-agent-away');
+    commit(away, 'w.txt', 'work', 'Only in the reflog of a branch');
+    git(away, 'reset', '--hard', 'origin/dev');
+    git(root, 'worktree', 'remove', away);
+
+    // Upstream: the same subject with another change, another white space, and the change to the list further down.
+    commit(root, 'fix.txt', 'if a:\n  b\n', 'Fix tests');
+    commit(root, 'img.bin', Buffer.from([0, 1, 4]), 'New picture');
+    commit(root, 'list.txt', ['new first line\n', ...lines].join(''), 'Add a line at the top');
+    commit(root, 'list.txt', ['new first line\n', ...lines.with(20, 'changed\n')].join(''), 'Change the list (#12)');
+    git(root, 'push', 'origin', 'dev');
+
+    git(edited, 'merge', '--no-commit', 'origin/pushed');
+    write(edited, 'by-hand.txt');
+    git(edited, 'add', 'by-hand.txt');
+    git(edited, 'commit', '-m', 'Merge with an edit');
+    keep('edited', edited, /1 unpushed commit.*"Merge with an edit"/);
+    keep('copy', copy, /1 commit\(s\) that no branch or tag has/);
+    // What a reviewer leaves behind: a test merge, with nothing added by hand.
+    const tested = detached('tested');
+    git(tested, 'merge', '--no-ff', '-m', 'Test merge', 'origin/pushed');
+
+    const made = plan();
+    const at = (p) => made.worktrees.find((w) => path.basename(w.path) === path.basename(p));
+    for (const [name, k] of Object.entries(kept)) {
+      assert.equal(at(k.p).action, 'keep', name);
+      assert.match(at(k.p).reason, k.reason, name);
+    }
+    for (const p of [rebased, pushed, tested]) assert.equal(at(p).action, 'remove', `${path.basename(p)}: ${at(p).reason}`);
+    assert.match(made.branches.find((b) => b.name === 'worktree-agent-away').reason, /only its reflog still has/);
+
+    const r = mod.applyPlan(made);
+    assert.deepEqual([r.removed, r.branchesDeleted, r.stayed, r.partly], [3, 2, [], []]);
+    for (const [name, k] of Object.entries(kept)) assert.equal(git(k.p, 'rev-parse', 'HEAD').trim(), k.head, name);
+    assert.ok(git(reset, 'reflog', '--format=%H').includes(dropped));
+    assert.deepEqual(branchesOf(root).filter((b) => !b.startsWith('(')).sort(), ['binary', 'dev', 'edited', 'reset', 'silent', 'space', 'subject', 'worktree-agent-away']);
+  }));
+
+test('a commit made on a detached HEAD while its folder is looked through keeps the worktree', () =>
+  withRepo(({ mod, root, add, plan }) => {
+    const p = add('agent-late', 'late');
+    git(p, 'switch', '--detach');
+    const made = plan();
+    assert.equal(made.worktrees[0].action, 'remove');
+    const real = fs.readdirSync;
+    let done = false;
+    fs.readdirSync = (dir, ...rest) => {
+      const list = real(dir, ...rest);
+      if (!done && path.resolve(String(dir)) === path.resolve(p)) {
+        done = true;
+        commit(p, 'late.txt', 'work', 'Made just now');
+      }
+      return list;
+    };
+    syncBuiltinESMExports();
+    try {
+      const r = mod.applyPlan(made);
+      assert.ok(done);
+      assert.match(r.stayed[0]?.reason ?? 'removed', /a commit was made or checked out in it just now/);
+    } finally {
+      fs.readdirSync = real;
+      syncBuiltinESMExports();
+    }
+    assert.equal(read(p, 'late.txt'), 'work');
+    assert.ok(listed(root).includes('agent-late'));
+  }));
+
+test('a worktree git could delete only in part is not called kept, and its merged branch goes', { skip: process.platform !== 'win32' && 'only Windows keeps a folder a program runs in' }, () =>
+  withRepo(async ({ mod, root, add, plan }) => {
+    const p = add('agent-busy', 'busy');
+    const made = plan();
+    const child = spawn(process.execPath, ['-e', 'console.log(1); setInterval(() => {}, 1000)'], { cwd: p, stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      await new Promise((resolve) => child.stdout.once('data', resolve));
+      const logs = [];
+      const r = applyOf(mod, made, logs);
+      assert.deepEqual([r.removed, r.stayed, r.partly.length, r.branchesDeleted], [0, [], 1, 1]);
+      assert.match(logs[0], /^partly removed .*agent-busy: git deleted part of it and then failed \(.+\), and no longer has it/);
+      assert.ok(!logs.some((l) => l.startsWith('kept')));
+      assert.ok(fs.existsSync(p) && !listed(root).includes('agent-busy') && !branchesOf(root).includes('busy'));
+    } finally {
+      const closed = new Promise((resolve) => child.once('close', resolve));
+      child.kill();
+      await closed;
+    }
+  }));
+
+test('a second --delete stops while one is running, a stopped one is taken over, and what is already gone is not called kept', () =>
+  withRepo(({ mod, root, add, plan }) => {
+    const p = add('agent-done', 'done-work');
+    const made = plan();
+    const lock = path.join(root, '.git', 'prune-worktrees.lock');
+    const run = () => spawnSync(process.execPath, [path.join(__dirname, '../scripts/prune-worktrees.mjs'), '--delete', '--no-gh', '--no-fetch', '--min-age-hours', '0'], { cwd: root, encoding: 'utf8' });
+    fs.writeFileSync(lock, String(process.pid));
+    const second = run();
+    assert.equal(second.status, 1);
+    assert.match(second.stderr, new RegExp(`Another --delete is running \\(process ${process.pid}\\), so nothing was done`));
+    assert.ok(fs.existsSync(p) && fs.existsSync(lock));
+
+    fs.writeFileSync(lock, String(spawnSync(process.execPath, ['-e', '']).pid));
+    const next = run();
+    assert.equal(next.status, 0, next.stderr);
+    assert.match(next.stdout, /Removed 1 worktree/);
+    assert.deepEqual([fs.existsSync(p), fs.existsSync(lock)], [false, false]);
+
+    // The plan of a session that did not know.
+    const logs = [];
+    const r = applyOf(mod, made, logs);
+    assert.deepEqual([r.removed, r.partly], [0, []]);
+    assert.match(logs[0], /^already gone: worktree .*agent-done/);
+    assert.ok(!r.stayed.some((x) => x.kind === 'worktree'));
+    assert.deepEqual(logs.slice(1), ['already gone: branch done-work']);
   }));
 
 function applyOf(mod, plan, logs) {

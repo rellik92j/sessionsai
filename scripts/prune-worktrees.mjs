@@ -8,16 +8,20 @@
 //
 // Run it from the main checkout. A worktree is kept if it has uncommitted changes or untracked files that are not
 // gitignored, was changed within --min-age-hours, is on a branch with an open PR, is locked, holds another worktree or
-// repo, or has commits that are on no remote and whose subject lines are not in origin/dev or origin/main (merge commits
-// ignored, so a test merge or an earlier copy of merged work does not hold it back). So is one that can't be checked.
+// repo, or has a commit that would be lost: one on no remote whose change is not in origin/dev or origin/main either, one
+// only its HEAD's reflog still has, or, with no branch checked out, one that no branch or tag has. A merge counts only if
+// it holds something git would not have made by itself, so a test merge does not hold a worktree back. A worktree that
+// can't be checked is kept too.
 //
 // Other agents may be at work meanwhile, so --delete looks at each one again right before it goes, and anything that
 // changed since the plan stays. Only git deletes a worktree, with no --force: what git refuses or leaves behind is named
-// and left alone. A folder git does not know goes only if it is empty, and a loose file never does.
+// and left alone. A folder git does not know goes only if it is empty, and a loose file never does. A second --delete
+// started meanwhile stops at once.
 // src/workerWorktrees.ts makes the same checks for the worktrees Start a Worker makes.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -56,27 +60,95 @@ export function parseWorktrees(text) {
   return out;
 }
 
-/** Subject lines of every non-merge commit reachable from origin/dev or origin/main. */
-function mergedSubjects(root) {
-  const refs = ['origin/dev', 'origin/main'].filter((r) => {
-    try {
-      git(root, ['rev-parse', '--verify', '--quiet', r]);
-      return true;
-    } catch {
-      return false;
-    }
-  });
-  if (!refs.length) return new Set();
-  return new Set(git(root, ['log', '--no-merges', '--format=%s', ...refs]).split(/\r?\n/).filter(Boolean));
+/** Every branch, tag and remote branch: what one of these has is not lost with a worktree. */
+const ANY_REF = ['--branches', '--tags', '--remotes'];
+
+/** The commits `revs` lead to and `not` do not, as { hash, parents, subject }. */
+function commitsOf(root, revs, not) {
+  if (!revs.length) return [];
+  const out = git(root, ['rev-list', '--no-commit-header', '--format=%H%x09%P%x09%s', '--stdin', '--not', ...not], { input: revs.join('\n') + '\n', stdio: 'pipe' });
+  return out
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => {
+      const [hash, parents, ...subject] = l.split('\t');
+      return { hash, parents: parents.split(' ').filter(Boolean), subject: subject.join('\t') };
+    });
 }
 
-/** Subjects of the non-merge commits of `rev` that are on no remote and not yet merged. Returns [] when all are safe. */
-function unmergedLocalCommits(cwd, rev, merged) {
-  const subjects = git(cwd, ['rev-list', '--no-merges', '--format=%s', rev, '--not', '--remotes'])
-    .split(/\r?\n/)
-    .filter((l) => l && !/^commit [0-9a-f]{40}$/.test(l));
-  return subjects.filter((s) => !merged.has(s));
+/**
+ * Reads into `s.changes` what each commit changes: a hash of its diff without the line numbers, so a rebased copy has the
+ * same one. `git patch-id` and `git cherry` do that too, but leave out white space, which can be all a commit changed. A
+ * commit that changes nothing gets none.
+ */
+function readChanges(s, hashes) {
+  const todo = hashes.filter((h) => !s.changes.has(h));
+  for (let i = 0; i < todo.length; i += 50) {
+    const args = ['diff-tree', '--stdin', '-r', '-p', '--root', '--binary', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-relative', '--ignore-submodules=none', '--submodule=short'];
+    // latin1 keeps every byte, whatever encoding a file is in.
+    const out = git(s.root, args, { input: todo.slice(i, i + 50).join('\n') + '\n', stdio: 'pipe', encoding: 'latin1', maxBuffer: 400 * 1024 * 1024 });
+    for (const h of todo.slice(i, i + 50)) s.changes.set(h, undefined);
+    let hash;
+    let sum;
+    const end = () => sum && s.changes.set(hash, sum.digest('hex'));
+    // A line of a file starts with a space, + or -, so none of these can be one.
+    for (const line of out.split('\n')) {
+      if (/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(line)) {
+        end();
+        hash = line;
+        sum = undefined;
+      } else if (line && !line.startsWith('index ')) (sum ??= createHash('sha256')).update(line.startsWith('@@ ') ? '@@\n' : line + '\n', 'latin1');
+    }
+    end();
+  }
 }
+
+/** Whether origin/dev or origin/main has a commit that makes the same change. One with no change at all never counts. */
+function isUpstream(s, { hash }) {
+  if (!s.upstream.length) return false;
+  readChanges(s, [hash]);
+  const change = s.changes.get(hash);
+  if (!change) return false;
+  // Its copy changes the same files, so only the commits that touch one of them need a look.
+  const file = git(s.root, ['diff-tree', '-r', '--root', '--no-commit-id', '--no-renames', '--no-relative', '--ignore-submodules=none', '--name-only', '-z', hash]).split('\0')[0];
+  if (!s.touching.has(file)) s.touching.set(file, git(s.top, ['--literal-pathspecs', 'rev-list', '--no-merges', '--full-history', ...s.upstream, '--', file]).split('\n').filter(Boolean));
+  const theirs = s.touching.get(file);
+  readChanges(s, theirs);
+  return theirs.some((h) => s.changes.get(h) === change);
+}
+
+/** Whether a merge holds anything but what git makes of its two parents: a conflict someone resolved, or an edit. */
+function isHandMade(s, { hash, parents }) {
+  if (parents.length > 2) return true;
+  return git(s.root, ['-c', 'log.showSignature=false', 'show', '--format=', '--remerge-diff', '--raw', '--no-renames', '--no-relative', '--ignore-submodules=none', hash]).trim() !== '';
+}
+
+/** Those of `commits` that hold work origin/dev and origin/main do not. */
+const unmerged = (s, commits) => commits.filter((c) => (c.parents.length > 1 ? isHandMade(s, c) : !isUpstream(s, c)));
+
+const example = ([c]) => `e.g. ${c.hash.slice(0, 9)} ${c.subject ? `"${c.subject}"` : '(no message)'}`;
+
+/** Every commit the reflog of `ref` names, once each. A git dir other than the main one has a HEAD of its own. */
+const reflogOf = (gitDir, ref) => [...new Set(git(gitDir, ['--git-dir', gitDir, '-c', 'log.showSignature=false', 'log', '-g', '--format=%H', ref, '--']).split('\n').filter(Boolean))];
+
+/** Why commits would be lost with the reflog of `ref`, or undefined. Those a branch or tag has are left out. */
+function onlyInReflog(s, gitDir, ref) {
+  const lost = unmerged(s, commitsOf(s.root, reflogOf(gitDir, ref), ANY_REF));
+  return lost.length ? `${lost.length} unpushed commit(s) that only its reflog still has, ${example(lost)}` : undefined;
+}
+
+/** Why commits would be lost with a worktree, or undefined. */
+function commitsAtRisk(s, wt, gitDir) {
+  const own = unmerged(s, commitsOf(s.root, [wt.head], ['--remotes']));
+  if (own.length) return `${own.length} unpushed commit(s) not merged, ${example(own)}`;
+  // Removing the worktree leaves its branch. With none, the commits themselves go, also when a copy was merged.
+  const loose = wt.branch ? [] : commitsOf(s.root, [wt.head], ANY_REF).filter((c) => c.parents.length < 2);
+  if (loose.length) return `${loose.length} commit(s) that no branch or tag has, ${example(loose)}`;
+  return onlyInReflog(s, gitDir, 'HEAD');
+}
+
+/** Where a worktree's HEAD is and has been: differs after any commit, switch or reset in it. */
+const headState = (gitDir) => [git(gitDir, ['--git-dir', gitDir, 'rev-parse', '--symbolic-full-name', 'HEAD']).trim(), ...reflogOf(gitDir, 'HEAD')].join('\n');
 
 function openPrBranches() {
   const json = execFileSync('gh', ['pr', 'list', '--state', 'open', '--limit', '500', '--json', 'headRefName'], {
@@ -217,9 +289,13 @@ const GONE = 'folder is already gone, only the registration is left';
 /** What holds for the whole run. Commits that were merged when the plan was made still are. */
 function readFixed({ root, cwd }) {
   return {
+    top: git(root, ['rev-parse', '--show-toplevel']).trim(),
     common: git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(),
     here: cwd ? real(git(cwd, ['rev-parse', '--show-toplevel']).trim()) : '',
-    merged: mergedSubjects(root),
+    // In full: a local branch may be called origin/dev.
+    upstream: git(root, ['for-each-ref', '--format=%(refname)', 'refs/remotes/origin/dev', 'refs/remotes/origin/main']).split(/\r?\n/).filter(Boolean),
+    changes: new Map(),
+    touching: new Map(),
   };
 }
 
@@ -263,8 +339,8 @@ function checkWorktree(wt, s) {
     if (git(dirs[0], ['--git-dir', dirs[0], 'diff', '--cached', '--name-only', '--ignore-submodules=none', 'HEAD']).trim()) return { keep: 'its folder is gone, but git still holds staged changes for it' };
     const fresh = tooFresh(lastChange(wt.path, dirs[0]), s);
     if (fresh) return { keep: `its folder is gone, but it was ${fresh}` };
-    const lost = wt.branch ? [] : unmergedLocalCommits(s.root, wt.head, s.merged);
-    if (lost.length) return { keep: `its folder is gone, but ${lost.length} unpushed commit(s) not merged, e.g. "${lost[0]}"` };
+    const lost = wt.branch ? onlyInReflog(s, dirs[0], 'HEAD') : commitsAtRisk(s, wt, dirs[0]);
+    if (lost) return { keep: `its folder is gone, but it has ${lost}` };
     return { remove: GONE, id: ['gone', norm(dirs[0]), wt.head, wt.branch].join('|') };
   }
 
@@ -282,12 +358,15 @@ function checkWorktree(wt, s) {
   const fresh = tooFresh(lastChange(wt.path, gitDir), s);
   if (fresh) return { keep: fresh };
   if (wt.branch && s.open.has(wt.branch.toLowerCase())) return { keep: `open PR on ${wt.branch}` };
-  const unmerged = unmergedLocalCommits(wt.path, 'HEAD', s.merged);
-  if (unmerged.length) return { keep: `${unmerged.length} unpushed commit(s) not merged, e.g. "${unmerged[0]}"` };
+  const before = headState(gitDir);
+  const lost = commitsAtRisk(s, wt, gitDir);
+  if (lost) return { keep: lost };
   const more = holdsMore(wt.path);
   if (more) return { keep: more };
-  // Looking through a large node_modules takes a while: a file may have been saved meanwhile.
+  // Looking through a large node_modules takes a while: a file may have been saved meanwhile, or a commit made. HEAD comes
+  // last, as a commit made after it was read leaves nothing for the status to show.
   if (git(wt.path, STATUS).trim()) return { keep: UNCOMMITTED };
+  if (git(gitDir, ['--git-dir', gitDir, 'rev-parse', 'HEAD']).trim() !== wt.head || headState(gitDir) !== before) return { keep: 'a commit was made or checked out in it just now' };
   return { remove: 'clean, no open PR, nothing unmerged', id: [folderId(wt.path), norm(gitDir), wt.head, wt.branch].join('|') };
 }
 
@@ -308,8 +387,11 @@ function checkBranch(name, s) {
   const same = (b) => b?.toLowerCase() === name.toLowerCase();
   if (s.all.some((w) => same(w.branch))) return { keep: 'checked out in a worktree' };
   if (s.open.has(name.toLowerCase())) return { keep: 'open PR' };
-  const unmerged = unmergedLocalCommits(s.root, `refs/heads/${name}`, s.merged);
-  if (unmerged.length) return { keep: `${unmerged.length} commit(s) not on a remote or merged` };
+  const own = unmerged(s, commitsOf(s.root, [`refs/heads/${name}`], ['--remotes']));
+  if (own.length) return { keep: `${own.length} commit(s) not on a remote or merged, ${example(own)}` };
+  // git deletes a branch's reflog with it.
+  const lost = onlyInReflog(s, s.common, `refs/heads/${name}`);
+  if (lost) return { keep: lost };
   return { remove: 'no open PR, every commit is on a remote or merged', id: git(s.root, ['rev-parse', '--verify', `refs/heads/${name}`]).trim() };
 }
 
@@ -372,12 +454,14 @@ const CHANGED = 'it changed after the plan was made';
 /**
  * Carries out a plan from planPrune. Each item marked remove is checked again right before it goes, with its state read
  * anew, and stays if it no longer may go or is not what was planned. Nothing is deleted but by git, or by an rmdir, which
- * takes only an empty folder. Returns what went, and the items that were to go but stayed as { path or name, reason }.
+ * takes only an empty folder. Returns what went, the items that were to go but stayed as { path or name, reason }, and as
+ * `partly` the worktrees git deleted only in part.
  */
 export function applyPlan(plan, hooks = {}) {
   const run = hooks.git || ((args) => git(plan.root, args));
   const log = hooks.log || (() => {});
   const stayed = [];
+  const partly = [];
   const stay = (item, reason) => {
     stayed.push({ kind: item.kind, ...(item.path ? { path: item.path } : { name: item.name }), reason });
     log(`kept ${item.kind} ${item.path || item.name}: ${reason}`);
@@ -391,17 +475,41 @@ export function applyPlan(plan, hooks = {}) {
   const heldBranches = new Set();
 
   for (const w of plan.worktrees.filter((x) => x.action === 'remove')) {
+    let known = true;
     let reason = again(w, () => {
       const s = readState(plan.opts, plan.fixed);
       const wt = s.all.slice(1).find((x) => x.path === w.path);
+      known = !!wt;
       return wt ? checkWorktree(wt, s) : { keep: 'git no longer has it as a worktree' };
     });
+    if (!known && !present(w.path)) {
+      // Another session removed it. Its branch is looked at below like any other.
+      log(`already gone: worktree ${w.path}`);
+      continue;
+    }
     if (!reason) {
+      let failed;
       try {
         run(removeArgs(w.path));
-        if (present(w.path)) reason = 'git no longer has it as a worktree, but could not delete all of its folder: look through it and delete it yourself';
       } catch (e) {
-        reason = `git worktree remove failed (${why(e)}), and nothing else was tried`;
+        failed = why(e);
+      }
+      const left = present(w.path);
+      if (failed || left) {
+        // git stops at a file or folder a program has open, with others already deleted, and forgets the worktree all the same.
+        let still = true;
+        try {
+          still = parseWorktrees(git(plan.root, ['worktree', 'list', '--porcelain'])).some((x) => x.path === w.path);
+        } catch {}
+        if (still && left) reason = `git worktree remove failed (${failed}), and nothing else was tried`;
+        else if (still) reason = `git deleted its folder, but not its own record of it (${failed}): the next run looks at that`;
+        else if (left) {
+          const what = `git deleted part of it and then failed${failed ? ` (${failed})` : ''}, and no longer has it as a worktree: look through what is left and delete it yourself`;
+          partly.push({ kind: w.kind, path: w.path, reason: what });
+          log(`partly removed ${w.path}: ${what}`);
+          // Nothing holds its branch any more, and no later run would look at it.
+          continue;
+        }
       }
     }
     if (reason) {
@@ -435,6 +543,10 @@ export function applyPlan(plan, hooks = {}) {
 
   let branchesDeleted = 0;
   for (const b of plan.branches.filter((x) => x.action === 'remove')) {
+    if (!git(plan.root, ['for-each-ref', '--format=%(refname)', `refs/heads/${b.name}`]).trim()) {
+      log(`already gone: branch ${b.name}`);
+      continue;
+    }
     let reason = heldBranches.has(b.name) ? 'its worktree was not removed' : again(b, () => checkBranch(b.name, readState(plan.opts, plan.fixed)));
     if (!reason) {
       try {
@@ -450,7 +562,49 @@ export function applyPlan(plan, hooks = {}) {
     branchesDeleted++;
     log(`deleted branch ${b.name}`);
   }
-  return { removed, branchesDeleted, stayed };
+  return { removed, branchesDeleted, stayed, partly };
+}
+
+/**
+ * Runs `body` unless another --delete is at work on the same repo: two at once would lose nothing, but each would report
+ * what the other one is halfway through deleting. The lock of a run that was stopped is taken over.
+ */
+export async function withLock(root, body) {
+  const file = path.join(git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'prune-worktrees.lock');
+  const take = () => {
+    try {
+      writeFileSync(file, String(process.pid), { flag: 'wx' });
+      return true;
+    } catch (e) {
+      if (e.code === 'EEXIST') return false;
+      throw e;
+    }
+  };
+  if (!take()) {
+    let pid = 0;
+    try {
+      pid = Number(readFileSync(file, 'utf8'));
+    } catch {}
+    if (!pid || isRunning(pid)) throw new Error(`Another --delete is running${pid ? ` (process ${pid})` : ''}, so nothing was done. If none is, delete ${file}`);
+    const old = `${file}.${process.pid}`;
+    renameSync(file, old);
+    rmSync(old);
+    if (!take()) throw new Error('Another --delete has just started, so nothing was done.');
+  }
+  try {
+    return await body();
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
+
+function isRunning(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code !== 'ESRCH';
+  }
 }
 
 export function formatPlan(plan) {
@@ -472,6 +626,11 @@ function ageArg(args) {
 
 async function main() {
   const args = process.argv.slice(2);
+  if (args.includes('--delete')) await withLock(process.cwd(), () => prune(args));
+  else prune(args);
+}
+
+function prune(args) {
   const root = process.cwd();
   const plan = planPrune({
     root,
@@ -490,6 +649,7 @@ async function main() {
   const r = applyPlan(plan, { log: (m) => console.log(m) });
   console.log(`\nRemoved ${r.removed} worktree(s) and empty folder(s), deleted ${r.branchesDeleted} branch(es), kept ${keep}.`);
   if (r.stayed.length) console.log(`${r.stayed.length} more in the plan stayed: see the "kept" lines above.`);
+  if (r.partly.length) console.log(`${r.partly.length} could be deleted only in part: see the "partly removed" lines above.`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
