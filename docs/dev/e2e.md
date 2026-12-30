@@ -643,8 +643,8 @@ installed one), the reply also lists each of its skill folders as `<plugin>:<ski
 `init` does not list them.
 
 Started with no `--resume`, with `--no-session-persistence` and `--setting-sources user`, it is the chat bar's
-defaults probe (SA-266, `src/defaultsProbe.ts`), started in a new empty folder under the temp folder. Check now has the
-same flags and is told apart by its folder, `sessionsai-usage-*`. The probe only answers
+defaults probe (SA-266, `src/defaultsProbe.ts`), started in a new empty folder under the temp folder. Check now has
+that flag too and is told apart by its folder, `sessionsai-usage-*`. The probe only answers
 `get_settings`, with an `applied` block in Claude Code's shape: the model `--model` resolves to (else `claude-stand-in`)
 and `medium`, the model's own default, whatever the user's top-level `effortLevel` says. It writes nothing and exits when
 stdin closes. Its events carry no session: `defaults-probe-start` (`args`, `cwd`), `defaults-probe-asked` (`model`),

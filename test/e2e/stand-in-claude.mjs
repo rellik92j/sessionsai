@@ -416,8 +416,8 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
   await new Promise(() => {});
 }
 
-// The chat bar's defaults probe (SA-266) starts it with the same flags as Check now, `--setting-sources user` and every
-// hook off, so the folder tells them apart: `sessionsai-usage-*` is Check now's. The probe only answers get_settings,
+// The chat bar's defaults probe (SA-266) starts it with `--setting-sources user` and every hook off, as Check
+// now does, so the folder tells them apart: `sessionsai-usage-*` is Check now's. The probe only answers get_settings,
 // with an `applied` block in Claude Code's shape, the model `--model` resolves to (else MODEL) and MODEL_DEFAULT_EFFORT, the model's own default, whatever the user's top-level effortLevel says, as
 // Claude Code does for a current model (SA-235). It writes nothing. Its events are `defaults-probe-start` (args, cwd),
 // `defaults-probe-asked` and `defaults-probe-exit`, with no session id. While <CLAUDE_CONFIG_DIR>/e2e-defaults-probe-fail

@@ -7,7 +7,7 @@ const { emitCut, halves } = require('./helpers/splitOutput');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { UsageChecker, USAGE_CHECK_ARGS, USAGE_AUTO_CHECK_MS, autoCheckDue, shortReason } = require('../out/usageCheck');
+const { UsageChecker, spawnUsageCheck, USAGE_CHECK_ARGS, USAGE_CHECK_DIR_OLD_MS, USAGE_AUTO_CHECK_MS, autoCheckDue, shortReason } = require('../out/usageCheck');
 
 /** Every check folder these tests make goes under this one, removed at the end. */
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-check-test-'));
@@ -102,7 +102,11 @@ test('a check starts claude with no session in a new folder of its own, asks get
   for (const flag of ['--no-session-persistence', '--strict-mcp-config']) assert.ok(args.includes(flag), flag);
   // The user's own settings, as a chat reads them, for a key or a provider set there (SA-775); no hook of theirs runs.
   assert.equal(args[args.indexOf('--setting-sources') + 1], 'user');
-  assert.deepEqual(JSON.parse(args[args.indexOf('--settings') + 1]), { disableAllHooks: true });
+  // Nor does a command that signs in to a cloud provider or supplies its credentials or headers: empty is not set.
+  const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+  assert.equal(settings.disableAllHooks, true);
+  for (const key of ['awsAuthRefresh', 'awsCredentialExport', 'gcpAuthRefresh', 'otelHeadersHelper', 'customHeadersHelper', 'proxyAuthHelper']) assert.equal(settings[key], '', key);
+  assert.ok(!('apiKeyHelper' in settings), 'the key helper decides the login');
   // `initialize` first, for the account (SA-160), then get_usage, both at once.
   assert.equal(JSON.parse(child.written[0]).request.subtype, 'initialize');
   assert.deepEqual(JSON.parse(child.written[1]), { type: 'control_request', request_id: child.requestId(), request: { subtype: 'get_usage', skip_behaviors: true } });
@@ -217,6 +221,12 @@ test('a setup-token subscription, which gets the same get_usage reply as an API 
   spawns[0].child.account('setup-token');
   spawns[0].child.answer(NO_LIMITS);
   // Marked as a login with no API key in use, so a billing learned earlier as API goes back to unknown.
+  assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.', noApiKey: true, otherLogin: true });
+  // No login at all is not another login: the key may be in a project's settings (SA-775).
+  const none = makeChecker();
+  done = none.checker.check();
+  none.spawns[0].child.account('no-login');
+  none.spawns[0].child.answer(NO_LIMITS);
   assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.', noApiKey: true });
   // An older CLI that never answers initialize, or refuses it: the same, once the short wait is over, but unmarked:
   // nothing says no key is in use.
@@ -228,6 +238,100 @@ test('a setup-token subscription, which gets the same get_usage reply as an API 
   spawns[2].child.say({ type: 'control_response', response: { subtype: 'error', request_id: initId, error: 'Unsupported request: initialize' } });
   spawns[2].child.answer(NO_LIMITS);
   assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.' });
+});
+
+test('a key helper that has not returned is API billing, and is ended with the check (SA-775)', async () => {
+  const kind = 'API key from apiKeyHelper';
+  const { checker, spawns } = makeChecker({}, fakeSpawner({ exitOnEnd: false }));
+  let done = checker.check();
+  spawns[0].child.account('key-helper-pending');
+  spawns[0].child.answer(NO_LIMITS);
+  assert.deepEqual(await done, { ok: true, billing: { billing: 'api', kind } });
+  // Killed, with all it started, rather than left to exit by itself, which would leave the helper.
+  assert.equal(spawns[0].child.killed, true);
+  // One that has returned leaves nothing to end.
+  done = checker.check();
+  spawns[1].child.account('key-helper');
+  spawns[1].child.answer(NO_LIMITS);
+  assert.deepEqual(await done, { ok: true, billing: { billing: 'api', kind } });
+  assert.deepEqual([spawns[1].child.ended, spawns[1].child.killed], [true, false]);
+  checker.dispose();
+  await tick();
+});
+
+test("the check's process is killed with what it started (SA-775)", async () => {
+  // Starts a process of its own that never ends, says its pid, and stays.
+  const script = "const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); console.log(c.pid); setInterval(() => {}, 1000);";
+  const proc = spawnUsageCheck(process.execPath, ['-e', script], ROOT);
+  const exited = new Promise((r) => proc.on('exit', r));
+  const pid = Number(await new Promise((r) => proc.stdout.on('data', (d) => r(String(d)))));
+  const alive = () => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  assert.ok(alive());
+  proc.kill();
+  await exited;
+  for (let i = 0; alive() && i < 100; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(alive(), false);
+});
+
+test("a failing helper's own words are kept out of the log and the reason (SA-775)", async () => {
+  const { checker, spawns, logs } = makeChecker();
+  const done = checker.check();
+  const { child } = spawns[0];
+  child.stderr.emit('data', 'Warning: something else\napiKeyHel');
+  child.stderr.emit('data', 'per failed: exited 3: made-up-secret one\nmade-up-secret two\n');
+  child.stderr.emit('data', 'made-up-secret three');
+  child.emit('exit', 1, null);
+  assert.deepEqual(await done, { ok: false, error: 'Claude Code exited with code 1 before it answered: apiKeyHelper failed' });
+  assert.deepEqual(logs.filter((l) => /stderr/.test(l)), ['Usage check stderr: Warning: something else', 'Usage check stderr: apiKeyHelper failed']);
+  assert.ok(!/made-up-secret/.test(logs.join('\n')));
+  await tick();
+});
+
+test("a check's folder that could not be removed goes later, or at the next check; so does an old one of another window (SA-775)", async (t) => {
+  const real = fs.rmSync;
+  let busy = true;
+  t.after(() => {
+    fs.rmSync = real;
+  });
+  fs.rmSync = (dir, opts) => {
+    if (busy && path.dirname(String(dir)) === ROOT) throw new Error('EBUSY: made up');
+    return real(dir, opts);
+  };
+  const run = async (c, n) => {
+    const done = c.checker.check();
+    c.spawns[n].child.answer(REPLY);
+    await done;
+    await tick();
+    return c.spawns[n].cwd;
+  };
+  // Tried again by itself a little later.
+  let c = makeChecker({ dirRetryMs: 20 });
+  let cwd = await run(c, 0);
+  assert.ok(fs.existsSync(cwd));
+  busy = false;
+  for (let i = 0; fs.existsSync(cwd) && i < 100; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(fs.existsSync(cwd), false);
+  // At the next check. An old empty folder goes then too; a new one may be another window's running check, and one with
+  // anything in it is not touched.
+  busy = true;
+  c = makeChecker({ dirRetryMs: 60_000 });
+  cwd = await run(c, 0);
+  busy = false;
+  const [old, young, full] = ['old', 'young', 'full'].map((n) => path.join(ROOT, `sessionsai-usage-${n}`));
+  for (const dir of [old, young, full]) fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(full, 'x'), '');
+  const then = new Date(Date.now() - USAGE_CHECK_DIR_OLD_MS - 60_000);
+  for (const dir of [old, full]) fs.utimesSync(dir, then, then);
+  await run(c, 1);
+  assert.deepEqual([cwd, old, young, full].map((dir) => fs.existsSync(dir)), [false, false, true, true]);
+  for (const dir of [young, full]) real(dir, { recursive: true });
 });
 
 test("a seat billed by usage is an answer, with Claude Code's spend figure (SA-160)", async () => {

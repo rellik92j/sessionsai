@@ -5,7 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { accountFromInitialize, accountFromInitKeySource, billingFrom, extraUsageFromUsageReply, learnedBilling, noApiKeyInUse, noKeyOverrides, normalizeBilling, plainNote, sameBilling, spendFromUsageReply } = require('../out/loginBilling');
+const { accountFromInitialize, accountFromInitKeySource, billingFrom, extraUsageFromUsageReply, keyHelperPending, learnedBilling, noApiKeyInUse, noKeyOverrides, normalizeBilling, otherLoginInUse, plainNote, sameBilling, spendFromUsageReply } = require('../out/loginBilling');
 const { limitsFromUsageReply } = require('../out/usageLimits');
 
 const lines = fs
@@ -41,9 +41,19 @@ test('an API key, a Console login and a key from apiKeyHelper are billed through
   assert.deepEqual(billingFrom(noPlan, account('api-key-over-claude-ai')), { billing: 'api', kind: 'API key' }, 'the key is used over a claude.ai login');
   assert.deepEqual(billingFrom(noPlan, account('console')), { billing: 'api', kind: 'Console login' });
   assert.deepEqual(billingFrom(noPlan, account('key-helper')), { billing: 'api', kind: 'API key from apiKeyHelper' });
+  // Claude Code answers before the helper has returned: only the token source names it (SA-775).
+  assert.deepEqual(billingFrom(noPlan, account('key-helper-pending')), { billing: 'api', kind: 'API key from apiKeyHelper' });
   assert.deepEqual(billingFrom(noPlan, { apiKeySource: 'somethingNew' }), { billing: 'api', kind: 'API key (somethingNew)' });
   // A CLI whose initialize said nothing: the key source from a turn's init.
   assert.deepEqual(billingFrom(noPlan, accountFromInitKeySource(inits[0].apiKeySource)), { billing: 'api', kind: 'API key' });
+});
+
+test('which logins may leave an apiKeyHelper running, and which are another login than an API key (SA-775)', () => {
+  // A token from the environment is named instead of a helper that Claude Code has started as well.
+  assert.deepEqual(['key-helper-pending', 'setup-token', 'key-helper', 'api-key', 'api-key-over-claude-ai', 'console', 'no-login', 'bedrock', 'pro'].map((n) => keyHelperPending(account(n))), [true, true, false, false, false, false, false, false, false]);
+  assert.equal(keyHelperPending(undefined), false);
+  assert.deepEqual(['setup-token', 'pro', 'enterprise', 'no-login', 'key-helper-pending', 'key-helper', 'api-key-over-claude-ai', 'bedrock'].map((n) => otherLoginInUse(account(n))), [true, true, true, false, false, false, false, false]);
+  assert.equal(otherLoginInUse(undefined), false);
 });
 
 test('Bedrock and Vertex are billed through the API', () => {
@@ -53,14 +63,14 @@ test('Bedrock and Vertex are billed through the API', () => {
   assert.deepEqual(billingFrom(noPlan, { apiProvider: 'foundry' }), { billing: 'api', kind: 'Microsoft Foundry' });
 });
 
-test("a check that finds no key does not undo an API billing only a chat has found, as a project's settings may hold the key (SA-775)", () => {
+test("a check that finds no login does not undo an API billing only a chat has found, as a project's settings may hold the key (SA-775)", () => {
   const api = { billing: 'api', kind: 'API key from apiKeyHelper' };
   // A chat finds the key, and no check has: marked, also through storage.
   const chat = learnedBilling(undefined, api, 1, true);
   assert.deepEqual(chat, { ...api, at: 1, fromChat: true });
   assert.deepEqual(normalizeBilling(JSON.parse(JSON.stringify(chat))), chat);
   assert.equal(noKeyOverrides(chat, false), false, 'a check reads no project settings');
-  assert.equal(noKeyOverrides(chat, true), true, 'a chat with no key says the login has changed');
+  assert.equal(noKeyOverrides(chat, true), true, 'a chat with no key, or a check that finds a setup-token, says the login has changed');
   assert.deepEqual(learnedBilling(chat, api, 2, true), { ...api, at: 2, fromChat: true }, 'still only a chat');
   // A check finds the same key (the user's settings, the environment): it would see it go, so its word counts.
   const checked = learnedBilling(chat, api, 3, false);
@@ -93,7 +103,7 @@ test('a login that plainly uses no API key on firstParty clears an API billing l
   // An Enterprise login whose token has no figures to give is no API key either.
   assert.equal(noApiKeyInUse(reply('usage-enterprise-no-scope'), account('enterprise')), true);
   // A key in use, a cloud provider, or a reply that decides the billing: not this rule.
-  for (const name of ['api-key', 'api-key-over-claude-ai', 'console', 'key-helper', 'bedrock', 'vertex']) {
+  for (const name of ['api-key', 'api-key-over-claude-ai', 'console', 'key-helper', 'key-helper-pending', 'bedrock', 'vertex']) {
     assert.equal(noApiKeyInUse(noPlan, account(name)), false, name);
   }
   assert.equal(noApiKeyInUse(reply('usage-pro'), account('pro')), false, 'figures: a plan');

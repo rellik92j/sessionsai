@@ -55,7 +55,7 @@ test.after(() => {
 });
 
 // SA-266: a Claude Code tab's chips ask Claude Code what it applies where no settings file decides, with one short
-// process (src/defaultsProbe.ts) started in the background as the tab is drawn. Check now has the same args, but runs in a
+// process (src/defaultsProbe.ts) started in the background as the tab is drawn. Check now reads the user's settings too, but runs in a
 // `sessionsai-usage-` folder, which tells it apart. The tests count the processes
 // their own cp.spawn sees, so a defaults probe is set aside here by its args and never reaches them: it is answered by
 // a fake process, with `defaultsProbe.applied` (the model it was asked about, else that `model`), or, while that is
