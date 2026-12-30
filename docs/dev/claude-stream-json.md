@@ -1461,9 +1461,16 @@ check by itself that fails puts no reason on the line either. A click (`src/usag
    (`USAGE_CHECK_ACCOUNT_WAIT_MS`), since only the account tells an API key from a subscription's setup-token (next
    section). Then it closes stdin, and the process exits with code 0. One still running 3 s later is killed.
    Claude Code does not wait for an `apiKeyHelper` to exit, and leaves it running. So when one may still be running
-   (`keyHelperPending`) the process is killed at once instead, with everything it started, as every kill of a check is
-   (`spawnUsageCheck`: `taskkill /T` on Windows, the process group elsewhere). A folder that cannot be removed yet is
-   tried again 2 s later and at each check, which also removes empty ones over 10 minutes old.
+   (`keyHelperPending`) stdin stays open for up to 5 s more (`USAGE_CHECK_HELPER_MS`), so that a helper that saves a
+   renewed token is not cut off; the usage line already has its answer. Every 0.5 s `initialize` is sent again: its
+   `account` names the helper as `apiKeySource` once the helper has exited, also when it failed (tried with `2.1.357`
+   and helpers that take 1 and 2 s), and then stdin is closed as above. A setup-token is named with or without a helper,
+   so for a token from the environment `get_settings` is asked too, and with no `apiKeyHelper` in its `effective`
+   settings stdin is closed at once. A helper still running after the 5 s, or when the window closes, is killed with
+   Claude Code. Every kill of a check takes everything it started (`spawnUsageCheck`: `taskkill /T` on Windows, the
+   process group elsewhere), and stderr after it is not logged, since Claude Code calls the killed helper failed. A
+   folder that cannot be removed yet is tried again 2 s later and at each check, which also removes empty ones over 10
+   minutes old.
 4. Stores and broadcasts the figures as a chat's are (step 3 above). On failure the old figures stay, and the line
    shows the reason for 15 s, on one line and cut to 120 characters (the output channel has the whole of it):
    - the CLI was not found or would not start;
@@ -1478,7 +1485,7 @@ check by itself that fails puts no reason on the line either. A click (`src/usag
 
 While a check runs, every Claude Code tab's button reads "Checking…" and is disabled, and a click that still gets
 through starts nothing. Closing the window kills a check's process that is still there, whether it has answered or
-not: the checker keeps hold of each process until its exit arrives, so one in the 3 s after its answer is killed too.
+not: the checker keeps hold of each process until its exit arrives, so one that has answered but not exited yet is killed too.
 
 ### Per-model weekly limits (SA-162)
 
