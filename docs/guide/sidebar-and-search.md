@@ -117,7 +117,7 @@ Click the **?** in the search box for a list of the filters below. Click one to 
 | `has:commits`, `has:pr`, `has:edits` | Claude Code and Copilot CLI sessions that made a commit, opened a pull request or changed files; `-has:…` for the opposite |
 | `vault:SA-12` | sessions connected to that [agent vault](agent-vault.md#sessions-and-items) item: the ones that worked on it, and the ones that only touched it, marked **touched**; `-vault:SA-12` for the rest. Needs an agent vault folder set |
 
-`file:`, `has:commits` and `has:edits` count what a session's subagents changed and committed too.
+`file:`, `has:commits` and `has:edits` count what a session's subagents changed and committed too. An edit you denied, or one that failed, doesn't count.
 
 VS Code chats never match `file:`, `skill:` or `has:`, and always match their `-` forms.
 

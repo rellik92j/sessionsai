@@ -1,7 +1,7 @@
 // Pure parsing of Claude Code session logs (~/.claude/projects/<project>/<sessionId>.jsonl).
 // No VS Code imports here so it can be unit-tested with plain Node.
 
-import { changedFilesOf, Commit, commitsOf, fileAccess, filePathOf, isCommitCommand, isHistoryCommand, isShellTool, SkillCalls } from './tools';
+import { changedFilesOf, Commit, commitsOf, FileCalls, isCommitCommand, isHistoryCommand, isShellTool, SkillCalls } from './tools';
 import { LoggedRequest, RequestCost, UsageCollector, UsageSummary } from './usage';
 import { answerLoggedAsk, ASK_TOOL_NAME, LoggedAsk, loggedAsk } from './loggedQuestions';
 import { LoggedPlan, loggedPlan, PLAN_TOOL_NAME, settleLoggedPlan } from './loggedPlans';
@@ -162,6 +162,13 @@ export type TranscriptPart =
        */
       files?: string[];
       /**
+       * The files a VS Code Chat call's message links to ("Read [](file:///c%3A/repo/a.ts)"), which is often all its log
+       * says of them. Read them through changedFilesOf and readFileOf (tools.ts).
+       */
+      linkedFiles?: string[];
+      /** A long shell command without its heredocs' text, since `input` is cut (Copilot CLI and VS Code Chat). */
+      command?: string;
+      /**
        * A `skill` call whose log names the skill differently from `args.skill`: the name the `skill:` search filter
        * counts it under (a Copilot CLI plugin skill as `<plugin>:<skill>`, from its `skill.invoked` record). The
        * details panel lists the skill under this name; `args`, `hint` and `input` stay as logged.
@@ -201,9 +208,10 @@ export type TranscriptPart =
        * `declined`: the call never ran because it was not allowed (`isError` is still true, as the log has it). Drawn
        * as declined rather than failed. `declinedBy` says who: a PreToolUse hook, or the user (a denied Chat here card,
        * a rejection at the terminal prompt, or the chat answering for them when it was stopped or closed). `note` is
-       * what the user said when they denied it, when they said something.
+       * what the user said when they denied it, when they said something. `changed`: the files a failed Copilot CLI call
+       * changed before it failed, as its result lists them.
        */
-      result?: { text: string; isError: boolean; declined?: true; declinedBy?: 'hook' | 'user'; note?: string };
+      result?: { text: string; isError: boolean; changed?: string[]; declined?: true; declinedBy?: 'hook' | 'user'; note?: string };
       /**
        * A Claude Code AskUserQuestion call with at least one question: its questions, and once its result is in, the
        * answers and how it ended. The transcript draws it as the chat's answered question card (SA-227).
@@ -1046,6 +1054,8 @@ export function parseSession(
   const assistantIds = new Set<string>();
   const work: SessionWork = { usage: new UsageCollector(), vaultCalls: new VaultCalls(), changedFiles: new Set(), commitCount: 0 };
   const { usage, vaultCalls, changedFiles } = work;
+  /** The main thread's edits, counted unless their result says they failed or were denied. */
+  const edits = new FileCalls();
   const skills = new Set<string>();
   /** A slash command the user typed, until the next user or assistant record says whether it loaded a skill. */
   let pendingCommand: string | undefined;
@@ -1245,11 +1255,7 @@ export function parseSession(
               }
             }
             const name = String(p.name ?? '');
-            const access = fileAccess(name, p.input);
-            const file = access && access !== 'read' ? filePathOf(p.input) : undefined;
-            if (file) {
-              changedFiles.add(file);
-            }
+            edits.call(p.id, changedFilesOf({ name, args: p.input }));
             skillCalls.call(p);
             vaultCalls.call(p, t);
             if (isShellTool(name) && typeof p.input.command === 'string' && isCommitCommand(p.input.command) && typeof p.id === 'string') {
@@ -1266,12 +1272,13 @@ export function parseSession(
     if (spawned) {
       subagentOwners.set(spawned, owner);
     }
-    if ((commitCalls.size || skillCalls.size || vaultCalls.size) && Array.isArray(r.message?.content)) {
+    if ((edits.size || commitCalls.size || skillCalls.size || vaultCalls.size) && Array.isArray(r.message?.content)) {
       for (const p of r.message.content) {
         if (p?.type !== 'tool_result') {
           continue;
         }
         vaultCalls.result(p);
+        edits.result(p.tool_use_id, !!p.is_error);
         if (commitCalls.delete(p.tool_use_id) && !p.is_error) {
           work.commitCount++;
         }
@@ -1317,6 +1324,7 @@ export function parseSession(
     }
   }
   owner = undefined;
+  edits.files().forEach((file) => changedFiles.add(file));
 
   for (const l of subagentLogs) {
     const log = typeof l === 'string' ? readSubagentLog(Buffer.from(l)) : l;

@@ -22,6 +22,7 @@ import {
   truncate,
 } from './sessionParser';
 import {
+  FileCalls,
   PR_URL,
   copilotCallSucceeded,
   fileAccess,
@@ -30,6 +31,7 @@ import {
   isCommitCommand,
   isPrCreateCommand,
   isShellTool,
+  longCommand,
   patchFiles,
   skillCallLoaded,
 } from './tools';
@@ -303,6 +305,7 @@ function toolUse(id: unknown, name: unknown, args: unknown, cwd: string | undefi
     input: truncate(JSON.stringify(input, null, 2)),
     args: shortArgs(input),
     ...(patched.length ? { files: withFileEdits(patched, undefined, cwd) } : {}),
+    ...longCommand(String(name ?? ''), input),
     diff:
       typeof input?.old_str === 'string' && typeof input?.new_str === 'string'
         ? { before: truncate(input.old_str), after: truncate(input.new_str) }
@@ -458,7 +461,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   const ws = workspaceYaml ? readYamlScalars(workspaceYaml) : {};
   const searchParts: string[] = [];
   // The facts the `file:`, `skill:` and `has:` search filters read, by the Claude Code parser's rules.
-  const changedFiles = new Set<string>();
+  const edits = new FileCalls();
   // Every skill name in first-seen order: record names as `copilotSkillName` gives them, tool-call names as called.
   const skills = new Set<string>();
   // Names from `skill.invoked` records, and every spelling of a recorded plugin skill (lowercased) to drop a tool
@@ -493,14 +496,9 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
     const access = fileAccess(toolName, input);
     if (access && access !== 'read') {
       const file = filePathOf(input);
-      if (file) {
-        changedFiles.add(file);
-      }
       // A custom tool such as `apply_patch` takes the patch itself as a string argument.
       const patch = typeof rawArgs === 'string' ? rawArgs : typeof input.arguments === 'string' ? input.arguments : undefined;
-      if (patch) {
-        patchFiles(patch).forEach((f) => changedFiles.add(f));
-      }
+      edits.call(id, [...(file ? [file] : []), ...(patch ? patchFiles(patch) : [])]);
     }
     // The `skill` tool: counted once its call succeeds, for CLIs that write no `skill.invoked` record. Only the
     // `skill` argument names the skill, as in the details panel: no real log has a call that gives it as `name`.
@@ -711,13 +709,11 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         noteToolCall(d.toolCallId, d.toolName, d.arguments, d, t, r.agentId);
         break;
       case 'tool.execution_complete': {
-        for (const edit of Array.isArray(d.fileEdits) ? d.fileEdits : []) {
-          if (edit && typeof edit.path === 'string' && edit.path.trim()) {
-            changedFiles.add(edit.path.trim());
-          }
-        }
         const id = typeof d.toolCallId === 'string' ? d.toolCallId : undefined;
         const ok = copilotCallSucceeded(d);
+        edits.result(id, !ok);
+        // Only what was really changed, so it counts for a failed call too.
+        edits.call(undefined, withFileEdits([], d.fileEdits, undefined));
         vaultCalls.settle(id, ok);
         if (id && commitCalls.delete(id) && ok) {
           commitCount++;
@@ -770,7 +766,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
     info.autoOnlyState = { explicitRefused, autoWorked };
   }
 
-  info.changedFiles = [...changedFiles];
+  info.changedFiles = [...new Set(edits.files())];
   // A tool call's name for a recorded plugin skill is that same use. A name a record gave (a project skill `doctor`
   // beside a plugin's `p:doctor`) stays its own skill. The filter is session-wide, not per use: the records carry no
   // toolCallId to pair them with a call. So a non-plugin skill seen only as a tool call, with no record, is dropped
@@ -1363,9 +1359,12 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
         const errText = typeof d.error === 'string' ? d.error : typeof d.error?.message === 'string' ? d.error.message : '';
         // A call the user denied on a Chat here card (SA-390), or in Copilot CLI's own prompt, never ran.
         const denial = isError ? copilotDenial(d.error?.code, errText) : undefined;
+        // A call that failed partway lists what it had changed by then.
+        const changed = isError ? withFileEdits([], d.fileEdits, cwd) : [];
         const result = {
           text: truncate(resultText(d.result) || errText),
           isError,
+          ...(changed.length ? { changed } : {}),
           ...(denial ? { declined: true as const, declinedBy: 'user' as const, ...denial } : {}),
         };
         if (call) {

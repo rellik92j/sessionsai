@@ -11,13 +11,18 @@ const EDIT_TOOLS = new Set([
   'str_replace',
   'apply_patch',
   'insert',
+  'insert_edit_into_file',
+  'replace_string_in_file',
+  'multi_replace_string_in_file',
+  'edit_notebook_file',
   'copilot_editfile',
+  'copilot_editnotebook',
   'copilot_replacestring',
   'copilot_multireplacestring',
   'copilot_insertedit',
   'copilot_applypatch',
 ]);
-const READ_TOOLS = new Set(['read', 'view', 'read_file', 'copilot_readfile']);
+const READ_TOOLS = new Set(['read', 'view', 'read_file', 'view_image', 'copilot_readfile', 'copilot_viewimage', 'copilot_readnotebookcelloutput']);
 const SHELL_TOOLS = new Set(['bash', 'powershell', 'shell', 'run_in_terminal', 'copilot_runinterminal']);
 
 export type FileAccess = 'write' | 'edit' | 'read';
@@ -41,24 +46,69 @@ export function fileAccess(name: string, input: Record<string, unknown> | undefi
   return undefined;
 }
 
-/** The file a tool call names. */
+/** The file a tool call names. A drive path with a slash before it (`/c:/repo/a.ts`, a URI's path) is given without. */
 export function filePathOf(input: Record<string, unknown> | undefined): string | undefined {
   for (const key of ['file_path', 'notebook_path', 'filePath', 'path']) {
     const v = input?.[key];
     if (typeof v === 'string' && v.trim()) {
-      return v.trim();
+      return v.trim().replace(/^\/([A-Za-z]:[\\/])/, '$1');
     }
   }
   return undefined;
 }
 
+/** What the rules below read of a parsed tool call. */
+interface ToolCall {
+  name: string;
+  args?: Record<string, string>;
+  files?: string[];
+  linkedFiles?: string[];
+  result?: { isError?: boolean; changed?: string[] };
+}
+
 export const isShellTool = (name: string) => SHELL_TOOLS.has(name.toLowerCase());
 
+/**
+ * A command without its heredocs and the text of its here-strings: that is what it writes, not commands. Line by line,
+ * since one pattern for a whole heredoc takes seconds on a long one.
+ */
+export function withoutHeredocs(command: string): string {
+  const kept: string[] = [];
+  let end: string | undefined;
+  for (const line of command.split('\n')) {
+    if (end !== undefined) {
+      end = line.trim() === end ? undefined : end;
+      continue;
+    }
+    const m = /<<-?\s*(["']?)(\w+)(?!\w)\1/.exec(line);
+    end = m?.[2];
+    kept.push(m ? line.slice(0, m.index) + line.slice(m.index + m[0].length) : line);
+  }
+  return kept.join('\n').replace(/@(["'])\r?\n[\s\S]*?(?:\r?\n\1@|$)/g, '@$1$1@');
+}
+
+/** The command line in a shell call's input. VS Code Chat keeps it as `commandLine`, with what the user made of it. */
+export function shellCommandOf(input: unknown): string | undefined {
+  const { command, commandLine: line } = (input && typeof input === 'object' ? input : {}) as Record<string, any>;
+  return [command, line?.userEdited, line?.toolEdited, line?.original].find((c) => typeof c === 'string');
+}
+
+/** A shell call's `command` for its transcript part, when it is long enough that the shown input may be cut. */
+export function longCommand(name: string, input: unknown): { command?: string } {
+  const command = isShellTool(name) ? shellCommandOf(input) : undefined;
+  return command && command.length > 1000 ? { command: withoutHeredocs(command) } : {};
+}
+
+/** `git` and what may stand before its subcommand. Not another `git`: a long line of them would be searched from each. */
+const GIT = String.raw`\bgit\b(?:(?!\bgit\b)[^|;&\n])*`;
+const COMMIT_COMMAND = new RegExp(String.raw`${GIT}\bcommit\b`);
+const HISTORY_COMMAND = new RegExp(String.raw`${GIT}\b(?:commit|merge|rebase|cherry-pick|revert|reset|am|pull)\b`);
+
 /** A shell command that runs `git commit`. */
-export const isCommitCommand = (command: string) => /\bgit\b[^|;&\n]*\bcommit\b/.test(command);
+export const isCommitCommand = (command: string) => COMMIT_COMMAND.test(command);
 
 /** A shell command that runs a git command that makes, replaces or drops commits, `git commit` among them. */
-export const isHistoryCommand = (command: string) => /\bgit\b[^|;&\n]*\b(?:commit|merge|rebase|cherry-pick|revert|reset|am|pull)\b/.test(command);
+export const isHistoryCommand = (command: string) => HISTORY_COMMAND.test(command);
 
 /** A GitHub pull request's address, as `gh pr create` prints it. Global: use with `match`/`matchAll`. */
 export const PR_URL = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/g;
@@ -85,21 +135,80 @@ export const fileKey = (file: string) => {
 };
 
 /**
- * The files one tool call changed: the rule Session details and the handoff share. None for a call that failed or was
- * declined. One with no result yet counts, as in the `file:` filter. `part.files` is what the parser found where the
+ * The files one tool call changed: the rule Session details, the handoff and the `file:` and `has:edits` filters share.
+ * None for a call that failed or was declined, but for those its result says it changed before it failed
+ * (`result.changed`). One with no result yet counts. `part.files` is what the parser found where the
  * arguments name no file of their own (a Copilot CLI `apply_patch`); otherwise it is the file they name, for a tool
- * that writes or edits.
+ * that writes or edits, or without one those its message links to (VS Code Chat). A tool fileAccess doesn't know, such
+ * as a connector's that changes a file on GitHub, changes none.
  */
-export function changedFilesOf(part: { name: string; args?: Record<string, string>; files?: string[]; result?: { isError?: boolean } }): string[] {
+export function changedFilesOf(part: ToolCall): string[] {
   if (part.result?.isError) {
-    return [];
+    return part.result.changed ?? [];
   }
   if (part.files) {
     return part.files;
   }
   const access = fileAccess(part.name, part.args);
-  const file = access && access !== 'read' ? filePathOf(part.args) : undefined;
-  return file ? [file] : [];
+  if (!access || access === 'read') {
+    return [];
+  }
+  const file = filePathOf(part.args);
+  return file ? [file] : (part.linkedFiles ?? []);
+}
+
+/** The file one tool call read, for Session details and the handoff: none for a call that failed or was declined. */
+export function readFileOf(part: ToolCall): string | undefined {
+  return fileAccess(part.name, part.args) === 'read' && !part.result?.isError ? (filePathOf(part.args) ?? part.linkedFiles?.[0]) : undefined;
+}
+
+/**
+ * The files of the calls in a raw log, for a reader that takes a call before its result: give it each call's files with
+ * `call` and each result with `result`. A call counts until its result says it failed, and again if a later result for
+ * the same id (a resumed log can repeat it) does not.
+ */
+export class FileCalls {
+  private readonly calls: { files: string[]; failed?: boolean }[] = [];
+  /** The calls without a good result yet, by id. */
+  private readonly open = new Map<string, { files: string[]; failed?: boolean }>();
+
+  /** How many calls a result can still change. */
+  get size(): number {
+    return this.open.size;
+  }
+
+  /** A call and its files, as changedFilesOf or readFileOf gives them for one without a result. */
+  call(id: unknown, files: readonly string[]): void {
+    if (!files.length) {
+      return;
+    }
+    const waiting = typeof id === 'string' ? this.open.get(id) : undefined;
+    if (waiting) {
+      waiting.files.push(...files);
+      return;
+    }
+    const call = { files: [...files] };
+    this.calls.push(call);
+    if (typeof id === 'string') {
+      this.open.set(id, call);
+    }
+  }
+
+  /** The result of the call with this id; one of a call that named no file is ignored. */
+  result(id: unknown, isError: boolean): void {
+    const call = typeof id === 'string' ? this.open.get(id) : undefined;
+    if (call) {
+      call.failed = isError;
+      if (!isError) {
+        this.open.delete(id as string);
+      }
+    }
+  }
+
+  /** The files of the calls that count, in the order of the calls; a file is there once for each call. */
+  files(): string[] {
+    return this.calls.flatMap((c) => (c.failed ? [] : c.files));
+  }
 }
 
 // When a skill tool call counts as used: it has an id, its result came back, and that result is not an error. A call

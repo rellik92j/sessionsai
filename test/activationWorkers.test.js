@@ -23,9 +23,10 @@ const isGit = (file) => path.parse(file).name === 'git';
 /**
  * SA-604: a repo with a worker's worktree that Start a Worker made in a terminal, a session logged in it, and one in a
  * worktree made by hand; then the window closed and opened again, with only its globalState left. `body` gets the ways to
- * start Claude Code in each session's folder. The settings files are in no commit.
+ * start Claude Code in each session's folder. The settings files are in no commit. `startEnv` gives variables to have in the
+ * environment while the worker starts.
  */
-async function withContinuedWorker(storageName, body) {
+async function withContinuedWorker(storageName, body, startEnv) {
   const { execFileSync } = require('child_process');
   const f = vaultFlagFixture('claude-sessions-continued-worker-', storageName);
   const cp = require('child_process');
@@ -84,7 +85,17 @@ setInterval(() => {}, 1000);
     });
     state.pick = (items) => items.find((i) => i.value === undefined) ?? items[0];
     await activateWithSidebar(state);
-    await state.commands['claudeSessions.vault.startWorker']('DEMO-1');
+    const added = startEnv?.(f.root) ?? {};
+    const before = Object.fromEntries(Object.keys(added).map((name) => [name, process.env[name]]));
+    Object.assign(process.env, added);
+    try {
+      await state.commands['claudeSessions.vault.startWorker']('DEMO-1');
+    } finally {
+      for (const [name, value] of Object.entries(before)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
     const [rec] = state.memento['agentVault.workerWorktrees'] ?? [];
     const first = state.terminals.pop();
     await deactivateBundle();
@@ -249,6 +260,31 @@ test("a worker's session gets its repo's settings from every place that continue
     assert.equal(warnings.length, 1, warnings.join(' | '));
     assert.match(warnings[0], /that folder is no longer a worktree of /);
   });
+});
+
+test("a worker's folder and its terminal are its own repo's while VS Code's environment names another (SA-788)", async () => {
+  const { execFileSync } = require('child_process');
+  let other;
+  await withContinuedWorker(
+    'storage',
+    async ({ git, rec, first }) => {
+      assert.ok(rec, 'the worktree is recorded');
+      const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: rec.path, encoding: 'utf8' }).trim();
+      assert.equal(common, git('rev-parse', '--path-format=absolute', '--git-common-dir').trim());
+      assert.ok(!fs.existsSync(path.join(other, '.git', 'worktrees')), 'the other repo got no worktree');
+      // null takes a variable out of what a terminal gets from VS Code.
+      for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) assert.equal(first.env[name], null, name);
+      assert.ok(!('PATH' in first.env) && !('Path' in first.env));
+      assert.equal(settingsGiven(first.shellArgs).permissions.allow[0], 'Bash(synthetic-local *)');
+    },
+    (root) => {
+      other = path.join(root, 'other');
+      fs.mkdirSync(other);
+      execFileSync('git', ['init', '-q'], { cwd: other });
+      const dot = path.join(other, '.git');
+      return { GIT_DIR: dot, GIT_WORK_TREE: other, GIT_INDEX_FILE: path.join(dot, 'index') };
+    },
+  );
 });
 
 test("a storage path a shell could act on leaves a worker's settings off Resume's typed line, says so once, and still resumes (SA-604)", async () => {

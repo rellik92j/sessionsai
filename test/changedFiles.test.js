@@ -192,3 +192,76 @@ test('a Copilot CLI handoff has the skills Session details lists, and a handoff 
   assert.deepEqual(notes(true), ['/work/demo/notes/today.md']);
   assert.deepEqual(notes(false), []);
 });
+
+// SA-768: the handoff names the files Session details does, and only those that were changed.
+test('VS Code Chat: files come from the links in its messages, whole, and only those of edits that ran', () => {
+  const entries = parseChatTranscript(fixture('vscode-chat-files', 'session.jsonl'));
+  const cwd = 'c:/My Project';
+  const deep = cwd + '/' + 'a folder with a long name/'.repeat(6) + 'deep file.ts';
+  const all = ['src/new file.ts', 'src/a.ts', 'src/b (1).ts', 'src/c.ts'].map((f) => cwd + '/' + f).concat(deep, cwd + '/plot 1.ipynb');
+  assert.ok(deep.length > 140, 'longer than the row shows');
+  assert.deepEqual(collectInsights(entries).changed.map((f) => f.path), all);
+  const facts = collectTranscriptFacts(entries, cwd);
+  assert.deepEqual([...facts.modified].sort(), [...all].sort());
+  const read = [cwd + '/only read.md', cwd + '/skills/notes/SKILL.md'];
+  assert.deepEqual(facts.read, read);
+  assert.deepEqual(collectInsights(entries).read.map((f) => f.path), read);
+  assert.deepEqual([...changesByFile(entries).keys()], all);
+
+  const results = entries[1].parts.filter((p) => p.kind === 'tool_use' && p.result.isError).map((p) => [p.result.declined, p.result.text]);
+  const declined = [true, 'This tool call, or the use of its result, was not allowed.'];
+  assert.deepEqual(results, [declined, declined, [undefined, 'The text to replace was not found.']]);
+  if (process.platform === 'win32') {
+    const text = buildHandoff({ id: 's', source: 'vscode-chat', filePath: '/l/s.jsonl', title: 'Tidy' }, facts, cwd, undefined, 'claude');
+    assert.match(text, /\n- src\\new file\.ts\n/);
+    assert.doesNotMatch(text, /outside the project|denied|skipped|failed\.ts|remote/);
+  }
+});
+
+test('VS Code Chat: a network path, an older denied call, and links that cannot be read', () => {
+  const parts = (...response) =>
+    parseChatTranscript(JSON.stringify({ kind: 0, v: { requests: [{ message: { text: 'Go' }, response: response.map((r) => ({ kind: 'toolInvocationSerialized', isComplete: true, ...r })) }] } }));
+  const edit = (value, more) => ({ toolId: 'copilot_replaceString', pastTenseMessage: { value }, ...more });
+  assert.deepEqual(both(parts(edit('Edited [](file://server/share/My%20Files/a.ts#1-20)'))), [['//server/share/My Files/a.ts'], ['//server/share/My Files/a.ts']]);
+  assert.deepEqual(both(parts(edit('Edited [](file:///w/a.ts)', { isConfirmed: false }), edit('Edited [](file:///w/%E0%A4%A)'), edit('Edited [](https://example.com/a.ts)'), edit('Edited'))), [[], []]);
+  assert.deepEqual(both(parts({ toolId: 'copilot_createFile', toolSpecificData: { filePath: '/c:/repo/a.ts' } })), [['c:/repo/a.ts'], ['c:/repo/a.ts']]);
+});
+
+test("Copilot CLI: a view, a file changed only on GitHub and a failed call are no changed files", () => {
+  const entries = parseCopilotTranscript(
+    jsonl(
+      start('/work/demo'),
+      ask('a', 'str_replace_editor', { command: 'view', path: '/work/demo/viewed.ts' }),
+      done('a'),
+      ask('b', 'str_replace_editor', { command: 'str_replace', path: '/work/demo/my notes.ts' }),
+      done('b'),
+      ask('c', 'github-mcp-server-create_or_update_file', { owner: 'octo', repo: 'demo', path: 'docs/remote.md' }),
+      done('c'),
+      ask('d', 'create', { path: '/work/demo/refused.ts' }),
+      done('d', { success: false, error: { message: 'Denied' } }),
+      ask('e', 'view', { path: '/work/demo/missing.ts' }),
+      done('e', { success: false, error: { message: 'Not found' } }),
+    ),
+  );
+  assert.deepEqual(both(entries, '/work/demo'), [['/work/demo/my notes.ts'], ['/work/demo/my notes.ts']]);
+  assert.deepEqual(collectTranscriptFacts(entries, '/work/demo').read, ['/work/demo/viewed.ts']);
+  assert.deepEqual(collectInsights(entries).read.map((f) => f.path), ['/work/demo/viewed.ts']);
+});
+
+test('Claude Code: a path with a space, a read and a connector that changes a file on GitHub, in both lists', () => {
+  const call = (id, name, input) => ({ type: 'assistant', message: { id, role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } });
+  const back = (id) => ({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } });
+  const log = jsonl(
+    { type: 'user', message: { role: 'user', content: 'Go' } },
+    call('a', 'Edit', { file_path: 'C:\\My Project\\a b.ts', old_string: 'x', new_string: 'y' }),
+    back('a'),
+    call('b', 'Read', { file_path: 'C:\\My Project\\c d.ts' }),
+    back('b'),
+    call('c', 'mcp__github__create_or_update_file', { path: 'docs/remote.md' }),
+    back('c'),
+  );
+  const facts = collectHandoffFacts(log);
+  const ins = collectInsights(parseTranscript(log));
+  assert.deepEqual([facts.modified, facts.read], [['C:\\My Project\\a b.ts'], ['C:\\My Project\\c d.ts']]);
+  assert.deepEqual([ins.changed.map((f) => f.path), ins.read.map((f) => f.path)], [facts.modified, facts.read]);
+});

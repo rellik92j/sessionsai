@@ -35,7 +35,8 @@
   /**
    * The drafts being edited: { text, base, root } for the summary and the description, or null. The description's also
    * has `mode`, the editor it is in: 'markdown', with `why` when the formatted one can't open it, or 'formatted', with
-   * `source`, the text that editor was opened on, and `doc`, its document since the first change. While a save is
+   * `source`, the text that editor was opened on, `doc`, its document since the first change, and `ahead` while `text` is
+   * behind that document. While a save is
    * running, `sent` is what it took: { n, text, shown }, its number, the text, and the field as the panel had it then.
    */
   // The comment being written (SA-454) is a plain string: comments only append, so it has no text to start from.
@@ -47,9 +48,10 @@
     commentRoot: saved.drafts?.commentRoot || null,
     /**
      * The comment on its way to the vault: { n, author, from }, its number, its author and the first index it can get;
-     * null for none. The box is locked until its answer. Saved with the text, for a tab hidden meanwhile (SA-787).
+     * null for none. The box is locked until its answer. Saved with the text, for a tab hidden meanwhile (SA-787). One
+     * with no number would get no answer.
      */
-    commentSent: saved.drafts?.commentSent || null,
+    commentSent: typeof saved.drafts?.commentSent?.n === 'number' ? saved.drafts.commentSent : null,
   };
   /** The user's comment to show once it is there: { author, from, saved }; or null. */
   let own = drafts.commentSent && { author: drafts.commentSent.author, from: drafts.commentSent.from, saved: false };
@@ -80,6 +82,19 @@
 
   const app = document.getElementById('app');
   const save = () => vscode.setState({ collapsed, scroll, place, reading: { ...reading, open: [...reading.open] }, drafts, showTouched, historyLimit: past.limit });
+
+  /**
+   * Saves, and tells the host the text of `field` now, or that there is none unsent: it keeps it for a closed tab and a
+   * reloaded window (SA-794). A summary or description nobody has changed is not unsent.
+   */
+  function keepText(field) {
+    save();
+    const d = drafts[field];
+    let draft = null;
+    if (field === 'comment') draft = d.trim() ? { text: d, sent: drafts.commentSent } : null;
+    else if (d && (d.ahead || d.text !== d.base)) draft = { text: d.text, base: d.base, mode: d.mode, saving: d.sent?.n, ahead: d.ahead ? { source: d.source, doc: d.doc } : null };
+    vscode.postMessage({ type: 'unsent', field, root: field === 'comment' ? drafts.commentRoot : d?.root, draft });
+  }
 
   const esc = (s) =>
     String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -876,7 +891,9 @@
   function syncText() {
     clearTimeout(textTimer);
     const d = drafts.description;
-    if (rich && d?.doc) d.text = rich.text();
+    if (!rich || !d?.doc) return;
+    d.text = rich.text();
+    delete d.ahead;
   }
 
   /**
@@ -901,12 +918,13 @@
           onUpdate: ({ editor }) => {
             // The document at once, so a tab switch loses nothing; its Markdown takes longer in a long text.
             d.doc = editor.getJSON();
+            d.ahead = true;
             clearTimeout(textTimer);
             textTimer = setTimeout(() => {
               syncText();
-              save();
+              keepText('description');
             }, 200);
-            save();
+            keepText('description');
           },
           onTransaction: drawFormats,
         });
@@ -926,6 +944,7 @@
     Object.assign(d, { mode: 'markdown', why });
     delete d.source;
     delete d.doc;
+    delete d.ahead;
     return false;
   }
 
@@ -943,7 +962,8 @@
       reopening = false;
       if (!due) return;
       openRich(d);
-      save();
+      if (d.ahead) syncText();
+      keepText('description');
       render();
     });
     if (due && d.mode === 'markdown') {
@@ -1108,7 +1128,7 @@
       if (drafts.description !== d || d.mode !== 'markdown' || busy.description) return;
       openRich(d);
     }
-    save();
+    keepText('description');
     keepPlace(render);
     if (d.mode === 'markdown') requestPreview();
     focusOn(descBox());
@@ -1183,7 +1203,7 @@
     const sent = { n: Date.now(), author: commentAuthorNow(), from: state.model.comments.length };
     drafts.commentSent = sent;
     own = { author: sent.author, from: sent.from, saved: false };
-    save();
+    keepText('comment');
     drawComposer();
     vscode.postMessage({ type: 'addComment', body, root: drafts.commentRoot, n: sent.n });
   }
@@ -1193,7 +1213,7 @@
     if (!commentInput.value.trim()) drafts.commentRoot = null;
     else if (!drafts.comment.trim()) drafts.commentRoot = state?.root ?? null;
     drafts.comment = commentInput.value;
-    save();
+    keepText('comment');
     drawComposer();
   });
   commentInput.addEventListener('keydown', (e) => {
@@ -1241,7 +1261,7 @@
     errors[field] = '';
     notes[field] = '';
     busy[field] = false;
-    save();
+    keepText(field);
     render();
     app.querySelector(field === 'summary' ? '[data-edit="summary"]' : '[data-edit="description"]')?.focus({ preventScroll: true });
   }
@@ -1268,7 +1288,7 @@
     errors[field] = '';
     notes[field] = '';
     d.sent = { n: Date.now(), text: d.text };
-    save();
+    keepText(field);
     render();
     notePlace();
     vscode.postMessage({ type: field === 'summary' ? 'saveSummary' : 'saveDescription', text: d.text, base: d.base, root: d.root, n: d.sent.n });
@@ -1299,7 +1319,7 @@
   summaryInput.addEventListener('input', () => {
     if (drafts.summary) {
       drafts.summary.text = summaryInput.value;
-      save();
+      keepText('summary');
     }
   });
   summaryInput.addEventListener('keydown', (e) => {
@@ -1314,7 +1334,7 @@
   descInput.addEventListener('input', () => {
     if (drafts.description) {
       drafts.description.text = descInput.value;
-      save();
+      keepText('description');
       requestPreview();
     }
   });
@@ -1354,7 +1374,7 @@
         own = null;
         if (msg.outcome === 'failed') errors.comment = msg.error || 'Not added.';
       }
-      save();
+      keepText('comment');
       drawComposer();
       return;
     }
@@ -1371,8 +1391,34 @@
       // The draft and the text it started from both stay, so the next Save asks again while they differ.
       notes[op] = 'Not saved: your draft is kept.';
     }
-    if (text) save();
+    if (text) keepText(op);
     render();
+  }
+
+  /** Text the host kept for this item from a closed tab or before a reload (SA-794), where the page has none of its own. */
+  function takeUnsent({ root, texts }) {
+    if (state?.kind !== 'open' || root !== state.root) return;
+    for (const field of ['summary', 'description']) {
+      const kept = texts[field];
+      if (!kept || drafts[field]) continue;
+      const { text, base, mode, ahead } = kept;
+      drafts[field] = { text, base, mode, root, ...(ahead ? { ...ahead, ahead: true } : {}) };
+      notes[field] = 'You typed this earlier and did not save it.';
+      keepText(field);
+    }
+    if (texts.comment && !drafts.comment.trim()) {
+      const { text, sent } = texts.comment;
+      commentInput.value = text;
+      Object.assign(drafts, { comment: text, commentRoot: root, commentSent: sent || null });
+      busy.comment = !!sent;
+      own = sent ? { author: sent.author, from: sent.from, saved: false } : null;
+      keepText('comment');
+    }
+    render();
+    if (texts.description && drafts.description.mode === 'markdown') {
+      descInput.value = drafts.description.text;
+      requestPreview();
+    }
   }
 
   // ---------- input ----------
@@ -1614,6 +1660,10 @@
       showOwnComment();
       return;
     }
+    if (msg?.type === 'unsent') {
+      keepPlace(() => takeUnsent(msg));
+      return;
+    }
     if (msg?.type === 'history') {
       if (collapsed.history || state?.kind !== 'open') return;
       past.loading = false;
@@ -1667,7 +1717,7 @@
 
   render();
   // With a comment still on its way when the tab was hidden, the host gives its answer again once there is one.
-  vscode.postMessage({ type: 'ready', ...(drafts.commentSent ? { comment: drafts.commentSent.n } : {}) });
+  vscode.postMessage({ type: 'ready', ...(drafts.commentSent ? { comment: drafts.commentSent.n, root: drafts.commentRoot } : {}) });
   // A draft kept while the tab was hidden comes back with its preview; a formatted one opens once the item is drawn.
   if (drafts.description?.mode === 'markdown') {
     descInput.value = drafts.description.text;

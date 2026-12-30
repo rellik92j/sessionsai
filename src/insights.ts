@@ -3,7 +3,7 @@
 // No VS Code imports here so it can be unit-tested with plain Node.
 
 import { SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
-import { Commit, PR_URL, changedFilesOf, commitsOf, fileAccess, fileKey, filePathOf, isCommitCommand, isHistoryCommand, isPrCreateCommand, isShellTool, projectFileOf, skillCallLoaded } from './tools';
+import { Commit, PR_URL, changedFilesOf, commitsOf, fileAccess, fileKey, isCommitCommand, isHistoryCommand, isPrCreateCommand, isShellTool, projectFileOf, readFileOf, skillCallLoaded } from './tools';
 
 export { commitSubject, type Commit } from './tools';
 
@@ -304,7 +304,7 @@ export function collectInsights(entries: TranscriptEntry[], logged: Iterable<str
           (touch.edits ??= []).push(p.userModified ? { ...p.diff, userModified: true } : p.diff);
         }
       }
-      const seen = access === 'read' && !failed ? filePathOf(p.args) : undefined;
+      const seen = readFileOf(p);
       if (seen) {
         bump<FileTouch>(read, seen, () => ({ path: seen, count: 0 }));
       }

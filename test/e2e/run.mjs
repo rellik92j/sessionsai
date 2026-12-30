@@ -10,7 +10,7 @@
 // cleanup, and the stand-in's events, in .e2e-out/.
 // E2E_KEEP=1 keeps the sandbox folder (logs, settings, events) and prints where it is.
 
-import { existsSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { OUT, closeApp, events, failureReporter, hideSandbox, launch, makeSandbox, realProfileCheck, recordToasts, removeSandbox, resetOut, resetWorkbench, seededFiles, sessionIdFor, versionRefusal, within } from './harness.mjs';
@@ -171,6 +171,8 @@ try {
       await within(SCENARIO_TIMEOUT_MS, 'scenario', async () => {
         // Each scenario starts on an empty editor area, whatever the one before left open (see resetWorkbench).
         await within(RESET_TIMEOUT_MS, 'the reset before the scenario', () => resetWorkbench(page));
+        // Nor does it find text the one before typed in a vault item and left there (SA-794).
+        rmSync(path.join(s.userData, 'User', 'globalStorage', 'rellik92j.sessionsai', 'vault-unsent-text'), { recursive: true, force: true, maxRetries: 5 });
         await sc.run(ctx);
       });
       results.push({ area: sc.area, name: sc.name, ok: true, ms: Date.now() - started });
