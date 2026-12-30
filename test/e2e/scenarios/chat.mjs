@@ -3492,7 +3492,8 @@ const COPILOT_SCENARIOS = [
         ['closing the tab', () => ctx.page.keyboard.press('Control+F4')],
       ]) {
         const known = starts(ctx).length;
-        await chatHere(await openTranscript(ctx));
+        // The second round goes on in the tab that is open: opening the session again would draw its page anew.
+        await chatHere(how === 'End chat' ? await openTranscript(ctx) : await transcript(ctx));
         if (how === 'End chat') assert(/stops everything it has running in the background/.test(await tipOf(ctx, '#chat-end')), `its tooltip: ${await tipOf(ctx, '#chat-end')}`);
         const server = await startInBackground(ctx, 'Start a server, quick reply.');
         const build = await startInBackground(ctx, 'Start a build, quick reply.');
@@ -3502,6 +3503,10 @@ const COPILOT_SCENARIOS = [
         await waitEvent(ctx.s, ctx.id, 'exit', (e) => e.pid === runtime, 10_000);
         await waitFor('Copilot CLI to be gone', () => pidGone(runtime), 10_000);
         assert(events(ctx.s, ctx.id).filter((e) => e.event === 'task-cancelled' && e.pid === runtime && e.cancelled).length === 2, `${how}: they were not stopped one by one`);
+        if (how === 'End chat') {
+          // The log is read once more now, and its first tool call has the page drawn anew: not while the second round types.
+          await waitFor('the log to have taken the place of the ended chat', async () => (await logged(ctx, 'Start a build, quick reply.')) && (await (await transcript(ctx)).$eval('#chat-live', (el) => !el.textContent.trim())), 15_000);
+        }
       }
     },
   },

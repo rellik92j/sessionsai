@@ -10,7 +10,7 @@ const path = require('path');
 const { EventEmitter } = require('events');
 const { emitCut, halves } = require('./helpers/splitOutput');
 const { FrameReader, frame, outsidePath, permissionAnswer, RUNTIME_ARGS, sessionApproval, wireAnswer, writeTargets } = require('../out/copilotRuntime');
-const { CopilotChat, ABORT_WAIT_MS, KILL_WAIT_MS, MODE_WAIT_MS, RUNTIME_CLOSE_MS, SANDBOX_WAIT_MS, STDIO_DRAIN_MS, TAKEN_WAIT_MS, TASKS_STOP_CLOSING_MS, TASKS_STOP_MS, TASKS_WAIT_MS, TREES_STOP_MS } = require('../out/copilotChat');
+const { CopilotChat, ABORT_WAIT_MS, DETACHED_LOOK_MS, KILL_WAIT_MS, MODE_WAIT_MS, RUNTIME_CLOSE_MS, SANDBOX_WAIT_MS, STDIO_DRAIN_MS, TAKEN_WAIT_MS, TASKS_STOP_CLOSING_MS, TASKS_STOP_MS, TASKS_WAIT_MS, TREES_STOP_MS } = require('../out/copilotChat');
 const { TRUST_WAIT_MS } = require('../out/copilotTrust');
 
 const { copilotFiles } = require('../out/proposedEdit');
@@ -520,6 +520,8 @@ function makeChat(child, extra = {}) {
     },
     onChange: () => undefined,
     onUnsent: (t) => calls.unsent.push(...t),
+    // The process ids here are made up.
+    isRunning: () => true,
     log: (l) => calls.log.push(l),
     env: { COPILOT_HOME: HOME },
     clock: {
@@ -2461,6 +2463,23 @@ test('an idle just after the message went out waits for it to be taken; one neve
   assert.match(notices(chat).at(-1), /did not take the message/);
 });
 
+test('a message that goes back to the box as not taken is dropped from the runtime’s queue, so it cannot run later as well', async () => {
+  const WITHDRAW = 'session.queue.withdrawMessage';
+  for (const reply of [{ removed: true, interrupted: false }, { removed: false, interrupted: false }, new Error('Unhandled method')]) {
+    const { chat, child, calls, fire } = await answered(undefined, {}, { 'session.send': (p) => ({ messageId: `id-${p.prompt}` }), [WITHDRAW]: reply });
+    chat.send('two');
+    await settle();
+    child.event(IDLE);
+    assert.ok(!child.methods().includes(WITHDRAW), 'it may still be taken');
+    fire(TAKEN_WAIT_MS);
+    await settle();
+    assert.deepEqual(child.requests.filter((m) => m.method === WITHDRAW).map((m) => m.params), [{ sessionId: 'sess-1', messageId: 'id-two', expectedPrompt: 'two' }]);
+    assert.ok(!child.methods().includes('session.abort'), 'which would stop a subagent in the background');
+    assert.deepEqual(calls.unsent, ['two']);
+    assert.ok(!chat.status.busy);
+  }
+});
+
 test('session.idle ends no later turn, and what it says of an earlier stop is not said of the turn before it', async () => {
   const { chat, child } = await answered();
   chat.send('two');
@@ -2583,6 +2602,33 @@ test('a turn of its own that never ends: Stop frees the tab and gives the waitin
   }
 });
 
+test("Stop having to end Copilot CLI's whole tree: the tab names the server that went with it, or that may go on", async () => {
+  const start = {
+    'a reply': async (chat, child) => {
+      chat.send('two');
+      await settle();
+      child.event(userRecord('u2', 'two'));
+    },
+    'a turn of its own': async (_chat, child) => playTurn(child, OWN_TURN),
+  };
+  for (const [what, begin] of Object.entries(start)) {
+    for (const tasks of [[server, shellTask('0', 'npm run build')], [shellTask('0', 'npm run build')]]) {
+      const { chat, child, fire } = await answered(tasks);
+      await begin(chat, child);
+      assert.ok(chat.status.busy, what);
+      chat.interrupt();
+      await settle();
+      fire(ABORT_WAIT_MS);
+      await settle();
+      assert.equal(child.killed, 1);
+      assert.ok(!chat.status.busy);
+      const ended = 'Copilot CLI did not answer Stop, so SessionsAI ended it, and with it what it had started detached: "npm run dev".';
+      const left = 'This may still be running, and SessionsAI can no longer stop it: "npm run dev" (process 4007).';
+      assert.deepEqual(notices(chat), tasks[0] === server ? [process.platform === 'win32' ? ended : left] : [], what);
+    }
+  }
+});
+
 test('the to-dos are read again for a change between turns, and a subagent at work starts no turn', async () => {
   const { chat, child } = await answered([agentTask('agent-1', 'Review the docs')]);
   const before = chat.live.todosChanged;
@@ -2682,6 +2728,15 @@ test('what runs in the background: only what still does, by name; a list that fa
   await settle();
   assert.equal(asked(), before + 1, 'read once more for what changed while it waited');
   assert.equal(chat.status.background, undefined);
+});
+
+test('at most five tasks are named, and the rest counted', () => {
+  const { stillRunningText, taskNames } = require('../out/copilotBackground');
+  const some = (n) => Array.from({ length: n }, (_, i) => ({ id: String(i), kind: i ? 'command' : 'agent', name: `t${i}` }));
+  assert.equal(taskNames(some(1)), 'the subagent "t0"');
+  assert.equal(taskNames(some(5)), 'the subagent "t0", "t1", "t2", "t3" and "t4"');
+  assert.equal(taskNames(some(6)), 'the subagent "t0", "t1", "t2", "t3", "t4" and 1 more');
+  assert.equal(stillRunningText(some(40)), 'Still running: the subagent "t0", "t1", "t2", "t3", "t4" and 35 more. End chat stops them.');
 });
 
 // ---------- stopping background work ----------
@@ -2866,6 +2921,154 @@ test('a stop of background work that gets no answer holds up neither the shutdow
       await done;
     }
   }
+});
+
+/** A clock of its own: `run` lets the timers fire in their order, and `now` is the time that has passed. */
+function virtualClock() {
+  const timers = [];
+  const clock = {
+    now: 0,
+    setTimeout: (f, ms) => {
+      const t = { f, at: clock.now + ms };
+      timers.push(t);
+      return t;
+    },
+    clearTimeout: (t) => timers.includes(t) && timers.splice(timers.indexOf(t), 1),
+    /** Until `test` holds, or `ms` have passed. */
+    run: async (test, ms = 20_000) => {
+      const end = clock.now + ms;
+      for (await settle(); !test(); await settle()) {
+        const next = timers.sort((a, b) => a.at - b.at)[0];
+        if (!next || next.at > end) return;
+        timers.shift();
+        clock.now = next.at;
+        next.f();
+      }
+    },
+  };
+  return clock;
+}
+
+test('the window closes with a runtime that stops answering, at whatever step: it is killed in time, not later than before', async () => {
+  // VS Code ends the extension host 5 s after it asks it to stop. Before background work was stopped here it took 4.5 s.
+  const reply = async (chat, child) => {
+    chat.send('two');
+    await settle();
+    child.event(userRecord('u2', 'two'));
+  };
+  const all = { [TASKS]: 'hang', [CANCEL]: 'hang', 'session.abort': 'hang', 'session.detach': 'hang', 'runtime.shutdown': 'hang' };
+  for (const [what, begin, replies, killTrees] of [
+    ['no reply', async () => undefined, all],
+    ['a reply', reply, all],
+    ['a turn of its own', async (_chat, child) => playTurn(child, OWN_TURN), all],
+    ['a reply, and its commands do not end', reply, { ...all, [TASKS]: undefined }, () => new Promise(() => undefined)],
+    ['a reply that ends as it is aborted, then nothing', reply, { ...all, 'session.abort': (_p, child) => (setImmediate(() => child.event(ABORTED)), {}) }],
+    ['a reply, a stop that works, and no exit', reply, { ...all, [TASKS]: undefined, [CANCEL]: { cancelled: true }, 'session.abort': (_p, child) => (setImmediate(() => child.event(ABORTED)), {}), 'session.detach': {} }],
+  ]) {
+    const clock = virtualClock();
+    const { chat, child } = await answered([shellTask('0', 'npm run build'), server], { clock, killTrees: killTrees ?? (async () => undefined) });
+    await begin(chat, child);
+    const list = child.replies[TASKS];
+    Object.assign(child.replies, replies, replies[TASKS] ? {} : { [TASKS]: list });
+    const start = clock.now;
+    const done = chat.dispose();
+    if (what.startsWith('a reply')) {
+      await clock.run(() => child.methods().includes('session.abort'));
+      assert.ok(clock.now - start <= 2500, `${what}: asked to stop after ${clock.now - start} ms, which leaves it time to`);
+    }
+    await clock.run(() => child.killed);
+    assert.equal(child.killed, 1, what);
+    assert.ok(clock.now - start <= 4500, `${what}: killed after ${clock.now - start} ms`);
+    await done;
+    await clock.run(() => false);
+    assert.equal(child.killed, 1, `${what}: once`);
+  }
+});
+
+test('ending the chat ends no command whose process id was free meanwhile: it may be another program’s, and the tab names it', async () => {
+  const other = shellTask('8', 'npm run docs', { attachmentMode: 'detached' });
+  for (const end of ['end', 'dispose']) {
+    const killed = [];
+    const told = [];
+    const gone = new Set();
+    const options = { killTrees: async (pids) => void killed.push(...pids), isRunning: (pid) => !gone.has(pid), onLeftRunning: (t) => told.push(t) };
+    const { chat, child, fire } = await answered([server, other, shellTask('0', 'npm run build')], options, cancels);
+    fire(DETACHED_LOOK_MS);
+    // Its process ends, and another program has the id by the next look but one; Copilot CLI still lists it as running.
+    gone.add(4008);
+    fire(DETACHED_LOOK_MS);
+    gone.delete(4008);
+    fire(DETACHED_LOOK_MS);
+    void chat[end]();
+    await settle();
+    assert.deepEqual(killed, [4007, 4000]);
+    assert.deepEqual(stopped(child), ['7', '0'], 'and Copilot CLI is not asked to end it either');
+    child.emit('exit', 0, null);
+    await settle();
+    assert.deepEqual(told, ['This may still be running, and SessionsAI can no longer stop it: "npm run docs".']);
+  }
+});
+
+test('a detached command never looked at is not ended by its id; one started during the last reply is looked at', async () => {
+  const run = async (hears) => {
+    const killed = [];
+    const told = [];
+    const made = await answered([], { killTrees: async (pids) => void killed.push(...pids), onLeftRunning: (t) => told.push(t) }, cancels);
+    made.chat.send('two');
+    await settle();
+    made.child.event(userRecord('u2', 'two'));
+    const done = made.chat.end();
+    made.child.tasks = [server];
+    if (hears) {
+      made.child.event(CHANGED);
+      await settle();
+      made.child.event(IDLE);
+    } else {
+      made.child.replies[TASKS] = (_p, child) => (child.asked = (child.asked ?? 0) + 1) && (child.asked === 1 ? new Error('busy') : { tasks: child.tasks });
+      made.child.event(IDLE);
+    }
+    await settle();
+    made.child.emit('exit', 0, null);
+    await done;
+    return { killed, told };
+  };
+  assert.deepEqual(await run(true), { killed: [4007], told: [] });
+  assert.deepEqual(await run(false), { killed: [], told: ['This may still be running, and SessionsAI can no longer stop it: "npm run dev".'] });
+});
+
+test('a server that could not be ended in time as the chat ended is named too', async () => {
+  const told = [];
+  const { chat, child, fire } = await answered([server], { killTrees: () => new Promise(() => undefined), onLeftRunning: (t) => told.push(t) });
+  void chat.end();
+  await settle();
+  fire(TASKS_STOP_MS);
+  await settle();
+  assert.equal(child.methods().at(-1), 'runtime.shutdown');
+  child.emit('exit', 0, null);
+  await settle();
+  assert.deepEqual(told, ['This may still be running, and SessionsAI can no longer stop it: "npm run dev" (process 4007).']);
+});
+
+test('the looks at a detached command stop when it, or Copilot CLI, is gone', async () => {
+  let looks = 0;
+  const { child, fire } = await answered([server], { isRunning: () => !!++looks });
+  const more = () => {
+    const before = looks;
+    fire(DETACHED_LOOK_MS);
+    return looks - before;
+  };
+  assert.deepEqual([more(), more()], [1, 1]);
+  child.tasks = [];
+  child.event(CHANGED);
+  await settle();
+  assert.equal(more(), 0);
+  child.tasks = [server];
+  child.event(CHANGED);
+  await settle();
+  assert.equal(more(), 1);
+  child.emit('exit', 1, null);
+  await settle();
+  assert.equal(more(), 0);
 });
 
 test('Copilot CLI refusing or failing to stop a task still shuts down', async () => {

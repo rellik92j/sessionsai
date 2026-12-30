@@ -460,8 +460,8 @@ A long build, a dev server or a subagent can go on after Copilot's reply has end
 
 - **When it ends,** Copilot may go on by itself, to tell you how the build went, say. The line says so. Messages you send meanwhile wait until it's done, and **Stop** ends it.
 - **If a subagent in the background needs your approval,** its card stays until you answer. You can send messages while it waits.
-- **Stop** during a reply ends the reply and the commands and subagents running in the background. A command Copilot started detached, often a server, goes on.
-- **End chat,** closing the tab and closing the window stop all of it, servers too. **Resume**, **Continue in terminal**, sending the session elsewhere and **Rename Session…** end the chat as well, so they ask first and name what would stop.
+- **Stop** during a reply ends the reply and the commands and subagents running in the background. A command Copilot started detached, often a server, goes on. If Copilot CLI doesn't react to **Stop**, SessionsAI ends Copilot CLI itself. On Windows that ends such a server too, and the chat says so.
+- **End chat,** closing the tab and closing the window stop all of it, servers too. **Resume**, **Continue in terminal**, sending the session elsewhere and **Rename Session…** end the chat as well, so they ask first and name what would stop. If something may still be running afterwards, a message names it.
 - **If Copilot CLI crashes,** a command it was running can go on by itself. The tab names it, a server with its process ID, so you can end it yourself.
 
 ### Trusting a folder

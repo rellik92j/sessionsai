@@ -72,6 +72,17 @@ export function killTurnTree(child: TurnProcess, deps: Partial<TreeKillDeps> = {
   }, d.graceMs);
 }
 
+/** Whether a process has the id now. It takes no time, but does not say which process that is. */
+export function processRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    // None, or one this user may not touch, which no command of ours is.
+    return false;
+  }
+}
+
 export interface CommandKillDeps {
   platform: NodeJS.Platform;
   /** Runs taskkill or ps; its output, also when it says it failed. */

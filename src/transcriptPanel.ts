@@ -3732,6 +3732,7 @@ export class TranscriptPanels {
               launch: () => copilotLaunch(tab.session),
               spawn: spawnCopilot,
               killTrees: (pids) => killCommandTrees(pids),
+              onLeftRunning: (text) => this.leftRunning(tab.session, text),
               // SA-395: one long-lived runtime process for the tab, or a process per message where it cannot be used.
               runtime: true,
             })
@@ -4605,6 +4606,23 @@ export class TranscriptPanels {
       }
     }
     return done;
+  }
+
+  /**
+   * A Copilot CLI chat that has ended may have left something running: the session's tabs say so, and a message does too,
+   * since the tab may be closed, or go on to the terminal (Continue in terminal), whose own notice replaces it.
+   */
+  private leftRunning(session: SessionInfo, text: string): void {
+    if (this.windowClosing) {
+      return;
+    }
+    for (const t of this.tabs()) {
+      if (!t.run && !t.disposed && sessionKey(t.session) === sessionKey(session)) {
+        t.notice = text;
+        this.postChat(t);
+      }
+    }
+    void vscode.window.showWarningMessage(`The chat with "${session.title}" has ended. ${text}`);
   }
 
   /**

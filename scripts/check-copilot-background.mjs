@@ -135,6 +135,8 @@ function open(name, mode = 'all') {
       const before = chat.status.lastTurn;
       chat.send(text);
       await until(`the end of the turn "${text.slice(0, 40)}" (the log ends ${st.log.slice(-3).join(' | ')})`, () => chat.status.lastTurn !== before && !chat.status.busy, 60_000);
+      // On a busy computer Copilot CLI may not answer in time, and the message is not sent.
+      if (chat.status.lastTurn.error) throw new Error(`the turn failed: ${chat.live.pieces.filter((p) => p.kind === 'notice').map((p) => p.text).join(' ')}`);
     },
     /** Starts the command and waits until it is up and in the chat's list; its process id. */
     async start(seconds, n, more) {
@@ -234,6 +236,22 @@ await run('its own turn', 'all', async (w) => {
   await until('Stop to end it', () => !w.chat.status.busy, 5000);
   check('Stop ends it, Copilot CLI stays', w.st.child.exitCode === null && Date.now() - start < 3000, true);
   check('the waiting message is back', w.st.unsent.join(), 'are you there');
+});
+
+await run('a message is taken back', 'all', async (w) => {
+  const attached = await w.start(100, 'one');
+  w.chat.send('SLOW please');
+  await until('the reply', () => w.chat.live.pieces.some((p) => p.kind === 'text' && p.streaming));
+  // One still in Copilot CLI's queue, as a message it did not take in time would be. Straight to the process: the chat
+  // itself sends none during a reply.
+  const { rt } = w.chat.proc;
+  const { messageId } = await rt.request('session.send', { sessionId: w.st.id, prompt: 'taken back' });
+  const reply = await rt.request('session.queue.withdrawMessage', { sessionId: w.st.id, messageId, expectedPrompt: 'taken back' });
+  check('Copilot CLI takes it out of its queue', reply.removed, true);
+  await until('the end of the reply', () => !w.chat.status.busy);
+  await w.say('hello');
+  check('it never ran', w.log().includes('taken back'), false);
+  check('the command goes on', alive(attached), true);
 });
 
 await run('a subagent asks', 'ask', async (w) => {

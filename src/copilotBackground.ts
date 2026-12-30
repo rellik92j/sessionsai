@@ -17,6 +17,8 @@ export interface BackgroundTask {
 
 /** A longer command or description is cut here. */
 const NAME_MAX = 80;
+/** Of more tasks than this, the rest are counted. */
+const NAMES_MAX = 5;
 
 function short(v: unknown): string | undefined {
   const line = typeof v === 'string' ? v.split(/\r?\n/).find((l) => l.trim())?.replace(/\s+/g, ' ').trim() : undefined;
@@ -53,9 +55,15 @@ export function runningTasks(reply: unknown): BackgroundTask[] {
   return out;
 }
 
-/** The tasks by name: `"npm run build" and the subagent "Review the docs"`; `pids` adds a detached one's process id. */
+/**
+ * The tasks by name: `"npm run build" and the subagent "Review the docs"`, and after the first five `and 3 more`. `pids`
+ * adds a detached one's process id.
+ */
 export function taskNames(tasks: readonly BackgroundTask[], pids = false): string {
-  const names = tasks.map((t) => `${t.kind === 'agent' ? 'the subagent ' : ''}"${t.name}"${pids && t.detached && t.pid !== undefined ? ` (process ${t.pid})` : ''}`);
+  const names = tasks.slice(0, NAMES_MAX).map((t) => `${t.kind === 'agent' ? 'the subagent ' : ''}"${t.name}"${pids && t.detached && t.pid !== undefined ? ` (process ${t.pid})` : ''}`);
+  if (tasks.length > names.length) {
+    names.push(`${tasks.length - names.length} more`);
+  }
   return names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : (names[0] ?? '');
 }
 
@@ -76,6 +84,10 @@ export function leftRunningText(tasks: readonly BackgroundTask[]): string {
     .filter(Boolean)
     .join(' ');
 }
+
+/** What the tab says when Stop had to end Copilot CLI's process tree, on Windows, and these detached commands went with it. */
+export const endedWithStopText = (tasks: readonly BackgroundTask[]): string =>
+  `Copilot CLI did not answer Stop, so SessionsAI ended it, and with it what it had started detached: ${taskNames(tasks)}.`;
 
 /** The Stop button's tooltip in a Copilot CLI tab. */
 export const COPILOT_STOP_TIP =

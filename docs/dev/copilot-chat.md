@@ -104,7 +104,11 @@ A command goes on in the background when it outlives its `initial_wait` or is st
 | A message sent just as Copilot goes on by itself | `user.message` with `delivery: "queued"` after that reply, and one `assistant.idle` for both |
 
 - The answer to `session.send` comes before any record of its turn, so an `assistant.idle` before it is an earlier turn's.
-  One after it, with nothing taken and no error, waits `TAKEN_WAIT_MS` for the message to be taken after all.
+  One after it, with nothing taken and no error, waits `TAKEN_WAIT_MS` for the message to be taken after all. Then the
+  message goes back to the box, and `session.queue.withdrawMessage { sessionId, messageId, expectedPrompt }` (the id is
+  `session.send`'s answer) takes it out of the runtime's queue, or it could still run. `removed: true` was seen for a
+  message queued behind a reply, which then never ran, while a command in the background went on. A message late by
+  itself was not seen.
 - `session.idle` can come during a later turn, and its `aborted` can be about an earlier one. It ends a turn only in a
   runtime that has not sent an `assistant.idle` yet, or after an error.
 - `session.send` takes a `clientTurnId`, which comes back with the turn. The chat does not use it.
@@ -149,8 +153,18 @@ that broke. So a build that prints often stops, and a quiet server does not.
   only background work runs.
 - **Ending the chat** (End chat, closing the tab, Continue in terminal, Resume, Rename, window close) stops everything
   first, detached too, since after the process has gone Copilot CLI no longer lists a detached command and nothing here can find
-  it. That step has `TASKS_STOP_MS`, or `TASKS_STOP_CLOSING_MS` as the window closes, and then the normal close follows with
-  its own time.
+  it. That step has `TASKS_STOP_MS`, and then the normal close follows with its own time.
+- **The window closing** has 5 s: then VS Code ends the extension host (read in its code), and nothing kills a runtime that
+  hangs. So ending the commands has less time (`TASKS_STOP_CLOSING_MS`, `TREES_STOP_CLOSING_MS`), and a runtime still there
+  after `CLOSING_KILL_MS` is killed, whatever step it is at.
+- **A detached command's process id** is only used while it is surely the command's. Copilot CLI lists such a command as running
+  for about 5 s after its process has ended (seen), when the id is free for another program. So the chat looks every
+  `DETACHED_LOOK_MS` whether the id is taken (`watchDetached`, `process.kill(pid, 0)`). Once it was free, or if it was never
+  looked at, nothing is ended by it, Copilot CLI is not asked to either, and the tab and a message name the command as
+  maybe still running. Windows gave a free id out again after some 900 process starts (seen once), so not between two
+  looks. Comparing start times takes a PowerShell on Windows: 1.0 to 2.2 s on a busy computer.
+- **When Stop ends the runtime itself**, since the abort got no answer, Windows takes the whole process tree, a detached server
+  too. The tab names it. On macOS and Linux it goes on, and the tab says that it may.
 - **What runs** is `session.tasks.list`, read when a turn ends and on `session.background_tasks_changed` (several come at
   once). Only `status: "running"` counts: a task that ended stays listed, a finished subagent as `idle`. A `sync` one is not
   shown as running in the background.
