@@ -523,6 +523,45 @@ test('a never-pushed commit keeps its worktree and branch unless its change is u
     assert.deepEqual(branchesOf(root).filter((b) => !b.startsWith('(')).sort(), ['binary', 'dev', 'edited', 'reset', 'silent', 'space', 'subject', 'worktree-agent-away']);
   }));
 
+test('the same edit at another place in a file is not upstream, a copy that moved down is, and one git cannot judge stays', () =>
+  withRepo(({ mod, root, add, plan }) => {
+    // Six blocks that differ only in their name, which is too far from the edit to be in its diff.
+    const blocks = (...edited) => Array.from({ length: 6 }, (_, i) => `[block ${i + 1}]\na\nb\nc\ntimeout ${edited.includes(i + 1) ? 9 : 1}\nd\ne\nf\n`).join('');
+    commit(root, 'cfg.txt', blocks(), 'Add the settings');
+    git(root, 'push', 'origin', 'dev');
+    git(root, 'fetch', 'origin');
+    const elsewhere = add('agent-elsewhere', 'elsewhere');
+    commit(elsewhere, 'cfg.txt', blocks(2), 'Wait longer in block 2');
+    const head = git(elsewhere, 'rev-parse', 'HEAD').trim();
+    const moved = add('agent-moved', 'moved');
+    commit(moved, 'cfg.txt', blocks(5), 'Wait longer in block 5');
+    // A commit with no parent, which adds the same file as the first one in origin/dev.
+    const parentless = add('agent-parentless', 'parentless');
+    git(parentless, 'switch', '--orphan', 'orphan');
+    commit(parentless, 'a.txt', 'a', 'Start over');
+    git(root, 'branch', '-D', 'parentless');
+
+    const top = 'one\ntwo\nthree\n';
+    commit(root, 'cfg.txt', top + blocks(), 'Add lines at the top');
+    commit(root, 'cfg.txt', top + blocks(5), 'Raise a timeout (#12)');
+    git(root, 'push', 'origin', 'dev');
+
+    const made = plan();
+    assert.match(byBranch(made, 'elsewhere').reason, /1 unpushed commit\(s\) not merged.*"Wait longer in block 2"/);
+    assert.match(byBranch(made, 'orphan').reason, /1 unpushed commit\(s\) not merged.*"Start over"/);
+    assert.equal(byBranch(made, 'moved').action, 'remove', byBranch(made, 'moved').reason);
+
+    // merge-tree stops at this setting, and the commands before it do not read it.
+    git(root, 'config', 'merge.conflictStyle', 'no-such-style');
+    assert.match(byBranch(plan(), 'moved').reason, /1 unpushed commit\(s\) not merged.*"Wait longer in block 5"/);
+    git(root, 'config', '--unset', 'merge.conflictStyle');
+
+    const r = mod.applyPlan(made);
+    assert.deepEqual([r.removed, r.branchesDeleted, r.stayed], [1, 1, []]);
+    assert.equal(git(elsewhere, 'rev-parse', 'HEAD').trim(), head);
+    assert.deepEqual(branchesOf(root).sort(), ['dev', 'elsewhere', 'orphan']);
+  }));
+
 test('a commit made on a detached HEAD while its folder is looked through keeps the worktree', () =>
   withRepo(({ mod, root, add, plan }) => {
     const p = add('agent-late', 'late');

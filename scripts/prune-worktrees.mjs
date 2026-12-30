@@ -8,10 +8,10 @@
 //
 // Run it from the main checkout. A worktree is kept if it has uncommitted changes or untracked files that are not
 // gitignored, was changed within --min-age-hours, is on a branch with an open PR, is locked, holds another worktree or
-// repo, or has a commit that would be lost: one on no remote whose change is not in origin/dev or origin/main either, one
-// only its HEAD's reflog still has, or, with no branch checked out, one that no branch or tag has. A merge counts only if
-// it holds something git would not have made by itself, so a test merge does not hold a worktree back. A worktree that
-// can't be checked is kept too.
+// repo, or has a commit that would be lost: one on no remote whose change is not at the same place in origin/dev or
+// origin/main either, one only its HEAD's reflog still has, or, with no branch checked out, one that no branch or tag
+// has. A merge counts only if it holds something git would not have made by itself, so a test merge does not hold a
+// worktree back. A worktree that can't be checked is kept too.
 //
 // Other agents may be at work meanwhile, so --delete looks at each one again right before it goes, and anything that
 // changed since the plan stays. Only git deletes a worktree, with no --force: what git refuses or leaves behind is named
@@ -103,9 +103,27 @@ function readChanges(s, hashes) {
   }
 }
 
-/** Whether origin/dev or origin/main has a commit that makes the same change. One with no change at all never counts. */
-function isUpstream(s, { hash }) {
-  if (!s.upstream.length) return false;
+/**
+ * Whether `theirs`, whose diff is that of `hash` but for the line numbers, makes the change at the same place: the same
+ * edit to another of several equal blocks has that diff too. If so, merging `hash` into it changes nothing. A conflict, or
+ * a git that can't tell (--merge-base came with 2.40), counts as no.
+ */
+function isSamePlace(s, { hash, parents }, theirs) {
+  try {
+    const merged = git(s.root, ['-c', 'merge.renames=false', 'merge-tree', '--write-tree', '--no-messages', `--merge-base=${parents[0]}`, theirs, hash]).trim();
+    return merged === git(s.root, ['rev-parse', '--verify', `${theirs}^{tree}`]).trim();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether origin/dev or origin/main has a commit that makes the same change at the same place. One with no change at all
+ * never counts, nor does one with no parent, as there is nothing to compare its place with.
+ */
+function isUpstream(s, commit) {
+  const { hash, parents } = commit;
+  if (!s.upstream.length || !parents.length) return false;
   readChanges(s, [hash]);
   const change = s.changes.get(hash);
   if (!change) return false;
@@ -114,7 +132,7 @@ function isUpstream(s, { hash }) {
   if (!s.touching.has(file)) s.touching.set(file, git(s.top, ['--literal-pathspecs', 'rev-list', '--no-merges', '--full-history', ...s.upstream, '--', file]).split('\n').filter(Boolean));
   const theirs = s.touching.get(file);
   readChanges(s, theirs);
-  return theirs.some((h) => s.changes.get(h) === change);
+  return theirs.some((h) => s.changes.get(h) === change && isSamePlace(s, commit, h));
 }
 
 /** Whether a merge holds anything but what git makes of its two parents: a conflict someone resolved, or an edit. */
@@ -364,7 +382,9 @@ function checkWorktree(wt, s) {
   const more = holdsMore(wt.path);
   if (more) return { keep: more };
   // Looking through a large node_modules takes a while: a file may have been saved meanwhile, or a commit made. HEAD comes
-  // last, as a commit made after it was read leaves nothing for the status to show.
+  // last, as a commit made after it was read leaves nothing for the status to show. With no branch checked out, a commit
+  // made between this read and git's removal is still lost. Holding HEAD.lock would close that gap, but a run stopped
+  // meanwhile would leave the lock behind, and no commit could be made there until someone deleted it.
   if (git(wt.path, STATUS).trim()) return { keep: UNCOMMITTED };
   if (git(gitDir, ['--git-dir', gitDir, 'rev-parse', 'HEAD']).trim() !== wt.head || headState(gitDir) !== before) return { keep: 'a commit was made or checked out in it just now' };
   return { remove: 'clean, no open PR, nothing unmerged', id: [folderId(wt.path), norm(gitDir), wt.head, wt.branch].join('|') };
