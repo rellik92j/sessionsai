@@ -9,7 +9,8 @@ import { KEPT_MESSAGE, type EditedAnswer, type FileProposal } from './proposedEd
 import { hookRun, hookText, type HookRun, isSessionStart } from './loggedHooks';
 import { type SessionInfo, startsTurn, toolHint } from './sessionParser';
 import { splitIdeContext } from './editorContext';
-import { FORK_SAME_ID, FORK_STILL_STARTING, forkExists, forkFailed, forkResumeFailed, type ForkSource, sessionIdInUse } from './forkStart';
+import { BACK_IN_BOX, FORK_SAME_ID, FORK_UNSURE, forkExists, forkFailed, forkResumeFailed, type ForkSource, forkStillStarting, sessionIdInUse } from './forkStart';
+import { processAlive } from './copilotRename';
 import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, mcpDetailsFromCommandsChanged, ReportedCommands, withDetails } from './slashCommands';
 import { accountFromInitialize, accountFromInitKeySource, BillingInfo, billingFrom, LoginAccount, noApiKeyInUse } from './loginBilling';
 import { limitsFromRateLimitEvent, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
@@ -1680,10 +1681,11 @@ export class LiveChat {
 
   /**
    * Messages sent with Send now that never reached Claude (the process died first) are taken back: their bubbles go,
-   * and the answer is their ids, so the chat can hand the messages back to the box.
+   * and the answer is their ids, so the chat can hand the messages back to the box. `taken`: also those it took in, when no
+   * session has them (takeBackUnheld).
    */
-  dropEarly(): number[] {
-    const ids = this.pendingEarly();
+  dropEarly(taken = false): number[] {
+    const ids = taken ? this.pieces.filter((p) => p.kind === 'user' && p.early && !p.expire).map((p) => p.id) : this.pendingEarly();
     this.pieces = this.pieces.filter((p) => !ids.includes(p.id));
     this.dropOrphanStartHooks();
     return ids;
@@ -1801,6 +1803,17 @@ export class LiveChat {
     this.pieces = this.pieces.filter((x) => x !== p);
     this.dropOrphanStartHooks();
     return true;
+  }
+
+  /**
+   * The process is gone and left no session (a fork that was not made): takes back the message last sent the ordinary way
+   * even when it was replayed, and says whether there was one.
+   */
+  takeBackUnheld(): boolean {
+    const before = this.pieces.length;
+    this.pieces = this.pieces.filter((p) => !(p.kind === 'user' && p.id === this.lastSent && !p.queued && !p.early && !p.expire));
+    this.dropOrphanStartHooks();
+    return this.pieces.length < before;
   }
 
   /**
@@ -2697,6 +2710,8 @@ export interface ChatOptions {
    * there, so that however a process ends there is one fork or none.
    */
   fork?: ForkSource;
+  /** Whether a process of this chat whose exit was never reported is still there; a fake in tests. */
+  isAlive?: (pid: number) => boolean;
   /** Where to start the process: the executable and the session's folder, or why it cannot start. Asked at each start. */
   launch: () => { exe: string; cwd?: string } | { error: string };
   /** The mode the chat starts in, passed as --permission-mode. Not used when settingsMode is given. */
@@ -3136,11 +3151,6 @@ export class ClaudeChat implements SessionChat {
   private forkMade: boolean;
   /** The id the running process was to give the fork; none for a process that resumes it. */
   private forkAsked?: string;
-  /**
-   * The id under which Claude Code has the fork by its own word: a turn ended in it, or it would not fork into that id a
-   * second time. The next process resumes it even if its log is not found.
-   */
-  private forkKnown?: string;
   /** The running process has sent an `init`. */
   private initSeen = false;
   /**
@@ -3920,18 +3930,23 @@ export class ClaudeChat implements SessionChat {
   /** The messages sent with Send now that Claude has not taken in; those it has are forgotten. */
   private pendingEarly(): number[] {
     const pending = this.live.pendingEarly();
+    // One taken in by a fork that is not known to be there may be in no session: kept until that is known.
+    const held = this.forkMade || this.forkKnown !== undefined;
     for (const id of [...this.early.keys()]) {
-      if (!pending.includes(id)) {
+      if (held && !pending.includes(id)) {
         this.early.delete(id);
       }
     }
     return pending;
   }
 
-  /** The process is gone with messages sent with Send now never taken in: their bubbles go, and the messages come back. */
-  private takeBackEarly(): ChatMessage[] {
+  /**
+   * The process is gone with messages sent with Send now never taken in: their bubbles go, and the messages come back.
+   * `taken`: those it took in too, as no session has them.
+   */
+  private takeBackEarly(taken = false): ChatMessage[] {
     this.pendingEarly();
-    const messages = this.live.dropEarly().flatMap((id) => this.early.get(id) ?? []);
+    const messages = this.live.dropEarly(taken).flatMap((id) => this.early.get(id) ?? []);
     this.early.clear();
     return messages;
   }
@@ -4065,7 +4080,7 @@ export class ClaudeChat implements SessionChat {
   private start(): boolean {
     const fork = this.forkMade ? undefined : this.forkToMake();
     if (fork && 'error' in fork) {
-      this.failStart(fork.error, false);
+      this.failStart(fork.error, false, BACK_IN_BOX);
       return false;
     }
     const unsafe = [this.sessionId, fork?.original, fork?.id, fork?.at].map((id) => (id === undefined ? undefined : unsafeClaudeSessionId(id))).find((why) => why);
@@ -4163,19 +4178,22 @@ export class ClaudeChat implements SessionChat {
 
   /**
    * The fork the next process is to make; undefined when there is one already, which it resumes; or why it can't start.
-   * Until the fork is known to be there its log decides (ChatOptions.fork), whatever the last process said.
+   * Until the fork's log was found it is looked for each time (ChatOptions.fork), whatever the last process said.
    */
   private forkToMake(): { original: string; id: string; at?: string } | { error: string } | undefined {
-    if (this.lingering.size) {
-      // One let go of (abandon) may still write the fork's log, and its message there.
-      return { error: FORK_STILL_STARTING };
+    // One let go of (abandon) may still be making the fork. With a fork that is there it is as in any other chat: the next
+    // process starts beside it. Without, nothing starts until it is gone, whether its exit is reported or not.
+    const fork = this.opts.fork!;
+    const left = [...fork.draft.left].filter(this.opts.isAlive ?? processAlive);
+    if (left.length && this.forkKnown === undefined && fork.look() !== 'message') {
+      return { error: forkStillStarting(left) };
     }
-    const next = this.opts.fork!.start();
+    const next = fork.start();
     if (next.kind === 'refused') {
       return { error: next.error };
     }
-    if (next.kind === 'resume' || next.id === this.forkKnown) {
-      this.forkMade = next.kind === 'resume';
+    if (next.kind === 'resume') {
+      this.forkMade = next.found;
       this.nameFork(next.id);
       return undefined;
     }
@@ -4184,6 +4202,17 @@ export class ClaudeChat implements SessionChat {
     }
     this.sessionId = undefined;
     return next;
+  }
+
+  /** The id under which Claude Code has the fork by its own word (ForkDraft.known). */
+  private get forkKnown(): string | undefined {
+    return this.opts.fork?.draft.known;
+  }
+
+  private set forkKnown(id: string | undefined) {
+    if (this.opts.fork) {
+      this.opts.fork.draft.known = id;
+    }
   }
 
   /** The fork is the session `id`. */
@@ -4323,8 +4352,8 @@ export class ClaudeChat implements SessionChat {
     }
   }
 
-  /** The process could not start: nothing was sent, so every message goes back to the message box. */
-  private failStart(message: string, prefix = true): void {
+  /** The process could not start: nothing was sent, so every message goes back to the message box. `back` says so. */
+  private failStart(message: string, prefix = true, back = ''): void {
     const text = prefix ? `Could not start Claude Code: ${message}` : message;
     this.opts.log(text);
     const unsent = [...(this.inFlight !== undefined && !this.began ? [this.inFlight] : []), ...this.takeBackEarly(), ...this.queue];
@@ -4334,7 +4363,7 @@ export class ClaudeChat implements SessionChat {
     this.stopEarlyWait();
     this.remoteOffNow();
     this.live.dropUnsent();
-    this.live.notice(text, 'error');
+    this.live.notice(unsent.length ? text + back : text, 'error');
     this.giveBack(unsent, 'start');
     this.opts.onChange();
   }
@@ -4367,6 +4396,9 @@ export class ClaudeChat implements SessionChat {
       const how = `code ${code}${signal ? `, signal ${signal}` : ''}`;
       this.opts.log(this.abandoned.has(child) ? `Exited after the chat let go of it: ${how}` : `Exited: ${how}`);
       this.lingering.delete(child);
+      if (child.pid !== undefined) {
+        this.opts.fork?.draft.left.delete(child.pid);
+      }
     }
     // A process may write to the log as it exits; that is still this chat's own write.
     this.lastActivity = Date.now();
@@ -4386,21 +4418,24 @@ export class ClaudeChat implements SessionChat {
     // those too.
     const resend = !expected && this.hookEventsRefused && !this.began;
     // Whether a fork came of it is on the disk now. If none did, no session has the message, whatever was begun.
-    const forkId = this.forkMade || !heard ? undefined : this.opts.fork?.made();
-    if (forkId !== undefined) {
+    const holds = this.forkMade || !heard ? undefined : this.opts.fork?.look();
+    if (holds === 'message') {
       this.forkMade = true;
-      this.nameFork(forkId);
+      this.nameFork(this.opts.fork!.draft.id);
     }
     const inUse = !this.initSeen && this.forkAsked !== undefined && this.forkAsked === this.forkKnown;
-    const noFork = !this.forkMade && heard && (inUse || this.forkKnown === undefined);
+    const unread = holds === 'unreadable' && !inUse && this.forkKnown === undefined;
+    const noFork = !this.forkMade && heard && !unread && (inUse || this.forkKnown === undefined);
     if (noFork) {
       this.sessionId = undefined;
     }
-    const waited = this.inFlight !== undefined && !resend && this.live.takeBackWaiting(this.began && !noFork, this.opts.readLog);
+    // With a fork's log that can't be read, only the message's replay says that it ran.
+    const waited =
+      this.inFlight !== undefined && !resend && (noFork ? this.live.takeBackUnheld() : this.live.takeBackWaiting(this.began && !unread, this.opts.readLog));
     // Messages sent with Send now that it never took in went with it: they come back to the box (SA-136). One whose turn
     // had begun before its replay came is in the log.
     this.live.lookUpEarly(this.opts.readLog);
-    this.giveBack(this.takeBackEarly(), 'exit');
+    this.giveBack(this.takeBackEarly(noFork), 'exit');
     if (this.earlyWait) {
       // It exited between a turn's result and the turn it owed a message sent with Send now (End chat now, say).
       this.stopEarlyWait();
@@ -4434,7 +4469,7 @@ export class ClaudeChat implements SessionChat {
           ? forkExists(unsent.length > 0)
           : forkFailed(`Claude Code exited ${ended}`, unsent.length > 0)
         : `Claude Code ${this.busy ? 'stopped in the middle of the turn' : 'exited'} ${ended} The next message starts it again.`;
-      this.live.notice(said, code === 0 && !this.busy ? 'info' : 'error');
+      this.live.notice(unread && waited ? `${said} ${FORK_UNSURE}` : said, code === 0 && !this.busy ? 'info' : 'error');
       this.live.dropQueued();
       this.live.expireAll();
       this.busy = false;
@@ -4442,6 +4477,9 @@ export class ClaudeChat implements SessionChat {
       this.giveBack(unsent, 'exit');
     } else if (this.inFlight !== undefined && waited) {
       // The chat was ended: its queue came back then (end).
+      if (unread) {
+        this.live.notice(FORK_UNSURE, 'error');
+      }
       this.giveBack([this.inFlight], 'end');
       this.inFlight = undefined;
     }
@@ -4900,6 +4938,9 @@ export class ClaudeChat implements SessionChat {
     }
     this.abandoned.add(child);
     this.lingering.add(child);
+    if (child.pid !== undefined && !this.forkMade) {
+      this.opts.fork?.draft.left.add(child.pid);
+    }
     this.onExit(child, null, null, false);
   }
 }

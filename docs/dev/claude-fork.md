@@ -334,7 +334,7 @@ its later changes to the listed files are undone too. Do not hide the button.
 ## 10. How Chat here starts one (SA-737)
 
 `src/forkStart.ts` decides how each process starts, and `ClaudeChat` (`src/claudeChat.ts`) asks it until the fork is known
-to be there. Found while building it, all with the stand-in (cases `kill` and `model` of the driver, and `tasks`):
+to be there. Found while building it, all with the stand-in (cases `kill`, `model` and `endings` of the driver, and `tasks`):
 
 **The log is written in steps.** A first piece with no message in it (about 300 to 1,300 bytes: the title, the mode) comes
 up to 0.4 s before the copied conversation, and `init` falls between the two or just before the first. So neither a log
@@ -347,12 +347,21 @@ nor an `init` says that there is a fork. A log with a message in it does.
 | the conversation logged, without the message | back in the box | resumes |
 | the message logged | not in the box | resumes |
 
+A log that can't be read just then (another program has it open for itself) says nothing: the fork keeps its id and nothing
+starts until it can be read. Nor does anything start while a killed process whose exit was never reported is still alive,
+unless the fork is known to be there: then the next process starts beside it, as in any chat.
+
 Killed at 64 moments from 1.45 to 2.2 s after the start, half of them with unfinished background work in the original:
 one fork each time, with the message in it once, and the originals' logs unchanged.
 
 **The extra turn's `result` says whose it is.** Unfinished background work gives a turn before the message's (section 7).
 Its `result` has `"origin":{"kind":"task-notification"}`, `num_turns: 0` and an empty `result`. A turn that the chat's
 message started has no `origin`. So `LiveChat.result` needs no log to tell them apart, in a fork or in a plain resume.
+
+**A turn can end on a tool's result.** A hook that says not to go on ends it with a `hook_stopped_continuation`
+attachment, and `--max-turns` with a `max_turns_reached` one (case `endings`). With neither, a tool's result last means
+that the turn still runs, or was cut short. Several tools at once, hooks in the background and lines sent mid-turn all
+ended in a reply that nothing older came after.
 
 **A refusal is a `result` with no `init` before it,** with `is_error`, `errors` and a `startup_failure_reason`
 (`resume_target_not_found` when the original is gone). A plain `--resume` of a session that is gone gives the same.

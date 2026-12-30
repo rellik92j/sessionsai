@@ -27,19 +27,40 @@ export interface ForkDraft {
   id: string;
   /** The point the user picked. With none the fork takes the whole session but a turn that is still running. */
   point?: ForkPoint;
+  /**
+   * The id under which Claude Code has the fork by its own word: a turn ended in it, or it would not fork into that id a
+   * second time. The next process resumes it even if its log is not found.
+   */
+  known?: string;
+  /**
+   * The pids of processes that may still be making the fork: killed, with no exit reported. Kept here, as this is, for
+   * every chat of the tab: an ended one is followed by a new one.
+   */
+  left: Set<number>;
 }
 
-export const newFork = (original: string, point?: ForkPoint): ForkDraft => ({ original, id: randomUUID(), ...(point ? { point } : {}) });
+export const newFork = (original: string, point?: ForkPoint): ForkDraft => ({ original, id: randomUUID(), left: new Set(), ...(point ? { point } : {}) });
 
-/** What the next process of a fork's chat is to do: fork, go on in the fork there is, or not start at all. */
-export type ForkStart = { kind: 'fork'; original: string; id: string; at?: string } | { kind: 'resume'; id: string } | { kind: 'refused'; error: string };
+/**
+ * What the next process of a fork's chat is to do: fork, go on in the fork there is, or not start at all. `found`: its
+ * log says that it is there, and not only Claude Code.
+ */
+export type ForkStart = { kind: 'fork'; original: string; id: string; at?: string } | { kind: 'resume'; id: string; found: boolean } | { kind: 'refused'; error: string };
+
+/**
+ * What a fork's log holds: a message, so there is a fork that Claude Code can resume; none, which is also said when there
+ * is no log; or it could not be read just now, and then nothing may be concluded.
+ */
+export type ForkHolds = 'message' | 'none' | 'unreadable';
 
 /** What a chat asks of the fork it is to start (ChatOptions). */
 export interface ForkSource {
-  /** Asked at each start until the fork is known to be there. */
+  /** What the chat learns of the fork is kept in it. */
+  draft: ForkDraft;
+  /** Asked at each start until the fork's log was found. */
   start: () => ForkStart;
-  /** The fork's id if its log is on disk with a message in it. */
-  made: () => string | undefined;
+  /** What the fork's log holds now. */
+  look: () => ForkHolds;
 }
 
 const FORK_PREFIX = 'Fork: ';
@@ -73,13 +94,21 @@ interface Link {
   starts: boolean;
   /** What it says of its turn when it is the last to say anything: nothing, still running, or over (or not clear). */
   turn: 'silent' | 'open' | 'over';
+  /** A reply that ends a turn by its own word, for the turn it is in however late the records are that follow. */
+  ends: boolean;
 }
+
+/** Attachments that end a turn after a tool's result: a hook said not to go on, or `--max-turns` was reached. */
+const ENDINGS = new Set(['hook_stopped_continuation', 'max_turns_reached']);
+
+/** The stop reasons with which the turn goes on. */
+const GOES_ON = new Set(['tool_use', 'pause_turn']);
 
 const blocks = (r: any): any[] => (Array.isArray(r.message?.content) ? r.message.content : []);
 
 function turnState(r: any): Link['turn'] {
   if (r.type === 'attachment') {
-    return 'silent';
+    return ENDINGS.has(r.attachment?.type) ? 'over' : 'silent';
   }
   if (r.type === 'assistant') {
     const tool = r.message?.stop_reason === 'tool_use' || blocks(r).some((b) => b?.type === 'tool_use');
@@ -102,8 +131,17 @@ function turnState(r: any): Link['turn'] {
   return r.isMeta ? 'silent' : 'over';
 }
 
-/** The turn that the last record belongs to, when nothing says that it is over. */
+/**
+ * The turn that the last record belongs to, when nothing says that it is over. A reply that ended it counts wherever it is
+ * after the turn's start: a record that comes late can follow on from one before the reply.
+ */
 function openTurn(links: ReadonlyMap<string, Link>, last: string | undefined): OriginalState['open'] {
+  const open = openChain(links, last);
+  const order = open ? [...links.keys()] : [];
+  return open && order.slice(order.indexOf(open.before)).some((id) => links.get(id)!.ends) ? undefined : open;
+}
+
+function openChain(links: ReadonlyMap<string, Link>, last: string | undefined): OriginalState['open'] {
   let state: Link['turn'] = 'silent';
   let started: string | undefined;
   const seen = new Set<string>();
@@ -177,6 +215,7 @@ export function readOriginal(text: string): OriginalState {
       ...(typeof r.parentUuid === 'string' && r.parentUuid ? { parentUuid: r.parentUuid } : {}),
       starts,
       turn: turnState(r),
+      ends: r.type === 'assistant' && typeof r.message?.stop_reason === 'string' && !GOES_ON.has(r.message.stop_reason),
     });
     last = r.uuid;
   }
@@ -222,14 +261,26 @@ export function forkExtent(fork: ForkDraft, now: OriginalNow): ForkExtent & { le
 /** A fork's log on disk. */
 export interface ForkLog {
   file: string;
-  /** It holds a message, so Claude Code can resume it. A process killed as it began the log leaves one without. */
-  messages: boolean;
+  /** A process killed as it began the log leaves one with no message. */
+  holds: ForkHolds;
 }
 
 const CHUNK = 1024 * 1024;
 
+const errorCode = (err: unknown) => (err as NodeJS.ErrnoException).code;
+
+/** Whether a file is there. One that can't be asked about may be. */
+function mayExist(file: string): boolean {
+  try {
+    fs.statSync(file);
+    return true;
+  } catch (err) {
+    return errorCode(err) !== 'ENOENT' && errorCode(err) !== 'ENOTDIR';
+  }
+}
+
 /** Whether a log has a prompt or a reply in it. Reads no further than the first. */
-function holdsMessage(file: string): boolean {
+function whatItHolds(file: string): ForkHolds {
   let fd: number | undefined;
   try {
     fd = fs.openSync(file, 'r');
@@ -240,12 +291,13 @@ function holdsMessage(file: string): boolean {
       const lines = (rest + buf.toString('utf8', 0, read)).split('\n');
       rest = lines.pop() ?? '';
       if (lines.some(isMessage)) {
-        return true;
+        return 'message';
       }
     }
-    return isMessage(rest);
+    return isMessage(rest) ? 'message' : 'none';
   } catch {
-    return false;
+    // Another program may have it open for itself alone (EBUSY). That is no log without a message.
+    return 'unreadable';
   } finally {
     if (fd !== undefined) {
       fs.closeSync(fd);
@@ -273,17 +325,20 @@ export function findForkLog(id: string, original: string): ForkLog | undefined {
   const own = path.dirname(original);
   const projects = path.dirname(own);
   const beside = path.join(own, `${id}.jsonl`);
-  if (fs.existsSync(beside)) {
-    return { file: beside, messages: holdsMessage(beside) };
+  if (mayExist(beside)) {
+    return { file: beside, holds: whatItHolds(beside) };
   }
   let folders: string[] = [];
   try {
     folders = fs.readdirSync(projects);
-  } catch {
-    // The original's folder is all there is to look in.
+  } catch (err) {
+    if (errorCode(err) !== 'ENOENT') {
+      // It may be in a folder that can't be listed now.
+      return { file: beside, holds: 'unreadable' };
+    }
   }
-  const file = folders.map((f) => path.join(projects, f, `${id}.jsonl`)).find((f) => fs.existsSync(f));
-  return file === undefined ? undefined : { file, messages: holdsMessage(file) };
+  const file = folders.map((f) => path.join(projects, f, `${id}.jsonl`)).find(mayExist);
+  return file === undefined ? undefined : { file, holds: whatItHolds(file) };
 }
 
 /**
@@ -292,19 +347,24 @@ export function findForkLog(id: string, original: string): ForkLog | undefined {
  */
 export function readForkTail(fork: ForkDraft, original: string, since: number): string | undefined {
   const log = findForkLog(fork.id, original);
-  return log ? readLogTail(log.file, since) : '';
+  return !log ? '' : log.holds === 'unreadable' ? undefined : readLogTail(log.file, since);
 }
 
 /**
  * How the next process of the fork's chat starts: it resumes the fork if there is one, and makes it if not. So however
  * a process ended, there is one fork or none. A log with no message in it can be neither resumed nor made again under
- * its id, so the fork gets a new one (`fork.id` changes). Not to be asked while a process that may still write the log
- * is there.
+ * its id, so the fork gets a new one (`fork.id` changes), but never while the log can't be read, or when Claude Code said
+ * that the fork is there (`known`). Not to be asked while a process that may still write the log is there, unless the fork
+ * is known to be there.
  */
 export function forkStart(fork: ForkDraft, find: (id: string) => ForkLog | undefined, now: () => OriginalNow): ForkStart {
   const log = find(fork.id);
-  if (log?.messages) {
-    return { kind: 'resume', id: fork.id };
+  if (log?.holds === 'unreadable') {
+    return { kind: 'refused', error: FORK_LOG_UNREADABLE };
+  }
+  const found = log?.holds === 'message';
+  if (found || fork.known === fork.id) {
+    return { kind: 'resume', id: fork.id, found };
   }
   if (log) {
     fork.id = randomUUID();
@@ -315,6 +375,13 @@ export function forkStart(fork: ForkDraft, find: (id: string) => ForkLog | undef
   }
   return { kind: 'fork', original: fork.original, id: fork.id, ...(extent.point ? { at: extent.point.at } : {}) };
 }
+
+/** What the chat asks of a fork whose log `find` finds (ChatOptions.fork). */
+export const forkSource = (fork: ForkDraft, find: (id: string) => ForkLog | undefined, now: () => OriginalNow): ForkSource => ({
+  draft: fork,
+  start: () => forkStart(fork, find, now),
+  look: () => find(fork.id)?.holds ?? 'none',
+});
 
 // ---------- what Claude Code says ----------
 
@@ -327,8 +394,13 @@ export const FORK_FIRST_TURN = "There is nothing to fork yet: Claude is still an
 export const FORK_NO_MESSAGES = 'There is nothing to fork yet: this session has no messages.';
 export const FORK_ORIGINAL_GONE = "The fork was not started: the original session's log is gone.";
 export const FORK_SAME_ID = "The fork was not started: it would have had the original session's id.";
-export const FORK_STILL_STARTING = 'The fork was not started: the Claude Code process that was to start it has not exited yet. Try again in a moment.';
-const BACK_IN_BOX = ' Your message is back in the box.';
+export const FORK_LOG_UNREADABLE = "Claude Code was not started: the fork's log can't be read right now. Another program may have it open. Try again in a moment.";
+/** What a fork's tab adds when a message came back. */
+export const BACK_IN_BOX = ' Your message is back in the box.';
+
+/** A process that may be making the fork was told to stop and is still there: when that ends, and what to do about it. */
+export const forkStillStarting = (pids: readonly number[]): string =>
+  `The fork was not started again: the Claude Code process that was starting it (process ${pids.join(', ')}) was stopped but is still running. Once it is gone you can send again. If it stays, end that process yourself.`;
 
 const sentence = (text: string) => (/[.!?]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`);
 
@@ -340,6 +412,9 @@ export const forkResumeFailed = (why: string, back: boolean): string => `Claude 
 
 /** Claude Code would not make the fork a second time: there is one, though its log was not found. */
 export const forkExists = (back: boolean): string => `This fork has been started before.${back ? `${BACK_IN_BOX} Send it again to go on in the fork.` : ''}`;
+
+/** The chat's process ended before anything said that the message ran, and the fork's log can't be read to tell. */
+export const FORK_UNSURE = "The fork's log can't be read right now, so your message may be in the fork already. It is back in the box: look at the conversation before you send it again.";
 
 /** What the tab says while the fork has not started. */
 export function forkNotice(is: { leavesOut?: boolean; background?: boolean; loop?: boolean; goal?: boolean }): string {

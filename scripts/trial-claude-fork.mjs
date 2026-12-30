@@ -3,9 +3,10 @@
 //
 //   node scripts/trial-claude-fork.mjs --dir <scratch-dir> [--real] <case>...
 //
-// Cases: flags, points, compact, midturn, rewind, tasks, schedule, plan, failures, model, kill, origin (run in the order
-// given). `kill` drives Chat here's own code (out/, so `npm run compile` first): it kills a fork's process at one moment
-// after another, sends again, and checks that there is one fork with the message in it once.
+// Cases: flags, points, compact, midturn, rewind, tasks, schedule, plan, failures, model, kill, endings, origin (run in the
+// order given). `kill` drives Chat here's own code (out/, so `npm run compile` first): it kills a fork's process at one moment
+// after another, sends again, and checks that there is one fork with the message in it once. `endings`
+// (out/ too) ends turns in unusual ways and says whether src/forkStart.ts takes them for running.
 //
 // By default no model is reached. The CLI talks to a small server in this script (`ANTHROPIC_BASE_URL`, a made-up key),
 // and keeps its logs under <scratch-dir>/config (`CLAUDE_CONFIG_DIR`), so ~/.claude is not touched. The server answers
@@ -442,7 +443,7 @@ const cases = {
   async kill() {
     const load = async (name) => (await import(new URL(`../out/${name}.js`, import.meta.url))).default;
     const { ClaudeChat } = await load('claudeChat');
-    const { newFork, forkStart, findForkLog, readForkTail } = await load('forkStart');
+    const { newFork, forkSource, findForkLog, readForkTail } = await load('forkStart');
     // One original as it is, and one that was killed with a shell in the background: its fork runs a turn of its own first.
     const originals = [];
     for (const background of [false, true]) {
@@ -463,6 +464,7 @@ const cases = {
       const text = `F${n} hello`;
       const [draft, ids, back, starts] = [newFork(id), new Set(), [], []];
       let child;
+      const source = forkSource(draft, (f) => findForkLog(f, file), () => ({ text: readFileSync(file, 'utf8'), working: false }));
       const chat = new ClaudeChat({
         sessionId: undefined, mode: 'acceptEdits', model: 'haiku', name: 'Fork: trial', launch: () => ({ exe: 'claude', cwd }),
         spawn: (exe, args, folder) => {
@@ -472,12 +474,12 @@ const cases = {
         },
         onChange() {}, onUnsent: (texts) => back.push(...texts), log() {}, readLog: (since) => readForkTail(draft, file, since),
         fork: {
+          ...source,
           start: () => {
-            const start = forkStart(draft, (f) => findForkLog(f, file), () => ({ text: readFileSync(file, 'utf8'), working: false }));
+            const start = source.start();
             ids.add(draft.id);
             return start;
           },
-          made: () => (findForkLog(draft.id, file)?.messages ? draft.id : undefined),
         },
       });
       chat.send(text);
@@ -485,7 +487,7 @@ const cases = {
       child.kill();
       while (chat.active) await sleep(20);
       const log = findForkLog(draft.id, file);
-      const found = !log ? 'no log' : log.messages ? 'the conversation logged' : 'a log just begun';
+      const found = !log ? 'no log' : log.holds === 'message' ? 'the conversation logged' : 'a log just begun';
       const where = back.length ? 'message back in the box' : 'message in the log';
       chat.send(back[0] ?? 'NEXT');
       for (const end = Date.now() + 40_000; chat.status.busy && Date.now() < end; ) await sleep(30);
@@ -501,6 +503,44 @@ const cases = {
       for (let i = w; i < moments.length; i += 4) await trial(i, moments[i]);
     }));
     say('killed at 64 moments', tally, 'originals', originals.map((o) => kept(o.id, o.before)));
+  },
+
+  async endings() {
+    const { readOriginal } = (await import(new URL('../out/forkStart.js', import.meta.url))).default;
+    const bash = (command) => ({ name: 'Bash', input: { command } });
+    const hook = (command, more = {}) => [{ hooks: [{ type: 'command', command, ...more }] }];
+    const answer = (name, value) => (writeFileSync(join(cwd, `${name}.js`), `setTimeout(() => console.log(JSON.stringify(${JSON.stringify(value)})), +process.argv[2] || 0);\n`), `node ${name}.js`);
+    const context = { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'from the hook' } };
+    const one = { tools: [bash('node wait.js 10')] };
+    const several = { tools: [bash('node wait.js 1500'), bash('node wait.js 10'), bash('node wait.js 700')] };
+    for (const [label, hooks, extra, steps] of [
+      ['a PostToolUse hook that stops the turn', { PostToolUse: hook(answer('stop', { continue: false, stopReason: 'enough' })) }, [], [one]],
+      ['--max-turns 1', {}, ['--max-turns', '1'], [one]],
+      ['several tools at once', {}, [], [several]],
+      ['several tools, each with a hook', { PostToolUse: hook(answer('add', context)) }, [], [several]],
+      ['a hook in the background', { PostToolUse: hook(`${answer('late', context)} 2500`, { async: true }) }, [], [one]],
+      ['a Stop hook', { Stop: hook(answer('end', { systemMessage: 'seen' })) }, [], [one]],
+      ['a Stop hook in the background', { Stop: hook(`${answer('slow', { systemMessage: 'seen' })} 1500`, { async: true }) }, [], [one]],
+      ['a line sent during a tool', {}, [], [{ tools: [bash('node wait.js 4000')] }]],
+    ]) {
+      writeFileSync(join(cwd, '.claude/settings.json'), JSON.stringify({ hooks }));
+      const c = new Chat({ hooks: true, extra });
+      c.say(`P1 ${doing(...steps)}`);
+      if (label.startsWith('a line')) {
+        await c.calling('wait.js');
+        c.say('Q1');
+      }
+      const result = await c.turnEnd();
+      await sleep(4000);
+      const main = records(c.id).filter((r) => r.uuid && !r.isSidechain);
+      const at = (uuid) => main.findIndex((r) => r.uuid === uuid);
+      const kind = (r) => r.attachment?.type ?? r.subtype ?? `${r.type}${Array.isArray(r.message?.content) ? `(${r.message.content.map((b) => b.type)})` : ''}${r.message?.stop_reason ? ` ${r.message.stop_reason}` : ''}`;
+      // From the prompt on: each record, and the one it follows on from when that is not the one before it.
+      const from = main.findIndex((r) => r.type === 'user');
+      say(label, result?.subtype, '| judged', readOriginal(readFileSync(logOf(c.id), 'utf8')).open ? 'RUNNING' : 'over');
+      console.log('  ', main.map((r, i) => `${i} ${kind(r)}${at(r.parentUuid) === i - 1 ? '' : ` <- ${at(r.parentUuid)}`}`).slice(from).join('; '));
+      await c.end();
+    }
   },
 
   async origin() {

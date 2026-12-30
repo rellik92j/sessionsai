@@ -43,6 +43,7 @@ test('a turn with no ending in the log is left out from the record that started 
   assert.deepEqual(open(...FIRST, p2, call('Bash'), result()), left, 'its reply is still to come');
   assert.deepEqual(open(...FIRST, p2, call('Bash'), result(), attachment({ type: 'queued_command', prompt: 'also', commandMode: 'prompt' })), left, 'with a line taken in');
   assert.deepEqual(open(...FIRST, p2, said([{ type: 'thinking', thinking: 'hm' }], null)), left);
+  assert.deepEqual(open(...FIRST, p2, said(text('First I look'), null), call('Bash')), left, 'a text on the way to a tool is no end');
   // A turn that a skill, a notification or a schedule started.
   assert.deepEqual(open(...FIRST, { ...skill('review'), uuid: 'p2' }, user(text('Skill text'), { isMeta: true, turnCompanion: true })), left);
   assert.deepEqual(open(...FIRST, user('<task-notification>\n<task-id>b1</task-id>\n</task-notification>', { uuid: 'p2', origin: { kind: 'task-notification' } }), call('Read')), left);
@@ -59,6 +60,10 @@ test('a turn that is over, or not clearly running, is not left out', () => {
     ['a text with no stop reason, as older versions logged one', p2, said(text('ok'), null)],
     ['what follows a reply', p2, said(text('ok')), system('stop_hook_summary')],
     ['an attachment after it', p2, said(text('ok')), attachment({ type: 'hook_success' })],
+    ['a hook that stopped it after a tool', p2, call('Bash'), result(), attachment({ type: 'hook_stopped_continuation', hookEvent: 'PostToolUse', message: 'enough' }), attachment({ type: 'prompt_snapshot' })],
+    ['the most turns allowed', p2, call('Bash'), result(), attachment({ type: 'max_turns_reached', maxTurns: 1, turnCount: 2 })],
+    ['a late attachment that follows on from a tool result before the reply', p2, call('Bash'), { ...result(), uuid: 't1' }, said(text('ok')), attachment({ type: 'hook_success' }, { parentUuid: 't1' })],
+    ['a late tool result', p2, { ...call('Bash'), uuid: 'c1' }, said(text('ok')), { ...result(), parentUuid: 'c1' }],
     ['stopped by the user', p2, call('Bash'), user(text('[Request interrupted by user for tool use]'))],
     ['a command Claude Code answers itself', command('context'), system('local_command')],
     ['the same, its answer still to come', command('context')],
@@ -146,16 +151,33 @@ test('the fork is found by its id in any project folder, and one with no message
     assert.deepEqual(fork.forkStart(draft, find, now), { kind: 'fork', original: 'o', id: first });
     // Killed as it began the log: neither to resume nor to make again under that id.
     const begun = write('C--repo', first, `${JSON.stringify({ type: 'mode' })}\n${JSON.stringify({ type: 'user', uuid: 's', isSidechain: true })}\n{"type":"user","uu`);
-    assert.deepEqual(find(first), { file: begun, messages: false });
+    assert.deepEqual(find(first), { file: begun, holds: 'none' });
     const again = fork.forkStart(draft, find, now);
     assert.equal(again.kind, 'fork');
     assert.notEqual(again.id, first);
     assert.equal(draft.id, again.id, 'the tab keeps the new one');
     // There, in another folder, after a long first line.
     const there = write('C--elsewhere', draft.id, `${JSON.stringify({ type: 'attachment', uuid: 'x', pad: 'é'.repeat(1_200_000) })}\n${log(...FIRST)}`);
-    assert.deepEqual(find(draft.id), { file: there, messages: true });
-    assert.deepEqual(fork.forkStart(draft, find, () => assert.fail('the original is not asked')), { kind: 'resume', id: draft.id });
+    assert.deepEqual(find(draft.id), { file: there, holds: 'message' });
+    assert.deepEqual(fork.forkStart(draft, find, () => assert.fail('the original is not asked')), { kind: 'resume', id: draft.id, found: true });
     assert.match(fork.readForkTail(draft, original, 0), /"first"/);
+    // One that can't be read, as when another program has it open for itself: here a folder of that name.
+    for (const folder of ['C--repo', 'C--elsewhere']) {
+      const held = fork.newFork('o');
+      const { id } = held;
+      fs.mkdirSync(path.join(root, folder, `${id}.jsonl`), { recursive: true });
+      assert.equal(find(id).holds, 'unreadable', folder);
+      assert.equal(fork.readForkTail(held, original, 0), undefined);
+      for (const known of [undefined, id]) {
+        held.known = known;
+        assert.deepEqual(fork.forkStart(held, find, () => assert.fail('the original is not asked')), { kind: 'refused', error: fork.FORK_LOG_UNREADABLE });
+      }
+      assert.equal(held.id, id, 'it keeps its id');
+    }
+    // Claude Code said that it is there: found or not, it is not made again.
+    const known = fork.newFork('o');
+    known.known = known.id;
+    assert.deepEqual(fork.forkStart(known, find, () => assert.fail('the original is not asked')), { kind: 'resume', id: known.id, found: false });
     // The original decides only while there is no fork.
     assert.deepEqual(fork.forkStart(fork.newFork('o'), find, () => ({ text: undefined, working: false })), { kind: 'refused', error: fork.FORK_ORIGINAL_GONE });
     const picked = fork.newFork('o', { before: 'p1', at: 'a0' });
@@ -213,7 +235,7 @@ test('with the stand-in for claude: a fork, a crash after its init, and a second
         onUnsent: (texts) => unsent.push(...texts),
         log: () => undefined,
         readLog: (since) => fork.readForkTail(draft, original, since),
-        fork: { start: () => fork.forkStart(draft, find, () => ({ text: fs.readFileSync(original, 'utf8'), working })), made: () => (find(draft.id)?.messages ? draft.id : undefined) },
+        fork: fork.forkSource(draft, find, () => ({ text: fs.readFileSync(original, 'utf8'), working })),
       });
       return { chat, unsent };
     };
@@ -221,7 +243,7 @@ test('with the stand-in for claude: a fork, a crash after its init, and a second
     const draft = fork.newFork(path.basename(original, '.jsonl'));
     const { chat, unsent } = makeChat(draft, true);
     chat.send('hello fork');
-    await waitFor(() => fork.findForkLog(draft.id, original)?.messages && fork.readForkTail(draft, original, 0).includes('hello fork'));
+    await waitFor(() => fork.findForkLog(draft.id, original)?.holds === 'message' && fork.readForkTail(draft, original, 0).includes('hello fork'));
     [...children].forEach((c) => c.kill());
     await waitFor(() => !chat.active);
     assert.deepEqual(unsent, [], 'the fork has it');
