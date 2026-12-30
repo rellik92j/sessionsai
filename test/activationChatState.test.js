@@ -11,6 +11,7 @@ const {
   stopStandInsAndRemove,
   waitFor,
   wholeLines,
+  stateSinceSent,
   deactivateBundle,
   writeSession,
   activateWithSidebar,
@@ -417,7 +418,7 @@ test("Chat here with the setting's default follows Claude Code's settings: no fl
     for (const flag of ['--permission-mode', '--model', '--effort']) {
       assert.ok(!spawned[0].includes(flag), `${flag} in ${spawned[0].join(' ')}`);
     }
-    await waitFor(() => posted('chatState').at(-1)?.running === false, 'the process to exit');
+    await waitFor(() => stateSinceSent(state.panelPosts)?.running === false, 'the process to exit');
     assert.equal(posted('chatState').at(-1).mode, 'acceptEdits');
     assert.equal(posted('chatState').at(-1).modeDefault, true);
 
@@ -429,7 +430,7 @@ test("Chat here with the setting's default follows Claude Code's settings: no fl
     assert.equal(spawned[1][spawned[1].lastIndexOf('--permission-mode') + 1], 'plan');
 
     // SA-234: the effort default follows the model picked, through the settings' modelSettings; a picked effort stays.
-    await waitFor(() => posted('chatState').at(-1)?.running === false, 'the second process to exit');
+    await waitFor(() => stateSinceSent(state.panelPosts)?.running === false, 'the second process to exit');
     await panel.onMessage({ command: 'chatModel', model: 'opus' });
     assert.equal(posted('chatState').at(-1).defaultEffort, 'xhigh');
     assert.match(posted('chatState').at(-1).defaultEffortSource, /for opus under modelSettings/);
@@ -611,14 +612,14 @@ test('SA-257: a mode pick is numbered back to the page, and a Send with a mode f
     assert.equal(spawned[0][spawned[0].lastIndexOf('--permission-mode') + 1], 'plan');
     // The stand-in exits at once, so the turn fails and its message goes back to the box.
     const restored = () => state.panelPosts.filter((m) => m.type === 'chatRestore').length;
-    await waitFor(() => restored() === 1 && last()?.running === false, 'the process to exit');
+    await waitFor(() => restored() === 1 && stateSinceSent(state.panelPosts)?.running === false, 'the process to exit');
     assert.equal(last().mode, 'plan');
 
     // A Send that is up to date with the picks still picks the mode it carries.
     await panel.onMessage({ command: 'chatSend', text: 'again', permissionMode: 'acceptEdits', modeSeq: 2 });
     await waitFor(() => spawned.length === 2, 'Claude Code to start again');
     assert.equal(spawned[1][spawned[1].lastIndexOf('--permission-mode') + 1], 'acceptEdits');
-    await waitFor(() => restored() === 2 && last()?.running === false, 'the second process to exit');
+    await waitFor(() => restored() === 2 && stateSinceSent(state.panelPosts)?.running === false, 'the second process to exit');
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.deepEqual(state.errors, []);
   } finally {
@@ -706,7 +707,7 @@ test('The e2e stand-in variables for claude and the managed settings folder coun
       assert.equal(spawned[0][0] === standIn, development, `${mode}: started ${spawned[0].join(' ')}`);
       const flag = spawned[0].indexOf('--effort');
       assert.equal(flag < 0 ? undefined : spawned[0][flag + 1], development ? 'high' : undefined, `${mode}: started ${spawned[0].join(' ')}`);
-      await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.running === false, `the process to exit in ${mode} mode`);
+      await waitFor(() => stateSinceSent(state.panelPosts)?.running === false, `the process to exit in ${mode} mode`);
       await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
       assert.deepEqual(state.errors, [], mode);
     }
@@ -805,7 +806,7 @@ test('The e2e stand-in variables for copilot and Reveal Log count in development
       await waitFor(() => spawned.length >= 1, `Copilot CLI to start in ${mode} mode`);
       assert.equal(spawned[0].exe, process.execPath, mode);
       assert.equal(spawned[0].args[0] === standIn, development, `${mode}: started ${spawned[0].args.join(' ')}`);
-      await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false, `the turn to end in ${mode} mode`);
+      await waitFor(() => stateSinceSent(state.panelPosts)?.busy === false, `the turn to end in ${mode} mode`);
       await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     }
   } finally {
@@ -987,7 +988,7 @@ setInterval(() => {}, 1000);
     const effortSets = (n) => stdin(n).filter((m) => m.request?.subtype === 'apply_flag_settings');
 
     await panel.onMessage({ command: 'chatSend', text: 'hello' });
-    await waitFor(() => spawned.length === 1 && stdin(0).some((m) => m.type === 'user') && posted('chatState').at(-1)?.busy === false, 'the first turn to end');
+    await waitFor(() => spawned.length === 1 && stdin(0).some((m) => m.type === 'user') && stateSinceSent(state.panelPosts)?.busy === false, 'the first turn to end');
     assert.ok(!spawned[0].args.includes('--effort'), 'nothing picked: no --effort');
 
     // A level goes to the running process as apply_flag_settings, with no restart.
@@ -1157,7 +1158,7 @@ setInterval(() => {}, 1000);
       /** Sends a message and waits for its turn to end in the nth process. */
       turn: async (text, n) => {
         await panel.onMessage({ command: 'chatSend', text });
-        await waitFor(() => spawned.length === n + 1 && users(n).includes(text) && chip()?.busy === false, `the turn "${text}" to end in process ${n + 1}`);
+        await waitFor(() => spawned.length === n + 1 && users(n).includes(text) && stateSinceSent(state.panelPosts)?.busy === false, `the turn "${text}" to end in process ${n + 1}`);
       },
     });
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
