@@ -24,12 +24,14 @@ export function parseTranscriptFor(session: SessionInfo, text: string, subagents
  * The transcript, and for a Claude Code session the background subagents and shells its log has no end for
  * (`runningTasks`), both from one parse of the log: the transcript tab redraws on every write to a live session's log,
  * and a second parse for the tasks doubled that work. `pullRequests`: the addresses of those the log records, its
- * subagents' included, each once.
+ * subagents' included, each once. `until` (Claude Code only) shows what comes before that record (TranscriptOptions),
+ * and so do the pull requests; the tasks are the whole log's.
  */
 export function parseTranscriptAndTasks(
   session: SessionInfo,
   text: string,
   subagents: SubagentRun[] = [],
+  until?: string,
 ): { entries: TranscriptEntry[]; tasks?: RunningTask[]; cutByRewind?: Set<string>; copilotRuns?: Map<string, SubagentProgress>; pullRequests?: Set<string> } {
   const pullRequests = new Set<string>();
   switch (sourceOf(session)) {
@@ -48,7 +50,7 @@ export function parseTranscriptAndTasks(
         }
         tracker.add(r);
       };
-      const entries = parseTranscript(text, { sessionId: session.id, subagents, onRecord });
+      const entries = parseTranscript(text, { sessionId: session.id, subagents, onRecord, until });
       // The agents a rewind ended (SA-439): their run's message box is off whatever their own log says.
       return { entries, tasks: tracker.tasks(), cutByRewind: tracker.cutByRewind(), pullRequests };
     }

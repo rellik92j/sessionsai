@@ -360,6 +360,21 @@ Nothing runs until you send the first message. That message starts Copilot CLI i
 
 If Copilot CLI refuses the first message before taking it (a model your account doesn't have, say), the message goes back to the box and the tab stays a new session, so your next message starts afresh. If Copilot CLI can't be started at all (not installed, say), the tab says why when you send, and your message goes back to the box. The `claudeSessions.copilotCommand` setting says which `copilot` to run.
 
+### Fork a session
+
+**Fork Session** copies a Claude Code session into a new one that carries on by itself, so you can try another direction and keep the original as it is. It's in a card's right-click menu, and in the ⌄ next to **Continue in new session** in a transcript.
+
+A new tab opens with the conversation so far, marked **Not started**, and a **Forked from** label that opens the original. Nothing runs yet, so closing the tab leaves nothing behind. Your first message starts the fork, in the original's folder and with everything above it in Claude's memory. The tab then becomes the new session's own, named "Fork: " and the original's title.
+
+- **Until your first message the tab follows the original.** If you go on chatting there, the new turns show in the fork's tab a moment later, and the fork starts with them.
+- **While Claude is replying in the original**, the turn it is on is left out of the fork, and the tab says so. If that is the session's first turn, there is nothing to fork yet, and no tab opens.
+- **The original can stay open**, here or in a terminal. A fork is a session of its own, so the two don't get in each other's way, but both work on the same files.
+- **Mode, model and effort** start as they were in the original, or as you picked them in its tab. You can change them before the first message.
+- **Background work stays with the original.** A repeating `/loop` or a `/goal` that is still set can carry on in the fork as well. The tab tells you when the original has one.
+- **If the fork can't start**, your message goes back to the box and the tab says why.
+
+[Rewind](#rewind-to-an-earlier-prompt) works in a fork once it has started, also to a prompt from before the fork. If you put files back there, the original's later changes to those files are undone too, and the dialog says so.
+
 ### Continue a session in a new tab here
 
 To carry a session from any tool (Claude Code, Copilot CLI or VS Code Chat) over to a fresh Claude Code session in a tab like this, pick **Chat here** in **Continue in New Session with Tool or Model…** (a card's right-click menu, or the ⌄ next to **Continue in new session** in a transcript), or **New Chat here session** in the ⌃ menu next to **Send**. The new tab opens in the session's folder and is sent a handoff of where the session left off at once, so the session starts straight away: Claude summarizes and waits, or carries on with the message you typed. As with any send to another tool, the old transcript tab then closes unless you turned `claudeSessions.closeTranscriptOnResume` off. See [In another tool, or with another model](continuing-sessions.md#in-another-tool-or-with-another-model).

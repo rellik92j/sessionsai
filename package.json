@@ -102,6 +102,11 @@
         "category": "SessionsAI"
       },
       {
+        "command": "claudeSessions.forkSession",
+        "title": "Fork Session",
+        "category": "SessionsAI"
+      },
+      {
         "command": "claudeSessions.newClaudeSession",
         "title": "New Claude Code Session…",
         "category": "SessionsAI",
@@ -450,6 +455,10 @@
           "when": "false"
         },
         {
+          "command": "claudeSessions.forkSession",
+          "when": "false"
+        },
+        {
           "command": "claudeSessions.openTranscript",
           "when": "false"
         },
@@ -585,6 +594,11 @@
           "command": "claudeSessions.continueInNewSessionWithModel",
           "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session'",
           "group": "1_main@3"
+        },
+        {
+          "command": "claudeSessions.forkSession",
+          "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session' && sessionSource == 'claude'",
+          "group": "1_main@3.5"
         },
         {
           "command": "claudeSessions.openInClaudeCode",

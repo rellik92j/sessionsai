@@ -1830,6 +1830,11 @@ export interface TranscriptOptions {
    * the log (what still runs in the background) gets it from the same parse rather than a second one.
    */
   onRecord?: (record: any) => void;
+  /**
+   * The uuid of a record: only what comes before it is shown, as in a fork that starts there. Rewinds are still judged
+   * from the whole log, and `onRecord` gets all of it.
+   */
+  until?: string;
 }
 
 /** A message the main session sent a running subagent; logged in the subagent's log as a meta user record. */
@@ -2337,6 +2342,8 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
   // The plan approved last, until the session's mode after it is logged or the next prompt comes: Claude Code logs no
   // mode with the approval, but its next `permission-mode` record says which mode the session went on in.
   let approvedPlan: LoggedPlan | undefined;
+  /** The record `until` has come: nothing from it on is shown. */
+  let ended = false;
 
   // Byte positions in the log, counted only up to the lines that hold images, so a log without any costs nothing more.
   let bytesTo = { char: 0, byte: 0 };
@@ -2352,6 +2359,10 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       // A caller's hook that throws must not stop the transcript.
     }
     index?.add(r);
+    if (ended || (options.until !== undefined && r?.uuid === options.until)) {
+      ended = true;
+      continue;
+    }
     if (!r || typeof r !== 'object' || (r.isSidechain && !options.sidechain)) {
       continue;
     }

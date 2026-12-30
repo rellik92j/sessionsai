@@ -91,6 +91,7 @@ import { lastUsedEffort, lastUsedMode, lastUsedModel } from './lastUsed';
 import { e2eEnv, e2eRecord } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
 import { forkLabel, ForkLinks, forkLinks } from './forks';
+import { findForkLog, FORK_CLEAR_NOTICE, FORK_REWIND_NOTICE, type ForkDraft, forkExtent, forkName, forkNotice, type ForkSource, forkSource, newFork, originalNow, readForkTail } from './forkStart';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
 import {
   renderRunMessage,
@@ -397,9 +398,9 @@ interface TranscriptTab {
    * `agent`, when one was picked, is the Claude Code agent the session starts as (`--agent` on its first process).
    * `oneClick`: opened by the one-click Continue in New Session, so a start error names the setting that sends it back
    * to the session's own tool. `name`: the name the session starts with (`--name` on its first process), Continue in
-   * New Session's "Continued: <title>".
+   * New Session's "Continued: <title>". `fork`: the session is to be a fork (openFork).
    */
-  draft?: { cwd: string; sessionId?: string; agent?: string; oneClick?: boolean; name?: string };
+  draft?: { cwd: string; sessionId?: string; agent?: string; oneClick?: boolean; name?: string; fork?: ForkTab };
   /** The stand-in's key, for the first page drawn after adopt, so the page carries over what was typed in its box. */
   adoptedFrom?: string;
   /**
@@ -410,6 +411,26 @@ interface TranscriptTab {
    */
   workerSettings?: WorkerRepoSettingsHandle;
 }
+
+/** A fork that a tab shows before it has started, and starts with its first message (SA-737, src/forkStart.ts). */
+interface ForkTab {
+  /** The original, as the model last had it. The tab's conversation and its pickers are the original's until the fork starts. */
+  from: SessionInfo;
+  fork: ForkDraft;
+  source: ForkSource;
+  /** What the tab says of the fork, by the original as it was last read. */
+  notice?: string;
+  /** The original is not read again before this, however often it changes: a long log takes half a second to judge. */
+  readAfter?: number;
+  timer?: NodeJS.Timeout;
+}
+
+/** The least time between two reads of an original that a tab follows, and how many times longer than a read took. */
+const FORK_READ_PAUSE_MS = 2000;
+const FORK_READ_PAUSE_TIMES = 10;
+
+/** The session whose log the tab's pickers start from: a fork's original until the fork has started. */
+const pickerSession = (tab: { session: SessionInfo; draft?: TranscriptTab['draft'] }): SessionInfo => tab.draft?.fork?.from ?? tab.session;
 
 /** The most image ids one request from the page may name; the page asks for what has come into view. */
 const MAX_IMAGE_REQUEST = 48;
@@ -719,12 +740,21 @@ function seedModel(tab: TranscriptTab, probed?: Probed): string | undefined {
     const m = tab.session.selectedModel;
     return !tab.draft && !tab.run && isCopilotModel(m) ? m : undefined;
   }
-  if (!isClaude(tab.session) || tab.draft || tab.run) {
+  const fork = tab.draft?.fork;
+  if (!isClaude(tab.session) || (tab.draft && !fork) || tab.run) {
     return undefined;
   }
   // Until it is known what a chat with no --model starts on, the session's model may well be it: nothing is seeded.
   const fallback = tab.chatDefaults?.model?.value ?? probed?.(undefined)?.model;
-  return fallback ? lastUsedModel(tab.session, fallback) : undefined;
+  const session = pickerSession(tab);
+  const last = fallback ? lastUsedModel(session, fallback) : undefined;
+  if (last || !fork || !fallback) {
+    return last;
+  }
+  // A fork with no --model may start on the settings' model or stay on the original's, whatever the picker says
+  // (docs/dev/claude-fork.md section 10). So the original's is named, also where a resume would not for want of knowing
+  // which window it ran with.
+  return isChatModel(session.model) && canonicalModel(session.model) !== canonicalModel(fallback) ? session.model : undefined;
 }
 
 /** The model a chat the tab starts passes as `--model`: the one picked ('' is Default: none), else the session's last. */
@@ -793,7 +823,7 @@ function shownModel(tab: TranscriptTab, probed?: Probed): string | undefined {
   if (tab.chatModel !== undefined) {
     return tab.chatModel || undefined;
   }
-  return seedModel(tab, probed) ?? (tab.chatDefaults?.model ? undefined : tab.session.model);
+  return seedModel(tab, probed) ?? (tab.chatDefaults?.model ? undefined : pickerSession(tab).model);
 }
 
 /**
@@ -812,13 +842,13 @@ function seedEffort(tab: TranscriptTab, defaults: ReturnType<typeof shownDefault
     // off the tab (dropLeftBehind).
     return tab.chat.chosenEffort;
   }
-  if (tab.draft) {
+  if (tab.draft && !tab.draft.fork) {
     return undefined;
   }
   // Until the level a chat with no --effort runs at is known (null: Claude Code reports none for the model), the
   // session's level may well be it: nothing is seeded.
   const fallback = defaults?.effort?.value ?? defaults?.effortOwn?.level;
-  return fallback !== undefined ? lastUsedEffort(tab.session, fallback, !!defaults?.effortManaged) : undefined;
+  return fallback !== undefined ? lastUsedEffort(pickerSession(tab), fallback, !!defaults?.effortManaged) : undefined;
 }
 
 /** The level a chat the tab starts passes as `--effort`: the one picked ('' is Default: none), else `seed`. */
@@ -832,7 +862,7 @@ const chatEffortFlag = (tab: TranscriptTab, seed: string | undefined): string | 
  */
 const shownEffort = (tab: TranscriptTab, seed?: string): { picked?: string; used?: string } | undefined =>
   isClaude(tab.session)
-    ? { picked: chatEffortFlag(tab, seed), used: tab.session.usage?.effort }
+    ? { picked: chatEffortFlag(tab, seed), used: pickerSession(tab).usage?.effort }
     : isCopilotTab(tab)
       ? { picked: chatEffortFlag(tab, undefined), used: tab.session.usage?.effort }
       : undefined;
@@ -952,7 +982,7 @@ function resetMode(tab: ModeFields, session: SessionInfo): void {
   const start = defaultChatMode(session);
   tab.chatFollows = start === FOLLOW_CLAUDE_CODE;
   tab.chatMode = tab.chatFollows ? settingsShownMode(tab.chatDefaults) : start;
-  if (!isClaude(session) || tab.draft || tab.run) {
+  if (!isClaude(session) || (tab.draft && !tab.draft.fork) || tab.run) {
     return;
   }
   const last = lastUsedMode(session, tab.chatMode);
@@ -1343,6 +1373,7 @@ export class TranscriptPanels {
         // A new session's tab has no log to follow until the model has the session its chat started.
         if (tab.draft) {
           this.adopt(tab);
+          this.followOriginal(tab);
         } else {
           this.update(tab);
           // A session was forked from this one, or its original was renamed or deleted: its own log says nothing.
@@ -1363,6 +1394,8 @@ export class TranscriptPanels {
     hooks.live?.onDidChange(() => {
       for (const tab of this.tabs()) {
         this.postLive(tab);
+        // The original went busy or idle, which decides whether its last turn is left out.
+        this.followOriginal(tab);
         if (tab.run) {
           // Its own Stop and its cards': another process that has the session open now, or no longer, decides them.
           this.refreshRunBox(tab);
@@ -1746,7 +1779,7 @@ export class TranscriptPanels {
     if (sourceOf(session) === 'copilot-cli') {
       return this.copilotSubagentProgress(tab, insights);
     }
-    if (!isClaude(session) || !insights.subagents.some((a) => a.agentId)) {
+    if (!isClaude(session) || tab.draft || !insights.subagents.some((a) => a.agentId)) {
       tab.runProgress = undefined;
       return undefined;
     }
@@ -1856,6 +1889,11 @@ export class TranscriptPanels {
    * the sessions are loaded, when an original would seem gone.
    */
   private forksFor(tab: TranscriptTab): ForkLinks | undefined {
+    const from = tab.run ? undefined : tab.draft?.fork?.from;
+    if (from) {
+      // Not started yet: its log says nothing of the original.
+      return { from: { key: sessionKey(from), title: from.title }, forks: [] };
+    }
     return tab.run || tab.draft || !this.model.isLoaded ? undefined : forkLinks(tab.session, this.model.allSessions);
   }
 
@@ -2676,6 +2714,11 @@ export class TranscriptPanels {
     if (!session) {
       return;
     }
+    const fork = tab.draft!.fork;
+    if (fork && id === fork.fork.id && fork.source.look() !== 'message') {
+      // The log was only begun: the copied conversation is still to come, or the process died before it did.
+      return;
+    }
     const from = tabKey(tab.session);
     // A log read before its first prompt was written has only bookkeeping records, with no cwd; the folder is known.
     const cwd = tab.draft!.cwd;
@@ -2693,6 +2736,77 @@ export class TranscriptPanels {
     }
     tab.session = session.cwd ? session : { ...session, cwd };
     void this.render(tab);
+  }
+
+  /**
+   * Fork Session (SA-737): opens a tab that shows the conversation of `session` as a fork that has not started. As in a
+   * new session's tab (openNew), nothing runs and no log is written until the first message; that starts the fork, and
+   * the tab takes it (adopt). Until then the tab follows the original, as Claude Code copies what is there at that
+   * moment. A session with nothing to fork yet opens no tab, and says why.
+   */
+  async openFork(session: SessionInfo): Promise<void> {
+    await this.hooks.live?.refresh();
+    const key = sessionKey(session);
+    const from = this.model.find(key) ?? session;
+    const fork = newFork(from.id);
+    const extent = forkExtent(fork, originalNow(from.filePath, this.atWork(from)));
+    if ('refused' in extent) {
+      vscode.window.showInformationMessage(extent.refused);
+      return;
+    }
+    const cwd = projectPath(from) ?? '';
+    const name = forkName(from.title);
+    const tab = this.create({ ...draftSession(cwd), title: name, agent: from.agent }, [], false);
+    const forkTab: ForkTab = {
+      from,
+      fork,
+      source: forkSource(fork, (id) => findForkLog(id, forkTab.from.filePath), () => originalNow(forkTab.from.filePath, this.atWork(forkTab.from))),
+    };
+    tab.draft = { cwd, name, fork: forkTab };
+    applyStartMode(tab, from, this.managedTier());
+    // What is picked in the original's own tab can be newer than its log.
+    const open = this.tabs().find((t) => !t.run && !t.draft && sessionKey(t.session) === key);
+    if (open?.chatModePicked) {
+      tab.chatMode = open.chatMode;
+      tab.chatFollows = open.chatFollows;
+      tab.chatBeforePlan = open.chatBeforePlan;
+      tab.chatModePicked = true;
+    }
+    tab.chatModel = open?.chatModel;
+    tab.chatEffort = open?.chatEffort;
+    await this.render(tab);
+  }
+
+  /** Whether something works on a turn of the session now: a chat in this window, or a process that doesn't say it is idle. */
+  private atWork(session: SessionInfo): boolean {
+    return this.chatReplying(session) || this.liveElsewhere(session).some((p) => p.status !== 'idle');
+  }
+
+  /** The tab's fork has not started, and nothing is starting it. */
+  private forkWaits(tab: TranscriptTab): boolean {
+    const fork = tab.run ? undefined : tab.draft?.fork;
+    const chat = tab.chat ?? tab.ending;
+    return !!fork && !tab.waiting && !chat?.active && !chat?.status.busy && fork.fork.known === undefined && fork.source.look() === 'none';
+  }
+
+  /** Draws a fork's tab again when the original has changed, not more often than ForkTab.readAfter allows. */
+  private followOriginal(tab: TranscriptTab): void {
+    const fork = tab.draft?.fork;
+    if (!fork || fork.fork.point || fork.timer || tab.disposed) {
+      return;
+    }
+    const wait = (fork.readAfter ?? 0) - Date.now();
+    if (wait <= 0) {
+      this.update(tab);
+      return;
+    }
+    fork.timer = setTimeout(() => {
+      fork.timer = undefined;
+      if (tab.draft?.fork === fork) {
+        this.update(tab);
+      }
+    }, wait);
+    fork.timer.unref?.();
   }
 
   /**
@@ -2859,7 +2973,7 @@ export class TranscriptPanels {
         // A subagent run is not a session: nothing resumes, continues, sends to or renames it.
         return;
       }
-      if (tab.draft && DRAFT_IGNORED.has(msg?.command)) {
+      if (tab.draft && DRAFT_IGNORED.has(msg?.command) && !(tab.draft.fork && msg.command === 'openSubagent')) {
         // A new session not started yet has no id, log or terminal to act on; its page offers none of these.
         return;
       }
@@ -2875,7 +2989,7 @@ export class TranscriptPanels {
       switch (msg?.command) {
         case 'openSubagent':
           if (typeof msg.arg === 'string') {
-            await this.openSubagent(tab.session, msg.arg);
+            await this.openSubagent(pickerSession(tab), msg.arg);
           }
           break;
         case 'openVaultItem':
@@ -2948,7 +3062,7 @@ export class TranscriptPanels {
           // `/clear` would move the chat to a new session this tab does not show (doc section 13): it stays in the box,
           // and the tab says why and offers Continue in new session.
           if (isClaude(tab.session) && typeof msg.text === 'string' && isClearCommand(msg.text)) {
-            tab.notice = tab.draft ? DRAFT_CLEAR_NOTICE : CLEAR_NOTICE;
+            tab.notice = tab.draft ? (tab.draft.fork ? FORK_CLEAR_NOTICE : DRAFT_CLEAR_NOTICE) : CLEAR_NOTICE;
             this.postChat(tab);
             panel.webview.postMessage({ type: 'sendFailed' });
             break;
@@ -2956,7 +3070,7 @@ export class TranscriptPanels {
           // `/rewind` as a turn only gets "isn't available in this environment" back (SA-330): it stays in the box, and
           // the tab points at the Rewind button on a prompt.
           if (isClaude(tab.session) && typeof msg.text === 'string' && isRewindCommand(msg.text)) {
-            tab.notice = REWIND_COMMAND_NOTICE;
+            tab.notice = tab.draft?.fork ? FORK_REWIND_NOTICE : REWIND_COMMAND_NOTICE;
             this.postChat(tab);
             panel.webview.postMessage({ type: 'sendFailed' });
             break;
@@ -3558,13 +3672,15 @@ export class TranscriptPanels {
             })
           : new ClaudeChat({
               ...common,
-              // A new session's tab starts one (no --resume), or resumes the one its earlier chat started.
-              sessionId: tab.draft ? tab.draft.sessionId : session.id,
+              // A new session's tab starts one (no --resume), or resumes the one its earlier chat started. A fork's
+              // asks each time whether the fork is there.
+              sessionId: tab.draft ? (tab.draft.fork ? undefined : tab.draft.sessionId) : session.id,
+              fork: tab.draft?.fork?.source,
               onSessionId: (id) => {
                 if (vaultStart) {
                   this.hooks.vaultServer?.record(id, { ...vaultStart, status: vaultStatus });
                 }
-                if (tab.draft && !tab.draft.sessionId) {
+                if (tab.draft && (tab.draft.fork || !tab.draft.sessionId)) {
                   tab.draft.sessionId = id;
                   // Its log is on disk by now (doc section 15): the model reads it, and the tab takes it (adopt).
                   void this.model.reload();
@@ -3614,8 +3730,12 @@ export class TranscriptPanels {
               // its error says how to send the one-click to the session's own tool instead.
               launch: () => chatLaunch(tab.session, !!tab.draft, !!tab.draft?.oneClick),
               spawn: spawnChat,
-              // A new session's tab has no log to read until it has taken its session (adopt).
-              readLog: (since) => (tab.draft ? undefined : readLogTail(tab.session.filePath, since)),
+              // A new session's tab has no log to read until it has taken its session (adopt). A fork's reads the fork's own,
+              // never the original's, whose work may put a turn before the first message.
+              readLog: (since) =>
+                tab.draft
+                  ? tab.draft.fork && readForkTail(tab.draft.fork.fork, tab.draft.fork.from.filePath, since)
+                  : readLogTail(tab.session.filePath, since),
               onLimits: (limits) => this.gotLimits(limits),
               onBilling: (billing) => this.gotBilling(billing),
               onNoApiKey: () => this.gotNoApiKey(),
@@ -3805,7 +3925,7 @@ export class TranscriptPanels {
       const cut = running.filter((t) => cutIds.has(t.id));
       const cutShells = cut.filter((t) => t.kind === 'shell');
       const background = { cutAgents: cut.length - cutShells.length, cutShells: cutShells.length, kept: running.length - cut.length };
-      const ask = rewindConfirm(prompt, dry, tab.session.cwd, background, midTurn && { start: midTurn.uuid ? midTurn.text : undefined });
+      const ask = rewindConfirm(prompt, dry, tab.session.cwd, background, midTurn && { start: midTurn.uuid ? midTurn.text : undefined }, tab.session.forkedFrom !== undefined);
       e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'confirm', buttons: ask.buttons, files: dry?.filesChanged.length ?? 0, canRewind: dry?.canRewind ?? false, midTurn: !!midTurn, background });
       const asked = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ...ask.buttons);
       if (!asked || asked === REWIND_KEEP || tab.disposed) {
@@ -4178,7 +4298,7 @@ export class TranscriptPanels {
       return { text, buttons: out.exiting === 'exit' && !out.stuck ? [SHOW_TERMINAL_BUTTON] : [SHOW_TERMINAL_BUTTON, notices.back] };
     }
     const button = noticeButton(tab.notice);
-    return { text: tab.notice, buttons: button ? [button] : undefined };
+    return { text: tab.notice ?? (this.forkWaits(tab) ? tab.draft?.fork?.notice : undefined), buttons: button ? [button] : undefined };
   }
 
   /**
@@ -5249,11 +5369,17 @@ export class TranscriptPanels {
     const { panel, run } = tab;
     // A new session's tab has no log yet: it is drawn empty, and only in full (adopt draws it from its log).
     const draft = !!tab.draft && !run;
-    if (draft && !full) {
+    // A fork that has not started is drawn from the original's log, and follows it until the first message.
+    const fork = draft ? tab.draft?.fork : undefined;
+    if (draft && !full && !(fork && this.forkWaits(tab))) {
       return;
     }
-    const file = run?.file ?? tab.session.filePath;
-    const sig = draft ? '' : logSignature(await fs.stat(file).catch(() => undefined));
+    if (fork) {
+      fork.from = this.model.find(sessionKey(fork.from)) ?? fork.from;
+    }
+    const working = !!fork && this.atWork(fork.from);
+    const file = run?.file ?? pickerSession(tab).filePath;
+    const sig = draft && !fork ? '' : `${logSignature(await fs.stat(file).catch(() => undefined))}${working ? ' at work' : ''}`;
     if (!full) {
       // A tab whose log did not change is left alone; so is one not drawn yet, which a full draw is on its way to.
       if (!tab.shown || tab.shown.file !== file) {
@@ -5279,7 +5405,7 @@ export class TranscriptPanels {
         tab.session = this.model.find(sessionKey(tab.session)) ?? tab.session;
         // With no mode picked and no chat, the mode follows the one the session last ran in, wherever it ran (SA-312).
         if (!tab.chatModePicked && !tab.chat && !tab.ending && isClaude(tab.session)) {
-          resetMode(tab, tab.session);
+          resetMode(tab, pickerSession(tab));
         }
       }
     }
@@ -5298,7 +5424,7 @@ export class TranscriptPanels {
     let pullRequests: Set<string> | undefined;
     let logText = '';
     try {
-      if (draft) {
+      if (draft && !fork) {
         entries = [];
         tab.tasks = undefined;
         tab.copilotRuns = undefined;
@@ -5320,16 +5446,29 @@ export class TranscriptPanels {
         fixImageRanges(raw, entries);
         tab.tasks = tracker.tasks();
       } else {
-        const subagents = isClaude(session) ? await readSubagentRuns(session.filePath, session.id, this.model.subagentLogs) : [];
-        const raw = await fs.readFile(session.filePath);
-        logText = raw.toString('utf8');
-        const read = parseTranscriptAndTasks(session, logText, subagents);
+        const from = pickerSession(tab);
+        const subagents = isClaude(from) ? await readSubagentRuns(from.filePath, from.id, this.model.subagentLogs) : [];
+        const raw = await fs.readFile(from.filePath);
+        const began = Date.now();
+        const text = raw.toString('utf8');
+        const extent = fork && forkExtent(fork.fork, { text, working });
+        const read = parseTranscriptAndTasks(from, text, subagents, extent && 'point' in extent ? extent.point?.before : undefined);
         entries = read.entries;
         pullRequests = read.pullRequests;
         tab.copilotRuns = read.copilotRuns;
         fixImageRanges(raw, entries);
-        tab.tasks = read.tasks && (await settleWaitingFromDisk(read.tasks, session.filePath, session.id, (log) => this.model.subagentLogs.waiting(log)));
-        tab.rewoundAgents = read.cutByRewind;
+        const tasks = read.tasks && (await settleWaitingFromDisk(read.tasks, from.filePath, from.id, (log) => this.model.subagentLogs.waiting(log)));
+        if (fork && extent) {
+          // The original's runs and shells stay with it, so none is this tab's. Nor may its text take the first message
+          // out of the chat's pending part (forget).
+          tab.tasks = undefined;
+          fork.notice = 'refused' in extent ? extent.refused : forkNotice({ leavesOut: extent.leavesOut, background: liveTasks(this.sessionLive(from), tasks ?? []).length > 0, loop: extent.state.loop, goal: extent.state.goal });
+          fork.readAfter = Date.now() + Math.max(FORK_READ_PAUSE_MS, FORK_READ_PAUSE_TIMES * (Date.now() - began));
+        } else {
+          logText = text;
+          tab.tasks = tasks;
+          tab.rewoundAgents = read.cutByRewind;
+        }
       }
     } catch (err) {
       // A live update that cannot read the log (moved, mid-rewrite) keeps the page as it is.
@@ -5400,7 +5539,7 @@ export class TranscriptPanels {
       liveNotice: run ? undefined : this.liveHtml(tab),
       limits: !run && isClaude(session) ? { view: this.currentLimitsView(), checking: this.usageChecker.busy, spend: this.currentSpend() } : undefined,
       keepWarm: !run && !draft && isClaude(session) ? { view: this.keepWarmViewFor(session) } : undefined,
-      draft,
+      draft: fork ? 'fork' : draft,
       adoptedFrom: tab.adoptedFrom,
       highlight: tab.highlight,
       preview: tab.preview,
@@ -5459,8 +5598,9 @@ export class TranscriptPanels {
       // What the session's log now says of its background subagents decides whether their open runs can be sent to.
       this.refreshRunBoxes(session);
     }
-    if (forgot && !full && shown && shown.shape === parts.shape) {
-      // Right after the update that brought the same messages in from the log, so nothing shows twice.
+    if ((forgot || fork) && !full && shown && shown.shape === parts.shape) {
+      // Right after the update that brought the same messages in from the log, so nothing shows twice. For a fork, what
+      // its notice says may have changed.
       this.postChat(tab);
     } else if (!full && !run) {
       // The log may name another model or level than before (a turn in a terminal, say), which the pickers and the next
@@ -6523,9 +6663,10 @@ interface HtmlOptions {
   keepWarm?: { view?: KeepWarmView };
   /**
    * A new Claude Code session not started yet (TranscriptTab.draft): no top-bar actions, Chat here as the message box's
-   * only target, no Remote Control button, and a placeholder that says the first message starts the session.
+   * only target, no Remote Control button, and a placeholder that says the first message starts the session. 'fork': it
+   * is to be a fork, shown with the original's conversation (SA-737).
    */
-  draft?: boolean;
+  draft?: boolean | 'fork';
   /** The key the page had as a new session's tab, so the box keeps what was typed there (transcript.js). */
   adoptedFrom?: string;
   hasClaudeCode: boolean;
@@ -7094,7 +7235,7 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       tool: SOURCES[own].label,
       assistant: chatSpeaker(own).name,
       // A new session's tab: the line under the box says the first message starts it.
-      draft: !!o.draft || undefined,
+      draft: o.draft || undefined,
       // Pasted or dropped images go with the message to Claude Code only (docs/dev/copilot-chat.md says why not Copilot).
       images: own === 'claude' ? { types: CHAT_IMAGE_TYPES, maxBytes: MAX_IMAGE_BYTES, max: MAX_IMAGES, maxTotalBytes: MAX_MESSAGE_IMAGE_BYTES } : null,
     },
@@ -7155,7 +7296,7 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   const chatPickers = o.chat ? `<div class="chat-pickers" id="chat-pickers" role="group" aria-label="Chat settings" hidden>${pickers}</div>\n    ` : '';
   const pickMenu = o.chat ? '\n    <div class="composer-menu chat-pick-menu" id="chat-pick-menu" role="listbox" hidden></div>' : '';
   const notice = o.liveNotice ?? '';
-  const prompt = o.draft ? `Message to start a new ${tool} session` : 'Message to continue this session';
+  const prompt = o.draft === 'fork' ? 'Message to start the fork' : o.draft ? `Message to start a new ${tool} session` : 'Message to continue this session';
   // The box's `data-vscode-context` puts Paste as Plain Text in its right-click menu, beside VS Code's own Cut, Copy and
   // Paste (package.json, webview/context), and nowhere else on the page.
   return `<footer class="composer" id="composer" data-composer="${escapeHtml(JSON.stringify(data))}">

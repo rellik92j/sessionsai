@@ -180,6 +180,10 @@ test('the fork is found by its id in any project folder, and one with no message
     assert.deepEqual(fork.forkStart(known, find, () => assert.fail('the original is not asked')), { kind: 'resume', id: known.id, found: false });
     // The original decides only while there is no fork.
     assert.deepEqual(fork.forkStart(fork.newFork('o'), find, () => ({ text: undefined, working: false })), { kind: 'refused', error: fork.FORK_ORIGINAL_GONE });
+    const held = path.join(root, 'C--repo', 'held.jsonl');
+    fs.mkdirSync(held);
+    assert.deepEqual(fork.forkExtent(fork.newFork('held'), fork.originalNow(held, false)), { refused: fork.FORK_ORIGINAL_UNREADABLE }, 'there, but it cannot be read');
+    assert.deepEqual(fork.forkExtent(fork.newFork('x'), fork.originalNow(path.join(root, 'x.jsonl'), false)), { refused: fork.FORK_ORIGINAL_GONE });
     const picked = fork.newFork('o', { before: 'p1', at: 'a0' });
     assert.deepEqual(fork.forkStart(picked, find, now), { kind: 'fork', original: 'o', id: picked.id, at: 'a0' });
     assert.equal(fork.findForkLog('f', path.join(root, 'none', 'C--gone', 'o.jsonl')), undefined);

@@ -226,6 +226,8 @@ export function readOriginal(text: string): OriginalState {
 /** What the original is like now: its log's text (undefined once it is gone), and whether something works on it. */
 export interface OriginalNow {
   text: string | undefined;
+  /** It is there, but could not be read. */
+  unreadable?: boolean;
   /**
    * A chat in this window runs a turn of it, or a live process says that it is at work or does not say. It does not
    * tell by itself: a process can still say so after the turn is logged. Nor does a turn with no ending in the log: with
@@ -234,13 +236,22 @@ export interface OriginalNow {
   working: boolean;
 }
 
+/** Reads the original for forkExtent and forkStart. */
+export function originalNow(file: string, working: boolean): OriginalNow {
+  try {
+    return { text: fs.readFileSync(file, 'utf8'), working };
+  } catch {
+    return { text: undefined, ...(mayExist(file) ? { unreadable: true } : {}), working };
+  }
+}
+
 /** What a fork takes of the original: all of it, all before `point`, or nothing, for the reason given. */
 export type ForkExtent = { point?: ForkPoint; state: OriginalState } | { refused: string };
 
 /** What the fork would take if it started now. `leavesOut`: a turn that is still running in the original stays out. */
 export function forkExtent(fork: ForkDraft, now: OriginalNow): ForkExtent & { leavesOut?: boolean } {
   if (now.text === undefined) {
-    return { refused: FORK_ORIGINAL_GONE };
+    return { refused: now.unreadable ? FORK_ORIGINAL_UNREADABLE : FORK_ORIGINAL_GONE };
   }
   const state = readOriginal(now.text);
   if (!state.messages) {
@@ -393,6 +404,7 @@ export const sessionIdInUse = (stderr: readonly string[]): boolean => stderr.som
 export const FORK_FIRST_TURN = "There is nothing to fork yet: Claude is still answering this session's first message.";
 export const FORK_NO_MESSAGES = 'There is nothing to fork yet: this session has no messages.';
 export const FORK_ORIGINAL_GONE = "The fork was not started: the original session's log is gone.";
+export const FORK_ORIGINAL_UNREADABLE = "The fork was not started: the original session's log can't be read right now. Another program may have it open. Try again in a moment.";
 export const FORK_SAME_ID = "The fork was not started: it would have had the original session's id.";
 export const FORK_LOG_UNREADABLE = "Claude Code was not started: the fork's log can't be read right now. Another program may have it open. Try again in a moment.";
 /** What a fork's tab adds when a message came back. */
@@ -415,6 +427,10 @@ export const forkExists = (back: boolean): string => `This fork has been started
 
 /** The chat's process ended before anything said that the message ran, and the fork's log can't be read to tell. */
 export const FORK_UNSURE = "The fork's log can't be read right now, so your message may be in the fork already. It is back in the box: look at the conversation before you send it again.";
+
+/** `/clear` and `/rewind` typed before the fork has started. */
+export const FORK_CLEAR_NOTICE = "/clear isn't sent from here: it would leave the conversation above behind. To start afresh, use New Session.";
+export const FORK_REWIND_NOTICE = 'Rewind works here once the fork has started.';
 
 /** What the tab says while the fork has not started. */
 export function forkNotice(is: { leavesOut?: boolean; background?: boolean; loop?: boolean; goal?: boolean }): string {
