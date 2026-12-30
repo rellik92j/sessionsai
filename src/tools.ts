@@ -63,7 +63,7 @@ interface ToolCall {
   args?: Record<string, string>;
   files?: string[];
   linkedFiles?: string[];
-  result?: { isError?: boolean };
+  result?: { isError?: boolean; changed?: string[] };
 }
 
 export const isShellTool = (name: string) => SHELL_TOOLS.has(name.toLowerCase());
@@ -135,15 +135,16 @@ export const fileKey = (file: string) => {
 };
 
 /**
- * The files one tool call changed: the rule Session details and the handoff share. None for a call that failed or was
- * declined. One with no result yet counts, as in the `file:` filter. `part.files` is what the parser found where the
+ * The files one tool call changed: the rule Session details, the handoff and the `file:` and `has:edits` filters share.
+ * None for a call that failed or was declined, but for those its result says it changed before it failed
+ * (`result.changed`). One with no result yet counts. `part.files` is what the parser found where the
  * arguments name no file of their own (a Copilot CLI `apply_patch`); otherwise it is the file they name, for a tool
  * that writes or edits, or without one those its message links to (VS Code Chat). A tool fileAccess doesn't know, such
  * as a connector's that changes a file on GitHub, changes none.
  */
 export function changedFilesOf(part: ToolCall): string[] {
   if (part.result?.isError) {
-    return [];
+    return part.result.changed ?? [];
   }
   if (part.files) {
     return part.files;
@@ -159,6 +160,55 @@ export function changedFilesOf(part: ToolCall): string[] {
 /** The file one tool call read, for Session details and the handoff: none for a call that failed or was declined. */
 export function readFileOf(part: ToolCall): string | undefined {
   return fileAccess(part.name, part.args) === 'read' && !part.result?.isError ? (filePathOf(part.args) ?? part.linkedFiles?.[0]) : undefined;
+}
+
+/**
+ * The files of the calls in a raw log, for a reader that takes a call before its result: give it each call's files with
+ * `call` and each result with `result`. A call counts until its result says it failed, and again if a later result for
+ * the same id (a resumed log can repeat it) does not.
+ */
+export class FileCalls {
+  private readonly calls: { files: string[]; failed?: boolean }[] = [];
+  /** The calls without a good result yet, by id. */
+  private readonly open = new Map<string, { files: string[]; failed?: boolean }>();
+
+  /** How many calls a result can still change. */
+  get size(): number {
+    return this.open.size;
+  }
+
+  /** A call and its files, as changedFilesOf or readFileOf gives them for one without a result. */
+  call(id: unknown, files: readonly string[]): void {
+    if (!files.length) {
+      return;
+    }
+    const waiting = typeof id === 'string' ? this.open.get(id) : undefined;
+    if (waiting) {
+      waiting.files.push(...files);
+      return;
+    }
+    const call = { files: [...files] };
+    this.calls.push(call);
+    if (typeof id === 'string') {
+      this.open.set(id, call);
+    }
+  }
+
+  /** The result of the call with this id; one of a call that named no file is ignored. */
+  result(id: unknown, isError: boolean): void {
+    const call = typeof id === 'string' ? this.open.get(id) : undefined;
+    if (call) {
+      call.failed = isError;
+      if (!isError) {
+        this.open.delete(id as string);
+      }
+    }
+  }
+
+  /** The files of the calls that count, in the order of the calls; a file is there once for each call. */
+  files(): string[] {
+    return this.calls.flatMap((c) => (c.failed ? [] : c.files));
+  }
 }
 
 // When a skill tool call counts as used: it has an id, its result came back, and that result is not an error. A call
