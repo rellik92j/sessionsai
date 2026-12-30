@@ -64,7 +64,7 @@ import { WorkerStarter } from './vaultWorkerStart';
 import { WorkerRepoSettings } from './workerRepoSettings';
 import { discardUnusedWorktree } from './workerWorktrees';
 import { readIfThere, repoTrusted } from './workerSettings';
-import { gh, recordedWorktrees, registerWorkerWorktrees } from './workerWorktreesWiring';
+import { gh, recordedWorktrees, registerWorkerWorktrees, workerGit } from './workerWorktreesWiring';
 import { OPEN_VAULT_ITEM_COMMAND, VAULT_ROW_MENU } from './vaultRowMenu';
 import { ADD_AGENTS_COMMAND, AgentAdder } from './vaultAgentsCommand';
 import { CREATE_VAULT_COMMAND, VaultCreator } from './vaultCreateCommand';
@@ -89,7 +89,7 @@ import {
 import { setsVariable, TerminalEnvSettings } from './terminalEnv';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, logChat, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
-import { requireOnOwnRepo } from './vaultGitEnv';
+import { requireOnOwnRepo, terminalGitEnv } from './vaultGitEnv';
 import { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH, VaultModules } from './vaultHost';
 import { personalVaultConfirmed, VaultConfigFile, VaultInjection } from './vaultInjection';
 import {
@@ -485,16 +485,6 @@ export function activate(context: vscode.ExtensionContext): void {
     folder: () => vscode.workspace.getConfiguration(CONFIG).get<string>(VAULT_FOLDER_SETTING, '') ?? '',
   });
   context.subscriptions.push({ dispose: () => vaultLinks.dispose() });
-  /** git for the workers' worktrees, with no shell. `timeout` 0 is none, for a removal. */
-  const workerGit = (args: string[], cwd: string, timeout = 30_000): Promise<string> =>
-    new Promise((resolve, reject) =>
-      runGit(args, { cwd, timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
-        // git missing or not runnable (ENOENT, EACCES) is told apart from git refusing the folder (SA-438).
-        err
-          ? reject(Object.assign(new Error(String(stderr || err.message).trim()), typeof err.code === 'string' ? { notRun: true, code: err.code } : {}))
-          : resolve(stdout),
-      ),
-    );
   /** Whether something is at `p`; true also when that can't be told. */
   const isThere = (p: string): boolean => {
     try {
@@ -1466,7 +1456,13 @@ export function activate(context: vscode.ExtensionContext): void {
           command,
           { cwd: opts.cwd, name: opts.name, message: opts.prompt },
           (l) => claudeNewSessionArgs({ agent: opts.agent }, l.name, l.message, l.lead, l.sessionId),
-          (shell) => vscode.window.createTerminal({ ...claudeTerminalOptions(`Claude Code · ${opts.name.slice(0, 40)}`, opts.cwd), ...shell }),
+          // The worker's own git works on its folder's repository too, as workerGit does.
+          (shell) =>
+            vscode.window.createTerminal({
+              ...claudeTerminalOptions(`Claude Code · ${opts.name.slice(0, 40)}`, opts.cwd),
+              ...shell,
+              env: { ...terminalGitEnv(process.env), ...shell.env },
+            }),
         );
       } catch (err) {
         // createTerminal's, say: claudeTerminal tells of claudeShell's itself. Told here, so the worktree goes as for any
