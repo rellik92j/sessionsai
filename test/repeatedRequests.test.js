@@ -34,10 +34,10 @@ const reply = (r, sessionId, more = {}) => ({
   ...more,
 });
 
-/** The records of a session's log; `forkOf` adds the record a fork writes. */
+/** The records of a session's log; `forkOf` adds the record a fork writes. For a fork of a fork it is a list, oldest first. */
 function log(id, reqs, { cwd = '/north', forkOf } = {}) {
   return [
-    ...(forkOf ? [{ type: 'derived-from', v: 1, sessionId: id, sessions: [{ type: 'claude_code_session', id: 'the-shell', via: 'subprocess' }, { type: 'claude_code_session', id: forkOf, via: 'fork' }] }] : []),
+    ...(forkOf ? [{ type: 'derived-from', v: 1, sessionId: id, sessions: [{ type: 'claude_code_session', id: 'the-shell', via: 'subprocess' }, ...[forkOf].flat().map((from) => ({ type: 'claude_code_session', id: from, via: 'fork' }))] }] : []),
     { type: 'user', uuid: 'u-prompt', sessionId: id, cwd, message: { content: 'Do the work' }, timestamp: new Date(reqs[0].at).toISOString() },
     ...reqs.map((r) => reply(r, id)),
   ];
@@ -109,7 +109,9 @@ test('a fork of a fork: each request belongs to the session that made it', () =>
   const [a, b, c] = [requests(3, ['m1', 'm2']), requests(2, ['m3']), requests(1, ['m4'])];
   const first = session('ccc', a);
   const second = session('bbb', [...a, ...b], { forkOf: 'ccc' });
-  const third = session('aaa', [...a, ...b, ...c], { forkOf: 'bbb' });
+  // Its record starts with what the second's held. Taken for a fork of the first, it would claim the second's request.
+  const third = session('aaa', [...a, ...b, ...c], { forkOf: ['ccc', 'bbb'] });
+  assert.equal(third.forkedFrom, 'bbb');
   assert.deepEqual(overview([first, second, third]).listed, { ccc: 8, bbb: 4, aaa: 4 });
   assert.deepEqual(spend([first, second, third]), [16, 3]);
   // The one between deleted: its own request goes to the fork that still has it.

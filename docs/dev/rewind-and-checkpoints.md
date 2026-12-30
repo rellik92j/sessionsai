@@ -163,6 +163,14 @@ result. Resumed at turn 1's reply, Claude knew only turn 1.
   the oldest had no `derived-from` record; one fork's copied records, `derived-from` ones included, still had the
   original's `sessionId`; and the fork's file was always the one made later. An `api-request` record is not always
   copied, so the send time worked out for a copied request can be later in the fork.
+- **The order in a fork's `derived-from` record is inferred, not confirmed.** The `sessions` list seems to start with
+  the entries of the original's own record, then the new `"via":"fork"` one, then others the new process adds. That
+  comes from the two forks here whose original had a record of its own: `subprocess`, `fork`, `subprocess` (2.1.337)
+  and `resume`, `fork`, `clear`, `launch` (2.1.288). So a fork C of B, itself a fork of A, should list A and then B,
+  and `sessionParser.ts` takes the last `fork` entry. No log here is a real fork of a fork; SA-734 will check one.
+- **A log can hold more than one `derived-from` record of its own.** In all 20 such logs here a later one repeats the
+  earlier list, sometimes with more after it (`compact`), and one fork's second record names the same original as its
+  first. So the last record that names a fork counts; one that names none takes nothing away.
 
 **It only takes an entry on the live chain, so no branch can start inside a rewound cut** (SA-328, `2.1.340`,
 2026-12-09, set up as above). `RewindIndex` cuts a marker's whole `cutUuid` subtree without asking when each record was written, so

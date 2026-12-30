@@ -26,14 +26,16 @@ function loadPanel() {
 
 const HOUR = 3_600_000;
 const T0 = Date.parse('2026-12-01T09:00:00.000Z');
-const derived = (sessionId, from) => ({ type: 'derived-from', v: 1, sessionId, sessions: [{ type: 'claude_code_session', id: 'the-shell', via: 'subprocess' }, { type: 'claude_code_session', id: from, via: 'fork' }] });
+/** A `derived-from` record; each entry is `[via, id]`. What the original's own record held comes first. */
+const derivedFrom = (sessionId, ...entries) => ({ type: 'derived-from', v: 1, sessionId, sessions: entries.map(([via, id]) => ({ type: 'claude_code_session', id, via })) });
+const derived = (sessionId, from) => derivedFrom(sessionId, ['subprocess', 'the-shell'], ['fork', from]);
 const named = (sessionId, title) => ({ type: 'custom-title', sessionId, customTitle: title });
 const prompt = (sessionId, hours, text = 'Do the work') => ({ type: 'user', uuid: `u-${hours}`, sessionId, cwd: '/north', message: { content: text }, timestamp: new Date(T0 + hours * HOUR).toISOString() });
 const parse = (id, recs) => parseSession(recs.map((r) => JSON.stringify(r)).join('\n') + '\n', `p/${id}.jsonl`, 'p', id);
 
 const original = parse('aaa', [prompt('aaa', 0), named('aaa', 'First')]);
 const fork = parse('bbb', [derived('bbb', 'aaa'), prompt('bbb', 0), prompt('bbb', 1), named('bbb', 'Second')]);
-const forkOfFork = parse('ccc', [derived('ccc', 'bbb'), prompt('ccc', 0), prompt('ccc', 2), named('ccc', 'Third')]);
+const forkOfFork = parse('ccc', [derivedFrom('ccc', ['fork', 'aaa'], ['fork', 'bbb']), prompt('ccc', 0), prompt('ccc', 2), named('ccc', 'Third')]);
 
 test('a fork names its original, and the original lists it; neither end has the other', () => {
   const all = [fork, original];
@@ -46,6 +48,23 @@ test('a fork of a fork names the fork it came from, and only that one lists it',
   assert.deepEqual(forkOrigin(forkOfFork, all), { key: 'claude:bbb', title: 'Second' });
   assert.deepEqual(forkLinks(fork, all).forks.map((f) => f.key), ['claude:ccc']);
   assert.deepEqual(forkLinks(original, all).forks.map((f) => f.key), ['claude:bbb']);
+});
+
+test('entries inherited from the original, of any kind and on either side, do not change which fork is named', () => {
+  const from = (...recs) => forkOrigin(parse('ccc', [...recs, prompt('ccc', 0)]), [fork, original])?.key;
+  assert.equal(from(derivedFrom('ccc', ['subprocess', 'shell-1'], ['fork', 'bbb'], ['subprocess', 'shell-2'])), 'claude:bbb');
+  assert.equal(from(derivedFrom('ccc', ['resume', 'bbb'], ['fork', 'bbb'], ['clear', 'bbb'], ['launch', 'bbb'])), 'claude:bbb');
+  assert.equal(from(derivedFrom('ccc', ['subprocess', 'shell-1'], ['fork', 'aaa'], ['subprocess', 'shell-2'], ['fork', 'bbb'], ['subprocess', 'shell-3'])), 'claude:bbb');
+  assert.equal(from(derivedFrom('ccc', ['fork', 'aaa'], ['fork', 'bbb'], ['fork', 'ccc'])), 'claude:bbb', 'not of itself');
+});
+
+test('of several own records the last that names a fork counts', () => {
+  const from = (...recs) => forkOrigin(parse('ccc', [...recs, prompt('ccc', 0)]), [fork, original])?.key;
+  const own = derivedFrom('ccc', ['fork', 'aaa'], ['fork', 'bbb']);
+  assert.equal(from(own, own), 'claude:bbb', 'written again');
+  assert.equal(from(own, derivedFrom('ccc', ['fork', 'aaa'], ['fork', 'bbb'], ['compact', 'ccc'])), 'claude:bbb', 'written again with more');
+  assert.equal(from(own, derivedFrom('ccc', ['compact', 'ccc'])), 'claude:bbb', 'a later one with no fork takes nothing away');
+  assert.equal(from(derivedFrom('ccc', ['fork', 'aaa']), own), 'claude:bbb', 'the later one knows more');
 });
 
 test('an original that is gone is said to be, with nothing to open', () => {

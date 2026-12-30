@@ -1111,8 +1111,15 @@ export function parseSession(
         continue;
       case 'derived-from':
         // A fork's own record. Those it copied from the original still carry the original's id.
+        // What the original was derived from comes first in the list, so of several forks the last is this one's. A
+        // later record says it all again, so the last to name a fork counts (docs/dev/rewind-and-checkpoints.md).
         if (r.sessionId === id && Array.isArray(r.sessions)) {
-          info.forkedFrom ??= r.sessions.map((s: any) => (s?.via === 'fork' ? str(s.id) : undefined)).find((from: string | undefined) => from && from !== id);
+          for (const s of r.sessions) {
+            const from = s?.via === 'fork' ? str(s.id) : undefined;
+            if (from && from !== id) {
+              info.forkedFrom = from;
+            }
+          }
         }
         continue;
       case 'agent-setting':
