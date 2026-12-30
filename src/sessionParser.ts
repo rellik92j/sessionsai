@@ -8,7 +8,7 @@ import { LoggedPlan, loggedPlan, PLAN_TOOL_NAME, settleLoggedPlan } from './logg
 import { denialNote, isUserDenial } from './denyMessages';
 import { HookRun, loggedStartHook } from './loggedHooks';
 import { IdeContext, ideContextPlaceholder, splitIdeContext } from './editorContext';
-import { VaultCall, vaultCall, VaultCalls, vaultToolName, VaultWork } from './vaultWork';
+import { VaultCall, vaultCall, VaultCallDone, VaultCalls, vaultToolName, VaultWork } from './vaultWork';
 
 export type TitleSource = 'custom' | 'ai' | 'prompt' | 'command' | 'none';
 
@@ -139,6 +139,8 @@ export interface SessionInfo {
    * vault tool calls whose result was not an error. Unset when there were none.
    */
   vaultWork?: VaultWork[];
+  /** Claude Code only: the calls `vaultWork` adds up, to tell a fork's own from those it copied (`ownVaultWork`). */
+  vaultCalls?: VaultCallDone[];
 }
 
 export type TranscriptPart =
@@ -1357,6 +1359,7 @@ export function parseSession(
   const vaultWork = vaultCalls.done();
   if (vaultWork) {
     info.vaultWork = vaultWork;
+    info.vaultCalls = vaultCalls.went;
   }
   const recorded = info.lastPrompt ? undefined : lastPromptRecords.filter((p) => p.text && live(p.leaf)).pop();
   if (recorded) {
