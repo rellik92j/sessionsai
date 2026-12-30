@@ -412,7 +412,8 @@ reads context and cache for Claude Code sessions only), and the 1M model pick (`
 - **Pull request.** A shell call running `gh pr create` that succeeded: the first `github.com/<owner>/<repo>/pull/<n>`
   address in its own output (`result.content`, then `result.detailedContent`) sets `prUrl`, `prNumber` and
   `prRepository`, so the card's badge and **Open Pull Request** work as they do for Claude Code's `pr-link` record. A
-  failed call, or one with no address in its output, sets nothing.
+  failed call, or one with no address in its output, sets nothing. Session details lists every address found this way,
+  a subagent's too (`pullRequests` of `parseCopilotTranscript`).
 - **Skills.** A skill the session *used*, never one it only had available. See the next section for the records.
 
 ## Skill records (SA-354)

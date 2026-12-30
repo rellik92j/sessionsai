@@ -242,6 +242,12 @@ function resultText(result: unknown): string {
   return '';
 }
 
+/** The first pull request address in a `gh pr create` call's own output, or undefined when it has none. */
+function createdPrUrl(result: any): string | undefined {
+  const outputs = typeof result === 'string' ? [result] : [result?.content, result?.detailedContent];
+  return outputs.map((o) => (typeof o === 'string' ? o.match(PR_URL)?.[0] : undefined)).find(Boolean);
+}
+
 function parseArgs(args: unknown): unknown {
   if (typeof args === 'string') {
     try {
@@ -725,10 +731,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
           }
         }
         if (id && prCalls.delete(id) && ok) {
-          // The first pull request address in that call's own output; none sets nothing.
-          const r = d.result && typeof d.result === 'object' ? d.result : {};
-          const outputs = typeof d.result === 'string' ? [d.result] : [r.content, r.detailedContent];
-          const url = outputs.map((o) => (typeof o === 'string' ? o.match(PR_URL)?.[0] : undefined)).find(Boolean);
+          const url = createdPrUrl(d.result);
           const m = url && /^https:\/\/github\.com\/([^\s/]+\/[^\s/]+)\/pull\/(\d+)$/.exec(url);
           if (m) {
             info.prUrl = url;
@@ -827,6 +830,11 @@ export interface CopilotTranscriptOptions {
   agentId?: string;
   /** Filled with each subagent run's progress, by agent id, from the same pass over the log. */
   progress?: Map<string, SubagentProgress>;
+  /**
+   * Filled with the address of each pull request opened with `gh pr create`, by the rule of the session's `prUrl`: in
+   * the main agent's view by any agent, in a run's own view by that run.
+   */
+  pullRequests?: Set<string>;
 }
 
 /**
@@ -1187,6 +1195,31 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
     }
   };
 
+  // `gh pr create` calls with no result yet, a subagent's too (options.pullRequests).
+  const prCalls = new Set<string>();
+  const notePrCall = (id: unknown, name: unknown, args: unknown) => {
+    if (typeof id === 'string' && typeof name === 'string' && isShellTool(name)) {
+      const command = (parseArgs(args) as Record<string, unknown> | undefined)?.command;
+      if (typeof command === 'string' && isPrCreateCommand(command)) {
+        prCalls.add(id);
+      }
+    }
+  };
+  const notePullRequest = (type: string, d: any) => {
+    if (type === 'assistant.message') {
+      for (const req of Array.isArray(d.toolRequests) ? d.toolRequests : []) {
+        notePrCall(req?.toolCallId, req?.name, req?.arguments);
+      }
+    } else if (type === 'tool.execution_start') {
+      notePrCall(d.toolCallId, d.toolName, d.arguments);
+    } else if (type === 'tool.execution_complete' && prCalls.delete(d.toolCallId) && copilotCallSucceeded(d)) {
+      const url = createdPrUrl(d.result);
+      if (url) {
+        options.pullRequests?.add(url);
+      }
+    }
+  };
+
   for (const { record: r, line, start: lineStart, end: lineEnd } of numberedRecords(text)) {
     if (!r || typeof r !== 'object' || typeof r.type !== 'string') {
       continue;
@@ -1223,6 +1256,9 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
         subagentRecord(runFor(agentId), r.type, d, ts);
       }
       continue;
+    }
+    if (options.pullRequests && (!view || agentId === view)) {
+      notePullRequest(r.type, d);
     }
     if (agentId !== view) {
       continue;

@@ -5,6 +5,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { parseSession, parseTranscript } = require('../out/sessionParser');
 const { collectInsights } = require('../out/insights');
+const { parseTranscriptAndTasks } = require('../out/transcripts');
+const { parseCopilotSession, parseCopilotTranscript } = require('../out/copilotCliParser');
 const { writeCustomTitle } = require('../out/sessionStore');
 
 const jsonl = (...recs) => recs.map((r) => JSON.stringify(r)).join('\n') + '\n';
@@ -56,6 +58,39 @@ test('insights: files, commits, PRs, skills, commands, subagents, web, MCP, prom
   assert.deepEqual(ins.mcpServers, [{ name: 'Gmail', count: 1 }]);
   assert.equal(ins.failedTools, 2);
   assert.deepEqual(ins.prompts.map((p) => p.text), ['/start-change add x', 'Add the thing', 'Now ship it']);
+});
+
+test('insights: every pr-link pull request, once each, with those only the transcript has', () => {
+  const link = (n) => ({ type: 'pr-link', sessionId: 's', prNumber: n, prUrl: `https://github.com/me/repo/pull/${n}`, prRepository: 'me/repo', timestamp: '2026-10-01T10:00:00.000Z' });
+  const log = jsonl(
+    user('Ship them'),
+    link(41),
+    call('t1', 'Bash', { command: 'gh pr create --fill' }),
+    result('t1', 'https://github.com/me/repo/pull/42\n'),
+    link(42),
+    link(41),
+    { type: 'pr-link', prNumber: 9 },
+    call('t2', 'Bash', { command: 'gh pr create --fill' }),
+    result('t2', 'https://github.com/me/repo/pull/44\n'),
+    link(43),
+  );
+  const { entries, pullRequests } = parseTranscriptAndTasks({ id: 's', filePath: 'x.jsonl', source: 'claude' }, log);
+  assert.deepEqual(
+    collectInsights(entries, pullRequests).pullRequests.map((u) => u.split('/').pop()),
+    ['41', '42', '43', '44'],
+  );
+});
+
+test('insights: a Copilot CLI session lists every pull request the search counts', () => {
+  const log = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-pull-requests', 'events.jsonl'), 'utf8');
+  const { entries, pullRequests } = parseTranscriptAndTasks({ id: 's', filePath: 'x.jsonl', source: 'copilot-cli' }, log);
+  // One whose address is only in the result's detailed text, and a subagent's; not a repeat or a failed call.
+  assert.deepEqual(collectInsights(entries, pullRequests).pullRequests, ['https://github.com/example/demo/pull/11', 'https://github.com/example/demo/pull/12']);
+  assert.equal(parseCopilotSession(log, 'f', 'x').prUrl, 'https://github.com/example/demo/pull/11');
+  // A subagent's own view has only its own.
+  const own = new Set();
+  parseCopilotTranscript(log, { agentId: 'c0000774-0000-4000-8000-000000000001', pullRequests: own });
+  assert.deepEqual([...own], ['https://github.com/example/demo/pull/12']);
 });
 
 test('insights: commits are only read from git commit output', () => {
