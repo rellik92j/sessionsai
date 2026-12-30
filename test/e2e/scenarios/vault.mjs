@@ -3146,6 +3146,153 @@ function descriptionEditorScenarios() {
       },
     },
     {
+      // The tab is hidden, or closed, while a save waits for another program that is writing to the vault, and shown again
+      // before or after that save ended (SA-827): in each of the three text boxes.
+      name: 'vault-item-text-saving-hidden',
+      prompt: 'E2E vault item text saving hidden',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        const SUMMARY = 'E2E vault text saving hidden';
+        await withThrowaway(ctx, SUMMARY, { description: 'First line' }, async (first, key) => {
+          let frame = first;
+          const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
+          const hide = async () => {
+            await openItemFromPalette(ctx, 'DEMO-1');
+            await itemPanel(ctx, 'DEMO-1');
+          };
+          const show = async () => {
+            await tabs(ctx, key).first().click();
+            frame = await itemPanel(ctx, key);
+          };
+          const closeTab = async () => {
+            const tab = tabs(ctx, key).first();
+            await tab.hover();
+            await tab.locator('.tab-actions .action-label').first().click();
+            await waitFor(`${key}'s tab to close`, async () => (await tabs(ctx, key).count()) === 0, 10_000);
+          };
+          const reopen = async () => {
+            await openItemFromPalette(ctx, key);
+            frame = await itemPanel(ctx, key);
+          };
+          const boxes = [
+            { what: 'the formatted editor', field: 'description', editor: '.desc-editor', box: RICH, open: () => editDescription(ctx, frame, 'formatted'), press: 'Control+Enter', from: 'First line' },
+            { what: 'the Markdown editor', field: 'description', editor: '.desc-editor', box: '.desc-input', open: () => editDescription(ctx, frame, 'markdown'), press: 'Control+Enter' },
+            { what: 'the summary', field: 'summary', editor: '.summary-editor', box: '.summary-input', open: () => frame.click('[data-edit="summary"]'), press: 'Enter', from: SUMMARY },
+          ];
+          let last = '';
+          for (const { what, field, editor, box, open, press, from } of boxes) {
+            last = from ?? last;
+            /** The editor as the page has it: null when it is closed. */
+            const shown = () =>
+              frame.evaluate(
+                ([e, b]) => {
+                  const el = document.querySelector(e);
+                  const input = el?.querySelector(b);
+                  return el && { text: input ? (input.value ?? input.innerText.trim()) : null, busy: el.classList.contains('busy'), note: el.querySelector('.editor-note').textContent.trim(), error: !!el.querySelector('[data-error]'), onDisk: !!document.querySelector('.on-disk') };
+                },
+                [editor, box],
+              );
+            const say = (name, check) =>
+              waitFor(`${what}: ${name}`, async () => check(await shown()), 15_000).catch(async () => {
+                throw new Error(`${what}: ${name}: it is ${JSON.stringify(await shown().catch(() => 'no page'))}`);
+              });
+            const typeAndSave = async (more) => {
+              await panelKeyboardOn(ctx, frame, box, `in ${what}`);
+              await settle(300);
+              await keyboard.press('Control+End');
+              await keyboard.type(more);
+              await keyboard.press(press);
+              last += more;
+              await say('the save to begin', (e) => e?.busy);
+            };
+            const landed = async () => {
+              await waitFor(`the file to have what ${what} sent`, async () => (await onDisk(ctx, key))[field] === last, 15_000);
+              await settle(1000);
+            };
+            /** Saves `more` with the lock held, does `meanwhile`, and lets the save end. */
+            const saveHeld = async (more, meanwhile) => {
+              const letGo = await holdVaultLock(ctx);
+              try {
+                await typeAndSave(more);
+                await meanwhile();
+                assert(!readFileSync(file, 'utf8').includes(last), `${what}: the save did not wait for the lock`);
+              } finally {
+                letGo();
+              }
+            };
+
+            // Saved while hidden: closed on the way back, and not a draft in a new tab either.
+            await open();
+            await saveHeld(' one', hide);
+            await landed();
+            await show();
+            await say('closed after a save that ended while hidden', (e) => e === null);
+            await settle(1000);
+            await closeTab();
+            await reopen();
+            await settle(1000);
+            await say('no draft of the saved text in a new tab', (e) => e === null);
+
+            // Back before the save ends: Save waits for it, and what is typed then stays.
+            await open();
+            await saveHeld(' two', async () => {
+              await hide();
+              await show();
+              await say('still saving when shown again', (e) => e?.busy && e.text === last);
+            });
+            await landed();
+            await say('closed once the save ended', (e) => e === null);
+
+            // More typed before the tab was hidden: open with it, and the next save asks nothing.
+            await open();
+            await saveHeld(' three', async () => {
+              await keyboard.type(', and more');
+              await hide();
+            });
+            await landed();
+            await show();
+            await say('open with what was typed since', (e) => e && !e.busy && e.text === `${last}, and more` && /without what you typed since/.test(e.note) && !e.onDisk);
+            await frame.focus(box);
+            await keyboard.press(press);
+            last += ', and more';
+            await waitFor(`the rest from ${what}, unasked`, async () => (await onDisk(ctx, key))[field] === last, 15_000);
+            await say('closed after the rest was saved', (e) => e === null);
+
+            // The tab closed during the save, and opened again before it ends.
+            await open();
+            await saveHeld(' four', async () => {
+              await closeTab();
+              await reopen();
+              await say('still saving in the new tab', (e) => e?.busy && e.text === last);
+            });
+            await landed();
+            await say('closed in the new tab once the save ended', (e) => e === null);
+
+            // The item's file can't be read once the lock is free, so the vault refuses the save.
+            const good = readFileSync(file, 'utf8');
+            const before = last;
+            await open();
+            const refusals = () => events(ctx.s).filter((e) => e.event === 'vault-edit' && e.key === key && e.op === field).length;
+            const had = refusals();
+            await saveHeld(' five', async () => {
+              await hide();
+              writeFileSync(file, '---\nthis: [is not: valid\n---\n');
+            });
+            try {
+              await waitFor(`the save from ${what} to be refused`, () => refusals() > had, 15_000);
+            } finally {
+              writeFileSync(file, good);
+            }
+            await show();
+            await say('open with the refused text and the reason', (e) => e && !e.busy && e.text === last && e.error);
+            assert(readFileSync(file, 'utf8') === good, `${what}: the refused text is on disk`);
+            await frame.click(`[data-editor="cancel-${field}"]`);
+            last = before;
+          }
+        });
+      },
+    },
+    {
       // Keys still being pressed when Save asks about a newer text answer that it is kept (SA-639). And an editor opened
       // right after a save starts from what was saved.
       name: 'vault-item-description-stray-keys',
