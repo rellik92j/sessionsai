@@ -74,7 +74,7 @@ if (args.includes('skill')) process.stdout.write('[]');
 process.exit(args.includes('--headless') ? 1 : 0);
 `,
   );
-  const starts = () => (fs.existsSync(notes) ? fs.readFileSync(notes, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+  const starts = () => (fs.existsSync(notes) ? fs.readFileSync(notes, 'utf8').split('\n').slice(0, -1).map((l) => JSON.parse(l)) : []);
   return { bin, starts, PATH: [bin, path.dirname(process.execPath), SYSTEM].join(';') };
 }
 
