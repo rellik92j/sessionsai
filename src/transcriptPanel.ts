@@ -5295,6 +5295,7 @@ export class TranscriptPanels {
           : new vscode.ThemeIcon(isClaude(session) ? 'comment-discussion' : SOURCES[sourceOf(session)].icon);
     }
     let entries: TranscriptEntry[];
+    let pullRequests: Set<string> | undefined;
     let logText = '';
     try {
       if (draft) {
@@ -5305,7 +5306,7 @@ export class TranscriptPanels {
         // A Copilot CLI run's records are in the session's own log (SA-343): its view is the records with its agent id.
         const raw = await fs.readFile(run.file);
         const progress = new Map<string, SubagentProgress>();
-        entries = parseCopilotTranscript(raw.toString('utf8'), { agentId: run.agentId, progress });
+        entries = parseCopilotTranscript(raw.toString('utf8'), { agentId: run.agentId, progress, pullRequests: (pullRequests = new Set()) });
         tab.copilotRuns = progress;
         tab.tasks = undefined;
       } else if (run?.file) {
@@ -5324,6 +5325,7 @@ export class TranscriptPanels {
         logText = raw.toString('utf8');
         const read = parseTranscriptAndTasks(session, logText, subagents);
         entries = read.entries;
+        pullRequests = read.pullRequests;
         tab.copilotRuns = read.copilotRuns;
         fixImageRanges(raw, entries);
         tab.tasks = read.tasks && (await settleWaitingFromDisk(read.tasks, session.filePath, session.id, (log) => this.model.subagentLogs.waiting(log)));
@@ -5336,7 +5338,7 @@ export class TranscriptPanels {
       }
       return;
     }
-    const insights = collectInsights(entries);
+    const insights = collectInsights(entries, pullRequests);
     // A Copilot CLI session's to-dos are in its database, not its log (SA-389); an update_todo list from the log stands
     // where there is no database to read.
     const dbTodos = draft ? undefined : copilotDbTodos(session, run);

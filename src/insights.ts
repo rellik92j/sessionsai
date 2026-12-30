@@ -52,7 +52,7 @@ export interface SessionInsights {
   commits: Commit[];
   /** Subjects of commits made quietly (`git commit -q`), whose hashes the log doesn't show. */
   unresolvedCommits: string[];
-  /** Pull request URLs that `gh pr create` printed. */
+  /** Pull request URLs: those the log records (collectInsights' `logged`), then any other that `gh pr create` printed. */
   pullRequests: string[];
   /** The todo list as the session last left it. */
   todos: Todo[];
@@ -212,11 +212,12 @@ export function todoTracker(entries: readonly TranscriptEntry[]): TodoTracker {
   return todos;
 }
 
-export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
+/** `logged`: the pull requests the log records apart from its transcript (parseTranscriptAndTasks), subagents' included. */
+export function collectInsights(entries: TranscriptEntry[], logged: Iterable<string> = []): SessionInsights {
   const changed = new Map<string, FileTouch>();
   const read = new Map<string, FileTouch>();
   const commits = new Map<string, Commit>();
-  const pullRequests = new Set<string>();
+  const pullRequests = new Set<string>(logged);
   const unresolved = new Set<string>();
   const skills = new Map<string, { name: string; count: number }>();
   const commands = new Map<string, { name: string; count: number }>();
