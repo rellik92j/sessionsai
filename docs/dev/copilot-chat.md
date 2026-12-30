@@ -37,7 +37,8 @@ the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards
   or a new session's `session.create` reply on Auto): the turn runs with none, the effort picker goes back to Default,
   and an info notice says why (`dropEffortOnAuto`, e2e `copilot-effort-on-auto`). Picking Auto itself already sends
   none. A new session created with no model whose reply names no model is not caught: its level goes with it.
-- **Turn end** is `session.idle` (`aborted: true` after Stop).
+- **Turn end** is the main agent's `assistant.idle` (`aborted: true` after Stop), not `session.idle`, which waits for
+  everything in the background too. See "Background work and Copilot's own turns".
 - **Permissions.** The session is opened with `permissions: { request: true }`, and the runtime asks about every tool call
   with a `permission.requested` event, **reads included**, even of a file in the session's folder (prompt mode allows those
   by rule). The chat answers with `session.permissions.handlePendingPermissionRequest` by the mode it is in at that moment
@@ -52,22 +53,24 @@ the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards
   }` is logged as `denied-no-approval-rule-and-could-not-request-from-user` with error code `denied`, and the model
   carries on, exactly as prompt mode declines. So a mode only ever declines with `user-not-available`, and only Stop
   sends a bare `reject`.
-- **Stop.** `session.abort { sessionId }` ended a running turn in under 0.5 s with `session.idle { aborted: true }`.
+- **Stop.** `session.abort { sessionId }` ended a running turn in under 0.5 s with `assistant.idle { aborted: true }`. The
+  commands it runs are ended just before (see "Background work and Copilot's own turns").
   Aborted before the `user.message`, the message is dropped and never runs, so the chat puts it back in the box. If the
   turn has not ended `ABORT_WAIT_MS` (3 s) after the abort, the runtime's process tree is killed, and the next message
   starts a new runtime. Stop while the runtime is still starting kills it at once (nothing was sent). Stop after the
   start but before `session.send` (the resume, create or model switch still waiting for its answer) sends no abort:
   the turn ends with the message back in the box once that answer comes, and the runtime is killed if the turn has not
   ended `ABORT_WAIT_MS` later, so a request that never answers cannot hold up Stop It Now, End chat or window close.
-- **Close.** `session.detach` (Copilot CLI writes the log's `session.shutdown`) then `runtime.shutdown`: exit code 0
-  within 0.3 s. The chat closes the runtime's stdin after `runtime.shutdown` too (not checked whether the real CLI
+- **Close.** What runs in the background is stopped first (below). Then `session.detach` (Copilot CLI writes the log's
+  `session.shutdown`) and `runtime.shutdown`: exit code 0 within 0.3 s. The chat closes the runtime's stdin after `runtime.shutdown` too (not checked whether the real CLI
   exits on that alone; the stand-in does). One that has not exited `RUNTIME_CLOSE_MS` (3 s) later is killed. Ending the chat (End chat, closing
   the tab, window close) shuts the runtime down once no turn runs; a turn still running is let finish or stopped just
   as a per-message turn would be, and Stop It Now (Resume, Continue in terminal while replying) aborts it first.
   `test/copilotRuntime.test.js` checks that each of these leaves no runtime process.
 - **Holding the session.** The runtime holds the session (its `inuse.<pid>.lock`) between turns, as a Claude Code
   chat's process does, so `CopilotChat.active` is true while it is up and Continue in terminal and Resume end the chat
-  first. Rename Session ends an idle chat first too, and refuses while a reply runs (SA-407, see "Rename" below). The
+  first, asking when something runs in the background. Rename Session ends an idle chat first too, asks the same, and
+  refuses while a reply runs (SA-407, see "Rename" below). The
   e2e stand-in's runtime writes the same lock while it holds a session.
 - `models.list` answered "Not authenticated" right after `connect` (SA-393's concern; the chat does not use it).
 - **A broken stream never ends the chat.** `FrameReader` looks for `Content-Length:` anywhere in a header block, so
@@ -81,6 +84,78 @@ The e2e stand-in (`test/e2e/stand-in-copilot.mjs`) speaks this protocol when sta
 `COPILOT_HOME/e2e-runtime-protocol.txt` sets the version it reports, so `copilot-runtime-fallback` can force the fallback.
 It says a session's folder is trusted, unless `COPILOT_HOME/e2e-folder-untrusted.txt` exists (docs/dev/e2e.md, "The stand-in
 copilot").
+
+### Background work and Copilot's own turns (SA-781)
+
+Seen with 1.0.123 on Windows and a stand-in model, most cases once. 1.0.116, 1.0.117 and 1.0.122 ended a turn the same way
+and have the same calls. macOS and Linux were not tried. `scripts/check-copilot-background.mjs` repeats the main cases
+through `CopilotChat`.
+
+A command goes on in the background when it outlives its `initial_wait` or is started with `mode: "async"`. It is
+**attached** to Copilot CLI's process, or **detached** (`detach: true`), which the model tends to pick for a server.
+
+**The turn's end** (`onMainIdle`, `onSessionIdle`)
+
+| Case | Seen |
+|---|---|
+| Reply done, an attached command or a subagent still running | `assistant.idle`, and `session.idle` only once that has ended |
+| A message sent then | `user.message` in about 40 ms, a reply and an `assistant.idle` of its own; the command goes on |
+| A turn that fails before the message is taken | `session.error`, `assistant.idle`, `session.idle`, no `user.message` |
+| A message sent just as Copilot goes on by itself | `user.message` with `delivery: "queued"` after that reply, and one `assistant.idle` for both |
+
+- The answer to `session.send` comes before any record of its turn, so an `assistant.idle` before it is an earlier turn's.
+  One after it, with nothing taken and no error, waits `TAKEN_WAIT_MS` for the message to be taken after all.
+- `session.idle` can come during a later turn, and its `aborted` can be about an earlier one. It ends a turn only in a
+  runtime that has not sent an `assistant.idle` yet, or after an error.
+- `session.send` takes a `clientTurnId`, which comes back with the turn. The chat does not use it.
+- A subagent's own records have an `agentId`. Its brief is a `user.message` that can come between `session.send` and the
+  user's own message, so only the user's counts as taken (`isUserMessageRecord`), or a message lost to Stop would not come
+  back to the box.
+
+**Own turns** (`beginOwnTurn`). When a command or subagent ends while the main agent is idle, Copilot goes on with nothing
+typed: a `system.notification` (`kind.type` `shell_completed` or `agent_idle`), a few ms later an `assistant.message` that
+reads the result, then a reply and `assistant.idle`. The first of the main agent's records after the notification starts a
+turn in the tab: busy, with Stop, and messages wait for it. The notification alone starts none, since nothing may follow it.
+Such a turn sets no model or effort and gives no message back. If its end never came, Stop frees the tab (an abort is
+answered at once, or the runtime is killed after `ABORT_WAIT_MS`), and the chat bar says why a message waits. Its requests
+have `initiator: "agent"`: no premium request, but credits. They count for the prompt before it, whose time stops at the
+notification (`src/copilotCliParser.ts`).
+
+**A background subagent's question** comes as `permission.requested` with its `agentId`, also after the reply. Its card stays
+when a turn ends, and a message can be sent beside it. When the subagent is stopped, Copilot CLI sends
+`permission.completed` with `result.kind: "cancelled"`, and an answer after that returns `success: false`.
+
+**Stopping.** "Shell only" is a command whose shell ended while the program it ran went on, unless that wrote to the pipe
+that broke. So a build that prints often stops, and a quiet server does not.
+
+| Call | Attached command | Background subagent | Detached command |
+|---|---|---|---|
+| `session.abort` during a reply | shell only, also for the command the reply waits for | stopped | goes on |
+| `session.abort` with the main agent idle, or before the message is taken | goes on | stopped | goes on |
+| `session.tasks.cancel { sessionId, id }` | shell only | stopped | stopped, but `cancelled: false` and goes on once a reply was aborted |
+| `session.detach` and `runtime.shutdown` | shell only | not checked | goes on |
+| Our kill of Copilot CLI's process tree on Windows | stopped | not checked | stopped |
+| Copilot CLI crashes, or its stdin closes | shell only | not checked | goes on |
+| Our kill of the command's process tree, then `session.tasks.cancel` | stopped, `cancelled: true`, no own turn after it | has no process | stopped |
+
+- So the commands' process trees are ended here, **before** the call that ends their shells (`endCommands`,
+  `killCommandTrees`): after it nothing says which processes were theirs. The ids are the shells' `pid`s in a
+  `session.tasks.list` read at that moment, and only of tasks it has as running.
+- **Stop** ends the commands that are not detached, the one the reply waits for too (listed with `executionMode: "sync"`), and
+  then aborts, `TREES_STOP_MS` later at the latest. With no attached command known to run, a message not taken yet is
+  aborted at once, so that it comes back to the box. With one, the message is usually taken by the time the command has ended
+  (in about 40 ms, seen), and is then a sent message whose reply was stopped: an abort sent at once would leave what the
+  shell ran. What is left that is not detached is cancelled once the turn has ended (`stopAttached`). Stop isn't offered while
+  only background work runs.
+- **Ending the chat** (End chat, closing the tab, Continue in terminal, Resume, Rename, window close) stops everything
+  first, detached too, since after the process has gone Copilot CLI no longer lists a detached command and nothing here can find
+  it. That step has `TASKS_STOP_MS`, or `TASKS_STOP_CLOSING_MS` as the window closes, and then the normal close follows with
+  its own time.
+- **What runs** is `session.tasks.list`, read when a turn ends and on `session.background_tasks_changed` (several come at
+  once). Only `status: "running"` counts: a task that ended stays listed, a finished subagent as `idle`. A `sync` one is not
+  shown as running in the background.
+- **After a crash** the tab names what may still run, from the last list: any command, a detached one with its process id. The
+  id of another one is of its shell, which has ended. It never kills by that id, which may be another program's by then.
 
 ### The session's permission mode (SA-795)
 
@@ -331,10 +406,9 @@ Windows: edits of an existing file (`test/fixtures/copilot-runtime/edit-rejected
   (`COPILOT_DENY_FEEDBACK`), Deny with note is `reject` with the note. The model gets it as "The user rejected this tool
   call. User feedback: …", and **the turn goes on**: one turn went on after each of four rejections (seen). With no
   feedback the turn ends (seen, SA-395). A `hook` request is answered `approved` or `denied-interactively-by-user`, as
-  the CLI's own terminal does (`wireAnswer`). That is the least certain answer: 1.0.123 refuses
-  `denied-interactively-by-user` for a shell request as an unknown variant (seen; it takes `approve-once`,
-  `approve-for-session`, `approve-for-location`, `reject`, `user-not-available` and `approved`), and whether it takes it
-  for a hook has not been checked. If not, the call still fails, but the note is lost.
+  the CLI's own terminal does (`wireAnswer`). 1.0.123 takes both for a hook's request, and the note reaches the model (seen).
+  For a shell request it refuses `denied-interactively-by-user` as an unknown variant (seen; it takes `approve-once`,
+  `approve-for-session`, `approve-for-location`, `reject`, `user-not-available` and `approved`).
 - **Allow for this session** is kept by the chat as keys (`sessionApproval`: `write`, `shell:<identifier>`,
   `mcp:<server>/<tool>`, …), not sent as `approve-for-session`: the runtime would keep that until it exits, past a mode
   change. Write and shell requests need `canOfferSessionApproval: true`; the other kinds have no such field. Never
@@ -369,7 +443,9 @@ Windows: edits of an existing file (`test/fixtures/copilot-runtime/edit-rejected
   is not. A drive letter mapped to WSL looks like any other drive, so there case is still ignored.
 - **Closing a card.** A mode picked while it waits answers it by that mode. Stop sends `session.abort`, then a bare
   `reject`, also for a request that comes after it, in every mode. End chat rejects it with `ENDED_DENY_MESSAGE`, so the
-  running turn can finish; a request after that is declined with `user-not-available`. A `permission.completed` for a waiting card closes it as answered elsewhere.
+  running turn can finish; a request after that is declined with `user-not-available`. A `permission.completed` for a waiting card closes it as
+  answered elsewhere, or as no longer needed when its `result.kind` is `cancelled`. The end of a turn closes the main
+  agent's cards only.
 - **In the log** a call rejected with feedback is a `tool.execution_complete` with `error.code: "denied"`, the same code a
   call no rule allows has, so only its text ("The user rejected this tool call. …") tells them apart (seen). A bare
   `reject` has the code `rejected` (seen). The transcript reads both as declined by the user, with the note
@@ -1807,7 +1883,7 @@ So Rename Session (`src/copilotRename.ts`):
   `runtime.shutdown`), so the runtime has let go before the write and cannot put its copy of the name back; the tab
   stays, and its next message starts a new runtime. While a reply runs (`chatReplying`, also an ended chat still
   finishing one) the rename is refused with a message naming the tab, before the name box and again after it
-  (`chatStepBeforeRename`).
+  (`chatStepBeforeRename`). With something running in the background, which ends with the chat, it asks first.
 - rewrites only the `name` line (with any indented continuation lines of a block or multi-line value) and
   `user_named`, adding either one at the end if it is missing, and leaves every other line, their order and line
   endings alone;

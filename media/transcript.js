@@ -560,10 +560,12 @@
         ? `Waiting for your answer${s.awaiting > 1 ? ` (${s.awaiting} requests)` : ''}…${s.queued ? ` ${s.queued} queued.` : ''}`
         : s.busy && s.stopping
         ? `Stopping…${s.queued ? ` ${s.queued} queued.` : ''}`
+        : s.busy && s.ownTurn
+        ? `${who} is going on by itself: something in the background ended.${s.queued ? ` ${s.queued} queued until it is done, or until you press Stop.` : ''}`
         : s.busy
         ? `${who} is working…${s.queued ? ` ${s.queued} queued.` : ''}`
         : s.running
-          ? `Ready${s.last ? ` · ${s.last}` : ''}`
+          ? `Ready${s.background ? ` · ${s.background}` : s.last ? ` · ${s.last}` : ''}`
           : s.terminalOut
             ? 'Open in a terminal'
             : s.last || '';

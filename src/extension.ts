@@ -27,7 +27,8 @@ import {
   unsafeHandoffFolder,
   unsafeShellPath,
 } from './copilotChat';
-import { chatReplyingRenameMessage, chatStepBeforeRename, copilotSessionDir, CopilotSessionOpenError, renameCopilotSession } from './copilotRename';
+import { endsBackgroundText } from './copilotBackground';
+import { chatBackgroundRenameMessage, chatReplyingRenameMessage, chatStepBeforeRename, copilotSessionDir, CopilotSessionOpenError, renameCopilotSession } from './copilotRename';
 import { readCopilotTodos } from './copilotTodos';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
@@ -566,7 +567,8 @@ export function activate(context: vscode.ExtensionContext): void {
    * A session a transcript tab is chatting with has a writer already; resuming it elsewhere as well would fork its log
    * (doc section 8). Asks to end the chat first; while Claude is still replying there, offers to wait for the reply or
    * to stop it now. True when the session is free to resume. `ask`: false when the tab's own action is what ends the
-   * chat (Continue in terminal, SA-218), so an idle chat ends without asking; a running reply is still asked about.
+   * chat (Continue in terminal, SA-218), so an idle chat ends without asking; a running reply is still asked about, and so
+   * is what the chat has running in the background, which ends with it.
    * `view`: the sidebar, when its menu was used. It has the keyboard again when the user gives up or chooses to wait.
    * `answered`: what the user said yes to in this click. Once that is to end the chat, one that a message has started
    * since is not asked about again: its reply is waited for.
@@ -579,6 +581,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const tool = SOURCES[sourceOf(session)].label;
     const who = SOURCES[sourceOf(session)].assistant;
     const KEEP = 'Keep Chatting';
+    const background = transcripts.chatBackground(session);
     if (transcripts.chatReplying(session)) {
       const WAIT = 'Wait for the Reply';
       const STOP = 'Stop It Now';
@@ -588,7 +591,7 @@ export function activate(context: vscode.ExtensionContext): void {
             view,
             () =>
               vscode.window.showWarningMessage(
-                `${who} is still replying in the chat with "${session.title}". Resuming it somewhere else before the reply ends would put two ${tool} processes on one session, and they fork its log. Wait for the reply to finish, or stop it now (the reply ends where it is).`,
+                `${who} is still replying in the chat with "${session.title}". Resuming it somewhere else before the reply ends would put two ${tool} processes on one session, and they fork its log. Wait for the reply to finish, or stop it now (the reply ends where it is).${endsBackgroundText(background)}`,
                 { modal: true },
                 KEEP,
                 WAIT,
@@ -622,16 +625,18 @@ export function activate(context: vscode.ExtensionContext): void {
           }),
       );
     }
-    if (!ask || answered.endChat) {
+    if ((!ask && !background) || answered.endChat) {
       await transcripts.endChat(session);
       return true;
     }
-    const END = 'End Chat and Resume';
+    const END = ask ? 'End Chat and Resume' : 'End Chat and Continue';
     const choice = await askFrom(
       view,
       () =>
         vscode.window.showWarningMessage(
-          `"${session.title}" is being chatted with in its transcript tab. Resuming it somewhere else at the same time would put two ${tool} processes on one session, and they fork its log.`,
+          ask
+            ? `"${session.title}" is being chatted with in its transcript tab. Resuming it somewhere else at the same time would put two ${tool} processes on one session, and they fork its log.${endsBackgroundText(background)}`
+            : `Continuing "${session.title}" in a terminal ends the chat in its transcript tab.${endsBackgroundText(background)}`,
           { modal: true },
           KEEP,
           END,
@@ -2136,9 +2141,12 @@ export function activate(context: vscode.ExtensionContext): void {
       return false;
     }
     // A Copilot CLI Chat here tab's runtime holds the session until the chat ends (SA-407): idle, it is ended just
-    // before the write; mid-reply, the rename is refused. Checked again after the box, where a message may have gone.
+    // before the write, after a question when something runs in the background; mid-reply, the rename is refused. Checked
+    // again after the box, where a message may have gone.
     const chatStep = () =>
-      copilotDir ? chatStepBeforeRename({ holds: transcripts.chatHolds(session), replying: transcripts.chatReplying(session) }) : 'none';
+      copilotDir
+        ? chatStepBeforeRename({ holds: transcripts.chatHolds(session), replying: transcripts.chatReplying(session), background: transcripts.chatBackground(session) })
+        : 'none';
     if (chatStep() === 'refuse') {
       vscode.window.showWarningMessage(chatReplyingRenameMessage(session.title));
       return false;
@@ -2159,12 +2167,22 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!name?.trim() || name.trim() === session.title) {
       return false;
     }
-    const step = chatStep();
+    let step = chatStep();
+    if (step === 'ask') {
+      const END = 'End Chat and Rename';
+      const text = chatBackgroundRenameMessage(session.title, transcripts.chatBackground(session));
+      const choice = await askFrom(view, () => vscode.window.showWarningMessage(text, { modal: true }, 'Keep Chatting', END), (answer) => answer !== END, true);
+      if (choice !== END) {
+        return false;
+      }
+      // A message sent, or a turn Copilot CLI started itself, while the question was open is still not cut off.
+      step = chatStep();
+    }
     if (step === 'refuse') {
       vscode.window.showWarningMessage(chatReplyingRenameMessage(session.title));
       return false;
     }
-    if (step === 'end') {
+    if (step === 'end' || step === 'ask') {
       await transcripts.endChat(session);
     }
     try {

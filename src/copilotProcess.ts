@@ -72,6 +72,54 @@ export function killTurnTree(child: TurnProcess, deps: Partial<TreeKillDeps> = {
   }, d.graceMs);
 }
 
+export interface CommandKillDeps {
+  platform: NodeJS.Platform;
+  /** Runs taskkill or ps; its output, also when it says it failed. */
+  run: (file: string, args: string[]) => Promise<string>;
+  kill: (pid: number, signal: NodeJS.Signals) => void;
+}
+
+const defaultCommandDeps: CommandKillDeps = {
+  platform: process.platform,
+  run: (file, args) => new Promise((resolve) => execFile(file, args, { windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (_err, stdout) => resolve(stdout))),
+  kill: (pid, signal) => process.kill(pid, signal),
+};
+
+/**
+ * Ends commands Copilot CLI runs, by the ids of their shells, with every process those started. Copilot CLI itself ends
+ * only the shell: what that ran goes on unless it writes to the pipe that broke (seen with 1.0.123 on Windows). So this
+ * comes first, while the shell still says which processes are its own. Only for ids Copilot CLI has just listed as running.
+ */
+export async function killCommandTrees(pids: readonly number[], deps: Partial<CommandKillDeps> = {}): Promise<void> {
+  const d = { ...defaultCommandDeps, ...deps };
+  const roots = pids.filter((p) => Number.isInteger(p) && p > 1);
+  if (!roots.length) {
+    return;
+  }
+  if (d.platform === 'win32') {
+    await d.run('taskkill', [...roots.flatMap((p) => ['/pid', String(p)]), '/T', '/F']);
+    return;
+  }
+  const children = new Map<number, number[]>();
+  for (const line of (await d.run('ps', ['-A', '-o', 'pid=,ppid='])).split('\n')) {
+    const [pid, parent] = line.trim().split(/\s+/).map(Number);
+    if (pid > 1 && parent > 1) {
+      children.set(parent, [...(children.get(parent) ?? []), pid]);
+    }
+  }
+  const all = new Set(roots);
+  for (const pid of all) {
+    (children.get(pid) ?? []).forEach((c) => all.add(c));
+  }
+  for (const pid of all) {
+    try {
+      d.kill(pid, 'SIGTERM');
+    } catch {
+      // Gone by itself meanwhile.
+    }
+  }
+}
+
 /** Signals the turn's group; false when there is nothing left to wait for. */
 function signalGroup(child: TurnProcess, pgid: number, signal: NodeJS.Signals, d: TreeKillDeps): boolean {
   try {

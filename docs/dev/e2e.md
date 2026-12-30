@@ -725,6 +725,13 @@ has `sandbox`, whether it is on for that turn. While `COPILOT_HOME/e2e-sandbox-s
 passed. A message with `leave the sandbox` asks to run a detached command, which with the sandbox on is a request to leave it.
 Nothing is run.
 
+It ends a turn as Copilot CLI does (SA-781): `assistant.idle`, then `session.idle` once nothing runs in the background.
+`start a build` leaves an attached command running, `start a server` a detached one. Each is a small real process, noted as
+`background` (`id`, `pid`, `command`, `detached`), so a scenario can check that it is gone. It ends when
+`COPILOT_HOME/e2e-finish-<id>` exists, and the stand-in then goes on by itself (`own-turn`), held like a held reply when
+the file says `hold`. `start a subagent` starts one that asks to run a command once the reply has ended (`permission-asked`
+and `tool` have its `agentId`). `task-cancelled` (`id`, `cancelled`) is a stop the extension asked for.
+
 ## Areas
 
 Scenarios are grouped by what they exercise, one module per area in `test/e2e/scenarios/`: `chat`, `transcript`,
@@ -957,6 +964,12 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `copilot-trust-refused` | Space as the question opens is Don't Trust: the turn has the user's skill and not the project's, the menu lists only the user's, also once `skill list` is read again, and neither the next message nor a runtime started later asks. |
 | `copilot-paste-text-beside-image` | A Copilot CLI tab, which takes no images, with Excel's three formats on the clipboard: Ctrl+V puts the cells in the box as text, and Paste as Plain Text from the box's menu adds them again at the end, with no note that a picture was refused either time. Copilot is not started. |
 | `copilot-stop` | Stop kills the turn's process (its pid is gone, no `turn-end`), the bar says "Last turn stopped", the reply never finishes in the log, and the next message starts a new turn. |
+| `copilot-message-over-background-command` | A reply leaves a command running (SA-781): the bar names it and says End chat stops it, with no Stop button. The next message is answered in the same process, and the command goes on. |
+| `copilot-own-turn-shown` | The command ends, and Copilot goes on by itself: the bar says so, with Stop, its reply shows, and a message sent meanwhile waits and then goes. The second time Stop ends it, the message is back in the box, and Copilot CLI stays up. |
+| `copilot-background-card` | A background subagent asks once the reply has ended. A message is answered while its card waits, and Allow then reaches the subagent. |
+| `copilot-stop-with-background` | With a server and a build running, Stop during a reply ends the build and leaves the server, as its tooltip says; End chat then ends the server. |
+| `copilot-end-chat-stops-background` | End chat, then closing the tab: a detached and an attached command are both gone, and so is Copilot CLI, without waiting for them. |
+| `copilot-continue-in-terminal-with-background` | With a server running, Rename, Resume and Continue in terminal each ask and name it. Space as the question opens keeps the chat and the server. End Chat and Continue stops the server, and the terminal starts. |
 | `copilot-queued-change-and-remove` | Three messages queued behind a running Copilot reply. Edit on the first puts it back in the box; Remove on the second drops it and leaves the box as it was. The running turn still ends (`turn-end`, so its process was not killed) with the whole reply in the log, the next turn is the third message, no other turn starts, and the session log has neither of the other two. |
 | `copilot-stop-before-taken` | Stop while the stand-in holds the message (not taken yet) and a second one waits: both come back to the box, the held one first, the turn's process is gone, no bubble is left, nothing more starts, and the session log has neither. |
 | `copilot-message-intact` | A message with quotes, a newline, `%`, `$`, backticks, `^`, a pipe and `<b>` reaches the stand-in's stdin and the log exactly as typed, and none of it is on the command line. |

@@ -8,7 +8,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('child_process');
-const { GROUP_KILL_GRACE_MS, killTurnTree, turnSpawnOptions } = require('../out/copilotProcess');
+const { GROUP_KILL_GRACE_MS, killCommandTrees, killTurnTree, turnSpawnOptions } = require('../out/copilotProcess');
 
 const isWindows = process.platform === 'win32';
 
@@ -137,6 +137,38 @@ test('the default grace before SIGKILL is a few seconds', () => {
   assert.ok(GROUP_KILL_GRACE_MS >= 1000 && GROUP_KILL_GRACE_MS <= 10_000);
 });
 
+// ---------- killCommandTrees with fakes ----------
+
+test('Windows: the commands go with one taskkill, each with its tree', async () => {
+  const ran = [];
+  await killCommandTrees([12, 34], { platform: 'win32', run: async (...a) => (ran.push(a), ''), kill: () => assert.fail('no signal') });
+  assert.deepEqual(ran, [['taskkill', ['/pid', '12', '/pid', '34', '/T', '/F']]]);
+});
+
+test('POSIX: SIGTERM goes to each command and all below it, and to nothing else', async () => {
+  const table = ['    1     0', '   10     1', '   12    10', '   13    12', '   14    13', '   20    10', '   21    20', '   34    10', ''].join('\n');
+  for (const platform of ['linux', 'darwin']) {
+    const sent = [];
+    const kill = (pid, signal) => {
+      sent.push([pid, signal]);
+      if (pid === 12) {
+        throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      }
+    };
+    await killCommandTrees([12, 34], { platform, run: async () => table, kill });
+    assert.deepEqual(sent.map(([pid]) => pid).sort(), [12, 13, 14, 34], platform);
+    assert.ok(sent.every(([, signal]) => signal === 'SIGTERM'));
+  }
+});
+
+test('no command, or a number that is no process of its own, ends nothing', async () => {
+  for (const platform of ['win32', 'linux']) {
+    const never = () => assert.fail('nothing to run');
+    await killCommandTrees([], { platform, run: never, kill: never });
+    await killCommandTrees([0, 1, -5, NaN, 1.5], { platform, run: never, kill: never });
+  }
+});
+
 // ---------- real processes ----------
 
 // The stand-in turn: starts a long-running command, prints its pid, then waits. With "ignore-term" it shrugs off
@@ -263,5 +295,24 @@ test('Windows: Stop during a running command leaves neither copilot nor the comm
     assert.ok(await gone(pid, 10_000), 'the command copilot started is gone too');
   } finally {
     cleanUp(child, pid);
+  }
+});
+
+test('a command Copilot CLI runs goes with what it started, and Copilot CLI stays', async () => {
+  // The stand-in is the shell here; this test is what started it.
+  const { child, exited, commandPid } = startTurn();
+  const other = startTurn();
+  let pid;
+  let otherPid;
+  try {
+    pid = await within(commandPid, 10_000, 'starting the command');
+    otherPid = await within(other.commandPid, 10_000, 'starting the other command');
+    await killCommandTrees([child.pid]);
+    await within(exited, 10_000, 'the shell exiting');
+    assert.ok(await gone(pid, 10_000), 'what the shell ran is gone too');
+    assert.ok(alive(other.child.pid) && alive(otherPid), 'another command goes on');
+  } finally {
+    cleanUp(child, pid);
+    cleanUp(other.child, otherPid);
   }
 });

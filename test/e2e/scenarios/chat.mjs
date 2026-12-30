@@ -2331,6 +2331,21 @@ async function trustDialog(ctx, name) {
 }
 const trustAnswers = (ctx, since) => events(ctx.s).filter((e) => e.i >= since && e.event === 'copilot-trust-answer').map((e) => e.answer);
 const turnEnds = (ctx) => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
+/** Sends `text`, which starts a background command, and waits for the reply to end: the command's note, its process still there. */
+async function startInBackground(ctx, text) {
+  const ended = turnEnds(ctx);
+  const known = events(ctx.s, ctx.id).filter((e) => e.event === 'background').length;
+  await send(await transcript(ctx), text);
+  await waitFor('the reply that started it to end', () => turnEnds(ctx) > ended, 30_000);
+  const command = events(ctx.s, ctx.id).filter((e) => e.event === 'background')[known];
+  assert(command && !pidGone(command.pid), `the background command: ${JSON.stringify(command)}`);
+  await waitFor('the bar to name what still runs', async () => (await chatState(ctx)).includes(`"${command.command}"`), 10_000);
+  return command;
+}
+/** Has the stand-in's background command end; its own turn's reply then holds for releaseReply with `hold`. */
+const finishBackground = (ctx, hold = false) => writeFileSync(path.join(ctx.s.copilot, `e2e-finish-${ctx.id}`), hold ? 'hold' : '');
+const buttonShown = async (ctx, id) => (await transcript(ctx)).$eval(id, (b) => !b.hidden);
+const tipOf = async (ctx, id) => (await transcript(ctx)).$eval(id, (b) => b.getAttribute('data-tip') || b.title);
 /** Empties the box and types `/` in it, and gives the menu's rows. */
 async function slashRowsNow(ctx) {
   await (await transcript(ctx)).click('#composer-input');
@@ -3362,6 +3377,172 @@ const COPILOT_SCENARIOS = [
       await send(await transcript(ctx), 'Tell me twelve lines again.');
       await waitFor('a new turn to start', () => starts(ctx).length === 2, 10_000);
       assert(starts(ctx)[1].pid === pid, 'the next turn started another process');
+    },
+  },
+  {
+    // A reply that leaves a command running in the background is over: the next message goes at once, and the command
+    // goes on (SA-781).
+    name: 'copilot-message-over-background-command',
+    source: COPILOT,
+    prompt: 'E2E Copilot message over a background command',
+    async run(ctx) {
+      await chatHere(await openTranscript(ctx));
+      const build = await startInBackground(ctx, 'Start a build, quick reply.');
+      assert((await chatState(ctx)) === 'Ready · Still running: "npm run e2e-build". End chat stops it.', `the bar says "${await chatState(ctx)}"`);
+      assert(!(await buttonShown(ctx, '#chat-stop')) && (await buttonShown(ctx, '#chat-end')), 'Stop shows, or End chat does not, with only the command left');
+      await send(await transcript(ctx), 'And what else? Quick reply.');
+      await waitFor('the second reply to end', () => turnEnds(ctx) === 2, 30_000);
+      assert(!pidGone(build.pid), 'the command ended with the second message');
+      const [a, b] = starts(ctx);
+      assert(a.pid === b.pid, 'the second message went to another process');
+      assert(JSON.stringify(copilotUsers(ctx).slice(-2)) === JSON.stringify(['Start a build, quick reply.', 'And what else? Quick reply.']), `the log has ${JSON.stringify(copilotUsers(ctx))}`);
+    },
+  },
+  {
+    // What Copilot does by itself when the command ends shows as a turn, with Stop, and a message waits for it (SA-781).
+    name: 'copilot-own-turn-shown',
+    source: COPILOT,
+    prompt: 'E2E Copilot goes on by itself',
+    async run(ctx) {
+      await chatHere(await openTranscript(ctx));
+      await startInBackground(ctx, 'Start a build, quick reply.');
+      finishBackground(ctx, true);
+      await waitFor('the bar to say that Copilot goes on by itself', async () => /going on by itself: something in the background ended\.$/.test(await chatState(ctx)), 15_000);
+      assert(await buttonShown(ctx, '#chat-stop'), 'no Stop during it');
+      await waitFor('its reply to show', async () => /npm run e2e-build has ended/.test(await (await transcript(ctx)).$eval('#chat-live', (el) => el.textContent || '')), 10_000);
+      await send(await transcript(ctx), 'Thanks, quick reply.');
+      await waitFor('the bar to say why the message waits', async () => /1 queued until it is done, or until you press Stop\./.test(await chatState(ctx)), 10_000);
+      assert(starts(ctx).length === 1, 'the message did not wait');
+      await releaseReply(ctx, ctx.s.copilot);
+      await waitFor('the message to be answered', () => turnEnds(ctx) === 2, 30_000);
+      await waitFor('its reply in the logged conversation', () => logged(ctx, 'npm run e2e-build has ended'), 15_000);
+      await waitFor('the bar to be back to the last turn', async () => LAST_TURN.test(await chatState(ctx)), 10_000);
+
+      // One that would not end: Stop frees the tab, and the message is back in the box.
+      await startInBackground(ctx, 'Start a build again, quick reply.');
+      finishBackground(ctx, true);
+      await waitFor('it to go on by itself again', () => events(ctx.s, ctx.id).filter((e) => e.event === 'own-turn').length === 2, 10_000);
+      await waitFor('Stop', () => buttonShown(ctx, '#chat-stop'), 10_000);
+      await send(await transcript(ctx), 'Are you there?');
+      await waitFor('the message to wait', async () => /1 queued/.test(await chatState(ctx)), 10_000);
+      await click(ctx, '#chat-stop');
+      await waitFor('the bar to say the turn stopped', async () => /Last turn stopped/.test(await chatState(ctx)), 10_000);
+      await waitFor('the message back in the box', async () => (await composerText(ctx)) === 'Are you there?', 5_000);
+      assert(!pidGone(starts(ctx)[0].pid), 'Stop ended Copilot CLI');
+    },
+  },
+  {
+    // A background subagent that asks after the reply has ended: its card stays while a message is answered beside it, and
+    // can be answered afterwards (SA-781).
+    name: 'copilot-background-card',
+    source: COPILOT,
+    prompt: 'E2E Copilot background subagent asks',
+    async run(ctx) {
+      const card = '#chat-live .chat-permission.active';
+      await chatHere(await openTranscript(ctx));
+      await send(await transcript(ctx), 'Start a subagent, quick reply.');
+      await waitEvent(ctx.s, ctx.id, 'permission-asked', (e) => !!e.agentId, 30_000);
+      assert(turnEnds(ctx) === 1, 'it asked before the reply ended');
+      await waitInTranscript(ctx, `${card} button[data-perm="allow"]`, "the subagent's card");
+      await waitFor('the bar to wait for the answer', async () => /Waiting for your answer/.test(await chatState(ctx)), 5_000);
+      await send(await transcript(ctx), 'Meanwhile, quick reply.');
+      await waitFor('the message to be answered', () => turnEnds(ctx) === 2, 30_000);
+      await waitFor('the message in the logged conversation', () => logged(ctx, 'Meanwhile, quick reply.'), 15_000);
+      assert(await (await transcript(ctx)).$(card), 'the card went with the reply');
+      assert(!toolNotes(ctx).length, `the subagent was answered: ${JSON.stringify(toolNotes(ctx))}`);
+      await click(ctx, `${card} button[data-perm="allow"]`);
+      const answered = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 10_000);
+      assert(answered.allowed === true && answered.agentId, `the answer: ${JSON.stringify(answered)}`);
+      await waitFor('the bar to be ready', async () => LAST_TURN.test(await chatState(ctx)), 10_000);
+    },
+  },
+  {
+    // Stop ends the reply with the attached command, and leaves a detached one, as its tooltip says (SA-781).
+    name: 'copilot-stop-with-background',
+    source: COPILOT,
+    prompt: 'E2E Copilot stop with background commands',
+    async run(ctx) {
+      await chatHere(await openTranscript(ctx));
+      const server = await startInBackground(ctx, 'Start a server, quick reply.');
+      const build = await startInBackground(ctx, 'Start a build, quick reply.');
+      assert(/^Ready · Still running: "npm run e2e-server" and "npm run e2e-build"\. End chat stops them\.$/.test(await chatState(ctx)), `the bar says "${await chatState(ctx)}"`);
+      await send(await transcript(ctx), 'Tell me more, until released.');
+      await waitEvent(ctx.s, ctx.id, 'reply-held', undefined, 15_000);
+      const tip = await tipOf(ctx, '#chat-stop');
+      assert(/the commands and subagents it has running in the background/.test(tip) && /detached, often a server, goes on/.test(tip), `Stop's tooltip: ${tip}`);
+      await click(ctx, '#chat-stop');
+      await waitEvent(ctx.s, ctx.id, 'aborted', (e) => e.taken === true, 10_000);
+      await waitFor('the attached command to be gone', () => pidGone(build.pid), 10_000);
+      await waitFor('the bar to name the server alone', async () => (await chatState(ctx)) === 'Ready · Still running: "npm run e2e-server". End chat stops it.', 10_000);
+      assert(!pidGone(server.pid), 'Stop ended the detached command');
+      assert(!pidGone(starts(ctx)[0].pid), 'Stop ended Copilot CLI');
+      await click(ctx, '#chat-end');
+      await waitFor('End chat to end it', () => pidGone(server.pid), 10_000);
+    },
+  },
+  {
+    // End chat, and closing the tab, stop everything in the background without waiting for it, a detached command too
+    // (SA-781).
+    name: 'copilot-end-chat-stops-background',
+    source: COPILOT,
+    prompt: 'E2E Copilot end the chat with a server running',
+    async run(ctx) {
+      for (const [how, end] of [
+        ['End chat', () => click(ctx, '#chat-end')],
+        ['closing the tab', () => ctx.page.keyboard.press('Control+F4')],
+      ]) {
+        const known = starts(ctx).length;
+        await chatHere(await openTranscript(ctx));
+        if (how === 'End chat') assert(/stops everything it has running in the background/.test(await tipOf(ctx, '#chat-end')), `its tooltip: ${await tipOf(ctx, '#chat-end')}`);
+        const server = await startInBackground(ctx, 'Start a server, quick reply.');
+        const build = await startInBackground(ctx, 'Start a build, quick reply.');
+        const runtime = starts(ctx)[known].pid;
+        await end();
+        await waitFor(`${how} to stop both commands`, () => pidGone(server.pid) && pidGone(build.pid), 10_000);
+        await waitEvent(ctx.s, ctx.id, 'exit', (e) => e.pid === runtime, 10_000);
+        await waitFor('Copilot CLI to be gone', () => pidGone(runtime), 10_000);
+        assert(events(ctx.s, ctx.id).filter((e) => e.event === 'task-cancelled' && e.pid === runtime && e.cancelled).length === 2, `${how}: they were not stopped one by one`);
+      }
+    },
+  },
+  {
+    // Continue in terminal and Rename end an idle chat without asking, but not with something running in the background:
+    // the question names it, and Space as it opens keeps the chat (SA-781).
+    name: 'copilot-continue-in-terminal-with-background',
+    source: COPILOT,
+    prompt: 'E2E Copilot leave a chat with a server running',
+    async run(ctx) {
+      await withTerminalStayingUp(ctx, async () => {
+        await chatHere(await openTranscript(ctx));
+        const server = await startInBackground(ctx, 'Start a server, quick reply.');
+        const NAMES = 'also stops what Copilot has running in the background: "npm run e2e-server".';
+        await sidebarMenu(ctx, 'Rename Session…');
+        const box = ctx.page.locator('.quick-input-widget');
+        await waitFor('the Rename Session box', async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText()) || '').includes('Rename Session'), 10_000);
+        await box.locator('.quick-input-box input').fill('E2E renamed with a server running');
+        await box.locator('.quick-input-box input').press('Enter');
+        let ask = await modal(ctx, 'ends the chat in its Chat here tab');
+        assert(((await ask.textContent()) || '').includes(NAMES), `Rename asks: ${await ask.textContent()}`);
+        await strayKey(ctx, ask, 'Keep Chatting');
+        await sidebarMenu(ctx, 'Resume Session');
+        ask = await modal(ctx, 'is being chatted with in its transcript tab');
+        assert(((await ask.textContent()) || '').includes(NAMES), `Resume asks: ${await ask.textContent()}`);
+        await strayKey(ctx, ask, 'Keep Chatting');
+        await openTranscript(ctx);
+        await openToTerminalItem(ctx);
+        ask = await modal(ctx, 'in a terminal ends the chat in its transcript tab');
+        assert(((await ask.textContent()) || '').includes(NAMES), `Continue in terminal asks: ${await ask.textContent()}`);
+        await strayKey(ctx, ask, 'Keep Chatting');
+        assert(!pidGone(server.pid) && !events(ctx.s, ctx.id).some((e) => e.event === 'terminal-up'), 'keeping the chat stopped the server or started a terminal');
+        await openToTerminalItem(ctx);
+        ask = await modal(ctx, 'in a terminal ends the chat in its transcript tab');
+        await ask.locator('.monaco-button', { hasText: 'End Chat and Continue' }).click();
+        await waitEvent(ctx.s, ctx.id, 'terminal-up', undefined, 20_000);
+        assert(pidGone(server.pid), 'the server runs beside the terminal');
+        await click(ctx, BACK_BUTTON);
+        await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
+        await backInChat(ctx);
+      });
     },
   },
   {

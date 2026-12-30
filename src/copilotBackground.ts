@@ -9,6 +9,9 @@ export interface BackgroundTask {
   name: string;
   /** A command that does not end with Copilot CLI's process: a server, usually. */
   detached?: boolean;
+  /** The reply that started it waits for it, so it is not in the background. */
+  foreground?: boolean;
+  /** A command's shell. */
   pid?: number;
 }
 
@@ -40,25 +43,32 @@ export function runningTasks(reply: unknown): BackgroundTask[] {
         kind: 'command',
         name: short(t.command) ?? short(t.description) ?? 'a command',
         ...(t.attachmentMode === 'detached' ? { detached: true } : {}),
+        ...(t.executionMode === 'sync' ? { foreground: true } : {}),
         ...(typeof t.pid === 'number' ? { pid: t.pid } : {}),
       });
     } else if (t.type === 'agent') {
-      out.push({ id: t.id, kind: 'agent', name: short(t.description) ?? short(t.displayName) ?? 'a subagent' });
+      out.push({ id: t.id, kind: 'agent', name: short(t.description) ?? short(t.displayName) ?? 'a subagent', ...(t.executionMode === 'sync' ? { foreground: true } : {}) });
     }
   }
   return out;
 }
 
-/** The tasks by name: `"npm run build" and the subagent "Review the docs"`; `pids` adds each command's process id. */
+/** The tasks by name: `"npm run build" and the subagent "Review the docs"`; `pids` adds a detached one's process id. */
 export function taskNames(tasks: readonly BackgroundTask[], pids = false): string {
-  const names = tasks.map((t) => `${t.kind === 'agent' ? 'the subagent ' : ''}"${t.name}"${pids && t.pid !== undefined ? ` (process ${t.pid})` : ''}`);
+  const names = tasks.map((t) => `${t.kind === 'agent' ? 'the subagent ' : ''}"${t.name}"${pids && t.detached && t.pid !== undefined ? ` (process ${t.pid})` : ''}`);
   return names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : (names[0] ?? '');
 }
 
-/** What Copilot CLI's process took with it when it went away, and what may go on without it: a detached command. */
+/** The chat bar's line while something runs and no reply does. */
+export const stillRunningText = (tasks: readonly BackgroundTask[]): string => `Still running: ${taskNames(tasks)}. End chat stops ${tasks.length > 1 ? 'them' : 'it'}.`;
+
+/**
+ * What Copilot CLI's process took with it when it went away, and what may go on without it: a detached command, and what
+ * another one's shell ran. The process id is the shell's, which has ended for the latter (seen).
+ */
 export function leftRunningText(tasks: readonly BackgroundTask[]): string {
-  const ended = tasks.filter((t) => !t.detached);
-  const left = tasks.filter((t) => t.detached);
+  const ended = tasks.filter((t) => t.kind === 'agent');
+  const left = tasks.filter((t) => t.kind === 'command');
   return [
     ended.length ? `This ended with it: ${taskNames(ended)}.` : '',
     left.length ? `This may still be running, and SessionsAI can no longer stop it: ${taskNames(left, true)}.` : '',
@@ -66,3 +76,10 @@ export function leftRunningText(tasks: readonly BackgroundTask[]): string {
     .filter(Boolean)
     .join(' ');
 }
+
+/** The Stop button's tooltip in a Copilot CLI tab. */
+export const COPILOT_STOP_TIP =
+  'Stop the reply, and the commands and subagents it has running in the background. A command started detached, often a server, goes on until you end the chat.';
+
+/** The sentence a question that offers to end the chat ends with; empty when nothing runs. `names` as taskNames has it. */
+export const endsBackgroundText = (names: string): string => (names ? ` Ending the chat also stops what Copilot has running in the background: ${names}.` : '');

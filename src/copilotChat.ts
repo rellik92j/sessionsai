@@ -17,7 +17,7 @@ import * as path from 'path';
 import { AutoOnlyState, autoOnlyHolds, toolHint } from './sessionParser';
 import { AllowScope, ChatChild, ChatMessage, ChatStatus, CopilotCard, ExecutableSpec, LiveChat, LivePiece, PermissionPiece, SessionChat, unsafeSessionIdReason } from './claudeChat';
 import { onText } from './childOutput';
-import { BackgroundTask, runningTasks } from './copilotBackground';
+import { BackgroundTask, leftRunningText, runningTasks } from './copilotBackground';
 import { GROUP_KILL_GRACE_MS } from './copilotProcess';
 import { isAgentMessage, isHiddenSkillMessage, refusesModel } from './copilotCliParser';
 import {
@@ -1001,6 +1001,8 @@ export interface CopilotChatOptions {
   /** A `session.mcp_server_status_changed` record (SA-431), with its `data` as written: an MCP server's status. */
   onMcpStatus?: (ev: unknown) => void;
   spawn: CopilotSpawner;
+  /** Ends commands by the process ids of their shells, with all they started (copilotProcess.killCommandTrees). */
+  killTrees?: (pids: number[]) => Promise<void>;
   /**
    * Run every turn through one long-lived runtime process (SA-395), falling back to a process per message when its
    * protocol version is not one tested here (TESTED_PROTOCOL_VERSIONS) or it does not start. Off: a process per message.
@@ -1054,6 +1056,12 @@ export const RUNTIME_CLOSE_MS = 3000;
 export const TAKEN_WAIT_MS = 4000;
 /** How long the runtime gets to say what it has running in the background. */
 export const TASKS_WAIT_MS = 2500;
+/** Ending a chat: how long stopping what runs in the background may take before the runtime is shut down all the same. */
+export const TASKS_STOP_MS = 1900;
+/** The same as the window closes, when VS Code gives the extension only a few seconds for this and the shutdown after it. */
+export const TASKS_STOP_CLOSING_MS = 1200;
+/** Stop: how long ending the reply's commands may take before the abort is sent all the same. */
+export const TREES_STOP_MS = 1600;
 
 /** How long the runtime gets for each request about the session's permission mode (followModeButton). */
 export const MODE_WAIT_MS = 5000;
@@ -1088,6 +1096,8 @@ interface RuntimeProc {
   ready?: boolean;
   /** It has said `assistant.idle` of the main agent, so it does so at the end of every turn. */
   tellsIdle?: boolean;
+  /** This chat killed it. */
+  killed?: boolean;
 }
 
 /** The main agent's records that show Copilot CLI at work, so also that it started a turn itself (beginOwnTurn). */
@@ -1219,6 +1229,8 @@ export class CopilotChat implements SessionChat {
   private ownTurn = false;
   /** What Copilot CLI had running in the background when last asked (readBackground). */
   private background: BackgroundTask[] = [];
+  /** How long closeRuntime may take to stop that. */
+  private tasksStopMs = TASKS_STOP_MS;
   /** The list is being read, and whether something changed meanwhile, so that it is read again. */
   private readingTasks?: { again?: boolean };
   private abortTimer?: unknown;
@@ -1511,7 +1523,8 @@ export class CopilotChat implements SessionChat {
 
   /**
    * Ends the chat: no more turns start, waiting messages go back to the box, and a running turn finishes. The runtime
-   * is then shut down (at once when no turn runs). Resolves once every process of the chat has exited.
+   * is then shut down (at once when no turn runs), and with it everything it has running in the background, which is not
+   * waited for. Resolves once every process of the chat has exited.
    */
   end(): Promise<void> {
     if (!this.disposed) {
@@ -1555,7 +1568,9 @@ export class CopilotChat implements SessionChat {
     return done;
   }
 
+  /** The window is closing: ends the chat, and stops a turn still running after `turnGraceMs`. */
   dispose(turnGraceMs = TURN_GRACE_MS): Promise<void> {
+    this.tasksStopMs = TASKS_STOP_CLOSING_MS;
     const done = this.end();
     if (this.child || (this.proc && this.busy)) {
       if (turnGraceMs <= 0) {
@@ -2683,6 +2698,47 @@ export class CopilotChat implements SessionChat {
     return true;
   }
 
+  /**
+   * Stop ends a reply with the subagents and commands it has in the background, but for a detached one, a server.
+   * Most are gone by then (abortRuntimeTurn). A message stopped before it was sent, or before the session took it, leaves
+   * them running, so what is left is stopped here.
+   */
+  private stopAttached(): void {
+    const proc = this.proc;
+    const sessionId = this.rtSession?.id;
+    if (!proc || !sessionId || this.disposed) {
+      return;
+    }
+    void this.stopTasks(proc, sessionId, (t) => !t.detached)
+      .catch((err: Error) => this.opts.log(`Background tasks: ${err.message}`))
+      .then(() => this.readBackground());
+  }
+
+  /** What the runtime has running now, of what `which` picks, once the commands among it have ended with all they started. */
+  private async endCommands(proc: RuntimeProc, sessionId: string, which: (t: BackgroundTask) => boolean): Promise<BackgroundTask[]> {
+    const tasks = runningTasks(await this.requestWithin(proc, 'session.tasks.list', { sessionId }, TASKS_WAIT_MS)).filter(which);
+    const pids = tasks.flatMap((t) => (t.pid === undefined ? [] : [t.pid]));
+    if (pids.length) {
+      await this.opts.killTrees?.(pids);
+    }
+    return tasks;
+  }
+
+  /**
+   * Stops what `which` picks of what the runtime has running. The commands' processes go first (killCommandTrees). Told
+   * then, Copilot CLI takes them for stopped and does not go on by itself about them; a detached one it often refuses to
+   * stop once a reply was aborted (seen), but its process is gone by then.
+   */
+  private async stopTasks(proc: RuntimeProc, sessionId: string, which: (t: BackgroundTask) => boolean = () => true): Promise<void> {
+    const tasks = await this.endCommands(proc, sessionId, which);
+    await Promise.all(
+      tasks.map(async (t) => {
+        const done = obj(await proc.rt.request('session.tasks.cancel', { sessionId, id: t.id }))?.cancelled === true;
+        this.opts.log(`Background ${t.kind} ${t.id}${t.detached ? ' (detached)' : ''}: ${done ? 'stopped' : 'Copilot CLI did not stop it'}`);
+      }),
+    );
+  }
+
   /** Asks what runs in the background, for the tab to say. Several changes come at once; one more read has them all. */
   private readBackground(): void {
     const proc = this.proc;
@@ -2698,7 +2754,7 @@ export class CopilotChat implements SessionChat {
     this.readingTasks = reading;
     void this.requestWithin(proc, 'session.tasks.list', { sessionId }, TASKS_WAIT_MS)
       .then((reply) => {
-        const now = runningTasks(reply);
+        const now = runningTasks(reply).filter((t) => !t.foreground);
         if (this.proc === proc && JSON.stringify(now) !== JSON.stringify(this.background)) {
           this.background = now;
           this.opts.onChange();
@@ -2727,7 +2783,7 @@ export class CopilotChat implements SessionChat {
     const ask = obj(data?.permissionRequest) ?? {};
     const inFolder = (p: string) => isInFolder(proc.cwd, p);
     const reply = (answer: PermissionAnswer) => this.sendAnswer(proc, sessionId, requestId, ask, answer);
-    if (this.stopping) {
+    if (this.stopping || proc.closing) {
       reply({ kind: 'reject' });
       return;
     }
@@ -2781,6 +2837,7 @@ export class CopilotChat implements SessionChat {
     this.abortTimer = undefined;
     this.clock.clearTimeout(this.takenTimer);
     this.takenTimer = undefined;
+    const byStop = this.stopping;
     this.stopping = false;
     this.rtSent = false;
     this.rtAccepted = false;
@@ -2811,7 +2868,9 @@ export class CopilotChat implements SessionChat {
       this.noteRefusedEffort();
     }
     this.afterTurn(failed, stopped);
-    if (this.taken) {
+    if (byStop) {
+      this.stopAttached();
+    } else if (this.taken) {
       this.readBackground();
     }
     this.opts.onChange();
@@ -2825,8 +2884,10 @@ export class CopilotChat implements SessionChat {
   }
 
   /**
-   * Stop on a runtime turn: `session.abort` (once the message is sent), and the runtime killed if the turn has not ended
-   * ABORT_WAIT_MS later, sent or not.
+   * Stop on a runtime turn: the commands it runs or has in the background end, but for a detached one, then
+   * `session.abort` (once the message is sent), and the runtime killed if the turn has not ended ABORT_WAIT_MS later, sent
+   * or not. The commands go first because the abort ends only their shells (killCommandTrees). With none
+   * known to run, a message not taken yet is aborted at once, or it would be taken meanwhile and not come back to the box.
    */
   private abortRuntimeTurn(): void {
     const proc = this.proc;
@@ -2834,15 +2895,40 @@ export class CopilotChat implements SessionChat {
       return;
     }
     this.stopping = true;
-    if (this.rtSent) {
-      this.opts.log('Stopping the turn: asking the runtime to abort it.');
-      proc.rt.request('session.abort', { sessionId: this.rtSession?.id }).catch((err: Error) => this.opts.log(`session.abort: ${err.message}`));
+    const sessionId = this.rtSession?.id;
+    if (this.rtSent && sessionId) {
+      this.opts.log('Stopping the turn: ending its commands, then asking the runtime to abort it.');
+      const turn = this.turns;
+      let sent = false;
+      const abort = () => {
+        this.clock.clearTimeout(limit);
+        // A turn that ended meanwhile is not aborted: the next one could be.
+        if (sent || this.proc !== proc || !this.busy || this.turns !== turn) {
+          return;
+        }
+        sent = true;
+        proc.rt.request('session.abort', { sessionId }).catch((err: Error) => this.opts.log(`session.abort: ${err.message}`));
+        this.killUnlessEnded(proc);
+      };
+      const limit = this.clock.setTimeout(abort, TREES_STOP_MS);
+      if (!this.taken && !this.background.some((t) => t.kind === 'command' && !t.detached)) {
+        abort();
+        return;
+      }
+      this.endCommands(proc, sessionId, (t) => !t.detached)
+        .catch((err: Error) => this.opts.log(`Background tasks: ${err.message}`))
+        .then(abort);
     } else {
       // Nothing sent yet: runtimeTurn sees `stopping` once the request it waits on (resume, create, switchTo) answers,
       // and ends the turn there. One that never answers is what the kill below is for.
       this.opts.log('Stopping the turn before its message was sent.');
       this.stopAsking?.();
+      this.killUnlessEnded(proc);
     }
+  }
+
+  /** Kills the runtime when the turn that is being stopped has not ended ABORT_WAIT_MS from now. */
+  private killUnlessEnded(proc: RuntimeProc): void {
     this.abortTimer = this.clock.setTimeout(() => {
       if (this.proc === proc && this.busy && this.stopping) {
         this.opts.log('The turn did not end after the abort; killing the runtime.');
@@ -2852,8 +2938,10 @@ export class CopilotChat implements SessionChat {
   }
 
   /**
-   * Shuts the runtime down: the session detached (Copilot CLI writes its session.shutdown) and the runtime asked to
-   * exit, then killed if it has not RUNTIME_CLOSE_MS later.
+   * Shuts the runtime down: what it has running in the background stopped, since a detached command would go on with
+   * nothing left that knows of it; then the session detached (Copilot CLI writes its session.shutdown) and the runtime
+   * asked to exit, then killed if it has not RUNTIME_CLOSE_MS later. The first step has a limit of its own (tasksStopMs),
+   * so that the others are the same when it gets no answer.
    */
   private closeRuntime(proc: RuntimeProc): void {
     if (proc.closing || proc.exited) {
@@ -2863,6 +2951,33 @@ export class CopilotChat implements SessionChat {
     this.waitFor(proc);
     const sessionId = this.rtSession?.id;
     this.opts.log('Closing the runtime.');
+    if (!sessionId) {
+      this.shutDown(proc);
+      return;
+    }
+    let done = false;
+    const next = (why?: string) => {
+      if (!done) {
+        done = true;
+        this.clock.clearTimeout(timer);
+        if (why) {
+          this.opts.log(`Stopping what runs in the background: ${why}`);
+        }
+        this.shutDown(proc, sessionId);
+      }
+    };
+    const timer = this.clock.setTimeout(() => next(`not done within ${this.tasksStopMs} ms`), this.tasksStopMs);
+    this.stopTasks(proc, sessionId).then(
+      () => next(),
+      (err: Error) => next(err.message),
+    );
+  }
+
+  /** closeRuntime's last steps. */
+  private shutDown(proc: RuntimeProc, sessionId?: string): void {
+    if (proc.exited) {
+      return;
+    }
     void (sessionId ? proc.rt.request('session.detach', { sessionId }) : Promise.resolve())
       .catch(() => undefined)
       .then(() => {
@@ -2883,6 +2998,7 @@ export class CopilotChat implements SessionChat {
   /** Kills the runtime's process tree; an exit not heard KILL_WAIT_MS later is taken as heard. */
   private killRuntime(proc: RuntimeProc): void {
     this.waitFor(proc);
+    proc.killed = true;
     try {
       proc.rt.child.kill();
     } catch {
@@ -2906,12 +3022,20 @@ export class CopilotChat implements SessionChat {
     this.opts.log(`Runtime exited: ${why}`);
     this.stopAsking?.();
     this.answerWaiting({ kind: 'user-not-available' }, 'GitHub Copilot CLI exited before it was answered.');
+    // A kill on Windows takes every process Copilot CLI started, the detached ones too.
+    const left = proc.closing || (proc.killed && process.platform === 'win32') ? [] : this.background;
+    this.background = [];
+    const stopped = this.busy && this.stopping;
+    if (!stopped && (this.busy || left.length)) {
+      const tail = this.tail.length ? ` ${this.tail.join(' ')}` : '';
+      this.live.notice(`GitHub Copilot CLI ${code === null ? `stopped (${signal ?? 'killed'})` : `exited with code ${code}`}.${tail}`, 'error');
+    }
+    // Stop says itself that the others end.
+    const told = leftRunningText(stopped ? left.filter((t) => t.detached) : left);
+    if (told) {
+      this.live.notice(told, 'info');
+    }
     if (this.busy) {
-      const stopped = this.stopping;
-      if (!stopped) {
-        const tail = this.tail.length ? ` ${this.tail.join(' ')}` : '';
-        this.live.notice(`GitHub Copilot CLI ${code === null ? `stopped (${signal ?? 'killed'})` : `exited with code ${code}`}.${tail}`, 'error');
-      }
       this.finishRuntimeTurn(!stopped, stopped);
     } else {
       this.opts.onChange();
