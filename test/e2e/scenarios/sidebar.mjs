@@ -82,7 +82,7 @@ function claudeLog(id, cwd, branch, steps, extra = []) {
         type: 'assistant',
         message: {
           model: 'claude-sonnet-4-5',
-          id: `msg_${id.slice(-4)}_${i}`,
+          id: `msg_sidebar_${id.slice(-4)}_${i}`,
           type: 'message',
           role: 'assistant',
           content: step.assistant,

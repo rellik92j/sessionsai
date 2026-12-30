@@ -127,7 +127,7 @@ function seed(s) {
         type: 'assistant',
         message: {
           model: turn.model,
-          id: `msg_${session.id.slice(-4)}_${i}`,
+          id: `msg_overview_${session.id.slice(-4)}_${i}`,
           type: 'message',
           role: 'assistant',
           content: [{ type: 'text', text: `Done with step ${i + 1}.` }],
