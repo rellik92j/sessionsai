@@ -2,14 +2,13 @@
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
-const { VaultService } = require(path.join(__dirname, '..', '..', 'vendor', 'vault', 'host.cjs'));
+const { BriefVaultService } = require('./briefVault');
 
 /** Starts git history in the vault at `root`, as todo-vault itself does, with what is there now as the first commit. */
 async function turnOnHistory(root) {
-  const svc = new VaultService({ log: () => undefined });
+  const svc = new BriefVaultService({ log: () => undefined });
   try {
     await svc.open(root);
-    await svc.stopWatching();
     const { outcome } = await svc.turnOnHistory({ identity: { name: 'Synthetic Person', email: 'synthetic@example.com' } });
     if (outcome !== 'done') {
       throw new Error(`history was not turned on: ${outcome}`);

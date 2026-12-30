@@ -6,6 +6,7 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+require('./helpers/gitAnswers');
 const { fieldLabel, historyBehind, historyLimit, historyRow, readItemHistory, shorten } = require('../out/vaultHistory');
 const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
 const { makeBigVault } = require('./helpers/bigVault');
@@ -156,13 +157,21 @@ async function openHost(root) {
 
 /** A vault with SA-1 and SA-2, with git history unless `git` is false. */
 async function makeVault({ git = true } = {}) {
-  const root = await makeBigVault([{ summary: 'First', status: 'todo' }, { summary: 'Second', status: 'todo' }]);
+  first[git] ??= (async () => {
+    const root = await makeBigVault([{ summary: 'First', status: 'todo' }, { summary: 'Second', status: 'todo' }]);
+    temps.push(root);
+    if (git) {
+      await turnOnHistory(root);
+    }
+    return root;
+  })();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-big-vault-'));
   temps.push(root);
-  if (git) {
-    await turnOnHistory(root);
-  }
+  fs.cpSync(await first[git], root, { recursive: true });
   return root;
 }
+/** The two kinds of vault, each made once and then copied: turning on history starts Git over ten times. */
+const first = {};
 
 /** The same vault in a folder of a larger repository, committed there. Returns the vault's folder. */
 async function makeNestedVault() {
