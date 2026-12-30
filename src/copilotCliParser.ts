@@ -2,6 +2,7 @@
 // (~/.copilot/session-state/<id>/events.jsonl, with workspace.yaml beside it).
 // No VS Code imports here so it can be unit-tested with plain Node.
 
+import * as path from 'path';
 import {
   LoggedImage,
   SessionInfo,
@@ -24,6 +25,7 @@ import {
   PR_URL,
   copilotCallSucceeded,
   fileAccess,
+  fileKey,
   filePathOf,
   isCommitCommand,
   isPrCreateCommand,
@@ -251,8 +253,42 @@ function parseArgs(args: unknown): unknown {
   return args ?? {};
 }
 
-function toolUse(id: unknown, name: unknown, args: unknown): ToolUsePart {
+/** `file` in the session's folder `cwd`, by the rules of the system the log was written on, not of this one. */
+function inFolder(file: string, cwd: string | undefined): string {
+  const absolute = path.win32.isAbsolute(file) || path.posix.isAbsolute(file);
+  return absolute || !cwd ? file : (/^[A-Za-z]:|\\/.test(cwd) ? path.win32 : path.posix).join(cwd, file);
+}
+
+/**
+ * The files a patch changed: those it names, and those its result's `fileEdits: [{ path, kind }]` lists. A patch names
+ * them from the session's folder and `fileEdits` in full, so one that both have is taken from `fileEdits` (found by the
+ * end of its path when the log doesn't say the folder). Both are used, since some successful patches have no
+ * `fileEdits`, and which of a move's two files it lists is unverified.
+ */
+function withFileEdits(named: readonly string[], fileEdits: unknown, cwd: string | undefined): string[] {
+  const edited: string[] = (Array.isArray(fileEdits) ? fileEdits : []).map((e) => (typeof e?.path === 'string' ? e.path.trim() : '')).filter(Boolean);
+  const files = new Map<string, string>();
+  for (const file of named) {
+    const full = inFolder(file, cwd);
+    const end = `/${fileKey(file).replace(/^\.\//, '')}`;
+    const same =
+      edited.find((e) => fileKey(e) === fileKey(full)) ??
+      (cwd ? undefined : edited.filter((e) => fileKey(e).endsWith(end)).sort((a, b) => a.length - b.length)[0]);
+    files.set(fileKey(same ?? full), same ?? full);
+  }
+  for (const file of edited) {
+    if (!files.has(fileKey(file))) {
+      files.set(fileKey(file), file);
+    }
+  }
+  return [...files.values()];
+}
+
+function toolUse(id: unknown, name: unknown, args: unknown, cwd: string | undefined): ToolUsePart {
   const input = parseArgs(args) as any;
+  const access = fileAccess(String(name ?? ''), input);
+  // A custom tool such as `apply_patch` takes the patch itself as a string argument.
+  const patched = access && access !== 'read' && !filePathOf(input) && typeof input?.arguments === 'string' ? patchFiles(input.arguments) : [];
   return {
     kind: 'tool_use',
     id: typeof id === 'string' ? id : undefined,
@@ -260,6 +296,7 @@ function toolUse(id: unknown, name: unknown, args: unknown): ToolUsePart {
     hint: toolHint(input),
     input: truncate(JSON.stringify(input, null, 2)),
     args: shortArgs(input),
+    ...(patched.length ? { files: withFileEdits(patched, undefined, cwd) } : {}),
     diff:
       typeof input?.old_str === 'string' && typeof input?.new_str === 'string'
         ? { before: truncate(input.old_str), after: truncate(input.new_str) }
@@ -928,6 +965,8 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
   const agentMessages: { part: TranscriptPart & { kind: 'text' }; sender: string | undefined }[] = [];
   // The latest prompt, while nothing has answered it yet: a skill the user invokes is loaded before the model runs.
   let openPrompt: TranscriptEntry | undefined;
+  // The session's folder, which a patch names its files from. A resume can move it.
+  let cwd: string | undefined;
   // A user-invoked skill logged before its prompt, kept for the next one.
   let pendingSkill: { name: string; spellings: string[] } | undefined;
   // Every name a `skill` call may give for a prompt's typed skill, lowercased (copilotSkillSpellings).
@@ -1189,6 +1228,10 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
       continue;
     }
     switch (r.type) {
+      case 'session.start':
+      case 'session.resume':
+        cwd = str(d.context?.cwd) ?? cwd;
+        break;
       case 'session.binary_asset': {
         // The bytes of an image attachment (SA-341): only where they are is kept, and read when shown.
         const mime = typeof d.mimeType === 'string' ? d.mimeType.trim().toLowerCase() : '';
@@ -1254,7 +1297,7 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
           if (!req || typeof req !== 'object') {
             continue;
           }
-          const part = toolUse(req.toolCallId, req.name, req.arguments);
+          const part = toolUse(req.toolCallId, req.name, req.arguments, cwd);
           if (part.id) {
             toolUses.set(part.id, part);
           }
@@ -1270,7 +1313,7 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
         if (typeof d.toolCallId === 'string' && toolUses.has(d.toolCallId)) {
           break;
         }
-        const part = toolUse(d.toolCallId, d.toolName, d.arguments);
+        const part = toolUse(d.toolCallId, d.toolName, d.arguments, cwd);
         if (part.id) {
           toolUses.set(part.id, part);
         }
@@ -1291,6 +1334,13 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
         };
         if (call) {
           call.result = result;
+          // Only where the arguments name no file: an `edit` or `create` lists again the one it was given.
+          if (!isError && Array.isArray(d.fileEdits) && !filePathOf(call.args)) {
+            const files = withFileEdits(call.files ?? [], d.fileEdits, cwd);
+            if (files.length) {
+              call.files = files;
+            }
+          }
           if (skillCallLoaded(call)) {
             skillCalls.push(call);
           }

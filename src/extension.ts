@@ -28,6 +28,7 @@ import {
   unsafeShellPath,
 } from './copilotChat';
 import { chatReplyingRenameMessage, chatStepBeforeRename, copilotSessionDir, CopilotSessionOpenError, renameCopilotSession } from './copilotRename';
+import { readCopilotTodos } from './copilotTodos';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
 import { copiedFolder, launchFolder, unsafeInCopiedFolder } from './launchFolder';
@@ -1895,7 +1896,7 @@ export function activate(context: vscode.ExtensionContext): void {
       vscode.window.showErrorMessage(`Could not read session log: ${(err as Error).message}`);
       return false;
     }
-    const facts = isClaude(session) ? collectHandoffFacts(log) : collectTranscriptFacts(parseTranscriptFor(session, log), cwd || undefined);
+    const facts = isClaude(session) ? collectHandoffFacts(log) : collectTranscriptFacts(parseTranscriptFor(session, log), cwd || undefined, sourceOf(session) === 'copilot-cli' ? readCopilotTodos(session.filePath) : undefined);
     // A handoff saved to a scratchpad may since have been cleaned up.
     facts.handoffNotes = facts.handoffNotes?.filter((n) => /^https?:/.test(n) || statSync(n, { throwIfNoEntry: false })?.isFile());
     // The Claude Code chat, and Chat here, are the same assistant as its CLI, so they get the same handoff.

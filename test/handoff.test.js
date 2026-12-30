@@ -367,7 +367,7 @@ test('handoff notes: Copilot CLI and VS Code Chat transcripts', () => {
     {
       role: 'assistant',
       parts: [
-        { kind: 'tool_use', name: 'create', input: JSON.stringify({ path: 'docs/handoff.md' }) },
+        { kind: 'tool_use', name: 'create', input: '{}', args: { path: 'docs/handoff.md' } },
         { kind: 'tool_use', name: 'bash', input: JSON.stringify({ command: 'cp docs/handoff.md ~/Desktop/' }) },
         { kind: 'text', text: 'Done.' },
       ],

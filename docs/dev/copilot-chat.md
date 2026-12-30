@@ -403,6 +403,10 @@ reads context and cache for Claude Code sessions only), and the 1M model pick (`
   itself as a string argument, so its files come from the `*** Add File:` / `*** Update File:` / `*** Delete File:` /
   `*** Move to:` lines (`patchFiles`). A `tool.execution_complete` that changed files lists them in
   `fileEdits: [{ path, kind }]`, which is added too. As in Claude Code, a request counts whether or not it succeeded.
+  Session details and the handoff read the parsed transcript instead, through one rule (`changedFilesOf` in
+  `src/tools.ts`): not a failed or declined call, and each file once. `apply_patch` names its files from the session's
+  folder, `fileEdits` in full, and a successful patch can have no `fileEdits` (1.0.93), so `parseCopilotTranscript`
+  joins the two in `files` on the call. Which of a moved file's two paths `fileEdits` lists was not seen; both are kept.
 - **Commits.** A shell call (`bash`, `powershell`) whose `command` runs `git commit`, counted when its
   `tool.execution_complete` has no `success: false` and no `error`.
 - **Pull request.** A shell call running `gh pr create` that succeeded: the first `github.com/<owner>/<repo>/pull/<n>`
@@ -1678,13 +1682,13 @@ on `gpt-6-luna` cost well under one.
 | Continue in terminal between turns, and during a reply with Stop It Now | Luna | Worked. |
 | Back to chat here | Luna | The first message, if sent within 10 s, asks if the session is open elsewhere (SA-693). During a reply, the reply is lost (SA-694). |
 | Continue in New Session from a Claude Code session (synthetic) into Copilot CLI | Luna | Worked, with a typed model and Low. |
-| Continue from a Copilot CLI session to Claude Code, in a terminal and in Chat here | stand-in `claude` | The handoff arrives, but leaves out files changed with `apply_patch` (SA-692). |
+| Continue from a Copilot CLI session to Claude Code, in a terminal and in Chat here | stand-in `claude` | The handoff arrives, but left out files changed with `apply_patch` (fixed since, SA-692). |
 | Send into the same session in a terminal | Luna | Worked. The chat is ended first, after asking. |
 | Send with a model and effort, same session | `gpt-5.6-luna` at Low | Worked. |
 | Send to a new session with a handoff | Default (`gpt-6.1-sol`) | Started and read the handoff. The window was closed before it answered. |
 | Rename with an idle chat | Luna | Worked, and the next message kept the name. |
 | Close the tab during a reply | Luna | The reply finished in the log. |
-| Sidebar, search, Session details | all | `file:`, `skill:`, text and `source:` found the sessions. Files changed leaves out `apply_patch` files (SA-692), and those rows name no file (SA-697). |
+| Sidebar, search, Session details | all | `file:`, `skill:`, text and `source:` found the sessions. Files changed left out `apply_patch` files (fixed since, SA-692), and those rows name no file (SA-697). |
 | Cost and tokens | all | Session details and the Overview matched Copilot's log. |
 
 **Why skills didn't load.** The chat opened its sessions without `enableConfigDiscovery`, which the SDK's types give as
