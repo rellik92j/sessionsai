@@ -1002,6 +1002,7 @@
     "compile": "tsc -p . && tsc -p src/webview",
     "watch": "tsc -watch -p .",
     "test": "npm run compile && npm run bundle && node --require ./test/helpers/fileLimit.cjs --test --test-timeout=180000 test/*.test.js",
+    "test:real-logs": "tsc -p . && node test/realData.test.js --real-logs",
     "coverage": "npm run compile && npm run bundle && mcr -c scripts/coverage.config.js node --require ./test/helpers/fileLimit.cjs --test --test-timeout=180000 test/*.test.js",
     "test:e2e": "npm run bundle && node test/e2e/run.mjs",
     "screenshots": "npm run bundle && node scripts/screenshots.mjs",

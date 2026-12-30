@@ -6,7 +6,8 @@ This page is for working on SessionsAI itself. To use it, see the [README](READM
 
 ```sh
 npm install
-npm test          # compile, bundle and run unit tests (plus a smoke test against your real ~/.claude/projects)
+npm test          # compile, bundle and run unit tests
+npm run test:real-logs  # smoke test over your own Claude Code logs, for a parser change and before a release (see Tests)
 npm run test:e2e  # drive the chat in a real VS Code window (local only; see docs/dev/e2e.md)
 npm run screenshots  # retake the README and guide screenshots over sample sessions (see docs/dev/screenshots.md)
 npm run package   # build releases/sessionsai-<version>.vsix
@@ -89,7 +90,7 @@ When an update is applied with **Restart Extensions** and the window is not relo
 - Starting Git is the slowest thing the agent vault's tests do: the bundled core asks Git two or three things each time a vault is opened, read or written. A test on a vault with no history requires `test/helpers/gitAnswers.js` before anything that loads the core, so that Git is asked each of those once. Use `test/helpers/briefVault.js` for a service that only makes, changes or reads a vault and closes it again, and copy a repository made once rather than making one for each test. `scripts/measure-test-starts.cjs` counts what a test file starts.
 - `test/descriptionEditor.test.js` runs the bundled description editor with no window. Typing, clicks and pasting need a page, so the `vault-item-description-*` end-to-end scenarios cover those.
 - `test/thirdPartyNotices.test.js` fails when a package in a bundle is missing from `THIRD-PARTY-NOTICES.txt`, or the file is out of date. After adding or updating a dependency, run `npm run notices` and commit the file.
-- `test/realData.test.js` is a smoke test against your real `~/.claude/projects`. It skips itself when that folder does not exist, as in CI.
+- `test/realData.test.js` is a smoke test against your real `~/.claude/projects`. It reads every log there, which takes minutes, so `npm test` and CI skip it. Run it with `npm run test:real-logs` when you change a parser (`src/sessionParser.ts` or what it uses) or how `src/sessionStore.ts` finds and reads logs, and before a release. It only reads, and prints counts and times, never a title, folder, session id or text from a log, also when it fails. It doesn't read Copilot CLI or VS Code Chat logs. `test/realDataOutput.test.js` checks what it prints, over a made-up session.
 - `test/checkPackage.test.js` and `test/syncPrices.test.js` cover the scripts of the same names.
 
 ### Coverage

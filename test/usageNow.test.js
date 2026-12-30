@@ -6,6 +6,13 @@ const path = require('node:path');
 
 const load = () => import('../scripts/usage-now.mjs');
 
+/** A temp folder that is removed when the test ends, also when it fails. */
+function tempFolder(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  return dir;
+}
+
 // A synthetic get_usage `response`; the figures are made up.
 const reply = (extra = {}) => ({
   subscription_type: 'plan',
@@ -211,9 +218,9 @@ test('usage-now: Unix seconds are a reset time only in limits[]', async () => {
   assert.equal(earliestReset(r, NOW), Date.parse(FABLE_RESET));
 });
 
-test('usage-now: the cache refetches once a per-model limit has reset', async () => {
+test('usage-now: the cache refetches once a per-model limit has reset', async (t) => {
   const { lineWithCache, earliestReset, usageLine } = await load();
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-')), 'cache.json');
+  const file = path.join(tempFolder(t), 'cache.json');
   // The model's reset comes first, a minute away.
   const resetsAt = NOW + 60_000;
   const r = fableReply({ resets_at: new Date(resetsAt).toISOString() });
@@ -227,9 +234,9 @@ test('usage-now: the cache refetches once a per-model limit has reset', async ()
   assert.equal(calls, 2);
 });
 
-test('usage-now: an error reply is the unavailable line, never 0%, and a failure is cached briefly', async () => {
+test('usage-now: an error reply is the unavailable line, never 0%, and a failure is cached briefly', async (t) => {
   const { lineWithCache, unavailableLine, FAILURE_CACHE_MS } = await load();
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-')), 'cache.json');
+  const file = path.join(tempFolder(t), 'cache.json');
   let calls = 0;
   const check = async () => (calls++, { error: 'Claude Code could not report usage:\n  boom' });
   const first = await lineWithCache({ file, now: 1000, check });
@@ -242,9 +249,9 @@ test('usage-now: an error reply is the unavailable line, never 0%, and a failure
   assert.equal(calls, 2);
 });
 
-test('usage-now: a good line is cached for 5 minutes, then checked again', async () => {
+test('usage-now: a good line is cached for 5 minutes, then checked again', async (t) => {
   const { lineWithCache, CACHE_MS } = await load();
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-')), 'cache.json');
+  const file = path.join(tempFolder(t), 'cache.json');
   let calls = 0;
   const check = async () => `Plan usage: 5-hour ${++calls}%`;
   assert.equal(await lineWithCache({ file, now: 5000, check }), 'Plan usage: 5-hour 1%');
@@ -253,9 +260,9 @@ test('usage-now: a good line is cached for 5 minutes, then checked again', async
   assert.equal(await lineWithCache({ file, now: 5000 + CACHE_MS, check }), 'Plan usage: 5-hour 2%');
 });
 
-test('usage-now: a cached line is dropped once its window has reset, and kept while it has not', async () => {
+test('usage-now: a cached line is dropped once its window has reset, and kept while it has not', async (t) => {
   const { lineWithCache, earliestReset, CACHE_MS } = await load();
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-')), 'cache.json');
+  const file = path.join(tempFolder(t), 'cache.json');
   let calls = 0;
   const resetsAt = 5000 + 60_000;
   const check = async () => ({ line: `Plan usage: 5-hour ${++calls}%`, resetsAt });
@@ -271,9 +278,9 @@ test('usage-now: a cached line is dropped once its window has reset, and kept wh
   assert.equal(earliestReset({}, NOW), undefined);
 });
 
-test('usage-now: a missing, garbled or future-dated cache file is no cache', async () => {
+test('usage-now: a missing, garbled or future-dated cache file is no cache', async (t) => {
   const { readCache } = await load();
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-'));
+  const dir = tempFolder(t);
   assert.equal(readCache(path.join(dir, 'none.json'), 1), undefined);
   fs.writeFileSync(path.join(dir, 'bad.json'), '{not json');
   assert.equal(readCache(path.join(dir, 'bad.json'), 1), undefined);
@@ -281,9 +288,9 @@ test('usage-now: a missing, garbled or future-dated cache file is no cache', asy
   assert.equal(readCache(path.join(dir, 'future.json'), 1), undefined);
 });
 
-test('usage-now: runCheck against a stand-in process answers, errors, and cleans up its folder', async () => {
+test('usage-now: runCheck against a stand-in process answers, errors, and cleans up its folder', async (t) => {
   const { runCheck } = await load();
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-'));
+  const dir = tempFolder(t);
   const stub = path.join(dir, 'stub.js');
   // Echoes the cwd it ran in, then answers get_usage the way the stand-in says (argv[2]).
   fs.writeFileSync(
@@ -346,10 +353,10 @@ test('usage-now: hookOutput is one line of hook JSON carrying the line as additi
   assert.equal(failed.hookSpecificOutput.additionalContext, 'Plan usage: unavailable (no answer within 30s)');
 });
 
-test('usage-now: the script exits 0 with hook JSON for --hook, and the plain line without it, when the check fails', async () => {
+test('usage-now: the script exits 0 with hook JSON for --hook, and the plain line without it, when the check fails', async (t) => {
   const { spawnSync } = require('node:child_process');
   // Its own temp folder, so the real cache file is neither read nor written, and a claude that does not exist.
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-'));
+  const tmp = tempFolder(t);
   const script = path.join(__dirname, '..', 'scripts', 'usage-now.mjs');
   const env = { ...process.env, TMP: tmp, TEMP: tmp, TMPDIR: tmp, CLAUDE_BIN: path.join(tmp, 'no-such-claude-binary') };
   const run = (...args) => spawnSync(process.execPath, [script, ...args], { env, encoding: 'utf8', timeout: 20_000 });
@@ -375,12 +382,12 @@ test('usage-now: the script exits 0 with hook JSON for --hook, and the plain lin
   assert.match(typo.stderr, /--hook needs one of/);
 });
 
-test('usage-now: the script survives an out-of-range reset and an error while building the line, and leaves no folder', async () => {
+test('usage-now: the script survives an out-of-range reset and an error while building the line, and leaves no folder', async (t) => {
   const { spawnSync } = require('node:child_process');
   const script = path.join(__dirname, '..', 'scripts', 'usage-now.mjs');
   // Runs the script as a hook against a stand-in `claude` that answers get_usage with `rateLimits`.
   const run = (rateLimits, env = {}) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-'));
+    const dir = tempFolder(t);
     const tmp = path.join(dir, 'tmp');
     fs.mkdirSync(tmp);
     const stub = path.join(dir, 'stub.js');
@@ -412,7 +419,7 @@ test('usage-now: the script survives an out-of-range reset and an error while bu
   assert.equal(run({ five_hour: { utilization: 47, resets_at: 8700000000000 } }), 'Plan usage: 5-hour 47%');
 
   // Any error while the line is built: here, a date formatter that throws.
-  const breakDates = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-')), 'break-dates.cjs');
+  const breakDates = path.join(tempFolder(t), 'break-dates.cjs');
   fs.writeFileSync(breakDates, "Intl.DateTimeFormat = function () { throw new Error('boom'); };");
   const line = run({ five_hour: { utilization: 47, resets_at: '2099-01-01T00:00:00Z' } }, { NODE_OPTIONS: `--require "${breakDates.replace(/\\/g, '/')}"` });
   assert.equal(line, 'Plan usage: unavailable (could not read the usage reply: boom)');
