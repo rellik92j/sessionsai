@@ -36,6 +36,7 @@
 //                  slow reply
 //   "run a command"  --headless only (SA-390): asks to run COMMAND (nothing is run); then the slow reply
 //   anything else  a slow reply: REPLY_LINES lines, one every LINE_MS
+//   "quick reply" as well makes the slow reply of any script send a line every QUICK_LINE_MS (SA-799)
 //
 // A permission request the --headless runtime sends is noted as `permission-asked`, and its answer on the `tool` note.
 // A `reject` with feedback is told as the user's and the turn goes on; one without ends the turn, as Copilot CLI
@@ -51,6 +52,9 @@ import { randomUUID } from 'node:crypto';
 
 const REPLY_LINES = 12;
 const LINE_MS = 450;
+const QUICK_LINE_MS = 25;
+/** The time between the lines of the reply to `text`. */
+const linePace = (text) => (/\bquick reply\b/i.test(text) ? QUICK_LINE_MS : LINE_MS);
 const HOLD_MS = 30_000;
 /** With "until released", the Chat here runtime's reply holds after this many lines until the scenario releases it. */
 const HELD_LINES = 2;
@@ -274,7 +278,7 @@ function emit(type, data, { ephemeral = false } = {}) {
   return id;
 }
 
-async function slowReply(turnId, interactionId, originatingMessageId) {
+async function slowReply(turnId, interactionId, originatingMessageId, pace) {
   const messageId = randomUUID();
   emit('assistant.message_start', { messageId, phase: 'final_answer' }, { ephemeral: true });
   const lines = Array.from({ length: REPLY_LINES }, (_, i) => (i === REPLY_LINES - 1 ? `Line ${i + 1} of the stand-in reply. Done.` : `Line ${i + 1} of the stand-in reply.`));
@@ -283,7 +287,7 @@ async function slowReply(turnId, interactionId, originatingMessageId) {
     const chunk = (text ? '\n\n' : '') + line;
     text += chunk;
     emit('assistant.message_delta', { messageId, deltaContent: chunk }, { ephemeral: true });
-    await sleep(LINE_MS);
+    await sleep(pace);
   }
   emit('assistant.message', { messageId, originatingMessageId, model: MODEL, providerId: 'copilot', content: text, toolRequests: [], interactionId, turnId, phase: 'final_answer' });
 }
@@ -419,7 +423,7 @@ process.stdin.on('end', async () => {
   if (/\btodos\b/i.test(input)) {
     await todosScript(emit, path.dirname(logFile), interactionId, sessionId);
   }
-  await slowReply('0', interactionId, messageId);
+  await slowReply('0', interactionId, messageId, linePace(input));
   emit('assistant.turn_end', { turnId: '0' });
   emit('assistant.idle', {}, { ephemeral: true });
   process.stdout.write(JSON.stringify({ type: 'result', timestamp: new Date().toISOString(), sessionId, exitCode: 0, usage: { premiumRequests: 1 } }) + '\n');
@@ -686,7 +690,7 @@ async function runtimeMain() {
       const chunk = (text ? '\n\n' : '') + (i === REPLY_LINES - 1 ? `Line ${i + 1} of the stand-in reply. Done.` : `Line ${i + 1} of the stand-in reply.`);
       text += chunk;
       event('assistant.message_delta', { messageId: replyId, deltaContent: chunk }, { ephemeral: true });
-      await pause(LINE_MS);
+      await pause(linePace(prompt));
       if (i === HELD_LINES - 1 && /\buntil released\b/i.test(prompt)) {
         await holdUntilReleased();
       }

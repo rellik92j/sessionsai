@@ -52,7 +52,8 @@
 //   a client-composed turn asking to pass a message on "with SendMessage" (SA-279): a SendMessage call that puts the
 //                 message in that agent's inbox, checked before every other script
 //   anything else a slow reply: REPLY_LINES lines, one every LINE_MS; with "slowly" in the message, one every
-//                 SLOW_LINE_MS, for a scenario with many steps to take while it runs
+//                 SLOW_LINE_MS, for a scenario with many steps to take while it runs; with "quick reply", one every
+//                 QUICK_LINE_MS, for a scenario that only waits for the turn to end (SA-799)
 //   "limits"      a slow reply that also sends a rate_limit_event (doc section 11) before its result: 42% of the
 //                 5-hour window in the first such turn, 86% in later ones, and 12% of the weekly window
 // A get_usage control request is answered with the figures the last rate_limit_event gave (none before one), as a
@@ -126,6 +127,8 @@ const REPLY_LINES = 12;
 const LINE_MS = 450;
 // A "slowly" slow reply's pace: about 18 s in all, so a scenario's steps under a loaded machine end well inside it.
 const SLOW_LINE_MS = 1500;
+// A "quick reply" slow reply's pace: about 0.3 s in all.
+const QUICK_LINE_MS = 25;
 // Under the extension's 3 s grace for a process whose stdin has closed, after which it kills the process.
 const LINGER_MS = 2500;
 const MODEL = process.env.SESSIONSAI_E2E_MODEL || 'claude-stand-in';
@@ -1090,11 +1093,11 @@ function interrupted(started, messageId, partial) {
   note('turn-end', { how: 'interrupted' });
 }
 
-async function slowReply(started, n, limits = false, slowly = false, held = false) {
+async function slowReply(started, n, limits = false, slowly = false, held = false, quick = false) {
   const messageId = `msg_e2e_${n}a`;
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   const lines = Array.from({ length: REPLY_LINES }, (_, i) => (i === REPLY_LINES - 1 ? `Line ${i + 1} of the stand-in reply. Done.` : `Line ${i + 1} of the stand-in reply.`));
-  const { text, cut } = await streamText(messageId, 0, lines, slowly ? SLOW_LINE_MS : LINE_MS, held ? HELD_LINES : 0);
+  const { text, cut } = await streamText(messageId, 0, lines, slowly ? SLOW_LINE_MS : quick ? QUICK_LINE_MS : LINE_MS, held ? HELD_LINES : 0);
   if (cut) {
     return interrupted(started, messageId, text);
   }
@@ -2415,7 +2418,7 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/\bbackground shells\b/i.test(text)) {
     await backgroundShellsReply(started, n, /\bbackground shells that report\b/i.test(text));
   } else {
-    await slowReply(started, n, /limits/i.test(text), /\bslowly\b/i.test(text), /\buntil released\b/i.test(text));
+    await slowReply(started, n, /limits/i.test(text), /\bslowly\b/i.test(text), /\buntil released\b/i.test(text), /\bquick reply\b/i.test(text));
   }
   turn = undefined;
 }

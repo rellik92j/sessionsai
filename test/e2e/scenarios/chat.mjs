@@ -294,7 +294,7 @@ async function planApproveInto(ctx, before, mode, label, name) {
     return (await f.isVisible(logged)) && /Plan approved/.test(await f.locator(logged).innerText());
   }, 10_000);
   // The next turn runs in the same process, which reports the mode in its init: the picker stays on it.
-  await send(await transcript(ctx), 'Say hello after the plan.');
+  await send(await transcript(ctx), 'Say hello after the plan, quick reply.');
   await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed' && events(ctx.s, ctx.id).filter((x) => x.i >= from && x.event === 'turn-end').length >= 2, 15_000);
   assert((await pickerMode(ctx)) === mode, `the picker left ${name} after the next turn: ${await pickerMode(ctx)}`);
   const starts = events(ctx.s, ctx.id).filter((e) => e.i >= from && e.event === 'start');
@@ -685,7 +685,7 @@ async function backToPlan(ctx) {
     'the message to be sent',
     async () => {
       try {
-        await send(await transcript(ctx), 'Show the usage limits.');
+        await send(await transcript(ctx), 'Show the usage limits, quick reply.');
         return true;
       } catch {
         return false;
@@ -2570,7 +2570,7 @@ const REWIND_SCENARIOS = [
       assert((await composerText(ctx)) === '/rewind', `the box holds "${await composerText(ctx)}", not /rewind`);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'start'), '/rewind started a chat process');
       // A message goes as usual and takes the notice away; then `/rewind` with the chat running is not sent either.
-      await send(await transcript(ctx), 'Hello after the refused rewind.');
+      await send(await transcript(ctx), 'Hello after the refused rewind, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
       await waitFor('the notice to go', async () => !(await notice()), 5_000);
       await send(await transcript(ctx), '/rewind to the start');
@@ -2589,8 +2589,8 @@ const REWIND_SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      const first = 'Remember the word apple.';
-      const second = 'Remember the word banana.';
+      const first = 'Remember the word apple, quick reply.';
+      const second = 'Remember the word banana, quick reply.';
       const turnEnds = () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
       for (const [k, text] of [first, second].entries()) {
         if (k === 0) {
@@ -2628,7 +2628,7 @@ const REWIND_SCENARIOS = [
       const promptText = (r) => (typeof r.message?.content === 'string' ? r.message.content : Array.isArray(r.message?.content) ? r.message.content.map((b) => b?.text ?? '').join('') : '');
       const cut = logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && promptText(r) === first);
       assert(cut, 'the cut prompt is not in the log');
-      const again = 'Remember the word cherry.';
+      const again = 'Remember the word cherry, quick reply.';
       await send(await transcript(ctx), again);
       const restart = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === again, 15_000);
       assert(JSON.stringify(restart.images) === JSON.stringify([{ mediaType: 'image/png', bytes: PNG_BYTES }]), `Claude got ${JSON.stringify(restart.images)}`);
@@ -2648,8 +2648,8 @@ const REWIND_SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      const first = 'Remember the word apple.';
-      const second = 'Remember the word banana.';
+      const first = 'Remember the word apple, quick reply.';
+      const second = 'Remember the word banana, quick reply.';
       const command = '/e2e-skill';
       const turnEnds = () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
       for (const [k, text] of [first, second, command].entries()) {
@@ -3072,7 +3072,7 @@ const TERMINAL_ROUND_TRIP_SCENARIOS = [
         await backInChat(ctx);
         assert(!events(ctx.s, ctx.id).some((e) => e.event === 'terminal-input'), 'something was typed into the terminal');
         // Chat here works again.
-        await send(await transcript(ctx), 'Hello after closing the terminal.');
+        await send(await transcript(ctx), 'Hello after closing the terminal, quick reply.');
         await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
       });
     },
@@ -3178,9 +3178,9 @@ const COPILOT_SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      await send(frame, 'Tell me twelve lines, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
-      await send(await transcript(ctx), 'And twelve more.');
+      await send(await transcript(ctx), 'And twelve more, quick reply.');
       await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
       // SA-395: both turns go to one long-lived runtime process, which resumed the session once, for the first.
       const [a, b] = starts(ctx);
@@ -3189,8 +3189,8 @@ const COPILOT_SCENARIOS = [
       // The stand-in says the folder is trusted, so both turns have what that turns on.
       assert([a, b].every((s) => repositoryOptions(s) === 'on'), `the turns ran with the options ${JSON.stringify([a.options, b.options])}`);
       const users = copilotUsers(ctx);
-      assert(JSON.stringify(users.slice(-2)) === JSON.stringify(['Tell me twelve lines.', 'And twelve more.']), `the session log has ${JSON.stringify(users)}`);
-      await waitFor('both prompts in the logged conversation', async () => (await logged(ctx, 'Tell me twelve lines.')) && (await logged(ctx, 'And twelve more.')), 15_000);
+      assert(JSON.stringify(users.slice(-2)) === JSON.stringify(['Tell me twelve lines, quick reply.', 'And twelve more, quick reply.']), `the session log has ${JSON.stringify(users)}`);
+      await waitFor('both prompts in the logged conversation', async () => (await logged(ctx, 'Tell me twelve lines, quick reply.')) && (await logged(ctx, 'And twelve more, quick reply.')), 15_000);
     },
   },
   {
@@ -3214,7 +3214,7 @@ const COPILOT_SCENARIOS = [
       assert(/^A new GitHub Copilot CLI session in /.test(empty), `the page says "${empty}"`);
       await new Promise((r) => setTimeout(r, 1_500));
       assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start'), 'copilot started before the first message');
-      const first = 'Start a new Copilot session.';
+      const first = 'Start a new Copilot session, quick reply.';
       await send(frame, first);
       const start = await waitFor('a copilot turn with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
       assert(start.newSession && !start.args.some((a) => a.startsWith('--resume')), `the first turn started with ${JSON.stringify(start.args)}`);
@@ -3226,13 +3226,13 @@ const COPILOT_SCENARIOS = [
       await sidebar(made);
       assert(repositoryOptions(start) === 'on', `in a trusted folder the turn ran with the options ${JSON.stringify(start.options)}`);
       // The second message goes on in the session the first one started, in the same runtime process (SA-395).
-      await send(await transcript(made), 'And a second message.');
+      await send(await transcript(made), 'And a second message, quick reply.');
       await waitFor('the second turn to end', () => events(ctx.s, made.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
       const turns = events(ctx.s, made.id).filter((e) => e.event === 'start');
       assert(turns.length === 2 && turns[1].session === made.id && turns[1].pid === turns[0].pid && !turns[1].newSession, `the turns started with ${JSON.stringify(turns)}`);
       const users = copilotUsers(made);
-      assert(JSON.stringify(users) === JSON.stringify([first, 'And a second message.']), `the new session's log has ${JSON.stringify(users)}`);
-      await waitFor('both prompts in the logged conversation', async () => (await logged(made, first)) && (await logged(made, 'And a second message.')), 15_000);
+      assert(JSON.stringify(users) === JSON.stringify([first, 'And a second message, quick reply.']), `the new session's log has ${JSON.stringify(users)}`);
+      await waitFor('both prompts in the logged conversation', async () => (await logged(made, first)) && (await logged(made, 'And a second message, quick reply.')), 15_000);
     },
   },
   {
@@ -3256,7 +3256,7 @@ const COPILOT_SCENARIOS = [
       await pickChatOption(await newCopilotSessionTab(ctx), 'model', 'e2e-model-two');
       await waitFor('the model chip to show the pick', async () => (await chatPicker(await newCopilotSessionTab(ctx), 'model')).value === 'e2e-model-two', 5_000);
       // "edit" makes the stand-in ask for a write, which Allow edits lets run (SA-395: the chat answers it by the mode).
-      const first = 'Start a Copilot session on a picked model and edit a file.';
+      const first = 'Start a Copilot session on a picked model and edit a file, quick reply.';
       await send(await newCopilotSessionTab(ctx), first);
       const start = await waitFor('a copilot turn with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
       assert(!start.args.some((a) => a.startsWith('--resume')), `started with ${JSON.stringify(start.args)}`);
@@ -3505,7 +3505,7 @@ const COPILOT_SCENARIOS = [
       await withFolderUntrusted(ctx, () =>
         withGroupOpen(ctx, NAME, async () => {
           await chatHere(await openTranscript(ctx));
-          await send(await transcript(ctx), 'Use /e2e-copilot-skill please');
+          await send(await transcript(ctx), 'Use /e2e-copilot-skill please, quick reply');
           const box = await trustDialog(ctx, NAME);
           assert(!starts(ctx).length, 'the message ran before the question was answered');
           await ctx.page.keyboard.press('Escape');
@@ -3514,7 +3514,7 @@ const COPILOT_SCENARIOS = [
           assert(repositoryOptions(starts(ctx)[0]) === 'off', `after Escape the turn ran with the options ${JSON.stringify(starts(ctx)[0].options)}`);
           assert(!events(ctx.s, ctx.id).some((e) => e.event === 'folder-trusted'), 'Escape trusted the folder');
 
-          await send(await transcript(ctx), 'Again /e2e-copilot-skill please');
+          await send(await transcript(ctx), 'Again /e2e-copilot-skill please, quick reply');
           const again = await trustDialog(ctx, NAME);
           await again.locator('.monaco-button', { hasText: 'Trust and Remember' }).first().click();
           await waitFor('the second turn to end', () => turnEnds(ctx) === 2, 30_000);
@@ -3531,12 +3531,12 @@ const COPILOT_SCENARIOS = [
           await waitFor('the menu to close', async () => !(await slashOpen(ctx)), 3_000);
           await click(ctx, '#chat-end');
           await chatHere(await transcript(ctx));
-          await send(await transcript(ctx), 'And once more.');
+          await send(await transcript(ctx), 'And once more, quick reply.');
           await waitFor('the third turn to end', () => turnEnds(ctx) === 3, 30_000);
           assert(starts(ctx)[2].pid !== starts(ctx)[1].pid && repositoryOptions(starts(ctx)[2]) === 'on', `the third turn: ${JSON.stringify(starts(ctx)[2])}`);
           assert(JSON.stringify(trustAnswers(ctx, since)) === '[null,"remember"]', `the answers: ${JSON.stringify(trustAnswers(ctx, since))}`);
           const users = copilotUsers(ctx).slice(-3);
-          assert(JSON.stringify(users) === JSON.stringify(['Use /e2e-copilot-skill please', 'Again /e2e-copilot-skill please', 'And once more.']), `the session log has ${JSON.stringify(users)}`);
+          assert(JSON.stringify(users) === JSON.stringify(['Use /e2e-copilot-skill please, quick reply', 'Again /e2e-copilot-skill please, quick reply', 'And once more, quick reply.']), `the session log has ${JSON.stringify(users)}`);
         }),
       );
     },
@@ -3556,7 +3556,7 @@ const COPILOT_SCENARIOS = [
       await withFolderUntrusted(ctx, () =>
         withGroupOpen(ctx, NAME, async () => {
           await chatHere(await openTranscript(ctx));
-          await send(await transcript(ctx), 'Use /e2e-copilot-skill and /e2e-copilot-notes please');
+          await send(await transcript(ctx), 'Use /e2e-copilot-skill and /e2e-copilot-notes please, quick reply');
           await strayKey(ctx, await trustDialog(ctx, NAME), "Don't Trust");
           await waitFor('the first turn to end', () => turnEnds(ctx) === 1, 30_000);
           assert(repositoryOptions(starts(ctx)[0]) === 'off', `the turn ran with the options ${JSON.stringify(starts(ctx)[0].options)}`);
@@ -3579,11 +3579,11 @@ const COPILOT_SCENARIOS = [
           // Neither the next message nor a runtime started later asks again.
           await ctx.page.keyboard.press('Control+A');
           await ctx.page.keyboard.press('Backspace');
-          await send(await transcript(ctx), 'And a second message.');
+          await send(await transcript(ctx), 'And a second message, quick reply.');
           await waitFor('the second turn to end', () => turnEnds(ctx) === 2, 30_000);
           await click(ctx, '#chat-end');
           await chatHere(await transcript(ctx));
-          await send(await transcript(ctx), 'And a third.');
+          await send(await transcript(ctx), 'And a third, quick reply.');
           await waitFor('the third turn to end', () => turnEnds(ctx) === 3, 30_000);
           assert(starts(ctx).every((s) => repositoryOptions(s) === 'off'), `the turns ran with the options ${JSON.stringify(starts(ctx).map((s) => s.options))}`);
           assert(JSON.stringify(trustAnswers(ctx, since)) === '["no"]', `the answers: ${JSON.stringify(trustAnswers(ctx, since))}`);
@@ -3695,7 +3695,7 @@ const COPILOT_SCENARIOS = [
       assert(!!(await frame.$('#chat-model')) && !!(await frame.$('#chat-effort')), 'a Copilot CLI tab has no model or no effort picker');
       // Allow edits: the call runs. SA-395: the runtime asks the chat, which answers by the mode.
       await pickChatOption(frame, 'mode', 'edits');
-      await send(frame, 'Make an edit.');
+      await send(frame, 'Make an edit, quick reply.');
       const first = await waitEvent(ctx.s, ctx.id, 'start');
       assert(first.runtime, `started with ${JSON.stringify(first)}`);
       const allowed = await waitEvent(ctx.s, ctx.id, 'tool');
@@ -3720,7 +3720,7 @@ const COPILOT_SCENARIOS = [
       const frame = await openTranscript(ctx);
       await chatHere(frame);
       assert((await chatPicker(frame, 'mode')).value === 'ask', 'Ask me is not the default');
-      const shown = await pickModeAndSendAtOnce(frame, 'edits', 'Make an edit.');
+      const shown = await pickModeAndSendAtOnce(frame, 'edits', 'Make an edit, quick reply.');
       assert(shown === 'edits', `right after the pick the chip showed ${shown}`);
       const tool = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 15_000);
       assert(tool.allowed === true, `the write was answered ${tool.answer}: the turn did not run in Allow edits`);
@@ -3737,7 +3737,7 @@ const COPILOT_SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Change notes, please.');
+      await send(frame, 'Change notes, please, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'permission-asked', undefined, 15_000);
       const name = `stand-in-notes-${ctx.id}.txt`;
       const card = '#chat-live .chat-permission.active';
@@ -3769,7 +3769,7 @@ const COPILOT_SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Run a command.');
+      await send(frame, 'Run a command, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'permission-asked', undefined, 15_000);
       const card = '#chat-live .chat-permission.active';
       await waitInTranscript(ctx, `${card} button[data-perm="session"]`, 'the card to offer Allow for this session');
@@ -3779,7 +3779,7 @@ const COPILOT_SCENARIOS = [
       const first = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 5_000);
       assert(first.allowed === true && first.answer === 'approve-once', `the command was answered ${JSON.stringify(first)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
-      await send(await transcript(ctx), 'Run a command again.');
+      await send(await transcript(ctx), 'Run a command again, quick reply.');
       await waitFor('the second command to be answered', () => toolNotes(ctx).length === 2, 15_000);
       assert(toolNotes(ctx)[1].allowed === true && !toolNotes(ctx)[1].interactive, `the second command: ${JSON.stringify(toolNotes(ctx)[1])}`);
       assert(!(await (await transcript(ctx)).$(card)), 'the second command got a card');
@@ -3795,7 +3795,7 @@ const COPILOT_SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Change notes, please.');
+      await send(frame, 'Change notes, please, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'permission-asked', undefined, 15_000);
       const card = '#chat-live .chat-permission.active';
       await waitInTranscript(ctx, `${card} button[data-deny-note="open"]`, 'the card to offer Deny with note');
@@ -4069,21 +4069,21 @@ const COPILOT_SCENARIOS = [
       assert(entries.every((e) => !e.disabled), `an entry cannot be picked: ${JSON.stringify(entries)}`);
       assert(events(ctx.s).some((e) => e.event === 'help'), 'help config was not read');
       // Nothing picked: the last model goes. SA-395: the resumed session is on it already, so the runtime is not told again.
-      await send(await transcript(ctx), 'Tell me twelve lines.');
+      await send(await transcript(ctx), 'Tell me twelve lines, quick reply.');
       const first = await waitEvent(ctx.s, ctx.id, 'start');
       assert(first.model === 'e2e-model-one' && !first.args.some((a) => a.startsWith('--model')), `started with ${JSON.stringify(first)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
       // Another model, with the chat in the tab: the next message runs on it.
       await pickChatOption(await transcript(ctx), 'model', 'e2e-model-two');
       await waitFor('the chip to show the pick', async () => (await chatPicker(await transcript(ctx), 'model')).value === 'e2e-model-two', 5_000);
-      await send(await transcript(ctx), 'And twelve more.');
+      await send(await transcript(ctx), 'And twelve more, quick reply.');
       await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
       assert(starts(ctx)[1].args.at(-1) === '--model=e2e-model-two', `started with ${JSON.stringify(starts(ctx)[1].args)}`);
       await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
       // Default: no --model at all.
       await pickChatOption(await transcript(ctx), 'model', '');
       await waitFor('the chip to show Default', async () => (await chatPicker(await transcript(ctx), 'model')).name === 'Model: Default', 5_000);
-      await send(await transcript(ctx), 'And twelve again.');
+      await send(await transcript(ctx), 'And twelve again, quick reply.');
       await waitFor('a third turn', () => starts(ctx).length === 3, 10_000);
       assert(!starts(ctx)[2].args.some((a) => a.startsWith('--model')), `Default started with ${JSON.stringify(starts(ctx)[2].args)}`);
       await waitFor('the third turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 3, 30_000);
@@ -4098,7 +4098,7 @@ const COPILOT_SCENARIOS = [
     source: COPILOT,
     prompt: 'E2E Copilot a refused model',
     async run(ctx) {
-      const text = 'Try the refused model.';
+      const text = 'Try the refused model, quick reply.';
       const frame = await openTranscript(ctx);
       await chatHere(frame);
       await waitFor(
@@ -4152,7 +4152,7 @@ const COPILOT_SCENARIOS = [
       assert(only.focused === 'auto', `the focus is on ${JSON.stringify(only.focused)}`);
       // Another model goes through: the account allows more than Auto, and the note goes.
       await pickChatOption(await transcript(ctx), 'model', 'e2e-model-one');
-      await send(await transcript(ctx), 'And on another model.');
+      await send(await transcript(ctx), 'And on another model, quick reply.');
       await waitFor('a third turn', () => starts(ctx).length === 3, 10_000);
       assert(starts(ctx)[2].args.includes('--model=e2e-model-one'), `started with ${JSON.stringify(starts(ctx)[2].args)}`);
       await waitFor('the third turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end' && e.how === 'completed').length === 2, 30_000);
@@ -4216,7 +4216,7 @@ const COPILOT_SCENARIOS = [
       await ctx.page.keyboard.press('Enter');
       await boxClosed();
       await chipOn('e2e-typed-model');
-      await send(await transcript(ctx), 'Tell me twelve lines.');
+      await send(await transcript(ctx), 'Tell me twelve lines, quick reply.');
       const first = await waitEvent(ctx.s, ctx.id, 'start');
       assert(first.args.at(-1) === '--model=e2e-typed-model', `started with ${JSON.stringify(first.args)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
@@ -4262,14 +4262,14 @@ const COPILOT_SCENARIOS = [
       await pickChatOption(await transcript(ctx), 'model', 'e2e-model-one');
       await pickChatOption(await transcript(ctx), 'effort', 'high');
       await waitFor('the chip to show High', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: High', 5_000);
-      await send(await transcript(ctx), 'Tell me twelve lines.');
+      await send(await transcript(ctx), 'Tell me twelve lines, quick reply.');
       const first = await waitEvent(ctx.s, ctx.id, 'start');
       assert(JSON.stringify(effortOf(first.args)) === '["--reasoning-effort=high"]', `started with ${JSON.stringify(first.args)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
       // Default: no --reasoning-effort at all.
       await pickChatOption(await transcript(ctx), 'effort', '');
       await waitFor('the chip to show Default', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Default', 5_000);
-      await send(await transcript(ctx), 'And twelve more.');
+      await send(await transcript(ctx), 'And twelve more, quick reply.');
       await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
       assert(effortOf(starts(ctx)[1].args).length === 0, `Default started with ${JSON.stringify(starts(ctx)[1].args)}`);
       await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
@@ -4283,7 +4283,7 @@ const COPILOT_SCENARIOS = [
       // Forced: Playwright counts an aria-disabled button as not enabled and would wait for it.
       await (await transcript(ctx)).click(chip, { force: true });
       assert(await (await transcript(ctx)).$eval('#chat-pick-menu', (m) => m.hidden), 'a greyed-out chip opened its list');
-      await send(await transcript(ctx), 'And twelve on Auto.');
+      await send(await transcript(ctx), 'And twelve on Auto, quick reply.');
       await waitFor('a third turn', () => starts(ctx).length === 3, 10_000);
       const third = starts(ctx)[2].args;
       assert(third.includes('--model=auto') && effortOf(third).length === 0, `Auto started with ${JSON.stringify(third)}`);
@@ -4301,7 +4301,7 @@ const COPILOT_SCENARIOS = [
       await waitFor('the chip to grey out for AUTO', async () => (await (await transcript(ctx)).$eval(chip, (b) => b.getAttribute('aria-disabled'))) === 'true', 5_000);
       const typed = await chatPicker(await transcript(ctx), 'effort');
       assert(/Auto picks its own effort level/.test(typed.title), `the chip for a typed AUTO: ${JSON.stringify(typed)}`);
-      await send(await transcript(ctx), 'And twelve on typed AUTO.');
+      await send(await transcript(ctx), 'And twelve on typed AUTO, quick reply.');
       await waitFor('a fourth turn', () => starts(ctx).length === 4, 10_000);
       assert(effortOf(starts(ctx)[3].args).length === 0, `typed AUTO started with ${JSON.stringify(starts(ctx)[3].args)}`);
       await waitFor('the fourth turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 4, 30_000);
@@ -4364,7 +4364,7 @@ const COPILOT_SCENARIOS = [
         await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
         await waitFor('the chat bar to show the last turn, with no process up', async () => /^Last turn \d/.test(await chatState(ctx)), 10_000);
         // The second message is a process of its own too, and no runtime is tried again.
-        await send(await transcript(ctx), 'And twelve more.');
+        await send(await transcript(ctx), 'And twelve more, quick reply.');
         await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
         const [a, b] = starts(ctx);
         assert(!b.runtime && b.pid !== a.pid && b.args[0] === `--resume=${ctx.id}`, `the second turn: ${JSON.stringify(b)}`);
@@ -4436,7 +4436,7 @@ const COPILOT_SCENARIOS = [
         const since = eventMark(ctx);
         const frame = await openTranscript(ctx);
         await chatHere(frame);
-        await send(frame, 'Say ok quickly.');
+        await send(frame, 'Say ok, quick reply.');
         const rt = await waitFor('the runtime to start', () => events(ctx.s).find((e) => e.i >= since && e.event === 'runtime-start'), 15_000);
         assert(rt.args[0] === '--additional-mcp-config' && /^@.*agent-vault-[0-9a-f]{12}\.json$/.test(rt.args[1] ?? ''), `the runtime started with ${JSON.stringify(rt.args)}`);
         assert(JSON.stringify(rt.args.slice(2)) === JSON.stringify(['--headless', '--no-auto-update', '--stdio']), `the runtime started with ${JSON.stringify(rt.args)}`);
@@ -4463,7 +4463,7 @@ const COPILOT_SCENARIOS = [
         withRuntimeProtocol(ctx, 5, async () => {
           const frame = await openTranscript(ctx);
           await chatHere(frame);
-          await send(frame, 'Say ok quickly.');
+          await send(frame, 'Say ok, quick reply.');
           const first = await waitEvent(ctx.s, ctx.id, 'start', (e) => !e.runtime, 15_000);
           assert(first.args[0] === '--additional-mcp-config' && first.args[1]?.startsWith('@') && first.args[2] === `--resume=${ctx.id}`, `the turn started with ${JSON.stringify(first.args)}`);
           assertVaultEntry(first.mcpConfig, dir, 'Copilot Chat here, a process per message');
@@ -4483,7 +4483,7 @@ const COPILOT_SCENARIOS = [
           const since = eventMark(ctx);
           const frame = await openTranscript(ctx);
           await chatHere(frame);
-          await send(frame, 'Say ok quickly.');
+          await send(frame, 'Say ok, quick reply.');
           const rt = await waitFor('the runtime to start', () => events(ctx.s).find((e) => e.i >= since && e.event === 'runtime-start'), 15_000);
           assert(!rt.args.includes('--additional-mcp-config') && !rt.mcpConfig, `the runtime got the server with the switch off: ${JSON.stringify(rt.args)}`);
           assert(rt.instructionsDirs === undefined, `the runtime was told of the vault's rules with the switch off: ${rt.instructionsDirs}`);
@@ -5690,7 +5690,7 @@ const SCENARIOS = [
       withAgentVault(ctx, async (dir) => {
         const frame = await openTranscript(ctx);
         await chatHere(frame);
-        await send(frame, 'Say ok quickly.');
+        await send(frame, 'Say ok, quick reply.');
         const start = await waitEvent(ctx.s, ctx.id, 'start');
         // Inline JSON, first on the line: `--mcp-config` is variadic.
         assert(start.args[0] === '--mcp-config' && start.args[1].trim().startsWith('{'), `the chat started with ${JSON.stringify(start.args.slice(0, 3))}`);
@@ -5714,7 +5714,7 @@ const SCENARIOS = [
         async () => {
           const frame = await openTranscript(ctx);
           await chatHere(frame);
-          await send(frame, 'Say ok quickly.');
+          await send(frame, 'Say ok, quick reply.');
           const start = await waitEvent(ctx.s, ctx.id, 'start');
           assert(!start.args.includes('--mcp-config') && !start.mcpConfig, `the chat got --mcp-config with the switch off: ${JSON.stringify(start.args.slice(0, 3))}`);
           await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
@@ -6813,7 +6813,7 @@ const SCENARIOS = [
         });
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Show the usage limits.');
+      await send(frame, 'Show the usage limits, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'rate-limit-event', undefined, 20_000);
       // The first turn's event: 42% of the 5-hour window (green), 12% of the weekly one, each with its reset time.
       await waitFor('the Plan usage line to show 42% of the 5-hour window', async () => (await shown(ctx)).five?.pct === '42%', 10_000);
@@ -6829,7 +6829,7 @@ const SCENARIOS = [
       assert(/\bok\b/.test((await shown(ctx)).strip.level), 'the top bar item is not green at 42%');
       // The next turn's event moves it to 86%: red, in both places.
       await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)), 20_000);
-      await send(await transcript(ctx), 'Show the usage limits again.');
+      await send(await transcript(ctx), 'Show the usage limits again, quick reply.');
       await waitFor('the 5-hour window to go to 86%', async () => (await shown(ctx)).five?.pct === '86%', 20_000);
       s = await shown(ctx);
       assert(s.five.level === 'high', `at 86% the 5-hour window is "${s.five.level}", not red`);
@@ -6989,7 +6989,7 @@ const SCENARIOS = [
         // A chat's own get_usage after its turn finds the API-billed login too.
         await openTranscript(ctx);
         await chatHereAgain(ctx);
-        await send(await transcript(ctx), 'Say something.');
+        await send(await transcript(ctx), 'Say something, quick reply.');
         await waitEvent(ctx.s, ctx.id, 'usage-asked', (e) => e.billing === 'api', 30_000);
         await waitFor('the line to show the API spend', async () => (await usageLine(ctx)).title === 'API spend', 10_000);
         assert((await usageLine(ctx)).kind === 'API key', 'the chat did not tell the API key from its initialize account');
@@ -7147,7 +7147,7 @@ const SCENARIOS = [
       try {
         // A chat's own get_usage after a `limits` turn: both blocks come with numbers, but off, with a disabled_reason.
         await chatHere(await openTranscript(ctx));
-        await send(await transcript(ctx), 'Show the usage limits.');
+        await send(await transcript(ctx), 'Show the usage limits, quick reply.');
         await waitEvent(ctx.s, ctx.id, 'usage-asked', (e) => e.billing === 'plan', 30_000);
         await waitFor('the windows to show', async () => !!(await planLine(ctx)).five, 10_000);
         // The line stays exactly as a plan's: the windows, the age and Check now, and nothing about extra usage, for a
@@ -9021,7 +9021,7 @@ const SCENARIOS = [
       await click(ctx, '#chat-end');
       await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
       await waitFor('the picker to show Accept edits as last used', async () => (await pickerMode(ctx)) === 'acceptEdits' && /\(last used\)/.test(await chatPickerText(await transcript(ctx), 'mode')), 10_000);
-      await send(await transcript(ctx), 'Say hello in the next chat.');
+      await send(await transcript(ctx), 'Say hello in the next chat, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed' && events(ctx.s, ctx.id).filter((x) => x.event === 'turn-end').length >= 3, 15_000);
       const starts = events(ctx.s, ctx.id).filter((e) => e.event === 'start');
       assert(starts.length === 2, `expected a second process, got ${starts.length} starts`);
@@ -9073,7 +9073,7 @@ const SCENARIOS = [
         const frame = await openTranscript(ctx);
         await chatHere(frame);
         await waitFor('the picker to start on Auto', async () => (await pickerMode(ctx)) === 'auto', 5_000);
-        await send(frame, 'Say hello in Auto.');
+        await send(frame, 'Say hello in Auto, quick reply.');
         const mode = await startedMode(ctx);
         assert(mode === 'auto', `the chat started with --permission-mode ${mode}, not auto`);
         await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
@@ -9139,7 +9139,7 @@ const SCENARIOS = [
       // A pick before sending wins over the session's level; the rest resume as shown.
       await pickChatOption(await transcript(ctx), 'effort', 'low');
       await waitFor('the effort picker to say Low', async () => (await pickerEffort(ctx)) === 'low', 5_000);
-      await send(await transcript(ctx), 'Say hello as before.');
+      await send(await transcript(ctx), 'Say hello as before, quick reply.');
       const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
       assert(argAfter(start.args, '--permission-mode') === 'auto', `started in ${argAfter(start.args, '--permission-mode')}, not auto`);
       assert(argAfter(start.args, '--model') === 'claude-haiku-5-5', `started on ${argAfter(start.args, '--model')}, not claude-haiku-5-5`);
@@ -9161,7 +9161,7 @@ const SCENARIOS = [
       const frame = await openTranscript(ctx);
       await chatHere(frame);
       assert((await pickerMode(ctx)) !== 'plan', 'the picker starts on Plan');
-      const shown = await pickModeAndSendAtOnce(frame, 'plan', 'Say hello in Plan.');
+      const shown = await pickModeAndSendAtOnce(frame, 'plan', 'Say hello in Plan, quick reply.');
       assert(shown === 'plan', `right after the pick the chip showed ${shown}`);
       const mode = await startedMode(ctx);
       assert(mode === 'plan', `the chat started with --permission-mode ${mode}, not plan`);
@@ -9261,7 +9261,7 @@ const SCENARIOS = [
         await ctx.page.locator(`.part.sidebar .action-label[aria-label^="${NEW_CHAT_TITLE}"]`).first().click();
         const frame = await newSessionTab(ctx);
         await waitFor('the new chat to start on Accept edits', async () => (await chatPicker(frame, 'mode')).value === 'acceptEdits', 5_000);
-        await send(frame, 'Start a session in the mode the menu picked.');
+        await send(frame, 'Start a session in the mode the menu picked, quick reply.');
         const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
         assert(argAfter(start.args, '--permission-mode') === 'acceptEdits', `started with --permission-mode ${argAfter(start.args, '--permission-mode')}, not acceptEdits`);
         await waitEvent(ctx.s, start.session, 'turn-end', (e) => e.how === 'completed', 30_000);
@@ -9719,7 +9719,7 @@ const SCENARIOS = [
       assert(await (await transcript(ctx)).$eval(button, (b) => b.textContent.trim() === 'Continue in new session'), 'the notice has no Continue in new session button');
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'start'), '/clear started a chat process');
       // A message goes as usual, and takes the notice away.
-      await send(await transcript(ctx), 'Hello after the refused clear.');
+      await send(await transcript(ctx), 'Hello after the refused clear, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
       await waitFor('the notice to go', async () => !(await notice()), 5_000);
       // `/reset`, an alias, with the chat running: refused the same way, and the running chat is not sent it.
@@ -9751,7 +9751,7 @@ const SCENARIOS = [
       const frame = await openTranscript(ctx);
       await chatHere(frame);
       // A turn first, so its init has listed the stand-in's commands (whatever an earlier scenario left stored).
-      await send(frame, 'Hello before the slash menu.');
+      await send(frame, 'Hello before the slash menu, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
       const since = eventMark(ctx);
       const f = await transcript(ctx);
@@ -9815,7 +9815,7 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Hello before clicking in the slash menu.');
+      await send(frame, 'Hello before clicking in the slash menu, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
       const since = eventMark(ctx);
       const f = await transcript(ctx);
@@ -9856,7 +9856,7 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Hello before a skill mid-message.');
+      await send(frame, 'Hello before a skill mid-message, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
       const since = eventMark(ctx);
       const f = await transcript(ctx);
@@ -9933,7 +9933,7 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Hello before typing paths.');
+      await send(frame, 'Hello before typing paths, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
       const f = await transcript(ctx);
       await f.click('#composer-input');
@@ -9959,7 +9959,7 @@ const SCENARIOS = [
       const frame = await openTranscript(ctx);
       await chatHere(frame);
       // The process answers the chat's initialize (SA-142) before the turn's init, so the list has the details.
-      await send(frame, 'Hello before the slash menu details.');
+      await send(frame, 'Hello before the slash menu details, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'initialize', () => true, 20_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
       const since = eventMark(ctx);
@@ -10124,7 +10124,7 @@ const SCENARIOS = [
       // A turn first, so its init stores the folder's list, with the MCP prompt and before the new skill is there.
       let frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Hello before the skill is added.');
+      await send(frame, 'Hello before the skill is added, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
       // The tab closes, which ends its chat, and the skill is added to the folder.
       await resetWorkbench(ctx.page);
@@ -10184,7 +10184,7 @@ const SCENARIOS = [
       // A turn first: its init lists the folder's MCP prompts, and its commands_changed their descriptions.
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Hello before the / menu.');
+      await send(frame, 'Hello before the / menu, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
       const f = await transcript(ctx);
       await f.click('#composer-input');
@@ -10264,9 +10264,9 @@ const SCENARIOS = [
         await click(ctx, '#composer-context button[data-dismiss-context]');
         await waitFor('the chip to go', async () => (await chip()) === '', 5_000);
         const before = eventMark(ctx);
-        await send(await transcript(ctx), 'And once more, plainly');
+        await send(await transcript(ctx), 'And once more, plainly, quick reply');
         const second = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= before, 15_000);
-        assert(second.text === 'And once more, plainly', `the second turn's text: ${JSON.stringify(second.text)}`);
+        assert(second.text === 'And once more, plainly, quick reply', `the second turn's text: ${JSON.stringify(second.text)}`);
         await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= before && e.how === 'completed', 30_000);
         await waitFor('the chip to come back after the send', async () => (await chip()) === `${name}:2-3`, 10_000);
 
@@ -10557,7 +10557,7 @@ const SCENARIOS = [
       const options = (await chatPickerEntries(frame, 'model')).map((o) => o.value);
       assert(JSON.stringify(options) === JSON.stringify(['claude-stand-in', 'opus', 'sonnet', 'haiku', 'fable']), `the picker offers ${JSON.stringify(options)}`);
       assert((await pickerModel(ctx)) === 'claude-stand-in', `the picker shows ${await pickerModel(ctx)}, not the log's model`);
-      await send(frame, 'Say hello on the model it has.');
+      await send(frame, 'Say hello on the model it has, quick reply.');
       const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
       assert(!start.args.includes('--model'), `nothing picked, yet started with ${start.args.join(' ')}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
@@ -10568,7 +10568,7 @@ const SCENARIOS = [
       await waitFor('the picker tooltip to name the resolved model', async () => /runs on claude-sonnet-stand-in now/.test(await modelTitle(ctx)), 5_000);
       const chip = await chatPicker(await transcript(ctx), 'model');
       assert(chip.label === 'Sonnet' && chip.name === 'Model: Sonnet', `the chip reads ${JSON.stringify(chip)}`);
-      await send(await transcript(ctx), 'Say hello on Sonnet.');
+      await send(await transcript(ctx), 'Say hello on Sonnet, quick reply.');
       await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 20_000);
       await waitFor('the reply on Sonnet in the log', () => logText(ctx.s, ctx.id).includes('"model":"claude-sonnet-stand-in"'), 10_000);
       assert((await pickerModel(ctx)) === 'sonnet', `the picker says ${await pickerModel(ctx)} after the turn`);
@@ -10584,7 +10584,7 @@ const SCENARIOS = [
       await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
       await click(ctx, '#chat-end');
       await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
-      await send(await transcript(ctx), 'Back after End chat.');
+      await send(await transcript(ctx), 'Back after End chat, quick reply.');
       const again = await waitFor('a second claude process', () => events(ctx.s, ctx.id).filter((e) => e.event === 'start')[1], 15_000);
       assert(again.args[again.args.indexOf('--model') + 1] === 'haiku', `the next chat started with ${again.args.join(' ')}`);
       await waitFor('the fourth turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 4, 20_000);
@@ -10613,7 +10613,7 @@ const SCENARIOS = [
       // Until the first message, Default can still be picked back over Haiku (SA-312).
       const after = (await chatPickerEntries(frame, 'model')).find((o) => o.value === '');
       assert(after && !after.selected && !after.disabled, `the Default entry once Haiku is picked: ${JSON.stringify(after)}`);
-      const text = 'Start a new session on Haiku.';
+      const text = 'Start a new session on Haiku, quick reply.';
       await send(frame, text);
       const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
       assert(!start.args.includes('--resume'), `started with --resume: ${start.args.join(' ')}`);
@@ -10639,7 +10639,7 @@ const SCENARIOS = [
         await row.click();
         const frame = await newSessionTab(ctx);
         await expectSettingsPickers(frame);
-        const text = "Start a new session in the settings' mode.";
+        const text = "Start a new session in the settings' mode, quick reply.";
         await send(frame, text);
         const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
         expectNoFlags(start);
@@ -10663,7 +10663,7 @@ const SCENARIOS = [
         const frame = await openTranscript(ctx);
         await chatHere(frame);
         await expectSettingsPickers(frame);
-        await send(frame, "Say hello in the settings' mode.");
+        await send(frame, "Say hello in the settings' mode, quick reply.");
         expectNoFlags(await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000));
         await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
         assert((await pickerMode(ctx)) === 'acceptEdits', `the picker says ${await pickerMode(ctx)} after the turn`);
@@ -10861,7 +10861,7 @@ const SCENARIOS = [
       }, 5_000).catch(async () => assert(false, `the Default entry: ${JSON.stringify((await chatPickerEntries(frame, 'model')).find((o) => o.value === ''))}`));
       assert(!back.disabled, `the Default entry picked back: ${JSON.stringify(back)}`);
       // The chat starts with no --model, so on that model.
-      const text = 'Start a new session on the model Claude Code picks.';
+      const text = 'Start a new session on the model Claude Code picks, quick reply.';
       await send(frame, text);
       const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
       assert(!start.args.includes('--resume') && !start.args.includes('--model'), `started with ${start.args.join(' ')}`);
@@ -10923,7 +10923,7 @@ const SCENARIOS = [
             // Back to Opus: the pick stays, and the first message starts Claude Code at it.
             await pickChatOption(await transcript(ctx), 'model', 'opus');
             await expectEffort('medium', 'Medium', 'the pick kept over the managed effort');
-            await send(await transcript(ctx), 'Say hello at the picked effort.');
+            await send(await transcript(ctx), 'Say hello at the picked effort, quick reply.');
             const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
             assert(argAfter(start.args, '--model') === 'opus' && argAfter(start.args, '--effort') === 'medium', `started with ${start.args.join(' ')}`);
             await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
@@ -10963,7 +10963,7 @@ const SCENARIOS = [
             const frame = await openTranscript(ctx);
             await chatHere(frame);
             await expectEffort('high', 'High (last used)', 'the picker to start on the last-used level');
-            await send(await transcript(ctx), 'Say hello at the last-used effort.');
+            await send(await transcript(ctx), 'Say hello at the last-used effort, quick reply.');
             const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
             assert(argAfter(first.args, '--effort') === 'high', `started with ${first.args.join(' ')}`);
             await waitFor('the first turn to end', () => turnEnds() === 1, 20_000);
@@ -10983,7 +10983,7 @@ const SCENARIOS = [
             await pickChatOption(await transcript(ctx), 'effort', '');
             await expectEffort('', 'Low (managed settings)', 'the managed level after Default is picked');
             await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
-            await send(await transcript(ctx), 'Say hello at the managed effort.');
+            await send(await transcript(ctx), 'Say hello at the managed effort, quick reply.');
             const second = await waitFor('a second claude process', () => starts()[1], 15_000);
             assert(argAfter(second.args, '--model') === 'opus' && !second.args.includes('--effort'), `the next chat started with ${second.args.join(' ')}`);
             await waitFor('the second turn to end', () => turnEnds() === 2, 20_000);
@@ -11016,7 +11016,7 @@ const SCENARIOS = [
               }, 15_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
             await chatHere(await openTranscript(ctx));
             await expectEffort('high', 'High (last used)', 'the picker to start on the last-used level');
-            await send(await transcript(ctx), 'Say hello before the terminal.');
+            await send(await transcript(ctx), 'Say hello before the terminal, quick reply.');
             const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
             assert(argAfter(first.args, '--effort') === 'high', `started with ${first.args.join(' ')}`);
             await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
@@ -11117,7 +11117,7 @@ const SCENARIOS = [
           await expectEffort('low', 'Low (last used)', 'the level the other writer ran at');
           assert(await stopped(), `the error is gone: ${JSON.stringify(await errors())}`);
 
-          await send(await transcript(ctx), 'Say hello after the error.');
+          await send(await transcript(ctx), 'Say hello after the error, quick reply.');
           const second = await waitFor('a second chat', () => starts()[1], 20_000);
           assert(argAfter(second.args, '--effort') === 'low', `the next chat started with ${second.args.join(' ')}`);
           await waitFor('the error to go', async () => !(await stopped()), 10_000);
@@ -11269,7 +11269,7 @@ const SCENARIOS = [
         const shown = { ...(await chatPicker(frame, 'mode')), text: await chatPickerText(frame, 'mode') };
         assert(shown.value === 'auto' && shown.label === 'Auto' && shown.text === 'Auto (Claude Code default)', `the mode picker shows ${JSON.stringify(shown)}`);
         assert(/~\/\.claude\/settings\.json/.test(shown.title), `the mode picker does not say it came from the user's settings: ${shown.title}`);
-        const text = "Start a new session in the user settings' mode.";
+        const text = "Start a new session in the user settings' mode, quick reply.";
         await send(frame, text);
         const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
         assert(!start.args.includes('--permission-mode'), `started with --permission-mode: ${start.args.join(' ')}`);
@@ -11323,7 +11323,7 @@ const SCENARIOS = [
       }, 15_000).catch(async () => assert(false, `the picker offers ${JSON.stringify(await effortOptions(await transcript(ctx)))}`));
       assert(JSON.stringify(options) === want, `the picker offers ${JSON.stringify(options)}`);
       assert((await pickerEffort(ctx)) === '', `the picker shows ${await pickerEffort(ctx)}, not Default`);
-      await send(frame, 'Say hello at the default effort.');
+      await send(frame, 'Say hello at the default effort, quick reply.');
       const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
       assert(!start.args.includes('--effort'), `Default, yet started with ${start.args.join(' ')}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
@@ -11331,7 +11331,7 @@ const SCENARIOS = [
       await pickChatOption(await transcript(ctx), 'effort', 'high');
       const set = await waitEvent(ctx.s, ctx.id, 'effort-set', undefined, 5_000);
       assert(set.effort === 'high' && !set.busy, `apply_flag_settings ${JSON.stringify(set)}`);
-      await send(await transcript(ctx), 'Say hello at high effort.');
+      await send(await transcript(ctx), 'Say hello at high effort, quick reply.');
       await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 20_000);
       await waitFor('the reply at high effort in the log', () => logText(ctx.s, ctx.id).includes('"effort":"high"'), 10_000);
       assert((await pickerEffort(ctx)) === 'high', `the picker says ${await pickerEffort(ctx)} after the turn`);
@@ -11351,7 +11351,7 @@ const SCENARIOS = [
       await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
       await click(ctx, '#chat-end');
       await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
-      await send(await transcript(ctx), 'Back after End chat.');
+      await send(await transcript(ctx), 'Back after End chat, quick reply.');
       const again = await waitFor('a second claude process', () => events(ctx.s, ctx.id).filter((e) => e.event === 'start')[1], 15_000);
       assert(again.args.includes('--resume') && argAfter(again.args, '--effort') === 'low', `the next chat started with ${again.args.join(' ')}`);
       await waitFor('the fourth turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 4, 20_000);
@@ -11363,7 +11363,7 @@ const SCENARIOS = [
       assert((await pickerEffort(ctx)) === '', `the picker says ${await pickerEffort(ctx)} after Default`);
       await waitFor('the process at low to exit', () => events(ctx.s, ctx.id).filter((e) => e.event === 'exit').length === 2, 10_000);
       assert(events(ctx.s, ctx.id).filter((e) => e.event === 'effort-set').length === setsBefore, 'Default sent an effort request');
-      await send(await transcript(ctx), 'Say hello at the default effort again.');
+      await send(await transcript(ctx), 'Say hello at the default effort again, quick reply.');
       const restarted = await waitFor('a third claude process', () => events(ctx.s, ctx.id).filter((e) => e.event === 'start')[2], 15_000);
       assert(restarted.args.includes('--resume') && !restarted.args.includes('--effort'), `Default, yet the next chat started with ${restarted.args.join(' ')}`);
       await waitFor('the fifth turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 5, 20_000);
@@ -11437,7 +11437,7 @@ const SCENARIOS = [
           const starts = () => events(ctx.s, ctx.id).filter((e) => e.event === 'start');
           const frame = await openTranscript(ctx);
           await chatHere(frame);
-          await send(frame, "Say hello at the settings' effort.");
+          await send(frame, "Say hello at the settings' effort, quick reply.");
           const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
           assert(!first.args.includes('--effort'), `Default, yet started with ${first.args.join(' ')}`);
           await waitFor('the first turn to end', () => turnEnds() === 1, 20_000);
@@ -11445,14 +11445,14 @@ const SCENARIOS = [
           // A level picked between turns goes to the running process.
           await pickChatOption(await transcript(ctx), 'effort', 'high');
           await waitEvent(ctx.s, ctx.id, 'effort-set', (e) => e.effort === 'high', 5_000);
-          await send(await transcript(ctx), 'Say hello at high effort.');
+          await send(await transcript(ctx), 'Say hello at high effort, quick reply.');
           await waitFor('the second turn to end', () => turnEnds() === 2, 20_000);
           await waitFor('the reply at high effort', () => records().at(-1)?.effort === 'high', 10_000);
           await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
           // Default: the process is restarted with no --effort, and the next reply runs at the settings' level again.
           await pickChatOption(await transcript(ctx), 'effort', '');
           await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
-          await send(await transcript(ctx), "Say hello at the settings' effort again.");
+          await send(await transcript(ctx), "Say hello at the settings' effort again, quick reply.");
           const second = await waitFor('a second claude process', () => starts()[1], 15_000);
           assert(second.args.includes('--resume') && !second.args.includes('--effort'), `the next chat started with ${second.args.join(' ')}`);
           await waitFor('the third turn to end', () => turnEnds() === 3, 20_000);
@@ -11483,7 +11483,7 @@ const SCENARIOS = [
       const options = await effortOptions(frame);
       assert(!options.some((o) => /last used/.test(o)), `a new session marks a level: ${JSON.stringify(options)}`);
       await pickChatOption(frame, 'effort', 'max');
-      const text = 'Start a new session at max effort.';
+      const text = 'Start a new session at max effort, quick reply.';
       await send(frame, text);
       const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
       assert(!start.args.includes('--resume'), `started with --resume: ${start.args.join(' ')}`);
@@ -11577,7 +11577,7 @@ const SCENARIOS = [
       await waitFor('the list to close on a click outside', async () => !(await menuOpen()), 5_000);
       assert((await frame.$eval('#chat-mode', (b) => b.getAttribute('aria-expanded'))) === 'false', 'the chip still says its list is open');
       // What was picked is what the chat starts with.
-      await send(frame, 'Say hello with what the keyboard picked.');
+      await send(frame, 'Say hello with what the keyboard picked, quick reply.');
       const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
       const got = ['--permission-mode', '--model', '--effort'].map((f) => argAfter(start.args, f));
       assert(JSON.stringify(got) === JSON.stringify(['acceptEdits', 'sonnet', 'low']), `the chat started with ${start.args.join(' ')}`);
@@ -11590,7 +11590,7 @@ const SCENARIOS = [
     async run(ctx) {
       await chatHere(await openTranscript(ctx));
       // Enter sends, as before; once the reply is in, the status row says Ready, with End chat and Remote Control.
-      await send(await transcript(ctx), 'Say hello for the wide layout.');
+      await send(await transcript(ctx), 'Say hello for the wide layout, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
       await waitFor('the chat to say Ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
       // The page may have been drawn anew for the reply: look the frame up again.
@@ -11659,7 +11659,7 @@ const SCENARIOS = [
       });
       assert(other.overlap && other.beside && !/has-pickers/.test(other.boxClass), `with another target the box is not the text and Send on one row: ${JSON.stringify(other)}`);
       await chatHere(frame);
-      await send(frame, 'Say hello for the narrow layout.');
+      await send(frame, 'Say hello for the narrow layout, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
       await waitFor('the chat to say Ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
       frame = await transcript(ctx);
@@ -11708,7 +11708,7 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Say hello before the icon buttons.');
+      await send(frame, 'Say hello before the icon buttons, quick reply.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
       const f = await transcript(ctx);
       const rc = f.locator('#chat-bar').getByRole('button', { name: 'Remote Control', exact: true });
