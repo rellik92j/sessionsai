@@ -83,6 +83,11 @@ test('a network path is one file whatever its slashes and case; in WSL only the 
   assert.equal(pathKey('//WSL.localhost/ubuntu/home/A', false), pathKey('\\\\wsl.localhost\\Ubuntu\\home\\A', false));
   assert.equal(pathKey('//wsl$/Ubuntu/home/A', false), pathKey('\\\\wsl$\\Ubuntu\\home\\A', false));
   assert.notEqual(pathKey('//wsl.localhost/Ubuntu/home/A', false), pathKey('\\\\wsl.localhost\\Ubuntu\\home\\a', false));
+  // A path no server's name starts may end up in WSL, so its case counts; one on a drive is still a drive's.
+  for (const start of ['\\\\?\\UNC\\wsl$\\Ubuntu\\', '\\\\.\\UNC\\wsl.localhost\\Ubuntu\\', '\\\\\\home\\']) {
+    assert.notEqual(pathKey(`${start}A`, false), pathKey(`${start}a`, false), start);
+  }
+  assert.equal(pathKey('\\\\?\\C:\\W\\A', false), pathKey('//?/c:/w/a', false));
   assert.notEqual(pathKey('/server/share/a', false), pathKey('//server/share/a', false));
   // On macOS and Linux // is the root, where case counts.
   assert.notEqual(pathKey('//w/A', true), pathKey('//w/a', true));

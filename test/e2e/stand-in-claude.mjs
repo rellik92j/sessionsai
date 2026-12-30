@@ -64,6 +64,8 @@
 // account) and get_usage; see below. Started so without --setting-sources (the `/` menu's probe, SA-187), it only
 // answers initialize with the commands below. Started so with `--setting-sources user` (the chat bar's defaults probe,
 // SA-266), it only answers get_settings, with the model and the model's own default effort.
+// In a chat, get_settings says that it took the `--settings` file, or, for one with `language: "e2e-refused"`, that it
+// refused it for that key (SA-622). Noted as `settings-asked`, with `refused`.
 // A remote_control control request turns Remote Control on or off (docs/dev/claude-stream-json.md section 10), with a
 // synthetic link on example.invalid; it never connects anywhere.
 // `--model` and the set_model control request pick the model init and the assistant records report: an alias resolves
@@ -83,8 +85,13 @@
 // before its first turn (sessionStartHooks, SA-417).
 // "behind a task notification" in a message makes the stand-in run a turn of its own first, for a background task's
 // notification: it holds until released, and then the process exits with code 1, before the message ran (SA-533).
+// "never begins a turn" makes it say nothing more from then on: no turn, no reply to any request, and no exit when stdin
+// closes, so the extension has to kill it (SA-576). Noted as `silent`, and what it is then sent as `unanswered`.
 // "during a task notification" makes it run such a turn with a Bash call in it, which runs until released: the message
 // joins that turn at the tool result and never has one of its own (SA-534).
+// "starts late" makes the message's turn begin only once <CLAUDE_CONFIG_DIR>/e2e-start-<session id> exists: no `init`
+// until then, and an interrupt is answered but stops nothing, as with Claude Code before a turn has begun (SA-670).
+// Noted as `turn-waiting`.
 // "until released" in a slow reply's message makes it hold after HELD_LINES lines, in a "long tool" message makes
 // its tool run, in a "background agent" message makes the report's own turn hold after its first line (SA-466), and
 // in a "todo" message makes the turn hold after each TodoWrite (SA-470),
@@ -2257,7 +2264,23 @@ function handBack(agentId, report, handbackToolUseId, ownTurn) {
   note('handback', { agentId });
 }
 
+/**
+ * Waits before a turn begins ("starts late", SA-670) until <CLAUDE_CONFIG_DIR>/e2e-start-<session id> exists. There is no
+ * `turn` yet, so an interrupt is answered and stops nothing.
+ */
+async function waitToStart() {
+  note('turn-waiting');
+  const file = path.join(process.env.CLAUDE_CONFIG_DIR ?? '', `e2e-start-${sessionId}`);
+  const until = Date.now() + HOLD_MAX_MS;
+  while (!existsSync(file) && Date.now() < until) {
+    await sleep(50);
+  }
+}
+
 async function runTurn(text, blocks, composed = false) {
+  if (/\bstarts late\b/i.test(text)) {
+    await waitToStart();
+  }
   const n = ++turnSeq;
   const started = Date.now();
   turn = { interrupted: false };
@@ -2416,12 +2439,19 @@ async function pump() {
   }
 }
 
+/** It was told to say nothing more ("never begins a turn"). */
+let silent = false;
+
 function onLine(line) {
   let msg;
   try {
     msg = JSON.parse(line);
   } catch {
     process.stderr.write(`stand-in claude: not JSON on stdin: ${line.slice(0, 80)}\n`);
+    return;
+  }
+  if (silent) {
+    note('unanswered', { type: msg.request?.subtype ?? msg.type });
     return;
   }
   if (msg.type === 'user') {
@@ -2434,6 +2464,13 @@ function onLine(line) {
       appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: at, sessionId, content: text }) + '\n');
       turn.joined.push({ text, content: Array.isArray(c) ? c : undefined, uuid: randomUUID(), at });
       note('enqueued-mid-turn', { text });
+      return;
+    }
+    if (/\bnever begins a turn\b/i.test(text)) {
+      silent = true;
+      note('silent', { text });
+      // Stdin closing would end the process otherwise.
+      setInterval(() => {}, 60_000);
       return;
     }
     if (/\bbehind a task notification\b/i.test(text)) {
@@ -2490,6 +2527,25 @@ function onLine(line) {
     rewindFiles(msg.request_id, String(msg.request.user_message_id ?? ''), msg.request.dry_run === true);
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'rewind_conversation') {
     rewindConversation(msg.request_id, String(msg.request.target_message_uuid ?? ''), msg.request.last_seen_user_message_uuid);
+  } else if (msg.type === 'control_request' && msg.request?.subtype === 'get_settings') {
+    // The shape Claude Code 2.1.357 answers with: of a file it refuses, nothing is in `sources`.
+    const file = args.includes('--settings') ? args[args.indexOf('--settings') + 1] : undefined;
+    const settings = file ? JSON.parse(readFileSync(file, 'utf8')) : {};
+    const refused = settings.language === 'e2e-refused';
+    note('settings-asked', { refused });
+    const taken = file && !refused;
+    out({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: msg.request_id,
+        response: {
+          effective: taken ? settings : {},
+          sources: taken ? [{ source: 'flagSettings', settings }] : [],
+          ...(refused ? { errors: [{ file, path: 'language', message: 'Synthetic: not accepted, received "e2e-refused"' }] } : {}),
+        },
+      },
+    });
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'get_usage') {
     usageReply(msg.request_id);
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'remote_control') {
@@ -2542,7 +2598,7 @@ process.stdin.on('end', () => {
   // Closing stdin does not interrupt: the running turn and any queued ones finish, then the process exits.
   stdinClosed = true;
   note('stdin-end');
-  if (!busy) {
+  if (!busy && !silent) {
     void (lingering ? sleep(LINGER_MS) : Promise.resolve()).then(() => {
       note('exit', { code: 0 });
       process.exit(0);

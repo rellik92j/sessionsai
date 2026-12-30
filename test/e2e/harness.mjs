@@ -162,7 +162,7 @@ export function makeSandbox(sessions) {
       `if (mcpAt >= 0) { const raw = argv[mcpAt + 1] ?? ''; const file = mcpFlag === '--additional-mcp-config' ? raw.replace(/^@/, '') : raw; try { const c = JSON.parse(readFileSync(file, 'utf8')); mcpConfig = { flag: mcpFlag, raw, file, servers: Object.keys(c.mcpServers ?? {}), agentVault: c.mcpServers?.['agent-vault'] }; } catch (err) { mcpConfig = { flag: mcpFlag, raw, file, error: err.message }; } }\n` +
       // And the folders a Copilot CLI would read instructions from, if any (SA-523).
       `const instructionsDirs = process.env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS;\n` +
-      `record({ event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd(), ...(mcpConfig ? { mcpConfig } : {}), ...(instructionsDirs === undefined ? {} : { instructionsDirs }) });\n` +
+      `record({ event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd(), ...(mcpConfig ? { mcpConfig } : {}), ...(instructionsDirs === undefined ? {} : { instructionsDirs }), copilotHome: process.env.COPILOT_HOME });\n` +
       `console.log('stand-in claude terminal', argv.join(' ').slice(0, 200));\n` +
       `const resumeAt = argv.indexOf('--resume');\n` +
       `if (resumeAt >= 0 && existsSync(${JSON.stringify(s.terminalStayUp)})) {\n` +
@@ -1655,6 +1655,13 @@ export async function modal(ctx, text) {
   const box = ctx.page.locator('.monaco-dialog-box', { hasText: text }).first();
   await box.waitFor({ state: 'visible', timeout: 10_000 });
   return box;
+}
+
+/** Presses Space in the modal `box` as it came up, as a stray key would: its first button, `first`, has the keyboard (SA-647). */
+export async function strayKey(ctx, box, first) {
+  await waitFor(`the keyboard on ${first}`, () => box.evaluate((el, want) => el.contains(document.activeElement) && document.activeElement.textContent.trim() === want, first), 5_000);
+  await ctx.page.keyboard.press('Space');
+  await box.waitFor({ state: 'hidden', timeout: 5_000 });
 }
 
 /**

@@ -1,7 +1,8 @@
 import * as path from 'path';
+import type { ManagedSettings } from './defaultsProbe';
 import { isInside, normalizePath } from './format';
 import type { WorkerSettingsFiles, WorkerSettingsHandle } from './vaultWorkerFiles';
-import { carriedSettings, Carried, leftOutLine, lostRules } from './workerSettings';
+import { carriedSettings, Carried, CarryInput, leftOutLine, lostRules, MaybeSettings, needsManaged, refusedKeys, refusedNotice } from './workerSettings';
 import { namedLikeOurs, samePath, WorkerWorktreeRecord } from './workerWorktrees';
 
 /**
@@ -17,7 +18,14 @@ import { namedLikeOurs, samePath, WorkerWorktreeRecord } from './workerWorktrees
  * Some starts put their arguments together at once, and whether `settings.local.json` is the user's own takes git
  * (`askLocal`). So a start waits for `prepare` first, and the answer counts only for the text git was asked about: with
  * none for the text that is there now, the file counts as the repo's.
+ *
+ * What Claude Code ignores in a repo's file can depend on the managed settings (`LOCKS` in workerSettings.ts, SA-610). Only
+ * Claude Code knows those, so when the repo's files have such an entry, `prepare` asks it, for at most `MANAGED_WAIT_MS`.
+ * Without an answer the entries are left out.
  */
+
+/** How long a start waits for the managed settings. Claude Code usually says them within 2 seconds. */
+export const MANAGED_WAIT_MS = 5_000;
 
 export interface WorkerRepoSettingsDeps {
   /** The worktrees Start a Worker made, as they are recorded now. */
@@ -33,6 +41,13 @@ export interface WorkerRepoSettingsDeps {
   trusted(repo: string): boolean;
   /** Runs git with `args` in `cwd` (no shell); rejects on a non-zero exit. */
   git(args: string[], cwd: string): Promise<string>;
+  /** The user's own settings file. */
+  userFile(): string;
+  /** Asks Claude Code which managed settings it applies, unless a fresh answer is there. False when there is no answer. */
+  askManaged(): Promise<boolean>;
+  /** That answer: null for none; undefined when there is none yet or it may no longer be right. */
+  managed(): ManagedSettings | null | undefined;
+  managedWaitMs?: number;
   log(line: string): void;
   warn(message: string): void;
 }
@@ -46,8 +61,25 @@ export interface WorkerSettingsStart {
   refuse?(file: string): string | undefined;
 }
 
+/** A `WorkerSettingsHandle` that can also tell whether Claude Code took what the last `args()` gave. */
+export interface WorkerRepoSettingsHandle extends WorkerSettingsHandle {
+  /**
+   * What the user is told when `response`, the process's `get_settings` reply, says that it refused `file` (SA-622), for the
+   * tab to show: also a warning, once. `stopped`: the running turn is stopped for it. Undefined when it took the file.
+   */
+  refused(response: unknown, file: string, stopped: boolean): string | undefined;
+}
+
 /** Settings that can't be passed on: those of `of`, a repo or one of its files, and why; or the whole text when it isn't all of them. */
 type Problem = { of: string; why: string } | { text: string };
+
+/** What `carriedSettings` takes, but for the managed settings, as it is on disk now. */
+interface Input {
+  input: Omit<CarryInput, 'managed'>;
+  problems: Problem[];
+  /** The two files. */
+  paths: string[];
+}
 
 interface Read {
   rec: WorkerWorktreeRecord;
@@ -64,6 +96,9 @@ export class WorkerRepoSettings {
   private readonly answers = new Map<string, { text?: string; own: boolean }>();
   /** Per repo, the question git is being asked now. */
   private readonly asking = new Map<string, Promise<void>>();
+  /** The question about the managed settings Claude Code is being asked now, and whether the last one was answered in time. */
+  private managedAsking?: Promise<void>;
+  private managedKnown = false;
   /** Per worktree and kind of start, the last line logged of what is left out, so it is logged once. */
   private readonly logged = new Map<string, string>();
   /** What the user was told can't be passed on, once per worktree and reason in this window. */
@@ -72,12 +107,21 @@ export class WorkerRepoSettings {
   constructor(private readonly deps: WorkerRepoSettingsDeps) {}
 
   /**
-   * To be awaited before a start in `folder` checks that nothing else has the session: asks git what only git can say.
-   * Undefined, at once, for a folder that is in no worker's worktree. Starts at the same time share one question.
+   * To be awaited before a start in `folder` checks that nothing else has the session: asks git what only git can say, and
+   * Claude Code which managed settings apply when that matters for this repo. Undefined, at once, for a folder that is in no
+   * worker's worktree. Starts at the same time share the questions.
    */
   prepare(folder: string | undefined): Promise<void> | undefined {
     const at = folder === undefined ? undefined : this.worktreeOf(folder);
-    return at && !at.problem ? this.ask(at.rec.repo) : undefined;
+    return folder !== undefined && at && !at.problem ? this.askAll(folder, at) : undefined;
+  }
+
+  private async askAll(folder: string, at: { rec: WorkerWorktreeRecord; root: string }): Promise<void> {
+    await this.ask(at.rec.repo);
+    // As in Chat here, where Claude Code takes the most from a repo that isn't trusted.
+    if (needsManaged(this.input(folder, at, false).input)) {
+      await this.askManaged();
+    }
   }
 
   /** What a start in `folder` is given now, for the texts Start a Worker shows; undefined when there is nothing to give. */
@@ -90,7 +134,7 @@ export class WorkerRepoSettings {
    * The settings of the processes started in the folder `folder` gives, for a tab or a terminal: each `args()` reads
    * everything again. Its file is held until `dispose`.
    */
-  handle(folder: () => string | undefined, start: WorkerSettingsStart): WorkerSettingsHandle {
+  handle(folder: () => string | undefined, start: WorkerSettingsStart): WorkerRepoSettingsHandle {
     let now: { read?: Read; json?: string } = {};
     const held = this.deps.files.handle(() => {
       const at = folder();
@@ -118,6 +162,20 @@ export class WorkerRepoSettings {
           return [];
         }
         return args;
+      },
+      refused: (response, file, stopped) => {
+        const rec = now.read?.rec;
+        const refused = rec && refusedKeys(response, file);
+        if (!refused) {
+          return undefined;
+        }
+        if (refused === 'unknown' || !refused.all) {
+          this.deps.log(`Worker on ${rec.key}: ${refused === 'unknown' ? "Claude Code didn't say whether it took the settings passed to it" : `Claude Code refused some of the settings passed to it: ${refused.keys.join(', ')}`}.`);
+          return undefined;
+        }
+        const text = refusedNotice(refused.keys, rec.path, rec.repo, stopped);
+        this.tell(rec, { text }, start.quiet);
+        return text;
       },
       dispose: () => held.dispose(),
     };
@@ -194,46 +252,20 @@ export class WorkerRepoSettings {
     if (!at) {
       return undefined;
     }
-    const { rec, root } = at;
+    const { rec } = at;
     if (at.problem) {
       return { rec, problems: [at.problem] };
     }
     const d = this.deps;
-    const problems: Problem[] = [];
-    const parsed = (file: string, text: string | undefined | null): unknown => {
-      if (text === null) {
-        problems.push({ of: file, why: "the file can't be read" });
-      }
-      // Claude Code reads a file with a byte order mark, which JSON.parse refuses (SA-607).
-      const json = text?.replace(/^\uFEFF/, '');
-      if (!json?.trim()) {
-        return undefined;
-      }
-      try {
-        return JSON.parse(json) as unknown;
-      } catch {
-        problems.push({ of: file, why: 'the file is not JSON' });
-        return undefined;
-      }
-    };
-    const paths = FILES.map((f) => path.join(rec.repo, '.claude', f));
-    const texts = paths.map((p) => d.readFile(p));
-    const answer = this.answers.get(normalizePath(rec.repo));
-    const known = !!answer && answer.text === (texts[1] ?? undefined);
-    if (!known) {
-      // Too late for this start; the next one has the answer.
-      void this.ask(rec.repo);
+    const { input, problems, paths } = this.input(folder, at, terminal);
+    const managed = this.managedKnown ? d.managed() : undefined;
+    // When they can't change what is passed on, they are no reason for what is left out, and nothing is asked.
+    const unknown = managed === undefined && needsManaged(input);
+    const carried = carriedSettings({ ...input, managed: unknown ? 'unknown' : (managed ?? undefined) });
+    if (unknown) {
+      // Too late for this start, as with git.
+      void this.askManaged();
     }
-    // Trust is read each time too: the user may give it, or take it back, between two processes.
-    const carried = carriedSettings({
-      shared: parsed(paths[0], texts[0]),
-      local: parsed(paths[1], texts[1]),
-      trusted: d.trusted(rec.repo),
-      localIsOwn: known && answer.own,
-      terminal,
-      // Its root, also for a start in a folder inside it: a rule such as Read(/x) in the repo's file is meant from there.
-      worktree: samePath(root, rec.path) ? [rec.path] : isInside(folder, root) ? [root, rec.path] : [rec.path, root],
-    });
     // Told by `handle`, when a process gets the rest.
     FILES.forEach((f, i) => {
       const text = lostRules(carried.leftOut, f, paths[i], rec.path);
@@ -252,6 +284,81 @@ export class WorkerRepoSettings {
     }
     this.logged.set(key, line);
     return { rec, carried, problems };
+  }
+
+  /** The repo's two settings files and all that decides what of them is passed on, but for the managed settings, read now. */
+  private input(folder: string, { rec, root }: { rec: WorkerWorktreeRecord; root: string }, terminal: boolean): Input {
+    const d = this.deps;
+    const problems: Problem[] = [];
+    /** The settings in `text`; null, with `problem` told, when it has some that can't be read. */
+    const parsed = (text: string | undefined | null, problem?: (why: string) => void): unknown => {
+      if (text === null) {
+        problem?.("the file can't be read");
+        return null;
+      }
+      // Claude Code reads a file with a byte order mark, which JSON.parse refuses (SA-607).
+      const json = text?.replace(/^\uFEFF/, '');
+      if (!json?.trim()) {
+        return undefined;
+      }
+      try {
+        return JSON.parse(json) as unknown;
+      } catch {
+        problem?.('the file is not JSON');
+        return null;
+      }
+    };
+    const paths = FILES.map((f) => path.join(rec.repo, '.claude', f));
+    const texts = paths.map((p) => d.readFile(p));
+    const answer = this.answers.get(normalizePath(rec.repo));
+    const known = !!answer && answer.text === (texts[1] ?? undefined);
+    if (!known) {
+      // Too late for this start; the next one has the answer.
+      void this.ask(rec.repo);
+    }
+    const [shared, local] = paths.map((p, i) => parsed(texts[i], (why) => problems.push({ of: p, why })));
+    const user = parsed(d.readFile(d.userFile()));
+    return {
+      input: {
+        shared,
+        local,
+        user: user === null ? 'unknown' : (user as MaybeSettings),
+        // Trust is read each time too: the user may give it, or take it back, between two processes.
+        trusted: d.trusted(rec.repo),
+        localIsOwn: known && answer.own,
+        terminal,
+        // Its root, also for a start in a folder inside it: a rule such as Read(/x) in the repo's file is meant from there.
+        worktree: samePath(root, rec.path) ? [rec.path] : isInside(folder, root) ? [root, rec.path] : [rec.path, root],
+      },
+      problems,
+      paths,
+    };
+  }
+
+  /**
+   * Asks Claude Code for the managed settings, or waits for the question under way. Never rejects, nor takes longer than
+   * `MANAGED_WAIT_MS`.
+   */
+  private async askManaged(): Promise<void> {
+    const asking = (this.managedAsking ??= this.deps
+      .askManaged()
+      .catch((err: unknown) => {
+        this.deps.log(`Worker settings: Claude Code could not be asked for the managed settings: ${message(err)}`);
+        return false;
+      })
+      .then((known) => {
+        this.managedKnown = known;
+        this.managedAsking = undefined;
+      }));
+    const ms = this.deps.managedWaitMs ?? MANAGED_WAIT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(true), ms)));
+    if (await Promise.race([asking.then(() => false), late])) {
+      // An older answer doesn't count either. This one does for the next start, when it still comes.
+      this.managedKnown = false;
+      this.deps.log(`Worker settings: Claude Code did not say within ${ms / 1000} s which managed settings apply.`);
+    }
+    clearTimeout(timer);
   }
 
   /** Asks git about `repo`'s `settings.local.json` and keeps the answer; the question under way when there is one. Never rejects. */

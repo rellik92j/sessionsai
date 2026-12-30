@@ -345,6 +345,140 @@ test("a row drawn from another vault is refused with a warning, and neither vaul
   }
 });
 
+// ---------- two vaults with the same key (SA-644) ----------
+
+/** No edit is left marked as running. */
+const noneLeft = ({ editing, inTurn }) => assert.deepEqual([[...editing], [...inTurn.keys()]], [[], []]);
+
+/** ONE, the vault of `s`, with the priority picker of its SA-1 open, asked for in the tab or in the item's panel. */
+async function pickerOpenInOne(s, where) {
+  let choose;
+  ui.pick = (rows) => new Promise((resolve) => (choose = (priority) => resolve(rows.find((r) => r.priority === priority))));
+  let over;
+  if (where === 'tab') over = s.menu('priority', 'SA-1');
+  else {
+    s.panels.open('SA-1');
+    const panel = ui.panels.at(-1);
+    panel.send({ type: 'pickPriority' });
+    over = waitFor(() => panel.posts.some((m) => m.type === 'editResult' && m.op === 'priority'), "the panel's edit to end");
+  }
+  await waitFor(() => choose, "ONE's picker");
+  return { choose, over };
+}
+
+for (const where of ['tab', 'panel']) {
+  test(`an edit in one vault is written while a picker of another's item with the same key is open, asked for in the ${where}`, async () => {
+    const s = await setup();
+    const { editor } = s.tab.deps;
+    const two = await makeVault();
+    try {
+      const before = file(s.root, 'SA-1');
+      const one = await pickerOpenInOne(s, where);
+      await s.switchTo(two);
+      await s.shows();
+      ui.pick = (rows) => rows.find((r) => r.priority === 'low');
+      await s.menu('priority', 'SA-1', two);
+      assert.deepEqual(ui.warnings, []);
+      assert.match(file(two, 'SA-1'), /^priority: low$/m);
+      // From the item's panel, which goes by the vault open now.
+      s.panels.open('SA-1');
+      const panel = ui.panels.at(-1);
+      panel.posts.length = 0;
+      ui.pick = (rows) => rows.find((r) => r.status === 'blocked');
+      panel.send({ type: 'pickStatus' });
+      await waitFor(() => panel.posts.some((m) => m.type === 'editResult' && m.op === 'status'), "the panel's answer");
+      assert.match(file(two, 'SA-1'), /^status: blocked$/m);
+      assert.equal(editor.editing.size, 1, "ONE's own is still running");
+
+      // ONE's is over: refused, since its vault is no longer open, and nothing of it is left.
+      const written = file(two, 'SA-1');
+      one.choose('high');
+      await one.over;
+      assert.deepEqual(ui.warnings, ['Could not change the priority of SA-1: The agent vault folder changed while this edit was open. Nothing was changed.']);
+      assert.deepEqual([file(s.root, 'SA-1'), file(two, 'SA-1')], [before, written]);
+      noneLeft(editor);
+    } finally {
+      await s.host.dispose();
+    }
+  });
+}
+
+test('an edit given up after the vault folder changed leaves its item free once its vault is open again', async () => {
+  const s = await setup();
+  try {
+    const one = await pickerOpenInOne(s, 'tab');
+    await s.switchTo(await makeVault());
+    await s.switchTo(s.root);
+    await s.shows();
+    // Still one edit at a time in ONE, although its folder was another in between.
+    await s.menu('status', 'SA-1');
+    assert.deepEqual(ui.warnings.splice(0), ['Could not change the status of SA-1: Another change to this item is still being made.']);
+    await s.switchTo(await makeVault());
+    one.choose(undefined);
+    await one.over;
+    noneLeft(s.tab.deps.editor);
+    await s.switchTo(s.root);
+    await s.shows();
+    ui.pick = (rows) => rows.find((r) => r.priority === 'high');
+    await s.menu('priority', 'SA-1');
+    assert.deepEqual(ui.warnings, []);
+    assert.match(file(s.root, 'SA-1'), /^priority: high$/m);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
+test('one vault opened through a link and by its own folder is one vault: its item has one edit at a time', async () => {
+  const s = await setup();
+  const link = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-link-')), 'vault');
+  temps.push(path.dirname(link));
+  fs.symlinkSync(s.root, link, 'junction');
+  try {
+    const one = await pickerOpenInOne(s, 'tab');
+    await s.switchTo(link);
+    await s.shows();
+    ui.pick = () => assert.fail('a picker opened');
+    await s.menu('priority', 'SA-1', link);
+    assert.deepEqual(ui.warnings, ['Could not change the priority of SA-1: Another change to this item is still being made.']);
+    one.choose(undefined);
+    await one.over;
+    noneLeft(s.tab.deps.editor);
+  } finally {
+    await s.host.dispose();
+    fs.unlinkSync(link);
+  }
+});
+
+test("a card is moved in one vault after the move of another's card with the same key failed", async () => {
+  const s = await setup();
+  const two = await makeVault();
+  const { transition } = s.host;
+  try {
+    const before = file(s.root, 'SA-1');
+    let fail;
+    s.host.transition = () => new Promise((_, reject) => (fail = () => reject(new Error('the write lock is held'))));
+    const inOne = drop(s);
+    await waitFor(() => fail, "ONE's write to start");
+    await s.switchTo(two);
+    await s.shows();
+    s.host.transition = transition;
+    const inTwo = drop(s, { root: two, to: 'blocked' });
+    // A second move of ONE's card is still given up with the first. It says so itself, since the page has loaded again.
+    const again = drop(s, { to: 'done' });
+    fail();
+    assert.deepEqual((await Promise.all([inOne, inTwo, again])).map((m) => m.ok), [false, true, false]);
+    assert.deepEqual(ui.warnings, [
+      'Could not change the status of SA-1: the write lock is held',
+      'Could not change the status of SA-1: its move before this one was not saved, so this one was not made.',
+    ]);
+    assert.match(file(two, 'SA-1'), /^status: blocked$/m);
+    assert.equal(file(s.root, 'SA-1'), before);
+    noneLeft(s.tab.deps.editor);
+  } finally {
+    await s.host.dispose();
+  }
+});
+
 test('an edit asked for while the vault is still opening waits for it', async () => {
   const s = await setup();
   try {

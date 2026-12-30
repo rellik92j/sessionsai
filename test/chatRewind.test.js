@@ -21,6 +21,7 @@ const {
   rewindDoneNotice,
   rewindCodeNotice,
   rewoundImages,
+  REWIND_KEEP,
   REWIND_BOTH,
   REWIND_CONVERSATION,
   REWIND_CODE,
@@ -217,7 +218,7 @@ test('a process that exits with a rewind waiting answers it with an error', asyn
 
 test('the confirm offers Conversation and Code first when files changed, with the files, counts and the shell caveat', () => {
   const ask = rewindConfirm('Write notes.\nMore lines.', { canRewind: true, filesChanged: ['/work/demo/notes.txt', '/elsewhere/x.txt'], insertions: 1, deletions: 2 }, '/work/demo');
-  assert.deepEqual(ask.buttons, [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE]);
+  assert.deepEqual(ask.buttons, [REWIND_KEEP, REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE]);
   assert.match(ask.detail, /Code Only puts back the files and leaves the conversation as it is\./);
   assert.equal(ask.message, 'Rewind to before this prompt?');
   assert.match(ask.detail, /^“Write notes\.”/);
@@ -237,11 +238,11 @@ test('the confirm lists at most ten files, then says how many more', () => {
 
 test('with no files changed, or no checkpoint, only Conversation Only is offered, and the detail says why', () => {
   const none = rewindConfirm('p', { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, '/w');
-  assert.deepEqual(none.buttons, [REWIND_CONVERSATION]);
+  assert.deepEqual(none.buttons, [REWIND_KEEP, REWIND_CONVERSATION]);
   assert.doesNotMatch(none.detail, /Code Only/);
   assert.match(none.detail, /Claude changed no files since this prompt\./);
   const old = rewindConfirm('p', { canRewind: false, filesChanged: [], insertions: 0, deletions: 0, error: 'No file checkpoint found for this message.' }, '/w');
-  assert.deepEqual(old.buttons, [REWIND_CONVERSATION]);
+  assert.deepEqual(old.buttons, [REWIND_KEEP, REWIND_CONVERSATION]);
   assert.match(old.detail, /made before SessionsAI turned file checkpoints on/);
   assert.match(noCodeReason('File rewinding is not enabled.'), /file checkpoints are off for this Claude Code/);
   assert.equal(noCodeReason('Something new'), "Code can't be restored: Something new.");
@@ -253,7 +254,7 @@ const NO_TASKS = { cutAgents: 0, cutShells: 0, kept: 0 };
 test('SA-418: a message taken into a running turn offers Conversation Only, then Code Only for the whole turn', () => {
   const ask = rewindConfirm('Edit notes.txt to two.', CHANGED, '/w', NO_TASKS, { start: 'Write notes.txt.\nThen wait.' });
   // Never Conversation and Code: Claude would remember edits that are gone.
-  assert.deepEqual(ask.buttons, [REWIND_CONVERSATION, REWIND_CODE]);
+  assert.deepEqual(ask.buttons, [REWIND_KEEP, REWIND_CONVERSATION, REWIND_CODE]);
   assert.equal(ask.message, 'Rewind to before this message?');
   assert.equal(
     ask.detail,
@@ -277,7 +278,7 @@ test('SA-418: a message taken into a running turn offers Conversation Only, then
 test('SA-418: with no text for the prompt that started the turn, the confirm names it plainly and still offers Code Only', () => {
   for (const start of ['', '  \n']) {
     const ask = rewindConfirm('p', CHANGED, '/w', NO_TASKS, { start });
-    assert.deepEqual(ask.buttons, [REWIND_CONVERSATION, REWIND_CODE]);
+    assert.deepEqual(ask.buttons, [REWIND_KEEP, REWIND_CONVERSATION, REWIND_CODE]);
     assert.match(ask.detail, /It puts back 2 files Claude changed since the prompt that started this turn, in later turns too \(/);
     assert.doesNotMatch(ask.detail, /“”/);
   }
@@ -286,18 +287,18 @@ test('SA-418: with no text for the prompt that started the turn, the confirm nam
 test('SA-418: no Code Only on a mid-turn message when nothing changed or its turn has no checkpoint, with why', () => {
   const none = { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 };
   const unchanged = rewindConfirm('p', none, '/w', NO_TASKS, { start: 'Look around.' });
-  assert.deepEqual(unchanged.buttons, [REWIND_CONVERSATION]);
+  assert.deepEqual(unchanged.buttons, [REWIND_KEEP, REWIND_CONVERSATION]);
   assert.match(unchanged.detail, /Claude changed no files since “Look around\.”, the prompt that started this turn\.$/);
   assert.match(rewindConfirm('p', none, '/w', NO_TASKS, { start: '' }).detail, /Claude changed no files since the prompt that started this turn\.$/);
   const old = rewindConfirm('p', { canRewind: false, filesChanged: [], insertions: 0, deletions: 0, error: 'No file checkpoint found for this message.' }, '/w', NO_TASKS, { start: 's' });
-  assert.deepEqual(old.buttons, [REWIND_CONVERSATION]);
+  assert.deepEqual(old.buttons, [REWIND_KEEP, REWIND_CONVERSATION]);
   assert.match(old.detail, /Code can't be restored for the prompt that started this turn: it was made before SessionsAI turned file checkpoints on/);
   for (const ask of [unchanged, old]) assert.doesNotMatch(ask.detail, /Code Only/);
 });
 
 test('SA-418: background tasks on a mid-turn message: split at the message, while Code Only goes back to the turn start', () => {
   const ask = rewindConfirm('p', CHANGED, '/w', { cutAgents: 1, cutShells: 1, kept: 1 }, { start: 's' });
-  assert.deepEqual(ask.buttons, [REWIND_CONVERSATION, REWIND_CODE, REWIND_STOP_FIRST]);
+  assert.deepEqual(ask.buttons, [REWIND_KEEP, REWIND_CONVERSATION, REWIND_CODE, REWIND_STOP_FIRST]);
   assert.equal(ask.stopThen, REWIND_CONVERSATION);
   assert.deepEqual(ask.detail.split('\n').slice(-5), [
     '',
@@ -310,7 +311,7 @@ test('SA-418: background tasks on a mid-turn message: split at the message, whil
 
 test('SA-408, SA-418: a message in a turn no prompt started offers only Conversation Only, and says why code cannot go back', () => {
   const ask = rewindConfirm('Edit notes.txt to two.', undefined, '/w', NO_TASKS, { start: undefined });
-  assert.deepEqual(ask.buttons, [REWIND_CONVERSATION]);
+  assert.deepEqual(ask.buttons, [REWIND_KEEP, REWIND_CONVERSATION]);
   assert.equal(ask.message, 'Rewind to before this message?');
   assert.match(ask.detail, /^“Edit notes\.txt to two\.”/);
   assert.match(ask.detail, /sent while Claude was working/);
@@ -322,7 +323,7 @@ test('SA-408, SA-418: a message in a turn no prompt started offers only Conversa
   const bg = rewindConfirm('p', undefined, '/w', { cutAgents: 0, cutShells: 1, kept: 1 }, { start: undefined });
   assert.match(bg.detail, /1 background shell started since this message keeps running after the rewind/);
   assert.match(bg.detail, /1 background task started before this message keeps running, and its result goes to the rewound conversation\./);
-  assert.deepEqual(bg.buttons, [REWIND_CONVERSATION, REWIND_STOP_FIRST]);
+  assert.deepEqual(bg.buttons, [REWIND_KEEP, REWIND_CONVERSATION, REWIND_STOP_FIRST]);
   assert.equal(bg.stopThen, REWIND_CONVERSATION);
 });
 
@@ -339,30 +340,30 @@ test('SA-421: with no background tasks the confirm says nothing of them and offe
 test('SA-421: tasks started before the prompt keep running and report to the rewound conversation; nothing is stopped', () => {
   const one = rewindConfirm('p', { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, '/w', { cutAgents: 0, cutShells: 0, kept: 1 });
   assert.match(one.detail, /\n\n1 background task started before this prompt keeps running, and its result goes to the rewound conversation\.$/);
-  assert.deepEqual(one.buttons, [REWIND_CONVERSATION]);
+  assert.deepEqual(one.buttons, [REWIND_KEEP, REWIND_CONVERSATION]);
   assert.equal(one.stopThen, undefined);
   const two = rewindConfirm('p', { canRewind: true, filesChanged: ['/w/a'], insertions: 1, deletions: 0 }, '/w', { cutAgents: 0, cutShells: 0, kept: 2 });
   assert.match(two.detail, /2 background tasks started before this prompt keep running, and their results go to the rewound conversation\./);
   // With code to put back, the files they change later are not.
   assert.match(two.detail, /Files a background task changes after the rewind are not put back\.$/);
-  assert.deepEqual(two.buttons, [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE]);
+  assert.deepEqual(two.buttons, [REWIND_KEEP, REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE]);
 });
 
 test('SA-421: tasks from the cut turns: Claude Code stops the agents, Stop Them and Rewind is offered for the shells', () => {
   // Agents only: Claude Code stops them, so there is nothing for the button to stop.
   const agents = rewindConfirm('p', { canRewind: true, filesChanged: ['/w/a'], insertions: 1, deletions: 0 }, '/w', { cutAgents: 2, cutShells: 0, kept: 0 });
   assert.match(agents.detail, /Claude Code stops the 2 background agents started since this prompt when the conversation goes back\. Code Only leaves them running\./);
-  assert.deepEqual(agents.buttons, [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE]);
+  assert.deepEqual(agents.buttons, [REWIND_KEEP, REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE]);
   // Shells: they keep running, so the button is offered last, rewinding as the first button does.
   const shells = rewindConfirm('p', { canRewind: true, filesChanged: ['/w/a'], insertions: 1, deletions: 0 }, '/w', { cutAgents: 1, cutShells: 2, kept: 1 });
-  assert.deepEqual(shells.buttons, [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE, REWIND_STOP_FIRST]);
+  assert.deepEqual(shells.buttons, [REWIND_KEEP, REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE, REWIND_STOP_FIRST]);
   assert.equal(shells.stopThen, REWIND_BOTH);
   assert.match(shells.detail, /Claude Code stops the 1 background agent started since this prompt when the conversation goes back\. Code Only leaves it running\./);
   assert.match(shells.detail, /2 background shells started since this prompt keep running after the rewind, and report to a Claude that no longer knows about them\. Stop Them and Rewind stops them first, then rewinds the conversation and code\./);
   assert.match(shells.detail, /1 background task started before this prompt keeps running/);
   // No code to put back: the button rewinds the conversation, and Code Only is not mentioned.
   const conv = rewindConfirm('p', { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, '/w', { cutAgents: 1, cutShells: 1, kept: 0 });
-  assert.deepEqual(conv.buttons, [REWIND_CONVERSATION, REWIND_STOP_FIRST]);
+  assert.deepEqual(conv.buttons, [REWIND_KEEP, REWIND_CONVERSATION, REWIND_STOP_FIRST]);
   assert.equal(conv.stopThen, REWIND_CONVERSATION);
   assert.match(conv.detail, /1 background shell started since this prompt keeps running after the rewind, and reports to a Claude that no longer knows about it\. Stop Them and Rewind stops it first, then rewinds the conversation\./);
   assert.doesNotMatch(conv.detail, /Code Only|not put back/);

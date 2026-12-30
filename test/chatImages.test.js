@@ -208,7 +208,7 @@ test('a start that fails gives the message and its images back to the box', asyn
 test('the live bubble says how many images went, and leaves once the log records the message', () => {
   const events = lines(read('claude-stream', 'image-turn.jsonl'));
   const live = new LiveChat();
-  live.addUser('Which colour is on the left of this picture?', false, 1);
+  live.addUser('Which colour is on the left of this picture?', false, [image]);
   let html = renderLive(live.pieces, true);
   assert.match(html, /1 image</);
   assert.doesNotMatch(html, /base64|iVBOR/, 'the image itself is not put in the page again');

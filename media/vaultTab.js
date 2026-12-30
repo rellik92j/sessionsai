@@ -28,7 +28,7 @@
   const M = window.SessionsVaultRowMenu;
   const { cap, esc } = P;
   const saved = vscode.getState() || {};
-  /** A status, or a parent's `R.parentToggle(key)` -> true when collapsed, false when opened. */
+  /** A status, a parent's `R.parentToggle(key)` or `R.NO_PARENT` -> true when collapsed, false when opened. */
   const collapsed = saved.collapsed || {};
   let query = saved.query || '';
   /** The projects shown, or null for every project. */
@@ -97,6 +97,10 @@
   /** A row of the list or a card, and a heading that opens and closes what is under it. */
   const ROW = ':is(.item, .card)[data-key]';
   const HEADING = ':is(.group-header, .col-head)';
+  /** What heads a box of the list and stays in view over its rows: a group's heading, or a parent's own row. */
+  const BOX_HEAD = ':is(.group-header, .band)';
+  /** The space between two boxes of the list, with their edges, as the stylesheet has it. */
+  const BOX_GAP = 12;
   /** What VS Code's right-click menu is told of a row or card. */
   const menuContext = (key) => `data-vscode-context="${esc(M.rowContext(key))}"`;
 
@@ -160,9 +164,9 @@
     board: () => layout === 'cards',
     // Nothing matches the filter: the box it is typed in, which stays when a match comes back.
     whenEmpty: () => ($toolbar.hidden ? null : $q),
-    // The column headings stay at the top, and under them the heading of the row's group, or of the card's lane.
+    // The column headings stay at the top, and under them the heading of the row's box, or of the card's lane.
     covered: (el) =>
-      el.matches('.col-head') ? 0 : headHeight() + ((!el.dataset.toggle && el.closest('.group, .lane')?.querySelector('.group-header, .lane-head')?.offsetHeight) || 0),
+      el.matches('.col-head') ? 0 : headHeight() + ((!el.matches(BOX_HEAD) && el.closest('.group, .lane')?.querySelector(`${BOX_HEAD}, .lane-head`)?.offsetHeight) || 0),
   });
 
   // ---------- rendering ----------
@@ -206,27 +210,34 @@
   const typeHtml = (r) => iconAndWord(P.TYPE_ICONS[r.type] || 'circle-outline', cap(r.type), `type t-${esc(r.type)}`);
   const priorityHtml = (r) => iconAndWord(PRIORITY_ICONS[r.priority] || 'dash', cap(r.priority), `prio p-${esc(r.priority)}`);
 
-  /** One row: `e` is its place from `R.visibleRows`; `tree` when the rows are nested, at `level` 1 and deeper. */
-  function rowHtml(e, tree, level) {
+  /** A status or priority in a pill, whose colour goes by `value`: `s-…` or `p-…`. */
+  const pill = (value, html) => `<span class="pill ${esc(value)}">${html}</span>`;
+
+  /**
+   * One row: `e` is its place from `R.visibleRows`, and `level` its level in the tree, when there is one. `nested` when
+   * the rows sit under their parents, and `band` for the parent that heads its box.
+   */
+  function rowHtml(e, { level, nested = false, band = false } = {}) {
     const r = rows.get(e.key);
-    const nested = tree && level === undefined;
     const twisty = !nested
       ? ''
       : e.expanded === undefined
         ? '<span class="twisty"></span>'
         : `<i class="codicon codicon-chevron-${e.expanded ? 'down' : 'right'} twisty" data-twist aria-hidden="true"></i>`;
-    const inside = e.inside ? `<span class="inside" title="${esc(`${e.inside} item${e.inside === 1 ? '' : 's'} under it`)}">${e.inside}</span>` : '';
+    // How many are under an open parent is read as its rows are, so only a collapsed one says it.
+    const inside = e.inside ? `<span class="inside"${e.expanded ? ' aria-hidden="true"' : ''} title="${esc(`${e.inside} item${e.inside === 1 ? '' : 's'} under it`)}">${e.inside}</span>` : '';
     const cell = (column, html, cls = '') => `<div role="gridcell" class="c-${column}${cls}">${html}</div>`;
-    return `<div class="item${e.context ? ' context' : ''}" role="row" tabindex="-1" data-key="${esc(r.key)}" data-status="${esc(r.status)}" ${menuContext(r.key)}${tree ? ` aria-level="${level ?? e.depth + 1}"` : ''}${e.expanded === undefined ? '' : ` aria-expanded="${e.expanded}"`}>${[
+    const cls = ['item', band && 'band', e.expanded !== undefined && 'parent', e.context && 'context', r.closed && 'closed'].filter(Boolean).join(' ');
+    return `<div class="${cls}" role="row" tabindex="-1" data-key="${esc(r.key)}" data-status="${esc(r.status)}" ${menuContext(r.key)}${level ? ` aria-level="${level}"` : ''}${e.expanded === undefined ? '' : ` aria-expanded="${e.expanded}"`}>${[
       cell('key', esc(r.key)),
       cell('type', typeHtml(r)),
       cell(
         'summary',
-        `${twisty}<span class="text" title="${esc(r.summary)}">${esc(r.summary)}</span>${e.context ? '<span class="sr-only">(shown for the items under it)</span>' : ''}${inside}${P.waitingChip(r)}`,
+        `${twisty}<span class="text" title="${esc(r.summary)}">${esc(r.summary)}</span>${e.context ? '<span class="sr-only">(shown for the items under it)</span>' : ''}${inside}${e.context ? AS_PARENT : ''}${P.waitingChip(r)}`,
         nested && e.depth ? ` d${Math.min(e.depth, MAX_INDENT)}` : '',
       ),
-      cell('status', iconAndWord(STATUS_ICONS[r.status] || 'circle-large-outline', state.model.statusLabels[r.status] || r.status, `status s-${esc(r.status)}`)),
-      cell('priority', priorityHtml(r)),
+      cell('status', pill(`s-${r.status}`, iconAndWord(STATUS_ICONS[r.status] || 'circle-large-outline', state.model.statusLabels[r.status] || r.status, `status s-${esc(r.status)}`))),
+      cell('priority', pill(`p-${r.priority}`, priorityHtml(r))),
       cell('due', dueHtml(r)),
       cell('assignee', assigneeHtml(r)),
       cell('category', r.category ? `<span class="text" title="${esc(r.category)}">${esc(r.category)}</span>` : ''),
@@ -235,18 +246,27 @@
     ].join('')}</div>`;
   }
 
-  /** One status's rows under its heading. */
+  /** On a parent that shows only for the items under it. A screen reader has that in words beside the summary. */
+  const AS_PARENT =
+    '<span class="as-parent" aria-hidden="true" title="Shown only for the items under it, and not counted"><i class="codicon codicon-filter"></i><span>shown as parent</span></span>';
+
+  /** A box of rows under a heading: one status's, or the items with no parent. */
   function groupHtml(s) {
-    return `<div class="group s-${esc(s.status)}" role="rowgroup" data-group="${esc(s.status)}">
-      <div class="group-header" role="row" tabindex="-1" data-toggle="${esc(s.status)}" aria-level="1" aria-expanded="${s.open}">
+    const id = s.noParent ? R.NO_PARENT : s.status;
+    const icon = s.noParent ? '' : `<i class="codicon codicon-${STATUS_ICONS[s.status] || 'circle-large-outline'} status s-${esc(s.status)}" aria-hidden="true"></i>`;
+    return `<div class="group s-${esc(id)}" role="rowgroup" data-group="${esc(id)}">
+      <div class="group-header" role="row" tabindex="-1" data-toggle="${esc(id)}" aria-level="1" aria-expanded="${s.open}">
         <div class="group-cell" role="gridcell" aria-colspan="${COLUMNS.length + 1}">
           <i class="codicon codicon-chevron-${s.open ? 'down' : 'right'} twisty" aria-hidden="true"></i>
-          <i class="codicon codicon-${STATUS_ICONS[s.status] || 'circle-large-outline'} status s-${esc(s.status)}" aria-hidden="true"></i>
-          <span class="label">${esc(s.label)}</span>
+          ${icon}
+          <span class="label">${esc(s.noParent ? 'No parent' : s.label)}</span>
           <span class="n">${s.count}</span>
         </div>
-      </div>${s.rows.map((e) => rowHtml(e, true, 2)).join('')}</div>`;
+      </div>${s.rows.map((e) => rowHtml(e, { level: 2, nested: !!s.noParent })).join('')}</div>`;
   }
+
+  /** A parent's box, which its own row heads. */
+  const familyHtml = (s) => `<div class="group" role="rowgroup">${s.rows.map((e, i) => rowHtml(e, { level: e.depth + 1, nested: true, band: !i })).join('')}</div>`;
 
   /** The grid with its column headings, made once: a redraw replaces only the rows, so a heading keeps the focus. */
   function grid() {
@@ -284,21 +304,31 @@
       .join('')}${more.length ? `<span class="label-chip more" title="${esc(`More labels: ${more.join(', ')}`)}">+${more.length}<span class="sr-only"> more labels: ${esc(more.join(', '))}</span></span>` : ''}`;
   }
 
-  /** On a card being saved. It goes in the card's first line, so the card keeps its height. */
+  /** On a card being saved. It goes where the priority is, in the card's first line, so the card keeps its height. */
   const SAVING = '<span class="saving-mark"><i class="codicon codicon-loading codicon-modifier-spin" aria-hidden="true"></i>Saving…</span>';
 
-  /** One card. Its height is set by how many lines it has (.lines-0 to .lines-2), never by its text. */
+  /** The line that names the item a card is under, or ''. A parent with no row is gone, could not be read, or is in an archived project. */
+  function parentHtml(r) {
+    if (!r.parent) return '';
+    const p = rows.get(r.parent);
+    const why = r.parentMissing ? 'not in the vault' : r.parentUnread ? "its file can't be read" : 'in an archived project';
+    const tip = p ? `Parent: ${p.key} ${p.summary} (${state.model.statusLabels[p.status] || p.status})` : `Parent: ${r.parent}, ${why}`;
+    return `<div class="card-parent" title="${esc(tip)}"><i class="codicon codicon-${p ? P.TYPE_ICONS[p.type] || 'circle-outline' : 'question'} type${p ? ` t-${esc(p.type)}` : ''}" aria-hidden="true"></i><span class="sr-only">Parent: </span><span class="parent-key">${esc(r.parent)}</span><span class="parent-text">${esc(p ? p.summary : why)}</span></div>`;
+  }
+
+  /** One card. Its height is set by which lines it has (.has-parent, and .lines-0 to .lines-2), never by its text. */
   function cardHtml(key) {
     const r = rows.get(key);
     const unsaved = moves.saving(key);
     const people = `${r.ready ? '<span class="ready-chip" title="Ready to be picked up">Ready</span>' : ''}${assigneeHtml(r)}${P.waitingChip(r)}`;
     const labels = dueHtml(r, 'watch') + labelsHtml(r.labels);
     const lines = [people, labels].filter(Boolean);
-    return `<div class="card lines-${lines.length}${r.ready ? ' ready' : ''}${unsaved ? ' saving' : ''}"${unsaved ? ' aria-busy="true"' : ''} role="row" tabindex="-1" data-key="${esc(key)}" data-status="${esc(r.status)}" ${menuContext(key)}>
+    const parent = parentHtml(r);
+    return `<div class="card lines-${lines.length}${parent ? ' has-parent' : ''}${r.closed ? ' closed' : ''}${r.ready ? ' ready' : ''}${unsaved ? ' saving' : ''}"${unsaved ? ' aria-busy="true"' : ''} role="row" tabindex="-1" data-key="${esc(key)}" data-status="${esc(r.status)}" ${menuContext(key)}>
       <div class="card-main" role="gridcell">
-        <div class="card-top"><span class="card-key">${esc(key)}</span>${typeHtml(r)}${priorityHtml(r)}${unsaved ? SAVING : ''}</div>
+        <div class="card-top"><span class="card-key">${esc(key)}</span>${typeHtml(r)}${unsaved ? SAVING : pill(`p-${r.priority}`, `${priorityHtml(r)}<span class="sr-only"> priority</span>`)}</div>
         <div class="card-text" title="${esc(r.summary)}">${esc(r.summary)}</div>
-        ${lines.map((l) => `<div class="card-line">${l}</div>`).join('')}
+        ${parent}${lines.map((l) => `<div class="card-line">${l}</div>`).join('')}
       </div>${r.ready && !unsaved ? `<div class="card-start" role="gridcell">${P.startButton(r, ' tabindex="-1"')}</div>` : ''}</div>`;
   }
 
@@ -306,7 +336,7 @@
   function boardHtml(b) {
     const nameOf = (project) => state.model.projects.find((p) => p.key === project)?.name;
     const items = (n) => `${n} item${n === 1 ? '' : 's'}`;
-    return `<div class="board" role="group" aria-label="Agent vault cards">
+    return `<div class="board${b.lanes.some((l) => l.project) ? ' laned' : ''}" role="group" aria-label="Agent vault cards">
       <div class="head"><div class="cells">${b.columns
         .map(
           (c) => `<div class="col-head s-${esc(c.status)}" role="button" tabindex="-1" data-column="${esc(c.status)}" data-toggle="${esc(R.columnToggle(c.status))}" aria-expanded="${c.open}" title="${esc(`${c.label}: ${items(c.count)}`)}">
@@ -324,7 +354,7 @@
         <div class="cells">${l.cells
           .map((cell, i) => {
             const c = b.columns[i];
-            const inside = c.open ? cell.keys.map(cardHtml).join('') : l.project && cell.count ? `<span class="inside" title="${esc(`${c.label}: ${items(cell.count)}`)}">${cell.count}</span>` : '';
+            const inside = c.open ? cell.keys.map(cardHtml).join('') || '<div class="none">No items</div>' : l.project && cell.count ? `<span class="inside" title="${esc(`${c.label}: ${items(cell.count)}`)}">${cell.count}</span>` : '';
             // A grid with no rows is none.
             const grid = cell.keys.length ? ` role="grid" aria-label="${esc([l.project, c.label].filter(Boolean).join(', '))}"` : '';
             return `<div class="cell${c.open ? '' : ' shut'}" data-column="${esc(c.status)}"${grid}>${inside}</div>`;
@@ -471,7 +501,8 @@
     // Among the cards, as grouped by status, Done and Disregard have a heading of their own to open.
     const byStatus = cards || model.view.group === 'status';
     board = cards ? boardNow() : null;
-    const found = board ?? R.visibleRows({ sections: model.sections, rows, passes, collapsed, showClosed });
+    const byParent = !cards && model.view.group === 'parent';
+    const found = board ?? R.visibleRows({ sections: model.sections, rows, passes, collapsed, showClosed, byParent });
     $('groupBy').hidden = cards;
     // One that has the keyboard stays until it has gone elsewhere.
     $lanes.hidden = !cards || (model.projects.length < 2 && document.activeElement !== $lanes);
@@ -515,7 +546,9 @@
     drawHead(el, model.view);
     el.querySelector('.body').innerHTML = byStatus
       ? found.sections.filter((s) => !filtering || s.count).map(groupHtml).join('')
-      : `<div class="group" role="rowgroup">${found.sections[0].rows.map((e) => rowHtml(e, model.view.group === 'parent')).join('')}</div>`;
+      : byParent
+        ? found.sections.map((s) => (s.noParent ? groupHtml(s) : familyHtml(s))).join('')
+        : `<div class="group" role="rowgroup">${found.sections[0].rows.map((e) => rowHtml(e)).join('')}</div>`;
   }
 
   // ---------- the list's one Tab stop ----------
@@ -761,14 +794,21 @@
     }
     const all = place.focusables();
     const i = all.indexOf(el);
-    const page = () => Math.max(1, Math.floor(($list.clientHeight - headHeight()) / el.offsetHeight) - 1);
+    // By the rows' own heights, which differ. A heading that stays in view takes its height off the room.
+    const page = (way) =>
+      R.pageFrom(
+        all.map((x) => x.offsetHeight + (x === x.parentElement.firstElementChild ? BOX_GAP : 0)),
+        i,
+        way,
+        $list.clientHeight - headHeight() - ($list.querySelector(BOX_HEAD)?.offsetHeight ?? 0),
+      );
     let next;
     if (e.key === 'ArrowDown') next = all[i + 1];
     else if (e.key === 'ArrowUp') next = i === 0 ? $q : all[i - 1];
     else if (e.key === 'Home') next = all[0];
     else if (e.key === 'End') next = all[all.length - 1];
-    else if (e.key === 'PageDown') next = all[Math.min(i + page(), all.length - 1)];
-    else if (e.key === 'PageUp') next = all[Math.max(i - page(), 0)];
+    else if (e.key === 'PageDown') next = all[page(1)];
+    else if (e.key === 'PageUp') next = all[page(-1)];
     else if (e.key === 'ArrowRight') setOpen(el, true);
     else if (e.key === 'ArrowLeft') {
       // As in a tree: Left closes an open row, and on any other goes to the row it is under.

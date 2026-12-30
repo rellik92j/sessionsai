@@ -14,8 +14,8 @@ Chat here needs the `claude` executable itself: `claude.exe` on Windows, from th
 
 Two Claude Code processes on one session fork its log, so:
 
-- Chat here refuses while the session is open in one of SessionsAI's terminals, and asks first when something else wrote its log in the last few seconds.
-- **Resume** (or sending to the CLI, or **Open in Claude Code Chat**) asks to end the chat first. While Claude is still replying in the chat, it offers to **wait for the reply** (a notification shows the wait, which you can cancel; the session opens once the reply is in) or to **stop it now**.
+- Chat here refuses while the session is open in one of SessionsAI's terminals, and asks first when something else wrote its log in the last few seconds. **Chat Anyway** goes ahead; **Don't Chat**, the first button, and Cancel start nothing, and your message stays in the box.
+- **Resume** (or sending to the CLI, or **Open in Claude Code Chat**) asks to end the chat first: **End Chat and Resume** goes ahead, and **Keep Chatting**, the first button, and Cancel leave the chat as it is. While Claude is still replying in the chat, it offers **Keep Chatting**, to **wait for the reply** (a notification shows the wait, which you can cancel; the session opens once the reply is in) or to **stop it now**.
 
 ## Queued messages and Send now
 
@@ -26,7 +26,7 @@ A message typed while Claude is working is queued and sent when the turn ends. E
 
 Either way the running turn carries on and the other queued messages keep their places.
 
-A message stays in the box until the chat has taken it, which is usually at once. If you press Enter on a new message before then, it waits in the box with the note **Sends once the message before it is taken**, and goes right after. Text you type in that moment without pressing Enter stays in the box. If something lands in the box in that moment (a message taken back unsent, or **Quote in reply**), the message on its way leaves the box at once, so pressing Enter again never sends it twice. If it isn't taken after all, it comes back beside what landed.
+A message stays in the box until the chat has taken it, which is usually at once. If you press Enter on a new message before then, it shows as **queued** and goes right after, with the text, images and editor context it had when you pressed Enter. It runs in the permission mode the picker shows when it goes, so a mode you pick while it waits applies to it too. Until then it has the same **Edit** and **Remove**, and **Stop** and **End chat** put it back in the box. Text you type in that moment without pressing Enter stays in the box. If the message before isn't taken after all, it and what you queued behind it come back to the box, ahead of what you've typed since. If you had taken the editor context chip off any of them, it stays off. If something lands in the box in that moment (a message taken back unsent, or **Quote in reply**), the message on its way leaves the box at once, so pressing Enter again never sends it twice. If it isn't taken after all, it comes back beside what landed.
 
 Unlike Claude Code in the terminal, where a message typed mid-turn reaches Claude once the running tool calls finish, a queued message here waits for the whole turn to end, so you can still change it.
 
@@ -67,7 +67,7 @@ A message for an agent that's still waiting in the main session's queue can be t
 - on its line in the notice above the message box, before **Open run**;
 - beside **Send** in its own run's tab.
 
-It works for a subagent Claude waits on and for one started in the background. SessionsAI asks first, naming the subagent, and stops nothing unless you click **Stop Subagent**. The subagent stops where it is, along with any subagents it started, and doesn't send a reply. A subagent Claude was waiting on ends Claude's wait, and Claude carries on with the rest of its turn. For one in the background, Claude Code starts a short turn of its own to tell Claude that it was stopped. Stopping can't be undone.
+It works for a subagent Claude waits on and for one started in the background. SessionsAI asks first, naming the subagent, and stops nothing unless you click **Stop Subagent**. **Keep It Running**, the first button, does the same as Cancel. The subagent stops where it is, along with any subagents it started, and doesn't send a reply. A subagent Claude was waiting on ends Claude's wait, and Claude carries on with the rest of its turn. For one in the background, Claude Code starts a short turn of its own to tell Claude that it was stopped. Stopping can't be undone.
 
 The button says **Stopping…** until Claude Code confirms the stop. The card then says **stopped**. If the subagent finished on its own first, a message says there was nothing to stop.
 
@@ -77,7 +77,7 @@ A subagent can be stopped only from the window where the session runs in Chat he
 
 A command Claude started in the background, such as a watcher or a dev server, is listed in the notice above the message box while it runs. Its line ends with a **Stop** button that stops that command only. Claude's turn, other shells and subagents keep running.
 
-SessionsAI asks first, naming the shell and the command it runs, and stops nothing unless you click **Stop Shell**. The button says **Stopping…** until Claude Code confirms the stop, and then the line leaves the notice. If the command finished on its own first, a message says there was nothing to stop. Stopping can't be undone.
+SessionsAI asks first, naming the shell and the command it runs, and stops nothing unless you click **Stop Shell**. **Keep It Running**, the first button, does the same as Cancel. The button says **Stopping…** until Claude Code confirms the stop, and then the line leaves the notice. If the command finished on its own first, a message says there was nothing to stop. Stopping can't be undone.
 
 Claude isn't interrupted to hear about it. If Claude is working, it learns the shell was stopped at its next step. If the chat is idle, it learns with your next message, so no reply comes right away.
 
@@ -87,9 +87,9 @@ As with a subagent, a shell can be stopped only from the window where the sessio
 
 A line above the message box says what the chat is doing, such as **Claude is working…** or **Ready** with what the last turn cost and how long it took. When the tab is too narrow for all of it, the line ends in an ellipsis; hover it to read the rest. Its buttons are on the right: **Stop** while a turn runs, then **Remote Control** (see [Remote Control](#remote-control)) and **End chat** (the ×), which show as icons. Hover one to see what it does.
 
-**Stop** interrupts the running turn without ending the chat. To stop one subagent instead, see [Stopping one subagent](#stopping-one-subagent), and for one command running in the background, [Stopping a background shell](#stopping-a-background-shell). **End chat** closes the Claude Code process, as closing the tab does.
+**Stop** interrupts the running turn without ending the chat. If Claude Code is still starting, the turn is stopped as soon as it begins, and the line says **Stopping…** until then. A message you send meanwhile runs after it. To stop one subagent instead, see [Stopping one subagent](#stopping-one-subagent), and for one command running in the background, [Stopping a background shell](#stopping-a-background-shell). **End chat** closes the Claude Code process, as closing the tab does.
 
-If Claude is still replying when you end the chat or close the tab, the reply is not cut off: it finishes and is saved to the session, and then the process exits. Messages still queued come back to the message box instead of being sent. Until then the tab shows the reply finishing, and **Stop** still interrupts it. If you closed the tab, opening the session's transcript again shows the same finishing reply, with **Stop**.
+If Claude is still replying when you end the chat or close the tab, the reply is not cut off: it finishes and is saved to the session, and then the process exits. Messages still queued come back to the message box instead of being sent. Until then the tab shows the reply finishing, and **Stop** still interrupts it. If you closed the tab, opening the session's transcript again shows the same finishing reply, with **Stop**. A message you sent just before the process ended comes back to the message box too if Claude Code hadn't begun on it.
 
 A message you send meanwhile isn't lost or refused. It shows below the transcript with a **waits for the previous reply to finish** pill, the Send button reads **Queue**, and once the reply is saved and the old process has exited, the message starts a new chat. If that new chat can't start (the session is open in a terminal now, say), the message returns to the box. **Resume**, **Open in Claude Code Chat** or sending to the CLI also put waiting messages back in the box, so they don't take the session straight back.
 
@@ -101,6 +101,7 @@ To take the conversation back to before one of your prompts, as `/rewind` does i
 
 A dialog asks first. It quotes the prompt and offers:
 
+- **Don't Rewind**: nothing changes, as with Cancel. It's always the first button, so a key you were still typing can't start a rewind.
 - **Conversation and Code**: the conversation goes back to before the prompt, and the files Claude changed since then go back too. The dialog lists them, with how many lines change. A file Claude created since then is deleted. Changes made by shell commands (Bash) are not undone.
 - **Conversation Only**: the conversation goes back, and the files stay as they are.
 - **Code Only**: the files go back, and the conversation stays as it is. The transcript and the message box don't change, and the chat says how many files were restored.
@@ -130,7 +131,7 @@ Rewind is greyed out, and its tooltip says why, while:
 Background subagents or shells that are still running don't stop a rewind. The dialog says what happens to each of them:
 
 - **Agents started since the prompt** are stopped by Claude Code when the conversation goes back. They don't report back, and the notice above the message box no longer lists them. **Code Only** leaves them running.
-- **Shells started since the prompt** (a watcher, a dev server) keep running. When one ends, its result reaches a Claude that no longer knows it started it. The dialog then also offers **Stop Them and Rewind**: it stops those shells, as each one's own **Stop** does, and then rewinds as the first button would (**Conversation and Code** when it's offered, otherwise **Conversation Only**). If the rewind still can't go after the stops, the chat says so and the conversation and files stay as they were.
+- **Shells started since the prompt** (a watcher, a dev server) keep running. When one ends, its result reaches a Claude that no longer knows it started it. The dialog then also offers **Stop Them and Rewind**: it stops those shells, as each one's own **Stop** does, and then rewinds the conversation, and the files too when they can go back (**Conversation and Code** when it's offered, otherwise **Conversation Only**). If the rewind still can't go after the stops, the chat says so and the conversation and files stay as they were.
 - **Agents and shells started before the prompt** keep running, and their results reach the rewound conversation. **Stop Them and Rewind** doesn't stop them. Use their own **Stop** if you want them gone.
 
 Files a background task changes after a rewind are not put back by it. With Remote Control on, the claude.ai page may need a reload to show the rewind.
@@ -411,8 +412,9 @@ Use the arrow keys and Enter or Tab, or click, to put a command in place of what
 
 ### In a Copilot CLI session
 
-GitHub Copilot CLI runs no slash command sent from Chat here, so the list has your skills only: your project's and your own, each marked as a skill. Copilot loads a skill you name in the message, at the start or later on, as in "tidy this up following /my-style". It's Copilot's model that loads it, not a command that runs, so the reply decides how it follows it.
+GitHub Copilot CLI runs no slash command sent from Chat here, so the list has skills only: your own and, in a folder you trust, your project's, each marked as a skill. Copilot loads a skill you name in the message, at the start or later on, as in "tidy this up following /my-style". It's Copilot's model that loads it, not a command that runs, so the reply decides how it follows it.
 
+- After you answer **Don't Trust** for a folder, the list has only your own skills there. See [Trusting a folder](#trusting-a-folder).
 - Left out: Copilot CLI's built-in skills, skills turned off in its settings, and skills whose `SKILL.md` says `disable-model-invocation: true` (Copilot runs those only when you type them in its own terminal) or `user-invocable: false`.
 - The first time you type `/` in a folder, Copilot CLI is asked for the list in the background, without starting a session or sending anything, and the menu opens within a few seconds. Each message a chat sends brings the list up to date, and after ten minutes the next `/` asks again, in a tab that stays open too, so a skill you add shows. A list that could not be read is asked for again by the next `/` once a minute has passed. If Copilot CLI cannot be asked, there is no list, and the **SessionsAI Chat** output channel says why.
 
@@ -435,9 +437,29 @@ A GitHub Copilot CLI session's message box starts on **Chat here** as well. Your
 
 The reply streams into the tab; one message typed while Copilot is working is queued for the next turn. **Edit** and **Remove** on a queued message work as they do for Claude Code. **Stop** asks Copilot CLI to stop the running turn, and ends its process if the turn hasn't stopped a few seconds later; the next message starts a new one. While the chat is open its process holds the session, so **Resume** and **Continue in terminal** end the chat first, as they do for Claude Code, and closing the tab or **End chat** ends the process.
 
+### Trusting a folder
+
+A repository can bring its own skills, custom agents, hooks and MCP servers. Chat here loads them only in a folder you trust. Hooks and MCP servers can run commands on your computer without asking you, whatever the permission mode, so trust only folders whose contents you know.
+
+If you already trust the folder in Copilot CLI, nothing asks. Otherwise your first message there opens a question, and is sent once you answer:
+
+- **Don't Trust** sends the message with your own skills and custom agents only. The `/` menu then leaves out the project's skills.
+- **Trust for This Session** loads what the repository has.
+- **Trust and Remember** does the same, and adds the folder to the ones Copilot CLI trusts, so its terminal doesn't ask either.
+- **Cancel**, or Escape, sends this message as **Don't Trust** does. The next message asks again.
+
+You are asked once per folder. Other Copilot CLI chats on that folder use the same answer until you close or reload the window.
+
+- **To change your mind,** reload the window (**Developer: Reload Window**) and send a message: it asks again. To stop trusting a folder you had remembered, take it out of `trustedFolders` in Copilot CLI's `config.json` first.
+- **A skill folder you added to Copilot CLI** (`skillDirectories` or `COPILOT_SKILLS_DIRS`) waits for your trust too when it's in the same repository as the chat's folder, or when SessionsAI can't tell where it is. One you added as a relative path, such as `../skills`, always waits.
+- **In a trusted folder your own hooks run too,** the ones in your Copilot CLI folder.
+- **In a folder you don't trust, Copilot has no `lsp` tool.** That turns off the language servers you set up yourself as well. Skills and agents from your Copilot CLI plugins don't load either.
+- **If `COPILOT_ALLOW_ALL` is `true`** in the environment VS Code runs in, Copilot CLI counts every folder as trusted, and so does Chat here, without asking.
+- **If Copilot CLI doesn't say whether it trusts the folder,** the chat has your own skills and agents only, and the tab says so.
+
 ### When the long-lived mode can't be used
 
-If your Copilot CLI speaks a version of its long-lived mode that SessionsAI hasn't been tested with, or that mode doesn't start, the tab says so once and the chat carries on the way older versions of SessionsAI ran it: each message runs one `copilot --resume=<id> --output-format json` process of its own, with your message on its standard input. Everything below works the same, with three exceptions. Copilot CLI has no way to ask you for approval then, so **Ask me** is not available: the chat goes to **Read only**, and the tab says so. A change of permission mode applies from the next message. And between turns no process holds the session, so Resume works without ending anything.
+If your Copilot CLI speaks a version of its long-lived mode that SessionsAI hasn't been tested with, or that mode doesn't start, the tab says so once and the chat carries on the way older versions of SessionsAI ran it: each message runs one `copilot --resume=<id> --output-format json` process of its own, with your message on its standard input. Everything below works the same, with four exceptions. Chat here can't ask you about a folder, so Copilot CLI's own rules for one you haven't trusted apply. Copilot CLI has no way to ask you for approval then, so **Ask me** is not available: the chat goes to **Read only**, and the tab says so. A change of permission mode applies from the next message. And between turns no process holds the session, so Resume works without ending anything.
 
 Images can't be sent to a Copilot CLI session from here: pasting or dropping one shows a note in the box, and only Claude Code sessions take them.
 

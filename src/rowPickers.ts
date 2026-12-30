@@ -157,6 +157,10 @@ export const showFrom = <T>(view: MenuView | undefined, show: () => PromiseLike<
 /**
  * Asks a modal question. The view gets the keyboard back after an answer that `stays` in it, as nothing opens then,
  * unless the user had left the view before the question showed: VS Code gives the keyboard back there by itself (SA-539).
+ *
+ * VS Code gives a modal's first button the keyboard, so a Space or Enter on its way presses it. Where the answer can't be
+ * undone or gives access, that button does nothing, as Cancel, which VS Code always puts last (SA-639, SA-647).
+ *
  * `another`: a second question can follow an answer that goes ahead, so the view has the keyboard until then.
  */
 export async function askFrom<T>(view: MenuView | undefined, ask: () => PromiseLike<T>, stays: (answer: T) => boolean, another = false): Promise<T> {

@@ -34,9 +34,10 @@ test('Shift+F10 opens the menu from the page on a Mac only, just under the row a
 
 /**
  * The view's list, drawn from `draw()`'s groups (each `{ group, keys }`, or with `shut` for a collapsed one), in the
- * page's own keepPlace. It knows only the selectors the pages use.
+ * page's own keepPlace. It knows only the selectors the pages use. `ready()` is the keys of the rows with a Start a
+ * Worker, which is beside its row, both in a `.row-wrap`.
  */
-function sidebarList(draw) {
+function sidebarList(draw, ready = () => []) {
   const document = { body: {}, activeElement: null, hasFocus: () => true, addEventListener: (_type, fn) => (document.focusin = fn), getElementById: () => null };
   const window = { addEventListener() {} };
   const context = vm.createContext({ window, document, CSS: { escape: (s) => s } });
@@ -52,6 +53,14 @@ function sidebarList(draw) {
       document.focusin({ target: this });
     },
   });
+  /** A row, then its Start a Worker when it has one. */
+  const rowAndStart = (key, group) => {
+    const row = element({ key }, group);
+    const start = ready().includes(key) ? element({ start: key }, group) : null;
+    const wrap = { matches: () => false, querySelector: (s) => (s === '.start-worker' ? start : row) };
+    for (const el of [row, start]) if (el) el.closest = (s) => (s === '.group' ? { dataset: { group } } : s === '.row-wrap' ? wrap : s === '.start-worker' && el === start ? el : null);
+    return start ? [row, start] : [row];
+  };
   const matches = (el, selector) => {
     const { group, rest } = /^(?:\.group\[data-group="(?<group>[^"]+)"\] )?(?<rest>.+)$/.exec(selector).groups;
     if (group && el.closest('.group').dataset.group !== group) return false;
@@ -70,19 +79,20 @@ function sidebarList(draw) {
   const box = element({ id: 'q' });
   const drawList = () => {
     if (els.includes(document.activeElement)) document.activeElement = null;
-    els = draw().flatMap(({ group, keys, shut }) => [element({ toggle: group }, group), ...(shut ? [] : keys.map((key) => element({ key }, group)))]);
+    els = draw().flatMap(({ group, keys, shut }) => [element({ toggle: group }, group), ...(shut ? [] : keys.flatMap((key) => rowAndStart(key, group)))]);
   };
-  const place = window.SessionsVaultPage.keepPlace({ list, row: '.row[data-key]', header: '.group-header', whenEmpty: () => box });
+  const place = window.SessionsVaultPage.keepPlace({ list, row: '.row[data-key]', header: '.group-header', within: '.start-worker', around: '.row-wrap', whenEmpty: () => box });
   const section = (el) => ({ inside: `.group[data-group="${el.closest('.group').dataset.group}"]`, toggle: el.closest('.group').dataset.group });
   drawList();
   return {
     focus: (group, key) => list.querySelector(`.group[data-group="${group}"] .row[data-key="${key}"]`).focus(),
+    focusStart: (group, key) => list.querySelector(`.group[data-group="${group}"] .row[data-key="${key}"]`).closest('.row-wrap').querySelector('.start-worker').focus(),
     edited: (key) => context.SessionsVaultRowMenu.redrawEdited({ list, place, draw: drawList, row: '.row', key, section }),
     redraw: () => place.redraw(drawList),
-    /** Where the keyboard is: 'group/key', the group of a heading, or the filter box. */
+    /** Where the keyboard is: 'group/key' ('group/key start' on its Start a Worker), the group of a heading, or the filter box. */
     on() {
       const el = document.activeElement;
-      return el === box ? 'filter' : el && [el.closest('.group').dataset.group, el.dataset.key].filter(Boolean).join('/');
+      return el === box ? 'filter' : el && [el.closest('.group').dataset.group, el.dataset.key ?? (el.dataset.start && `${el.dataset.start} start`)].filter(Boolean).join('/');
     },
   };
 }
@@ -126,4 +136,28 @@ test('in the sidebar, an edit of a row the keyboard has since left moves nothing
   groups = [{ group: 'ready', keys: ['A-1', 'A-4'] }, { group: 'in_progress', keys: [] }, { group: 'todo', keys: ['A-1', 'A-4'] }];
   list.redraw();
   assert.equal(list.on(), 'todo/A-4');
+});
+
+test('in the sidebar, a change on disk leaves the keyboard on Start a Worker while the item is ready, else on its row (SA-681)', () => {
+  const BEFORE = [{ group: 'ready', keys: ['A-1', 'A-2'] }, { group: 'blocked', keys: [] }, { group: 'todo', keys: ['A-1', 'A-2', 'A-3'] }];
+  const taken = [{ group: 'ready', keys: ['A-1'] }, { group: 'blocked', keys: [] }, { group: 'todo', keys: ['A-1', 'A-2', 'A-3'] }];
+  const blocked = [{ group: 'ready', keys: ['A-1'] }, { group: 'blocked', keys: ['A-2'] }, { group: 'todo', keys: ['A-1', 'A-3'] }];
+  for (const [what, from, after, ready, on] of [
+    ['another item changed', 'ready', BEFORE, ['A-1', 'A-2'], 'ready/A-2 start'],
+    ['the same, from its status group', 'todo', BEFORE, ['A-1', 'A-2'], 'todo/A-2 start'],
+    ['a new place in the order', 'ready', [{ group: 'ready', keys: ['A-2', 'A-1'] }, ...BEFORE.slice(1)], ['A-1', 'A-2'], 'ready/A-2 start'],
+    ['taken, from Ready', 'ready', taken, ['A-1'], 'todo/A-2'],
+    ['taken, from its status group', 'todo', taken, ['A-1'], 'todo/A-2'],
+    ['blocked', 'ready', blocked, ['A-1'], 'blocked/A-2'],
+    ['gone: the row in its place, not that item\'s button', 'todo', [{ group: 'ready', keys: ['A-1'] }, { group: 'todo', keys: ['A-1', 'A-3'] }], ['A-1', 'A-3'], 'todo/A-3'],
+  ]) {
+    let groups = BEFORE;
+    let withStart = ['A-1', 'A-2'];
+    const list = sidebarList(() => groups, () => withStart);
+    list.focusStart(from, 'A-2');
+    groups = after;
+    withStart = ready;
+    list.redraw();
+    assert.equal(list.on(), on, what);
+  }
 });

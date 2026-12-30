@@ -242,6 +242,9 @@ ${cwd}\
     realFolder: (p) => (opts.realFolder ? opts.realFolder(p) : p),
     trusted: () => (typeof opts.trusted === 'function' ? opts.trusted() : (opts.trusted ?? true)),
     git: runGit,
+    userFile: () => '/no/user/settings.json',
+    askManaged: async () => true,
+    managed: () => null,
     log: (line) => void (calls.log = [...(calls.log ?? []), line]),
     warn: (m) => void calls.warn.push(m),
   });
@@ -748,7 +751,7 @@ test('usage over a threshold asks first, and Cancel starts nothing: no picker, n
   assert.equal(await starter.start('DEMO-2'), false);
   assert.equal(calls.ask.length, 1);
   assert.match(calls.ask[0].message, /^Your plan's usage is high: 5-hour 90% \(resets .*in 1 h\)\. Start a worker on DEMO-2 anyway\?$/);
-  assert.deepEqual(calls.ask[0].actions, ['Start Anyway']);
+  assert.deepEqual(calls.ask[0].actions, ["Don't Start", 'Start Anyway']);
   assert.equal(calls.pick.length, 0, 'no picker was opened');
   assert.equal(calls.git.length, 0);
   assert.equal(calls.start.length, 0);
@@ -756,7 +759,7 @@ test('usage over a threshold asks first, and Cancel starts nothing: no picker, n
 });
 
 test('Start Anyway goes on with the start', async () => {
-  const { starter, calls } = harness({ usage: HIGH, ask: (_m, actions) => actions[0] });
+  const { starter, calls } = harness({ usage: HIGH, ask: () => 'Start Anyway' });
   assert.equal(await starter.start('DEMO-2'), true);
   assert.equal(calls.start.length, 1);
   assert.ok(calls.log.some((l) => /started anyway/.test(l)));
@@ -787,11 +790,35 @@ test('usage that cannot be read never stops a start, and the log says why', asyn
   }
 });
 
+test("the first button of each question starts nothing and changes nothing, as with Cancel (SA-647)", async () => {
+  const asks = {
+    'Start Another': {},
+    'Start Anyway': { usage: HIGH },
+    'Turn It On and Start': { settings: { giveToSessions: false } },
+    'Start in the Folder Itself': { notGit: true },
+  };
+  for (const [goes, opts] of Object.entries(asks)) {
+    for (const answer of [(actions) => actions[0], () => undefined]) {
+      const h = harness({ ...opts, ask: (_m, actions) => answer(actions) });
+      const again = goes === 'Start Another';
+      if (again) {
+        assert.equal(await h.starter.start('DEMO-2'), true);
+      }
+      const before = [h.calls.start.length, h.calls.git.filter((g) => g.args.includes('add')).length];
+      assert.equal(await h.starter.start('DEMO-2'), false, goes);
+      assert.equal(h.calls.ask.length, 1, goes);
+      assert.deepEqual(h.calls.ask[0].actions.slice(0, 2), ["Don't Start", goes]);
+      assert.deepEqual([h.calls.start.length, h.calls.git.filter((g) => g.args.includes('add')).length], before, goes);
+      assert.deepEqual(h.calls.setGive, [], goes);
+    }
+  }
+});
+
 test('with giveToSessions off: Cancel starts nothing, Turn It On sets it, Start Anyway leaves it', async () => {
   const off = { settings: { giveToSessions: false } };
   let h = harness(off);
   assert.equal(await h.starter.start('DEMO-2'), false);
-  assert.deepEqual(h.calls.ask[0].actions, ['Turn It On and Start', 'Start Anyway']);
+  assert.deepEqual(h.calls.ask[0].actions, ["Don't Start", 'Turn It On and Start', 'Start Anyway']);
   assert.equal(h.calls.start.length, 0);
   h = harness({ ...off, ask: () => 'Turn It On and Start' });
   assert.equal(await h.starter.start('DEMO-2'), true);

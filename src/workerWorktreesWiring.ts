@@ -2,6 +2,7 @@ import { execFile } from 'child_process';
 import { existsSync } from 'fs';
 import * as vscode from 'vscode';
 import { e2eEnv } from './e2eEnv';
+import { asAsked, programPath } from './programs';
 import { AgentVaultHost } from './vaultHost';
 import { realFolder } from './vaultServer';
 import {
@@ -51,12 +52,12 @@ export interface WorkerWorktreesWiring {
 /** The GitHub CLI with `args`, with no shell; rejects when it can't be run, fails or takes too long. */
 export function gh(args: string[], cwd: string): Promise<string> {
   const standIn = e2eEnv(GH_STAND_IN_ENV);
-  const [exe, argv, env] = standIn ? [process.execPath, [standIn, ...args], { ...process.env, ELECTRON_RUN_AS_NODE: '1' }] : ['gh', args, process.env];
+  const [exe, argv, env] = standIn ? [process.execPath, [standIn, ...args], { ...process.env, ELECTRON_RUN_AS_NODE: '1' }] : [programPath('gh'), args, process.env];
   return new Promise((resolve, reject) =>
     execFile(exe, argv, { cwd, env, timeout: GH_TIMEOUT_MS, windowsHide: true }, (err, stdout, stderr) => {
       if (err) {
         const timedOut = err.killed || err.signal === 'SIGTERM';
-        reject(new Error(timedOut ? `gh did not answer within ${GH_TIMEOUT_MS / 1000} s` : String(stderr || err.message).trim()));
+        reject(new Error(timedOut ? `gh did not answer within ${GH_TIMEOUT_MS / 1000} s` : String(stderr || asAsked(err, [exe, ...argv], ['gh', ...args]).message).trim()));
       } else {
         resolve(stdout);
       }

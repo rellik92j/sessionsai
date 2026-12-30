@@ -172,18 +172,25 @@ const SHARED = /^[\\/]{2}[^\\/]+[\\/]+[^\\/]+[\\/]+[^\\/]/;
 /** The part of a WSL path, with forward slashes, whose case doesn't count. Under it, Linux tells `A` from `a`. */
 const WSL = /^\/\/wsl(?:\$|\.localhost)(?:\/[^/]*)?/i;
 
+/**
+ * Two slashes that no server's name follows, with forward slashes: a third one, or `\\?\` or `\\.\` before anything but
+ * a drive. Such a path may well end up in WSL (`\\?\UNC\wsl$\…`), so its case counts.
+ */
+const NO_SERVER = /^\/\/(?:\/|[?.]\/(?![a-z]:))/i;
+
 const slashed = (p: string) => p.replace(/\\/g, '/');
 
 /**
  * One spelling per file, to compare paths by: a Windows path's slashes and case don't count, but for the case of a file
- * in WSL. A path that starts with `//` is a network one on Windows only.
+ * in WSL, whose `/mnt/c` is no exception. `\\wsl$` and `\\wsl.localhost` stay two spellings. A path that starts with `//`
+ * is a network one on Windows only.
  */
 export function pathKey(p: string, posix = process.platform !== 'win32'): string {
   if (!DRIVE.test(p) && !p.startsWith('\\\\') && (posix || !/^[\\/]{2}/.test(p))) {
     return p;
   }
   const key = slashed(p);
-  const wsl = WSL.exec(key)?.[0] ?? key;
+  const wsl = NO_SERVER.test(key) ? '' : (WSL.exec(key)?.[0] ?? key);
   return wsl.toLowerCase() + key.slice(wsl.length);
 }
 
@@ -213,7 +220,7 @@ function placeOnWindows(names: string[], known: string[]): { paths: string[]; pl
   const bare = names.filter((n) => !isWhole(n) && !slashes(n));
   for (const file of known) {
     const whole = isWhole(file);
-    const fold = (p: string) => (whole && !WSL.test(slashed(file)) ? slashed(p).toLowerCase() : slashed(p));
+    const fold = (p: string) => (whole && !WSL.test(slashed(file)) && !NO_SERVER.test(slashed(file)) ? slashed(p).toLowerCase() : slashed(p));
     const given = new Set(names.map(fold));
     let end: string | undefined = whole ? fold(file) : fold(file).replace(/^\.\//, '');
     while (end !== undefined && !given.has(end)) {

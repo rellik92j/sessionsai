@@ -11,7 +11,7 @@
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, centreCard, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, clickMenuItem, copied, events, focusState, frameWith, logPath, openCommandPalette, projectDirName, scrolledWebviews, sidebar, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
-import { asAPersonWould, clickEditor, editorHasFocus, runCommand, textEditor, vaultExpanded, vaultHeader } from './vault.mjs';
+import { asAPersonWould, clickEditor, editorHasFocus, runCommand, showsWhichIsOn, textEditor, vaultExpanded, vaultHeader } from './vault.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MIN = 60_000;
@@ -246,7 +246,8 @@ const groupCardIds = (g) => g.locator('.card').evaluateAll((els) => els.map((e) 
 async function chip(frame, source) {
   await frame.click(`#sources .chip[data-source="${source}"]`);
 }
-const chipPressed = async (frame, source) => (await frame.getAttribute(`#sources .chip[data-source="${source}"]`, 'aria-pressed')) === 'true';
+const chipSel = (source) => `#sources .chip[data-source="${source}"]`;
+const chipPressed = async (frame, source) => (await frame.getAttribute(chipSel(source), 'aria-pressed')) === 'true';
 
 /** The source chips that are lit, besides All (with All lit, none of the others is). */
 const litSources = (frame) => frame.$$eval('#sources .chip[aria-pressed="true"]', (els) => els.map((e) => e.dataset.source).filter((id) => id !== '*'));
@@ -639,6 +640,9 @@ const scenarios = [
         assert(await chipPressed(frame, 'claude'), 'the Claude chip is not lit with Claude Code alone shown');
         assert(!(await chipPressed(frame, 'copilot-cli')), 'the Copilot CLI chip is lit with Claude Code alone shown');
         await expectSeeds(frame, CLAUDE_SEEDS, 'Claude Code alone');
+        await showsWhichIsOn(ctx, frame, chipSel('claude'), chipSel('*'));
+        const grouping = (on) => `[data-group][aria-checked="${on}"]`;
+        await showsWhichIsOn(ctx, frame, grouping(true), grouping(false));
         try {
           // Adding the other source turns everything on, and All lights.
           await chip(frame, 'copilot-cli');
@@ -928,7 +932,10 @@ const scenarios = [
 
           // By keyboard, down past a few cards and up again: the focused card starts inside the list and nothing covers it.
           await list((l) => (l.scrollTop = 0));
-          await frame.focus('.list .group:not(.collapsed) .group-header');
+          // Focused without scrolling, as the sidebar's own keys focus. In a full run a second row of source chips leaves
+          // the list 19 px, so the 40 px header reaches past the view's end, and Playwright's focus() then scrolls VS
+          // Code's box around the webview (by 0.67 px), which the check at the end would blame on the keys (SA-625).
+          await list((l) => l.querySelector('.group:not(.collapsed) .group-header').focus({ preventScroll: true }));
           for (const key of [...Array(6).fill('ArrowDown'), ...Array(5).fill('ArrowUp')]) {
             await frame.press('.list :focus', key);
             const at = await list((l) => {
@@ -958,10 +965,17 @@ const scenarios = [
           await expectTabs(ctx.page, [ctx.title], 'a click on the card in the short list');
           const boxes = await scrolledWebviews(ctx.page);
           assert(!boxes.length, `a box around a webview was left scrolled: ${JSON.stringify(boxes)}`);
+        } catch (err) {
+          // Reported here, while the window is still short: the cleanup puts its size and the vault view back.
+          await ctx.failed?.(err);
+          throw err;
         } finally {
           await closeMyTabs(ctx.page).catch(() => undefined);
           await setVault(wasOpen).catch(() => undefined);
           await setSize(was);
+          // The view grows back over several frames. The next scenario to centre a card in a list still growing got it cut
+          // off at the view's end, and its click scrolled VS Code's box around the webview (SA-625).
+          await waitFor('the list to get its height back', async () => Math.abs((await height()) - tall) <= 1, 10_000).catch(() => undefined);
           await list((l) => (l.scrollTop = 0)).catch(() => undefined);
         }
       },

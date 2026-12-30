@@ -5,7 +5,7 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, clickCardAction, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
-import { leaveWindowAndReturn, sendChecked, workbenchActive } from '../harness.mjs';
+import { leaveWindowAndReturn, sendChecked, strayKey, workbenchActive } from '../harness.mjs';
 import { assertVaultEntry, assertVaultRules, withAgentVault } from './resume.mjs';
 import { cardKeyboard, openTextEditor, pickInCardMenu } from './sidebar.mjs';
 import { asAPersonWould, clickEditor, editorHasFocus, runCommand, staysInEditor } from './vault.mjs';
@@ -1071,13 +1071,14 @@ const openSide = (ctx) => setSide(ctx, true);
 const closeSide = (ctx) => setSide(ctx, false);
 
 /**
- * Presses a subagent's Stop (`press`), waits for the confirm, which names it as `name`, and answers it: `Cancel` or
- * `Stop Subagent` (SA-280). Returns once the extension has the answer.
+ * Presses a subagent's Stop (`press`), waits for the confirm, which names it as `name`, and answers it: a stray Space
+ * for `Keep It Running`, or a click on `Stop Subagent` (SA-280). Returns once the extension has the answer.
  */
 async function confirmStop(ctx, press, name, answer) {
   await press();
   const box = await modal(ctx, `Stop the ${name}?`);
-  await box.locator('.monaco-button', { hasText: answer }).first().click();
+  if (answer === 'Keep It Running') await strayKey(ctx, box, answer);
+  else await box.locator('.monaco-button', { hasText: answer }).first().click();
   await waitEvent(ctx.s, ctx.id, 'subagent-stop-confirm', (e) => e.stop === (answer === 'Stop Subagent'), 5_000);
 }
 
@@ -1255,14 +1256,15 @@ const noticeRows = async (ctx) => {
 };
 const cardLive = async (ctx) => (await sidebar(ctx)).$eval(`.card[data-id$=":${ctx.id}"]`, (el) => el.querySelector('.tag.live-elsewhere')?.textContent || '');
 
-/** Waits for the "live elsewhere" modal, checks it names what runs, and closes it with Cancel or `button`. */
+/** Waits for the "live elsewhere" modal, checks it names what runs, and closes it with Cancel or `button`; a "Don't …" by a stray Space. */
 async function liveModal(ctx, doing, button = 'Cancel') {
   const box = await modal(ctx, 'is live in a terminal');
   const text = (await box.textContent()) || '';
   assert(text.includes(doing), `the warning does not say "${doing}": ${text}`);
   assert(text.includes(`reviewer "${SUBAGENT}"`) && text.includes(`background shell "${SHELL}"`), `the warning does not name what is running: ${text}`);
   assert(/idle at its prompt/.test(text), `the warning does not say it is idle: ${text}`);
-  await box.locator('.monaco-button', { hasText: button }).first().click();
+  if (button.startsWith("Don't ")) await strayKey(ctx, box, button);
+  else await box.locator('.monaco-button', { hasText: button }).first().click();
 }
 
 /** Nothing opened the session: no terminal resume and no Claude Code chat, given time for one to show up. */
@@ -1494,8 +1496,8 @@ const LIVE_SCENARIOS = [
         await pickInCardMenu(ctx, frame, 'Open in Claude Code Chat');
         await modal(ctx, 'is live in a terminal');
         await asAPersonWould();
-        await liveModal(ctx, 'Opening it in the Claude Code chat as well');
-        await cardKeyboard(ctx, frame, 'after Cancel in the question from Open in Claude Code Chat');
+        await liveModal(ctx, 'Opening it in the Claude Code chat as well', "Don't Open");
+        await cardKeyboard(ctx, frame, "after Don't Open in the question from Open in Claude Code Chat");
         await nothingOpened(ctx);
         live.exit();
         await waitFor('the card tag to go', async () => !(await cardLive(ctx)), 20_000);
@@ -1539,6 +1541,13 @@ const LIVE_SCENARIOS = [
         live.exit();
         await waitFor('the card tag to go', async () => !(await cardLive(ctx)), 20_000);
         live = await chatAndGoLive(ctx, 'Say ok quickly.');
+        const chatting = events(ctx.s).length;
+        await clickCardAction(frame, card, 'resume');
+        const first = await modal(ctx, 'is being chatted with in its transcript tab');
+        await asAPersonWould();
+        await strayKey(ctx, first, 'Keep Chatting');
+        await cardKeyboard(ctx, frame, 'after Keep Chatting');
+        assert(!events(ctx.s, ctx.id).some((e) => e.i >= chatting && ['stdin-end', 'exit', 'terminal-resume'].includes(e.event)), 'Keep Chatting ended the chat');
         await clickCardAction(frame, card, 'resume');
         await endChatAndResume(ctx);
         await giveUp(LIVE_QUESTION, 'after End Chat and Resume, then Escape in the second question');
@@ -1578,7 +1587,7 @@ const LIVE_SCENARIOS = [
         await click(ctx, '[data-cmd="openInClaudeCode"]');
         await liveModal(ctx, 'Opening it in the Claude Code chat as well');
         await click(ctx, '[data-cmd="resume"]');
-        await liveModal(ctx, 'Resuming it here as well');
+        await liveModal(ctx, 'Resuming it here as well', "Don't Resume");
         await nothingOpened(ctx);
         // Resume Anyway goes ahead.
         await click(ctx, '[data-cmd="resume"]');
@@ -2181,7 +2190,7 @@ const LIVE_SCENARIOS = [
         await waitFor('the transcript notice', async () => (await noticeText(ctx)).includes(LIVE_LABEL), 20_000);
         await chatHere(frame);
         await send(await transcript(ctx), text);
-        await liveModal(ctx, 'Chatting here as well');
+        await liveModal(ctx, 'Chatting here as well', "Don't Chat");
         await nothingOpened(ctx);
         await waitFor('the message to stay in the box', async () => (await composerText(ctx)) === text, 5_000);
       } finally {
@@ -2238,6 +2247,67 @@ async function withRuntimeProtocol(ctx, version, fn) {
   } finally {
     rmSync(file, { force: true });
   }
+}
+/** Makes the stand-in's runtime say the session's folder is not trusted in Copilot CLI, for `fn`. */
+async function withFolderUntrusted(ctx, fn) {
+  const file = path.join(ctx.s.copilot, 'e2e-folder-untrusted.txt');
+  writeFileSync(file, '');
+  try {
+    return await fn();
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
+/** Whether a turn's `start` says the options that follow Copilot CLI's folder trust are 'on', 'off' or neither. */
+const repositoryOptions = (start) => {
+  const [discovery, hooks, excluded] = [start.options?.enableConfigDiscovery, start.options?.hooks?.enableRepositoryHooks, JSON.stringify(start.options?.tools?.excludedTools)];
+  return discovery === true && hooks === true && excluded === '[]' ? 'on' : discovery === false && hooks === false && excluded === '["lsp"]' ? 'off' : undefined;
+};
+/** Seeds a Copilot CLI session in a folder of its own, `name`, so what the window keeps about the folder is this scenario's alone. */
+const inFolder = (name) => ({
+  files: ({ id, cwd }) => {
+    const folder = path.join(path.dirname(cwd), name);
+    mkdirSync(folder, { recursive: true });
+    return { 'workspace.yaml': `id: ${id}\ncwd: ${folder}\n` };
+  },
+});
+/** Runs `fn` with the sidebar's project group `name` open: it starts closed, as it is not the window's folder. */
+async function withGroupOpen(ctx, name, fn) {
+  const item = ctx.page.locator('.activitybar .action-item', { has: ctx.page.locator('[aria-label^="SessionsAI"]') }).first();
+  if (!/\bchecked\b/.test((await item.getAttribute('class')) ?? '')) await item.click();
+  const side = await frameWith(ctx.page, '#list.list', 'the sidebar');
+  const group = side.locator('.group').filter({ has: side.locator('.group-label', { hasText: new RegExp(`^${name}$`) }) });
+  const closed = async () => /\bcollapsed\b/.test((await group.getAttribute('class')) ?? '');
+  await group.waitFor({ timeout: 10_000 });
+  const wasClosed = await closed();
+  if (wasClosed) {
+    await group.locator('.group-header').click();
+    await waitFor(`the ${name} group to open`, async () => !(await closed()));
+  }
+  try {
+    return await fn();
+  } finally {
+    if (wasClosed && !(await closed().catch(() => true))) await group.locator('.group-header').click().catch(() => undefined);
+  }
+}
+/** The dialog about the folder `name`, checked for what it says. */
+async function trustDialog(ctx, name) {
+  const box = await modal(ctx, `Trust the folder "${name}" in GitHub Copilot CLI?`);
+  const text = (await box.textContent()) || '';
+  assert(text.includes("the repository's skills, custom agents, hooks and MCP servers"), `the dialog does not say what trusting loads: ${text}`);
+  return box;
+}
+const trustAnswers = (ctx, since) => events(ctx.s).filter((e) => e.i >= since && e.event === 'copilot-trust-answer').map((e) => e.answer);
+const turnEnds = (ctx) => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
+/** Empties the box and types `/` in it, and gives the menu's rows. */
+async function slashRowsNow(ctx) {
+  await (await transcript(ctx)).click('#composer-input');
+  await ctx.page.keyboard.press('Control+A');
+  await ctx.page.keyboard.press('Backspace');
+  await waitFor('the menu to be closed', async () => !(await slashOpen(ctx)), 3_000);
+  await ctx.page.keyboard.type('/');
+  await waitFor('the / menu to open', () => slashOpen(ctx), 10_000);
+  return slashRows(ctx);
 }
 const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
 
@@ -2440,7 +2510,7 @@ const REWIND_SCENARIOS = [
       assert(text.includes(path.basename(asked.file)), `the confirm does not list the file: ${text}`);
       assert(text.includes('+1 −1 lines'), `the confirm does not give the line counts: ${text}`);
       assert(text.includes('Changes made by shell commands are not undone.'), `the confirm does not say shell changes stay: ${text}`);
-      assert(buttons[0] === 'Conversation and Code' && buttons.includes('Conversation Only'), `the buttons: ${buttons.join(', ')}`);
+      assert(buttons[0] === "Don't Rewind" && buttons[1] === 'Conversation and Code' && buttons.includes('Conversation Only'), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Conversation and Code' }).first().click();
       await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 10_000);
       assert(readFileSync(asked.file, 'utf8') === 'alpha\nhelo world\nomega\n', `the file was not put back: ${JSON.stringify(readFileSync(asked.file, 'utf8'))}`);
@@ -2473,7 +2543,7 @@ const REWIND_SCENARIOS = [
       assert(readFileSync(asked.file, 'utf8') === 'alpha\nhello world\nomega\n', 'the edit did not change the file');
       await waitFor('the prompt in the logged conversation', () => logged(ctx, prompt), 15_000);
       const { box, buttons } = await rewindConfirmShown(ctx, prompt);
-      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation and Code', 'Conversation Only', 'Code Only']), `the buttons: ${buttons.join(', ')}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(["Don't Rewind", 'Conversation and Code', 'Conversation Only', 'Code Only']), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Code Only' }).first().click();
       await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 10_000);
       assert(readFileSync(asked.file, 'utf8') === 'alpha\nhelo world\nomega\n', `the file was not put back: ${JSON.stringify(readFileSync(asked.file, 'utf8'))}`);
@@ -2538,7 +2608,7 @@ const REWIND_SCENARIOS = [
       assert(prompts === 2, `the stand-in ran ${prompts} turns`);
       const { box, text, buttons } = await rewindConfirmShown(ctx, first);
       assert(text.includes('Claude changed no files since this prompt.'), `the confirm says: ${text}`);
-      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only']), `the buttons: ${buttons.join(', ')}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(["Don't Rewind", 'Conversation Only']), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Conversation Only' }).first().click();
       await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 15_000);
       const starts = events(ctx.s, ctx.id).filter((e) => e.event === 'start');
@@ -2626,7 +2696,7 @@ const REWIND_SCENARIOS = [
       const { attachment, source, starter } = await messageTakenIn(ctx, prompt, now);
       const { box, text, buttons } = await rewindConfirmShown(ctx, now, 'Rewind to before this message?');
       assert(text.includes(`Claude changed no files since “${prompt}”, the prompt that started this turn.`), `the confirm says: ${text}`);
-      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only']), `the buttons: ${buttons.join(', ')}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(["Don't Rewind", 'Conversation Only']), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Conversation Only' }).first().click();
       await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 15_000);
       const files = rewindEvents(ctx).filter((e) => e.event === 'rewind-files');
@@ -2661,7 +2731,7 @@ const REWIND_SCENARIOS = [
       assert(text.includes("Code Only undoes the whole turn's file changes, not just those after this message"), `the confirm does not say the whole turn goes: ${text}`);
       assert(text.includes(`It puts back 1 file Claude changed since “${prompt}”, in later turns too (+0 −1 lines):`), `the confirm says: ${text}`);
       assert(text.includes(path.basename(file)), `the confirm does not list the file: ${text}`);
-      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only', 'Code Only']), `the buttons: ${buttons.join(', ')}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(["Don't Rewind", 'Conversation Only', 'Code Only']), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Code Only' }).first().click();
       await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 10_000);
       assert(readFileSync(file, 'utf8') === 'alpha\n', `the file was not put back to before the turn: ${JSON.stringify(readFileSync(file, 'utf8'))}`);
@@ -2676,7 +2746,7 @@ const REWIND_SCENARIOS = [
   },
   {
     // A prompt with no file checkpoint (made before checkpoints were on): the confirm says why the code can't go back
-    // and offers Conversation Only. Cancel changes nothing.
+    // and offers Conversation Only. A stray Space, which presses Don't Rewind, changes nothing.
     name: 'rewind-no-checkpoint',
     prompt: 'E2E rewind a prompt made before file checkpoints',
     async run(ctx) {
@@ -2684,15 +2754,14 @@ const REWIND_SCENARIOS = [
       await chatHere(await transcript(ctx));
       const { box, text, buttons } = await rewindConfirmShown(ctx, ctx.title);
       assert(text.includes("Code can't be restored for this prompt: it was made before SessionsAI turned file checkpoints on"), `the confirm says: ${text}`);
-      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only']), `the buttons: ${buttons.join(', ')}`);
-      await box.locator('.monaco-button', { hasText: 'Cancel' }).first().click();
-      await waitFor('the confirm to close', async () => !(await box.isVisible()), 5_000);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(["Don't Rewind", 'Conversation Only']), `the buttons: ${buttons.join(', ')}`);
+      await strayKey(ctx, box, "Don't Rewind");
       await new Promise((r) => setTimeout(r, 1_000));
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'rewind-conversation'), 'Cancel rewound the conversation');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'rewind-conversation'), "Don't Rewind rewound the conversation");
       assert((await composerText(ctx)) === '', `the box holds "${await composerText(ctx)}"`);
       assert((await loggedPrompts(ctx)).prompts.some((p) => p.includes(ctx.title)), 'the prompt left the transcript');
       const shown = await rewindShown(ctx, ctx.title);
-      assert(shown && !shown.disabled, `the Rewind button after Cancel: ${JSON.stringify(shown)}`);
+      assert(shown && !shown.disabled, `the Rewind button after Don't Rewind: ${JSON.stringify(shown)}`);
     },
   },
   {
@@ -2779,7 +2848,7 @@ const REWIND_SCENARIOS = [
       assert(text.includes('Claude Code stops the 1 background agent started since this prompt when the conversation goes back.'), `the confirm says: ${text}`);
       assert(text.includes('2 background shells started since this prompt keep running after the rewind'), `the confirm says: ${text}`);
       assert(text.includes('Stop Them and Rewind stops them first, then rewinds the conversation.'), `the confirm says: ${text}`);
-      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only', 'Stop Them and Rewind']), `the buttons: ${buttons.join(', ')}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(["Don't Rewind", 'Conversation Only', 'Stop Them and Rewind']), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Stop Them and Rewind' }).first().click();
       const done = await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 20_000);
       assert(done.stopped === 2, `the rewind's record: ${JSON.stringify(done)}`);
@@ -3117,6 +3186,8 @@ const COPILOT_SCENARIOS = [
       const [a, b] = starts(ctx);
       assert(a && b && a.runtime && a.pid === b.pid, `the turns ran in ${JSON.stringify([a, b].map((s) => s && { pid: s.pid, runtime: s.runtime }))}`);
       assert(a.args[0] === `--resume=${ctx.id}` && !b.args.some((x) => x.startsWith('--resume')), `the turns started with ${JSON.stringify([a.args, b.args])}`);
+      // The stand-in says the folder is trusted, so both turns have what that turns on.
+      assert([a, b].every((s) => repositoryOptions(s) === 'on'), `the turns ran with the options ${JSON.stringify([a.options, b.options])}`);
       const users = copilotUsers(ctx);
       assert(JSON.stringify(users.slice(-2)) === JSON.stringify(['Tell me twelve lines.', 'And twelve more.']), `the session log has ${JSON.stringify(users)}`);
       await waitFor('both prompts in the logged conversation', async () => (await logged(ctx, 'Tell me twelve lines.')) && (await logged(ctx, 'And twelve more.')), 15_000);
@@ -3153,6 +3224,7 @@ const COPILOT_SCENARIOS = [
       await waitFor('the first prompt in the logged conversation', () => logged(made, first), 15_000);
       await waitFor('the tab to be titled by the first prompt', async () => (await tab(made).count()) === 1, 10_000);
       await sidebar(made);
+      assert(repositoryOptions(start) === 'on', `in a trusted folder the turn ran with the options ${JSON.stringify(start.options)}`);
       // The second message goes on in the session the first one started, in the same runtime process (SA-395).
       await send(await transcript(made), 'And a second message.');
       await waitFor('the second turn to end', () => events(ctx.s, made.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
@@ -3281,6 +3353,43 @@ const COPILOT_SCENARIOS = [
     },
   },
   {
+    // SA-703, as send-before-taken-kept-and-queued: messages sent before the page hears the first was taken. No "edit" or
+    // "hold" in the texts: those words change the stand-in's turn.
+    name: 'copilot-send-before-taken',
+    source: COPILOT,
+    prompt: 'E2E Copilot messages sent before the first is taken',
+    async run(ctx) {
+      const first = 'Tell me twelve lines.';
+      const second = 'Goes as it is at Enter.';
+      const drop = 'Drop this one.';
+      const change = 'Change this one first.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await holdSent(ctx);
+      await send(await transcript(ctx), first);
+      await waitFor('the extension to take the first message', async () => (await heldSent(ctx)) === 1, 15_000);
+      for (const text of [second, drop, change]) await send(await transcript(ctx), text);
+      assert(JSON.stringify(await waitingInPage(ctx)) === JSON.stringify([second, drop, change]), `waiting in the page: ${JSON.stringify(await waitingInPage(ctx))}`);
+      assert(/^3 messages queued\./.test(await composerNote(ctx)), `the note says "${await composerNote(ctx)}"`);
+      await waitingAction(ctx, drop, 'remove');
+      assert((await composerText(ctx)) === '', 'Remove put something in the box');
+      await (await transcript(ctx)).locator('#composer-input').pressSequentially('And a dra');
+      await waitingAction(ctx, change, 'edit');
+      const box = `${change}\n\nAnd a dra`;
+      assert((await composerText(ctx)) === box, `the box holds ${JSON.stringify(await composerText(ctx))} after Edit`);
+      assert((await heldSent(ctx)) === 1, 'a message was sent before the first was taken');
+      assert((await releaseSent(ctx)) === 1, 'no sent message was held for the first');
+      await waitFor('the second to go, taking its bubble and the note away', async () => !(await waitingInPage(ctx)).length && !(await composerNote(ctx)), 5_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === second, 45_000);
+      await waitFor('both turns to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 45_000);
+      await new Promise((r) => setTimeout(r, 1_000));
+      const turns = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').map((e) => e.text);
+      assert(JSON.stringify(turns) === JSON.stringify([first, second]), `the turns were ${JSON.stringify(turns)}`);
+      assert((await composerText(ctx)) === box, 'the box changed');
+      await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
     name: 'copilot-message-intact',
     source: COPILOT,
     prompt: 'E2E Copilot message arrives intact',
@@ -3371,12 +3480,116 @@ const COPILOT_SCENARIOS = [
       const got = await waitEvent(ctx.s, ctx.id, 'turn-start', undefined, 15_000);
       assert(got.text === '/e2e-copilot-skill please', `the stand-in got ${JSON.stringify(got.text)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      // SA-691: the session has the project's skill that the menu offered.
+      const used = await waitEvent(ctx.s, ctx.id, 'skill', undefined, 5_000);
+      assert(used.name === 'e2e-copilot-skill' && used.loaded === true, `the session's skill: ${JSON.stringify(used)}`);
       // The turn's session.skills_loaded keeps the same list.
       const after = await transcript(ctx);
       await after.click('#composer-input');
       await ctx.page.keyboard.type('/');
       await waitFor('the / menu to open after the turn', () => slashOpen(ctx), 5_000);
       assert(JSON.stringify(await slashRows(ctx)) === JSON.stringify(COPILOT_SKILL_ROWS), `the rows after the turn: ${JSON.stringify(await slashRows(ctx))}`);
+    },
+  },
+  {
+    // SA-691: the question about a folder Copilot CLI doesn't trust. Escape is no answer: the message runs with the
+    // user's own skills only, and the next one asks again. Trust and Remember goes through the runtime, and the same
+    // message then has the project's skills; no question after that, also in a runtime started later.
+    name: 'copilot-trust-ask',
+    source: COPILOT,
+    prompt: 'E2E Copilot trust the folder when asked',
+    ...inFolder('e2e-trust-ask'),
+    async run(ctx) {
+      const NAME = 'e2e-trust-ask';
+      const since = eventMark(ctx);
+      await withFolderUntrusted(ctx, () =>
+        withGroupOpen(ctx, NAME, async () => {
+          await chatHere(await openTranscript(ctx));
+          await send(await transcript(ctx), 'Use /e2e-copilot-skill please');
+          const box = await trustDialog(ctx, NAME);
+          assert(!starts(ctx).length, 'the message ran before the question was answered');
+          await ctx.page.keyboard.press('Escape');
+          await box.waitFor({ state: 'hidden', timeout: 5_000 });
+          await waitFor('the first turn to end', () => turnEnds(ctx) === 1, 30_000);
+          assert(repositoryOptions(starts(ctx)[0]) === 'off', `after Escape the turn ran with the options ${JSON.stringify(starts(ctx)[0].options)}`);
+          assert(!events(ctx.s, ctx.id).some((e) => e.event === 'folder-trusted'), 'Escape trusted the folder');
+
+          await send(await transcript(ctx), 'Again /e2e-copilot-skill please');
+          const again = await trustDialog(ctx, NAME);
+          await again.locator('.monaco-button', { hasText: 'Trust and Remember' }).first().click();
+          await waitFor('the second turn to end', () => turnEnds(ctx) === 2, 30_000);
+          const trusted = events(ctx.s, ctx.id).filter((e) => e.event === 'folder-trusted');
+          assert(trusted.length === 1 && trusted[0].how === 'remember' && path.basename(trusted[0].path) === NAME, `the runtime was told ${JSON.stringify(trusted)}`);
+          assert(repositoryOptions(starts(ctx)[1]) === 'on', `once trusted the turn ran with the options ${JSON.stringify(starts(ctx)[1].options)}`);
+          const skills = events(ctx.s, ctx.id).filter((e) => e.event === 'skill').map((e) => e.loaded);
+          assert(JSON.stringify(skills) === '[false,true]', `the project's skill was loaded: ${JSON.stringify(skills)}`);
+          const rows = await slashRowsNow(ctx);
+          assert(JSON.stringify(rows) === JSON.stringify(COPILOT_SKILL_ROWS), `the rows once trusted: ${JSON.stringify(rows)}`);
+
+          // A new runtime process finds the folder on Copilot CLI's list. The open menu covers End chat, so it closes first.
+          await ctx.page.keyboard.press('Escape');
+          await waitFor('the menu to close', async () => !(await slashOpen(ctx)), 3_000);
+          await click(ctx, '#chat-end');
+          await chatHere(await transcript(ctx));
+          await send(await transcript(ctx), 'And once more.');
+          await waitFor('the third turn to end', () => turnEnds(ctx) === 3, 30_000);
+          assert(starts(ctx)[2].pid !== starts(ctx)[1].pid && repositoryOptions(starts(ctx)[2]) === 'on', `the third turn: ${JSON.stringify(starts(ctx)[2])}`);
+          assert(JSON.stringify(trustAnswers(ctx, since)) === '[null,"remember"]', `the answers: ${JSON.stringify(trustAnswers(ctx, since))}`);
+          const users = copilotUsers(ctx).slice(-3);
+          assert(JSON.stringify(users) === JSON.stringify(['Use /e2e-copilot-skill please', 'Again /e2e-copilot-skill please', 'And once more.']), `the session log has ${JSON.stringify(users)}`);
+        }),
+      );
+    },
+  },
+  {
+    // SA-691: a stray key in the question is Don't Trust. The chat then has the user's own skills only, in its menu too
+    // and when the list is read again, and the folder isn't asked about again in this window.
+    name: 'copilot-trust-refused',
+    source: COPILOT,
+    prompt: "E2E Copilot don't trust the folder",
+    ...inFolder('e2e-trust-refused'),
+    async run(ctx) {
+      const NAME = 'e2e-trust-refused';
+      const OWN = JSON.stringify(COPILOT_SKILL_ROWS.filter((r) => r.name === '/e2e-copilot-notes'));
+      const since = eventMark(ctx);
+      const clock = path.join(ctx.s.copilot, 'e2e-skills-clock');
+      await withFolderUntrusted(ctx, () =>
+        withGroupOpen(ctx, NAME, async () => {
+          await chatHere(await openTranscript(ctx));
+          await send(await transcript(ctx), 'Use /e2e-copilot-skill and /e2e-copilot-notes please');
+          await strayKey(ctx, await trustDialog(ctx, NAME), "Don't Trust");
+          await waitFor('the first turn to end', () => turnEnds(ctx) === 1, 30_000);
+          assert(repositoryOptions(starts(ctx)[0]) === 'off', `the turn ran with the options ${JSON.stringify(starts(ctx)[0].options)}`);
+          const skills = events(ctx.s, ctx.id).filter((e) => e.event === 'skill').map((e) => [e.name, e.loaded]);
+          assert(JSON.stringify(skills) === '[["e2e-copilot-skill",false],["e2e-copilot-notes",true]]', `the skills loaded: ${JSON.stringify(skills)}`);
+          const rows = JSON.stringify(await slashRowsNow(ctx));
+          assert(rows === OWN, `the rows after Don't Trust: ${rows}`);
+          try {
+            // The list is ten minutes old, so / reads it again: skill list names the project's skills too.
+            const read = events(ctx.s).filter((e) => e.event === 'skill-list').length;
+            writeFileSync(clock, String(12 * 60_000));
+            await slashRowsNow(ctx);
+            await waitFor('the list to be read again', () => events(ctx.s).filter((e) => e.event === 'skill-list').length > read, 10_000);
+            await new Promise((r) => setTimeout(r, 1_500));
+            const later = JSON.stringify(await slashRows(ctx));
+            assert(later === OWN, `the rows once read again: ${later}`);
+          } finally {
+            rmSync(clock, { force: true });
+          }
+          // Neither the next message nor a runtime started later asks again.
+          await ctx.page.keyboard.press('Control+A');
+          await ctx.page.keyboard.press('Backspace');
+          await send(await transcript(ctx), 'And a second message.');
+          await waitFor('the second turn to end', () => turnEnds(ctx) === 2, 30_000);
+          await click(ctx, '#chat-end');
+          await chatHere(await transcript(ctx));
+          await send(await transcript(ctx), 'And a third.');
+          await waitFor('the third turn to end', () => turnEnds(ctx) === 3, 30_000);
+          assert(starts(ctx).every((s) => repositoryOptions(s) === 'off'), `the turns ran with the options ${JSON.stringify(starts(ctx).map((s) => s.options))}`);
+          assert(JSON.stringify(trustAnswers(ctx, since)) === '["no"]', `the answers: ${JSON.stringify(trustAnswers(ctx, since))}`);
+          assert(!events(ctx.s, ctx.id).some((e) => e.event === 'folder-trusted'), 'the runtime was told to trust the folder');
+        }),
+      );
     },
   },
   {
@@ -4681,6 +4894,16 @@ const releaseSent = async (ctx) =>
     return held.length;
   });
 
+/**
+ * The messages waiting in the page behind a send not taken yet (SA-703), and `waitingAction`, Edit or Remove on the one
+ * showing `text`. Nothing streams into their section, so a plain click will do.
+ */
+const waitingInPage = async (ctx) => (await transcript(ctx)).$$eval('#chat-unsent .chat-pending.queued .bubble', (els) => els.map((el) => el.textContent || ''));
+async function waitingAction(ctx, text, action) {
+  await (await transcript(ctx)).locator('#chat-unsent .chat-pending', { hasText: text }).locator(`button[data-unsent="${action}"]`).click({ timeout: 5_000 });
+  await waitFor(`"${text}" to leave the queue`, async () => !(await waitingInPage(ctx)).some((t) => t.includes(text)), 5_000);
+}
+
 /** The running turn was not touched: it ran to its end, and nothing interrupted it. */
 async function turnCarriedOn(ctx, source = 'claude') {
   // A Copilot turn that was stopped is killed, and records no turn-end.
@@ -4854,6 +5077,33 @@ const QUEUED_SCENARIOS = [
       await waitFor('the error to show', async () => /Claude Code stopped in the middle of the turn \(exit code 1\)/.test(await liveText(ctx)), 5_000);
       assert((await userBubbles(ctx, typed)) === 0, 'the message shows in the chat as well');
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the message ran');
+      assert(!logText(ctx.s, ctx.id).includes(typed), 'the message is in the log');
+    },
+  },
+  {
+    // Stop It Now before Claude Code has printed anything about the message (SA-576): it never ran, so it comes back.
+    name: 'message-never-began-comes-back',
+    prompt: 'E2E a message that Claude Code never begins',
+    async run(ctx) {
+      const typed = 'Answer this, though it never begins a turn.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, typed);
+      const { pid } = await waitEvent(ctx.s, ctx.id, 'silent', undefined, 15_000);
+      await waitFor('the message to show in the chat', async () => (await liveText(ctx)).includes(typed), 5_000);
+      assert(/working…/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
+      assert((await composerText(ctx)) === '', 'the box still has the message');
+      await sidebarMenu(ctx, 'Resume Session');
+      const box = await modal(ctx, 'Claude is still replying');
+      await box.locator('.monaco-button', { hasText: 'Stop It Now' }).click();
+      await waitEvent(ctx.s, ctx.id, 'stdin-end', undefined, 5_000);
+      // It never exits by itself: the extension kills it once the 3 s it gets are over.
+      await waitFor('the silent process to be killed', () => pidGone(pid), 15_000);
+      await waitFor('the message to be back in the box', async () => (await composerText(ctx)) === typed, 10_000);
+      assert((await userBubbles(ctx, typed)) === 0, 'the message shows in the chat as well');
+      await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
+      await neverSent(ctx, typed);
+      assert((await composerText(ctx)) === typed, 'the message left the box again');
       assert(!logText(ctx.s, ctx.id).includes(typed), 'the message is in the log');
     },
   },
@@ -5889,11 +6139,11 @@ const SCENARIOS = [
       assert(c.afterChip && c.oneLine && c.running, `the card's speaker line: ${JSON.stringify(c)}`);
       assert(c.label === 'Stop subagent "Count the stand-in notes"', `Stop's accessible name reads "${c.label}"`);
       // No: nothing is stopped.
-      await confirmStop(ctx, () => click(ctx, stopSel), 'subagent "Count the stand-in notes"', 'Cancel');
+      await confirmStop(ctx, () => click(ctx, stopSel), 'subagent "Count the stand-in notes"', 'Keep It Running');
       await new Promise((r) => setTimeout(r, 1_500));
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'stop-task'), 'Cancel in the confirm stopped it');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'stop-task'), 'Keep It Running in the confirm stopped it');
       c = await card();
-      assert(c.running && c.stop, `after Cancel the card no longer runs: ${JSON.stringify(c)}`);
+      assert(c.running && c.stop, `after Keep It Running the card no longer runs: ${JSON.stringify(c)}`);
       // Stop Subagent: that subagent stops, and the turn goes on to its end.
       await confirmStop(ctx, () => click(ctx, stopSel), 'subagent "Count the stand-in notes"', 'Stop Subagent');
       const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
@@ -6158,15 +6408,16 @@ const SCENARIOS = [
         const box = await modal(ctx, 'Stop the background shell "Watch the stand-in notes"?');
         const text = (await box.textContent()) || '';
         assert(text.includes('Command: npm run watch -- --notes'), `the confirm says: ${text}`);
-        await box.locator('.monaco-button', { hasText: answer }).first().click();
+        if (answer === 'Keep It Running') await strayKey(ctx, box, answer);
+        else await box.locator('.monaco-button', { hasText: answer }).first().click();
         await waitEvent(ctx.s, ctx.id, 'shell-stop-confirm', (e) => e.taskId === first && e.stop === (answer === 'Stop Shell'), 5_000);
       };
       // No: nothing is stopped.
-      await ask('Cancel');
+      await ask('Keep It Running');
       await new Promise((res) => setTimeout(res, 1_500));
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'stop-task'), 'Cancel in the confirm stopped it');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'stop-task'), 'Keep It Running in the confirm stopped it');
       r = await rows();
-      assert(r.filter((x) => x.stop).length === 2, `after Cancel: ${JSON.stringify(r)}`);
+      assert(r.filter((x) => x.stop).length === 2, `after Keep It Running: ${JSON.stringify(r)}`);
       // Stop Shell: that shell stops, its row goes, the other stays.
       await ask('Stop Shell');
       const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
@@ -7051,6 +7302,36 @@ const SCENARIOS = [
       await waitFor('the chat bar to say the turn stopped', async () => /Last turn stopped/.test(await chatState(ctx)), 10_000);
       assert(!logText(ctx.s, ctx.id).includes(LAST_LINE), 'the reply ran to the end after Stop');
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'exit'), 'Stop ended the process; it should stay up for the next turn');
+    },
+  },
+  {
+    // SA-670: Claude Code answers an interrupt it reads before the turn has begun, and begins the turn all the same.
+    name: 'stop-before-turn-begins',
+    prompt: 'E2E stop before the turn begins',
+    async run(ctx) {
+      const first = `${HELD_REPLY} This one starts late.`;
+      const next = 'Tell me twelve lines after that.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, first);
+      await waitEvent(ctx.s, ctx.id, 'turn-waiting');
+      await click(ctx, '#chat-stop');
+      await waitEvent(ctx.s, ctx.id, 'interrupt', undefined, 5_000);
+      await waitFor('the chat bar to say that it stops', async () => /^Stopping…/.test(await chatState(ctx)), 5_000);
+      assert(await (await transcript(ctx)).isVisible('#chat-stop'), 'Stop is hidden before the turn has ended');
+      // Sent after Stop: it waits for the turn that is stopped, with no Send now, and then runs.
+      await send(await transcript(ctx), next);
+      await waitFor('the next message to be queued', async () => (await queuedShown(ctx)).some((t) => t.includes(next)), 5_000);
+      assert((await (await transcript(ctx)).$$('#chat-live button[data-queued="send"]')).length === 0, 'Send now is offered while the stop is under way');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the turn began before it was let go');
+      writeFileSync(path.join(ctx.s.claudeConfig, `e2e-start-${ctx.id}`), '');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'interrupted', 10_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
+      const count = (event) => events(ctx.s, ctx.id).filter((e) => e.event === event).length;
+      assert(count('interrupt') === 2 && count('turn-start') === 2 && count('start') === 1, `interrupts, turns, processes: ${count('interrupt')}, ${count('turn-start')}, ${count('start')}`);
+      await waitFor('the chat bar to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+      assert((await composerText(ctx)) === '', 'a message is back in the box though both are in the session');
+      assert(logText(ctx.s, ctx.id).includes(first) && logText(ctx.s, ctx.id).includes(next), 'a message is not in the log');
     },
   },
   {
@@ -9227,6 +9508,12 @@ const SCENARIOS = [
       // Held, never released (SA-384): Stop It Now always lands before the reply's last line.
       await send(frame, HELD_REPLY);
       await midReply(ctx);
+      // A stray key keeps the chat: the reply runs on, and the chat is not ending.
+      await sidebarMenu(ctx, 'Resume Session');
+      await strayKey(ctx, await modal(ctx, 'Claude is still replying'), 'Keep Chatting');
+      await new Promise((r) => setTimeout(r, 1_000));
+      assert(!events(ctx.s, ctx.id).some((e) => ['interrupt', 'stdin-end', 'exit', 'terminal-resume'].includes(e.event)), 'Keep Chatting ended the chat');
+      assert(!/Chat ended/.test(await chatState(ctx)), `the chat bar says: ${await chatState(ctx)}`);
       await sidebarMenu(ctx, 'Resume Session');
       const box = await modal(ctx, 'Claude is still replying');
       await box.locator('.monaco-button', { hasText: 'Stop It Now' }).click();
@@ -11576,6 +11863,7 @@ const SCENARIOS = [
       const first = 'Tell me twelve lines.';
       const second = 'Typed while the first was being taken.';
       const third = 'Sent before the second was taken.';
+      const draft = 'Half typed, not sub';
       const frame = await openTranscript(ctx);
       await chatHere(frame);
 
@@ -11593,22 +11881,78 @@ const SCENARIOS = [
       assert((await composerText(ctx)) === second, `the box holds "${await composerText(ctx)}" after the first was taken, not the text typed meanwhile`);
       assert(!(await composerNote(ctx)), `a note shows after the first was taken: "${await composerNote(ctx)}"`);
 
-      // The second is sent, and a third with Enter before the second is taken: the third waits in the box, saying why,
-      // and goes once the second is taken.
+      // The second is sent, and a third with Enter before the second is taken: the third waits as a queued bubble, with
+      // the note saying why, and leaves the box to what is typed next. Once the second is taken the third goes as it was
+      // at Enter, and the text typed since stays in the box, unsent (SA-703).
       await holdSent(ctx);
       await (await transcript(ctx)).press('#composer-input', 'Enter');
       await waitFor('the extension to take the second message', async () => (await heldSent(ctx)) === 1, 15_000);
       await send(await transcript(ctx), third);
       await waitFor('the note to say the third waits for the second', async () => /Sends once the message before it is taken/.test(await composerNote(ctx)), 5_000);
-      assert((await composerText(ctx)) === third, `the box holds "${await composerText(ctx)}" while the third waits`);
+      assert(JSON.stringify(await waitingInPage(ctx)) === JSON.stringify([third]), `waiting in the page: ${JSON.stringify(await waitingInPage(ctx))}`);
+      assert((await composerText(ctx)) === '', `the box holds "${await composerText(ctx)}" while the third waits`);
+      await (await transcript(ctx)).locator('#composer-input').pressSequentially(draft);
       assert((await heldSent(ctx)) === 1, 'the third was sent before the second was taken');
       assert((await releaseSent(ctx)) === 1, 'no sent message was held for the second');
-      await waitFor('the third to go, emptying the box and taking the note away', async () => (await composerText(ctx)) === '' && !(await composerNote(ctx)), 5_000);
+      await waitFor('the third to go, taking its bubble and the note away', async () => !(await waitingInPage(ctx)).length && !(await composerNote(ctx)), 5_000);
+      assert((await composerText(ctx)) === draft, `the box holds "${await composerText(ctx)}" after the third went, not the draft`);
 
       // Claude gets each message once, in order.
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === third, 45_000);
       const turns = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').map((e) => e.text);
       assert(JSON.stringify(turns) === JSON.stringify([first, second, third]), `the turns were ${JSON.stringify(turns)}`);
+      assert((await composerText(ctx)) === draft, 'the draft left the box');
+      await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
+    // SA-703: nothing is lost when what was queued behind a send not taken yet cannot go.
+    name: 'send-before-taken-refused-and-stopped',
+    prompt: 'E2E a message waits behind one that is refused, then stopped',
+    async run(ctx) {
+      const waiting = 'Waits behind a refused one.';
+      const draft = 'Typed after it.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+
+      // The first is refused (/clear here): it, the waiting one with its image, and the draft are all in the box.
+      await holdSent(ctx);
+      await send(await transcript(ctx), '/clear');
+      await waitFor('the extension to refuse /clear', async () => (await heldSent(ctx)) === 1, 15_000);
+      await (await transcript(ctx)).fill('#composer-input', waiting);
+      await giveImages(await transcript(ctx), [{ name: 'a.png', type: 'image/png', data: PNG }]);
+      await waitFor('the thumbnail', async () => (await thumbnails(ctx)).length === 1, 5_000);
+      await (await transcript(ctx)).press('#composer-input', 'Enter');
+      await waitFor('it to wait with its image', async () => /Waits behind a refused one\..*1 image/.test((await waitingInPage(ctx))[0] || ''), 5_000);
+      assert((await thumbnails(ctx)).length === 0, 'its image is still in the box');
+      await (await transcript(ctx)).fill('#composer-input', draft);
+      assert((await releaseSent(ctx)) === 1, 'no sendFailed was held for /clear');
+      await waitFor('all three back in the box', async () => (await composerText(ctx)) === `/clear\n\n${waiting}\n\n${draft}`, 5_000);
+      assert((await thumbnails(ctx)).length === 1, 'the image did not come back');
+      assert(!(await waitingInPage(ctx)).length && /^Not sent/.test(await composerNote(ctx)), `the note says "${await composerNote(ctx)}"`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'a message was sent');
+      await (await transcript(ctx)).click('#composer-images button[data-remove-image]');
+
+      // Stop while one waits in the page behind one the extension has queued: both come back, in order, before the draft.
+      await send(await transcript(ctx), HELD_REPLY);
+      await midReply(ctx);
+      await holdSent(ctx);
+      const queued = 'Queued behind the reply.';
+      await send(await transcript(ctx), queued);
+      await waitFor('the extension to queue it', async () => (await heldSent(ctx)) === 1, 15_000);
+      await send(await transcript(ctx), waiting);
+      await waitFor('the other to wait in the page', async () => (await waitingInPage(ctx)).length === 1, 5_000);
+      await (await transcript(ctx)).fill('#composer-input', draft);
+      await click(ctx, '#chat-stop');
+      const all = `${queued}\n\n${waiting}\n\n${draft}`;
+      await waitFor('both back in the box before the draft', async () => (await composerText(ctx)) === all, 5_000);
+      assert((await releaseSent(ctx)) === 1, 'no sent message was held');
+      await waitFor('the chat bar to say the turn stopped', async () => /Last turn stopped/.test(await chatState(ctx)), 10_000);
+      await new Promise((r) => setTimeout(r, 1_000));
+      assert((await composerText(ctx)) === all, `the box holds ${JSON.stringify(await composerText(ctx))} after the stop`);
+      const turns = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').map((e) => e.text);
+      assert(JSON.stringify(turns) === JSON.stringify([HELD_REPLY]), `the turns were ${JSON.stringify(turns)}`);
+      await (await transcript(ctx)).fill('#composer-input', '');
     },
   },
   {

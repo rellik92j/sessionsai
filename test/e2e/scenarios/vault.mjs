@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, chatHere, click, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openCommandPalette, openTranscript, projectDirName, resetWorkbench, ROOT, sendChecked, sidebar, sidebarMenu, toastsSince, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
+import { assert, chatHere, chatPicker, click, clickCardAction, clickMenuItem, events, focusState, frameWith, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, projectDirName, resetWorkbench, ROOT, sendChecked, sidebar, sidebarMenu, strayKey, toastsSince, tooltipState, transcript, waitFor, waitForKeyboard } from '../harness.mjs';
 import { assertVaultEntry, messageFile, withCmdShim, withSetting } from './resume.mjs';
 import { cardKeyboard, openTextEditor } from './sidebar.mjs';
 
@@ -189,11 +189,11 @@ const AWAY = 500;
 
 /**
  * Runs `fn(write)` with the folder setting on a throwaway vault whose list is longer than any window here: SA-1 to
- * SA-80, all to do, and TWO-1, so the project chips show. `write(fn)` runs `fn(svc)` on it from outside VS Code, and
- * `fn` gets the vault's folder too.
+ * SA-80 (or `count` of them), all to do, and TWO-1, so the project chips show. `write(fn)` runs `fn(svc)` on it from
+ * outside VS Code, and `fn` gets the vault's folder too.
  */
-async function withLongVault(ctx, fn) {
-  const dir = await makeBigVault(Array.from({ length: 80 }, (_, i) => ({ summary: `Synthetic item ${i + 1}`, status: 'todo' })), ctx.s.dir);
+async function withLongVault(ctx, fn, count = 80) {
+  const dir = await makeBigVault(Array.from({ length: count }, (_, i) => ({ summary: `Synthetic item ${i + 1}`, status: 'todo' })), ctx.s.dir);
   const write = (change) => withOutsideWriter(ctx.s, change, dir);
   try {
     await write(async (svc) => {
@@ -240,6 +240,43 @@ async function changeOnDisk(frame, write) {
   const summary = `Synthetic change ${Date.now()}`;
   await write((svc) => svc.updateItem('SA-2', { summary }));
   await waitFor('the change on disk to show', () => frame.$eval('main#list', (el, text) => el.textContent.includes(text), summary), 15_000);
+}
+
+/**
+ * What has the keyboard in the view, or the element `sel`, and whether all of it shows: in the list, and not under its
+ * group's heading. `on` is an item's key, `start SA-1` for its Start a Worker, a group for its heading, or an id.
+ */
+const viewPlace = (frame, sel = null) =>
+  frame.evaluate((sel) => {
+    const el = sel ? document.querySelector(sel) : document.activeElement;
+    const list = document.querySelector('main#list');
+    const view = list.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    const heading = el.closest('.group')?.querySelector('.group-header');
+    const under = heading && heading !== el ? heading.getBoundingClientRect().bottom : view.top;
+    const over = (y) => el.contains(document.elementFromPoint(r.left + r.width / 2, y));
+    return {
+      on: el.dataset.key ?? el.dataset.toggle ?? (el.dataset.start ? `start ${el.dataset.start}` : el.id),
+      group: el.closest('.group')?.dataset.group,
+      top: r.top,
+      bottom: r.bottom,
+      under,
+      listBottom: view.bottom,
+      clear: r.top >= under - 1 && r.bottom <= view.bottom + 1 && over(r.top + 2) && over((r.top + r.bottom) / 2) && over(r.bottom - 2),
+      scrollTop: list.scrollTop,
+      max: list.scrollHeight - list.clientHeight,
+    };
+  }, sel);
+
+/** Presses `key` in the view and checks that it takes the keyboard to `on` (as in `viewPlace`), which shows whole. */
+async function pressInView(ctx, frame, key, on) {
+  await ctx.page.keyboard.press(key);
+  await waitFor(`${key} to reach ${on}`, async () => (await viewPlace(frame)).on === on, 5_000).catch(async () => {
+    throw new Error(`${key} did not reach ${on}: ${JSON.stringify(await viewPlace(frame))}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+  });
+  const now = await viewPlace(frame);
+  assert(now.clear, `${key} left ${on} at ${JSON.stringify(now)}`);
+  return now;
 }
 
 /** With the keyboard on `row` and the list scrolled away from it, a change on disk moves neither. */
@@ -324,6 +361,92 @@ async function withTallVaultView(ctx, frame, fn) {
     await expand(true);
   }
 }
+/** Runs `fn(setWidth)`, where `setWidth(px)` drags the side bar's edge until the view is that wide, then puts it back. */
+async function withSideBarWidth(ctx, frame, fn) {
+  const now = () => frame.evaluate(() => innerWidth);
+  const setWidth = async (width) => {
+    for (let i = 0; i < 6 && (await now()) !== width; i++) {
+      const was = await now();
+      const box = await ctx.page.locator('.part.sidebar').boundingBox();
+      const [x, y] = [box.x + box.width, box.y + box.height / 2];
+      await ctx.page.mouse.move(x, y);
+      await ctx.page.mouse.down();
+      await ctx.page.mouse.move(x + width - was, y, { steps: 4 });
+      await ctx.page.mouse.up();
+      await waitFor('the view to take its new width', async () => (await now()) !== was, 2_000).catch(() => undefined);
+    }
+    const is = await now();
+    assert(Math.abs(is - width) <= 1, `the view is ${is} px wide, not ${width}`);
+  };
+  const before = await now();
+  try {
+    return await fn(setWidth);
+  } catch (err) {
+    await ctx.failed(err, ctx.failedMore);
+    throw err;
+  } finally {
+    await setWidth(before);
+  }
+}
+
+/** How the view's two-line rows lie: which parts show, and `faults` for each that is cut, or over another. */
+const twoLines = (frame) =>
+  frame.evaluate(() => {
+    const list = document.querySelector('main#list');
+    const faults = [];
+    const rows = {};
+    const box = (el) => el.getBoundingClientRect();
+    const inside = (a, b) => a.left >= b.left - 0.5 && a.right <= b.right + 0.5 && a.top >= b.top - 0.5 && a.bottom <= b.bottom + 0.5;
+    const drawn = (el) => !!el && box(el).width > 0;
+    for (const row of list.querySelectorAll('.row')) {
+      const { key } = row.dataset;
+      const under = row.querySelector('.under');
+      const u = box(under);
+      const text = box(row.querySelector('.text'));
+      const type = box(row.querySelector('.type'));
+      if (type.right > text.left || text.bottom > u.top + 0.5 || Math.abs(text.left - u.left) > 1 || u.bottom > box(row).bottom) faults.push([key, 'lines']);
+      const shows = {};
+      let right = 0;
+      for (const part of ['key', 'prio', 'waiting', 'assignee']) {
+        const el = under.querySelector(`.${part}`);
+        if (!el) continue;
+        const r = box(el);
+        // Whole on the line, or whole below it, where nothing shows.
+        shows[part] = inside(r, u);
+        if (!shows[part] && r.top < u.bottom) faults.push([key, part, 'is cut']);
+        if (!shows[part]) continue;
+        if (r.left < right) faults.push([key, part, 'is over another']);
+        right = r.right;
+        const icon = el.querySelector('.codicon');
+        if (icon && !inside(box(icon), r)) faults.push([key, part, 'icon is cut']);
+        if (part !== 'assignee' && el.scrollWidth > el.clientWidth + 1) faults.push([key, part, 'text is cut']);
+      }
+      const start = row.parentElement.querySelector('.start-worker');
+      if (start && (box(start).left < right || !inside(box(start), box(row)))) faults.push([key, 'start-worker']);
+      const role = under.querySelector('.assignee span');
+      const roleShows = !!shows.assignee && box(role).top < u.bottom;
+      if (roleShows && box(role).width < Math.min(20, role.scrollWidth) - 1) faults.push([key, 'role is cut']);
+      rows[key] = { ...shows, role: roleShows, word: drawn(under.querySelector('.word')), waitingWords: drawn(under.querySelector('.words')) };
+    }
+    const head = list.querySelector('.group-header');
+    const s = getComputedStyle(head);
+    const probe = document.createElement('i');
+    probe.style.color = 'var(--vscode-contrastBorder)';
+    list.append(probe);
+    const contrast = getComputedStyle(probe).color;
+    probe.remove();
+    return {
+      faults,
+      sideways: list.scrollWidth > list.clientWidth,
+      heights: [...new Set([...list.querySelectorAll('.row')].map((e) => box(e).height))],
+      scrolls: list.scrollHeight > list.clientHeight,
+      rows,
+      band: { color: s.backgroundColor, edge: s.borderBottomColor, opaque: !/^rgba.*, 0(\.\d+)?\)$|\/ 0/.test(s.backgroundColor) },
+      page: getComputedStyle(document.body).backgroundColor,
+      contrast,
+    };
+  });
+
 /** Whether the keyboard is in a text editor (not in a view or a webview). */
 export const editorHasFocus = (ctx) => ctx.page.evaluate(() => !!document.activeElement?.closest('.editor-group-container .monaco-editor'));
 
@@ -429,7 +552,20 @@ const scenarios = [
         assert(open.text === 'E2E vault open work', `DEMO-4's summary is ${open.text}`);
         const bug = await frame.$eval('.group[data-group="ready"] .row[data-key="DEMO-5"]', (el) => el.querySelector('.type').className + ' ' + el.querySelector('.prio .codicon').className);
         assert(/codicon-bug/.test(bug) && /codicon-arrow-up/.test(bug), `DEMO-5's icons are ${bug}`);
-        assert(!(await frame.$('.row[data-key="DEMO-2"] .prio .codicon')), 'a medium priority shows an icon');
+        const medium = await frame.$eval('.row[data-key="DEMO-2"] .prio', (el) => el.querySelector('.codicon').className + ' ' + el.textContent.trim());
+        assert(/codicon-dash/.test(medium) && /Medium$/.test(medium), `DEMO-2's medium priority is ${medium}`);
+
+        // Each heading has its status's own icon, as in the tab's table.
+        const icons = await frame.$$eval('.group-header', (els) => els.map((e) => /codicon-(\S+)/.exec(e.querySelector('.codicon:not(.twisty)').className)[1]));
+        assert(same(icons, ['play', 'play-circle', 'eye', 'debug-pause', 'circle-large-outline', 'pass', 'circle-slash']), `the headings' icons are ${JSON.stringify(icons)}`);
+
+        // What a screen reader hears for a row, and its tooltip, which has what a narrow view leaves out.
+        const words = (key) => frame.$eval(`.row[data-key="${key}"]`, (el) => ({ name: el.getAttribute('aria-label'), tip: el.dataset.tip, more: el.getAttribute('aria-description') }));
+        const four = await words('DEMO-4');
+        assert(four.name === 'DEMO-4: E2E vault open work, Task, high priority, assigned to ext-worker' && four.more === '', `a screen reader hears ${JSON.stringify(four)}`);
+        assert(four.tip === 'DEMO-4: E2E vault open work\nTask, high priority\nAssignee: ext-worker@e2e-branch', `DEMO-4's tooltip is ${JSON.stringify(four)}`);
+        const three = await words('DEMO-3');
+        assert(/, medium priority, waiting on 1$/.test(three.name) && three.tip.endsWith('\nWaiting on:\nDEMO-4: in progress'), `DEMO-3 says ${JSON.stringify(three)}`);
 
         // Waiting on: the count, and each key with its status in the tooltip.
         const waiting = (key) => frame.$eval(`.row[data-key="${key}"] .waiting`, (el) => ({ text: el.textContent.trim(), tip: el.dataset.tip }));
@@ -472,6 +608,7 @@ const scenarios = [
             return keys.length > 0 && keys.every((k) => k.startsWith('OTHER-'));
           }, 5_000);
           assert((await frame.getAttribute('[data-project="OTHER"]', 'aria-pressed')) === 'true', 'the OTHER chip is not pressed');
+          await showsWhichIsOn(ctx, frame, '[data-project="OTHER"]', '[data-project="*"]');
           await frame.click('[data-project="*"]');
           await waitFor('every project to show again', async () => (await shownKeys(frame)).includes('DEMO-4'), 5_000);
 
@@ -677,36 +814,8 @@ const scenarios = [
         const frame = await vaultView(ctx);
         const inReady = (key) => `.group[data-group="ready"] .row[data-key="${key}"]`;
         await waitFor("the long vault's rows", () => frame.$(inReady('SA-40')).catch(() => null), 20_000);
-        /** What has the keyboard, and whether all of it shows: in the list, and not under its group's heading. */
-        const place = () =>
-          frame.evaluate(() => {
-            const el = document.activeElement;
-            const list = document.querySelector('main#list');
-            const view = list.getBoundingClientRect();
-            const r = el.getBoundingClientRect();
-            const heading = el.closest('.group')?.querySelector('.group-header');
-            const under = heading && heading !== el ? heading.getBoundingClientRect().bottom : view.top;
-            const over = (y) => el.contains(document.elementFromPoint(r.left + r.width / 2, y));
-            return {
-              on: el.dataset.key ?? el.dataset.toggle ?? el.id,
-              top: r.top,
-              bottom: r.bottom,
-              under,
-              listBottom: view.bottom,
-              clear: r.top >= under - 1 && r.bottom <= view.bottom + 1 && over(r.top + 2) && over((r.top + r.bottom) / 2) && over(r.bottom - 2),
-              scrollTop: list.scrollTop,
-              max: list.scrollHeight - list.clientHeight,
-            };
-          });
-        const press = async (key, on) => {
-          await ctx.page.keyboard.press(key);
-          await waitFor(`${key} to reach ${on}`, async () => (await place()).on === on, 5_000).catch(async () => {
-            throw new Error(`${key} did not reach ${on}: ${JSON.stringify(await place())}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
-          });
-          const now = await place();
-          assert(now.clear, `${key} left ${on} at ${JSON.stringify(now)}`);
-          return now;
-        };
+        const place = () => viewPlace(frame);
+        const press = (key, on) => pressInView(ctx, frame, key, on);
         /** Scrolls the list so the focused row's top is `below` px under the bottom of its group's heading. */
         const putUnderHeading = async (below) => {
           const now = await place();
@@ -718,6 +827,14 @@ const scenarios = [
           const after = await place();
           assert(after.on === before.on && Math.abs(after.scrollTop - before.scrollTop) <= 1, `${what}: the list was at ${JSON.stringify(before)} and is at ${JSON.stringify(after)}`);
         };
+
+        // Beside the Sessions view the list is too short for a heading and a row, so the heading does not stay (SA-672).
+        const short = await frame.$eval('main#list', (l) => l.clientHeight);
+        assert(short < 73, `the list is ${short} px high, enough for a heading and a row`);
+        await frame.click('#q');
+        await waitForKeyboard(ctx, () => frame, 'the short view to have the keyboard', Date.now());
+        await frame.focus(inReady('SA-3'));
+        for (const [key, on] of [['ArrowDown', 'SA-4'], ['ArrowDown', 'SA-5'], ['ArrowUp', 'SA-4'], ['PageDown', 'SA-5'], ['ArrowLeft', 'ready'], ['ArrowDown', 'SA-1']]) await press(key, on);
 
         await withTallVaultView(ctx, frame, async () => {
           await frame.click('#q');
@@ -733,7 +850,8 @@ const scenarios = [
           await putUnderHeading(-10);
           assert(!(await place()).clear, 'SA-38 is not partly under the heading');
           await staysOnChange('SA-38 partly under the heading');
-          await putUnderHeading(-25);
+          const whole = await place();
+          await putUnderHeading(-Math.ceil(whole.bottom - whole.top) - 1);
           await staysOnChange('SA-38 under the heading');
           // Down onto a row under the heading, and onto Ready's first row from its heading, both scrolled away from.
           await press('ArrowDown', 'SA-39');
@@ -747,10 +865,315 @@ const scenarios = [
           await press('ArrowDown', 'SA-41');
           // Home and End reach the first and last headings.
           await press('Home', 'ready');
-          const last = await frame.$$eval('.group-header, .row[data-key]', (els) => els.at(-1).dataset.key ?? els.at(-1).dataset.toggle);
+          const all = await frame.$$eval('.group-header, .row[data-key]', (els) => els.map((e) => ({ on: e.dataset.key ?? e.dataset.toggle, group: e.closest('.group').dataset.group })));
+          const last = all.at(-1).on;
           await press('End', last);
+
+          // Page Up and Page Down go to either end, a page at a time, each time to a row that shows whole.
+          const here = () => frame.evaluate(() => document.activeElement.dataset.key ?? document.activeElement.dataset.toggle);
+          for (const [key, end] of [['PageUp', 'ready'], ['PageDown', last]]) {
+            let pages = 0;
+            for (let at = await here(); at !== end; pages++) {
+              assert(pages < 100, `${key} never reached ${end}`);
+              await ctx.page.keyboard.press(key);
+              await waitFor(`${key} to leave ${at}`, async () => (await here()) !== at || (await place()).on === end, 5_000);
+              const now = await place();
+              assert(now.clear, `${key} left ${now.on} at ${JSON.stringify(now)}`);
+              at = now.on;
+            }
+            assert(pages > 2 && pages < all.length / 2, `${key} took ${pages} presses for ${all.length} rows`);
+          }
+
+          // From a row's Start a Worker, the keys go on from its row.
+          await frame.focus(`${inReady('SA-20')} + .start-worker`);
+          await press('ArrowDown', 'SA-21');
+          await frame.focus(`${inReady('SA-20')} + .start-worker`);
+          await press('ArrowLeft', 'SA-20');
         });
       });
+    },
+  },
+  {
+    // SA-681: Tab and Shift+Tab show what they move the keyboard to, clear of its group's heading, and a row's Start a
+    // Worker keeps the keyboard through a change on disk.
+    name: 'vault-row-start-worker-keyboard',
+    prompt: 'E2E vault row start worker keyboard',
+    async run(ctx) {
+      await withLongVault(ctx, async (write) => {
+        const frame = await vaultView(ctx);
+        const row = (n) => `.group[data-group="ready"] .row[data-key="SA-${n}"]`;
+        const start = (n) => `${row(n)} + .start-worker`;
+        await waitFor("the long vault's rows", () => frame.$(row(40)).catch(() => null), 20_000);
+        const place = () => viewPlace(frame);
+        /** Scrolls the list so the top of `sel` is `below` px under the bottom of the heading at the list's top. */
+        const putUnderHeading = async (sel, below) => {
+          const at = await frame.$eval(sel, (el) => {
+            const list = document.querySelector('main#list');
+            return el.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop - el.closest('.group').querySelector('.group-header').offsetHeight;
+          });
+          await scrollListTo(frame, Math.round(at - below));
+        };
+        const hasKeyboard = (what) => waitForKeyboard(ctx, () => frame, `the view to have the keyboard ${what}`, Date.now());
+
+        // At the view's smallest height, where the heading does not stay.
+        await frame.click('#q');
+        await hasKeyboard('while it is short');
+        await frame.focus(row(4));
+        for (const [key, on] of [['Shift+Tab', 'start SA-3'], ['Shift+Tab', 'SA-3'], ['Tab', 'start SA-3'], ['Tab', 'SA-4']]) await pressInView(ctx, frame, key, on);
+        // With a filter typed in, the list is lower than a row: each Start a Worker still shows whole.
+        await typeFilter(frame, 'synthetic');
+        try {
+          const low = await frame.$eval('main#list', (l) => l.clientHeight);
+          // The button ends 43 px below its row's top: in a list higher than this, showing the row shows it too.
+          assert(low < 42, `with a filter the list is ${low} px high, enough for a row's Start a Worker`);
+          await frame.focus(row(4));
+          for (const [key, n] of [['Shift+Tab', 3], ['Shift+Tab', 2], ['Tab', 3], ['Tab', 4]]) {
+            // From a Start a Worker, the first press goes to a row, which cannot show whole here.
+            if ((await place()).on.startsWith('start ')) await ctx.page.keyboard.press(key);
+            await pressInView(ctx, frame, key, `start SA-${n}`);
+          }
+        } finally {
+          await typeFilter(frame, '');
+        }
+
+        await withTallVaultView(ctx, frame, async () => {
+          await frame.click('#q');
+          await hasKeyboard('for Tab');
+          for (const [key, from, to, on, scrollTo, below] of [
+            ['Shift+Tab', row(40), start(39), 'start SA-39', row(40), 0],
+            ['Shift+Tab', start(39), row(39), 'SA-39', row(39), -10],
+            ['Shift+Tab', start(39), row(39), 'SA-39', row(39), -46],
+            ['Tab', row(39), start(39), 'start SA-39', row(39), -44],
+            ['Tab', start(39), row(40), 'SA-40', row(40), -10],
+          ]) {
+            await frame.focus(from);
+            await putUnderHeading(scrollTo, below);
+            const before = await viewPlace(frame, to);
+            assert(!before.clear, `before ${key}, ${on} is not under the heading: ${JSON.stringify(before)}`);
+            await pressInView(ctx, frame, key, on);
+          }
+          // Past the bottom edge.
+          await frame.focus(start(40));
+          const low = await viewPlace(frame, row(40));
+          await scrollListTo(frame, Math.round(low.scrollTop + low.bottom - low.listBottom));
+          await pressInView(ctx, frame, 'Tab', 'SA-41');
+
+          // A press of the mouse on a row partly under the heading scrolls nothing. Let go elsewhere, it opens nothing.
+          await putUnderHeading(row(30), -10);
+          const still = await place();
+          const box = await (await frame.$(row(30))).boundingBox();
+          await ctx.page.mouse.move(box.x + 60, box.y + box.height - 8);
+          await ctx.page.mouse.down();
+          try {
+            await waitFor('the press to give SA-30 the keyboard', async () => (await place()).on === 'SA-30', 5_000);
+            const pressed = await place();
+            assert(!pressed.clear && Math.abs(pressed.scrollTop - still.scrollTop) <= 1, `a press of the mouse scrolled the list from ${still.scrollTop}: ${JSON.stringify(pressed)}`);
+          } finally {
+            const q = await (await frame.$('#q')).boundingBox();
+            await ctx.page.mouse.move(q.x + 5, q.y + 5);
+            await ctx.page.mouse.up();
+          }
+
+          // A change on disk: the button keeps the keyboard, and the list stays, wherever its row is.
+          for (const below of [100, -10, -200]) {
+            await frame.focus(start(20));
+            await putUnderHeading(row(20), below);
+            await hasKeyboard('before a change on disk');
+            const before = await place();
+            await changeOnDisk(frame, write);
+            const after = await place();
+            assert(after.on === 'start SA-20' && after.group === 'ready' && Math.abs(after.scrollTop - before.scrollTop) <= 1, `the keyboard was at ${JSON.stringify(before)} and is at ${JSON.stringify(after)}`);
+          }
+          // A row more above it: it stays where it was on screen.
+          await putUnderHeading(row(20), 100);
+          await hasKeyboard('before a row more above it');
+          const { top } = await place();
+          const created = await write(async (svc) => (await svc.createItem({ project: 'SA', summary: 'Synthetic urgent item', priority: 'highest' })).key);
+          await waitFor(`${created} first in Ready`, async () => (await groupKeys(frame, 'ready'))[0] === created, 15_000);
+          const moved = await place();
+          assert(moved.on === 'start SA-20' && Math.abs(moved.top - top) <= 1, `with a row more above it, the button went from ${top} to ${JSON.stringify(moved)}`);
+
+          // No longer ready: the item's row has the keyboard, in its status group.
+          for (const [n, change, group] of [[20, { assignee: 'sam' }, 'todo'], [21, { status: 'blocked' }, 'blocked']]) {
+            await frame.focus(start(n));
+            await hasKeyboard(`before SA-${n} is no longer ready`);
+            await write((svc) => svc.updateItem(`SA-${n}`, change));
+            await waitFor(`SA-${n} to leave Ready`, async () => !(await groupKeys(frame, 'ready')).includes(`SA-${n}`), 15_000);
+            const now = await place();
+            assert(now.on === `SA-${n}` && now.group === group, `with SA-${n} no longer ready, the keyboard is at ${JSON.stringify(now)}`);
+          }
+
+          // Changed while an item's panel has the keyboard: back in the view, it is on the button again.
+          await frame.focus(start(22));
+          await openItemFromPalette(ctx, 'SA-5');
+          await itemPanel(ctx, 'SA-5');
+          await changeOnDisk(frame, write);
+          await runCommand(ctx, 'Focus on Agent Vault View');
+          await waitFor("the keyboard back on SA-22's Start a Worker", async () => (await place()).on === 'start SA-22', 10_000).catch(async (err) => {
+            throw new Error(`${err.message}: ${JSON.stringify(await place())}; ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+          });
+        });
+      });
+    },
+  },
+  {
+    // SA-672: an item on two lines, under shaded headings, at the widths and in the themes people have.
+    name: 'vault-two-lines',
+    prompt: 'E2E vault two lines',
+    async run(ctx) {
+      await withLongVault(ctx, async (write) => {
+        const made = await write(async (svc) => {
+          const make = async (summary, more) => (await svc.createItem({ project: 'SA', summary, ...more })).key;
+          return {
+            full: await make('Synthetic blocked item with a summary that is far too long for any side bar to show whole on its line', { type: 'story', status: 'blocked', priority: 'highest', assignee: 'accounts-and-billing-worker@e2e-branch', dependsOn: ['SA-1', 'SA-2'] }),
+            short: await make('Synthetic epic', { type: 'epic', status: 'in_progress', priority: 'high', assignee: 'sam' }),
+            medium: await make('Synthetic item somebody works on', { status: 'in_progress', assignee: 'orchestrator' }),
+            ready: await make('Synthetic bug that is ready, with a summary longer than a narrow side bar has room for', { type: 'bug', priority: 'low' }),
+            dropped: await make('Synthetic dropped item', { status: 'disregard', priority: 'lowest' }),
+          };
+        });
+        const frame = await vaultView(ctx);
+        await waitFor('the new rows', () => frame.$(viewRow('in_progress', made.medium)).catch(() => null), 20_000);
+        await withTallVaultView(ctx, frame, () => withSideBarWidth(ctx, frame, async (setWidth) => {
+          if ((await frame.getAttribute('[data-toggle="disregard"]', 'aria-expanded')) === 'false') await frame.click('[data-toggle="disregard"]');
+          await frame.click('#q');
+          await typeFilter(frame, 'synthetic');
+          await frame.focus(viewRow('in_progress', made.medium));
+          const check = async (theme, widths) => {
+            for (const width of widths) {
+              await setWidth(width);
+              const d = await twoLines(frame);
+              const where = `${theme}, ${width} px: ${JSON.stringify(d)}`;
+              assert(!d.faults.length && !d.sideways && d.scrolls, `a row's parts are out of place: ${where}`);
+              const { full, short } = { full: d.rows[made.full], short: d.rows[made.short] };
+              assert(same(d.heights, [45]) && full.prio && full.waiting, `a row is not two lines with its pills: ${where}`);
+              assert(full.word === width > 260 && full.waitingWords === width > 380, `the pills have the wrong words: ${where}`);
+              // The assignee's role shows from 220 px, and at least the person from 170.
+              assert(short.assignee && (width < 220 || (short.role && full.role)), `the assignee does not show: ${where}`);
+              assert(d.band.opaque && (theme === 'high contrast' ? d.band.edge === d.contrast : d.band.color !== d.page), `a heading does not stand out: ${where}`);
+            }
+          };
+          try {
+            // Where a row changes its shape too: just above each cut-off its parts have the least room.
+            await check('dark', [170, 201, 220, 261, 300, 381, 450]);
+            await inTheme(ctx, frame, 'Default Light Modern', 'vscode-light', () => check('light', [170, 220, 300, 450]));
+            await inHighContrast(ctx, frame, async () => {
+              await check('high contrast', [170, 220, 300, 450]);
+              await frame.hover('.group-header');
+              const under = await frame.$eval('.group-header', (h) => ({ hover: h.matches(':hover'), color: getComputedStyle(h).backgroundColor, page: getComputedStyle(document.body).backgroundColor }));
+              assert(under.hover && under.color === under.page, `a heading under the pointer changes colour in high contrast: ${JSON.stringify(under)}`);
+            });
+          } finally {
+            await typeFilter(frame, '');
+            // The view keeps what is open for the scenarios after this one.
+            if ((await frame.getAttribute('[data-toggle="disregard"]', 'aria-expanded')) === 'true') await frame.click('[data-toggle="disregard"]');
+          }
+        }));
+      }, 20);
+    },
+  },
+  {
+    // SA-672: at the view's smallest height a row's tooltip has no room for all of it beside the row. Over the row it
+    // would take the click. With one project, so no chips push the rows down.
+    name: 'vault-row-tooltip-clear-of-row',
+    prompt: 'E2E vault row tooltip clear of row',
+    async run(ctx) {
+      const summary = 'Synthetic item with a summary that takes several lines of a tooltip in a side bar, so that a low view has no room for all of it above the row or below it';
+      const dir = await makeBigVault(Array.from({ length: 12 }, () => ({ summary, status: 'todo' })), ctx.s.dir);
+      try {
+        await withVault(ctx, async (frame) => {
+          const { page } = ctx;
+          const list = frame.locator('main#list');
+          const filter = await frame.locator('#q').boundingBox();
+          let shortened = 0;
+          let dragged = 0;
+          for (const [scroll, part] of [[0, 0.8], [40, 0.5], [95, 0.2], [150, 0.5]]) {
+            await page.mouse.move(filter.x + 5, filter.y + 5);
+            await waitFor('no tooltip', async () => !(await tooltipState(frame)).open, 3_000);
+            const box = await list.boundingBox();
+            // The point nearest `part` of the way down the list that has a row's own tooltip, not a pill's.
+            const at = await list.evaluate((el, [top, part]) => {
+              el.scrollTop = top;
+              const r = el.getBoundingClientRect();
+              const x = r.width * 0.4;
+              const y = Math.round(el.clientHeight * part);
+              for (let d = 0; d < el.clientHeight; d++) {
+                for (const dy of [y + d, y - d]) {
+                  const row = dy > 0 && dy < el.clientHeight && document.elementFromPoint(r.left + x, r.top + dy)?.closest('[data-tip]');
+                  if (row?.matches('.row[data-key]')) return { x, dy, key: row.dataset.key };
+                }
+              }
+            }, [scroll, part]);
+            assert(at, `no row shows with the list at ${scroll}`);
+            await page.mouse.move(box.x + at.x, box.y + at.dy, { steps: 3 });
+            await waitFor('the row\'s tooltip', async () => (await tooltipState(frame)).open, 5_000);
+            const d = await frame.evaluate(() => {
+              const { element: tip, shown } = window.__sessionsTooltip;
+              const s = getComputedStyle(tip);
+              const [t, r] = [tip.getBoundingClientRect(), shown().getBoundingClientRect()];
+              const lines = (tip.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / parseFloat(s.lineHeight);
+              return { key: shown().dataset.key, view: innerHeight, tip: [t.top, t.bottom], row: [r.top, r.bottom], lines, more: tip.scrollHeight > tip.clientHeight + 1 };
+            });
+            const where = JSON.stringify({ scroll, at, ...d });
+            assert(d.key === at.key && (d.tip[0] >= d.row[1] || d.tip[1] <= d.row[0]), `the tooltip is over its row: ${where}`);
+            assert(d.tip[0] >= 0 && d.tip[1] <= d.view && Math.abs(d.lines - Math.round(d.lines)) < 0.05, `the tooltip is cut: ${where}`);
+            if (d.more) {
+              shortened++;
+              // Dragging its scroll bar scrolls it on, and the wheel over it reaches the end of its text. No "…" is left, and
+              // the tooltip keeps its place and size.
+              const { box: tip } = await tooltipState(frame);
+              await page.mouse.move(tip.x + 20, tip.y + tip.height / 2, { steps: 3 });
+              const read = () => frame.evaluate(() => {
+                const { element: tip, shown } = window.__sessionsTooltip;
+                const end = document.createRange();
+                end.setStart(tip.firstChild, tip.firstChild.length - 1);
+                end.setEnd(tip.firstChild, tip.firstChild.length);
+                const [t, e] = [tip.getBoundingClientRect(), end.getBoundingClientRect()];
+                const s = getComputedStyle(tip);
+                const lines = (tip.scrollHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / parseFloat(s.lineHeight);
+                return { key: shown()?.dataset.key, dots: Number(s.webkitLineClamp) < lines - 0.5, end: e.top >= t.top && e.bottom <= t.bottom, top: tip.scrollTop, max: tip.scrollHeight - tip.clientHeight, bar: tip.offsetWidth - tip.clientWidth - 2 };
+              });
+              const before = await read();
+              assert(before.dots && !before.end, `a shortened tooltip does not end in "…": ${JSON.stringify(before)}`);
+              // The scroll bar first, in steps: taking the "…" away must not stop the scroll under way at its first step. A
+              // tooltip of two lines has only a few pixels of bar between the arrow buttons, too little to drag.
+              if (d.lines > 2.5) {
+                dragged++;
+                assert(before.bar > 4, `a shortened tooltip has no scroll bar to drag: ${JSON.stringify(before)}`);
+                // The thumb starts under the bar's arrow button, which is as high as the bar is wide.
+                const [barX, barY] = [tip.x + tip.width - 1 - before.bar / 2, tip.y + 1 + before.bar + 6];
+                await page.mouse.move(barX, barY, { steps: 3 });
+                await page.mouse.down();
+                const tops = [];
+                for (let i = 1; i <= 8; i++) {
+                  await page.mouse.move(barX, barY + ((tip.y + tip.height - 2 - barY) * i) / 8);
+                  await page.waitForTimeout(50);
+                  tops.push(Math.round((await read()).top));
+                }
+                await page.mouse.up();
+                const now = await read();
+                assert(now.top > now.max * 0.8 && now.key === at.key, `the drag of the scroll bar stopped early: ${JSON.stringify({ tops, ...now })}`);
+                await page.mouse.move(tip.x + 20, tip.y + tip.height / 2, { steps: 3 });
+                await page.mouse.wheel(0, -1_000);
+                await waitFor('the tooltip at its top again', async () => (await read()).top === 0, 3_000);
+              }
+              await page.mouse.wheel(0, 1_000);
+              const after = await waitFor('the end of the tooltip\'s text', async () => { const r = await read(); return r.end ? r : undefined; }, 3_000);
+              assert(after.key === at.key && !after.dots, `the scrolled tooltip still hides text: ${JSON.stringify(after)}`);
+              const { box: now } = await tooltipState(frame);
+              assert(['x', 'y', 'width', 'height'].every((k) => Math.abs(now[k] - tip[k]) < 0.5), `the tooltip changed when scrolled: ${JSON.stringify([tip, now])}`);
+              await page.mouse.move(box.x + at.x, box.y + at.dy, { steps: 3 });
+            }
+            await page.mouse.down();
+            await page.mouse.up();
+            await itemPanel(ctx, at.key);
+          }
+          assert(shortened, 'every tooltip had room for all of it, so nothing was tested');
+          assert(dragged, 'no shortened tooltip was tall enough to drag its scroll bar');
+        }, dir, 'SA-1');
+      } finally {
+        await removeOtherVault(dir);
+      }
     },
   },
   {
@@ -967,14 +1390,18 @@ const scenarios = [
         assert(JSON.stringify(await chip('.chip.label')) === '["e2e-label"]', `labels: ${await chip('.chip.label')}`);
         assert(JSON.stringify(await chip('.chip.category')) === '["ui"]', `category: ${await chip('.chip.category')}`);
         assert(JSON.stringify(await chip('.chip.reporter')) === '["user"]', `reporter: ${await chip('.chip.reporter')}`);
-        assert(JSON.stringify(await chip('.chip.due')) === '["Due 2027-01-15"]', `due: ${await chip('.chip.due')}`);
-        assert((await chip('.chip.start')).length === 1, 'no start date chip');
+        // Each field has its name. The dates are in the page's own language, with the date as the file has it in the tooltip.
+        assert(JSON.stringify(await chip('.field dt')) === JSON.stringify(['Status', 'Priority', 'Assignee', 'Reporter', 'Category', 'Start', 'Due', 'Updated', 'Labels']), `the fields are ${await chip('.field dt')}`);
+        const due = await frame.$eval('.f-due .chip', (el) => ({ text: el.textContent.trim(), tip: el.dataset.tip, want: new Date(2027, 0, 15).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) }));
+        assert(due.text === due.want && due.tip === 'Due date: 2027-01-15', `due: ${JSON.stringify(due)}`);
+        assert((await chip('.eyebrow .key')).join() === 'DEMO-4', 'the key is not above the title');
         const tip = await frame.$eval('.chip.assignee', (el) => el.dataset.tip);
         assert(tip === 'Assignee: ext-worker@e2e-branch', `the assignee tooltip is ${tip}`);
 
         // The pinned card is the latest HANDOFF, by its author and text; the older one is marked in the list.
         const pinned = await frame.$eval('.pinned', (el) => ({ author: el.querySelector('.author').textContent, text: el.querySelector('.md').textContent, time: el.querySelector('time')?.dataset.tip ?? el.querySelector('time')?.getAttribute('datetime') }));
         assert(pinned.author === 'ext-worker@e2e-branch', `the pinned author is ${pinned.author}`);
+        assert(!/HANDOFF/.test(pinned.text), 'the pinned text says HANDOFF again under its title');
         assert(/State: second synthetic handoff/.test(pinned.text) && /Next step: none/.test(pinned.text), `the pinned text is ${pinned.text}`);
         assert(/^\d{4}-\d{2}-\d{2}T/.test(pinned.time ?? ''), `the pinned time's tooltip is ${pinned.time}`);
         const comments = await frame.$$eval('.comment', (els) => els.map((e) => [e.querySelector('.author').textContent, e.querySelector('.tag')?.textContent ?? '']));
@@ -1005,12 +1432,14 @@ const scenarios = [
         await view.click('.row[data-key="DEMO-4"]');
         const frame = await itemPanel(ctx, 'DEMO-4');
         const rows = (section) =>
-          frame.$$eval(`[data-section="${section}"] [data-rel]`, (els) => els.map((e) => [e.dataset.rel, e.querySelector('.rstatus').textContent.trim(), e.querySelector('.met') ? 'met' : e.querySelector('.unmet') ? 'unmet' : '']));
-        assert(JSON.stringify(await rows('dependsOn')) === '[["DEMO-1","Done","met"]]', `Depends on: ${JSON.stringify(await rows('dependsOn'))}`);
+          frame.$$eval(`[data-section="${section}"] [data-rel]`, (els) => els.map((e) => [e.dataset.rel, e.querySelector('.rstatus').textContent.trim(), e.querySelector('.met, .unmet')?.textContent.trim() ?? '']));
+        assert(JSON.stringify(await rows('dependsOn')) === '[["DEMO-1","Done","Met"]]', `Depends on: ${JSON.stringify(await rows('dependsOn'))}`);
         assert(JSON.stringify(await rows('dependents')) === '[["DEMO-3","To do",""]]', `Needed by: ${JSON.stringify(await rows('dependents'))}`);
         assert(JSON.stringify(await rows('children')) === '[["DEMO-14","To do",""]]', `Children: ${JSON.stringify(await rows('children'))}`);
         assert(JSON.stringify(await rows('backlinks')) === '[["DEMO-8","In review",""]]', `Linked from: ${JSON.stringify(await rows('backlinks'))}`);
         const itemLinks = await frame.$$eval('[data-section="links"] .link.t-item', (els) => els.map((e) => [e.querySelector('.ltext').textContent, e.querySelector('.rstatus').textContent]));
+        const kinds = await frame.$$eval('[data-section="links"] .lkind', (els) => els.map((e) => e.textContent));
+        assert(kinds.join() === 'Web,Web,File,File,File,Folder,Item,Item,Note,Outlook', `the links' kinds are ${kinds}`);
         assert(JSON.stringify(itemLinks) === '[["DEMO-7","Blocked"],["DEMO-13","no such item"]]', `item links: ${JSON.stringify(itemLinks)}`);
 
         // A dependency opens its own panel.
@@ -1021,8 +1450,8 @@ const scenarios = [
         // The child's parent chip, and a dependency that names nothing.
         await view.click('.row[data-key="DEMO-11"]');
         const eleven = await itemPanel(ctx, 'DEMO-11');
-        const gone = await eleven.$eval('[data-section="dependsOn"] [data-rel="DEMO-12"]', (el) => [el.tagName, el.querySelector('.rstatus').textContent.trim(), !!el.querySelector('.unmet')]);
-        assert(JSON.stringify(gone) === '["DIV","no such item",true]', `DEMO-12 shows as ${JSON.stringify(gone)}`);
+        const gone = await eleven.$eval('[data-section="dependsOn"] [data-rel="DEMO-12"]', (el) => [el.tagName, el.querySelector('.rstatus').textContent.trim(), el.querySelector('.unmet')?.textContent.trim()]);
+        assert(JSON.stringify(gone) === '["DIV","no such item","Waiting"]', `DEMO-12 shows as ${JSON.stringify(gone)}`);
       });
     },
   },
@@ -1384,8 +1813,10 @@ const scenarios = [
       });
     },
   },
+  ...itemLookScenarios(),
   ...descriptionEditorScenarios(),
   ...commentScenarios(),
+  ...timelineScenarios(),
   ...otherVaultScenarios(),
   ...sessionLinkScenarios(),
   ...startWorkerScenarios(),
@@ -1399,6 +1830,842 @@ const scenarios = [
   ...vaultRankScenarios(),
   ...vaultFilterScenarios(),
 ];
+
+// ---------- the item panel's look (SA-663) ----------
+
+/** The panel as drawn: its width, what sticks out of it, the fields' columns, the titles' and headings' sizes, the frames. */
+const panelLook = (frame) =>
+  frame.evaluate(() => {
+    const room = document.documentElement.clientWidth;
+    const all = (sel) => [...document.querySelectorAll(sel)];
+    const box = (el) => el.getBoundingClientRect();
+    const size = (el) => parseFloat(getComputedStyle(el).fontSize);
+    const edge = (el) => ({ px: parseFloat(getComputedStyle(el).borderTopWidth), color: getComputedStyle(el).borderTopColor });
+    const [status, priority] = ['status', 'priority'].map((f) => box(document.querySelector(`.f-${f}`)));
+    // A probe, since a variable's own value need not be written as a computed colour is.
+    const probe = document.body.appendChild(document.createElement('i'));
+    probe.style.color = 'var(--vscode-contrastBorder, transparent)';
+    const contrast = getComputedStyle(probe).color;
+    probe.remove();
+    return {
+      width: innerWidth,
+      sideways: document.documentElement.scrollWidth > room,
+      out: all('.page *').filter((e) => box(e).right > room + 1 && !e.closest('pre') && !e.parentElement.closest('.md table')).map((e) => e.className || e.tagName),
+      columns: status.top === priority.top ? 2 : 1,
+      title: Math.min(...all('.sec-header .label').map(size)),
+      heading: Math.max(0, ...all('.md :is(h1, h2, h3, h4)').map(size)),
+      contrast,
+      frames: all('.sec:not([data-section="comments"]) > .sec-body, .pinned').map((e) => ({ of: e.parentElement.dataset.section ?? 'pinned', ...edge(e) })),
+      // A row after the first has a line over it, in whichever section it is.
+      lines: all('.rel + .rel, .link + .link').map((e) => edge(e)),
+      button: edge(document.querySelector('[data-editor="send-comment"]')),
+    };
+  });
+
+/** Resizes the window until the panel's page is `width` px wide. */
+async function setPanelWidth(ctx, frame, width) {
+  const now = () => frame.evaluate(() => innerWidth);
+  for (let i = 0; i < 6 && Math.abs((await now()) - width) > 2; i++) {
+    const was = await now();
+    await ctx.app.evaluate(({ BrowserWindow }, more) => {
+      const win = BrowserWindow.getAllWindows()[0];
+      if (win.isMaximized()) win.unmaximize();
+      const [w, h] = win.getContentSize();
+      win.setContentSize(Math.round(w + more), h);
+    }, width - was);
+    await waitFor('the panel to take its new width', async () => (await now()) !== was, 5_000).catch(() => undefined);
+    await settle(300);
+  }
+  const is = await now();
+  assert(Math.abs(is - width) <= 2, `the panel is ${is} px wide, not ${width}`);
+}
+
+function itemLookScenarios() {
+  return [
+    {
+      // A full item and a nearly empty one, in three themes at three widths: named fields, a frame per section, titles
+      // larger than any heading in the text, and nothing past the edge. Then each control with the keyboard alone.
+      name: 'vault-item-look',
+      prompt: 'E2E vault item look',
+      async run(ctx) {
+        const size = await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
+        const text = '# A first heading\n\nSome `code`.\n\n## A second one\n\n```js\nconst synthetic = "a line of code that is longer than a narrow panel has room for, so it scrolls in its own box";\n```';
+        const cells = (name) => `| ${Array.from({ length: 20 }, (_, i) => name(i + 1)).join(' | ')} |`;
+        const full = {
+          description: `${text}\n\n${cells((i) => `H${i}`)}\n${cells(() => '---')}\n${cells((i) => `cell${i}`)}`,
+          type: 'subtask',
+          parent: 'DEMO-4',
+          assignee: 'ext-worker@a-synthetic-branch-name-that-is-longer-than-its-column-has-room-for',
+          reporter: 'user',
+          category: 'ui',
+          labels: ['e2e-one', 'e2e-two', 'e2e-a-label-that-is-almost-as-long-as-one-is-allowed-to-be'],
+          startDate: '2026-12-14',
+          dueDate: '2027-01-15',
+          cadence: 'weekly',
+          estimate: 5,
+          dependsOn: ['DEMO-1', 'DEMO-7'],
+        };
+        const looks = async (frame, key, isFull) => {
+          const check = async (theme) => {
+            for (const width of [1200, 920, 480]) {
+              await setPanelWidth(ctx, frame, width);
+              const d = await panelLook(frame);
+              const where = `${key}, ${theme}, ${width} px: ${JSON.stringify(d)}`;
+              assert(!d.sideways && !d.out.length, `something runs over sideways: ${where}`);
+              assert(d.columns === (width > 640 ? 2 : 1), `the fields have the wrong number of columns: ${where}`);
+              assert(d.heading < d.title && (d.heading > 0) === isFull, `a heading in the text is as large as a section's title: ${where}`);
+              assert(d.frames.length === (isFull ? 5 : 2) && [...d.frames, ...d.lines].every((e) => e.px > 0 && !isClear(e.color)), `a frame or a line is missing: ${where}`);
+              if (isFull) assert(d.lines.length === 3, `not every row has a line before it: ${where}`);
+              if (theme === 'high contrast') {
+                const real = [...d.frames.filter((e) => e.of !== 'pinned'), ...d.lines];
+                assert(!isClear(d.contrast) && real.every((e) => e.color === d.contrast) && d.button.px > 0 && !isClear(d.button.color), `an edge does not show: ${where}`);
+              }
+            }
+          };
+          await frame.click('[data-toggle="history"]');
+          await waitFor('History to be read', () => frame.$('[data-section="history"] .sec-body > .none:not(.reading)').catch(() => null), 15_000);
+          await check('dark');
+          await inTheme(ctx, frame, 'Default Light Modern', 'vscode-light', () => check('light'));
+          await inHighContrast(ctx, frame, () => check('high contrast'));
+        };
+        try {
+          await withThrowaway(ctx, 'E2E vault look of a nearly empty item', {}, (frame, key) => looks(frame, key, false));
+          await withThrowaway(ctx, 'E2E vault look of a full item', full, async (frame, key) => {
+            await withOutsideWriter(ctx.s, async (svc) => {
+              await svc.addLink(key, { type: 'url', target: 'https://example.com/a-synthetic-address-with-a-long-path/that-goes-on/for-a-while', label: 'a label that is far longer than most of the labels that a link has' });
+              await svc.addLink(key, { type: 'outlook', target: 'AAMkAGSyntheticId'.repeat(12) });
+              await svc.addLink(key, { type: 'note', target: 'A synthetic note' });
+              await svc.addComment(key, `HANDOFF\nState: synthetic\n\n${text}`, full.assignee);
+            });
+            await waitFor('the links and the pinned HANDOFF', async () => (await frame.$$('.link')).length === 3 && !!(await frame.$('.pinned')), 15_000);
+            await looks(frame, key, true);
+
+            // Still 480 px wide: the table is wider than its frame, and the keyboard scrolls it to its last cell.
+            const table = '[data-section="description"] .md table';
+            const past = () => frame.$eval(table, (el) => Math.round([...el.querySelectorAll('td')].pop().getBoundingClientRect().right - el.getBoundingClientRect().right));
+            const hidden = await past();
+            assert(hidden > 20, `the wide table fits its frame, so scrolling it would show nothing: ${hidden}`);
+            await frame.focus(table);
+            await waitFor('the arrow key to scroll the last cell into the frame', async () => {
+              if ((await past()) <= 1) return true;
+              await ctx.page.keyboard.press('ArrowRight');
+              return false;
+            }, 15_000);
+
+            // Each field that can be changed has a control in view, which opens with Enter and has the keyboard again after.
+            const picker = ctx.page.locator('.quick-input-widget');
+            for (const [sel, opened, mark] of [
+              ['.chip.status', null, '.edit-hint'],
+              ['.chip.prio', null, '.edit-hint'],
+              ['.chip.assignee', null, '.edit-hint'],
+              ['.chip.add-label', null, '.codicon-add'],
+              ['[data-edit="summary"]', '.summary-input', '.codicon-edit'],
+              ['[data-edit="description"]', '.desc-editor', '.codicon-edit'],
+            ]) {
+              const shown = await frame.$eval(`${sel} ${mark}`, (el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 5 && r.height > 5 && Number(getComputedStyle(el).opacity) * Number(getComputedStyle(el.parentElement).opacity) >= 0.5;
+              });
+              assert(shown, `${sel} does not show that it can be changed`);
+              await frame.focus(sel);
+              await ctx.page.keyboard.press('Enter');
+              if (opened) await frame.waitForSelector(opened, { timeout: 10_000 });
+              else await picker.waitFor({ state: 'visible', timeout: 10_000 });
+              await settle(500);
+              await ctx.page.keyboard.press('Escape');
+              await panelKeyboardOn(ctx, frame, sel, `after ${sel} was opened with Enter and left with Escape`);
+            }
+
+            // Edit goes away with the section's text, and comes back with it.
+            await frame.click('[data-toggle="description"]');
+            assert(!(await frame.$('[data-edit="description"]')) && !(await frame.$('[data-section="description"] .sec-body')), 'Edit or the text shows in a closed section');
+            await frame.click('[data-toggle="description"]');
+            assert(await frame.isVisible('[data-edit="description"]'), 'Edit did not come back');
+
+            await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false));
+            await waitFor('the panel to say the item is gone', () => frame.$('.is-gone .gone').catch(() => null), 15_000);
+            assert(!(await frame.$('[data-edit]')) && (await frame.$$('.stale .field')).length > 5, 'an item that is gone can be edited, or shows no fields');
+          });
+        } finally {
+          await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
+        }
+      },
+    },
+  ];
+}
+
+// ---------- the comments' timeline (SA-664) ----------
+
+/** A made-up thread: [author, time, body, what its row says: role, sentence, icon or letter, number, tag]. A row right
+ *  after another by the same author on the same day has no role, icon or number (SA-665). */
+const THREAD = (() => {
+  const one = 'ext-worker@e2e-first-synthetic-branch';
+  const two = 'ext-worker@e2e-second-synthetic-branch-with-a-name-longer-than-a-narrow-panel-has-room-for';
+  const cells = (name) => `| ${Array.from({ length: 20 }, (_, i) => name(i + 1)).join(' | ')} |`;
+  const table = `${cells((i) => `H${i}`)}\n${cells(() => '---')}\n${cells((i) => `cell${i}`)}`;
+  const handoff = (n) => `HANDOFF\nState: synthetic handoff ${n}\nDone this session:\n- one thing\n- another, which goes on\n  here\nNext step: none\nOpen questions: none\nBranch/PR: a synthetic branch`;
+  return [
+    ['orchestrator', '2026-11-03T12:00:00.000Z', 'User, in chat: "Show the waiting part." The row comes later.', ['orchestrator', 'recorded what the user said', 'compass', '', '']],
+    [one, '2026-11-03T12:10:00.000Z', `PLAN\n\n# Approach\nA synthetic approach.\n\n## Cards\n${table}\n\n\`\`\`js\nconst synthetic = true;\n\`\`\``, ['ext-worker', 'wrote a plan', 'tools', '1', '']],
+    ['orchestrator', '2026-11-03T12:20:00.000Z', 'PLAN: approved with one change.\n\n- Hide it under 10 seconds.', ['orchestrator', 'approved the plan', 'compass', '', '']],
+    [one, '2026-11-03T12:30:00.000Z', 'PR #12 is open. CI is running.', ['ext-worker', 'commented', 'tools', '1', '']],
+    [one, '2026-11-03T12:40:00.000Z', handoff(1), ['', 'handed off', '', '', 'HANDOFF (earlier)']],
+    ['reviewer', '2026-11-04T12:00:00.000Z', 'REVIEW: changes needed\n\n1. A synthetic point.', ['reviewer', 'asked for changes', 'law', '', '']],
+    ['perf-auditor@nightly', '2026-11-04T12:10:00.000Z', 'Measured: 3 ms more.', ['perf-auditor', 'commented', 'P', '', '']],
+    [two, '2026-11-04T12:20:00.000Z', handoff(2), ['ext-worker', 'handed off', 'tools', '2', 'HANDOFF']],
+    ['reviewer', '2026-11-04T12:30:00.000Z', 'REVIEW: approve\n\nThe point is fixed.', ['reviewer', 'reviewed it as ready', 'law', '', '']],
+    ['user', '2026-11-04T12:40:00.000Z', 'Looks right to me.', ['user', 'commented', 'person', '', '']],
+    ['reviewer', '2026-11-04T12:50:00.000Z', 'Review of the plan: ready', ['reviewer', 'reviewed the plan as ready', 'law', '', '']],
+    ['reviewer', '2026-11-04T12:55:00.000Z', 'Review of the plan: changes needed', ['', 'asked for changes to the plan', '', '', '']],
+    // An invisible direction mark first, and a long time that can't be read; then a name that is only a space.
+    ['\u200fzeta', `2026-11-04T12:56:00.${'1'.repeat(180)}+99:99`, 'An odd name and time.', ['\u200fzeta', 'commented', 'Z', '', '']],
+    [' ', '2026-11-04T12:58:00.000Z', 'A name of one space.', ['', 'commented', '?', '', '']],
+    ['release-manager', '2026-11-06T12:00:00.000Z', 'Released in v0.9.12.', ['release-manager', 'released it', 'package', '', '']],
+  ];
+})();
+
+/**
+ * Adds a thread of [author, time, body, …] to an item. The service stamps a comment with the time it is added, so the
+ * times are put in the file, and names the service would not take.
+ */
+async function addThread(ctx, key, thread) {
+  await withOutsideWriter(ctx.s, async (svc) => {
+    for (const [author, , body] of thread) await svc.addComment(key, body, author.trim() || 'blank');
+  });
+  const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
+  let n = 0;
+  let a = 0;
+  const dated = readFileSync(file, 'utf8')
+    .replace(/^(\s+at: ).*$/gm, (_all, at) => `${at}${JSON.stringify(thread[n++][1])}`)
+    .replace(/^(\s+- author: ).*$/gm, (_all, by) => `${by}${JSON.stringify(thread[a++][0])}`);
+  assert(n === thread.length && a === n, `${n} times and ${a} names in the file, not ${thread.length}`);
+  writeFileSync(file, dated);
+}
+
+/** What each comment's row says, in order, with the days between them. */
+const timelineRows = (frame) =>
+  frame.$$eval('.thread > *', (els) =>
+    els.map((e) => {
+      const text = (sel) => e.querySelector(sel)?.textContent.trim() ?? '';
+      if (e.classList.contains('day')) return e.textContent.trim();
+      const icon = [...(e.querySelector('.mark .codicon')?.classList ?? [])].find((c) => c.startsWith('codicon-'));
+      return [text('.role'), text('.says'), icon?.slice(8) ?? text('.mark b'), text('.nth'), text('.tag')];
+    }),
+  );
+
+/** The timeline as drawn: what sticks out, the marks on their line, the edges, and the text that is in view. */
+const timelineLook = (frame) =>
+  frame.evaluate(() => {
+    const all = (sel) => [...document.querySelectorAll(sel)];
+    const room = document.documentElement.clientWidth;
+    const css = (el, pseudo) => getComputedStyle(el, pseudo);
+    const box = (el) => el.getBoundingClientRect();
+    const thread = document.querySelector('.thread');
+    const line = css(thread, '::before');
+    const x = box(thread).left + parseFloat(line.left) + parseFloat(line.width) / 2;
+    const edges = (sel) => all(sel).map((e) => ({ px: parseFloat(css(e).borderTopWidth), color: css(e).borderTopColor, style: css(e).borderTopStyle }));
+    return {
+      width: innerWidth,
+      sideways: document.documentElement.scrollWidth > room,
+      out: all('[data-section="comments"] *').filter((e) => box(e).right > room + 1 && !e.closest('pre') && !e.parentElement.closest('.md table')).map((e) => e.className || e.tagName),
+      line: { width: line.width, color: line.backgroundColor },
+      offLine: [
+        ...all('.thread .mark, .composer-head .mark').map((e) => box(e).left + box(e).width / 2),
+        // A pseudo-element has no box to ask for; its border is outside its width unless it is sized by the border.
+        ...all('.day').map((e) => {
+          const c = css(e, '::before');
+          return box(e).left + parseFloat(c.left) + parseFloat(c.width) / 2 + (c.boxSizing === 'border-box' ? 0 : parseFloat(c.borderLeftWidth));
+        }),
+      ].filter((mid) => Math.abs(mid - x) > 1).length,
+      marks: edges('.comment:not(.joined) .mark, .composer-head .mark'),
+      dots: all('.joined .mark').map((e) => ({ width: box(e).width, color: css(e).backgroundColor })),
+      chosen: all('.who-chip').map((e) => ({ on: e.getAttribute('aria-pressed') === 'true', background: css(e).backgroundColor, border: css(e).borderTopColor })),
+      colors: new Set(all('.comment .mark').map((e) => css(e).borderTopColor)).size,
+      tags: edges('.tag.handoff'),
+      latest: edges('.is-latest .comment-body'),
+      // Each time is at the right end of a line of its row's head, clear of the sentence.
+      times: all('.comment time').filter((e) => Math.abs(box(e).right - box(e.closest('.comment')).right) > 1).length,
+      heading: Math.max(...all('.comment .md :is(h1, h2, h3, h4)').map((e) => parseFloat(css(e).fontSize))),
+      title: parseFloat(css(document.querySelector('[data-section="comments"] .sec-header .label')).fontSize),
+    };
+  });
+
+/** A comment far longer than one is shown at first, with a link in each paragraph. */
+const longText = (name) => Array.from({ length: 30 }, (_, i) => `${name}, line ${i}, with [a link](https://example.com/${i}).`).join('\n\n');
+
+function timelineScenarios() {
+  return [
+    {
+      // Every role and kind of comment on one item: its mark, its sentence and its day, in three themes at two widths.
+      // Then the composer at the end of the line keeps its draft while an agent writes, and adds the next comment.
+      name: 'vault-item-comment-timeline',
+      prompt: 'E2E vault item comment timeline',
+      async run(ctx) {
+        const size = await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
+        try {
+          await withThrowaway(ctx, 'E2E vault comment timeline', {}, async (frame, key) => {
+            await addThread(ctx, key, THREAD);
+
+            const days = await frame.evaluate(
+              (ats) => ats.map((at) => new Date(at).toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' })),
+              THREAD.map((c) => c[1]),
+            );
+            // A time that can't be read stays under the day before it.
+            days.forEach((d, i) => { if (d === 'Invalid Date') days[i] = days[i - 1]; });
+            const want = THREAD.flatMap((c, i) => (days[i] === days[i - 1] ? [c[3]] : [days[i], c[3]]));
+            assert(want.length === THREAD.length + 3, 'the thread does not cover three days');
+            await waitFor('the timeline', async () => JSON.stringify(await timelineRows(frame)) === JSON.stringify(want), 15_000).catch(async () => {
+              throw new Error(`the timeline is ${JSON.stringify(await timelineRows(frame))}`);
+            });
+
+            // A screen reader hears the author, the kind and the whole time; the branch and the hour are drawn.
+            const plan = await frame.$eval('.comment[data-comment="1"]', (el, at) => {
+              const time = new Date(at);
+              return {
+                label: el.getAttribute('aria-label'),
+                when: time.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+                hour: time.toLocaleString(undefined, { hour: '2-digit', minute: '2-digit' }),
+                time: el.querySelector('time').textContent,
+                tip: el.querySelector('time').dataset.tip || el.querySelector('time').title,
+                whole: time.toLocaleString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+                where: el.querySelector('.where').textContent,
+                text: el.querySelector('.md').textContent.trim(),
+                hidden: el.querySelector('.mark').getAttribute('aria-hidden'),
+              };
+            }, THREAD[1][1]);
+            assert(plan.label === `${THREAD[1][0]} wrote a plan, ${plan.when}` && plan.hidden === 'true', `the plan is read as ${JSON.stringify(plan)}`);
+            assert(plan.time === plan.hour && plan.tip === plan.whole && plan.tip.startsWith(days[1]) && plan.where === 'e2e-first-synthetic-branch', `the plan's head is ${JSON.stringify(plan)}`);
+            assert(plan.text.startsWith('Approach'), `the plan says PLAN again: ${plan.text.slice(0, 40)}`);
+            assert(/^State: synthetic handoff 2/.test(await frame.$eval('.is-latest .md', (el) => el.textContent.trim())), 'the HANDOFF says HANDOFF again');
+
+            // In the pinned card and in both HANDOFFs, the lines after the bullets start where the first line does (SA-660).
+            const atLeft = async (where) => {
+              const drawn = await frame.$$eval('.pinned .md, .is-handoff .md', (els) => els.map((el) => {
+                const left = (text) => {
+                  const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                  while (walk.nextNode()) {
+                    const at = walk.currentNode.data.indexOf(text);
+                    if (at < 0) continue;
+                    const range = document.createRange();
+                    range.setStart(walk.currentNode, at);
+                    range.setEnd(walk.currentNode, at + text.length);
+                    return Math.round(range.getBoundingClientRect().left);
+                  }
+                  return null;
+                };
+                return { state: left('State:'), lines: ['Next step:', 'Open questions:', 'Branch/PR:'].map(left), bullets: ['one thing', 'here'].map(left) };
+              }));
+              assert(
+                drawn.length === 3 && drawn.every((d) => d.state !== null && d.lines.every((x) => x === d.state) && d.bullets.every((x) => x > d.state + 5)),
+                `a HANDOFF's lines do not start at the left edge: ${where}: ${JSON.stringify(drawn)}`,
+              );
+            };
+
+            const check = async (theme) => {
+              for (const width of [920, 480]) {
+                await setPanelWidth(ctx, frame, width);
+                const d = await timelineLook(frame);
+                const where = `${theme}, ${width} px: ${JSON.stringify(d)}`;
+                assert(!d.sideways && !d.out.length, `something runs over sideways: ${where}`);
+                assert(d.line.width === '2px' && !isClear(d.line.color) && !d.offLine && d.marks.length === THREAD.length - 1, `a mark is off the line: ${where}`);
+                assert([...d.marks, ...d.tags, ...d.latest].every((e) => e.px > 0 && !isClear(e.color)), `an edge is missing: ${where}`);
+                assert(d.dots.length === 2 && d.dots.every((e) => e.width === 10 && !isClear(e.color)), `a joined comment has no dot: ${where}`);
+                const [on, ...off] = d.chosen;
+                assert(on?.on && off.length === 8 && off.every((e) => !e.on && e.border !== on.border && e.background !== on.background), `the button that is on looks like the others: ${where}`);
+                assert(d.marks.pop().style === 'dashed' && d.marks.every((e) => e.style === 'solid'), `the composer's mark is not the dashed one: ${where}`);
+                assert(d.colors === 6 && d.tags.length === 2 && d.latest.length === 1 && !d.times, `the marks, the tags or the times are wrong: ${where}`);
+                assert(d.heading < d.title, `a comment's heading is as large as the section's title: ${where}`);
+                await atLeft(`${theme}, ${width} px`);
+              }
+            };
+            await check('dark');
+            await inTheme(ctx, frame, 'Default Light Modern', 'vscode-light', () => check('light'));
+            await inHighContrast(ctx, frame, () => check('high contrast'));
+
+            // Still 480 px wide: the plan's table is wider than its comment, and the keyboard scrolls it to its last cell.
+            const past = () => frame.$eval('.comment .md table', (el) => Math.round([...el.querySelectorAll('td')].pop().getBoundingClientRect().right - el.getBoundingClientRect().right));
+            assert((await past()) > 20, 'the wide table fits its comment, so scrolling it would show nothing');
+            await frame.focus('.comment .md table');
+            await waitFor('the arrow key to scroll the last cell into view', async () => {
+              if ((await past()) <= 1) return true;
+              await ctx.page.keyboard.press('ArrowRight');
+              return false;
+            }, 15_000);
+
+            // The composer ends the timeline, and an agent's comment meanwhile leaves the draft and the keyboard in it.
+            assert(await frame.$eval('.thread', (el) => el.nextElementSibling?.classList.contains('comment-composer')), 'the composer is not after the timeline');
+            const head = await frame.$eval('.composer-head', (el) => [el.querySelector('.role').textContent, el.querySelector('.new').textContent, !!el.querySelector('.codicon-person')]);
+            const lefts = await frame.$$eval('.composer-head .role, .comment-input', (els) => els.map((e) => Math.round(e.getBoundingClientRect().left)));
+            assert(lefts.length === 2 && lefts[0] === lefts[1], `the composer's name is not over its box: ${lefts}`);
+            assert(JSON.stringify(head) === '["user","new comment",true]', `the composer's head is ${JSON.stringify(head)}`);
+            await frame.fill('.comment-input', 'A synthetic draft');
+            await withOutsideWriter(ctx.s, (svc) => svc.addComment(key, 'Written meanwhile', 'constructor'));
+            const last = async () => (await timelineRows(frame)).pop();
+            await waitFor("the agent's comment, by a role with no mark of its own", async () => JSON.stringify(await last()) === '["constructor","commented","C","",""]', 15_000);
+            assert((await frame.inputValue('.comment-input')) === 'A synthetic draft', 'the draft was lost');
+            await panelKeyboardOn(ctx, frame, '.comment-input', "after an agent's comment");
+            await frame.press('.comment-input', 'Control+Enter');
+            await waitFor('the comment at the end of the timeline, and the box empty', async () => JSON.stringify(await last()) === '["user","commented","person","",""]' && (await frame.inputValue('.comment-input')) === '', 15_000);
+          });
+        } finally {
+          await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
+        }
+      },
+    },
+    {
+      // A long comment shows its start and opens with the keyboard; what is open and what is being read stay through a
+      // new HANDOFF, which is pinned above, and through the tab being hidden.
+      name: 'vault-item-comment-fold',
+      prompt: 'E2E vault item comment fold',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        await withThrowaway(ctx, 'E2E vault comment fold', {}, async (first, key) => {
+          let frame = first;
+          const on = (minute) => `2026-11-03T12:${minute}:00.000Z`;
+          await addThread(ctx, key, [
+            ['reviewer', on('00'), longText('one')],
+            ['orchestrator', on('10'), 'A short one'],
+            ['ext-worker@e2e-branch', on('20'), `HANDOFF\n${longText('handoff')}`],
+            ['reviewer', on('30'), `${longText('two')}\n\n${longText('two again')}`],
+            ['orchestrator', on('40'), longText('three')],
+          ]);
+          const folds = () => frame.$$eval('.comment', (els) => els.map((e) => e.querySelector('.fold-toggle')?.getAttribute('aria-expanded') ?? ''));
+          const say = async (what, want) =>
+            waitFor(what, async () => JSON.stringify(await folds()) === JSON.stringify(want), 15_000).catch(async () => {
+              throw new Error(`${what}: the comments are ${JSON.stringify(await folds())}`);
+            });
+          await say('the long comments to be folded, and only those', ['false', '', 'false', 'false', 'false']);
+          const drawn = await frame.$eval('[data-comment="0"]', (el) => {
+            const box = el.querySelector('.fold');
+            const button = el.querySelector('.fold-toggle');
+            return { text: button.textContent, of: button.getAttribute('aria-controls') === box.id, shown: box.offsetHeight, whole: box.firstElementChild.offsetHeight, em: parseFloat(getComputedStyle(box).fontSize) };
+          });
+          assert(drawn.text === 'Show the whole comment' && drawn.of && Math.abs(drawn.shown - 13 * drawn.em) <= 1 && drawn.whole > 18 * drawn.em, `the long comment is ${JSON.stringify(drawn)}`);
+          const pinned = await frame.$eval('.pinned', (el) => ({ last: el.querySelector('.md > :last-child').getBoundingClientRect().bottom <= el.getBoundingClientRect().bottom, hidden: el.querySelectorAll('.fold, .under-fold').length }));
+          assert(pinned.last && !pinned.hidden, `the pinned HANDOFF is folded: ${JSON.stringify(pinned)}`);
+
+          // Tab goes over the links in view and on to the control, never to one that is folded away.
+          await frame.focus('[data-comment="0"] a');
+          for (let i = 0; !(await frame.evaluate(() => !!document.activeElement?.matches('.fold-toggle'))); i++) {
+            assert(i < 12, 'Tab did not reach the control');
+            const past = await frame.evaluate(() => document.activeElement.getBoundingClientRect().bottom - document.activeElement.closest('.fold').getBoundingClientRect().bottom);
+            assert(past <= 1, `the keyboard is on a link ${past} px under the fold`);
+            await keyboard.press('Tab');
+          }
+          await frame.focus('[data-comment="3"] .fold-toggle');
+          await keyboard.press('Enter');
+          await say('Enter to open the fourth comment', ['false', '', 'false', 'true', 'false']);
+          await panelKeyboardOn(ctx, frame, '[data-comment="3"] .fold-toggle', 'after it opened a comment');
+          assert((await frame.$eval('[data-comment="3"] .fold-toggle', (el) => el.textContent)) === 'Show less', 'the control does not offer to fold it again');
+
+          // Reading in the middle of it, a longer HANDOFF is pinned above.
+          const top = () => frame.$eval('[data-comment="3"] .md', (el) => el.getBoundingClientRect().top);
+          await frame.evaluate(() => window.scrollBy(0, document.querySelector('[data-comment="3"] .md').getBoundingClientRect().top + 200));
+          const before = await top();
+          assert(Math.abs(before + 200) <= 1, `the page did not scroll into the comment: ${before}`);
+          await withOutsideWriter(ctx.s, (svc) => svc.addComment(key, `HANDOFF\n${longText('newer')}\n\n${longText('and longer')}`, 'ext-worker@e2e-other'));
+          await say('the new HANDOFF, with the fourth comment still open', ['false', '', 'false', 'true', 'false', 'false']);
+          assert(Math.abs((await top()) - before) <= 1, `the comment being read moved from ${before} to ${await top()}`);
+          await settle();
+
+          await openItemFromPalette(ctx, 'DEMO-1');
+          await itemPanel(ctx, 'DEMO-1');
+          await tabs(ctx, key).first().click();
+          frame = await itemPanel(ctx, key);
+          await say('the tab to come back with the fourth comment open', ['false', '', 'false', 'true', 'false', 'false']);
+          await waitFor('the comment to be where it was', async () => Math.abs((await top()) - before) <= 1, 10_000).catch(async () => {
+            throw new Error(`the tab came back with the comment at ${await top()}, not ${before}`);
+          });
+
+          // Folded from its end, its start comes back into view, and the control keeps the keyboard.
+          await frame.$eval('[data-comment="3"] .fold-toggle', (el) => { el.scrollIntoView({ block: 'end' }); el.focus({ preventScroll: true }); });
+          assert((await top()) < 0, 'the open comment fits the window, so folding it would show nothing');
+          await keyboard.press('Enter');
+          await say('Enter to fold it again', ['false', '', 'false', 'false', 'false', 'false']);
+          await panelKeyboardOn(ctx, frame, '[data-comment="3"] .fold-toggle', 'after it folded a comment');
+          assert((await top()) >= 0, `the folded comment starts ${await top()} px from the top of the window`);
+        });
+      },
+    },
+    {
+      // A new width wraps the text anew and folds comments. The line being read stays where it is in the window: made
+      // narrow and wide again, twice, by Ctrl+B, with the tab hidden and shown, and when the width changes while it is
+      // hidden, with a HANDOFF pinned above it meanwhile too, and after the text being read changed while it was hidden.
+      name: 'vault-item-new-width',
+      prompt: 'E2E vault item new width',
+      async run(ctx) {
+        const size = await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
+        try {
+          await withThrowaway(ctx, 'E2E vault new width', {}, async (first, key) => {
+            let frame = first;
+            const wide = (name, n) => Array.from({ length: n }, (_, i) => `${name}, line ${i}, ${'with some more words to wrap '.repeat(6)}`).join('\n\n');
+            // The short ones are folded only in a narrow panel.
+            await addThread(ctx, key, [3, 3, 16, 3].map((n, i) => [i % 2 ? 'reviewer' : 'orchestrator', `2026-11-03T12:${i}0:00.000Z`, wide(`Comment ${i}`, n)]));
+            const comments = (n = 4) => waitFor(`the ${n} comments`, async () => (await frame.$$('.comment')).length === n, 15_000);
+            await comments();
+            const folds = (want) => waitFor(`the folded comments to be ${want}`, async () => (await frame.$$eval('.comment', (els) => els.map((e) => !!e.querySelector('.folded')).join())) === want, 5_000);
+            await setPanelWidth(ctx, frame, 920);
+            await folds('false,false,true,false');
+            await frame.click('[data-comment="2"] .fold-toggle');
+
+            const line = '[data-comment="2"] .md > p:nth-child(9)';
+            const top = (sel) => frame.$eval(sel, (el) => el.getBoundingClientRect().top);
+            await frame.evaluate((sel) => window.scrollBy(0, document.querySelector(sel).getBoundingClientRect().top - 20), line);
+            await settle(200);
+            const before = await top(line);
+            assert(Math.abs(before - 20) <= 1, `the page did not scroll to the line: it is at ${before}`);
+            const start = await top('[data-comment="2"]');
+            const stays = async (what) => {
+              await settle();
+              const now = await top(line);
+              assert(Math.abs(now - before) <= 2, `${what}, the line being read moved from ${before} to ${now}`);
+            };
+            for (const time of ['', ' again']) {
+              await setPanelWidth(ctx, frame, 480);
+              await folds('true,true,false,true');
+              await stays(`made narrow${time}`);
+              assert(start - (await top('[data-comment="2"]')) > 100, 'the text above the line did not get longer');
+              await setPanelWidth(ctx, frame, 920);
+              await folds('false,false,false,false');
+              await stays(`made wide${time}`);
+            }
+
+            // The side bar hidden and shown from the panel: a key right before the new width that is not scrolling.
+            await setPanelWidth(ctx, frame, 480);
+            for (const what of ['', ' again']) {
+              const was = await frame.evaluate(() => innerWidth);
+              await ctx.page.keyboard.press('Control+b');
+              await waitFor('Ctrl+B to change the width of the panel', async () => Math.abs((await frame.evaluate(() => innerWidth)) - was) > 100, 5_000);
+              await stays(`Ctrl+B pressed${what}`);
+            }
+            await setPanelWidth(ctx, frame, 920);
+            await stays('made wide after Ctrl+B');
+
+            /** Hides the tab, runs `meanwhile`, gives the panel a width, and shows the tab, with `n` comments. */
+            const hidden = async (width, n = 4, meanwhile = () => undefined) => {
+              await openItemFromPalette(ctx, 'DEMO-1');
+              const other = await itemPanel(ctx, 'DEMO-1');
+              await meanwhile();
+              await setPanelWidth(ctx, other, width);
+              await tabs(ctx, key).first().click();
+              frame = await itemPanel(ctx, key);
+              await comments(n);
+            };
+            await hidden(480);
+            await stays('made narrow while hidden');
+            await hidden(480);
+            await stays('hidden and shown at one width');
+            await hidden(920);
+            await stays('made wide while hidden');
+            await hidden(480, 5, async () => {
+              await withOutsideWriter(ctx.s, (svc) => svc.addComment(key, `HANDOFF\n${wide('Pinned', 7)}`, 'ext-worker@e2e-branch'));
+              await settle(1_000);
+            });
+            assert(await frame.$('.pinned'), 'the HANDOFF is not pinned');
+            await stays('made narrow while hidden, with a HANDOFF pinned above');
+
+            // The text being read is another one when the tab is shown: the first new width goes by the line that is at the
+            // top then, not by the one from before.
+            await setPanelWidth(ctx, frame, 920);
+            const has = (text) => waitFor(`"${text}" in the description`, () => frame.evaluate((t) => !!document.querySelector('[data-section="description"]')?.textContent.includes(t), text), 15_000);
+            await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: wide('Text', 40) }));
+            await has('Text, line 39,');
+            await frame.evaluate(() => window.scrollBy(0, document.querySelector('[data-section="description"] .md > p:nth-child(30)').getBoundingClientRect().top - 20));
+            await settle(400);
+            await hidden(920, 5, async () => {
+              await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: `${wide('Added', 2)}\n\n${wide('Text', 40)}` }));
+              // A live update once the tab is shown would note the place, and hide the fault.
+              await settle(5_000);
+            });
+            await has('Added, line 1,');
+            await settle(1_000);
+            const shown = await frame.evaluate(() => {
+              window.lineRead = [...document.querySelectorAll('[data-section="description"] .md > p')].find((e) => e.getBoundingClientRect().top >= -1);
+              return { text: window.lineRead.textContent.slice(0, 14), top: window.lineRead.getBoundingClientRect().top };
+            });
+            assert(shown.top < 100 && /^Text, line 2\d,/.test(shown.text), `the tab came back to another place: "${shown.text}" at ${shown.top}`);
+            await setPanelWidth(ctx, frame, 480);
+            await settle();
+            const narrowed = await frame.evaluate(() => (window.lineRead.isConnected ? window.lineRead.getBoundingClientRect().top : null));
+            assert(narrowed !== null, 'the page was redrawn, so the check says nothing');
+            assert(Math.abs(narrowed - shown.top) <= 2, `made narrow after the text changed while hidden, the line being read moved from ${shown.top} to ${narrowed}`);
+          });
+        } finally {
+          await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
+        }
+      },
+    },
+    {
+      // The formatted editor comes a moment after the tab is shown again. The paragraph being typed in, far into a long
+      // draft, is then where it was in the window, at one width and at a new one, and so is a comment under the editor.
+      name: 'vault-item-long-draft-place',
+      prompt: 'E2E vault item long draft place',
+      async run(ctx) {
+        const size = await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
+        const wide = (name, n) => Array.from({ length: n }, (_, i) => `${name}, line ${i}, ${'with some more words to wrap '.repeat(6)}`).join('\n\n');
+        try {
+          await withThrowaway(ctx, 'E2E vault long draft place', { description: wide('Text', 40) }, async (first, key) => {
+            let frame = first;
+            // Long enough below the editor for the page to scroll with no editor in it.
+            await addThread(ctx, key, [0, 1, 2, 3].map((i) => [i % 2 ? 'reviewer' : 'orchestrator', `2026-11-03T12:${i}0:00.000Z`, wide(`Comment ${i}`, 6)]));
+            await waitFor('the comments', async () => (await frame.$$('.comment')).length === 4, 15_000);
+            await setPanelWidth(ctx, frame, 920);
+            const top = (sel) => frame.$eval(sel, (el) => el.getBoundingClientRect().top);
+            const put = async (sel, y) => {
+              await frame.evaluate(([q, n]) => window.scrollBy(0, document.querySelector(q).getBoundingClientRect().top - n), [sel, y]);
+              await settle(200);
+              const is = await top(sel);
+              assert(Math.abs(is - y) <= 1, `the page did not scroll to ${sel}: it is at ${is}`);
+              return is;
+            };
+            /** Hides the tab, gives the panel a width, and shows the tab, which must have `sel` where it was. */
+            const stays = async (what, sel, before, width) => {
+              await openItemFromPalette(ctx, 'DEMO-1');
+              await setPanelWidth(ctx, await itemPanel(ctx, 'DEMO-1'), width);
+              await tabs(ctx, key).first().click();
+              frame = await itemPanel(ctx, key);
+              await waitFor('the draft in the formatted editor', () => frame.$(`${RICH} > p:nth-child(40)`), 15_000);
+              await settle();
+              const now = await top(sel);
+              assert(Math.abs(now - before) <= 2, `${what}, moved from ${before} to ${now}`);
+            };
+            await editDescription(ctx, frame, 'formatted');
+            const line = `${RICH} > p:nth-child(30)`;
+            await put(line, 200);
+            await frame.click(line);
+            await ctx.page.keyboard.type('Typed ');
+            const before = await put(line, 40);
+            await stays('the paragraph typed in, with the tab hidden and shown', line, before, 920);
+            assert((await frame.$eval(line, (el) => el.textContent)).includes('Typed '), 'the draft lost what was typed');
+            await stays('the paragraph, with the panel made narrow while hidden', line, before, 480);
+            await stays('the paragraph, with the panel made wide while hidden', line, before, 920);
+            const comment = '[data-comment="1"] .md';
+            await stays('a comment under the editor', comment, await put(comment, 60), 920);
+            await frame.click('[data-editor="cancel-description"]');
+            await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 10_000);
+          });
+        } finally {
+          await ctx.app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), size);
+        }
+      },
+    },
+    {
+      // One role's comments at a time, chosen with the keyboard, with those in a row by one author joined by what is
+      // shown; the choice stays through a redraw and the tab being hidden, and gives way to the user's own comment.
+      name: 'vault-item-comment-roles',
+      prompt: 'E2E vault item comment roles',
+      async run(ctx) {
+        const { keyboard } = ctx.page;
+        await withThrowaway(ctx, 'E2E vault comment roles', {}, async (first, key) => {
+          let frame = first;
+          const one = 'ext-worker@e2e-one';
+          const two = 'ext-worker@e2e-two';
+          await addThread(ctx, key, [
+            [one, '2026-11-03T12:00:00.000Z', 'Comment 0'],
+            [one, '2026-11-03T12:10:00.000Z', longText('Comment 1')],
+          ]);
+          // Each comment shown, by its place in the item, with a j when it is joined to the one before it.
+          const shown = () => frame.$$eval('.comment', (els) => els.map((e) => `${e.dataset.comment}${e.querySelector('.author') ? '' : 'j'}`).join(' '));
+          const chips = () => frame.$$eval('.who-chip', (els) => els.map((e) => `${e.querySelector('.name').textContent} ${e.querySelector('.n').textContent}${e.getAttribute('aria-pressed') === 'true' ? '*' : ''}`).join(', '));
+          const say = async (what, comments, buttons) =>
+            waitFor(what, async () => (await shown()) === comments && (await chips()) === buttons, 15_000).catch(async () => {
+              throw new Error(`${what}: the comments are "${await shown()}" and the buttons "${await chips()}"`);
+            });
+          await say('two comments of one role, joined, with no buttons', '0 1j', '');
+          const file = path.join(vaultDir(ctx.s), 'items', `${key}.md`);
+          const alone = readFileSync(file, 'utf8');
+          await withOutsideWriter(ctx.s, async (svc) => {
+            await svc.addComment(key, 'Comment 2', 'reviewer');
+            await svc.addComment(key, 'Comment 3', one);
+            await svc.addComment(key, 'Comment 4', two);
+          });
+          const at = ['12:00', '12:10', '12:20', '12:30', '12:40'];
+          let n = 0;
+          writeFileSync(file, readFileSync(file, 'utf8').replace(/^(\s+at: ).*$/gm, (_all, is) => `${is}"2026-11-03T${at[n++]}:00.000Z"`));
+          await say('the buttons, now that two roles have commented', '0 1j 2 3 4', 'Everyone 5*, ext-worker 4, reviewer 1');
+          assert((await frame.getAttribute('.who-bar', 'aria-label')) === 'Show comments by', 'the buttons are not named as a group');
+
+          await frame.focus('[data-who=""]');
+          await keyboard.press('Tab');
+          await keyboard.press('Enter');
+          await say('only the workers, joined by what is shown', '0 1j 3j 4', 'Everyone 5, ext-worker 4*, reviewer 1');
+          await panelKeyboardOn(ctx, frame, '[data-who="ext-worker"]', 'after a role was chosen');
+
+          // A redraw with the filter on: another role's comment only counts, and one on a new day starts a new block.
+          await withOutsideWriter(ctx.s, async (svc) => {
+            await svc.addComment(key, 'Comment 5', 'reviewer');
+            await svc.addComment(key, 'Comment 6', two);
+          });
+          await say('the agents\' new comments, with the role still chosen', '0 1j 3j 4 6', 'Everyone 7, ext-worker 5*, reviewer 2');
+          await panelKeyboardOn(ctx, frame, '[data-who="ext-worker"]', 'after a redraw');
+
+          await openItemFromPalette(ctx, 'DEMO-1');
+          await itemPanel(ctx, 'DEMO-1');
+          await tabs(ctx, key).first().click();
+          frame = await itemPanel(ctx, key);
+          await say('the tab to come back with the role chosen', '0 1j 3j 4 6', 'Everyone 7, ext-worker 5*, reviewer 2');
+
+          // The user's own comment shows everyone again, and is in view.
+          await frame.fill('.comment-input', 'Comment 7');
+          await frame.press('.comment-input', 'Control+Enter');
+          await say('the user\'s comment, whatever role was chosen', '0 1j 2 3 4 5 6 7', 'Everyone 8*, ext-worker 5, reviewer 2, user 1');
+          await waitFor('the user\'s comment to be in view', () => frame.$eval('[data-comment="7"]', (el) => { const r = el.getBoundingClientRect(); return r.top >= -1 && r.bottom <= innerHeight + 1; }), 5_000);
+          await panelKeyboardOn(ctx, frame, '.comment-input', 'after the comment was added');
+
+          // A role with no comments left shows everyone.
+          await frame.click('[data-who="reviewer"]');
+          await say('only the reviewer, on two days', '2 5', 'Everyone 8, ext-worker 5, reviewer 2*, user 1');
+          writeFileSync(file, alone);
+          await say('everyone, once the reviewer has no comments', '0 1j', '');
+        });
+      },
+    },
+    {
+      // What is being read stays where it is in the window while others write: with the keyboard left in the empty comment
+      // box, in the description's editor and at its end, and when the tab comes back with History open. Each check first
+      // makes sure the page is where the place could be lost.
+      name: 'vault-item-reading-place',
+      prompt: 'E2E vault item reading place',
+      async run(ctx) {
+        const dir = await makeBigVault([{ summary: 'Synthetic item 1', status: 'todo' }, { summary: 'Synthetic item 2', status: 'todo' }], ctx.s.dir);
+        try {
+          await turnOnHistory(dir);
+          addCommits(dir, 40, () => 1);
+          const lines = (name, n) => Array.from({ length: n }, (_, i) => `${name}, line ${i}`).join('\n\n');
+          const write = (fn) => withOutsideWriter(ctx.s, fn, dir);
+          await write(async (svc) => {
+            await svc.updateItem('SA-1', { description: lines('First', 1) });
+            // Long ones and HANDOFFs, for the icons above the comment that is read.
+            for (let i = 0; i < 8; i++) {
+              const body = i % 3 ? lines(`Comment ${i}`, i % 2 ? 30 : 6) : `HANDOFF\n${lines(`Comment ${i}`, 20)}`;
+              await svc.addComment('SA-1', body, i % 2 ? 'reviewer' : 'orchestrator');
+            }
+          });
+          await withSetting(ctx, FOLDER, dir, async () => {
+            await openItemFromPalette(ctx, 'SA-1');
+            let frame = await itemPanel(ctx, 'SA-1');
+            const top = (sel) => frame.evaluate((q) => document.querySelector(q)?.getBoundingClientRect().top ?? null, sel).catch(() => null);
+            /** Scrolls until `sel` starts `y` px below the window's top, middle or bottom. */
+            const put = async (sel, edge, y) => {
+              const off = await frame.evaluate(([q, from, n]) => {
+                const want = { top: 0, middle: innerHeight / 2, bottom: innerHeight }[from] + n;
+                window.scrollBy(0, document.querySelector(q).getBoundingClientRect().top - want);
+                return document.querySelector(q).getBoundingClientRect().top - want;
+              }, [sel, edge, y]);
+              assert(Math.abs(off) <= 1, `the page did not scroll to ${sel}: it is ${off} px off`);
+              await settle(200);
+            };
+            const comments = (n) => waitFor(`${n} comments`, async () => (await frame.$$('.comment')).length === n, 15_000);
+            /** Runs `act`, which must leave `sel` where it is in the window. */
+            const stays = async (what, sel, act) => {
+              const before = await top(sel);
+              await act();
+              await settle();
+              const after = await top(sel);
+              assert(before !== null && after !== null && Math.abs(after - before) <= 1, `${what} moved from ${before} to ${after}`);
+            };
+            await comments(8);
+            await frame.click(HISTORY);
+            await waitFor('the newest 25 changes', async () => (await historyRows(frame)).length === 25, 15_000);
+
+            // The empty box has the keyboard, with only its edge in view: the comment above it is what is read.
+            await frame.focus('.comment-input');
+            await put('.comment-composer', 'bottom', -20);
+            await stays('the last comment, with the keyboard in the empty box,', '[data-comment="7"]', async () => {
+              await write((svc) => svc.addComment('SA-1', lines('Reply', 8), 'reviewer'));
+              await comments(9);
+            });
+            await panelKeyboardOn(ctx, frame, '.comment-input', 'after a reply');
+            await frame.fill('.comment-input', 'A draft');
+            await put('.comment-composer', 'middle', 0);
+            await stays('the box with a draft in it', '.comment-composer', async () => {
+              await write((svc) => svc.addComment('SA-1', lines('Another reply', 8), 'orchestrator'));
+              await comments(10);
+            });
+            await frame.fill('.comment-input', '');
+
+            // The first comment starts in the top half of the window, under what is read.
+            await editDescription(ctx, frame, 'formatted');
+            await ctx.page.keyboard.type('Typed ');
+            await put('[data-comment="0"]', 'middle', -40);
+            const seen = await frame.$eval(RICH, (el) => { const r = el.getBoundingClientRect(); return Math.min(r.bottom, innerHeight) - Math.max(r.top, 0); });
+            assert(seen > 100, `only ${seen} px of the editor is in view`);
+            await stays('the description\'s editor', '.desc-editor', async () => {
+              await write((svc) => svc.updateItem('SA-1', { description: lines('Second', 30) }));
+              await waitFor('the text on disk under the editor', () => frame.$('.on-disk'), 15_000);
+            });
+            await inRich(ctx, frame, 'after the text changed on disk');
+            await frame.click('[data-editor="cancel-description"]');
+            await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 10_000);
+            await put('[data-comment="0"]', 'middle', -40);
+            const end = '[data-section="description"] .md > p:nth-child(30)';
+            assert((await top(end)) > 0, 'the end of the description is not in view');
+            await stays('the end of the description', end, async () => {
+              await write((svc) => svc.updateItem('SA-1', { description: `${lines('Second', 30)}\n\n${lines('Third', 12)}` }));
+              await waitFor('the longer description', () => frame.$('[data-section="description"] .md > p:nth-child(42)'), 15_000);
+            });
+
+            // Near the end of the comments, where the page is long enough only with its history.
+            await put('[data-comment="9"]', 'top', 60);
+            const spare = await frame.evaluate(() => document.documentElement.scrollHeight - innerHeight - window.scrollY - document.querySelector('.commits').offsetHeight);
+            assert(spare < 0, `the page is long enough without its history, by ${spare} px`);
+            const hideAndShow = async () => {
+              await openItemFromPalette(ctx, 'SA-2');
+              await itemPanel(ctx, 'SA-2');
+              await openItemFromPalette(ctx, 'SA-1');
+              frame = await itemPanel(ctx, 'SA-1');
+              await waitFor('the changes again', async () => (await historyRows(frame)).length === 25, 15_000);
+            };
+            await stays('the last comment, with the tab hidden and shown,', '[data-comment="9"]', hideAndShow);
+            // A click on plain text goes nowhere, so it changes nothing. From in the page, to come before the history does.
+            const script = await ctx.page.context().addInitScript(() => {
+              if (!window.frameElement) return;
+              const add = window.addEventListener;
+              window.addEventListener = function (type, listener, options) {
+                const andClick = (e) => {
+                  listener.call(window, e);
+                  const text = document.querySelector('[data-section="history"] .reading') && document.querySelector('.comment .md p');
+                  if (!text || window.__clickedText) return;
+                  window.__clickedText = true;
+                  text.click();
+                };
+                add.call(this, type, type === 'message' ? andClick : listener, options);
+              };
+            });
+            try {
+              await stays('the last comment, with a click on text while the history was read,', '[data-comment="9"]', hideAndShow);
+            } finally {
+              await script.dispose();
+            }
+            assert(await frame.evaluate(() => window.__clickedText), 'nothing was clicked before the history came');
+
+            // What moves the text with no scrolling: an editor above the window that closes, and a section that opens.
+            await editDescription(ctx, frame, 'markdown');
+            await waitFor('the preview', () => frame.$('.desc-editor p:nth-child(42)'), 10_000);
+            await put('[data-comment="4"]', 'top', 60);
+            await ctx.page.keyboard.press('Escape');
+            await waitFor('the editor to close', async () => !(await frame.$('.desc-editor')), 10_000);
+            await settle(200);
+            const moved = (await top('[data-comment="4"]')) - 60;
+            assert(Math.abs(moved) > 20, `the comment moved by only ${moved} px when the editor closed`);
+            await stays('a comment, with the tab hidden and shown after Escape in the editor,', '[data-comment="4"]', hideAndShow);
+            const title = '[data-toggle="comments"]';
+            await frame.click(title);
+            await put(title, 'top', 2);
+            await stays('the title of Comments, opened, with the tab hidden and shown,', title, async () => {
+              await frame.click(title);
+              await comments(10);
+              await settle(200);
+              await hideAndShow();
+            });
+          });
+        } finally {
+          await removeOtherVault(dir);
+        }
+      },
+    },
+  ];
+}
 
 // ---------- the formatted description editor (SA-522) ----------
 
@@ -1454,7 +2721,10 @@ async function pasteRich(ctx, frame, clip) {
 const isClear = (color) => color === 'transparent' || /^rgba\(.*, 0\)$/.test(color);
 
 /** Runs `fn` with VS Code in its dark high-contrast theme, then puts the theme back. */
-async function inHighContrast(ctx, frame, fn) {
+const inHighContrast = (ctx, frame, fn) => inTheme(ctx, frame, 'Default High Contrast', 'vscode-high-contrast', fn);
+
+/** Runs `fn` with VS Code in `theme`, which gives the page the class `cls`, then puts the theme back. */
+async function inTheme(ctx, frame, name, cls, fn) {
   const file = path.join(ctx.s.userData, 'User', 'settings.json');
   const KEY = 'workbench.colorTheme';
   const before = JSON.parse(readFileSync(file, 'utf8'))[KEY];
@@ -1463,14 +2733,51 @@ async function inHighContrast(ctx, frame, fn) {
     if (theme === undefined) delete settings[KEY];
     else settings[KEY] = theme;
     writeFileSync(file, JSON.stringify(settings, null, 2));
-    await waitFor(`the page to be ${on ? 'in' : 'out of'} high contrast`, async () => (await frame.evaluate(() => document.body.classList.contains('vscode-high-contrast'))) === on, 15_000);
+    await waitFor(`the page to be ${on ? 'in' : 'out of'} ${name}`, async () => (await frame.evaluate((c) => document.body.classList.contains(c), cls)) === on, 15_000);
   };
   try {
-    await set('Default High Contrast', true);
+    await set(name, true);
     await fn();
   } finally {
     await set(before, false);
   }
+}
+
+/**
+ * In both high-contrast themes, the button `on` is filled with a thick edge, and `off`, beside it, is hollow with a thin
+ * edge or none: at rest, and with the pointer or the keyboard on it (SA-659).
+ */
+export async function showsWhichIsOn(ctx, frame, on, off) {
+  const check = async (theme) => {
+    const looks = (state, wantOff) => {
+      let seen;
+      return waitFor(`${on} to look on, and ${off} off, ${state} in ${theme}`, async () => {
+        seen = await frame.evaluate((sels) => {
+          const [lit, unlit] = sels.map((sel) => {
+            const el = document.querySelector(sel);
+            const s = getComputedStyle(el);
+            return { fill: s.backgroundColor, text: s.color, edge: s.borderTopColor, px: parseFloat(s.borderTopWidth), chip: el.classList.contains('chip'), hover: el.matches(':hover'), focus: el === document.activeElement };
+          });
+          const body = getComputedStyle(document.body);
+          return { lit, unlit, page: body.backgroundColor, text: body.color };
+        }, [on, off]);
+        const { lit, unlit } = seen;
+        // A 1 px edge is 0.67 px at a display scale of 150%, so the two edges are compared.
+        return lit.fill === seen.text && lit.text === seen.page && lit.px > 1.5 * unlit.px && lit.px > 1 && !isClear(lit.edge) && unlit.fill !== lit.fill && (!unlit.chip || (unlit.px > 0 && !isClear(unlit.edge))) && wantOff(unlit);
+      }, 5_000).catch((err) => {
+        throw new Error(`${err.message}: ${JSON.stringify(seen)}`);
+      });
+    };
+    await frame.hover(on);
+    await looks('at rest', (b) => !b.hover && isClear(b.fill));
+    await frame.hover(off);
+    await looks('under the pointer', (b) => b.hover);
+    await frame.hover(on);
+    await frame.focus(off);
+    await looks('with the keyboard', (b) => b.focus && !b.hover && isClear(b.fill));
+  };
+  await inHighContrast(ctx, frame, () => check('Dark High Contrast'));
+  await inTheme(ctx, frame, 'Default High Contrast Light', 'vscode-high-contrast-light', () => check('Light High Contrast'));
 }
 
 /**
@@ -2561,14 +3868,54 @@ function startWorkerScenarios() {
           assert(argv.filter((a) => a === '--settings').length <= 1, `--settings is there twice: ${JSON.stringify(argv)}`);
           return argv.includes('--settings') ? argv[argv.indexOf('--settings') + 1] : undefined;
         };
-        const chatStart = async (session, text) => {
+        const chatStart = async (session, text, before = async () => undefined) => {
           const since = markNow(ctx);
-          await chatHere(await openTranscript(session));
+          const frame = await openTranscript(session);
+          await chatHere(frame);
+          await before(frame);
           await sendChecked(session, text);
           const start = await waitFor('the chat to start', () => eventsSince(ctx, since).find((e) => e.event === 'start' && e.args.includes('--resume') && e.args.includes(session.id)), 20_000);
           // A chat still replying asks before it is continued elsewhere.
           await waitFor('its reply to end', () => eventsSince(ctx, since).find((e) => e.event === 'turn-end' && e.session === session.id), 20_000);
           return start;
+        };
+        /**
+         * SA-610: once Claude Code has said which managed settings apply, every tab's chat bar is drawn again. The page gets what the
+         * extension last sent it, with another mode: the draft, the focus and an open picker stay, and the picker shows the new mode.
+         */
+        const keepsWhatTheUserDoes = async (frame) => {
+          await frame.evaluate(() => window.addEventListener('message', (e) => e.data?.type === 'chatState' && (window.e2eState = e.data)));
+          await pickChatOption(frame, 'effort', 'low');
+          await waitFor('the state of the chat bar', () => frame.evaluate(() => window.e2eState?.effort === 'low'), 5_000);
+          const sent = await frame.evaluate(() => window.e2eState);
+          const other = sent.mode === 'plan' ? 'ask' : 'plan';
+          const draw = async (mode) => {
+            await frame.evaluate((state) => window.postMessage(state, '*'), { ...sent, mode });
+            await waitFor(`the chip to show ${mode}`, async () => (await chatPicker(frame, 'mode')).value === mode, 5_000);
+          };
+          const now = () => frame.evaluate(() => {
+            const [box, menu, at] = [document.getElementById('composer-input'), document.getElementById('chat-pick-menu'), document.activeElement];
+            return { text: box.value, caret: box.selectionStart, open: !menu.hidden, focus: at?.id || at?.dataset.value, shown: menu.querySelector('[aria-selected="true"]')?.dataset.value };
+          });
+          const is = async (what, want) => {
+            const got = await now();
+            assert(JSON.stringify(got) === JSON.stringify(want), `${what}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+          };
+          await frame.fill('#composer-input', 'Half a message');
+          await frame.$eval('#composer-input', (el) => (el.focus(), el.setSelectionRange(4, 4)));
+          await draw(other);
+          await is('drawn again while typing', { text: 'Half a message', caret: 4, open: false, focus: 'composer-input' });
+          await draw(sent.mode);
+          await openChatPicker(frame, 'mode');
+          await ctx.page.keyboard.press('End');
+          const { focus } = await now();
+          assert(focus && focus !== sent.mode && focus !== 'chat-mode', `End went to ${focus}`);
+          await draw(other);
+          await is('drawn again with the mode list open', { text: 'Half a message', caret: 4, open: true, focus, shown: other });
+          await draw(sent.mode);
+          await ctx.page.keyboard.press('Escape');
+          await waitFor('the list to close', async () => !(await now()).open, 5_000);
+          await frame.fill('#composer-input', '');
         };
         try {
           await withWorkerRepo(ctx, async (repo) => {
@@ -2582,7 +3929,7 @@ function startWorkerScenarios() {
             await waitFor("the worker's process to end with its tab", () => eventsSince(ctx, since).find((e) => e.event === 'exit' && e.session === first.session), 20_000);
 
             const worker = { ...ctx, id: first.session, title: `${key} worker` };
-            const chat = await chatStart(worker, 'Go on in a new tab.');
+            const chat = await chatStart(worker, 'Go on in a new tab.', keepsWhatTheUserDoes);
             assertSettings(settingsFile(chat.args) ?? '{}', 'Chat here in a new tab');
 
             let at = markNow(ctx);
@@ -2620,6 +3967,45 @@ function startWorkerScenarios() {
           });
         } finally {
           if (handLog) rmSync(handLog, { force: true });
+          await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false));
+        }
+      },
+    },
+    {
+      // SA-622: a value the table of shapes lets through, which Claude Code then refuses.
+      name: 'vault-worker-settings-refused',
+      prompt: 'E2E vault worker settings refused',
+      async run(ctx) {
+        const { key } = await withOutsideWriter(ctx.s, (svc) => svc.createItem({ project: 'DEMO', summary: 'E2E worker settings refused' }));
+        try {
+          await withWorkerRepo(
+            ctx,
+            async () => {
+              const since = markNow(ctx);
+              const from = Date.now();
+              await openItemFromPalette(ctx, key);
+              await (await itemPanel(ctx, key)).locator('.start-worker').click();
+              const asked = await waitFor('the settings to be asked about', () => eventsSince(ctx, since).find((e) => e.event === 'settings-asked'), 30_000);
+              assert(asked.refused, 'the stand-in took the settings');
+              const ended = (n) => waitFor(`turn ${n} to end`, () => eventsSince(ctx, since).filter((e) => e.event === 'turn-end' && e.session === asked.session)[n - 1], 30_000);
+              assert((await ended(1)).how === 'interrupted', 'the first turn was not stopped');
+
+              const says = (text) => /it doesn't accept language\. None of the hooks and permission rules passed on from .* apply there, so the turn was stopped\./.test(text) && !text.includes('e2e-refused');
+              await waitFor('the warning', async () => (await toastsSince(ctx, from)).some((t) => says(t.text)), 10_000);
+              const worker = { ...ctx, id: asked.session, title: `${key} worker` };
+              const page = async () => (await transcript(worker)).evaluate(() => document.body.innerText.replace(/\s+/g, ' '));
+              await waitFor('the tab to say why', async () => says(await page()), 10_000);
+
+              await sendChecked(worker, 'Go on without them.');
+              assert((await ended(2)).how !== 'interrupted', 'the next turn was stopped too');
+              const mine = eventsSince(ctx, since).filter((e) => e.session === asked.session);
+              assert(mine.filter((e) => e.event === 'start').length === 1, 'the next message started another process');
+              assert(mine.filter((e) => e.event === 'settings-asked').length === 1, 'the process was asked twice');
+              await resetWorkbench(ctx.page);
+            },
+            { local: { language: 'e2e-refused' } },
+          );
+        } finally {
           await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false));
         }
       },
@@ -2804,7 +4190,7 @@ function startWorkerScenarios() {
       : []),
     {
       // SA-460: at 1% for both windows, any figure warns: the stand-in's Check now answer (23% and 64%) when nothing is
-      // stored, or what an earlier scenario left. Cancel starts nothing. DEMO-2, which no scenario starts in this vault: a
+      // stored, or what an earlier scenario left. A stray Space, which presses Don't Start, starts nothing. DEMO-2, which no scenario starts in this vault: a
       // start on DEMO-5 (chat-here's) within 15 minutes would ask "Start another?" first. vault-worker-no-agent starts
       // its own vault's DEMO-2, which must not ask here (SA-547).
       name: 'vault-start-worker-usage-warn',
@@ -2821,8 +4207,8 @@ function startWorkerScenarios() {
             assert(/resets /.test(text), `the warning does not show a reset time: ${text}`);
             assert(text.includes('Start a worker on DEMO-2 anyway?'), `the warning does not name DEMO-2: ${text}`);
             const buttons = await box.locator('.monaco-button').allTextContents();
-            assert(JSON.stringify(buttons.map((b) => b.trim()).filter((b) => b !== 'Cancel')) === JSON.stringify(['Start Anyway']), `the buttons: ${buttons.join(', ')}`);
-            await box.locator('.monaco-button', { hasText: 'Cancel' }).first().click();
+            assert(JSON.stringify(buttons.map((b) => b.trim()).filter((b) => b !== 'Cancel')) === JSON.stringify(["Don't Start", 'Start Anyway']), `the buttons: ${buttons.join(', ')}`);
+            await strayKey(ctx, box, "Don't Start");
             await new Promise((r) => setTimeout(r, 2_000));
             const opened = eventsSince(ctx, since).filter((e) => ['vault-start-worker', 'start', 'terminal-resume'].includes(e.event));
             assert(!opened.length, `something started anyway: ${JSON.stringify(opened)}`);
@@ -3668,6 +5054,55 @@ const tabFocus = (frame) =>
   });
 const byNumber = (a, b) => a.localeCompare(b, undefined, { numeric: true });
 
+/**
+ * Runs `fn(frame, write)` with the tab grouped by parent on a throwaway vault longer than any window here. SA-1 is an epic
+ * with SA-2 to SA-30 under it, and SA-31 a done one with SA-32 to SA-45, of which SA-33 to SA-35 are under SA-32. SA-46,
+ * an epic with nothing under it, and SA-47 to SA-60 have no parent.
+ */
+async function withFamilyVault(ctx, fn) {
+  const parentOf = (n) => (n > 1 && n < 31 ? 1 : n > 32 && n < 36 ? 32 : n > 31 && n < 46 ? 31 : undefined);
+  const items = Array.from({ length: 60 }, (_, i) => {
+    const n = i + 1;
+    return { summary: `Synthetic item ${n}`, status: n === 31 ? 'done' : n % 5 ? 'todo' : 'in_progress', type: [1, 31, 46].includes(n) ? 'epic' : n === 32 ? 'story' : parentOf(n) === 32 ? 'subtask' : 'task', parent: parentOf(n), priority: [1, 31, 46].includes(n) ? 'high' : 'medium' };
+  });
+  const dir = await makeBigVault(items, ctx.s.dir);
+  try {
+    return await withSetting(ctx, FOLDER, dir, async () => {
+      await runCommand(ctx, TAB_COMMAND);
+      const frame = await vaultTab(ctx, '.item[data-key="SA-5"]');
+      await groupBy(frame, 'parent');
+      return fn(frame, (change) => withOutsideWriter(ctx.s, change, dir));
+    });
+  } finally {
+    await removeOtherVault(dir);
+  }
+}
+/** SA-`from` to SA-`to`. */
+const saKeys = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => `SA-${from + i}`);
+/** The list's boxes in order, each as the keys of its rows; one with a heading of its own has that first, with its count. */
+const boxesOf = (frame) =>
+  frame.$$eval('.grid .group', (els) => els.map((g) => [...g.children].map((e) => e.dataset.key ?? `${e.dataset.toggle} ${e.querySelector('.n').textContent}`)));
+/** Where the tab's keyboard is, and whether all of that row shows: in the list, and under no heading that stays in view. */
+const tabPlace = (frame) =>
+  frame.evaluate(() => {
+    const el = document.activeElement;
+    const list = document.querySelector('main#list');
+    const r = el.getBoundingClientRect();
+    const head = el.closest('.group')?.querySelector('.group-header, .band');
+    const under = (head && head !== el ? head : list.querySelector('.head')).getBoundingClientRect().bottom;
+    const over = (y) => el.contains(document.elementFromPoint(r.left + r.width / 2, y));
+    const listBottom = list.getBoundingClientRect().top + list.clientHeight;
+    return {
+      on: el.dataset.key ?? el.dataset.toggle ?? el.id,
+      top: r.top,
+      under,
+      // Between the column headings and a parent or heading that stays under them, rows would show.
+      gap: head ? Math.max(0, head.getBoundingClientRect().top - list.querySelector('.head').getBoundingClientRect().bottom) : 0,
+      clear: r.top >= under - 1 && r.bottom <= listBottom + 1 && over(r.top + 2) && over((r.top + r.bottom) / 2) && over(r.bottom - 2),
+      scrollTop: list.scrollTop,
+    };
+  });
+
 function vaultTabScenarios() {
   return [
     {
@@ -3785,11 +5220,138 @@ function vaultTabScenarios() {
           await ctx.page.keyboard.press('ArrowRight');
           await waitFor('Right to open the parent', async () => (await tabKeys(frame)).includes('DEMO-14'), 5_000);
 
-          // A filter that matches only the child keeps its parent, dimmed and not counted.
+          // A filter that matches only the child keeps its parent, which says why it is there and is not counted.
           await typeFilter(frame, 'child of open');
           await becomes('the child under its parent', () => tabKeys(frame), ['DEMO-4', 'DEMO-14']);
-          assert((await row('DEMO-4')).context && !(await row('DEMO-14')).context, 'the parent is not dimmed, or the child is');
+          assert((await row('DEMO-4')).context && !(await row('DEMO-14')).context, 'the parent does not show for its child, or the child is counted out');
+          assert((await frame.$eval('.item[data-key="DEMO-4"] .as-parent', (e) => e.textContent)) === 'shown as parent', 'the parent does not say why it shows');
           assert(/^1 of \d+ items$/.test(await frame.$eval('#summary', (e) => e.textContent)), `the count says ${await frame.$eval('#summary', (e) => e.textContent)}`);
+        });
+      },
+    },
+    {
+      // SA-666.
+      name: 'vault-tab-boxes',
+      prompt: 'E2E vault tab boxes',
+      async run(ctx) {
+        await withFamilyVault(ctx, async (frame) => {
+          const one = saKeys(1, 30);
+          const two = saKeys(31, 45);
+          const loose = saKeys(46, 60);
+          // A box for each parent, headed by its own row, and one at the end for the items with no parent.
+          await becomes('the boxes', () => boxesOf(frame), [one, two, ['no-parent 15', ...loose]]);
+          await frame.click('[data-sort="key"]');
+          await frame.click('[data-sort="key"]');
+          const [first, ...rest] = await waitFor('the boxes the other way round', async () => {
+            const b = await boxesOf(frame);
+            return b[0][0] === 'SA-31' && b;
+          }, 5_000);
+          assert(first[1] === 'SA-45' && same(rest, [[one[0], ...one.slice(1).reverse()], ['no-parent 15', ...[...loose].reverse()]]), `sorted, the boxes are ${JSON.stringify([first, ...rest])}`);
+          await frame.click('[data-sort="key"]');
+          await becomes('the boxes unsorted', () => boxesOf(frame), [one, two, ['no-parent 15', ...loose]]);
+
+          // What a row says to a screen reader, and what shows on a parent: its count, and that it is there for its items.
+          const row = (key) =>
+            frame.$eval(`.item[data-key="${key}"]`, (e) => {
+              const count = e.querySelector('.inside');
+              return [e.getAttribute('aria-level'), e.getAttribute('aria-expanded'), count && `${count.textContent}${count.getAttribute('aria-hidden') ? '' : ' read'}`, !!e.querySelector('.as-parent')];
+            });
+          for (const [key, want] of [['SA-1', ['1', 'true', '29', false]], ['SA-31', ['1', 'true', '14', true]], ['SA-32', ['2', 'true', null, false]], ['SA-33', ['3', null, null, false]], ['SA-46', ['2', null, null, false]]]) {
+            assert(same(await row(key), want), `${key} is ${JSON.stringify(await row(key))}, not ${JSON.stringify(want)}`);
+          }
+
+          // "No parent" closes and opens as a status's group does.
+          await frame.focus('.item[data-key="SA-50"]');
+          await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard before Left', Date.now());
+          await ctx.page.keyboard.press('ArrowLeft');
+          await waitFor('Left to go to the heading', async () => (await tabPlace(frame)).on === 'no-parent', 5_000);
+          assert((await tabPlace(frame)).clear, `the heading is at ${JSON.stringify(await tabPlace(frame))}`);
+          await ctx.page.keyboard.press('ArrowLeft');
+          await becomes('No parent closed', () => boxesOf(frame), [one, two, ['no-parent 15']]);
+          assert((await frame.getAttribute('[data-toggle="no-parent"]', 'aria-expanded')) === 'false' && (await tabPlace(frame)).on === 'no-parent', 'the closed heading does not say so, or lost the keyboard');
+          await frame.click('[data-toggle="no-parent"]');
+          await becomes('No parent open', () => boxesOf(frame), [one, two, ['no-parent 15', ...loose]]);
+          // A closed parent says how many are under it.
+          await frame.click('.item[data-key="SA-31"] [data-twist]');
+          await becomes('SA-31 closed', async () => (await boxesOf(frame))[1], ['SA-31']);
+          assert(same(await row('SA-31'), ['1', 'false', '14 read', true]), `the closed SA-31 is ${JSON.stringify(await row('SA-31'))}`);
+
+          // High contrast has lines where the other themes have shades: round each box, under its heading, round each pill.
+          await inHighContrast(ctx, frame, async () => {
+            const lines = await frame.evaluate(() => {
+              const line = (sel, side) => {
+                const s = getComputedStyle(document.querySelector(sel));
+                return [s[`border${side}Color`], parseFloat(s[`border${side}Width`])];
+              };
+              return { box: line('.group', 'Left'), heading: line('.band:not(:only-child)', 'Bottom'), status: line('.c-status .pill', 'Left'), priority: line('.c-priority .pill', 'Left') };
+            });
+            for (const [what, [color, width]] of Object.entries(lines)) assert(!isClear(color) && width > 0, `in high contrast, the ${what} has no line: ${JSON.stringify(lines)}`);
+          });
+        });
+      },
+    },
+    {
+      // SA-666: a parent stays in view over its rows, and no key leaves the row it moves to under it.
+      name: 'vault-tab-keys-clear-parent',
+      prompt: 'E2E vault tab keys clear parent',
+      async run(ctx) {
+        await withFamilyVault(ctx, async (frame, write) => {
+          const keys = () => frame.$$eval('.item[data-key], .group-header', (els) => els.map((e) => e.dataset.key ?? e.dataset.toggle));
+          const press = async (key, on) => {
+            const from = (await tabPlace(frame)).on;
+            await ctx.page.keyboard.press(key);
+            await waitFor(`${key} to leave ${from}`, async () => (await tabPlace(frame)).on !== from, 5_000).catch(async () => {
+              throw new Error(`${key} did not leave ${from}: ${JSON.stringify(await focusState(ctx, Date.now()))}`);
+            });
+            const now = await tabPlace(frame);
+            assert(now.clear, `${key} from ${from} left ${now.on} at ${JSON.stringify(now)}`);
+            assert(on === undefined || now.on === on, `${key} from ${from} went to ${now.on}, not ${on}`);
+            return now.on;
+          };
+          for (const group of ['parent', 'status']) {
+            await groupBy(frame, group);
+            const all = await keys();
+            await frame.focus(group === 'parent' ? '.item[data-key="SA-1"]' : `[data-toggle="${all[0]}"]`);
+            await waitForKeyboard(ctx, () => frame, 'the tab to have the keyboard', Date.now());
+            // Down and up by pages, to either end, passing over no row that was not in view.
+            for (let at = all[0], n = 0; at !== all.at(-1); n++) {
+              assert(n < 40, `Page Down never reached ${all.at(-1)}`);
+              at = await press('PageDown');
+            }
+            for (let at = all.at(-1), n = 0; at !== all[0]; n++) {
+              assert(n < 40, `Page Up never reached ${all[0]}`);
+              at = await press('PageUp');
+            }
+            await press('End', all.at(-1));
+            await press('Home', all[0]);
+          }
+          await groupBy(frame, 'parent');
+          const all = await keys();
+          await frame.focus('.item[data-key="SA-26"]');
+          for (const next of all.slice(all.indexOf('SA-26') + 1, all.indexOf('SA-36') + 1)) await press('ArrowDown', next);
+          await press('End', all.at(-1));
+          for (const next of all.slice(0, -1).reverse()) await press('ArrowUp', next);
+
+          // Rows of both heights come above it with a change on disk: the row stays where it is, just under its parent.
+          await frame.click('[data-sort="key"]');
+          await waitFor('Key to be sorted', async () => same(await ariaSort(frame), [['key', 'ascending']]), 5_000);
+          await frame.click('[data-sort="key"]');
+          await waitFor('the last parent first', async () => (await tabKeys(frame))[0] === 'SA-31', 5_000);
+          await frame.focus('.item[data-key="SA-40"]');
+          const low = await tabPlace(frame);
+          await frame.evaluate((y) => (document.querySelector('main#list').scrollTop += y), Math.round(low.top - low.under));
+          const before = await tabPlace(frame);
+          assert(before.gap < 0.1, `rows show between the column headings and the parent: ${JSON.stringify(before)}`);
+          assert(before.on === 'SA-40' && before.clear && before.top - before.under < 3, `SA-40 is not just under its parent: ${JSON.stringify(before)}`);
+          const parent = await write(async (svc) => {
+            const { key } = await svc.createItem({ project: 'SA', type: 'epic', summary: 'Synthetic parent above' });
+            await svc.updateItem('SA-47', { parent: 'SA-31' });
+            await svc.updateItem('SA-48', { parent: key });
+            return key;
+          });
+          await becomes(`${parent} over SA-48, and SA-47 first under SA-31`, async () => (await boxesOf(frame)).slice(0, 2).map((b) => b.slice(0, 2)), [[parent, 'SA-48'], ['SA-31', 'SA-47']], 15_000);
+          const after = await tabPlace(frame);
+          assert(after.on === 'SA-40' && after.clear && Math.abs(after.top - before.top) <= 1, `SA-40 was at ${JSON.stringify(before)} and is at ${JSON.stringify(after)}`);
         });
       },
     },
@@ -4060,6 +5622,10 @@ function vaultTabScenarios() {
                 columns: [...document.querySelectorAll('[role="columnheader"]')].filter((e) => e.getBoundingClientRect().width > 8).length,
                 typeWord: shows('.c-type .word'),
                 statusIcon: shows('.c-status .codicon'),
+                pills: ['status', 'priority'].map((c) => {
+                  const [pill, cell] = [row.querySelector(`.c-${c} .pill`), row.querySelector(`.c-${c}`)].map((e) => e.getBoundingClientRect());
+                  return { word: shows(`.c-${c} .word`), whole: pill.left >= cell.left - 1 && pill.right <= cell.right + 1, wide: pill.width > 30 };
+                }),
                 branch: shows('.branch'),
                 summary: Math.round(row.querySelector('.c-summary').getBoundingClientRect().width),
                 sideways: list.scrollWidth > list.clientWidth,
@@ -4069,6 +5635,7 @@ function vaultTabScenarios() {
           const check = (d, wide) => {
             const where = JSON.stringify(d);
             assert(d.columns === 10 && d.statusIcon && d.summary >= 60, `a column is gone or the summary has no room: ${where}`);
+            assert(d.pills.every((p) => p.whole && p.word === wide && p.wide === wide), `a pill is cut off, or ${wide ? 'has no word' : 'did not shrink to its icon'}: ${where}`);
             assert(d.typeWord === wide && d.branch === wide, `the words are ${wide ? 'not ' : ''}shown: ${where}`);
             // Hidden or not, the words are there for a screen reader.
             assert(same(d.cells, ['DEMO-4', 'Task', 'E2E vault open work', 'In Progress', 'High']), `the cells say ${where}`);
@@ -4196,8 +5763,10 @@ function vaultCardScenarios() {
         await withTab(ctx, async (frame) => {
           assert(await layoutIs(frame, 'list'), 'the tab does not start as a list');
           const listed = Object.fromEntries(await Promise.all(COLUMN_ORDER.map(async (s) => [s, await tabKeys(frame, s)])));
+          await showsWhichIsOn(ctx, frame, '[data-layout="list"]', '[data-layout="cards"]');
           await showAs(frame, 'cards');
           assert((await tabKeys(frame)).length === 0, 'rows of the list are left');
+          await showsWhichIsOn(ctx, frame, '[data-layout="cards"]', '[data-layout="list"]');
           const heads = await frame.$$eval('.col-head', (els) => els.map((e) => [e.dataset.toggle.replace('column:', ''), e.getAttribute('aria-expanded'), Number(e.querySelector('.n').textContent)]));
           assert(same(heads.map((h) => h[0]), COLUMN_ORDER), `the columns are ${JSON.stringify(heads)}`);
           for (const [status, open, count] of heads) {
@@ -4370,6 +5939,128 @@ function vaultCardScenarios() {
           await frame.click('#lanes');
           await waitFor('one lane again', async () => same(await lanes(), [null]), 5_000);
         });
+      },
+    },
+    {
+      // SA-671: the columns' frames, and the line that names a card's parent.
+      name: 'vault-cards-frames-and-parents',
+      prompt: 'E2E vault cards frames and parents',
+      async run(ctx) {
+        const items = [
+          { summary: 'Synthetic plan with a name long enough to be cut off in a card', status: 'in_progress', type: 'epic', priority: 'high' },
+          { summary: 'Synthetic item under an open plan', status: 'todo', type: 'bug', parent: 1, priority: 'highest' },
+          { summary: 'Synthetic item under an open plan with all a card can have, in words that go on for more than two lines of it, so they are cut off there', status: 'in_progress', parent: 1 },
+          { summary: 'Synthetic finished plan', status: 'done', type: 'epic' },
+          { summary: 'Synthetic item under a finished plan', status: 'todo', parent: 4 },
+          { summary: 'Synthetic plan that goes', status: 'blocked', type: 'epic' },
+          { summary: 'Synthetic item under a plan that goes', status: 'todo', parent: 6, priority: 'low' },
+          { summary: 'Synthetic item with no parent', status: 'blocked' },
+          { summary: 'Synthetic blocked item under an open plan', status: 'blocked', type: 'story', parent: 1 },
+        ];
+        const dir = await makeBigVault(items, ctx.s.dir);
+        const write = (change) => withOutsideWriter(ctx.s, change, dir);
+        try {
+          await write(async (svc) => {
+            await svc.updateItem('SA-3', { assignee: 'an-agent@a-long-branch-name-that-is-cut-off', labels: ['one', 'two', 'three'], dueDate: '2027-01-15' });
+            await svc.createProject({ key: 'TWO', name: 'Second' });
+            await svc.createItem({ project: 'TWO', summary: 'Synthetic item of another project' });
+          });
+          await withSetting(ctx, FOLDER, dir, async () => {
+            await runCommand(ctx, TAB_COMMAND);
+            const frame = await vaultTab(ctx, '.item[data-key="SA-2"]');
+            await showAs(frame, 'cards');
+            const parentOf = (key) => frame.$eval(at(key), (e) => e.querySelector('.card-parent')?.textContent ?? null);
+            await becomes('an open parent', () => parentOf('SA-2'), `Parent: SA-1${items[0].summary}`);
+            await becomes('a finished parent', () => parentOf('SA-5'), `Parent: SA-4${items[3].summary}`);
+            await becomes('no parent', () => parentOf('SA-8'), null);
+
+            // A card is as tall as its class says, which the scroll bar counts on, and nothing on it is cut off or lies over another.
+            const cardsAre = async (where) => {
+              const wrong = await frame.$$eval('.card', (els) =>
+                els.flatMap((e) => {
+                  const has = (c) => e.classList.contains(c);
+                  const want = 72 + 22 * ((has('lines-1') ? 1 : has('lines-2') ? 2 : 0) + (has('has-parent') ? 1 : 0));
+                  const [card, pill] = [e, e.querySelector('.pill')].map((x) => x.getBoundingClientRect());
+                  const start = e.querySelector('.card-start')?.getBoundingClientRect();
+                  const word = e.querySelector('.pill .word').getBoundingClientRect();
+                  const bad = {
+                    height: Math.abs(card.height - want) > 0.5 && [card.height, want],
+                    cut: e.querySelector('.card-main').getBoundingClientRect().bottom > card.bottom + 1,
+                    pill: !(word.width > 10 && pill.right <= (start ? start.left + 1 : card.right)),
+                    line: !!e.querySelector('.card-parent') !== has('has-parent'),
+                  };
+                  return Object.values(bad).some(Boolean) ? [[e.dataset.key, bad]] : [];
+                }),
+              );
+              assert(!wrong.length, `${where}, these cards are wrong: ${JSON.stringify(wrong)}`);
+            };
+            // Each heading is the top of its column's box, or stands above the lanes' boxes.
+            const framesAre = async (where, laned) => {
+              const boxes = await frame.evaluate(() =>
+                [...document.querySelectorAll('.col-head')].map((h) => {
+                  const c = document.querySelector(`.cell[data-column="${h.dataset.column}"]`);
+                  const [a, b] = [h, c].map((e) => e.getBoundingClientRect());
+                  const line = (e, side) => parseFloat(getComputedStyle(e)[`border${side}Width`]);
+                  return { off: Math.max(Math.abs(a.left - b.left), Math.abs(a.right - b.right)), gap: b.top - a.bottom, lines: [line(h, 'Left'), line(h, 'Top'), line(c, 'Left'), line(c, 'Bottom')] };
+                }),
+              );
+              assert(boxes.every((b) => b.off <= 1 && b.lines.every((l) => l > 0) && (laned ? b.gap > 30 : Math.abs(b.gap) <= 1)), `${where}, the columns are ${JSON.stringify(boxes)}`);
+            };
+            await cardsAre('in one lane');
+            await framesAre('in one lane', false);
+
+            // Renamed on disk, and then gone from it.
+            await write((svc) => svc.updateItem('SA-1', { summary: 'Synthetic renamed plan' }));
+            await becomes('the new name', () => parentOf('SA-2'), 'Parent: SA-1Synthetic renamed plan', 15_000);
+            writeFileSync(path.join(dir, 'items', 'SA-6.md'), '---\nkey: [\n---\n');
+            await becomes("a parent whose file can't be read", () => parentOf('SA-7'), "Parent: SA-6its file can't be read", 15_000);
+            rmSync(path.join(dir, 'items', 'SA-6.md'));
+            await becomes('a parent the vault no longer has', () => parentOf('SA-7'), 'Parent: SA-6not in the vault', 15_000);
+            // A filter hides the parent's card, not its name.
+            await typeFilter(frame, 'SA-2');
+            await becomes('the one card', () => frame.$$eval('.card', (els) => els.map((e) => e.dataset.key)), ['SA-2']);
+            assert((await parentOf('SA-2')) === 'Parent: SA-1Synthetic renamed plan' && (await frame.$$('.none')).length === 3, 'with a filter, the parent is gone, or an empty column does not say so');
+            await typeFilter(frame, '');
+            await waitFor('every card back', async () => (await frame.$$('.card')).length === 8, 5_000);
+
+            await frame.click('#lanes');
+            await waitFor('the lanes', async () => (await frame.$$('.lane')).length === 2, 5_000);
+            await cardsAre('in lanes');
+            await framesAre('in lanes', true);
+            await frame.click('#lanes');
+
+            // High contrast has lines where the other themes have shades, and a column that takes no drop a dotted one.
+            await inHighContrast(ctx, frame, async () => {
+              const lines = await frame.evaluate(() =>
+                Object.fromEntries(['.col-head', '.cell', '.card', '.card .pill'].map((sel) => [sel, getComputedStyle(document.querySelector(sel)).borderRightColor])),
+              );
+              for (const [what, color] of Object.entries(lines)) assert(!isClear(color), `in high contrast, ${what} has no line: ${JSON.stringify(lines)}`);
+              await pickUp(ctx, frame, 'SA-2');
+              await moveOver(ctx, frame, 'in_progress', 60);
+              const drag = await frame.evaluate(() => {
+                const of = (sel) => {
+                  const s = getComputedStyle(document.querySelector(sel));
+                  return [s.outlineStyle, parseFloat(s.outlineWidth), s.borderRightColor];
+                };
+                return { refused: of('.cell.no-drop'), refusedHead: of('.col-head.no-drop'), here: of('.cell.drop-here'), copy: of('.drag-copy') };
+              });
+              await ctx.page.keyboard.press('Escape');
+              await ctx.page.mouse.up();
+              assert(
+                [drag.refused, drag.refusedHead].every(([style, , border]) => style === 'dotted' && isClear(border)) && drag.here[0] === 'solid' && drag.here[1] > 2 && !isClear(drag.copy[2]),
+                `in high contrast, a drag shows ${JSON.stringify(drag)}`,
+              );
+            });
+
+            // Beside another editor the columns are at their narrowest, and the pills keep their words.
+            await runCommand(ctx, 'View: New Editor Group to the Right');
+            await waitFor('the columns to need scrolling', async () => (await cardPlace(frame)).maxLeft > 100, 10_000);
+            await cardsAre('in a narrow tab');
+            await framesAre('in a narrow tab', false);
+          });
+        } finally {
+          await removeOtherVault(dir);
+        }
       },
     },
     {

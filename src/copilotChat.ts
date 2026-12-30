@@ -30,6 +30,8 @@ import {
   wireAnswer,
 } from './copilotRuntime';
 import { COPILOT_DENY_FEEDBACK, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS } from './denyMessages';
+import { applyTrusted, folderTrust, sessionSetup, SessionSetup, TRUST_WAIT_MS, TrustAnswer, trustedByEnvironment, trustFolder } from './copilotTrust';
+import { pathKey } from './diffPaths';
 import { copilotFiles } from './proposedEdit';
 
 /**
@@ -85,6 +87,37 @@ export function copilotModelInputError(value: string): string | undefined {
     return 'A model id is at most 100 characters.';
   }
   return 'A model id may only have letters, digits, ".", "_" and "-", and starts with a letter or digit.';
+}
+
+/**
+ * Whether `v` can go on a line typed into a terminal as `--agent "<v>"` (SA-676). An agent's id is a file name, so it may
+ * have more than a model's: letters, marks and digits in any script, spaces and `. _ - :` (`plugin:agent`), starting with a
+ * letter, a digit or `_`, at most 100 characters. None of these acts in double quotes in PowerShell, cmd or a POSIX shell,
+ * nor bare in a .cmd script; letters Windows turns into one that does are refused (unsafeShellPath). With `other`, for a
+ * script that may put quotes of its own round it, it is one word (actsInOtherScript).
+ */
+export function isCopilotAgent(v: unknown, windows = process.platform === 'win32', other = false): v is string {
+  return (
+    typeof v === 'string' &&
+    /^[\p{L}\p{N}_][\p{L}\p{M}\p{N} ._:-]{0,99}$/u.test(v) &&
+    unsafeShellPath(v, windows) === undefined &&
+    !(other && actsInOtherScript(v, 'word') !== undefined)
+  );
+}
+
+/** Why `agent`, which isCopilotAgent refuses, cannot be an agent's name here. Shown under the box it is typed in. */
+export function copilotAgentRule(agent: string, other = false): string {
+  if ([...agent].length > 100) {
+    return "An agent's name is at most 100 characters.";
+  }
+  return other && isCopilotAgent(agent)
+    ? "An agent's name can't have a space here: copilot may run through a script that SessionsAI doesn't recognise."
+    : 'An agent\'s name may only have letters, digits, spaces, ".", "_", "-" and ":", and starts with a letter, a digit or "_".';
+}
+
+/** What is said when an agent's name cannot be passed, and why. */
+export function unsafeCopilotAgent(agent: string, other = false): string {
+  return `The agent ${JSON.stringify(agent.slice(0, 120))} is not put on a command line, where a shell could act on it, and Copilot CLI is not started. ${copilotAgentRule(agent, other)}`;
 }
 
 /**
@@ -418,6 +451,8 @@ export function unsafeCopilotSessionId(sessionId: string): string | undefined {
 
 /** What the tab says when Ask me cannot work, since the chat runs a process per message, which has no way to ask. */
 const NO_ASKING = "Copilot CLI can't ask for approval that way: Ask me is not available, and this chat is in Read only.";
+/** What a session that stays as it was opened has of the user's and the repository's (openRuntimeSession). */
+const OWN_ONLY = 'so this chat has only your own skills and custom agents.';
 const NO_ASKING_PICKED = `Each message of this chat runs in a Copilot CLI process of its own. ${NO_ASKING}`;
 
 export const COPILOT_EXECUTABLE: ExecutableSpec = {
@@ -884,6 +919,20 @@ export interface CopilotChatOptions {
    * which quotes nothing.
    */
   startWith?: (shell: boolean) => CopilotStart;
+  /**
+   * Asks the user whether to trust `folder`, which Copilot CLI doesn't (SA-691); undefined when the question was closed
+   * without an answer. Without it nobody is asked, and such a folder stays untrusted.
+   */
+  askTrust?: (folder: string) => Promise<TrustAnswer | undefined>;
+  /** `folder` was added to Copilot CLI's own list of trusted folders, as the user answered. */
+  onRemembered?: (folder: string) => void;
+  /**
+   * A session in `folder` is set up: whether it has what the folder's repository holds, or only the user's own, and the
+   * skill folders it has without trust.
+   */
+  onFolderTrust?: (folder: string, trusted: boolean, skillFolders: readonly string[]) => void;
+  /** The environment the processes inherit, for tests. */
+  env?: NodeJS.ProcessEnv;
   /** A `session.mcp_server_status_changed` record (SA-431), with its `data` as written: an MCP server's status. */
   onMcpStatus?: (ev: unknown) => void;
   spawn: CopilotSpawner;
@@ -1043,8 +1092,13 @@ export class CopilotChat implements SessionChat {
   private proc?: RuntimeProc;
   /** This chat runs a process per message: the runtime spoke a version not tested here, or did not start. */
   private perMessage = false;
-  /** The session the runtime has open, and the model and effort it is set to as far as this chat knows. */
-  private rtSession?: { id: string; model?: string; effort?: string };
+  /**
+   * The session the runtime has open, and the model and effort it is set to as far as this chat knows. `trusted` is what
+   * it gets in a trusted folder, until that is settled (followFolderTrust); `skillFolders` are those it has without trust.
+   */
+  private rtSession?: { id: string; model?: string; effort?: string; trusted?: SessionSetup['trusted']; skillFolders: readonly string[] };
+  /** Ends the wait for the user's answer about the folder, as if the question had been closed. */
+  private stopAsking?: () => void;
   /** The running runtime turn's `session.send` has gone out; before that, Stop ends the turn without asking. */
   private rtSent = false;
   private abortTimer?: unknown;
@@ -2051,6 +2105,7 @@ export class CopilotChat implements SessionChat {
     const current = () => this.proc === proc && this.busy && this.turns === turn;
     try {
       const sessionId = await this.openRuntimeSession(proc);
+      await this.followFolderTrust(proc, sessionId);
       if (current() && !this.stopping) {
         await this.setRuntimeModel(proc, sessionId);
       }
@@ -2084,19 +2139,23 @@ export class CopilotChat implements SessionChat {
    * The session the runtime works on. A tab's session is resumed with no model, as a turn with no --model resumes it,
    * and the model it is on (`modelState`) is the one the turn's own change replaces. A new session's tab creates one,
    * with the turn's model and effort, as a first turn with --model does (SA-336); it is bound once it takes the message.
+   * Either way it is opened with only the user's own skills and agents (sessionSetup), and followFolderTrust comes next.
    */
   private async openRuntimeSession(proc: RuntimeProc): Promise<string> {
     if (this.rtSession) {
       this.turnSessionModel = this.rtSession.model;
       return this.rtSession.id;
     }
-    const base = { workingDirectory: proc.cwd, permissions: { request: true }, events: { streaming: true } };
+    const log = (line: string) => this.opts.log(`Folder trust: ${line}`);
+    const { opening, trusted } = await sessionSetup((method, params) => this.requestWithin(proc, method, params, TRUST_WAIT_MS), proc.cwd, log, this.opts.env);
+    const base = { workingDirectory: proc.cwd, permissions: { request: true }, events: { streaming: true }, ...opening };
     if (this.sessionId !== undefined) {
-      const reply = obj(await proc.rt.request('session.resume', { ...base, sessionId: this.sessionId }));
+      const id = this.sessionId;
+      const reply = obj(await proc.rt.request('session.resume', { ...base, sessionId: id }));
       const state = obj(reply?.modelState);
-      this.rtSession = { id: this.sessionId, model: str(state?.modelId)?.trim() || undefined, effort: str(state?.reasoningEffort) };
+      this.rtSession = { id, model: str(state?.modelId)?.trim() || undefined, effort: str(state?.reasoningEffort), trusted, skillFolders: opening.skills.directories };
       this.turnSessionModel = this.rtSession.model;
-      return this.rtSession.id;
+      return id;
     }
     const model = this.turnModel;
     const effort = this.turnEffort;
@@ -2118,10 +2177,87 @@ export class CopilotChat implements SessionChat {
     if (dropped) {
       this.dropEffortOnAuto(effort);
     }
-    this.rtSession = { id, model: onModel, effort: dropped ? undefined : effort };
+    this.rtSession = { id, model: onModel, effort: dropped ? undefined : effort, trusted, skillFolders: opening.skills.directories };
     this.newId ??= id;
     this.bindNew();
     return id;
+  }
+
+  /**
+   * Gives the open session what its folder's repository holds, once the folder is trusted: in Copilot CLI, by the
+   * environment, or by the user, who is asked when neither says so (askTrust). Settled once per opened session, but for a
+   * Stop and a question closed without an answer: the message goes back, or goes on with only the user's own skills and
+   * agents, and the next one asks again. After an error the session stays as it was opened, and the tab says so.
+   */
+  private async followFolderTrust(proc: RuntimeProc, sessionId: string): Promise<void> {
+    const session = this.rtSession;
+    const folder = proc.cwd;
+    if (!session?.trusted) {
+      return;
+    }
+    const request = (method: string, params: unknown) => this.requestWithin(proc, method, params, TRUST_WAIT_MS);
+    const log = (line: string) => this.opts.log(`Folder trust: ${line}`);
+    const byEnvironment = trustedByEnvironment(this.opts.env);
+    const trust = byEnvironment ? 'untrusted' : await folderTrust(request, sessionId, folder, log);
+    let answer: TrustAnswer | undefined = byEnvironment ? 'session' : undefined;
+    if (trust === 'untrusted' && !answer && folder && this.opts.askTrust && this.rtSession === session && !this.stopping) {
+      log('untrusted in Copilot CLI; asking the user.');
+      answer = await this.askTrust(this.opts.askTrust, folder);
+      this.started = Date.now();
+      log(`the user answered: ${answer ?? 'nothing'}.`);
+    }
+    // The runtime went meanwhile, and the session with it.
+    if (this.rtSession !== session) {
+      return;
+    }
+    let on = trust === 'trusted';
+    if (folder && (answer === 'session' || answer === 'remember')) {
+      const how = await trustFolder(request, sessionId, folder, answer, log);
+      on = how !== undefined;
+      if (how === 'remember') {
+        this.opts.onRemembered?.(folder);
+      } else if (how && answer === 'remember') {
+        this.live.notice("Copilot CLI couldn't add this folder to the ones it trusts, so it is trusted for this session only.", 'info');
+      }
+    }
+    const wanted = on || answer === 'session' || answer === 'remember';
+    on &&= await applyTrusted(request, sessionId, log, session.trusted);
+    log(`${byEnvironment ? 'trusted by COPILOT_ALLOW_ALL' : `${trust} in Copilot CLI`}; what the repository holds ${on ? 'turned on' : 'left off'}.`);
+    if (this.rtSession !== session) {
+      return;
+    }
+    if (trust === 'unknown' || (wanted && !on)) {
+      this.live.notice(`Copilot CLI didn't ${trust === 'unknown' ? 'say whether it trusts this folder' : 'confirm that this folder is trusted'}, ${OWN_ONLY}`, 'info');
+    }
+    const settled = trust !== 'untrusted' || !!answer || !this.opts.askTrust;
+    if (settled) {
+      session.trusted = undefined;
+    }
+    if (folder && (settled || !this.stopping)) {
+      this.opts.onFolderTrust?.(folder, on, session.skillFolders);
+    }
+  }
+
+  /** The user's answer about `folder`; undefined when there is none, also once the turn is stopped or the runtime gone. */
+  private askTrust(ask: (folder: string) => Promise<TrustAnswer | undefined>, folder: string): Promise<TrustAnswer | undefined> {
+    return new Promise((resolve) => {
+      this.stopAsking = () => resolve(undefined);
+      ask(folder).then(resolve, (err: Error) => {
+        this.opts.log(`Folder trust: ${err.message}`);
+        resolve(undefined);
+      });
+    });
+  }
+
+  /** A request whose promise rejects when no answer comes within `ms`; an answer after that is dropped. */
+  private requestWithin(proc: RuntimeProc, method: string, params: unknown, ms: number): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      const timer = this.clock.setTimeout(() => reject(new Error(`${method}: no answer within ${ms / 1000} s`)), ms);
+      void proc.rt
+        .request(method, params)
+        .then(resolve, reject)
+        .then(() => this.clock.clearTimeout(timer));
+    });
   }
 
   /**
@@ -2287,6 +2423,7 @@ export class CopilotChat implements SessionChat {
       // Nothing sent yet: runtimeTurn sees `stopping` once the request it waits on (resume, create, switchTo) answers,
       // and ends the turn there. One that never answers is what the kill below is for.
       this.opts.log('Stopping the turn before its message was sent.');
+      this.stopAsking?.();
     }
     this.abortTimer = this.clock.setTimeout(() => {
       if (this.proc === proc && this.busy && this.stopping) {
@@ -2349,6 +2486,7 @@ export class CopilotChat implements SessionChat {
       return;
     }
     this.opts.log(`Runtime exited: ${why}`);
+    this.stopAsking?.();
     this.answerWaiting({ kind: 'user-not-available' }, 'GitHub Copilot CLI exited before it was answered.');
     if (this.busy) {
       const stopped = this.stopping;
@@ -2365,14 +2503,22 @@ export class CopilotChat implements SessionChat {
 }
 
 /**
- * Whether `p` (absolute, or relative to `root`) is `root` or inside it. Case-insensitive on Windows, as path.relative is.
+ * Whether `p` (absolute, or relative to `root`) is `root` or inside it. Case-insensitive on Windows, but for a folder in
+ * WSL, where Linux tells `Proj` from `proj`: path.relative ignores that, so pathKey has to agree. That goes for a Windows
+ * folder seen through WSL (`/mnt/c/…`) too, and `\\wsl$\…` is outside `\\wsl.localhost\…`: both strict, never too wide.
  * A path a shell would expand (`~/…`, `%VAR%\…`) is taken as outside, since where it points is not known here. Links
  * and junctions are not resolved.
  */
-export function isInFolder(root: string | undefined, p: string): boolean {
+export function isInFolder(root: string | undefined, p: string, posix = process.platform !== 'win32'): boolean {
   if (!root || /^~/.test(p.trim()) || /%[^%\\/]+%/.test(p)) {
     return false;
   }
-  const rel = path.relative(root, path.resolve(root, p));
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  const os = posix ? path.posix : path.win32;
+  const full = os.resolve(root, p);
+  const rel = os.relative(root, full);
+  if (rel !== '' && (rel.startsWith('..') || os.isAbsolute(rel))) {
+    return false;
+  }
+  const folder = pathKey(os.resolve(root), posix).replace(/\/$/, '');
+  return `${pathKey(full, posix)}/`.startsWith(`${folder}/`);
 }

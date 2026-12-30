@@ -15,14 +15,16 @@ export const REWIND_TERMINAL_REASON = 'This session is open in a terminal: use /
 /** Why Rewind is greyed out while another Claude Code process has the session open. */
 export const REWIND_ELSEWHERE_REASON = 'This session is open in another Claude Code process';
 
-/** The confirm's buttons. The first is the default. */
+/** The confirm's first button: a stray Space or Enter presses it, and it changes nothing, as Cancel (SA-647). */
+export const REWIND_KEEP = "Don't Rewind";
+/** The confirm's buttons that rewind. The first one offered is what Stop Them and Rewind does. */
 export const REWIND_BOTH = 'Conversation and Code';
 export const REWIND_CONVERSATION = 'Conversation Only';
 /** Only the files go back (SA-330): the conversation, the transcript and the message box stay as they are. */
 export const REWIND_CODE = 'Code Only';
 /**
  * Stops the background tasks started in the turns the rewind cuts that Claude Code leaves running, then rewinds as the
- * first button does (SA-421). Offered only when there are some.
+ * first of the others offered does (SA-421). Offered only when there are some.
  */
 export const REWIND_STOP_FIRST = 'Stop Them and Rewind';
 
@@ -94,11 +96,12 @@ function quoted(prompt: string): string {
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /**
- * The confirm for a rewind (a VS Code modal): the question, its detail, and the buttons offered, the default first.
- * Conversation and Code is offered only when the dry run says the files can go back and some changed; otherwise only
- * Conversation Only, with the reason in the detail. `background`: the session's background tasks still running
- * (SA-421): the detail says which Claude Code stops, which keep running, and where their results go. With shells
- * started in the cut turns, Stop Them and Rewind is offered last; it rewinds as the first button does (`stopThen`).
+ * The confirm for a rewind (a VS Code modal): the question, its detail, and the buttons offered, Don't Rewind always first,
+ * as VS Code gives the first one the keyboard. Conversation and Code is offered only when the dry run says the files can go
+ * back and some changed; otherwise only Conversation Only, with the reason in the detail. `background`: the session's
+ * background tasks still running (SA-421): the detail says which Claude Code stops, which keep running, and where their
+ * results go. With shells started in the cut turns, Stop Them and Rewind is offered last; it rewinds as the first button
+ * after Don't Rewind does (`stopThen`).
  *
  * `midTurn`: a message taken into a running turn. `dry` is then the dry run for the prompt that started the turn, or
  * undefined when none did. Code Only is offered when files changed since that prompt, and says it undoes the whole
@@ -168,7 +171,7 @@ export function rewindConfirm(
   return {
     message: midTurn ? 'Rewind to before this message?' : 'Rewind to before this prompt?',
     detail: lines.join('\n'),
-    buttons,
+    buttons: [REWIND_KEEP, ...buttons],
     ...(stopThen ? { stopThen } : {}),
   };
 }

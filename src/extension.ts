@@ -1,4 +1,3 @@
-import { execFile } from 'child_process';
 import { randomBytes, randomUUID } from 'crypto';
 import { appendFileSync, existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
@@ -8,17 +7,21 @@ import * as vscode from 'vscode';
 import { AgentInfo, claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs, listAgents, Overrides, userAgentsDir } from './agents';
 import { EFFORTS, unsafeClaudeSessionId, userSetValue } from './claudeChat';
 import { claudeDefaults, settingsFiles } from './claudeSettings';
+import { CopilotAgentInfo, copilotTerminalAgentsDir, copilotTerminalHome, listCopilotAgents } from './copilotAgents';
 import { e2eEnv, e2eRecord, honourE2eEnv } from './e2eEnv';
 import {
   COPILOT_EFFORTS,
+  copilotAgentRule,
   copilotEffortArgs,
   copilotMessageNeedsFile,
   copilotModelInputError,
   copilotSessionName,
   copilotTerminalArgs,
   isAutoModel,
+  isCopilotAgent,
   isCopilotModel,
   shownCharacter,
+  unsafeCopilotAgent,
   unsafeCopilotModel,
   unsafeCopilotSessionId,
   unsafeHandoffFolder,
@@ -31,6 +34,7 @@ import { copiedFolder, launchFolder, unsafeInCopiedFolder } from './launchFolder
 import { liveLabel, LiveSessions, liveWarning, readRunningTasks, registryDirFor, tasksOf } from './liveSessions';
 import { GroupBy, projectName, projectPath, SessionModel, workspaceFolderPaths } from './model';
 import { NewChatModeItem, newChatModeItems, settingValueFor } from './newChatMode';
+import { runGit } from './programs';
 import { isEmptyQuery, parseQuery, VaultRoleOf } from './query';
 import { askFrom, ITEM_PICKER_CONTEXT, menuWebview, MenuView, RowPickers, SESSION_PICKER_CONTEXT, showFrom } from './rowPickers';
 import { SessionInfo, SessionSource } from './sessionParser';
@@ -81,6 +85,7 @@ import {
   typedThroughOtherScript,
   unsafeInScript,
 } from './terminalCommand';
+import { TerminalEnvSettings } from './terminalEnv';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, logChat, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
 import { requireOnOwnRepo } from './vaultGitEnv';
@@ -216,6 +221,15 @@ function refusesUnsafeCopilotModel(model: string | undefined): boolean {
   return true;
 }
 
+/** The same for an agent's name, which is typed into the same shells (isCopilotAgent). `other` is what copilotTyped said. */
+function refusesUnsafeCopilotAgent(agent: string | undefined, other: boolean): boolean {
+  if (!agent || isCopilotAgent(agent, undefined, other)) {
+    return false;
+  }
+  vscode.window.showErrorMessage(unsafeCopilotAgent(agent, other));
+  return true;
+}
+
 /** The folder in the temporary folder that handoffs and messages for a command line go in. */
 const handoffDir = () => path.join(os.tmpdir(), 'claude-sessions-handoffs');
 
@@ -320,6 +334,13 @@ function commandEnv(): CommandEnv {
 function defaultTerminalFolder(): string {
   const first = vscode.workspace.workspaceFolders?.find((f) => f.uri.scheme === 'file')?.uri.fsPath;
   return launchFolder(first && existsSync(first) ? first : os.homedir());
+}
+
+/** VS Code's settings for a terminal's environment, as they are for this platform. */
+function terminalEnvSettings(): TerminalEnvSettings {
+  const platform = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'osx' : 'linux';
+  const get = (what: string) => vscode.workspace.getConfiguration(`terminal.integrated.${what}`).get(platform);
+  return { env: get('env'), defaultProfile: get('defaultProfile'), profiles: get('profiles') };
 }
 
 function claudeCommandEnv(cwd: string | undefined): ClaudeCommandEnv {
@@ -443,7 +464,7 @@ function besideTranscript(
 /** `git status --short --branch` in the folder, or undefined when it isn't a repository or git isn't available. */
 function gitStatus(cwd: string): Promise<string | undefined> {
   return new Promise((resolve) => {
-    execFile('git', ['status', '--short', '--branch'], { cwd, timeout: 5000, windowsHide: true }, (err, stdout) =>
+    runGit(['status', '--short', '--branch'], { cwd, timeout: 5000, windowsHide: true }, (err, stdout) =>
       resolve(err ? undefined : stdout),
     );
   });
@@ -496,7 +517,7 @@ export function activate(context: vscode.ExtensionContext): void {
   /** git for the workers' worktrees, with no shell. `timeout` 0 is none, for a removal. */
   const workerGit = (args: string[], cwd: string, timeout = 30_000): Promise<string> =>
     new Promise((resolve, reject) =>
-      execFile('git', args, { cwd, timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
+      runGit(args, { cwd, timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
         // git missing or not runnable (ENOENT, EACCES) is told apart from git refusing the folder (SA-438).
         err
           ? reject(Object.assign(new Error(String(stderr || err.message).trim()), typeof err.code === 'string' ? { notRun: true, code: err.code } : {}))
@@ -523,10 +544,13 @@ export function activate(context: vscode.ExtensionContext): void {
     realFolder,
     trusted: (repo) => repoTrusted(realFolder(repo)),
     git: workerGit,
+    userFile: () => settingsFiles(undefined).user,
+    askManaged: () => transcripts.askManagedTier(),
+    managed: () => transcripts.managedTier(),
     log: logChat,
     warn: (text) => void vscode.window.showWarningMessage(text),
   });
-  const transcripts = new TranscriptPanels(context.extensionUri, hasClaudeCode, model, composerTarget, {
+  const transcripts: TranscriptPanels = new TranscriptPanels(context.extensionUri, hasClaudeCode, model, composerTarget, {
     vaultLinks: {
       chip: (s, run) => vaultLinks.chip(s, run),
       handoff: (key) => vaultLinks.handoff(key),
@@ -575,6 +599,7 @@ export function activate(context: vscode.ExtensionContext): void {
    * `view`: the sidebar, when its menu was used. It has the keyboard again when the user gives up or chooses to wait.
    * `answered`: what the user said yes to in this click. Once that is to end the chat, one that a message has started
    * since is not asked about again: its reply is waited for.
+   * Keep Chatting is first in both questions, so that a stray key does nothing (askFrom).
    */
   const freeFromChat = async (session: SessionInfo, ask = true, view?: MenuView, answered: Answered = {}): Promise<boolean> => {
     if (!transcripts.chatHolds(session)) {
@@ -582,6 +607,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const tool = SOURCES[sourceOf(session)].label;
     const who = SOURCES[sourceOf(session)].assistant;
+    const KEEP = 'Keep Chatting';
     if (transcripts.chatReplying(session)) {
       const WAIT = 'Wait for the Reply';
       const STOP = 'Stop It Now';
@@ -593,6 +619,7 @@ export function activate(context: vscode.ExtensionContext): void {
               vscode.window.showWarningMessage(
                 `${who} is still replying in the chat with "${session.title}". Resuming it somewhere else before the reply ends would put two ${tool} processes on one session, and they fork its log. Wait for the reply to finish, or stop it now (the reply ends where it is).`,
                 { modal: true },
+                KEEP,
                 WAIT,
                 STOP,
               ),
@@ -628,18 +655,20 @@ export function activate(context: vscode.ExtensionContext): void {
       await transcripts.endChat(session);
       return true;
     }
+    const END = 'End Chat and Resume';
     const choice = await askFrom(
       view,
       () =>
         vscode.window.showWarningMessage(
           `"${session.title}" is being chatted with in its transcript tab. Resuming it somewhere else at the same time would put two ${tool} processes on one session, and they fork its log.`,
           { modal: true },
-          'End Chat and Resume',
+          KEEP,
+          END,
         ),
-      (answer) => !answer,
+      (answer) => answer !== END,
       true,
     );
-    if (choice !== 'End Chat and Resume') {
+    if (choice !== END) {
       return false;
     }
     answered.endChat = true;
@@ -650,8 +679,8 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * A session open in another Claude Code process (a terminal, even one idle at its prompt with subagents still
    * running) would get a second writer, and its log forks (doc section 8). Asks first, naming what runs there; `verb`
-   * is the button ("Resume" gives "Resume Anyway") and `doing` what the action does ("Resuming it here as well"). True
-   * when the session is not live elsewhere, or the user goes ahead anyway. `view` and `answered` as for freeFromChat.
+   * is the button ("Resume" gives "Resume Anyway", after a "Don't Resume" that does nothing) and `doing` what the action
+   * does ("Resuming it here as well"). True when the session is not live elsewhere, or the user goes ahead anyway. `view` and `answered` as for freeFromChat.
    */
   const notLiveElsewhere = async (session: SessionInfo, verb: string, doing: string, view?: MenuView, answered: Answered = {}): Promise<boolean> => {
     if (!isClaude(session) || answered.anyway) {
@@ -665,7 +694,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const log = await fs.readFile(session.filePath, 'utf8').catch(() => '');
     const anyway = `${verb} Anyway`;
     const warning = liveWarning(session.title, elsewhere[0], tasksOf(await readRunningTasks(log, session.filePath, session.id), elsewhere[0], live.forSession(session.id)), doing);
-    const choice = await askFrom(view, () => vscode.window.showWarningMessage(warning, { modal: true }, anyway), (answer) => !answer);
+    const choice = await askFrom(view, () => vscode.window.showWarningMessage(warning, { modal: true }, `Don't ${verb}`, anyway), (answer) => answer !== anyway);
     answered.anyway = choice === anyway;
     return answered.anyway;
   };
@@ -1137,9 +1166,7 @@ export function activate(context: vscode.ExtensionContext): void {
    * none with no file. They win over the user's `terminal.integrated.env.*` setting, so its value is passed on.
    */
   const copilotTerminalEnv = (file: VaultConfigFile | undefined): Pick<vscode.TerminalOptions, 'env'> => {
-    const platform = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'osx' : 'linux';
-    const setting = vscode.workspace.getConfiguration('terminal.integrated.env').get(platform);
-    const env = file && vault.copilotEnv(file, terminalInstructionsDirs(setting, process.env));
+    const env = file && vault.copilotEnv(file, terminalInstructionsDirs(terminalEnvSettings().env, process.env));
     return env ? { env } : {};
   };
 
@@ -1545,7 +1572,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (refusesUnsafeId(session)) {
       return false;
     }
-    // Copilot CLI's model is typed into a shell: an unsafe one ends no chat and asks nothing.
+    // Copilot CLI's model, and below its agent, are typed into a shell: an unsafe one ends no chat and asks nothing.
     if (!isClaude(session) && refusesUnsafeCopilotModel(overrides.model)) {
       return false;
     }
@@ -1559,6 +1586,9 @@ export function activate(context: vscode.ExtensionContext): void {
       return !!t && t.exitStatus === undefined;
     };
     const copilot = isClaude(session) ? undefined : copilotTyped(existingFolder(session));
+    if (copilot && refusesUnsafeCopilotAgent(overrides.agent, copilot.other)) {
+      return false;
+    }
     const needsFile = !!copilot && copilotMessageNeedsFile(message, undefined, copilot.other);
     let messageDir: string | undefined;
     if (needsFile && !isOpen()) {
@@ -1652,6 +1682,7 @@ export function activate(context: vscode.ExtensionContext): void {
         ...extra,
         ...(overrides.model ? ['--model', quote(overrides.model)] : []),
         ...copilotEffortArgs(overrides.model, overrides.effort),
+        ...(overrides.agent ? ['--agent', quote(overrides.agent)] : []),
         '-i',
         quote(prompt),
       ];
@@ -1757,7 +1788,7 @@ export function activate(context: vscode.ExtensionContext): void {
    * Sends what was typed in a transcript's message box: as the next prompt of this same session where its tool can
    * take one, otherwise as the request at the end of a handoff to a new session in `target`. The CLIs send it at once,
    * as does VS Code Chat and a new Chat here tab; the Claude Code chat can only place it in its input box. `pickModel`
-   * asks for a model and effort first (CLIs only), and an agent for a new Claude Code session. Resolves to true once it
+   * asks for a model, an effort and an agent first (CLIs only; no agent when resuming in Claude Code). Resolves to true once it
    * has gone, so the transcript can close.
    */
   const sendMessage = async (
@@ -1779,8 +1810,7 @@ export function activate(context: vscode.ExtensionContext): void {
     let overrides: Overrides = {};
     // Chat here's tab has its own model and effort pickers; its agent is asked in continueInNewSession.
     if (pickModel && target !== 'vscode-chat' && target !== 'claude-chat' && target !== 'chat-here') {
-      // Claude Code ignores --agent when resuming, so the agent step is only for a new session.
-      const picked = await pickOverrides(session, target, 'Send', target === 'claude' && !resumes ? await agentsFor(session) : undefined);
+      const picked = await pickOverrides(session, target, 'Send', await agentStepFor(session, target, resumes));
       if (!picked) {
         return false;
       }
@@ -1795,7 +1825,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   /**
    * Starts a new session in `target` (by default the session's own tool) whose first prompt is a handoff of where this
-   * one left off. `overrides` (model, effort; agent for Claude Code) apply to the CLIs; the chats (VS Code Chat, the
+   * one left off. `overrides` (model, effort, agent) apply to the CLIs; the chats (VS Code Chat, the
    * Claude Code extension's chat) use their own model pickers. 'chat-here' opens a new Claude Code session in a
    * transcript tab (as New Session, Chat Here does) in the session's folder, or the fallback newChatFolder gives, and
    * sends it the handoff at once; its agent is asked as newChatAgent asks, unless `overrides` names one.
@@ -1823,6 +1853,9 @@ export function activate(context: vscode.ExtensionContext): void {
     let copilotDir: string | undefined;
     const copilot = target === 'copilot-cli' ? copilotTyped(existingFolder(session)) : undefined;
     if (copilot) {
+      if (refusesUnsafeCopilotAgent(overrides.agent, copilot.other)) {
+        return false;
+      }
       copilotDir = copilotHandoffDir(copilot.other);
       if (!copilotDir) {
         return false;
@@ -1926,7 +1959,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!cwd) {
       return false;
     }
-    const overrides = await pickOverrides(undefined, 'claude', title, await agentsIn(cwd));
+    const overrides = await pickOverrides(undefined, 'claude', title, claudeAgentStep(await agentsIn(cwd)));
     if (!overrides) {
       return false;
     }
@@ -1995,8 +2028,8 @@ export function activate(context: vscode.ExtensionContext): void {
     dir: string,
     copilot: { command: string; other: boolean },
   ): Promise<boolean> => {
-    // continueInNewSession checks first; this guards any other caller, since the model is typed into a shell.
-    if (refusesUnsafeCopilotModel(overrides.model)) {
+    // continueInNewSession checks first; this guards any other caller, since both are typed into a shell.
+    if (refusesUnsafeCopilotModel(overrides.model) || refusesUnsafeCopilotAgent(overrides.agent, copilot.other)) {
       return false;
     }
     const file = path.join(dir, `handoff-${Date.now()}.md`);
@@ -2008,7 +2041,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return false;
     }
     // Double quotes are the one quoting PowerShell, cmd and POSIX shells share. No value can hold one: the folder passed
-    // unsafeShellPath, a model id is letters, digits, . _ -, and copilotSessionName keeps no quote.
+    // unsafeShellPath, a model id is letters, digits, . _ -, and copilotSessionName and isCopilotAgent take no quote.
     const quote = (s: string) => `"${s}"`;
     // The agent vault server (SA-431). The new session is given its id (`--session-id <uuid>`, which 1.0.123 documents as
     // setting a new session's UUID), so Session details can name the server it was started with.
@@ -2023,6 +2056,7 @@ export function activate(context: vscode.ExtensionContext): void {
       quote(dir),
       ...(overrides.model ? ['--model', quote(overrides.model)] : []),
       ...copilotEffortArgs(overrides.model, overrides.effort),
+      ...(overrides.agent ? ['--agent', quote(overrides.agent)] : []),
       // The title comes from session data, so it is cut down to characters no shell acts on (copilotSessionName). It
       // keeps `/`, which Git Bash rewrites in an argument that looks like a path; the name is safe only because it
       // always starts with "Continued: " (SESSION_NAME_PREFIX, pinned by a unit test), or is one word with no `/`.
@@ -2490,8 +2524,7 @@ const OTHER_MODEL = '\0other';
 const IN_INPUT_BOX = 'with the handoff in the input box, to send when you are ready';
 
 /**
- * Asks which tool the new session runs in, then (for a CLI) its model and effort, and for the Claude Code CLI its agent.
- * Undefined when any step is cancelled.
+ * Asks which tool the new session runs in, then (for a CLI) its model, effort and agent. Undefined when any step is cancelled.
  * The chats have their own model pickers, so they take no overrides. The Claude Code chat is offered, next to its CLI,
  * when the Claude Code extension is installed, and Chat here (a new Claude Code session in a transcript tab) after
  * them, for a session from any tool. With `keepWarm`, a last entry opens the keep-warm menu instead, and
@@ -2538,7 +2571,7 @@ async function pickContinuation(
       },
     ];
   });
-  // How many steps follow depends on the tool (none for the chats, two for Copilot CLI, three for Claude Code CLI), so
+  // How many steps follow depends on the tool (none for the chats, three for a CLI), so
   // this one has no count; the steps after it count from 1 once the tool is known.
   const keepWarmPick: ValuePick<ContinueTarget> = {
     label: '$(watch) Keep prompt cache warm…',
@@ -2567,7 +2600,7 @@ async function pickContinuation(
   if (target === 'vscode-chat' || target === 'claude-chat' || target === 'chat-here') {
     return { target, overrides: {} };
   }
-  const overrides = await pickOverrides(session, target, title, target === 'claude' ? await agentsFor(session) : undefined, view);
+  const overrides = await pickOverrides(session, target, title, await agentStepFor(session, target, false), view);
   return overrides && { target, overrides };
 }
 
@@ -2603,7 +2636,7 @@ function newChatFolder(title: string, view?: MenuView): Promise<string | undefin
  */
 async function newChatAgent(cwd: string, title: string, view?: MenuView): Promise<{ name?: string } | undefined> {
   const agents = await agentsIn(cwd);
-  return agents.length ? pickAgent(agents, `${title}: agent`, 'whatever your Claude Code settings say', false, view) : {};
+  return agents.length ? pickAgent({ ...claudeAgentStep(agents), typed: undefined }, `${title}: agent`, view) : {};
 }
 
 const OTHER_FOLDER = '\0other-folder';
@@ -2641,9 +2674,105 @@ async function pickFolder(title: string, view?: MenuView): Promise<string | unde
 
 const OTHER_AGENT = '\0other-agent';
 
+/** What the agent step offers: `first` starts with no `--agent`, then the agents found, then a name typed in, if any. */
+interface AgentStep {
+  first: ValuePick;
+  agents: ValuePick[];
+  placeHolder: string;
+  typed?: { description: string; prompt: string; validateInput?: vscode.InputBoxOptions['validateInput'] };
+}
+
 /**
- * Asks for the model, then the effort, then, when `agents` is given (a new Claude Code CLI session), the agent: none,
- * one of `agents`, or a name typed in. Undefined when any step is cancelled. `session` is the one being continued, whose
+ * The agent step of a CLI session in `session`'s folder, new or (`resumes`) this one again; undefined when there is none:
+ * Claude Code ignores --agent when resuming. Copilot CLI takes it then too, and keeps it for the session's later resumes.
+ */
+async function agentStepFor(session: SessionInfo, target: SessionSource, resumes: boolean): Promise<AgentStep | undefined> {
+  if (target === 'claude') {
+    return resumes ? undefined : claudeAgentStep(await agentsFor(session));
+  }
+  if (target !== 'copilot-cli') {
+    return undefined;
+  }
+  // The folder the terminal starts in, which is where Copilot CLI looks: VS Code's own choice when the session's is gone.
+  const folder = existingFolder(session);
+  const settings = terminalEnvSettings();
+  const userDir = copilotTerminalAgentsDir(settings);
+  const agents = await listCopilotAgents(folder ?? defaultTerminalFolder(), userDir, copilotTerminalHome(settings));
+  return copilotAgentStep(agents, copilotTyped(folder).other, resumes, userDir !== undefined);
+}
+
+const shortDetail = (text: string | undefined) => text && (text.length > 200 ? `${text.slice(0, 199)}…` : text);
+
+/** A name that isn't an agent is left to Claude Code, which stops with "--agent 'x' not found" and lists the ones it has. */
+function claudeAgentStep(agents: AgentInfo[]): AgentStep {
+  return {
+    first: { label: '$(settings-gear) Default (no agent)', description: 'whatever your Claude Code settings say' },
+    agents: agents.map((a) => ({
+      label: `$(${a.scope === 'project' ? 'folder' : 'account'}) ${a.name}`,
+      description: a.scope === 'project' ? 'project agent' : 'user agent',
+      detail: shortDetail(a.description),
+      value: a.name,
+    })),
+    placeHolder: agents.length ? 'Claude Code agent for the new session (claude --agent)' : 'No agents found in this project or ~/.claude/agents',
+    typed: { description: 'any agent Claude Code knows, as for claude --agent', prompt: 'Agent name, as for claude --agent' },
+  };
+}
+
+/**
+ * The same for Copilot CLI, whose agents may be files written for Claude Code: a row says where its file is, and what that
+ * means for one in .claude/agents. Hidden agents, and names a shell could act on (isCopilotAgent), are not offered. Unlike
+ * Claude Code, Copilot CLI goes on without a role when it doesn't know the name, so the box says so for one not found here;
+ * a plugin's or an organization's is not, and still works. `resumes`: a session keeps the agent it has when none is passed,
+ * and no argument takes it off, so the first row keeps it. Without `personal` the terminal's COPILOT_HOME, or its
+ * home folder, could not be told, so `agents` has none of the user's own, and the step says so.
+ */
+function copilotAgentStep(agents: CopilotAgentInfo[], other: boolean, resumes: boolean, personal: boolean): AgentStep {
+  const offered = agents.filter((a) => !a.hidden && isCopilotAgent(a.name, undefined, other));
+  return {
+    first: resumes
+      ? { label: "$(settings-gear) Keep the session's agent", description: 'the one it has now, if any' }
+      : { label: '$(settings-gear) Default (no agent)', description: 'Copilot CLI without a role' },
+    agents: offered.map((a) => ({
+      label: `$(${a.scope === 'project' ? 'folder' : 'account'}) ${a.name}`,
+      description:
+        a.folder === 'personal' ? 'personal agent' : a.folder === '.claude/agents' ? '.claude/agents · written for Claude Code, some tools may not work' : a.folder,
+      detail: shortDetail([a.displayName, a.description].filter(Boolean).join(' · ')) || undefined,
+      value: a.name,
+    })),
+    placeHolder: !personal
+      ? "Your personal agents aren't listed: can't tell which folder the terminal has them in"
+      : offered.length
+        ? `GitHub Copilot CLI agent for ${resumes ? 'this' : 'the new'} session (copilot --agent)`
+        : "No agents found in this project or Copilot CLI's own agents folder",
+    typed: {
+      description: 'any agent Copilot CLI knows, as for copilot --agent',
+      prompt: 'Agent name, as for copilot --agent',
+      validateInput: (value) => {
+        const name = value.trim();
+        if (!name) {
+          return undefined;
+        }
+        if (!isCopilotAgent(name, undefined, other)) {
+          return copilotAgentRule(name, other);
+        }
+        const found = agents.find((a) => a.name === name) ?? agents.find((a) => a.displayName === name);
+        if (!found) {
+          return {
+            message: `No agent "${name}" was found here${personal ? '' : ", and your personal agents couldn't be looked up"}. If Copilot CLI doesn't know the name either, it goes ahead without an agent.`,
+            severity: vscode.InputBoxValidationSeverity.Warning,
+          };
+        }
+        return found.hidden
+          ? { message: `"${name}" is set not to be offered (user-invocable: false), but Copilot CLI starts with it.`, severity: vscode.InputBoxValidationSeverity.Info }
+          : undefined;
+      },
+    },
+  };
+}
+
+/**
+ * Asks for the model, then the effort, then, when `agents` is given (agentStepFor), the agent: none, one of those found, or
+ * a name typed in. Undefined when any step is cancelled. `session` is the one being continued, whose
  * model and effort are offered; none for a blank session. A Copilot CLI target is offered Copilot CLI's own levels, and
  * Auto skips the effort step, since it refuses every level.
  */
@@ -2651,7 +2780,7 @@ async function pickOverrides(
   session: SessionInfo | undefined,
   target: SessionSource,
   title: string,
-  agents?: AgentInfo[],
+  agents?: AgentStep,
   view?: MenuView,
 ): Promise<Overrides | undefined> {
   const steps = agents ? 3 : 2;
@@ -2698,9 +2827,7 @@ async function pickOverrides(
     }
   }
   // Copilot CLI's Auto refuses every reasoning effort, and would exit at once with one (SA-388), so it has no effort step.
-  if (!claude && modelValue && isAutoModel(modelValue)) {
-    return { model: modelValue, effort: undefined };
-  }
+  const noEffort = !claude && !!modelValue && isAutoModel(modelValue);
   const sessionEffort = session && sourceOf(session) === target ? session.usage?.effort : undefined;
   const efforts: ValuePick[] = [
     { label: '$(settings-gear) Default', description: settings },
@@ -2711,52 +2838,48 @@ async function pickOverrides(
       value: e,
     })),
   ];
-  const effort = await showFrom(view, () => vscode.window.showQuickPick(efforts, { title: `${title} (2/${steps}): effort`, placeHolder: 'Effort level for the new session' }));
+  const effort = noEffort
+    ? efforts[0]
+    : await showFrom(view, () => vscode.window.showQuickPick(efforts, { title: `${title} (2/${steps}): effort`, placeHolder: 'Effort level for the new session' }));
   if (!effort) {
     return undefined;
   }
   if (!agents) {
     return { model: modelValue, effort: effort.value };
   }
-  const agent = await pickAgent(agents, `${title} (3/${steps}): agent`, settings, true, view);
+  const agent = await pickAgent(agents, `${title} (3/${steps}): agent`, view);
   return agent && { model: modelValue, effort: effort.value, agent: agent.name };
 }
 
 /**
- * The agent step: Default (no agent), the agents found, and a typed name. `{ name: undefined }` is the default;
- * undefined is cancelled. An empty or cancelled name box goes back to the list. A name that isn't an agent is left
- * to Claude Code, which stops with "--agent 'x' not found" and lists the ones it has. Without `typed` (Chat here, whose
- * print mode ignores an unknown agent rather than refusing it), only the agents found are offered.
+ * The agent step. `{ name: undefined }` is its first row, no `--agent`; undefined is cancelled. An empty or cancelled name
+ * box goes back to the list. Without `typed` (Chat here, whose print mode ignores an unknown agent rather than refusing it),
+ * only the agents found are offered.
  */
-async function pickAgent(agents: AgentInfo[], title: string, settings: string, typed = true, view?: MenuView): Promise<{ name?: string } | undefined> {
+async function pickAgent(step: AgentStep, title: string, view?: MenuView): Promise<{ name?: string } | undefined> {
+  const { typed } = step;
   const picks: ValuePick[] = [
-    { label: '$(settings-gear) Default (no agent)', description: settings },
-    ...agents.map((a) => ({
-      label: `$(${a.scope === 'project' ? 'folder' : 'account'}) ${a.name}`,
-      description: a.scope === 'project' ? 'project agent' : 'user agent',
-      detail: a.description && (a.description.length > 200 ? `${a.description.slice(0, 199)}…` : a.description),
-      value: a.name,
-    })),
-    ...(typed ? [{ label: '$(edit) Enter an agent name…', description: 'any agent Claude Code knows, as for claude --agent', value: OTHER_AGENT }] : []),
+    step.first,
+    ...step.agents,
+    ...(typed ? [{ label: '$(edit) Enter an agent name…', description: typed.description, value: OTHER_AGENT }] : []),
   ];
   for (;;) {
     const picked = await showFrom(view, () =>
-      vscode.window.showQuickPick(picks, {
-        title,
-        placeHolder: agents.length ? 'Claude Code agent for the new session (claude --agent)' : 'No agents found in this project or ~/.claude/agents',
-        matchOnDescription: true,
-        matchOnDetail: true,
-      }),
+      vscode.window.showQuickPick(picks, { title, placeHolder: step.placeHolder, matchOnDescription: true, matchOnDetail: true }),
     );
     if (!picked) {
       return undefined;
     }
-    if (picked.value !== OTHER_AGENT) {
+    if (picked.value !== OTHER_AGENT || !typed) {
       return { name: picked.value };
     }
-    const typed = (await showFrom(view, () => vscode.window.showInputBox({ title, prompt: 'Agent name, as for claude --agent', placeHolder: 'code-reviewer' })))?.trim();
-    if (typed) {
-      return { name: typed };
+    const name = (
+      await showFrom(view, () =>
+        vscode.window.showInputBox({ title, prompt: typed.prompt, placeHolder: 'code-reviewer', ...(typed.validateInput ? { validateInput: typed.validateInput } : {}) }),
+      )
+    )?.trim();
+    if (name) {
+      return { name };
     }
   }
 }

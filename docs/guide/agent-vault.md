@@ -158,7 +158,7 @@ SessionsAI checks the folder before every start. If it is not given the server, 
 
 - The folder setting is empty, is not an absolute path, or names a folder that does not exist.
 - The folder is not a vault: it has no `items` folder.
-- The vault has no `PROTOCOL.md`, so it may be your personal vault rather than an agent vault. SessionsAI asks before it gives such a vault to sessions. **Use It** gives it, and is remembered for that folder. **Not Now** gives nothing, and the next start asks again. **Cancel** gives nothing either, and you are not asked again until you reload the window. **Not Now** has the keyboard, so a key you are still typing can't give the vault away.
+- The vault has no `PROTOCOL.md`, so it may be your personal vault rather than an agent vault. SessionsAI asks before it gives such a vault to sessions. **Use It** gives it, and is remembered for that folder. **Not Now** gives nothing, and the next start asks again. So does setting a different folder, or turning `giveToSessions` off and on. **Cancel** gives nothing either, and you are not asked again until you reload the window. **Not Now** has the keyboard, so a key you are still typing can't give the vault away.
 - The path of the server's config file, under VS Code's storage for SessionsAI, has a character a shell could act on. The file's path goes on the command line SessionsAI types into a terminal, and on Copilot CLI's command line, so such a path is never used.
 
 **Keep prompt cache warm** never asks or warns: its refreshes get the server only when a chat start would get it without a question, and otherwise go without it. The reason is written to the **SessionsAI Chat** output channel.
@@ -175,10 +175,11 @@ The **Agent Vault** view sits in the SessionsAI side bar under **Sessions**. It 
 
 - **Ready** comes first: the items an agent could pick up next, in the order agents take them. These are the same items the vault server's `vault_ready` lists. The view's title shows how many there are, such as "3 ready".
 - Below Ready, the items are grouped by status: **In Progress**, **In Review**, **Blocked** and **To Do**. **Done** and **Disregard** start collapsed. Within a group, items are in project order, then in the order they were ranked on the board.
-- Each row shows the item's type and priority icons, its key and summary, and who it is assigned to. The assignee chip shows the role, such as `ext-worker`, and its tooltip shows the full name. An item that waits on other items that are still open shows a **waiting on N** chip, whose tooltip lists each one with its status.
+- Each item has two lines. The first has its type icon and its summary. The second has its key, its priority and who it is assigned to, by role, such as `ext-worker`. An item that waits on other items that are still open also shows **waiting on N** there.
+- In a narrow side bar, the second line gets shorter: **waiting on N** becomes an icon and the number, the priority becomes its icon, and a long role is cut short or left out. Hover over the summary for all of it: the whole summary, the type and priority, the assignee's full name, and each item it waits on with its status.
 - Type in the filter box to show only the items whose key, summary, assignee, labels or category contain every word you type. **Esc** clears it. With more than one project, chips under the box show one project or several, as the source chips in **Sessions** do. Items in archived projects are not shown.
-- The view follows the vault as agents write to it, so you don't need to refresh it. An update keeps your place: the row you were on keeps the keyboard focus, even when it moves to another group, and the list doesn't jump. When you come back to the view from an item's panel, the focus is back on the row you opened.
-- Click a row, or press **Enter** on it, to open the item in its own panel (see below). The arrow keys move between rows, and **Left** and **Right** close and open a group.
+- The view follows the vault as agents write to it, so you don't need to refresh it. An update keeps your place: the row you were on keeps the keyboard focus, even when it moves to another group, and the list doesn't jump. A row's **▷** button keeps it too, for as long as the item is ready. When you come back to the view from an item's panel, the focus is back on the row you opened.
+- Click a row, or press **Enter** on it, to open the item in its own panel (see below). The arrow keys move between rows, **Page Up** and **Page Down** move a page at a time, and **Home** and **End** go to the first and last. **Left** and **Right** close and open a group.
 - Right-click a row to change its item without opening it (see [Changing an item from its row or card](#changing-an-item-from-its-row-or-card)).
 - The table icon in the view's title opens the whole vault in an editor tab (see [The vault in an editor tab](#the-vault-in-an-editor-tab)).
 
@@ -190,13 +191,13 @@ To see every item of the vault in one wide list, click the table icon in the **A
 
 The tab opens as a list. **List** and **Cards** at its top change between that and [the items as cards](#the-items-as-cards).
 
-The columns are **Key**, **Type**, **Summary**, **Status**, **Priority**, **Due**, **Assignee**, **Category** and **Updated**, which says how long ago the item last changed. An open item whose due date has passed is overdue: its date is red, with a warning icon. A done or disregarded item never is. An item that waits on others has the **waiting on N** chip after its summary, and a ready item has **Start a Worker** at the end of its row.
+Each group of items sits in a box, and its heading stays in view while you scroll the items in it. The columns are **Key**, **Type**, **Summary**, **Status**, **Priority**, **Due**, **Assignee**, **Category** and **Updated**, which says how long ago the item last changed. An open item whose due date has passed is overdue: its date is red, with a warning icon. A done or disregarded item never is. An item that waits on others has the **waiting on N** chip after its summary, and a ready item has **Start a Worker** at the end of its row.
 
 - **Sort:** click a column's heading to sort by it, click it again to sort the other way, and a third time to go back to the vault's own order. **Updated** starts with the newest, and **Due** with the earliest date. **Type**, **Status** and **Priority** sort in their usual order, such as highest to lowest, not alphabetically. Items with nothing in the column come last, whichever way you sort.
-- **Group by:** the tab opens grouped by **Status**, like the view. Sorting then works inside each group, and sorting by **Status** turns the groups around. **Parent** puts each item under its parent, and sorts the items under one parent among themselves. **None** is one plain list.
-- **Done and disregarded items:** grouped by status, **Done** and **Disregard** start collapsed. Otherwise these items are hidden until you click **Show done and disregarded**. If a filter also matches hidden ones, a line says how many, with **Show**.
-- **Filter:** the filter box and the project chips work as they do in the view, and the tab has [more filters](#filtering-by-type-reporter-and-start-date). Grouped by **Parent**, an item that shows keeps the parents above it. A parent that doesn't match the filter, or is done, is dimmed: it shows for context and isn't counted.
-- **Open an item:** click its row, or press **Enter** on it. The arrow keys, **Home**, **End**, **Page Up** and **Page Down** move between rows. **Left** and **Right** close and open a group or a parent, and **Tab** goes from a ready row to its **Start a Worker** button.
+- **Group by:** the tab opens grouped by **Status**, like the view. Sorting then works inside each group, and sorting by **Status** turns the groups around. **Parent** gives each parent a box: the parent is its heading, with the number of items under it, and those items follow. Items with no parent, or with nothing showing under them, are in a **No parent** box at the end. Sorting orders the boxes, and the items under one parent among themselves; **No parent** stays last. **None** is one plain list.
+- **Done and disregarded items:** grouped by status, **Done** and **Disregard** start collapsed. Otherwise these items are hidden until you click **Show done and disregarded**. Their summaries are in a quieter colour, and a disregarded one is struck through. If a filter also matches hidden ones, a line says how many, with **Show**.
+- **Filter:** the filter box and the project chips work as they do in the view, and the tab has [more filters](#filtering-by-type-reporter-and-start-date). Grouped by **Parent**, an item that shows keeps the parents above it. A parent that doesn't match the filter, or is done while done items are hidden, says **shown as parent**: it shows for the items under it and isn't counted.
+- **Open an item:** click its row, or press **Enter** on it. The arrow keys, **Home**, **End**, **Page Up** and **Page Down** move between rows. **Left** and **Right** close and open a group, a parent or **No parent**, and **Tab** goes from a ready row to its **Start a Worker** button.
 - **Change an item:** right-click its row. See [Changing an item from its row or card](#changing-an-item-from-its-row-or-card).
 
 In a narrow tab, Type, Status and Priority show only their icons, and Assignee only the role. Hover over one for its name. In a very narrow tab the list scrolls sideways.
@@ -217,7 +218,7 @@ An item has to match every filter you set, the text and the projects included. W
 
 Click **Cards** at the top of the vault's editor tab to see the items as cards, in one column per status: **To Do**, **In Progress**, **In Review**, **Blocked**, **Done** and **Disregard**. The columns and the order of the cards in them are the same as on the vault app's board.
 
-A card shows the item's key, type, priority, summary, assignee, due date and labels, and the **waiting on N** chip if it waits on others. An overdue item's date has a warning icon, as in the list. A card names two labels; hover over the **+N** after them for the rest. A ready item's card has a green edge, a **Ready** chip and the **▷** button, which starts a worker on it.
+A card shows the item's key, type, priority, summary, assignee, due date and labels, and the **waiting on N** chip if it waits on others. If the item is under another one, a line below the summary names that parent, also while a filter hides the parent or it is done. Hover over the line for the parent's full summary and its status. For a parent that the tab doesn't have, the line gives its key and the reason: **not in the vault** if it was deleted, **in an archived project**, or **its file can't be read** if the file is there but can't be opened or has an error in it. An overdue item's date has a warning icon, as in the list. A card names two labels; hover over the **+N** after them for the rest. A ready item's card has a green edge, a **Ready** chip and the **▷** button, which starts a worker on it.
 
 - **Columns:** **Done** and **Disregard** start collapsed, showing how many items they hold. Click a column's heading to open or collapse it. The list's groups are not affected.
 - **Lane per project:** with more than one project, this button gives each project's cards a lane of their own, under the project's name. A collapsed column then says in each lane how many items it holds there.
@@ -285,13 +286,15 @@ Each vault item opens in an editor tab of its own, for reading and reviewing. Op
 
 From top to bottom, the panel shows:
 
-- **The key and summary**, with the fields as chips: type, status, priority, assignee, reporter, category, labels, parent, and start and due dates. Hover over the key to see when the item was created and last changed. Click the parent chip to open the parent.
-- **The latest HANDOFF**, pinned above everything else, with its author and time. A HANDOFF is a comment whose first line is exactly `HANDOFF`, the same rule the vault server uses.
+- **The type and key, then the summary.** Hover over the key to see when the item was created and last changed.
+- **The fields**, each with its name: status, priority, assignee, reporter, category, estimate, start and due dates, how often it repeats, when it was last updated, parent and labels. A field the item doesn't have is left out. Those you can change have a pencil or a button. Click the parent to open it.
+- **The latest HANDOFF**, pinned above the sections, with its author and time. A HANDOFF is a comment whose first line is exactly `HANDOFF`, the same rule the vault server uses.
 - **Description**, rendered as Markdown. Images are shown as links, not loaded.
-- **Depends on** and **Needed by**: the items this one waits on, and the items that wait on it, each with its status. A dependency that is done or disregarded shows a check mark. A key that names no item says so.
+- **Depends on** and **Needed by**: the items this one waits on, and the items that wait on it, each with its status. A dependency says **Met** when it is done or disregarded, and **Waiting** until then. A key that names no item says so.
 - **Children** and **Linked from**: the item's subtasks, and other items that link to it.
-- **Links** and **Attachments**.
-- **Comments**, oldest first, each with its author and time. Earlier HANDOFFs are marked **HANDOFF (earlier)**.
+- **Links**, each with its kind, such as **Web**, **File** or **Item**.
+- **Sessions**: [the sessions that worked on the item](#sessions-and-items), and **Attachments**.
+- **Comments**, oldest first, as [a timeline](#the-comments-timeline).
 - **History**, closed until you click its title: [what changed, and when](#an-items-history).
 
 Click any related item to open its panel. Click a section's title to collapse it. Links open this way:
@@ -302,6 +305,21 @@ Click any related item to open its panel. Click a section's title to collapse it
 - A note is shown as text. An Outlook link shows its id with a copy button.
 
 The panel follows the item as agents write to it. If the item is deleted or moved to another project, the panel says it is no longer in the vault. The panel reads the vault only while its tab is showing.
+
+### The comments' timeline
+
+The comments run down a line, oldest first, with a divider before each new day. Each one opens with who wrote it and what it is, such as **reviewer asked for changes**, and its time. Hover over the time for the full date.
+
+- **Who:** each role has its own mark: the orchestrator, the reviewer, the release manager, workers and the user. Any other role shows its first letter on grey. The branch in a name such as `ext-worker@my-branch` is on a line of its own. When one role wrote from more than one branch, each branch gets a number on its mark.
+- **What:** a comment's first line decides. It can say that someone handed off, wrote a plan, approved the plan, asked for changes, reviewed it as ready, released it, or recorded what the user said. A review of the plan says so: **reviewed the plan as ready** or **asked for changes to the plan**. It has to say so in one of the usual ways, such as `REVIEW: approve` or `PLAN: approved with changes`. With any other wording, such as `REVIEW: approve, needs one fix`, the comment says **commented**.
+- **HANDOFFs** have a tag. The latest one is framed, as well as pinned at the top of the panel. Earlier ones say **HANDOFF (earlier)**.
+- **In a row:** when the same author writes several comments in a row, the name shows once, and each comment keeps its own time and what it is. A new day starts with the name again.
+- **Long comments** show only their start. Click **Show the whole comment** to open one, and **Show less** at its end to fold it again. The HANDOFF pinned at the top is always shown in full.
+- **One role at a time:** when more than one role has commented, the buttons above the comments show **Everyone** or only one role, each with its number of comments. When you add a comment of your own while another role is chosen, the panel goes back to **Everyone**, so you can see it.
+
+The comments you opened and the role you chose stay as they are while agents write to the item and when you switch to another tab and back.
+
+The box for [your own comment](#editing-an-item) is at the end of the line.
 
 ### An item's history
 
@@ -332,12 +350,12 @@ To open the search with a key of your own, choose one for **SessionsAI: Open Age
 
 You can change an item from its panel, and its status, priority, assignee and labels also [from its row or card](#changing-an-item-from-its-row-or-card). Each change is written to the vault straight away, the same way an agent's change is, and the item's other fields are left as they are.
 
-- **Status:** click the status chip. The list offers only the moves the vault's workflow allows from the item's current status. For example, a to-do item can't go straight to In review.
-- **Priority:** click the priority chip and pick one.
-- **Assignee:** click the assignee chip, or **Assign…** when there is none. Pick **Unassigned**, a name already used in the vault, or **Someone else…** to type one. Replacing an assignee asks first, since an agent finds its work by its own name.
-- **Labels:** click a label chip, or **Labels…** / **Add label…**. Tick the labels the item should have, and tick **New label…** to type one. A label has at most 60 characters and no comma.
+- **Status:** click the status. The list offers only the moves the vault's workflow allows from the item's current status. For example, a to-do item can't go straight to In review.
+- **Priority:** click the priority and pick one.
+- **Assignee:** click the assignee, or **Assign…** when there is none. Pick **Unassigned**, a name already used in the vault, or **Someone else…** to type one. Replacing an assignee asks first, since an agent finds its work by its own name.
+- **Labels:** click a label, or **Labels…** / **Add label…**. Tick the labels the item should have, and tick **New label…** to type one. A label has at most 60 characters and no comma.
 - **Summary:** double-click it, or click the pencil beside it. **Enter** saves, **Escape** cancels.
-- **Description:** click **Edit** in the Description section. You edit it as [formatted text or as Markdown](#editing-a-description). **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
+- **Description:** click **Edit** beside the Description section's title. You edit it as [formatted text or as Markdown](#editing-a-description). **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
 - **Comment:** type in the box at the end of the Comments section and click **Comment as user** (or press **Ctrl+Enter**). A comment can't be edited or removed afterwards, by you or by an agent.
 
 If the vault refuses a change, the panel shows the vault's reason.
@@ -398,13 +416,15 @@ Comments only add to an item, so an agent writing to it at the same time can't c
 
 A ready item can be handed to a new Claude Code session that claims it and works it, the way an orchestrator agent starts its workers. Start one from any of these:
 
-- the **▷** button on a ready item's row in the **Agent Vault** view. It shows when you hover over the row or move to it with the keyboard, then **Tab**. It is on every ready item, in **Ready** and in its status group;
+- the **▷** button on a ready item's row in the **Agent Vault** view. With the keyboard, move to the row and press **Tab**. The button is on every ready item, in **Ready** and in its status group;
 - **Start a Worker** in a ready item's panel, under its fields;
 - **SessionsAI: Start a Worker on Vault Item…** from the Command Palette, which lists the ready items to pick from. It shows once a vault folder is set.
 
-Only ready items have the button. When you start a worker, SessionsAI reads the item from the vault again first. If an agent has claimed it since, or it is no longer ready, nothing starts, and a message says why, naming whoever holds it. The same goes if you switched to another vault folder after the item was shown. If you started a worker on the same item less than 15 minutes ago and nobody has claimed it yet, SessionsAI asks before it starts a second one.
+Only ready items have the button. When you start a worker, SessionsAI reads the item from the vault again first. If an agent has claimed it since, or it is no longer ready, nothing starts, and a message says why, naming whoever holds it. The same goes if you switched to another vault folder after the item was shown. If you started a worker on the same item less than 15 minutes ago and nobody has claimed it yet, SessionsAI asks before it starts a second one: **Start Another** goes ahead.
 
-**Plan usage.** A worker can use a large share of your plan's usage window, so SessionsAI checks the figures from the transcript's **Plan usage** line first. If you have used 85% or more of the 5-hour window, or 97% or more of the weekly one, it asks before it goes on, showing each figure and when it resets: **Start Anyway** or **Cancel**. Cancel starts nothing. When the figures are more than five minutes old, SessionsAI checks them again first, as **Check now** does, with a progress note while it waits; that runs no prompt and uses no tokens. If they can't be read (an API key login, say, which has no plan windows), the worker starts and the SessionsAI output channel says why. The thresholds are `claudeSessions.agentVault.workerUsageWarnFiveHour` and `claudeSessions.agentVault.workerUsageWarnWeekly`; set one to `0` to never ask for that window. Per-model weekly windows aren't counted.
+The first button of each question below, and of that one, is **Don't Start**. It starts nothing and changes nothing, as with Cancel, so a key you were still typing can't start a worker.
+
+**Plan usage.** A worker can use a large share of your plan's usage window, so SessionsAI checks the figures from the transcript's **Plan usage** line first. If you have used 85% or more of the 5-hour window, or 97% or more of the weekly one, it asks before it goes on, showing each figure and when it resets: **Start Anyway** goes ahead. When the figures are more than five minutes old, SessionsAI checks them again first, as **Check now** does, with a progress note while it waits; that runs no prompt and uses no tokens. If they can't be read (an API key login, say, which has no plan windows), the worker starts and the SessionsAI output channel says why. The thresholds are `claudeSessions.agentVault.workerUsageWarnFiveHour` and `claudeSessions.agentVault.workerUsageWarnWeekly`; set one to `0` to never ask for that window. Per-model weekly windows aren't counted.
 
 **The folder.** The worker runs in the repo the item's project works in. SessionsAI takes that from `claudeSessions.agentVault.projects`. A project that isn't in it, or whose folder is gone, is asked for: pick one of the workspace's folders, a folder that sessions on this project's items ran in, or **Choose a folder…**. Afterwards SessionsAI offers **Remember**, which saves the folder, and the agent, for that project.
 
@@ -414,7 +434,7 @@ Only ready items have the button. When you start a worker, SessionsAI reads the 
 
 **The vault server.** The worker claims the item through the agent vault MCP server. If `giveToSessions` is off, SessionsAI asks: **Turn It On and Start** turns the setting on, and **Start Anyway** leaves it off, for when your own Claude Code config has an `agent-vault` server.
 
-**A worktree of its own.** A worker usually switches to a branch of its own, which would move your checkout off the branch you are on. So SessionsAI starts each worker in a new git worktree of the repo, under `.claude/worktrees/` in the repo, on the commit you have checked out, and the worker makes its branch there. When the work is finished, SessionsAI offers to remove the worktree (see [Removing a worker's worktree](#removing-a-workers-worktree)). Turn `claudeSessions.agentVault.workerWorktree` off to start workers in the repo's folder itself. For a folder that isn't a git repo, SessionsAI asks whether to start in the folder itself.
+**A worktree of its own.** A worker usually switches to a branch of its own, which would move your checkout off the branch you are on. So SessionsAI starts each worker in a new git worktree of the repo, under `.claude/worktrees/` in the repo, on the commit you have checked out, and the worker makes its branch there. When the work is finished, SessionsAI offers to remove the worktree (see [Removing a worker's worktree](#removing-a-workers-worktree)). Turn `claudeSessions.agentVault.workerWorktree` off to start workers in the repo's folder itself. For a folder that isn't a git repo, SessionsAI asks whether to start in the folder itself: **Start in the Folder Itself** goes ahead.
 
 **Commit the repo's agents.** If the repo has agents committed in `.claude/agents/`, the worktree has its own copy of that folder, as of the commit you have checked out, and Claude Code uses only that copy. So a worker uses the committed version of its agent, not edits you haven't committed yet. If the agent you picked, or saved for the project, isn't in that copy, no worker starts: SessionsAI removes the new worktree, and a message names the agent and the file to commit first. A repo that keeps `.claude/` out of git has no such copy, so its workers use the agents in the repo's folder as they are. Your own agents in `~/.claude/agents/` need no commit.
 
@@ -430,6 +450,7 @@ Claude Code finds the repo's agents from the worktree, but it doesn't load the `
 - **Sandbox paths to ask about** (`sandbox.filesystem.ask`) are blocked in a worker, without a question.
 - **Fast mode** (`fastMode: true`), since it costs more. For a worker in a terminal, turn it on in your own `~/.claude/settings.json` or with `/fast`. A worker in **Chat here** doesn't use fast mode. A repo's `fastMode: false` is passed on.
 - **Values that can't undo a restriction**, such as `enableArtifact: true` or `disableRemoteControl: false`. In Claude Code, one file's `enableArtifact: false` holds whatever another file says, so a worker gets the `false` if either file has it. The same goes for `true` in `disableArtifact`, `disableClaudeAiConnectors`, `disableRemoteControl`, `disableWorkflows`, `isolatePeerMachines`, and `blockReadsOutsideWorkingDirectories` and `blockWritesOutsideWorkingDirectories` in `permissions`. If both files set a `maxEffortLevel`, the lower one counts.
+- **What your own or your organization's settings rule out.** For example, Claude Code ignores folders that a repo adds while `permissions.blockReadsOutsideWorkingDirectories` is on, and a repo's `excludedCommands` while your organization doesn't allow commands outside the sandbox. SessionsAI asks Claude Code which managed settings apply when it matters, which can take a few seconds, and leaves such settings out if it gets no answer. The message that the worker started names them and the reason.
 - **Other keys that Claude Code reads only from your own or your organization's settings**, such as `autoMode`. Its [settings reference](https://code.claude.com/docs/en/settings-reference) gives each key's scope.
 - **A file with a value of the wrong type**, such as `"cleanupPeriodDays": "30"`. Claude Code ignores such a file whole in the repo itself. A worker still gets the file's `ask` and `deny` rules, its hooks and its sandbox's blocked paths, but nothing else from it, and all of the other file. The message that the worker started names the file and the key. If one of the rules or hooks is itself what Claude Code doesn't accept, a warning names it, since the worker runs without it. Fix the value in the file, and the next worker gets everything again.
 - **Settings SessionsAI doesn't know**: top-level keys, and keys inside `permissions` or `sandbox`, that aren't in that reference, or were added to it after your version of SessionsAI. The same goes for a new word for a key that takes fixed ones, such as `tui`. No message says so. To see which, open the **SessionsAI Chat** output channel (**View > Output**, then pick it in the list) and look for "not known to SessionsAI". To give workers such a setting, put it in your own `~/.claude/settings.json`.
@@ -443,6 +464,8 @@ When something you would notice is left out, the message that says the worker st
 You can close a worker's tab or terminal and go on later, also after a restart of VS Code. As long as the worktree is there, SessionsAI reads the repo's settings files again and passes them in as it did [when the worker started](#starting-a-worker-on-an-item), whenever it starts Claude Code there: for **Chat here**, **Resume Session**, **Continue in terminal**, a message sent to a terminal, a new session or handoff in the worktree, and [keeping a session warm](usage-and-cost.md#keep-the-prompt-cache-warm). They are the settings as they are now, so a rule you added since the worker started counts too.
 
 SessionsAI can't pass them when it doesn't start Claude Code itself: in the Claude Code extension's own chat, with **Copy Resume Command**, or when you type `claude --resume` yourself. A session there has only what Claude Code loads in the worktree. The same goes for a worktree you made yourself. If the settings can't be read or passed, the session starts without them, and a warning says why.
+
+A newer Claude Code can also refuse the settings SessionsAI passes, and then none of the repo's hooks and permission rules passed on apply. In **Chat here**, SessionsAI stops the reply when that happens, and the tab and a warning name the key that Claude Code doesn't accept. If you send the message again, it runs without those hooks and rules. When Claude Code restarts in the same tab, which a change of permission mode or effort can do, the first reply after that is stopped again. To have them apply, first take the key out of the repo's `.claude` settings files and choose **End chat**; your next message starts Claude Code with the rest. In a terminal, SessionsAI can't tell.
 
 ### Removing a worker's worktree
 

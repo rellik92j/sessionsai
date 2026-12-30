@@ -18,6 +18,7 @@ function fakeVscode(state) {
       showWarningMessage: async (text, ...rest) => {
         const modal = typeof rest[0] === 'object' && rest[0]?.modal;
         state.warnings.push({ text, modal: !!modal, detail: rest[0]?.detail, buttons: modal ? rest.slice(1) : rest });
+        if (modal && state.modalFails) throw state.modalFails;
         return modal ? state.modalAnswer : undefined;
       },
     },
@@ -45,12 +46,19 @@ function setup(settings = {}, modalAnswer, storage = 'storage') {
   const state = { settings, warnings: [], modalAnswer };
   const { VaultInjection } = load(state);
   const logs = [];
+  let saveError;
   const extensionUri = { fsPath: EXT };
   const inj = new VaultInjection(
     {
       extensionUri,
       globalStorageUri: { fsPath: path.join(root, storage) },
-      globalState: { get: (k) => memento[k], update: async (k, v) => void (memento[k] = v) },
+      globalState: {
+        get: (k) => memento[k],
+        update: async (k, v) => {
+          if (saveError) throw saveError;
+          memento[k] = v;
+        },
+      },
     },
     (l) => logs.push(l),
   );
@@ -60,7 +68,8 @@ function setup(settings = {}, modalAnswer, storage = 'storage') {
     if (protocol) fs.writeFileSync(path.join(v, 'PROTOCOL.md'), '# Protocol\n');
     return v;
   };
-  return { root, inj, state, logs, memento, extensionUri, vault, done: () => fs.rmSync(root, { recursive: true, force: true }) };
+  const saveFails = (err) => void (saveError = err);
+  return { root, inj, state, logs, memento, extensionUri, vault, saveFails, done: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
 const flush = () => new Promise((r) => setImmediate(r));
@@ -257,6 +266,99 @@ test('the personal-vault question: Not Now is first, gives nothing, and the next
     assert.equal(asked(), 3);
     assert.ok(t.inj.inline());
     assert.equal(asked(), 3);
+  } finally {
+    t.done();
+  }
+});
+
+test('a changed setting asks only when the folder or giveToSessions has another value (SA-648)', async () => {
+  const GIVE = 'agentVault.giveToSessions';
+  const FOLDER = 'agentVault.folder';
+  const t = setup({ [GIVE]: true }, 'Not Now');
+  try {
+    const { settings, warnings } = t.state;
+    const v = t.vault(false);
+    const change = async (key, value) => {
+      const before = warnings.length;
+      settings[key] = value;
+      t.inj.settingsChanged();
+      await flush();
+      return warnings.length - before;
+    };
+    assert.equal(await change(FOLDER, v), 1, 'a folder is set');
+    assert.equal(await change('agentVault.commentAuthor', 'sam'), 0, 'another setting');
+    assert.equal(await change(FOLDER, v), 0, 'the same folder again');
+    assert.equal(await change(FOLDER, ` ${v}${path.sep}`), 0, 'the same folder written another way');
+    assert.equal(await change(GIVE, true), 0, 'the same switch again');
+    assert.equal(await change(GIVE, false), 0, 'off: nothing to ask');
+    assert.equal(await change(GIVE, true), 1, 'off and on');
+    // Another folder, and back.
+    const other = path.join(t.root, 'other');
+    fs.mkdirSync(path.join(other, 'items'), { recursive: true });
+    assert.equal(await change(FOLDER, other), 1);
+    assert.equal(await change(FOLDER, v), 1);
+    // Cancel holds for the window, whatever changes.
+    t.state.modalAnswer = undefined;
+    assert.equal(await change(FOLDER, other), 1);
+    assert.equal(await change(GIVE, false), 0);
+    assert.equal(await change(GIVE, true), 0);
+  } finally {
+    t.done();
+  }
+  // What is set when the window opens has not changed: the first start asks, not an unrelated setting.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa648-'));
+  try {
+    fs.mkdirSync(path.join(root, 'items'));
+    const u = setup({ [GIVE]: true, [FOLDER]: root }, 'Not Now');
+    try {
+      u.inj.settingsChanged();
+      await flush();
+      assert.deepEqual([u.state.warnings, u.logs], [[], []]);
+      assert.equal(await u.inj.file(), undefined);
+      assert.equal(u.state.warnings.length, 1);
+    } finally {
+      u.done();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a personal-vault question that fails: that start gets nothing, it is logged, and the next one asks again (SA-648)', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true }, 'Use It');
+  try {
+    t.state.settings['agentVault.folder'] = t.vault(false);
+    const failures = () => t.logs.filter((l) => /question whether to give .* failed, .* goes on without the server, .* asks again: no window$/.test(l)).length;
+    t.state.modalFails = new Error('no window');
+    // Two terminal starts share the failed question; both go on.
+    assert.deepEqual(await Promise.all([t.inj.file(), t.inj.file()]), [undefined, undefined]);
+    assert.deepEqual([t.state.warnings.length, failures()], [1, 1]);
+    // Chat here, which waits for no answer, asks again and leaves no unhandled rejection.
+    assert.equal(t.inj.inline(), undefined);
+    await flush();
+    assert.deepEqual([t.state.warnings.length, failures()], [2, 2]);
+    assert.deepEqual(t.memento, {});
+    assert.ok(t.inj.fileFolder(), 'a later start may still get it');
+    t.state.modalFails = undefined;
+    assert.ok(await t.inj.file());
+    assert.equal(t.state.warnings.length, 3);
+  } finally {
+    t.done();
+  }
+});
+
+test('Use It that cannot be saved still holds for the start that asked, and the next one asks again (SA-648)', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true }, 'Use It');
+  try {
+    t.state.settings['agentVault.folder'] = t.vault(false);
+    t.saveFails(new Error('disk full'));
+    assert.ok(await t.inj.file());
+    assert.match(t.logs.join('\n'), /Use It for .* could not be saved, so it may be asked again: disk full/);
+    t.saveFails(undefined);
+    assert.ok(await t.inj.file());
+    assert.equal(t.state.warnings.length, 2);
+    assert.ok(t.inj.inline());
+    assert.equal(t.state.warnings.length, 2);
   } finally {
     t.done();
   }

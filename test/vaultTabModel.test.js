@@ -78,6 +78,28 @@ test('a row is the sidebar\'s row, with whether it is closed and when it was upd
   assert.ok(b.items.every((i) => i.description === '' && i.comments.length === 0));
 });
 
+test('a row says which item it is under, and whether the vault has that item (SA-671)', () => {
+  const items = [item('AA-1'), item('AA-2', { parent: 'AA-1' }), item('AA-3', { parent: 'AA-9' }), item('AA-4', { parent: 'ARC-1' }), item('ARC-1')];
+  const parents = (b) => b.rows.map((r) => [r.key, r.parent, r.parentMissing]);
+  const b = base(items);
+  assert.deepEqual(parents(b), [['AA-1', undefined, undefined], ['AA-2', 'AA-1', undefined], ['AA-3', 'AA-9', true], ['AA-4', 'ARC-1', undefined]]);
+  assert.ok(!('parent' in b.rows[0]) && !('parentMissing' in b.rows[1]));
+  // After an edit too.
+  assert.deepEqual(parents(withItems(b, items.slice(1), [], () => [])), [['AA-2', 'AA-1', true], ['AA-3', 'AA-9', true], ['AA-4', 'ARC-1', undefined]]);
+});
+
+test("a row says that its parent's file could not be read, going by the file's name (SA-680)", () => {
+  const items = ['AA-6', 'AA-7', 'AA-8', 'ARC-2', 'AA-9', 'BB-1'].map((parent, i) => item('CC-' + (i + 1), { parent }));
+  items.push(item('BB-1'));
+  // Core's lines, with either separator. BB-1 was read from another file, and a project's file is no item's.
+  const errors = ['items\\AA-6.md: broken', 'items/AA-7.md: broken', 'items/aa-8.md: broken: items/AA-9.md: no', 'items/ARC-2.md: broken', 'items/BB-1.md: broken', 'projects/AA-9.md: broken'];
+  const b = base(items, { projects: [...PROJECTS, { key: 'CC', name: 'Third', openItems: 6, hidden: false }], errors });
+  const why = (x) => Object.fromEntries(x.rows.filter((r) => r.parent).map((r) => [r.parent, r.parentUnread ? 'unread' : r.parentMissing ? 'missing' : '']));
+  const expected = { 'AA-6': 'unread', 'AA-7': 'unread', 'AA-8': 'unread', 'ARC-2': 'unread', 'AA-9': 'missing', 'BB-1': '' };
+  assert.deepEqual(why(b), expected);
+  assert.deepEqual(why(withItems(b, items, [], () => [])), expected, 'after an edit');
+});
+
 test('by status, unsorted, the groups and rows are the sidebar\'s', () => {
   const items = [item('BB-1'), item('AA-10'), item('AA-9', { rank: 5 }), item('AA-2'), item('AA-3', { status: 'done' }), item('AA-4', { status: 'blocked' }), item('ARC-1')];
   const view = buildVaultView({ projects: PROJECTS, items, errors: [] }, [], () => [], rules);
@@ -173,6 +195,19 @@ test('by parent, the order is core\'s backlogOrder, collapsed parents included',
 test('by parent, siblings sort at every level and children stay under their parents', () => {
   assert.deepEqual(order(FAMILY, 'parent', 'summary', 'asc'), ['AA-7', 'AA-2', 'AA-6', 'AA-1', 'AA-4', 'AA-3', 'AA-5']);
   assert.deepEqual(order(FAMILY, 'parent', 'summary', 'desc'), ['AA-1', 'AA-3', 'AA-5', 'AA-4', 'AA-2', 'AA-6', 'AA-7']);
+});
+
+test('by parent, sorted either way, the items with no parent are in the last box (SA-666)', () => {
+  const b = base([...FAMILY, item('AA-8', { type: 'epic', summary: 'm' })]);
+  const rows = new Map(b.rows.map((r) => [r.key, r]));
+  for (const [dir, want] of [
+    ['asc', [['AA-2', 'AA-6'], ['AA-1', 'AA-4', 'AA-3', 'AA-5'], ['AA-8', 'AA-7']]],
+    ['desc', [['AA-1', 'AA-3', 'AA-5', 'AA-4'], ['AA-2', 'AA-6'], ['AA-7', 'AA-8']]],
+  ]) {
+    const { sections } = visibleRows({ sections: arrange(b, { group: 'parent', sort: { column: 'summary', dir } }), rows, passes: () => true, collapsed: {}, showClosed: true, byParent: true });
+    assert.deepEqual(sections.map((s) => s.rows.map((r) => r.key)), want, dir);
+    assert.deepEqual(sections.map((s) => !!s.noParent), [false, false, true]);
+  }
 });
 
 test('by parent, items whose parents form a loop come last, as roots, with what is under them', () => {

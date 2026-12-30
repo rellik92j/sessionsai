@@ -20,6 +20,15 @@
   /** Section key -> true when collapsed. History starts closed, since it is read only while open (SA-520). */
   const collapsed = { history: true, ...saved.collapsed };
   let scroll = saved.scroll || 0;
+  /** What was at the top of the window then, from `readingPlace`: what is above it can change while the tab is hidden. */
+  let place = saved.place || null;
+  /**
+   * How the comments are read (SA-665): the role shown, '' for everyone; the `commentKeys` of the long ones that are
+   * open; and the vault they are in, since the same key can name another item after a change of the folder setting.
+   */
+  const reading = { root: saved.reading?.root ?? null, role: saved.reading?.role || '', open: new Set(saved.reading?.open) };
+  /** The user's comment on its way: { author, from, saved }, `from` being the first index it can get; or null. */
+  let own = null;
   /** The History section: the host's last answer, how many changes were asked for, and whether an answer is due. */
   const past = { answer: null, problem: '', limit: saved.historyLimit || 0, loading: false };
   let state = null;
@@ -59,22 +68,38 @@
     disregard: 'circle-slash',
   };
   const STATUS_WORDS = { todo: 'To do', in_progress: 'In progress', in_review: 'In review', blocked: 'Blocked', done: 'Done', disregard: 'Disregarded' };
+  const LINK_KINDS = { url: 'Web', file: 'File', folder: 'Folder', item: 'Item', outlook: 'Outlook', note: 'Note' };
   const LINK_ICONS = { url: 'link-external', file: 'file', folder: 'folder', item: 'link', outlook: 'mail', note: 'note' };
   const cap = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
   const statusWord = (s) => STATUS_WORDS[s] || cap(String(s).replace(/_/g, ' '));
 
   const app = document.getElementById('app');
-  const save = () => vscode.setState({ collapsed, scroll, drafts, showTouched, historyLimit: past.limit });
+  const save = () => vscode.setState({ collapsed, scroll, place, reading: { ...reading, open: [...reading.open] }, drafts, showTouched, historyLimit: past.limit });
 
   const esc = (s) =>
     String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
-  /** A time as a short local date and time; the ISO time goes in the tooltip. */
-  function when(iso) {
+  const DATE_AND_TIME = { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' };
+  /** A time as short local text; one that can't be read stays as it is. */
+  function timeText(iso, parts = DATE_AND_TIME) {
     const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return esc(iso);
-    const text = d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-    return `<time datetime="${esc(iso)}" title="${esc(iso)}">${esc(text)}</time>`;
+    return Number.isNaN(d.getTime()) ? String(iso ?? '') : d.toLocaleString(undefined, parts);
+  }
+
+  /**
+   * A time as a short local date and time, with the ISO time in its tooltip. With only some `parts` shown, the tooltip is
+   * the whole local time instead, on the same day as the timeline's divider.
+   */
+  function when(iso, parts) {
+    if (Number.isNaN(new Date(iso).getTime())) return `<span class="odd-time">${esc(iso)}</span>`;
+    const tip = parts ? timeText(iso, { weekday: 'short', ...DATE_AND_TIME }) : iso;
+    return `<time datetime="${esc(iso)}" title="${esc(tip)}">${esc(timeText(iso, parts))}</time>`;
+  }
+
+  /** A date with no time, such as a due date, as a short local date; one that can't be read stays as it is. */
+  function day(date) {
+    const d = new Date(`${date}T12:00`);
+    return Number.isNaN(d.getTime()) ? String(date) : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
   }
 
   // ---------- rendering ----------
@@ -89,64 +114,239 @@
     return `<button class="chip editable ${cls}${busy[op] ? ' busy' : ''}" data-edit="${esc(op)}"${attrs} title="${esc(tip)}" aria-label="${esc(label)}">${icon ? `<i class="codicon codicon-${icon}"></i>` : ''}<span>${esc(text)}</span><i class="codicon codicon-edit edit-hint" aria-hidden="true"></i></button>`;
   }
 
+  /** The type and key, the summary, and the fields as names and values. A `plain` chip's value is drawn as text. */
   function header(m, live) {
     const f = m.fields;
-    const chips = [
-      chip(`type t-${esc(f.type)}`, TYPE_ICONS[f.type] || 'circle-outline', cap(f.type), `Type: ${cap(f.type)}`),
-      editChip(live, 'status', `status s-${esc(f.status)}`, STATUS_ICONS[f.status] || 'circle-outline', statusWord(f.status), `Status: ${statusWord(f.status)}`, `Status: ${statusWord(f.status)}. Change the status`),
-      editChip(live, 'priority', `prio p-${esc(f.priority)}`, PRIORITY_ICONS[f.priority], cap(f.priority), `Priority: ${cap(f.priority)}`, `Priority: ${cap(f.priority)}. Change the priority`),
-    ];
-    if (f.assignee) chips.push(editChip(live, 'assignee', 'assignee', 'account', f.assignee, `Assignee: ${f.assignee}`, `Assignee: ${f.assignee}. Change the assignee`));
-    else if (live) chips.push(editChip(live, 'assignee', 'add-assignee', 'person-add', 'Assign…', 'Unassigned. Assign it', 'Assign it'));
-    if (f.reporter) chips.push(chip('reporter', 'person', f.reporter, `Reporter: ${f.reporter}`));
-    if (f.category) chips.push(chip('category', 'folder-library', f.category, `Category: ${f.category}`));
-    for (const l of f.labels) chips.push(editChip(live, 'labels', 'label', 'tag', l, `Label: ${l}`, `Label: ${l}. Change the labels`, ` data-label="${esc(l)}"`));
-    if (live) chips.push(editChip(live, 'labels', 'add-label', 'add', f.labels.length ? 'Labels…' : 'Add label…', 'Add or remove labels', 'Add or remove labels'));
+    const rows = [];
+    const field = (key, name, ...values) => rows.push(`<div class="field f-${key}"><dt>${name}</dt><dd>${values.join('')}</dd></div>`);
+    field('status', 'Status', editChip(live, 'status', `status s-${esc(f.status)}`, STATUS_ICONS[f.status] || 'circle-outline', statusWord(f.status), `Status: ${statusWord(f.status)}`, `Status: ${statusWord(f.status)}. Change the status`));
+    field('priority', 'Priority', editChip(live, 'priority', `plain prio p-${esc(f.priority)}`, PRIORITY_ICONS[f.priority], cap(f.priority), `Priority: ${cap(f.priority)}`, `Priority: ${cap(f.priority)}. Change the priority`));
+    if (f.assignee) field('assignee', 'Assignee', editChip(live, 'assignee', 'plain assignee', '', f.assignee, `Assignee: ${f.assignee}`, `Assignee: ${f.assignee}. Change the assignee`));
+    else if (live) field('assignee', 'Assignee', editChip(live, 'assignee', 'add-assignee', 'person-add', 'Assign…', 'Unassigned. Assign it', 'Assign it'));
+    if (f.reporter) field('reporter', 'Reporter', chip('plain reporter', '', f.reporter, `Reporter: ${f.reporter}`));
+    if (f.category) field('category', 'Category', chip('plain category', '', f.category, `Category: ${f.category}`));
+    if (typeof f.estimate === 'number') field('estimate', 'Estimate', chip('plain estimate', '', String(f.estimate), `Estimate: ${f.estimate}`));
+    if (f.startDate) field('start', 'Start', chip('plain start', '', day(f.startDate), `Start date: ${f.startDate}`));
+    if (f.dueDate) field('due', 'Due', chip('plain due', '', day(f.dueDate), `Due date: ${f.dueDate}`));
+    if (f.cadence) field('cadence', 'Repeats', chip('plain cadence', '', cap(f.cadence), `Repeats: ${f.cadence}`));
+    if (f.updated) field('updated', 'Updated', `<span class="chip plain updated">${when(f.updated)}</span>`);
     if (f.parent) {
       const p = f.parent;
-      const tip = p.missing ? `Parent: ${p.key} (no such item)` : `Parent: ${p.key} ${p.summary}`;
-      chips.push(
-        `<button class="chip parent" data-item="${esc(p.key)}" title="${esc(tip)}"><i class="codicon codicon-arrow-up"></i><span>${esc(p.key)}</span></button>`,
-      );
+      const about = p.missing ? '(no such item)' : p.summary;
+      field('parent', 'Parent', `<button class="chip plain parent" data-item="${esc(p.key)}" title="${esc(`Parent: ${p.key} ${about}`)}"><i class="codicon codicon-arrow-up"></i><span><b>${esc(p.key)}</b> ${esc(about)}</span></button>`);
     }
-    if (f.startDate) chips.push(chip('date start', 'calendar', `Start ${f.startDate}`, `Start date: ${f.startDate}`));
-    if (f.dueDate) chips.push(chip('date due', 'watch', `Due ${f.dueDate}`, `Due date: ${f.dueDate}`));
-    if (f.cadence) chips.push(chip('cadence', 'sync', cap(f.cadence), `Repeats: ${f.cadence}`));
-    if (typeof f.estimate === 'number') chips.push(chip('estimate', 'dashboard', String(f.estimate), `Estimate: ${f.estimate}`));
+    const labels = f.labels.map((l) => editChip(live, 'labels', 'label', 'tag', l, `Label: ${l}`, `Label: ${l}. Change the labels`, ` data-label="${esc(l)}"`));
+    if (live) labels.push(editChip(live, 'labels', 'add-label', 'add', f.labels.length ? 'Labels…' : 'Add label…', 'Add or remove labels', 'Add or remove labels'));
+    if (labels.length) field('labels', 'Labels', ...labels);
     const times = [f.created && `Created ${f.created}`, f.updated && `Updated ${f.updated}`].filter(Boolean).join('\n');
     const title =
       live && drafts.summary
         ? '<div class="slot" data-slot="summary"></div>'
         : `<h1 class="summary">${esc(m.summary)}</h1>${live ? '<button class="icon-btn edit-summary" data-edit="summary" title="Edit the summary" aria-label="Edit the summary"><i class="codicon codicon-edit"></i></button>' : ''}`;
     return `<header class="head">
-      <div class="title-line">
+      <div class="eyebrow">
+        ${chip(`type t-${esc(f.type)}`, TYPE_ICONS[f.type] || 'circle-outline', cap(f.type), `Type: ${cap(f.type)}`)}
         <span class="key" title="${esc(times || m.key)}">${esc(m.key)}</span>
-        ${title}
       </div>
-      <div class="chips" aria-label="Fields">${chips.join('')}</div>
+      <div class="title-line">${title}</div>
+      <dl class="fields" aria-label="Fields">${rows.join('')}</dl>
       ${m.ready ? '<div class="head-actions"><button class="btn start-worker" data-action="startWorker" title="Start a Claude Code session that claims this item and works it"><i class="codicon codicon-play"></i>Start a Worker</button></div>' : ''}
       ${errorLine('picker')}
     </header>`;
   }
 
-  function comment(c, i, pinned) {
+  // ---------- the comments' timeline (SA-664) ----------
+
+  /** The marks of the known roles: [icon, class]. Any other role has its first letter, on grey. */
+  const ROLE_MARKS = new Map([
+    ['orchestrator', ['compass', 'r-orchestrator']],
+    ['reviewer', ['law', 'r-reviewer']],
+    ['release-manager', ['package', 'r-release']],
+    ['user', ['person', 'r-user']],
+  ]);
+  /** What the host says a comment is (src/vaultCommentKind.ts), as the sentence after its role. */
+  const KIND_SAYS = {
+    handoff: 'handed off',
+    plan: 'wrote a plan',
+    approved: 'approved the plan',
+    changes: 'asked for changes',
+    ready: 'reviewed it as ready',
+    'plan-changes': 'asked for changes to the plan',
+    'plan-ready': 'reviewed the plan as ready',
+    said: 'recorded what the user said',
+    released: 'released it',
+  };
+
+  /** `ext-worker@a-branch` is the role ext-worker on a branch; a name with no @ is all role. */
+  function splitAuthor(author) {
+    const at = author.indexOf('@');
+    return at > 0 ? { role: author.slice(0, at), where: author.slice(at + 1) } : { role: author, where: '' };
+  }
+
+  const roleMark = (role) => ROLE_MARKS.get(role) || (/.-worker$/.test(role) ? ['tools', 'r-worker'] : [null, 'r-other']);
+
+  /** A role's first character that can be seen, past spaces and invisible marks such as those that set the direction. */
+  const firstLetter = (role) => (/[^\p{C}\p{Z}\p{M}\p{DI}\u2800]/u.exec(role)?.[0] ?? '?').toUpperCase();
+
+  /** A role's round mark. `nth` tells apart two of one role on different branches. */
+  function mark(role, nth) {
+    const [icon] = roleMark(role);
+    const inner = icon ? `<i class="codicon codicon-${icon}"></i>` : `<b>${esc(firstLetter(role))}</b>`;
+    return `<span class="mark" aria-hidden="true">${inner}${nth ? `<span class="nth">${nth}</span>` : ''}</span>`;
+  }
+
+  /** Author -> its number, for each role that wrote from more than one branch, in the order they first wrote. */
+  function numberAuthors(comments) {
+    const byRole = new Map();
+    for (const c of comments) {
+      const { role, where } = splitAuthor(c.author);
+      if (!where) continue;
+      if (!byRole.has(role)) byRole.set(role, new Set());
+      byRole.get(role).add(c.author);
+    }
+    const nth = new Map();
+    for (const authors of byRole.values()) if (authors.size > 1) [...authors].forEach((a, i) => nth.set(a, i + 1));
+    return nth;
+  }
+
+  /** A comment's HTML without a first line that is only `word`, where that is already said beside it. */
+  const withoutTitle = (html, word) =>
+    html.replace(new RegExp(`^\\s*<p>${word}\\s*(</p>|<br\\s*/?>)\\s*`), (_all, end) => (end === '</p>' ? '' : '<p>'));
+
+  /** A key for each comment that a redraw keeps: its time and author, and a number when an earlier one has both. */
+  function commentKeys(comments) {
+    const seen = new Map();
+    return comments.map((c) => {
+      const key = `${c.at} ${c.author}`;
+      const n = seen.get(key) || 0;
+      seen.set(key, n + 1);
+      return n ? `${key} ${n}` : key;
+    });
+  }
+
+  /** One comment; with `joined`, right after another by the same author, which has named them. */
+  function comment(c, i, key, pinned, nth, joined) {
+    const { role, where } = splitAuthor(c.author);
+    const says = KIND_SAYS[c.kind] || 'commented';
+    const latest = i === pinned;
     const tag = c.handoff
-      ? i === pinned
-        ? '<span class="tag handoff" title="The latest HANDOFF, pinned at the top">HANDOFF</span>'
-        : '<span class="tag handoff earlier" title="An earlier HANDOFF; the latest is pinned at the top">HANDOFF (earlier)</span>'
+      ? `<span class="tag handoff${latest ? '' : ' earlier'}" title="${latest ? 'The latest HANDOFF, pinned at the top' : 'An earlier HANDOFF; the latest is pinned at the top'}"><i class="codicon codicon-arrow-swap" aria-hidden="true"></i>${latest ? 'HANDOFF' : 'HANDOFF (earlier)'}</span>`
       : '';
-    return `<article class="comment${c.handoff ? ' is-handoff' : ''}" data-comment="${i}">
-      <div class="comment-head"><i class="codicon codicon-account"></i><span class="author">${esc(c.author)}</span>${when(c.at)}${tag}</div>
-      <div class="md">${c.html}</div>
+    const html = c.kind === 'handoff' ? withoutTitle(c.html, 'HANDOFF') : c.kind === 'plan' ? withoutTitle(c.html, 'PLAN') : c.html;
+    return `<article class="comment ${roleMark(role)[1]} k-${esc(c.kind || 'none')}${c.handoff ? ' is-handoff' : ''}${latest ? ' is-latest' : ''}${joined ? ' joined' : ''}" data-comment="${i}" data-comment-key="${esc(key)}" aria-label="${esc(`${c.author} ${says}, ${timeText(c.at)}`)}">
+      <div class="comment-head">${joined ? '<span class="mark" aria-hidden="true"></span>' : `${mark(role, nth.get(c.author))}<span class="author" title="${esc(c.author)}"><span class="role">${esc(role)}</span>${where ? `<span class="at">@</span><span class="where"><i class="codicon codicon-git-branch" aria-hidden="true"></i>${esc(where)}</span>` : ''}</span>`}<span class="says">${says}</span>${tag}${when(c.at, { hour: '2-digit', minute: '2-digit' })}</div>
+      <div class="comment-body"><div class="fold" id="comment-${i}"><div class="md">${html}</div></div></div>
     </article>`;
+  }
+
+  /** The buttons that show everyone's comments or one role's, each with its count; none while one role wrote them all. */
+  function roleBar(comments) {
+    const counts = new Map();
+    for (const c of comments) {
+      const { role } = splitAuthor(c.author);
+      counts.set(role, (counts.get(role) || 0) + 1);
+    }
+    // Dropped, not only ignored: a comment by that role later must not hide the others again.
+    if (reading.role && !counts.has(reading.role)) {
+      reading.role = '';
+      save();
+    }
+    if (counts.size < 2) return '';
+    const button = (role, name, n) =>
+      `<button class="who-chip${role ? ` ${roleMark(role)[1]}` : ''}" data-who="${esc(role)}" aria-pressed="${reading.role === role}">${role ? mark(role) : ''}<span class="name">${esc(name)}</span><span class="n">${n}</span></button>`;
+    const names = [...counts].map(([role, n]) => button(role, firstLetter(role) === '?' ? 'No name' : role, n));
+    return `<div class="who-bar" role="group" aria-label="Show comments by">${button('', 'Everyone', comments.length)}${names.join('')}</div>`;
+  }
+
+  /**
+   * The comments of the role chosen in stored order, oldest first, with a divider before the first one of each local day.
+   * Those in a row by one author name them once a day.
+   */
+  function timeline(m) {
+    const bar = roleBar(m.comments);
+    const nth = numberAuthors(m.comments);
+    const keys = commentKeys(m.comments);
+    let day = '';
+    let last = null;
+    const rows = m.comments.map((c, i) => {
+      const d = new Date(c.at);
+      // Of every comment, shown or not: one whose time can't be read is under the day of the one before it.
+      if (!Number.isNaN(d.getTime())) day = d.toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' });
+      if (reading.role && splitAuthor(c.author).role !== reading.role) return '';
+      const divider = day === (last?.day ?? '') ? '' : `<div class="day"><span>${esc(day)}</span></div>`;
+      const joined = !divider && last?.author === c.author;
+      last = { day, author: c.author };
+      return divider + comment(c, i, keys[i], m.pinned, nth, joined);
+    });
+    return `${bar}<div class="thread">${rows.join('')}</div>`;
+  }
+
+  // A comment taller than FOLD_OVER shows its first FOLD_TO, both in em, so about 12 and 9 lines of plain text. The gap
+  // is there so that a comment is never folded to hide a line or two.
+  const FOLD_OVER = 18;
+  const FOLD_TO = 13;
+
+  /** Folds the long comments that are not open, by their height as drawn now, and gives each long one its control. */
+  function foldComments() {
+    // Everything is measured before anything is changed, so the page is laid out once.
+    const long = [];
+    for (const box of app.querySelectorAll('.comment .fold')) {
+      const md = box.firstElementChild;
+      const em = parseFloat(getComputedStyle(md).fontSize);
+      const top = md.getBoundingClientRect().top;
+      const isLong = md.offsetHeight > FOLD_OVER * em;
+      const folded = isLong && !reading.open.has(box.closest('.comment').dataset.commentKey);
+      // What starts under the cut, or on a line that is nearly gone there.
+      const under = folded ? [...md.querySelectorAll('*')].filter((e) => e.getBoundingClientRect().top - top > (FOLD_TO - 1) * em) : [];
+      long.push({ box, isLong, folded, under });
+    }
+    for (const { box, isLong, folded, under } of long) {
+      box.classList.toggle('folded', folded);
+      // Hidden, so that Tab does not stop on a link that can't be seen.
+      box.querySelectorAll('.under-fold').forEach((e) => e.classList.remove('under-fold'));
+      under.forEach((e) => e.classList.add('under-fold'));
+      let button = box.nextElementSibling;
+      if (!isLong) {
+        button?.remove();
+        continue;
+      }
+      if (!button) {
+        button = el('button', { class: 'tool-btn fold-toggle', 'data-fold': box.closest('.comment').dataset.commentKey, 'aria-controls': box.id });
+        box.after(button);
+      }
+      if (button.getAttribute('aria-expanded') === String(!folded)) continue;
+      button.setAttribute('aria-expanded', String(!folded));
+      button.innerHTML = `<i class="codicon codicon-chevron-${folded ? 'down' : 'up'}" aria-hidden="true"></i>${folded ? 'Show the whole comment' : 'Show less'}`;
+    }
+  }
+  // A comment's height follows the panel's width and VS Code's font.
+  const refold = new ResizeObserver(foldComments);
+
+  /** Shows the comment the user just added, once it is both saved and drawn: whatever role is chosen, and in view. */
+  function showOwnComment() {
+    if (!own?.saved || state?.kind !== 'open') return;
+    const i = state.model.comments.findLastIndex((c, n) => n >= own.from && c.author === own.author);
+    if (i < 0) return;
+    const { role } = splitAuthor(own.author);
+    own = null;
+    if (reading.role && reading.role !== role) {
+      reading.role = '';
+      save();
+      keepPlace(render);
+    }
+    const row = app.querySelector(`[data-comment="${i}"]`);
+    const at = row?.getBoundingClientRect();
+    if (at && (at.top < 0 || at.bottom > innerHeight)) row.scrollIntoView({ block: at.height > innerHeight ? 'start' : 'nearest' });
   }
 
   function pinnedCard(m) {
     if (m.pinned === null || m.pinned === undefined) return '';
     const c = m.comments[m.pinned];
+    // The card's title says HANDOFF, so the comment's first line, which is only that word, is left out.
+    const html = withoutTitle(c.html, 'HANDOFF');
     return `<section class="pinned" aria-label="Latest HANDOFF">
       <div class="pinned-head"><i class="codicon codicon-pinned"></i><span class="label">Latest HANDOFF</span><span class="author">${esc(c.author)}</span>${when(c.at)}</div>
-      <div class="md">${c.html}</div>
+      <div class="pinned-body"><div class="md">${html}</div></div>
     </section>`;
   }
 
@@ -154,7 +354,7 @@
   function relatedRow(r, dep) {
     const status = r.missing ? 'no such item' : statusWord(r.status);
     const icon = r.missing ? 'question' : STATUS_ICONS[r.status] || 'circle-outline';
-    const met = dep ? (r.met ? '<span class="met" title="Met: the item is closed"><i class="codicon codicon-check"></i></span>' : '<span class="unmet" title="Not met yet"><i class="codicon codicon-debug-pause"></i></span>') : '';
+    const met = dep ? (r.met ? '<span class="met" title="Met: the item is closed"><i class="codicon codicon-check"></i><span>Met</span></span>' : '<span class="unmet" title="Not met yet"><i class="codicon codicon-debug-pause"></i><span>Waiting</span></span>') : '';
     const tip = r.missing ? `${r.key}: no such item` : `${r.key}: ${r.summary} (${status})`;
     const inner = `${met}<i class="codicon codicon-${TYPE_ICONS[r.type] || 'circle-outline'} type"></i>
       <span class="rkey">${esc(r.key)}</span>
@@ -167,7 +367,7 @@
 
   function linkRow(l, i) {
     const icon = LINK_ICONS[l.type] || 'link';
-    const label = l.label ? `<span class="llabel">${esc(l.label)}</span>` : '';
+    const label = `<span class="lkind">${esc(LINK_KINDS[l.type] || 'Link')}</span>${l.label ? `<span class="llabel" title="${esc(l.label)}">${esc(l.label)}</span>` : ''}`;
     if (l.type === 'note') {
       return `<div class="link note" data-link="${i}"><i class="codicon codicon-${icon}"></i>${label}<span class="ltext">${esc(l.target)}</span></div>`;
     }
@@ -231,7 +431,7 @@
       (owned.length ? owned.map((x) => sessionRow(x.r, x.i)).join('') : '<div class="none">No session worked on it on its branch.</div>') +
       toggle +
       (showTouched ? `<div class="touched">${touched.map((x) => sessionRow(x.r, x.i)).join('')}</div>` : '');
-    return section('sessions', 'Sessions', 'history', owned.length, body);
+    return section('sessions', 'Sessions', owned.length, body);
   }
 
   // ---------- history (SA-520) ----------
@@ -271,30 +471,119 @@
         body += `<button class="tool-btn" data-history="more" aria-disabled="${past.loading}">${past.loading ? '<i class="codicon codicon-loading codicon-modifier-spin"></i>Reading older changes…' : 'Show Older Changes'}</button>`;
       } else if (a.capped) body += `<div class="none">Only the latest ${a.rows.length} changes are shown.</div>`;
     }
-    return section('history', 'History', 'git-commit', null, body);
+    return section('history', 'History', null, body);
   }
 
   /**
-   * The change at the top of the window, when the reader has scrolled into History: a new change is added above it, so
-   * it, and not the scroll position, is what must stay put. Null anywhere else.
+   * What the reader is looking at, as { sel, top }: what must stay put when something is added above it, such as a new
+   * HANDOFF, which is pinned at the top, or a new change in History. It is the editor they are typing in while that is
+   * well in view, else what is at the top of the window. Null at the top of the page.
    */
-  function historyPlace() {
-    const list = app.querySelector('.commits');
-    if (!list || list.getBoundingClientRect().top >= 0) return null;
-    const row = [...list.children].find((r) => r.getBoundingClientRect().bottom > 0);
-    return row ? { id: row.dataset.commit, top: row.getBoundingClientRect().top } : null;
+  function readingPlace() {
+    const placeOf = (e, sel) => ({ sel, top: e.getBoundingClientRect().top });
+    const typing = document.activeElement;
+    // The comment box keeps the keyboard after a comment is sent, so an empty one says nothing.
+    // With the draft's editor still to come, the page is new, so the reader has just gone to the box.
+    const editor = [summaryEditor, descEditor, ...(commentInput.value.trim() || reopening ? [composer] : [])].find((e) => e.contains(typing));
+    if (editor) {
+      const { top, bottom, height } = typing.getBoundingClientRect();
+      // Half of it, or a few lines of a tall one.
+      if (Math.min(bottom, innerHeight) - Math.max(top, 0) >= Math.min(height / 2, 100)) return { ...placeOf(editor, `.${editor.classList[0]}`), typing: true };
+    }
+    if (window.scrollY <= 0) return null;
+    const first = [...app.querySelectorAll('.head, .pinned, .sec:not([data-section="comments"], [data-section="history"]), .comment, [data-section="history"] .sec-top, .commit')].find((e) => e.getBoundingClientRect().bottom > 0);
+    if (!first) return null;
+    // By its text: its head can grow, and the frame of the latest HANDOFF goes when a newer one comes.
+    if (first.matches('.comment')) return placeOf(first.querySelector('.md'), `[data-comment-key="${CSS.escape(first.dataset.commentKey)}"] .md`);
+    if (first.matches('.commit')) return placeOf(first, `[data-commit="${CSS.escape(first.dataset.commit)}"]`);
+    const section = first.closest('.sec')?.dataset.section;
+    // The draft's editor is still to come, and long: what is under it, unless its title is in the window.
+    if (reopening && descActions.isConnected && section === 'description' && first.getBoundingClientRect().top < 0) return placeOf(descActions, '.desc-editor .editor-actions');
+    return placeOf(first, !section ? `.${first.classList[0]}` : `[data-section="${section}"]${section === 'history' ? ' .sec-top' : ''}`);
+  }
+
+  /** What starts a line of its own: the titles, the paragraphs, and the rows of the lists. */
+  const lines = () => [...app.querySelectorAll('.head, .pinned, .sec-top, .comment, .md > *, .ProseMirror > *, .sec-body > :not(.md, .thread), .commit')];
+
+  /** Where in `all` a block starts. */
+  const startOf = (all, block) => all.findIndex((e) => e.contains(block) || block.contains(e));
+
+  /**
+   * The first line that starts in the window, for a new width, which wraps the text anew: as { i, text, top }, `i` counted
+   * from its block, since a HANDOFF pinned above adds lines there. The block won't do then, as what is above the line in
+   * it gets longer or shorter. Null when none starts there.
+   */
+  function readingLine() {
+    const all = lines();
+    // From the block at the top on, as measuring all of a long item takes too long for each scroll.
+    const block = app.querySelector(place.sel);
+    const from = startOf(all, block);
+    // An editor being typed in is held by a line of its own. A pixel is what going back to a line can be off by.
+    const i = all.findIndex((e, n) => n >= from && (!place.typing || block.contains(e)) && !e.matches('.under-fold') && e.getBoundingClientRect().top >= -1);
+    const top = all[i]?.getBoundingClientRect().top;
+    return top < innerHeight ? { i: i - from, text: all[i].textContent.slice(0, 40), top } : null;
+  }
+
+  /** Scrolls so that `was` is where it was in the window, or to `y` when it is null or gone. */
+  function goBack(was, y) {
+    let to = was;
+    let e = was && app.querySelector(was.sel);
+    if (e && was.line && was.width !== innerWidth) {
+      const all = lines();
+      const line = all[startOf(all, e) + was.line.i];
+      // Not one that is another now, or that a fold hides.
+      if (line?.textContent.startsWith(was.line.text) && !line.matches('.under-fold')) [e, to] = [line, was.line];
+    }
+    window.scrollTo(0, e ? window.scrollY + e.getBoundingClientRect().top - to.top : y);
   }
 
   /** Runs `redraw`, then puts the focus and the reader's place back. */
   function keepPlace(redraw) {
     const y = window.scrollY;
-    const at = historyPlace();
+    const was = readingPlace();
     const focused = focusKeys(document.activeElement);
     redraw();
     findFocus(focused)?.focus({ preventScroll: true });
-    const row = at && app.querySelector(`[data-commit="${CSS.escape(at.id)}"]`);
-    window.scrollTo(0, row ? window.scrollY + row.getBoundingClientRect().top - at.top : y);
+    goBack(was, y);
+    if (returningAt === y) returningAt = window.scrollY;
+    // What is held can be elsewhere on the page with no scrolling, so with no scroll event to note it.
+    else if (restored) notePlace();
   }
+
+  /** Notes where the reader is now: they have scrolled, or used something that changes the page. */
+  function notePlace() {
+    returningAt = null;
+    scroll = window.scrollY;
+    place = readingPlace();
+    heldAt = null;
+    if (place) Object.assign(place, { width: innerWidth, line: readingLine() });
+    save();
+  }
+
+  /** The panel's width as last seen, where the page was put for it, or null, and when the reader last scrolled, or may have. */
+  let width = innerWidth;
+  let heldAt = null;
+  let scrolledAt = -Infinity;
+  /** The keys that can scroll the page. Ctrl+B can't, but it hides the side bar, which is a new width right after it. */
+  const SCROLL_KEYS = /^(Ctrl\+(Home|End)|(Alt\+)?Arrow(Up|Down)|Page(Up|Down)|Home|End|Tab| )$/;
+  const scrolls = (e) =>
+    SCROLL_KEYS.test(`${e.ctrlKey ? 'Ctrl+' : ''}${e.altKey ? 'Alt+' : ''}${e.metaKey ? 'Cmd+' : ''}${e.key}`) && !(e.key === ' ' && e.target.matches('textarea, input, .ProseMirror'));
+  for (const type of ['wheel', 'keydown', 'touchmove']) {
+    window.addEventListener(type, (e) => { if (type !== 'keydown' || scrolls(e)) scrolledAt = performance.now(); }, { passive: true });
+  }
+  // A new width moves the text with no redraw. What was noted before it stays noted until the reader scrolls, so that
+  // nothing is lost by dragging the edge back and forth. After `refold`, whose observer is told first.
+  new ResizeObserver(() => {
+    if (innerWidth === width) return;
+    width = innerWidth;
+    if (!restored) return;
+    // Their scrolling goes on, wherever the browser has it.
+    if (returningAt === null && performance.now() - scrolledAt < 300) return notePlace();
+    goBack(place, scroll);
+    // Not the reader's scrolling, for `restorePlace`.
+    if (returningAt !== null) returningAt = window.scrollY;
+    heldAt = window.scrollY;
+  }).observe(app);
 
   function bytes(n) {
     if (n < 1024) return `${n} B`;
@@ -302,15 +591,17 @@
     return `${(n / 1024 / 1024).toFixed(1)} MB`;
   }
 
-  function section(key, label, icon, count, body) {
+  /** A section: its title, which opens and closes it, then its content in a frame. `tools` go beside the title while it is open. */
+  function section(key, label, count, body, tools = '') {
     const shut = !!collapsed[key];
     return `<section class="sec" data-section="${esc(key)}">
-      <button class="sec-header" data-toggle="${esc(key)}" aria-expanded="${!shut}">
-        <i class="codicon codicon-chevron-${shut ? 'right' : 'down'} twisty"></i>
-        <i class="codicon codicon-${icon}"></i>
-        <span class="label">${esc(label)}</span>
-        ${count === null ? '' : `<span class="n">${count}</span>`}
-      </button>
+      <div class="sec-top">
+        <button class="sec-header" data-toggle="${esc(key)}" aria-expanded="${!shut}">
+          <i class="codicon codicon-chevron-${shut ? 'right' : 'down'} twisty"></i>
+          <span class="label">${esc(label)}</span>
+          ${count === null ? '' : `<span class="n">${count}</span>`}
+        </button>${shut ? '' : tools}
+      </div>
       ${shut ? '' : `<div class="sec-body">${body}</div>`}
     </section>`;
   }
@@ -333,26 +624,27 @@
         changed ? `<div class="on-disk"><div class="on-disk-head"><i class="codicon codicon-warning"></i>Changed on disk since you started editing. It says now:</div>${rendered}</div>` : ''
       }`;
     }
-    return `<div class="desc-tools"><button class="tool-btn" data-edit="description" title="Edit the description"><i class="codicon codicon-edit"></i><span>Edit</span></button></div>${rendered}`;
+    return rendered;
   }
+
+  const EDIT_DESCRIPTION = '<button class="tool-btn" data-edit="description" title="Edit the description"><i class="codicon codicon-edit"></i><span>Edit</span></button>';
 
   function item(m, live) {
     const parts = [header(m, live), pinnedCard(m)];
-    parts.push(section('description', 'Description', 'note', null, descriptionBody(m, live)));
-    if (m.dependsOn.length) parts.push(section('dependsOn', 'Depends on', 'debug-pause', m.dependsOn.length, m.dependsOn.map((r) => relatedRow(r, true)).join('')));
-    if (m.dependents.length) parts.push(section('dependents', 'Needed by', 'debug-step-out', m.dependents.length, m.dependents.map((r) => relatedRow(r)).join('')));
-    if (m.children.length) parts.push(section('children', 'Children', 'list-tree', m.children.length, m.children.map((r) => relatedRow(r)).join('')));
-    if (m.backlinks.length) parts.push(section('backlinks', 'Linked from', 'references', m.backlinks.length, m.backlinks.map((r) => relatedRow(r)).join('')));
-    if (m.links.length) parts.push(section('links', 'Links', 'link', m.links.length, m.links.map(linkRow).join('')));
+    parts.push(section('description', 'Description', null, descriptionBody(m, live), live && !drafts.description ? EDIT_DESCRIPTION : ''));
+    if (m.dependsOn.length) parts.push(section('dependsOn', 'Depends on', m.dependsOn.length, m.dependsOn.map((r) => relatedRow(r, true)).join('')));
+    if (m.dependents.length) parts.push(section('dependents', 'Needed by', m.dependents.length, m.dependents.map((r) => relatedRow(r)).join('')));
+    if (m.children.length) parts.push(section('children', 'Children', m.children.length, m.children.map((r) => relatedRow(r)).join('')));
+    if (m.backlinks.length) parts.push(section('backlinks', 'Linked from', m.backlinks.length, m.backlinks.map((r) => relatedRow(r)).join('')));
+    if (m.links.length) parts.push(section('links', 'Links', m.links.length, m.links.map(linkRow).join('')));
     if (m.sessions?.length) parts.push(renderSessions(m));
-    if (m.attachments.length) parts.push(section('attachments', 'Attachments', 'file-binary', m.attachments.length, m.attachments.map(attachmentRow).join('')));
+    if (m.attachments.length) parts.push(section('attachments', 'Attachments', m.attachments.length, m.attachments.map(attachmentRow).join('')));
     parts.push(
       section(
         'comments',
         'Comments',
-        'comment-discussion',
         m.comments.length,
-        (m.comments.length ? m.comments.map((c, i) => comment(c, i, m.pinned)).join('') : '<div class="none">No comments.</div>') +
+        (m.comments.length ? timeline(m) : '<div class="none">No comments.</div>') +
           (live ? '<div class="slot" data-slot="composer"></div>' : ''),
       ),
     );
@@ -372,6 +664,14 @@
   const SETTING_BUTTON = '<button class="btn" data-action="openSetting"><i class="codicon codicon-gear"></i>Open Setting</button>';
 
   function render() {
+    refold.disconnect();
+    draw();
+    foldComments();
+    const thread = app.querySelector('.thread');
+    if (thread) refold.observe(thread);
+  }
+
+  function draw() {
     const kind = state?.kind;
     const active = document.activeElement;
     if (!state || kind === 'opening') {
@@ -631,13 +931,24 @@
     reopening = true;
     descRich.innerHTML = '<div class="none" role="status">Opening the editor…</div>';
     await loadRich();
-    reopening = false;
     const d = drafts.description;
-    if (d?.mode !== 'formatted' || rich) return;
-    openRich(d);
-    save();
-    keepPlace(render);
-    if (d.mode === 'markdown') requestPreview();
+    const due = d?.mode === 'formatted' && !rich;
+    // All of it in `keepPlace`, since the browser scrolls when a long text comes in above what it shows.
+    keepPlace(() => {
+      reopening = false;
+      if (!due) return;
+      openRich(d);
+      save();
+      render();
+    });
+    if (due && d.mode === 'markdown') {
+      requestPreview();
+      // Its box scrolls by itself, so a place far into the text is not on the page: the editor's top, which says why.
+      if (returningAt !== null && place && descEditor.closest(place.sel)) place = { sel: '.desc-editor', top: Math.max(place.top, 0) };
+      save();
+    }
+    // Shown again with the draft open, the text the reader was in is only now there.
+    restorePlace();
   }
 
   /** The description editor's own parts for the draft now, the textarea's text aside. */
@@ -675,7 +986,7 @@
       syncText();
       // As in the Markdown editor: only an untouched draft.
       if (drafts.description?.text !== drafts.description?.base) return false;
-      stopEdit('description');
+      cancelEdit('description');
       return true;
     }
     if (e.keyCode === 75 && !e.shiftKey && !e.altKey && richLib().isEditorKey(e)) {
@@ -812,7 +1123,9 @@
   const commentInput = el('textarea', { class: 'comment-input', 'aria-label': 'Add a comment, in Markdown', rows: '3', spellcheck: 'true', placeholder: 'Add a comment…' });
   const composerActions = el('div', { class: 'editor-actions' });
   const composerNote = el('div', { class: 'editor-note' });
-  composer.append(commentInput, composerActions, composerNote);
+  // The next mark on the timeline, dashed: who the comment will be by.
+  const composerHead = el('div', { class: 'composer-head' });
+  composer.append(composerHead, commentInput, composerActions, composerNote);
   commentInput.value = drafts.comment;
 
   /** Who the comment is signed as, from the host's last state; null when the setting is not a name. */
@@ -827,6 +1140,10 @@
       : `<span class="composer-problem" role="status"><i class="codicon codicon-warning"></i>${esc(state?.commentAs?.problem || 'Comment Author is not set.')} Set Agent Vault: Comment Author to sign comments.</span><button class="btn" data-action="openCommentSetting"><i class="codicon codicon-gear"></i>Open Setting</button>`;
     // Only when it changed, so a focused button is not swapped for a copy on every keystroke.
     if (composerActions.innerHTML !== html) composerActions.innerHTML = html;
+    const { role, where } = splitAuthor(author || '');
+    const head = `${mark(role)}${author ? `<span class="role">${esc(role)}</span>` : ''}<span class="new">new comment</span>${where ? `<span class="where"><i class="codicon codicon-git-branch" aria-hidden="true"></i>${esc(where)}</span>` : ''}`;
+    composerHead.className = `composer-head ${author ? roleMark(role)[1] : 'r-other'}`;
+    if (composerHead.innerHTML !== head) composerHead.innerHTML = head;
     commentInput.readOnly = sending;
     composer.classList.toggle('busy', sending);
     const refused = errors.comment ? `<span class="edit-error" role="alert" data-error="comment"><i class="codicon codicon-error"></i>${esc(errors.comment)}</span>` : '';
@@ -858,6 +1175,7 @@
     keepInBox(composer, commentInput);
     busy.comment = true;
     errors.comment = '';
+    own = { author: commentAuthorNow(), from: state.model.comments.length, saved: false };
     drawComposer();
     vscode.postMessage({ type: 'addComment', body, root: drafts.commentRoot });
   }
@@ -900,6 +1218,7 @@
       focusOn(descBox());
       if (drafts.description.mode === 'markdown') requestPreview();
     }
+    notePlace();
   }
 
   /** Starts on the description once the editor it opens in is loaded, so on the text as it is then. */
@@ -917,6 +1236,11 @@
     save();
     render();
     app.querySelector(field === 'summary' ? '[data-edit="summary"]' : '[data-edit="description"]')?.focus({ preventScroll: true });
+  }
+
+  function cancelEdit(field) {
+    stopEdit(field);
+    notePlace();
   }
 
   /** Before a save disables its button, which would leave the keyboard nowhere: from the button to the text it saves. */
@@ -938,6 +1262,7 @@
     d.sent = { n: Date.now(), text: d.text };
     save();
     render();
+    notePlace();
     vscode.postMessage({ type: field === 'summary' ? 'saveSummary' : 'saveDescription', text: d.text, base: d.base, root: d.root, n: d.sent.n });
   }
 
@@ -975,7 +1300,7 @@
       saveEdit('summary');
     } else if (e.key === 'Escape') {
       e.preventDefault();
-      stopEdit('summary');
+      cancelEdit('summary');
     }
   });
   descInput.addEventListener('input', () => {
@@ -992,7 +1317,7 @@
     } else if (e.key === 'Escape' && drafts.description && drafts.description.text === drafts.description.base) {
       // Escape leaves only an untouched draft; a changed one needs Cancel, so a stray key loses nothing.
       e.preventDefault();
-      stopEdit('description');
+      cancelEdit('description');
     }
   });
 
@@ -1012,9 +1337,11 @@
         drafts.comment = '';
         drafts.commentRoot = null;
         errors.comment = '';
+        if (own) own.saved = true;
         save();
-      } else if (msg.outcome === 'failed') {
-        errors.comment = msg.error || 'Not added.';
+      } else {
+        own = null;
+        if (msg.outcome === 'failed') errors.comment = msg.error || 'Not added.';
       }
       drawComposer();
       return;
@@ -1078,6 +1405,29 @@
       save();
       render();
       app.querySelector(`[data-toggle="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+      notePlace();
+      return;
+    }
+    const fold = e.target.closest('[data-fold]');
+    if (fold) {
+      const key = fold.dataset.fold;
+      if (!reading.open.delete(key)) reading.open.add(key);
+      foldComments();
+      // Folded from its end, a long one leaves the window: its start comes back, and the control with it.
+      const top = fold.closest('.comment').getBoundingClientRect().top;
+      if (top < 0 && !reading.open.has(key)) window.scrollBy(0, top - 8);
+      notePlace();
+      return;
+    }
+    const who = e.target.closest('[data-who]');
+    if (who) {
+      reading.role = who.dataset.who;
+      // The buttons are what must stay put: the comments under them are others now.
+      const y = window.scrollY;
+      render();
+      app.querySelector(`[data-who="${CSS.escape(reading.role)}"]`)?.focus({ preventScroll: true });
+      window.scrollTo(0, y);
+      notePlace();
       return;
     }
     if (state?.kind !== 'open') return;
@@ -1086,7 +1436,7 @@
       const [verb, field] = editor.dataset.editor.split('-');
       if (verb === 'send') sendComment();
       else if (verb === 'save') saveEdit(field);
-      else stopEdit(field);
+      else cancelEdit(field);
       return;
     }
     const edit = e.target.closest('[data-edit]');
@@ -1114,6 +1464,7 @@
       save();
       render();
       app.querySelector('[data-touched]')?.focus({ preventScroll: true });
+      notePlace();
       return;
     }
     const session = e.target.closest('[data-session]');
@@ -1146,12 +1497,14 @@
 
   window.addEventListener(
     'scroll',
-    () => {
-      scroll = window.scrollY;
-      save();
-    },
+    // Not when it is the browser's own, for a new width, or `goBack`'s after it or on the way back to `place`.
+    () => innerWidth === width && ![heldAt, returningAt].includes(window.scrollY) && notePlace(),
     { passive: true },
   );
+  // Neither scrolls, and each can change what is held: the editor being typed in is, once it has the keyboard.
+  for (const type of ['focusin', 'input']) {
+    app.addEventListener(type, (e) => restored && e.target.matches('textarea, input, .ProseMirror') && notePlace());
+  }
 
   /** Selectors that find a control again after a redraw, the first that matches being the one; none for no control. */
   function focusKeys(el) {
@@ -1160,7 +1513,9 @@
     if (el.dataset?.edit === 'labels') return [...(el.dataset.label === undefined ? [] : [`[data-label="${CSS.escape(el.dataset.label)}"]`]), '.chip.add-label'];
     // A History button can go with its own click (the last page, a retry): the section's title takes the keyboard then.
     if (el.dataset?.history) return [`[data-history="${CSS.escape(el.dataset.history)}"]`, '[data-toggle="history"]'];
-    for (const attr of ['data-toggle', 'data-link', 'data-attachment', 'data-copy', 'data-edit', 'data-editor', 'data-session', 'data-touched', 'data-format', 'data-switch', 'data-link-box']) {
+    // A role's button goes when its last comment does; the one for everyone is then the one that is on.
+    if (el.hasAttribute?.('data-who')) return [`[data-who="${CSS.escape(el.dataset.who)}"]`, '[data-who=""]'];
+    for (const attr of ['data-fold', 'data-toggle', 'data-link', 'data-attachment', 'data-copy', 'data-edit', 'data-editor', 'data-session', 'data-touched', 'data-format', 'data-switch', 'data-link-box']) {
       if (el.hasAttribute?.(attr)) return [`[${attr}="${CSS.escape(el.getAttribute(attr))}"]`];
     }
     if (el.hasAttribute?.('data-rel')) {
@@ -1222,25 +1577,40 @@
   });
 
   let restored = false;
-  /** Where the reader was before the tab was hidden, and how far down the page could go without its history; or null. */
-  let scrollBack = null;
+  /**
+   * Where the page is while the tab, shown again, is on its way back to `place`: until it has its history, its font and
+   * the formatted editor of a draft, or `notePlace` notes another place; else null. `place` stays as it was saved till
+   * then, so nothing is lost when the tab is hidden again first.
+   */
+  let returningAt = null;
+  /** Goes there as far as the page is long enough now, unless the reader has scrolled meanwhile. */
+  function restorePlace() {
+    if (window.scrollY !== returningAt) returningAt = null;
+    if (returningAt === null) return;
+    goBack(place, scroll);
+    // Done once nothing more is to come that moves the page.
+    const done = !past.loading && !reopening && document.fonts.status === 'loaded';
+    returningAt = done ? null : window.scrollY;
+    // The text can be another than when the tab was hidden, and nothing may scroll. Not at the top: the page can be too
+    // short to go back now, and long again the next time.
+    if (done && window.scrollY > 0) notePlace();
+  }
   window.addEventListener('message', (e) => {
     const msg = e.data;
     if (msg?.type === 'editResult') {
       keepPlace(() => onEditResult(msg));
+      showOwnComment();
       return;
     }
     if (msg?.type === 'history') {
       if (collapsed.history || state?.kind !== 'open') return;
-      const first = !past.answer;
       past.loading = false;
       past.limit = msg.limit;
       past.problem = msg.history.kind === 'failed' ? msg.history.message : '';
       if (!past.problem) past.answer = msg.history;
       keepPlace(render);
       // Shown again with the section open, the page is only now long enough to go back to where the reader was.
-      if (first && scrollBack !== null && window.scrollY === scrollBack.at) window.scrollTo(0, scrollBack.to);
-      scrollBack = null;
+      restorePlace();
       return;
     }
     if (msg?.type === 'preview') {
@@ -1257,17 +1627,24 @@
           past.answer = null;
           past.problem = '';
         }
+        if (state.kind === 'open' && state.root !== reading.root) {
+          // Another vault's item, with comments of its own.
+          reading.role = '';
+          reading.open.clear();
+          reading.root = state.root;
+          save();
+        }
         render();
       });
+      showOwnComment();
       // A live redraw keeps the reader where they were; the saved position comes back once, with the first item.
       if (!restored && state.kind === 'open') {
         restored = true;
-        const to = scroll;
-        window.scrollTo(0, to);
-        if (!collapsed.history) {
-          scrollBack = { to, at: window.scrollY };
-          askHistory(past.limit);
-        }
+        returningAt = window.scrollY;
+        if (!collapsed.history) askHistory(past.limit);
+        restorePlace();
+        // The icons' font comes later, and moves some lines by a pixel or two.
+        void document.fonts.ready.then(restorePlace);
       }
     } else if (msg?.type === 'reduceMotion') {
       const value = msg.value === 'on' || msg.value === 'off' ? msg.value : 'auto';

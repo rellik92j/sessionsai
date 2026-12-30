@@ -8,18 +8,19 @@ const { VaultService } = require(path.join(__dirname, '..', '..', 'vendor', 'vau
 
 const AT = '2026-01-02T03:04:05.000Z';
 
-/** One item's file, in core's own format. `item` has at least `n`, `summary` and `status`. */
-function itemFile({ n, summary, status, rank, priority = 'medium', branch, comments = 0, text = '' }) {
+/** One item's file, in core's own format. `item` has at least `n`, `summary` and `status`; `parent` is another's `n`. */
+function itemFile({ n, summary, status, type = 'task', parent, rank, priority = 'medium', branch, comments = 0, text = '' }) {
   return [
     '---',
     `id: 00000000-0000-4000-8000-${String(n).padStart(12, '0')}`,
     `key: SA-${n}`,
     'project: SA',
-    'type: task',
+    `type: ${type}`,
     `summary: ${summary}`,
     `status: ${status}`,
     `priority: ${priority}`,
     'cadence: none',
+    ...(parent ? [`parent: SA-${parent}`] : []),
     ...(rank ? [`rank: ${rank}`] : []),
     ...(branch ? ['links:', '  - type: url', `    target: https://example.com/tree/${branch}`, '    label: branch', `    addedAt: ${AT}`] : []),
     ...(comments ? ['comments:', ...Array.from({ length: comments }, (_, i) => [`  - author: agent@work-${n}`, `    at: ${AT}`, `    body: Synthetic comment ${i}. ${text}`]).flat()] : []),

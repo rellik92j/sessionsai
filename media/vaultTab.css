@@ -2,9 +2,6 @@
    same items as cards in status columns (SA-497). */
 :root {
   --page-bg: var(--vscode-editor-background);
-  --row-height: 26px;
-  /* Key, Type, Summary, Status, Priority, Due, Assignee, Category, Updated, Start a Worker. */
-  --columns: 70px 80px minmax(0, 1fr) 100px 80px 84px minmax(80px, 0.35fr) 80px 84px 28px;
   /* The narrowest an open column of cards gets, and a collapsed one. */
   --card-width: 220px;
   --shut-width: 132px;
@@ -34,6 +31,10 @@
   font-size: 11px;
 }
 .reporter.on { border-color: var(--accent); }
+/* As a chip that is on (vault.css). */
+body.vscode-high-contrast .reporter.on { padding: 0 3px; color: var(--page-bg); background: var(--vscode-foreground); border: 2px solid var(--vscode-focusBorder); }
+body.vscode-high-contrast .reporter.on option { color: var(--vscode-dropdown-foreground); background: var(--vscode-dropdown-background); }
+body.vscode-high-contrast .reporter:focus-visible { outline-offset: 2px; }
 .reporter[hidden] { display: none; }
 .found { gap: 4px 10px; }
 .found .link { font-size: 11px; }
@@ -49,6 +50,30 @@
 /* Its rows are replaced whole, and vaultPage.js keeps the place. */
 .list { overflow: auto; overflow-anchor: none; padding: 0 0 16px; }
 
+:is(.grid, .board, .drag-copy) {
+  /* Light Modern has one colour for descriptionForeground and foreground, so quieter text is mixed here. */
+  --muted: color-mix(in srgb, var(--vscode-foreground) 72%, var(--page-bg));
+  /* Between two rows, around a box, and a box's heading. Opaque, since rows scroll under a heading. */
+  --line: color-mix(in srgb, var(--vscode-foreground) 14%, var(--page-bg));
+  --edge: color-mix(in srgb, var(--vscode-foreground) 22%, var(--page-bg));
+  --band: color-mix(in srgb, var(--vscode-foreground) 11%, var(--page-bg));
+}
+body.vscode-high-contrast :is(.grid, .board, .drag-copy) {
+  --line: color-mix(in srgb, var(--vscode-contrastBorder) 50%, var(--page-bg));
+  --edge: var(--vscode-contrastBorder);
+  --band: var(--page-bg);
+}
+
+.grid {
+  --row-height: 28px;
+  /* A box's heading: a status's or "No parent", or the parent's own row. */
+  --band-height: 34px;
+  /* Key, Type, Summary, Status, Priority, Due, Assignee, Category, Updated, Start a Worker. */
+  --columns: 70px 80px minmax(0, 1fr) 112px 92px 88px minmax(80px, 0.33fr) 74px 80px 28px;
+}
+/* Down to where a box's heading stays, at any display scale: a 1px line can be drawn thinner, and rows would show between. */
+.grid .head { height: calc(var(--row-height) + 1px); }
+
 .head { position: sticky; top: 0; z-index: 3; background: var(--page-bg); border-bottom: 1px solid var(--hairline); }
 .head-row, .item {
   display: grid;
@@ -56,8 +81,10 @@
   align-items: center;
   column-gap: 6px;
   height: var(--row-height);
-  padding: 0 10px 0 14px;
+  padding: 0 9px 0 13px;
 }
+/* In line with the rows, which have a box's margin and edge beside them. */
+.head-row { padding: 0 18px 0 22px; }
 .head-row > *, .item > * { min-width: 0; overflow: hidden; }
 
 .sort {
@@ -80,9 +107,28 @@
 .sort .codicon { flex: none; font-size: 12px; }
 .sort .col-icon { display: none; }
 
-.group-header { top: calc(var(--row-height) + 1px); }
+/* A box for each group of rows. BOX_GAP in vaultTab.js is the space between two, with their edges. */
+.grid .body { padding-top: 8px; }
+.grid .group { margin: 0 8px 10px; border: 1px solid var(--edge); border-radius: 6px; }
+.grid .group > :first-child { border-radius: 5px 5px 0 0; }
+.grid .group > :last-child { border-radius: 0 0 5px 5px; }
+.grid .group > :only-child { border-radius: 5px; }
+/* What heads a box stays under the column headings while the box's rows scroll. */
+.grid :is(.group-header, .band) {
+  position: sticky;
+  top: calc(var(--row-height) + 1px);
+  z-index: 2;
+  height: var(--band-height);
+  border-bottom: 1px solid var(--edge);
+  background-color: var(--band);
+}
+.grid :is(.group-header, .band):only-child { border-bottom-color: transparent; }
+body.vscode-high-contrast .grid :is(.group-header, .band):not(:only-child) { border-bottom-width: 2px; }
+.grid .group-header { padding: 0 9px 0 13px; font-size: 13px; letter-spacing: 0; text-transform: none; color: var(--vscode-foreground); }
+.grid .group-header:hover { background-color: color-mix(in srgb, var(--vscode-foreground) 15%, var(--page-bg)); }
 .group-cell { display: flex; align-items: center; gap: 6px; width: 100%; }
-.group-header .n { margin-left: 2px; }
+.grid .group-header .n { margin-left: 2px; }
+.grid :is(.group-header .n, .band .inside) { background: color-mix(in srgb, var(--vscode-foreground) 16%, transparent); color: var(--vscode-foreground); }
 
 .item {
   /* Rows out of view cost nothing to lay out. Their height is fixed, so the scroll bar and the place kept hold. */
@@ -92,13 +138,53 @@
   user-select: none;
   white-space: nowrap;
 }
+.item + .item, .group-header + .item { border-top: 1px solid var(--line); }
+/* Its heading has that line, and keeps it when rows have scrolled under it. */
+.band + .item, .group-header + .item { border-top-color: transparent; }
+/* A parent inside another's box. */
+.item:where(.parent:not(.band)) { background: color-mix(in srgb, var(--vscode-foreground) 4%, var(--page-bg)); }
 .item:hover { background: var(--vscode-list-hoverBackground, var(--subtle)); }
 .item:focus-visible, .item:focus-within { background: var(--vscode-list-focusBackground, var(--subtle-2)); }
+/* Over the heading's own colour, since rows scroll under it and a theme's can be see-through. */
+.item.band { content-visibility: visible; }
+.item.band:hover { background: color-mix(in srgb, var(--vscode-foreground) 15%, var(--page-bg)); }
+.item.band:focus-visible, .item.band:focus-within {
+  background: linear-gradient(var(--vscode-list-focusBackground, var(--subtle-2)), var(--vscode-list-focusBackground, var(--subtle-2))) var(--band);
+}
 .item > * { display: flex; align-items: center; gap: 5px; height: 100%; }
 .item .codicon { flex: none; }
 .item .word, .item .text, .item .who, .item time { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .c-key, .c-due, .c-updated { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .c-type, .c-status, .c-priority, .c-assignee, .c-category { font-size: 12px; }
+/* Room between a "waiting on" chip and the status, or the two read as one. */
+.c-status { padding-left: 6px; }
+.item.parent .c-summary .text { font-weight: 600; }
+.item.band .c-summary .text { font-size: 14px; }
+.item.band .c-key { color: var(--vscode-foreground); font-weight: 600; }
+.item.closed:not(.context) .c-summary .text, .card.closed .card-text { color: var(--muted); }
+.item[data-status='disregard'] .c-summary .text, .card[data-status='disregard'] .card-text { text-decoration: line-through; }
+
+.pill {
+  --tone: color-mix(in srgb, var(--vscode-foreground) 60%, transparent);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: 18px;
+  padding: 0 7px 0 4px;
+  border: 1px solid color-mix(in srgb, var(--tone) 50%, transparent);
+  border-radius: 999px;
+}
+.pill .codicon { font-size: 12px; }
+.pill:is(.s-in_progress, .s-in_review, .s-blocked, .s-done) { background: color-mix(in srgb, var(--tone) 13%, transparent); }
+.pill.s-in_progress { --tone: var(--vscode-charts-blue, #3794ff); }
+.pill.s-in_review { --tone: var(--vscode-charts-purple, #b180d7); }
+.pill.s-blocked { --tone: var(--vscode-charts-orange, #d18616); }
+.pill.s-done { --tone: var(--vscode-charts-green, #89d185); }
+.pill:is(.p-high, .p-highest) { --tone: var(--vscode-charts-red, #f14c4c); }
+.pill:is(.p-low, .p-lowest) { --tone: var(--vscode-charts-blue, #3794ff); }
+body.vscode-high-contrast .pill { border-color: var(--tone); background: none; }
+body.vscode-high-contrast .pill:is(.s-todo, .s-disregard, .p-medium) { border-color: var(--vscode-foreground); }
 :is(.item, .card) .branch { color: var(--muted); }
 
 :is(.item, .card) .due { flex: none; display: inline-flex; align-items: center; gap: 3px; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -128,14 +214,16 @@
   border-radius: 999px;
   font-size: 11px;
   line-height: 16px;
-  color: var(--vscode-charts-orange, #d18616);
+  /* Only the icon is orange: orange words on an orange tint are hard to read in a light theme. */
+  color: var(--vscode-foreground);
   background: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 14%, transparent);
 }
-:is(.item, .card) .waiting .codicon { font-size: 12px; }
+:is(.item, .card) .waiting .codicon { font-size: 12px; color: var(--vscode-charts-orange, #d18616); }
 .item .inside { flex: none; padding: 0 6px; border-radius: 999px; background: var(--subtle-2); color: var(--muted); font-size: 11px; line-height: 16px; }
+body.vscode-high-contrast :is(.waiting, .inside, .label-chip, .ready-chip, :is(.group-header, .col-head, .lane-head) .n) { outline: 1px solid var(--vscode-contrastBorder); outline-offset: -1px; }
 :is(.item, .card) .start-worker { color: var(--vscode-charts-green, #89d185); }
 
-/* Grouped by parent: a row sits further in for each parent above it, and one shown only for the rows under it is dim. */
+/* Grouped by parent: a row sits further in for each parent above it. */
 .item .twisty { flex: none; width: 14px; font-size: 12px; color: var(--muted); }
 .item .d1 { padding-left: 18px; }
 .item .d2 { padding-left: 36px; }
@@ -143,7 +231,18 @@
 .item .d4 { padding-left: 72px; }
 .item .d5 { padding-left: 90px; }
 .item .d6 { padding-left: 108px; }
-.item.context > * { opacity: 0.6; }
+/* A parent shown only for the rows under it: a chip says so, and its other fields step back. */
+.item.context > :not(.c-key, .c-type, .c-summary) { opacity: 0.6; }
+.as-parent {
+  flex: none;
+  padding: 0 6px;
+  border: 1px dashed color-mix(in srgb, var(--vscode-foreground) 40%, transparent);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 15px;
+}
+.item .as-parent .codicon { display: none; font-size: 11px; line-height: 15px; }
 
 /* ---------- cards ---------- */
 
@@ -151,22 +250,33 @@
   --gap: 8px;
   /* As wide as its columns need, so the headings and the lanes' names stay in place all the way across. */
   min-width: calc(var(--open) * var(--card-width) + var(--shut) * var(--shut-width) + (var(--open) + var(--shut) - 1) * var(--gap) + 20px);
+  /* A column behind its cards. */
+  --well: var(--page-bg);
 }
+body.vscode-light .board { --well: color-mix(in srgb, var(--vscode-foreground) 4%, var(--page-bg)); }
+/* Its headings are the tops of the columns' boxes. */
+.board .head { padding-top: 6px; border-bottom: none; }
+.board.laned .head { padding-bottom: 6px; }
 .cells { display: grid; grid-template-columns: var(--board-columns); column-gap: var(--gap); padding: 0 10px; }
 .col-head {
   display: flex;
   align-items: center;
   gap: 5px;
   min-width: 0;
-  height: 30px;
-  padding: 0 6px;
+  height: 32px;
+  padding: 0 5px 0 6px;
+  border: 1px solid var(--edge);
+  border-radius: 6px 6px 0 0;
+  background: var(--band);
   font-size: 12px;
   font-weight: 600;
-  color: var(--muted);
   cursor: pointer;
   user-select: none;
 }
-.col-head:hover { color: var(--vscode-foreground); }
+.col-head[aria-expanded='false'] { gap: 4px; }
+/* The boxes are the lanes' then, and a heading stands alone. */
+.laned .col-head { border-radius: 6px; }
+.col-head:hover { background: color-mix(in srgb, var(--vscode-foreground) 15%, var(--page-bg)); }
 .col-head .codicon { flex: none; }
 .col-head .twisty { font-size: 12px; }
 .col-head .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -174,8 +284,7 @@
   flex: none;
   padding: 0 6px;
   border-radius: 999px;
-  background: var(--subtle-2);
-  color: var(--muted);
+  background: color-mix(in srgb, var(--vscode-foreground) 16%, transparent);
   font-size: 11px;
   font-weight: normal;
   line-height: 16px;
@@ -184,45 +293,71 @@
 
 .lane-head {
   position: sticky;
-  top: 31px;
+  /* 1px under the headings, which are 44px: at a display scale that rounds them down, cards would show between. */
+  top: 43px;
   z-index: 2;
-  height: 26px;
-  margin: 0;
+  height: 32px;
+  margin: 0 0 6px;
   background: var(--page-bg);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
 }
-.lane-name { position: sticky; left: 0; display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 16px; }
-.lane + .lane { margin-top: 8px; border-top: 1px solid var(--hairline); }
+/* A bar across the columns. */
+.lane-head::before { content: ''; position: absolute; inset: 0 10px; border: 1px solid var(--edge); border-radius: 6px; background: var(--band); }
+.lane-name { position: sticky; left: 10px; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; }
+.lane + .lane { margin-top: 12px; }
 
-.cell { position: relative; display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 6px 0; border-radius: var(--radius); background: var(--subtle); }
-.cell:not(.shut) { padding: 6px; }
+.cell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 7px 0;
+  border: 1px solid var(--edge);
+  border-top: none;
+  border-radius: 0 0 6px 6px;
+  background: var(--well);
+}
+.laned .cell { border-top: 1px solid var(--edge); border-radius: 6px; }
+.cell:not(.shut) { padding: 7px 5px; }
+.none { align-self: center; padding: 10px 0; font-size: 12px; color: var(--muted); }
 .cell.shut { align-items: center; }
 
 .card {
+  --card: var(--page-bg);
+  --rim: var(--edge);
   position: relative;
   flex: none;
   /* As the list's rows: one out of view costs nothing to lay out, and its height is known, so nothing moves. */
   height: 72px;
   content-visibility: auto;
   overflow: hidden;
-  border: 1px solid var(--hairline);
+  border: 1px solid var(--rim);
   border-radius: 6px;
-  background: var(--page-bg);
+  background: var(--card);
   cursor: pointer;
   user-select: none;
 }
+body.vscode-dark .card { --card: color-mix(in srgb, var(--vscode-foreground) 7%, var(--page-bg)); }
 .card.lines-1 { height: 94px; }
 .card.lines-2 { height: 116px; }
+.card.has-parent { height: 94px; }
+.card.has-parent.lines-1 { height: 116px; }
+.card.has-parent.lines-2 { height: 138px; }
+.card:hover { background: color-mix(in srgb, var(--vscode-foreground) 5%, var(--card)); }
+body:not(.vscode-high-contrast) .card:is(:hover, .drag-copy) { --rim: color-mix(in srgb, var(--vscode-foreground) 45%, var(--page-bg)); }
 .card.ready { border-left: 3px solid var(--vscode-charts-green, #89d185); }
-.card:hover { background: var(--vscode-list-hoverBackground, var(--subtle)); }
 .card:focus-visible, .card:focus-within { background: var(--vscode-list-focusBackground, var(--subtle-2)); }
 .card-main { padding: 6px 8px; }
 .card-top { display: flex; align-items: center; gap: 5px; height: 18px; font-size: 11px; white-space: nowrap; }
 .card.ready .card-top { padding-right: 22px; }
 .card-top .codicon { flex: none; font-size: 13px; }
 .card-top .word { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
-.card-key { flex: none; margin-right: 3px; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* The table's own pill, at the right, so priorities line up down a column. */
+.card .pill { flex: none; margin-left: auto; }
+.card .pill .word { color: var(--vscode-foreground); }
+.card-key { flex: none; margin-right: 2px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .card-text {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -234,21 +369,26 @@
   line-height: 17px;
   overflow-wrap: anywhere;
 }
+/* The item it is under. Only a card with a parent has this line, and its height counts it. */
+.card-parent { display: flex; align-items: center; gap: 5px; height: 18px; margin-top: 4px; font-size: 11px; white-space: nowrap; color: var(--muted); }
+.card-parent .codicon { flex: none; font-size: 12px; }
+.parent-key { flex: none; font-variant-numeric: tabular-nums; }
+.parent-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .card-line { display: flex; align-items: center; gap: 5px; height: 18px; margin-top: 4px; font-size: 11px; white-space: nowrap; }
 .card .who { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .label-chip, .ready-chip { min-width: 0; overflow: hidden; text-overflow: ellipsis; padding: 0 6px; border-radius: 999px; line-height: 16px; }
-.label-chip { color: var(--muted); background: var(--subtle-2); }
+.label-chip { background: var(--subtle-2); }
 .label-chip.more { flex: none; }
 .ready-chip {
   flex: none;
-  color: var(--vscode-charts-green, #89d185);
-  background: color-mix(in srgb, var(--vscode-charts-green, #89d185) 14%, transparent);
+  background: color-mix(in srgb, var(--vscode-charts-green, #89d185) 22%, transparent);
 }
+body.vscode-high-contrast .ready-chip { outline-color: var(--vscode-charts-green, #89d185); }
 .card-start { position: absolute; top: 4px; right: 4px; }
 
 /* ---------- dragging a card (SA-518, SA-527) ---------- */
 
-.card.saving :is(.card-text, .card-line, .card-top > :not(.saving-mark)) { opacity: 0.55; }
+.card.saving :is(.card-text, .card-parent, .card-line, .card-top > :not(.saving-mark)) { opacity: 0.55; }
 .card.saving { border-style: dashed; }
 .card.saving .card-top { padding-right: 0; }
 .saving-mark { flex: none; display: inline-flex; align-items: center; gap: 3px; margin-left: auto; }
@@ -261,8 +401,7 @@
   top: 0;
   left: 0;
   z-index: 20;
-  opacity: 0.85;
-  background: var(--page-bg);
+  background: var(--card);
   box-shadow: 0 4px 14px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36));
   pointer-events: none;
 }
@@ -270,12 +409,12 @@
 /* A lane's heading stays opaque, since the cards scroll under it. */
 .no-drop, .no-drop-lane .lane-name { opacity: 0.35; }
 .drop-here { outline: 2px solid var(--vscode-focusBorder); outline-offset: -2px; }
-.cell.drop-here { background: var(--vscode-list-dropBackground, var(--subtle-2)); }
+body:not(.vscode-high-contrast) .cell.drop-here { background: color-mix(in srgb, var(--vscode-focusBorder) 12%, var(--page-bg)); }
 /* Where a card dropped in its own column goes. It lies in the gap between two cards, which is 6px, and moves neither. */
-.rank-line { position: absolute; left: 6px; right: 6px; z-index: 1; height: 2px; border-radius: 1px; background: var(--vscode-focusBorder); pointer-events: none; }
+.rank-line { position: absolute; left: 5px; right: 5px; z-index: 1; height: 2px; border-radius: 1px; background: var(--vscode-focusBorder); pointer-events: none; }
 /* In high contrast, a column that takes no drop is told by its dotted edge and the line through its name, and the one a
    drop would go to by a thick solid edge. */
-body.vscode-high-contrast .no-drop { outline: 1px dotted var(--vscode-contrastBorder, var(--vscode-foreground)); outline-offset: -1px; opacity: 0.6; }
+body.vscode-high-contrast .no-drop { border-color: transparent; outline: 1px dotted var(--vscode-contrastBorder, var(--vscode-foreground)); outline-offset: -1px; opacity: 0.6; }
 body.vscode-high-contrast .col-head.no-drop .label, body.vscode-high-contrast .no-drop-lane .lane-name { text-decoration: line-through; }
 body.vscode-high-contrast .drop-here { outline: 3px solid var(--vscode-contrastActiveBorder, var(--vscode-focusBorder)); outline-offset: -3px; }
 body.vscode-high-contrast .rank-line { height: 4px; margin-top: -1px; background: var(--vscode-contrastActiveBorder, var(--vscode-foreground)); }
@@ -285,7 +424,15 @@ body.vscode-high-contrast .card.drag-copy { border: 2px solid var(--vscode-contr
 
 /* No column goes: Type, Status, Priority and "waiting on" show their icons alone, and the assignee only the role. */
 @media (max-width: 950px) {
-  :root { --columns: 74px 32px minmax(0, 1fr) 32px 32px 84px 92px 74px 74px 24px; }
+  .grid { --columns: 74px 32px minmax(0, 1fr) 32px 32px 88px 92px 70px 74px 24px; }
+  .item .pill { justify-content: center; width: 22px; height: 20px; padding: 0; gap: 0; }
+  /* The whole pill has the icon's tooltip. */
+  .item .pill .codicon { width: 100%; line-height: 18px; text-align: center; }
+  .item .c-status { padding-left: 0; }
+  .head-row :is(.c-status, .c-priority) { padding-left: 4px; }
+  .as-parent { padding: 0 3px; }
+  .as-parent span { display: none; }
+  .item .as-parent .codicon { display: inline-block; }
   .c-type .word, .c-status .word, .c-priority .word, .item .waiting span {
     position: absolute;
     width: 1px;
@@ -298,5 +445,5 @@ body.vscode-high-contrast .card.drag-copy { border: 2px solid var(--vscode-contr
   .c-type .sort, .c-status .sort, .c-priority .sort { gap: 1px; }
   .item .branch { display: none; }
   /* Under this the list scrolls sideways. */
-  .grid { min-width: 680px; }
+  .grid { min-width: 700px; }
 }

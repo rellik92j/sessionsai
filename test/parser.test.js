@@ -237,6 +237,23 @@ test('renderMarkdown escapes HTML, highlights code, renders tables and lists', (
   assert.equal(escapeHtml(`"'&`), '&quot;&#39;&amp;');
 });
 
+test('a web address that ends a sentence in brackets is a link without its full stop', () => {
+  for (const kind of ['assistant', 'user']) {
+    const html = renderMarkdown('Done (see https://example.com/a.) [b](https://example.com/b)', kind);
+    assert.deepEqual([...html.matchAll(/href="([^"]*)"/g)].map((m) => m[1]), ['https://example.com/a', 'https://example.com/b']);
+  }
+});
+
+test('a long link definition that is never closed is drawn quickly (SA-651)', () => {
+  // markdown-it 15.0.2 took about 6 s for each of these at half this size, and four times as long per doubling.
+  const lines = 'x\n'.repeat(200_000);
+  const started = performance.now();
+  assert.ok(renderMarkdown(`[a]: /u "${lines}`).startsWith('<p>[a]: /u &quot;x'));
+  assert.ok(renderMarkdown(`[${lines}`).startsWith('<p>[x'));
+  const took = performance.now() - started;
+  assert.ok(took < 10_000, `took ${Math.round(took)} ms`);
+});
+
 test('file checkpoints: file-history-snapshot and file-history-delta records are skipped, and the session reads the same', () => {
   // Shaped like a log of a process started with file checkpointing on (docs/dev/rewind-and-checkpoints.md section 1):
   // a snapshot per prompt, a snapshot update, and a delta per file a turn touched, the last one stamped after the reply.

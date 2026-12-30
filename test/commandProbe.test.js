@@ -193,7 +193,8 @@ test('against the stand-in claude: the list comes back and no session log is wri
     assert.ok(list.commands.includes('e2e-skill') && list.commands.includes('compact'), JSON.stringify(list.commands));
     assert.equal(list.details['e2e-command'].argumentHint, '<name>');
     // The process has exited by itself once stdin closed.
-    const seen = () => fs.readFileSync(eventsFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).event);
+    // Without a line the stand-in has not ended yet: this is read while it writes (SA-638).
+    const seen = () => fs.readFileSync(eventsFile, 'utf8').split('\n').slice(0, -1).map((l) => JSON.parse(l).event);
     for (let i = 0; i < 100 && !seen().includes('commands-probe-exit'); i++) await new Promise((res) => setTimeout(res, 50));
     assert.deepEqual(seen(), ['commands-probe-start', 'commands-probe-initialize', 'commands-probe-exit']);
     // Nothing under the config folder: no projects folder, so no session log.

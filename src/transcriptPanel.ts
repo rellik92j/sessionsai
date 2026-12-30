@@ -1,4 +1,4 @@
-import { execFile, spawn, type SpawnOptions } from 'child_process';
+import { spawn, type SpawnOptions } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import { existsSync, readFileSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
@@ -50,6 +50,7 @@ import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
 import {
   REWIND_BOTH,
   REWIND_CODE,
+  REWIND_KEEP,
   REWIND_COMMAND_NOTICE,
   REWIND_ELSEWHERE_REASON,
   REWIND_STOP_FIRST,
@@ -145,12 +146,14 @@ import { renderStartHooks } from './loggedHooks';
 import { renderMarkdown, renderVaultMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { PermissionDiffs } from './permissionDiff';
+import { runGit } from './programs';
 import { diffFile } from './proposedEdit';
 import { type MenuView, showFrom } from './rowPickers';
 import { AutoOnlyState, autoOnlyHolds, imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readNestedRuns, readSubagentRuns, runParent } from './sessionStore';
 import { commandsFromInitialize, copilotSlashMenu, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
-import { COPILOT_SKILLS_MAX_BYTES, COPILOT_SKILLS_TIMEOUT_MS, CopilotSkillCatalog, skillsFromSkillsLoaded } from './copilotSkills';
+import { trustQuestion, TrustAnswer, TrustAnswers } from './copilotTrust';
+import { COPILOT_SKILLS_MAX_BYTES, COPILOT_SKILLS_TIMEOUT_MS, CopilotSkillCatalog } from './copilotSkills';
 import { skillFolders } from './skillFolders';
 import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts, SubagentProgress, SubagentProgressReader, type ModelEffort } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
@@ -180,8 +183,7 @@ import { spendLimit, SpendView, spendView } from './apiSpend';
 import { openTextDiff } from './textDiff';
 import { filePathOf } from './tools';
 import { AGENT_VAULT_SERVER, copilotAgentVaultStatus, copilotMcpConfigArgs, embedVersionLabel, mcpConfigArgs, VaultServerRecord, withEnv } from './vaultServer';
-import type { WorkerSettingsHandle } from './vaultWorkerFiles';
-import type { WorkerRepoSettings } from './workerRepoSettings';
+import type { WorkerRepoSettings, WorkerRepoSettingsHandle } from './workerRepoSettings';
 import { LatestHandoff, SessionChip, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
 import { OPEN_VAULT_ITEM_COMMAND as OPEN_VAULT_ITEM } from './vaultRowMenu';
 import { SESSION_VAULT_ITEM_COMMAND } from './sidebarView';
@@ -403,7 +405,7 @@ interface TranscriptTab {
    * start. Only the file's path goes on the command line, so the settings never reach the "Starting:" log line. The file is
    * held for the tab's life.
    */
-  workerSettings?: WorkerSettingsHandle;
+  workerSettings?: WorkerRepoSettingsHandle;
 }
 
 /** The most image ids one request from the page may name; the page asks for what has come into view. */
@@ -475,6 +477,9 @@ const LIVE_REDRAW_MS = 60;
 
 /** The button on a Chat here notification (chatNotify.ts) that brings its tab back. */
 const SHOW_CHAT_TAB = 'Show';
+
+/** The first button of the questions before a chat starts: a stray Space or Enter presses it, and no chat starts (SA-647). */
+const DONT_CHAT = "Don't Chat";
 
 /**
  * A new tab takes the keyboard when its first page loads only if that happens this soon after the page was set. The
@@ -1265,6 +1270,11 @@ export class TranscriptPanels {
     },
     (line) => logChat(line),
     e2eSkillsClock(),
+  );
+  /** SA-691: what the user answered about each folder Copilot CLI doesn't trust, for every Copilot CLI chat of this window. */
+  private readonly copilotTrust = new TrustAnswers(
+    (folder) => this.askCopilotTrust(folder),
+    (line) => logChat(line),
   );
   /** Where `copilot help config` runs (copilotModelsLaunch), worked out again at most once a minute. */
   private copilotModelsWhere?: { at: number; key?: string };
@@ -3490,9 +3500,17 @@ export class TranscriptPanels {
               // SA-339: the skills the turn loaded are the folder's `/` menu from now on.
               onSkillsLoaded: (data) => {
                 const folder = commandsFolder(tab.session);
-                const skills = folder ? skillsFromSkillsLoaded(data) : undefined;
-                if (folder && skills) {
-                  this.copilotSkills.set(folder, skills);
+                if (folder) {
+                  void this.copilotSkills.loaded(folder, data);
+                }
+              },
+              // SA-691: a tab closed meanwhile asks nothing, and its message runs as in a folder that is not trusted.
+              askTrust: (folder) => (tab.disposed ? Promise.resolve(undefined) : this.copilotTrust.ask(folder)),
+              onRemembered: (folder) => this.copilotTrust.remembered(folder),
+              onFolderTrust: (_folder, trusted, skillFolders) => {
+                const folder = commandsFolder(tab.session);
+                if (folder) {
+                  this.copilotSkills.setTrusted(folder, trusted, skillFolders);
                 }
               },
               launch: () => copilotLaunch(tab.session),
@@ -3531,6 +3549,8 @@ export class TranscriptPanels {
                 }
                 return [...(inline ? mcpConfigArgs(inline.json) : []), ...(tab.workerSettings?.args() ?? [])];
               },
+              // Whether Claude Code took them (SA-622).
+              onSettings: (response, file, running) => tab.workerSettings?.refused(response, file, running),
               onInit: (init) => {
                 if (!vaultStart || !init.agentVault) {
                   return;
@@ -3685,7 +3705,7 @@ export class TranscriptPanels {
    * no file checkpoint: the dry run and Code Only go to the prompt that started the turn (its `uuid` and `text`), and the
    * conversation to the message (SA-418). With no such prompt there is no dry run, and only Conversation Only. With
    * background shells started in the turns the rewind cuts, Stop Them and Rewind (SA-421) stops them first, then rewinds
-   * as the first button does; if the rewind still can't go, the chat says so and the conversation stays as it was.
+   * as the second button does; if the rewind still can't go, the chat says so and the conversation stays as it was.
    */
   private async chatRewind(tab: TranscriptTab, uuid: string, seen: string | undefined, prompt: string, imageIds: unknown, midTurn?: { uuid: string | undefined; text: string }): Promise<void> {
     const state = this.rewindState(tab);
@@ -3750,14 +3770,14 @@ export class TranscriptPanels {
       const ask = rewindConfirm(prompt, dry, tab.session.cwd, background, midTurn && { start: midTurn.uuid ? midTurn.text : undefined });
       e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'confirm', buttons: ask.buttons, files: dry?.filesChanged.length ?? 0, canRewind: dry?.canRewind ?? false, midTurn: !!midTurn, background });
       const asked = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ...ask.buttons);
-      if (!asked || tab.disposed) {
+      if (!asked || asked === REWIND_KEEP || tab.disposed) {
         return;
       }
       let pick = asked;
       let stopped: number | undefined;
       if (asked === REWIND_STOP_FIRST && ask.stopThen) {
         // Stop Them and Rewind (SA-421): the shells from the cut turns are stopped as each one's own Stop does, then the
-        // rewind goes as the first button's, once Claude Code has finished any turn of its own the stops started.
+        // rewind goes as the first rewind button's, once Claude Code has finished any turn of its own the stops started.
         stopped = await this.stopForRewind(tab, chat, cutShells);
         if (tab.disposed) {
           return;
@@ -3918,6 +3938,7 @@ export class TranscriptPanels {
         const choice = await vscode.window.showWarningMessage(
           liveWarning(session.title, elsewhere[0], tasksOf(await readRunningTasks(log, session.filePath, session.id), elsewhere[0], this.holders(session)), 'Chatting here as well'),
           { modal: true },
+          DONT_CHAT,
           'Chat Anyway',
         );
         return { ok: choice === 'Chat Anyway', why: 'live-elsewhere' };
@@ -3930,6 +3951,7 @@ export class TranscriptPanels {
       const choice = await vscode.window.showWarningMessage(
         `This session's log was written ${Math.max(1, Math.round((Date.now() - mtime) / 1000))}s ago, so it may be open somewhere else (${isClaude(session) ? 'a terminal or the Claude Code chat' : 'a terminal'}). Two ${tool} processes on one session fork its log.`,
         { modal: true },
+        DONT_CHAT,
         'Chat Anyway',
       );
       return { ok: choice === 'Chat Anyway', why: 'recent-write' };
@@ -4132,31 +4154,39 @@ export class TranscriptPanels {
     if (wanted.size && !tab.disposed) {
       const stamp = this.defaultsStamp();
       for (const model of wanted) {
-        if (this.defaultsProber.busy(model)) {
-          continue;
-        }
-        const tierText = (): string => {
-          const tier = this.managedTier();
-          return tier === undefined ? '(the files)' : JSON.stringify(tier);
-        };
-        const managedBefore = model === undefined ? tierText() : undefined;
-        void this.defaultsProber.probe(model, stamp)?.then((r) => {
-          if (r.ok) {
-            // SA-192: Claude Code said which managed settings it applies, and that changed what the tabs read.
-            const managedMoved = managedBefore !== undefined && tierText() !== managedBefore;
-            for (const t of this.tabs()) {
-              if (!t.disposed && !t.run && isClaude(t.session)) {
-                if (managedMoved) {
-                  this.rereadDefaults(t, true);
-                }
-                this.postChatState(t);
-              }
-            }
-          }
-        });
+        void this.probeDefaults(model, stamp);
       }
     }
     return shownDefaults(tab, (model) => this.defaultsProber.answer(model));
+  }
+
+  /**
+   * Asks Claude Code what it applies for `model`, when that is worth asking (DefaultsProber.probe), and draws every tab again
+   * once it answers: a tab drawn meanwhile starts no question of its own. With one under way, only waits for it.
+   */
+  private async probeDefaults(model: string | undefined, stamp: string): Promise<void> {
+    if (this.defaultsProber.busy(model)) {
+      await this.defaultsProber.probe(model, stamp);
+      return;
+    }
+    const tierText = (): string => {
+      const tier = this.managedTier();
+      return tier === undefined ? '(the files)' : JSON.stringify(tier);
+    };
+    const managedBefore = model === undefined ? tierText() : undefined;
+    const r = await this.defaultsProber.probe(model, stamp);
+    if (r?.ok) {
+      // SA-192: Claude Code said which managed settings it applies, and that changed what the tabs read.
+      const managedMoved = managedBefore !== undefined && tierText() !== managedBefore;
+      for (const t of this.tabs()) {
+        if (!t.disposed && !t.run && isClaude(t.session)) {
+          if (managedMoved) {
+            this.rereadDefaults(t, true);
+          }
+          this.postChatState(t);
+        }
+      }
+    }
   }
 
   /**
@@ -4167,6 +4197,13 @@ export class TranscriptPanels {
    */
   managedTier(): ManagedSettings | null | undefined {
     return this.defaultsProber.managed(undefined, this.defaultsStamp());
+  }
+
+  /** Asks Claude Code for managedTier, unless a fresh answer is there (SA-610). Resolves to whether there is one. */
+  async askManagedTier(): Promise<boolean> {
+    const stamp = this.defaultsStamp();
+    await this.probeDefaults(undefined, stamp);
+    return this.defaultsProber.managed(undefined, stamp, true) !== undefined;
   }
 
   /**
@@ -4199,6 +4236,15 @@ export class TranscriptPanels {
     }
     const key = this.copilotModelsWhere.key;
     return key ? this.copilotModels.get(key) : { state: 'failed', models: [] };
+  }
+
+  /** The dialog about a folder Copilot CLI doesn't trust (SA-691). Undefined when it is closed with Cancel or Escape. */
+  private async askCopilotTrust(folder: string): Promise<TrustAnswer | undefined> {
+    const ask = trustQuestion(folder);
+    const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ...ask.buttons.map((b) => b.label));
+    const answer = ask.buttons.find((b) => b.label === pick)?.answer;
+    e2eRecord({ event: 'copilot-trust-answer', answer: answer ?? null });
+    return answer;
   }
 
   /**
@@ -4585,7 +4631,7 @@ export class TranscriptPanels {
       return;
     }
     const ask = stopConfirm(name);
-    const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ask.button);
+    const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ask.keep, ask.button);
     e2eRecord({ event: 'subagent-stop-confirm', session: session.id, agentId, stop: pick === ask.button });
     if (pick !== ask.button || this.stopping.has(key)) {
       return;
@@ -4639,7 +4685,7 @@ export class TranscriptPanels {
       return;
     }
     const ask = shellStopConfirm(name, shell?.command);
-    const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ask.button);
+    const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ask.keep, ask.button);
     e2eRecord({ event: 'shell-stop-confirm', session: session.id, taskId, stop: pick === ask.button });
     if (pick !== ask.button || this.shellStopping.has(key)) {
       return;
@@ -5831,7 +5877,7 @@ function resolveQuietCommits(session: SessionInfo, insights: SessionInsights): P
   // --no-show-signature: log.showSignature would add "gpg: ..." lines and a signature check per commit.
   const args = ['log', '--all', '--no-show-signature', `--since=${since}`, `--until=${until}`, '--format=%H%x1f%s'];
   return new Promise((resolve) => {
-    execFile('git', args, { cwd, timeout: 5000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+    runGit(args, { cwd, localOnly: true, timeout: 5000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
       if (!err) {
         const wanted = new Set(insights.unresolvedCommits);
         const known = new Set(insights.commits.map((c) => c.hash));
@@ -5854,7 +5900,7 @@ const GIT_SCHEME = 'sessionsai-git';
 
 function git(args: string[], cwd: string): Promise<string | undefined> {
   return new Promise((resolve) => {
-    execFile('git', args, { cwd, timeout: 10_000, maxBuffer: 50 * 1024 * 1024 }, (err, stdout) => resolve(err ? undefined : stdout));
+    runGit(args, { cwd, timeout: 10_000, maxBuffer: 50 * 1024 * 1024 }, (err, stdout) => resolve(err ? undefined : stdout));
   });
 }
 
@@ -6181,7 +6227,7 @@ async function gitForCommit(session: SessionInfo, hash: string, args: string[], 
     return undefined;
   }
   return new Promise((resolve) => {
-    execFile('git', args, { cwd, timeout, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
+    runGit(args, { cwd, timeout, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
         vscode.window.showInformationMessage(`Could not show commit ${hash} in ${cwd}: ${(stderr || err.message).trim()}`);
         resolve(undefined);

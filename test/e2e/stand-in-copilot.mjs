@@ -127,15 +127,29 @@ const SKILLS = [
   { name: 'e2e-copilot-builtin', source: 'builtin', description: "One of Copilot CLI's own.", frontmatter: '' },
 ];
 
-/** The SKILLS as `skill list --json` lists them, each SKILL.md written first under COPILOT_HOME. */
+/**
+ * A session.skills_loaded record's `skills`, as Copilot CLI 1.0.123 writes them. The built-in one and the one hidden from
+ * the user say userInvocable false; the model-only flag is in the SKILL.md alone.
+ */
+const loadedSkills = (entries) =>
+  entries.map((s) => ({
+    name: s.name,
+    commandName: s.name,
+    description: s.description,
+    source: s.source,
+    userInvocable: s.source !== 'builtin' && !SKILLS.find((k) => k.name === s.name)?.frontmatter.startsWith('user-invocable: false'),
+    enabled: s.enabled,
+    path: s.path,
+  }));
+
+/** The SKILLS as `skill list --json` lists them, each SKILL.md written first: the user's own in COPILOT_HOME/skills. */
 function skillEntries() {
-  const root = path.join(process.env.COPILOT_HOME ?? '', 'e2e-skills');
   // A skill added while a tab stays open (SA-404): present once a scenario writes the marker file.
   const late = existsSync(path.join(process.env.COPILOT_HOME ?? '', 'e2e-skills-late'))
     ? [{ name: 'e2e-copilot-late', source: 'project', description: 'Added while the tab stayed open.', frontmatter: '' }]
     : [];
   return [...SKILLS, ...late].map((s) => {
-    const dir = path.join(root, s.name);
+    const dir = path.join(process.env.COPILOT_HOME ?? '', s.source.startsWith('personal') ? 'skills' : 'e2e-skills', s.name);
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${s.name}\ndescription: ${s.description}\n${s.frontmatter}---\nSay hello.\n`);
     return { name: s.name, description: s.description, source: s.source, path: dir, enabled: s.enabled ?? true };
@@ -394,23 +408,8 @@ process.stdin.on('end', async () => {
   const interactionId = randomUUID();
   opening();
   mcpStatus(emit);
-  // As Copilot CLI 1.0.123 does on stdout only (SA-339): the skills loaded for the folder. The built-in one and the one
-  // hidden from the user say userInvocable false; the model-only flag is in the SKILL.md alone.
-  emit(
-    'session.skills_loaded',
-    {
-      skills: skillEntries().map((s, i) => ({
-        name: s.name,
-        commandName: s.name,
-        description: s.description,
-        source: s.source,
-        userInvocable: s.source !== 'builtin' && !SKILLS[i]?.frontmatter.startsWith('user-invocable: false'),
-        enabled: s.enabled,
-        path: s.path,
-      })),
-    },
-    { ephemeral: true },
-  );
+  // As Copilot CLI 1.0.123 does on stdout only (SA-339): the skills loaded for the folder.
+  emit('session.skills_loaded', { skills: loadedSkills(skillEntries()) }, { ephemeral: true });
   const messageId = randomUUID();
   emit('user.message', { content: input, transformedContent: input, messageId, delivery: 'idle', interactionId, turnId: '0' });
   emit('assistant.turn_start', { turnId: '0', interactionId, agentMode: 'interactive' });
@@ -435,14 +434,19 @@ process.stdin.on('end', async () => {
  * drives it. JSON-RPC with Content-Length framing on stdin and stdout. It answers `connect` with protocol version 4, or
  * the number in COPILOT_HOME/e2e-runtime-protocol.txt (a scenario writes it to make the chat fall back to a process per
  * message); `session.resume`, `session.create`, `session.model.switchTo`, `session.send`, `session.abort`,
- * `session.detach`, `runtime.shutdown`, and the chat's permission answers. Records go out as `session.event`
+ * `session.detach`, `runtime.shutdown`, the chat's permission answers, `session.options.update`, `user.settings.get` (no
+ * settings), and the folder's trust: `isTrusted` says yes unless COPILOT_HOME/e2e-folder-untrusted.txt exists,
+ * `addSessionTrusted` trusts it for this process, and `addTrusted` for good, in COPILOT_HOME/e2e-trusted-folders.txt.
+ * A session has the skills its options give it, as 1.0.123's has: every one with `enableConfigDiscovery`, else the built-in
+ * ones and, with `skills.directories`, the user's own, as `custom`. Records go out as `session.event`
  * notifications and to the session's events.jsonl, as in prompt mode, with the same scripts ("hold", "edit") and
  * the ones that ask ("change notes", "run a command").
  *
  * Notes: `runtime-start` (once per process), then per message `start` with `runtime: true` and `args` written as the
  * per-message flags the turn's requests amount to (`--resume=<id>` when the turn resumed the session, `--model=` and
  * `--reasoning-effort=` when it set them), so the scenarios read both modes alike, and `model`, the model the turn runs
- * on; `turn-start`, `tool` (allowed: the
+ * on, and `options`, the options below the session has by then; `skill` for each skill the message names (`loaded`: whether
+ * the session has it), `folder-trusted` (`how`, `path`) for the two calls above; `turn-start`, `tool` (allowed: the
  * chat's answer to the write's permission request), `turn-end` for a turn that ran to its end, `aborted` for one
  * session.abort ended, `model-refused`, and `exit` when the runtime is shut down. A killed runtime notes nothing more.
  */
@@ -461,6 +465,17 @@ async function runtimeMain() {
   let pending = [];
   /** The model the session is on, as this process set it. */
   let current;
+  /** The options that follow the folder's trust, as the session was opened with them and updated since. */
+  let options = {};
+  const setOptions = (p) => {
+    options.enableConfigDiscovery = p.enableConfigDiscovery ?? options.enableConfigDiscovery ?? false;
+    for (const group of ['hooks', 'tools', 'skills', 'agents']) options[group] = { ...options[group], ...p[group] };
+  };
+  const sessionSkills = () =>
+    skillEntries().flatMap((s) => (options.enableConfigDiscovery || s.source === 'builtin' ? [s] : options.skills?.directories?.length && s.source !== 'project' ? [{ ...s, source: 'custom' }] : []));
+  let sessionTrusted = false;
+  const trustedList = path.join(home, 'e2e-trusted-folders.txt');
+  const listed = () => (existsSync(trustedList) ? readFileSync(trustedList, 'utf8').split('\n') : []);
   let aborted = false;
   let turn = null;
   const answers = new Map();
@@ -580,7 +595,7 @@ async function runtimeMain() {
   async function runTurn(prompt) {
     const model = current?.model ?? modelOfLog();
     const flags = [...pending.filter((a) => a.startsWith('--resume=')), '--output-format', 'json', '--stream', 'on', ...pending.filter((a) => !a.startsWith('--resume='))];
-    note('start', { args: flags, runtime: true, model, session: sid, ...mcpNote, ...(pending.newSession ? { newSession: true } : {}) });
+    note('start', { args: flags, runtime: true, model, options, session: sid, ...mcpNote, ...(pending.newSession ? { newSession: true } : {}) });
     pending = [];
     if (!mcpStarted) {
       mcpStarted = true;
@@ -605,21 +620,11 @@ async function runtimeMain() {
     }
     note('turn-start', { text: prompt, session: sid });
     const interactionId = randomUUID();
-    event(
-      'session.skills_loaded',
-      {
-        skills: skillEntries().map((s, i) => ({
-          name: s.name,
-          commandName: s.name,
-          description: s.description,
-          source: s.source,
-          userInvocable: s.source !== 'builtin' && !SKILLS[i].frontmatter.startsWith('user-invocable: false'),
-          enabled: s.enabled,
-          path: s.path,
-        })),
-      },
-      { ephemeral: true },
-    );
+    const skills = sessionSkills();
+    event('session.skills_loaded', { skills: loadedSkills(skills) }, { ephemeral: true });
+    for (const [, name] of prompt.matchAll(/(?:^|\s)\/(e2e-[\w-]+)/g)) {
+      note('skill', { name, loaded: skills.some((s) => s.name === name && s.enabled), session: sid });
+    }
     event('user.message', { content: prompt, transformedContent: prompt, messageId: randomUUID(), delivery: 'idle', interactionId, turnId: '0' });
     event('assistant.turn_start', { turnId: '0', interactionId, agentMode: 'interactive' });
     if (/\bedit\b/i.test(prompt)) {
@@ -708,6 +713,8 @@ async function runtimeMain() {
         file = path.join(home, 'session-state', sid, 'events.jsonl');
         const before = modelOfLog();
         current = { model: before };
+        options = {};
+        setOptions(p);
         pending = [`--resume=${sid}`];
         holdSession();
         event('session.resume', { resumeTime: new Date().toISOString(), selectedModel: before, context: { cwd: process.cwd() }, alreadyInUse: false });
@@ -721,6 +728,8 @@ async function runtimeMain() {
         current = { model: p.model || DEFAULT_MODEL };
         pending = [...(p.model ? [`--model=${p.model}`] : []), ...(p.inference?.reasoningEffort ? [`--reasoning-effort=${p.inference.reasoningEffort}`] : [])];
         pending.newSession = true;
+        options = {};
+        setOptions(p);
         holdSession();
         event('session.start', { sessionId: sid, version: 1, producer: 'copilot-agent', copilotVersion: '0.0.0-stand-in', startTime: new Date().toISOString(), selectedModel: current.model, context: { cwd: process.cwd() } });
         return reply({ sessionId: sid });
@@ -755,6 +764,21 @@ async function runtimeMain() {
         resolve?.({ ...p.result, requestId: p.requestId });
         return reply({ success: !!resolve });
       }
+      case 'session.permissions.folderTrust.isTrusted':
+        return reply({ trusted: sessionTrusted || !existsSync(path.join(home, 'e2e-folder-untrusted.txt')) || listed().includes(p.path) });
+      case 'session.permissions.folderTrust.addSessionTrusted':
+        sessionTrusted = true;
+        note('folder-trusted', { how: 'session', path: p.path, session: sid });
+        return reply({ success: true });
+      case 'session.permissions.folderTrust.addTrusted':
+        appendFileSync(trustedList, `${p.path}\n`);
+        note('folder-trusted', { how: 'remember', path: p.path, session: sid });
+        return reply({ success: true });
+      case 'user.settings.get':
+        return reply({ settings: {} });
+      case 'session.options.update':
+        setOptions(p);
+        return reply({ success: true });
       case 'session.detach':
         if (file) {
           event('session.shutdown', { shutdownType: 'routine' });
