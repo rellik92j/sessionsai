@@ -37,7 +37,9 @@ function question(file, args, { cwd = process.cwd(), env = process.env, ...rest 
     .filter(([name]) => /^(GIT_.*|PATH)$/.test(name))
     .sort(([a], [b]) => (a < b ? -1 : 1));
   // One of these names a repository, wherever the vault is.
-  if (mayBeInRepo(cwd) || vars.some(([name]) => REPO_VARS.includes(name))) return undefined;
+  if (asked !== '--version' && (mayBeInRepo(cwd) || vars.some(([name]) => REPO_VARS.includes(name)))) return undefined;
+  // From a folder that is gone nothing starts.
+  if (!fs.existsSync(cwd)) return undefined;
   return JSON.stringify([file, asked, vars, rest]);
 }
 

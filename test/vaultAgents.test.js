@@ -8,6 +8,7 @@ const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const Module = require('module');
+require('./helpers/gitAnswers');
 const { connect } = require('./helpers/mcpClient');
 const { listAgents, parseAgentFrontmatter } = require('../out/agents');
 const { AGENT_TEMPLATES_PATH, baseProblem, checkRepo, fillIn, repoDefaults, repoState, ROLES, roleTexts, writeRoles } = require('../out/vaultAgents');
@@ -16,7 +17,7 @@ const { agentVaultEntry, SERVER_MAIN_PATH } = require('../out/vaultServer');
 const { defaultAgent } = require('../out/vaultWorker');
 
 const EXT = path.join(__dirname, '..');
-const { VaultService } = require('../vendor/vault/host.cjs');
+const { BriefVaultService } = require('./helpers/briefVault');
 const TEMPLATES = Object.fromEntries(ROLES.map((r) => [r, fs.readFileSync(path.join(EXT, AGENT_TEMPLATES_PATH, `${r}.md`), 'utf8').replace(/\r\n/g, '\n')]));
 const BLANKS = { key: 'APP', base: 'main', tests: 'npm test' };
 
@@ -44,12 +45,20 @@ function put(dir, files) {
 const git = (dir, ...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 /** A repo whose one commit has `files`. */
 function repoWith(files = { 'app.js': 'v1' }) {
-  const dir = folder(files);
-  git(dir, 'init', '-q');
-  git(dir, 'add', '-A');
-  git(dir, 'commit', '-qm', 'first');
+  const same = JSON.stringify(files);
+  if (!repos.has(same)) {
+    const dir = folder(files);
+    git(dir, 'init', '-q');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-qm', 'first');
+    repos.set(same, dir);
+  }
+  const dir = folder();
+  fs.cpSync(repos.get(same), dir, { recursive: true });
   return dir;
 }
+/** The repos made so far by their files, never handed out themselves: a copy of one starts no Git. */
+const repos = new Map();
 /** Every file and folder under `dir`, Git's own left out, with its text: equal only when nothing was added, changed or removed. */
 const everything = (dir) =>
   fs
@@ -66,7 +75,7 @@ const probe = {
 /** An agent vault with `projects` ({ KEY: name }); the ones named in `archived` are out of use. */
 async function makeVault(projects = { APP: 'App' }, { archived = [], protocol = true } = {}) {
   const root = folder(protocol ? { 'PROTOCOL.md': '# Synthetic protocol\n' } : {});
-  const svc = new VaultService({ log: () => undefined });
+  const svc = new BriefVaultService({ log: () => undefined });
   try {
     await svc.init(root);
     for (const [key, name] of Object.entries(projects)) await svc.createProject({ key, name });
