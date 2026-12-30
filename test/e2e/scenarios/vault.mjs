@@ -4765,6 +4765,7 @@ function sessionLinkScenarios() {
             }),
           );
           assert(lefts[0] > 0 && lefts[2] === lefts[0] && lefts[1] > lefts[0] + 5, `the HANDOFF's lines do not start at the left edge: ${JSON.stringify(lefts)}`);
+          await frame.click('#side-close'); // In a narrow tab it lies over the chip.
           await frame.click('.hero .chips .chip.vault');
           await itemPanel(ctx, LINKED.row);
         });
