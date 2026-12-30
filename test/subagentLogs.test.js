@@ -8,6 +8,7 @@ const path = require('path');
 const { parseSession, parseSubagentRun, readSubagentLog } = require('../out/sessionParser');
 const { findSubagentRun, readNestedRuns, readSubagentRuns, SessionStore } = require('../out/sessionStore');
 const { SubagentLogs } = require('../out/subagentLogs');
+const { evaluate, fieldsMatch, parseQuery } = require('../out/query');
 const { UsageCollector } = require('../out/usage');
 const live = require('../out/liveSessions');
 
@@ -404,5 +405,168 @@ test('a log is read the same with a stop row last or before a reply, spaces in i
     says('a1', 'msg_1', 'two.', 6),
   ];
   assert.deepEqual(run(late), { agentId: 'a1', sessionId: ID, prompt: 'The prompt.', reply: 'One, \n\ntwo.', timestamp: at(6) });
-  assert.deepEqual(readSubagentLog(Buffer.alloc(0)), { stoppedRow: false, requests: [], vault: [] });
+  assert.deepEqual(readSubagentLog(Buffer.alloc(0)), { stoppedRow: false, requests: [], vault: [], changed: [], commits: 0 });
+});
+
+// ---------- files changed and commits made (SA-772) ----------
+
+const WORK_ID = '3c3c3c3c-1111-4222-8333-944455556666';
+const FILE = 'C:\\repo\\src\\auth.ts';
+const edit = (id, file = FILE, name = 'Edit') => ({ type: 'tool_use', id, name, input: { file_path: file, old_string: 'a', new_string: 'b' } });
+const bash = (id, command) => ({ type: 'tool_use', id, name: 'Bash', input: { command } });
+const failed = { is_error: true };
+/** What the reader keeps of the files changed and commits made in a subagent's log of these records. */
+const workOf = (...records) => {
+  const { changed, commits } = readSubagentLog(Buffer.from(jsonl([prompt('a1', 'Do it.'), ...records])));
+  return { changed, commits };
+};
+/** The session with these subagent logs. */
+const sessionOf = (logs, main = MAIN) => parseSession(jsonl(main), 'x.jsonl', 'C--repo', ID, logs.map(jsonl));
+
+test('a session whose only edit and commit are a subagent\'s is found by file:, has: and the file\'s name', async () => {
+  const [s] = await new SessionStore(path.join(__dirname, 'fixtures', 'claude-subagent-work')).load();
+  assert.equal(s.id, WORK_ID);
+  const file = 'C:\\repo\\.claude\\worktrees\\agent-a7777777777777777\\src\\auth.ts';
+  assert.deepEqual(s.changedFiles, [file]);
+  assert.equal(s.commitCount, 1);
+  const finds = (text) => {
+    const q = parseQuery(text);
+    return fieldsMatch(q, s) && evaluate(q, [s.searchText]);
+  };
+  // The worktree is gone, and the file is found from the same one in the project.
+  for (const query of ['file:auth.ts', 'file:src/auth.ts', 'has:edits', 'has:commits', 'auth.ts', '"auth.ts"']) {
+    assert.equal(finds(query), true, query);
+    assert.equal(finds(`-${query}`), false, `-${query}`);
+  }
+  // One it only read is not one it changed.
+  assert.equal(finds('file:session.ts'), false);
+  assert.equal(finds('session.ts'), false);
+
+  // Without the subagent's log, the session has neither.
+  const main = fs.readFileSync(s.filePath, 'utf8');
+  const alone = parseSession(main, s.filePath, s.projectDir, s.id);
+  assert.deepEqual([alone.changedFiles, alone.commitCount], [[], 0]);
+  assert.equal(s.searchText.split('\n').filter((l) => l !== file).join('\n'), `${alone.searchText}\nThe sign-in works again.`);
+});
+
+test('a subagent\'s file counts unless its edits all failed or were refused', () => {
+  const ok = (id, s) => result('a1', id, 'The file has been updated.', s);
+  const changed = (...records) => workOf(...records).changed;
+  assert.deepEqual(changed(says('a1', 'm1', [edit('t1')], 1), ok('t1', 2)), [FILE]);
+  assert.deepEqual(changed(says('a1', 'm1', [edit('t1')], 1), result('a1', 't1', 'String to replace not found in file.', 2, failed)), []);
+  assert.deepEqual(changed(says('a1', 'm1', [edit('t1')], 1), result('a1', 't1', "The user doesn't want to proceed with this tool use.", 2, failed)), []);
+  assert.deepEqual(changed(says('a1', 'm1', [edit('t1')], 1), result('a1', 't1', 'no', 2, failed), says('a1', 'm2', [edit('t2')], 3), ok('t2', 4)), [FILE]);
+  assert.deepEqual(changed(says('a1', 'm1', [edit('t1')], 1), ok('t1', 2), says('a1', 'm2', [edit('t2')], 3), result('a1', 't2', 'no', 4, failed)), [FILE]);
+  assert.deepEqual(changed(says('a1', 'm1', [edit('t1')], 1)), [FILE], 'no result yet');
+  assert.deepEqual(changed(says('a1', 'm1', [edit(undefined)], 1)), [FILE], 'a call without an id never gets one');
+
+  // The other tools that change a file, and some that don't.
+  const notebook = { type: 'tool_use', id: 't3', name: 'NotebookEdit', input: { notebook_path: 'C:\\repo\\n.ipynb', new_source: 'x' } };
+  assert.deepEqual(changed(says('a1', 'm1', [edit('t1', 'C:\\repo\\w.ts', 'Write'), edit('t2', 'C:\\repo\\m.ts', 'MultiEdit'), notebook, edit('t4', 'C:\\repo\\r.ts', 'Read')], 1)), [
+    'C:\\repo\\w.ts',
+    'C:\\repo\\m.ts',
+    'C:\\repo\\n.ipynb',
+  ]);
+  // An input that is missing, no object or names no file.
+  const odd = [undefined, null, 'text', 7, [], {}, { file_path: 5 }, { file_path: '  ' }].map((input, i) => ({ type: 'tool_use', id: `t${i}`, name: 'Edit', input }));
+  assert.deepEqual(workOf(says('a1', 'm1', [...odd, { type: 'tool_use', id: 'n1', input: {} }, null, 'x'], 1)), { changed: [], commits: 0 });
+});
+
+test('a subagent\'s commit counts once its result came without an error', () => {
+  const commit = (id) => bash(id, 'git add -A && git commit -m "x"');
+  const commits = (...records) => workOf(...records).commits;
+  assert.equal(commits(says('a1', 'm1', [commit('t1')], 1), result('a1', 't1', '[b 1a2b3c4] x', 2)), 1);
+  assert.equal(commits(says('a1', 'm1', [commit('t1')], 1), result('a1', 't1', 'nothing to commit', 2, failed)), 0);
+  assert.equal(commits(says('a1', 'm1', [commit('t1')], 1)), 0, 'no result yet');
+  assert.equal(commits(says('a1', 'm1', [commit(undefined)], 1), result('a1', undefined, 'ok', 2)), 0, 'no id to have a result by');
+  assert.equal(commits(says('a1', 'm1', [commit('t1')], 1), result('a1', 't1', 'ok', 2), says('a1', 'm2', [{ ...commit('t2'), name: 'PowerShell' }], 3), result('a1', 't2', 'ok', 4)), 2);
+  assert.equal(commits(says('a1', 'm1', [bash('t1', 'git log'), { ...commit('t2'), name: 'Grep' }, bash('t3', undefined)], 1), result('a1', 't1', 'ok', 2), result('a1', 't2', 'ok', 3), result('a1', 't3', 'ok', 4)), 0);
+  // Two results in one line, one of them failed.
+  const both = { ...result('a1', 't1', 'ok', 2), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'no', ...failed }, { type: 'tool_result', tool_use_id: 't2', content: 'ok' }] } };
+  assert.equal(commits(says('a1', 'm1', [commit('t1'), commit('t2')], 1), both), 1);
+});
+
+test('a result is found by its call\'s id: not one quoted in text, with spaces in the JSON, and for a call logged again', () => {
+  // Text that quotes a result of the waiting call, before the call's own.
+  const quoted = JSON.stringify({ type: 'tool_result', tool_use_id: 't1', content: 'ok' });
+  assert.deepEqual(workOf(says('a1', 'm1', [edit('t1')], 1), result('a1', 'other', quoted, 2), result('a1', 't1', 'no', 3, failed)), { changed: [], commits: 0 });
+  // A record of another kind that holds one, as a copy of a request does: it is not the result.
+  const copy = { ...base('a1'), type: 'api-request-blob', body: { messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'x', is_error: true }] }] } };
+  assert.deepEqual(workOf(says('a1', 'm1', [edit('t1')], 1), copy).changed, [FILE]);
+  assert.deepEqual(workOf(says('a1', 'm1', [edit('t1')], 1), copy, result('a1', 't1', 'no', 3, failed)).changed, []);
+
+  // Spaces and tabs around the colon.
+  const spaced = JSON.stringify(result('a1', 't1', 'no', 2, failed)).replace('"tool_use_id":', '"tool_use_id" \t: ');
+  assert.match(spaced, /"tool_use_id" \t: "t1"/);
+  assert.deepEqual(workOf(says('a1', 'm1', [edit('t1')], 1), spaced).changed, []);
+  // A line cut short in the id, and one whose id is no text.
+  assert.deepEqual(workOf(says('a1', 'm1', [edit('t1')], 1), result('a1', 7, 'x', 2), '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1').changed, [FILE]);
+
+  // The call again under its id: failed and then gone through, the other way round, and with one result for both.
+  const call = (s) => says('a1', `m${s}`, [edit('t1')], s);
+  assert.deepEqual(workOf(call(1), result('a1', 't1', 'no', 2, failed), call(3), result('a1', 't1', 'ok', 4)).changed, [FILE]);
+  assert.deepEqual(workOf(call(1), result('a1', 't1', 'ok', 2), call(3), result('a1', 't1', 'no', 4, failed)).changed, [FILE]);
+  assert.deepEqual(workOf(call(1), call(2), result('a1', 't1', 'no', 3, failed)).changed, []);
+});
+
+test('edits, commits and vault calls wait together, and each gets its own result', () => {
+  const calls = [edit('t1', 'C:\\repo\\one.ts'), claim('t2', 'SA-1', 'w@one'), bash('t3', 'git commit -am x'), edit('t4', 'C:\\repo\\two.ts'), claim('t5', 'SA-2', 'w@one'), bash('t6', 'git commit -am y')];
+  const log = [
+    prompt('a1', 'Do it.'),
+    says('a1', 'm1', calls, 1),
+    result('a1', 't6', 'ok', 2),
+    result('a1', 't5', 'held', 3, failed),
+    result('a1', 't4', 'no', 4, failed),
+    result('a1', 't3', 'no', 5, failed),
+    result('a1', 't2', 'ok', 6),
+    result('a1', 't1', 'ok', 7),
+  ];
+  const s = sessionOf([log]);
+  assert.deepEqual(s.changedFiles, ['C:\\repo\\one.ts']);
+  assert.equal(s.commitCount, 1);
+  assert.deepEqual(s.vaultWork.map((v) => v.key), ['SA-1']);
+});
+
+test('what subagents changed adds up: the main log\'s, a file two runs changed, a nested run\'s, not another session\'s', () => {
+  const mainEdit = { ...says('x', 'msg_edit', [edit('m1', 'C:\\repo\\main.ts'), bash('m2', 'git commit -am x')], 2), isSidechain: false, agentId: undefined, uuid: 'm3' };
+  const mainResult = { ...result('x', 'm2', 'ok', 3), isSidechain: false, agentId: undefined, uuid: 'm4' };
+  const run = (agentId, file) => [prompt(agentId, 'Do it.'), says(agentId, `msg_${agentId}`, [edit('t1', file), bash('t2', 'git commit -am x')], 1), result(agentId, 't1', 'ok', 2), result(agentId, 't2', 'ok', 3)];
+  const other = run('a4', 'C:\\repo\\other.ts').map((r) => ({ ...r, sessionId: 'other' }));
+  // a3 was started by a1: its log is beside the others, and the main log never names it.
+  const s = sessionOf([run('a1', FILE), run('a2', FILE), run('a3', 'C:\\repo\\nested.ts'), other], [...MAIN, mainEdit, mainResult]);
+  assert.deepEqual(s.changedFiles, ['C:\\repo\\main.ts', FILE, 'C:\\repo\\nested.ts']);
+  assert.equal(s.commitCount, 4);
+  assert.match(s.searchText, /nested\.ts/);
+  assert.doesNotMatch(s.searchText, /other\.ts/);
+});
+
+test('files a subagent changed in a rewound turn still count, and leave the search text with its reply', () => {
+  const mainLine = (type, uuid, parentUuid, content, more = {}) => ({ sessionId: ID, isSidechain: false, type, uuid, parentUuid, timestamp: at(1), message: { role: type, content, ...(type === 'assistant' ? { id: `msg_${uuid}`, model: 'claude-opus-4-1', usage: usage(1) } : {}) }, ...more });
+  const main = [
+    mainLine('user', 'u1', null, 'First.'),
+    mainLine('assistant', 'r1', 'u1', [{ type: 'text', text: 'Yes.' }]),
+    mainLine('user', 'u2', 'r1', 'Have it done.'),
+    mainLine('assistant', 'r2', 'u2', [{ type: 'tool_use', id: 'toolu_a', name: 'Agent', input: { prompt: 'Do it.' } }]),
+    mainLine('user', 'u3', 'r2', [{ type: 'tool_result', tool_use_id: 'toolu_a', content: 'Mended.' }], { toolUseResult: { agentId: 'a1' } }),
+  ];
+  const run = [prompt('a1', 'Do it.'), says('a1', 'm1', [edit('t1')], 1), result('a1', 't1', 'ok', 2), says('a1', 'm2', 'Mended.', 3)];
+  const before = sessionOf([run], main);
+  assert.match(before.searchText, /Mended\.\nC:\\repo\\src\\auth\.ts$/);
+  const after = sessionOf([run], [...main, { type: 'last-prompt', rewound: true, cutUuid: 'u2', leafUuid: 'r1', sessionId: ID }]);
+  assert.doesNotMatch(after.searchText, /Mended|auth\.ts/);
+  assert.deepEqual(after.changedFiles, [FILE]);
+});
+
+test('calls that never got a result do not slow down reading what follows them', () => {
+  // 6 000 calls wait while 2 000 other results of 2 KB go by. Looking for every waiting call in each line would take
+  // over 10 s; looking up each line's id takes under 0.1 s.
+  const n = 2000;
+  const calls = Array.from({ length: n }, (_, i) => says('a1', `m${i}`, [edit(`t_edit${i}`, `C:\\repo\\${i}.ts`), bash(`t_commit${i}`, 'git commit -am x'), claim(`t_vault${i}`, 'SA-1', 'w@one')], 1));
+  const others = Array.from({ length: n }, (_, i) => result('a1', `t_other${i}`, 'x'.repeat(2000), 2));
+  const bytes = Buffer.from(jsonl([prompt('a1', 'Do it.'), ...calls, ...others]));
+  const start = performance.now();
+  const log = readSubagentLog(bytes);
+  const took = performance.now() - start;
+  assert.deepEqual([log.changed.length, log.commits, log.vault.length], [n, 0, n]);
+  assert.ok(took < 4000, `took ${Math.round(took)} ms`);
 });

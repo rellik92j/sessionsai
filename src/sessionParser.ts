@@ -1,7 +1,7 @@
 // Pure parsing of Claude Code session logs (~/.claude/projects/<project>/<sessionId>.jsonl).
 // No VS Code imports here so it can be unit-tested with plain Node.
 
-import { fileAccess, filePathOf, isCommitCommand, isShellTool, SkillCalls } from './tools';
+import { changedFilesOf, fileAccess, filePathOf, isCommitCommand, isShellTool, SkillCalls } from './tools';
 import { LoggedRequest, RequestCost, UsageCollector, UsageSummary } from './usage';
 import { answerLoggedAsk, ASK_TOOL_NAME, LoggedAsk, loggedAsk } from './loggedQuestions';
 import { LoggedPlan, loggedPlan, PLAN_TOOL_NAME, settleLoggedPlan } from './loggedPlans';
@@ -128,11 +128,11 @@ export interface SessionInfo {
   clearedFrom?: { id: string; forks: string[] };
   /** When its log file was made, ms since epoch, where the file system keeps that. */
   fileCreated?: number;
-  /** Files its tools wrote or edited, for the `file:` search filter (Claude Code and Copilot CLI). */
+  /** Files its tools and its subagents' wrote or edited, for the `file:` search filter (Claude Code and Copilot CLI). */
   changedFiles?: string[];
   /** Skills it invoked, for the `skill:` search filter (Claude Code and Copilot CLI). */
   skills?: string[];
-  /** Successful `git commit` runs, for `has:commits` (Claude Code and Copilot CLI). */
+  /** Successful `git commit` runs, its subagents' too, for `has:commits` (Claude Code and Copilot CLI). */
   commitCount?: number;
   /**
    * Claude Code only (SA-437): the agent vault items it and its subagent runs wrote to, and under which name, from the
@@ -994,8 +994,8 @@ export function* numberedRecords(text: string): Generator<{ record: any; line: n
 
 /**
  * Extracts summary metadata for one session log. `subagentLogs` are the logs of its subagents
- * (`<sessionId>/subagents/*.jsonl`), as text or already read (`readSubagentLog`). They add to its usage, vault work and
- * search text; one whose records name another session is skipped.
+ * (`<sessionId>/subagents/*.jsonl`), as text or already read (`readSubagentLog`). They add to its usage, vault work,
+ * changed files, commits and search text; one whose records name another session is skipped.
  */
 export function parseSession(
   text: string,
@@ -1038,18 +1038,15 @@ export function parseSession(
   /** The `last-prompt` records' prompts, with the entry each was written at, for a log whose prompts aren't read. */
   const lastPromptRecords: { text: string; leaf?: string }[] = [];
   const assistantIds = new Set<string>();
-  const changedFiles = new Set<string>();
+  const work: SessionWork = { usage: new UsageCollector(), vaultCalls: new VaultCalls(), changedFiles: new Set(), commitCount: 0 };
+  const { usage, vaultCalls, changedFiles } = work;
   const skills = new Set<string>();
   /** A slash command the user typed, until the next user or assistant record says whether it loaded a skill. */
   let pendingCommand: string | undefined;
   /** Ids of `git commit` tool calls, counted once their result comes back without an error. */
   const commitCalls = new Set<string>();
-  let commitCount = 0;
   /** Skill tool calls, counted once their result comes back without an error. */
   const skillCalls = new SkillCalls();
-  /** Agent vault writes, the session's own and its runs', counted once their result comes back without an error. */
-  const vaultCalls = new VaultCalls();
-  const usage = new UsageCollector();
   /** Hand-backs already added to the search text, by delivery. */
   const handbacks = new HandbackDeliveries();
   /** Prompts queued mid-turn since the last typed prompt, so a user record repeating one is not counted twice. */
@@ -1270,7 +1267,7 @@ export function parseSession(
         }
         vaultCalls.result(p);
         if (commitCalls.delete(p.tool_use_id) && !p.is_error) {
-          commitCount++;
+          work.commitCount++;
         }
         // A skill counts once it loaded: not an unknown one, a call a hook or the user refused, or one still running.
         const skill = skillCalls.result(p);
@@ -1317,12 +1314,17 @@ export function parseSession(
 
   for (const l of subagentLogs) {
     const log = typeof l === 'string' ? readSubagentLog(Buffer.from(l)) : l;
+    if (!addSubagentLog(log, id, work)) {
+      continue;
+    }
+    owner = log.agentId ? subagentOwners.get(log.agentId) : undefined;
     // The transcript shows each subagent's reply, so a search for it should find the session.
-    const reply = addSubagentLog(log, id, usage, vaultCalls) ? subagentRun(log).reply : undefined;
+    const reply = subagentRun(log).reply;
     if (reply) {
-      owner = log.agentId ? subagentOwners.get(log.agentId) : undefined;
       search(reply);
     }
+    // And so should one for a file it changed, as for the session's own.
+    log.changed.forEach(search);
   }
   owner = undefined;
   const requestCosts: RequestCost[] = [];
@@ -1347,7 +1349,7 @@ export function parseSession(
   info.searchText = (cut ? searchParts.filter((_, i) => live(searchOwners[i])) : searchParts).join('\n');
   info.changedFiles = [...changedFiles];
   info.skills = [...skills];
-  info.commitCount = commitCount;
+  info.commitCount = work.commitCount;
   const vaultWork = vaultCalls.done();
   if (vaultWork) {
     info.vaultWork = vaultWork;
@@ -1561,12 +1563,18 @@ export interface SubagentLog {
   requests: LoggedRequest[];
   /** Its agent vault calls and their results, in order. */
   vault: ({ call: VaultCall } | { result: string; ok: boolean })[];
+  /** The files its edit tools changed, each once, as logged: not one whose edits all failed or were refused. */
+  changed: string[];
+  /** Its `git commit` calls that came back without an error. */
+  commits: number;
 }
 
 const REPLY_TYPE = Buffer.from('"assistant"');
 const TYPE_KEY = Buffer.from('"type"');
+const RESULT_KEY = Buffer.from('"tool_use_id"');
 const NEWLINE = 0x0a;
 const COLON = 0x3a;
+const QUOTE = 0x22;
 
 /**
  * Where the next `"type":"assistant"` is, from `from` on, or -1. Any spacing counts. Text a record holds cannot match,
@@ -1589,6 +1597,25 @@ function nextReply(bytes: Buffer, from: number): number {
     }
   }
   return -1;
+}
+
+/**
+ * Whether a line holds the result of one of the calls in `waiting`, whose keys are the ids as JSON. Each id in the line
+ * is looked up, so the time does not grow with the number of calls that wait. Text a record holds cannot match, since a
+ * quote inside it is escaped. Ids are letters, digits, _ and -, so the next quote ends one.
+ */
+function holdsResult(line: Buffer, waiting: ReadonlyMap<string, unknown>): boolean {
+  for (let at = line.indexOf(RESULT_KEY); at >= 0; at = line.indexOf(RESULT_KEY, at)) {
+    at += RESULT_KEY.length;
+    while (line[at] === 0x20 || line[at] === 0x09 || line[at] === COLON) {
+      at++;
+    }
+    const close = line[at] === QUOTE ? line.indexOf(QUOTE, at + 1) : -1;
+    if (close >= 0 && waiting.has(line.toString('utf8', at, close + 1))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** The record in one line of a log's bytes; undefined for a blank or unparseable one. */
@@ -1619,20 +1646,50 @@ function promptText(content: unknown): string {
 /**
  * Reads one subagent log. Most of its bytes are tool results and copies of requests, which nothing here needs, so only
  * these lines are decoded and parsed: every line until the ids and the prompt are known, the replies, the results of
- * the calls it asks for (`awaitResult`: its agent vault calls), and what follows the last reply (for the stop row).
+ * the calls it asks for (`awaitResult`: its agent vault calls, edits and commits), and what follows the last reply (for
+ * the stop row).
  */
 export function readSubagentLog(bytes: Buffer): SubagentLog {
-  const log: SubagentLog = { stoppedRow: false, requests: [], vault: [] };
+  const log: SubagentLog = { stoppedRow: false, requests: [], vault: [], changed: [], commits: 0 };
   const usage = new UsageCollector();
-  /** Calls whose result is asked for and has not come: what a line holding it must contain, and what takes it. */
-  const waiting = new Map<string, { inLine: Buffer; take: (result: any) => void }>();
+  /** What takes the result of each call that is asked for and has not come, by the call's id as JSON. */
+  const waiting = new Map<string, (result: any) => void>();
   /** Has the line with the call's `tool_result` read too, and gives `take` that part of it. */
   const awaitResult = (callId: string, take: (result: any) => void) => {
-    waiting.set(callId, { inLine: Buffer.from(JSON.stringify(callId)), take });
+    waiting.set(JSON.stringify(callId), take);
   };
+  const changed = new Set<string>();
+  /** The files of each edit without a result yet, by its call's id, or by the call itself when it has none. */
+  const edits = new Map<unknown, string[]>();
   let lastId: unknown;
   let lastText: string[] = [];
 
+  /** Notes the files a tool call changes, and the commit it makes. */
+  const noteWork = (p: any) => {
+    if (!p.input || typeof p.input !== 'object') {
+      return;
+    }
+    const name = String(p.name ?? '');
+    const id = str(p.id);
+    const files = changedFilesOf({ name, args: p.input });
+    if (files.length) {
+      edits.set(id ?? p, files);
+      if (id) {
+        awaitResult(id, (result) => {
+          edits.delete(id);
+          if (!result.is_error) {
+            files.forEach((file) => changed.add(file));
+          }
+        });
+      }
+    } else if (id && isShellTool(name) && typeof p.input.command === 'string' && isCommitCommand(p.input.command)) {
+      awaitResult(id, (result) => {
+        if (!result.is_error) {
+          log.commits++;
+        }
+      });
+    }
+  };
   const reply = (r: any) => {
     usage.add(r, true);
     if (!Array.isArray(r.message?.content)) {
@@ -1652,6 +1709,7 @@ export function readSubagentLog(bytes: Buffer): SubagentLog {
           log.vault.push({ call });
           awaitResult(call.id, (result) => log.vault.push({ result: call.id, ok: !result.is_error }));
         }
+        noteWork(p);
       }
     }
     if (texts.length) {
@@ -1668,10 +1726,11 @@ export function readSubagentLog(bytes: Buffer): SubagentLog {
     const content = r.message?.content;
     if (waiting.size && Array.isArray(content)) {
       for (const p of content) {
-        const call = p?.type === 'tool_result' ? waiting.get(p.tool_use_id) : undefined;
-        if (call) {
-          waiting.delete(p.tool_use_id);
-          call.take(p);
+        const id = p?.type === 'tool_result' ? JSON.stringify(p.tool_use_id) : '';
+        const take = waiting.get(id);
+        if (take) {
+          waiting.delete(id);
+          take(p);
         }
       }
     }
@@ -1694,7 +1753,7 @@ export function readSubagentLog(bytes: Buffer): SubagentLog {
       next = nextReply(bytes, end);
     }
     const known = log.agentId !== undefined && log.sessionId !== undefined && log.prompt !== undefined;
-    if (known && !isReply && ![...waiting.values()].some((call) => bytes.subarray(start, end).includes(call.inLine))) {
+    if (known && !isReply && !(waiting.size && holdsResult(bytes.subarray(start, end), waiting))) {
       continue;
     }
     const r = recordAt(bytes, start, end);
@@ -1718,6 +1777,8 @@ export function readSubagentLog(bytes: Buffer): SubagentLog {
     log.lastText = lastText.join('\n\n');
   }
   log.requests = usage.added();
+  // An edit without a result counts, as in the main log.
+  log.changed = [...new Set([...changed, ...[...edits.values()].flat()])];
   return log;
 }
 
@@ -1782,25 +1843,36 @@ export function parseSubagentRun(log: string, metaText?: string): SubagentRun {
   return subagentRun(readSubagentLog(Buffer.from(log)), metaText === undefined ? undefined : parseSubagentMeta(metaText));
 }
 
+/** What a session's main log and its subagents' logs both add to. */
+interface SessionWork {
+  usage: UsageCollector;
+  /** Agent vault writes, counted once their result comes back without an error. */
+  vaultCalls: VaultCalls;
+  changedFiles: Set<string>;
+  commitCount: number;
+}
+
 /**
- * Adds one of a session's subagent logs to its usage and vault work, as reading the log's lines after the main log's
+ * Adds one of a session's subagent logs to its usage and other work, as reading the log's lines after the main log's
  * would. False, with nothing added, for a log whose records name another session: as in the transcript, it is not this
  * session's. One whose records name no session is still counted.
  */
-function addSubagentLog(log: SubagentLog, sessionId: string, usage: UsageCollector, vaultCalls: VaultCalls): boolean {
+function addSubagentLog(log: SubagentLog, sessionId: string, work: SessionWork): boolean {
   if (log.sessionId && log.sessionId !== sessionId) {
     return false;
   }
   for (const req of log.requests) {
-    usage.addRequest(req, true);
+    work.usage.addRequest(req, true);
   }
+  log.changed.forEach((file) => work.changedFiles.add(file));
+  work.commitCount += log.commits;
   // The run's own agent vault writes, under its agent id: a worker's claim is usually here, not in the main thread.
   if (log.agentId) {
     for (const v of log.vault) {
       if ('call' in v) {
-        vaultCalls.wait(v.call, log.agentId);
+        work.vaultCalls.wait(v.call, log.agentId);
       } else {
-        vaultCalls.settle(v.result, v.ok);
+        work.vaultCalls.settle(v.result, v.ok);
       }
     }
   }

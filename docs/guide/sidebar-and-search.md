@@ -94,7 +94,7 @@ VS Code Chat sessions can't be renamed here.
 
 ## Search
 
-Press `/` to search. The search covers the card details and the full conversation: your prompts, Claude's replies, messages from other Claude sessions, and the paths of files Claude's tools read or edited, but not tool output. When a session matches inside its conversation, its card shows the matching passage.
+Press `/` to search. The search covers the card details and the full conversation: your prompts, Claude's replies, messages from other Claude sessions, and the paths of files Claude's tools read or edited, but not tool output. Its subagents' replies and the paths of the files they changed are searched too. When a session matches inside its conversation, its card shows the matching passage.
 
 Press Enter in the search box to open the first result. If the results aren't in yet, it opens as soon as they are, unless you type more or press Escape.
 
@@ -114,6 +114,8 @@ Click the **?** in the search box for a list of the filters below. Click one to 
 | `has:commits`, `has:pr`, `has:edits` | Claude Code and Copilot CLI sessions that made a commit, opened a pull request or changed files; `-has:…` for the opposite |
 | `vault:SA-12` | sessions connected to that [agent vault](agent-vault.md#sessions-and-items) item: the ones that worked on it, and the ones that only touched it, marked **touched**; `-vault:SA-12` for the rest. Needs an agent vault folder set |
 
+`file:`, `has:commits` and `has:edits` count what a session's subagents changed and committed too.
+
 VS Code chats never match `file:`, `skill:` or `has:`, and always match their `-` forms.
 
 A Copilot CLI plugin's skill is named the way you type it, `<plugin>:<skill>`, so `skill:<plugin>` finds every session that used one of that plugin's skills.
@@ -121,6 +123,8 @@ A Copilot CLI plugin's skill is named the way you type it, `<plugin>:<skill>`, s
 ### Find the sessions that worked on a file
 
 Right-click a file in the Explorer, or right-click its editor tab, and choose **Search Sessions for This File**. The sidebar opens with the file name in the search box. **SessionsAI: Search Sessions for This File** in the Command Palette searches for the file in the active editor.
+
+Sessions whose subagents changed the file are found as well. So are those where it was changed in a git worktree, even one deleted since: the search goes by the file's name.
 
 ### From the Command Palette
 
