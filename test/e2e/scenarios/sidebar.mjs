@@ -222,6 +222,43 @@ async function clearSearch(frame) {
   await waitFor('the search box to be empty', async () => (await frame.$eval('#q', (el) => el.value)) === '');
 }
 
+/**
+ * Keeps the extension's search results from the sidebar's page until `release`, as a busy extension host does. `waiting`
+ * waits until a query's results are held. `release` hands the results over in order; `stop` does too, and ends the holding.
+ * It changes what `event.data` gives: a listener added here, capturing or not, runs after the page's own on `window`.
+ */
+async function holdSearchResults(frame) {
+  await frame.evaluate(() => {
+    const held = [];
+    const seen = new WeakSet();
+    const own = Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data');
+    Object.defineProperty(MessageEvent.prototype, 'data', {
+      ...own,
+      get() {
+        const data = own.get.call(this);
+        if (data?.type !== 'searchResults' || data.e2eReleased) return data;
+        if (!seen.has(this)) held.push(data);
+        seen.add(this);
+        return undefined;
+      },
+    });
+    window.__e2eHeld = {
+      queries: () => held.map((m) => m.query),
+      release: () => held.splice(0).forEach((m) => window.dispatchEvent(new MessageEvent('message', { data: { ...m, e2eReleased: true } }))),
+      stop: () => Object.defineProperty(MessageEvent.prototype, 'data', own),
+    };
+  });
+  return {
+    waiting: (query) => waitFor(`the results for "${query}" to be held`, () => frame.evaluate((q) => window.__e2eHeld.queries().includes(q), query), 10_000),
+    release: () => frame.evaluate(() => window.__e2eHeld.release()),
+    stop: () =>
+      frame.evaluate(() => {
+        window.__e2eHeld.stop();
+        window.__e2eHeld.release();
+      }),
+  };
+}
+
 const group = (frame, label) => frame.locator('.group').filter({ has: frame.locator('.group-label', { hasText: new RegExp(`^${label}$`) }) });
 const isCollapsed = async (g) => /\bcollapsed\b/.test((await g.getAttribute('class')) ?? '');
 
@@ -521,6 +558,7 @@ const NEEDS_OPEN_GROUPS = new Set([
   'sidebar-search-words',
   'sidebar-search-filters',
   'sidebar-search-help',
+  'sidebar-search-enter',
   // The cold session's card is in beta-web.
   'sidebar-keep-warm-right-click',
 ]);
@@ -533,6 +571,7 @@ const NEEDS_CLAUDE_ONLY = new Set([
   'sidebar-source-chips',
   'sidebar-search-words',
   'sidebar-search-filters',
+  'sidebar-search-enter',
 ]);
 
 /** Wraps a scenario's run in withClaudeOnly and then withOpenGroups, as its name asks. */
@@ -833,6 +872,70 @@ const scenarios = [
         } finally {
           await clearSearch(frame);
           await claudeOnly(frame);
+        }
+      },
+    },
+    {
+      // Enter goes by the words in the box: it waits for their results, and more typing or Escape takes it back (SA-758).
+      name: 'sidebar-search-enter',
+      prompt: 'E2E sidebar search Enter',
+      async run(ctx) {
+        const frame = await sidebar(ctx);
+        const tabs = () => ctx.page.locator('.part.editor .tabs-container .tab').count();
+        const inBox = () => frame.evaluate(() => document.activeElement?.id === 'q');
+        const opened = (id, what) => frameWith(ctx.page, `body[data-session*="${id}"][data-highlight]`, what);
+        assert((await tabs()) === 0, 'the editor area is not empty to start with');
+        const results = await holdSearchResults(frame);
+        try {
+          // The first search, with every session still listed: Enter leaves the keyboard in the box, and typing goes on there.
+          await frame.fill('#q', 'orders');
+          await frame.press('#q', 'Enter');
+          assert(await inBox(), 'Enter before the first results took the keyboard out of the search box');
+          await results.waiting('orders');
+          assert(await inBox(), 'the keyboard left the search box while the results were on their way');
+          await frame.locator(':focus').pressSequentially(' table');
+          assert((await frame.inputValue('#q')) === 'orders table', 'what was typed after Enter did not go in the search box');
+          // More typing took that Enter back.
+          await results.waiting('orders table');
+          await results.release();
+          await expectSeeds(frame, [ORDERS], 'the longer search');
+          assert((await tabs()) === 0, 'an Enter opened a result although more was typed after it');
+
+          // Escape takes it back too.
+          await frame.fill('#q', 'flaky');
+          await frame.press('#q', 'Enter');
+          await results.waiting('flaky');
+          await frame.press('#q', 'Escape');
+          await results.release();
+          await expectSeeds(frame, CLAUDE_SEEDS, 'the list after Escape');
+          assert((await tabs()) === 0, 'an Enter opened a result although Escape followed it');
+
+          // One search answered, another typed: Enter opens the first result of the one in the box, once it is in.
+          await frame.fill('#q', '"orders table"');
+          await results.waiting('"orders table"');
+          await results.release();
+          await expectSeeds(frame, [ORDERS], 'the search before');
+          await frame.fill('#q', '"race condition"');
+          await frame.press('#q', 'Enter');
+          await results.waiting('"race condition"');
+          await sleep(400);
+          assert((await tabs()) === 0, 'Enter opened a result of the search before');
+          assert(await inBox(), 'Enter took the keyboard out of the search box before its results were in');
+          await results.release();
+          const auth = await opened(AUTH, "the current search's first result");
+          assert((await auth.getAttribute('body', 'data-highlight')) === '["race condition"]', "the transcript is not marked with the current search's words");
+          assert((await tabs()) === 1, 'more than one transcript opened');
+
+          // With the results in, Enter opens at once.
+          await frame.fill('#q', '"orders table"');
+          await results.waiting('"orders table"');
+          await results.release();
+          await expectSeeds(frame, [ORDERS], 'the last search');
+          await frame.press('#q', 'Enter');
+          await opened(ORDERS, 'the first result, with the results in');
+        } finally {
+          await results.stop();
+          await clearSearch(frame);
         }
       },
     },
