@@ -202,7 +202,8 @@ export class SidebarView implements vscode.WebviewViewProvider {
   }
 
   private async showSearch(search: NonNullable<SidebarView['pendingSearch']>): Promise<void> {
-    this.pendingSearch = search;
+    // A search still waiting for the page stays: it gives the box the keyboard too.
+    if (search.type === 'setQuery' || !this.pendingSearch) this.pendingSearch = search;
     await vscode.commands.executeCommand(`${SidebarView.viewId}.focus`);
     this.postPendingSearch();
   }

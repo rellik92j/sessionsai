@@ -97,7 +97,7 @@ VS Code Chat sessions can't be renamed here.
 
 Press `/` to search. The search covers the card details and the full conversation: your prompts, Claude's replies, messages from other Claude sessions, and the paths of files Claude's tools read or edited, but not tool output. Its subagents' replies and the paths of the files they changed are searched too. When a session matches inside its conversation, its card shows the matching passage.
 
-Press Enter in the search box to open the first result. If the results aren't in yet, it opens as soon as they are, unless you type more, press Escape or go somewhere else first.
+Press Enter in the search box to open the first result. Results in groups you collapsed during the search come last. If the results aren't in yet, it opens as soon as they are, unless you type more, press Escape or go somewhere else first.
 
 Opening a transcript from a search highlights your search words and starts at the first match. See [Transcripts](transcripts.md#search-in-a-transcript).
 

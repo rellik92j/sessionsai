@@ -303,10 +303,12 @@
     return s.excerpt ? `<div class="excerpt">${hl(s.excerpt, toks)}</div>` : '';
   }
 
+  const isClosed = (g) => (searching() ? !!collapsedInSearch[g.key] : collapsed[g.key] ?? !g.expanded);
+
   function renderGroup(g, toks, now) {
     const sessions = g.sessions.filter(matches);
     if (!sessions.length) return '';
-    const isCollapsed = searching() ? !!collapsedInSearch[g.key] : collapsed[g.key] ?? !g.expanded;
+    const isCollapsed = isClosed(g);
     const avatar =
       g.kind === 'project'
         ? `<span class="avatar" style="--hue:${g.hue}">${esc(initials(g.label))}</span>`
@@ -462,6 +464,13 @@
     true,
   );
   window.addEventListener('pointerup', released, true);
+
+  /** The user is in the search box, so no press on the list is under way: draws at once what waited for its release. */
+  function endPress() {
+    clearTimeout(pressTimer);
+    pressed = false;
+    if (redrawDue) redraw();
+  }
 
   /** Draws the list again, and keeps the keyboard on the card or group header that has it. */
   function redraw() {
@@ -656,7 +665,7 @@
   });
 
   let searchTimer;
-  /** Searches for what the box says now. */
+  /** Searches for what the box says now. The list may wait for a release to be redrawn: `endPress` first to read it after. */
   function searchBox() {
     clearTimeout(searchTimer);
     setQuery($q.value);
@@ -673,8 +682,10 @@
   function openFirstResult() {
     openWhenAnswered = !state?.loaded || searchPending();
     if (openWhenAnswered) return;
-    const first = $list.querySelector('.card');
-    if (first) run('openTranscript', first.dataset.id);
+    // From the results, not from the list, which may be an older one. A group closed during the search comes last.
+    const found = state.groups.filter((g) => g.sessions.some(matches));
+    const group = found.find((g) => !isClosed(g)) ?? found[0];
+    if (group) run('openTranscript', group.sessions.find(matches).id);
   }
   document.addEventListener('focusin', (e) => {
     if (e.target !== $q) openWhenAnswered = false;
@@ -683,6 +694,8 @@
 
   $q.addEventListener('input', () => {
     openWhenAnswered = false;
+    // Here and not when the timer fires: a press on a card may have begun by then.
+    endPress();
     clearTimeout(searchTimer);
     searchTimer = setTimeout(searchBox, 60);
   });
@@ -695,6 +708,8 @@
       save();
       render();
     } else if (e.key === 'ArrowDown' || e.key === 'Enter') {
+      if (e.key === 'Enter') openWhenAnswered = false; // this one opens the result, not the redraw below
+      endPress();
       // Typed just now: the search does not wait for the timer, whose redraw would take the focus off a card.
       if ($q.value !== query) searchBox();
       if (e.key === 'Enter' && searching()) {
@@ -809,6 +824,7 @@
       openWhenAnswered = false;
       $q.value = msg.query || '';
       collapsedInSearch = {};
+      endPress();
       searchBox();
       $q.focus();
     } else if (msg?.type === 'focusSearch') {

@@ -153,6 +153,14 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     await state.commands['claudeSessions.searchForFile'](vscode.Uri.file(path.join(repo, 'dark mode.md')));
     assert.equal(posted.filter((m) => m.type === 'setQuery').pop().query, '"dark mode.md"');
 
+    // Focus Session Search right after it, with the page not there yet: the file's name is not lost.
+    provider.resolveWebviewView(view);
+    const before = posted.length;
+    await state.commands['claudeSessions.searchForFile'](vscode.Uri.file(path.join(repo, 'toggle.ts')));
+    await state.commands['claudeSessions.focusSearch']();
+    handler({ type: 'ready' });
+    assert.deepEqual(posted.slice(before).filter((m) => m.type === 'setQuery' || m.type === 'focusSearch'), [{ type: 'setQuery', query: 'toggle.ts' }]);
+
     // Opening from a search passes the words on to the transcript page.
     handler({ type: 'run', command: 'openTranscript', id: 'aaaa-1111', highlight: ['const', 42] });
     await waitFor(() => /data-highlight=/.test(state.panels[0].webview.html), 'the transcript to render with highlights');

@@ -1217,6 +1217,24 @@ const scenarios = [
           await expectSeeds(frame, [AUTH], 'the search left for the editor');
           assert((await tabs()) === before && !(await tabsWith(ctx.page, TITLES[AUTH]).count()), 'an Enter opened a result although the user had gone to an editor');
           assert(await editorHasFocus(ctx), "the search's results took the keyboard from the editor");
+
+          // The box's words selected by a drag let go outside the view, which the page does not hear of, and another search
+          // typed over them: Enter opens that one's result, not the list's before it. Within the 3 seconds a redraw waits.
+          await frame.fill('#q', '"orders table"');
+          await results.waiting('"orders table"');
+          await results.release();
+          await expectSeeds(frame, [ORDERS], 'the search before the drag');
+          const box = await frame.locator('#q').boundingBox();
+          await ctx.page.mouse.move(box.x + 2, box.y + box.height / 2);
+          await ctx.page.mouse.down();
+          await ctx.page.mouse.move(box.x + 700, box.y + box.height / 2, { steps: 5 });
+          await ctx.page.mouse.up();
+          await ctx.page.keyboard.type('"race condition"');
+          assert((await frame.inputValue('#q')) === '"race condition"', 'the drag did not select the words in the search box');
+          await results.waiting('"race condition"');
+          await results.release();
+          await ctx.page.keyboard.press('Enter');
+          await opened(AUTH, 'the result of the search typed after the drag');
         } finally {
           await results.stop();
           await clearSearch(frame);
