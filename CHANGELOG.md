@@ -4,6 +4,41 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.6.105](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.105) - 2026-12-29 (preview)
+
+GitHub Copilot CLI sessions can use skills and custom agents in Chat here, and you can pick an agent for one that starts in a terminal. The first time you chat in a folder that Copilot CLI doesn't already trust, the tab asks whether you trust it. The agent vault has a new look in the side bar, its editor tab and an item's panel.
+
+### Added
+- **Skills and custom agents in Copilot CLI's Chat here tabs.** Your own load in every folder. What a repository brings, its skills, custom agents, hooks and MCP servers, loads only in a folder you trust. If Copilot CLI already trusts the folder, nothing asks. Otherwise your first message there opens a question with **Don't Trust**, **Trust for This Session** and **Trust and Remember**, and is sent once you answer. **Trust and Remember** also adds the folder to the ones Copilot CLI trusts. In a folder you don't trust, the `/` menu leaves out the project's skills, and Copilot has no `lsp` tool and loads nothing from your plugins. (#613, #616)
+- **Pick an agent for a Copilot CLI session in a terminal.** **Continue in New Session with Tool or Model…** and **Send with a model and effort…** ask which agent to start as, as they do for Claude Code. The list has your personal agents and the project's, from `.github/agents` and `.claude/agents`, and says which were written for Claude Code. When you send to a session that is already there, **Keep the session's agent** comes first. (#604)
+- **A timeline of an item's comments.** Each comment in an item's panel opens with who wrote it and what it is, such as "reviewer asked for changes", with a mark for each role and a divider for each day. Long comments fold, comments in a row by one author are joined, and buttons above them show one role at a time. (#600, #603)
+
+### Changed
+- **An item's panel names its fields and frames its sections**, so you can see where one part ends and the next begins. What you can change always shows a pencil or a button. (#596)
+- **The Agent Vault view in the side bar shows each item on two lines**, so more of its summary can be read, under shaded headings. **Page Up** and **Page Down** move the keyboard a page. (#602)
+- **The vault's tab has a box for each parent or status**, with a heading that stays in view while you scroll. Items without a parent are in a **No parent** box. (#599)
+- **Cards are in framed columns and name the item they are under**, also when a filter hides that item. If the parent's file can't be read, the card says so. (#601, #605)
+- **Questions about something that can't be undone start on the safe answer**, such as **Don't Rewind**, **Keep It Running**, **Keep Chatting** or **Don't Start**. A Space or Enter you were still typing could rewind a conversation, stop a subagent or start a worker. (#590)
+- **A worker follows what your own or your organization's settings rule out for a repo**, such as sandbox settings your organization has locked. The message that the worker started names what was left out and why. (#597)
+- **Chat here stops and tells you when Claude Code refuses a worker's settings**, since the repo's `ask` and `deny` rules and hooks don't apply then. The tab and a warning name the key to take out. If you send the message again, it runs without them. (#588)
+- **Copilot CLI's file approvals in a WSL folder opened from Windows go by upper and lower case**, as WSL does: `proj` and `Proj` are two folders. (#591)
+- **Commits don't open for a session whose folder is itself a bare Git repository**, and a commit made there with `git commit -q` shows without its hash in **Session details**. Worktrees of a bare repository work as before. (#615)
+- **A commit's message no longer shows signature lines** if you have turned on Git's `log.showSignature`. (#615)
+- **A full stop before a closing bracket is no longer part of a link**, as in `(see https://example.com/a.)`. (#589)
+
+### Fixed
+- **A follow-up goes out as it was when you pressed Enter.** If you pressed Enter while the message before it was still being taken, what was in the box a moment later went out instead, even half typed. It now shows as **queued** at once, with **Edit** and **Remove**. (#617)
+- **Stop works while Claude Code is still starting.** Pressed in the first seconds of a chat, it did nothing, and the reply ran to its end. The line now says **Stopping…** until the turn has stopped. (#610)
+- **A message Claude Code never began comes back to the message box** when you end the chat, or its process ends, before Claude Code gets to it. It could be lost. (#598)
+- **An item's panel stays on the line you are reading** when its width changes, and when you come back to its tab, also with a long description open in the formatted editor. (#603, #608, #614)
+- **A HANDOFF's "Next step" and the lines after it start at the left edge** in an item's panel, where they were drawn inside the last bullet above them. (#607)
+- **The keyboard stays on a row's Start a Worker button** in the Agent Vault view when the vault changes, and **Tab** no longer moves to a row hidden under a heading. (#606)
+- **A click on a vault row no longer lands on its tooltip** in a low side bar. (#602)
+- **Two vaults with an item of the same key no longer get in each other's way.** An edit in one could be refused, or a moved card put back, because of an edit in the other. (#592)
+- **SessionsAI asks less often whether a folder is your personal vault.** After **Not Now**, a change to any agent vault setting asked again. Now only another folder, or turning `giveToSessions` off and on, does. If the question can't be shown, sessions still start. (#593)
+- **You can see which filter chips and buttons are on** in high contrast themes. (#611)
+- **Text with an unfinished link definition no longer takes seconds to show** in a transcript or an item. (#589)
+
 ## [0.6.104](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.104) - 2026-12-28 (preview)
 
 GitHub Copilot CLI can now ask you before it edits a file or runs a command in Chat here, and a vault item's description can be edited as formatted text. If you use **Start a Worker**, update to this version: some of a repo's `deny` and `ask` rules did nothing in a worker's worktree.
