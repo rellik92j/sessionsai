@@ -66,12 +66,12 @@ const TITLES = {
 /** A request's usage that wrote a 1-hour prompt cache of 120 000 tokens. */
 const WARM_USAGE = { input_tokens: 10, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 120_000, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 120_000 } };
 
-/** A Claude Code log: `steps` are { user }, { assistant: [blocks], usage? } or { results: [[toolUseId, text]] }. */
-function claudeLog(id, cwd, branch, steps, extra = []) {
+/** A Claude Code log: `steps` are { user }, { assistant: [blocks], usage? } or { results: [[toolUseId, text]] }, the last at `ended`. */
+function claudeLog(id, cwd, branch, steps, extra = [], ended = timeOf(id)) {
   const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.332', gitBranch: branch };
   const records = [...extra];
   let parent = null;
-  let t = timeOf(id) - steps.length * 1000;
+  let t = ended - steps.length * 1000;
   steps.forEach((step, i) => {
     const uuid = `${id.slice(0, 8)}-0000-4000-8000-${String(100 + i).padStart(12, '0')}`;
     const timestamp = new Date((t += 1000)).toISOString();
@@ -143,8 +143,13 @@ function searchedLog(id, cwd, subagent) {
         { assistant: [text('It is done.')] },
       ];
   return (
-    claudeLog(id, cwd, 'main', steps)
-      .map((r) => JSON.stringify(subagent ? { ...r, isSidechain: true, agentId: SEARCHED_AGENT } : r))
+    claudeLog(id, cwd, 'main', steps, [], NOW - DAY)
+      .map((r) => {
+        if (!subagent) return JSON.stringify(r);
+        // Its requests are its own, not the main log's.
+        const message = r.message.id ? { ...r.message, id: `${r.message.id}_run` } : r.message;
+        return JSON.stringify({ ...r, message, isSidechain: true, agentId: SEARCHED_AGENT });
+      })
       .join('\n') + '\n'
   );
 }
