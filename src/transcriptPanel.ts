@@ -2708,8 +2708,9 @@ export class TranscriptPanels {
       return;
     }
     const fork = tab.draft!.fork;
-    if (fork && id === fork.fork.id && fork.source.look() !== 'message') {
-      // The log was only begun: the copied conversation is still to come, or the process died before it did.
+    if (fork && findForkLog(session.id, fork.from.filePath)?.holds !== 'message') {
+      // The log was only begun: the copied conversation is still to come, or the process died before it did. Then the next
+      // one makes the fork under a new id, and this may still be the old one, so it is the log of this id that is looked at.
       return;
     }
     const from = tabKey(tab.session);
@@ -4369,7 +4370,7 @@ export class TranscriptPanels {
     }
     t.chatDefaults = fresh;
     if (!t.chatModePicked && !t.chat && isClaude(t.session)) {
-      resetMode(t, t.session);
+      resetMode(t, pickerSession(t));
     } else if (t.chatFollows && !t.chat) {
       t.chatMode = settingsShownMode(t.chatDefaults);
     }
@@ -4512,7 +4513,7 @@ export class TranscriptPanels {
           // With no mode picked, the next chat starts in the mode the ended one left the session in (SA-312).
           if (!t.disposed && !t.chat && !t.chatModePicked && !t.run && isClaude(t.session)) {
             t.session = this.model.find(sessionKey(t.session)) ?? t.session;
-            resetMode(t, t.session);
+            resetMode(t, pickerSession(t));
           }
           this.postChat(t);
         }
@@ -5195,6 +5196,11 @@ export class TranscriptPanels {
     this.terminalOut.delete(key);
     const { early, code } = out.ended ?? { early: false };
     for (const t of this.tabs()) {
+      if (!t.run && !t.disposed && t.draft?.fork && sessionKey(pickerSession(t)) === key) {
+        // A fork of the session, not started yet: its pickers start where the session's own do.
+        this.rereadDefaults(t);
+        this.postChatState(t);
+      }
       if (t.run || t.disposed || sessionKey(t.session) !== key) {
         continue;
       }
@@ -5367,6 +5373,7 @@ export class TranscriptPanels {
     if (draft && !full && !(fork && this.forkWaits(tab))) {
       return;
     }
+    const knew = fork?.from;
     if (fork) {
       fork.from = this.model.find(sessionKey(fork.from)) ?? fork.from;
     }
@@ -5379,6 +5386,13 @@ export class TranscriptPanels {
         return;
       }
       if (tab.shown.sig === sig) {
+        if (fork && fork.from !== knew) {
+          // Drawn after its pause, the tab had read the original before the model did: the pickers go by the model.
+          if (!tab.chatModePicked && !tab.chat && !tab.ending) {
+            resetMode(tab, fork.from);
+          }
+          this.postChatState(tab);
+        }
         // The log is as this tab drew it, but the model may have read it later than the tab did: a new session's
         // name appended between the model's read and the tab's adopt draw (SA-405). The tab's title follows the model.
         const fresh = run ? undefined : this.model.find(sessionKey(tab.session));

@@ -7,7 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const cp = require('child_process');
-const { stopStandInsAndRemove, waitFor, deactivateBundle, activateWithSidebar } = require('./helpers/activation');
+const { stopStandInsAndRemove, waitFor, deactivateBundle, activateWithSidebar, defaultsProbe } = require('./helpers/activation');
 
 const ORIGINAL = '7f7f7f7f-1111-4222-8333-944455556601';
 const at = (s) => new Date(Date.UTC(2026, 10, 1, 9, 0, s)).toISOString();
@@ -15,8 +15,32 @@ const user = (uuid, parentUuid, content, extra = {}) => ({ type: 'user', message
 const said = (uuid, parentUuid, text, stop_reason = 'end_turn') => ({ type: 'assistant', message: { id: `m-${uuid}`, role: 'assistant', model: 'claude-sonnet-5', content: [{ type: 'text', text }], stop_reason }, uuid, parentUuid, timestamp: at(2), isSidechain: false });
 const calls = (uuid, parentUuid) => ({ type: 'assistant', message: { id: `m-${uuid}`, role: 'assistant', model: 'claude-sonnet-5', content: [{ type: 'tool_use', id: `t-${uuid}`, name: 'Bash', input: { command: 'sleep 9' } }], stop_reason: 'tool_use' }, uuid, parentUuid, timestamp: at(3), isSidechain: false });
 
-/** The bundle with one session, and `run(kit)`; each Claude Code process is the stand-in, on a config folder of its own. */
-async function withOriginal(records, run, more = {}) {
+// What a process can be in place of the stand-in as it is. HELD and FAILS wait for `go()`.
+const STAND_IN = path.join(__dirname, 'e2e', 'stand-in-claude.mjs');
+const WAIT = "import fs from 'node:fs';\nwhile (!fs.existsSync(process.env.FORK_TEST_GO)) await new Promise((r) => setTimeout(r, 20));\n";
+const RUN = `await import(${JSON.stringify(require('url').pathToFileURL(STAND_IN).href)});\n`;
+const HELD = WAIT + RUN;
+const FAILS = `${WAIT}process.exit(1);\n`;
+/** Dies after its `init`, with the fork's log only begun: a title and a mode, and no message. */
+const BEGINS = `import fs from 'node:fs';
+import path from 'node:path';
+const id = process.argv[process.argv.indexOf('--session-id') + 1];
+process.stdin.once('data', () => {
+  const lines = [{ type: 'custom-title', customTitle: 'Fork: begun', sessionId: id }, { type: 'permission-mode', permissionMode: 'plan', sessionId: id }];
+  fs.writeFileSync(path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', 'C--repo', id + '.jsonl'), lines.map((l) => JSON.stringify(l) + '\\n').join(''));
+  const init = { type: 'system', subtype: 'init', session_id: id, cwd: process.cwd(), model: 'claude-sonnet-5', permissionMode: 'plan', tools: [], slash_commands: [], skills: [] };
+  process.stdout.write(JSON.stringify(init) + '\\n', () => process.exit(1));
+});
+`;
+const OTHER = '7f7f7f7f-1111-4222-8333-944455556609';
+/** Forks under an id of its own, not the one asked for. */
+const RENAMES = `process.argv[process.argv.indexOf('--session-id') + 1] = '${OTHER}';\n${RUN}`;
+
+/**
+ * The bundle with one session, and `run(kit)`; each Claude Code process is the stand-in, on a config folder of its own.
+ * `as`: what the first, second… process is instead.
+ */
+async function withOriginal(records, run, { as = [], ...more } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-fork-tab-'));
   const projectsDir = path.join(root, 'projects');
   const repo = path.join(root, 'repo');
@@ -28,8 +52,12 @@ async function withOriginal(records, run, more = {}) {
     if (exe !== process.execPath || !args.includes('--input-format')) {
       return realSpawn(exe, args, opts);
     }
-    starts.push(args);
-    return realSpawn(process.execPath, [path.join(__dirname, 'e2e', 'stand-in-claude.mjs'), ...args], { ...opts, env: { ...(opts.env ?? process.env), CLAUDE_CONFIG_DIR: root, SESSIONSAI_E2E_EVENTS: events } });
+    const instead = as[starts.push(args) - 1];
+    const script = instead ? path.join(root, `process-${starts.length}.mjs`) : STAND_IN;
+    if (instead) {
+      fs.writeFileSync(script, instead);
+    }
+    return realSpawn(process.execPath, [script, ...args], { ...opts, env: { ...(opts.env ?? process.env), CLAUDE_CONFIG_DIR: root, SESSIONSAI_E2E_EVENTS: events, FORK_TEST_GO: path.join(root, 'go') } });
   };
   const state = {
     projectsDir,
@@ -52,8 +80,18 @@ async function withOriginal(records, run, more = {}) {
     const { vscode } = await activateWithSidebar(state);
     vscode.window.showWarningMessage = async (message, options) => void state.warnings.push([message, options?.detail].join('\n'));
     const posted = (type) => state.panelPosts.filter((m) => m.type === type);
+    const reload = () => state.commands['claudeSessions.refresh']();
     await run({
       root,
+      go: () => fs.writeFileSync(path.join(root, 'go'), ''),
+      /** Until the tab is the session `id`'s own. */
+      takes: async (panel, id) => {
+        for (let i = 0; i < 100 && !isTab(panel, id); i++) {
+          await reload();
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.ok(isTab(panel, id), 'the tab took the fork');
+      },
       state,
       file,
       starts,
@@ -61,7 +99,7 @@ async function withOriginal(records, run, more = {}) {
       posted,
       noted: (event) => (fs.existsSync(events) ? fs.readFileSync(events, 'utf8') : '').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.event === event),
       fork: () => state.commands['claudeSessions.forkSession']({ sessionKey: `claude:${ORIGINAL}` }),
-      reload: () => state.commands['claudeSessions.refresh'](),
+      reload,
       logs: () => fs.readdirSync(projectsDir).flatMap((d) => fs.readdirSync(path.join(projectsDir, d)).filter((n) => n.endsWith('.jsonl'))),
       notice: () => posted('chatLive').at(-1)?.html ?? '',
       send: (panel, text) => panel.onMessage({ command: 'chatSend', text }),
@@ -74,7 +112,14 @@ async function withOriginal(records, run, more = {}) {
   }
 }
 const FIRST = [user('p1', null, 'Plan the release'), said('a1', 'p1', 'Here is the plan.')];
+/** A reply of `model` after `tokens` of context. */
+const replied = (model, tokens) => {
+  const r = said('a1', 'p1', 'Here is the plan.');
+  return { ...r, message: { ...r.message, model, usage: { input_tokens: 10, cache_read_input_tokens: tokens, output_tokens: 5 } } };
+};
 const NOT_STARTED = 'This fork has not started.';
+const isTab = (panel, id) => panel.webview.html.includes(`data-session="claude:${id}"`);
+const flagOf = (args, name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 
 test('Fork Session: a tab with the conversation so far, which its first message makes a session of its own', async () => {
   await withOriginal(FIRST, async ({ state, file, starts, logs, posted, fork, reload, send, notice }) => {
@@ -167,6 +212,145 @@ test('Fork Session: until its first message the tab follows the original, not at
   });
 });
 
+test('Fork Session: the tab leaves the original from the first message on, before it has the fork', async () => {
+  await withOriginal(
+    FIRST,
+    async ({ state, starts, write, posted, fork, reload, send, go, takes }) => {
+      await fork();
+      const [panel] = state.panels;
+      await send(panel, 'Now in the fork');
+      await waitFor(() => starts.length === 1, 'the fork to start');
+      write(user('q9', 'a1', 'Only in the original'), said('b9', 'q9', 'Not for the fork'));
+      await reload();
+      // Longer than the pause between two reads of the original.
+      await new Promise((r) => setTimeout(r, 2500));
+      assert.ok(!isTab(panel, flagOf(starts[0], '--session-id')), 'the fork is still to come');
+      assert.ok(!posted('update').some((m) => JSON.stringify(m).includes('Not for the fork')) && !panel.webview.html.includes('Not for the fork'));
+      go();
+      await takes(panel, flagOf(starts[0], '--session-id'));
+    },
+    { as: [HELD] },
+  );
+});
+
+test('Fork Session: after a process that only began the log, the tab takes the fork the next one makes, not the empty log', async () => {
+  await withOriginal(
+    FIRST,
+    async ({ state, starts, posted, fork, reload, send, go, takes }) => {
+      await fork();
+      const [panel] = state.panels;
+      await send(panel, 'First try');
+      await waitFor(() => posted('chatRestore').length, 'the message to come back');
+      await reload();
+      await send(panel, 'Second try');
+      await waitFor(() => starts.length === 2, 'the second process');
+      const [begun, id] = starts.map((args) => flagOf(args, '--session-id'));
+      assert.notEqual(begun, id, 'an id with a log cannot be used again');
+      // The sessions are read again before the second process has said its id.
+      for (let i = 0; i < 5; i++) {
+        await reload();
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(!isTab(panel, begun), 'not the log that was only begun');
+      go();
+      await takes(panel, id);
+      assert.ok(panel.webview.html.includes('Here is the plan.'));
+    },
+    { as: [BEGINS, HELD] },
+  );
+});
+
+test('Fork Session: the tab takes a fork that Claude Code made under another id than the one asked for', async () => {
+  await withOriginal(
+    FIRST,
+    async ({ state, starts, fork, send, takes }) => {
+      await fork();
+      const [panel] = state.panels;
+      await send(panel, 'Now in the fork');
+      await waitFor(() => starts.length === 1, 'the fork to start');
+      await takes(panel, OTHER);
+      assert.ok(panel.webview.html.includes('Here is the plan.'));
+    },
+    { as: [RENAMES] },
+  );
+});
+
+test("Fork Session: the original's permission mode stays when managed settings are reported after the tab opened", async () => {
+  let report;
+  Object.assign(defaultsProbe, { applied: { model: 'claude-sonnet-5', effort: 'medium' }, managed: { model: 'haiku' }, hold: new Promise((resolve) => (report = resolve)) });
+  try {
+    await withOriginal(FIRST, async ({ state, starts, posted, fork, send }) => {
+      await fork();
+      assert.notEqual(posted('chatState').at(-1)?.defaultModel, 'haiku');
+      report();
+      await waitFor(() => posted('chatState').at(-1)?.defaultModel === 'haiku', 'the managed settings');
+      assert.equal(posted('chatState').at(-1).mode, 'plan');
+      await send(state.panels[0], 'In the fork');
+      await waitFor(() => starts.length === 1, 'the fork to start');
+      assert.equal(flagOf(starts[0], '--permission-mode'), 'plan');
+    });
+  } finally {
+    Object.assign(defaultsProbe, { applied: undefined, managed: undefined, hold: undefined });
+  }
+});
+
+test("Fork Session: the original's permission mode stays when the chat is ended as the first process starts and fails", async () => {
+  await withOriginal(
+    FIRST,
+    async ({ state, starts, posted, fork, send, go }) => {
+      await fork();
+      const [panel] = state.panels;
+      await send(panel, 'First try');
+      await waitFor(() => starts.length === 1, 'the first process');
+      const ended = panel.onMessage({ command: 'chatEnd' });
+      go();
+      await ended;
+      await waitFor(() => posted('chatRestore').length, 'the message to come back');
+      await send(panel, 'Second try');
+      await waitFor(() => starts.length === 2, 'the second process');
+      assert.deepEqual(starts.map((args) => flagOf(args, '--permission-mode')), ['plan', 'plan']);
+      assert.ok(starts[1].includes('--fork-session'));
+    },
+    { as: [FAILS] },
+  );
+});
+
+test("Fork Session: the original's newest permission mode is the fork's, also when the tab read the log before the side bar did", async () => {
+  await withOriginal(FIRST, async ({ state, starts, write, posted, fork, reload, send }) => {
+    await fork();
+    write(user('q1', 'a1', 'Go on planning'), said('b1', 'q1', 'More of the plan'));
+    // The tab waits its pause out, and draws what is there then: the next turn too, which the side bar has not read.
+    await reload();
+    write(user('q2', 'b1', 'Now do it', { permissionMode: 'acceptEdits' }), said('b2', 'q2', 'Done as planned'));
+    await waitFor(() => posted('update').some((m) => JSON.stringify(m).includes('Done as planned')), 'the later turn');
+    assert.equal(posted('chatState').at(-1).mode, 'plan', 'as far as the side bar knows');
+    await reload();
+    await waitFor(() => posted('chatState').at(-1).mode === 'acceptEdits', 'the newest mode');
+    await send(state.panels[0], 'In the fork');
+    await waitFor(() => starts.length === 1, 'the fork to start');
+    assert.equal(flagOf(starts[0], '--permission-mode'), 'acceptEdits');
+  });
+});
+
+test("Fork Session: the original back from a terminal, its fork's pickers start where the original's do", async () => {
+  await withOriginal([FIRST[0], replied('claude-haiku-4-5', 50_000)], async ({ root, state, starts, posted, fork, send }) => {
+    const settings = path.join(root, 'repo', '.claude', 'settings.json');
+    fs.mkdirSync(path.dirname(settings));
+    fs.writeFileSync(settings, JSON.stringify({ model: 'claude-haiku-4-5' }));
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ORIGINAL}` });
+    await state.panels[0].onMessage({ command: 'chatToTerminal' });
+    assert.equal(state.terminals.length, 1);
+    await fork();
+    // The terminal's /model changes the settings, so what the original ran on is no longer the default.
+    fs.writeFileSync(settings, JSON.stringify({ model: 'opus' }));
+    state.closeTerminal(state.terminals[0].terminal, { code: 0, reason: 2 });
+    await waitFor(() => posted('chatState').at(-1).terminalOut === false && posted('chatState').at(-1).defaultModel === 'opus', 'the original to come back');
+    await send(state.panels[1], 'In the fork');
+    await waitFor(() => starts.length === 1, 'the fork to start');
+    assert.equal(flagOf(starts[0], '--model'), 'claude-haiku-4-5');
+  });
+});
+
 test('Fork Session: a turn that runs in the original is left out, and with nothing before it the fork is refused', async () => {
   const live = (root, status) => {
     // A Claude Code process with the original open, as its registry file says: this one's own pid, so it is alive.
@@ -232,12 +416,6 @@ test("Fork Session: rewinding files in the fork says that the original's later c
     assert.match(state.warnings[0], /This session is a fork, and its files are shared with the original\./);
   });
 });
-
-/** A reply of `model` after `tokens` of context. */
-const replied = (model, tokens) => {
-  const r = said('a1', 'p1', 'Here is the plan.');
-  return { ...r, message: { ...r.message, model, usage: { input_tokens: 10, cache_read_input_tokens: tokens, output_tokens: 5 } } };
-};
 
 test('Fork Session: a fork starts with the --model that going on in the original gets, so never in a smaller window', async () => {
   for (const [settings, model, tokens, expected] of [
