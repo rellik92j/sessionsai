@@ -574,7 +574,7 @@ current parser reads the resulting file without errors and shows the turns, so S
 watching the same file it already reads.
 
 `--fork-session` exists for the opposite case (a new id and file). With `--resume-session-at` it forks at an earlier
-message; see [`rewind-and-checkpoints.md`](rewind-and-checkpoints.md) section 3.
+message; see [`claude-fork.md`](claude-fork.md).
 
 ### The notices a resume writes (SA-306)
 
