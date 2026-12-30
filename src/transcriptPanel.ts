@@ -347,6 +347,8 @@ interface TranscriptTab {
    * is sent, as they would in the chat; a new chat takes them over (tabChat).
    */
   keptErrors?: NoticePiece[];
+  /** The reading of the session, or of a fork's original, that the tab's last chat was made from (dropLeftBehind). */
+  chatMadeFrom?: SessionInfo;
   /** Streamed text arrives many times a second; the page is redrawn at most this often. */
   liveTimer?: NodeJS.Timeout;
   /** The background subagents and shells the log has no end for, as last read. */
@@ -998,6 +1000,13 @@ function followMode(tab: TranscriptTab): void {
     resetMode(tab, pickerSession(tab));
   }
 }
+
+/**
+ * The chat has no process and none of its processes got as far as its `init`, so the session never ran in the chat's mode;
+ * and the mode it last ran in is another than when the chat was made. The log dates no mode, so leftBehind can't tell.
+ */
+const modeMovedOn = (tab: TranscriptTab, chat: ClaudeChat): boolean =>
+  !chat.active && chat.status.modelId === undefined && !!tab.chatMadeFrom && tab.session.permissionMode !== tab.chatMadeFrom.permissionMode;
 
 /**
  * The to-do panel's contents (Chat here): the list the log leaves, carried on through the calls of the running chat
@@ -2829,6 +2838,7 @@ export class TranscriptPanels {
   private followOriginal(tab: TranscriptTab): void {
     if (this.forkWaits(tab) && this.takeNewest(tab)) {
       // The pickers don't wait for the pause: a message sent in it starts the fork with what they show.
+      this.dropLeftBehind(tab);
       this.postChatState(tab);
     }
     const fork = tab.draft?.fork;
@@ -3601,6 +3611,7 @@ export class TranscriptPanels {
         tab.chatMode = settingsShownMode(tab.chatDefaults);
       }
       const mode = tab.chatMode;
+      tab.chatMadeFrom = pickerSession(tab);
       // With nothing picked, the model and level the session last ran on (SA-312), as the pickers show them.
       const probed: Probed = (m) => this.defaultsProber.answer(m);
       const effortSeed = seedEffort(tab, shownDefaults(tab, probed));
@@ -4611,14 +4622,24 @@ export class TranscriptPanels {
    * or another window: the pickers and the next chat then start on what the session last ran with, for anything not
    * picked in the tab (SA-312), and not on what the old chat held. Nothing waits in such a chat: what it could not send
    * went back to the box as its process exited. Its errors stay on the tab, since they may not have been read yet. One
-   * whose session did not move on stays, and its next process goes on as the last one did.
+   * whose session did not move on stays, and its next process goes on as the last one did. A chat that never ran goes
+   * too once only the session's mode changed, and a fork's that made no fork once the original moved on (SA-821).
    */
   private dropLeftBehind(tab: TranscriptTab): void {
-    if (!tab.draft && !tab.run && tab.chat instanceof ClaudeChat && tab.chat.leftBehind(tab.session)) {
+    if (tab.chat instanceof ClaudeChat && !tab.run && (tab.draft ? this.forkLeftBehind(tab, tab.chat) : tab.chat.leftBehind(tab.session) || modeMovedOn(tab, tab.chat))) {
       const errors = tab.chat.live.takeErrors();
       tab.keptErrors = errors.length ? errors : undefined;
       void this.retire(tab);
     }
+  }
+
+  /** The fork's chat has no process, none it let go of may still make the fork, and the original is not as it started from. */
+  private forkLeftBehind(tab: TranscriptTab, chat: ClaudeChat): boolean {
+    if (chat.active || tab.draft?.fork?.fork.left.size || !this.forkUnmade(tab)) {
+      return false;
+    }
+    this.takeNewest(tab);
+    return pickerSession(tab) !== tab.chatMadeFrom;
   }
 
   /**
