@@ -6,7 +6,8 @@ import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { readLogTail } from './logTail';
-import { chainParent, isUserInterrupt, records, rewoundRecords, startsTurn } from './sessionParser';
+import { ideContextPlaceholder } from './editorContext';
+import { chainParent, compactionKept, imagesLabel, isUserInterrupt, type LoggedImage, records, rewoundRecords, startsTurn, type TranscriptEntry } from './sessionParser';
 
 /** Where a fork leaves the original: it holds all that comes before the record `before`. */
 export interface ForkPoint {
@@ -68,6 +69,31 @@ const FORK_PREFIX = 'Fork: ';
 /** The fork's title, which goes to Claude Code as `--name`. A fork of a fork has one prefix. */
 export const forkName = (title: string): string => FORK_PREFIX + title.replace(/\s+/g, ' ').trim().replace(/^(?:Fork: )+/, '');
 
+/** A message picked to fork before (Fork from here): the point, and what goes in the fork's message box. */
+export interface ForkPick {
+  point: ForkPoint;
+  text: string;
+  images: readonly LoggedImage[];
+}
+
+/** The message of the session's transcript whose Rewind and Fork buttons name `id`; or why there can be no fork there. */
+export function forkPick(entries: readonly TranscriptEntry[], id: string): ForkPick | { refused: string } {
+  const entry = entries.find((e) => e.role === 'user' && e.uuid === id);
+  if (!entry?.forkAt) {
+    return { refused: FORK_POINT_GONE };
+  }
+  const { before, at, compacted } = entry.forkAt;
+  if (compacted) {
+    return { refused: FORK_POINT_COMPACTED };
+  }
+  const images = entry.images ?? [];
+  // What the transcript shows for images, or for a prompt of nothing but its editor context, was never typed.
+  const shown = [imagesLabel(images.length || 1), ...(entry.context ? [ideContextPlaceholder(entry.context)] : [])];
+  const first = entry.parts[0];
+  const text = first?.kind === 'text' ? first.text : '';
+  return { point: { before, at }, text: shown.includes(text) && (images.length || entry.context) ? '' : text, images };
+}
+
 // ---------- the original's log ----------
 
 /** What a fork needs to know of the original, from its log. */
@@ -84,6 +110,21 @@ export interface OriginalState {
   loop: boolean;
   /** A `/goal` was set, and neither met nor cleared. */
   goal: boolean;
+  /** What became of the point that was picked, when one was given. `loop` and `goal` are then those from before it. */
+  point?: PickedPoint;
+}
+
+/** A point that was picked (Fork from here), by the original's log now. */
+export interface PickedPoint {
+  /** The conversation has it: Claude Code finds no point that a rewind cut. */
+  stands: boolean;
+  /**
+   * The original was compacted after it. 'kept': the compaction kept the record `at`, and Claude Code then gives a fork at
+   * it the summary and not what came before (docs/dev/claude-fork.md section 3).
+   */
+  compacted?: 'full' | 'kept';
+  /** The turn before the message has no ending by then, as for a message sent into a running turn. */
+  half: boolean;
 }
 
 /** One main-thread record, as far as openTurn looks at it. */
@@ -173,8 +214,8 @@ function openChain(links: ReadonlyMap<string, Link>, last: string | undefined): 
   return started === undefined || state !== 'open' ? undefined : { before: started };
 }
 
-/** Reads the original's log for what a fork of it needs to know. */
-export function readOriginal(text: string): OriginalState {
+/** Reads the original's log for what a fork of it needs to know. `point`: where it is to leave the original, when picked. */
+export function readOriginal(text: string, point?: ForkPoint): OriginalState {
   const cut = rewoundRecords(text);
   const links = new Map<string, Link>();
   let last: string | undefined;
@@ -183,15 +224,24 @@ export function readOriginal(text: string): OriginalState {
   /** CronCreate and CronDelete calls whose result has not come, by call id. */
   const calls = new Map<string, { create: boolean; id?: string }>();
   const jobs = new Set<string>();
+  /** The record `point.before` has come. */
+  let passed = false;
+  let compacted: PickedPoint['compacted'];
   for (const r of records(text)) {
     if (!r || typeof r !== 'object' || r.isSidechain || typeof r.uuid !== 'string') {
       continue;
     }
+    if (point && !passed) {
+      passed = r.uuid === point.before && !!point.at && r.parentUuid === point.at;
+    }
+    if (passed && r.subtype === 'compact_boundary' && !cut?.has(r.uuid)) {
+      compacted = compacted === 'kept' || compactionKept(r).has(point!.at) ? 'kept' : 'full';
+    }
     // A rewind leaves a schedule and a goal as they are, so its records count for those.
-    if (r.type === 'attachment' && r.attachment?.type === 'goal_status') {
+    if (!passed && r.type === 'attachment' && r.attachment?.type === 'goal_status') {
       goal = r.attachment.met === false;
     }
-    for (const b of blocks(r)) {
+    for (const b of passed ? [] : blocks(r)) {
       if (b?.type === 'tool_use' && typeof b.id === 'string' && (b.name === 'CronCreate' || b.name === 'CronDelete') && b.input?.recurring !== false) {
         calls.set(b.id, { create: b.name === 'CronCreate', id: b.input?.id });
       }
@@ -220,7 +270,8 @@ export function readOriginal(text: string): OriginalState {
     last = r.uuid;
   }
   const open = openTurn(links, last);
-  return { messages, ...(open ? { open } : {}), loop: jobs.size > 0, goal };
+  const picked = point && { stands: passed && links.has(point.at), ...(compacted ? { compacted } : {}), half: !!openChain(links, point.at) };
+  return { messages, ...(open ? { open } : {}), loop: jobs.size > 0, goal, ...(picked ? { point: picked } : {}) };
 }
 
 /** What the original is like now: its log's text (undefined once it is gone), and whether something works on it. */
@@ -253,12 +304,16 @@ export function forkExtent(fork: ForkDraft, now: OriginalNow): ForkExtent & { le
   if (now.text === undefined) {
     return { refused: now.unreadable ? FORK_ORIGINAL_UNREADABLE : FORK_ORIGINAL_GONE };
   }
-  const state = readOriginal(now.text);
+  const state = readOriginal(now.text, fork.point);
+  if (fork.point) {
+    // Never the whole session instead: with a point that is no longer good there is no fork.
+    if (!state.point?.stands) {
+      return { refused: FORK_POINT_GONE };
+    }
+    return state.point.compacted === 'kept' ? { refused: FORK_POINT_COMPACTED } : { point: fork.point, state };
+  }
   if (!state.messages) {
     return { refused: FORK_NO_MESSAGES };
-  }
-  if (fork.point) {
-    return { point: fork.point, state };
   }
   if (!now.working || !state.open) {
     return { state };
@@ -405,6 +460,11 @@ export const FORK_FIRST_TURN = "There is nothing to fork yet: Claude is still an
 export const FORK_NO_MESSAGES = 'There is nothing to fork yet: this session has no messages.';
 export const FORK_ORIGINAL_GONE = "The fork was not started: the original session's log is gone.";
 export const FORK_ORIGINAL_UNREADABLE = "The fork was not started: the original session's log can't be read right now. Another program may have it open. Try again in a moment.";
+export const FORK_POINT_GONE = "The fork was not started: the message you picked is no longer in the original's conversation, or nothing comes before it. Pick another message there.";
+export const FORK_POINT_COMPACTED =
+  'The fork was not started: Claude Code compacted the original right after the message you picked, so a fork there would only get a summary of what came before. Pick an earlier or a later message there.';
+/** Why the button on such a message is greyed out, for its tooltip. */
+export const FORK_KEPT_REASON = 'Claude Code compacted the conversation right after this message, so a fork here would only get a summary of what came before';
 export const FORK_SAME_ID = "The fork was not started: it would have had the original session's id.";
 export const FORK_LOG_UNREADABLE = "Claude Code was not started: the fork's log can't be read right now. Another program may have it open. Try again in a moment.";
 /** What a fork's tab adds when a message came back. */
@@ -417,8 +477,12 @@ export const forkStillStarting = (pids: readonly number[]): string =>
 /** `text`, ended with a full stop unless it ends a sentence already. */
 export const sentence = (text: string) => (/[.!?]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`);
 
+/** Claude Code's refusal of a point that is not on the original's conversation. */
+const noSuchPoint = (why: string): boolean => /\bNo message found with message\.uuid\b/i.test(why);
+
 /** Claude Code made no fork, and why. `back`: the message is in the box again. */
-export const forkFailed = (why: string, back: boolean): string => `The fork was not started: ${sentence(why)}${back ? BACK_IN_BOX : ''}`;
+export const forkFailed = (why: string, back: boolean): string =>
+  `The fork was not started: ${sentence(why)}${noSuchPoint(why) ? " The original's conversation no longer has the point to fork at." : ''}${back ? BACK_IN_BOX : ''}`;
 
 /** Claude Code can't go on in a fork that was there, and why. */
 export const forkResumeFailed = (why: string, back: boolean): string => `Claude Code could not go on in this fork: ${sentence(why)}${back ? BACK_IN_BOX : ''}`;
@@ -433,10 +497,18 @@ export const FORK_UNSURE = "The fork's log can't be read right now, so your mess
 export const FORK_CLEAR_NOTICE = "/clear isn't sent from here: it would leave the conversation above behind. To start afresh, use New Session.";
 export const FORK_REWIND_NOTICE = 'Rewind works here once the fork has started.';
 
-/** What the tab says while the fork has not started. */
-export function forkNotice(is: { leavesOut?: boolean; background?: boolean; loop?: boolean; goal?: boolean }): string {
+/**
+ * What the tab says while the fork has not started. `picked`: it is to start before a message that was picked, with
+ * `half` and `compacted` as in PickedPoint, and `missing` of that message's images not back in the box.
+ */
+export function forkNotice(is: { leavesOut?: boolean; background?: boolean; loop?: boolean; goal?: boolean; picked?: boolean; half?: boolean; compacted?: boolean; missing?: number }): string {
   return [
-    'This fork has not started. Your first message starts it as a new session with the conversation above. The original does not change. Both sessions work on the same files.',
+    is.picked
+      ? 'This fork has not started. Your first message starts it as a new session with the conversation above, up to the message you picked, which is in the box to edit and send. The original does not change. Files stay as they are now, not as they were at that message, and both sessions work on them.'
+      : 'This fork has not started. Your first message starts it as a new session with the conversation above. The original does not change. Both sessions work on the same files.',
+    ...(is.half ? ['The turn before that message had not finished, so the fork has it only up to there.'] : []),
+    ...(is.compacted ? ['The fork has the full conversation from before the original was compacted, not the summary.'] : []),
+    ...(is.missing ? [`${is.missing} of its images could not be put back.`] : []),
     ...(is.leavesOut ? ['Claude is still replying in the original. That turn is not part of the fork.'] : []),
     ...(is.background ? ["The original's background work stays with the original."] : []),
     ...(is.loop ? ['The original has a /loop schedule, which the fork may run too.'] : []),

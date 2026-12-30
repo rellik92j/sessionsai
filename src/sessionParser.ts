@@ -278,6 +278,13 @@ export interface TranscriptEntry {
    */
   turnPrompt?: string;
   /**
+   * On a user prompt in the main log (Claude Code only) with something said before it: where a fork that leaves the
+   * session just before it does so (Fork from here, SA-739). `before` is the uuid of its own record, which for a prompt
+   * folded in mid-turn is not `uuid`, and `at` that of the record before it. `compacted`: a compaction right after the
+   * prompt kept that record, and a fork at it would get the summary (compactionKept).
+   */
+  forkAt?: { before: string; at: string; compacted?: true };
+  /**
    * On a user entry in the main log (Claude Code only): the id Claude Code knows it by as the latest prompt the client
    * has seen (`last_seen_user_message_uuid`, SA-332). A typed prompt's is its `uuid`; a command's is its
    * `<command-name>` record's uuid; a prompt folded in mid-turn has the `source_uuid` its `queued_command` attachment
@@ -1980,6 +1987,15 @@ export const chainParent = (r: any): string | undefined => {
 };
 
 /**
+ * The records from before a compact boundary that the compaction kept beside its summary. Claude Code 2.1.357 then has them
+ * after the summary, so a fork at one of them gets the summary and not the conversation before (docs/dev/claude-fork.md).
+ */
+export const compactionKept = (boundary: any): ReadonlySet<string> => {
+  const kept = boundary?.compactMetadata?.preservedMessages;
+  return new Set([kept?.uuids, kept?.allUuids].flatMap((ids) => (Array.isArray(ids) ? ids.filter((id) => typeof id === 'string') : [])));
+};
+
+/**
  * How a main-thread record starts a turn, for the file checkpoint a mid-turn message can go back to (SA-418): 'prompt'
  * for a typed prompt or a command, which Claude Code makes a checkpoint for; 'other' for what starts one with none (a
  * task notification, a hand-back, another session's message or idle notice, a wakeup); undefined for a record that goes
@@ -2349,6 +2365,11 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
    * turns are what is shown: those run on through a notification's turn, which has no prompt.
    */
   const turnPrompts = new Map<string, string | undefined>();
+  /** The main-log records with something said on the way to them, themselves included: a prompt or a reply (SA-739). */
+  const talked = new Set<string>();
+  /** Where a fork that leaves the session just before the record does so; none with nothing before it to fork. */
+  const forkAt = (r: any): TranscriptEntry['forkAt'] =>
+    !options.sidechain && typeof r.uuid === 'string' && talked.has(r.parentUuid) ? { before: r.uuid, at: r.parentUuid } : undefined;
   /** Rewound-away records at or after a cut prompt: their turn is not shown, so their cost goes to no shown prompt. */
   const cutTurns = new Set<string>();
   /** The entries of prompts queued mid-turn, so a user record repeating one shows once. */
@@ -2480,6 +2501,10 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       const starts = startsTurn(r);
       const parent = chainParent(r);
       turnPrompts.set(r.uuid, starts === 'prompt' ? r.uuid : starts || !parent ? undefined : turnPrompts.get(parent));
+      // A command by itself (`/model`) says nothing; the reply to one does.
+      if ((parent && talked.has(parent)) || r.type === 'assistant' || r.isCompactSummary || (starts && chainKind(r) !== 'command')) {
+        talked.add(r.uuid);
+      }
     }
     const group = rewound && typeof r.uuid === 'string' ? rewound.get(r.uuid) : undefined;
     if (group) {
@@ -2510,6 +2535,12 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     }
 
     if (r.type === 'system' && r.subtype === 'compact_boundary') {
+      const kept = compactionKept(r);
+      for (const e of entries) {
+        if (e.forkAt && kept.has(e.forkAt.at)) {
+          e.forkAt.compacted = true;
+        }
+      }
       place({ role: 'system', timestamp: r.timestamp, parts: [{ kind: 'text', text: 'Conversation compacted' }] }, owner);
       continue;
     }
@@ -2683,6 +2714,10 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
           parts.push({ kind: 'text', text: imagesLabel(queued.images) });
         }
         const entry: TranscriptEntry = { role: 'user', timestamp: r.timestamp ?? r.attachment?.timestamp, parts, queued: true };
+        const point = forkAt(r);
+        if (point) {
+          entry.forkAt = point;
+        }
         const source = r.attachment?.source_uuid;
         if (!options.sidechain && !r.isSidechain && typeof source === 'string' && source) {
           entry.seen = source;
@@ -2810,6 +2845,11 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
         entry.uuid = own;
         delete entry.midTurn;
         delete entry.turnPrompt;
+        // A fork leaves the session where the prompt was first taken in: that record is before this one.
+        const point = entry.forkAt ?? forkAt(r);
+        if (point) {
+          entry.forkAt = point;
+        }
       }
     }
     if (!repeated) {
@@ -2858,8 +2898,9 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     }
   }
   // A background run whose reply never reached this session (it ended first): show the reply from its log at the launch.
+  // Not in a fork that starts before the reply came (`until`).
   for (const [agentId, { entry, run }] of launches) {
-    if (entry && run?.reply && !handedBack.has(agentId)) {
+    if (!ended && entry && run?.reply && !handedBack.has(agentId)) {
       entry.parts = [{ kind: 'text', text: run.reply }];
       if (run.timestamp) {
         entry.timestamp = run.timestamp;
