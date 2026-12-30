@@ -66,6 +66,25 @@ interface ToolCall {
   result?: { isError?: boolean; changed?: string[] };
 }
 
+/** The MCP server a tool call went to. */
+export interface McpServer {
+  server: string;
+  /**
+   * `name`: the server's own name, as Copilot CLI logs it. `prefix`: taken from a tool name `mcp__<server>__<tool>`,
+   * where Claude Code has put `_` for other characters and `claude_ai_` or `plugin_` before some servers.
+   */
+  kind: 'name' | 'prefix';
+}
+
+/** The MCP server whose tool a call is, or undefined for any other tool. */
+export function mcpServerOf(part: { name: string; mcp?: { server: string } }): McpServer | undefined {
+  if (part.mcp) {
+    return { server: part.mcp.server, kind: 'name' };
+  }
+  const server = /^mcp__(.+?)__/.exec(part.name)?.[1];
+  return server ? { server, kind: 'prefix' } : undefined;
+}
+
 export const isShellTool = (name: string) => SHELL_TOOLS.has(name.toLowerCase());
 
 /**

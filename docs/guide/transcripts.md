@@ -84,7 +84,7 @@ The **Session details** panel (the sidebar button at the top right) lists what t
 - its to-do list as it left it;
 - skills and slash commands (a skill counts once it loaded, so one that failed to load or was refused isn't listed; a Copilot CLI plugin's skill is named `<plugin>:<skill>`, as in the `skill:` filter);
 - subagents;
-- MCP servers;
+- MCP servers whose tools it called (one that was only connected isn't listed);
 - web lookups;
 - files read;
 - tool calls, with failures;

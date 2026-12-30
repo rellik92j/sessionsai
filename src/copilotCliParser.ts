@@ -292,7 +292,22 @@ function withFileEdits(named: readonly string[], fileEdits: unknown, cwd: string
   return [...files.values()];
 }
 
-function toolUse(id: unknown, name: unknown, args: unknown, cwd: string | undefined): ToolUsePart {
+/**
+ * The MCP server and tool a call's record names apart from the joined tool name: `mcpServerName` and `mcpToolName`, on
+ * the message's tool request and on `tool.execution_start` (1.0.123). Undefined for any other tool, and for an MCP call
+ * logged without a server's name (older Copilot CLI): the joined name does not say where the server's ends.
+ */
+function mcpOf(call: any): ToolUsePart['mcp'] {
+  const { mcpServerName: server, mcpToolName: tool } = call ?? {};
+  if (typeof server !== 'string' || !server.trim()) {
+    return undefined;
+  }
+  return { server, ...(typeof tool === 'string' && tool.trim() ? { tool } : {}) };
+}
+
+/** `call` is the record the call was read from, for the MCP server it names. */
+function toolUse(id: unknown, name: unknown, args: unknown, cwd: string | undefined, call: unknown): ToolUsePart {
+  const mcp = mcpOf(call);
   const input = parseArgs(args) as any;
   const access = fileAccess(String(name ?? ''), input);
   // A custom tool such as `apply_patch` takes the patch itself as a string argument.
@@ -304,6 +319,7 @@ function toolUse(id: unknown, name: unknown, args: unknown, cwd: string | undefi
     hint: toolHint(input),
     input: truncate(JSON.stringify(input, null, 2)),
     args: shortArgs(input),
+    ...(mcp ? { mcp } : {}),
     ...(patched.length ? { files: withFileEdits(patched, undefined, cwd) } : {}),
     ...longCommand(String(name ?? ''), input),
     diff:
@@ -1329,7 +1345,7 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
           if (!req || typeof req !== 'object') {
             continue;
           }
-          const part = toolUse(req.toolCallId, req.name, req.arguments, cwd);
+          const part = toolUse(req.toolCallId, req.name, req.arguments, cwd, req);
           if (part.id) {
             toolUses.set(part.id, part);
           }
@@ -1342,10 +1358,16 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
       }
       case 'tool.execution_start': {
         // Usually announced already by the assistant message's toolRequests.
-        if (typeof d.toolCallId === 'string' && toolUses.has(d.toolCallId)) {
+        const known = typeof d.toolCallId === 'string' ? toolUses.get(d.toolCallId) : undefined;
+        if (known) {
+          // The request may not have named the MCP server; Copilot CLI documents the names for this record only.
+          const mcp = known.mcp ?? mcpOf(d);
+          if (mcp) {
+            known.mcp = mcp;
+          }
           break;
         }
-        const part = toolUse(d.toolCallId, d.toolName, d.arguments, cwd);
+        const part = toolUse(d.toolCallId, d.toolName, d.arguments, cwd, d);
         if (part.id) {
           toolUses.set(part.id, part);
         }

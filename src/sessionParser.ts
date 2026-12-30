@@ -174,6 +174,11 @@ export type TranscriptPart =
        * details panel lists the skill under this name; `args`, `hint` and `input` stay as logged.
        */
       skillName?: string;
+      /**
+       * A Copilot CLI call of an MCP server's tool: the server's name and the tool's own, as logged beside the joined
+       * `<server>-<tool>` in `name`, which can't be split safely. Read the server through mcpServerOf (tools.ts).
+       */
+      mcp?: { server: string; tool?: string };
       /** For edit-style tools: the replaced and replacement text. */
       diff?: { before: string; after: string };
       /**
