@@ -182,7 +182,7 @@ import {
 import { UsageSummary } from './usage';
 import { autoCheckDue, shortReason, USAGE_AUTO_LOOK_MS, UsageChecker, UsageCheckResult } from './usageCheck';
 import { usageFresh } from './workerUsageGate';
-import { Billing, BillingInfo, normalizeBilling, sameBilling, StoredBilling } from './loginBilling';
+import { Billing, BillingInfo, learnedBilling, noKeyOverrides, normalizeBilling, sameBilling, StoredBilling } from './loginBilling';
 import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } from './usageLimits';
 import { spendLimit, SpendView, spendView } from './apiSpend';
 import { openTextDiff } from './textDiff';
@@ -2073,21 +2073,22 @@ export class TranscriptPanels {
   /**
    * A check, a chat's get_usage or figures read told how the login is billed: kept and stored with the time it was
    * learned (which a check by itself counts from), and the spend line follows when it changed. So does a plan's extra
-   * usage on the Plan usage line, when it was there before or is now.
+   * usage on the Plan usage line, when it was there before or is now. `fromChat`: a chat's get_usage said it.
    */
-  private gotBilling(info: BillingInfo): void {
+  private gotBilling(info: BillingInfo, fromChat = false): void {
     const before = this.currentBillingRecord();
     const changed = !sameBilling(before, info);
-    this.billing = { ...info, at: Date.now() };
+    this.billing = learnedBilling(before, info, Date.now(), fromChat);
     try {
       this.hooks.billing?.save(this.billing);
     } catch {
       // Not stored: this window still knows.
     }
+    // Also when it is the same: a figure read again in a new month is that month's (SA-775).
+    this.refreshSpend();
     if (!changed) {
       return;
     }
-    this.refreshSpend();
     const extra = (b: BillingInfo | undefined) => b?.billing === 'plan' && !!b.reported;
     if (extra(before) || extra(info)) {
       this.postLimits({ type: 'limits', limits: this.currentLimitsView() ?? null });
@@ -2098,10 +2099,10 @@ export class TranscriptPanels {
    * A check or a chat's get_usage found a login that plainly uses no API key (a setup-token subscription,
    * noApiKeyInUse): the login is a plan, here and in storage, even when nothing was known before. So the line is the
    * plan line, even with a spend limit set, until a later check finds API or usage billing. A `plan` already known is
-   * left as it is.
+   * left as it is, and so is an API billing only a chat has found, when it is a check that says this (noKeyOverrides).
    */
-  private gotNoApiKey(): void {
-    if (this.currentBilling() !== 'plan') {
+  private gotNoApiKey(fromChat = false): void {
+    if (noKeyOverrides(this.currentBillingRecord(), fromChat)) {
       this.gotBilling({ billing: 'plan' });
     }
   }
@@ -3800,8 +3801,8 @@ export class TranscriptPanels {
                   ? tab.draft.fork && readForkTail(tab.draft.fork.fork, tab.draft.fork.from.filePath, since)
                   : readLogTail(tab.session.filePath, since),
               onLimits: (limits) => this.gotLimits(limits),
-              onBilling: (billing) => this.gotBilling(billing),
-              onNoApiKey: () => this.gotNoApiKey(),
+              onBilling: (billing) => this.gotBilling(billing, true),
+              onNoApiKey: () => this.gotNoApiKey(true),
               onCommands: (commands) => this.gotCommands(tab, commands),
             });
       made = tab.chat;

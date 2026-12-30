@@ -16,8 +16,11 @@ import { limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimi
 
 /**
  * The check's command line. No `--resume`, so no session is opened, and `--no-session-persistence`, so none is written.
- * `--setting-sources project` in a new empty folder of the check's own (UsageCheckOptions.tempRoot) leaves out the
- * user's settings and their hooks, and `--strict-mcp-config` with no `--mcp-config` starts no MCP server. The login is still the user's.
+ * `--setting-sources user` reads the user's own settings, as a chat does: an `apiKeyHelper` there, or an `env` block with
+ * a key or a cloud provider, decides the login, so without them the check would report another login than the chat's
+ * (SA-775). The new empty folder of the check's own (UsageCheckOptions.tempRoot) leaves out every project's settings, so
+ * a key set only there is not seen (noKeyOverrides). `--settings` turns every hook off for this process only, and
+ * `--strict-mcp-config` with no `--mcp-config` starts no MCP server. DEFAULTS_PROBE_ARGS has the same flags.
  */
 export const USAGE_CHECK_ARGS: readonly string[] = [
   '-p',
@@ -26,10 +29,12 @@ export const USAGE_CHECK_ARGS: readonly string[] = [
   '--output-format',
   'stream-json',
   '--verbose',
-  '--setting-sources',
-  'project',
   '--no-session-persistence',
   '--strict-mcp-config',
+  '--setting-sources',
+  'user',
+  '--settings',
+  '{"disableAllHooks":true}',
 ];
 
 /** No answer by then and the check fails. The CLI answered in about a second when tried; a cold start takes longer. */

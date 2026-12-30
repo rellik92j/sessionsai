@@ -5,7 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { accountFromInitialize, accountFromInitKeySource, billingFrom, extraUsageFromUsageReply, noApiKeyInUse, normalizeBilling, plainNote, sameBilling, spendFromUsageReply } = require('../out/loginBilling');
+const { accountFromInitialize, accountFromInitKeySource, billingFrom, extraUsageFromUsageReply, learnedBilling, noApiKeyInUse, noKeyOverrides, normalizeBilling, plainNote, sameBilling, spendFromUsageReply } = require('../out/loginBilling');
 const { limitsFromUsageReply } = require('../out/usageLimits');
 
 const lines = fs
@@ -51,6 +51,29 @@ test('Bedrock and Vertex are billed through the API', () => {
   assert.deepEqual(billingFrom(noPlan, account('bedrock')), { billing: 'api', kind: 'Amazon Bedrock' });
   assert.deepEqual(billingFrom(noPlan, account('vertex')), { billing: 'api', kind: 'Google Vertex AI' });
   assert.deepEqual(billingFrom(noPlan, { apiProvider: 'foundry' }), { billing: 'api', kind: 'Microsoft Foundry' });
+});
+
+test("a check that finds no key does not undo an API billing only a chat has found, as a project's settings may hold the key (SA-775)", () => {
+  const api = { billing: 'api', kind: 'API key from apiKeyHelper' };
+  // A chat finds the key, and no check has: marked, also through storage.
+  const chat = learnedBilling(undefined, api, 1, true);
+  assert.deepEqual(chat, { ...api, at: 1, fromChat: true });
+  assert.deepEqual(normalizeBilling(JSON.parse(JSON.stringify(chat))), chat);
+  assert.equal(noKeyOverrides(chat, false), false, 'a check reads no project settings');
+  assert.equal(noKeyOverrides(chat, true), true, 'a chat with no key says the login has changed');
+  assert.deepEqual(learnedBilling(chat, api, 2, true), { ...api, at: 2, fromChat: true }, 'still only a chat');
+  // A check finds the same key (the user's settings, the environment): it would see it go, so its word counts.
+  const checked = learnedBilling(chat, api, 3, false);
+  assert.deepEqual(checked, { ...api, at: 3 });
+  assert.equal(noKeyOverrides(checked, false), true);
+  assert.deepEqual(learnedBilling(checked, api, 4, true), { ...api, at: 4 }, 'a later chat does not take that back');
+  assert.equal(learnedBilling(checked, { billing: 'api', kind: 'Amazon Bedrock' }, 5, true).fromChat, true, 'another login does');
+  // Only an API billing is marked. A plan stays as it is, and with nothing known a check's word counts.
+  assert.deepEqual(learnedBilling(chat, { billing: 'plan' }, 6, true), { billing: 'plan', at: 6 });
+  assert.equal(noKeyOverrides({ billing: 'plan', at: 6 }, true), false);
+  assert.equal(noKeyOverrides({ billing: 'usage', at: 6 }, false), true);
+  assert.equal(noKeyOverrides(undefined, false), true);
+  assert.deepEqual(normalizeBilling({ billing: 'usage', at: 6, fromChat: true }), { billing: 'usage', at: 6 });
 });
 
 test('a subscription signed in with a setup-token gets the same get_usage reply, and is not taken for API billing', () => {

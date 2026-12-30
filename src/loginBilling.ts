@@ -364,6 +364,29 @@ export function noApiKeyInUse(response: unknown, account: LoginAccount | undefin
 /** The billing as stored (globalState): what was learned, and when, so the newer of two windows' wins. */
 export interface StoredBilling extends BillingInfo {
   at: number;
+  /**
+   * An `api` billing that a chat found and no usage check has: its key or provider may be set in a project's own settings,
+   * which a check does not read. So a check that finds no key does not undo it (noKeyOverrides, SA-775).
+   */
+  fromChat?: true;
+}
+
+/**
+ * What to store for a billing just learned at `at`, from a chat (`fromChat`) or a usage check. An `api` billing from a
+ * chat is marked so, unless a check had already found the same one: then the check sees that login too.
+ */
+export function learnedBilling(before: StoredBilling | undefined, info: BillingInfo, at: number, fromChat: boolean): StoredBilling {
+  const checked = before?.billing === 'api' && !before.fromChat && before.kind === info.kind;
+  return { ...info, at, ...(fromChat && info.billing === 'api' && !checked ? { fromChat: true as const } : {}) };
+}
+
+/**
+ * Whether a login that plainly uses no API key (noApiKeyInUse), as a chat (`fromChat`) or a usage check found it, turns
+ * what was learned before into a plan. A `plan` stays as it is. So does an `api` that only a chat has found, when a
+ * check says it: the check reads no project's settings, so it cannot see a key set there. A chat's own word counts.
+ */
+export function noKeyOverrides(before: StoredBilling | undefined, fromChat: boolean): boolean {
+  return before?.billing !== 'plan' && (fromChat || !before?.fromChat);
 }
 
 function normalizeSpend(v: unknown): ReportedSpend | undefined {
@@ -408,6 +431,9 @@ export function normalizeBilling(v: unknown): StoredBilling | undefined {
   const reported = o.billing !== 'api' ? normalizeSpend(o.reported) : undefined;
   if (reported) {
     out.reported = reported;
+  }
+  if (o.fromChat === true && o.billing === 'api') {
+    out.fromChat = true;
   }
   return out;
 }

@@ -1533,6 +1533,20 @@ setInterval(() => {}, 1000);
     await require(bundle).deactivate();
     assert.deepEqual(switched.errors, []);
 
+    // The same check after a chat found the API key and no check has: the key may be in a project's settings, which a
+    // check does not read, so the line stays API spend (SA-775).
+    const project = makeState();
+    project.memento.usageBilling = { billing: 'api', kind: 'API key', at: Date.now() - 60_000, fromChat: true };
+    await activateWithSidebar(project);
+    await project.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[0]}` });
+    await project.panels[0].onMessage({ command: 'checkLimits' });
+    await waitFor(() => project.panelPosts.some((m) => m.type === 'limitsCheck' && m.checking === false), "the check beside a project's key to end");
+    assert.equal(project.memento.usageBilling.billing, 'api');
+    assert.deepEqual(project.panelPosts.filter((m) => m.type === 'apiSpend' && !m.spend), [], 'the spend line stays');
+    await waitFor(() => !alive(spawned[7]), 'that check process to exit');
+    await require(bundle).deactivate();
+    assert.deepEqual(project.errors, []);
+
     // A spend limit set and nothing known: the spend line shows at first. A setup-token check finds no API key in use,
     // so the login is stored as a plan and the line is the plan row, the limit notwithstanding.
     const limited = makeState({ apiSpendLimitUsd: 20 });
@@ -1550,8 +1564,8 @@ setInterval(() => {}, 1000);
     limited.config.apiSpendLimitUsd = 30;
     limited.changeConfig('apiSpendLimitUsd');
     assert.deepEqual(limited.panelPosts.filter((m) => m.type === 'apiSpend').map((m) => m.spend), [null]);
-    await waitFor(() => !alive(spawned[7]), 'the limited check process to exit');
-    assert.equal(spawned.length, 8, 'no check started by itself');
+    await waitFor(() => !alive(spawned[8]), 'the limited check process to exit');
+    assert.equal(spawned.length, 9, 'no check started by itself');
     await require(bundle).deactivate();
     assert.deepEqual(limited.errors, []);
   } finally {

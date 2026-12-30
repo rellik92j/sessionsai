@@ -100,7 +100,9 @@ test('a check starts claude with no session in a new folder of its own, asks get
   assert.deepEqual(args, [...USAGE_CHECK_ARGS]);
   assert.ok(!args.some((a) => a.startsWith('--resume')), 'no session is resumed');
   for (const flag of ['--no-session-persistence', '--strict-mcp-config']) assert.ok(args.includes(flag), flag);
-  assert.equal(args[args.indexOf('--setting-sources') + 1], 'project');
+  // The user's own settings, as a chat reads them, for a key or a provider set there (SA-775); no hook of theirs runs.
+  assert.equal(args[args.indexOf('--setting-sources') + 1], 'user');
+  assert.deepEqual(JSON.parse(args[args.indexOf('--settings') + 1]), { disableAllHooks: true });
   // `initialize` first, for the account (SA-160), then get_usage, both at once.
   assert.equal(JSON.parse(child.written[0]).request.subtype, 'initialize');
   assert.deepEqual(JSON.parse(child.written[1]), { type: 'control_request', request_id: child.requestId(), request: { subtype: 'get_usage', skip_behaviors: true } });

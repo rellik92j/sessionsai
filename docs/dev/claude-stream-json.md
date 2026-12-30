@@ -1432,12 +1432,15 @@ check by itself that fails puts no reason on the line either. A click (`src/usag
 
    ```
    claude -p --input-format stream-json --output-format stream-json --verbose
-          --setting-sources project --no-session-persistence --strict-mcp-config
+          --no-session-persistence --strict-mcp-config --setting-sources user --settings {"disableAllHooks":true}
    ```
 
    - No `--resume` opens no session, and `--no-session-persistence` writes none.
-   - `--setting-sources project` leaves out the user's settings and their hooks. The check's empty folder is no
-     project, so it has no project settings either, and no session's own folder is involved.
+   - `--setting-sources user` reads the user's settings, as a chat does (SA-775). An `apiKeyHelper` there, or an `env`
+     block with a key or a cloud provider, decides the login. The check used `project` before, which reported "no key in
+     use" for such a login and turned the API spend line a chat had found back into Plan usage. An `apiKeyHelper` runs on
+     each check. `--settings` turns the user's hooks off for this process only. The check's empty folder is no project,
+     so it has no project settings, and no session's own folder is involved.
    - `--strict-mcp-config` with no `--mcp-config` starts no MCP server.
    - The login is still the user's, so the figures are the account's. `--bare` is not used: it skips keychain reads,
      which a subscription login needs.
@@ -1608,7 +1611,11 @@ process's `account`, or its `init`'s `apiKeySource` when `initialize` gave none)
    (`noApiKeyInUse`), from Check now, a check by itself or a chat's `get_usage` alike, over a stored `api` or `usage`
    or nothing stored; a stored `plan` is kept. Without that, an API key used before on this computer would keep the
    spend line after a switch to a setup-token, whose check never succeeds, and so would a spend limit set in the
-   setting (item 4). A later `api` or `usage` result replaces it as any other does.
+   setting (item 4). A later `api` or `usage` result replaces it as any other does. One exception (SA-775): an `api`
+   that only a chat has found is stored with `fromChat`, and a check that finds no key leaves it, since the key may be
+   set in a project's own settings, which a check does not read (`learnedBilling`, `noKeyOverrides`). A check that finds
+   the same API login clears the mark, and a chat that finds no key always counts. A check that finds plan figures still
+   makes it a plan, so with a subscription stored and a key only in a project's settings the line can go back and forth.
 2. While the billing is `api` or `usage`, the Plan usage line becomes a spend line: "API spend" or "Usage spend",
    then the kind detected ("API key", "Console login", "Claude Enterprise, billed by usage"), with a tooltip saying
    why there are no plan windows.
@@ -1733,7 +1740,8 @@ MST". 5:00 PM MST on Dec 31 is **00:00 UTC on Jan 1**.
    only that, and no window it knows, gives figures with no windows, which add nothing to the line. `mergeLimits` keeps
    the newest that is still to come, and `normalizeLimits` reads it back from globalState.
 3. The Extra usage row resets at `monthReset(read time, overageResetsAt)`, and so does Claude Code's own figure on the
-   Usage spend line, with its read time taken as now.
+   Usage spend line. Once that has passed, the figure is last month's, and both read "reset" until the next check
+   (SA-775).
 4. The local sum always runs from 00:00 UTC on the 1st to the next one, whatever was reported. Its sum has to be split
    at the same moment. A local day cannot be split there: in UTC-7 the boundary falls at 5 PM. So `UsageCollector`
    also sums each request's cost by its UTC month (`usage.monthly`, `utcMonthKey`), and `monthSpend` reads that. The
