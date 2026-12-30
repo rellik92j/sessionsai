@@ -21,17 +21,26 @@ export function formatRelative(time: number, now = Date.now()): string {
   return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 }
 
+// Kept: toLocaleString with options builds a new formatter on every call, and a transcript formats two times for each
+// message. A kept one stays in the time zone the window started with, which is accepted.
+let dateTime: Intl.DateTimeFormat | undefined;
+
 export function formatDateTime(time: number | undefined): string {
   if (time === undefined) {
     return 'unknown';
   }
-  return new Date(time).toLocaleString(undefined, {
+  const d = new Date(time);
+  if (Number.isNaN(d.getTime())) {
+    return 'Invalid Date'; // as toLocaleString says it; format() would throw
+  }
+  dateTime ??= new Intl.DateTimeFormat(undefined, {
     year: 'numeric',
     month: 'short',
     day: 'numeric',
     hour: 'numeric',
     minute: '2-digit',
   });
+  return dateTime.format(d);
 }
 
 export type DateBucket = 'Today' | 'Yesterday' | 'Previous 7 Days' | 'Previous 30 Days' | 'Older';

@@ -6612,7 +6612,11 @@ function toolLabel(name: string): string {
   return m ? `${m[1].replace(/^claude_ai_|^plugin_/, '').replace(/_/g, ' ')} › ${m[2].replace(/_/g, ' ')}` : name;
 }
 
-function time(ts: string | undefined): string {
+/** Kept for the same reason as formatDateTime's in format.ts. */
+let shortTime: Intl.DateTimeFormat | undefined;
+
+/** A message's time of day, with the date as well in its tooltip. */
+export function time(ts: string | undefined): string {
   if (!ts) {
     return '';
   }
@@ -6620,7 +6624,8 @@ function time(ts: string | undefined): string {
   if (Number.isNaN(t)) {
     return '';
   }
-  const short = new Date(t).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  shortTime ??= new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+  const short = shortTime.format(t);
   return `<time title="${escapeHtml(formatDateTime(t))}">${escapeHtml(short)}</time>`;
 }
 
