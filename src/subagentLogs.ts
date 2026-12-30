@@ -30,7 +30,10 @@ const metaFile = (logFile: string) => logFile.replace(/\.jsonl$/, '.meta.json');
 class Kept<T> {
   private readonly entries = new Map<string, { stamp: string; value: Promise<T | undefined> }>();
 
-  constructor(private readonly read: (file: string) => Promise<T>) {}
+  constructor(
+    private readonly read: (file: string) => Promise<T>,
+    private readonly onError?: (err: unknown) => void,
+  ) {}
 
   /** Undefined when the file cannot be read. A read under way is shared by those who saw the file with the same stamp. */
   get({ file, stamp }: SubagentLogFile): Promise<T | undefined> {
@@ -38,7 +41,8 @@ class Kept<T> {
     if (kept?.stamp === stamp) {
       return kept.value;
     }
-    const value: Promise<T | undefined> = this.read(file).catch(() => {
+    const value: Promise<T | undefined> = this.read(file).catch((err: unknown) => {
+      this.onError?.(err);
       if (this.entries.get(file)?.value === value) {
         this.entries.delete(file);
       }
@@ -69,8 +73,14 @@ export class SubagentLogs {
   private reading = 0;
   private readonly queue: (() => void)[] = [];
 
-  /** `readFile` stands in for the disk in tests. */
-  constructor(private readonly readFile: (file: string) => Promise<Buffer> = (file) => fs.readFile(file)) {}
+  /**
+   * `readFile` stands in for the disk in tests. `onError` is told what a read or a parse threw, which is otherwise only
+   * seen as undefined.
+   */
+  constructor(
+    private readonly readFile: (file: string) => Promise<Buffer> = (file) => fs.readFile(file),
+    private readonly onError?: (err: unknown) => void,
+  ) {}
 
   /** The logs in a `subagents/` folder, by name; what was kept of ones no longer there is dropped. */
   async list(dir: string): Promise<SubagentLogFile[]> {
@@ -133,10 +143,10 @@ export class SubagentLogs {
     let folder = this.folders.get(dir);
     if (!folder) {
       folder = {
-        logs: new Kept((file) => this.inTurn(async () => readSubagentLog(await this.readFile(file)))),
-        metas: new Kept(async (file) => parseSubagentMeta((await this.readFile(file)).toString('utf8'))),
+        logs: new Kept((file) => this.inTurn(async () => readSubagentLog(await this.readFile(file))), this.onError),
+        metas: new Kept(async (file) => parseSubagentMeta((await this.readFile(file)).toString('utf8')), this.onError),
         // Every record of it counts here, so it is parsed in full. Few subagents wait at a time.
-        waiting: new Kept((file) => this.inTurn(async () => waitingFacts((await this.readFile(file)).toString('utf8')))),
+        waiting: new Kept((file) => this.inTurn(async () => waitingFacts((await this.readFile(file)).toString('utf8'))), this.onError),
       };
       this.folders.set(dir, folder);
     }
