@@ -555,7 +555,7 @@ So read `is_error`, not `subtype`. Stderr carries human-readable diagnostics and
 **An error `result` before any `init` is a refused start, not a turn's (SA-809).** The chat puts the message and those
 queued behind it back in the box, with the reason, and lets the process go (`startRefused` in `src/claudeChat.ts`). For a
 chat that is not a fork's it asks for more than `is_error` and no `init`: `num_turns` must be 0, no line of the message's
-turn may have come, and `terminal_reason` must not start with `aborted`. What is known about each cause:
+turn may have come, `terminal_reason` must not start with `aborted`, and an `origin`, if there is one, must be `human`. What is known about each cause:
 
 | Cause | What comes | The chat |
 |---|---|---|
