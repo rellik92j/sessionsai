@@ -7509,6 +7509,11 @@ const SCENARIOS = [
           /Claude Code's own figure/.test(s.tip) && /"Synthetic note\. Learn more: https:\/\/example\.com\/synthetic"/.test(s.tip) && !/\]\(/.test(s.tip) && /limit is the one Claude Code reports/.test(s.tip) && /no 5-hour or weekly limits/.test(s.why),
           `the tooltips: ${JSON.stringify(s)}`,
         );
+        // The same figure once its month is over (SA-775): "reset", not last month's spend as this month's.
+        await waitFor("last month's figure to show as reset", async () => (await post(125.5, { ...enterprise, resetsAt: Date.now() - 1000 })).pct === 'reset', 5_000);
+        s = await usageLine(ctx);
+        assert(!s.amount && !s.reset && !s.source && /started again at 0 on /.test(s.tip), `last month's figure: ${JSON.stringify(s)}`);
+        assert(s.strip?.text === 'mo reset' && /\breset\b/.test(s.strip.level), `the top bar item after the reset: ${JSON.stringify(s.strip)}`);
         passed = true;
       } finally {
         rmSync(apiBillingFile(ctx), { force: true });

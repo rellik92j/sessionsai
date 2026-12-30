@@ -35,8 +35,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// The same flags as USAGE_CHECK_ARGS in src/usageCheck.ts. `--setting-sources project` in an empty folder loads no user
-// settings, so the check loads no hooks, including this one, and cannot start itself again.
+// Not quite USAGE_CHECK_ARGS in src/usageCheck.ts, which reads the user's settings with hooks off, for a login set there
+// (SA-775). `--setting-sources project` in an empty folder loads no user settings, so the check loads no hooks,
+// including this one, and cannot start itself again.
 export const CHECK_ARGS = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--setting-sources', 'project', '--no-session-persistence', '--strict-mcp-config'];
 export const TIMEOUT_MS = 30_000;
 export const CACHE_MS = 5 * 60_000;

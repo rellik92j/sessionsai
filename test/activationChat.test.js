@@ -1457,11 +1457,15 @@ const ACCOUNT = {
   plan: { subscriptionType: 'Claude Plan-test', apiProvider: 'firstParty' },
   'plan-extra': { subscriptionType: 'Claude Max', apiProvider: 'firstParty' },
   token: { tokenSource: 'CLAUDE_CODE_OAUTH_TOKEN', apiProvider: 'firstParty' },
+  none: { tokenSource: 'none', apiProvider: 'firstParty' },
+  helper: { tokenSource: 'apiKeyHelper', apiProvider: 'firstParty' },
   enterprise: { subscriptionType: 'Claude Enterprise', apiProvider: 'firstParty' },
 }[mode];
 const USAGE = {
   api: NO_PLAN,
   token: NO_PLAN,
+  none: NO_PLAN,
+  helper: NO_PLAN,
   plan: { subscription_type: 'plan-test', rate_limits_available: true, rate_limits: { five_hour: { utilization: 17, resets_at: new Date(Date.now() + 3600_000).toISOString() } }, behaviors: null },
   'plan-extra': {
     subscription_type: 'max',
@@ -1672,6 +1676,34 @@ setInterval(() => {}, 1000);
     await require(bundle).deactivate();
     assert.deepEqual(switched.errors, []);
 
+    // A chat found an API key and no check has: the key may be in a project's settings, which a check does not read. So a
+    // check that finds no login at all leaves the line on API spend (SA-775).
+    setMode('none');
+    const project = makeState();
+    project.memento.usageBilling = { billing: 'api', kind: 'API key', at: Date.now() - 60_000, fromChat: true };
+    await activateWithSidebar(project);
+    await project.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[0]}` });
+    await project.panels[0].onMessage({ command: 'checkLimits' });
+    await waitFor(() => project.panelPosts.some((m) => m.type === 'limitsCheck' && m.checking === false), "the check beside a project's key to end");
+    assert.equal(project.memento.usageBilling.billing, 'api');
+    assert.deepEqual(project.panelPosts.filter((m) => m.type === 'apiSpend' && !m.spend), [], 'the spend line stays');
+    await waitFor(() => !alive(spawned[7]), 'that check process to exit');
+    // Then a key helper that has not returned yet: the same login as one that has. And a setup-token, which is another
+    // login: the check brings the plan line back.
+    const checkAs = async (mode) => {
+      setMode(mode);
+      const [n, ended] = [spawned.length, project.panelPosts.length];
+      await project.panels[0].onMessage({ command: 'checkLimits' });
+      await waitFor(() => project.panelPosts.slice(ended).some((m) => m.type === 'limitsCheck' && m.checking === false), `the ${mode} check to end`);
+      await waitFor(() => !alive(spawned[n]), `the ${mode} check process to exit`);
+      return { ...project.memento.usageBilling, at: 0 };
+    };
+    assert.deepEqual(await checkAs('helper'), { billing: 'api', kind: 'API key from apiKeyHelper', at: 0 });
+    project.memento.usageBilling = { billing: 'api', kind: 'API key', at: Date.now(), fromChat: true };
+    assert.deepEqual(await checkAs('token'), { billing: 'plan', at: 0 });
+    await require(bundle).deactivate();
+    assert.deepEqual(project.errors, []);
+
     // A spend limit set and nothing known: the spend line shows at first. A setup-token check finds no API key in use,
     // so the login is stored as a plan and the line is the plan row, the limit notwithstanding.
     const limited = makeState({ apiSpendLimitUsd: 20 });
@@ -1689,8 +1721,8 @@ setInterval(() => {}, 1000);
     limited.config.apiSpendLimitUsd = 30;
     limited.changeConfig('apiSpendLimitUsd');
     assert.deepEqual(limited.panelPosts.filter((m) => m.type === 'apiSpend').map((m) => m.spend), [null]);
-    await waitFor(() => !alive(spawned[7]), 'the limited check process to exit');
-    assert.equal(spawned.length, 8, 'no check started by itself');
+    await waitFor(() => !alive(spawned[10]), 'the limited check process to exit');
+    assert.equal(spawned.length, 11, 'no check started by itself');
     await require(bundle).deactivate();
     assert.deepEqual(limited.errors, []);
   } finally {

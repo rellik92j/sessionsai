@@ -2,7 +2,9 @@
 {"type":"control_response","response":{"subtype":"success","request_id":"initialize-api-key-over-claude-ai","response":{"commands":[],"account":{"tokenSource":"claude.ai","apiKeySource":"ANTHROPIC_API_KEY","apiProvider":"firstParty"}}}}
 {"type":"control_response","response":{"subtype":"success","request_id":"initialize-setup-token","response":{"commands":[],"account":{"tokenSource":"CLAUDE_CODE_OAUTH_TOKEN","apiProvider":"firstParty"}}}}
 {"type":"control_response","response":{"subtype":"success","request_id":"initialize-console","response":{"commands":[],"account":{"email":"someone@example.invalid","organization":"Example Org","tokenSource":"none","apiKeySource":"/login managed key","apiProvider":"firstParty"}}}}
-{"type":"control_response","response":{"subtype":"success","request_id":"initialize-key-helper","response":{"commands":[],"account":{"tokenSource":"none","apiKeySource":"apiKeyHelper","apiProvider":"firstParty"}}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"initialize-key-helper","response":{"commands":[],"account":{"tokenSource":"apiKeyHelper","apiKeySource":"apiKeyHelper","apiProvider":"firstParty"}}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"initialize-key-helper-pending","response":{"commands":[],"account":{"tokenSource":"apiKeyHelper","apiProvider":"firstParty"}}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"initialize-no-login","response":{"commands":[],"account":{"tokenSource":"none","apiProvider":"firstParty"}}}}
 {"type":"control_response","response":{"subtype":"success","request_id":"initialize-bedrock","response":{"commands":[],"account":{"apiProvider":"bedrock"}}}}
 {"type":"control_response","response":{"subtype":"success","request_id":"initialize-vertex","response":{"commands":[],"account":{"apiProvider":"vertex"}}}}
 {"type":"control_response","response":{"subtype":"success","request_id":"initialize-pro","response":{"commands":[],"account":{"email":"someone@example.invalid","organization":"Example Org","subscriptionType":"Claude Pro","apiProvider":"firstParty"}}}}

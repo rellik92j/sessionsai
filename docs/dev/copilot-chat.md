@@ -641,9 +641,11 @@ reads context and cache for Claude Code sessions only), and the 1M model pick (`
   there) that `fileAccess` in `src/tools.ts` counts as a write or edit adds its `path`. `apply_patch` takes the patch
   itself as a string argument, so its files come from the `*** Add File:` / `*** Update File:` / `*** Delete File:` /
   `*** Move to:` lines (`patchFiles`). A `tool.execution_complete` that changed files lists them in
-  `fileEdits: [{ path, kind }]`, which is added too. As in Claude Code, a request counts whether or not it succeeded.
-  Session details and the handoff read the parsed transcript instead, through one rule (`changedFilesOf` in
-  `src/tools.ts`): not a failed or declined call, and each file once. `apply_patch` names its files from the session's
+  `fileEdits: [{ path, kind }]`, which is added too. As in Claude Code, a failed or declined call's files are left out,
+  and a call with no result yet counts (`FileCalls` in `src/tools.ts`, SA-715). A failed call's `fileEdits` still count:
+  the schema (1.0.121) says they are the changes really made, "present on successful edits and on partial failures when
+  earlier mutations were committed". No log with such a failure was seen. Session details and the handoff read the
+  parsed transcript instead, through `changedFilesOf` in `src/tools.ts`, which has the same rule, each file once. `apply_patch` names its files from the session's
   folder, `fileEdits` in full, and a successful patch can have no `fileEdits` (1.0.93), so `parseCopilotTranscript`
   joins the two in `files` on the call. Which of a moved file's two paths `fileEdits` lists was not seen; both are kept.
 - **Commits.** A shell call (`bash`, `powershell`) whose `command` runs `git commit`, counted when its

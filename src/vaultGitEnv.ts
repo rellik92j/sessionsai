@@ -52,8 +52,14 @@ export function withoutCommandVars(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return without(env, gitSetAuthor ? [...COMMAND_VARS, ...AUTHOR_VARS] : COMMAND_VARS);
 }
 
-/** A copy of `env` for the vault's own Git commands: without REPO_VARS too. */
+/** A copy of `env` for the vault's own Git commands, and a worker's (SA-788): without REPO_VARS too. */
 export const vaultGitEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => withoutCommandVars(without(env, REPO_VARS));
+
+/** The same for a terminal, which gets VS Code's variables by itself: null, which takes a variable out, for each one `vaultGitEnv` leaves out of `env`. */
+export function terminalGitEnv(env: NodeJS.ProcessEnv): Record<string, null> {
+  const kept = vaultGitEnv(env);
+  return Object.fromEntries(Object.keys(env).filter((name) => !(name in kept)).map((name) => [name, null]));
+}
 
 type Loose = (...args: unknown[]) => unknown;
 
