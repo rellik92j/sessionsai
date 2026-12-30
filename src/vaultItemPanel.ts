@@ -124,7 +124,8 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  * like the other one.
  *
  * Comments (SA-454): the page's composer sends the body only; the panel signs it with the comment author setting,
- * never "me", and appends it through the same write path.
+ * never "me", and appends it through the same write path. A page hidden while its comment is saved is gone, and its
+ * answer with it, so the panel keeps the answer for the page that comes back (SA-787).
  *
  * Drafts (SA-482): typed text outlives a change of the vault folder, and the new vault can have an item with the same
  * key. So the page sends the vault each text was started in, and text from another one is written only after a question.
@@ -243,6 +244,8 @@ class ItemPanel {
   private historyRetry: ReturnType<typeof setTimeout> | undefined;
   /** The item the history was last read for, as JSON: another change in the vault reads nothing. */
   private historyItem: string | undefined;
+  /** The page's last comment, by the number the page gave it, and how it ended; no `result` while it is being saved. */
+  private comment: { n: number; result?: Outcome } | undefined;
 
   constructor(
     private readonly key: string,
@@ -428,7 +431,7 @@ class ItemPanel {
         await this.edit(msg.type === 'saveSummary' ? 'summary' : 'description', (edit) => this.saveText(edit, msg), msg.n);
         break;
       case 'addComment':
-        await this.edit('comment', (edit) => this.saveComment(edit, msg));
+        await this.addComment(msg);
         break;
       case 'preview':
         this.preview(msg);
@@ -451,6 +454,7 @@ class ItemPanel {
         this.closeHistory();
         this.last = undefined;
         await this.post();
+        this.answerComment(msg.comment);
         break;
       case 'openItem':
         if (typeof msg.key === 'string') {
@@ -510,7 +514,7 @@ class ItemPanel {
    * The item as it was written goes to the page before the answer: an editor open or opened then would otherwise take the
    * user's own save for a change made by someone else, until the vault's next snapshot (SA-639).
    */
-  private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, n?: unknown): Promise<void> {
+  private async edit(op: EditOp, run: (edit: ItemEdit) => Promise<Outcome>, n?: unknown): Promise<Outcome> {
     let root: string | undefined;
     const began = (edit: ItemEdit) => {
       root = edit.root;
@@ -521,6 +525,25 @@ class ItemPanel {
       await this.post();
     }
     this.postEdit(op, result, typeof n === 'number' ? { n, root } : {});
+    return result;
+  }
+
+  private async addComment(msg: any): Promise<void> {
+    const sent: { n: number; result?: Outcome } = { n: msg.n };
+    this.comment = sent;
+    sent.result = await this.edit('comment', (edit) => this.saveComment(edit, msg), msg.n);
+  }
+
+  /**
+   * Answers a page shown again that still waits for its comment `n` (SA-787). One still being saved is answered when it
+   * ends. One the panel knows nothing of never reached it, or was sent before the window was reloaded.
+   */
+  private answerComment(n: unknown): void {
+    if (typeof n !== 'number' || (this.comment?.n === n && !this.comment.result)) {
+      return;
+    }
+    const result: Outcome = (this.comment?.n === n && this.comment.result) || { outcome: 'failed', error: 'This comment may not have been added. Look for it above before you send it again.' };
+    this.postEdit('comment', result, { n });
   }
 
   /**

@@ -356,7 +356,7 @@ You can change an item from its panel, and its status, priority, assignee and la
 - **Labels:** click a label, or **Labels…** / **Add label…**. Tick the labels the item should have, and tick **New label…** to type one. A label has at most 60 characters and no comma.
 - **Summary:** double-click it, or click the pencil beside it. **Enter** saves, **Escape** cancels.
 - **Description:** click **Edit** beside the Description section's title. You edit it as [formatted text or as Markdown](#editing-a-description). **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
-- **Comment:** type in the box at the end of the Comments section and click **Comment as user** (or press **Ctrl+Enter**). A comment can't be edited or removed afterwards, by you or by an agent.
+- **Comment:** type in the box at the end of the Comments section and click **Comment as user** (or press **Ctrl+Enter**). A comment can't be edited or removed afterwards, by you or by an agent. While it is being added, the box is locked and says so, also when you switch to another tab and back. If it can't be added, your text stays in the box.
 
 If the vault refuses a change, the panel shows the vault's reason.
 

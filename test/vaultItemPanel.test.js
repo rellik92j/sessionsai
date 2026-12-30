@@ -946,6 +946,50 @@ test('an item deleted while an edit of it was open is said to be gone, and nothi
   }
 });
 
+test('a page hidden while its comment is saved gets the answer when it comes back, once there is one (SA-787)', async () => {
+  const s = await setup();
+  const lock = path.join(s.root, '.write-lock');
+  try {
+    const p = await s.open();
+    /** Shows the panel again, its new page waiting for comment `n`, and gives the answers it gets at once. */
+    const back = async (n) => {
+      p.hide();
+      p.posts.length = 0;
+      p.show();
+      assert.equal((await s.host.whenSettled()).kind, 'open');
+      p.send({ type: 'ready', ...(n === undefined ? {} : { comment: n }) });
+      await waitFor(() => p.posts.some((m) => m.type === 'state'), 'the page to be drawn');
+      await new Promise((r) => setTimeout(r, 20));
+      return p.posts.filter((m) => m.type === 'editResult');
+    };
+    p.send({ type: 'ready' });
+    fs.mkdirSync(lock);
+    p.send({ type: 'addComment', body: 'A synthetic comment', n: 1 });
+    assert.deepEqual(await back(1), [], 'one still being saved is not answered');
+    assert.doesNotMatch(itemFile(s.root), /A synthetic comment/);
+    p.hide();
+    p.posts.length = 0;
+    fs.rmdirSync(lock);
+    await waitFor(() => p.posts.some((m) => m.type === 'editResult'), 'the comment to be saved');
+    assert.deepEqual(await back(1), [{ type: 'editResult', op: 'comment', n: 1, outcome: 'saved' }]);
+    assert.deepEqual(await back(), [], 'a page that waits for nothing is told nothing');
+    assert.equal(itemFile(s.root).split('A synthetic comment').length, 2, 'it is there once');
+
+    p.posts.length = 0;
+    p.send({ type: 'addComment', body: '   ', n: 2 });
+    await waitFor(() => p.posts.some((m) => m.type === 'editResult'), 'the refusal');
+    assert.deepEqual(await back(2), [{ type: 'editResult', op: 'comment', n: 2, outcome: 'failed', error: 'A comment cannot be empty.' }]);
+
+    // One the panel never heard of: the box must not stay locked.
+    const [unknown] = await back(3);
+    assert.deepEqual([unknown.n, unknown.outcome], [3, 'failed']);
+    assert.match(unknown.error, /may not have been added/);
+  } finally {
+    fs.rmSync(lock, { recursive: true, force: true });
+    await s.host.dispose();
+  }
+});
+
 /** From here on, this window no longer hears of changes on disk: what it has in memory changes only by its own reads and writes. */
 function deafen(host) {
   // On a change, and once when the watcher is ready.
