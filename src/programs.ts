@@ -1,11 +1,12 @@
 import { execFile, type ChildProcess, type ExecFileException, type ExecFileOptions } from 'child_process';
-import { accessSync, constants, lstatSync, statSync } from 'fs';
+import { accessSync, constants, lstatSync, readFileSync, realpathSync, statSync } from 'fs';
 import * as path from 'path';
 
 /**
  * Where `git` and `gh` are, and the one way SessionsAI starts them: by the full path of the one on the PATH, so every
  * feature uses the same program whichever folder it works in. test/programs.test.js checks that no other file starts one
- * by its name. No vscode import, so the tests run it as it is, and the vault's server can use it.
+ * by its name. The lookups for `claude` and `copilot` take their folders and their file check from here too. No vscode
+ * import, so the tests run it as it is, and the vault's server can use it.
  */
 
 /** A folder named in full: with a drive or a share on Windows. `\tools` and `C:tools` depend on the current folder. */
@@ -14,19 +15,19 @@ const inFull = (dir: string, windows: boolean) => (windows ? /^(?:[a-z]:[\\/]|[\
 /**
  * The folders the PATH `value` names in full, in order. Any other entry (empty, `.`, `tools`) names a different folder
  * for each folder a program works in, so it is left out. One named in full counts wherever it is: a Git installed for one
- * user is in the home folder.
+ * user is in the home folder. On Windows spaces round an entry are left out.
  */
 export function pathFolders(value: string, windows = process.platform === 'win32'): string[] {
   // Windows takes quotes round an entry, which may then have a `;` in it.
-  const entries = windows ? (value.match(/(?:"[^"]*"|'[^']*')?[^;]*/g) ?? []).map((e) => e.replace(/^["']|["']$/g, '')) : value.split(':');
+  const entries = windows ? (value.match(/(?:"[^"]*"|'[^']*')?[^;]*/g) ?? []).map((e) => e.trim().replace(/^["']|["']$/g, '')) : value.split(':');
   return entries.filter((dir) => inFull(dir, windows));
 }
 
-/** Whether `file` is there to be started. */
-function canStart(file: string, windows: boolean): boolean {
+/** Whether `file` is there to be started; without `runnable`, one that macOS or Linux would not run counts too. */
+function canStart(file: string, windows: boolean, runnable = true): boolean {
   try {
     const found = statSync(file).isFile();
-    if (found && !windows) {
+    if (found && !windows && runnable) {
       accessSync(file, constants.X_OK);
     }
     return found;
@@ -42,6 +43,27 @@ function canStart(file: string, windows: boolean): boolean {
       return false;
     }
   }
+}
+
+/** What the lookups for `claude` and `copilot` look at on this computer: the PATH as it is now, and its files. */
+export function thisComputer() {
+  const orUndefined = (read: () => string) => {
+    try {
+      return read();
+    } catch {
+      return undefined;
+    }
+  };
+  const windows = process.platform === 'win32';
+  return {
+    platform: process.platform,
+    pathEnv: process.env.PATH ?? process.env.Path ?? '',
+    pathExt: process.env.PATHEXT,
+    /** Off Windows a file that may not be run counts too: starting it then says so. */
+    isFile: (p: string) => canStart(p, windows, false),
+    readText: (p: string) => orUndefined(() => readFileSync(p, 'utf8')),
+    realPath: (p: string) => orUndefined(() => realpathSync.native(p)),
+  };
 }
 
 /**

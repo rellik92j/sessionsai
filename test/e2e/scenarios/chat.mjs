@@ -2,9 +2,12 @@
 // while an ended chat finishes, and what Resume and Open in Claude Code Chat do while a chat is replying or the
 // session is live in another Claude Code process. See docs/dev/e2e.md for how to add a scenario.
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, clickCardAction, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
+import { pathToFileURL } from 'node:url';
+import { assert, clickCardAction, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, ROOT, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
 import { leaveWindowAndReturn, sendChecked, strayKey, workbenchActive } from '../harness.mjs';
 import { assertVaultEntry, assertVaultRules, withAgentVault } from './resume.mjs';
 import { cardKeyboard, openTextEditor, pickInCardMenu } from './sidebar.mjs';
@@ -2383,6 +2386,34 @@ async function copilotToTerminal(ctx) {
   return resumed;
 }
 
+/**
+ * Runs `fn()` with `claudeSessions.copilotCommand` naming a `copilot.cmd` that `kind` (npm or pnpm) writes for the
+ * @github/copilot package, in a folder of its own, then puts the sandbox's command back. The script runs the PATH's node
+ * with a file that notes `script-start`, with the variable it got, and goes on as the terminal stub. Windows only.
+ */
+async function withCopilotScript(ctx, kind, fn) {
+  const { npmNodeShim, pnpmNodeShim } = createRequire(import.meta.url)(path.join(ROOT, 'test', 'helpers', 'cmdShims.js'));
+  const stub = ctx.s.terminalStub.split(' ')[1];
+  const dir = path.join(ctx.s.dir, `${kind} copilot`);
+  const loader = 'node_modules\\@github\\copilot\\npm-loader.js';
+  const command = path.join(dir, 'copilot.cmd');
+  mkdirSync(path.dirname(path.join(dir, loader)), { recursive: true });
+  writeFileSync(
+    path.join(dir, loader),
+    `require('fs').appendFileSync(${JSON.stringify(ctx.s.events)}, JSON.stringify({ event: 'script-start', variable: process.env.NoDefaultCurrentDirectoryInExePath ?? null }) + '\\n');\nimport(${JSON.stringify(pathToFileURL(stub).href)});\n`,
+  );
+  writeFileSync(command, (kind === 'npm' ? npmNodeShim : pnpmNodeShim)(loader));
+  await setSetting(ctx, 'claudeSessions.copilotCommand', command);
+  try {
+    return await fn();
+  } catch (err) {
+    await ctx.failed?.(err);
+    throw err;
+  } finally {
+    await setSetting(ctx, 'claudeSessions.copilotCommand', ctx.s.terminalStub);
+  }
+}
+
 /** Waits for the session to be back in Chat here: the notice gone, the chat bar showing, and the keyboard in the box. */
 async function backInChat(ctx) {
   await waitFor('the notice to go', async () => !(await tabNoticeText(ctx)), 15_000);
@@ -3923,6 +3954,44 @@ const COPILOT_SCENARIOS = [
       });
     },
   },
+  ...(process.platform === 'win32'
+    ? [
+        {
+          // Continue in terminal when `copilot` is a script: npm's is left out and node started with the file it names, and
+          // pnpm's gets the variable that has cmd.exe look for node on the PATH.
+          name: 'terminal-through-a-script',
+          source: COPILOT,
+          prompt: 'E2E Copilot continue in terminal through a script',
+          async run(ctx) {
+            const own = ['node.exe', 'node.com'].map((n) => path.join(ctx.s.work, n));
+            const hostname = path.join(process.env.SystemRoot, 'System32', 'hostname.exe');
+            own.forEach((file) => copyFileSync(hostname, file));
+            try {
+              const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^NoDefaultCurrentDirectoryInExePath$/i.test(k)));
+              const print = (program, options) => spawnSync(program, { encoding: 'utf8', windowsHide: true, ...options }).stdout;
+              assert(print('node', { cwd: ctx.s.work, shell: true, env }) === print(hostname), "the folder's node is not the one its name starts there");
+              await withTerminalStayingUp(ctx, async () => {
+                const frame = await openTranscript(ctx);
+                await chatHere(frame);
+                for (const [kind, variable] of [['npm', null], ['pnpm', '1']]) {
+                  await withCopilotScript(ctx, kind, async () => {
+                    const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
+                    await copilotToTerminal(ctx);
+                    const started = events(ctx.s).filter((e) => e.event === 'script-start' && e.i >= since);
+                    assert(started.length === 1 && started[0].variable === variable, `${kind}: ${JSON.stringify(started)}`);
+                    await click(ctx, BACK_BUTTON);
+                    await waitFor('the terminal to exit', () => events(ctx.s, ctx.id).some((e) => e.event === 'terminal-exit' && e.i >= since), 10_000);
+                    await backInChat(ctx);
+                  });
+                }
+              });
+            } finally {
+              own.forEach((file) => rmSync(file, { force: true, maxRetries: 10, retryDelay: 100 }));
+            }
+          },
+        },
+      ]
+    : []),
   {
     // SA-335: during a Copilot reply, Continue in terminal asks to wait or stop; Stop It Now kills the turn first.
     name: 'copilot-continue-in-terminal-while-replying',

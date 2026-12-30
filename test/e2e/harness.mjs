@@ -254,8 +254,9 @@ export function makeSandbox(sessions) {
 export function vscodeEnv(s) {
   const env = {};
   for (const [k, v] of Object.entries(process.env)) {
-    // The last is the developer's own Copilot CLI instructions, which a scenario checks the extension's go after (SA-523).
-    if (!/^(VSCODE_|ELECTRON_|COPILOT_CUSTOM_INSTRUCTIONS_DIRS$)/i.test(k)) env[k] = v;
+    // The last two: the developer's own Copilot CLI instructions, which a scenario checks the extension's go after (SA-523),
+    // and what Claude Code sets for the commands it runs, which a VS Code that a person starts doesn't have.
+    if (!/^(VSCODE_|ELECTRON_|COPILOT_CUSTOM_INSTRUCTIONS_DIRS$|NoDefaultCurrentDirectoryInExePath$)/i.test(k)) env[k] = v;
   }
   return {
     ...env,

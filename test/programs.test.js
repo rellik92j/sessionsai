@@ -404,8 +404,10 @@ caller("a worker's worktree", async () => {
     git(f.repo, 'commit', '-q', '--allow-empty', '-m', 'Synthetic');
     const noted = checkoutHook(f.repo);
     ownPrograms(f.repo);
+    const script = path.join(f.root, 'demo-claude.cmd');
+    fs.writeFileSync(script, '@hostname\r\n');
     Object.assign(state.config, {
-      claudeCommand: 'demo-claude',
+      claudeCommand: script,
       'agentVault.startWorkerIn': 'terminal',
       'agentVault.projects': { DEMO: { folder: f.repo } },
       'agentVault.workerUsageWarnFiveHour': 0,
@@ -418,6 +420,7 @@ caller("a worker's worktree", async () => {
     assert.deepEqual(state.errors, []);
     assert.equal(git(f.repo, 'worktree', 'list', '--porcelain').match(/^worktree /gm).length, 2);
     assert.equal(state.terminals.length, 1);
+    assert.deepEqual(state.terminals[0].env, { NoDefaultCurrentDirectoryInExePath: '1' }, 'the worker, through a script');
     assert.match(noted(), /^hook /);
   } finally {
     await deactivateBundle();

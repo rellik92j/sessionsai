@@ -3,6 +3,7 @@
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
 import * as path from 'path';
+import { pathFolders } from './programs';
 import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS, ownDenyMessage, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, USER_DENY_MESSAGE } from './denyMessages';
 import type { SessionApproval } from './copilotRuntime';
 import { KEPT_MESSAGE, type EditedAnswer, type FileProposal } from './proposedEdit';
@@ -927,8 +928,9 @@ export interface ExecutableSpec {
   /** Where the tool's installer puts it, when the PATH may lack it; `~` is the home folder. */
   extraDirs: string[];
   /**
-   * What to do with a Windows `.cmd` or `.bat` shim: refuse it, or run it through cmd.exe. Only a tool whose arguments
-   * carry nothing cmd.exe could rewrite may take `shell` (Copilot CLI's chat sends the message on stdin).
+   * What to do with a Windows `.cmd` or `.bat` shim: refuse it, or run it through cmd.exe, unless the caller starts what
+   * it names itself (shimProgram). Only a tool whose arguments carry nothing cmd.exe could rewrite may take `shell`
+   * (Copilot CLI's chat sends the message on stdin).
    */
   shims: 'refuse' | 'shell';
 }
@@ -945,11 +947,11 @@ export const CLAUDE_EXECUTABLE: ExecutableSpec = {
  * The CLI executable for the chat, which is spawned without a shell (doc section 8): the command setting when it is a
  * path to an executable, else the base name (`.exe` on Windows) on the PATH or in the installer's folder. A `.cmd` or
  * `.bat` shim is refused rather than run through cmd.exe, which rewrites arguments and, when killed, leaves the CLI
- * running; unless the spec takes shims (`shell: true` in the result), for a CLI whose arguments are safe there.
+ * running; unless the spec takes shims (`shell: true` in the result), for a CLI whose arguments are safe there. What is
+ * given back is a full path: the process starts in another folder than the one this looks from.
  */
 export function resolveExecutable(command: string, env: ResolveEnv, spec: ExecutableSpec): { exe: string; shell?: boolean } | { error: string } {
   const win = env.platform === 'win32';
-  const sep = win ? ';' : ':';
   const cmd = command.trim() || spec.base;
   const shim = /\.(cmd|bat|ps1)$/i;
   const exeName = `${spec.base}${win ? '.exe' : ''}`;
@@ -958,8 +960,10 @@ export function resolveExecutable(command: string, env: ResolveEnv, spec: Execut
     spec.shims === 'shell' && /\.(cmd|bat)$/i.test(p)
       ? { exe: p, shell: true }
       : { error: `Chat here runs ${spec.tool} without a shell, and ${p} is a script shim. Set ${spec.setting} to the path of ${exeName}${where}.` };
-  if (env.isFile(cmd)) {
-    return win && shim.test(cmd) ? shimResult(cmd) : { exe: cmd };
+  // A name with no folder is only looked for on the PATH.
+  if ((/[\\/]/.test(cmd) || (win && /^[a-z]:/i.test(cmd))) && env.isFile(cmd)) {
+    const file = (win ? path.win32 : path.posix).resolve(cmd);
+    return win && shim.test(file) ? shimResult(file) : { exe: file };
   }
   if (/\s/.test(cmd) || /[\\/]/.test(cmd)) {
     return {
@@ -967,7 +971,7 @@ export function resolveExecutable(command: string, env: ResolveEnv, spec: Execut
     };
   }
   const names = win ? (/\.exe$/i.test(cmd) ? [cmd] : [`${cmd}.exe`]) : [cmd];
-  const dirs = env.pathEnv.split(sep).map((d) => d.trim().replace(/^"(.*)"$/, '$1')).filter(Boolean);
+  const dirs = pathFolders(env.pathEnv, win);
   dirs.push(...spec.extraDirs.map((d) => d.replace(/^~(?=$|[\\/])/, env.home)));
   let shimFound: string | undefined;
   for (const dir of dirs) {

@@ -243,7 +243,7 @@ in the session's folder, with the message written to its stdin and stdin then cl
 - **Piped stdin is the prompt.** With no `-p`, Copilot CLI reads the prompt from a piped stdin and runs it
   non-interactively, as `-p` would. The message never reaches a command line, so quotes, newlines, `%`, `$`,
   backticks, `^` and `|` arrive as typed (checked: the session log's `user.message` content was byte for byte the
-  message), there is no Windows command-line length limit, and an npm `.cmd` shim run through cmd.exe has nothing to
+  message), there is no Windows command-line length limit, and a `.cmd` shim run through cmd.exe has nothing to
   rewrite. (`-p <text>` works too when spawned without a shell, but not through a shim.)
 - **Same session, same log.** Each run with `--resume=<id>` appends to `~/.copilot/session-state/<id>/events.jsonl`:
   a `session.resume`, the turn's records, and a `session.shutdown` at exit. Three runs in a row left one log with all
@@ -941,7 +941,7 @@ back to Default, Auto and the session's own model when the read fails or finds n
 the window. A failed read is kept for 60 s (`COPILOT_MODELS_RETRY_MS`); the first request for the list after that reads
 it once more, with the fallback still shown, so a slow first start of copilot recovers without a window reload.
 
-**The id on the command line.** A turn may run through cmd.exe (an npm `.cmd` shim), so `--model=<id>` is passed only
+**The id on the command line.** A turn may run through cmd.exe (a `.cmd` shim that isn't npm's), so `--model=<id>` is passed only
 for ids of letters, digits, `.`, `_` and `-` (`isCopilotModel`). A turn whose model fails that check starts no process,
 and the tab says why.
 
@@ -1143,13 +1143,33 @@ checked with the real Copilot CLI on either platform.
 A run killed mid-reply left the log ending at `assistant.turn_start` with no `turn_end`; the next `--resume` of the
 session worked normally.
 
+## Finding and starting `copilot` on Windows
+
+The lookups (`resolveExecutable` for Chat here, `terminalCommandParts` for a terminal) take only the folders the PATH
+names in full (`pathFolders` in `src/programs.ts`) and give a full path, since the process works in another folder than
+the one they look from. A folder that can't be reached is passed over. How a script is then started:
+
+- **npm's `copilot.cmd`** is left out (`shimProgram`): node starts with the file the script names, no cmd.exe. The whole
+  text must be what npm writes for a file of `@github/copilot`, that file must be inside the script's folder, and node
+  must be a `node.exe`, beside the script or the first `node` on the PATH. Copilot CLI's environment is then the one it
+  has as `copilot.exe`, and each argument arrives whole. Tried with `@github/copilot` 1.0.129: `--version`,
+  `skill list --json` and `help config` print the same as through the script.
+- **Any other `.cmd` or `.bat`**, and `cmd /c copilot` in a terminal, runs through cmd.exe with
+  `NoDefaultCurrentDirectoryInExePath=1` (`SCRIPT_ENV`), so cmd.exe looks for the programs the script names on the PATH
+  only, as PowerShell does. Copilot CLI and its commands get the variable too: in cmd.exe they need `.\` before a script
+  in the current folder, and an `npm run` script that names one without it fails. Claude Code terminals through another
+  script than npm's get it as well (`claudeShell`); Claude Code sets it for its own commands anyway.
+
+Lines typed into a terminal (Resume, Send, Continue in Copilot CLI) are left to the terminal's shell.
+
 ## Continue in terminal (SA-335)
 
 Continue in terminal starts Copilot CLI as the terminal's own process, `<copilotCommand> --resume <id>` (with `--model <id>`
-only when the tab's model chip is on a model, picked or seeded, and the id passes `isCopilotModel`: an npm shim runs
+only when the tab's model chip is on a model, picked or seeded, and the id passes `isCopilotModel`: a script runs
 the terminal's process through cmd.exe too; `copilotTerminalArgs`), not typed into a shell as Resume does. Its exit ends the terminal, which is how
 the tab knows the session is free again. On Windows a bare `copilotCommand` is looked up on the PATH as `copilot.exe`,
-then as an npm `copilot.cmd` or `.bat` shim (`src/terminalCommand.ts`), and the full path is given to the terminal. The
+then as a `copilot.cmd` or `.bat` shim (`copilotCommand` in `src/terminalCommand.ts`), and started as in
+[Finding and starting `copilot` on Windows](#finding-and-starting-copilot-on-windows). The
 id is checked with `unsafeCopilotSessionId` first, as for Resume.
 
 Copilot CLI keeps no registry of running sessions with a busy or idle state, as Claude Code does. It does write
@@ -1250,8 +1270,8 @@ naming the same content-addressed config file under the extension's global stora
 - **Where:** the Chat here runtime and each process per message (`CopilotChatOptions.startWith`, asked at every start);
   Resume, Send to a terminal and Continue in New Session in Copilot CLI (typed lines); Continue in terminal (the
   terminal's own process). Not Copy Resume Command, `help config` or `skill list`.
-- **Quoting:** through an npm `.cmd` shim (`shell: true`) Node joins the arguments with spaces and quotes nothing, so the
-  value goes as `"@<path>"` and only after `unsafeShellPath` passes it; `copilot.exe` gets a plain `@<path>`. A typed line
+- **Quoting:** through a `.cmd` shim that isn't npm's (`shell: true`) Node joins the arguments with spaces and quotes nothing, so the
+  value goes as `"@<path>"` and only after `unsafeShellPath` passes it; `copilot.exe`, and node for npm's shim, get a plain `@<path>`. A typed line
   always has `"@<path>"`, since a bare `@word` is splatting in PowerShell. A Continue in terminal argument is checked too
   (a `.cmd` shim runs through cmd.exe) and the terminal quotes a path with a space itself.
 - **New sessions** from Continue in New Session get `--session-id <uuid>` with the flag, so the server is recorded

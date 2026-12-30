@@ -1,6 +1,7 @@
 import * as path from 'path';
 import { isCommandLike } from './agents';
 import { ACTS_BARE, actsInOtherScript, characterNeedsFile, copilotMessageNeedsFile, oneWordName, SESSION_NAME_MAX, shownCharacter, unsafeShellPath } from './copilotChat';
+import { pathFolders } from './programs';
 
 /** What terminalCommandParts looks at: the platform, the PATH, and whether a path is a file. */
 export interface CommandEnv {
@@ -14,13 +15,12 @@ export interface CommandEnv {
  * A command setting (claudeCommand, copilotCommand) as executable + leading arguments, for starting a CLI as a
  * terminal's own process (shellPath + shellArgs). A value that is an existing path is kept whole (it may contain
  * spaces); otherwise it is split on whitespace ("npx copilot"). With `resolve` on Windows, a bare first word
- * ("copilot") is looked up on the PATH as `.exe`, then as an npm `.cmd` or `.bat` shim, folder by folder, and given as
- * the full path, so the terminal starts the shim npm installs as well as a real executable; one found nowhere is left
- * as it is, for the terminal to report.
+ * ("copilot") is looked up on the PATH as `.exe`, then as an npm `.cmd` or `.bat` shim, folder by folder (pathFolders),
+ * and given as the full path; one found nowhere is left as it is, for the terminal to look for and report.
  */
 export function terminalCommandParts(setting: string | undefined, base: string, env: CommandEnv, resolve = false): string[] {
   const command = (setting || base).trim() || base;
-  if (env.isFile(command)) {
+  if (/[\\/]/.test(command) && env.isFile(command)) {
     return [command];
   }
   const [first, ...rest] = command.split(/\s+/);
@@ -32,11 +32,7 @@ function onWindowsPath(name: string, env: CommandEnv): string | undefined {
   if (env.platform !== 'win32' || /[\\/]/.test(name) || path.win32.extname(name)) {
     return undefined;
   }
-  const dirs = env.pathEnv
-    .split(';')
-    .map((d) => d.trim().replace(/^"(.*)"$/, '$1'))
-    .filter(Boolean);
-  for (const dir of dirs) {
+  for (const dir of pathFolders(env.pathEnv, true)) {
     for (const ext of ['.exe', '.cmd', '.bat']) {
       const p = path.win32.join(dir, name + ext);
       if (env.isFile(p)) {
@@ -47,20 +43,33 @@ function onWindowsPath(name: string, env: CommandEnv): string | undefined {
   return undefined;
 }
 
-// ---------- Claude Code in a terminal, through npm's shim or another script (SA-532) ----------
+// ---------- a CLI in a terminal, through npm's shim or another script (SA-532) ----------
 
-/** What claudeCommand looks at: also PATHEXT, and what it takes to read a shim. */
-export interface ClaudeCommandEnv extends CommandEnv {
+/** What it takes to read a shim as well (shimProgram). */
+export interface ShimEnv extends CommandEnv {
   /** The PATHEXT variable. */
   pathExt?: string;
-  /** The folder the terminal is started in, or undefined when the session's is gone: a relative PATH entry starts there. */
-  cwd?: string;
-  /** A folder to start the terminal in instead, asked for only when a relative PATH entry has to be read without `cwd`. */
-  chooseCwd: () => string;
   /** A file's text, or undefined when it cannot be read. */
   readText: (p: string) => string | undefined;
   /** A path with links and `..` resolved, or undefined when it does not exist. */
   realPath: (p: string) => string | undefined;
+}
+
+/** The npm packages whose shim is left out (shimProgram). */
+export const NPM_PACKAGES = { claude: '@anthropic-ai/claude-code', copilot: '@github/copilot' } as const;
+
+/**
+ * What a script gets in its environment on Windows. cmd.exe then looks for the programs a script names on the PATH, as
+ * PowerShell does, so they are the same ones whichever folder it works in. The script passes it on to what it starts.
+ */
+export const SCRIPT_ENV: Readonly<Record<string, string>> = { NoDefaultCurrentDirectoryInExePath: '1' };
+
+/** What claudeCommand looks at. */
+export interface ClaudeCommandEnv extends ShimEnv {
+  /** The folder the terminal is started in, or undefined when the session's is gone: a relative PATH entry starts there. */
+  cwd?: string;
+  /** A folder to start the terminal in instead, asked for only when a relative PATH entry has to be read without `cwd`. */
+  chooseCwd: () => string;
   /** The environment variables, for `${env:NAME}` in the setting. */
   env: NodeJS.ProcessEnv;
   /** The window's folders, in order, for `${workspaceFolder}` in the setting; `path` only for one on disk (`file:`). */
@@ -68,9 +77,9 @@ export interface ClaudeCommandEnv extends CommandEnv {
 }
 
 /**
- * How the claudeCommand setting starts Claude Code as a terminal's own process.
+ * How the claudeCommand setting starts Claude Code, or copilotCommand Copilot CLI, as a terminal's own process.
  * - `direct`: a program that takes its arguments as they are, and everything off Windows.
- * - `npm`: npm's `.cmd` shim for Claude Code, left out: `exe` and `args` are the program it would have run.
+ * - `npm`: npm's `.cmd` shim for the tool, left out: `exe` and `args` are the program it would have run.
  * - `script`: any other `.cmd` or `.bat`, or cmd.exe itself. cmd.exe reads the whole command line and acts on characters
  *   such as `&` and `%` in an argument, so only text it cannot act on may go there (unsafeInScript). `file` is the
  *   script, where it was found.
@@ -97,15 +106,20 @@ export interface ClaudeCommand {
   unfilled?: { variable: string; several?: true };
 }
 
-export function claudeCommand(setting: string | undefined, env: ClaudeCommandEnv): ClaudeCommand {
-  const [exe, ...args] = terminalCommandParts(setting, 'claude', env);
+export const claudeCommand = (setting: string | undefined, env: ClaudeCommandEnv): ClaudeCommand => toolCommand('claude', setting, env);
+
+/** The same for the copilotCommand setting. A bare name is looked up here first (terminalCommandParts). */
+export const copilotCommand = (setting: string | undefined, env: ClaudeCommandEnv): ClaudeCommand => toolCommand('copilot', setting, env);
+
+function toolCommand(tool: 'claude' | 'copilot', setting: string | undefined, env: ClaudeCommandEnv): ClaudeCommand {
+  const [exe, ...args] = terminalCommandParts(setting, tool, env, tool === 'copilot');
   if (env.platform !== 'win32') {
     return { kind: 'direct', exe, args };
   }
   let chosen: string | undefined;
   const look: ClaudeCommandEnv = { ...env, chooseCwd: () => (chosen ??= env.chooseCwd()) };
   const found = asTerminalFinds(exe, look);
-  const program = found && shimProgram(found, look);
+  const program = found && shimProgram(found, env, NPM_PACKAGES[tool]);
   const cwd = chosen === undefined ? {} : { cwd: chosen };
   if (program) {
     return { kind: 'npm', exe: program[0], args: [...program.slice(1), ...args], ...cwd, ...fillWords(args, env, program.slice(1)) };
@@ -114,7 +128,7 @@ export function claudeCommand(setting: string | undefined, env: ClaudeCommandEnv
   if (![exe, file, ...args].some(isCmdScript)) {
     return { kind: 'direct', exe, args, ...cwd, ...fillWords(args, env) };
   }
-  const known = found !== undefined && passesArgumentsOn(found, env) && startsTheTool(exe, args, 'claude');
+  const known = found !== undefined && passesArgumentsOn(found, env) && startsTheTool(exe, args, tool);
   return { kind: 'script', exe, args, file, ...(known ? {} : { other: true }), ...cwd };
 }
 
@@ -233,6 +247,9 @@ function isCmdScript(word: string): boolean {
   return /(^|[\\/])cmd(\.exe)?$|\.(cmd|bat)$/i.test(word.replace(/[. ]+$/, ''));
 }
 
+/** What goes after a bare name on Windows, in order: each PATHEXT ending, then nothing. */
+const endings = (env: ShimEnv) => [...(env.pathExt || '.COM;.EXE;.BAT;.CMD').split(';'), ''];
+
 /**
  * The file VS Code's terminal starts for `name` on Windows (findExecutable in 1.151.1): in each PATH folder the name with
  * each PATHEXT ending, then the name as it is; last, the name in the terminal's folder. A relative PATH entry, an empty
@@ -246,10 +263,9 @@ function asTerminalFinds(name: string, env: ClaudeCommandEnv): string | undefine
   }
   let cwd = env.cwd;
   if (dirname(name) === '.') {
-    const endings = [...(env.pathExt || '.COM;.EXE;.BAT;.CMD').split(';'), ''];
     for (const entry of env.pathEnv.split(';')) {
       const base = isAbsolute(entry) ? join(entry, name) : join((cwd ??= env.chooseCwd()), entry, name);
-      const found = endings.map((e) => base + e).find((p) => env.isFile(p));
+      const found = endings(env).map((e) => base + e).find((p) => env.isFile(p));
       if (found) {
         return found;
       }
@@ -274,19 +290,18 @@ function npmShimText(target: string, flags?: string): string {
 }
 
 /** The last line's node flags (undefined for a program) and target, for npmShimText to write the whole file again. */
-const SHIM_LAST =
-  /(?:"%_prog%" ((?:--[a-z][a-z-]*(?:=\d+)?(?: (?=--))?)*) )?"%dp0%\\(node_modules\\@anthropic-ai\\claude-code\\[^"%\r\n]+)" +%\*\r\n$/;
+const SHIM_LAST = /(?:"%_prog%" ((?:--[a-z][a-z-]*(?:=\d+)?(?: (?=--))?)*) )?"%dp0%\\(node_modules\\[^"%\r\n]+)" +%\*\r\n$/;
 
 /**
- * The program npm's `.cmd` shim for Claude Code runs, with the arguments it puts first; or undefined when `file` is not
- * certainly one. The whole file must be what npm writes for a file of the `@anthropic-ai/claude-code` package, and that
- * file must be inside the shim's own folder once links and `..` are resolved. In older versions it is a script for node,
- * which the shim takes from its own folder, else from the PATH: only a node.exe counts.
+ * The program npm's `.cmd` shim for `pkg` runs, with the arguments it puts first; or undefined when `file` is not
+ * certainly one. The whole file must be what npm writes for a file of that package, and that file must be inside the
+ * shim's own folder once links and `..` are resolved. For Copilot CLI, and in older versions of Claude Code, it is a script
+ * for node, which the shim takes from its own folder, else from the PATH (pathFolders): only a node.exe counts.
  */
-function shimProgram(file: string, env: ClaudeCommandEnv): string[] | undefined {
+export function shimProgram(file: string, env: ShimEnv, pkg: string): string[] | undefined {
   const text = /\.cmd$/i.test(file) ? env.readText(file) : undefined;
   const last = text ? SHIM_LAST.exec(text) : null;
-  if (!last || text !== npmShimText(last[2], last[1])) {
+  if (!last || text !== npmShimText(last[2], last[1]) || !last[2].startsWith(`node_modules\\${pkg.replace('/', '\\')}\\`)) {
     return undefined;
   }
   const [, flags, target] = last;
@@ -304,7 +319,8 @@ function shimProgram(file: string, env: ClaudeCommandEnv): string[] | undefined 
     return /\.exe$/i.test(real) ? [real] : undefined;
   }
   const own = path.win32.join(dir, 'node.exe');
-  const node = env.isFile(own) ? own : asTerminalFinds('node', env);
+  const onPath = () => pathFolders(env.pathEnv, true).flatMap((d) => endings(env).map((e) => path.win32.join(d, 'node' + e)));
+  const node = env.isFile(own) ? own : onPath().find((p) => env.isFile(p));
   return /\.[cm]?js$/i.test(real) && node && /\.exe$/i.test(node) ? [node, ...flags.split(' ').filter(Boolean), real] : undefined;
 }
 
@@ -486,6 +502,22 @@ export interface ClaudeShell {
   shellPath: string;
   shellArgs: string[] | string;
   cwd?: string;
+  env?: Readonly<Record<string, string>>;
+}
+
+/** What goes with a terminal for `command` besides its line: a script's environment, and the folder the lookup chose. */
+const shellExtras = (command: ClaudeCommand): Pick<ClaudeShell, 'cwd' | 'env'> => ({
+  ...(command.cwd === undefined ? {} : { cwd: command.cwd }),
+  ...(command.kind === 'script' ? { env: SCRIPT_ENV } : {}),
+});
+
+/**
+ * What a terminal starts for Copilot CLI with `args` after the command's own. Each of `args` is a session id, a model or a
+ * path that is safe in a script (copilotTerminalArgs, unsafeShellPath), so VS Code quotes the line here, and fills in the
+ * variables of the setting's words.
+ */
+export function copilotShell(command: ClaudeCommand, args: readonly string[]): ClaudeShell {
+  return { shellPath: command.exe, shellArgs: [...command.args, ...args], ...shellExtras(command) };
 }
 
 /**
@@ -497,7 +529,7 @@ export interface ClaudeShell {
  * This is also the last check on every start, and one that a caller did not clear (claudeStartRefusal) throws rather than
  * runs: a line quoted here with a variable that could not be filled in, and for a script, a path of its own or an
  * argument that has text cmd.exe could act on (for one marked `other`, also outside its quotes). `cwd` is there only when
- * the lookup chose the folder, and then goes before the caller's own.
+ * the lookup chose the folder, and then goes before the caller's own. `env` is there only for a script (SCRIPT_ENV).
  */
 export function claudeShell(command: ClaudeCommand, args: readonly string[], platform: NodeJS.Platform = process.platform): ClaudeShell {
   // What an argument is can't be told here, and fixed text has spaces, so each is held to what a path is.
@@ -513,7 +545,7 @@ export function claudeShell(command: ClaudeCommand, args: readonly string[], pla
   return {
     shellPath: command.exe,
     shellArgs: quoteHere ? windowsCommandLine([...(command.filled ?? command.args), ...args]) : [...command.args, ...args],
-    ...(command.cwd === undefined ? {} : { cwd: command.cwd }),
+    ...shellExtras(command),
   };
 }
 
