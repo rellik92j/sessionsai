@@ -118,7 +118,7 @@ import {
   stopName,
   stopNotRunningNote,
 } from './runMessage';
-import { collectInsights, editsAsDiff, FileTouch, SessionInsights, Todo, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
+import { collectInsights, Commit, editsAsDiff, FileTouch, historyMark, SessionInsights, SubagentFile, SubagentWork, subagentWork, Todo, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
 import { readCopilotTodos } from './copilotTodos';
 import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, KeptWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
 import {
@@ -186,7 +186,7 @@ import { Billing, BillingInfo, normalizeBilling, sameBilling, StoredBilling } fr
 import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } from './usageLimits';
 import { spendLimit, SpendView, spendView } from './apiSpend';
 import { openTextDiff } from './textDiff';
-import { filePathOf } from './tools';
+import { filePathOf, projectFileOf } from './tools';
 import { AGENT_VAULT_SERVER, copilotAgentVaultStatus, copilotMcpConfigArgs, embedVersionLabel, mcpConfigArgs, VaultServerRecord, withEnv } from './vaultServer';
 import type { WorkerRepoSettings, WorkerRepoSettingsHandle } from './workerRepoSettings';
 import { LatestHandoff, SessionChip, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
@@ -375,6 +375,8 @@ interface TranscriptTab {
   runProgress?: Map<string, LiveTaskProgress>;
   /** The side panel's sections as the page last got them. */
   sideHtml?: string;
+  /** What git last said of the session's quiet commits (resolveQuietCommits). */
+  quietCommits?: QuietCommits;
   /** A subagent rows refresh is waiting in the queue. */
   progressQueued?: boolean;
   /**
@@ -3376,6 +3378,13 @@ export class TranscriptPanels {
             openSessionFile(tab.session, msg.arg);
           }
           break;
+        case 'openSubagentFile': {
+          const file = tab.insights?.bySubagents?.files.find((f) => f.path === msg.arg);
+          if (file) {
+            await openSubagentFile(tab.session, file);
+          }
+          break;
+        }
         case 'showCommit':
         case 'showCommitMessage':
           if (typeof msg.arg === 'string' && /^[0-9a-f]{7,40}$/.test(msg.arg)) {
@@ -5485,6 +5494,8 @@ export class TranscriptPanels {
     }
     let entries: TranscriptEntry[];
     let pullRequests: Set<string> | undefined;
+    let bySubagents: SubagentWork | undefined;
+    let runs: SubagentRun[] = [];
     let logText = '';
     try {
       if (draft && !fork) {
@@ -5528,6 +5539,9 @@ export class TranscriptPanels {
           fork.notice = 'refused' in extent ? extent.refused : forkNotice({ leavesOut: extent.leavesOut, background: liveTasks(this.sessionLive(from), tasks ?? []).length > 0, loop: extent.state.loop, goal: extent.state.goal });
           fork.readAfter = Date.now() + Math.max(FORK_READ_PAUSE_MS, FORK_READ_PAUSE_TIMES * (Date.now() - began));
         } else {
+          // Not in a fork: like the runs, their files and commits stay with the original.
+          runs = subagents;
+          bySubagents = subagentWork(subagents, entries, from.id);
           logText = text;
           tab.tasks = tasks;
           tab.rewoundAgents = read.cutByRewind;
@@ -5541,6 +5555,7 @@ export class TranscriptPanels {
       return;
     }
     const insights = collectInsights(entries, pullRequests);
+    insights.bySubagents = bySubagents;
     // A Copilot CLI session's to-dos are in its database, not its log (SA-389); an update_todo list from the log stands
     // where there is no database to read.
     const dbTodos = draft ? undefined : copilotDbTodos(session, run);
@@ -5550,7 +5565,9 @@ export class TranscriptPanels {
     tab.todos = run || !canChatHere(session) ? undefined : dbTodos ? TodoTracker.fromList(dbTodos) : todoTracker(entries);
     const liveNow = (tab.chat ?? tab.ending ?? tab.ended)?.live;
     tab.todosRead = liveNow instanceof CopilotLive ? liveNow.todosChanged : undefined;
-    await resolveQuietCommits(session, insights);
+    // A shell that ended in the background may have been a commit or an amend.
+    const shells = (tab.tasks ?? []).filter((t) => t.kind === 'shell').map((t) => t.id);
+    await resolveQuietCommits(tab, session, insights, [historyMark(entries, runs), ...shells].join(' '), full);
     if (tab.disposed && !full) {
       return;
     }
@@ -6111,36 +6128,85 @@ export function liveUpdate(blocks: readonly string[], parts: PageParts, fromLive
   };
 }
 
+/** What git last said of a session's quiet commits (resolveQuietCommits). */
+interface QuietCommits {
+  session: string;
+  /** Changes when a git command has run since that can have changed the answer. */
+  mark: string;
+  /** Each row asked for, by its list and subject: since when it has had no hash; undefined for one that has it. */
+  rows: Map<string, number | undefined>;
+  /** Every commit with one of the subjects, oldest first. */
+  found: Map<string, Commit[]>;
+}
+
+/** How long git is asked again for a quiet commit it doesn't have: one made in the background comes after its result. */
+const QUIET_RETRY_MS = 10 * 60_000;
+
 /**
- * Looks up commits made with `git commit -q`, which print no hash, in the session's repository: a commit with the
- * same subject made while the session ran. Leaves the insights alone when there is no repository or git.
+ * Looks up commits made with `git commit -q`, which print no hash, in the session's repository: the first commit with
+ * the same subject made while the session ran that isn't listed yet, for its own and its subagents'. One without such a
+ * commit, or without a repository or git, stays unresolved.
+ *
+ * git's answer is kept for the tab's live updates. It is asked again for a new subject, when `mark` changed, for some
+ * minutes while a commit is missing, and when the tab is drawn in full (`full`).
  */
-function resolveQuietCommits(session: SessionInfo, insights: SessionInsights): Promise<void> {
+async function resolveQuietCommits(tab: TranscriptTab, session: SessionInfo, insights: SessionInsights, mark: string, full: boolean): Promise<void> {
+  const lists = [insights, ...(insights.bySubagents ? [insights.bySubagents] : [])];
   const cwd = projectPath(session);
-  if (!insights.unresolvedCommits.length || !cwd || session.startTime === undefined) {
-    return Promise.resolve();
+  const wanted = [...new Set(lists.flatMap((l) => l.unresolvedCommits))];
+  if (!wanted.length || !cwd || session.startTime === undefined) {
+    return;
   }
+  const key = sessionKey(session);
+  const known = !full && tab.quietCommits?.session === key ? tab.quietCommits : undefined;
+  const now = Date.now();
+  const rowKey = (list: SessionInsights | SubagentWork, subject: string) => `${list === insights ? 'main' : 'subagents'} ${subject}`;
+  const settled = (row: string) => {
+    const since = known?.rows.get(row);
+    return !!known?.rows.has(row) && (since === undefined || now - since >= QUIET_RETRY_MS);
+  };
+  const keep = known?.mark === mark && lists.every((l) => l.unresolvedCommits.every((s) => settled(rowKey(l, s))));
+  const answer = keep ? undefined : await findCommits(cwd, session.startTime, session.lastTime ?? now, wanted);
+  const found = answer ?? known?.found ?? new Map<string, Commit[]>();
+  const rows = new Map<string, number | undefined>();
+  for (const list of lists) {
+    list.unresolvedCommits = list.unresolvedCommits.filter((subject) => {
+      // Printed hashes are short ones.
+      const commit = found.get(subject)?.find((c) => !lists.some((l) => l.commits.some((listed) => c.hash.startsWith(listed.hash))));
+      if (commit) {
+        list.commits.push(list === insights ? { ...commit, branch: session.gitBranch ?? '' } : commit);
+      }
+      // A git that failed is asked again as for a missing commit: the hash it gave before may be an old one.
+      const row = rowKey(list, subject);
+      rows.set(row, commit && (keep || answer) ? undefined : (known?.rows.get(row) ?? now));
+      return !commit;
+    });
+  }
+  tab.quietCommits = { session: key, mark, rows, found };
+}
+
+/** The commits with each of `subjects` made between two times, give or take an hour, oldest first; undefined when git fails. */
+function findCommits(cwd: string, start: number, end: number, subjects: readonly string[]): Promise<Map<string, Commit[]> | undefined> {
   const hour = 3_600_000;
-  const since = new Date(session.startTime - hour).toISOString();
-  const until = new Date((session.lastTime ?? Date.now()) + hour).toISOString();
+  const since = new Date(start - hour).toISOString();
+  const until = new Date(end + hour).toISOString();
   // --no-show-signature: log.showSignature would add "gpg: ..." lines and a signature check per commit.
   const args = ['log', '--all', '--no-show-signature', `--since=${since}`, `--until=${until}`, '--format=%H%x1f%s'];
   return new Promise((resolve) => {
     runGit(args, { cwd, localOnly: true, timeout: 5000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
-      if (!err) {
-        const wanted = new Set(insights.unresolvedCommits);
-        const known = new Set(insights.commits.map((c) => c.hash));
-        // git log lists newest first; the session's commits read oldest first.
-        for (const line of stdout.split(/\r?\n/).reverse()) {
-          const [hash, subject] = line.split('\x1f');
-          if (hash && subject && wanted.has(subject) && !known.has(hash)) {
-            insights.commits.push({ hash, subject, branch: session.gitBranch ?? '' });
-            wanted.delete(subject);
-          }
-        }
-        insights.unresolvedCommits = [...wanted];
+      if (err) {
+        resolve(undefined);
+        return;
       }
-      resolve();
+      const found = new Map<string, Commit[]>(subjects.map((s) => [s, []]));
+      // git log lists newest first.
+      for (const line of stdout.split(/\r?\n/).reverse()) {
+        const [hash, subject] = line.split('\x1f');
+        if (hash && subject) {
+          found.get(subject)?.push({ hash, subject, branch: '' });
+        }
+      }
+      resolve(found);
     });
   });
 }
@@ -6453,15 +6519,40 @@ async function reviewAllChanges(tab: TranscriptTab): Promise<void> {
 
 /** A file the session touched; relative paths are taken from the session's folder. */
 async function openSessionFile(session: SessionInfo, file: string): Promise<void> {
-  const cwd = projectPath(session);
-  const full = path.isAbsolute(file) || !cwd ? file : path.join(cwd, file);
-  try {
-    await fs.access(full);
-  } catch {
-    vscode.window.showInformationMessage(`${full} no longer exists.`);
-    return;
+  if (!(await openFirst(session, [file]))) {
+    vscode.window.showInformationMessage(`${fullPath(session, file)} no longer exists.`);
   }
-  await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(full));
+}
+
+/**
+ * A file the session's subagents changed: where the last of them changed it, else (a worktree is often removed once its
+ * work is merged) the same file in the project, else in an earlier one's worktree.
+ */
+async function openSubagentFile(session: SessionInfo, file: SubagentFile): Promise<void> {
+  const [last, ...earlier] = file.logged;
+  if (!(await openFirst(session, [last, file.path, ...earlier]))) {
+    vscode.window.showInformationMessage(`${fullPath(session, file.path)} no longer exists${inWorktree(file) ? ", nor does it in the subagent's worktree" : ''}.`);
+  }
+}
+
+/** Whether a subagent changed the file in a worktree of the project. */
+const inWorktree = (file: SubagentFile) => file.logged.some((l) => projectFileOf(l) !== l);
+
+const fullPath = (session: SessionInfo, file: string) => {
+  const cwd = projectPath(session);
+  return path.isAbsolute(file) || !cwd ? file : path.join(cwd, file);
+};
+
+/** Opens the first of `files` that exists; false when none does. */
+async function openFirst(session: SessionInfo, files: readonly string[]): Promise<boolean> {
+  for (const file of files) {
+    const full = fullPath(session, file);
+    if (await fs.access(full).then(() => true, () => false)) {
+      await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(full));
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -7697,6 +7788,41 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
       : '';
     return `<li class="has-actions"><button class="side-row" data-cmd="openFile" data-arg="${arg}" title="Open ${arg}"><span class="side-main">${escapeHtml(name)}${f.written ? '<span class="side-tag" title="Written whole in this session: created or overwritten">New</span>' : ''}</span><span class="side-sub">${escapeHtml(dir)}</span>${countBadge(f.count)}</button>${actions}</li>`;
   };
+  // Seen from the project, which a session that ran in a worktree itself is not in.
+  const project = projectFileOf(`${cwd}/`).slice(0, -1);
+  const subagentFileRow = (f: SubagentFile) => {
+    const rel = shortPath(f.path, project);
+    const name = rel.split('/').pop() ?? rel;
+    const arg = escapeHtml(f.path);
+    const tip = inWorktree(f) ? `Open ${arg}, changed in a worktree: the file there, or the project's own once the worktree is gone` : `Open ${arg}`;
+    return (
+      `<li class="has-actions"><button class="side-row" data-cmd="openSubagentFile" data-arg="${arg}" title="${tip}"><span class="side-main">${escapeHtml(name)}</span><span class="side-sub">${escapeHtml(rel.slice(0, rel.length - name.length).replace(/\/$/, ''))}</span></button>` +
+      `<span class="side-actions"><button class="icon-btn" data-cmd="searchSidebar" data-arg="${escapeHtml(searchValue('file', name))}" title="Find sessions that changed ${escapeHtml(name)}"><i class="codicon codicon-search"></i></button></span></li>`
+    );
+  };
+  // The row opens the commit's changes; its hover action shows the message and the files' line counts.
+  const commitRow = (c: Commit) =>
+    `<li class="has-actions"><button class="side-row" data-cmd="showCommit" data-arg="${escapeHtml(c.hash)}" title="Open the changes of commit ${escapeHtml(c.hash)}"><span class="side-main">${escapeHtml(c.subject)}</span><span class="side-sub"><code>${escapeHtml(c.hash.slice(0, 7))}</code>${c.branch ? ` · ${escapeHtml(c.branch)}` : ''}</span></button>` +
+    `<span class="side-actions"><button class="icon-btn" data-cmd="showCommitMessage" data-arg="${escapeHtml(c.hash)}" title="Show commit message and stat"><i class="codicon codicon-note"></i></button></span></li>`;
+  const commitRows = (made: Pick<SessionInsights, 'commits' | 'unresolvedCommits'>) => [
+    ...made.commits.map(commitRow),
+    ...made.unresolvedCommits.map(
+      (subject) =>
+        `<li><div class="side-row static" title="Committed quietly (git commit -q) and not found in the session's repository"><span class="side-main">${escapeHtml(subject)}</span><span class="side-sub">hash not recorded</span></div></li>`,
+    ),
+  ];
+  /** What the subagents changed and committed, closed until the reader opens it. */
+  const bySubagentsSection = () => {
+    if (!ins.bySubagents) {
+      return '';
+    }
+    const files = ins.bySubagents.files.map(subagentFileRow);
+    const commits = commitRows(ins.bySubagents);
+    return sideSection('bySubagents', 'hubot', 'By subagents', [...files, ...commits], false, '', [
+      { key: 'files', label: 'Files changed', rows: files, shown: SIDE_ROWS },
+      { key: 'commits', label: 'Commits', rows: commits, shown: SIDE_ROWS },
+    ]);
+  };
   const named = (n: { name: string; count: number }) =>
     `<li><div class="side-row static"><span class="side-main">${escapeHtml(n.name)}</span>${countBadge(n.count)}</div></li>`;
   const maxCost = Math.max(0, ...ins.prompts.map((p) => p.turn?.cost ?? 0));
@@ -7807,22 +7933,8 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
       // the session for at least one of them.
       ins.changed.some((f) => f.beforeLogged) ? `<button class="icon-btn side-head-action" data-cmd="reviewChanges" title="${REVIEW_ALL_TITLE}" aria-label="Review all changes"><i class="codicon codicon-diff-multiple"></i></button>` : '',
     ),
-    sideSection(
-      'commits',
-      'git-commit',
-      'Commits',
-      ins.commits.map(
-        (c) =>
-          // The row opens the commit's changes; its hover action shows the message and the files' line counts.
-          `<li class="has-actions"><button class="side-row" data-cmd="showCommit" data-arg="${escapeHtml(c.hash)}" title="Open the changes of commit ${escapeHtml(c.hash)}"><span class="side-main">${escapeHtml(c.subject)}</span><span class="side-sub"><code>${escapeHtml(c.hash.slice(0, 7))}</code>${c.branch ? ` · ${escapeHtml(c.branch)}` : ''}</span></button>` +
-          `<span class="side-actions"><button class="icon-btn" data-cmd="showCommitMessage" data-arg="${escapeHtml(c.hash)}" title="Show commit message and stat"><i class="codicon codicon-note"></i></button></span></li>`,
-      ).concat(
-        ins.unresolvedCommits.map(
-          (subject) =>
-            `<li><div class="side-row static" title="Committed quietly (git commit -q) and not found in the session's repository"><span class="side-main">${escapeHtml(subject)}</span><span class="side-sub">hash not recorded</span></div></li>`,
-        ),
-      ),
-    ),
+    sideSection('commits', 'git-commit', 'Commits', commitRows(ins)),
+    bySubagentsSection(),
     sideSection(
       'prs',
       'git-pull-request',

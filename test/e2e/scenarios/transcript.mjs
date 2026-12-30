@@ -608,6 +608,39 @@ function detailsLog(log) {
   log.text(95, `Written up.\n\n${filler(20)}`);
 }
 
+// ---------- what the subagents changed ----------
+
+const BY_SUBAGENTS_PROMPT = 'E2E transcript files changed by subagents';
+const BY_SUBAGENTS_FILES = 400;
+/** In the work folder, where a file of the subagent's worktree went. */
+const MERGED_FILE = 'e2e-merged-file.ts';
+
+function bySubagentsLog(log) {
+  log.user(0, BY_SUBAGENTS_PROMPT);
+  runCall(log, 10);
+  log.text(65, 'The subagent is done.');
+}
+
+/** The log of a subagent that changed hundreds of files in a worktree that is gone, and committed them. */
+function bySubagentsFiles({ id, cwd }) {
+  const worktree = path.join(cwd, '.claude', 'worktrees', 'agent-gone');
+  const names = [MERGED_FILE, ...Array.from({ length: BY_SUBAGENTS_FILES - 1 }, (_, i) => path.join('src', `part${i + 1}.ts`))];
+  const lines = [];
+  const add = (rec) => lines.push(JSON.stringify({ isSidechain: true, agentId: AGENT, sessionId: id, cwd: worktree, uuid: `${AGENT}-${lines.length}`, timestamp: new Date(Date.now() - 29 * 3600 * 1000 + lines.length * 10).toISOString(), ...rec }));
+  const step = (name, input, output) => {
+    const call = `toolu_by_${lines.length}`;
+    add({ type: 'assistant', message: { id: `msg_by_${lines.length}`, type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [{ type: 'tool_use', id: call, name, input }], usage: { input_tokens: 5, output_tokens: 5 } } });
+    add({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: call, content: output }] } });
+  };
+  add({ type: 'user', message: { role: 'user', content: 'Change the files.' } });
+  for (const name of names) step('Edit', { file_path: path.join(worktree, name), old_string: 'a', new_string: 'b' }, 'The file has been updated.');
+  step('Bash', { command: 'git commit -am "Change every part"' }, '[worker abc1234] Change every part');
+  return {
+    [`${id}/subagents/agent-${AGENT}.jsonl`]: lines.join('\n') + '\n',
+    [`${id}/subagents/agent-${AGENT}.meta.json`]: JSON.stringify({ agentType: 'release-checker', description: 'Check the release', toolUseId: 'toolu_e2e_1', finished: true }),
+  };
+}
+
 // ---------- the scrollbars beside Session details ----------
 
 const SCROLLBARS_PROMPT = 'E2E transcript scrollbars beside the details panel';
@@ -2061,6 +2094,65 @@ export default {
         // and before the page kept the click to itself, VS Code's own handling of it scrolled the box by 4 px.
         const boxes = await scrolledWebviews(ctx.page);
         assert(!boxes.length, `the jump left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
+      },
+    },
+    {
+      // Session details lists what the subagents changed in a closed group of its own (SA-773). Their worktree is gone.
+      name: 'transcript-details-by-subagents',
+      prompt: BY_SUBAGENTS_PROMPT,
+      log: (info) => logOf(info, bySubagentsLog),
+      files: bySubagentsFiles,
+      async run(ctx) {
+        const file = path.join(ctx.s.work, MERGED_FILE);
+        writeFileSync(file, 'export const merged = true;\n');
+        try {
+          await openTranscript(ctx);
+          const openSide = async () => {
+            if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+            await waitFor('the details panel to open', async () => (await page(ctx)).isVisible('#side-body'));
+          };
+          await openSide();
+          const group = 'details[data-section="bySubagents"]';
+          assert((await text(ctx, `${group} summary`))[0].replace(/\s+/g, ' ').trim() === `By subagents${BY_SUBAGENTS_FILES + 1}`, `the heading: ${JSON.stringify(await text(ctx, `${group} summary`))}`);
+          assert(!(await (await page(ctx)).$eval(group, (d) => d.open)), 'the group starts closed');
+          assert((await count(ctx, 'details[data-section="changed"], details[data-section="commits"]')) === 0, "the main thread's lists have the subagent's work");
+
+          // Opening it, and then all its rows, each drawn within a second.
+          const took = async (selector) =>
+            (await page(ctx)).evaluate(async (sel) => {
+              const start = performance.now();
+              document.querySelector(sel).click();
+              await new Promise((r) => requestAnimationFrame(() => setTimeout(r)));
+              return performance.now() - start;
+            }, selector);
+          const visible = () => count(ctx, `${group} li:not([hidden])`);
+          const opening = await took(`${group} summary`);
+          assert((await visible()) === 9, `eight files and the commit show first: ${await visible()}`);
+          const all = await took(`${group} [data-more]`);
+          assert((await visible()) === BY_SUBAGENTS_FILES + 1, `every row shows: ${await visible()}`);
+          assert(opening < 1000 && all < 1000, `the group took ${Math.round(opening)} ms to open and ${Math.round(all)} ms for all its rows`);
+
+          // A file that went into the project opens there; one that did not is said to be gone.
+          const row = (name) => `${group} button.side-row:has(.side-main:text-is("${name}"))`;
+          const toast = (words) => ctx.page.locator('.notifications-toasts .notification-toast', { hasText: words });
+          const closeToast = async (words) => {
+            await toast(words).hover();
+            await toast(words).locator('.codicon-notifications-clear').click();
+            await waitFor('the message to close', async () => (await toast(words).count()) === 0, 5_000);
+          };
+          await (await page(ctx)).click(row('part2.ts'));
+          await waitFor('the message that the file is gone', async () => (await toast("no longer exists, nor does it in the subagent's worktree").count()) === 1, 10_000);
+          await closeToast('no longer exists');
+          // So is a commit its repository does not have.
+          await (await page(ctx)).click(`${group} button[data-cmd="showCommit"]`);
+          await waitFor('the message about the commit', async () => (await toast('Could not show commit abc1234').count()) === 1, 10_000);
+          await closeToast('Could not show commit');
+          await (await page(ctx)).click(row(MERGED_FILE));
+          const opened = ctx.page.locator('.tabs-container .tab', { hasText: MERGED_FILE });
+          await waitFor("the project's file to open", async () => (await opened.count()) === 1, 10_000);
+        } finally {
+          rmSync(file, { force: true });
+        }
       },
     },
     {

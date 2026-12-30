@@ -57,6 +57,9 @@ export const isShellTool = (name: string) => SHELL_TOOLS.has(name.toLowerCase())
 /** A shell command that runs `git commit`. */
 export const isCommitCommand = (command: string) => /\bgit\b[^|;&\n]*\bcommit\b/.test(command);
 
+/** A shell command that runs a git command that makes, replaces or drops commits, `git commit` among them. */
+export const isHistoryCommand = (command: string) => /\bgit\b[^|;&\n]*\b(?:commit|merge|rebase|cherry-pick|revert|reset|am|pull)\b/.test(command);
+
 /** A GitHub pull request's address, as `gh pr create` prints it. Global: use with `match`/`matchAll`. */
 export const PR_URL = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/g;
 
@@ -167,6 +170,18 @@ export function skillCallLoaded(part: { name: string; args?: Record<string, stri
   return part.name.toLowerCase() === 'skill' && !!part.args?.skill?.trim() && !!part.result && !part.result.isError;
 }
 
+/**
+ * A file in a worktree under a repository's `.claude/worktrees/` (a subagent's, say) as the same file in that
+ * repository; any other path as it is. Taken from the path alone, so it holds for a worktree that is gone.
+ */
+export const projectFileOf = (file: string) => file.replace(/[\\/]\.claude[\\/]worktrees[\\/][^\\/]+(?=[\\/])/gi, '');
+
+export interface Commit {
+  hash: string;
+  branch: string;
+  subject: string;
+}
+
 /** `[main 1a2b3c4] Subject` and `[main (root-commit) 1a2b3c4] Subject`, as git commit prints them. */
 export const COMMIT_LINE = /^\[([^\s\]]+)(?: \([^)]*\))? ([0-9a-f]{7,40})\] (.+)$/gm;
 
@@ -186,4 +201,13 @@ export function commitSubject(command: string): string | undefined {
     return first && first.trim() !== h[1] ? first.trim() : undefined;
   }
   return undefined;
+}
+
+/**
+ * The commits a `git commit` command that did not fail made, from what it printed. One made quietly (`git commit -q`)
+ * prints nothing: then `quiet` is its subject, when the command gives it, for the caller to look up in the repository.
+ */
+export function commitsOf(command: string, output: string): { commits: Commit[]; quiet?: string } {
+  const commits = [...output.matchAll(COMMIT_LINE)].map((m) => ({ branch: m[1], hash: m[2], subject: m[3].trim() }));
+  return commits.length ? { commits } : { commits, quiet: commitSubject(command) };
 }

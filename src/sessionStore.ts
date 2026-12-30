@@ -67,7 +67,7 @@ interface CacheEntry {
 /** Where a Claude Code session's subagent logs are: `<sessionId>/subagents/` beside its log. */
 const subagentsDir = (sessionFile: string, id: string) => path.join(path.dirname(sessionFile), id, 'subagents');
 
-const NO_LOG: SubagentLog = { stoppedRow: false, requests: [], vault: [], changed: [], commits: 0 };
+const NO_LOG: SubagentLog = { stoppedRow: false, requests: [], vault: [], changed: [], commits: 0, made: [], quiet: [], historyCommands: 0 };
 
 /** The run one log holds, with what `logs` keeps of its meta file. */
 async function runOf(logs: SubagentLogs, found: SubagentLogFile): Promise<SubagentRun> {
@@ -77,6 +77,12 @@ async function runOf(logs: SubagentLogs, found: SubagentLogFile): Promise<Subage
   run.file = found.file;
   // A log whose records name no agent is still known by its file name, so it can be opened.
   run.agentId ??= /^agent-([\w-]+)\.jsonl$/.exec(path.basename(found.file))?.[1];
+  if (meta?.parent) {
+    run.parent = meta.parent;
+  }
+  if (log) {
+    run.work = log;
+  }
   return run;
 }
 

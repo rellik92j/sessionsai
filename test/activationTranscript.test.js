@@ -3698,3 +3698,236 @@ test('transcript zoom: a transcriptZoom edit made while a zoom step waits to be 
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('By subagents: a file opens where a subagent changed it, in the project once the worktree is gone, or is said to be gone (SA-773)', async () => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'claude-sessions-by-subagents-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '4f4f4f4f-1111-4222-8333-944455556666';
+  try {
+    const git = (...args) =>
+      require('child_process')
+        .execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, stdio: 'pipe' })
+        .toString()
+        .trim();
+    const live = path.join(repo, '.claude', 'worktrees', 'live');
+    const gone = path.join(repo, '.claude', 'worktrees', 'gone');
+    const write = (file) => (fs.mkdirSync(path.dirname(file), { recursive: true }), fs.writeFileSync(file, 'x\n'));
+    write(path.join(repo, 'merged.txt'));
+    write(path.join(repo, 'both.txt'));
+    write(path.join(live, 'both.txt'));
+    write(path.join(live, 'merged.txt'));
+    write(path.join(live, 'only-there.txt'));
+    git('init', '-q');
+    git('add', 'merged.txt', 'both.txt');
+    git('commit', '-q', '-m', 'Made quietly');
+    const hash = git('rev-parse', 'HEAD');
+
+    const at = new Date(Date.now() - 60_000).toISOString();
+    const project = path.join(projectsDir, 'C--repo');
+    const common = { cwd: repo, sessionId: ID, timestamp: at };
+    const main = [
+      { ...common, type: 'user', message: { content: 'Have it done' }, uuid: 'm-1' },
+      { ...common, type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Agent', input: { description: 'Do it', prompt: 'Do it.' } }] }, uuid: 'm-2' },
+      { ...common, type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'Done.' }] }, uuid: 'm-3' },
+    ];
+    writeSession(project, ID, main);
+    const calls = [
+      ...[
+        [live, 'merged.txt'],
+        [gone, 'merged.txt'],
+        [gone, 'both.txt'],
+        [live, 'both.txt'],
+        [live, 'only-there.txt'],
+        [gone, 'only-there.txt'],
+        [gone, 'never-merged.txt'],
+      ].map((p) => path.join(...p)).map((file_path) => ({ name: 'Edit', input: { file_path, old_string: 'a', new_string: 'b' } })),
+      { name: 'Bash', input: { command: 'git commit -q -m "Made quietly"' } },
+    ].map((c, i) => ({ type: 'tool_use', id: `toolu_r${i}`, ...c }));
+    const own = { ...common, isSidechain: true, agentId: 'a1' };
+    fs.mkdirSync(path.join(project, ID, 'subagents'), { recursive: true });
+    fs.writeFileSync(
+      path.join(project, ID, 'subagents', 'agent-a1.jsonl'),
+      [
+        { ...own, type: 'user', message: { role: 'user', content: 'Do it.' } },
+        { ...own, type: 'assistant', message: { id: 'r1', role: 'assistant', content: calls } },
+        ...calls.map((c) => ({ ...own, type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: c.id, content: '' }] } })),
+      ].map((r) => JSON.stringify(r) + '\n').join(''),
+    );
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const opened = [];
+    state.commands['vscode.open'] = async (uri) => opened.push(uri.fsPath);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    await waitFor(() => /data-section="bySubagents"/.test(panel.webview.html), 'the group');
+    const section = /<details class="side-section" data-section="bySubagents"[\s\S]*?<\/details>/.exec(panel.webview.html)[0];
+    assert.match(section, /<span class="side-count">5<\/span>/);
+    // The hash of the quiet commit came from the repository.
+    assert.match(section, new RegExp(`data-cmd="showCommit" data-arg="${hash}"`));
+
+    const open = (name) => panel.onMessage({ command: 'openSubagentFile', arg: path.join(repo, name) });
+    await open('merged.txt');
+    await open('both.txt');
+    await open('only-there.txt');
+    // Where it was changed last, then the project, then an earlier worktree.
+    assert.deepEqual(opened, [path.join(repo, 'merged.txt'), path.join(live, 'both.txt'), path.join(live, 'only-there.txt')]);
+    assert.deepEqual(state.infos, []);
+    await open('never-merged.txt');
+    assert.deepEqual(state.infos, [`${path.join(repo, 'never-merged.txt')} no longer exists, nor does it in the subagent's worktree.`]);
+    // A path that is not one of the rows' opens nothing.
+    await open('other.txt');
+    assert.equal(opened.length, 3);
+    assert.equal(state.infos.length, 1);
+
+    // The log grows, and git is not asked for the same commit again: it would give another hash now.
+    git('commit', '-q', '--amend', '--reset-author', '-m', 'Made quietly', '--date', '2026-01-01T00:00:00Z');
+    const amended = git('rev-parse', 'HEAD');
+    assert.notEqual(amended, hash);
+    const say = async (text) => {
+      fs.appendFileSync(path.join(project, `${ID}.jsonl`), JSON.stringify({ ...common, type: 'user', message: { content: text }, uuid: `m-${text}` }) + '\n');
+      state.watchers.find((w) => w.pattern.pattern === '*/*.jsonl').change.forEach((f) => f());
+      const side = () => state.panelPosts.filter((m) => m.type === 'update' && typeof m.side === 'string').at(-1)?.side ?? '';
+      await waitFor(() => side().includes(text), 'the live update');
+      return side();
+    };
+    assert.match(await say('And now?'), new RegExp(`data-cmd="showCommit" data-arg="${hash}"`));
+    // Once a subagent's log has the amend, it is.
+    const amend = { type: 'tool_use', id: 'toolu_r99', name: 'Bash', input: { command: 'git commit -q --amend --no-edit' } };
+    fs.appendFileSync(
+      path.join(project, ID, 'subagents', 'agent-a1.jsonl'),
+      [
+        { ...own, type: 'assistant', message: { id: 'r2', role: 'assistant', content: [amend] } },
+        { ...own, type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: amend.id, content: '' }] } },
+      ].map((r) => JSON.stringify(r) + '\n').join(''),
+    );
+    assert.match(await say('And after that?'), new RegExp(`data-cmd="showCommit" data-arg="${amended}"`));
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** A session in a repository of its own, open in a tab: `log` adds records to its log and gives Session details once they show. */
+async function quietCommitSession(t, id, subagent) {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'claude-sessions-quiet-commits-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo);
+  let minute = 0;
+  /** Runs git, each time as if a minute later. */
+  const git = (...args) => {
+    const date = new Date(Date.now() - 1_800_000 + ++minute * 60_000).toISOString();
+    return require('child_process')
+      .execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, stdio: 'pipe', env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } })
+      .toString()
+      .trim();
+  };
+  git('init', '-q');
+  /** Commits with this subject; the hash. */
+  const commit = (subject, ...more) => (git('commit', '-q', '--allow-empty', '-m', subject, ...more), git('rev-parse', 'HEAD'));
+  const common = { cwd: repo, sessionId: id, timestamp: new Date(Date.now() - 1_800_000).toISOString() };
+  let n = 0;
+  /** A shell call and its result. */
+  const ran = (command, output = '') => {
+    const call = `toolu_${++n}`;
+    return [
+      { type: 'assistant', message: { id: `msg_${n}`, role: 'assistant', content: [{ type: 'tool_use', id: call, name: 'Bash', input: { command } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: call, content: output }] } },
+    ];
+  };
+  const projectsDir = path.join(root, 'claude');
+  const project = path.join(projectsDir, 'C--repo');
+  writeSession(project, id, [{ ...common, type: 'user', message: { content: 'Begin' }, uuid: 'u-0' }, ...ran('ls').map((r, i) => ({ ...common, uuid: `u-0-${i}`, ...r }))]);
+  if (subagent) {
+    const own = { ...common, isSidechain: true, agentId: 'a1' };
+    fs.mkdirSync(path.join(project, id, 'subagents'), { recursive: true });
+    fs.writeFileSync(
+      path.join(project, id, 'subagents', 'agent-a1.jsonl'),
+      [{ type: 'user', message: { role: 'user', content: 'Do it.' } }, ...subagent({ commit, ran })].map((r) => JSON.stringify({ ...own, ...r }) + '\n').join(''),
+    );
+  }
+  const none = path.join(root, 'none');
+  const state = { projectsDir, config: { copilotDir: none, vscodeUserDir: none }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [], infos: [] };
+  await activateWithSidebar(state);
+  await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+  await waitFor(() => /Begin/.test(state.panels[0]?.webview.html ?? ''), 'the tab');
+  let turn = 0;
+  const log = async (...records) => {
+    const text = `Turn ${++turn}.`;
+    const all = [...records, { type: 'user', message: { content: text } }];
+    fs.appendFileSync(path.join(project, `${id}.jsonl`), all.map((r, i) => JSON.stringify({ ...common, uuid: `u-${turn}-${i}`, ...r }) + '\n').join(''));
+    state.watchers.find((w) => w.pattern.pattern === '*/*.jsonl').change.forEach((f) => f());
+    const side = () => state.panelPosts.filter((m) => m.type === 'update' && typeof m.side === 'string').at(-1)?.side ?? '';
+    await waitFor(() => side().includes(text), 'the live update');
+    assert.deepEqual(state.errors, []);
+    return side();
+  };
+  return { commit, ran, log };
+}
+
+/** The commits a section of Session details lists: each one's subject, and its hash when it has one. */
+const commitsIn = (side, section) =>
+  [...(new RegExp(`data-section="${section}"[\\s\\S]*?</details>`).exec(side)?.[0] ?? '').matchAll(/(?:data-cmd="showCommit" data-arg="(\w+)"[^>]*>|<div class="side-row static"[^>]*>)<span class="side-main">([^<]*)</g)].map((m) => [m[2], m[1]]);
+
+test("a quiet commit with the subject of one already listed keeps its row, the main thread's and a subagent's (SA-773)", async (t) => {
+  let printed;
+  let quiet;
+  const { commit, ran, log } = await quietCommitSession(t, '4f4f4f4f-1111-4222-8333-944455557701', (s) => {
+    printed = s.commit('Mend it').slice(0, 7);
+    quiet = s.commit('Test it');
+    return [...s.ran('git commit -m "Mend it"', `[fix ${printed}] Mend it`), ...s.ran('git commit -q -m "Test it"')];
+  });
+  const squashed = commit('Mend it');
+  const picked = commit('Test it').slice(0, 7);
+  const side = await log(...ran('git merge --squash fix && git commit -q -m "Mend it"'), ...ran('git commit -m "Test it"', `[main ${picked}] Test it`));
+  assert.deepEqual(commitsIn(side, 'commits'), [['Test it', picked], ['Mend it', squashed]]);
+  assert.deepEqual(commitsIn(side, 'bySubagents'), [['Mend it', printed], ['Test it', quiet]]);
+});
+
+test("a quiet commit whose only match in the repository is listed for a subagent has its row without a hash (SA-773)", async (t) => {
+  let printed;
+  const { ran, log } = await quietCommitSession(t, '4f4f4f4f-1111-4222-8333-944455557702', (s) => {
+    printed = s.commit('Mend it').slice(0, 7);
+    return s.ran('git commit -m "Mend it"', `[fix ${printed}] Mend it`);
+  });
+  const side = await log(...ran('git commit -q -m "Mend it"'));
+  assert.deepEqual(commitsIn(side, 'commits'), [['Mend it', undefined]]);
+  assert.deepEqual(commitsIn(side, 'bySubagents'), [['Mend it', printed]]);
+});
+
+test('a commit made in the background is found once it is there, and git is not asked for it for ever (SA-773)', async (t) => {
+  const { commit, ran, log } = await quietCommitSession(t, '4f4f4f4f-1111-4222-8333-944455557703');
+  commit('Begin');
+  const running = 'Command running in background with ID: b1.';
+  assert.deepEqual(commitsIn(await log(...ran('git commit -a -m "Later"', running), ...ran('git commit -a -m "Much later"', running)), 'commits'), [['Later', undefined], ['Much later', undefined]]);
+  const later = commit('Later');
+  assert.deepEqual(commitsIn(await log(), 'commits'), [['Later', later], ['Much later', undefined]]);
+
+  const now = Date.now;
+  t.after(() => (Date.now = now));
+  const muchLater = commit('Much later');
+  Date.now = () => now() + 11 * 60_000;
+  assert.deepEqual(commitsIn(await log(), 'commits'), [['Later', later], ['Much later', undefined]]);
+  // A new git command has it asked again.
+  assert.deepEqual(commitsIn(await log(...ran('git merge fix')), 'commits'), [['Later', later], ['Much later', muchLater]]);
+});
+
+test('a quiet commit amended with the same subject has its new hash (SA-773)', async (t) => {
+  const { commit, ran, log } = await quietCommitSession(t, '4f4f4f4f-1111-4222-8333-944455557704');
+  const first = commit('Mend it');
+  assert.deepEqual(commitsIn(await log(...ran('git commit -q -m "Mend it"')), 'commits'), [['Mend it', first]]);
+  const second = commit('Mend it', '--amend');
+  assert.notEqual(second, first);
+  assert.deepEqual(commitsIn(await log(...ran('git commit -q --amend -m "Mend it"')), 'commits'), [['Mend it', second]]);
+});
