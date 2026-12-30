@@ -1,0 +1,68 @@
+// What Copilot CLI has running in the background of a Chat here session, as `session.tasks.list` names it, and how the
+// tab says so. No VS Code imports here, so it can be unit-tested with plain Node.
+
+/** One command or subagent that goes on after the reply that started it. */
+export interface BackgroundTask {
+  id: string;
+  kind: 'command' | 'agent';
+  /** A command's first line, or what a subagent was asked to do. */
+  name: string;
+  /** A command that does not end with Copilot CLI's process: a server, usually. */
+  detached?: boolean;
+  pid?: number;
+}
+
+/** A longer command or description is cut here. */
+const NAME_MAX = 80;
+
+function short(v: unknown): string | undefined {
+  const line = typeof v === 'string' ? v.split(/\r?\n/).find((l) => l.trim())?.replace(/\s+/g, ' ').trim() : undefined;
+  const chars = [...(line ?? '')];
+  return chars.length > NAME_MAX ? `${chars.slice(0, NAME_MAX - 1).join('')}…` : line || undefined;
+}
+
+/**
+ * The tasks a `session.tasks.list` reply has as running. One that has ended stays in the list, and so does a subagent
+ * that has answered and could be asked again (`idle`): neither runs. A task with no id, or of a kind not known, is left
+ * out.
+ */
+export function runningTasks(reply: unknown): BackgroundTask[] {
+  const list = reply && typeof reply === 'object' ? (reply as { tasks?: unknown }).tasks : undefined;
+  const out: BackgroundTask[] = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const t = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    if (t.status !== 'running' || typeof t.id !== 'string' || !t.id) {
+      continue;
+    }
+    if (t.type === 'shell') {
+      out.push({
+        id: t.id,
+        kind: 'command',
+        name: short(t.command) ?? short(t.description) ?? 'a command',
+        ...(t.attachmentMode === 'detached' ? { detached: true } : {}),
+        ...(typeof t.pid === 'number' ? { pid: t.pid } : {}),
+      });
+    } else if (t.type === 'agent') {
+      out.push({ id: t.id, kind: 'agent', name: short(t.description) ?? short(t.displayName) ?? 'a subagent' });
+    }
+  }
+  return out;
+}
+
+/** The tasks by name: `"npm run build" and the subagent "Review the docs"`; `pids` adds each command's process id. */
+export function taskNames(tasks: readonly BackgroundTask[], pids = false): string {
+  const names = tasks.map((t) => `${t.kind === 'agent' ? 'the subagent ' : ''}"${t.name}"${pids && t.pid !== undefined ? ` (process ${t.pid})` : ''}`);
+  return names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : (names[0] ?? '');
+}
+
+/** What Copilot CLI's process took with it when it went away, and what may go on without it: a detached command. */
+export function leftRunningText(tasks: readonly BackgroundTask[]): string {
+  const ended = tasks.filter((t) => !t.detached);
+  const left = tasks.filter((t) => t.detached);
+  return [
+    ended.length ? `This ended with it: ${taskNames(ended)}.` : '',
+    left.length ? `This may still be running, and SessionsAI can no longer stop it: ${taskNames(left, true)}.` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+}

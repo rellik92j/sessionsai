@@ -10,7 +10,7 @@ const path = require('path');
 const { EventEmitter } = require('events');
 const { emitCut, halves } = require('./helpers/splitOutput');
 const { FrameReader, frame, outsidePath, permissionAnswer, RUNTIME_ARGS, sessionApproval, wireAnswer, writeTargets } = require('../out/copilotRuntime');
-const { CopilotChat, ABORT_WAIT_MS, KILL_WAIT_MS, MODE_WAIT_MS, RUNTIME_CLOSE_MS, SANDBOX_WAIT_MS } = require('../out/copilotChat');
+const { CopilotChat, ABORT_WAIT_MS, KILL_WAIT_MS, MODE_WAIT_MS, RUNTIME_CLOSE_MS, SANDBOX_WAIT_MS, STDIO_DRAIN_MS, TAKEN_WAIT_MS, TASKS_WAIT_MS } = require('../out/copilotChat');
 const { TRUST_WAIT_MS } = require('../out/copilotTrust');
 
 const { copilotFiles } = require('../out/proposedEdit');
@@ -481,9 +481,9 @@ function fakeRuntime(replies = {}) {
     setImmediate(() => child.emit('exit', null, 'SIGTERM'));
   };
   child.event = (event, sessionId = 'sess-1') => child.stdout.emit('data', Buffer.from(frame({ jsonrpc: '2.0', method: 'session.event', params: { sessionId, event } })));
-  // Without the reads before each message, of the user's settings, the permission mode and the sandbox, which have tests
-  // of their own.
-  child.methods = () => child.requests.filter((m) => m.method && ![SETTINGS, GET_MODE, GET_STATE].includes(m.method)).map((m) => m.method);
+  // Without the reads around each message, of the user's settings, the permission mode, the sandbox and what runs in the
+  // background, which have tests of their own.
+  child.methods = () => child.requests.filter((m) => m.method && ![SETTINGS, GET_MODE, GET_STATE, TASKS].includes(m.method)).map((m) => m.method);
   return child;
 }
 
@@ -498,6 +498,7 @@ const HOST = 'sandbox.getHostSupport';
 const SANDBOX_DEFAULTS = { enabled: false, addCurrentWorkingDirectory: true, allowBypass: true, auth: { git: true, gh: true }, userPolicy: { network: { allowOutbound: true, allowLocalNetwork: true } } };
 /** A `user.settings.get` reply for a user who has `value` under `sandbox`. */
 const settingsOf = (value, more = {}) => ({ settings: { sandbox: { value, default: SANDBOX_DEFAULTS, isDefault: false }, ...more } });
+const TASKS = 'session.tasks.list';
 const GET_MODE = 'session.permissions.getMode';
 const CLEAR_MODE = 'session.permissions.clearResumeEscalation';
 const ready = { connect: { ok: true, protocolVersion: 4, version: '1.0.123' }, [IS_TRUSTED]: { trusted: false } };
@@ -1068,7 +1069,7 @@ function inMode(mode, replies = {}) {
   const child = fakeRuntime({ ...trusting, [IS_TRUSTED]: { trusted: true }, [GET_MODE]: () => ({ mode: state.mode }), [CLEAR_MODE]: () => ((state.mode = 'manual'), { success: true }), ...replies });
   child.state = state;
   /** Every request after the handshake but those about the sandbox, so with the look at the mode. */
-  child.all = () => child.requests.map((m) => m.method).filter((m) => !['connect', SETTINGS, GET_STATE].includes(m));
+  child.all = () => child.requests.map((m) => m.method).filter((m) => !['connect', SETTINGS, GET_STATE, TASKS].includes(m));
   return child;
 }
 const CLEARED = (named) => `In the terminal, this session runs with ${named} permissions. Here, the permission button decides what Copilot asks you. The terminal keeps its setting.`;
@@ -1930,7 +1931,7 @@ function sandboxed(user, replies = {}) {
     [HOST]: { supported: true, capabilities: [] },
     ...replies,
   });
-  child.all = () => child.requests.map((m) => m.method).filter((m) => m !== 'connect');
+  child.all = () => child.requests.map((m) => m.method).filter((m) => !['connect', TASKS].includes(m));
   child.params = (method) => child.requests.filter((m) => m.method === method).map((m) => m.params);
   return child;
 }
@@ -2370,4 +2371,315 @@ test('a request to leave the sandbox that a mode declined has a note of its own,
   assert.equal(said.length, 2);
   assert.equal(said[0], LEFT('powershell, create and shell', 'they'));
   assert.match(said[1], /^Declined web_fetch: Allow all tools keeps to the session's folder/);
+});
+
+// ---------- background work, the turn's end, and turns of Copilot CLI's own ----------
+
+const IDLE = { type: 'assistant.idle', data: {} };
+const ABORTED = { type: 'assistant.idle', data: { aborted: true } };
+const ALL_IDLE = { type: 'session.idle', data: {} };
+const CHANGED = { type: 'session.background_tasks_changed', data: {} };
+const userRecord = (id, content, extra = {}) => ({ type: 'user.message', id, data: { content, delivery: 'idle' }, ...extra });
+const said = (id, content, extra = {}) => ({ type: 'assistant.message', id, data: { messageId: `m-${id}`, content, toolRequests: [] }, ...extra });
+const NOTE = { type: 'system.notification', id: 'note', data: { content: 'Shell command "Build" has completed.', kind: { type: 'shell_completed', shellId: '0', exitCode: 0 } } };
+/** What Copilot CLI 1.0.123 sends after such a notification, up to where it writes its reply. */
+const OWN_TURN = [
+  NOTE,
+  { type: 'assistant.message', id: 'own-1', data: { messageId: 'm-own-1', content: '', toolRequests: [{ toolCallId: 'call-own', name: 'read_powershell', arguments: { shellId: '0' } }] } },
+  { type: 'tool.execution_start', id: 'own-2', data: { toolCallId: 'call-own', toolName: 'read_powershell', arguments: { shellId: '0' } } },
+  { type: 'tool.execution_complete', id: 'own-3', data: { toolCallId: 'call-own', success: true, result: { content: 'built' } } },
+  { type: 'assistant.turn_start', id: 'own-4', data: { turnId: '1' } },
+];
+const shellTask = (id, command, more = {}) => ({ type: 'shell', id, description: 'A command', command, status: 'running', attachmentMode: 'attached', executionMode: 'background', pid: 4000 + Number(id), ...more });
+const agentTask = (id, description, more = {}) => ({ type: 'agent', id, toolCallId: `call-${id}`, displayName: 'General', description, status: 'running', ...more });
+const sends = (child) => child.requests.filter((m) => m.method === 'session.send').map((m) => m.params.prompt);
+
+/** A chat whose first message was answered (`assistant.idle`), with `tasks` still running, so with no `session.idle`. */
+async function answered(tasks = [shellTask('0', 'npm run build')], extra = {}, replies = {}) {
+  const child = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {}, [TASKS]: () => ({ tasks: child.tasks }), ...replies });
+  child.tasks = tasks;
+  const made = makeChat(child, extra);
+  made.chat.send('one');
+  await settle();
+  playTurn(child, [userRecord('u1', 'one'), said('a1', 'The build is running.'), IDLE]);
+  await settle();
+  return { child, ...made };
+}
+
+test("a turn ends at the main agent's idle: with a command still running, the next message goes at once and is answered", async () => {
+  const { chat, child } = await answered();
+  assert.ok(!chat.status.busy && !chat.replying && chat.active);
+  assert.equal(chat.status.lastTurn.error, undefined);
+  assert.deepEqual(chat.status.background, [{ id: '0', kind: 'command', name: 'npm run build', pid: 4000 }]);
+  chat.send('two');
+  await settle();
+  assert.deepEqual(sends(child), ['one', 'two']);
+  assert.ok(chat.status.busy);
+  playTurn(child, [userRecord('u2', 'two'), said('a2', 'Two.'), IDLE]);
+  assert.ok(!chat.status.busy);
+  child.tasks = [];
+  playTurn(child, [CHANGED, CHANGED, ALL_IDLE]);
+  await settle();
+  assert.equal(chat.status.background, undefined, 'the command has ended');
+  assert.ok(!chat.status.busy);
+});
+
+test("a subagent's idle, and one from before the runtime took the message, end no turn", async () => {
+  let accept;
+  const { chat, child } = await answered([], {}, { 'session.send': (params, c, id) => (params.prompt === 'one' ? {} : ((accept = () => c.stdout.emit('data', Buffer.from(frame({ jsonrpc: '2.0', id, result: {} })))), 'hang')) });
+  chat.send('two');
+  await settle();
+  child.event(IDLE);
+  assert.ok(chat.status.busy, 'an idle before the answer to session.send is of an earlier turn');
+  accept();
+  child.event({ ...IDLE, agentId: 'agent-1' });
+  child.event(userRecord('u2', 'two'));
+  child.event({ ...IDLE, agentId: 'agent-1' });
+  assert.ok(chat.status.busy);
+  child.event(IDLE);
+  assert.ok(!chat.status.busy);
+});
+
+test('an idle just after the message went out waits for it to be taken; one never taken goes back to the box', async () => {
+  const { chat, child, calls, fire } = await answered([]);
+  chat.send('two');
+  await settle();
+  child.event(IDLE);
+  assert.ok(chat.status.busy, 'it can be the end of a turn of Copilot CLI’s own');
+  playTurn(child, [userRecord('u2', 'two'), said('a2', 'Two.')]);
+  fire(TAKEN_WAIT_MS);
+  assert.ok(chat.status.busy, 'taken after all, so the turn goes on');
+  child.event(IDLE);
+  assert.ok(!chat.status.busy);
+
+  chat.send('three');
+  await settle();
+  child.event(IDLE);
+  fire(TAKEN_WAIT_MS);
+  assert.ok(!chat.status.busy);
+  assert.deepEqual(calls.unsent, ['three']);
+  assert.match(notices(chat).at(-1), /did not take the message/);
+});
+
+test('session.idle ends no later turn, and what it says of an earlier stop is not said of the turn before it', async () => {
+  const { chat, child } = await answered();
+  chat.send('two');
+  await settle();
+  child.event({ type: 'session.idle', data: { aborted: true } });
+  assert.ok(chat.status.busy, 'not taken yet');
+  child.event(userRecord('u2', 'two'));
+  child.event({ type: 'session.idle', data: { aborted: true } });
+  assert.ok(chat.status.busy, 'taken and running');
+  playTurn(child, [said('a2', 'Two.'), IDLE, { type: 'session.idle', data: { aborted: true } }]);
+  assert.ok(!chat.status.busy);
+  assert.equal(chat.status.lastTurn.interrupted, undefined);
+});
+
+test('a turn that fails before the message is taken ends at once, with the message back', async () => {
+  const { chat, child, calls } = await answered([]);
+  chat.send('two');
+  await settle();
+  child.event({ type: 'session.error', data: { errorType: 'authentication', message: 'Not signed in.' } });
+  child.event(IDLE);
+  assert.ok(!chat.status.busy);
+  assert.equal(chat.status.lastTurn.error, true);
+  assert.deepEqual(calls.unsent, ['two']);
+});
+
+test("only the user's own message counts as taken: with an internal one before it, Stop still gives the message back", async () => {
+  for (const [what, record] of [
+    ["a subagent's brief", userRecord('x', 'Look at the docs.', { agentId: 'agent-1' })],
+    ['a rollover', { type: 'user.message', id: 'x', data: { content: '', source: 'session-memory-rollover' } }],
+    ['a hidden skill', { type: 'user.message', id: 'x', data: { content: 'Skill text', source: 'skill-pdf' } }],
+    ["another agent's message", { type: 'user.message', id: 'x', data: { content: 'Done.', source: 'agent-1' } }],
+  ]) {
+    const { chat, child, calls } = await answered([]);
+    chat.send('two');
+    await settle();
+    child.event(record);
+    chat.interrupt();
+    child.event(ABORTED);
+    await settle();
+    assert.ok(!chat.status.busy, what);
+    assert.deepEqual(calls.unsent, ['two'], what);
+  }
+});
+
+test('a process per message: an internal message is not taken for the user’s either', async () => {
+  const child = fakeRuntime();
+  child.stdin.write = () => true;
+  const { chat, calls, fire } = makeChat(child, { runtime: false });
+  chat.send('one');
+  child.stdout.emit('data', JSON.stringify(userRecord('x', 'Look at the docs.', { agentId: 'agent-1' })) + '\n');
+  chat.interrupt();
+  await settle();
+  fire(STDIO_DRAIN_MS);
+  assert.deepEqual(calls.unsent, ['one']);
+});
+
+test('what Copilot CLI does by itself when a command ends is a turn: messages wait for it, and it says nothing of the picks', async () => {
+  const auto = [];
+  const { chat, child, calls } = await answered([shellTask('0', 'npm run build')], { onAutoOnly: (s) => auto.push(s), model: 'gpt-x' }, { 'session.model.switchTo': {} });
+  const first = chat.status.lastTurn;
+  child.tasks = [];
+  child.event(NOTE);
+  assert.ok(!chat.status.busy, 'the notification alone starts nothing');
+  playTurn(child, OWN_TURN.slice(1));
+  assert.ok(chat.status.busy && chat.replying && chat.status.ownTurn);
+  chat.setModel('gpt-y');
+  chat.send('two');
+  await settle();
+  assert.deepEqual(sends(child), ['one']);
+  assert.equal(chat.status.queued, 1);
+  playTurn(child, [said('own-5', 'The build is done.'), IDLE]);
+  assert.ok(chat.live.pieces.some((p) => p.kind === 'text' && p.text === 'The build is done.'));
+  assert.notEqual(chat.status.lastTurn, first, 'its end is told like any other');
+  assert.equal(chat.status.lastTurn.error, undefined);
+  child.event(ALL_IDLE);
+  await settle();
+  assert.deepEqual(sends(child), ['one', 'two'], 'then the message goes');
+  assert.equal(chat.status.ownTurn, undefined);
+  assert.deepEqual(calls.unsent, []);
+  // The model refused after it is gone back from to the one the first message ran on, not to one the own turn "ran" on.
+  child.event({ type: 'session.error', data: { errorType: 'model', message: 'Model "gpt-y" from --model flag is not available.' } });
+  child.event(IDLE);
+  assert.equal(chat.model, 'gpt-x');
+});
+
+test('a message on its way when Copilot CLI goes on by itself: one turn, the user’s, with one end', async () => {
+  const { chat, child, calls } = await answered();
+  chat.send('two');
+  await settle();
+  playTurn(child, [...OWN_TURN, said('own-5', 'The build is done.')]);
+  assert.equal(chat.status.ownTurn, undefined);
+  child.event({ type: 'user.message', id: 'u2', data: { content: 'two', delivery: 'queued' } });
+  playTurn(child, [said('a2', 'Two.'), IDLE]);
+  assert.ok(!chat.status.busy);
+  assert.deepEqual(calls.unsent, []);
+});
+
+test('a turn of its own that never ends: Stop frees the tab and gives the waiting message back, also when Copilot CLI does not answer', async () => {
+  for (const answers of [true, false]) {
+    const { chat, child, calls, fire } = await answered();
+    playTurn(child, OWN_TURN);
+    chat.send('two');
+    await settle();
+    fire(TAKEN_WAIT_MS);
+    assert.ok(chat.status.busy && chat.status.ownTurn && chat.status.queued === 1);
+    chat.interrupt();
+    await settle();
+    assert.deepEqual(calls.unsent, ['two']);
+    assert.equal(child.methods().at(-1), 'session.abort');
+    if (answers) {
+      child.event(ABORTED);
+    } else {
+      fire(ABORT_WAIT_MS);
+      await settle();
+      assert.equal(child.killed, 1);
+    }
+    assert.ok(!chat.status.busy);
+    assert.equal(chat.status.lastTurn.interrupted, true);
+    assert.equal(child.killed, answers ? 0 : 1);
+  }
+});
+
+test('the to-dos are read again for a change between turns, and a subagent at work starts no turn', async () => {
+  const { chat, child } = await answered([agentTask('agent-1', 'Review the docs')]);
+  const before = chat.live.todosChanged;
+  child.event({ type: 'session.todos_changed', data: {} });
+  assert.equal(chat.live.todosChanged, before + 1);
+  playTurn(child, [said('s1', 'Reading.', { agentId: 'agent-1' }), { type: 'assistant.turn_start', id: 's2', data: {}, agentId: 'agent-1' }]);
+  assert.ok(!chat.status.busy);
+  assert.deepEqual(chat.status.background, [{ id: 'agent-1', kind: 'agent', name: 'Review the docs' }]);
+});
+
+test("a background subagent's card outlives the reply; a message goes beside it, and it can be answered later", async () => {
+  const { chat, child } = await asking();
+  child.event(request('main', file('cm')));
+  child.event(request('sub', file('cs'), { agentId: 'agent-1' }));
+  child.event(IDLE);
+  await settle();
+  assert.ok(!chat.status.busy);
+  assert.deepEqual(answersOf(child), [['main', { kind: 'user-not-available' }]], "only the main agent's is closed");
+  assert.deepEqual(waiting(chat), ['sub']);
+  assert.equal(chat.status.awaiting, 1);
+  chat.live.forget('');
+  assert.deepEqual(waiting(chat), ['sub'], 'a log read leaves it');
+  chat.interrupt();
+  assert.deepEqual(waiting(chat), ['sub'], 'with no turn running there is nothing to stop');
+  chat.send('two');
+  await settle();
+  playTurn(child, [userRecord('u2', 'two'), said('a2', 'Two.'), IDLE]);
+  assert.ok(!chat.status.busy);
+  assert.equal(chat.answer('sub', true), true);
+  await settle();
+  assert.deepEqual(answersOf(child).at(-1), ['sub', { kind: 'approve-once', approvedInteractively: true }]);
+});
+
+test("one asked between turns gets a card; Stop, a mode change and Copilot CLI exiting settle it; one whose subagent was stopped says so", async () => {
+  const late = async () => {
+    const made = await asking();
+    made.child.event(IDLE);
+    made.child.event(request('sub', file('cs'), { agentId: 'agent-1' }));
+    await settle();
+    assert.deepEqual(waiting(made.chat), ['sub']);
+    return made;
+  };
+  const stop = await late();
+  stop.chat.send('two');
+  await settle();
+  stop.child.event(userRecord('u2', 'two'));
+  stop.chat.interrupt();
+  stop.child.event(request('sub-2', file('ct'), { agentId: 'agent-1' }));
+  stop.child.event({ type: 'permission.completed', id: 'pc', agentId: 'agent-1', data: { requestId: 'sub', result: { kind: 'cancelled', reason: 'Session aborted' } } });
+  stop.child.event(ABORTED);
+  await settle();
+  assert.deepEqual(answersOf(stop.child), [['sub', { kind: 'reject' }], ['sub-2', { kind: 'reject' }]], 'one that comes while it stops is rejected too');
+  assert.equal(cards(stop.chat)[0].why, 'You stopped the turn');
+
+  const mode = await late();
+  mode.chat.setMode('edits');
+  await settle();
+  assert.deepEqual(answersOf(mode.child), [['sub', { kind: 'approve-once' }]]);
+
+  const died = await late();
+  died.child.emit('exit', 1, null);
+  await settle();
+  assert.match(cards(died.chat)[0].why, /exited/);
+
+  const cancelled = await late();
+  cancelled.child.event({ type: 'permission.completed', id: 'pc', agentId: 'agent-1', data: { requestId: 'sub', result: { kind: 'cancelled', reason: 'subagent_cancelled' } } });
+  assert.equal(cards(cancelled.chat)[0].state, 'cancelled');
+  assert.doesNotMatch(cards(cancelled.chat)[0].why, /outside this chat/);
+});
+
+test('what runs in the background: only what still does, by name; a list that fails or never comes changes nothing', async () => {
+  const { chat, child, fire } = await answered([
+    shellTask('0', '\n  npm   run dev\nsecond line', { attachmentMode: 'detached' }),
+    shellTask('1', 'npm test', { status: 'completed' }),
+    agentTask('agent-1', 'Review the docs', { status: 'idle' }),
+    agentTask('agent-2', undefined),
+    { type: 'something-new', id: '9', status: 'running' },
+    null,
+  ]);
+  const seen = [
+    { id: '0', kind: 'command', name: 'npm run dev', detached: true, pid: 4000 },
+    { id: 'agent-2', kind: 'agent', name: 'General' },
+  ];
+  assert.deepEqual(chat.status.background, seen);
+  child.replies[TASKS] = new Error('Unhandled method session.tasks.list');
+  child.event(CHANGED);
+  await settle();
+  assert.deepEqual(chat.status.background, seen);
+  child.replies[TASKS] = 'hang';
+  child.event(CHANGED);
+  child.event(CHANGED);
+  await settle();
+  const asked = () => child.requests.filter((m) => m.method === TASKS).length;
+  const before = asked();
+  child.replies[TASKS] = { tasks: [] };
+  fire(TASKS_WAIT_MS);
+  await settle();
+  assert.equal(asked(), before + 1, 'read once more for what changed while it waited');
+  assert.equal(chat.status.background, undefined);
 });

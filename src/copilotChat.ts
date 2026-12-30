@@ -17,6 +17,7 @@ import * as path from 'path';
 import { AutoOnlyState, autoOnlyHolds, toolHint } from './sessionParser';
 import { AllowScope, ChatChild, ChatMessage, ChatStatus, CopilotCard, ExecutableSpec, LiveChat, LivePiece, PermissionPiece, SessionChat, unsafeSessionIdReason } from './claudeChat';
 import { onText } from './childOutput';
+import { BackgroundTask, runningTasks } from './copilotBackground';
 import { GROUP_KILL_GRACE_MS } from './copilotProcess';
 import { isAgentMessage, isHiddenSkillMessage, refusesModel } from './copilotCliParser';
 import {
@@ -521,8 +522,17 @@ function obj(v: unknown): Record<string, unknown> | undefined {
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
 
-/** The record a turn's output carries once the session has taken its message. */
-const isUserMessageRecord = (ev: unknown): boolean => obj(ev)?.type === 'user.message';
+/**
+ * Whether a record is the user's own message, which says that the session has taken it. Not so: a subagent's brief
+ * (`agentId` on the record), a message the CLI writes for itself (the empty one with a `source` after a context
+ * rollover, SA-134), a hidden skill injection (SA-363), and another agent's message to the main agent (SA-386). Taken
+ * for the user's, one of those would keep a message that never arrived out of the box.
+ */
+function isUserMessageRecord(ev: unknown): boolean {
+  const r = obj(ev);
+  const d = obj(r?.data) ?? {};
+  return r?.type === 'user.message' && !str(r.agentId) && !(str(d.source) && !str(d.content)) && !isHiddenSkillMessage(d) && !isAgentMessage(d);
+}
 
 /** Whether one line of a turn's output is that record; anything else, garbage included, is not. */
 function isUserMessage(line: string): boolean {
@@ -603,11 +613,9 @@ export class CopilotLive extends LiveChat {
     }
     switch (ev.type) {
       case 'user.message': {
-        // A message the CLI writes for itself (the empty one with a `source` after a context rollover, SA-134) is
-        // nobody's bubble, and neither is a hidden skill injection, which the transcript never shows (SA-363). A queued
-        // bubble is never the one taken: only the running turn's message is on its way. Nor is another agent's message
-        // to the main agent, which the transcript shows as its own row (SA-386).
-        if ((str(d.source) && !str(d.content)) || isHiddenSkillMessage(d) || isAgentMessage(d)) {
+        // One that is not the user's is nobody's bubble. A queued bubble is never the one taken: only the running
+        // turn's message is on its way.
+        if (!isUserMessageRecord(ev)) {
           return false;
         }
         const p = this.pieces.find((x) => x.kind === 'user' && !x.uuid && !x.queued);
@@ -871,7 +879,10 @@ export class CopilotLive extends LiveChat {
     this.pieces = this.pieces.filter((p) => !(p.kind === 'user' && !p.uuid && !p.queued));
   }
 
-  /** The turn is over: nothing streams any more, and what never got an id goes at the next log read, cards included. */
+  /**
+   * The turn is over: nothing streams any more, and what never got an id goes at the next log read, answered cards
+   * included. A card still open is a background subagent's, which goes on without the turn: it stays.
+   */
   endTurn(): void {
     for (const p of this.pieces) {
       if ('streaming' in p) {
@@ -881,7 +892,7 @@ export class CopilotLive extends LiveChat {
         // Stopped, or the process died, before the call finished.
         p.status = 'failed';
       }
-      if (p.kind === 'permission' || (p.kind !== 'notice' && !p.uuid && !(p.kind === 'user' && p.queued))) {
+      if (p.kind === 'permission' ? p.state !== 'pending' : p.kind !== 'notice' && !p.uuid && !(p.kind === 'user' && p.queued)) {
         p.expire = true;
       }
     }
@@ -1032,15 +1043,25 @@ export const STDIO_DRAIN_MS = 250;
 const TURN_GRACE_MS = 1500;
 /** How long the runtime gets to answer its `connect` before the chat gives up on it and runs a process per message. */
 export const RUNTIME_CONNECT_MS = 60_000;
-/** How long a turn Stop asked the runtime to abort gets to end (`session.idle`) before the runtime is killed. */
+/** How long a turn Stop asked the runtime to abort gets to end before the runtime is killed. */
 export const ABORT_WAIT_MS = 3000;
 /** How long the runtime gets to exit after the chat asks it to shut down, before it is killed. */
 export const RUNTIME_CLOSE_MS = 3000;
+/**
+ * How long a sent message that Copilot CLI has not taken yet may still come after `assistant.idle`, which can belong to
+ * a turn of Copilot's own that ended just as the message went out.
+ */
+export const TAKEN_WAIT_MS = 4000;
+/** How long the runtime gets to say what it has running in the background. */
+export const TASKS_WAIT_MS = 2500;
 
 /** How long the runtime gets for each request about the session's permission mode (followModeButton). */
 export const MODE_WAIT_MS = 5000;
 /** How long it gets for each request about the sandbox (followSandbox). */
 export const SANDBOX_WAIT_MS = 5000;
+
+/** What the tab says of a message the runtime accepted and then never took. */
+const NOT_TAKEN = 'Copilot CLI did not take the message. It is back in the message box.';
 
 /** Why a message was not sent, in words for the tab as they are. */
 class NotSent extends Error {}
@@ -1065,7 +1086,12 @@ interface RuntimeProc {
   closing?: boolean;
   /** The handshake has answered with a tested version. */
   ready?: boolean;
+  /** It has said `assistant.idle` of the main agent, so it does so at the end of every turn. */
+  tellsIdle?: boolean;
 }
+
+/** The main agent's records that show Copilot CLI at work, so also that it started a turn itself (beginOwnTurn). */
+const WORKING = new Set<unknown>(['assistant.turn_start', 'assistant.message_start', 'assistant.message', 'tool.execution_start']);
 
 /** A stopped turn given up on before its exit was heard (see CopilotChat.handBacks). */
 interface StaleTurn {
@@ -1185,6 +1211,16 @@ export class CopilotChat implements SessionChat {
   private stopAsking?: () => void;
   /** The running runtime turn's `session.send` has gone out; before that, Stop ends the turn without asking. */
   private rtSent = false;
+  /** The runtime has answered that `session.send`: an `assistant.idle` from now on can be this turn's. */
+  private rtAccepted = false;
+  /** Waits for a sent message to be taken after all (TAKEN_WAIT_MS). */
+  private takenTimer?: unknown;
+  /** The running turn is one Copilot CLI started itself (beginOwnTurn). */
+  private ownTurn = false;
+  /** What Copilot CLI had running in the background when last asked (readBackground). */
+  private background: BackgroundTask[] = [];
+  /** The list is being read, and whether something changed meanwhile, so that it is read again. */
+  private readingTasks?: { again?: boolean };
   private abortTimer?: unknown;
   /** The requests waiting on a card (SA-390), by request id: which process and session the answer goes to. */
   private readonly asked = new Map<string, { proc: RuntimeProc; sessionId: string; ask: PermissionAsk }>();
@@ -1246,6 +1282,8 @@ export class CopilotChat implements SessionChat {
       finishing: (this.disposed && this.busy && (!!this.child || !!this.proc)) || undefined,
       lastTurn: this.lastTurn,
       awaiting: this.live.pendingPermissions().length || undefined,
+      ...(this.busy && this.ownTurn ? { ownTurn: true } : {}),
+      ...(this.background.length ? { background: this.background } : {}),
     };
   }
 
@@ -1352,16 +1390,22 @@ export class CopilotChat implements SessionChat {
       .catch((err: Error) => this.opts.log(`Permission answer: ${err.message}`));
   }
 
-  /** Answers every card still waiting with `answer`, noting `why` on each: the turn stopped, or nobody is left to answer. */
-  private answerWaiting(answer: PermissionAnswer, why: string): void {
+  /**
+   * Answers every card still waiting with `answer`, noting `why` on each: the turn stopped, or nobody is left to answer.
+   * `subagents` false leaves those of background subagents, which go on without the turn.
+   */
+  private answerWaiting(answer: PermissionAnswer, why: string, subagents = true): void {
     for (const card of this.live.pendingPermissions()) {
-      this.replyCard(card, answer, { why });
+      if (subagents || !card.copilot?.subagent) {
+        this.replyCard(card, answer, { why });
+      }
     }
   }
 
   /**
    * Stop: the running turn's process is killed; messages still waiting go back to the message box, and so does the
-   * running turn's own message once its process has exited (or can no longer take it), if copilot never took it.
+   * running turn's own message once its process has exited (or can no longer take it), if copilot never took it. With no
+   * turn running it stops nothing: a background subagent's question stays open.
    */
   interrupt(): void {
     const dropped = this.queue.splice(0);
@@ -1369,8 +1413,11 @@ export class CopilotChat implements SessionChat {
       this.live.dropQueued();
       this.opts.onUnsent(dropped);
     }
+    const running = this.busy || this.connecting;
     this.stopTurn();
-    this.answerWaiting({ kind: 'reject' }, 'You stopped the turn');
+    if (running) {
+      this.answerWaiting({ kind: 'reject' }, 'You stopped the turn');
+    }
     this.opts.onChange();
   }
 
@@ -1637,6 +1684,7 @@ export class CopilotChat implements SessionChat {
   /** The next message becomes the running turn. */
   private beginTurn(text: string): void {
     this.busy = true;
+    this.ownTurn = false;
     this.inFlight = text;
     this.turns++;
     this.taken = false;
@@ -1903,7 +1951,7 @@ export class CopilotChat implements SessionChat {
     if (isUserMessageRecord(ev)) {
       this.taken = true;
     }
-    const error = obj(ev)?.type === 'session.error' ? str(obj(obj(ev)?.data)?.message) : undefined;
+    const error = obj(ev)?.type === 'session.error' && !str(obj(ev)?.agentId) ? str(obj(obj(ev)?.data)?.message) : undefined;
     if (error) {
       this.turnErrors.push(error);
     }
@@ -2017,9 +2065,12 @@ export class CopilotChat implements SessionChat {
     this.pump();
   }
 
-  /** What every turn's end does, whichever way it ran: what went through, the pieces, the state line. */
+  /**
+   * What every turn's end does, whichever way it ran: what went through, the pieces, the state line. A turn of Copilot
+   * CLI's own passed no model or effort, so it says nothing of what was picked.
+   */
   private afterTurn(failed: boolean, stopped: boolean): void {
-    if (!failed && !stopped) {
+    if (!failed && !stopped && !this.ownTurn) {
       this.okModel = { model: this.turnModel };
       // The account has that model after all (given back, say): it may be gone back to again.
       const ran = this.turnModel ?? this.turnSessionModel;
@@ -2038,6 +2089,7 @@ export class CopilotChat implements SessionChat {
     this.live.endTurn();
     this.lastTurn = { durationMs: Date.now() - this.started, error: failed || undefined, interrupted: stopped || undefined };
     this.busy = false;
+    this.ownTurn = false;
     this.inFlight = undefined;
   }
 
@@ -2175,6 +2227,7 @@ export class CopilotChat implements SessionChat {
     const text = this.queue.shift()!;
     this.beginTurn(text);
     this.rtSent = false;
+    this.rtAccepted = false;
     this.opts.onChange();
     void this.runtimeTurn(proc, text);
   }
@@ -2182,7 +2235,8 @@ export class CopilotChat implements SessionChat {
   /**
    * One turn on the runtime: the session opened (resumed, or for a new session's tab created) if this process has not
    * yet, Copilot CLI asking the chat about each tool call, the sandbox as the user's settings have it, the folder's trust,
-   * the picked model and effort set if they changed, then `session.send`. The turn goes on until `session.idle`.
+   * the picked model and effort set if they changed, then `session.send`. The turn goes on until `assistant.idle`
+   * (onMainIdle).
    */
   private async runtimeTurn(proc: RuntimeProc, text: string): Promise<void> {
     const turn = this.turns;
@@ -2208,7 +2262,11 @@ export class CopilotChat implements SessionChat {
         return;
       }
       this.rtSent = true;
-      await proc.rt.request('session.send', { sessionId, prompt: text });
+      await proc.rt.request('session.send', { sessionId, prompt: text }, () => {
+        if (current()) {
+          this.rtAccepted = true;
+        }
+      });
     } catch (err) {
       if (!current()) {
         return;
@@ -2511,7 +2569,10 @@ export class CopilotChat implements SessionChat {
     s.effort = effort ?? s.effort;
   }
 
-  /** A `session.event` from the runtime: permission requests are answered; the running turn's records are applied. */
+  /**
+   * A `session.event` from the runtime: permission requests are answered; the running turn's records are applied. With no
+   * turn running, one that shows the main agent at work starts a turn of Copilot CLI's own.
+   */
   private onRuntimeEvent(sessionId: string | undefined, event: unknown): void {
     this.lastActivity = Date.now();
     const ev = obj(event);
@@ -2523,21 +2584,133 @@ export class CopilotChat implements SessionChat {
     } else if (ev.type === 'permission.completed') {
       this.permissionCompleted(obj(ev.data));
     }
-    if (!this.busy) {
-      // A server's state can change between turns too (one that fails later, say); during a turn handleRecord has it.
-      this.noteMcpStatus(ev);
-      return;
-    }
-    if (ev.type === 'session.idle') {
-      if (this.rtSent) {
-        const aborted = obj(ev.data)?.aborted === true;
-        this.finishRuntimeTurn(!this.stopping && !aborted && this.turnErrors.length > 0, this.stopping || aborted);
+    const main = !str(ev.agentId);
+    const aborted = obj(ev.data)?.aborted === true;
+    if (ev.type === 'session.background_tasks_changed') {
+      this.readBackground();
+    } else if (ev.type === 'assistant.idle') {
+      if (main) {
+        this.onMainIdle(aborted);
       }
+    } else if (ev.type === 'session.idle') {
+      this.onSessionIdle(aborted);
+    } else if (this.busy || (main && WORKING.has(ev.type) && this.beginOwnTurn())) {
+      if (this.handleRecord(ev)) {
+        this.opts.onChange();
+      }
+    } else {
+      // A server's state can change between turns too (one that fails later, say), and so can the to-dos: a background
+      // subagent's, or the main agent's as its turn ends.
+      this.noteMcpStatus(ev);
+      if (ev.type === 'session.todos_changed' && this.live.applyCopilot(ev)) {
+        this.opts.onChange();
+      }
+    }
+  }
+
+  /**
+   * The main agent is done (`assistant.idle`), so its turn is over, whatever still runs in the background. One that comes
+   * before the runtime answered `session.send` belongs to an earlier turn. After it, the message may still be on its way:
+   * a turn of Copilot CLI's own can end just as the message goes out.
+   */
+  private onMainIdle(aborted: boolean): void {
+    if (this.proc) {
+      this.proc.tellsIdle = true;
+    }
+    if (!this.busy || !this.rtSent) {
       return;
     }
-    if (this.handleRecord(ev)) {
-      this.opts.onChange();
+    if (this.taken || (this.stopping ? this.rtAccepted || aborted : this.rtAccepted && this.turnErrors.length > 0)) {
+      this.endTurnAtIdle(aborted);
+    } else if (this.rtAccepted && !this.stopping && this.takenTimer === undefined) {
+      const turn = this.turns;
+      this.takenTimer = this.clock.setTimeout(() => {
+        this.takenTimer = undefined;
+        if (this.busy && this.turns === turn && !this.taken && !this.stopping) {
+          this.opts.log('Copilot CLI went idle without taking the message.');
+          if (!aborted) {
+            this.live.notice(NOT_TAKEN, 'error');
+          }
+          this.finishRuntimeTurn(!aborted, aborted);
+        }
+      }, TAKEN_WAIT_MS);
     }
+  }
+
+  /**
+   * `session.idle` waits for what runs in the background, so it can come long after the turn it is about, and while a later
+   * one runs. Its `aborted` can be about an earlier turn too. It ends a turn only where `assistant.idle` never came: in a
+   * runtime that has not said that yet, or after an error.
+   */
+  private onSessionIdle(aborted: boolean): void {
+    if (!this.busy || !this.rtSent) {
+      return;
+    }
+    if (!this.proc?.tellsIdle) {
+      this.endTurnAtIdle(aborted);
+    } else if (this.rtAccepted && this.turnErrors.length) {
+      this.endTurnAtIdle(false);
+    }
+  }
+
+  private endTurnAtIdle(aborted: boolean): void {
+    this.finishRuntimeTurn(!this.stopping && !aborted && this.turnErrors.length > 0, this.stopping || aborted);
+  }
+
+  /**
+   * Copilot CLI goes on by itself when a background command or subagent has ended, with no message of the user's: that is
+   * a turn too, which messages wait for and Stop ends. It has no message to give back, and no model or effort of its own.
+   * If its end never came, Stop would still end it (abortRuntimeTurn). False once the chat has ended.
+   */
+  private beginOwnTurn(): boolean {
+    if (this.disposed || !this.rtSession) {
+      return false;
+    }
+    this.opts.log('Copilot CLI goes on by itself.');
+    this.busy = true;
+    this.ownTurn = true;
+    this.inFlight = undefined;
+    this.taken = true;
+    this.turns++;
+    this.tail = [];
+    this.turnErrors = [];
+    this.started = Date.now();
+    this.rtSent = true;
+    this.rtAccepted = true;
+    this.live.mode = this.mode;
+    this.live.asks = true;
+    this.opts.onChange();
+    return true;
+  }
+
+  /** Asks what runs in the background, for the tab to say. Several changes come at once; one more read has them all. */
+  private readBackground(): void {
+    const proc = this.proc;
+    const sessionId = this.rtSession?.id;
+    if (!proc || !sessionId || this.disposed) {
+      return;
+    }
+    if (this.readingTasks) {
+      this.readingTasks.again = true;
+      return;
+    }
+    const reading: { again?: boolean } = {};
+    this.readingTasks = reading;
+    void this.requestWithin(proc, 'session.tasks.list', { sessionId }, TASKS_WAIT_MS)
+      .then((reply) => {
+        const now = runningTasks(reply);
+        if (this.proc === proc && JSON.stringify(now) !== JSON.stringify(this.background)) {
+          this.background = now;
+          this.opts.onChange();
+        }
+      })
+      .catch((err: Error) => this.opts.log(`Background tasks: ${err.message}`))
+      .then(() => {
+        this.readingTasks = undefined;
+        if (reading.again) {
+          this.readBackground();
+        }
+      });
   }
 
   /**
@@ -2585,13 +2758,16 @@ export class CopilotChat implements SessionChat {
     }
   }
 
-  /** A request was settled. One whose card still waits was answered some other way than on it, so the card closes. */
+  /**
+   * A request was settled. One whose card still waits was answered some other way than on it, or its subagent was stopped,
+   * so the card closes.
+   */
   private permissionCompleted(data: Record<string, unknown> | undefined): void {
     const card = this.live.pendingPermissions().find((c) => c.requestId === str(data?.requestId));
     if (card) {
       this.asked.delete(card.requestId);
       card.state = 'cancelled';
-      card.why = 'Answered outside this chat.';
+      card.why = str(obj(data?.result)?.kind) === 'cancelled' ? 'What asked for it was stopped first.' : 'Answered outside this chat.';
       this.opts.onChange();
     }
   }
@@ -2603,10 +2779,14 @@ export class CopilotChat implements SessionChat {
     }
     this.clock.clearTimeout(this.abortTimer);
     this.abortTimer = undefined;
+    this.clock.clearTimeout(this.takenTimer);
+    this.takenTimer = undefined;
     this.stopping = false;
     this.rtSent = false;
-    // A request nobody answered in time is still told so: Copilot CLI may be holding something on it.
-    this.answerWaiting({ kind: 'user-not-available' }, 'The turn ended before it was answered.');
+    this.rtAccepted = false;
+    // A request nobody answered in time is still told so: Copilot CLI may be holding something on it. A background
+    // subagent's can still be answered, unless the turn was stopped, which stops the subagent too.
+    this.answerWaiting({ kind: 'user-not-available' }, 'The turn ended before it was answered.', stopped);
     if (failed && !this.taken) {
       // Nothing was done with the message (a refused model, a failed resume): it and the waiting ones go back.
       const unsent = [...(this.inFlight !== undefined ? [this.inFlight] : []), ...this.queue.splice(0)];
@@ -2626,11 +2806,14 @@ export class CopilotChat implements SessionChat {
       this.rtSession = undefined;
       this.proc?.rt.request('session.detach', { sessionId: dropped }).catch(() => undefined);
     }
-    if (failed) {
+    if (failed && !this.ownTurn) {
       this.noteRefusedModel();
       this.noteRefusedEffort();
     }
     this.afterTurn(failed, stopped);
+    if (this.taken) {
+      this.readBackground();
+    }
     this.opts.onChange();
     if (this.disposed) {
       if (this.proc) {
