@@ -586,6 +586,24 @@ function assertNoPing(ctx, ids) {
   }
 }
 
+/**
+ * Has the host send the list again, as a session's new log lines do, and waits for it to reach the page. Returns whether the
+ * page has drawn it: a redraw replaces every group.
+ */
+async function sendList(frame) {
+  await frame.evaluate(() => {
+    if (window.__e2eStates === undefined) {
+      window.__e2eStates = 0;
+      window.addEventListener('message', (e) => e.data?.type === 'state' && window.__e2eStates++);
+    }
+    window.__e2eStates = 0;
+    window.__e2eGroup = document.querySelector('.list .group');
+    document.getElementById('refresh').click();
+  });
+  await waitFor('the list to be sent again', () => frame.evaluate(() => window.__e2eStates > 0), 10_000);
+  return () => frame.evaluate(() => !window.__e2eGroup.isConnected);
+}
+
 // These look at the list as a whole, so they run with the projects open: a collapsed group shows no cards.
 const NEEDS_OPEN_GROUPS = new Set([
   'sidebar-workspace-filter',
@@ -596,6 +614,7 @@ const NEEDS_OPEN_GROUPS = new Set([
   'sidebar-search-for-this-file',
   'sidebar-search-help',
   'sidebar-search-enter',
+  'sidebar-redraw-keeps-group-closed-in-search',
   // The cold session's card is in beta-web.
   'sidebar-keep-warm-right-click',
 ]);
@@ -627,6 +646,155 @@ function wrap(sc) {
 }
 
 const scenarios = [
+    {
+      // First in the area: in a run of this scenario alone the view was never opened before. In a longer run another
+      // scenario has opened it, and then the command only has to bring the keyboard there.
+      name: 'sidebar-focus-session-search',
+      prompt: 'E2E sidebar focus session search',
+      async run(ctx) {
+        for (const when of ['the first time', 'from an editor']) {
+          await openTextEditor(ctx);
+          await runCommand(ctx, 'Focus Session Search');
+          const frame = await frameWith(ctx.page, '#list .card:not(.skeleton)', `the Sessions view, ${when}`);
+          await waitFor(`the search box to have the keyboard, ${when}`, () => frame.evaluate(() => document.hasFocus() && document.activeElement?.id === 'q'), 10_000);
+        }
+      },
+    },
+    {
+      name: 'sidebar-redraw-keeps-click',
+      prompt: 'E2E sidebar click during a redraw',
+      async run(ctx) {
+        const { page } = ctx;
+        const frame = await sidebar(ctx);
+        const tabs = () => page.locator('.part.editor .tabs-container .tab').count();
+        const press = async (box) => {
+          await page.mouse.move(box.x, box.y);
+          await page.mouse.down();
+        };
+        const middle = async (sel) => {
+          const b = await frame.locator(sel).boundingBox();
+          return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+        };
+        try {
+          await centreCard(frame, cardSel(ctx.id));
+          const title = await middle(`${cardSel(ctx.id)} .title`);
+
+          // Let go outside the view, which the page does not hear of: no click, and the list is drawn a little later.
+          await press(title);
+          let drawn = await sendList(frame);
+          assert(!(await drawn()), 'the list was drawn again under a pressed button');
+          await page.mouse.move(title.x + 700, title.y);
+          await page.mouse.up();
+          await waitFor('the list to be drawn after a release outside the view', drawn, 10_000);
+          assert((await tabs()) === 0, 'a release outside the view opened something');
+
+          // A press on the list's scrollbar holds nothing back once it is over.
+          const bar = await frame.locator('.list').boundingBox();
+          await press({ x: bar.x + bar.width - 3, y: bar.y + 20 });
+          drawn = await sendList(frame);
+          await page.mouse.up();
+          await page.mouse.move(title.x, title.y);
+          await waitFor('the list to be drawn after a press on its scrollbar', drawn, 10_000);
+
+          // Let go on the card: it opens, and then the list is drawn.
+          await centreCard(frame, cardSel(ctx.id));
+          await press(await middle(`${cardSel(ctx.id)} .title`));
+          drawn = await sendList(frame);
+          await page.mouse.up();
+          await frameWith(page, `body[data-session*="${ctx.id}"]`, 'the transcript of the card clicked during a redraw');
+          await waitFor('the list to be drawn after the click', drawn, 5_000);
+        } finally {
+          await page.mouse.up().catch(() => undefined);
+          await frame.$eval('.list', (l) => (l.scrollTop = 0)).catch(() => undefined);
+        }
+      },
+    },
+    {
+      name: 'sidebar-redraw-keeps-group-keyboard',
+      prompt: 'E2E sidebar keyboard on a group',
+      async run(ctx) {
+        const frame = await sidebar(ctx);
+        await openTextEditor(ctx);
+        const redraw = async () => waitFor('the list to be drawn again', await sendList(frame), 5_000);
+        const on = () =>
+          frame.evaluate(() => {
+            const el = document.activeElement;
+            return el.closest('.card') ? 'a card' : (el.closest('.group-header')?.querySelector('.group-label').textContent ?? el.tagName);
+          });
+        const wasClosed = await openGroup(frame, 'alpha-api');
+        try {
+          // Two real clicks leave the group as it was, with the keyboard on its header.
+          await closeGroup(frame, 'alpha-api');
+          await openGroup(frame, 'alpha-api');
+          assert((await on()) === 'alpha-api', `the keyboard is on ${await on()} after a click on the header`);
+          await redraw();
+          assert((await on()) === 'alpha-api', `a redraw took the keyboard from the group's header: it is on ${await on()}`);
+          await ctx.page.keyboard.press('ArrowDown');
+          await waitFor('ArrowDown to go on from the header', async () => (await on()) === 'a card', 5_000);
+          await ctx.page.keyboard.press('ArrowUp');
+          await waitFor('ArrowUp to come back to it', async () => (await on()) === 'alpha-api', 5_000);
+          // The user has gone to an editor: a redraw leaves the keyboard there.
+          await clickEditor(ctx);
+          await waitFor('the editor to have the keyboard', () => editorHasFocus(ctx), 5_000);
+          await redraw();
+          await sleep(600);
+          assert(await editorHasFocus(ctx), 'a redraw took the keyboard from the editor to the group header');
+        } finally {
+          if (wasClosed) await closeGroup(frame, 'alpha-api').catch(() => undefined);
+        }
+      },
+    },
+    {
+      name: 'sidebar-redraw-keeps-group-closed-in-search',
+      prompt: 'E2E sidebar group closed in a search',
+      async run(ctx) {
+        const frame = await sidebar(ctx);
+        const alpha = group(frame, 'alpha-api');
+        const redraw = async () => waitFor('the list to be drawn again', await sendList(frame), 5_000);
+        try {
+          await frame.fill('#q', 'redis');
+          await waitFor('the search to leave one session in alpha-api', async () => (await alpha.locator('.count').textContent()).trim() === '1', 10_000);
+          await closeGroup(frame, 'alpha-api');
+          await redraw();
+          assert(await isCollapsed(alpha), 'a group closed during a search opened again at the next redraw');
+          await frame.fill('#q', 'redis flaky');
+          await waitFor('the longer search to leave beta-web out', async () => (await group(frame, 'beta-web').count()) === 0, 10_000);
+          assert(await isCollapsed(alpha), 'a group closed during a search opened again when more was typed');
+          // The search over, the group is as it was before it; the next search starts with it open.
+          await clearSearch(frame);
+          await waitFor('beta-web to be back', async () => (await group(frame, 'beta-web').count()) === 1, 5_000);
+          assert(!(await isCollapsed(alpha)), 'a group closed during a search stayed closed after it');
+          await frame.fill('#q', 'redis');
+          await waitFor('the second search to leave one session in alpha-api', async () => (await alpha.locator('.count').textContent()).trim() === '1', 10_000);
+          assert(!(await isCollapsed(alpha)), 'a new search started with a group closed');
+        } finally {
+          await clearSearch(frame);
+        }
+      },
+    },
+    {
+      // Up to 30 seconds: the page looks at its times that often.
+      name: 'sidebar-active-dot-goes-out',
+      prompt: 'E2E sidebar active dot',
+      async run(ctx) {
+        const frame = await sidebar(ctx);
+        writeFileSync(logPath(ctx.s, ctx.id), claudeLog(ctx.id, ctx.s.work, 'main', [{ user: ctx.title }, { assistant: [text('Ready.')] }], [], Date.now()).map((r) => JSON.stringify(r)).join('\n') + '\n');
+        const active = () => frame.$eval(cardSel(ctx.id), (c) => [c.classList.contains('is-live'), !!c.querySelector('.live')].join());
+        await waitFor('the card to show the session as active', async () => (await active()) === 'true,true', 15_000);
+        // Ten minutes on, with nothing new to draw the list for.
+        await frame.evaluate(() => {
+          const now = Date.now;
+          window.__e2eNow = () => (Date.now = now);
+          Date.now = () => now() + 10 * 60_000;
+        });
+        try {
+          await waitFor('the active mark to go', async () => (await active()) === 'false,false', 40_000);
+          assert((await frame.$eval(`${cardSel(ctx.id)} time`, (t) => t.textContent)) === '10m', "the card's time did not follow");
+        } finally {
+          await frame.evaluate(() => window.__e2eNow());
+        }
+      },
+    },
     {
       name: 'sidebar-groups-by-project',
       prompt: 'E2E sidebar projects',
@@ -1035,6 +1203,20 @@ const scenarios = [
           await expectSeeds(frame, [ORDERS], 'the last search');
           await frame.press('#q', 'Enter');
           await opened(ORDERS, 'the first result, with the results in');
+
+          // Going to an editor while the results are on their way takes the Enter back.
+          await openTextEditor(ctx);
+          await frame.click('#q');
+          await frame.fill('#q', '"race condition"');
+          await frame.press('#q', 'Enter');
+          await results.waiting('"race condition"');
+          await clickEditor(ctx);
+          await waitFor('the editor to have the keyboard', () => editorHasFocus(ctx), 5_000);
+          const before = await tabs();
+          await results.release();
+          await expectSeeds(frame, [AUTH], 'the search left for the editor');
+          assert((await tabs()) === before && !(await tabsWith(ctx.page, TITLES[AUTH]).count()), 'an Enter opened a result although the user had gone to an editor');
+          assert(await editorHasFocus(ctx), "the search's results took the keyboard from the editor");
         } finally {
           await results.stop();
           await clearSearch(frame);
@@ -1052,7 +1234,7 @@ const scenarios = [
           await frame.click('#help-toggle');
           await waitFor('the filter help to open', async () => !(await frame.$eval('#search-help', (el) => el.hidden)));
           const inserts = await frame.$$eval('#search-help [data-insert]', (els) => els.map((e) => e.dataset.insert));
-          for (const want of ['""', '-', 'OR', 'file:', 'skill:', 'has:commits', 'has:pr', 'has:edits', 'vault:']) {
+          for (const want of ['""', '-', 'OR', 'file:', 'skill:', 'source:', 'has:commits', 'has:pr', 'has:edits', 'vault:']) {
             assert(inserts.includes(want), `the filter help does not offer ${want}`);
           }
           const note = await frame.$eval('#search-help .note', (el) => el.textContent);

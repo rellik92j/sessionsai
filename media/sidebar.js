@@ -4,6 +4,8 @@
   const saved = vscode.getState() || {};
   /** Group key -> true when collapsed. Missing keys fall back to the extension's default. */
   const collapsed = saved.collapsed || {};
+  /** The same for a search, which starts with every group open and leaves `collapsed` as it was. Emptied when it ends. */
+  let collapsedInSearch = saved.collapsedInSearch || {};
   let query = saved.query || '';
   let state = null;
   /**
@@ -22,6 +24,7 @@
     ['OR', 'Either the word before or after'],
     ['file:', 'Changed a file with this in its path'],
     ['skill:', 'Used a skill with this in its name'],
+    ['source:', 'From claude, copilot or chat, among the sources shown'],
     ['has:commits', 'Made git commits'],
     ['has:pr', 'Opened a pull request'],
     ['has:edits', 'Changed files'],
@@ -64,7 +67,7 @@
   const $sources = document.getElementById('sources');
   $q.value = query;
 
-  const save = () => vscode.setState({ collapsed, query });
+  const save = () => vscode.setState({ collapsed, collapsedInSearch, query });
 
   // ---------- helpers ----------
 
@@ -303,7 +306,7 @@
   function renderGroup(g, toks, now) {
     const sessions = g.sessions.filter(matches);
     if (!sessions.length) return '';
-    const isCollapsed = searching() ? false : collapsed[g.key] ?? !g.expanded;
+    const isCollapsed = searching() ? !!collapsedInSearch[g.key] : collapsed[g.key] ?? !g.expanded;
     const avatar =
       g.kind === 'project'
         ? `<span class="avatar" style="--hue:${g.hue}">${esc(initials(g.label))}</span>`
@@ -367,6 +370,7 @@
   }
 
   function render() {
+    if (!searching()) collapsedInSearch = {};
     renderSources();
     document.querySelectorAll('[data-group]').forEach((b) => {
       const on = state && b.dataset.group === state.groupBy;
@@ -431,12 +435,44 @@
 
   const cardOf = (id) => $list.querySelector(`.card[data-id="${CSS.escape(id)}"]`);
 
-  /** Draws the list again, and keeps the keyboard on the card that has it. */
+  const headerOf = (key) => $list.querySelector(`.group[data-key="${CSS.escape(key)}"] > .group-header`);
+
+  /**
+   * While the mouse button is down, a redraw waits for its release: it would take away the element pressed, and the
+   * browser makes no click of a press and a release on two elements. Not longer than PRESS_MS, as the page hears nothing
+   * of a release outside the view.
+   */
+  const PRESS_MS = 3000;
+  let pressed = false;
+  let redrawDue = false;
+  let pressTimer;
+  function released() {
+    clearTimeout(pressTimer);
+    pressed = false;
+    // The click comes right after the release, in the same task.
+    setTimeout(() => redrawDue && redraw());
+  }
+  window.addEventListener(
+    'pointerdown',
+    () => {
+      clearTimeout(pressTimer);
+      pressed = true;
+      pressTimer = setTimeout(released, PRESS_MS);
+    },
+    true,
+  );
+  window.addEventListener('pointerup', released, true);
+
+  /** Draws the list again, and keeps the keyboard on the card or group header that has it. */
   function redraw() {
-    const focusedId = document.activeElement?.closest?.('.card')?.dataset.id;
+    redrawDue = pressed;
+    if (pressed) return;
+    const focused = document.activeElement;
+    const focusedId = focused?.closest?.('.card')?.dataset.id;
+    const focusedKey = focused?.closest?.('.group-header')?.parentElement.dataset.key;
     const askedFrom = returnTo;
     render();
-    const el = focusedId && cardOf(focusedId);
+    const el = focusedId ? cardOf(focusedId) : focusedKey !== undefined && headerOf(focusedKey);
     if (el) {
       navItems().forEach((n) => (n.tabIndex = -1));
       el.tabIndex = 0;
@@ -445,6 +481,7 @@
     // The focus above is not the user's. Gone from the list: the keyboard must not go to it when it comes back later, for
     // another reason.
     returnTo = askedFrom && cardOf(askedFrom) ? askedFrom : null;
+    if (openWhenAnswered) openFirstResult();
   }
 
   /** Roving tabindex: exactly one card/header is in the tab order. */
@@ -494,6 +531,10 @@
     const now = Date.now();
     $list.querySelectorAll('time[data-t]').forEach((el) => {
       el.textContent = relative(Number(el.dataset.t), now);
+      if (now - Number(el.dataset.t) < LIVE_MS) return;
+      const card = el.closest('.card.is-live');
+      card?.classList.remove('is-live');
+      card?.querySelector('.live').remove();
     });
     $list.querySelectorAll('.tag.cache[data-expires]').forEach((el) => {
       const left = cacheLeft(Number(el.dataset.expires), now);
@@ -537,7 +578,7 @@
       const key = header.parentElement.dataset.key;
       const group = state.groups.find((g) => g.key === key);
       const nowCollapsed = !header.parentElement.classList.contains('collapsed');
-      collapsed[key] = nowCollapsed;
+      (searching() ? collapsedInSearch : collapsed)[key] = nowCollapsed;
       save();
       // Render the cards lazily on expand, and drop them on collapse, as render() does for a collapsed group. Hidden cards
       // left in the list would still be arrow-key steps that cannot take focus, so ArrowDown stopped at this header (SA-102).
@@ -621,12 +662,12 @@
     setQuery($q.value);
     save();
     requestSearch();
-    render();
+    redraw();
   }
 
   /**
    * Enter was pressed before the box's own results were in: their first one opens once they are (SA-758). The keyboard
-   * stays in the box until then. Typing, Escape, or the focus going elsewhere in the page takes the Enter back.
+   * stays in the box until then. Typing, Escape, or the focus going elsewhere, in the page or out of it, takes the Enter back.
    */
   let openWhenAnswered = false;
   function openFirstResult() {
@@ -638,6 +679,7 @@
   document.addEventListener('focusin', (e) => {
     if (e.target !== $q) openWhenAnswered = false;
   });
+  window.addEventListener('blur', () => (openWhenAnswered = false));
 
   $q.addEventListener('input', () => {
     openWhenAnswered = false;
@@ -762,11 +804,11 @@
       if (msg.query === query) {
         search = { query: msg.query, ids: new Set(msg.ids || []), snippets: msg.snippets || {}, vault: msg.vault || {}, highlight: msg.highlight || [] };
         redraw();
-        if (openWhenAnswered) openFirstResult();
       }
     } else if (msg?.type === 'setQuery') {
       openWhenAnswered = false;
       $q.value = msg.query || '';
+      collapsedInSearch = {};
       searchBox();
       $q.focus();
     } else if (msg?.type === 'focusSearch') {

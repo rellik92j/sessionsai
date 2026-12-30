@@ -87,6 +87,11 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
       onDidDispose: () => ({ dispose() {} }),
       show() {},
     };
+    // Focus Session Search before the view was ever opened: it is opened, and its page told once it is there.
+    let focused = 0;
+    state.commands['claudeSessions.list.focus'] = () => void focused++;
+    await state.commands['claudeSessions.focusSearch']();
+    assert.equal(focused, 1, 'the view is opened');
     provider.resolveWebviewView(view);
     assert.match(view.webview.html, /sidebar\.js/);
     assert.match(view.webview.html, /codicon\.css/);
@@ -95,6 +100,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.match(view.webview.html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*viewKeyboard\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*sidebar\.js"/);
 
     handler({ type: 'ready' });
+    assert.equal(posted.filter((m) => m.type === 'focusSearch').length, 1, 'the search box gets the keyboard once the page is there');
     const msg = await waitForLoadedState(posted);
     assert.ok(msg, 'state posted to sidebar');
     assert.equal(msg.loaded, true);

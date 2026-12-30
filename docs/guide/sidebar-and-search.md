@@ -39,7 +39,7 @@ Sessions from an agent team often all carry the agent's name (several called "Pr
 
 ## Grouping and filters
 
-- **Projects** groups sessions by folder, and each project gets its own colored avatar. **Recent** groups them by date (Today, Yesterday, Previous 7 Days, and so on). Click a group's header to collapse it.
+- **Projects** groups sessions by folder, and each project gets its own colored avatar. **Recent** groups them by date (Today, Yesterday, Previous 7 Days, and so on). Click a group's header to collapse it. A search opens every group; one you collapse during it stays collapsed until the search ends, and then your groups are as they were.
 - **Workspace** shows only the sessions started in the folders you have open in this window.
 - **Source chips** under the search box filter by tool (Claude Code, Copilot CLI, VS Code Chat). See [Copilot CLI and VS Code Chat](copilot-and-vscode-chat.md#source-chips).
 
@@ -97,7 +97,7 @@ VS Code Chat sessions can't be renamed here.
 
 Press `/` to search. The search covers the card details and the full conversation: your prompts, Claude's replies, messages from other Claude sessions, and the paths of files Claude's tools read or edited, but not tool output. Its subagents' replies and the paths of the files they changed are searched too. When a session matches inside its conversation, its card shows the matching passage.
 
-Press Enter in the search box to open the first result. If the results aren't in yet, it opens as soon as they are, unless you type more or press Escape.
+Press Enter in the search box to open the first result. If the results aren't in yet, it opens as soon as they are, unless you type more, press Escape or go somewhere else first.
 
 Opening a transcript from a search highlights your search words and starts at the first match. See [Transcripts](transcripts.md#search-in-a-transcript).
 
@@ -109,7 +109,7 @@ Click the **?** in the search box for a list of the filters below. Click one to 
 | `"race condition"` | the exact phrase |
 | `-flaky` or `-"some phrase"` | sessions that *don't* contain it |
 | `redis OR postgres` | sessions containing either word |
-| `source:copilot` or `-source:chat` | sessions from one tool, or all but one (`claude`, `copilot`, `chat`) |
+| `source:copilot` or `-source:chat` | sessions from one tool, or all but one (`claude`, `copilot`, `chat`), among the sources the list shows |
 | `file:auth.ts` | Claude Code and Copilot CLI sessions that changed a file whose path contains `auth.ts` (`file:src/auth` works too) |
 | `skill:ship` | Claude Code and Copilot CLI sessions that used a skill whose name contains `ship`, whether Claude loaded it or, in Claude Code, you typed it as `/ship-change` (Claude Code's own bundled skills, such as `/simplify`, count only when Claude loads them). A skill that failed to load, or was refused, doesn't count |
 | `has:commits`, `has:pr`, `has:edits` | Claude Code and Copilot CLI sessions that made a commit, opened a pull request or changed files; `-has:…` for the opposite |
