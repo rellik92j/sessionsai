@@ -29,7 +29,7 @@ async function withOriginal(records, run, more = {}) {
       return realSpawn(exe, args, opts);
     }
     starts.push(args);
-    return realSpawn(process.execPath, [path.join(__dirname, 'e2e', 'stand-in-claude.mjs'), ...args], { ...opts, env: { ...process.env, CLAUDE_CONFIG_DIR: root, SESSIONSAI_E2E_EVENTS: events } });
+    return realSpawn(process.execPath, [path.join(__dirname, 'e2e', 'stand-in-claude.mjs'), ...args], { ...opts, env: { ...(opts.env ?? process.env), CLAUDE_CONFIG_DIR: root, SESSIONSAI_E2E_EVENTS: events } });
   };
   const state = {
     projectsDir,
