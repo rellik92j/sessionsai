@@ -23,6 +23,13 @@ const APP1 = APP0.replace('const b = 2;', 'const b = 20;');
 const CONFIG0 = '{\n  "name": "demo",\n  "debug": false\n}\n';
 const MARKER = 'ONLY-IN-THE-FILE-BEFORE';
 
+/** A temp folder that is removed when the test ends, also when it fails. */
+function tempFolder(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edit-patches-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  return dir;
+}
+
 test('an Edit, a MultiEdit and an overwriting Write keep their hunks, with line numbers', () => {
   const [edit, multi, create, overwrite, large, old] = toolsOf(parseTranscript(text));
   assert.deepEqual(edit.patch, [
@@ -86,7 +93,7 @@ test("the file before the session's first change of it, read on demand", async (
   assert.deepEqual(changed, ['C:\\repo\\app.ts', 'C:\\repo\\notes.md', 'C:\\repo\\config.json', 'C:\\repo\\large.ts', 'C:\\repo\\old.txt']);
 });
 
-test('a failed first change is skipped; the first one that ran is the one before the session', async () => {
+test('a failed first change is skipped; the first one that ran is the one before the session', async (t) => {
   const lines = text.trimEnd().split('\n');
   const failedCall = JSON.stringify({
     type: 'assistant', uuid: 'f-call', parentUuid: '7c7c7c7c-1001-4000-8000-000000000001', timestamp: '2026-11-30T11:00:01.000Z',
@@ -98,7 +105,7 @@ test('a failed first change is skipped; the first one that ran is the one before
     toolUseResult: 'Error: String to replace not found in file.',
   });
   const log = [lines[0], failedCall, failedResult, ...lines.slice(1)].join('\n') + '\n';
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'edit-patches-')), 'session.jsonl');
+  const file = path.join(tempFolder(t), 'session.jsonl');
   fs.writeFileSync(file, log);
   const entries = parseTranscript(log);
   const failed = toolsOf(entries)[0];
@@ -108,9 +115,9 @@ test('a failed first change is skipped; the first one that ran is the one before
   assert.equal(await readFileBeforeSession(file, entries, 'C:\\repo\\app.ts'), APP0);
 });
 
-test('a log rewritten or gone since it was parsed gives no file before, rather than the wrong one', async () => {
+test('a log rewritten or gone since it was parsed gives no file before, rather than the wrong one', async (t) => {
   const tools = toolsOf(parseTranscript(text));
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edit-patches-'));
+  const dir = tempFolder(t);
   // A line inserted at the top: every result is one line further down.
   const moved = path.join(dir, 'moved.jsonl');
   fs.writeFileSync(moved, '{"type":"summary","summary":"x"}\n' + text);
@@ -125,9 +132,9 @@ test('a log rewritten or gone since it was parsed gives no file before, rather t
   assert.equal(await readFileBefore(path.join(dir, 'missing.jsonl'), tools[2]), '');
 });
 
-test('a CRLF log reads the same file before', async () => {
+test('a CRLF log reads the same file before', async (t) => {
   const tools = toolsOf(parseTranscript(text.replace(/\n/g, '\r\n')));
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'edit-patches-')), 'crlf.jsonl');
+  const file = path.join(tempFolder(t), 'crlf.jsonl');
   fs.writeFileSync(file, text.replace(/\n/g, '\r\n'));
   assert.equal(await readFileBefore(file, tools[0]), APP0);
   assert.equal(await readFileBefore(file, tools[3]), CONFIG0);
