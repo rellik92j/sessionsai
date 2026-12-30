@@ -10847,6 +10847,71 @@ const SCENARIOS = [
     },
   },
   {
+    // Fork from here (SA-739), on a message with an image and a later turn after it: the fork's tab shows what came before
+    // it, with the message in its box, and the fork Claude Code makes on Send holds no more than that.
+    name: 'fork-from-earlier-message',
+    prompt: 'E2E fork from an earlier message',
+    async run(ctx) {
+      const opened = await openTranscript(ctx);
+      await chatHere(opened);
+      const picked = 'Remember the word apple, quick reply.';
+      const later = 'Remember the word banana, quick reply.';
+      const turnEnds = () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
+      for (const [k, text] of [picked, later].entries()) {
+        if (k === 0) {
+          await giveImages(await transcript(ctx), [{ name: 'a.png', type: 'image/png', data: PNG }]);
+          await waitFor('the thumbnail in the box', async () => (await thumbnails(ctx)).length === 1, 5_000);
+        }
+        await send(await transcript(ctx), text);
+        await waitFor(`turn ${k + 1} to end`, () => turnEnds() > k, 30_000);
+        await waitFor(`"${text}" in the logged conversation`, () => logged(ctx, text), 30_000);
+        await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 30_000);
+      }
+      await click(ctx, '#chat-end');
+      await waitEvent(ctx.s, ctx.id, 'exit', undefined, 15_000);
+      const since = eventMark(ctx);
+      const sessionFiles = claudeLogs(ctx);
+      const before = readFileSync(logPath(ctx.s, ctx.id));
+      const records = (id) => logText(ctx.s, id).split('\n').filter(Boolean).map((l) => JSON.parse(l));
+      const own = records(ctx.id).find((r) => r.type === 'user' && JSON.stringify(r.message?.content ?? '').includes(picked));
+      assert(own?.parentUuid, 'the picked message is not in the log');
+
+      const button = (needle) => `.conversation .msg.user:has-text(${JSON.stringify(needle)}) .msg-fork`;
+      await waitInTranscript(ctx, button(picked), 'the Fork button on the picked message', 15_000);
+      assert(!(await (await transcript(ctx)).$(button(ctx.title))), 'the first message offers a fork, with nothing before it');
+      await click(ctx, button(picked));
+      const frame = await newSessionTab(ctx);
+      const box = () => frame.$eval('#composer-input', (el) => el.value);
+      await waitFor('the picked message in the box', async () => (await box()) === picked, 10_000);
+      await waitFor('its image in the box', async () => JSON.stringify(await frame.$$eval('#composer-images img', (els) => els.map((el) => el.getAttribute('src')))) === JSON.stringify([`data:image/png;base64,${PNG}`]), 5_000);
+      const shown = await frame.$eval('.conversation', (el) => el.textContent || '');
+      assert(shown.includes(ctx.title) && !shown.includes(picked) && !shown.includes(later), "the fork's tab does not end just before the picked message");
+      const notice = await frame.$eval('#chat-live', (el) => el.textContent || '');
+      assert(/up to the message you picked/.test(notice) && /Files stay as they are now, not as they were at that message/.test(notice), `the notice says: ${notice}`);
+      assert(await frame.$$eval('.msg-fork, .msg-rewind', (els) => els.every((el) => getComputedStyle(el).display === 'none')), 'a fork that has not started offers Fork or Rewind');
+      await new Promise((r) => setTimeout(r, 1_500));
+      assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start') && claudeLogs(ctx).length === sessionFiles.length, 'something started before the first message');
+
+      const text = 'Remember the word cherry instead, quick reply.';
+      await send(frame, text);
+      const start = await waitFor('the fork to start', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+      const forkId = argAfter(start.args, '--session-id');
+      assert(start.args.includes('--fork-session') && argAfter(start.args, '--resume') === ctx.id && argAfter(start.args, '--resume-session-at') === own.parentUuid, `not forked before the picked message: ${start.args.join(' ')}`);
+      const made = { ...ctx, id: forkId, title: `Fork: ${ctx.title}` };
+      const turn = await waitEvent(ctx.s, forkId, 'turn-start', (e) => e.text === text, 15_000);
+      assert(JSON.stringify(turn.images) === JSON.stringify([{ mediaType: 'image/png', bytes: PNG_BYTES }]), `Claude got ${JSON.stringify(turn.images)}`);
+      await waitFor('the tab to become the fork', () => frameWith(ctx.page, `body[data-session="claude:${forkId}"] #composer`, "the fork's tab", 1_000).then(Boolean, () => false), 20_000, 300);
+      await waitFor('the turn to end', async () => (await userBubbles(made, text)) === 1 && /^Ready/.test(await chatState(made)), 30_000);
+      const words = JSON.stringify(records(forkId));
+      assert(words.includes(ctx.title) && words.includes(text) && !words.includes(picked) && !words.includes(later), 'the fork holds the wrong part of the original');
+      // A started fork is a session like any other: its own message can be forked at too.
+      await waitInTranscript(made, button(text), "the Fork button on the fork's own message", 15_000);
+      const added = claudeLogs(ctx).filter((l) => !sessionFiles.includes(l));
+      assert(added.length === 1 && added[0].endsWith(`${forkId}.jsonl`), `expected one fork, found ${JSON.stringify(added)}`);
+      assert(readFileSync(logPath(ctx.s, ctx.id)).equals(before), "the original's log changed");
+    },
+  },
+  {
     name: 'new-session-chat-palette-close',
     prompt: 'E2E new session in a chat tab from the palette, closed unsent',
     async run(ctx) {
