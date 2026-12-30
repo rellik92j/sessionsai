@@ -122,6 +122,7 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 
 - [`claude-stream-json.md`](docs/dev/claude-stream-json.md): how Claude Code's stream-json mode behaves for a resumed chat, which Chat here is built on.
 - [`rewind-and-checkpoints.md`](docs/dev/rewind-and-checkpoints.md): what Chat here could offer of the terminal's `/rewind`, and file checkpoints over stream-json.
+- [`claude-fork.md`](docs/dev/claude-fork.md): how a fork (`--fork-session`) of a Claude Code session behaves with Chat here's flags.
 - [`copilot-chat.md`](docs/dev/copilot-chat.md): Copilot CLI's JSON output, stdin prompts and tool allowances.
 - [`keep-alive.md`](docs/dev/keep-alive.md): keeping a session's prompt cache warm.
 - [`vault-integration.md`](docs/dev/vault-integration.md): bringing the agent vault and its UI into VS Code beside SessionsAI, the options, the decision (one extension, copied build) and the build order.
@@ -148,6 +149,7 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 - `sync-vault.mjs` copies the agent vault's embed files from the todo-vault release pinned in `package.json` (`todoVault.release`) into `vendor/vault/`, after checking each against the release's manifest (see [`vault-embed.md`](docs/dev/vault-embed.md)).
 - `screenshots.mjs` retakes the screenshots in `docs/images/` over the sample sessions `screenshots/sample-sessions.mjs` writes (see [`screenshots.md`](docs/dev/screenshots.md)).
 - `trial-claude-stream.mjs` and `trial-keep-warm.mjs` are the trial drivers behind `claude-stream-json.md` and `keep-alive.md`. They call the real `claude` CLI.
+- `trial-claude-fork.mjs` is the trial driver behind `claude-fork.md`. It runs the real `claude` CLI against a small stand-in for the API, so no model is reached and `~/.claude` is not touched; `--real origin` is the exception (5 short Haiku turns).
 - `prepare-keep-warm-check.mjs`, `keep-session-warm.mjs` and `show-session-cache.mjs` are for the manual cache checks in `keep-alive.md`. `keep-session-warm.mjs` calls the real `claude` CLI.
 - `usage-now.mjs` prints one line with the plan's 5-hour and weekly usage, the same check as the Plan usage line's Check now (it starts a throwaway `claude -p` that runs no turn, so it costs no tokens). A login with no 5-hour or weekly windows (a Team or Enterprise seat billed by usage) gets its monthly usage-credit spend instead, `Usage spend: $12.34 of $100.00 this month (12%)`, while that spend is switched on; a plan whose paid extra usage is on gets the same figure after its windows. A weekly limit for one model comes last, `weekly Fable 12% (resets …)`, and shows at 0% too. The answer is cached for 5 minutes in the temp folder, and a failed check, or a login with neither windows nor a spend that is on, prints `Plan usage: unavailable (<reason>)` and exits 0. `--hook SubagentStart` (or `--hook SessionStart`) prints the same line as hook JSON.
 
