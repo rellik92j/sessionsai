@@ -969,6 +969,48 @@ test('Fork from here: in a running turn, with an image that cannot be put back, 
   });
 });
 
+test("Fork from here: Session details lists nothing from after the point, and leaves the subagents' files and commits with the original", async () => {
+  const pr = (n) => ({ type: 'pr-link', prNumber: n, prUrl: `https://github.com/example/demo/pull/${n}`, prRepository: 'example/demo', timestamp: at(2) });
+  const turn = (n, parent) => {
+    const call = { type: 'tool_use', id: `t-run${n}`, name: 'Agent', input: { description: `Do ${n}`, prompt: `Do ${n}.` } };
+    const ask = said(`c${n}`, `p${n}`, '', 'tool_use');
+    return [
+      user(`p${n}`, parent, `Have ${n} done`),
+      { ...ask, message: { ...ask.message, content: [call] } },
+      user(`r${n}`, `c${n}`, [{ type: 'tool_result', tool_use_id: call.id, content: 'Done.' }]),
+      pr(n),
+      said(`a${n}`, `r${n}`, `${n} is done.`),
+    ];
+  };
+  await withOriginal([...turn(1, null), ...turn(2, 'a1')], async (kit) => {
+    const { state, file, reload } = kit;
+    const runs = path.join(path.dirname(file), ORIGINAL, 'subagents');
+    fs.mkdirSync(runs, { recursive: true });
+    for (const n of [1, 2]) {
+      const did = (id, name, input, content) => [
+        { ...said(id, null, ''), message: { id: `m-${id}`, role: 'assistant', content: [{ type: 'tool_use', id: `t-${id}`, name, input }] } },
+        user(`r-${id}`, id, [{ type: 'tool_result', tool_use_id: `t-${id}`, content }]),
+      ];
+      const log = [
+        user('s1', null, `Do ${n}.`),
+        ...did(`e${n}`, 'Edit', { file_path: path.join(kit.root, 'repo', `by-run-${n}.txt`), old_string: 'a', new_string: 'b' }, 'Updated.'),
+        ...did(`g${n}`, 'Bash', { command: `git commit -m "Commit ${n}"` }, `[main abc123${n}] Commit ${n}`),
+      ];
+      fs.writeFileSync(path.join(runs, `agent-run${n}.jsonl`), log.map((r) => `${JSON.stringify({ ...r, isSidechain: true, agentId: `run${n}`, sessionId: ORIGINAL })}\n`).join(''));
+      fs.writeFileSync(path.join(runs, `agent-run${n}.meta.json`), JSON.stringify({ agentType: 'general-purpose', description: `Do ${n}`, toolUseId: `t-run${n}` }));
+    }
+    await reload();
+    const listed = (panel) => ['by-run-1.txt', 'by-run-2.txt', 'abc1231', 'abc1232', 'demo/pull/1', 'demo/pull/2'].filter((part) => panel.webview.html.includes(part));
+    const [own, panel] = await forkHere(kit, 'p2');
+    assert.deepEqual(listed(own), ['by-run-1.txt', 'by-run-2.txt', 'abc1231', 'abc1232', 'demo/pull/1', 'demo/pull/2']);
+    assert.ok(panel.webview.html.includes('1 is done.'));
+    assert.deepEqual(listed(panel), ['demo/pull/1'], 'the pull request from before the point, and no work of a subagent');
+    // The same as in a fork of the whole session.
+    await kit.fork();
+    assert.deepEqual(listed(state.panels.at(-1)), ['demo/pull/1', 'demo/pull/2']);
+  });
+});
+
 test('Fork Session is in the card menu and in the transcript’s ⌄, for Claude Code sessions only', async () => {
   const menus = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).contributes.menus;
   assert.match(menus['webview/context'].find((m) => m.command === 'claudeSessions.forkSession').when, /webviewSection == 'session' && sessionSource == 'claude'/);
