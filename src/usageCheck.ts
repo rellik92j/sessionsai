@@ -10,7 +10,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { onText } from './childOutput';
-import type { ChatChild, Spawner } from './claudeChat';
+import { ChatChild, getSettingsLine, Spawner } from './claudeChat';
 import { killedWithTree, turnSpawnOptions } from './copilotProcess';
 import { accountFromInitialize, BillingInfo, billingFrom, keyHelperPending, LoginAccount, noApiKeyInUse, otherLoginInUse } from './loginBilling';
 import { initializeLine } from './slashCommands';
@@ -60,6 +60,15 @@ export const USAGE_CHECK_TIMEOUT_MS = 20_000;
 
 /** After the answer, stdin is closed and the process exits by itself; one still there this much later is killed. */
 export const USAGE_CHECK_EXIT_MS = 3_000;
+
+/**
+ * An `apiKeyHelper` still running at the answer gets this long to finish, so one that saves a renewed token is not cut
+ * off. Claude Code stays open meanwhile: it would leave the helper behind if it exited. Then both are killed.
+ */
+export const USAGE_CHECK_HELPER_MS = 5_000;
+
+/** How often Claude Code is asked, during that time, whether the helper has finished. */
+export const USAGE_CHECK_HELPER_ASK_MS = 500;
 
 /** Each check runs in a new folder named this, under the temp folder, removed once the process has gone. */
 export const USAGE_CHECK_DIR_PREFIX = 'sessionsai-usage-';
@@ -141,6 +150,8 @@ export interface UsageCheckOptions {
   log: (line: string) => void;
   timeoutMs?: number;
   exitMs?: number;
+  helperMs?: number;
+  helperAskMs?: number;
   accountWaitMs?: number;
   dirRetryMs?: number;
 }
@@ -257,9 +268,14 @@ export class UsageChecker {
     let exited = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let helperTimer: ReturnType<typeof setTimeout> | undefined;
+    let killed = false;
     const stderrTail: string[] = [];
     const kill = () => {
       if (child && !exited) {
+        killed = true;
+        clearTimeout(killTimer);
+        clearTimeout(helperTimer);
         try {
           child.kill();
         } catch {
@@ -268,23 +284,68 @@ export class UsageChecker {
       }
     };
     /** Closes stdin, so the process exits by itself, and kills it if it has not after exitMs. */
+    const closeStdin = () => {
+      clearTimeout(killTimer);
+      try {
+        child?.stdin?.end();
+      } catch {
+        // A closed pipe: the kill below still ends it.
+      }
+      killTimer = setTimeout(kill, this.opts.exitMs ?? USAGE_CHECK_EXIT_MS);
+    };
+    const ask = (line: string) => {
+      try {
+        child?.stdin?.write(line);
+      } catch {
+        // A closed pipe: the kill timer still ends the process.
+      }
+    };
+    /** The check is over: lets the process go, once a key helper it runs has finished (helperMs at most). */
     let released = false;
+    let helperWait = false;
     const letGo = () => {
       if (!child || exited || released) {
         return;
       }
       released = true;
-      if (keyHelperPending(account ?? undefined)) {
-        // Claude Code would exit and leave the helper running, so both are ended now.
-        kill();
+      if (!keyHelperPending(account ?? undefined)) {
+        closeStdin();
         return;
       }
-      try {
-        child.stdin?.end();
-      } catch {
-        // A closed pipe: the kill below still ends it.
+      helperWait = true;
+      const ms = this.opts.helperMs ?? USAGE_CHECK_HELPER_MS;
+      killTimer = setTimeout(() => {
+        this.opts.log(`Usage check: apiKeyHelper was still running after ${Math.round(ms / 1000)}s more, so it was ended.`);
+        kill();
+      }, ms);
+      if (account?.tokenSource !== 'apiKeyHelper') {
+        // A token from the environment is named with or without a helper: only the settings tell.
+        ask(getSettingsLine(settingsId));
       }
-      killTimer = setTimeout(kill, this.opts.exitMs ?? USAGE_CHECK_EXIT_MS);
+      askHelper();
+    };
+    const askHelper = () => {
+      helperTimer = setTimeout(() => ask(initializeLine(helperId)), this.opts.helperAskMs ?? USAGE_CHECK_HELPER_ASK_MS);
+    };
+    /** A reply while a key helper is waited for. Claude Code names the helper's key once it has ended, failed or not. */
+    const helperReply = (reply: ControlReply) => {
+      let done: boolean;
+      if (reply.requestId === settingsId) {
+        // The reply holds the user's settings: nothing else of it is read or logged.
+        done = !reply.ok || !obj(obj(reply.response)?.effective)?.apiKeyHelper;
+      } else if (reply.requestId === helperId) {
+        done = !reply.ok || !keyHelperPending(accountFromInitialize(reply.response));
+        if (!done) {
+          askHelper();
+        }
+      } else {
+        return;
+      }
+      if (done) {
+        helperWait = false;
+        clearTimeout(helperTimer);
+        closeStdin();
+      }
     };
     let accountTimer: ReturnType<typeof setTimeout> | undefined;
     /** What `initialize` said about the account: undefined until it answers, null for a reply without one or a refusal. */
@@ -321,6 +382,8 @@ export class UsageChecker {
     const n = ++this.seq;
     const id = `usage-check-${n}`;
     const initId = `usage-check-initialize-${n}`;
+    const settingsId = `usage-check-settings-${n}`;
+    const helperId = `usage-check-helper-${n}`;
     /** A get_usage reply without plan figures, waiting for the `initialize` reply to decide (accountWaitMs at most). */
     let waiting: unknown;
     const decide = () => {
@@ -346,6 +409,7 @@ export class UsageChecker {
       exited = true;
       this.live.delete(kill);
       clearTimeout(killTimer);
+      clearTimeout(helperTimer);
       removeDir();
     };
     let buf = '';
@@ -357,6 +421,9 @@ export class UsageChecker {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         const reply = line ? controlReply(line) : undefined;
+        if (reply && helperWait && !killed) {
+          helperReply(reply);
+        }
         if (!reply || settled) {
           continue;
         }
@@ -385,9 +452,10 @@ export class UsageChecker {
     /**
      * One line of stderr, for the output channel and a failure's reason. Once Claude Code says that one of the user's
      * commands failed, only that is said: the command's own words follow, on any number of lines, and may hold a secret.
+     * Nothing is said once the check has killed the process: a helper killed with it did not fail.
      */
     const errLine = (raw: string) => {
-      if (muted || !raw.trim()) {
+      if (muted || killed || !raw.trim()) {
         return;
       }
       const helper = HELPER_NAMES.exec(raw)?.[1];
@@ -462,8 +530,10 @@ export class UsageChecker {
   }
 }
 
+type ControlReply = { requestId: unknown; ok: true; response: unknown } | { requestId: unknown; ok: false; error: string };
+
 /** A control reply in one stdout line, or undefined for any other line (skipped, as is one not JSON). */
-export function controlReply(line: string): { requestId: unknown; ok: true; response: unknown } | { requestId: unknown; ok: false; error: string } | undefined {
+export function controlReply(line: string): ControlReply | undefined {
   let ev: Record<string, unknown> | undefined;
   try {
     ev = obj(JSON.parse(line));

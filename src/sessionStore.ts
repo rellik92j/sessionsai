@@ -129,6 +129,34 @@ export async function findSubagentRun(sessionFile: string, id: string, agentId: 
   return run && wanted(run) ? run : (await readSubagentRuns(sessionFile, id, logs)).find(wanted);
 }
 
+/**
+ * The runs a session's transcript shows: its own, and for a fork those it copied the calls of, whose logs Claude Code
+ * leaves with the original (docs/dev/claude-fork.md section 7). `originals` is the fork's (`originalsOf`). A run found
+ * nearer the fork stands for the same one further up. `copied` has the log of each run that is an original's, by agent
+ * id. These are only shown: what a session cost, changed and committed comes from its `own` alone.
+ */
+export async function readShownRuns(
+  session: Pick<SessionInfo, 'filePath' | 'id'>,
+  originals: readonly Pick<SessionInfo, 'filePath' | 'id'>[],
+  logs = new SubagentLogs(),
+): Promise<{ runs: SubagentRun[]; own: SubagentRun[]; copied: Map<string, string> }> {
+  const own = await readSubagentRuns(session.filePath, session.id, logs);
+  const runs = [...own];
+  const copied = new Map<string, string>();
+  const found = new Set(runs.filter((r) => !r.sessionId || r.sessionId === session.id).map((r) => r.agentId));
+  for (const original of originals) {
+    for (const { sessionId, ...run } of await readSubagentRuns(original.filePath, original.id, logs)) {
+      if (run.agentId && run.file && !found.has(run.agentId) && (!sessionId || sessionId === original.id)) {
+        found.add(run.agentId);
+        copied.set(run.agentId, run.file);
+        // Without the original's id, which the transcript would drop it for: the call that started it ties it to the fork.
+        runs.push(run);
+      }
+    }
+  }
+  return { runs, own, copied };
+}
+
 async function readdirSafe(dir: string) {
   try {
     return await fs.readdir(dir, { withFileTypes: true });

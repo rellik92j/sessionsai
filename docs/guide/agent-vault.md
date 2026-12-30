@@ -398,6 +398,7 @@ A summary, description or comment you were typing is still there when you close 
 - **If the item changed meanwhile:** your text comes back all the same, with the description or summary treated as [any other draft](#when-an-agent-changes-the-item-at-the-same-time). **Save** asks before it overwrites newer text.
 - **If the item was deleted:** its text is kept, but you can't see it unless the item comes back.
 - **If you close the tab while a comment is being added:** it is still added, once. Open the item again and the box says so until it is done. If the window was reloaded meanwhile, SessionsAI may not know whether the comment was added. It then says so and keeps your text, so look at the comments before you send it again.
+- **If you close the tab, or switch to another, while a summary or description is being saved:** it is still saved. When you come back the editor is closed, or still open with what you typed after **Save**. If the save failed, your text is there with the reason.
 - **With the same item open in two windows:** the text you typed last is the one kept.
 
 ### When an agent changes the item at the same time

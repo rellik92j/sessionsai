@@ -29,6 +29,8 @@ A fork is a copy of a session that carries on by itself, made with [**Fork Sessi
 - A fork of a fork names the fork it was made from, not the first session.
 - A session you start with `/clear` in a fork is new and empty, so it isn't called a fork.
 - The original's [Session details](transcripts.md#session-details) lists its forks.
+- The fork's transcript shows the [subagents](transcripts.md#subagents) the original ran before it, and **Open run** opens them, as long as the original is there. Claude Code keeps their logs with the original only.
+- An [agent vault](agent-vault.md) item the original worked on isn't shown as the fork's, unless the fork works on it too or runs on the item's branch. If the original is gone, SessionsAI can't tell whose work it was, so the fork shows it.
 - The label comes from what Claude Code wrote in the fork's log. Older versions of Claude Code (2.1.296, for example) didn't record it, so their forks have no label.
 
 What a fork's cost includes, and how the Overview counts it, is under [the Overview](usage-and-cost.md#the-overview).

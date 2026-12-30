@@ -216,6 +216,19 @@ names, X being the last `fork` entry:
 - **Can still be wrong** when a log lacks the record it should have, as some older forks do. With X gone and P such a
   fork, the cleared session is called a fork. With X there but such a log, a fork of X is not. Neither was seen.
 
+### Telling a fork's own tool calls from the copied ones (SA-786)
+
+By the call's id: `tool_use.id` in the fork's log and in its original's. A copied record keeps it with the rest of its
+message, and each new call has an id of its own. So a call whose id the original's log has too was copied. In a fork of a
+fork as well, since its original's log holds everything it copied.
+
+Checked against the records' `uuid`s in the 7 forks on this computer that name an original still there (Claude Code
+2.1.288 to 2.1.337, 207 tool calls): 130 were in the original by both, 77 by neither, and none by only one of the two.
+
+`ownVaultWork` in `src/vaultWork.ts` uses it for agent vault items. Not used: times, since the original goes on after the
+fork, and the place in the log, since no record marks where the copied part ends. With the original gone nothing tells,
+and all of the calls count as the fork's.
+
 ## 7. What else a fork gets
 
 Stand-in unless it says otherwise.
@@ -235,6 +248,8 @@ but not that another session made the change. The changelog has such fixes for V
 **Subagent logs are not copied.** The fork has no `subagents` folder. Its log still has the calls and their results, but
 the runs are only in the original's folder. When Claude in the fork writes to such an agent, it is told `could not be
 resumed: No transcript found for agent ID`. The changelog says that VS Code's own fork copies them (2.1.347).
+The fork's transcript reads them from the original's folder (SA-785, `readShownRuns` in `src/sessionStore.ts`). They are
+only shown: what the fork costs still comes from its own folder.
 
 **Large tool outputs are not copied either.** The fork's log names the file under the original's `tool-results` folder.
 

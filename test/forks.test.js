@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { parseSession } = require('../out/sessionParser');
-const { forkedFromId, forkLabel, forkLinks, forkOrigin } = require('../out/forks');
+const { forkedFromId, forkLabel, forkLinks, forkOrigin, originalsOf } = require('../out/forks');
 const { activateWithSidebar, deactivateBundle, removeTempFolder, waitFor, writeSession } = require('./helpers/activation');
 
 /** out/transcriptPanel.js, loaded against a stand-in for the vscode module that it only needs at load time. */
@@ -48,6 +48,25 @@ test('a fork of a fork names the fork it came from, and only that one lists it',
   assert.deepEqual(forkOrigin(forkOfFork, all), { key: 'claude:bbb', title: 'Second' });
   assert.deepEqual(forkLinks(fork, all).forks.map((f) => f.key), ['claude:ccc']);
   assert.deepEqual(forkLinks(original, all).forks.map((f) => f.key), ['claude:bbb']);
+});
+
+test('the originals of a fork, on up; the walk ends at one that is gone, at a session started with /clear, and at a loop', () => {
+  const up = (s, all) => {
+    const { originals, gone } = originalsOf(s, all);
+    return [...originals.map((o) => o.id), ...(gone ? ['gone'] : [])];
+  };
+  assert.deepEqual(up(forkOfFork, [forkOfFork, fork, original]), ['bbb', 'aaa']);
+  assert.deepEqual(up(forkOfFork, [forkOfFork, fork]), ['bbb', 'gone']);
+  assert.deepEqual(up(forkOfFork, [forkOfFork, original]), ['gone'], 'nothing is guessed past the one that is gone');
+  assert.deepEqual(up(original, [forkOfFork, fork, original]), []);
+  // B itself started with /clear in a fork of A: it has none of A's conversation.
+  const cleared = parse('bbb', [derivedFrom('bbb', ['clear', 'zzz'], ['fork', 'aaa']), prompt('bbb', 0)]);
+  assert.deepEqual(up(cleared, [cleared, original]), []);
+  const of = parse('ccc', [derivedFrom('ccc', ['clear', 'zzz'], ['fork', 'aaa'], ['fork', 'bbb']), prompt('ccc', 0)]);
+  assert.deepEqual(up(of, [of, cleared, original]), ['bbb']);
+  const [x, y, z] = [['x', 'y'], ['y', 'z'], ['z', 'y']].map(([id, from]) => ({ ...fork, id, key: `claude:${id}`, forkedFrom: from }));
+  assert.deepEqual(up(x, [x, y, z]), ['y', 'z']);
+  assert.deepEqual(up(y, [x, y, z]), ['z']);
 });
 
 test('entries inherited from the original, of any kind and on either side, do not change which fork is named', () => {
