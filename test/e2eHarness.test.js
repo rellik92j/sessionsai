@@ -167,3 +167,101 @@ test('a VS Code that kept no shared data in the sandbox fails the run', async ()
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------- the test sessions keep out of the user's own ~/.copilot (SA-726) ----------
+
+const TEST_ID = 'e2e0070a-0000-4000-8000-000000000001';
+const OWN_ID = '96dcb2d5-1c1e-4b7a-9d53-0a4f5f3f7b10';
+const none = { folders: [], cached: [] };
+
+test("VS Code's Copilot folders are in the sandbox, for the versions that read COPILOT_HOME and those that do not", async () => {
+  const { makeSandbox, vscodeEnv } = await load();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-harness-'));
+  const names = ['LOCALAPPDATA', 'HOME', 'COPILOT_HOME', 'XDG_STATE_HOME', 'Xdg_State_Home'];
+  const saved = names.map((k) => [k, process.env[k]]);
+  Object.assign(process.env, { LOCALAPPDATA: home, HOME: home, COPILOT_HOME: path.join(home, 'mine'), Xdg_State_Home: path.join(home, 'my-state') });
+  try {
+    const s = makeSandbox([]);
+    const env = vscodeEnv(s);
+    for (const name of ['COPILOT_HOME', 'XDG_STATE_HOME']) {
+      assert.ok(env[name].startsWith(s.dir + path.sep), `${name}: ${env[name]}`);
+      assert.ok(fs.existsSync(env[name]), name);
+      // One in another letter case would be the same variable to Windows.
+      assert.deepEqual(Object.keys(env).filter((k) => k.toUpperCase() === name), [name]);
+    }
+  } finally {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a VS Code older than the extension supports is refused, with a plain message', async () => {
+  const { versionRefusal } = await load();
+  const [major, minor] = /(\d+)\.(\d+)/.exec(require('../package.json').engines.vscode).slice(1).map(Number);
+  for (const v of [`${major}.${minor - 1}.9`, `${major}.${minor - 1}`, `${major - 1}.${minor + 1}.0`]) assert.match(versionRefusal(v), /is older than .* ~\/\.copilot/, v);
+  for (const v of [`${major}.${minor}.0`, `${major}.${minor + 1}.0`, `${major + 1}.0.0`, 'stable', 'insiders', '1234567890abcdef1234567890abcdef12345678']) assert.equal(versionRefusal(v), null, v);
+});
+
+test("only a test session that is new in the user's own Copilot folder fails the run", async () => {
+  const { compareCopilotSessions: compare } = await load();
+  const clean = { error: undefined, note: undefined };
+  assert.deepEqual(compare(none, none), clean);
+  // The user's own Copilot, used during the run.
+  assert.deepEqual(compare(none, { folders: [OWN_ID], cached: [OWN_ID] }), clean);
+
+  for (const after of [{ folders: [TEST_ID], cached: [] }, { folders: [], cached: [TEST_ID] }]) {
+    const { error } = compare(none, { ...after, folders: [...after.folders, OWN_ID] });
+    assert.match(error, new RegExp(`1 test session \\(${TEST_ID}\\)`));
+    assert.doesNotMatch(error, new RegExp(OWN_ID));
+  }
+  // A chat started in the run has a random id, told by the sandbox having it too.
+  assert.match(compare(none, { folders: [OWN_ID], cached: [] }, [OWN_ID]).error, new RegExp(OWN_ID));
+
+  // Copilot's own folder beside the sessions, which the sandbox has as well, is no session.
+  const locks = '.session-operation-locks';
+  assert.deepEqual(compare(none, { folders: [locks], cached: [] }, [locks]), clean);
+  assert.deepEqual(compare({ folders: [locks], cached: [] }, { folders: [locks], cached: [] }, [locks]), clean);
+
+  // Left by an earlier run: a note, and the installed VS Code listing what it finds is not this run's doing.
+  const stale = { folders: [TEST_ID], cached: [] };
+  const seen = compare(stale, { folders: [TEST_ID], cached: [TEST_ID] });
+  assert.equal(seen.error, undefined);
+  assert.match(seen.note, /1 test session .* earlier run/);
+  // Another one beside it still counts.
+  assert.match(compare(stale, { folders: [TEST_ID, 'e2e00000-0000-4000-8000-000000000123'], cached: [] }).error, /000000000123/);
+});
+
+test("the run's check reads a Copilot folder before and after, and writes nothing there", async () => {
+  const { realProfileCheck } = await load();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-harness-'));
+  const real = path.join(dir, 'real');
+  const s = { dir, copilot: path.join(dir, 'copilot'), xdgState: path.join(dir, 'xdg-state') };
+  try {
+    // A folder that is not there yet is no error, and is not made.
+    assert.doesNotMatch(realProfileCheck(s, [real])().error ?? '', /Copilot folder/);
+    assert.equal(fs.existsSync(real), false);
+
+    fs.mkdirSync(path.join(real, 'session-state', OWN_ID), { recursive: true });
+    const cache = path.join(real, 'vscode.session.metadata.cache.json');
+    fs.writeFileSync(cache, '{ half');
+    const check = realProfileCheck(s, [real]);
+    assert.doesNotMatch(check().error ?? '', /Copilot folder/);
+    fs.mkdirSync(path.join(real, 'session-state', TEST_ID));
+    fs.writeFileSync(cache, JSON.stringify({ [TEST_ID]: { origin: 'other' } }));
+    assert.match(check().error, new RegExp(`1 test session \\(${TEST_ID}\\) came into your own Copilot folder`));
+    assert.deepEqual(fs.readdirSync(real).sort(), ['session-state', 'vscode.session.metadata.cache.json']);
+
+    // What VS Code wrote in the sandbox's own state folder is where it belongs, and names the run's sessions.
+    const random = '0b1f4c52-7d0e-4c8e-9f43-5f6b7c8d9e0a';
+    fs.mkdirSync(path.join(s.xdgState, '.copilot', 'session-state', random), { recursive: true });
+    const again = realProfileCheck(s, [real]);
+    assert.doesNotMatch(again().error ?? '', /Copilot folder/);
+    fs.mkdirSync(path.join(real, 'session-state', random));
+    assert.match(again().error, new RegExp(random));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
