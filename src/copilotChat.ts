@@ -1072,6 +1072,12 @@ export const TREES_STOP_MS = 1600;
 /** The same as the window closes. */
 export const TREES_STOP_CLOSING_MS = 800;
 /**
+ * How long either may take, but as the window closes, once the ending of the processes has begun. A busy computer can need
+ * more than TREES_STOP_MS for its taskkill (seen), and an abort or shutdown before that has read the tree ends the shells
+ * first, so that what they ran goes on.
+ */
+export const TREES_KILL_MS = 6000;
+/**
  * Window close: when a runtime still there is killed, whatever step it is at. VS Code ends the extension host 5 s after it
  * asks it to stop, and nothing would kill the runtime after that.
  */
@@ -1114,7 +1120,7 @@ interface RuntimeProc {
   tellsIdle?: boolean;
   /** This chat killed it. */
   killed?: boolean;
-  /** Closing: the detached commands not known to have ended. */
+  /** Closing: the commands not known to have ended. */
   mayRun?: BackgroundTask[];
 }
 
@@ -1133,6 +1139,12 @@ interface StaleTurn {
   newId?: string;
   /** It took its message (after all, or in time with its new session not named yet), and waits only to name that session. */
   taken?: boolean;
+}
+
+/** A wait that is given up in time (CopilotChat.timeLimit). */
+interface TimeLimit {
+  restart: (ms?: number) => void;
+  clear: () => void;
 }
 
 /** Names a detached command and its process, for the looks at it. */
@@ -1256,9 +1268,8 @@ export class CopilotChat implements SessionChat {
   private detached: BackgroundTask[] = [];
   private readonly thereSoFar = new Map<string, boolean>();
   private lookTimer?: unknown;
-  /** How long closeRuntime may take to stop what runs in the background, and Stop to end the reply's commands. */
-  private tasksStopMs = TASKS_STOP_MS;
-  private treesStopMs = TREES_STOP_MS;
+  /** The window is closing (dispose), so there is less time for everything. */
+  private windowCloses = false;
   /** The list is being read, and whether something changed meanwhile, so that it is read again. */
   private readingTasks?: { again?: boolean };
   private abortTimer?: unknown;
@@ -1601,8 +1612,7 @@ export class CopilotChat implements SessionChat {
    * CLOSING_KILL_MS from now is killed: each step has a limit of its own, but together they can take longer than VS Code gives.
    */
   dispose(turnGraceMs = TURN_GRACE_MS): Promise<void> {
-    this.tasksStopMs = TASKS_STOP_CLOSING_MS;
-    this.treesStopMs = TREES_STOP_CLOSING_MS;
+    this.windowCloses = true;
     const proc = this.proc;
     const done = this.end();
     if (proc && !proc.exited) {
@@ -2775,8 +2785,38 @@ export class CopilotChat implements SessionChat {
       .then(() => this.readBackground());
   }
 
-  /** What the runtime has running now, of what `which` picks, once the commands among it have ended with all they started. */
-  private async endCommands(proc: RuntimeProc, sessionId: string, which: (t: BackgroundTask) => boolean): Promise<BackgroundTask[]> {
+  /**
+   * Calls `f` in `ms` from now, unless cleared by then. `restart` starts the time again, with another limit if given.
+   */
+  private timeLimit(ms: number, f: () => void): TimeLimit {
+    let over = false;
+    let timer: unknown;
+    const start = (next: number) => {
+      timer = this.clock.setTimeout(() => {
+        over = true;
+        f();
+      }, next);
+    };
+    start(ms);
+    return {
+      restart: (next = ms) => {
+        if (!over) {
+          this.clock.clearTimeout(timer);
+          start(next);
+        }
+      },
+      clear: () => {
+        over = true;
+        this.clock.clearTimeout(timer);
+      },
+    };
+  }
+
+  /**
+   * What the runtime has running now, of what `which` picks, once the commands among it have ended with all they started.
+   * `limit` is the caller's: it is longer while that goes on (TREES_KILL_MS).
+   */
+  private async endCommands(proc: RuntimeProc, sessionId: string, which: (t: BackgroundTask) => boolean, limit?: TimeLimit): Promise<BackgroundTask[]> {
     const listed = runningTasks(await this.requestWithin(proc, 'session.tasks.list', { sessionId }, TASKS_WAIT_MS)).filter(which);
     const tasks = listed.filter((t) => this.stillItself(t));
     const others = listed.filter((t) => !tasks.includes(t)).map((t) => this.withoutLostPid(t));
@@ -2784,8 +2824,11 @@ export class CopilotChat implements SessionChat {
       this.opts.log(`Background command ${t.id} (detached): its process id may be another program's, so nothing is ended by it.`);
     }
     const pids = tasks.flatMap((t) => (t.pid === undefined ? [] : [t.pid]));
-    if (pids.length) {
-      await this.opts.killTrees?.(pids);
+    if (pids.length && this.opts.killTrees) {
+      const longer = this.windowCloses ? undefined : limit;
+      longer?.restart(TREES_KILL_MS);
+      await this.opts.killTrees(pids);
+      longer?.restart();
     }
     if (proc.closing) {
       proc.mayRun = others;
@@ -2835,8 +2878,8 @@ export class CopilotChat implements SessionChat {
    * then, Copilot CLI takes them for stopped and does not go on by itself about them; a detached one it often refuses to
    * stop once a reply was aborted (seen), but its process is gone by then.
    */
-  private async stopTasks(proc: RuntimeProc, sessionId: string, which: (t: BackgroundTask) => boolean = () => true): Promise<void> {
-    const tasks = await this.endCommands(proc, sessionId, which);
+  private async stopTasks(proc: RuntimeProc, sessionId: string, which: (t: BackgroundTask) => boolean = () => true, limit?: TimeLimit): Promise<void> {
+    const tasks = await this.endCommands(proc, sessionId, which, limit);
     await Promise.all(
       tasks.map(async (t) => {
         const done = obj(await proc.rt.request('session.tasks.cancel', { sessionId, id: t.id }))?.cancelled === true;
@@ -3012,7 +3055,7 @@ export class CopilotChat implements SessionChat {
       const turn = this.turns;
       let sent = false;
       const abort = () => {
-        this.clock.clearTimeout(limit);
+        limit.clear();
         // A turn that ended meanwhile is not aborted: the next one could be.
         if (sent || this.proc !== proc || !this.busy || this.turns !== turn) {
           return;
@@ -3021,12 +3064,12 @@ export class CopilotChat implements SessionChat {
         proc.rt.request('session.abort', { sessionId }).catch((err: Error) => this.opts.log(`session.abort: ${err.message}`));
         this.killUnlessEnded(proc);
       };
-      const limit = this.clock.setTimeout(abort, this.treesStopMs);
+      const limit = this.timeLimit(this.windowCloses ? TREES_STOP_CLOSING_MS : TREES_STOP_MS, abort);
       if (!this.taken && !this.background.some((t) => t.kind === 'command' && !t.detached)) {
         abort();
         return;
       }
-      this.endCommands(proc, sessionId, (t) => !t.detached)
+      this.endCommands(proc, sessionId, (t) => !t.detached, limit)
         .catch((err: Error) => this.opts.log(`Background tasks: ${err.message}`))
         .then(abort);
     } else {
@@ -3051,7 +3094,7 @@ export class CopilotChat implements SessionChat {
   /**
    * Shuts the runtime down: what it has running in the background stopped, since a detached command would go on with
    * nothing left that knows of it; then the session detached (Copilot CLI writes its session.shutdown) and the runtime
-   * asked to exit, then killed if it has not RUNTIME_CLOSE_MS later. The first step has a limit of its own (tasksStopMs),
+   * asked to exit, then killed if it has not RUNTIME_CLOSE_MS later. The first step has a limit of its own (TASKS_STOP_MS),
    * so that the others are the same when it gets no answer.
    */
   private closeRuntime(proc: RuntimeProc): void {
@@ -3066,20 +3109,20 @@ export class CopilotChat implements SessionChat {
       this.shutDown(proc);
       return;
     }
-    proc.mayRun = this.background.filter((t) => t.detached);
+    proc.mayRun = this.background.filter((t) => t.kind === 'command');
     let done = false;
     const next = (why?: string) => {
       if (!done) {
         done = true;
-        this.clock.clearTimeout(timer);
+        limit.clear();
         if (why) {
           this.opts.log(`Stopping what runs in the background: ${why}`);
         }
         this.shutDown(proc, sessionId);
       }
     };
-    const timer = this.clock.setTimeout(() => next(`not done within ${this.tasksStopMs} ms`), this.tasksStopMs);
-    this.stopTasks(proc, sessionId).then(
+    const limit = this.timeLimit(this.windowCloses ? TASKS_STOP_CLOSING_MS : TASKS_STOP_MS, () => next('not done in time'));
+    this.stopTasks(proc, sessionId, undefined, limit).then(
       () => next(),
       (err: Error) => next(err.message),
     );

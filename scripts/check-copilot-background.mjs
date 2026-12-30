@@ -2,12 +2,12 @@
 // Copilot CLI starts itself when it ends, a background subagent's question, and what Stop, End chat, a closing window and a
 // crash leave running (docs/dev/copilot-chat.md, "Background work and Copilot's own turns").
 //
-//   npx tsc -p . && node scripts/check-copilot-background.mjs [--keep]
+//   npx tsc -p . && node scripts/check-copilot-background.mjs [--keep] [--only <case>]
 //
 // It drives the extension's own CopilotChat (out/copilotChat.js) with a throwaway repository and Copilot CLI home, and a
 // stand-in model on localhost, so it sends nothing to a real model and leaves the user's Copilot CLI folder alone. The
 // commands in the background are small node processes of its own, which end by themselves within two minutes. It takes
-// about two minutes. Exits 1 when something is not as expected. --keep leaves the folder.
+// about two minutes. Exits 1 when something is not as expected, with the chat's log of that case. --keep leaves the folder.
 
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -105,7 +105,7 @@ function open(name, mode = 'all') {
     askTrust: () => Promise.resolve('no'),
     onChange: () => undefined,
     onUnsent: (texts) => st.unsent.push(...texts),
-    log: (line) => st.log.push(line),
+    log: (line) => st.log.push(`${new Date().toISOString().slice(17, 23)} ${line}`),
     killTrees: (pids) => killCommandTrees(pids),
     spawn: (exe, args, cwd) => {
       const child = (st.child = spawn(exe, args, { cwd, env, stdio: 'pipe', windowsHide: true }));
@@ -167,12 +167,16 @@ async function gone(what, pid, ms = 5000) {
 
 /** Runs one case, and leaves nothing of it running. */
 async function run(name, mode, fn) {
+  const only = process.argv.indexOf('--only');
+  if (only > 0 && process.argv[only + 1] !== name) return;
+  const before = wrong;
   const w = open(name.replace(/\W+/g, '-'), mode);
   try {
     await fn(w);
   } catch (err) {
     check(name, err.message, 'no error');
   }
+  if (wrong > before) console.log(w.st.log.map((l) => `     ${l}`).join('\n'));
   await Promise.race([w.chat.stopNow(), wait(8000)]);
   if (w.st.child?.exitCode === null) w.st.child.kill();
   for (const f of readdirSync(path.join(root, name.replace(/\W+/g, '-'), 'repo')).filter((n) => n.startsWith('pid-'))) {

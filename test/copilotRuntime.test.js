@@ -10,7 +10,7 @@ const path = require('path');
 const { EventEmitter } = require('events');
 const { emitCut, halves } = require('./helpers/splitOutput');
 const { FrameReader, frame, outsidePath, permissionAnswer, RUNTIME_ARGS, sessionApproval, wireAnswer, writeTargets } = require('../out/copilotRuntime');
-const { CopilotChat, ABORT_WAIT_MS, DETACHED_LOOK_MS, KILL_WAIT_MS, MODE_WAIT_MS, RUNTIME_CLOSE_MS, SANDBOX_WAIT_MS, STDIO_DRAIN_MS, TAKEN_WAIT_MS, TASKS_STOP_CLOSING_MS, TASKS_STOP_MS, TASKS_WAIT_MS, TREES_STOP_MS } = require('../out/copilotChat');
+const { CopilotChat, ABORT_WAIT_MS, DETACHED_LOOK_MS, KILL_WAIT_MS, MODE_WAIT_MS, RUNTIME_CLOSE_MS, SANDBOX_WAIT_MS, STDIO_DRAIN_MS, TAKEN_WAIT_MS, TASKS_STOP_CLOSING_MS, TASKS_STOP_MS, TASKS_WAIT_MS, TREES_KILL_MS, TREES_STOP_MS } = require('../out/copilotChat');
 const { TRUST_WAIT_MS } = require('../out/copilotTrust');
 
 const { copilotFiles } = require('../out/proposedEdit');
@@ -2825,6 +2825,9 @@ test('Stop aborts the reply all the same when the list or the end of its command
     assert.equal(child.methods().includes('session.abort'), !late, what);
     if (late) {
       fire(TREES_STOP_MS);
+      // Processes being ended get longer: an abort before their tree is read would leave what the shells ran.
+      assert.equal(child.methods().includes('session.abort'), what === 'no list', what);
+      fire(TREES_KILL_MS);
     }
     assert.equal(child.methods().filter((m) => m === 'session.abort').length, 1, what);
     fire(ABORT_WAIT_MS);
@@ -3036,17 +3039,20 @@ test('a detached command never looked at is not ended by its id; one started dur
   assert.deepEqual(await run(false), { killed: [], told: ['This may still be running, and SessionsAI can no longer stop it: "npm run dev".'] });
 });
 
-test('a server that could not be ended in time as the chat ended is named too', async () => {
+test('commands that could not be ended in time as the chat ended are named too', async () => {
   const told = [];
-  const { chat, child, fire } = await answered([server], { killTrees: () => new Promise(() => undefined), onLeftRunning: (t) => told.push(t) });
+  const { chat, child, fire } = await answered([server, shellTask('0', 'npm run build')], { killTrees: () => new Promise(() => undefined), onLeftRunning: (t) => told.push(t) });
   void chat.end();
   await settle();
   fire(TASKS_STOP_MS);
   await settle();
+  assert.ok(!child.methods().includes('session.detach'), 'a slow end of the processes gets longer');
+  fire(TREES_KILL_MS);
+  await settle();
   assert.equal(child.methods().at(-1), 'runtime.shutdown');
   child.emit('exit', 0, null);
   await settle();
-  assert.deepEqual(told, ['This may still be running, and SessionsAI can no longer stop it: "npm run dev" (process 4007).']);
+  assert.deepEqual(told, ['This may still be running, and SessionsAI can no longer stop it: "npm run dev" (process 4007) and "npm run build".']);
 });
 
 test('the looks at a detached command stop when it, or Copilot CLI, is gone', async () => {

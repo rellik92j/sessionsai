@@ -146,14 +146,16 @@ that broke. So a build that prints often stops, and a quiet server does not.
   `killCommandTrees`): after it nothing says which processes were theirs. The ids are the shells' `pid`s in a
   `session.tasks.list` read at that moment, and only of tasks it has as running.
 - **Stop** ends the commands that are not detached, the one the reply waits for too (listed with `executionMode: "sync"`), and
-  then aborts, `TREES_STOP_MS` later at the latest. With no attached command known to run, a message not taken yet is
+  then aborts, `TREES_STOP_MS` later at the latest, or `TREES_KILL_MS` once the ending of the processes has begun. A busy
+  computer once took longer than the first for its `taskkill`: the abort ended the shell, and what it ran went on. Delaying
+  `taskkill` by 2 s gives the same. With no attached command known to run, a message not taken yet is
   aborted at once, so that it comes back to the box. With one, the message is usually taken by the time the command has ended
   (in about 40 ms, seen), and is then a sent message whose reply was stopped: an abort sent at once would leave what the
   shell ran. What is left that is not detached is cancelled once the turn has ended (`stopAttached`). Stop isn't offered while
   only background work runs.
 - **Ending the chat** (End chat, closing the tab, Continue in terminal, Resume, Rename, window close) stops everything
   first, detached too, since after the process has gone Copilot CLI no longer lists a detached command and nothing here can find
-  it. That step has `TASKS_STOP_MS`, and then the normal close follows with its own time.
+  it. That step has `TASKS_STOP_MS`, longer while processes are being ended as for Stop, and then the normal close follows with its own time.
 - **The window closing** has 5 s: then VS Code ends the extension host (read in its code), and nothing kills a runtime that
   hangs. So ending the commands has less time (`TASKS_STOP_CLOSING_MS`, `TREES_STOP_CLOSING_MS`), and a runtime still there
   after `CLOSING_KILL_MS` is killed, whatever step it is at.
