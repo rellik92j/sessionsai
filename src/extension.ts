@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'crypto';
-import { appendFileSync, existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'fs';
+import { appendFileSync, existsSync, lstatSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -35,7 +35,7 @@ import { copiedFolder, launchFolder, unsafeInCopiedFolder } from './launchFolder
 import { liveLabel, LiveSessions, liveWarning, readRunningTasks, registryDirFor, tasksOf } from './liveSessions';
 import { GroupBy, projectName, projectPath, SessionModel, workspaceFolderPaths } from './model';
 import { NewChatModeItem, newChatModeItems, settingValueFor } from './newChatMode';
-import { runGit } from './programs';
+import { runGit, thisComputer } from './programs';
 import { isEmptyQuery, parseQuery, VaultRoleOf } from './query';
 import { askFrom, ITEM_PICKER_CONTEXT, menuWebview, MenuView, RowPickers, SESSION_PICKER_CONTEXT, showFrom } from './rowPickers';
 import { SessionInfo, SessionSource } from './sessionParser';
@@ -78,15 +78,15 @@ import {
   claudeShell,
   ClaudeStart,
   claudeStartRefusal,
-  CommandEnv,
+  copilotCommand,
+  copilotShell,
   pathRefusal,
   scriptMessageNeedsFile,
   scriptSafeName,
-  terminalCommandParts,
   typedThroughOtherScript,
   unsafeInScript,
 } from './terminalCommand';
-import { TerminalEnvSettings } from './terminalEnv';
+import { setsVariable, TerminalEnvSettings } from './terminalEnv';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, logChat, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
 import { requireOnOwnRepo } from './vaultGitEnv';
@@ -318,15 +318,6 @@ function chatSessionUri(id: string): vscode.Uri {
   return vscode.Uri.from({ scheme: 'vscode-chat-session', authority: 'local', path: `/${encoded}` });
 }
 
-/** What a command setting is looked up against: this machine's platform, PATH and files. */
-function commandEnv(): CommandEnv {
-  return {
-    platform: process.platform,
-    pathEnv: process.env.PATH ?? process.env.Path ?? '',
-    isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
-  };
-}
-
 /**
  * The folder for a Claude Code terminal whose session's folder is gone, when finding `claude` depends on it (SA-532):
  * the first workspace folder, else the home folder. The `terminal.integrated.cwd` setting is not read, since VS Code
@@ -344,41 +335,20 @@ function terminalEnvSettings(): TerminalEnvSettings {
   return { env: get('env'), defaultProfile: get('defaultProfile'), profiles: get('profiles') };
 }
 
+/** What a command setting is looked up against, for a terminal in `cwd`. */
 function claudeCommandEnv(cwd: string | undefined): ClaudeCommandEnv {
-  const orUndefined = (read: () => string) => {
-    try {
-      return read();
-    } catch {
-      return undefined;
-    }
-  };
   return {
-    ...commandEnv(),
-    // A Windows app alias (in Microsoft\WindowsApps) cannot be read, only started: VS Code counts EACCES as found too.
-    isFile: (p) => {
-      try {
-        return !!statSync(p, { throwIfNoEntry: false })?.isFile();
-      } catch (err) {
-        return (err as NodeJS.ErrnoException).code === 'EACCES';
-      }
-    },
+    ...thisComputer(),
     cwd,
     chooseCwd: defaultTerminalFolder,
-    pathExt: process.env.PATHEXT,
-    readText: (p) => orUndefined(() => readFileSync(p, 'utf8')),
-    realPath: (p) => orUndefined(() => realpathSync.native(p)),
     env: process.env,
     folders: (vscode.workspace.workspaceFolders ?? []).map((f) => ({ name: f.name, path: f.uri.scheme === 'file' ? f.uri.fsPath : undefined })),
   };
 }
 
-/**
- * The copilotCommand setting as executable + leading arguments: a value that is an existing path is kept whole; on Windows a
- * bare name is found on the PATH, an npm `.cmd` shim included (terminalCommandParts), since that is how npm installs
- * Copilot CLI there.
- */
-function copilotCommandParts(): string[] {
-  return terminalCommandParts(config().get<string>('copilotCommand', 'copilot'), 'copilot', commandEnv(), true);
+/** How the copilotCommand setting starts Copilot CLI as the process of a terminal in `cwd`. */
+function copilotForTerminal(cwd: string | undefined): ClaudeCommand {
+  return copilotCommand(config().get<string>('copilotCommand', 'copilot'), { ...claudeCommandEnv(cwd), otherPath: setsVariable('PATH', terminalEnvSettings()) });
 }
 
 /**
@@ -1249,8 +1219,8 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * `--additional-mcp-config @<file>` for a Copilot CLI terminal started as its own process (SA-431), recorded under
    * `sessionId`, with the terminal's variables for it (copilotTerminalEnv); no arguments while the server is off. Copilot
-   * CLI is often an npm .cmd shim that cmd.exe runs, so the path is checked as for a typed line (vaultShellFile); the
-   * terminal quotes an argument with a space itself.
+   * CLI may be a script that cmd.exe runs, and VS Code fills in variables, so the path is checked as for a typed line
+   * (vaultShellFile); the terminal quotes an argument with a space itself.
    */
   const vaultCopilotTerminal = async (sessionId: string, other: boolean): Promise<{ args: string[]; options?: Pick<vscode.TerminalOptions, 'env'> }> => {
     const file = await vaultShellFile(typedPath(other));
@@ -1764,9 +1734,10 @@ export function activate(context: vscode.ExtensionContext): void {
     if (command) {
       terminal = await claudeTerminal(command, { cwd, resumes: session.id }, (l) => claudeResumeArgs(session.id, overrides, undefined, l.lead), open);
     } else {
-      const [shellPath, ...shellArgs] = copilotCommandParts();
+      const copilot = copilotForTerminal(cwd);
       const lead = await vaultCopilotTerminal(session.id, other);
-      terminal = open({ shellPath, shellArgs: [...shellArgs, ...lead.args, ...copilotTerminalArgs(session.id, overrides.model)], ...lead.options });
+      const shell = copilotShell(copilot, [...lead.args, ...copilotTerminalArgs(session.id, overrides.model)]);
+      terminal = open({ ...shell, ...(shell.env || lead.options?.env ? { env: { ...shell.env, ...lead.options?.env } } : {}) });
     }
     if (terminal === 'taken') {
       return continueInTerminal(session, overrides, transcript, answered);

@@ -2,9 +2,12 @@
 // while an ended chat finishes, and what Resume and Open in Claude Code Chat do while a chat is replying or the
 // session is live in another Claude Code process. See docs/dev/e2e.md for how to add a scenario.
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, clickCardAction, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
+import { pathToFileURL } from 'node:url';
+import { assert, clickCardAction, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, ROOT, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
 import { leaveWindowAndReturn, sendChecked, strayKey, workbenchActive } from '../harness.mjs';
 import { assertVaultEntry, assertVaultRules, withAgentVault } from './resume.mjs';
 import { cardKeyboard, openTextEditor, pickInCardMenu } from './sidebar.mjs';
@@ -2290,6 +2293,35 @@ async function withGroupOpen(ctx, name, fn) {
     if (wasClosed && !(await closed().catch(() => true))) await group.locator('.group-header').click().catch(() => undefined);
   }
 }
+/**
+ * Seeds a Copilot CLI session that was set to Allow All in the terminal: the log as makeSandbox writes it, and the record
+ * 1.0.123 adds then.
+ */
+const allowAllInTerminal = (prompt) => ({
+  log: ({ id, cwd }) => {
+    const at = (s) => new Date(Date.now() - 24 * 3600 * 1000 + s * 1000).toISOString();
+    const ids = [1, 2, 3, 4].map((n) => `${id.slice(0, 8)}-c${n}`);
+    return [
+      { type: 'session.start', data: { sessionId: id, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd } } },
+      { type: 'user.message', data: { content: prompt, transformedContent: prompt } },
+      { type: 'assistant.message', data: { messageId: `${id.slice(0, 8)}-m1`, model: 'copilot-stand-in', content: 'Ready when you are.', toolRequests: [] } },
+      { type: 'session.permissions_changed', data: { previousAllowAllPermissions: false, allowAllPermissions: true, previousAllowAllPermissionMode: 'off', allowAllPermissionMode: 'on' } },
+    ]
+      .map((r, i) => JSON.stringify({ ...r, id: ids[i], timestamp: at(i), parentId: ids[i - 1] ?? null }) + '\n')
+      .join('');
+  },
+});
+const modeRecords = (ctx) => logText(ctx.s, ctx.id, COPILOT).split('\n').filter((l) => l.includes('"type":"session.permissions_changed"')).length;
+/** Runs `fn` with `put`, which writes what the user's Copilot CLI settings have under `sandbox`; it is gone afterwards. */
+async function withSandboxSetting(ctx, fn) {
+  const file = path.join(ctx.s.copilot, 'settings.json');
+  try {
+    return await fn((sandbox) => writeFileSync(file, JSON.stringify({ sandbox })), file);
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
+const SANDBOX_ON = "Copilot CLI's sandbox is on here, as in your Copilot CLI settings. Commands run inside it.";
 /** The dialog about the folder `name`, checked for what it says. */
 async function trustDialog(ctx, name) {
   const box = await modal(ctx, `Trust the folder "${name}" in GitHub Copilot CLI?`);
@@ -2381,6 +2413,43 @@ async function copilotToTerminal(ctx) {
   const tip = await f.$eval(BACK_BUTTON, (b) => b.getAttribute('data-tip') || b.title);
   assert(tip === 'Exit GitHub Copilot CLI in the terminal and carry on chatting in this tab', `Back to chat here's tooltip is "${tip}"`);
   return resumed;
+}
+
+/**
+ * Runs `fn()` with `claudeSessions.copilotCommand` naming a `copilot.cmd` that `kind` (npm, npm 12 or pnpm) writes for the
+ * @github/copilot package, in a folder of its own, then puts the sandbox's command back. The script runs the PATH's node
+ * with a file that notes `script-start`, with the variable it got and which node it is, and goes on as the terminal stub.
+ * With `nodeDir`, terminals get a PATH that starts with that folder. Windows only.
+ */
+async function withCopilotScript(ctx, kind, nodeDir, fn) {
+  const { npm12NodeShim, npmNodeShim, pnpmNodeShim } = createRequire(import.meta.url)(path.join(ROOT, 'test', 'helpers', 'cmdShims.js'));
+  const stub = ctx.s.terminalStub.split(' ')[1];
+  const dir = path.join(ctx.s.dir, `${kind}${nodeDir ? ' own PATH' : ''} copilot`);
+  const loader = 'node_modules\\@github\\copilot\\npm-loader.js';
+  const command = path.join(dir, 'copilot.cmd');
+  mkdirSync(path.dirname(path.join(dir, loader)), { recursive: true });
+  writeFileSync(
+    path.join(dir, loader),
+    `require('fs').appendFileSync(${JSON.stringify(ctx.s.events)}, JSON.stringify({ event: 'script-start', variable: process.env.NoDefaultCurrentDirectoryInExePath ?? null, node: process.execPath }) + '\\n');\nimport(${JSON.stringify(pathToFileURL(stub).href)});\n`,
+  );
+  writeFileSync(command, { npm: npmNodeShim, 'npm 12': npm12NodeShim, pnpm: pnpmNodeShim }[kind](loader));
+  const terminalPath = (value) => {
+    const file = path.join(ctx.s.userData, 'User', 'settings.json');
+    const { 'terminal.integrated.env.windows': _, ...settings } = JSON.parse(readFileSync(file, 'utf8'));
+    writeFileSync(file, JSON.stringify({ ...settings, ...(value ? { 'terminal.integrated.env.windows': { PATH: value } } : {}) }, null, 2));
+  };
+  try {
+    // VS Code reads the whole file again for the change after this one, which setSetting waits for.
+    if (nodeDir) terminalPath(`${nodeDir};\${env:PATH}`);
+    await setSetting(ctx, 'claudeSessions.copilotCommand', command);
+    return await fn();
+  } catch (err) {
+    await ctx.failed?.(err);
+    throw err;
+  } finally {
+    if (nodeDir) terminalPath(undefined);
+    await setSetting(ctx, 'claudeSessions.copilotCommand', ctx.s.terminalStub);
+  }
 }
 
 /** Waits for the session to be back in Chat here: the notice gone, the chat bar showing, and the keyboard in the box. */
@@ -3712,6 +3781,176 @@ const COPILOT_SCENARIOS = [
     },
   },
   {
+    // SA-795: a session set to Allow All in the terminal follows the permission button here. The tab says so once, and
+    // the log keeps the terminal's mode.
+    name: 'copilot-permission-button-decides',
+    source: COPILOT,
+    prompt: 'E2E Copilot the permission button decides',
+    ...allowAllInTerminal('E2E Copilot the permission button decides'),
+    async run(ctx) {
+      const card = '#chat-live .chat-permission.active';
+      const NOTE = 'In the terminal, this session runs with Allow All permissions.';
+      const notes = path.join(ctx.s.work, `stand-in-notes-${ctx.id}.txt`);
+      const changed = () => readFileSync(notes, 'utf8').includes('hello world');
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Change notes, please.');
+      await waitFor('the write to ask or run', () => toolNotes(ctx).length || events(ctx.s, ctx.id).some((e) => e.event === 'permission-asked'), 15_000);
+      assert(!toolNotes(ctx).length, 'the write ran with no card in Ask me');
+      await waitInTranscript(ctx, `${card} button[data-perm="allow"]`, 'the card');
+      assert(!changed(), 'the file changed before Allow');
+      const said = await liveText(ctx);
+      assert(said.split(NOTE).length === 2, `the tab says: ${said}`);
+      await click(ctx, `${card} button[data-perm="allow"]`);
+      const first = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 5_000);
+      assert(first.allowed === true && first.interactive === true && changed(), `after Allow: ${JSON.stringify(first)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+
+      for (const [mode, answer] of [['read', 'user-not-available'], ['all', 'approve-once']]) {
+        await pickChatOption(await transcript(ctx), 'mode', mode);
+        const n = toolNotes(ctx).length;
+        await send(await transcript(ctx), `Change notes in ${mode}.`);
+        await waitFor(`the write in ${mode} to be answered`, () => toolNotes(ctx).length === n + 1, 15_000);
+        assert(toolNotes(ctx)[n].answer === answer && changed() === (mode === 'all'), `the write in ${mode}: ${JSON.stringify(toolNotes(ctx)[n])}`);
+        assert(!(await liveText(ctx)).includes(NOTE), 'the tab says it again');
+        await waitFor(`the turn in ${mode} to end`, () => turnEnds(ctx) === n + 1, 30_000);
+      }
+      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'permission-asked').length === 3, 'a write was not asked about');
+      assert(modeRecords(ctx) === 1, `the log has ${modeRecords(ctx)} records of the mode`);
+    },
+  },
+  {
+    // SA-795: when Copilot CLI doesn't switch the session to the button's setting, the message isn't sent. It goes once
+    // that works.
+    name: 'copilot-permission-button-refused',
+    source: COPILOT,
+    prompt: 'E2E Copilot the permission button has no say',
+    ...allowAllInTerminal('E2E Copilot the permission button has no say'),
+    async run(ctx) {
+      const TEXT = 'Change notes, please.';
+      const file = path.join(ctx.s.copilot, 'e2e-mode-stays.txt');
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      writeFileSync(file, '');
+      try {
+        await send(frame, TEXT);
+        // The tab says it first: until the page has taken the message, the box still has it as typed.
+        await waitFor('the tab to say why', async () => (await liveText(ctx)).includes("Copilot CLI didn't switch this session to the permission button's setting, so your message wasn't sent."), 15_000);
+        await waitFor('the message to be back in the box', async () => (await composerText(ctx)) === TEXT, 5_000);
+        assert(!starts(ctx).length && !toolNotes(ctx).length, 'a turn started');
+      } finally {
+        rmSync(file, { force: true });
+      }
+      await click(ctx, '#composer-send');
+      await waitInTranscript(ctx, '#chat-live .chat-permission.active button[data-perm="deny"]', 'the card');
+      await click(ctx, '#chat-live .chat-permission.active button[data-perm="deny"]');
+      await waitFor('the turn to end', () => turnEnds(ctx) === 1, 30_000);
+      assert(JSON.stringify(copilotUsers(ctx).slice(1)) === JSON.stringify([TEXT]), `the session log has ${JSON.stringify(copilotUsers(ctx))}`);
+    },
+  },
+  {
+    // SA-743: the session runs in the sandbox the user's Copilot CLI settings turn on, and only Ask me can let a command
+    // leave it. The card for one says so and has no Allow for this session.
+    name: 'copilot-sandbox-follows-setting',
+    source: COPILOT,
+    prompt: 'E2E Copilot the sandbox follows the setting',
+    async run(ctx) {
+      const card = '#chat-live .chat-permission.active';
+      const LEFT = 'Declined powershell: it asked to run outside the sandbox.';
+      await withSandboxSetting(ctx, async (put) => {
+        put({ enabled: true });
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Leave the sandbox, please.');
+        const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 15_000);
+        assert(first.sandbox === true, 'the session is not in the sandbox');
+        await waitInTranscript(ctx, `${card} button[data-perm="allow"]`, 'the card');
+        const text = await (await transcript(ctx)).$eval(card, (el) => el.textContent || '');
+        assert(text.includes('Asks to leave the sandbox. If you allow it, this can run with your full access to the computer.') && text.includes('Detached commands cannot run inside the sandbox.'), `the card says: ${text}`);
+        assert(!(await (await transcript(ctx)).$(`${card} button[data-perm="session"]`)), 'the card offers Allow for this session');
+        const said = await liveText(ctx);
+        assert(said.split(SANDBOX_ON).length === 2, `the tab says: ${said}`);
+
+        await pickChatOption(await transcript(ctx), 'mode', 'all');
+        const picked = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 5_000);
+        assert(picked.answer === 'user-not-available', `with Allow all tools picked: ${JSON.stringify(picked)}`);
+        await waitFor('the card to say which mode declined it', async () => (await liveText(ctx)).includes('Declined by the mode you picked: Allow all tools'), 5_000);
+        await waitFor('the first turn to end', () => turnEnds(ctx) === 1, 30_000);
+
+        await send(await transcript(ctx), 'Leave the sandbox again.');
+        await waitFor('the second request to be answered', () => toolNotes(ctx).length === 2, 15_000);
+        assert(toolNotes(ctx)[1].answer === 'user-not-available', `in Allow all tools: ${JSON.stringify(toolNotes(ctx)[1])}`);
+        await waitFor('the note about it', async () => (await liveText(ctx)).includes(LEFT), 5_000);
+        const later = await liveText(ctx);
+        assert(!later.includes(SANDBOX_ON) && !later.includes('lets commands run'), `the tab says: ${later}`);
+        assert(!(await (await transcript(ctx)).$(card)), 'the second request got a card');
+        await waitFor('the second turn to end', () => turnEnds(ctx) === 2, 30_000);
+      });
+    },
+  },
+  {
+    // SA-743: the setting counts from the next message, in the same process, and the tab says so each time.
+    name: 'copilot-sandbox-turned-on-while-open',
+    source: COPILOT,
+    prompt: 'E2E Copilot the sandbox turned on while the tab is open',
+    async run(ctx) {
+      const OFF = "Copilot CLI's sandbox is off now, as in your Copilot CLI settings. Commands run without it from this message on.";
+      await withSandboxSetting(ctx, async (put) => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        const turn = async (n, text, on, note) => {
+          await send(await transcript(ctx), text);
+          await waitFor(`turn ${n}`, () => starts(ctx).length === n, 15_000);
+          const start = starts(ctx)[n - 1];
+          assert(start.sandbox === on && start.pid === starts(ctx)[0].pid, `turn ${n}: ${JSON.stringify(start)}`);
+          if (note) await waitFor(`the note of turn ${n}`, async () => (await liveText(ctx)).includes(note), 5_000);
+          else assert(!/sandbox/.test(await liveText(ctx)), `turn ${n}, the tab says: ${await liveText(ctx)}`);
+          await waitFor(`turn ${n} to end`, () => turnEnds(ctx) === n, 30_000);
+        };
+        await turn(1, 'Hello.', false);
+        put({ enabled: true });
+        await turn(2, 'And now?', true, SANDBOX_ON);
+        put({ enabled: false });
+        await turn(3, 'And once more.', false, OFF);
+      });
+    },
+  },
+  {
+    // SA-743: a session that doesn't get the sandbox, or a settings file Copilot CLI can't read, sends nothing. The message
+    // goes once that is right.
+    name: 'copilot-sandbox-not-applied',
+    source: COPILOT,
+    prompt: 'E2E Copilot the sandbox is not applied',
+    async run(ctx) {
+      const TEXT = 'Hello, please.';
+      const stays = path.join(ctx.s.copilot, 'e2e-sandbox-stays-off.txt');
+      await withSandboxSetting(ctx, async (put, file) => {
+        const back = async (why) => {
+          await waitFor(`the tab to say "${why}"`, async () => (await liveText(ctx)).includes(why), 15_000);
+          await waitFor('the message to be back in the box', async () => (await composerText(ctx)) === TEXT, 5_000);
+          assert(!starts(ctx).length, 'a turn started');
+        };
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        put({ enabled: 'true' });
+        await send(frame, TEXT);
+        await back(`Copilot CLI can't read its settings in ${file}, which name the sandbox, so your message wasn't sent.`);
+        put({ enabled: true });
+        writeFileSync(stays, '');
+        try {
+          await click(ctx, '#composer-send');
+          await back("Copilot CLI didn't apply your sandbox setting to this session, so your message wasn't sent.");
+        } finally {
+          rmSync(stays, { force: true });
+        }
+        await click(ctx, '#composer-send');
+        await waitFor('the turn to end', () => turnEnds(ctx) === 1, 30_000);
+        assert(starts(ctx)[0].sandbox === true, `the turn: ${JSON.stringify(starts(ctx)[0])}`);
+        assert(JSON.stringify(copilotUsers(ctx).slice(1)) === JSON.stringify([TEXT]), `the session log has ${JSON.stringify(copilotUsers(ctx))}`);
+      });
+    },
+  },
+  {
     // SA-257: a pick sent before the extension has answered it is the mode the turn runs in.
     name: 'copilot-mode-pick-then-send-at-once',
     source: COPILOT,
@@ -3923,6 +4162,48 @@ const COPILOT_SCENARIOS = [
       });
     },
   },
+  ...(process.platform === 'win32'
+    ? [
+        {
+          // Continue in terminal when `copilot` is a script: npm's is left out and node started with the file it names. pnpm's,
+          // and npm's when terminals have a PATH of their own, get the variable that has cmd.exe look for node on the PATH.
+          name: 'terminal-through-a-script',
+          source: COPILOT,
+          prompt: 'E2E Copilot continue in terminal through a script',
+          async run(ctx) {
+            const own = ['node.exe', 'node.com'].map((n) => path.join(ctx.s.work, n));
+            const hostname = path.join(process.env.SystemRoot, 'System32', 'hostname.exe');
+            own.forEach((file) => copyFileSync(hostname, file));
+            try {
+              const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^NoDefaultCurrentDirectoryInExePath$/i.test(k)));
+              const print = (program, options) => spawnSync(program, { encoding: 'utf8', windowsHide: true, ...options }).stdout;
+              assert(print('node', { cwd: ctx.s.work, shell: true, env }) === print(hostname), "the folder's node is not the one its name starts there");
+              const other = path.join(ctx.s.dir, 'other node');
+              mkdirSync(other);
+              copyFileSync(process.execPath, path.join(other, 'node.exe'));
+              await withTerminalStayingUp(ctx, async () => {
+                const frame = await openTranscript(ctx);
+                await chatHere(frame);
+                for (const [kind, variable, nodeDir] of [['npm', null], ['npm 12', null], ['npm 12', '1', other], ['pnpm', '1']]) {
+                  await withCopilotScript(ctx, kind, nodeDir, async () => {
+                    const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
+                    await copilotToTerminal(ctx);
+                    const started = events(ctx.s).filter((e) => e.event === 'script-start' && e.i >= since);
+                    assert(started.length === 1 && started[0].variable === variable, `${kind}: ${JSON.stringify(started)}`);
+                    assert((path.dirname(started[0].node).toLowerCase() === other.toLowerCase()) === !!nodeDir, `${kind}: ${started[0].node}`);
+                    await click(ctx, BACK_BUTTON);
+                    await waitFor('the terminal to exit', () => events(ctx.s, ctx.id).some((e) => e.event === 'terminal-exit' && e.i >= since), 10_000);
+                    await backInChat(ctx);
+                  });
+                }
+              });
+            } finally {
+              own.forEach((file) => rmSync(file, { force: true, maxRetries: 10, retryDelay: 100 }));
+            }
+          },
+        },
+      ]
+    : []),
   {
     // SA-335: during a Copilot reply, Continue in terminal asks to wait or stop; Stop It Now kills the turn first.
     name: 'copilot-continue-in-terminal-while-replying',

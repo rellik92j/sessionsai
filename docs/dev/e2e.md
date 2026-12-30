@@ -94,7 +94,7 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   `--extensions-dir` in a sandbox folder of the run's own, and in VS Code's portable mode on that folder
   (`VSCODE_PORTABLE`, set by `vscodeEnv`). So the user's own VS Code, settings and extensions are not touched.
   Environment variables starting `VSCODE_` or `ELECTRON_` are dropped, so it cannot attach to a VS Code that is already
-  running.
+  running. So is `NoDefaultCurrentDirectoryInExePath`, which Claude Code sets for the commands it runs.
 - **Portable mode is what `--user-data-dir` leaves out** (SA-574). Without it, VS Code rewrites two things of the user's
   at every start on Windows, with its own `Code.exe` and no `--user-data-dir`: the taskbar's list of recent folders,
   which the downloaded copy shares with the installed one, and the handler for `vscode:` links. A click on either then
@@ -715,6 +715,16 @@ ones (SA-691). Three more notes go with that. A `start` has `options`, what the 
 question. The window keeps the answer for a folder, so a scenario that gets the question seeds its session in a folder of
 its own (`inFolder`, `withGroupOpen`).
 
+It keeps the session's permission mode as Copilot CLI does (SA-795): a resume takes it from the log's last
+`session.permissions_changed`, and in `allow-all` a tool call runs with no `permission-asked`. The call that puts the session in
+`manual` is noted as `permission-mode-cleared` (`from`); `COPILOT_HOME/e2e-mode-stays.txt` takes that call away.
+
+Its session has the sandbox the extension passes (SA-743). `user.settings.get` answers with `sandbox` from
+`COPILOT_HOME/settings.json`, which `withSandboxSetting` writes, and with the defaults when a value has the wrong type. A `start`
+has `sandbox`, whether it is on for that turn. While `COPILOT_HOME/e2e-sandbox-stays-off.txt` exists it stays off whatever is
+passed. A message with `leave the sandbox` asks to run a detached command, which with the sandbox on is a request to leave it.
+Nothing is run.
+
 ## Areas
 
 Scenarios are grouped by what they exercise, one module per area in `test/e2e/scenarios/`: `chat`, `transcript`,
@@ -955,6 +965,11 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `copilot-model-typed` | Other model… is the last entry of a Copilot CLI tab's model list and opens an input box, empty with Default shown. Escape changes nothing. `x&calc` is refused in the box and Enter does not take it. `e2e-typed-model`, which the list lacks, is taken, shown on the chip, and passed as `--model=e2e-typed-model`. The box then opens on that id; `e2e-typed-refused` is refused by the stand-in, the tab says so, the message comes back to the box, the chip goes back to `e2e-typed-model`, and the list keeps `e2e-typed-model` but not the refused id. |
 | `copilot-effort-pick` | A Copilot CLI tab's effort chip starts on Default and lists Default, then None, Minimal, Low, Medium, High, Extra high and Max. On `e2e-model-one`, High is passed as `--reasoning-effort=high`, and Default passes no `--reasoning-effort`. With Low picked and the model on Auto, the chip is greyed out (`aria-disabled`), keeps Low, says in its tooltip that Auto picks its own effort level, opens no list on a click, and the turn passes `--model=auto` with no level (SA-338). |
 | `copilot-effort-refused` | Medium picked with no model picked: the stand-in runs on Auto and refuses the level. The tab says Copilot CLI refused the reasoning effort, the message comes back to the box, the chip goes back to Default, and the stand-in took no message. Sent again, the turn passes no `--reasoning-effort` and goes through (SA-338). |
+| `copilot-permission-button-decides` | A session set to Allow All in the terminal (its log has the record), with the button on Ask me: the write waits on a card, the file changes only after Allow, and the tab says once that the button decides here. Read only then declines the write and Allow all tools lets it run, each asked of the chat. The log has no new record of the mode (SA-795). |
+| `copilot-permission-button-refused` | The same kind of session, with a stand-in that doesn't have the call that switches it (`COPILOT_HOME/e2e-mode-stays.txt`): the message is back in the box, the tab says it wasn't sent, and no turn started. With the call there, the same message goes and gets its card (SA-795). |
+| `copilot-sandbox-follows-setting` | With the sandbox on in the Copilot CLI settings, the session runs in it and the tab says so once. A request to leave it gets a card that says so, with no Allow for this session. Picking Allow all tools declines the card; the next request is declined with no card, and the tab says why (SA-743). |
+| `copilot-sandbox-turned-on-while-open` | Three messages in one process, with the setting off, turned on, and turned off between them: each turn has the sandbox as the setting then says, and the tab says when it goes on and off (SA-743). |
+| `copilot-sandbox-not-applied` | A settings file with `"enabled": "true"`, then a session that stays out of the sandbox: each time the message is back in the box, the tab says why, and no turn started. Once both are right the same message goes, in the sandbox (SA-743). |
 | `copilot-mode-pick-then-send-at-once` | Allow edits is picked and the message sent with Enter in one go inside the page, before the extension can answer the pick: the chip shows Allow edits at once and the stand-in is started with `--allow-tool=write`. |
 | `copilot-approval-edit` | In Ask me, a `change notes` turn's write waits on a card that names the file and shows its change, with View diff but no Edit, then allow and no Always allow. View diff opens `<file> (now) ↔ Copilot's proposal` with the change on its right side. Allow reaches the stand-in as an approval a person gave, closes the diff tab, and the card leaves for the logged call once the turn has it (SA-390). |
 | `copilot-approval-shell-session` | A `run a command` turn's card shows the whole command. Allow for this session lets it run, and the next message's same command runs with no card (SA-390). |
@@ -963,6 +978,7 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `copilot-resume-while-replying` | Resume Session from the sidebar during a Copilot reply: the "Copilot is still replying" modal names two GitHub Copilot CLI processes; Stop It Now kills the turn's process, and then the terminal starts. |
 | `copilot-terminal-guard` | Resume Session from the sidebar opens the terminal; then Chat here refuses with a warning naming two GitHub Copilot CLI processes, starts nothing, and the message stays in the box. |
 | `copilot-continue-in-terminal` | With the terminal stub staying up: a Copilot turn in Chat here, text typed in the box, then the ⌃ menu's Continue in terminal (SA-335). No modal asks, the stub starts with `--resume <id>` and no `--model`, a terminal tab named for GitHub Copilot CLI opens, the box keeps the text, and the notice's Back to chat here is worded for Copilot CLI. Enter while out starts no turn. Back to chat here types `/exit` with no question, the stub exits, the session is back in Chat here with the text, the terminal tab closes, and Enter sends the kept text as a new Copilot turn. |
+| `terminal-through-a-script` | Windows only. Continue in terminal and back, with `copilotCommand` the `copilot.cmd` npm 11 writes, npm 12's, npm 12's with another node first in the PATH of `terminal.integrated.env.windows`, then pnpm's. All run the PATH's node, and the third the terminal's own. Copilot CLI has no `NoDefaultCurrentDirectoryInExePath` in the first two; in the others it is `1`. |
 | `copilot-continue-in-terminal-while-replying` | Continue in terminal during a Copilot reply: the "Copilot is still replying" modal names two GitHub Copilot CLI processes; Stop It Now kills the turn's process, then the stub starts with `--resume <id>`, the turn never ends, and Back to chat here brings the session back. |
 | `copilot-rename-with-idle-chat` | Rename Session from the sidebar on a Copilot CLI session whose Chat here tab is open (SA-407): mid-reply it is refused with a warning naming the tab and no name box; between turns the runtime holds its `inuse.<pid>.lock`, and the rename shuts the runtime down, writes the name to `workspace.yaml` with no modal and no refusal, and the tab's next message starts a new runtime with `--resume=<id>`. |
 | `copilot-shell-id-refused` | A Copilot CLI session whose folder name, and so its id, has a `&` (written by the area's `seed`; Windows allows `&` in a folder name, not `"` or `\|`): Resume Session and Copy Resume Command from the sidebar, the transcript's Resume, and Send to this session in GitHub Copilot CLI each show the refusal and start no terminal; Chat here shows it in the tab, starts no stand-in, and the message stays in the box. |
