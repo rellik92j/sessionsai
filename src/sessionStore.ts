@@ -180,6 +180,8 @@ export class SessionStore {
     public roots: SourceRoots = {},
     /** What was read of each session's subagent logs; the transcripts take it from here too. */
     readonly subagentLogs = new SubagentLogs(),
+    /** Told why a session was left out. `subagentLogs` has its own: a session loads without a subagent log that failed. */
+    private readonly onError?: (err: unknown) => void,
   ) {}
 
   setProjectsDir(dir: string): void {
@@ -392,7 +394,8 @@ export class SessionStore {
       }
       this.cache.set(f.filePath, { mtimeMs: stat.mtimeMs, size: stat.size, extra, info, unread });
       return info;
-    } catch {
+    } catch (err) {
+      this.onError?.(err);
       return undefined;
     }
   }
