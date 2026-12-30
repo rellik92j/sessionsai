@@ -5,6 +5,7 @@
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
 import { ChatChild } from './claudeChat';
+import { asksToLeave } from './copilotSandbox';
 import { diffPaths, pathKey, placePaths } from './diffPaths';
 
 /**
@@ -292,8 +293,9 @@ export interface PermissionAsk {
   diff?: unknown;
   possiblePaths?: unknown;
   managedApprovalRequired?: unknown;
-  /** The tool asks to run this outside its sandbox (or, permissive, with the sandbox not blocking). */
+  /** The tool asks to run this outside its sandbox (asksToLeave). */
   requestSandboxBypass?: unknown;
+  requestSandboxPermissive?: unknown;
   /** A shell request's commands, `{ identifier, readOnly }` each. */
   commands?: unknown;
   /** The web addresses a shell command may reach, `{ url }` each. */
@@ -390,21 +392,22 @@ const isPathIn = (inFolder: (p: string) => boolean) => (p: unknown) => typeof p 
  * What those three do not allow is declined with `user-not-available`, which Copilot CLI records as
  * `denied-no-approval-rule-and-could-not-request-from-user` and the model carries on, as in prompt mode. URLs, hooks,
  * extensions and kinds not known here are declined in all three, as is anything policy says a person must answer, and a
- * write that names a file in a way not understood here (writeTargets): it could be one outside the folder. In
- * Ask me a person answers those, so they get a card. A request that names no kind is declined in every mode.
+ * write that names a file in a way not understood here (writeTargets): it could be one outside the folder. So is every
+ * request to leave the sandbox (asksToLeave), whatever it is for and wherever its paths are. In Ask me a person answers
+ * those, so they get a card. A request that names no kind is declined in every mode.
  */
 export function permissionAnswer(mode: string, ask: PermissionAsk, inFolder: (p: string) => boolean): PermissionAnswer | 'ask' {
   const yes: PermissionAnswer = { kind: 'approve-once' };
   const no: PermissionAnswer = { kind: 'user-not-available' };
   const inside = isPathIn(inFolder);
-  const managed = ask.managedApprovalRequired === true;
+  const byPerson = ask.managedApprovalRequired === true || asksToLeave(ask);
   if (mode === 'ask') {
     if (typeof ask.kind !== 'string' || !ask.kind) {
       return no;
     }
-    return ask.kind === 'read' && inside(ask.path) && !managed && ask.requestSandboxBypass !== true ? yes : 'ask';
+    return ask.kind === 'read' && inside(ask.path) && !byPerson ? yes : 'ask';
   }
-  if (managed) {
+  if (byPerson) {
     return no;
   }
   switch (ask.kind) {
@@ -458,7 +461,7 @@ export interface SessionApproval {
  *   memory       `memory`
  */
 export function sessionApproval(ask: PermissionAsk, inFolder: (p: string) => boolean): SessionApproval | undefined {
-  if (ask.canOfferSessionApproval === false || ask.managedApprovalRequired === true || ask.requestSandboxBypass === true) {
+  if (ask.canOfferSessionApproval === false || ask.managedApprovalRequired === true || asksToLeave(ask)) {
     return undefined;
   }
   const name = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);

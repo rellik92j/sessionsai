@@ -128,13 +128,17 @@ test('a write with no whole text has no View diff; one with nothing to show says
   has(draw({ kind: 'write', fileName: 'a.bin' }), 'did not say what the change is');
 });
 
-test('a command shows whole, with its warning and a sandbox request in words that do not overstate it', () => {
+test('a command shows whole, with its warning and a request to leave the sandbox, permissive or not', () => {
   const command = `echo ${'x'.repeat(5000)} && echo the-end`;
   has(draw({ kind: 'shell', fullCommandText: command, warning: 'Deletes <files>.' }), 'x'.repeat(5000), 'the-end', 'Deletes &lt;files&gt;.');
-  has(draw({ kind: 'shell', fullCommandText: 'a', requestSandboxBypass: true, requestSandboxBypassReason: 'needs the network' }), 'Asks to run outside its sandbox: needs the network');
-  const permissive = draw({ kind: 'shell', fullCommandText: 'a', requestSandboxBypass: true, requestSandboxPermissive: true });
-  has(permissive, 'sandbox no longer blocking');
-  lacks(permissive, 'outside its sandbox');
+  const leaves = 'Asks to leave the sandbox. If you allow it, this can run with your full access to the computer.';
+  has(draw({ kind: 'shell', fullCommandText: 'a', requestSandboxBypass: true, requestSandboxBypassReason: 'needs the network' }), `${leaves} Copilot CLI&#39;s reason: needs the network`);
+  for (const more of [{ requestSandboxBypass: true, requestSandboxPermissive: true }, { requestSandboxPermissive: true }]) {
+    has(draw({ kind: 'shell', fullCommandText: 'a', ...more }), leaves);
+  }
+  for (const no of [false, null, undefined]) {
+    lacks(draw({ kind: 'shell', fullCommandText: 'a', requestSandboxBypass: no, requestSandboxPermissive: no }), 'leave the sandbox');
+  }
 });
 
 test('the other kinds show what they ask for, and one not known here shows as JSON', () => {
