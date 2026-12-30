@@ -44,8 +44,10 @@ export function parseTranscriptAndTasks(
       return { entries: parseTranscriptFor(session, text, subagents) };
     default: {
       const tracker = trackTasks();
+      let shown = true;
       const onRecord = (r: any) => {
-        if (r?.type === 'pr-link' && typeof r.prUrl === 'string' && r.prUrl) {
+        shown &&= until === undefined || r?.uuid !== until;
+        if (shown && r?.type === 'pr-link' && typeof r.prUrl === 'string' && r.prUrl) {
           pullRequests.add(r.prUrl);
         }
         tracker.add(r);

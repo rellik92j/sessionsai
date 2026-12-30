@@ -357,12 +357,15 @@ test('Fork Session: a turn that runs in the original is left out, and with nothi
     fs.mkdirSync(path.join(root, 'sessions'), { recursive: true });
     fs.writeFileSync(path.join(root, 'sessions', `${process.ppid}.json`), JSON.stringify({ pid: process.ppid, sessionId: ORIGINAL, cwd: root, startedAt: Date.now(), updatedAt: Date.now(), kind: 'interactive', entrypoint: 'cli', status }));
   };
-  await withOriginal([...FIRST, user('p2', 'a1', 'Do step one'), calls('c2', 'p2')], async ({ root, state, starts, fork, send }) => {
+  const pr = (n) => ({ type: 'pr-link', prNumber: n, prUrl: `https://github.com/example/demo/pull/${n}`, prRepository: 'example/demo', timestamp: at(2) });
+  await withOriginal([...FIRST, pr(21), user('p2', 'a1', 'Do step one'), calls('c2', 'p2'), pr(22)], async ({ root, state, starts, fork, send }) => {
     live(root, 'busy');
     await fork();
     const [panel] = state.panels;
     assert.ok(panel.webview.html.includes('That turn is not part of the fork.'));
     assert.ok(!panel.webview.html.includes('Do step one'));
+    assert.ok(panel.webview.html.includes('example/demo/pull/21'), 'the pull request from before that turn');
+    assert.ok(!panel.webview.html.includes('example/demo/pull/22'), "not that turn's own");
     await send(panel, 'Instead');
     await waitFor(() => starts.length === 1, 'the fork to start');
     assert.equal(starts[0][starts[0].indexOf('--resume-session-at') + 1], 'a1');
