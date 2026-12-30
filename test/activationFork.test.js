@@ -35,6 +35,27 @@ process.stdin.once('data', () => {
 const OTHER = '7f7f7f7f-1111-4222-8333-944455556609';
 /** Forks under an id of its own, not the one asked for. */
 const RENAMES = `process.argv[process.argv.indexOf('--session-id') + 1] = '${OTHER}';\n${RUN}`;
+/** Answers the first message in Plan, and its log, the fork's, is there only as it exits. */
+const LATE = `${WAIT}import path from 'node:path';
+const id = process.argv[process.argv.indexOf('--session-id') + 1];
+const from = process.argv[process.argv.indexOf('--resume') + 1];
+const dir = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', 'C--repo');
+const said = { type: 'assistant', message: { id: 'm-late', role: 'assistant', model: 'claude-sonnet-5', content: [{ type: 'text', text: 'Planned.' }], stop_reason: 'end_turn' }, uuid: 'late-2', parentUuid: 'late-1', timestamp: new Date().toISOString(), sessionId: id, cwd: process.cwd() };
+process.on('exit', () => {
+  const old = fs.readFileSync(path.join(dir, from + '.jsonl'), 'utf8').replaceAll(from, id);
+  const asked = { type: 'user', message: { role: 'user', content: 'In the fork' }, uuid: 'late-1', parentUuid: 'a1', timestamp: new Date().toISOString(), permissionMode: 'plan', sessionId: id, cwd: process.cwd() };
+  const log = path.join(dir, id + '.jsonl');
+  fs.writeFileSync(log, old + [asked, said].map((l) => JSON.stringify(l) + '\\n').join(''));
+  fs.utimesSync(log, new Date(Date.now() - 60000), new Date(Date.now() - 60000));
+});
+const out = (o) => process.stdout.write(JSON.stringify({ session_id: id, ...o }) + '\\n');
+process.stdin.once('data', () => {
+  out({ type: 'system', subtype: 'init', cwd: process.cwd(), model: 'claude-sonnet-5', permissionMode: 'plan', tools: [], slash_commands: [], skills: [] });
+  out(said);
+  out({ type: 'result', subtype: 'success', is_error: false, result: 'Planned.' });
+});
+process.stdin.on('end', () => process.exit(0));
+`;
 
 /**
  * The bundle with one session, and `run(kit)`; each Claude Code process is the stand-in, on a config folder of its own.
@@ -328,6 +349,140 @@ test("Fork Session: the original's newest permission mode is the fork's, also wh
     await waitFor(() => starts.length === 1, 'the fork to start');
     assert.equal(flagOf(starts[0], '--permission-mode'), 'acceptEdits');
   });
+});
+
+// The session accepted edits, and then went to Plan: a chat that starts in the older mode edits files without asking.
+const EDITS = [user('p1', null, 'Do the release', { permissionMode: 'acceptEdits' }), said('a1', 'p1', 'Done.')];
+const TO_PLAN = [user('q1', 'a1', 'Plan the next one', { permissionMode: 'plan' }), said('b1', 'q1', 'Here is the next plan.')];
+const modes = (starts) => starts.map((args) => flagOf(args, '--permission-mode'));
+/** Makes a log look written a while ago, so that Chat here does not ask whether it is open elsewhere. */
+const age = (file) => fs.utimesSync(file, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+const pageMode = (panel) => /"state":\{[^{}]*"mode":"(\w+)"/.exec(panel.webview.html.replace(/&quot;/g, '"'))?.[1];
+
+test("Fork Session: Reload in the pause after the tab's last look at the original takes its newest permission mode", async () => {
+  await withOriginal(EDITS, async ({ state, starts, write, fork, send }) => {
+    await fork();
+    const [panel] = state.panels;
+    assert.equal(pageMode(panel), 'acceptEdits');
+    write(...TO_PLAN);
+    await panel.onMessage({ command: 'refresh' });
+    await waitFor(() => pageMode(panel) === 'plan', 'the page to be drawn again');
+    await send(panel, 'In the fork');
+    await waitFor(() => starts.length === 1, 'the fork to start');
+    assert.deepEqual(modes(starts), ['plan']);
+  });
+});
+
+test("Fork Session: a message sent in the pause before the tab reads the original again starts in its newest permission mode", async () => {
+  await withOriginal(EDITS, async ({ state, starts, write, posted, fork, reload, send }) => {
+    await fork();
+    write(...TO_PLAN);
+    await reload();
+    assert.equal(posted('chatState').at(-1)?.mode, 'plan');
+    assert.ok(!posted('update').length, 'the log is not read again yet');
+    await send(state.panels[0], 'In the fork');
+    await waitFor(() => starts.length === 1, 'the fork to start');
+    assert.deepEqual(modes(starts), ['plan']);
+  });
+});
+
+for (const early of [false, true]) {
+  test(`Fork Session: the original's mode changes as the first process starts and fails after End chat; the next message, sent ${early ? 'before' : 'after'} it exited, starts in the newest`, async () => {
+    await withOriginal(
+      EDITS,
+      async ({ state, starts, write, posted, fork, reload, send, go }) => {
+        await fork();
+        const [panel] = state.panels;
+        await send(panel, 'First try');
+        await waitFor(() => starts.length === 1, 'the first process');
+        write(...TO_PLAN);
+        await reload();
+        const ended = panel.onMessage({ command: 'chatEnd' });
+        const second = early ? send(panel, 'Second try') : undefined;
+        go();
+        await ended;
+        await waitFor(() => posted('chatRestore').length, 'the first message to come back');
+        await (second ?? send(panel, 'Second try'));
+        await waitFor(() => starts.length === 2, 'the second process');
+        assert.deepEqual(modes(starts), ['acceptEdits', 'plan']);
+        assert.ok(starts[1].includes('--fork-session'));
+      },
+      { as: [FAILS] },
+    );
+  });
+}
+
+test('Fork Session: a fork whose chat ended before the tab took it goes on in the mode that chat left it in', async () => {
+  await withOriginal(
+    EDITS,
+    async ({ state, starts, fork, send, go, takes }) => {
+      await fork();
+      const [panel] = state.panels;
+      await send(panel, 'In the fork');
+      await waitFor(() => starts.length === 1, 'the fork to start');
+      const ended = panel.onMessage({ command: 'chatEnd' });
+      go();
+      await ended;
+      const id = flagOf(starts[0], '--session-id');
+      await takes(panel, id);
+      await send(panel, 'Go on');
+      await waitFor(() => starts.length === 2, 'the second process');
+      assert.equal(flagOf(starts[1], '--resume'), id);
+      assert.deepEqual(modes(starts), ['acceptEdits', 'plan']);
+    },
+    { as: [LATE] },
+  );
+});
+
+for (const by of ['the side bar', 'Reload']) {
+  test(`Chat here: a tab that read the log before the side bar did starts in the session's newest permission mode, read by ${by}`, async () => {
+    await withOriginal(EDITS, async ({ state, file, starts, write, reload, send }) => {
+      write(...TO_PLAN);
+      age(file);
+      await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ORIGINAL}` });
+      const [panel] = state.panels;
+      assert.ok(panel.webview.html.includes('Here is the next plan.'));
+      assert.equal(pageMode(panel), 'acceptEdits', 'as far as the side bar knows');
+      await (by === 'Reload' ? panel.onMessage({ command: 'refresh' }) : reload());
+      await waitFor(() => pageMode(panel) === 'plan' || state.panelPosts.some((m) => m.type === 'chatState' && m.mode === 'plan'), 'the newest mode');
+      await send(panel, 'Go on');
+      await waitFor(() => starts.length === 1, 'the chat to start');
+      assert.deepEqual(modes(starts), ['plan']);
+    });
+  });
+}
+
+test('A permission mode picked in the tab stays when the session goes to another, in a fork not started and in an ordinary tab', async () => {
+  for (const forked of [true, false]) {
+    await withOriginal(
+      EDITS,
+      async ({ state, file, starts, write, posted, fork, reload, send, go }) => {
+        if (!forked) {
+          write(...TO_PLAN);
+          age(file);
+        }
+        await (forked ? fork() : state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ORIGINAL}` }));
+        const [panel] = state.panels;
+        await panel.onMessage({ command: 'chatMode', mode: 'auto', seq: 1 });
+        if (forked) {
+          write(...TO_PLAN);
+        }
+        await reload();
+        await panel.onMessage({ command: 'refresh' });
+        await send(panel, 'First try');
+        await waitFor(() => starts.length === 1, 'the first process');
+        const ended = panel.onMessage({ command: 'chatEnd' });
+        go();
+        await ended;
+        await waitFor(() => posted('chatRestore').length, 'the message to come back');
+        assert.equal(posted('chatState').at(-1).mode, 'auto');
+        await send(panel, 'Second try');
+        await waitFor(() => starts.length === 2, 'the second process');
+        assert.deepEqual(modes(starts), ['auto', 'auto'], forked ? 'the fork' : 'the ordinary tab');
+      },
+      { as: [FAILS] },
+    );
+  }
 });
 
 test("Fork Session: the original back from a terminal, its fork's pickers start where the original's do", async () => {
