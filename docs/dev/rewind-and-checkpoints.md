@@ -166,7 +166,8 @@ result. Resumed at turn 1's reply, Claude knew only turn 1.
 - **The order in a fork's `derived-from` record** (confirmed on `2.1.357`, SA-734): the entries of the original's own
   record, then the new `"via":"fork"` one, then others the new process adds. A fork C of B, itself a fork of A, lists A
   and then B, so `sessionParser.ts` takes the last `fork` entry. A session made by `/clear` in a resumed fork is the
-  other way round, its own `clear` entry first and then the fork's, and is taken for a fork (SA-764).
+  other way round, its own `clear` entry first and then the fork's. It is no fork, and other logs tell it from one
+  (SA-764, [`claude-fork.md`](claude-fork.md) section 6).
 - **A log can hold more than one `derived-from` record of its own.** In all 20 such logs here a later one repeats the
   earlier list, sometimes with more after it (`compact`), and one fork's second record names the same original as its
   first. So the last record that names a fork counts; one that names none takes nothing away.

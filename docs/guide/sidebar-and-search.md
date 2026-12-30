@@ -27,6 +27,7 @@ A fork is a copy of a session that carries on by itself, made with `claude --for
 
 - **Forked, original gone** means the session is a fork, but the original's log was deleted or isn't in the sessions folder, so there is nothing to open.
 - A fork of a fork names the fork it was made from, not the first session.
+- A session you start with `/clear` in a fork is new and empty, so it isn't called a fork.
 - The original's [Session details](transcripts.md#session-details) lists its forks.
 - The label comes from what Claude Code wrote in the fork's log. Older versions of Claude Code (2.1.296, for example) didn't record it, so their forks have no label.
 
