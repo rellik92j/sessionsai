@@ -4507,7 +4507,7 @@ async function seedSessionLinks(svc) {
     if (key !== LINKED[k]) throw new Error(`the seed expected ${LINKED[k]}, not ${key}`);
     await svc.addLink(key, { type: 'url', target: `https://github.com/example/e2e/tree/${LINK_BRANCH[k]}`, label: 'branch' });
   }
-  await svc.addComment(LINKED.row, `HANDOFF\nState: synthetic session handoff\nNext step: none\nLinks: ${linkPair('handoff')}`, `core-worker@${LINK_BRANCH.row}`);
+  await svc.addComment(LINKED.row, `HANDOFF\nState: synthetic session handoff\nDone this session:\n- one thing\nNext step: none\nLinks: ${linkPair('handoff')}`, `core-worker@${LINK_BRANCH.row}`);
 }
 
 const iso = (hoursAgo, plusMs = 0) => new Date(Date.now() - hoursAgo * 3600_000 + plusMs).toISOString();
@@ -4748,6 +4748,23 @@ function sessionLinkScenarios() {
           for (const want of [LINKED.row, LINK_SUMMARY.row, 'Latest HANDOFF', `core-worker@${LINK_BRANCH.row}`, 'State: synthetic session handoff']) {
             assert(details.includes(want), `Session details has no "${want}": ${details.slice(0, 300)}`);
           }
+          // The line after the bullets starts where the first line does (SA-686).
+          if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+          const lefts = await frame.$eval('.side-handoff-body', (el) =>
+            ['State:', 'one thing', 'Next step:'].map((text) => {
+              const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+              while (walk.nextNode()) {
+                const at = walk.currentNode.data.indexOf(text);
+                if (at < 0) continue;
+                const range = document.createRange();
+                range.setStart(walk.currentNode, at);
+                range.setEnd(walk.currentNode, at + text.length);
+                return Math.round(range.getBoundingClientRect().left);
+              }
+              return null;
+            }),
+          );
+          assert(lefts[0] > 0 && lefts[2] === lefts[0] && lefts[1] > lefts[0] + 5, `the HANDOFF's lines do not start at the left edge: ${JSON.stringify(lefts)}`);
           await frame.click('.hero .chips .chip.vault');
           await itemPanel(ctx, LINKED.row);
         });

@@ -96,3 +96,20 @@ test('a short HANDOFF is not clamped, and a session that only touched items list
   assert.match(touched, /data-cmd="openVaultItem" data-arg="0"/);
   assert.doesNotMatch(touched, /hidden data-extra/);
 });
+
+// SA-686: the vault protocol's template has no blank line between the last bullet and the line after it.
+test('a HANDOFF\'s own lines are outside the bullets above them in Session details too, short or clamped', () => {
+  for (const bullets of [2, 12]) {
+    const list = Array.from({ length: bullets }, (_, i) => `made-up bullet ${i}`);
+    const body = ['HANDOFF', 'State: made up', 'Done this session:', ...list.map((b) => `- ${b}`), 'Next step: rest', 'Open questions: none', 'Branch/PR: a-branch, PR #1'].join('\n');
+    const html = renderSideSections(insights, '', undefined, undefined, {
+      chip: { primary: brief('SYN-1'), owned: [brief('SYN-1')], touched: [] },
+      handoff: { key: 'SYN-1', author: 'a@b', at: '', body },
+    });
+    assert.equal(html.includes('data-handoff-more'), bullets === 12);
+    assert.ok(
+      html.includes(`<ul>\n${list.map((b) => `<li>${b}</li>\n`).join('')}</ul>\n<p>Next step: rest<br>\nOpen questions: none<br>\nBranch/PR: a-branch, PR #1</p>`),
+      html,
+    );
+  }
+});
