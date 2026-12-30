@@ -113,3 +113,103 @@ test('storage that can\'t be written is said once, without the text, and the tex
   w.flush();
   assert.deepEqual(s.open().read(s.a, 'SA-1'), { comment: { text: 'Private words' } });
 });
+
+/** Runs `run` while `fs[name]` is refused, as Windows does while another program has the file open. */
+function refused(name, run, code = 'EPERM') {
+  const real = fs[name];
+  let times = 0;
+  fs[name] = () => {
+    times++;
+    throw Object.assign(new Error(code), { code });
+  };
+  try {
+    run();
+  } finally {
+    fs[name] = real;
+  }
+  assert.ok(times, `${name} was asked for`);
+}
+
+test('text whose removal is refused once is removed at the next try', () => {
+  for (const clear of ['remove', 'taken']) {
+    const s = setup();
+    const w = s.open();
+    w.write(s.a, 'SA-1', 'comment', { text: 'Typed', sent: { n: 1, author: 'user', from: 0 } });
+    w.write(s.a, 'SA-1', 'summary', { text: 'New', base: 'Old' });
+    w.flush();
+    // With another field's text beside it, the removal is a write.
+    refused('renameSync', () => w[clear](s.a, 'SA-1', 'comment', 'Typed', 1));
+    assert.deepEqual(w.read(s.a, 'SA-1'), { summary: { text: 'New', base: 'Old' } });
+    assert.deepEqual(s.open().read(s.a, 'SA-1'), { summary: { text: 'New', base: 'Old' } });
+
+    w.write(s.a, 'SA-2', 'comment', { text: 'Typed' });
+    w.flush();
+    refused('rmSync', () => {
+      w[clear](s.a, 'SA-2', 'comment', 'Typed', 1);
+      assert.deepEqual(w.read(s.a, 'SA-2'), {}, 'this window does not show it again either');
+    });
+    assert.deepEqual(s.open().read(s.a, 'SA-2'), { comment: { text: 'Typed' } }, 'still on disk');
+    w.flush();
+    assert.deepEqual(s.open().read(s.a, 'SA-2'), {});
+    assert.equal(s.logged.length, 1);
+    assert.doesNotMatch(s.logged[0], /Typed/);
+  }
+});
+
+test('a removal waits while the file can\'t be read', () => {
+  const s = setup();
+  const w = s.open();
+  w.write(s.a, 'SA-1', 'comment', { text: 'Typed' });
+  w.flush();
+  refused('readFileSync', () => w.remove(s.a, 'SA-1', 'comment', 'Typed'), 'EBUSY');
+  w.flush();
+  assert.deepEqual(s.files(), []);
+});
+
+test('text whose write was refused and that is then cancelled is never written, nor the older text it was typed on from', () => {
+  const s = setup();
+  const w = s.open();
+  w.write(s.a, 'SA-1', 'comment', { text: 'Ty' });
+  w.flush();
+  const both = (run) => refused('renameSync', () => refused('rmSync', run));
+  both(() => {
+    w.write(s.a, 'SA-1', 'comment', { text: 'Typed' });
+    w.flush();
+    assert.deepEqual(w.read(s.a, 'SA-1'), { comment: { text: 'Typed' } });
+    w.remove(s.a, 'SA-1', 'comment', 'Typed');
+  });
+  w.write(s.a, 'SA-2', 'comment', { text: 'Another item' });
+  w.flush();
+  assert.deepEqual(s.open().read(s.a, 'SA-1'), {});
+  assert.deepEqual(s.open().read(s.a, 'SA-2'), { comment: { text: 'Another item' } });
+});
+
+test('text typed after a refused removal is kept, and another window\'s text is not removed by a later try', () => {
+  const s = setup();
+  const [w, two] = [s.open(), s.open()];
+  w.write(s.a, 'SA-1', 'comment', { text: 'Typed' });
+  w.flush();
+  refused('rmSync', () => w.remove(s.a, 'SA-1', 'comment', 'Typed'));
+  w.write(s.a, 'SA-1', 'comment', { text: 'Typed' });
+  w.flush();
+  assert.deepEqual(s.open().read(s.a, 'SA-1'), { comment: { text: 'Typed' } }, 'the same words again');
+  refused('rmSync', () => w.remove(s.a, 'SA-1', 'comment', 'Typed'));
+  two.write(s.a, 'SA-1', 'comment', { text: 'From two' });
+  two.flush();
+  w.flush();
+  assert.deepEqual(s.open().read(s.a, 'SA-1'), { comment: { text: 'From two' } });
+});
+
+test('a write that never finished is deleted later, one that may be running is not', () => {
+  const s = setup();
+  const w = s.open();
+  w.write(s.a, 'SA-1', 'comment', { text: 'Typed' });
+  w.flush();
+  const [kept] = s.files();
+  const [old, now] = [`${kept}.0123abcd.tmp`, `${kept}.4567cdef.tmp`];
+  for (const name of [old, now, 'other.tmp']) fs.writeFileSync(path.join(s.store, name), 'Typed');
+  const hourAgo = new Date(Date.now() - 3_600_000);
+  for (const name of [kept, old, 'other.tmp']) fs.utimesSync(path.join(s.store, name), hourAgo, hourAgo);
+  assert.deepEqual(s.open().read(s.a, 'SA-2'), {});
+  assert.deepEqual(s.files().sort(), [kept, now, 'other.tmp'].sort());
+});

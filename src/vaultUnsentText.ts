@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
 import * as path from 'path';
 import { vaultItemId } from './vaultItemEdits';
 
@@ -55,10 +55,25 @@ export function parseUnsent(field: UnsentField, v: any): UnsentText | undefined 
 
 /** How long typing is gathered before it is written. */
 const WRITE_MS = 250;
+/** How old a file of a write that never finished is before it is deleted: another window may be writing a newer one now. */
+const TMP_MS = 10 * 60_000;
+const TMP_NAME = /^[0-9a-f]{32}\.json\.[0-9a-f]{8}\.tmp$/;
+
+/** What one file is still to get. */
+interface Waiting {
+  root: string;
+  key: string;
+  /** To be written. */
+  texts: Unsent;
+  /** To be removed, if it is what the file has. Kept beside a text to be written, which may be cleared in its turn. */
+  gone: Partial<Record<UnsentField, Set<string>>>;
+}
 
 export class UnsentTexts {
-  /** File -> what is not written yet. */
-  private readonly waiting = new Map<string, { root: string; key: string; texts: Unsent }>();
+  /** File -> what is not on disk yet. */
+  private readonly waiting = new Map<string, Waiting>();
+  /** File -> the texts this window last wrote or was given: what a text still waiting takes the place of. */
+  private readonly known = new Map<string, Partial<Record<UnsentField, string>>>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private said = false;
 
@@ -70,27 +85,36 @@ export class UnsentTexts {
   /** What is kept for `key` in the vault at `root`. */
   read(root: string, key: string): Unsent {
     this.flush();
-    return this.load(this.file(root, key));
+    this.sweep();
+    const file = this.file(root, key);
+    const texts = this.current(file);
+    // Not what is still waiting: the file has another text for that field.
+    const still = this.waiting.get(file)?.texts ?? {};
+    this.know(file, Object.fromEntries(Object.entries(texts).filter(([field]) => !still[field as UnsentField])));
+    return texts;
   }
 
   /** Keeps `text`, a moment later: each key press asks for it. */
   write(root: string, key: string, field: UnsentField, text: UnsentText): void {
-    const file = this.file(root, key);
-    const w = this.waiting.get(file) ?? { root, key, texts: {} };
-    w.texts[field] = text;
-    this.waiting.set(file, w);
+    this.wait(this.file(root, key), root, key).texts[field] = text;
     this.timer ??= setTimeout(() => this.flush(), WRITE_MS);
   }
 
-  /** Removes the text of `field` if it is still `text`. */
+  /** Removes the text of `field` if it is still `text`, on disk or on its way there. */
   remove(root: string, key: string, field: UnsentField, text: string): void {
-    this.flush();
     const file = this.file(root, key);
-    const texts = this.load(file);
-    if (texts[field]?.text === text) {
-      delete texts[field];
-      this.store(file, root, key, texts);
+    const w = this.wait(file, root, key);
+    const gone = (w.gone[field] ??= new Set());
+    gone.add(text);
+    if (w.texts[field]?.text === text) {
+      delete w.texts[field];
+      // It never got to disk, so the text it was typed on from may still be there.
+      const before = this.known.get(file)?.[field];
+      if (before !== undefined) {
+        gone.add(before);
+      }
     }
+    this.flush();
   }
 
   /**
@@ -98,7 +122,8 @@ export class UnsentTexts {
    * more was typed since, which then starts from the saved text. A draft begun after that save was given up does not.
    */
   taken(root: string, key: string, field: UnsentField, text: string, n: unknown): void {
-    const now = this.read(root, key)[field];
+    this.flush();
+    const now = this.current(this.file(root, key))[field];
     if (field === 'comment' || (now?.text === text && !now.ahead)) {
       this.remove(root, key, field, text);
     } else if (now?.saving !== undefined && now.saving === n) {
@@ -108,25 +133,84 @@ export class UnsentTexts {
     }
   }
 
-  /** Writes what is waiting. What can't be written waits for the next try. */
+  /** Writes and removes what is waiting. What is refused, as while another program has the file open, waits for the next try. */
   flush(): void {
     clearTimeout(this.timer);
     this.timer = undefined;
-    for (const [file, { root, key, texts }] of this.waiting) {
-      if (this.store(file, root, key, { ...this.load(file), ...texts })) {
+    for (const [file, w] of this.waiting) {
+      const kept = this.load(file);
+      if (!kept) {
+        continue;
+      }
+      const texts = apply(kept, w);
+      const same = !Object.keys(w.texts).length && UNSENT_FIELDS.every((f) => texts[f] === kept[f]);
+      if (same || this.store(file, w.root, w.key, texts)) {
+        this.know(file, w.texts);
         this.waiting.delete(file);
       }
     }
+  }
+
+  /** Deletes what a window that ended in the middle of a write left behind. */
+  private sweep(): void {
+    let names: string[];
+    try {
+      names = readdirSync(this.dir).filter((n) => TMP_NAME.test(n));
+    } catch {
+      return; // No folder yet.
+    }
+    for (const name of names) {
+      const tmp = path.join(this.dir, name);
+      try {
+        if (Date.now() - statSync(tmp).mtimeMs > TMP_MS) {
+          rmSync(tmp, { force: true });
+        }
+      } catch {
+        // In use, or gone just now: the next time an item is opened.
+      }
+    }
+  }
+
+  private wait(file: string, root: string, key: string): Waiting {
+    const w = this.waiting.get(file) ?? { root, key, texts: {}, gone: {} };
+    this.waiting.set(file, w);
+    return w;
+  }
+
+  private know(file: string, texts: Unsent): void {
+    const known = this.known.get(file) ?? {};
+    for (const field of UNSENT_FIELDS) {
+      known[field] = texts[field]?.text ?? known[field];
+    }
+    this.known.set(file, known);
+  }
+
+  /** What the file has once what is waiting is done. */
+  private current(file: string): Unsent {
+    const w = this.waiting.get(file);
+    const kept = this.load(file) ?? {};
+    return w ? apply(kept, w) : kept;
   }
 
   private file(root: string, key: string): string {
     return path.join(this.dir, `${createHash('sha256').update(vaultItemId(root, key)).digest('hex').slice(0, 32)}.json`);
   }
 
-  private load(file: string): Unsent {
+  /** What the file has; undefined when it is there and can't be read now. */
+  private load(file: string): Unsent | undefined {
+    let json: string;
+    try {
+      json = readFileSync(file, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return {};
+      }
+      this.refused(err);
+      return undefined;
+    }
     const out: Unsent = {};
     try {
-      const { texts } = JSON.parse(readFileSync(file, 'utf8'));
+      const { texts } = JSON.parse(json);
       for (const field of UNSENT_FIELDS) {
         const text = parseUnsent(field, texts?.[field]);
         if (text) {
@@ -134,7 +218,7 @@ export class UnsentTexts {
         }
       }
     } catch {
-      // None kept, or a file that can't be read: as none.
+      // A broken file: as none.
     }
     return out;
   }
@@ -151,13 +235,33 @@ export class UnsentTexts {
       renameSync(tmp, file);
       return true;
     } catch (err) {
-      rmSync(tmp, { force: true });
-      if (!this.said) {
-        this.said = true;
-        // The code only: nothing of what was typed.
-        this.log(`Agent vault: unsent text could not be kept on disk (${(err as NodeJS.ErrnoException).code ?? 'unknown error'}).`);
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        // In use: `sweep` deletes it later.
       }
+      this.refused(err);
       return false;
     }
   }
+
+  /** Says it once, and the code only: nothing of what was typed. */
+  private refused(err: unknown): void {
+    if (!this.said) {
+      this.said = true;
+      this.log(`Agent vault: the unsent text on disk could not be read, written or removed (${(err as NodeJS.ErrnoException).code ?? 'unknown error'}).`);
+    }
+  }
+}
+
+/** `kept`, with what waits removed and written. */
+function apply(kept: Unsent, { texts, gone }: Waiting): Unsent {
+  const out: Unsent = { ...kept };
+  for (const field of UNSENT_FIELDS) {
+    const text = out[field]?.text;
+    if (text !== undefined && gone[field]?.has(text)) {
+      delete out[field];
+    }
+  }
+  return { ...out, ...texts };
 }
