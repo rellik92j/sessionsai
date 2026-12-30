@@ -512,7 +512,6 @@ test('Fork Session: a process that failed after it made the fork: the next one g
       await reload();
       go();
       await waitFor(() => posted('chatRestore').length, 'the message to come back');
-      // The side bar has not read the fork, so the tab is still the draft's.
       await new Promise((r) => setTimeout(r, 500));
       await send(panel, 'Second try');
       await waitFor(() => starts.length === 2, 'the second process');
@@ -522,6 +521,52 @@ test('Fork Session: a process that failed after it made the fork: the next one g
     { as: [MAKES] },
   );
 });
+
+test('Fork Session: a failed first process leaves its chat on the tab while the original stays as it was', async () => {
+  await withOriginal(
+    EDITS,
+    async ({ state, starts, posted, fork, send, go }) => {
+      await fork();
+      await send(state.panels[0], 'First try');
+      await waitFor(() => starts.length === 1, 'the first process');
+      go();
+      await waitFor(() => posted('chatRestore').length, 'the message to come back');
+      await new Promise((r) => setTimeout(r, 500));
+      // Marked as last used only with no chat on the tab.
+      assert.ok(!posted('chatState').at(-1).modeLastUsed);
+    },
+    { as: [FAILS] },
+  );
+});
+
+for (const again of [true, false]) {
+  test(`Chat here: ${again ? 'the same session' : 'another session'} opened in the preview tab after a subagent's run starts in the mode it last ran in, not the setting's`, async () => {
+    await withOriginal([...EDITS, ...TO_PLAN], async ({ state, file, starts, reload, send }) => {
+      state.config.chatPermissionMode = 'acceptEdits';
+      const next = path.join(path.dirname(file), `${OTHER}.jsonl`);
+      fs.writeFileSync(next, fs.readFileSync(file, 'utf8').replaceAll(ORIGINAL, OTHER));
+      const runs = path.join(path.dirname(file), ORIGINAL, 'subagents');
+      fs.mkdirSync(runs, { recursive: true });
+      const inRun = [user('r1', null, 'Look around'), said('r2', 'r1', 'Looked around.')].map((r) => ({ ...r, isSidechain: true, agentId: 'a1111111111111111', sessionId: ORIGINAL }));
+      fs.writeFileSync(path.join(runs, 'agent-a1111111111111111.jsonl'), inRun.map((r) => `${JSON.stringify(r)}\n`).join(''));
+      age(file);
+      age(next);
+      await reload();
+      const open = (id) => state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+      await open(ORIGINAL);
+      const [panel] = state.panels;
+      assert.equal(pageMode(panel), 'plan');
+      await panel.onMessage({ command: 'openSubagent', arg: 'a1111111111111111' });
+      await waitFor(() => panel.webview.html.includes('Looked around.'), 'the run');
+      await open(again ? ORIGINAL : OTHER);
+      assert.equal(state.panels.length, 1);
+      await send(panel, 'Go on');
+      await waitFor(() => starts.length === 1, 'the chat to start');
+      assert.deepEqual(modes(starts), ['plan']);
+      assert.equal(pageMode(panel), 'plan');
+    });
+  });
+}
 
 for (const turn of [true, false]) {
   test(`Chat here: a process that failed before any turn, and the session's mode changed since ${turn ? 'by a turn' : 'with no turn'} in a terminal: the next chat starts in it`, async () => {

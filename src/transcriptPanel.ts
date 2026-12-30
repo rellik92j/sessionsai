@@ -2617,6 +2617,8 @@ export class TranscriptPanels {
     if (tab) {
       const switched = sessionKey(tab.session) !== sessionKey(session);
       tab.session = session;
+      // Before the mode is worked out: a subagent run's tab has none, so after a run the session's own would be missed.
+      tab.run = run;
       // The preview tab may switch to a session of another tool, whose chat has other modes. A mode it only started in
       // is the setting's, read again for the new session; one the user picked stays. A chat's own tab never switches.
       const kept = switched && !tab.chatModePicked ? undefined : tab.chatFollows && !tab.chatModePicked ? tab.chatMode : chatModeFor(session, tab.chatMode);
@@ -2651,7 +2653,6 @@ export class TranscriptPanels {
       if (switched || run) {
         tab.ended = undefined;
       }
-      tab.run = run;
       tab.highlight = highlight;
       this.showEnding(tab);
       // Asked for again (the second click of a double-click, say): what came before this no longer counts as elsewhere.
