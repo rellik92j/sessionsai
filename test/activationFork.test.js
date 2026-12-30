@@ -7,7 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const cp = require('child_process');
-const { stopStandInsAndRemove, waitFor, deactivateBundle, activateWithSidebar, defaultsProbe } = require('./helpers/activation');
+const { stopStandInsAndRemove, waitFor, stateSinceSent, deactivateBundle, activateWithSidebar, defaultsProbe } = require('./helpers/activation');
 
 const ORIGINAL = '7f7f7f7f-1111-4222-8333-944455556601';
 const at = (s) => new Date(Date.UTC(2026, 10, 1, 9, 0, s)).toISOString();
@@ -44,7 +44,6 @@ async function withOriginal(records, run, { as = [], ...more } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-fork-tab-'));
   const projectsDir = path.join(root, 'projects');
   const repo = path.join(root, 'repo');
-  const events = path.join(root, 'events.jsonl');
   const file = path.join(projectsDir, 'C--repo', `${ORIGINAL}.jsonl`);
   const realSpawn = cp.spawn;
   const starts = [];
@@ -57,7 +56,7 @@ async function withOriginal(records, run, { as = [], ...more } = {}) {
     if (instead) {
       fs.writeFileSync(script, instead);
     }
-    return realSpawn(process.execPath, [script, ...args], { ...opts, env: { ...(opts.env ?? process.env), CLAUDE_CONFIG_DIR: root, SESSIONSAI_E2E_EVENTS: events, FORK_TEST_GO: path.join(root, 'go') } });
+    return realSpawn(process.execPath, [script, ...args], { ...opts, env: { ...(opts.env ?? process.env), CLAUDE_CONFIG_DIR: root, FORK_TEST_GO: path.join(root, 'go') } });
   };
   const state = {
     projectsDir,
@@ -97,7 +96,6 @@ async function withOriginal(records, run, { as = [], ...more } = {}) {
       starts,
       write,
       posted,
-      noted: (event) => (fs.existsSync(events) ? fs.readFileSync(events, 'utf8') : '').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.event === event),
       fork: () => state.commands['claudeSessions.forkSession']({ sessionKey: `claude:${ORIGINAL}` }),
       reload,
       logs: () => fs.readdirSync(projectsDir).flatMap((d) => fs.readdirSync(path.join(projectsDir, d)).filter((n) => n.endsWith('.jsonl'))),
@@ -398,13 +396,16 @@ test("Fork Session: rewinding files in the fork says that the original's later c
   // The original was itself started with /clear, so its fork's record opens with that entry (docs/dev/claude-fork.md section 6).
   const cleared = { type: 'claude_code_session', id: '7f7f7f7f-1111-4222-8333-944455556602', via: 'clear' };
   const from = (sessions) => ({ type: 'derived-from', v: 1, sessions });
-  await withOriginal([from([cleared]), ...FIRST], async ({ root, state, starts, posted, noted, fork, reload, send }) => {
+  await withOriginal([from([cleared]), ...FIRST], async ({ root, state, starts, fork, reload, send, notice }) => {
     await fork();
     const [panel] = state.panels;
     await send(panel, 'Edit file notes, please.');
-    await waitFor(() => starts.length === 1 && noted('edit-asked').length === 1, 'the edit to be asked about');
-    await panel.onMessage({ command: 'chatPermission', requestId: noted('edit-asked')[0].requestId, allow: true });
-    await waitFor(() => posted('chatState').at(-1)?.busy === false, 'the turn to end');
+    // The card, not the stand-in's `edit-asked` note: that can be there before the chat has read the request, and an
+    // answer to a request the chat does not have yet is ignored, so the turn waited for good (SA-822).
+    const asked = () => notice().match(/<button[^>]* data-perm="allow"[^>]* data-request="([^"]+)"/)?.[1];
+    await waitFor(asked, 'the edit to be asked about');
+    await panel.onMessage({ command: 'chatPermission', requestId: asked(), allow: true });
+    await waitFor(() => stateSinceSent(state.panelPosts)?.busy === false, 'the turn to end');
     const id = starts[0][starts[0].indexOf('--session-id') + 1];
     const own = fs.readdirSync(path.join(root, 'projects')).map((d) => path.join(root, 'projects', d, `${id}.jsonl`)).find((p) => fs.existsSync(p));
     fs.appendFileSync(own, `${JSON.stringify({ sessionId: id, ...from([cleared, { type: 'claude_code_session', id: ORIGINAL, via: 'fork' }]) })}\n`);

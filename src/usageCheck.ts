@@ -8,6 +8,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { onText } from './childOutput';
 import type { ChatChild, Spawner } from './claudeChat';
 import { accountFromInitialize, BillingInfo, billingFrom, LoginAccount, noApiKeyInUse } from './loginBilling';
 import { initializeLine } from './slashCommands';
@@ -261,8 +262,8 @@ export class UsageChecker {
     };
     let buf = '';
     proc.stdin?.on('error', (err) => this.opts.log(`Usage check stdin: ${err.message}`));
-    proc.stdout?.on('data', (chunk) => {
-      buf += String(chunk);
+    onText(proc.stdout, (text) => {
+      buf += text;
       let nl: number;
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl).trim();
@@ -291,8 +292,7 @@ export class UsageChecker {
         }
       }
     });
-    proc.stderr?.on('data', (chunk) => {
-      const text = String(chunk);
+    onText(proc.stderr, (text) => {
       this.opts.log(`Usage check stderr: ${text.trimEnd()}`);
       stderrTail.push(...text.split(/\r?\n/).filter((l) => l.trim()));
       stderrTail.splice(0, Math.max(0, stderrTail.length - 3));
