@@ -76,6 +76,7 @@
 // log, under `--session-id` when given, gets the original's conversation, up to `--resume-session-at` when given, and the
 // original's log is left alone. An original or a point that is not there is an error result with no init and exit 1, and
 // an id that has a log is refused on stderr. Noted as `forked` or `fork-refused`.
+// A plain `--resume` of a session that has no log is refused the same way (SA-809), noted as `resume-refused`.
 // With no --permission-mode, --model or --effort, the folder's `.claude/settings.json` decides each, if it sets one;
 // for the mode, `<CLAUDE_CONFIG_DIR>/settings.json` (the user's settings) decides next.
 // `--effort` and an apply_flag_settings control request with `effortLevel` set the level each assistant record logs as
@@ -549,8 +550,19 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
 /** A new session's log: <CLAUDE_CONFIG_DIR>/projects/<the folder, every other character a dash>/<id>.jsonl. */
 const newLog = () => path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), `${sessionId}.jsonl`);
 const logFile = newSession || forkOf ? newLog() : findLog();
-if (!sessionId || !args.includes('-p') || !logFile) {
-  process.stderr.write(`stand-in claude: no session ${sessionId} under CLAUDE_CONFIG_DIR, or not started with -p\n`);
+/** Says why it can't go on, as Claude Code does, on stderr and, `asResult`, as an error result with no init; then exits with 1. */
+async function refuse(event, why, asResult) {
+  note(event, { why });
+  if (asResult) {
+    const result = { type: 'result', subtype: 'error_during_execution', duration_ms: 0, is_error: true, num_turns: 0, stop_reason: null, session_id: sessionId, errors: [why], result_index: 0 };
+    await new Promise((r) => process.stdout.write(JSON.stringify(result) + '\n', r));
+  }
+  await new Promise((r) => process.stderr.write(`${why}\n`, r));
+  process.exit(1);
+}
+if (sessionId && args.includes('-p') && !logFile) await refuse('resume-refused', `No conversation found with session ID: ${sessionId}`, true);
+if (!sessionId || !args.includes('-p')) {
+  process.stderr.write('stand-in claude: no session id, or not started with -p\n');
   note('refused', { args });
   process.exit(1);
 }
@@ -573,18 +585,9 @@ function leafOf(lines) {
 /** What a fork copies of the original: the records its conversation goes through, up to the point given, in the log's order. */
 const forkCopy = await (async () => {
   if (!forkOf) return undefined;
-  const refuse = async (why, asResult) => {
-    note('fork-refused', { why });
-    if (asResult) {
-      const result = { type: 'result', subtype: 'error_during_execution', duration_ms: 0, is_error: true, num_turns: 0, stop_reason: null, session_id: sessionId, errors: [why], result_index: 0 };
-      await new Promise((r) => process.stdout.write(JSON.stringify(result) + '\n', r));
-    }
-    await new Promise((r) => process.stderr.write(`${why}\n`, r));
-    process.exit(1);
-  };
-  if (findLog()) return refuse(`Error: Session ID ${sessionId} is already in use.`, false);
+  if (findLog()) return refuse('fork-refused', `Error: Session ID ${sessionId} is already in use.`, false);
   const original = findLog(forkOf);
-  if (!original) return refuse(`No conversation found with session ID: ${forkOf}`, true);
+  if (!original) return refuse('fork-refused', `No conversation found with session ID: ${forkOf}`, true);
   const lines = readFileSync(original, 'utf8').split('\n').filter((l) => l.trim());
   const byId = new Map();
   for (const line of lines) {
@@ -598,7 +601,7 @@ const forkCopy = await (async () => {
   const onChain = new Set();
   for (let id = leafOf(lines); id && !onChain.has(id); id = byId.get(id)?.parentUuid ?? byId.get(id)?.logicalParentUuid) onChain.add(id);
   const at = flag('--resume-session-at');
-  if (at !== undefined && !onChain.has(at)) return refuse(`No message found with message.uuid of: ${at}`, true);
+  if (at !== undefined && !onChain.has(at)) return refuse('fork-refused', `No message found with message.uuid of: ${at}`, true);
   for (let id = at === undefined ? undefined : leafOf(lines); id && id !== at; id = byId.get(id)?.parentUuid ?? byId.get(id)?.logicalParentUuid) onChain.delete(id);
   return { at, records: [...byId.values()].filter((r) => onChain.has(r.uuid)).map((r) => ({ ...r, sessionId })) };
 })();

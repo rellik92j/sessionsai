@@ -552,6 +552,21 @@ Watch the cost fields:
 
 So read `is_error`, not `subtype`. Stderr carries human-readable diagnostics and should be logged, not parsed.
 
+**An error `result` before any `init` is a refused start, not a turn's (SA-809).** The chat puts the message and those
+queued behind it back in the box, with the reason, and lets the process go (`startRefused` in `src/claudeChat.ts`). For a
+chat that is not a fork's it asks for more than `is_error` and no `init`: `num_turns` must be 0, no line of the message's
+turn may have come, `terminal_reason` must not start with `aborted`, and an `origin`, if there is one, must be `human`. What is known about each cause:
+
+| Cause | What comes | The chat |
+|---|---|---|
+| The session's log is gone | An error `result` with `num_turns: 0`, no `init` (measured, the table above) | Gives it back |
+| An unknown model | An API error (measured, the table above). A failed API request comes after `init` (measured in a fork, [claude-fork.md](claude-fork.md) section 2) | The turn's own error |
+| An unknown flag | A line on stderr and exit code 1, no `result` (measured for `--include-hook-events`) | Handled at the exit |
+| Not signed in, a usage limit, a UserPromptSubmit hook that blocks the prompt | **Not measured** before an `init`. The hook runs before `init` | By the rule above: without an `init` and with `num_turns: 0` it would come back, else it is the turn's own |
+
+Read in the 2.1.357 executable's texts, not run: a `startup_failure_reason` always means a refused start, but a resume that
+says "Failed to resume session" has none. So the chat doesn't go by that field.
+
 An interrupted turn's `result` also carries `terminal_reason: "aborted_streaming"` and an `errors` entry that is a
 diagnostic (`"[ede_diagnostic] result_type=user …"`), not a message for the user (seen while building SA-25). The chat
 treats a turn it asked to interrupt, or one whose `terminal_reason` starts with `aborted`, as stopped rather than
