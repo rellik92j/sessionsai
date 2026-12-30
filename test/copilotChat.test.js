@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
+const { cutInside, emitCut, halves } = require('./helpers/splitOutput');
 const {
   COPILOT_EXECUTABLE,
   DEFAULT_COPILOT_MODE,
@@ -324,9 +325,7 @@ function fakeSpawner() {
     };
     child.say = (...lines) => {
       const text = lines.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n') + '\n';
-      const mid = Math.floor(text.length / 2);
-      child.stdout.emit('data', Buffer.from(text.slice(0, mid)));
-      child.stdout.emit('data', Buffer.from(text.slice(mid)));
+      halves(text).forEach((chunk) => child.stdout.emit('data', chunk));
     };
     // As Node reports a process that is done: its exit, then 'close' once its pipes have closed.
     child.end = (code, signal) => {
@@ -1093,4 +1092,37 @@ test('a process per message asks nothing, so there is no card to answer', () => 
   assert.equal(chat.answer('req-1', true), false);
   assert.equal(chat.denyWithNote('req-1', 'no'), false);
   assert.equal(chat.status.awaiting, undefined);
+});
+
+// ---------- output cut inside a character (SA-750) ----------
+
+test('a reply and an error are whole when a character was cut between chunks', () => {
+  const { chat, spawns, logs } = makeChat();
+  chat.send('hello');
+  const { stdout, stderr } = spawns[0].child;
+  emitCut(stdout, JSON.stringify(userRecord('u-1')) + '\n' + JSON.stringify({ type: 'assistant.message_delta', data: { messageId: 'm', deltaContent: 'Un café 🎨' }, id: 'd' }) + '\n', '🎨');
+  assert.equal(chat.live.pieces.find((p) => p.kind === 'text').text, 'Un café 🎨');
+  // Copilot CLI prints some errors as plain text on stdout.
+  emitCut(stdout, 'Error: the folder Büro is gone\n', 'ü');
+  emitCut(stderr, 'fatal: it broke\n日本 is gone\n', '日');
+  spawns[0].child.exit(1);
+  assert.match(chat.live.pieces.find((p) => p.kind === 'notice').text, /Error: the folder Büro is gone fatal: it broke 日本 is gone/);
+  assert.ok(!logs.join('').includes('\uFFFD'), logs.join('\n'));
+});
+
+test('a line the give-up cuts inside a character is whole: the stopped turn keeps its message, and its session id is named as it came', () => {
+  const { chat, spawns, unsent, logs, clock, killHangs } = makeSlowStopChat({ sessionId: undefined });
+  chat.send('half printed');
+  killHangs();
+  chat.interrupt();
+  // An id the chat refuses and names in the log: all that shows of a late line's text.
+  const [first, second] = cutInside(`${JSON.stringify({ type: 'session.start', data: { sessionId: 'séance' }, id: 's-1' })}\n${JSON.stringify(userRecord('u-late'))}\n`, 'é');
+  spawns[0].child.stdout.emit('data', first);
+  clock.advance(KILL_WAIT_MS);
+  assert.ok(!chat.status.busy && !chat.status.running, 'given up on with half the character printed');
+  spawns[0].child.stdout.emit('data', second);
+  clock.advance(HAND_BACK_WAIT_MS);
+  spawns[0].child.exit(0);
+  assert.deepEqual(unsent, []);
+  assert.match(logs.find((l) => l.startsWith("The new session's id is not taken")) ?? '', /"séance"/);
 });

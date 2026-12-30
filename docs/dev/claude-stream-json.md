@@ -992,6 +992,16 @@ flags plus `--no-session-persistence`, throwaway folder deleted afterwards): thr
 (`"const a = 11;  \n"`) and kept a line that already ended with spaces in the file. All three files were written with
 every trailing space, and `toolUseResult.newString` had them too. So that trimming does not touch `updatedInput`.
 
+**The text sent back has to be the text that came (SA-750).** Tested on 2026-12-30 against `2.1.357` and a made-up API
+on this computer, with Writes of Japanese text, accents and emoji. Claude Code's stdout arrived in chunks of at most
+65,536 bytes, cut where they fell: in 6 to 21 places inside a character for a Write of 100 KB or more. The chat turned
+each chunk into text by itself then, so Allow sent `updatedInput` back with replacement characters, and Claude Code
+wrote them: none in a 40 KB file, 0 and 3 in two of 100 KB, 7 and 8 in two of 300 KB. Nothing repaired them, and Claude
+was told that the user had modified the content. With one decoder for each stream the files were exactly what was asked
+for. So everything that reads a child's stdout or stderr goes through `onText` (`src/childOutput.ts`), and
+`test/childOutput.test.js` refuses any other way. The one exception is the Copilot runtime's stdout, whose messages are
+counted in bytes.
+
 **What the chat does with this (SA-123):** an Edit, MultiEdit or Write card has **View diff**, a read-only diff of the
 file against it with the change, and **Edit, then allow**, the same diff with the right side editable (a copy in the
 extension's storage folder). **Allow with my edits** then allows the call with that text as `updatedInput`: `content`

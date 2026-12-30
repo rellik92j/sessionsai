@@ -4,6 +4,7 @@
 
 import * as path from 'path';
 import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS, ownDenyMessage, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, USER_DENY_MESSAGE } from './denyMessages';
+import { onText } from './childOutput';
 import type { SessionApproval } from './copilotRuntime';
 import { KEPT_MESSAGE, type EditedAnswer, type FileProposal } from './proposedEdit';
 import { hookRun, hookText, type HookRun, isSessionStart } from './loggedHooks';
@@ -4137,13 +4138,12 @@ export class ClaudeChat implements SessionChat {
     child.stdin?.on('error', (err) => this.opts.log(`stdin: ${err.message}`));
     // A process let go of (close) may still print: its lines are not read, so a late `result` ends no new turn. Not
     // checked against this.child, since Node can deliver a process's last output after its exit.
-    child.stdout?.on('data', (chunk) => {
+    onText(child.stdout, (text) => {
       if (!this.abandoned.has(child)) {
-        this.onStdout(String(chunk));
+        this.onStdout(text);
       }
     });
-    child.stderr?.on('data', (chunk) => {
-      const text = String(chunk);
+    onText(child.stderr, (text) => {
       this.opts.log(`stderr: ${text.trimEnd()}`);
       if (this.abandoned.has(child)) {
         return;

@@ -5,6 +5,8 @@ const assert = require('node:assert/strict');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const { EventEmitter } = require('events');
+const { emitCut } = require('./helpers/splitOutput');
 const {
   defaultsProbes,
   defaultsProbe,
@@ -815,6 +817,59 @@ test('The e2e stand-in variables for copilot and Reveal Log count in development
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
+    await stopStandInsAndRemove(root);
+  }
+});
+
+test("Chat here with Copilot CLI: a skill's description is whole in the `/` menu when a character was cut between chunks (SA-750)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-skill-text-'));
+  const repo = path.join(root, 'repo');
+  const copilotDir = path.join(root, 'copilot');
+  const ID = 'c0c0c0c0-1111-4222-8333-944455557501';
+  const sessionDir = path.join(copilotDir, 'session-state', ID);
+  const skills = [{ name: 'notes', description: 'Écrit une note 🎨', source: 'personal-copilot', enabled: true }];
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  // `copilot skill list --json` is a fake that prints its list in two chunks, cut inside a character.
+  cp.spawn = (exe, args, opts) => {
+    if (args?.[0] !== 'skill') return realSpawn(process.execPath, ['-e', ''], { ...opts, shell: false });
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: null, stdin: null, kill: () => true });
+    setImmediate(() => {
+      emitCut(child.stdout, JSON.stringify(skills), '🎨');
+      child.emit('close', 0, null);
+    });
+    return child;
+  };
+  try {
+    fs.mkdirSync(repo);
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.writeFileSync(path.join(sessionDir, 'workspace.yaml'), `id: ${ID}\ncwd: ${repo}\nsummary: "Skill text test"\n`);
+    const timestamp = new Date(Date.now() - 120_000).toISOString();
+    const records = [
+      { type: 'session.start', data: { sessionId: ID, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd: repo } }, id: 'e-1', timestamp },
+      { type: 'user.message', data: { content: 'Skill text test' }, id: 'e-2', timestamp },
+    ];
+    fs.writeFileSync(path.join(sessionDir, 'events.jsonl'), records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    const state = {
+      projectsDir: path.join(root, 'claude'),
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), copilotCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${ID}` });
+    await state.panels[0].onMessage({ command: 'slashCommands' });
+    const menu = () => state.panelPosts.filter((m) => m.type === 'chatCommands').at(-1)?.commands;
+    await waitFor(() => menu()?.length === 1, "the menu's list");
+    assert.equal(menu()[0].description, skills[0].description);
+    await deactivateBundle();
+  } finally {
+    cp.spawn = realSpawn;
     await stopStandInsAndRemove(root);
   }
 });

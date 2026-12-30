@@ -16,6 +16,7 @@ import { randomUUID } from 'crypto';
 import * as path from 'path';
 import { AutoOnlyState, autoOnlyHolds, toolHint } from './sessionParser';
 import { AllowScope, ChatChild, ChatMessage, ChatStatus, CopilotCard, ExecutableSpec, LiveChat, LivePiece, PermissionPiece, SessionChat, unsafeSessionIdReason } from './claudeChat';
+import { onText } from './childOutput';
 import { GROUP_KILL_GRACE_MS } from './copilotProcess';
 import { isAgentMessage, isHiddenSkillMessage, refusesModel } from './copilotCliParser';
 import {
@@ -1618,9 +1619,8 @@ export class CopilotChat implements SessionChat {
     child.stdin?.on('error', (err) => this.opts.log(`stdin: ${err.message}`));
     // A stopped process can still print after the chat stopped waiting for it, even once the next turn runs: its
     // output and exit belong to it, never to whichever turn is current.
-    child.stdout?.on('data', (chunk) => (this.child === child ? this.onStdout(String(chunk)) : this.onStaleStdout(child, String(chunk))));
-    child.stderr?.on('data', (chunk) => {
-      const s = String(chunk);
+    onText(child.stdout, (text) => (this.child === child ? this.onStdout(text) : this.onStaleStdout(child, text)));
+    onText(child.stderr, (s) => {
       this.opts.log(`stderr: ${s.trimEnd()}`);
       if (this.child === child) {
         this.keepTail(s);
@@ -2010,12 +2010,12 @@ export class CopilotChat implements SessionChat {
     };
     this.proc = proc;
     child.stdin?.on('error', (err) => this.opts.log(`runtime stdin: ${err.message}`));
+    // Bytes, not onText: Content-Length counts them, and FrameReader decodes each whole message.
     child.stdout?.on('data', (chunk) => {
       this.lastActivity = Date.now();
       rt.data(chunk);
     });
-    child.stderr?.on('data', (chunk) => {
-      const s = String(chunk);
+    onText(child.stderr, (s) => {
       this.opts.log(`runtime stderr: ${s.trimEnd()}`);
       if (this.proc === proc) {
         this.keepTail(s);

@@ -8,6 +8,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
+const { emitCut, halves } = require('./helpers/splitOutput');
 const { FrameReader, frame, outsidePath, permissionAnswer, RUNTIME_ARGS, sessionApproval, wireAnswer, writeTargets } = require('../out/copilotRuntime');
 const { CopilotChat, ABORT_WAIT_MS, KILL_WAIT_MS, RUNTIME_CLOSE_MS } = require('../out/copilotChat');
 const { TRUST_WAIT_MS } = require('../out/copilotTrust');
@@ -1685,4 +1686,20 @@ test('a chat that falls back to a process per message goes from Ask me to Read o
   assert.equal(notes(), 2, 'picking it says why it did not take, once');
   chat.setMode('edits');
   assert.equal(chat.mode, 'edits');
+});
+
+test("the runtime's messages and stderr are whole when a character was cut between chunks (SA-750)", async () => {
+  const child = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {} });
+  const { chat, calls } = makeChat(child);
+  chat.send('one');
+  await settle();
+  child.event({ type: 'user.message', id: 'rec-u', data: { content: 'one' } });
+  const said = { jsonrpc: '2.0', method: 'session.event', params: { sessionId: 'sess-1', event: { type: 'assistant.message_delta', id: 'd', data: { messageId: 'm', deltaContent: 'Un café 🎨' } } } };
+  emitCut(child.stdout, frame(said), '🎨');
+  assert.equal(chat.live.pieces.find((p) => p.kind === 'text').text, 'Un café 🎨');
+  emitCut(child.stderr, 'fatal: it broke\n日本 is gone\n', '日');
+  child.emit('exit', 1, null);
+  await settle();
+  assert.match(chat.live.pieces.find((p) => p.kind === 'notice').text, /exited with code 1\. fatal: it broke 日本 is gone$/);
+  assert.ok(!calls.log.join('').includes('\uFFFD'), calls.log.join('\n'));
 });
