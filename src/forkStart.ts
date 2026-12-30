@@ -232,7 +232,7 @@ export function readOriginal(text: string, point?: ForkPoint): OriginalState {
       continue;
     }
     if (point && !passed) {
-      passed = r.uuid === point.before && !!point.at && r.parentUuid === point.at;
+      passed = r.uuid === point.before && r.parentUuid === point.at;
     }
     if (passed && r.subtype === 'compact_boundary' && !cut?.has(r.uuid)) {
       compacted = compacted === 'kept' || compactionKept(r).has(point!.at) ? 'kept' : 'full';

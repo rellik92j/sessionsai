@@ -775,6 +775,200 @@ test('Fork Session: what is picked in the original\'s own tab goes along', async
   );
 });
 
+// Fork from here (SA-739): a fork from just before one of the messages, which goes in the fork's box.
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const image = (media_type, data = PNG) => ({ type: 'image', source: { type: 'base64', media_type, data } });
+const LOOK = [{ type: 'text', text: 'Look at this' }, image('image/png')];
+const THREE = [...FIRST, user('p2', 'a1', LOOK), said('a2', 'p2', 'A picture.'), user('p3', 'a2', 'Then ship it', { permissionMode: 'acceptEdits' }), said('a3', 'p3', 'Shipped.')];
+/** The original's own tab, with the button on the message 'uuid' pressed. Returns the tabs that are open then. */
+const forkHere = async ({ state }, uuid, times = 1) => {
+  await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ORIGINAL}` });
+  const own = state.panels.find((p) => isTab(p, ORIGINAL));
+  await Promise.all(Array.from({ length: times }, () => own.onMessage({ command: 'forkFromHere', uuid })));
+  return [own, ...state.panels.filter((p) => p !== own)];
+};
+/** The messages whose Fork button is there, and those where it is greyed out. */
+const forkButtons = (panel) => {
+  const all = [...panel.webview.html.matchAll(/<button type="button" class="msg-fork" data-fork="([^"]+)"( aria-disabled="true")?/g)];
+  return [all.filter((m) => !m[2]).map((m) => m[1]), all.filter((m) => m[2]).map((m) => m[1])];
+};
+const given = (posted) => posted('chatRestore').map((m) => JSON.stringify(m));
+const plain = (html) => html.replace(/&(amp;)?#39;/g, "'");
+
+test('Fork from here: a tab with the conversation before the message and the message in its box, which the first send makes a session of its own', async () => {
+  await withOriginal(THREE, async (kit) => {
+    const { state, file, starts, logs, posted, send, takes, notice } = kit;
+    const before = fs.readFileSync(file);
+    const [own, panel, ...more] = await forkHere(kit, 'p2', 3);
+    assert.ok(panel && !more.length, 'one tab, however often it was pressed');
+    assert.deepEqual(forkButtons(own), [['p2', 'p3'], []], 'none on the first message');
+    assert.match(own.webview.html, /&quot;forkOffered&quot;:true/);
+    const page = plain(panel.webview.html);
+    for (const part of ['Here is the plan.', 'Not started', 'up to the message you picked', 'Files stay as they are now, not as they were at that message']) {
+      assert.ok(page.includes(part), part);
+    }
+    assert.doesNotMatch(page, /Look at this|A picture\.|Then ship it|Shipped\./);
+    assert.match(page, /&quot;forkOffered&quot;:false/);
+    // The message is given once, when there is a page to take it.
+    assert.deepEqual(given(posted), []);
+    await panel.onMessage({ command: 'pageLoaded' });
+    assert.equal(given(posted).length, 1);
+    assert.match(given(posted)[0], /Look at this/);
+    assert.ok(given(posted)[0].includes(PNG), 'with its image');
+    await panel.onMessage({ command: 'refresh' });
+    await panel.onMessage({ command: 'pageLoaded' });
+    assert.equal(given(posted).length, 1, 'not over what is typed since');
+    // In a fork that has not started there is nothing to fork.
+    await panel.onMessage({ command: 'forkFromHere', uuid: 'p2' });
+    assert.deepEqual([state.panels.length, starts.length, logs()], [2, 0, [`${ORIGINAL}.jsonl`]], 'nothing runs, and nothing is written');
+
+    await send(panel, 'Look at that instead');
+    await waitFor(() => starts.length === 1, 'the fork to start');
+    const id = flagOf(starts[0], '--session-id');
+    assert.ok(starts[0].includes('--fork-session'));
+    assert.deepEqual(['--resume', '--resume-session-at', '--name', '--permission-mode'].map((n) => flagOf(starts[0], n)), [ORIGINAL, 'a1', 'Fork: Plan the release', 'acceptEdits']);
+    await waitFor(() => !notice().includes(NOT_STARTED), 'the notice to go');
+    await takes(panel, id);
+    await waitFor(() => posted('chatState').at(-1)?.busy === false, 'the turn to end');
+    const log = fs.readFileSync(path.join(state.projectsDir, fs.readdirSync(state.projectsDir).find((d) => fs.existsSync(path.join(state.projectsDir, d, `${id}.jsonl`))), `${id}.jsonl`), 'utf8');
+    assert.ok(log.includes('Here is the plan.') && log.includes('Look at that instead'));
+    assert.doesNotMatch(log, /Look at this|Then ship it/);
+    assert.ok(fs.readFileSync(file).equals(before), "the original's log is as it was");
+    assert.equal(posted('chatState').at(-1).forkOffered, true, 'the fork can be forked');
+    // Another start goes on in the fork.
+    await panel.onMessage({ command: 'chatEnd' });
+    await waitFor(() => posted('chatState').at(-1)?.running === false, 'the chat to end');
+    await send(panel, 'And again');
+    await waitFor(() => starts.length === 2, 'the second process');
+    assert.equal(flagOf(starts[1], '--resume'), id);
+    assert.ok(!starts[1].some((a) => ['--fork-session', '--resume-session-at'].includes(a)));
+    assert.deepEqual(state.warnings, []);
+  });
+});
+
+test('Fork from here: with the message rewound away nothing starts, however often it is sent, and never a fork of the whole session', async () => {
+  await withOriginal(THREE, async (kit) => {
+    const { state, starts, logs, write, posted, reload, send, notice } = kit;
+    const [own, panel] = await forkHere(kit, 'p3');
+    await panel.onMessage({ command: 'pageLoaded' });
+    write({ type: 'last-prompt', rewound: true, cutUuid: 'p2', leafUuid: 'a1' }, user('p4', 'a1', 'Another way'), said('a4', 'p4', 'Gone another way.'));
+    await reload();
+    for (let i = 1; i <= 2; i++) {
+      await send(panel, 'Ship it later');
+      await waitFor(() => posted('chatRestore').length === 1 + i, 'the message to come back');
+      assert.match(given(posted).at(-1), /Ship it later/);
+      await waitFor(() => /the message you picked is no longer in the original's conversation/.test(plain(notice())), 'the reason');
+    }
+    await panel.onMessage({ command: 'refresh' });
+    await waitFor(() => /the message you picked is no longer in the original's conversation/.test(plain(panel.webview.html)), 'the page to be drawn again');
+    assert.doesNotMatch(panel.webview.html, /Then ship it|Shipped\.|Gone another way/, 'still only what was before it');
+    assert.deepEqual([starts.length, logs()], [0, [`${ORIGINAL}.jsonl`]]);
+    // The original's page may still show the message for a moment.
+    await own.onMessage({ command: 'forkFromHere', uuid: 'p3' });
+    assert.match(state.infos.at(-1), /the message you picked is no longer/);
+    assert.equal(state.panels.length, 2);
+  });
+});
+
+/** Claude Code's answer to a point it does not find: no 'init', and an exit. */
+const REFUSES = `const errors = ['No message found with message.uuid of: ' + process.argv[process.argv.indexOf('--resume-session-at') + 1]];
+process.stdout.write(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0, errors }) + '\\n', () => process.exit(1));
+`;
+
+test('Fork from here: a point that Claude Code refuses brings the message back with the reason, and the next try names the point again', async () => {
+  await withOriginal(
+    THREE,
+    async (kit) => {
+      const { starts, logs, posted, reload, notice } = kit;
+      const [, panel] = await forkHere(kit, 'p2');
+      await panel.onMessage({ command: 'pageLoaded' });
+      for (let i = 1; i <= 2; i++) {
+        await panel.onMessage({ command: 'chatSend', text: 'Look again', images: [{ mediaType: 'image/png', data: PNG }] });
+        await waitFor(() => posted('chatRestore').length === 1 + i, 'the message to come back');
+        assert.match(given(posted).at(-1), /Look again/);
+        assert.ok(given(posted).at(-1).includes(PNG));
+        await waitFor(() => /no longer has the point to fork at\. Your message is back in the box/.test(plain(notice())), 'the reason');
+        await reload();
+      }
+      assert.deepEqual(starts.map((args) => [args.includes('--fork-session'), flagOf(args, '--resume-session-at')]), [[true, 'a1'], [true, 'a1']]);
+      assert.deepEqual(logs(), [`${ORIGINAL}.jsonl`]);
+    },
+    { as: [REFUSES, REFUSES] },
+  );
+});
+
+test("Fork from here: the fork's mode is the original's newest, also after a first process that failed; and the point stays", async () => {
+  const plan = user('q1', 'a2', 'Plan the next one', { permissionMode: 'plan' });
+  await withOriginal(
+    [...EDITS, user('p2', 'a1', 'And the notes', { permissionMode: 'acceptEdits' }), said('a2', 'p2', 'Noted.')],
+    async (kit) => {
+      const { starts, write, posted, reload, send, go } = kit;
+      const [, panel] = await forkHere(kit, 'p2');
+      assert.equal(pageMode(panel), 'acceptEdits');
+      await send(panel, 'First try');
+      await waitFor(() => starts.length === 1, 'the first process');
+      write(plan, said('b1', 'q1', 'Here is the next plan.'));
+      await reload();
+      go();
+      await waitFor(() => posted('chatRestore').length, 'the message to come back');
+      await reload();
+      const drawn = panel.webview.html;
+      await panel.onMessage({ command: 'refresh' });
+      await waitFor(() => panel.webview.html !== drawn, 'the page to be drawn again');
+      assert.ok(panel.webview.html.includes('Done.') && !/And the notes|Here is the next plan/.test(panel.webview.html), 'still only what was before the message');
+      await send(panel, 'Second try');
+      await waitFor(() => starts.length === 2, 'the second process');
+      assert.deepEqual(modes(starts), ['acceptEdits', 'plan']);
+      assert.deepEqual(starts.map((args) => flagOf(args, '--resume-session-at')), ['a1', 'a1']);
+    },
+    { as: [FAILS] },
+  );
+  await withOriginal([...EDITS, user('p2', 'a1', 'And the notes', { permissionMode: 'acceptEdits' }), said('a2', 'p2', 'Noted.')], async (kit) => {
+    const { starts, write, reload, send } = kit;
+    const [, panel] = await forkHere(kit, 'p2');
+    write(plan, said('b1', 'q1', 'Here is the next plan.'));
+    await reload();
+    await send(panel, 'In the fork');
+    await waitFor(() => starts.length === 1, 'the fork to start');
+    assert.deepEqual([modes(starts), flagOf(starts[0], '--resume-session-at')], [['plan'], 'a1']);
+  });
+});
+
+test('Fork from here: in a running turn, with an image that cannot be put back, and around a compaction', async () => {
+  const result = { ...user('r2', 'c2', [{ type: 'tool_result', tool_use_id: 't-c2', content: 'ok' }]) };
+  const also = { type: 'attachment', uuid: 'q1', parentUuid: 'r2', timestamp: at(3), attachment: { type: 'queued_command', prompt: 'Also the notes', commandMode: 'prompt', origin: { kind: 'human' }, source_uuid: 's1' } };
+  const running = [...FIRST, user('p2', 'a1', [{ type: 'text', text: 'Do step one' }, image('image/tiff')]), calls('c2', 'p2'), result, also];
+  await withOriginal(running, async (kit) => {
+    const { state, starts, posted, send } = kit;
+    const [own, half] = await forkHere(kit, 's1');
+    assert.deepEqual(forkButtons(own), [['p2', 's1'], []]);
+    const page = plain(half.webview.html);
+    assert.ok(page.includes('Do step one') && page.includes('The turn before that message had not finished, so the fork has it only up to there.'));
+    assert.ok(!page.includes('Also the notes'));
+    await half.onMessage({ command: 'pageLoaded' });
+    assert.match(given(posted)[0], /Also the notes/);
+    await send(half, 'The notes first');
+    await waitFor(() => starts.length === 1, 'the fork to start');
+    assert.equal(flagOf(starts[0], '--resume-session-at'), 'r2');
+    const [, , whole] = await forkHere(kit, 'p2');
+    assert.match(plain(whole.webview.html), /1 of its images could not be put back\./);
+    assert.doesNotMatch(plain(whole.webview.html), /had not finished/);
+    assert.deepEqual(state.warnings, []);
+  });
+  const boundary = { type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted', uuid: 'b1', parentUuid: null, logicalParentUuid: 'q1', timestamp: at(4), compactMetadata: { trigger: 'auto', preTokens: 9, preservedMessages: { anchorUuid: 'u1', uuids: ['r2', 'q1'], allUuids: ['r2', 'q1'] } } };
+  const summary = user('u1', 'b1', 'What was said before.', { isCompactSummary: true, isVisibleInTranscriptOnly: true });
+  await withOriginal([...running, boundary, summary, said('a2', 'u1', 'Both done.')], async (kit) => {
+    const { state } = kit;
+    const [own, ...none] = await forkHere(kit, 's1');
+    assert.deepEqual(forkButtons(own), [['p2'], ['s1']]);
+    assert.match(own.webview.html, /data-fork="s1" aria-disabled="true" title="Fork from here: not at this message\. Claude Code compacted the conversation right after/);
+    assert.deepEqual(none, []);
+    assert.match(state.infos.at(-1), /would only get a summary/);
+    const [, panel] = await forkHere(kit, 'p2');
+    assert.match(plain(panel.webview.html), /the full conversation from before the original was compacted, not the summary/);
+  });
+});
+
 test('Fork Session is in the card menu and in the transcript’s ⌄, for Claude Code sessions only', async () => {
   const menus = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).contributes.menus;
   assert.match(menus['webview/context'].find((m) => m.command === 'claudeSessions.forkSession').when, /webviewSection == 'session' && sessionSource == 'claude'/);
