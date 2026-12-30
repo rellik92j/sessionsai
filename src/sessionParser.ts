@@ -145,6 +145,12 @@ export type TranscriptPart =
       /** The input's short string fields (paths, commands, skill names…), for the insights sidebar. */
       args?: Record<string, string>;
       /**
+       * The files a Copilot CLI call changes when its arguments have no path of their own: those an `apply_patch` patch
+       * names and, once it succeeded, those its result lists. Absolute where the log says the session's folder. Read it
+       * through changedFilesOf (tools.ts).
+       */
+      files?: string[];
+      /**
        * A `skill` call whose log names the skill differently from `args.skill`: the name the `skill:` search filter
        * counts it under (a Copilot CLI plugin skill as `<plugin>:<skill>`, from its `skill.invoked` record). The
        * details panel lists the skill under this name; `args`, `hint` and `input` stay as logged.

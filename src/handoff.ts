@@ -4,6 +4,7 @@
 import * as os from 'os';
 import * as path from 'path';
 import { isInside } from './format';
+import { Todo, TodoTracker, todoTracker } from './insights';
 import {
   classifyUserContent,
   commandSkillName,
@@ -14,11 +15,15 @@ import {
   records,
   rewoundRecords,
   SessionInfo,
+  shortArgs,
   TranscriptEntry,
+  TranscriptPart,
   TurnOwners,
 } from './sessionParser';
 import { SessionSource, SOURCES, sourceOf } from './sources';
-import { SkillCalls } from './tools';
+import { changedFilesOf, fileAccess, fileKey, filePathOf, skillCallLoaded, SkillCalls } from './tools';
+
+type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
 export interface HandoffFacts {
   lastPrompt?: string;
@@ -27,14 +32,14 @@ export interface HandoffFacts {
   lastReply?: string;
   /** True when lastReply is the whole last turn (its final message was too short to stand alone), so keep its end. */
   replyIsWholeTurn?: boolean;
-  /** Files changed with Claude's edit tools, oldest first. Edits made through shell commands are not seen. */
+  /** Files changed with edit tools, oldest first. Edits made through shell commands are not seen. */
   modified: string[];
   /** Files read but not modified, oldest first. */
   read: string[];
-  /** Unfinished items from the latest TodoWrite, if the session used one. */
+  /** Unfinished items of the session's to-do list, as Session details reads it (TodoTracker), if it kept one. */
   todos: { content: string; status: string }[];
   /**
-   * Skills Claude loaded with the Skill tool (a call with an error result, or none yet, is left out) or the user typed
+   * Skills loaded with the skill tool (a call with an error result, or none yet, is left out) or the user typed
    * as /name (plugin skills as "plugin:skill"), in first-use order.
    */
   skills: string[];
@@ -184,6 +189,13 @@ function contentText(content: unknown): string {
   return typeof first?.text === 'string' ? first.text : '';
 }
 
+/** The to-dos that aren't done, with Claude Code's and Copilot CLI's word for one in progress. */
+function unfinished(todos: readonly Todo[]): HandoffFacts['todos'] {
+  return todos.filter((t) => t.status !== 'done').map((t) => ({ content: t.text, status: t.status === 'active' ? 'in_progress' : t.status }));
+}
+
+const TODO_CALLS = new Set(['TodoWrite', 'TaskCreate', 'TaskUpdate']);
+
 /** What a turn holds that the handoff may quote. */
 interface HandoffTurn {
   /** The prompt that started it (none when that only repeats a queued one), then those typed while it ran. */
@@ -191,6 +203,11 @@ interface HandoffTurn {
   /** What Claude said since the last of them, and the part of it after the last tool call. */
   text: string[];
   final: string[];
+}
+
+/** All the text of a raw tool result. */
+function resultText(content: unknown): string {
+  return typeof content === 'string' ? content : Array.isArray(content) ? content.map((c: unknown) => contentText([c])).join('\n') : '';
 }
 
 /** Collects what the handoff needs from a session log (main thread only, like the transcript). */
@@ -227,6 +244,8 @@ export function collectHandoffFacts(text: string): HandoffFacts {
   const publishes = new Set<string>();
   // Skill tool calls, listed once their result comes back without an error.
   const skillCalls = new SkillCalls();
+  // Calls that write the to-do list, read at the end: a TaskCreate's number comes with its result.
+  const todoCalls = new Map<string, ToolPart>();
   // Turns a rewind took out of the conversation, which Claude no longer knows (as in the transcript).
   const cut = rewoundRecords(text);
   for (const r of records(text)) {
@@ -276,9 +295,15 @@ export function collectHandoffFacts(text: string): HandoffFacts {
           // Only a handoff skill that loaded makes this a handoff turn, by the same rule as the list above.
           handoff.skill(skill);
         }
-        if (p?.type === 'tool_result' && publishes.delete(p.tool_use_id)) {
-          const out = typeof p.content === 'string' ? p.content : Array.isArray(p.content) ? p.content.map((c: unknown) => contentText([c])).join('\n') : '';
-          handoff.url(firstUrl(out));
+        if (p?.type !== 'tool_result') {
+          continue;
+        }
+        const todoCall = todoCalls.get(p.tool_use_id);
+        if (todoCall) {
+          todoCall.result = { text: resultText(p.content), isError: !!p.is_error };
+        }
+        if (publishes.delete(p.tool_use_id)) {
+          handoff.url(firstUrl(resultText(p.content)));
         }
       }
       continue;
@@ -323,14 +348,25 @@ export function collectHandoffFacts(text: string): HandoffFacts {
             touch(read, file);
           }
         }
-        if (p.name === 'TodoWrite' && Array.isArray(p.input?.todos)) {
-          facts.todos = p.input.todos
-            .filter((t: any) => t && typeof t.content === 'string' && t.status !== 'completed')
-            .map((t: any) => ({ content: t.content, status: String(t.status ?? 'pending') }));
+        if (TODO_CALLS.has(p.name)) {
+          const id = typeof p.id === 'string' ? p.id : undefined;
+          const args = { ...shortArgs(p.input) };
+          if (Array.isArray(p.input?.todos)) {
+            // shortArgs leaves out a very long list.
+            args.todos = JSON.stringify(p.input.todos);
+          }
+          todoCalls.set(id ?? `no id ${todoCalls.size}`, { kind: 'tool_use', id, name: p.name, input: '', args });
         }
       }
     }
   }
+  const todos = new TodoTracker();
+  for (const call of todoCalls.values()) {
+    if (!call.result?.isError) {
+      todos.add(call);
+    }
+  }
+  facts.todos = unfinished(todos.todos);
   const prompts = all.flatMap((t) => t.prompts);
   facts.lastPrompt = prompts[prompts.length - 1];
   facts.previousPrompt = prompts[prompts.length - 2];
@@ -355,20 +391,15 @@ export function collectHandoffFacts(text: string): HandoffFacts {
 const MODIFY_TOOL = /edit|write|create|replace|patch|insert/i;
 const SHELL_TOOL = /bash|powershell|shell|terminal|run_?in/i;
 const READ_TOOL = /read|view/i;
-/** Keys a tool's input names its file by. */
-const FILE_KEYS = ['file_path', 'filePath', 'path', 'notebook_path', 'filename', 'file'];
 
-/** The file a tool call worked on: from its input, or failing that its description ("Read c:/repo/a.ts"). */
-function toolFile(input: string, hint: string | undefined): string | undefined {
-  try {
-    const parsed = JSON.parse(input);
-    for (const key of FILE_KEYS) {
-      if (typeof parsed?.[key] === 'string' && parsed[key]) {
-        return parsed[key];
-      }
-    }
-  } catch {
-    // Not JSON.
+/**
+ * The file a tool call worked on: from its arguments, or failing that its description ("Read c:/repo/a.ts"). Not from
+ * `input`, which is cut at 4,000 characters and then no longer parses.
+ */
+function toolFile({ args, hint }: ToolPart): string | undefined {
+  const named = filePathOf(args) ?? (args?.filename || args?.file);
+  if (named) {
+    return named;
   }
   const m = hint && /^(?:Read|Reading|Edited|Editing|Created|Creating|Viewed|Viewing)\s+(\S+?)[,.]?(?:\s|$)/.exec(hint);
   return m && (path.isAbsolute(m[1]) || /^[A-Za-z]:[\\/]/.test(m[1])) ? path.normalize(m[1]) : undefined;
@@ -376,14 +407,18 @@ function toolFile(input: string, hint: string | undefined): string | undefined {
 
 /**
  * The same facts from a parsed transcript, for tools whose logs collectHandoffFacts doesn't read (GitHub Copilot CLI,
- * VS Code Chat). Files come from the tool calls, relative ones resolved against `cwd`; skills and to-dos aren't
- * recorded the same way, so they stay empty.
+ * VS Code Chat). Files come from the tool calls, relative ones resolved against `cwd`. `dbTodos`: the to-do list
+ * Copilot CLI keeps in its own database (readCopilotTodos). When there is one, even an empty one, it is the list, and
+ * one in the log is older.
  */
-export function collectTranscriptFacts(entries: TranscriptEntry[], cwd?: string): HandoffFacts {
+export function collectTranscriptFacts(entries: TranscriptEntry[], cwd?: string, dbTodos?: readonly Todo[]): HandoffFacts {
   const facts: HandoffFacts = { modified: [], read: [], todos: [], skills: [], mcpServers: [] };
+  facts.todos = unfinished(dbTodos ?? todoTracker(entries).todos);
+  const skills = new Set<string>();
   const mcpServers = new Set<string>();
   const modified = new Set<string>();
   const read = new Set<string>();
+  const inFolder = (file: string) => (cwd && !path.isAbsolute(file) && !/^[A-Za-z]:[\\/]/.test(file) ? path.join(cwd, file) : file);
   const touch = (set: Set<string>, file: string) => {
     set.delete(file);
     set.add(file);
@@ -401,6 +436,10 @@ export function collectTranscriptFacts(entries: TranscriptEntry[], cwd?: string)
         turn = [];
         final = [];
       }
+      if (e.typedSkill) {
+        skills.add(e.typedSkill);
+        handoff.skill(e.typedSkill);
+      }
       continue;
     }
     if (e.role !== 'assistant') {
@@ -416,14 +455,28 @@ export function collectTranscriptFacts(entries: TranscriptEntry[], cwd?: string)
         if (server) {
           mcpServers.add(`mcp__${server}`);
         }
-        const named = toolFile(p.input, p.hint);
-        const file = named && cwd && !path.isAbsolute(named) ? path.join(cwd, named) : named;
-        if (file && MODIFY_TOOL.test(p.name)) {
-          touch(modified, file);
-          handoff.file(file);
-        } else if (file && READ_TOOL.test(p.name)) {
-          touch(read, file);
-        } else if (SHELL_TOOL.test(p.name)) {
+        if (skillCallLoaded(p)) {
+          const skill = p.skillName ?? p.args!.skill;
+          skills.add(skill);
+          handoff.skill(skill);
+        }
+        const access = fileAccess(p.name, p.args);
+        const named = toolFile(p);
+        // The files Session details counts. A tool that rule doesn't know goes by its name, and one that names its file
+        // only in its description by that (SA-768 has what is still wrong there).
+        let changes = changedFilesOf(p);
+        if (!changes.length && named && (access ? access !== 'read' && !p.result?.isError : MODIFY_TOOL.test(p.name))) {
+          changes = [named];
+        }
+        if (changes.length) {
+          for (const file of changes.map(inFolder)) {
+            touch(modified, file);
+            handoff.file(file);
+          }
+        } else if (named && (access === 'read' || (!access && READ_TOOL.test(p.name)))) {
+          touch(read, inFolder(named));
+        }
+        if (SHELL_TOOL.test(p.name)) {
           shellWrites(shellCommand(p.input) ?? '', cwd).forEach((f) => handoff.file(f));
         }
         if (handoff.active && p.result && !p.result.isError && isPublishTool(p.name, undefined)) {
@@ -440,9 +493,11 @@ export function collectTranscriptFacts(entries: TranscriptEntry[], cwd?: string)
     facts.lastReply = turnText;
     facts.replyIsWholeTurn = true;
   }
+  facts.skills = [...skills];
   facts.mcpServers = [...mcpServers];
   facts.modified = [...modified];
-  facts.read = [...read].filter((f) => !modified.has(f));
+  const changedKeys = new Set([...modified].map(fileKey));
+  facts.read = [...read].filter((f) => !changedKeys.has(fileKey(f)));
   facts.handoffNotes = handoff.list;
   return facts;
 }

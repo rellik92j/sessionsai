@@ -75,6 +75,30 @@ export function patchFiles(patch: string): string[] {
   return files;
 }
 
+/** A file's path to compare by: either slash, and any letter case on a Windows drive. */
+export const fileKey = (file: string) => {
+  const f = file.replace(/\\/g, '/');
+  return /^[A-Za-z]:/.test(f) ? f.toLowerCase() : f;
+};
+
+/**
+ * The files one tool call changed: the rule Session details and the handoff share. None for a call that failed or was
+ * declined. One with no result yet counts, as in the `file:` filter. `part.files` is what the parser found where the
+ * arguments name no file of their own (a Copilot CLI `apply_patch`); otherwise it is the file they name, for a tool
+ * that writes or edits.
+ */
+export function changedFilesOf(part: { name: string; args?: Record<string, string>; files?: string[]; result?: { isError?: boolean } }): string[] {
+  if (part.result?.isError) {
+    return [];
+  }
+  if (part.files) {
+    return part.files;
+  }
+  const access = fileAccess(part.name, part.args);
+  const file = access && access !== 'read' ? filePathOf(part.args) : undefined;
+  return file ? [file] : [];
+}
+
 // When a skill tool call counts as used: it has an id, its result came back, and that result is not an error. A call
 // for an unknown skill, one a hook or the user refused, and one still running are left out, and so is a call that
 // names no skill. One helper per shape the call is read in.
