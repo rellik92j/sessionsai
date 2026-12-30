@@ -4,6 +4,7 @@
 // each session's cost from here. A session's own figures (its card, its transcript) still include what it inherited.
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
+import { forkedFromId } from './forks';
 import { SessionInfo } from './sessionParser';
 import { sessionKey } from './sources';
 import { CostByTime, RequestCost, addCost } from './usage';
@@ -11,9 +12,10 @@ import { CostByTime, RequestCost, addCost } from './usage';
 /** How many sessions it was forked through, as far as the logs say: 0 for one that is no fork. */
 function forkDepth(s: SessionInfo, byId: ReadonlyMap<string, SessionInfo>): number {
   const seen = new Set<string>([s.id]);
+  const original = (of: SessionInfo | undefined) => of && forkedFromId(of, (id) => byId.get(id));
   let depth = 0;
   // An original whose log is gone still counts as a step: what was forked from it is a fork.
-  for (let from = s.forkedFrom; from !== undefined && !seen.has(from); from = byId.get(from)?.forkedFrom) {
+  for (let from = original(s); from !== undefined && !seen.has(from); from = original(byId.get(from))) {
     seen.add(from);
     depth++;
   }
@@ -28,7 +30,8 @@ function forkDepth(s: SessionInfo, byId: ReadonlyMap<string, SessionInfo>): numb
 function originalFirst(sessions: readonly SessionInfo[], among: readonly SessionInfo[]): SessionInfo[] {
   const byId = new Map<string, SessionInfo>();
   for (const s of sessions) {
-    if (byId.get(s.id)?.forkedFrom === undefined) {
+    const known = byId.get(s.id);
+    if (known?.forkedFrom === undefined && !known?.clearedFrom) {
       byId.set(s.id, s);
     }
   }

@@ -115,8 +115,17 @@ export interface SessionInfo {
   usage?: UsageSummary;
   /** The requests in `usage`'s daily figures, so one that another session's log repeats is counted once (repeatedRequests.ts). */
   requestCosts?: RequestCost[];
-  /** Claude Code only: the id of the session this one was forked from, when its log says so. */
+  /**
+   * Claude Code only: the id of the session this one was forked from, when its own log settles that. Not set when it
+   * has `clearedFrom`, which needs other logs as well: `forkedFromId` (forks.ts) gives the answer for both.
+   */
   forkedFrom?: string;
+  /**
+   * Claude Code only: its `derived-from` record opens with a `/clear` of the session `id`, before any fork. `forks` are
+   * those the record names after it, in its order. Either that `/clear` started this session, and `forks` are what `id`
+   * itself came from; or this is a fork of a session started so, and the last of `forks` is its original.
+   */
+  clearedFrom?: { id: string; forks: string[] };
   /** When its log file was made, ms since epoch, where the file system keeps that. */
   fileCreated?: number;
   /** Files its tools wrote or edited, for the `file:` search filter (Claude Code and Copilot CLI). */
@@ -1117,15 +1126,27 @@ export function parseSession(
         }
         continue;
       case 'derived-from':
-        // A fork's own record. Those it copied from the original still carry the original's id.
+        // A session's own record. Those a fork copied from the original still carry the original's id.
         // What the original was derived from comes first in the list, so of several forks the last is this one's. A
         // later record says it all again, so the last to name a fork counts (docs/dev/rewind-and-checkpoints.md).
+        // A `/clear` puts its own entry first instead, before what the cleared session came from (claude-fork.md there).
         if (r.sessionId === id && Array.isArray(r.sessions)) {
+          const forks: string[] = [];
+          let cleared: string | undefined;
           for (const s of r.sessions) {
-            const from = s?.via === 'fork' ? str(s.id) : undefined;
-            if (from && from !== id) {
-              info.forkedFrom = from;
+            const from = str(s?.id);
+            if (!from || from === id) {
+              continue;
             }
+            if (s.via === 'fork') {
+              forks.push(from);
+            } else if (s.via === 'clear' && !forks.length) {
+              cleared ??= from;
+            }
+          }
+          if (forks.length || (cleared && info.forkedFrom === undefined && !info.clearedFrom?.forks.length)) {
+            info.forkedFrom = cleared ? undefined : forks.at(-1);
+            info.clearedFrom = cleared ? { id: cleared, forks } : undefined;
           }
         }
         continue;

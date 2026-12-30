@@ -34,9 +34,10 @@ const reply = (r, sessionId, more = {}) => ({
   ...more,
 });
 
-/** The records of a session's log; `forkOf` adds the record a fork writes. For a fork of a fork it is a list, oldest first. */
-function log(id, reqs, { cwd = '/north', forkOf } = {}) {
+/** The records of a session's log; `forkOf` adds the record a fork writes. For a fork of a fork it is a list, oldest first. `list`: the whole record, as `via:id`. */
+function log(id, reqs, { cwd = '/north', forkOf, list } = {}) {
   return [
+    ...(list?.length ? [{ type: 'derived-from', v: 1, sessionId: id, sessions: list.map((e) => e.split(':')).map(([via, from]) => ({ type: 'claude_code_session', id: from, via })) }] : []),
     ...(forkOf ? [{ type: 'derived-from', v: 1, sessionId: id, sessions: [{ type: 'claude_code_session', id: 'the-shell', via: 'subprocess' }, ...[forkOf].flat().map((from) => ({ type: 'claude_code_session', id: from, via: 'fork' }))] }] : []),
     { type: 'user', uuid: 'u-prompt', sessionId: id, cwd, message: { content: 'Do the work' }, timestamp: new Date(reqs[0].at).toISOString() },
     ...reqs.map((r) => reply(r, id)),
@@ -119,6 +120,31 @@ test('a fork of a fork: each request belongs to the session that made it', () =>
   // The original deleted: the earlier fork takes its place. Nothing is lost.
   assert.deepEqual(overview([second, third]).listed, { bbb: 12, aaa: 4 });
   assert.deepEqual(overview([third]).listed, { aaa: 16 });
+});
+
+test('sessions made with /clear and forks of them: each request counts once, whichever logs are gone', () => {
+  // Which requests each log holds, oldest first, and its `derived-from` list (docs/dev/claude-fork.md section 6).
+  const [a, b, e, y, z, f, g] = ['a1', 'b1', 'e1', 'y1', 'z1', 'f1', 'g1'].map((id, i) => requests(20 - i, [id]));
+  const trees = {
+    'a cleared fork, forked': { A: [a, []], B: [[...a, ...b], ['fork:A']], Z: [z, ['clear:B', 'fork:A']], F: [[...z, ...f], ['clear:B', 'fork:A', 'fork:Z']] },
+    'cleared twice': { A: [a, []], B: [[...a, ...b], ['fork:A']], Y: [y, ['clear:B', 'fork:A']], Z: [z, ['clear:Y', 'clear:B', 'fork:A']] },
+    'a cleared fork of a fork': { A: [a, []], B: [[...a, ...b], ['fork:A']], E: [[...a, ...b, ...e], ['fork:A', 'fork:B']], Z: [z, ['clear:E', 'fork:A', 'fork:B']] },
+    'a cleared compacted fork': { A: [a, []], B: [[...a, ...b], ['fork:A', 'compact:B']], Z: [z, ['clear:B', 'fork:A', 'compact:B']] },
+    'cleared in the process that made the fork': { A: [a, []], B: [[...a, ...b], ['fork:A']], Z: [z, ['clear:B']] },
+    // The keys run backwards, so a tie would give the shared requests to the wrong one.
+    'a cleared session, forked twice over': { Z: [z, ['clear:A']], F: [[...z, ...f], ['clear:A', 'fork:Z']], C: [[...z, ...f, ...g], ['clear:A', 'fork:Z', 'fork:F']] },
+  };
+  for (const [name, tree] of Object.entries(trees)) {
+    const all = Object.entries(tree).map(([id, [reqs, list]]) => session(id, reqs, { list }));
+    for (let here = 1; here < 1 << all.length; here++) {
+      const some = all.filter((_, i) => here & (1 << i));
+      const each = new Set(some.flatMap((s) => tree[s.id][0].map((r) => r.id)));
+      near(overview(some).totals.cost, 4 * each.size, `${name}: ${some.map((s) => s.id)}`);
+    }
+    assert.deepEqual(overview(all).listed, Object.fromEntries(all.map((s) => [s.id, 4])), `${name}: each has its own`);
+  }
+  const [cleared, , last] = Object.entries(trees['a cleared session, forked twice over']).map(([id, [reqs, list]]) => session(id, reqs, { list }));
+  assert.deepEqual(overview([cleared, last]).listed, { Z: 4, C: 8 }, 'the one between deleted');
 });
 
 test('two forks of one deleted original share what they copied once', () => {

@@ -30,7 +30,7 @@ The driver is [`scripts/trial-claude-fork.mjs`](../../scripts/trial-claude-fork.
 - Rewind works in a fork, files included. But it restores the shared files, so **it can undo what the original did**.
 - Not copied: subagent logs, running work and the plan file. `/loop` schedules and `/goal` stay with the original while
   it is open, but **both sessions can end up running them** later.
-- `/clear` in a resumed fork leaves a record that our parser takes for a fork (SA-764).
+- `/clear` in a resumed fork leaves a record that looks like a fork's. Other logs tell the two apart (section 6).
 
 ## 2. Starting a fork
 
@@ -182,11 +182,37 @@ The new log's `derived-from` record, all real. A is an original, B a fork of A, 
 - **A fork of a fork lists the oldest first.** The inherited entries come first and the new `fork` entry after them. So
   taking the last `fork` entry, as `sessionParser.ts` does, names the right original: our parser gave B for C.
 - **`/clear` is different: its own entry comes first and the inherited ones follow.** The new session is empty, but its
-  record still has the fork's entry, so our parser calls it "Forked from A". That is a bug, filed as SA-764. Chat here
-  never sends `/clear` ([`claude-stream-json.md`](claude-stream-json.md) section 13). It would come from a terminal,
-  which was not driven here.
+  record still has the fork's entry, so our parser called it "Forked from A" until SA-764. Chat here never sends
+  `/clear` ([`claude-stream-json.md`](claude-stream-json.md) section 13). It would come from a terminal, which was not
+  driven here.
 - The record alone cannot always tell the two apart: compare the last row with `/clear` in B.
 - `derived-from` records are written only with a signed-in account. No log made with the stand-in has one.
+
+### Telling a cleared session from a fork of one (SA-764)
+
+A record that opens with `clear:P` and names a fork after it is one of two things: P's own list behind that entry (the
+session `/clear` started, no fork), or the list of a session started so with `fork:X` added (a fork of X). The parser
+keeps what the record says (`clearedFrom`), and `forkedFromId` in `src/forks.ts` decides from the logs of the sessions it
+names, X being the last `fork` entry:
+
+| What is there | Then |
+|---|---|
+| Any session among the `fork` entries whose own record opens with the same `clear:P` | a fork of X. That session came after the `/clear`, so P's list cannot name it |
+| X, and it does not open so | no fork. A fork of X would have X's list in front |
+| Not X, but P, whose own last fork is X | no fork: P was |
+| Not X, but P, and it names another or none | a fork of X, "original gone" |
+| Neither | **not called a fork** |
+
+- **Why neither means no fork.** Either answer can be wrong. "Forked, original gone" on an empty session claims
+  something about it that is not so. Without it, a real fork lacks a label that had nothing to open.
+  `forks.ts` does not guess elsewhere either.
+- **Costs do not depend on it.** Each request that several logs hold is counted once whatever the answer
+  (`repeatedRequests.ts`). The answer only sets which session it is listed under, and a cleared session shares none with P.
+- **Not used: the log's own `queue-operation` records.** In these runs a fork's log started with some, later than its
+  first copied record, and a cleared session's had none before the `/clear`. That rests on times and on records that have
+  nothing to do with forks.
+- **Can still be wrong** when a log lacks the record it should have, as some older forks do. With X gone and P such a
+  fork, the cleared session is called a fork. With X there but such a log, a fork of X is not. Neither was seen.
 
 ## 7. What else a fork gets
 
